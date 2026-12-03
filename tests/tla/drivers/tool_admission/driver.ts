@@ -1,33 +1,3 @@
-// Runs the built fx binary along tests/tla/tool_admission/CommandEnvironment.tla
-// and has TLC check every shell call it observes (CommandEnvironmentTrace.tla).
-//
-// Each case is one `fx ask --auto` against a local fake gateway that asks for
-// one shell call and answers its review clear or caution. The profile's
-// startup files define two aliases, `fxprobe` and `git`, that leave a marker
-// when they run, so the driver sees whether the user's startup definitions
-// applied to the command. The cases are the examiner's: a reviewed command in
-// the user's login shell and in a clean shell, captured and on a TTY with an
-// explicit bash or zsh, answered clear and caution, and a routine `git status`
-// that runs without review in both profiles, which this change must leave as
-// it is.
-//
-// For each call it records the environment and shell fx bound into the
-// call's permission identity, what the review packet said about the
-// interpreter (`environment:`, `shell:`, `startup_files:`, and
-// `action_evidence_incomplete:`), how many reviews the fake gateway counted,
-// how the call ended, whether the command ran, and whether an alias marker
-// appeared. TLC replays the calls through the model's own actions.
-// --self-check also replays them through the model of fx before the change
-// (Bug = "today"), which must reject them. --stress N adds one turn with N
-// reviewed user-profile calls and prints its wall time.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/tool_admission/driver.ts
-//   bun tests/tla/drivers/tool_admission/driver.ts --self-check
-//   bun tests/tla/drivers/tool_admission/driver.ts --self-check --stress 40
-//
-// Exit codes: 0 every call accepted (and the self-check rejected), 1 a call the
-// model cannot produce, 2 a toolchain, build, or harness failure.
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, copyFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, join } from "node:path";
@@ -41,8 +11,6 @@ type Case = {
   id: string;
   cmd: "reviewed" | "routine";
   profile: Env;
-  // A TTY call with an explicit shell; otherwise a captured call in the
-  // login shell.
   tty?: { path: string };
   decision: "clear" | "caution";
 };
@@ -77,9 +45,6 @@ const options = {
   stress: option("--stress", 0),
 };
 
-// The login shell fx picks for a captured call (shell_resolver.zig
-// supportedLoginShell): the passwd shell when it is bash or zsh, otherwise
-// zsh on macOS and bash elsewhere.
 function loginShell(): string {
   const shell = userInfo().shell ?? "";
   if (["bash", "zsh"].includes(basename(shell))) return shell;
@@ -123,7 +88,6 @@ function shellRequest(c: Case, root: string, index: number) {
   return { action: "run", command, profile: c.profile, yield_time_ms: 30_000 };
 }
 
-// The review data inside <permission_review>, with XML entities decoded.
 function reviewData(body: string): string {
   const texts: string[] = [];
   const collect = (value: unknown) => {
@@ -162,8 +126,6 @@ function parsePacket(data: string): { packet: Packet; action: string; identity: 
   return { packet, action, identity };
 }
 
-// The environment and shell fx bound into the call's permission identity
-// (command_environment.zig permissionCommandIdentity).
 function identityCall(identity: string): { env: string; shell: string } | null {
   const match = /@fx-terminal-env:(user|clean):(\d+):/.exec(identity);
   if (!match) return null;
@@ -219,8 +181,6 @@ async function runTurn(helpers: any, scratch: string, turnId: string, turnCases:
   const gateway = helpers.startFakeGateway(responses, { classifierResponses });
   try {
     const started = performance.now();
-    // A TTY call needs a saved session, so every turn saves one in its own
-    // FX_HOME.
     const child = Bun.spawn([binary, "ask", "--auto", "--quiet", "Run the shell calls."], {
       cwd: workspace,
       env: testEnvironment({
@@ -344,7 +304,6 @@ async function runTrace(observations: Observation[], bug: string, parent: string
   return { verdict: "TOOL_ERROR", dir };
 }
 
-// The first observation the model cannot produce: the shortest rejected prefix.
 async function firstMismatch(observations: Observation[], bug: string, parent: string): Promise<Observation | null> {
   let low = 1;
   let high = observations.length;
@@ -408,7 +367,6 @@ async function main(): Promise<number> {
   if (design.verdict === "REJECTED") {
     const mismatch = await firstMismatch(observations, "none", out);
     console.log(`first call the model cannot produce: ${JSON.stringify(mismatch)}`);
-    // A binary from before the change should match the model of it.
     const today = await runTrace(observations, "today", out);
     console.log(`the model of fx before the change: ${today.verdict}`);
     return 1;

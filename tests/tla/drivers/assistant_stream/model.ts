@@ -1,14 +1,3 @@
-// The model's rules for the two variants the driver checks, ported from
-// tests/tla/assistant_stream/StreamTail.tla. The model is the reference: when a
-// rule here disagrees with it, change this file to match the model.
-//
-// Blank rows are not compared. The model's empty lines add no cells, and fx
-// draws paragraph breaks that the model does not have.
-//
-// A held line whose newline has come shows its final cells. The open line (no
-// newline yet) shows only its decided prefix, in its final cells: its last word
-// waits, and so does everything from an "o" that has no "c" yet. Rule A: a decided
-// prefix whose tokens are only "o" and "c" shows nothing.
 
 export const TOKENS = ["w", "o", "c", "nl", "u"] as const;
 export type Tok = (typeof TOKENS)[number];
@@ -23,7 +12,6 @@ type Token = { tok: Tok; n: number };
 
 const MARKS: ReadonlySet<string> = new Set(["o", "c"]);
 
-// The input domain of WellFormed in StreamTail.tla.
 export function isWellFormed(seq: Sequence): boolean {
   for (let i = 0; i < seq.length; i++) {
     if (seq[i] === "u") {
@@ -36,7 +24,6 @@ export function isWellFormed(seq: Sequence): boolean {
   return true;
 }
 
-// Whether the line that ends at `end` has a word: scans back to the line start.
 function wordEndingAt(seq: Sequence, end: number): boolean {
   for (let k = end; k >= 0 && seq[k] !== "nl"; k--) {
     if (seq[k] === "w") return true;
@@ -44,7 +31,6 @@ function wordEndingAt(seq: Sequence, end: number): boolean {
   return false;
 }
 
-// Whether a line starts at `start` and holds only "o" and "c" tokens.
 function isMarkOnlyLineAt(seq: Sequence, start: number): boolean {
   if (!MARKS.has(seq[start]!) || (start > 0 && seq[start - 1] !== "nl")) return false;
   for (let j = start; j < seq.length && seq[j] !== "nl"; j++) {
@@ -53,7 +39,6 @@ function isMarkOnlyLineAt(seq: Sequence, start: number): boolean {
   return true;
 }
 
-/** Every well-formed sequence of 1 to maxLen tokens, in lexicographic order of token index. */
 export function sourcesUpTo(maxLen: number): Sequence[] {
   const out: Sequence[] = [];
   for (let len = 1; len <= maxLen; len++) {
@@ -70,7 +55,6 @@ export function sourcesUpTo(maxLen: number): Sequence[] {
   return out;
 }
 
-/** The adjacent pairs and triples of a sequence, each as its tokens joined by spaces. */
 export function windowsOf(seq: Sequence): string[] {
   const out: string[] = [];
   for (let len = 2; len <= 3; len++) {
@@ -79,7 +63,6 @@ export function windowsOf(seq: Sequence): string[] {
   return out;
 }
 
-/** Greedy cover: sequences that together contain every pair and triple of the sources up to maxLen. */
 export function coverSequences(maxLen: number): Sequence[] {
   const all = sourcesUpTo(maxLen);
   const uncovered = new Set(all.flatMap(windowsOf));
@@ -112,21 +95,14 @@ function linesOf(seq: Sequence): Token[][] {
 
 const isUnderline = (line: readonly Token[]) => line.length === 1 && line[0]!.tok === "u";
 
-// Rule A: a line that holds tokens, all of them "o" or "c".
 const marksOnly = (line: readonly Token[]) => line.length > 0 && line.every((t) => MARKS.has(t.tok));
 
-// A line is a setext heading when the line after it is an underline that has ended
-// (its newline came). Until then the line is shown as text.
 const headingAt = (i: number, lines: Token[][]) => i + 1 < lines.length - 1 && isUnderline(lines[i + 1]!);
 
-// A line is final when the stream has ended, or the line after it has ended (its
-// newline came). The open line is the last one, so it has not ended.
 function isFinal(i: number, lines: Token[][], end: boolean): boolean {
   return end || i + 1 < lines.length - 1;
 }
 
-// The model's Cells rule in "final" mode: a paired mark is hidden, and an
-// unpaired "o" or a lone "c" is a mark cell.
 function cellsOf(line: readonly Token[], heading: boolean): Row {
   const out: Row = [];
   let bold = false;
@@ -148,8 +124,6 @@ function cellsOf(line: readonly Token[], heading: boolean): Row {
   return out;
 }
 
-// A blank comes before token j unless it is a "c" or the token before it is an
-// "o" (pieceOf in encode.ts), so a word starts there. The model's WordStart.
 const wordStart = (line: readonly Token[], j: number) =>
   j === 0 || (line[j - 1]!.tok !== "o" && line[j]!.tok !== "c");
 
@@ -159,7 +133,6 @@ function wordOf(line: readonly Token[], k: number): number {
   return g;
 }
 
-// The model's Settle: drops everything from the word of the first unpaired "o".
 function settle(line: readonly Token[]): readonly Token[] {
   for (;;) {
     const marks = new Set(cellsOf(line, false).filter((cell) => cell.k === "mark").map((cell) => cell.n));
@@ -169,7 +142,6 @@ function settle(line: readonly Token[]): readonly Token[] {
   }
 }
 
-// The model's Decided: the last word waits, then every unpaired "o" does.
 function decided(line: readonly Token[]): readonly Token[] {
   if (line.length === 0) return line;
   return settle(line.slice(0, wordOf(line, line.length - 1)));

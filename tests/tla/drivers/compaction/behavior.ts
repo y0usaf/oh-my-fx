@@ -1,7 +1,3 @@
-// Reads the behaviors TLC writes with `-simulate file=...`: each file is a
-// TLA+ module of `STATE_n == /\ var = value ...` definitions. Values are the
-// forms ProviderCompaction uses: numbers, strings, TRUE and FALSE, records
-// `[k |-> v]`, sequences `<< ... >>`, and sets `{ ... }`.
 
 export type Value = number | boolean | string | Value[] | { [key: string]: Value };
 export type State = Record<string, Value>;
@@ -82,7 +78,6 @@ function parseState(text: string): State {
   return state;
 }
 
-/** The states of one behavior, in order. */
 export function parseBehavior(text: string): State[] {
   const parts = text.split(/^STATE_\d+ ==\s*$/m).slice(1);
   return parts.map((part) => parseState(part.replace(/^=+\s*$/m, "").replace(/^-+.*$/gm, "")));

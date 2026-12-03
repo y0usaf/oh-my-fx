@@ -1,15 +1,4 @@
 #!/usr/bin/env node
-// Checks that a libfx addon built with -Dlibfx-symbols=true names none of the
-// functions libfx builds leave out. That build keeps the function names (the
-// ELF .symtab) and the debug strings (.debug_str) that the shipped addon
-// strips, and a function LLVM inlined into a caller still has its name in
-// .debug_str. So a left-out name fails when it is the name of a function
-// symbol in .symtab, or a whole string in .debug_str, even when the code moved
-// into a caller under another name. test-package-size.mjs checks the shipped
-// files by the text they hold; this check finds code that holds no text of
-// its own.
-//
-//   node sdk/tests/test-left-out-symbols.mjs <libfx.node built with -Dlibfx-symbols=true> ...
 import { readFileSync } from "node:fs";
 import {
   ELF_SECTION_TYPE_SYMTAB,
@@ -21,26 +10,16 @@ import {
   symbols,
 } from "../scripts/elf64.mjs";
 
-// libfx hosts get MCP through sdk/mcp.js, so libfx's ACP sessions never
-// prepare, take, or destroy an fx MCP host: `allowsAcpMcp()` in
-// src/acp/sessions.zig is constant false in libfx builds (libfx_kernel in
-// build.zig).
 const leftOut = [
   "acp.mcp_servers.Preparation.deinit",
   "acp.mcp_servers.Preparation.takeHost",
   "core.mcp_host.host.Host.destroy",
   "core.mcp_host.runtime.retiring",
-  // libfx never starts fx's subagent host (`allowsNativeTools()` in
-  // src/acp/server.zig and src/acp/sessions.zig).
   "core.subagent.tool_host.Runtime.closeTree",
   "core.subagent.tool_host.Runtime.interruptApprovalWaits",
   "core.subagent.tool_host.Runtime.quiet",
   "core.subagent.managed_owner.Owner.closeTree",
   "core.subagent.managed_owner.Owner.interruptApprovalWaits",
-  // The toolbox tool is one of fx's own tools, so in libfx no call is a
-  // toolbox call (`toolbox.isCall` in src/core/tooling/toolbox.zig), even a
-  // host tool's that has its name, and no toolbox menu is listed, with none
-  // of the skills it would hold.
   "core.tooling.toolbox.isAdvertised",
   "core.tooling.toolbox.lookupOf",
   "core.tooling.toolbox.skillNamed",
@@ -65,9 +44,6 @@ if (paths.length === 0) {
   process.exit(2);
 }
 
-// Without .debug_str, a function LLVM inlined into a caller has no name left
-// to find, so a file that lacks either section, or whose section holds no
-// name at all, is refused, not passed.
 const required = [".symtab", ".debug_str"];
 
 function functionNames(bytes, symtab, sections) {
@@ -85,15 +61,10 @@ function functionNames(bytes, symtab, sections) {
   return names;
 }
 
-// A debug string is read at an offset, and a linker may point that offset
-// into the tail of a longer string, so a name counts as present wherever it
-// ends a string. A longer name that merely starts with it, such as
-// `...Runtime.quietly` for `...Runtime.quiet`, does not count.
 function endsAString(table, name) {
   return table.includes(Buffer.from(`${name}\0`));
 }
 
-// The left-out names the file holds, or the reasons it can't be checked.
 function check(bytes) {
   requireElf64(bytes);
   const sections = readNamedSections(bytes);

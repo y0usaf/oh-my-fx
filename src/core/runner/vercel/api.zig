@@ -1,10 +1,3 @@
-//! The Vercel calls that setup makes (U5, U6, U8, R5): the account, the teams,
-//! the projects and the sandbox project. Each call returns an `Outcome`, and
-//! the caller maps it to E6, E8 or E9. Every path segment and query value that
-//! comes from user or API text is escaped here, and every value the API returns
-//! is bounded before a caller sees it. The arena a call is given owns everything
-//! it returns.
-
 const std = @import("std");
 const transport = @import("transport.zig");
 const credentials = @import("credentials.zig");
@@ -13,26 +6,18 @@ const json_decode = @import("../../shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The most teams one listing returns (U5).
 pub const max_teams: usize = 300;
-/// The most team pages one listing reads. A page holds up to `team_page_limit` teams.
 pub const max_team_pages: usize = 16;
 pub const max_team_hints: usize = 10;
 pub const team_page_limit: usize = 100;
 pub const project_page_limit: usize = 20;
-/// The most bytes one setup reply may hold. Real list entries are large, and a page of
-/// projects can be several MiB (U5). Every other REST reply keeps the transport's limit.
 pub const setup_reply_bytes: usize = 8 * 1024 * 1024;
-/// The sandbox project that setup creates, or reuses on a 409 (U6, U8).
 pub const sandbox_project_name = "fx-sandbox";
 pub const max_id_bytes: usize = 128;
 pub const max_name_bytes: usize = 256;
 pub const max_cursor_bytes: usize = 64;
-/// The most items one reply may hold.
 pub const max_reply_items: usize = 300;
 
-/// What one call needs: where it goes, the login, the call's cancel flag, and
-/// where its trace lines go.
 pub const Link = struct {
     base: transport.BaseUrl,
     token: credentials.Token,
@@ -56,7 +41,6 @@ pub const Project = struct {
     name: []const u8,
 };
 
-/// A failed step: the step's name and a short reason. `describe` makes the text for E9.
 pub const Failure = struct {
     step: []const u8,
     reason: Reason,
@@ -70,29 +54,21 @@ pub const Failure = struct {
     };
 };
 
-/// The result of one call. The caller maps `rejected` to E6, `failed` to E9, and
-/// `canceled` to a call that ends with no mark (U7). `not_found` is the caller's to map.
 pub fn Outcome(comptime T: type) type {
     return union(enum) {
         ok: T,
-        /// 401 or 403: the login is rejected.
         rejected,
-        /// 404: the object is not there.
         not_found,
-        /// The call's cancel flag was set.
         canceled,
         failed: Failure,
     };
 }
 
-/// The account of the login. The result holds the user's id (R5).
 pub fn getUser(arena: Allocator, link: Link) Allocator.Error!Outcome(User) {
     const fetched = try fetch(arena, link, "user", .GET, "/v2/user", null);
     return settle(User, arena, "user", fetched, parseUser);
 }
 
-/// The teams of the account, in the order the API returns them, up to `max_teams`.
-/// A listing that reaches `max_team_pages` pages returns the teams it has read.
 pub fn listTeams(arena: Allocator, link: Link) Allocator.Error!Outcome([]const Team) {
     var teams: std.ArrayList(Team) = .empty;
     var cursor: ?[]const u8 = null;
@@ -125,7 +101,6 @@ pub fn listTeams(arena: Allocator, link: Link) Allocator.Error!Outcome([]const T
     return .{ .ok = teams.items };
 }
 
-/// First page of teams for a login, capped at `max_team_hints`.
 pub fn listTeamsFirstPage(arena: Allocator, link: Link) Allocator.Error!Outcome([]const Team) {
     const path = try arena.print("/v2/teams?limit={d}", .{max_team_hints});
     const fetched = try fetch(arena, link, "teams", .GET, path, null);
@@ -139,7 +114,6 @@ pub fn listTeamsFirstPage(arena: Allocator, link: Link) Allocator.Error!Outcome(
     return .{ .ok = page.teams[0..@min(page.teams.len, max_team_hints)] };
 }
 
-/// One team by its slug or id. A segment is path text, so it is escaped.
 pub fn getTeam(arena: Allocator, link: Link, slug_or_id: []const u8) Allocator.Error!Outcome(Team) {
     return getTeamBySlug(arena, link, slug_or_id);
 }
@@ -148,7 +122,6 @@ fn isSafePathSegment(segment: []const u8) bool {
     return segment.len > 0 and !std.mem.eql(u8, segment, ".") and !std.mem.eql(u8, segment, "..");
 }
 
-/// One team by its slug. A slug is path text, so it is escaped.
 pub fn getTeamBySlug(arena: Allocator, link: Link, slug: []const u8) Allocator.Error!Outcome(Team) {
     if (!isSafePathSegment(slug)) return failedAs(Team, "team", .bad_reply);
     const path = try arena.print("/v2/teams/{s}", .{try escapeComponent(arena, slug)});
@@ -156,7 +129,6 @@ pub fn getTeamBySlug(arena: Allocator, link: Link, slug: []const u8) Allocator.E
     return settle(Team, arena, "team", fetched, parseTeamReply);
 }
 
-/// The first `project_page_limit` projects of a team, newest first.
 pub fn listProjects(arena: Allocator, link: Link, team_id: []const u8) Allocator.Error!Outcome([]const Project) {
     if (team_id.len == 0) return failedAs([]const Project, "projects", .bad_reply);
     const path = try arena.print("/v10/projects?teamId={s}&limit={d}", .{ try escapeComponent(arena, team_id), project_page_limit });
@@ -164,7 +136,6 @@ pub fn listProjects(arena: Allocator, link: Link, team_id: []const u8) Allocator
     return settle([]const Project, arena, "projects", fetched, parseProjectsPage);
 }
 
-/// One project of a team by its name. A name is path text, so it is escaped.
 pub fn getProjectByName(arena: Allocator, link: Link, team_id: []const u8, name: []const u8) Allocator.Error!Outcome(Project) {
     if (!isSafePathSegment(team_id) or !isSafePathSegment(name)) return failedAs(Project, "project", .bad_reply);
     const path = try arena.print("/v9/projects/{s}?teamId={s}", .{ try escapeComponent(arena, name), try escapeComponent(arena, team_id) });
@@ -172,8 +143,6 @@ pub fn getProjectByName(arena: Allocator, link: Link, team_id: []const u8, name:
     return settle(Project, arena, "project", fetched, parseProjectReply);
 }
 
-/// Creates the sandbox project (U8). A 409 means it exists, so the existing
-/// `sandbox_project_name` project is read and returned.
 pub fn createProject(arena: Allocator, link: Link, team_id: []const u8) Allocator.Error!Outcome(Project) {
     if (team_id.len == 0) return failedAs(Project, "create project", .bad_reply);
     const path = try arena.print("/v11/projects?teamId={s}", .{try escapeComponent(arena, team_id)});
@@ -184,7 +153,6 @@ pub fn createProject(arena: Allocator, link: Link, team_id: []const u8) Allocato
     }
 }
 
-/// The E9 reason text: `{step}: {reason}`. The caller adds the rest of the line.
 pub fn describe(buffer: []u8, failure: Failure) []const u8 {
     const text = switch (failure.reason) {
         .status => |code| std.mem.print(buffer, "{s}: HTTP {d}", .{ failure.step, code }),
@@ -196,9 +164,6 @@ pub fn describe(buffer: []u8, failure: Failure) []const u8 {
     return text catch failure.step;
 }
 
-/// `text` as one path segment or one query value. Every byte outside the RFC
-/// 3986 unreserved set becomes %XX, so a `/`, `?`, `#`, `&`, `=`, `%` or space
-/// cannot change the path or the query.
 pub fn escapeComponent(arena: Allocator, text: []const u8) Allocator.Error![]u8 {
     const hex = "0123456789ABCDEF";
     var out: std.ArrayList(u8) = .empty;
@@ -217,8 +182,6 @@ pub fn escapeComponent(arena: Allocator, text: []const u8) Allocator.Error![]u8 
 fn isUnreserved(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '.' or byte == '_' or byte == '~';
 }
-
-// --- Requests and outcomes -------------------------------------------------
 
 const Fetched = union(enum) {
     body: []const u8,
@@ -294,8 +257,6 @@ fn settle(
     }
 }
 
-// --- Reply parsing -----------------------------------------------------------
-
 const ParseError = reply.ParseError;
 const parseRoot = reply.parseRoot;
 const objectOf = reply.objectOf;
@@ -306,9 +267,6 @@ const TeamsPage = struct {
     next: ?[]const u8,
 };
 
-// The fields fx reads from a setup reply. A field is an optional JSON value so `requiredText`
-// checks its type and length; a field fx does not read is not in these structs, so it is
-// skipped while parsing, never kept (U5).
 const UserEntry = struct {
     id: ?std.json.Value = null,
     defaultTeamId: ?std.json.Value = null,
@@ -329,7 +287,6 @@ const ProjectEntry = struct {
 };
 const ProjectsPageReply = struct { projects: ?[]const ProjectEntry = null };
 
-/// Parses a setup reply into its typed fields, skipping every other field.
 fn parseSetup(comptime T: type, arena: Allocator, bytes: []const u8) ParseError!T {
     return json_decode.parseFromSliceLeaky(T, arena, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -377,8 +334,6 @@ fn parseTeamsPage(arena: Allocator, bytes: []const u8) ParseError!TeamsPage {
     return .{ .teams = teams, .next = try cursorOf(arena, page.pagination) };
 }
 
-/// The `pagination.next` cursor. Absent or null means the last page. A number or
-/// a string is a cursor. Anything else is a bad reply.
 fn cursorOf(arena: Allocator, pagination: ?std.json.Value) ParseError!?[]const u8 {
     const value = pagination orelse return null;
     switch (value) {
@@ -417,8 +372,6 @@ fn parseProjectsPage(arena: Allocator, bytes: []const u8) ParseError![]const Pro
     }
     return projects;
 }
-
-// --- Tests -----------------------------------------------------------------
 
 const test_server = @import("test_server.zig");
 
@@ -703,7 +656,6 @@ test "a setup reply of 1 MiB is read whole (U5)" {
     try std.testing.expectEqualStrings("usr_1", user.id);
 }
 
-/// Counts the bytes its backing allocator holds at once, so a test can bound a parse's peak (U5).
 const PeakCounter = struct {
     backing: std.mem.Allocator,
     live: usize = 0,
@@ -893,8 +845,6 @@ fn refusedOnly(err: ParseError) !void {
     };
 }
 
-/// The first byte picks the parser (A user, B teams page, C projects page,
-/// D project, E team, by the byte's value mod 5). The rest is the reply.
 fn fuzzSetupReply(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

@@ -1,17 +1,3 @@
-// Runs the real fx binary through turns of failing shell commands and file
-// changes, then has TLC replay what fx did through the failure-streak model
-// (tests/tla/shell_command/FailureStreak.tla, FailureStreakTrace.tla). No model
-// calls: a local fake Gateway serves each step's tool calls.
-//
-// Each step runs `sh a.sh` and `sh b.sh` or not, each made to fail or pass by
-// a result file the driver writes before fx runs the step, and may write a new
-// file, try an edit that cannot apply, or read a file. The calls come in a
-// random order within the step. The named turns cover the edge cases; the rest
-// come from a seeded generator (FX_TLA_SEED, logged).
-//
-// 1. The binary must conform to the fixed design and not to the design fx had
-//    before (GuardLimit 2, no restart on a file change).
-// 2. Controls: a tampered or empty observation must not be accepted.
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -33,7 +19,6 @@ type ObservedTurn = { name: string; steps: ObservedStep[]; ended: boolean };
 const step = (a: Outcome, b: Outcome, write: Write = "none", read = false, order = 0): PlannedStep =>
   ({ a, b, write, read, order });
 
-// The edge cases, by name. order 1 puts the file change after the commands.
 const NAMED: Array<[string, PlannedStep[]]> = [
   ["edit then rerun", [step("fail", "skip", "ok"), step("fail", "skip", "ok")]],
   ["unchanged reruns", [step("fail", "skip"), step("fail", "skip"), step("fail", "skip"), step("fail", "skip")]],
@@ -59,14 +44,12 @@ function mulberry32(seed: number): () => number {
 function randomTurns(seed: number, count: number): Array<[string, PlannedStep[]]> {
   const rand = mulberry32(seed);
   const pick = <T>(values: readonly T[]): T => values[Math.floor(rand() * values.length)]!;
-  // Failures are likelier than passes, so streaks reach the limit often.
   const outcomes: Outcome[] = ["fail", "fail", "fail", "pass", "skip"];
   const writes: Write[] = ["none", "none", "ok", "failed"];
   return Array.from({ length: count }, (_, i) => [
     `random ${seed}#${i}`,
     Array.from({ length: 1 + Math.floor(rand() * 5) }, () => {
       const planned = step(pick(outcomes), pick(outcomes), pick(writes), rand() < 0.3, rand() < 0.5 ? 0 : 1);
-      // A step needs at least one tool call, or it is a final answer.
       if (planned.a === "skip" && planned.b === "skip" && planned.write === "none") planned.read = true;
       return planned;
     }),
@@ -137,7 +120,6 @@ async function runTurn(turn: number, name: string, plan: PlannedStep[]): Promise
       }
       return { fail: fail.sort(), write };
     });
-    // The fixture controls every outcome; a mismatch means the fixture broke.
     steps.forEach((observedStep, i) => {
       const planned = plan[i]!;
       const wanted = (["a", "b"] as const).filter((cmd) => planned[cmd] === "fail");
@@ -161,7 +143,6 @@ function tlaTurns(turns: ObservedTurn[]): string {
   return turns.map((t) => `  \\* ${t.name}\n  [steps |-> <<${t.steps.map(stepText).join(", ")}>>, ended |-> ${t.ended ? "TRUE" : "FALSE"}]`).join(",\n");
 }
 
-/// ACCEPTED when TLC replays every observed turn through the design's Step.
 async function replay(turns: ObservedTurn[], design: Design, label: string): Promise<"ACCEPTED" | "REJECTED"> {
   const dir = join(artifacts, "tlc", `${label}-${design.name}`);
   mkdirSync(dir, { recursive: true });
@@ -206,7 +187,6 @@ test("real fx conforms to the failure-streak design", async () => {
   const verdicts = `fixed=${fixed} before=${before}; ${artifacts}`;
   assert.equal(fixed, "ACCEPTED", `fx does not match the fixed design: ${verdicts}`);
   assert.equal(before, "REJECTED", verdicts);
-  // Coverage: the stop, a continued rerun after an edit, and a failed edit.
   assert.ok(turns.some((t) => t.ended), "no turn ended by the guard");
   assert.ok(turns.some((t) => !t.ended && t.steps.filter((s) => s.write === "ok" && s.fail.length > 0).length >= 2), "no continued edit loop");
   assert.ok(turns.some((t) => t.steps.some((s) => s.write === "failed")), "no failed edit");
@@ -218,6 +198,5 @@ test("the replay rejects tampered and empty evidence", async () => {
   const flip = tampered.find((t) => t.ended)!;
   flip.ended = false;
   assert.equal(await replay(tampered, FIXED, "control-tampered"), "REJECTED");
-  // An empty observation matches trivially, so the driver never replays one.
   assert.ok(turns.length >= NAMED.length, "observation is missing turns");
 }, TIMEOUT);

@@ -1,22 +1,15 @@
 #!/usr/bin/env bash
-# Agents keep one conversation's own state in src/core/agents behind one front
-# door, agents.zig. Code outside imports only that file. An agent holds no
-# screen or terminal state, so the folder never imports src/ui, the terminal
-# runtime, or main.zig: the app that shows an agent owns those.
 
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
-# The one-step check below compares paths that pwd -P resolved with it.
 repo_root="$(pwd -P)"
 # shellcheck source=scripts/zig-imports.sh
 source scripts/zig-imports.sh
 
 folder="src/core/agents"
 
-# src/unit_test_files.zig imports every file with tests for the unit test
-# shards; it is a generated, test-only list, not a dependency.
 zig_imports --untracked -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" > "$zig_imports_dir/outside"
 reaching_in=""
 while read_import; do
@@ -41,10 +34,6 @@ if [[ -n "$screen_imports" ]]; then
   exit 1
 fi
 
-# One step out: a file the folder imports may not import src/ui or main.zig
-# itself, so the folder never holds a type through an app runtime that owns
-# the screen. Each target is looked up by its decoded path, from the folder
-# of the file that imports it.
 step_imports=()
 targets=()
 while read_import; do
@@ -62,7 +51,6 @@ while read_import; do
 done < "$zig_imports_dir/inside"
 one_step=""
 if ((${#targets[@]} > 0)); then
-  # Every file the folder imports, read in one run of the reader.
   unique=()
   while IFS= read -r -d '' target; do
     unique+=("$target")

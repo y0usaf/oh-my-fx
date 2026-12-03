@@ -1,16 +1,4 @@
 #!/usr/bin/env bash
-# Downloads a file and checks its pinned SHA-256, retrying with backoff.
-#
-# Usage: scripts/download-verified.sh <url> <sha256> <output>
-#
-# A file already at <output> with the pinned digest, such as one a cache
-# restored, is kept without a download. A failed download or a wrong digest
-# counts as a failed attempt. After the last attempt the script exits 1, so
-# only an outage longer than the backoff fails the job.
-#
-# DOWNLOAD_ATTEMPTS (default 5) sets the number of attempts, and
-# DOWNLOAD_RETRY_DELAY_SECONDS (default 2) the first wait, which doubles
-# after each failed attempt.
 set -euo pipefail
 
 if [ "$#" -ne 3 ]; then

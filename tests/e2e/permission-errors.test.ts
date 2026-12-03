@@ -180,8 +180,6 @@ describe("generic permission typed errors", () => {
         fakeGatewayFinalText("tool name deny observed"),
       ]);
       try {
-        // The rule takes the shell tool out of the tools fx sends; a call of
-        // it, by name or through toolbox, must be refused all the same.
         writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { shell: "deny" } }));
         const result = await runFx(["ask", "--json", "--no-save", "--auto", "Run both commands."], {
           cwd: root.workspace,

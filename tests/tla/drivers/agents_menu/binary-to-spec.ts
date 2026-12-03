@@ -1,28 +1,3 @@
-// Code to spec: runs the built fx through the agent list with seeded random
-// steps and has TLC check every run against tests/tla/agents_menu/spec/
-// AgentsMenu.tla (TraceAgentsMenu.tla).
-//
-// Each run starts one fx with --instances N and, under the first instance,
-// subagents whose turns the fake gateway holds. Then it takes `--steps` steps,
-// each one the person or the environment could take from where the list
-// stands. With the list closed: open it (Ctrl+X, or Down on an empty
-// composer), or /close the instance on screen while another stays open. With
-// it open: Up, Down, Enter, Esc or Ctrl+X, a paste, a search letter,
-// Backspace, or Esc on a search, the first press of Backspace or forward
-// Delete on a row that can close, the second, a held Backspace or Delete that
-// clears the search and goes on past it, one more press of the key of such a
-// run, and, with no search, one held subagent finishing its turn, which can
-// reorder the rows under the highlight. After each step it reads the model's
-// variables from the binary (lib.ts `observe`) and records the state; which
-// close key was pressed, and whose run edited the search, it records from the
-// keys it sent.
-//
-// Usage:
-//   bun tests/tla/drivers/agents_menu/binary-to-spec.ts [--seed 1] [--runs 3] [--steps 60]
-//       [--instances 3] [--subs alpha,beta,gamma]
-//
-// The seed of every run is printed; `--seed S --runs 1` replays one. TLC's
-// log, TraceData.tla, and each run's step log stay in the printed folder.
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { artifacts } from "../lib/context";
@@ -76,16 +51,10 @@ for (let run = 1; run <= runs; run += 1) {
         world.record(await perform(world, slash ? "slash_close" : "open", random));
         continue;
       }
-      // A search hides rows the pane can't show, so nothing changes them
-      // unseen: no release, and Delete erases the search instead.
       const releasable = state.searching ? [] : [...world.working].filter((sub) => state.order.includes(sub));
       const choices: Array<[string, number]> = [["down", 30], ["up", 16], ["enter", 10], ["back", 8], ["close", 3], ["search", 10]];
       if (!state.searching && closable(world, state.sel) && state.armed !== state.sel) choices.push(["arm", 8]);
-      // An armed close is mostly confirmed, so closes happen often enough to
-      // check the row that takes the closed one's place.
       if (!state.searching && state.armed !== NONE && state.armed === state.sel) choices.push(["delete", 300]);
-      // A close key held down through the search and past it must go on to
-      // nothing; one more press of its key after that is left alone too.
       if (state.searching) choices.push(["run", 25]);
       if (!state.searching && state.run !== NONE) choices.push(["ignored", 40]);
       if (releasable.length > 0) choices.push(["release", 10]);
@@ -98,7 +67,6 @@ for (let run = 1; run <= runs; run += 1) {
         await world.settle([], 1_500);
         const next = await world.observe("env_reorder");
         world.note(`released ${sub}`);
-        // A finish that leaves the rows as they were is no step of the list.
         if (JSON.stringify(next.order) === JSON.stringify(state.order)) {
           world.state = { ...next, act: state.act };
           continue;

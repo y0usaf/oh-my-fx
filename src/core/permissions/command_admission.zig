@@ -17,16 +17,9 @@ pub const CommandContext = struct {
     target_os: std.Target.Os.Tag,
     environment: command_environment.Environment = .legacy,
     execution_mode: CommandExecutionMode = .captured,
-    /// Where the command runs. Settings decide it before admission.
     placement: command_environment.Placement = .local,
-    /// For `.isolated`, the profile that runs it. Null means the profile named `default`.
     placement_profile: ?[]const u8 = null,
-    /// The provider launch for a placed command. It is configuration, not
-    /// identity, so `AdmissionFingerprint` leaves it out.
     sandbox: ?*const launch.Launch = null,
-    /// The call's timeout, passed to a built-in run (spec L1). Null when the call
-    /// sets none. Like `sandbox`, it is configuration, so `AdmissionFingerprint`
-    /// leaves it out.
     timeout_ms: ?usize = null,
 };
 
@@ -74,9 +67,6 @@ pub const AdmissionFingerprint = struct {
     }
 };
 
-/// Whether a run at `placement` and `profile` keeps the placement that
-/// `fingerprint` admitted. The rest of the context is checked where the run
-/// is routed, so a cwd that resolves to another path here does not refuse it.
 pub fn keepsPlacement(
     fingerprint: AdmissionFingerprint,
     placement: command_environment.Placement,
@@ -85,7 +75,6 @@ pub fn keepsPlacement(
     return fingerprint.placement == placement and sameProfile(fingerprint.placement_profile, profile);
 }
 
-/// A null profile is the profile named `default`, so the two match.
 fn sameProfile(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, a orelse "default", b orelse "default");
 }
@@ -100,7 +89,6 @@ pub const ShellAuthorizationSource = enum {
     auto_classifier,
     yolo,
     js_host,
-    /// A user's PreToolUse hook approved the call.
     hook,
 };
 
@@ -109,8 +97,6 @@ pub const CommandExecutionAuthority = union(enum) {
     shell_allowed: struct {
         fingerprint: AdmissionFingerprint,
         source: ShellAuthorizationSource,
-        /// Shell snapshot epoch of the remembered grant that admitted the
-        /// command. Execution under a later epoch is asked again.
         grant_epoch: ?u64 = null,
     },
 };
@@ -121,7 +107,6 @@ pub const VisionPathExecutionTarget = struct {
 };
 
 pub const VisionPathExecutionAuthority = struct {
-    /// The admission allocator owns this slice and every canonical path.
     targets: []const VisionPathExecutionTarget,
 };
 
@@ -138,9 +123,6 @@ const HumanApprovalKind = enum {
     always,
 };
 
-/// How a person answered a permission prompt, and the shell approval epoch the
-/// answer was given under. A run-time recheck judges the approval by that
-/// epoch, so a refresh after the answer asks again.
 pub const HumanApprovalProvenance = struct {
     kind: HumanApprovalKind,
     shell_epoch: u64,
@@ -157,12 +139,8 @@ pub const PermissionOutcome = struct {
     tool_failure: ?[]const u8 = null,
     display_output: ?[]const u8 = null,
     feedback: ?[]const u8 = null,
-    /// Owned by the allocator passed to the permission request.
     auto_review_result: ?auto_classifier.Result = null,
     auto_review_failure: ?auto_classifier.InvalidReason = null,
-    /// For an unavailable review: why no decision came, in words for the
-    /// person a prompt asks. Owned by the allocator passed to the permission
-    /// request.
     review_explanation: ?[]const u8 = null,
 };
 

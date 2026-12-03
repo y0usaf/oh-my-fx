@@ -1,15 +1,3 @@
-//! Checks that std's certificate parser can read a DER certificate without a
-//! panic. It follows `Certificate.parse` in Zig 0.17.1
-//! (lib/std/crypto/Certificate.zig): the same reads, in the same order, under
-//! the same conditions. The check walks the certificate inside its outer
-//! element, the range that `tls_roots.addRoots` copies, so a read past that
-//! range refuses the certificate. Each element header, long-form length and
-//! content is checked against the bytes before it is read. The std helpers it calls
-//! (parseVersion, parseTime, parseBitString, parseAlgorithm, parseAlgorithmCategory,
-//! parseNamedCurve, parseAttribute, parseExtensionId) read only inside the element
-//! they are given, so they run after that check. Where std returns an error on
-//! content, this check stops there and says the bytes fit, so std gives that
-//! error. Only a read past the end refuses a certificate.
 const std = @import("std");
 
 const Certificate = std.crypto.Certificate;
@@ -17,14 +5,10 @@ const Element = Certificate.der.Element;
 const Identifier = Certificate.der.Identifier;
 
 const Walk = error{
-    /// A read would pass the end of the bytes, which would panic in std.
     Overrun,
-    /// std's parse returns an error here, so it reads nothing further.
     StdStops,
 };
 
-/// True when std's `Certificate.parse` makes no read past `der`. std's element
-/// offsets are u32, so a longer input does not fit.
 pub fn certificateFits(der: []const u8) bool {
     if (der.len > std.math.maxInt(u32)) return false;
     walk(der) catch |err| return switch (err) {
@@ -69,8 +53,6 @@ fn walk(full: []const u8) Walk!void {
         try rsaKeyFits(bytes[pub_key_elem.slice.start + 1 .. pub_key_elem.slice.end]);
     }
 
-    // std reads each name attribute and its value. An attribute whose OID std
-    // does not know is skipped, and the loop goes on.
     var name_i = subject.slice.start;
     while (name_i < subject.slice.end) {
         const rdn = try element(bytes, name_i);
@@ -98,7 +80,6 @@ fn walk(full: []const u8) Walk!void {
     const sig_elem = try element(bytes, sig_algo.slice.end);
     try bitString(cert, sig_elem);
 
-    // std reads extensions only for a version 2 or 3 certificate that has them.
     if (version == .v1) return;
     if (pub_key_info.slice.end >= tbs_certificate.slice.end) return;
     const outer_extensions = try element(bytes, pub_key_info.slice.end);
@@ -119,8 +100,6 @@ fn walk(full: []const u8) Walk!void {
     }
 }
 
-/// std's `Element.parse`, with each read checked. `Overrun` when the two
-/// header bytes, the long-form length, or the content would pass the end.
 fn element(bytes: []const u8, index: u32) Walk!Element {
     var i: usize = index;
     if (i + 2 > bytes.len) return error.Overrun;
@@ -138,8 +117,6 @@ fn element(bytes: []const u8, index: u32) Walk!Element {
     return sized(bytes, identifier, i, length);
 }
 
-/// An element whose `length` content bytes start at `start`, or `Overrun`
-/// when they pass the end of `bytes`.
 fn sized(bytes: []const u8, identifier: Identifier, start: usize, length: u64) Walk!Element {
     if (length > bytes.len - start) return error.Overrun;
     const end = start + @as(usize, @intCast(length));
@@ -149,10 +126,6 @@ fn sized(bytes: []const u8, identifier: Identifier, start: usize, length: u64) W
     };
 }
 
-/// std's `parseBitString` reads the byte at the start of a bit string, and
-/// only after it sees the bit string tag. An empty bit string gives std a
-/// slice that starts past its end, which panics when a key or signature is
-/// read, so it is refused here.
 fn bitString(cert: Certificate, elem: Element) Walk!void {
     if (elem.identifier.tag == .bitstring) {
         if (elem.slice.start >= cert.buffer.len or elem.slice.end == elem.slice.start) return error.Overrun;
@@ -160,11 +133,6 @@ fn bitString(cert: Certificate, elem: Element) Walk!void {
     _ = Certificate.parseBitString(cert, elem) catch return error.StdStops;
 }
 
-/// std's `rsa.PublicKey.parseDer`, which a handshake runs on an RSA issuer's
-/// key. It reads the key as its own buffer from index 0, so each bound is
-/// checked against `key`. When std's parseDer returns an error (a wrong tag,
-/// or a length that std's element read rejects), the key only has to stop
-/// this read. std's parse of the certificate goes on, so the walk goes on too.
 fn rsaKeyFits(key: []const u8) Walk!void {
     rsaKeyReads(key) catch |err| switch (err) {
         error.Overrun => return error.Overrun,
@@ -212,7 +180,6 @@ const test_rsa_ca_base64 =
     \\0hJ8zrIp/L9ZlsyXH0RI7DxkMnRS7itwP3oMJBqB9uFA8kM=
 ;
 
-/// Decodes base64 text into a new DER buffer that the caller frees.
 fn decodeBase64(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
     const decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
     const buffer = try gpa.alloc(u8, decoder.calcSizeUpperBound(text.len));
@@ -221,32 +188,23 @@ fn decodeBase64(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
     return gpa.dupe(u8, buffer[0..len]);
 }
 
-/// The DER of the test CA, the same certificate as tls_roots' test PEM.
 fn testCaDer(gpa: std.mem.Allocator) ![]u8 {
     return decodeBase64(gpa, test_ca_base64);
 }
 
-/// The DER of the RSA test CA. Its issuer key is RSA.
 fn testRsaCaDer(gpa: std.mem.Allocator) ![]u8 {
     return decodeBase64(gpa, test_rsa_ca_base64);
 }
 
-/// When `certificateFits` accepts `bytes`, std's parser must return a value or
-/// an error for a copy of the outer element, the copy `addRoots` parses. A
-/// handshake also reads the issuer's key, so an RSA key is read the same way
-/// here. Only a panic fails the test.
 fn expectParsesWhenFits(bytes: []const u8) !void {
     if (!certificateFits(bytes)) return;
-    // std's outer read stops at a length field over four bytes, and addRoots
-    // refuses that certificate before it copies it, so there is no copy to parse.
     const outer = element(bytes, 0) catch return;
     const exact = try std.testing.allocator.dupe(u8, bytes[0..outer.slice.end]);
     defer std.testing.allocator.free(exact);
-    // A value and an error from std are both correct outcomes.
     const parsed = Certificate.parse(.{ .buffer = exact, .index = 0 }) catch return;
     _ = parsed.pubKey();
     if (parsed.pub_key_algo == .rsaEncryption) {
-        _ = Certificate.rsa.PublicKey.parseDer(parsed.pubKey()) catch {}; // An error is a correct outcome here; only a panic fails the test.
+        _ = Certificate.rsa.PublicKey.parseDer(parsed.pubKey()) catch {};
     }
 }
 
@@ -257,8 +215,6 @@ test "certificateFits accepts the test CA certificate, which std parses" {
     _ = try Certificate.parse(.{ .buffer = der, .index = 0 });
 }
 
-/// Runs every prefix and every one-byte change of `der` through
-/// `expectParsesWhenFits`. Returns the number of cases.
 fn sweepCertificate(der: []const u8) !usize {
     const values = [_]u8{ 0x00, 0x01, 0x7f, 0x80, 0x81, 0x82, 0x84, 0xff };
     var cases: usize = 0;
@@ -307,8 +263,6 @@ test "certificateFits accepts the RSA test CA, and std reads its RSA key" {
 test "certificateFits refuses the RSA test CA when its modulus passes the end of its key" {
     const der = try testRsaCaDer(std.testing.allocator);
     defer std.testing.allocator.free(der);
-    // The modulus INTEGER has a two-byte length, 0x0101 (257 bytes: a zero
-    // byte, then 2048 bits). Here the length becomes 0x0200, the same size.
     const modulus_header = "\x02\x82\x01\x01\x00";
     const at = std.mem.find(u8, der, modulus_header) orelse return error.TestUnexpectedResult;
     der[at + 2] = 0x02;
@@ -319,8 +273,6 @@ test "certificateFits refuses the RSA test CA when its modulus passes the end of
 test "certificateFits refuses a certificate whose public key bit string is empty" {
     const der = try testRsaCaDer(std.testing.allocator);
     defer std.testing.allocator.free(der);
-    // The public key BIT STRING has a two-byte length, 0x010f (271 bytes: an
-    // unused-bits byte, then the key). Here the length becomes 0, the same size.
     const bit_string_header = "\x03\x82\x01\x0f\x00";
     const at = std.mem.find(u8, der, bit_string_header) orelse return error.TestUnexpectedResult;
     der[at + 2] = 0x00;
@@ -348,8 +300,6 @@ test "certificateFits refuses the test CA when its outer length is zero" {
 test "certificateFits refuses a certificate whose signature bit string is empty" {
     const der = try testRsaCaDer(std.testing.allocator);
     defer std.testing.allocator.free(der);
-    // The signature BIT STRING has a two-byte length, 0x0101 (257 bytes: an
-    // unused-bits byte, then the 256-byte signature). Here the length becomes 0.
     const signature_header = "\x03\x82\x01\x01\x00";
     const at = std.mem.find(u8, der, signature_header) orelse return error.TestUnexpectedResult;
     der[at + 2] = 0x00;
@@ -360,8 +310,6 @@ test "certificateFits refuses a certificate whose signature bit string is empty"
 test "certificateFits refuses an RSA key whose exponent length passes the end of the key" {
     const der = try testRsaCaDer(std.testing.allocator);
     defer std.testing.allocator.free(der);
-    // The public exponent INTEGER is 65537, three bytes. Its length becomes
-    // 127, which passes the end of the key.
     const exponent_header = "\x02\x03\x01\x00\x01";
     const at = std.mem.find(u8, der, exponent_header) orelse return error.TestUnexpectedResult;
     der[at + 1] = 0x7f;
@@ -369,7 +317,6 @@ test "certificateFits refuses an RSA key whose exponent length passes the end of
 }
 
 test "rsaKeyFits lets std's parseDer error on a five-byte length stop only the key read" {
-    // The second element's header has five length bytes, which std's element read rejects.
     try rsaKeyFits("\x30\x05\x02\x85\x01\x00\x00\x00\x00");
 }
 

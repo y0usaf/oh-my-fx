@@ -83,8 +83,6 @@ pub fn writeCappedDescriptionJsonString(
     try text_utils.writeJsonCompact(capped_description, writer);
 }
 
-/// Opens the gateway's flattened function-tool envelope, up to the
-/// "inputSchema" value. The caller writes the schema and the closing brace.
 fn writeFunctionSchemaOpen(
     writer: *std.Io.Writer,
     name: []const u8,
@@ -116,8 +114,6 @@ pub fn builtinFunctionSchemaJsonAlloc(alloc: std.mem.Allocator, schema: Function
     return try out.toOwnedSlice();
 }
 
-/// Envelope for a dynamic (MCP) tool whose input schema is already rendered
-/// JSON. Caller owns the returned slice.
 pub fn dynamicFunctionSchemaJsonAlloc(
     alloc: std.mem.Allocator,
     name: []const u8,
@@ -140,8 +136,6 @@ pub fn writeObjectSchema(
     return writeDescribedObjectSchema(alloc, writer, schema, "");
 }
 
-/// Writes `schema` with `description` as a member when it is not empty, so an
-/// object-valued property keeps the description it declares.
 fn writeDescribedObjectSchema(
     alloc: std.mem.Allocator,
     writer: *std.Io.Writer,

@@ -67,8 +67,6 @@ pub const Options = struct {
     compact_forms: bool = false,
 };
 
-/// Who a prompt is from. An MCP server is named in its text. The host is not,
-/// so a host prompt never prints a name, even one the origin carries.
 const Speaker = struct {
     kind: tool_mcp_runtime.OriginKind,
     server_name: []const u8,
@@ -77,7 +75,6 @@ const Speaker = struct {
         return .{ .kind = origin.kind, .server_name = origin.server_name };
     }
 
-    /// The subject a prompt names: `MCP server {name}`, or `fx`.
     fn subject(self: Speaker, alloc: Allocator, name: []const u8) Allocator.Error![]u8 {
         return switch (self.kind) {
             .mcp_server => alloc.print("MCP server {s}", .{name}),
@@ -85,7 +82,6 @@ const Speaker = struct {
         };
     }
 
-    /// The opening of a request: `MCP server {name} requests`, or `fx asks`.
     fn request(self: Speaker, alloc: Allocator, name: []const u8) Allocator.Error![]u8 {
         return switch (self.kind) {
             .mcp_server => alloc.print("MCP server {s} requests", .{name}),
@@ -94,17 +90,12 @@ const Speaker = struct {
     }
 };
 
-/// What the user hears when fx declines a server's question because it could not take it: fx's reason only,
-/// never the form's fields or values. The server's name is made safe for a terminal, so every surface may
-/// print the text as it is. Null when the user ended the question, which is no refusal. Owned by `alloc`.
 pub fn declinedText(alloc: Allocator, server: []const u8, err: anyerror) Allocator.Error!?[]u8 {
     const reason: []const u8 = switch (err) {
-        // The terminal is gone, so there is nobody to tell.
         error.Cancelled, error.TerminalHungUp => return null,
         error.LimitExceeded, error.MetadataLimitExceeded, error.PresentationLimitExceeded => "the form is larger than fx can show",
         error.RetryLimitExceeded => "the answers did not fit the form after several tries",
         error.SecretField => "the form asks for a secret, which fx never takes in a form",
-        // A form that does not parse is one error to the caller, so the words name each way it can fail.
         error.InvalidInputRequired, error.InvalidRequest, error.InvalidSchema, error.UnsupportedSchema => "fx can't show the form: it is invalid, has a field type fx doesn't support, or asks for a secret",
         error.InvalidInputResponses, error.InvalidResponse, error.InvalidAnswer => "the answers did not fit the form",
         error.InvalidUrl, error.InsecureUrl => "the link in it is not a safe web address",
@@ -239,8 +230,6 @@ const FieldValue = struct {
     name: []const u8,
     answered: bool = false,
     json: ?[]u8,
-    /// The menu label of the chosen option of a single-select field. The review shows
-    /// it; the server still receives `json`.
     choice_label: ?[]u8 = null,
 
     fn deinit(self: *FieldValue, alloc: Allocator) void {
@@ -250,7 +239,6 @@ const FieldValue = struct {
     }
 };
 
-/// Traces the answers a form drops without sending them: how many and why, never their text (RULES.md R3.8).
 fn traceDroppedFormAnswers(values: []const FieldValue, reason: []const u8) void {
     if (!debug_trace.isScopeEnabled("mcp")) return;
     var answered: usize = 0;
@@ -265,8 +253,6 @@ const FieldAnswer = union(enum) {
     cancelled,
     declined,
     value: ?[]u8,
-    /// A single-select answer with the index of its option, so the review shows that
-    /// option's label even when another option has the same value.
     choice: ChosenChoice,
 };
 
@@ -299,15 +285,11 @@ const FillKind = enum {
 const SingleAnswer = union(enum) {
     cancelled,
     invalid,
-    /// Owned by the caller with the allocator passed to `ask_single`.
     answer: []u8,
 };
 
 const compact_max_choices: usize = 3;
 
-/// A form is compact when it is one single-select field with at most `compact_max_choices` choices.
-/// A host form is always compact, so fx's own question has no review on any surface. An MCP
-/// server's form is compact only when the responder asks for it.
 fn formIsCompact(speaker: Speaker, compact_forms: bool, form: elicitation.FormSchema) bool {
     if (form.fields.len != 1) return false;
     const field = form.fields[0];
@@ -354,9 +336,6 @@ fn answerForm(
     };
 }
 
-/// Asks the form's fields until the user sends, declines or cancels it. Sets
-/// `sent` when it returns the accepted response, and `drop_reason` when the
-/// user declines.
 fn askForm(
     alloc: Allocator,
     display_speaker: Speaker,
@@ -670,7 +649,6 @@ fn answerField(
     return .{ .value = result };
 }
 
-// These local actions never share a namespace with server-supplied values.
 const CompactAction = union(enum) {
     value: ?[]const u8,
     decline,
@@ -767,7 +745,6 @@ fn askToKeepCurrentValue(
 ) Error!KeepCurrentDecision {
     const display_name = try terminalSafeAlloc(alloc, field.displayName());
     defer alloc.free(display_name);
-    // A choice label is already terminal-safe, so it is shown as it is.
     const display_value = if (current_label) |label|
         try alloc.dupe(u8, label)
     else if (current_json) |json|
@@ -995,9 +972,6 @@ fn buildAcceptedFormResponse(alloc: Allocator, values: []const FieldValue) Error
     return out.toOwnedSlice();
 }
 
-/// Builds the only user-visible representation of entered form values. The
-/// caller passes it directly to the local question adapter and frees it after
-/// the decision; it is never retained in runtime, status, or model state.
 fn buildReviewQuestion(
     alloc: Allocator,
     speaker: Speaker,
@@ -1040,9 +1014,6 @@ fn stringifyString(alloc: Allocator, value: []const u8) Error![]u8 {
     return out.toOwnedSlice();
 }
 
-/// The menu label of the option whose value is `json`, for a single-select field. The
-/// review shows that label, so a repeated title keeps its value. A value that matches
-/// no option, such as typed text, has no label.
 fn choiceLabelFor(alloc: Allocator, field: elicitation.Field, json: []const u8) Error!?[]u8 {
     if (field.kind != .single_select) return null;
     const parsed = json_decode.parseFromSlice([]const u8, alloc, json, .{}) catch |err|
@@ -1062,7 +1033,6 @@ fn validateNumberAnswer(
 ) Error![]u8 {
     const trimmed = std.mem.trim(u8, answer, " \t\r\n");
     if (trimmed.len == 0) return error.InvalidAnswer;
-    // A number never nests, so text past the server limit is refused without a parse that could recurse this deep.
     if (json_depth.exceedsDepth(trimmed, server_json_depth.max_server_json_depth)) return error.InvalidAnswer;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{
         .parse_numbers = false,
@@ -1073,8 +1043,6 @@ fn validateNumberAnswer(
         else => false,
     };
     if (!valid) return error.InvalidAnswer;
-    // Constraint and integer checks run immediately afterward in the pure
-    // elicitation core, which retains the original JSON number lexeme.
     return alloc.dupe(u8, trimmed);
 }
 
@@ -1094,13 +1062,9 @@ test "a number answer nested at the server limit still reaches the parse" {
     try std.testing.expect(counting.allocations > 0);
 }
 
-/// The most answers one single-select question takes while each typed label matches
-/// more than one choice. After that the answer is invalid.
 const ambiguous_choice_attempts = 3;
 const ambiguous_choice_notice = "That matches more than one choice. Type its number.";
 
-/// Asks a single-select field and returns the chosen value as JSON, with the index of
-/// the chosen option.
 fn singleSelectAnswer(
     alloc: Allocator,
     field: elicitation.Field,
@@ -1121,10 +1085,6 @@ fn singleSelectAnswer(
     return .{ .choice = .{ .json = value, .index = index } };
 }
 
-/// Asks one single-select question and returns the index of the chosen option, or null
-/// when the user cancels. A surface answers with JSON only: `{"option":N}` names option N,
-/// and `{"value":S}` carries typed text S, which names the option whose label equals S.
-/// Text that equals several labels asks again with a notice.
 fn askChoiceIndex(
     alloc: Allocator,
     question: []const u8,
@@ -1173,7 +1133,6 @@ const ChoiceAnswer = union(enum) {
     many,
 };
 
-/// The answer to a single-select question: `{"option":N}` or `{"value":S}`, and nothing else.
 const ChoiceWire = struct {
     option: ?usize = null,
     value: ?[]const u8 = null,
@@ -1208,10 +1167,6 @@ fn labelMatch(options: []const types.QuestionOption, answer: []const u8) ChoiceA
     return .{ .one = index };
 }
 
-/// The text a single-select choice shows and answers with: its title, with no
-/// number. The surface that prints the menu adds the number. A title that another
-/// choice, or a control in the same menu (`reserved`), also shows gets the choice's
-/// value in parentheses, so each answer names one option.
 fn choiceLabelAlloc(
     alloc: Allocator,
     choices: []const elicitation.Choice,
@@ -1226,7 +1181,6 @@ fn choiceLabelAlloc(
     return alloc.print("{s} ({s})", .{ title, value });
 }
 
-/// Whether a control or another choice shows `title` once terminal-safe escaping is applied.
 fn titleRepeats(
     alloc: Allocator,
     choices: []const elicitation.Choice,
@@ -1295,8 +1249,6 @@ fn answerUrl(
     if (!std.mem.eql(u8, answer, "Open URL")) return error.InvalidAnswer;
 
     if (try options.browser.open(alloc, url)) {
-        // Accept records consent only. The originating MCP operation decides
-        // completion when it is retried with this response.
         return alloc.dupe(u8, "{\"action\":\"accept\"}");
     }
 
@@ -1923,7 +1875,6 @@ fn originFor(kind: tool_mcp_runtime.OriginKind, server_name: []const u8) tool_mc
     };
 }
 
-/// Records the first question a prompt asks, then cancels, so a test reads its text.
 const FirstQuestion = struct {
     text: [512]u8 = undefined,
     len: usize = 0,
@@ -2156,7 +2107,6 @@ test "a form that ends before it is sent traces how many typed answers it droppe
         ,
     };
 
-    // The input ends at the second field.
     var ended = Fixture{ .answers = &.{"secret-team"} };
     const cancelled = try respond(alloc, Fixture.origin(), required, .{
         .questioner = ended.questioner(),
@@ -2166,7 +2116,6 @@ test "a form that ends before it is sent traces how many typed answers it droppe
     defer alloc.free(cancelled);
     try std.testing.expectEqualStrings("{\"form\":{\"action\":\"cancel\"}}", cancelled);
 
-    // The terminal hangs up at the second field.
     var hung_up = Fixture{ .answers = &.{ "secret-team", "eu" }, .ask_error_after = 1, .ask_error_value = error.TerminalHungUp };
     if (respond(alloc, Fixture.origin(), required, .{
         .questioner = hung_up.questioner(),
@@ -2176,7 +2125,6 @@ test "a form that ends before it is sent traces how many typed answers it droppe
         alloc.free(response);
     } else |err| try std.testing.expectEqual(@as(anyerror, error.TerminalHungUp), err);
 
-    // A sent form drops nothing.
     var submitted = Fixture{ .answers = &.{ "secret-team", "eu", "Submit" } };
     const accepted = try respond(alloc, Fixture.origin(), required, .{
         .questioner = submitted.questioner(),
@@ -2205,8 +2153,6 @@ fn checkAcceptedFormAllocationFailures(alloc: Allocator) !void {
         .browser = fixture.browser(),
         .capabilities = .{ .form = true },
     }) catch |err| switch (err) {
-        // These boundaries deliberately hide allocator errors. In this
-        // allocation harness, their only injected failure is OutOfMemory.
         error.QuestionFailed, error.WriteFailed => return error.OutOfMemory,
         else => return err,
     };
@@ -2267,11 +2213,9 @@ test "a refused form is told to the user in fx's reason, never in the form's wor
     for (cases) |case| {
         const text = (try declinedText(a, "docs", case.err)).?;
         try std.testing.expectEqualStrings(try a.print("MCP server 'docs' asked for input, and fx declined it: {s}.", .{case.reason}), text);
-        // The error's name is for the trace, never for the user.
         try std.testing.expect(std.mem.find(u8, text, @errorName(case.err)) == null);
     }
     try std.testing.expect((try declinedText(a, "docs", error.Cancelled)) == null);
-    // A hostile server name stays inside the text, with no control byte.
     const hostile = (try declinedText(a, "evil\x1b]52;c;X\x07\n[2J", error.LimitExceeded)).?;
     for (hostile) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
     try std.testing.expect(std.mem.startsWith(u8, hostile, "MCP server 'evil\\x1b]52;c;X\\x07"));

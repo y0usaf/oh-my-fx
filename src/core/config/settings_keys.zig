@@ -1,8 +1,3 @@
-//! The settings fx knows, like the kernel's sysctl table: every key it reads
-//! from the profile `settings.json`, a workspace override inside it, or a
-//! project `.fx.json`. Startup ignores keys missing from this list; `fx doctor`
-//! reports them.
-
 const std = @import("std");
 
 const Allocator = std.mem.Allocator;
@@ -11,33 +6,20 @@ pub const sandbox_team_key = "sandbox_team";
 pub const sandbox_project_key = "sandbox_project";
 
 pub const Where = enum {
-    /// Profile `settings.json` and its workspace overrides. A project
-    /// `.fx.json` that sets it is ignored with a warning.
     profile,
-    /// Also a repo-safe default in a project `.fx.json`.
     project_safe,
-    /// No longer used. Read only so it is ignored without being reported.
     retired,
-    /// Known in every settings file and never read by fx: `$schema`, which
-    /// editors use to check the file.
     editor,
 };
 
-/// What a string key's text must look like, beyond its kind.
 pub const Text = enum {
-    /// Any text.
     any,
-    /// A Vercel team slug or project name: 1 to `max_resource_name_bytes`
-    /// bytes of ASCII letters, digits, `-`, `_`, and `.`, excluding `.` and `..`.
     resource_name,
 };
 
 pub const max_resource_name_bytes = 100;
-/// `Text.resource_name` as a JSON Schema pattern (no lookahead): ASCII
-/// resource characters, excluding `.` and `..`.
 pub const resource_name_pattern = "^(?:[.]*[A-Za-z0-9_-][A-Za-z0-9._-]*|[.]{3,})$";
 
-/// Whether `value` is text that a key with rule `rule` takes.
 pub fn fitsText(rule: Text, value: []const u8) bool {
     switch (rule) {
         .any => return true,
@@ -53,47 +35,28 @@ pub fn fitsText(rule: Text, value: []const u8) bool {
     }
 }
 
-/// The JSON value fx accepts for a key, as `fx config schema` describes it.
 pub const Kind = enum {
-    /// Anything. Only retired keys, which fx ignores, use it.
     any,
     boolean,
     integer,
     string,
-    /// A string, or null for the default.
     string_or_null,
-    /// An array of strings.
     strings,
-    /// An object whose values are strings, such as `models`.
     string_map,
-    /// An object of switches, named by `children`.
     switches,
-    /// An object that fx checks with its own rules, such as `permission`.
     object,
-    /// The `workspaces` map from a workspace path to its overrides.
     workspaces,
-    /// The `shortcuts` object: each key is a chord, each value a command or a preset.
     shortcuts,
-    /// A key fx refuses to load, so a file that has it fails.
     refused,
 };
 
-/// Sparse metadata present on a minority of keys, kept out-of-line so the
-/// main table avoids ~100 bytes of zero padding per key in `__DATA_CONST,__const`.
 const Extra = struct {
-    /// Fixed child keys of an object setting, such as `status_line.context`.
     children: []const []const u8 = &.{},
-    /// What each of `children` does, in the same order.
     child_descriptions: []const []const u8 = &.{},
-    /// The strings fx accepts for a string key, or for each value of a string
-    /// map, with a fixed set.
     values: []const []const u8 = &.{},
-    /// Inclusive bounds of an integer key.
     minimum: ?i64 = null,
     maximum: ?i64 = null,
-    /// The most items a `strings` key may hold.
     max_items: ?usize = null,
-    /// The key that replaced an older form fx still reads but no longer writes.
     superseded_by: ?[]const u8 = null,
 };
 
@@ -103,13 +66,9 @@ pub const Key = struct {
     extra: ?*const Extra = null,
     where: Where,
     kind: Kind,
-    /// The rule a string key's text must follow, beyond being a string.
     text: Text = .any,
-    /// An object whose keys are free-form, such as `models.codex`.
     map: bool = false,
-    /// Read only inside a `workspaces` entry, never at the top of the file.
     workspace_only: bool = false,
-    /// Read only at the top of the profile, never inside a `workspaces` entry.
     top_level_only: bool = false,
 
     pub fn children(self: Key) []const []const u8 {
@@ -147,7 +106,6 @@ pub const Key = struct {
         return false;
     }
 
-    /// Whether editors should mark the key as old: retired or superseded.
     pub fn deprecated(self: Key) bool {
         return self.where == .retired or self.supersededBy() != null;
     }
@@ -216,7 +174,6 @@ pub const keys = [_]Key{
     .{ .name = "sandbox_team", .where = .profile, .kind = .string, .text = .resource_name, .description = "Vercel team slug the remote runner copies the repository into; unset uses the Vercel CLI's current team" },
     .{ .name = "session_titles", .where = .profile, .kind = .boolean, .description = "Name each session from its first prompt" },
     .{ .name = "shortcuts", .where = .profile, .kind = .shortcuts, .map = true, .top_level_only = true, .description = "Personal key shortcuts: a key chord such as ctrl+1 or alt+m runs one fx command line, such as \"/fast\", or a saved model preset" },
-    // Retired, but still read so that fx can explain the migration.
     .{ .name = "skill_match_fuzzy", .where = .profile, .kind = .refused, .description = "No longer supported; fx refuses a file that sets it, so remove it" },
     .{ .name = "skill_symlink_authorities", .where = .profile, .kind = .strings, .description = "Absolute directories that symlinked skills may resolve into" },
     .{ .name = "slash_menu_categories", .where = .profile, .kind = .boolean, .description = "Show command categories and skill sources in slash menu results" },
@@ -246,8 +203,6 @@ pub fn find(name: []const u8) ?Key {
     return null;
 }
 
-/// True when a project `.fx.json` that sets `name` is ignored and the user
-/// should be told: a known setting that only the profile may set.
 pub fn ignoredInProject(name: []const u8) bool {
     const key = find(name) orelse return false;
     return key.where == .profile;
@@ -256,22 +211,12 @@ pub fn ignoredInProject(name: []const u8) bool {
 pub const File = enum { profile, project };
 
 pub const UnknownKey = struct {
-    /// The key, borrowed from the parsed settings.
     name: []const u8,
-    /// The object setting holding the key, such as `status_line`, or null at
-    /// the top level.
     parent: ?[]const u8 = null,
-    /// The workspace override holding the key, borrowed from the parsed
-    /// settings, or null outside `workspaces`.
     workspace: ?[]const u8 = null,
-    /// The known keys at the same level, for a "did you mean" suggestion.
     known: []const []const u8,
 };
 
-/// Lists the keys in `root` that fx doesn't know. A profile `settings.json`
-/// is also checked inside each `workspaces` override. Values of the wrong
-/// type are left to the settings parser. Caller owns the returned slice;
-/// its strings borrow from `root`.
 pub fn findUnknown(alloc: Allocator, root: std.json.Value, file: File) ![]UnknownKey {
     var found: std.ArrayList(UnknownKey) = .empty;
     errdefer found.deinit(alloc);
@@ -320,18 +265,11 @@ fn appendUnknown(
 }
 
 pub const UnknownPart = struct {
-    /// The part of the path that names no setting.
     name: []const u8,
-    /// The setting holding it, such as `status_line`, or null at the top level.
     parent: ?[]const u8 = null,
-    /// The known keys at the same level, for a "did you mean" suggestion.
     known: []const []const u8,
 };
 
-/// Null when a dotted `path` names a setting: a listed key, a fixed child
-/// such as `status_line.context`, or any path into a map such as
-/// `models.codex`. Otherwise the part that isn't known. Retired keys aren't
-/// settings. Slices borrow from `path` and the list.
 pub fn unknownPart(path: []const u8) ?UnknownPart {
     const dot = std.mem.findScalar(u8, path, '.');
     const head = path[0 .. dot orelse path.len];
@@ -402,7 +340,6 @@ test "unknown keys are found at the top level, in fixed objects, and in workspac
     try std.testing.expect(unknown[0].parent == null and unknown[0].workspace == null);
     try std.testing.expectEqual(@as(usize, keys.len), unknown[0].known.len);
 
-    // The old group names are unknown keys now, like any other.
     try std.testing.expectEqualStrings("statusLine", unknown[1].name);
     try std.testing.expect(unknown[1].parent == null and unknown[1].workspace == null);
     try std.testing.expectEqualStrings("notifications", unknown[2].name);
@@ -456,7 +393,6 @@ test "dotted paths name listed keys, fixed children, and paths into maps" {
         try std.testing.expect(unknownPart(path) == null);
     }
 
-    // The old group name is an unknown top-level key, not a child of a setting.
     const old_group = unknownPart("statusLine.context").?;
     try std.testing.expectEqualStrings("statusLine", old_group.name);
     try std.testing.expect(old_group.parent == null);
@@ -514,8 +450,6 @@ test "a resource name is 1 to 100 bytes of letters, digits, dash, underscore, an
     try std.testing.expect(fitsText(.any, "anything at all"));
 }
 
-// This file imports only std, so the description spells the providers out;
-// the test keeps it in the catalog's order.
 test "the provider description names the providers in catalog order" {
     const provider_catalog = @import("../auth/provider_catalog.zig");
     for (keys) |key| {

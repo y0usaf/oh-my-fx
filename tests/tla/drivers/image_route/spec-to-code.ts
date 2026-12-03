@@ -1,13 +1,3 @@
-// Spec to code: replays every transition of ImageRoute's TLC state graph
-// against the real core through the harness, and after every step checks
-// that what the core shows (abstract(state) and the step's effects) equals
-// the model's state.
-//
-// The model keeps no history beyond one turn, so its graph is small enough
-// to sweep whole: for each edge, the core is reset to its zero state, driven
-// along a shortest path from the initial state to the edge's source, and then
-// across the edge. A Crash edge kills the harness process and starts a new
-// one. Every edge is taken, so coverage is complete or the run fails.
 import { loadGraph } from "../graph.mjs";
 import { Harness, canonical, eventFor, shownOf, type Act } from "./lib.ts";
 
@@ -32,7 +22,6 @@ function label(act: Act): string {
   return act.name;
 }
 
-/// Shortest paths from the initial state, as state ids from init to each state.
 function shortestPaths(graph: Graph): Map<string, string[]> {
   const paths = new Map<string, string[]>([[graph.init, [graph.init]]]);
   const queue = [graph.init];
@@ -59,8 +48,6 @@ export async function specToCode(bin: string, graphPath: string): Promise<SpecTo
   let steps = 0;
   try {
     for (const [from, to] of edges) {
-      // Back to the zero state: a turn that starts with an unreachable
-      // catalog holds exactly the core's initial state.
       const reset = await harness.send({ event: "turn_started", view: { kind: "down", vision: false, file_input: false } });
       if (canonical(reset) !== zero) {
         return { states: graph.states.size, edges: edges.length, steps, failure: { path: ["reset"], expected: zero, shown: canonical(reset) } };

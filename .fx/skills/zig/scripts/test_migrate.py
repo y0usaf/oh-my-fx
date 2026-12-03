@@ -1,4 +1,3 @@
-"""Tests for migrate.py. Run: python3 -m unittest discover -s scripts"""
 import os
 import subprocess
 import sys
@@ -166,7 +165,6 @@ DEPRECATED = 'const std = @import("std");\nconst i = std.mem.indexOf(u8, "ab", "
 
 class InputItCannotTrust(unittest.TestCase):
     def test_write_never_leaves_the_tree_through_a_link(self):
-        # Observed: --write followed tree/link.zig and rewrote outside/target.zig.
         with tempfile.TemporaryDirectory() as root:
             tree, outside = os.path.join(root, "tree"), os.path.join(root, "outside")
             os.makedirs(tree)
@@ -199,8 +197,6 @@ class InputItCannotTrust(unittest.TestCase):
         self.assertIn("files changed: 0", r.stdout)
 
     def test_a_file_that_is_not_utf8_is_named_and_the_others_are_written(self):
-        # Observed: an undecodable file stopped the run with a traceback that
-        # did not name it, after earlier files were already rewritten.
         with tempfile.TemporaryDirectory() as root:
             with open(os.path.join(root, "a.zig"), "w") as f:
                 f.write(DEPRECATED)

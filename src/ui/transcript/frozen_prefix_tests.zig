@@ -1,7 +1,3 @@
-//! Differential tests for the frozen prefix (`frozen_prefix.zig`): a runtime
-//! that resumes after it must prepare exactly what the same runtime prepares
-//! when it renders every entry.
-
 const std = @import("std");
 const runtime_mod = @import("runtime.zig");
 const transcript_store = @import("store.zig");
@@ -29,9 +25,6 @@ fn testRuntime() TranscriptRuntime {
     };
 }
 
-/// Prepares `runtime` with its frozen prefix, then again with an empty one,
-/// which renders every entry, and expects both preparations and both plain
-/// renders to match. Returns whether the first one resumed.
 fn expectSameAsFull(alloc: Allocator, runtime: *TranscriptRuntime) !bool {
     const store = runtime.borrowedFrozenPrefix();
     const resumable = store.valid(
@@ -92,17 +85,14 @@ test "a runtime resuming after its frozen prefix prepares what a full render pre
     try finishTurn(alloc, &runtime, &metrics, "Run a command", "TURN_TWO_DONE with a line long enough to wrap at sixty columns.");
     try finishTurn(alloc, &runtime, &metrics, "Say the final words", "TURN_THREE_DONE");
 
-    // The prefix covers the finished turns, and the next preparation resumes.
     const slot = runtime.frozen_prefix.slots[@backingInt(frozen_prefix.Mode.prepared)] orelse return error.NoPrefix;
     try std.testing.expectEqual(frozen_prefix.boundary(runtime.notebook.entries.items), slot.state.entry_count);
     try std.testing.expect(runtime.frozen_prefix.slots[@backingInt(frozen_prefix.Mode.plain)] != null);
     try std.testing.expect(runtime.frozen_prefix.lines(.prepared) != null);
     const hits = runtime.frozen_prefix.hits;
     _ = try expectSameAsFull(alloc, &runtime);
-    // Both the prepared and the plain render resumed.
     try std.testing.expect(runtime.frozen_prefix.hits >= hits + 2);
 
-    // A live turn after the prefix.
     const text = try alloc.dupe(u8, "Keep going");
     defer alloc.free(text);
     _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = text }, true, &.{});
@@ -111,13 +101,10 @@ test "a runtime resuming after its frozen prefix prepares what a full render pre
     _ = try runtime.replaceSemanticNotice(alloc, notice, .{ .topic = "context", .tone = .success, .body = "Compacted" });
     _ = try expectSameAsFull(alloc, &runtime);
 
-    // An entry inside the prefix changes in place: the prefix no longer
-    // matches, and the preparation renders everything again.
     _ = try runtime.updateRawBytesEntry(alloc, first_tool, "● Read notes.txt (2 lines)\n");
     _ = try expectSameAsFull(alloc, &runtime);
     _ = try expectSameAsFull(alloc, &runtime);
 
-    // A new width.
     runtime.layout.cols = 60;
     _ = try expectSameAsFull(alloc, &runtime);
     _ = try expectSameAsFull(alloc, &runtime);
@@ -125,8 +112,6 @@ test "a runtime resuming after its frozen prefix prepares what a full render pre
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
-/// Drives `runtime` through up to 60 operations `draws` chooses and checks
-/// every step against a full render.
 fn driveRuntime(alloc: Allocator, draws: anytype) !void {
     var runtime = testRuntime();
     defer runtime.deinit(alloc);
@@ -204,8 +189,6 @@ fn fuzzRuntime(_: void, smith: *std.testing.Smith) !void {
     try driveRuntime(std.testing.allocator, FuzzDraws{ .smith = smith });
 }
 
-/// A fuzz corpus entry: the draws `driveRuntime` reads, one little-endian u64
-/// each, as the fuzzer's input format holds them.
 fn corpusOf(comptime values: []const u64) []const u8 {
     comptime {
         var bytes: [values.len * 8]u8 = undefined;
@@ -218,8 +201,6 @@ fn corpusOf(comptime values: []const u64) []const u8 {
 test "a runtime resuming after its frozen prefix matches a full render on arbitrary edits" {
     try std.testing.fuzz({}, fuzzRuntime, .{
         .corpus = &(.{
-            // Two finished turns, a tool line in the first edited in place, a
-            // new width, then a third turn with command output and a notice.
             comptime corpusOf(&.{ 16, 0, 1, 3, 3, 5, 0, 1, 6, 0, 5, 8, 40, 4, 5, 9, 1, 5, 7, 0 }),
         } ++ @import("fuzz_corpus").frozen_prefix.*),
     });

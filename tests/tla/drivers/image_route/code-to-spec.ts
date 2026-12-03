@@ -1,13 +1,3 @@
-// Code to spec: runs event sequences through the real core, with faults,
-// records each run as a JSON trace, and has TLC check that every trace is a
-// behavior of ImageRoute and keeps its laws (TraceImageRoute.tla).
-//
-// Each trace starts in a new harness process. The scripted traces are the
-// adversarial cases the design names; the random ones mix every event with
-// the faults the model allows: a crash at any step (the process is killed),
-// a request delivered twice, a reply that is lost (the next turn starts
-// first), stale, or duplicated, and a catalog that is down, missing the
-// model, or flapping between answers.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Harness, actFor, checkTlc, seededRandom, specFiles, toTla, type CheckedTlc, type Event, type Request, type View } from "./lib.ts";
@@ -15,7 +5,6 @@ import { Harness, actFor, checkTlc, seededRandom, specFiles, toTla, type Checked
 const listed = (vision: boolean, file_input: boolean): View => ({ kind: "listed", vision, file_input });
 const down: View = { kind: "down", vision: false, file_input: false };
 const missing: View = { kind: "missing", vision: false, file_input: false };
-// The live catalog's entry for spacexai/grok-4.7.
 const visionOnly = listed(true, false);
 const views: View[] = [listed(true, true), visionOnly, listed(false, true), listed(false, false), missing, down];
 
@@ -42,43 +31,28 @@ const ready = (flags: Partial<Request>): Event => ({ event: "request_ready", req
 const reply = (view: View): Event => ({ event: "capabilities_resolved", view });
 const crash: Event = { event: "crash" };
 
-/// The adversarial cases, by name.
 export const scripted: Record<string, Event[]> = {
-  // The reported bug: a tool image under the default model's catalog entry.
   "default model tool image": [turn(visionOnly), ready({ tool_images: true, fallback: true }), ready({ tool_images: true, user_images: true })],
-  // A down catalog: one notice per turn, however many requests.
   "catalog down notice once per turn": [
     turn(down), ready({ tool_images: true, catalog_down: true }), reply(down),
     ready({ tool_images: true, catalog_down: true }), ready({ tool_images: true, catalog_down: true }),
     turn(down), ready({ tool_images: true, catalog_down: true }), reply(down),
   ],
-  // A request delivered again, then another, while the reply is owed.
   "duplicate request while a reply is owed": [
     turn(missing), ready({ user_images: true }), ready({ user_images: true }), ready({ tool_images: true }), reply(visionOnly),
   ],
-  // The reply is lost when the turn ends first, then arrives stale.
   "lost reply then stale reply": [turn(down), ready({ tool_images: true }), turn(visionOnly), reply(down), ready({ tool_images: true })],
-  // The process dies while a reply is owed.
   "crash while a reply is owed": [turn(down), ready({ user_images: true, pending_images: true }), crash, reply(visionOnly), ready({ user_images: true }), reply(visionOnly)],
-  // A duplicated reply, the second with a different answer.
   "duplicated reply": [turn(missing), ready({ tool_images: true, fallback: true }), reply(listed(false, false)), reply(visionOnly), ready({ tool_images: true, fallback: true })],
-  // User images on a model without vision and no vision tool fail.
   "user images with no route": [turn(listed(false, true)), ready({ user_images: true, pending_images: true }), ready({ user_images: true, fallback: true, pending_images: true })],
-  // The catalog recovers within the turn: the one resolve picks it up.
   "catalog recovers within the turn": [turn(down), ready({ tool_images: true, user_images: true, fallback: true }), reply(listed(true, false)), ready({ tool_images: true })],
-  // The reported session: an earlier screenshot, then text-only turns after
-  // a restart with the catalog unreachable. Each is sent, the image
-  // withheld with a note, and the user hears once per turn.
   "earlier image while the catalog is down": [
     turn(down), ready({ earlier_images: true, fallback: true, catalog_down: true }), reply(down),
     ready({ earlier_images: true, fallback: true, catalog_down: true }),
     turn(down), ready({ earlier_images: true, fallback: true, catalog_down: true }), reply(down),
   ],
-  // An image attached now still fails while support is unknown.
   "image attached now while the catalog is down": [turn(down), ready({ user_images: true, pending_images: true, earlier_images: true, catalog_down: true }), reply(down)],
-  // A model without vision and no vision tool: the earlier image is a dead end, not a failure.
   "earlier image with no route": [turn(listed(false, false)), ready({ earlier_images: true })],
-  // Earlier images go inline again once the catalog lists vision.
   "earlier image after the catalog recovers": [turn(missing), ready({ earlier_images: true }), reply(missing), turn(visionOnly), ready({ earlier_images: true })],
 };
 
@@ -105,8 +79,6 @@ export type CodeToSpecResult = {
   tlc: CheckedTlc;
 };
 
-/// Runs the traces through `bin` and checks them with `cfgName` from
-/// `cfgText` (TraceImageRoute.cfg by default).
 export async function codeToSpec(options: {
   bin: string;
   dir: string;

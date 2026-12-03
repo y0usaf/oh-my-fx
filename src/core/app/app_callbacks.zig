@@ -95,8 +95,6 @@ const out_of_credits_options = [_]types.QuestionOption{
     .{ .label = "Cancel this turn", .description = "Stop this request." },
 };
 
-/// The out-of-credits picker's choice for `label`, the option picked. Only a
-/// retry goes on with the turn, so only it marks `worker`'s work for Herdr.
 fn outOfCreditsChoice(worker: anytype, label: []const u8) agent_runtime.OutOfCreditsChoice {
     if (std.mem.eql(u8, label, out_of_credits_options[0].label)) {
         worker.markBeganWork();
@@ -108,9 +106,6 @@ fn outOfCreditsChoice(worker: anytype, label: []const u8) agent_runtime.OutOfCre
 
 test "only the out-of-credits retry marks the turn as working" {
     const alloc = std.testing.allocator;
-    // The user's answer to the picker marks nothing by itself (the worker's
-    // test "a turn's start, an accepted answer or approval, and a continued
-    // request mark began work until it is taken"); the choice does.
     const expected = [_]agent_runtime.OutOfCreditsChoice{ .retry, .switch_model, .cancel };
     for (out_of_credits_options, expected) |option, choice| {
         var worker = worker_runtime.WorkerRuntime{};
@@ -118,7 +113,6 @@ test "only the out-of-credits retry marks the turn as working" {
         try std.testing.expectEqual(choice, outOfCreditsChoice(&worker, option.label));
         try std.testing.expectEqual(choice == .retry, worker.takeBeganWork());
     }
-    // Esc on the picker answers nothing, which cancels.
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
     try std.testing.expectEqual(agent_runtime.OutOfCreditsChoice.cancel, outOfCreditsChoice(&worker, ""));
@@ -421,7 +415,6 @@ pub fn Bindings(comptime App: type) type {
                     if (agent.session_persistence.v2 != null) agentMarkTurnYielded else null
                 else
                     null,
-                // Only a host that upgrades itself restarts, so only it holds a turn.
                 .hold_for_restart = if (comptime agents.hasAgentField(App, "session_persistence") and runtime_profile.allows(App, .auto_upgrade))
                     if (agent.session_persistence.v2 != null) agentHoldForRestart else null
                 else
@@ -491,9 +484,6 @@ pub fn Bindings(comptime App: type) type {
             return app.releaseAgentTerminalLease(agent, session_id);
         }
 
-        /// Main's and each subagent's turns end here. Only an explicit
-        /// cancel stops what steering detached; a turn steering ended keeps
-        /// its commands.
         fn agentTurnEndsByExplicitCancel(ctx: *anyopaque, turn_id: u64) bool {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             return agent.worker.turnEndsByExplicitCancel(turn_id);
@@ -528,8 +518,6 @@ pub fn Bindings(comptime App: type) type {
             )) orelse return null;
             var owns_refreshed = true;
             defer if (owns_refreshed) refreshed.deinit(std.heap.c_allocator);
-            // This session's own sign-in saved this login before its team is
-            // chosen; that sign-in continues the request with the team.
             if (comptime @hasField(@TypeOf(app.auth), "sign_in_flow")) {
                 if (mode == .stored and app.auth.sign_in_flow.savedToken(refreshed.token)) {
                     debug_trace.logf("auth", "stored login skipped source={t} reason=saved_by_this_session", .{source});
@@ -542,9 +530,6 @@ pub fn Bindings(comptime App: type) type {
 
             const worker_token = try alloc.dupe(u8, refreshed.token);
             errdefer secret.zeroAndFree(alloc, worker_token);
-            // The login matches the app's current choice, which can be a team
-            // the user picked after the request started, so the request sends
-            // this team from now on.
             const worker_team = if (refreshed.gatewayTeam()) |team| try alloc.dupe(u8, team) else null;
             errdefer if (worker_team) |team| alloc.free(team);
             const worker_team_label = if (refreshed.team_slug) |slug| try alloc.dupe(u8, slug) else null;
@@ -560,7 +545,6 @@ pub fn Bindings(comptime App: type) type {
             };
         }
 
-        /// Resolves models for `agent`, under its own turn settings.
         pub fn modelCapabilityResolver(agent: *AppAgent) model_capabilities.Resolver {
             return .{
                 .ctx = @ptrCast(agent),
@@ -568,7 +552,6 @@ pub fn Bindings(comptime App: type) type {
             };
         }
 
-        /// Resolves a subagent's model override for the agent starting it.
         pub fn modelOverrideResolver(agent: *AppAgent) subagent_tool_host.ModelOverrideResolver {
             return .{
                 .context = @ptrCast(agent),
@@ -752,16 +735,11 @@ pub fn Bindings(comptime App: type) type {
             };
         }
 
-        /// Shows a row a running tool call adds for a call of its own
-        /// (`tool_runtime` `nested_tool_lifecycle`).
         pub fn pushNestedToolLifecycle(ctx: *anyopaque, event: types.ToolLifecycleEvent) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             try app_worker_runtime.Runtime(App).pushToolLifecycle(appOf(agent), agent, event);
         }
 
-        /// Keeps the row of a call made through `fx mcp call` in the
-        /// agent's session, so a resume shows it again
-        /// (`tool_runtime.ToolLifecyclePublisher`).
         pub fn saveNestedBridgeCall(ctx: *anyopaque, record: types.BridgeCallRecord) !void {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
@@ -785,7 +763,6 @@ pub fn Bindings(comptime App: type) type {
                     items.git_branch = identity.git_branch;
                 }
             }
-            // Under the provider of the agent whose subagent this is.
             const caps = if (comptime @hasDecl(App, "resolvedModelCapabilitiesOf"))
                 app.resolvedModelCapabilitiesOf(agent, status.model)
             else
@@ -800,7 +777,6 @@ pub fn Bindings(comptime App: type) type {
             );
         }
 
-        /// Renders a subagent's status line for the agent whose subagent it is.
         pub fn subagentStatusRenderer(agent: *AppAgent) types.SubagentStatusRenderer {
             return .{ .ctx = agent, .render_fn = renderSubagentStatusLine };
         }
@@ -842,10 +818,6 @@ pub fn Bindings(comptime App: type) type {
             });
         }
 
-        /// While the hand-off holds a report or message for this agent, waits on
-        /// the worker's condition until the main loop has given it to the
-        /// worker, at most `bound_ms` in all. Holds no lock between the peek
-        /// and the wait.
         fn agentWaitForHandoffMail(ctx: *anyopaque, turn_id: u64, bound_ms: i64) agent_runtime.AgentRuntimeDeps.HandoffMailWait {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -917,15 +889,9 @@ pub fn Bindings(comptime App: type) type {
         fn resolveSubagentModelOverride(ctx: ?*anyopaque, alloc: Allocator, raw_model: []const u8) Allocator.Error!subagent_model_contract.ModelCatalogMatch {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx.?));
             const app = appOf(agent);
-            // Checked before any cached list is read, so a provider whose catalog
-            // is not authoritative never rejects an override.
             if (comptime !@hasDecl(App, "providerSet")) return .no_catalog;
             if (!app.providerSet().select(provider_runtime.providerOf(app, agent)).capabilities.authoritative_model_catalog) return .no_catalog;
             if (comptime @hasDecl(App, "resolveModelCapabilitiesForRequest")) {
-                // Wait a moment for a still-loading catalog so early delegation
-                // does not skip matching. Cancellation, and a catalog still
-                // loading after the wait, pass the override through unchecked,
-                // as a failed catalog does.
                 _ = app.resolveModelCapabilitiesForRequest(agent, raw_model) catch return .no_catalog;
             }
             if (comptime @hasDecl(App, "snapshotCachedModelIds")) {
@@ -947,7 +913,6 @@ pub fn Bindings(comptime App: type) type {
                 if (settings.fast_mode or settings.ultrafast_mode) {
                     if (agent.worker.isCancelRequested()) return error.Cancelled;
                     app.ensureModelCache();
-                    // A host abort can settle the fetch before queued input reaches the worker.
                     app.cooperativeTransportPulse(agent) catch |err| {
                         debug_trace.logf("gateway", "model catalog transport pulse failed err={s}", .{@errorName(err)});
                         return error.Cancelled;
@@ -970,11 +935,8 @@ pub fn Bindings(comptime App: type) type {
             return model_capabilities.capabilitiesForModel(model);
         }
 
-        /// The provider and model a continuing request uses, taken from the
-        /// worker's own copy once (`ViewWaits.tla` PickForItsWaitOnly).
         fn agentContinueSelection(ctx: *anyopaque, alloc: std.mem.Allocator) anyerror!?agent_runtime.CurrentSelection {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            // A test fake may keep no worker copy: it has none to take.
             if (comptime !@hasDecl(@TypeOf(agent.worker), "takeContinueSelection")) return null;
             const selection = agent.worker.takeContinueSelection() orelse return null;
             return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()) };
@@ -1243,8 +1205,6 @@ pub fn Bindings(comptime App: type) type {
             if (feedback.outcome == .succeeded) pushCompactionDoneNotice(agent, id);
         }
 
-        /// Leaves `Context compacted (2m10s)` in the transcript once the
-        /// compaction `id` has succeeded, with the time its row showed last.
         fn pushCompactionDoneNotice(agent: *AppAgent, id: compaction_activity.OperationId) void {
             if (comptime !@hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) return;
             const op = agent.worker.compactionActivitySnapshot().operation orelse {
@@ -1260,7 +1220,6 @@ pub fn Bindings(comptime App: type) type {
                 debug_trace.logf("compaction", "event=compaction_notice_dropped reason=no_line", .{});
                 return;
             };
-            // No topic, so the line reads `✓ Context compacted (2m10s)`.
             app_worker_runtime.Runtime(App).pushSemanticNotice(appOf(agent), agent, .{
                 .topic = "",
                 .tone = .success,
@@ -1276,8 +1235,6 @@ pub fn Bindings(comptime App: type) type {
         ) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             if (comptime runtime_profile.allows(App, .cooperative_agent)) {
-                // The bridge's context is the agent, as for every other
-                // worker bridge callback.
                 try agent.worker.publishContextCompaction(std.heap.c_allocator, .{
                     .summary = summary,
                     .active_prefix = active_prefix,
@@ -1352,10 +1309,6 @@ pub fn Bindings(comptime App: type) type {
             var owned_event = event;
             if (event == .finish_prompt) {
                 var finished = event.finish_prompt;
-                // The turn's end capture runs here, on the agent's worker,
-                // before the finished prompt reaches the UI that commits it,
-                // and the prompt carries the turn's token so that commit
-                // writes only this turn's captures, however late (D98).
                 if (comptime agents.hasAgentField(App, "session_persistence") and turn_capture.supported) {
                     if (app_session_runtime.Runtime(App).endWorkspaceCapture(app, agent)) |token| finished.capture_turn = @backingInt(token);
                 }
@@ -1378,12 +1331,9 @@ pub fn Bindings(comptime App: type) type {
                 }),
                 .assistant_source => {},
                 .assistant_rendered => |text| try app_worker_runtime.Runtime(App).pushText(app, agent, text),
-                // pushEvent copies the payload into the queue's ownership.
                 .assistant_restarted => |text| try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
                     .assistant_presentation = .{ .attempt_restart = @constCast(text) },
                 }),
-                // The same text, marked once it shows, so the main screen
-                // draws the turn's later calls below it.
                 .operational, .turn_failure, .saved_reply => |text| {
                     try app_worker_runtime.Runtime(App).pushText(app, agent, text);
                     try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
@@ -1451,7 +1401,6 @@ pub fn Bindings(comptime App: type) type {
         fn agentPushHookNotice(ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            // The hook's text is escaped where the notice is built (user_hooks.zig), so it is safe to draw here (R4.6).
             try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
                 .topic = "hooks",
                 .tone = switch (tone) {
@@ -1512,7 +1461,6 @@ pub fn Bindings(comptime App: type) type {
         fn agentRestoreFailedPrompt(ctx: *anyopaque, prompt: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            // pushEvent copies the payload into the queue's ownership.
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .restore_failed_prompt = @constCast(prompt) });
         }
 
@@ -1536,9 +1484,6 @@ pub fn Bindings(comptime App: type) type {
             else
                 try gateway_error_format.formatHttpErrorMessage(std.heap.c_allocator, status, detail);
             defer std.heap.c_allocator.free(message);
-            // A subagent's parent is told why its turn failed. This runs on
-            // the subagent's worker before its turn finishes, and the slot
-            // thread reads it only after the main loop ends the run.
             if (comptime agents.hasAgentField(App, "child_run")) {
                 if (agent.child_run) |*run| if (run.turn) |turn| {
                     const masked = try execution_memory.maskTextForDisplay(std.heap.c_allocator, message);
@@ -1568,8 +1513,6 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .api_status_text = label });
         }
 
-        /// Asks what to do when the account is out of credits. Esc on the
-        /// picker cancels.
         fn agentAskOutOfCredits(ctx: *anyopaque) !agent_runtime.OutOfCreditsChoice {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const entry = types.QuestionBatchEntry{
@@ -1590,8 +1533,6 @@ pub fn Bindings(comptime App: type) type {
             agent.worker.markBeganWork();
         }
 
-        /// Asks what to do when a provider's daily limit is reached. Esc on
-        /// the picker cancels.
         fn agentAskDailyLimit(
             ctx: *anyopaque,
             model: []const u8,
@@ -1727,7 +1668,6 @@ pub fn Bindings(comptime App: type) type {
             }
         }
 
-        /// The tail goes to the screen's transcript; its id is the pacer's tail.
         fn workerBridgeAppendAssistantTail(ctx: *anyopaque, events: []assistant_presentation.Event) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -1770,28 +1710,17 @@ pub fn Bindings(comptime App: type) type {
                 provider_runtime.supported(App) and
                 @hasDecl(App, "modelCompletions"))
             {
-                // A card's picker owns the borrowed composer while a draft is
-                // stashed; seeding the inline "/model " flow there would
-                // overwrite its query or the effort and fast stages. A Ctrl+P
-                // picker already picks main's model for main's own worker.
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
                     if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
                         if (picker == .agent_choice or agent.role != .subagent) return;
                     }
                 }
-                // A picker this agent's own worker opened changes that agent's
-                // model, so the choice reaches the subagent that waits, not
-                // the one on screen (`tests/tla/subagent/ViewWaits.tla`
-                // ActionReachesOwner). A Ctrl+P picker gives its draft back
-                // first, as it does for a card's "Change model".
                 if (comptime @hasField(App, "model_choice_target")) {
                     if (agent.role == .subagent) {
                         return input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, agent, "worker_model_picker");
                     }
                 }
-                // The picker borrows the composer as its query box; the
-                // person's draft goes back when the pick or the close is done.
                 input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_model_picker");
                 app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
                 try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
@@ -1808,14 +1737,10 @@ pub fn Bindings(comptime App: type) type {
                 const reason = "worker_google_api_key_prompt";
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    // A picker opened for an agent's model holds the composer,
-                    // and main's own Ctrl+P picker already serves main's worker.
                     if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
                         if (picker == .agent_choice or agent.role != .subagent) return;
                     }
                 }
-                // A hidden subagent's prompt takes the composer, so a Ctrl+P
-                // flow gives its draft back as its menus close.
                 input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
@@ -3326,7 +3251,6 @@ test "worker bridge model picker callback stays out of the borrowed composer" {
 
     try deps.open_model_picker(deps.ctx);
 
-    // The borrowed composer stays empty for the catalog menu's query box.
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
     try std.testing.expect(app.model_choice_target == null);
@@ -3373,7 +3297,6 @@ test "worker bridge model picker callback stays out of a card's model picker" {
 
     try deps.open_model_picker(deps.ctx);
 
-    // The open picker keeps its query, and the draft it set aside stays.
     try std.testing.expectEqualStrings("/model pro", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("typed draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
 }
@@ -3463,7 +3386,6 @@ test "agentAskDailyLimit formats question and options per route with no retry" {
     const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
     const ask = deps.ask_daily_limit.?;
 
-    // Plan route: Switch to another model, Use a Gemini API key, Cancel this turn.
     app.agent().worker.recovery_reply = "Use a Gemini API key";
     const plan_choice = try ask(deps.ctx, "gemini-4-hydrogen", true);
     try std.testing.expectEqual(agent_runtime.DailyLimitChoice.use_api_key, plan_choice);
@@ -3476,7 +3398,6 @@ test "agentAskDailyLimit formats question and options per route with no retry" {
     try std.testing.expectEqualStrings("Use a Gemini API key", app.agent().worker.recovery_options.items[1]);
     try std.testing.expectEqualStrings("Cancel this turn", app.agent().worker.recovery_options.items[2]);
 
-    // API key route: omits Use a Gemini API key.
     app.agent().worker.recovery_reply = "Switch to another model";
     const key_choice = try ask(deps.ctx, "gemini-4-hydrogen", false);
     try std.testing.expectEqual(agent_runtime.DailyLimitChoice.switch_model, key_choice);
@@ -3835,8 +3756,6 @@ test "finish drained while text is pending commits to session and clears gate im
 
     try app_worker_runtime.Runtime(CommitSplitTestApp).tick(&app, agent, Bindings(CommitSplitTestApp).workerEventHandlers(agent));
 
-    // Committed to memory, written to v2 session, and commit gate cleared immediately,
-    // while presentation remains deferred behind pending pacer text with captured turn timing.
     try std.testing.expectEqual(@as(usize, 1), agent.session.historyLen());
     try std.testing.expectEqual(@as(u32, 0), agent.worker.unacknowledged_finishes);
     try std.testing.expect(!agent.worker.commitGateWaitsForCommit());
@@ -3860,7 +3779,6 @@ test "finish drained while text is pending commits to session and clears gate im
         try std.testing.expectEqualStrings("one two three", loaded.history[0].assistant.assistant);
     }
 
-    // Draining the pacer reveals the text and then appends the summary row.
     var now_ns: i128 = 0;
     while (app.pacer.hasPending()) : (now_ns += assistant_pacer.reveal_frame_ns) {
         try app.pacer.tick(alloc, now_ns, app.pacerCallbacks());
@@ -4133,7 +4051,6 @@ test "clearing or superseding a deferred save failure emits its notice exactly o
         .assistant = @constCast("clean reply\n"),
     } };
 
-    // 1. clearPacer emits the dropped save-failure notice once.
     try app.pacer.enqueue(alloc, "pending text\n");
     try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
         .turn = poisoned,
@@ -4153,7 +4070,6 @@ test "clearing or superseding a deferred save failure emits its notice exactly o
     try app.pacer.tick(alloc, 30 * std.time.ns_per_ms, app.pacerCallbacks());
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
 
-    // 2. Superseding an older deferred finish emits its save-failure notice once.
     try app.pacer.enqueue(alloc, "more pending text\n");
     try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
         .turn = poisoned,

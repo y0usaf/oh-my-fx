@@ -1,15 +1,3 @@
-//! What the subagent tool tells its model when it refuses a call. A refusal
-//! has a code, which the transcript row reads, and one or two short sentences
-//! that say what happened and what to try next, which only the model reads.
-//!
-//! Every refusal is a variant of `Refusal`, never a string at the call site.
-//! The `switch` in `sentence` does not compile for a variant without a
-//! sentence, and the tests walk every variant, so a code cannot reach the
-//! model bare. A code that two causes can return takes the cause as its
-//! payload, since the advice for each differs. Outcomes that carry their own
-//! text, such as `feedback_capacity` and `ambiguous_model`, are not refusals
-//! of this kind and stay with the code that builds them.
-
 const std = @import("std");
 const agent_frame = @import("../shared/agent_frame.zig");
 const child_state = @import("child_state.zig");
@@ -20,17 +8,9 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// How many open subagents a sentence names; it counts the rest.
 const max_named_open: usize = 8;
 
 pub const Refusal = union(enum) {
-    // A call that does not decode or validate.
-    /// Not reached by a call a model makes. The agent runtime answers arguments
-    /// that are not a JSON object before the decoder runs
-    /// (`argument_integrity` in `src/core/agent/runtime/orchestrator.zig`),
-    /// and a toolbox run's arguments are rebuilt from a parsed object
-    /// (`carriedCall` in `src/core/tooling/toolbox.zig`). Only a direct call of
-    /// `decode` gets here, so that a parse failure never answers with a bare code.
     invalid_json,
     invalid_agent: AgentFault,
     invalid_message,
@@ -40,11 +20,9 @@ pub const Refusal = union(enum) {
     invalid_effort,
     invalid_profile,
     invalid_parent_message,
-    // A call this host cannot take.
     host_unavailable,
     caller_unavailable: CallerFault,
     wait_unavailable,
-    // A message the named subagent cannot take now.
     child_busy,
     override_after_create,
     child_closing,
@@ -55,17 +33,13 @@ pub const Refusal = union(enum) {
     state_unavailable,
     operation_conflict,
     queue_full: QueueFault,
-    // A message to the agent that started the caller.
     no_parent: ParentFault,
-    // A call the host could not carry out.
     host_failure: HostFault,
 
-    /// The `error_code` the model and the transcript row read.
     pub fn code(self: Refusal) []const u8 {
         return @tagName(self);
     }
 
-    /// Writes the sentences the model reads.
     fn sentence(self: Refusal, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
             .invalid_json => try writer.writeAll("The arguments are not valid JSON. Send one JSON object with \"action\" and the fields that action takes."),
@@ -116,12 +90,9 @@ pub const Refusal = union(enum) {
         }
     }
 
-    /// The refusal as the result the model reads: not ok, the sentences, and
-    /// the code. Caller owns the result.
     pub fn body(self: Refusal, alloc: Allocator) Allocator.Error![]u8 {
         var text: std.Io.Writer.Allocating = .init(alloc);
         defer text.deinit();
-        // An allocating writer fails only when it cannot grow.
         self.sentence(&text.writer) catch return error.OutOfMemory;
         return try model_contract.encodeResultAlloc(alloc, .{
             .ok = false,
@@ -132,56 +103,35 @@ pub const Refusal = union(enum) {
 };
 
 const AgentFault = enum {
-    /// The name breaks the rule for subagent names.
     name,
-    /// `stop` or `close` named "parent", which is no subagent of the caller's.
     parent_target,
-    /// `close` received `agents: []` or omitted both `agent` and `agents`.
     empty_list,
-    /// `close` received more than `child_state.max_children` items in `agents`.
     too_many,
 };
 
 const CallerFault = enum {
-    /// A subagent called for what only the agent that started it may do.
     not_owner,
-    /// The host could not tell who called.
     unidentified,
 };
 
 const Unavailable = union(enum) {
-    /// `stop`, `close`, or `status` named a subagent that is not open.
-    /// `open` is every open subagent, in the order `status` lists them.
     not_open: struct { agent: []const u8, open: []const []const u8 },
-    /// A message to a subagent that has finished.
     finished,
 };
 
 const QueueFault = enum {
-    /// The subagent already has as many messages waiting for its next turn as
-    /// the host queues for one subagent. Only the agent that started the
-    /// subagent can message it, so they are all the caller's own.
     subagent,
-    /// The caller's parent already has as many messages from its subagents
-    /// waiting as its queue takes. The cap counts every subagent's messages,
-    /// not the caller's alone.
     parent,
 };
 
 const ParentFault = enum {
-    /// The caller has no parent: it is the main agent.
     none,
-    /// The caller has a parent that cannot take a message now.
     unreachable_now,
-    /// The caller's parent stops its turn while fx restarts for an
-    /// upgrade, and takes no message before fx exits.
     restarting,
 };
 
 const HostFault = enum {
-    /// A new subagent would be one more than a session holds open.
     subagent_limit,
-    /// Any other failure of the host, whose cause only the trace names.
     internal,
 };
 
@@ -226,15 +176,11 @@ const parent_queue_full = std.fmt.comptimePrint(
     .{agent_frame.queue_cap},
 );
 
-/// "No open subagent is named X.", then the open ones up to `max_named_open`
-/// and a count of the rest. `agent` passed the name rule, so it is quotable.
 fn writeNotOpen(writer: *std.Io.Writer, agent: []const u8, open: []const []const u8) std.Io.Writer.Error!void {
     try writer.print("No open subagent is named \"{s}\". ", .{agent});
     try writeOpenRoster(writer, open);
 }
 
-/// Writes the open subagents summary up to `max_named_open` and a count of the
-/// rest, or says none are open.
 pub fn writeOpenRoster(writer: *std.Io.Writer, open: []const []const u8) std.Io.Writer.Error!void {
     if (open.len == 0) return writer.writeAll("You have no open subagents.");
     try writer.writeAll("Open subagents: ");
@@ -247,8 +193,6 @@ pub fn writeOpenRoster(writer: *std.Io.Writer, open: []const []const u8) std.Io.
     try writer.writeByte('.');
 }
 
-/// The refusal for a request that failed `model_contract.validateRequest`.
-/// An `OutOfMemory` is no refusal, so it stays an error for the caller.
 pub fn fromValidation(err: model_contract.ValidationError) Allocator.Error!Refusal {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -266,7 +210,6 @@ pub fn fromValidation(err: model_contract.ValidationError) Allocator.Error!Refus
     };
 }
 
-/// The refusal for a message `model_contract.plan` turns away.
 pub fn fromReject(code: model_contract.RejectCode) Refusal {
     return switch (code) {
         .child_busy => .child_busy,
@@ -275,7 +218,6 @@ pub fn fromReject(code: model_contract.RejectCode) Refusal {
     };
 }
 
-/// One refusal for each variant and each cause, which the tests walk.
 const samples = [_]Refusal{
     .invalid_json,
     .{ .invalid_agent = .name },
@@ -315,7 +257,6 @@ const samples = [_]Refusal{
 
 test "every refusal carries one or two short sentences and its code" {
     const alloc = std.testing.allocator;
-    // Every variant has a sample, so a new one fails here until it has one.
     var uncovered: std.ArrayList(u8) = .empty;
     defer uncovered.deinit(alloc);
     for (std.meta.tags(std.meta.Tag(Refusal))) |tag| {
@@ -338,14 +279,11 @@ test "every refusal carries one or two short sentences and its code" {
         try std.testing.expect(text.len > 0 and text.len <= 260);
         try std.testing.expect(text[text.len - 1] == '.');
         try std.testing.expect(std.mem.findScalar(u8, text, '\n') == null);
-        // At most two sentences: one full stop that a space follows.
         try std.testing.expect(std.mem.count(u8, text, ". ") <= 1);
     }
 }
 
 test "the host, the decoder and the provider name no code outside Refusal unless it carries its own text" {
-    // A code written as a string at a call site skips `sentence`. These carry
-    // a sentence or a report of their own, so they stay where they are built.
     const own_text = [_][]const u8{
         "feedback_capacity",
         "close_not_saved",
@@ -379,7 +317,6 @@ test "the host, the decoder and the provider name no code outside Refusal unless
         }
     }
     try std.testing.expectEqualStrings("", bare.items);
-    // The scan reads the files, so a renamed field would otherwise pass it.
     try std.testing.expect(found > 0);
 }
 
@@ -408,8 +345,6 @@ test "a refusal says what to do next for the case it names" {
     try restarting.sentence(&out.writer);
     try std.testing.expectEqualStrings("fx asked its agents to stop for an upgrade restart, so the message was not sent. Send it again later.", out.written());
 
-    // While the restart waits, a prompt or a second Ctrl+G can put it off,
-    // so neither refusal says the restart is under way.
     for ([_]Refusal{ .child_restarting, .{ .no_parent = .restarting } }) |refusal| {
         out.clearRetainingCapacity();
         try refusal.sentence(&out.writer);
@@ -460,10 +395,6 @@ test "a subagent at work and one waiting for an approval get the same refusal fo
         .instructions = "New rules.",
     } });
     defer request.deinit(alloc);
-    // `status` says "waiting for an approval" for the second phase, and
-    // "waiting for the user's answer" for a running subagent that has asked
-    // (`Runtime.ChildState`). `plan` refuses instructions in both phases, so
-    // the sentence says busy, which is true of each, not working.
     const expected = "{\"ok\":false,\"result\":\"The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them.\",\"error_code\":\"child_busy\"}";
     for ([_]child_state.Phase{ .running, .awaiting_approval }) |phase| {
         const planned = model_contract.plan(request, .{ .kind = .persistent, .phase = phase });

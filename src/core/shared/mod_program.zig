@@ -5,12 +5,6 @@ pub const ResolveError = std.mem.Allocator.Error || error{
     PathTooLong,
 };
 
-/// Resolves a mod program path against `base_dir`: bare command names stay as
-/// written (except `.` and `..`, which are refused when `base_dir != null`),
-/// absolute paths stay as written, and relative paths containing `/` resolve
-/// inside `base_dir` while refusing any `..` segment or trailing `/`. When
-/// `base_dir` is null (non-mod settings), any relative path containing `/` is
-/// refused. Caller owns the returned slice.
 pub fn resolve(alloc: std.mem.Allocator, program: []const u8, base_dir: ?[]const u8) ResolveError![]u8 {
     if (program.len == 0 or std.mem.findScalar(u8, program, 0) != null) return error.InvalidProgram;
     if (program[0] != '/' and std.mem.findScalar(u8, program, '/') != null) {
@@ -58,7 +52,6 @@ test "resolve handles relative, bare, and absolute programs across bases and ref
     defer alloc.free(abs);
     try std.testing.expectEqualStrings("/usr/local/bin/node", abs);
 
-    // Without a mod base, relative paths containing '/' are refused.
     try std.testing.expectError(error.InvalidProgram, resolve(alloc, "bin/helper", null));
     const bare_no_base = try resolve(alloc, "node", null);
     defer alloc.free(bare_no_base);

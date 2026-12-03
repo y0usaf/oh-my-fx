@@ -1,83 +1,45 @@
-//! Elicitation (2025 sessions): the server's `elicitation/create`
-//! requests and the URL elicitations a -32042 error lists, as one state
-//! machine. The
-//! caller reads each request with `protocol/elicitation.zig`, keeps its id
-//! and elicitationId by slot, and maps the server's cancels and completion
-//! notifications to slots. 2026 rounds are `core/mrtr.zig`'s chains; the host's answers
-//! there go through the same reader. Pure.
-//!
-//! TLA+ model: `tests/tla/mcp/Elicitation.tla`.
-
 const std = @import("std");
 const trace = @import("../io/trace.zig");
 
-/// Elicitations the host holds or that wait for their completion.
 pub const max_pending = 16;
 
 pub const Mode = enum { form, url };
-/// A request is answered with a JSON-RPC response; one a -32042 error lists
-/// is not answered at all.
 pub const Origin = enum { request, required };
 pub const Action = enum { accept, decline, cancel };
 pub const Phase = enum { shown, waiting };
 
-/// The modes the client declared.
 pub const Config = struct { form: bool = false, url: bool = false };
 
-/// One elicitation the host was shown: its slot, and its number. A freed
-/// slot is used again, so an answer names both, and one to an elicitation
-/// that is gone never reaches the next in its slot.
 pub const Id = struct { slot: u8, n: u32 };
 
 pub const Event = union(enum) {
-    /// The server started an elicitation. `eid`: a url one carries an
-    /// elicitationId. One a -32042 error lists is url mode with an id.
     asked: struct { origin: Origin, mode: Mode, eid: bool, readable: bool },
-    /// The host's answer; `valid` is false when form content fails the schema.
     answered: struct { id: Id, action: Action, valid: bool },
-    /// notifications/cancelled for the request in `slot`; null when no
-    /// request the client holds has that id.
     server_cancelled: ?u8,
-    /// A new initialize, a DELETE, or detection again.
     session_ended,
-    /// notifications/elicitation/complete for the elicitationId in `slot`;
-    /// null when none the client holds has it.
     completed: ?u8,
 };
 
 pub const Reject = enum { invalid_params, too_many };
 
 pub const Effect = union(enum) {
-    /// Hand the elicitation to the host.
     show: u8,
-    /// Answer the request just asked with an error: -32602 for one the
-    /// client can't read or didn't declare, -32603 when the
-    /// host already holds `max_pending`.
     reject: Reject,
-    /// Answer the request in `slot`; `content` with a form accept only.
     send: struct { slot: u8, action: Action, content: bool },
-    /// Tell the host it no longer holds `slot`.
     withdraw: u8,
-    /// Tell the host the out-of-band interaction of `slot` completed.
     complete: u8,
-    /// `slot` is free; forget what was kept for it.
     release: u8,
 };
 
-/// What a step answered, for the trace.
 pub const Sent = enum { none, @"error", content, accept, decline, cancel };
 
 pub const Output = struct {
     effect_buffer: [2 * max_pending + 2]Effect = undefined,
     effect_count: usize = 0,
-    /// The model action, "" for a step that is none (a session end with
-    /// nothing pending).
     action: []const u8 = "",
     ignored: bool = false,
-    /// The elicitation the step was about, numbered from 1; 0 for none.
     n: u32 = 0,
     slot: ?u8 = null,
-    /// Form content failed the schema: nothing changed, the host hears why.
     refused: bool = false,
     sent: Sent = .none,
 
@@ -98,14 +60,12 @@ pub const Slot = struct {
     mode: Mode = .form,
     eid: bool = false,
     phase: Phase = .shown,
-    /// Its completion came while the host held it.
     early: bool = false,
 };
 
 pub const Table = struct {
     config: Config,
     slots: [max_pending]Slot = @splat(.{}),
-    /// The number of the last elicitation asked.
     last: u32 = 0,
 
     pub fn init(config: Config) Table {
@@ -115,8 +75,6 @@ pub const Table = struct {
     pub fn step(t: *Table, event: Event, out: *Output) void {
         switch (event) {
             .asked => |a| {
-                // The model's Ask: only url ones carry an id, and a -32042
-                // error lists only those.
                 std.debug.assert(a.mode == .url or !a.eid);
                 std.debug.assert(a.origin == .request or (a.mode == .url and a.eid));
                 t.last += 1;
@@ -141,7 +99,6 @@ pub const Table = struct {
             },
             .answered => |a| {
                 out.action = "answer";
-                // The one the host answered, even when it is gone.
                 out.n = a.id.n;
                 const s = t.find(a.id) orelse return ignore(out);
                 out.slot = a.id.slot;
@@ -164,7 +121,6 @@ pub const Table = struct {
                         s.phase = .waiting;
                         return;
                     }
-                    // Its completion came first, so the host hears it now.
                     out.emit(.{ .complete = a.id.slot });
                 }
                 t.free(a.id.slot, out);
@@ -195,7 +151,6 @@ pub const Table = struct {
                 out.n = s.n;
                 out.slot = slot;
                 if (s.phase == .shown and s.mode == .url and s.eid) {
-                    // Kept for the host's acceptance.
                     s.early = true;
                     return;
                 }
@@ -211,7 +166,6 @@ pub const Table = struct {
         return &t.slots[slot];
     }
 
-    /// The elicitation `id` names, if its slot still holds it.
     pub fn find(t: *Table, id: Id) ?*Slot {
         const s = t.held(id.slot) orelse return null;
         return if (s.n == id.n) s else null;
@@ -227,8 +181,6 @@ pub const Table = struct {
     }
 };
 
-/// One trace record per model action. `phase` is the elicitation's after
-/// the step: 0 idle, 1 shown, 2 waiting, 3 done.
 pub fn writeTrace(writer: *trace.Writer, instance: []const u8, t: *const Table, event: Event, out: *const Output) std.Io.Writer.Error!void {
     if (out.action.len == 0) return;
     const phase: i64 = if (out.n == 0) 0 else for (t.slots) |s| {
@@ -244,7 +196,6 @@ pub fn writeTrace(writer: *trace.Writer, instance: []const u8, t: *const Table, 
         .to = "",
         .data = &.{
             .{ .name = "ignored", .value = .{ .boolean = out.ignored } },
-            // TLC's integers are 32-bit; elicitations stay far below.
             .{ .name = "n", .value = .{ .int = @min(out.n, 1 << 30) } },
             .{ .name = "required", .value = .{ .boolean = if (asked) |a| a.origin == .required else false } },
             .{ .name = "url", .value = .{ .boolean = if (asked) |a| a.mode == .url else false } },
@@ -259,11 +210,8 @@ pub fn writeTrace(writer: *trace.Writer, instance: []const u8, t: *const Table, 
     });
 }
 
-// ---- tests ----
-
 const testing = std.testing;
 
-/// The model's ghosts, for one walk: what was answered and told, by number.
 const World = struct {
     const max_n = 64;
     sends: [max_n]u8 = @splat(0),
@@ -275,7 +223,6 @@ const World = struct {
 
     fn check(w: *World, t: *const Table, before: *const Table, event: Event, out: *const Output) !void {
         if (out.n >= max_n) return;
-        // The host accepted a url one with an id, answered or not.
         if (event == .answered and !out.ignored and !out.refused and event.answered.action == .accept) {
             const slot = before.slots[event.answered.id.slot];
             if (slot.mode == .url and slot.eid) w.accepted_url[slot.n] = true;
@@ -283,7 +230,6 @@ const World = struct {
         for (out.effects()) |effect| switch (effect) {
             .show => |slot| {
                 const s = t.slots[slot];
-                // ModeGate: only a declared mode reaches the host.
                 try testing.expect(if (s.mode == .form) t.config.form else t.config.url);
                 if (s.origin == .required) w.required[s.n] = true;
             },
@@ -295,16 +241,15 @@ const World = struct {
             .send => |s| {
                 const a = event.answered;
                 const slot = before.slots[s.slot];
-                try testing.expectEqual(a.action, s.action); // HostDecides
-                try testing.expectEqual(a.action == .accept and slot.mode == .form, s.content); // ContentGate
-                try testing.expect(!s.content or a.valid); // ValidOnly
-                try testing.expect(!w.withdrawn[slot.n]); // NothingAfterWithdraw
-                try testing.expect(!w.required[slot.n]); // RequiredUnanswered
-                try testing.expectEqual(a.id.n, slot.n); // The answer reaches only the question it was for.
+                try testing.expectEqual(a.action, s.action);
+                try testing.expectEqual(a.action == .accept and slot.mode == .form, s.content);
+                try testing.expect(!s.content or a.valid);
+                try testing.expect(!w.withdrawn[slot.n]);
+                try testing.expect(!w.required[slot.n]);
+                try testing.expectEqual(a.id.n, slot.n);
                 w.sends[slot.n] += 1;
             },
             .withdraw => |slot| {
-                // NothingAfterWithdraw: only one the host still holds.
                 const n = before.slots[slot].n;
                 try testing.expectEqual(@as(u8, 0), w.sends[n]);
                 try testing.expect(!w.accepted_url[n]);
@@ -313,19 +258,17 @@ const World = struct {
             .complete => |slot| {
                 const n = before.slots[slot].n;
                 w.told[n] += 1;
-                try testing.expect(w.told[n] <= 1); // CompleteOnce
-                try testing.expect(w.accepted_url[n]); // CompleteOnlyAccepted
+                try testing.expect(w.told[n] <= 1);
+                try testing.expect(w.accepted_url[n]);
             },
             .release => {},
         };
         if (event == .completed and !out.ignored and before.slots[out.slot.?].phase == .shown) w.early[out.n] = true;
-        // EarlyCompletionTold.
         if (w.early[out.n] and w.accepted_url[out.n]) try testing.expectEqual(@as(u8, 1), w.told[out.n]);
-        for (w.sends) |count| try testing.expect(count <= 1); // AnsweredOnce
+        for (w.sends) |count| try testing.expect(count <= 1);
         var used: usize = 0;
         for (t.slots) |s| used += @intFromBool(s.used);
-        try testing.expect(used <= max_pending); // Bounded
-        // Where the model has no choice, the core must act.
+        try testing.expect(used <= max_pending);
         switch (event) {
             .asked => |a| {
                 var open = false;
@@ -352,8 +295,6 @@ const alphabet = [_]Event{
     .{ .asked = .{ .origin = .request, .mode = .url, .eid = false, .readable = true } },
     .{ .asked = .{ .origin = .request, .mode = .form, .eid = false, .readable = false } },
     .{ .asked = .{ .origin = .required, .mode = .url, .eid = true, .readable = true } },
-    // Fixed numbers: on some paths the slot holds that one, on others a
-    // later one, so answers to ones that are gone are explored too.
     .{ .answered = .{ .id = .{ .slot = 0, .n = 1 }, .action = .accept, .valid = true } },
     .{ .answered = .{ .id = .{ .slot = 0, .n = 1 }, .action = .accept, .valid = false } },
     .{ .answered = .{ .id = .{ .slot = 0, .n = 2 }, .action = .decline, .valid = true } },
@@ -401,7 +342,6 @@ test "random long sequences keep the model's invariants, past max_pending" {
                     .{ .origin = if (random.boolean()) .request else .required, .mode = .url, .eid = true, .readable = true } },
                 2 => answer: {
                     const slot = random.uintLessThan(u8, max_pending + 1);
-                    // Mostly the one the slot holds; sometimes one that may be gone.
                     const n = if (slot < max_pending and random.uintLessThan(u8, 4) != 0) t.slots[slot].n else random.uintAtMost(u32, t.last + 1);
                     break :answer .{ .answered = .{ .id = .{ .slot = slot, .n = n }, .action = random.enumValue(Action), .valid = random.boolean() } };
                 },
@@ -443,7 +383,6 @@ test "an answer to an elicitation that is gone never reaches the next one in its
     out = .{};
     t.step(.{ .asked = .{ .origin = .request, .mode = .form, .eid = false, .readable = true } }, &out);
     try testing.expectEqualSlices(Effect, &.{.{ .show = 0 }}, out.effects());
-    // The host answers the first, still on screen: nothing goes out.
     out = .{};
     t.step(.{ .answered = .{ .id = .{ .slot = 0, .n = 1 }, .action = .accept, .valid = true } }, &out);
     try testing.expect(out.ignored and out.effect_count == 0);
@@ -515,13 +454,13 @@ test "a server's cancel and the session's end withdraw what the host holds" {
     }
     out = .{};
     t.step(.{ .server_cancelled = 1 }, &out);
-    try testing.expect(out.ignored); // a -32042 one has no request to cancel
+    try testing.expect(out.ignored);
     out = .{};
     t.step(.{ .server_cancelled = 0 }, &out);
     try testing.expectEqualSlices(Effect, &.{ .{ .withdraw = 0 }, .{ .release = 0 } }, out.effects());
     out = .{};
     t.step(.{ .answered = .{ .id = .{ .slot = 1, .n = 2 }, .action = .accept, .valid = true } }, &out);
-    try testing.expectEqual(@as(usize, 0), out.effect_count); // required: nothing to send, waits
+    try testing.expectEqual(@as(usize, 0), out.effect_count);
     out = .{};
     t.step(.session_ended, &out);
     try testing.expectEqualSlices(Effect, &.{ .{ .release = 1 }, .{ .withdraw = 2 }, .{ .release = 2 } }, out.effects());

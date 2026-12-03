@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Enforce raw per-command wall-clock latency budgets against hyperfine results."""
 
 import json
 import glob

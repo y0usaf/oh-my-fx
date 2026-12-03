@@ -1,19 +1,3 @@
-// Drives the built fx through the close paths of design-a in tests/tla/tui_close.
-//
-// TLC writes the state graph of TuiClose.tla under design-a.cfg. Every close
-// chain in the graph is a signal (INT, TERM, HUP) in a phase the real fx can be
-// put into: idle, a turn in flight, the alternate screen open, or both. Each
-// such phase runs once per signal in tmux, with the fake gateway holding the
-// turn. The run is checked against the model's end state: the tty mode, the
-// alternate screen, the clean record when a request was in flight, and how the
-// process ended.
-//
-// Every reachable model state must be reached by a run or listed with the reason
-// the driver cannot reach it. A state that is neither fails the test.
-//
-//   bun test ./tests/tla/drivers/tui_close/
-//
-// Needs tmux, Java with tla2tools.jar, and a built fx (FX_BIN or zig-out/bin/fx).
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
@@ -36,9 +20,6 @@ type Edge = { from: string; to: string; label: string };
 type Phase = (typeof PHASES)[number];
 type Observed = { tty: "cooked" | "raw"; screen: "normal" | "alt"; rec: "clean" | "none"; endCause: "signal" | "other"; status: number | null };
 
-// The model states that a real run can be put into: either the steady event
-// loop (run + ready) or the shutdown window held before disableRawMode
-// (shut/errshut + release_modes), with the closer thread running and idle.
 function runPhase(s: Model): Phase | null {
   if (s.closing || s.closeRuns !== 0 || !s.closerUp) return null;
   if (s.phase === "run") {
@@ -85,9 +66,6 @@ async function loadGraph(dir: string) {
   return { states, next, prev, inits };
 }
 
-// One close chain of the model: a close edge from a run or shutdown-window
-// state, its closing state when the closer has two steps, and the ended state it
-// reaches; plus the graceful completion path when SIGINT is ignored during /exit.
 type Chain = { run: string; closing: string | null; ended: string; sig: string; phase: Phase | null };
 
 function shutdownCompletionEnds(graph: Awaited<ReturnType<typeof loadGraph>>, start: string): string[] {
@@ -147,7 +125,6 @@ function alternateScreenOn(session: { name: string }): boolean {
   return state === "1";
 }
 
-// The deadline ends a wait on a fx that hangs; it is not how the wait is met.
 function within<T>(event: Promise<T>, label: string): Promise<T> {
   const expired = new Promise<never>((_, reject) => {
     AbortSignal.timeout(TIMEOUT).addEventListener("abort", () => reject(new Error(`timed out waiting for ${label}`)));
@@ -177,8 +154,6 @@ function waitForFile(path: string): Promise<void> {
   });
 }
 
-// The last clean-close flag saved in any session of `home`. A record that a
-// later record cleared counts as not clean.
 function lastRecordClean(home: string, saved: any): boolean {
   let last = false;
   if (!existsSync(saved.storeRoot(home))) return false;
@@ -193,8 +168,6 @@ function lastRecordClean(home: string, saved: any): boolean {
   return last;
 }
 
-// One real run: fx under a wrapper that records the tty mode and the exit status
-// once fx has ended. The pane stays open so the screen can be read afterwards.
 async function realRun(helpers: any, saved: any, sig: string, phase: Phase): Promise<Observed & { ttyText: string }> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-tla-close-${sig.toLowerCase()}-${phase}-`)));
   const home = join(root, "home");
@@ -316,8 +289,6 @@ test.skipIf(!isTmux())("every reachable close of design-a is run or listed, and 
   const state = (id: string) => graph.states.get(id)!;
   const chains = closeChains(graph);
 
-  // Each reachable model state gets one verdict: "run" with its key, or the
-  // reason the driver cannot reach it.
   type Verdict = { kind: "run"; key: string } | { kind: "listed"; reason: string };
   const reasonOfRun = (s: Model): string | null => {
     if (!s.closerUp) return "the closer thread did not start, so the in-handler fallback runs; that needs thread creation to fail, which a signal cannot cause";
@@ -369,8 +340,6 @@ test.skipIf(!isTmux())("every reachable close of design-a is run or listed, and 
   const unclassified = [...verdicts].filter(([, verdict]) => verdict.kind === "listed" && (verdict.reason === "unclassified run state" || verdict.reason === "unclassified shutdown state"));
   expect(unclassified.map(([id]) => id)).toEqual([]);
 
-  // Each key a run covers must have model ends, and all model ends for one key
-  // must expect the same end state.
   const expected = new Map<string, Observed & { states: string[] }>();
   for (const chain of chains) {
     if (!chain.phase || !SIGNALS.includes(chain.sig as any)) continue;

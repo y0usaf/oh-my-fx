@@ -1,8 +1,3 @@
-//! Runs a custom connection's sign-in helper and decodes the token it prints.
-//! The helper runs without a shell, under a deadline, with capped output and
-//! a cancel flag. Its output holds a secret, so every copy is zeroed once it
-//! is no longer needed.
-
 const std = @import("std");
 const configured_provider = @import("../config/configured_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -38,9 +33,7 @@ pub const Output = struct {
 
 pub const DecodeError = error{ OutOfMemory, NotJson, NotAnObject, MissingToken, BadToken, BadExpiry, BadHeaders };
 
-/// Decodes one helper output. The caller owns the result and calls `deinit`.
 pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) DecodeError!Output {
-    // The parse's arena holds the token and headers, so every block it gives back is wiped.
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{
         .duplicate_field_behavior = .@"error",
@@ -152,9 +145,6 @@ pub const Result = union(enum) {
     }
 };
 
-/// Runs `argv` without a shell and returns the decoded token, or why none came.
-/// The caller owns the result and calls `deinit`. A null `cwd` inherits fx's
-/// directory, and a null `cancel_flag` means the run cannot be cancelled.
 pub fn run(
     alloc: std.mem.Allocator,
     argv: []const []const u8,
@@ -162,10 +152,6 @@ pub fn run(
     cancel_flag: ?*const std.atomic.Value(bool),
     timeout_ms: u32,
 ) std.mem.Allocator.Error!Result {
-    // The read buffers hold the helper's output as they grow, and on a time
-    // limit or an output cap they are freed unread, so every block they give
-    // back is wiped. They come straight from `alloc`, so `finishRun` frees
-    // the output through it.
     var wiping: secret.Wiping = .init(alloc);
     const outcome = bounded_process.run(wiping.allocator(), io_mod.getIo(), .{
         .argv = argv,
@@ -189,7 +175,6 @@ fn finishRun(
     result: std.process.RunError!std.process.RunResult,
 ) std.mem.Allocator.Error!Result {
     const process = result catch |err| return runError(alloc, timeout_ms, err);
-    // A helper can echo its token in a diagnostic, so stderr is wiped too.
     defer secret.zeroAndFree(alloc, process.stderr);
     defer secret.zeroAndFree(alloc, process.stdout);
     return switch (process.term) {
@@ -222,8 +207,6 @@ fn firstLine(stderr: []const u8) []const u8 {
     return std.mem.trim(u8, stderr[0..end], " \t\r");
 }
 
-/// `std.process.run` returns spawn and pipe-read errors in one set, and some
-/// names appear in both, so any other error counts as the helper not running.
 fn runError(alloc: std.mem.Allocator, timeout_ms: u32, err: std.process.RunError) std.mem.Allocator.Error!Result {
     return switch (err) {
         error.StreamTooLong => failedWith(alloc, .output_too_large, "the helper printed more output than fx reads", .{}),
@@ -429,12 +412,7 @@ test "run refuses a helper that prints no token" {
 }
 
 test "running a helper gives back no block that still holds its output" {
-    // ReleaseScan moves every block that grows or shrinks, so the read
-    // buffers show in every build mode. A buffer freed unread, on a time
-    // limit or an allocation failure, shows only in ReleaseFast and
-    // ReleaseSmall, since safe modes overwrite every freed block.
     const testing_allocator = @import("../shared/testing_allocator.zig");
-    // A token over 1 KiB, so the read buffer grows while the helper prints it.
     const long_token = "printf '{\"token\":\"SECRET_MARK'; head -c 2048 /dev/zero | tr '\\0' a; printf '\"}'";
     {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -453,7 +431,6 @@ test "running a helper gives back no block that still holds its output" {
     for ([_]Refusal{
         .{ .script = "printf SECRET_MARK; head -c 20000 /dev/zero", .timeout_ms = test_timeout_ms, .failure = .output_too_large },
         .{ .script = "printf SECRET_MARK; exec sleep 5", .timeout_ms = 200, .failure = .timed_out },
-        // The failure message keeps only the first line of stderr.
         .{ .script = "printf 'no session\\nSECRET_MARK\\n' >&2; exit 3", .timeout_ms = test_timeout_ms, .failure = .exited },
     }) |refusal| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -465,7 +442,6 @@ test "running a helper gives back no block that still holds its output" {
         }
         try scan.expectWiped();
     }
-    // Each allocation that can fail, failed in turn.
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -494,7 +470,6 @@ test "cancel stops a running helper" {
     var cancel = std.atomic.Value(bool).init(false);
     var canceller = Canceller{ .flag = &cancel };
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
-    // The canceller reads `cancel` on this stack, so it is joined on every exit, also when `run` fails.
     defer thread.join();
     const started_ms = io_mod.milliTimestamp();
     var result = try run(std.testing.allocator, &.{ "/bin/sh", "-c", "exec sleep 5" }, null, &cancel, test_timeout_ms);
@@ -520,13 +495,10 @@ test "cancel stops what a running helper started" {
         flag: *std.atomic.Value(bool),
         tmp: *std.testing.TmpDir,
 
-        // Cancels once the helper has started its child, so the cancel
-        // always finds that child running.
         fn run(self: *@This()) void {
             const deadline_ms = io_mod.milliTimestamp() + 5_000;
             while (io_mod.milliTimestamp() < deadline_ms) {
                 if (self.tmp.dir.access(std.testing.io, "bg.pid", .{})) |_| break else |_| {}
-                // The helper gives no signal but the file, so this polls for it.
                 io_mod.sleep(10 * std.time.ns_per_ms);
             }
             self.flag.store(true, .release);
@@ -541,7 +513,6 @@ test "cancel stops what a running helper started" {
     var cancel = std.atomic.Value(bool).init(false);
     var canceller = Canceller{ .flag = &cancel, .tmp = &tmp };
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
-    // The canceller reads `cancel` and `tmp` on this stack, so it is joined on every exit, also when `run` fails.
     defer thread.join();
     var result = try run(alloc, &.{ "/bin/sh", "-c", script }, null, &cancel, test_timeout_ms);
     defer result.deinit(alloc);
@@ -549,22 +520,17 @@ test "cancel stops what a running helper started" {
     try expectBackgroundChildGone(alloc, &tmp);
 }
 
-/// A helper that starts `sleep 61` in the background, writes its pid to
-/// `bg.pid` in `tmp`, and then waits. The caller frees the script.
 fn backgroundChildScript(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
     return alloc.print("sleep 61 & echo $! > '{s}/bg.pid'.$$.part && mv '{s}/bg.pid'.$$.part '{s}/bg.pid'; exec sleep 60", .{ dir, dir, dir });
 }
 
-/// Fails unless the helper's background child is gone within 2 seconds. A
-/// child that was killed but that no parent has reaped yet counts as gone.
 fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) !void {
     const io = std.testing.io;
     const text = try tmp.dir.readFileAlloc(io, "bg.pid", alloc, .limited(64));
     defer alloc.free(text);
     const pid_text = std.mem.trim(u8, text, " \t\r\n");
-    // A pid that does not name one process fails here: `ps -p 0` lists nothing, so the check would pass, and pid 1 never goes.
     _ = try testing_pid.parse(pid_text);
     const deadline_ms = io_mod.milliTimestamp() + 2_000;
     while (true) {
@@ -574,8 +540,6 @@ fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir)
         const stat = std.mem.trim(u8, ps.stdout, " \n");
         if (stat.len == 0 or stat[0] == 'Z') return;
         if (io_mod.milliTimestamp() >= deadline_ms) return error.TestUnexpectedResult;
-        // A killed process gives no signal to a process that is not its
-        // parent, so this polls `ps` until it is gone.
         io_mod.sleep(20 * std.time.ns_per_ms);
     }
 }

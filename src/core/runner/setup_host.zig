@@ -1,10 +1,3 @@
-//! The effects of one remote setup, for one call (spec U1 to U12, R5). The pure
-//! step in `setup.zig` decides; this file runs what it asks for: the login
-//! check, destination discovery, the copy question, the locked write, and the
-//! consent record. `ensureReady` returns ready, canceled, hung_up, or a refusal text.
-//!
-//! The slot's mutex is never held across a REST call, a prompt, or a write.
-
 const std = @import("std");
 const vercel = @import("vercel/vercel.zig");
 const setup = @import("setup.zig");
@@ -113,7 +106,6 @@ pub const Host = struct {
     trace: vercel.Trace,
     clock: Clock = .{},
     user_check: UserCheck,
-    /// Optional running binary path override for tests; null resolves `runningBinaryPath`.
     fx_bin: ?[]const u8 = null,
 };
 
@@ -150,10 +142,6 @@ pub fn callFor(
     };
 }
 
-/// The running fx as one shell word for the fix commands that refusal texts
-/// and the `/sandbox setup` prompt give the agent: in single quotes when a
-/// shell would split or expand the path, with terminal control bytes made
-/// visible, and `fx` when the path is empty. The caller owns the result.
 pub fn fxCommandWord(alloc: std.mem.Allocator, fx_bin: []const u8) std.mem.Allocator.Error![]u8 {
     const word = try command_lex.quoteWord(alloc, if (fx_bin.len > 0) fx_bin else "fx");
     defer alloc.free(word);
@@ -171,9 +159,7 @@ fn binaryOf(host: *const Host, arena: std.mem.Allocator) []const u8 {
 pub const Result = union(enum) {
     ready: remote_slot.Destination,
     canceled,
-    /// The terminal hung up at the setup's prompt. Nothing was written, and the caller ends its turn.
     hung_up,
-    /// The model text and the display text, both allocated in the call's arena.
     refused: model_context_encoding.ModelAndDisplay,
 };
 
@@ -317,9 +303,6 @@ const EffectiveDestination = struct {
     project_name: []const u8,
 };
 
-/// Resolves the effective destination inputs in one place (R1.8) with no REST calls:
-/// team = `sandbox_team`, else Vercel CLI `currentTeam`, else cached `defaultTeamId`;
-/// project = `sandbox_project`, else `fx-sandbox`.
 fn effectiveDestination(
     host: *const Host,
     arena: std.mem.Allocator,
@@ -750,21 +733,14 @@ fn refusalText(arena: std.mem.Allocator, fx_bin: []const u8, refusal: setup.Refu
     };
 }
 
-/// An outside value of a refusal, such as a name, a slug, or a path, as a
-/// `Scalar`. `terminalSafe` writes it first, so invalid UTF-8 and C1 control
-/// bytes stay visible escapes in the model text too, because `writeScalar`
-/// keeps bytes from 0x80 to 0xff as they are. The display text does not
-/// change: `terminalSafe` keeps its own output as it is.
 fn outsideValue(arena: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error!model_context_encoding.Scalar {
     return model_context_encoding.scalar(try arena.print("{f}", .{text_utils.terminalSafe(value)}));
 }
 
-/// A refusal with fixed text. Nothing outside is in it, so both texts are the same.
 fn fixedText(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
     return .{ .model = try arena.dupe(u8, text) };
 }
 
-/// A refusal whose one outside value is `detail`, encoded for the model and shown plain.
 fn refusalWithDetail(arena: std.mem.Allocator, detail: []const u8) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
     return model_context_encoding.formatModelAndDisplay(
         arena,
@@ -837,8 +813,6 @@ pub fn settingsErrorText(arena: std.mem.Allocator, settings_path: []const u8, er
     );
 }
 
-/// The detail of an unresolved workspace folder, with the folder written as
-/// `terminalSafe` writes it, as `outsideValue` does, for `refusalWithDetail`.
 fn workspaceDetail(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error![]const u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     return arena.print("the workspace folder {f} could not be resolved: {s}", .{ text_utils.terminalSafe(workspace_root), @errorName(err) });
@@ -869,8 +843,6 @@ fn trace(host: *const Host, comptime format: []const u8, args: anytype) void {
     const line = std.mem.print(&buffer, format, args) catch return;
     host.trace.write(line);
 }
-
-// --- Tests -----------------------------------------------------------------
 
 const test_token = "fx-test-token";
 const test_home = "/home/fx-test";
@@ -1316,10 +1288,8 @@ test "consent in repo A asks again in repo B, asks once for same repo and destin
         user_default_team_reply,
         team_def_reply,
         project_sandbox_reply,
-        // Repo B discovery:
         team_def_reply,
         project_sandbox_reply,
-        // Destination change in Repo A:
         team_explicit_reply,
         project_sandbox_reply,
     }, &steps);
@@ -1329,19 +1299,15 @@ test "consent in repo A asks again in repo B, asks once for same repo and destin
     defer arena.deinit();
     const a = arena.allocator();
 
-    // First run in Repo A: asks once.
     try expectReady(try env.run(a, env.repo_a, "session-a", 5), "team_def", "prj_sandbox");
     try testing.expectEqual(@as(usize, 1), env.scripted.prompts);
 
-    // Repeat in Repo A: no prompt.
     try expectReady(try env.run(a, env.repo_a, "session-a", 6), "team_def", "prj_sandbox");
     try testing.expectEqual(@as(usize, 1), env.scripted.prompts);
 
-    // First run in Repo B: asks again.
     try expectReady(try env.run(a, env.repo_b, "session-a", 7), "team_def", "prj_sandbox");
     try testing.expectEqual(@as(usize, 2), env.scripted.prompts);
 
-    // Destination change in Repo A: asks again.
     try expectReady(try env.runWithIntent(a, env.repo_a, .{ .team = "explicit-slug" }, "session-a", 8), "team_exp", "prj_sandbox");
     try testing.expectEqual(@as(usize, 3), env.scripted.prompts);
 }
@@ -1473,25 +1439,21 @@ test "E5, E6, E14, E15, and terminal-safe outside text hold" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    // E5
     const env_no_login = try TestEnv.create(alloc, &.{}, &.{});
     defer env_no_login.destroy();
     env_no_login.host.env = .{ .home = env_no_login.home_path };
     try expectRefused(try env_no_login.run(a, env_no_login.repo_a, "session-a", 5), e5_text);
 
-    // E6
     const env_rejected = try TestEnv.create(alloc, &.{status_401}, &.{});
     defer env_rejected.destroy();
     try expectRefused(try env_rejected.run(a, env_rejected.repo_a, "session-a", 5), e6_text);
 
-    // E15
     const timeout_steps = [_]Step{.{ .answer = .timed_out }};
     const env_timeout = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &timeout_steps);
     defer env_timeout.destroy();
     try expectRefused(try env_timeout.run(a, env_timeout.repo_a, "session-a", 5), e15_text);
     try testing.expectEqual(setup.Mark.no_answer, env_timeout.slot.markFor("session-a", 5));
 
-    // E14
     const rule_steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
     const env_rule = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &rule_steps);
     defer env_rule.destroy();
@@ -1499,7 +1461,6 @@ test "E5, E6, E14, E15, and terminal-safe outside text hold" {
     try expectRefused(try env_rule.run(a, env_rule.repo_a, "session-a", 5), e14_text);
     try testing.expect(!try consentExists(a, env_rule, "usr_1", env_rule.repo_a, "team_def", "prj_sandbox"));
 
-    // Terminal-safe + token leak check
     const leak_token = "fx-leak-token-7f3a91";
     const evil_steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
     const env_evil = try TestEnv.create(alloc, &.{ user_default_team_reply, team_evil_reply, project_evil_reply }, &evil_steps);
@@ -1523,7 +1484,6 @@ test "unset project goes back to fx-sandbox and asks again, and same effective v
         user_default_team_reply,
         team_def_reply,
         project_custom_reply,
-        // After unsetting sandbox_project, fresh discovery checks team_def and fx-sandbox:
         team_def_reply,
         project_sandbox_reply,
     }, &steps);
@@ -1533,17 +1493,14 @@ test "unset project goes back to fx-sandbox and asks again, and same effective v
     defer arena.deinit();
     const a = arena.allocator();
 
-    // 1. Setup with explicit project "my-proj".
     try expectReady(try env.runWithIntent(a, env.repo_a, .{ .project = "my-proj" }, "session-a", 5), "team_def", "prj_custom");
     try testing.expectEqual(@as(usize, 1), env.scripted.prompts);
 
-    // 2. Same effective values ask nothing and make no extra REST call.
     const before_repeat = env.server.servedCount();
     try expectReady(try env.runWithIntent(a, env.repo_a, .{ .project = "my-proj" }, "session-a", 6), "team_def", "prj_custom");
     try testing.expectEqual(@as(usize, 1), env.scripted.prompts);
     try testing.expectEqual(before_repeat, env.server.servedCount());
 
-    // 3. Unsetting project falls back to fx-sandbox and asks again.
     try expectReady(try env.run(a, env.repo_a, "session-a", 7), "team_def", "prj_sandbox");
     try testing.expectEqual(@as(usize, 2), env.scripted.prompts);
     try testing.expect(std.mem.find(u8, env.scripted.lastMessage(), "project fx-sandbox?") != null);
@@ -1559,7 +1516,6 @@ test "a Vercel CLI currentTeam change asks again for the new team" {
         user_plain_reply,
         team_acme_reply,
         project_sandbox_reply,
-        // After switching CLI currentTeam to team_exp:
         team_explicit_reply,
         project_sandbox_reply,
     }, &steps);
@@ -1573,7 +1529,6 @@ test "a Vercel CLI currentTeam change asks again for the new team" {
     try expectReady(try env.run(a, env.repo_a, "session-a", 5), "team_1", "prj_sandbox");
     try testing.expectEqual(@as(usize, 1), env.scripted.prompts);
 
-    // Switch CLI currentTeam to team_exp; next run must ask for team_exp.
     try env.writeCliLogin("team_exp");
     try expectReady(try env.run(a, env.repo_a, "session-a", 6), "team_exp", "prj_sandbox");
     try testing.expectEqual(@as(usize, 2), env.scripted.prompts);

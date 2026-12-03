@@ -19,7 +19,6 @@ const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;
 const endpoint = "https://cli-chat-proxy.grok.com/v1/responses";
-// The proxy gates this as Grok wire compatibility; fx identifies itself separately below.
 const versions = @import("../core/gateway/provider_versions.zig");
 const e2e_endpoint_env = "FX_TEST_XAI_GROK_RESPONSES_URL";
 const max_error_body_bytes: usize = 256 * 1024;
@@ -37,14 +36,11 @@ pub const agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamCompletion,
     .build_request_fn = buildRequestForProvider,
     .project_replay_fn = responses_protocol.selectReplayParts,
-    // Grok's own replies bind nothing, but a session can keep Claude's or
-    // GPT's from before a switch, and fx's own summary here keeps none of them.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
 };
 
 test "Grok replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
-    // A session can hold replies other routes wrote before a switch to Grok.
     for ([_][]const u8{ "grok-4.20", "grok-4.5", "xai/grok-4", "gemini-4-hydrogen", "claude-sonnet-4-5-20250929", "gpt-5.4-mini" }) |model| {
         try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
     }
@@ -54,7 +50,6 @@ test "Grok replies bind no reasoning, but the kept replies of Claude 4.6 and GPT
     try std.testing.expect(agent_stream_provider.providerCompaction("anthropic/claude-opus-4.6") == null);
 }
 
-/// Rejects a model id that could not travel in a request header.
 pub fn validateModel(model: []const u8) !void {
     if (model.len == 0 or model.len > durable_model.max_bytes) return error.InvalidXaiGrokModel;
     for (model) |byte| {
@@ -130,8 +125,6 @@ pub fn buildRequest(
         try text_utils.writeJsonCompact(effort.label(), writer);
         try writer.writeAll(",\"summary\":\"auto\"}");
     }
-    // xAI exposes Fast mode as its priority service tier; the subscription
-    // proxy accepts the parameter endpoint-wide, independent of the model.
     if (request.provider_options.fast) try writer.writeAll(",\"service_tier\":\"priority\"");
     if (request.max_output_tokens) |limit| try writer.print(",\"max_output_tokens\":{d}", .{limit});
     try writer.writeByte('}');
@@ -206,15 +199,11 @@ fn requestDeadlineExpired(request: stream_provider.ModelRequest) bool {
     return !std.Io.Clock.Timestamp.compare(now, .lt, deadline);
 }
 
-/// True for the credentials a Grok request may use: a Grok subscription, or a
-/// host that authorizes the request itself.
 pub fn acceptsCredential(lease: stream_provider.CredentialLease) bool {
     const source = lease.credentialSource() orelse return false;
     return source == .grok_subscription or source == .host_managed;
 }
 
-/// The Responses endpoint, or a loopback test endpoint from the environment.
-/// Borrowed; static or environment-owned.
 pub fn responsesEndpoint() error{InvalidE2EXaiGrokEndpoint}![]const u8 {
     const override = io_mod.getenv(e2e_endpoint_env) orelse return endpoint;
     if (!gateway_client.isLoopbackHttpUrl(override)) return error.InvalidE2EXaiGrokEndpoint;
@@ -224,17 +213,13 @@ pub fn responsesEndpoint() error{InvalidE2EXaiGrokEndpoint}![]const u8 {
 pub const max_extra_headers = 8;
 
 pub const HeaderOptions = struct {
-    /// Sends the subscription proxy's token-auth headers.
     subscription: bool,
     client_version: ?[]const u8 = null,
-    /// Omitted when the host adds the account along with its credentials.
     account_id: ?[]const u8 = null,
     model: []const u8,
     session_id: ?[]const u8 = null,
 };
 
-/// Writes the Grok headers other than authorization and content type into
-/// `buf` and returns the used prefix. Values are borrowed from `options`.
 pub fn extraHeaders(buf: *[max_extra_headers]std.http.Header, options: HeaderOptions) []std.http.Header {
     var count: usize = 0;
     buf[count] = .{ .name = "accept", .value = "text/event-stream" };
@@ -345,8 +330,6 @@ pub fn streamPrepared(
     var response = http_request.receiveHead(&.{}) catch |err| return watch.failure(err);
     if (watch.commitHead()) |err| return err;
     if (response.head.status != .ok) {
-        // Read before the body, whose reads reuse the buffer the head's
-        // header bytes live in.
         const retry_after = gateway_client.retryAfterSeconds(response.head);
         var transfer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer);
@@ -363,8 +346,6 @@ pub fn streamPrepared(
             .failed = .{
                 .kind = kind,
                 .http_status = response.head.status,
-                // The body can quote the token this request sent, and the detail
-                // reaches the transcript and the trace.
                 .detail = try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()),
                 .retry_after_seconds = retry_after,
                 .ownership = .owned,
@@ -381,8 +362,6 @@ pub fn streamPrepared(
     return result;
 }
 
-/// Parses one successful Grok event stream into a completion with its
-/// subscription usage. The result owns the completion.
 pub fn completeFromStream(
     alloc: Allocator,
     request: stream_provider.ModelRequest,
@@ -655,7 +634,6 @@ test "xAI Grok SSE maps text reasoning tools and usage" {
         content: std.ArrayList(u8) = .empty,
         reasoning: std.ArrayList(u8) = .empty,
         saw_read_file: bool = false,
-        /// A chunk that could not be kept; the test reports it.
         append_error: ?std.mem.Allocator.Error = null,
 
         fn contentChunk(raw: *anyopaque, chunk: []const u8) void {
@@ -922,7 +900,6 @@ test "xAI Grok agent stream closes a silent body as stalled so recovery restarts
     var callback_context: u8 = 0;
     var request = testModelRequest("grok-test-token", .grok_subscription, "acct_grok_test", &delivery, &evidence, &cancelled, &callback_context);
     request.content_capture_limit = 1024;
-    // An agent stream has no caller deadline.
     request.deadline = null;
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     const result = agent_stream_provider.stream(std.testing.allocator, request);
@@ -968,8 +945,6 @@ test "xAI Grok error-body reader accepts the exact bound and replaces one beyond
         if (fixture.failure) |err| return err;
         try std.testing.expectEqual(stream_provider.FailureKind.rate_limited, result.failed.kind);
         if (mode == .error_body_exact) {
-            // The reader keeps a body at the bound; masking the request's
-            // token then replaces one that large with its own fixed message.
             try std.testing.expectEqualStrings(
                 "Provider error details exceeded the local limit",
                 result.failed.detail.?,

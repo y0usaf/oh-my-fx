@@ -1,8 +1,3 @@
-//! The flags that shape an agent run, one set for every command that runs the
-//! agent: `fx ask`, `fx pr`, `fx issue`, and `fx acp`. Each command documents
-//! them in `src/builtins/commands.zig` and parses them here, so a flag means
-//! the same thing everywhere.
-
 const std = @import("std");
 const config_runtime = @import("../config/config_runtime.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -28,8 +23,6 @@ pub const Flag = enum {
     no_provider_strict,
 };
 
-/// The shared flag a command's own flag id names, or null for a flag only
-/// that command has. Command flag enums use the same field names.
 pub fn fromId(id: anytype) ?Flag {
     return std.meta.stringToEnum(Flag, @tagName(id));
 }
@@ -37,12 +30,10 @@ pub fn fromId(id: anytype) ?Flag {
 pub const Overrides = struct {
     permission: ?types.PermissionMode = null,
     provider: ?model_provider.ProviderId = null,
-    /// Owned.
     model: ?[]u8 = null,
     effort: ?types.ReasoningEffort = null,
     fast: ?bool = null,
     ultrafast: ?bool = null,
-    /// Owned, as are its slugs.
     provider_order: ?[][]const u8 = null,
     provider_strict: ?bool = null,
 
@@ -52,9 +43,6 @@ pub const Overrides = struct {
         self.* = .{};
     }
 
-    /// Applies one flag; a later flag replaces an earlier one. `value` is the
-    /// flag's argument, or empty for a switch. Fails with
-    /// `InvalidAgentRunValue` for a value the flag can't take.
     pub fn apply(self: *Overrides, alloc: Allocator, flag: Flag, value: []const u8) !void {
         switch (flag) {
             .permission_mode => self.permission = types.PermissionMode.parse(value) orelse return error.InvalidAgentRunValue,
@@ -70,8 +58,6 @@ pub const Overrides = struct {
                 self.model = owned;
             },
             .effort => self.effort = types.ReasoningEffort.parse(value) orelse return error.InvalidAgentRunValue,
-            // Fast and Ultra are separate service tiers, so asking for one
-            // turns the other off.
             .fast => {
                 self.fast = true;
                 self.ultrafast = false;
@@ -125,7 +111,6 @@ test "agent-run flags keep the last value and keep Fast and Ultra apart" {
     for ([_]struct { flag: Flag, value: []const u8 }{
         .{ .flag = .permission_mode, .value = "sometimes" },
         .{ .flag = .model, .value = "  " },
-        // Effort names come from the model's catalog, so only a malformed one fails.
         .{ .flag = .effort, .value = "high effort" },
         .{ .flag = .provider_order, .value = "" },
     }) |case| try std.testing.expectError(error.InvalidAgentRunValue, overrides.apply(alloc, case.flag, case.value));

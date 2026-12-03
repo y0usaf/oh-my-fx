@@ -6,16 +6,12 @@ pub const FrameDocumentAppendClear = union(enum) {
 };
 
 pub const FrameDocumentAppend = struct {
-    /// Terminal-wire bytes; every LF must be preceded by CR.
     bytes: []const u8 = &.{},
     start_row: u16 = 1,
     start_col: u16 = 1,
-    /// Source continuation after an occupied right margin, not a row replay.
     start_pending_wrap: bool = false,
     clear: FrameDocumentAppendClear = .remainder,
     reset_replay: bool = false,
-    /// Rows at the start of a reset replay that the rest of it scrolls off
-    /// the screen (`DocumentSkip`).
     skip: ?DocumentSkip = null,
 
     pub fn isEmpty(self: FrameDocumentAppend) bool {
@@ -45,14 +41,6 @@ pub const FrameDocumentAppend = struct {
     }
 };
 
-/// The first `rows` row advances of a reset replay document, `bytes[0..len]`,
-/// which start at column 1 with the default presentation, hold no OSC 8
-/// hyperlink, and end between sequences. The `rows_after` advances after them
-/// scroll every row they leave on a screen that is no taller than
-/// `rows_after` off it, so a grid with no scrollback that feeds the whole
-/// document at `cols` may make their row advances without writing them and
-/// then feed `resume_bytes`, the presentation state after them: its cells,
-/// cursor, and scroll count come out the same.
 pub const DocumentSkip = struct {
     len: usize,
     rows: u16,

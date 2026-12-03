@@ -1,34 +1,3 @@
-//! One server as the client sees it: era detection, the tool catalog,
-//! and tool calls, over Streamable HTTP (`io/http.zig`) or a process on
-//! stdio (`io/process.zig`). Every request goes through the request table.
-//!
-//! On stdio each request is one line: the request table ends it,
-//! a process exit loses what is in flight, a cancel is notifications/cancelled,
-//! each new process detects again, and the host starts the process
-//! with `connect`. A 2026 call's rounds run as on HTTP.
-//!
-//! On a 2026 server every logical request is a `core/http_modern.zig`
-//! exchange: a broken stream is re-issued with a new id, and a cancel closes
-//! the stream, and a call that comes back `input_required` runs as a
-//! `core/mrtr.zig` chain of rounds. On a 2025 server the requests run in the session of
-//! `core/http_legacy.zig`: they carry its `Mcp-Session-Id`, a 404 starts a new
-//! session, a broken stream is resumed with GET and Last-Event-ID, and a
-//! cancel is a notifications/cancelled POST.
-//!
-//! Every request passes `auth/client.zig`: it carries the token, a
-//! request rejected with 401 goes out again once with a newer one, and the
-//! host signs in with `signIn` and `finishSignIn` when a refresh can't help.
-//!
-//! With `listen_tools`, a 2026 server's tool list changes come on a
-//! `subscriptions/listen` stream, run by `core/subscription.zig`.
-//!
-//! A 2025 server's elicitations run in `core/elicitation.zig`: the host
-//! hears `elicit` and answers with `answerElicitation`. A 2026 call's come in
-//! its rounds; both are read and checked by `protocol/elicitation.zig`.
-//!
-//! The host drives it with `connect` (or `detect` over HTTP), `needTools`,
-//! `call`, `cancel`, `next` or `poll`, and `close`; `engine.zig` does.
-
 const std = @import("std");
 const era = @import("core/era.zig");
 const catalog = @import("core/catalog.zig");
@@ -52,15 +21,9 @@ const auth_core = @import("core/auth.zig");
 const subscription = @import("core/subscription.zig");
 const subscriptions = @import("protocol/subscriptions.zig");
 
-/// Bytes of a line an excerpt keeps, before "...".
 const excerpt_max = 80;
-/// Bytes of a progress note the host is shown, before "...".
 const note_max = 160;
 
-/// The start of `line`, at most `max` bytes, terminal-safe, in `buf`: valid
-/// UTF-8 that never ends in a cut sequence, control bytes and bytes that are no
-/// part of a sequence as '?', and "..." when cut. A server's line may hold
-/// bytes that are not UTF-8, and the excerpt goes into a JSON string.
 fn excerptOf(comptime max: usize, buf: *[max + 3]u8, line: []const u8) []const u8 {
     const n = process.maskedPrefix(buf[0..max], line).len;
     maskBytesOutsideSequences(buf[0..n]);
@@ -69,7 +32,6 @@ fn excerptOf(comptime max: usize, buf: *[max + 3]u8, line: []const u8) []const u
     return buf[0 .. n + 3];
 }
 
-/// Each byte of `text` that is not part of a valid UTF-8 sequence becomes '?'.
 fn maskBytesOutsideSequences(text: []u8) void {
     var at: usize = 0;
     while (at < text.len) {
@@ -85,8 +47,6 @@ fn maskBytesOutsideSequences(text: []u8) void {
 
 pub const Link = union(enum) {
     http: http.Options,
-    /// Its `config` is replaced: the process never backs off or gives up on
-    /// its own, since the engine does both for every server.
     stdio: process.Options,
 };
 
@@ -99,15 +59,10 @@ pub const Options = struct {
     session: http_legacy.Config = .{},
     mrtr: mrtr_core.Config = .{},
     auth: auth_client.Options = .{},
-    /// Listen for tool list changes once a 2026 server is ready, so the
-    /// catalog hears of them. fx turns it on.
     listen_tools: bool = false,
-    /// The host's reading of each listed tool (`tools.Store.judge`).
     judge: ?tools.Judge = null,
     subscription: subscription.Config = .{},
     timeouts: request.Timeouts = .{},
-    /// 2025: how long a new session's requests wait for its listening
-    /// GET to open, so what the server sends there isn't lost.
     listen_wait_ms: u32 = 1000,
     trace: ?*trace.Writer = null,
 };
@@ -116,112 +71,44 @@ pub const Handle = u32;
 
 pub const Failure = union(enum) {
     era: era.Failure,
-    /// A 2025 session ended and a new one couldn't be started.
     session,
-    /// A 2025 server didn't answer the initialized notification within the
-    /// request timeout, so nothing else could be sent.
     initialized_timed_out,
-    /// Detection needs a sign-in first; `detect` again after it.
     needs_auth,
-    /// Detection needed a refresh, and the authorization server gave no
-    /// usable answer: a 429, a 5xx, or none. The login stays, and the
-    /// server starts again after its backoff.
     auth_unavailable,
 };
 
-/// How a call ended: the exchange's outcomes, and a chain's.
 pub const CallOutcome = enum { result, failure, lost, http_failure, cancelled, rounds_exceeded, unsupported_input, malformed, needs_auth, auth_unavailable };
 
-/// Why a call ended lost: the ending that lost it, or the process going away.
 pub const LostWhy = enum {
-    /// The stream broke before the answer.
     stream_broken,
-    /// The stream ended without the answer.
     stream_ended,
-    /// The answer was over the message limit.
     too_large,
-    /// A resumed stream was refused.
     resume_refused,
-    /// The session expired while the call was resuming.
     session_expired,
-    /// The session changed, or was not ready, when the call was to resume.
     session_changed,
-    /// The stdio process went away.
     link_down,
 };
 
 pub const Event = union(enum) {
-    /// Detection finished; requests carry this version.
     ready: []const u8,
     failed: Failure,
-    /// A listing ended (or a need was served from the cache). Read the list
-    /// with `toolList`.
     tools: struct { ok: bool, fresh: bool, needs_auth: bool = false },
-    /// The tool list may have changed: `list_changed`, a call answer that
-    /// suggests so, a new process, or a fresh list's TTL ran out. A host
-    /// that keeps its own copy lists again before its next call (CAT-05).
     tools_stale,
-    /// A call ended. `answer` is set when the server answered, valid until the next `next`.
-    /// `oversized` says a lost call's answer was over the message limit: a
-    /// stdio line over `max_line`, or an HTTP answer over `max_message`.
-    /// `refused_bytes` is the length of what fx could not read, for a `malformed` call, and
-    /// `refused_body` says which it was: a 2xx HTTP body that is no JSON-RPC message, or, when
-    /// it is false, the last line with no readable id that the server wrote before the call's
-    /// grace ran out (see `request.Timeouts.refused_ms`). Both are 0 and false for any other call.
-    /// `lost_why` and `status` are null and 0 unless the outcome is `lost`: why it was lost, and the
-    /// HTTP status of the ending that lost it (0 when none).
     called: struct { handle: Handle, outcome: CallOutcome, maybe_ran: bool, timed_out: bool, answer: ?tools.Call, oversized: bool = false, refused_bytes: u32 = 0, refused_body: bool = false, lost_why: ?LostWhy = null, status: u16 = 0 },
-    /// A call's server reported progress that the request core accepted.
-    /// `message` is terminal-safe and cut to 160 bytes, valid until the
-    /// next `next`.
     progress: struct { handle: Handle, progress: f64, total: ?f64, message: ?[]const u8 },
-    /// A call needs the host's answers to its input requests: `respond` with
-    /// one value per request, in order, or `cancel`. The requests stay
-    /// valid until then.
     input: struct { handle: Handle, requests: []const mrtr.Request },
-    /// Requests need a sign-in: after a 401 a refresh can't fix, or a
-    /// 403 asking for more scopes (`step_up`). `refused` is the refresh the
-    /// token endpoint refused, when that ended the login. `rejected` is why
-    /// the server refused the token the request carried, with the words its
-    /// 401 named. They borrow the sign-in's buffers: the host copies them as it
-    /// reads the event, before it calls into the engine again.
     auth_required: struct { step_up: bool, refused: ?oauth.Refusal = null, rejected: ?auth_client.Rejected = null },
-    /// The host opens this URL in a browser, and passes the URL it comes back
-    /// to to `finishSignIn`.
     authorize: []const u8,
-    /// The tokens a sign-in brought are held, not saved: send a request with
-    /// them, and `saveCredential` once the server has answered it.
-    /// `discardLogin` forgets them when it refuses them.
     signed_in,
-    /// `message` is the authorization server's own, from a checked response
-    /// or from its token endpoint.
     sign_in_failed: struct { why: auth_client.Failure, message: ?[]const u8 },
-    /// A refresh is due (`refresh_via_host`): answer with `refresh`, or with
-    /// `useCredential` and a newer credential another process saved.
     refresh_due,
-    /// That refresh ended, or a sign-in or sign-out replaced it.
     refresh_ended,
-    /// The tool list subscription is acknowledged: the server will send these.
     listening: subscription.Filter,
-    /// It ended for good.
     listen_ended: subscription.End,
-    /// A 2025 server asks the user something: read `params` with
-    /// `elicitation.parse` and answer with `answerElicitation`. `params` stays
-    /// valid until the slot is used again. `required`: listed in a call's
-    /// -32042 error, so nothing is sent back, accept is the user's consent to
-    /// open the URL, and the host calls again when it completes. The answer
-    /// names `id`, so one to an elicitation that is gone is refused.
     elicit: struct { id: elicit_core.Id, params: []const u8, required: bool },
-    /// The host no longer holds `slot`: the server cancelled it, or the
-    /// session ended.
     elicit_withdrawn: u8,
-    /// The URL interaction of `slot` completed.
     elicitation_complete: u8,
-    /// Stdio: the process didn't start, or it ended; what was in flight on
-    /// it was lost.
     down,
-    /// The sign-in credential to keep changed; write it with
-    /// `saveCredential`.
     credential,
     timeout,
 };
@@ -235,60 +122,38 @@ const Logical = struct {
     used: bool = false,
     handle: Handle = 0,
     what: What = .list,
-    /// 2026 only.
     exchange: http_modern.Exchange = undefined,
-    /// The attempt in flight; on a 2025 session, the request's one id.
     id: ?request.Id = null,
     arena: std.heap.ArenaAllocator,
     name: []const u8 = "",
     arguments: ?[]const u8 = null,
     timed_out: bool = false,
-    /// The server's answer could not be read: an HTTP body fx refused, or the grace of a refused
-    /// line ran out. The call ends as `malformed` where it would end `cancelled` or `http_failure`.
     malformed: bool = false,
-    /// The length of what could not be read, for a `malformed` call, and whether it was a body
-    /// (see `Event.called`).
     refused_bytes: u32 = 0,
     refused_body: bool = false,
-    /// Why the call was lost, set where the call is decided to be lost.
     lost_why: ?LostWhy = null,
-    /// The HTTP status of the ending that lost the call; 0 when none.
     lost_status: u16 = 0,
-    /// A `tools/list` that an HTTP ending answered with no usable message, and the status it carried: why fx
-    /// refuses it (`httpListRefusal`). Null when the ending is no answer, or another flow reads it.
     list_why: ?tools.Refusal = null,
     list_status: u16 = 0,
-    /// A line fx could not read, that names no request, came while this request could be the only one it
-    /// was about: on its own stream, or when it was the one request in flight (`markOwnLine`).
     own_line: bool = false,
     instance: []const u8 = "",
-    /// 2025: the stream's last event id, sent back to resume it.
     last_event_id: ?[]const u8 = null,
-    /// 2026 calls: the chain of input_required rounds, the last round
-    /// (its slices in the arena), and the host's answers to it.
     chain: mrtr_core.Chain = .init(.{}),
     round: mrtr.Round = .{},
     answers: []const []const u8 = &.{},
-    /// The chain's trace instance; each round's exchange gets its own.
     chain_instance: []const u8 = "",
-    /// The gate gave up on it for want of a sign-in.
     needs_auth: bool = false,
-    /// The gate gave up on it: its login couldn't be renewed.
     unrenewed: bool = false,
-    /// A listen: its subscription and filter, its id once sent, and
-    /// whether it listens again after an abrupt end.
     sub: u8 = 0,
     filter: subscription.Filter = 0,
     listen_id: request.Id = 0,
     resend: bool = false,
 };
 
-/// A request kept until it ends, so the gate can send it again.
 const Kept = struct {
     key: u64,
     method: http.Method,
     body: ?[]const u8,
-    /// The request's headers and a spare last slot for `Authorization`.
     headers: []std.http.Header,
     arena: std.heap.ArenaAllocator,
 };
@@ -298,33 +163,21 @@ const Timer = struct {
     due_ms: i64,
 };
 
-/// What a 2025 elicitation came with, in `gpa`: the request's raw id,
-/// its raw elicitationId, and its params.
 const Held = struct { id: ?[]u8 = null, eid: ?[]u8 = null, params: []u8 = &.{} };
 
-/// Keys for requests nobody waits on an answer to: notifications, replies to
-/// server requests, the listening GET, and the DELETE. Request ids stay far
-/// below this.
 const aux_base: u64 = 1 << 62;
 
-/// 2025: a call can't go on until the URL elicitations it lists complete.
 const url_elicitation_required: i64 = -32042;
 
 pub const Server = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     options: Options,
-    /// Over HTTP.
     client: http.Client,
-    /// Over stdio.
     proc: process.Process,
     stdio: bool,
-    /// Stdio: the process the era was last detected for, and a start asked
-    /// for while the last process was still stopping.
     era_generation: stdio_conn.Generation = 0,
-    /// When the current start's time runs out.
     start_due_ms: i64 = 0,
-    /// The refresh whose deadline is armed.
     refresh_timed: u64 = 0,
     catalog_generation: stdio_conn.Generation = 0,
     start_pending: bool = false,
@@ -332,88 +185,51 @@ pub const Server = struct {
     table_slots: [64]request.Slot = undefined,
     detector: era.Detector,
     catalog: catalog.Catalog,
-    /// Its `check_headers` is set for each page from the session's era, and its `judge` from `Options.judge`.
     store: tools.Store = .{},
     logicals: [32]Logical = undefined,
     next_handle: Handle = 1,
     timers: std.ArrayList(Timer) = .empty,
-    /// Room for a session's end to withdraw every elicitation.
     events: [16 + 2 * elicit_core.max_pending]Event = undefined,
     event_count: usize = 0,
-    /// The answer an event points into, kept until the next `next`.
     held_answer: ?tools.Call = null,
-    /// Set while requests end lost because an answer was over the message
-    /// limit: a stdio process fx killed for an oversized line, or an HTTP
-    /// answer over `max_message`.
     losing_oversized: bool = false,
-    /// The message of an invalid reply's answer, kept as long as the line it
-    /// came from: until the process is read again.
     refused_reply: [512]u8 = undefined,
-    /// Why the line is unreadable, while `onRefusedLine` hands the answer it made of that line to a request. A list that
-    /// meets it was matched but not read, so it says so (`pageEvent`) and does not say the server answered with an error.
     refused_decode: ?wire.DecodeError = null,
-    /// The length of the last refused line that named no request. A call whose grace runs out
-    /// takes it into `Logical.refused_bytes`; it is the last such line the server wrote, not
-    /// necessarily the one that gave that call its grace.
     refused_bytes: u32 = 0,
-    /// An excerpt of the last stdout line that answered nothing, since the
-    /// server was last ready: what a failed start wrote instead.
     stray: [excerpt_max + 3]u8 = undefined,
     stray_len: u8 = 0,
-    /// The message of the last progress event, until the next `next`.
     note: [note_max + 3]u8 = undefined,
-    /// What the pages of the listing in progress left out, by reason. A listing that ends without publishing drops it.
     gathering_dropped: tools.Dropped = .{},
-    /// What the published list left out, by reason (`droppedTools`).
     dropped: tools.Dropped = .{},
-    /// The words of why the last page fx refused was refused, written when it was refused (`refuse`). They mean
-    /// something only while `catalog.refused` holds.
     list_refusal_buf: [tools.text_max]u8 = undefined,
     list_refusal_len: u8 = 0,
-    /// The HTTP status of a refusal that says the server is temporarily unavailable, 0 for any other (`refuse`).
     list_unavailable: u16 = 0,
 
-    // A 2025 session.
     legacy: ?http_legacy.Session = null,
     legacy_slots: [32]http_legacy.Request = undefined,
-    /// The session id in use, and the one an initialize answer brought.
     session_id: ?[]u8 = null,
     incoming_session: ?[]u8 = null,
-    /// initialize's answer carried a session id the client can't echo.
     bad_session: bool = false,
-    /// The agreed version, an index into `Config.legacy`.
     legacy_version: u8 = 0,
-    /// What the last discover or initialize result told the client to
-    /// tell the model about the server; in `gpa`.
     instructions: ?[]const u8 = null,
     listen_key: ?u64 = null,
     listen_last_event_id: ?[]u8 = null,
     delete_key: ?u64 = null,
     next_aux: u64 = aux_base,
-    /// The notifications/initialized POST in flight. Each request is its own
-    /// HTTP request, so until it ends the session's other sends wait, in
-    /// order: requests must not reach the server before it.
     initialized_key: ?u64 = null,
     held_sends: std.ArrayList(http_legacy.Effect) = .empty,
-    /// The session's first listening GET went out and hasn't opened,
-    /// been refused, or ended yet, so the session's requests wait for it.
     first_listen: bool = true,
     listen_pending: bool = false,
 
-    // OAuth.
     auth: auth_client.Auth = undefined,
     outbox: std.ArrayList(Kept) = .empty,
-    /// The failing page's request gave up for want of a sign-in.
     page_needs_auth: bool = false,
-    /// Each detection run is its own era and session trace instance.
     era_instance: []const u8 = "remote",
     era_run: u32 = 1,
     era_instance_buf: [24]u8 = undefined,
 
-    // Subscriptions.
     subs: subscription.Table = undefined,
 
-    // Elicitations of a 2025 session, by slot.
     elicit: elicit_core.Table = undefined,
     elicit_held: [elicit_core.max_pending]Held = @splat(.{}),
 
@@ -475,32 +291,22 @@ pub const Server = struct {
         return &r.store.current;
     }
 
-    /// How many tools of the list `toolList` returns fx left out, by reason; empty for a list that kept every tool and
-    /// for a server that listed none. A refused newer list leaves it as it was, like the list it describes.
     pub fn droppedTools(r: *const Server) tools.Dropped {
         return r.dropped;
     }
 
-    /// Whether the first tool list of the server's process is on its way: it is listing, and has no list to serve yet.
     pub fn listingFirstTools(r: *const Server) bool {
         return r.catalog.listing and r.catalog.cache == .none;
     }
 
-    /// Why fx refused the last list the server answered, in the words of `tools.Refusal` (with the HTTP status
-    /// number fx read, for an HTTP refusal); null when it did not. A list that is accepted, and a new process,
-    /// clear it. An older accepted list is still `toolList`. The words stay valid until the next page is refused:
-    /// copy them.
     pub fn listRefusal(r: *const Server) ?[]const u8 {
         return if (r.catalog.refused and r.list_refusal_len > 0) r.list_refusal_buf[0..r.list_refusal_len] else null;
     }
 
-    /// The HTTP status of the last refused list when it says the server is temporarily unavailable (429 or 503), 0
-    /// when the list was refused for another reason or not refused. `fx mcp show` says "unavailable" for it.
     pub fn listUnavailable(r: *const Server) u16 {
         return if (r.catalog.refused) r.list_unavailable else 0;
     }
 
-    /// Records why fx refuses a page, in the words of `tools.Refusal`: `status` goes into the HTTP refusals' words.
     fn refuse(r: *Server, why: tools.Refusal, status: u16) void {
         var words_buf: [tools.text_max]u8 = undefined;
         const words = why.text(status, &words_buf);
@@ -509,15 +315,11 @@ pub const Server = struct {
         r.list_unavailable = if (why == .http_unavailable) status else 0;
     }
 
-    /// Starts era detection. Over HTTP the endpoint is the "process".
     pub fn detect(r: *Server) Error!void {
         try r.stepEra(.process_started);
         try r.stepEra(.detect_requested);
     }
 
-    /// Starts the server: over HTTP, detection again from the start;
-    /// over stdio, the process, which detects once it runs. A start asked
-    /// for while the last process is still stopping runs when it is down.
     pub fn connect(r: *Server) Error!void {
         if (!r.stdio) {
             if (r.detector.state != .unknown) try r.reset();
@@ -537,18 +339,14 @@ pub const Server = struct {
         try r.started();
     }
 
-    /// How the server's last process ended, once it has.
     pub fn exitStatus(r: *Server) ?process.Exit {
         return if (r.stdio) r.proc.exitStatus() else null;
     }
 
-    /// An excerpt of the last stdout line that answered nothing since the
-    /// server was last ready.
     pub fn strayLine(r: *const Server) ?[]const u8 {
         return if (r.stray_len == 0) null else r.stray[0..r.stray_len];
     }
 
-    /// The server's last stderr lines, in `out`, while it runs over stdio.
     pub fn stderrTail(r: *Server, out: *[process.tail_max]u8) ?[]const u8 {
         if (!r.stdio) return null;
         const tail = r.proc.stderrTail(out);
@@ -559,25 +357,17 @@ pub const Server = struct {
         r.stray_len = @intCast(excerptOf(excerpt_max, &r.stray, line).len);
     }
 
-    /// Why the last start of the process failed, if it did. The engine shows
-    /// it in the server's status.
     pub fn spawnError(r: *const Server) ?anyerror {
         return if (r.stdio) r.proc.spawn_error else null;
     }
 
-    /// Why the last HTTP request never went out because its trusted roots
-    /// did not load, if it did not. The engine shows it in the server's status.
     pub fn rootsError(r: *Server) ?anyerror {
         return if (r.stdio) null else r.client.rootsError();
     }
 
-    /// Drops the link and everything on it: the process stops, or the
-    /// session ends with a DELETE nobody waits for and detection starts over.
-    /// The tool list stays until the next one; a sign-in stays too.
     pub fn reset(r: *Server) Error!void {
         r.start_pending = false;
         if (r.stdio) return r.proc.stop();
-        // The tool list listen ends; the next ready opens it again.
         try r.stepSubs(.{ .cancel = 0 });
         if (r.legacy != null) try r.stepLegacy(.close);
         for (&r.logicals) |*l| if (l.used) {
@@ -585,8 +375,6 @@ pub const Server = struct {
                 try r.stepRequest(.{ .transport_lost = id });
                 try r.closeKey(id, .forgotten);
             }
-            // A listing on the dropped link fails, as a stdio one does when its
-            // process ends, so the next link lists again.
             if (l.what == .list and r.catalog.pending != .none) try r.stepCatalog(.page_failed);
             l.used = false;
         };
@@ -594,7 +382,6 @@ pub const Server = struct {
         r.listen_key = null;
         r.timers.clearRetainingCapacity();
         r.held_sends.clearRetainingCapacity();
-        // An initialized notification still unanswered: its POST goes too.
         if (r.initialized_key) |key| try r.closeKey(key, .forgotten);
         r.initialized_key = null;
         r.listen_pending = false;
@@ -603,31 +390,25 @@ pub const Server = struct {
         r.newEraRun();
     }
 
-    /// The version requests carry, once detection is done.
     pub fn protocolVersion(r: *const Server) ?[]const u8 {
         if (!r.detector.ready()) return null;
         return era.versionName(r.detector.config, r.detector.version);
     }
 
-    /// A sign-out's revocation is still on its way.
     pub fn revoking(r: *const Server) bool {
         return !r.stdio and r.auth.revoking() != null;
     }
 
-    /// The auth client's `revoke_answer`; null for a stdio server.
     pub fn revocationAnswer(r: *const Server) ?u16 {
         if (r.stdio) return null;
         return r.auth.revocationAnswer();
     }
 
-    /// Writes the sign-in credential for the host to keep securely,
-    /// and pass back as `auth.saved`; false when there is none to keep.
     pub fn saveCredential(r: *const Server, w: *std.Io.Writer) std.Io.Writer.Error!bool {
         if (r.stdio) return false;
         return r.auth.save(w);
     }
 
-    /// Stdio: the process is still on its way down after `close` or `reset`.
     pub fn stopping(r: *const Server) bool {
         if (!r.stdio) return false;
         return switch (r.proc.conn.state) {
@@ -636,25 +417,20 @@ pub const Server = struct {
         };
     }
 
-    /// A subscription waits to listen again: demand for a stopped process.
     pub fn waiting(r: *const Server) bool {
         return r.subs.waiting();
     }
 
-    /// When the next timer is due, if any. The engine sleeps until then.
     pub fn dueMs(r: *const Server) ?i64 {
         var due: ?i64 = null;
         for (r.timers.items) |t| due = @min(due orelse t.due_ms, t.due_ms);
         return due;
     }
 
-    /// The host needs the tool list.
     pub fn needTools(r: *Server) Error!void {
         try r.stepCatalog(.need);
     }
 
-    /// Calls a tool from the current list. `arguments` is a JSON object, or
-    /// null for none. Both are copied.
     pub fn call(r: *Server, name: []const u8, arguments: ?[]const u8) Error!Handle {
         if (!r.detector.ready()) return error.NotReady;
         const l = try r.newLogical(.call, .call);
@@ -665,31 +441,23 @@ pub const Server = struct {
         return l.handle;
     }
 
-    /// Cancels a call: on 2026 its stream is closed, on 2025 a
-    /// notifications/cancelled goes out.
     pub fn cancel(r: *Server, handle: Handle) Error!void {
         const l = r.logicalByHandle(handle) orelse return;
-        // Between rounds no request is out: the chain ends here.
         if (l.chain.phase == .asking or l.chain.phase == .backoff) return r.stepChain(l, .cancel);
         if (l.id) |id| try r.stepRequest(.{ .cancel_requested = id });
         if (!r.stdio and r.legacy == null and l.used) try r.stepExchange(l, .cancel);
     }
 
-    /// Stops listening for tool list changes: the listen's stream closes.
     pub fn stopListening(r: *Server) Error!void {
         try r.stepSubs(.{ .cancel = 0 });
     }
 
-    /// Answers a call's input requests: one raw JSON value per request,
-    /// in the order of the `input` event, all at once. They go out
-    /// under the server's own keys.
     pub fn respond(r: *Server, handle: Handle, values: []const []const u8) Error!void {
         const l = r.logicalByHandle(handle) orelse return error.UnknownCall;
         if (l.chain.phase != .asking or values.len != l.round.count) return error.InvalidInputResponses;
-        // An elicitation's answer is checked before anything goes out.
         for (l.round.slice(), values) |q, v| if (q.kind == .elicitation) {
             var form: elicitation.Form = .{};
-            const read = elicitation.parse(q.params.?, &form) catch return error.InvalidInputResponses; // read with the round
+            const read = elicitation.parse(q.params.?, &form) catch return error.InvalidInputResponses;
             _ = elicitation.readAnswer(read.mode, &form, v) catch return error.InvalidInputResponses;
         };
         const a = l.arena.allocator();
@@ -699,14 +467,10 @@ pub const Server = struct {
         try r.stepChain(l, .provided);
     }
 
-    /// Answers the 2025 elicitation `id`: accept with content for a form,
-    /// accept for a URL, decline, or cancel. One that is gone is unknown, even
-    /// when its slot holds another. Content that fails the schema is refused,
-    /// and the host still holds the elicitation.
     pub fn answerElicitation(r: *Server, id: elicit_core.Id, answer: elicitation.Answer) Error!void {
         const s = r.elicit.find(id) orelse return error.UnknownElicitation;
         var form: elicitation.Form = .{};
-        _ = elicitation.parse(r.elicit_held[id.slot].params, &form) catch return error.InvalidAnswer; // read when asked
+        _ = elicitation.parse(r.elicit_held[id.slot].params, &form) catch return error.InvalidAnswer;
         const valid = if (elicitation.check(s.mode, &form, answer)) true else |err| switch (err) {
             error.InvalidAnswer => return error.InvalidAnswer,
             error.InvalidContent => false,
@@ -715,18 +479,12 @@ pub const Server = struct {
         if (!valid) return error.InvalidAnswer;
     }
 
-    /// Starts signing in. The host hears `authorize` with the URL to
-    /// open, which comes back to `redirect_uri`, a loopback or HTTPS URL; it
-    /// passes that URL to `finishSignIn`, and hears `signed_in` or
-    /// `sign_in_failed`. Then it retries what needed the sign-in.
     pub fn signIn(r: *Server, redirect_uri: []const u8) Error!void {
         if (r.stdio) return error.NotReady;
         try r.auth.signIn(redirect_uri);
         try r.runAuth(null);
     }
 
-    /// `callback_url` must stay valid until the sign-in ends: the code in it
-    /// is read when it is redeemed.
     pub fn finishSignIn(r: *Server, callback_url: []const u8) Error!void {
         if (r.stdio) return error.NotReady;
         try r.auth.finishSignIn(callback_url);
@@ -739,10 +497,6 @@ pub const Server = struct {
         try r.runAuth(null);
     }
 
-    /// Takes a credential `saveCredential` wrote, as a sign-in would: what
-    /// waits for one goes out with it (another host process signed in).
-    /// False when it can't be used, as `Auth.restore` says, and nothing
-    /// changes.
     pub fn useCredential(r: *Server, saved: []const u8) Error!bool {
         if (r.stdio) return error.NotReady;
         if (!try r.auth.restore(saved)) return false;
@@ -750,48 +504,36 @@ pub const Server = struct {
         return true;
     }
 
-    /// Sends the refresh `refresh_due` announced.
     pub fn refresh(r: *Server) Error!void {
         if (r.stdio) return error.NotReady;
         try r.auth.refreshNow();
         try r.runAuth(null);
     }
 
-    /// The tokens are forgotten; requests then go without one.
     pub fn signOut(r: *Server) Error!void {
         if (r.stdio) return error.NotReady;
         try r.auth.signOut();
         try r.runAuth(null);
     }
 
-    /// The tokens a sign-in brought are forgotten, with nothing revoked and
-    /// nothing saved: the server refused them.
     pub fn discardLogin(r: *Server) Error!void {
         if (r.stdio) return error.NotReady;
         try r.auth.discardLogin();
         try r.runAuth(null);
     }
 
-    /// The 401 the server gave to a request that carried the login's token, when it did and the
-    /// server has accepted nothing since. A refresh the 401 started that got no usable answer
-    /// ends the request as unrenewed, but the 401 stands. Borrows `r`: copy before the next call.
     pub fn loginRejection(r: *const Server) ?auth_client.Rejected {
         if (r.stdio) return null;
         return r.auth.rejection();
     }
 
-    /// Ends a 2025 session with a DELETE, waiting at most 2 s for
-    /// it. Nothing goes out afterwards.
     pub fn close(r: *Server) Error!void {
-        // Stdio: the process stops; `deinit` kills what is left.
         if (r.stdio) return r.proc.stop();
         var delete: ?u64 = null;
         if (r.legacy != null) {
             try r.stepLegacy(.close);
             delete = r.delete_key;
         }
-        // A sign-out's revocation still on its way is waited for too,
-        // within the same 2 s, or it would never leave a process that exits.
         var revoke = r.auth.revoking();
         const deadline = r.now() + 2000;
         while ((delete != null or revoke != null) and r.now() < deadline) switch (try r.client.next(@intCast(@max(0, deadline - r.now())))) {
@@ -806,7 +548,6 @@ pub const Server = struct {
         };
     }
 
-    /// The next thing that happened, waiting at most `timeout_ms`.
     pub fn next(r: *Server, timeout_ms: u32) Error!Event {
         r.held_answer = null;
         const deadline = r.now() + timeout_ms;
@@ -831,12 +572,6 @@ pub const Server = struct {
         }
     }
 
-    /// The next thing that happened, without waiting; null for nothing. The
-    /// engine reads each server when its bell rings, or a timer is due.
-    /// Due timers come before what waits, and one call reads at most `burst`
-    /// messages, then rings the bell for the rest: a server that sends
-    /// faster than they are handled can't hold back its timers or the
-    /// other servers.
     pub fn poll(r: *Server) Error!?Event {
         r.held_answer = null;
         var read: u32 = 0;
@@ -864,12 +599,8 @@ pub const Server = struct {
         }
     }
 
-    /// What `poll` reads at most per call: a queue's worth.
     const burst = 64;
 
-    /// An event already queued, without reading anything. The engine
-    /// takes what one read queued together, such as a process exit's lost
-    /// calls and its `down`.
     pub fn pending(r: *Server) ?Event {
         return r.take();
     }
@@ -904,13 +635,9 @@ pub const Server = struct {
         }
     }
 
-    // ---- stdio ----
-
     fn onProcess(r: *Server, incoming: process.Incoming) Error!void {
         switch (incoming) {
-            // On stdio a response names its request only by its id.
             .message => |m| try r.onMessage(if (m.message == .response) m.message.response.id orelse 0 else 0, 200, m.message),
-            // With no sink for stderr.
             .stderr => {},
             .dropped => |d| try r.onRefusedLine(d.err, d.line, null),
             .changed => |c| try r.onProcessChanged(c.state, c.lost, c.oversized),
@@ -918,11 +645,6 @@ pub const Server = struct {
         }
     }
 
-    /// A line that names no request is about every normal request in flight (`request.Table.refusedLine`), so it is
-    /// a list's own answer only when no other such request could have written it: it came on the list's own
-    /// stream, or the list is the one normal request in flight. A listen is not one of them: it is waited on for no
-    /// reply, and a modern server always has one open. Otherwise the list's answer is only late, and when the grace
-    /// runs out the list ends with no reason, as a lost page does (`tests/tla/mcp/Catalog.tla` `PageSharedGrace`).
     fn markOwnLine(r: *Server, stream: ?u64) void {
         const own = if (stream) |key| r.logicalFor(key) else if (r.table.normalInFlightCount() == 1) r.soleList() else null;
         if (own) |l| l.own_line = true;
@@ -933,18 +655,7 @@ pub const Server = struct {
         return null;
     }
 
-    /// A line `decode` refused that names a request in flight is that
-    /// request's answer, an invalid one: the request fails with what was
-    /// wrong and the start of the line. It names a request by the id read
-    /// before the line went wrong (`wire.responseId`), so a reply cut or
-    /// broken after its id ends at once. One that names a request not in
-    /// flight is ignored, as a late reply is, and so is one on an HTTP request's
-    /// stream that names another request (`stream` is that request's key). One that
-    /// names none gives a short deadline (`request.Timeouts.refused_ms`) to each normal
-    /// request in flight, or, on an HTTP request's stream, to that request alone
-    /// (`tests/tla/mcp/Request.tla` `RefusedNaming`, `RefusedLine`).
     fn onRefusedLine(r: *Server, err: wire.DecodeError, line: []const u8, stream: ?u64) Error!void {
-        // Empty for a process that has gone since.
         if (line.len == 0) return;
         const id = wire.responseId(line) orelse {
             r.keepStray(line);
@@ -953,8 +664,6 @@ pub const Server = struct {
             return r.stepRequest(.{ .refused_line = stream });
         };
         if (r.logicalFor(id) == null) return r.keepStray(line);
-        // An event on a request's stream answers that request only, as a valid reply does
-        // (`onMessage`): one that names another request is a stray. Stdio has no stream.
         if (stream) |key| if (id != key) return r.keepStray(line);
         const why = switch (err) {
             error.NotJsonRpc2 => "its jsonrpc isn't \"2.0\"",
@@ -975,8 +684,6 @@ pub const Server = struct {
 
     fn onProcessChanged(r: *Server, state: stdio_conn.State, lost: bool, oversized: bool) Error!void {
         if (lost) {
-            // What was in flight on the process is lost. The exit ends every
-            // listen, and its elicitations are over.
             r.losing_oversized = oversized;
             defer r.losing_oversized = false;
             for (r.table_slots) |slot| if (slot.used) try r.stepRequest(.{ .transport_lost = slot.id });
@@ -987,8 +694,6 @@ pub const Server = struct {
                 if (r.timers.items[i].kind == .probe) _ = r.timers.swapRemove(i) else i += 1;
             }
         }
-        // A start that failed or a process that ended on its own; a stop the
-        // host asked for ends as `stopped` instead.
         if (state == .backoff or state == .failed) r.emit(.down);
         if (r.start_pending and (state == .idle or state == .stopped)) {
             r.start_pending = false;
@@ -998,14 +703,11 @@ pub const Server = struct {
         try r.processUp();
     }
 
-    /// After a start: a spawn that worked runs at once, and one that failed
-    /// is in backoff at once, with no change for `next` to see either way.
     fn started(r: *Server) Error!void {
         if (r.proc.conn.state == .backoff or r.proc.conn.state == .failed) return r.emit(.down);
         try r.processUp();
     }
 
-    /// Each new process detects before anything else.
     fn processUp(r: *Server) Error!void {
         const generation = r.proc.conn.generation;
         if (r.proc.conn.state != .running or generation == r.era_generation) return;
@@ -1014,8 +716,6 @@ pub const Server = struct {
         try r.stepEra(.detect_requested);
     }
 
-    /// A stdio answer: what it answers is read, then the request table ends
-    /// the request, and `stdioDelivered` the logical one.
     fn onStdioAnswer(r: *Server, l: *Logical, id: request.Id, body: @FieldType(wire.Response, "body")) Error!void {
         switch (l.what) {
             .discover => {
@@ -1033,17 +733,12 @@ pub const Server = struct {
         try r.stepRequest(.{ .response_received = .{ .id = id, .response = if (body == .result) .result else .peer_error } });
     }
 
-    /// A complete result ends a listen gracefully. An error refuses it, and so
-    /// does a result whose `resultType` is invalid or input_required, which a
-    /// listen never is (WIRE-07).
     fn listenEnd(body: @FieldType(wire.Response, "body")) subscription.End {
         return if (body == .result and body.result.kind == .complete) .result else .refused;
     }
 
-    /// A stdio request ended in the request table: its logical request ends.
     fn stdioDelivered(r: *Server, id: request.Id, outcome: request.Outcome) Error!void {
         const l = r.logicalFor(id) orelse return;
-        // A stdio call that ends without its answer lost its process (`onProcessChanged`).
         if (outcome == .none or outcome == .lost or outcome == .ended) l.lost_why = .link_down;
         const answered = outcome == .result or outcome == .peer_error;
         if (r.legacyEra() and (l.what == .call or l.what == .list)) return r.legacyDelivered(id, switch (outcome) {
@@ -1053,12 +748,9 @@ pub const Server = struct {
         });
         l.id = null;
         switch (l.what) {
-            // Answers were read on arrival; the probe timer covers silence.
             .discover => {},
             .initialize => if (outcome == .timed_out) try r.stepEra(.initialize_timed_out),
             .list => if (!answered) try r.listFailed(l),
-            // The server's notifications/cancelled. A lost one waits
-            // for the process, and a listen never times out.
             .listen => if (outcome == .ended) try r.stepSubs(.{ .final = .{ .id = id, .end = .server_cancelled } }),
             .call => return r.roundEnded(l, switch (outcome) {
                 .result => .result,
@@ -1070,13 +762,11 @@ pub const Server = struct {
         l.used = false;
     }
 
-    /// A 2025 session over either transport.
     fn legacyEra(r: *const Server) bool {
         if (!r.stdio) return r.legacy != null;
         return r.detector.state == .legacy or r.detector.state == .initializing;
     }
 
-    /// Answers a server's request: a POST, or a line on stdio.
     fn reply(r: *Server, body: []const u8) Error!void {
         if (r.stdio) return r.proc.send(.response, body) catch {};
         try r.sendAux(.post, body, null);
@@ -1091,7 +781,7 @@ pub const Server = struct {
     }
 
     fn emit(r: *Server, event: Event) void {
-        if (r.event_count == r.events.len) return; // the host stopped reading; the newest are dropped
+        if (r.event_count == r.events.len) return;
         r.events[r.event_count] = event;
         r.event_count += 1;
     }
@@ -1123,7 +813,6 @@ pub const Server = struct {
         return null;
     }
 
-    /// Sends a list or call: as a 2026 exchange, or in the 2025 session.
     fn start(r: *Server, l: *Logical) Error!void {
         if (r.stdio) return if (l.what == .call and !r.legacyEra()) r.stepChain(l, .start) else r.sendAttempt(l);
         if (r.legacy == null) return if (l.what == .call) r.stepChain(l, .start) else r.stepExchange(l, .send);
@@ -1135,7 +824,6 @@ pub const Server = struct {
         try r.stepLegacy(.{ .send = l.id.? });
     }
 
-    /// A new id from the request table.
     fn newRequest(r: *Server, kind: request.Kind) Error!request.Id {
         var out: request.Output = .{};
         r.table.step(.{ .send = kind }, &out) catch return error.TooManyRequests;
@@ -1150,22 +838,17 @@ pub const Server = struct {
         return id;
     }
 
-    /// What is left of the start's time, at most `after_ms`. An initialize
-    /// that renews a ready 2025 session isn't a start.
     fn startLeft(r: *const Server, after_ms: u32) u32 {
         if (r.detector.ready()) return after_ms;
         return @intCast(std.math.clamp(r.start_due_ms - r.now(), 0, after_ms));
     }
 
-    /// 2025 questions the host holds and hasn't answered.
     fn questionsHeld(r: *const Server) usize {
         var n: usize = 0;
         for (r.elicit.slots) |slot| n += @intFromBool(slot.used);
         return n;
     }
 
-    /// A 2025 server asks outside the request it needs the answer for,
-    /// so while the host holds any question, no request's idle timer runs.
     fn idleWhileAsking(r: *Server, held_before: usize) Error!void {
         const held = r.questionsHeld();
         if ((held_before == 0) == (held == 0)) return;
@@ -1181,20 +864,15 @@ pub const Server = struct {
         for (out.effects()) |effect| switch (effect) {
             .post => try r.sendAttempt(l),
             .relist => {
-                // Refresh the list, then retry with the new schema's headers.
                 try r.stepCatalog(.invalidated);
                 try r.stepCatalog(.need);
             },
-            // After an answer, or as the cancellation.
             .close => if (l.id) |id| {
                 l.id = null;
                 try r.closeKey(id, if (l.exchange.phase == .cancelled) .forgotten else .answered);
             },
             .deliver => |d| {
-                // A call's round ended: its chain decides what comes next.
                 if (l.what == .call) return r.roundEnded(l, d.outcome);
-                // A listen's answer was taken where it arrived. A stream that
-                // broke is abrupt; a status without an answer refuses it.
                 if (l.what == .listen) {
                     l.used = false;
                     return r.stepSubs(switch (d.outcome) {
@@ -1203,16 +881,12 @@ pub const Server = struct {
                         else => return,
                     });
                 }
-                // An answer was routed where it arrived; here only an exchange
-                // that ended without one.
                 if (d.outcome != .result and d.outcome != .failure and l.what == .list) try r.listFailed(l);
                 l.used = false;
             },
         };
     }
 
-    /// Sends one attempt of `l` as a new request (a new id): a 2026 POST,
-    /// or a line on stdio in either era.
     fn sendAttempt(r: *Server, l: *Logical) Error!void {
         var version: era.Version = .none;
         if (l.what == .discover) {
@@ -1246,7 +920,6 @@ pub const Server = struct {
             .list, .call => try r.writeOperation(&body.writer, l, meta),
             .listen => try subscriptions.writeListen(&body.writer, id, meta, l.filter),
         }
-        // Not written: the process isn't running, so the request is lost.
         if (r.stdio) return r.proc.send(.request, body.written()) catch r.stepRequest(.{ .transport_lost = id });
         var headers: std.ArrayList(http_headers.Header) = .empty;
         const version_name = era.versionName(config, version) orelse config.legacy[0];
@@ -1255,7 +928,7 @@ pub const Server = struct {
             .list => "tools/list",
             .call => "tools/call",
             .listen => "subscriptions/listen",
-            .initialize => unreachable, // only in a 2025 session
+            .initialize => unreachable,
         }, if (l.what == .call) l.name else null, &.{}, &headers);
         if (l.what == .call) if (r.store.current.find(l.name)) |tool| try r.paramHeaders(a, tool.raw, l.arguments orelse "{}", &headers);
         r.send(id, .post, body.written(), headers.items) catch |err| switch (err) {
@@ -1264,7 +937,6 @@ pub const Server = struct {
         };
     }
 
-    /// The body of a tools/list or tools/call.
     fn writeOperation(r: *Server, out: *std.Io.Writer, l: *const Logical, meta: wire.Meta) Error!void {
         const id = l.id.?;
         switch (l.what) {
@@ -1274,8 +946,6 @@ pub const Server = struct {
         }
     }
 
-    /// The `Mcp-Param-*` headers from the tool's `x-mcp-header`
-    /// annotations. The store already dropped tools with invalid ones.
     fn paramHeaders(_: *Server, a: std.mem.Allocator, tool_raw: []const u8, arguments: []const u8, headers: *std.ArrayList(http_headers.Header)) Error!void {
         var found: [1]?[]const u8 = undefined;
         wire.objectFields(tool_raw, &.{"inputSchema"}, &found) catch return;
@@ -1290,26 +960,21 @@ pub const Server = struct {
     fn onMessage(r: *Server, key: u64, status: u16, message: wire.Message) Error!void {
         switch (message) {
             .notification => |n| {
-                // A server ends a listen with notifications/cancelled.
                 if (std.mem.eql(u8, n.method, "notifications/cancelled")) {
-                    // A 2025 server may cancel its own elicitation.
                     if (r.legacyEra()) if (r.heldSlot(n.params, "requestId", .id)) |slot| {
                         return r.stepElicit(.{ .server_cancelled = slot }, .{});
                     };
                     const id = subscriptions.cancelledId(n.params) orelse return;
                     return r.stepRequest(.{ .server_cancel_received = id });
                 }
-                // What names a listen is the subscription's.
                 if (subscriptions.subscriptionId(n.params)) |sid| return switch (subscriptions.notice(n.method, n.params)) {
                     .acknowledged => |f| r.stepSubs(.{ .acknowledged = .{ .id = sid, .filter = f } }),
                     .changed => |kind| r.stepSubs(.{ .notified = .{ .id = sid, .kind = kind } }),
                     .other => {},
                 };
-                // Only a 2025 session has completion notifications.
                 if (r.legacyEra() and std.mem.eql(u8, n.method, "notifications/elicitation/complete")) {
                     return r.stepElicit(.{ .completed = r.heldSlot(n.params, "elicitationId", .eid) }, .{});
                 }
-                // One without a subscriptionId still refreshes the list.
                 if (std.mem.eql(u8, n.method, "notifications/tools/list_changed")) return r.stepCatalog(.invalidated);
                 if (std.mem.eql(u8, n.method, "notifications/progress")) {
                     var found: [4]?[]const u8 = undefined;
@@ -1318,7 +983,6 @@ pub const Server = struct {
                     const value = std.fmt.parseFloat(f64, found[1] orelse return) catch return;
                     const before = r.table.progressCount(token);
                     try r.stepRequest(.{ .progress_received = .{ .token = token, .value = value } });
-                    // Accepted progress on a call reaches the host.
                     if (r.table.progressCount(token) == before) return;
                     const l = r.logicalFor(token) orelse return;
                     if (l.what != .call) return;
@@ -1334,15 +998,9 @@ pub const Server = struct {
                     return;
                 }
             },
-            // A 2026 server sends no requests; they are dropped. A 2025
-            // one gets an answer.
             .request => |q| if (r.legacyEra()) try r.answerServerRequest(q),
             .response => |resp| {
-                // A JSON-RPC answer in a POST's body answers that POST,
-                // even an error without an id.
                 if (resp.id) |id| if (id != key) return;
-                // On stdio an error without an id during the probe
-                // means a legacy server.
                 if (r.stdio and resp.id == null) return if (resp.body == .failure and r.detector.pending == .discover) r.stepEra(.legacy_answer);
                 const l = r.logicalFor(key) orelse return;
                 if (r.stdio) return r.onStdioAnswer(l, key, resp.body);
@@ -1362,7 +1020,6 @@ pub const Server = struct {
                     },
                     .call => blk: {
                         const c = try r.callAnswer(resp.body) orelse break :blk .mismatch;
-                        // input_required is a result; the chain reads it.
                         break :blk switch (c) {
                             .result, .input_required => .result,
                             .failure, .invalid => .failure,
@@ -1374,13 +1031,11 @@ pub const Server = struct {
                     },
                     .initialize => unreachable,
                 };
-                // The answer's `close` lets go of the id and the stream.
                 try r.stepExchange(l, .{ .answer = answer });
             },
         }
     }
 
-    /// Reads a tools/call answer: null for a -32020 header mismatch.
     fn callAnswer(r: *Server, body: @FieldType(wire.Response, "body")) Error!?tools.Call {
         const c = tools.classifyCall(body);
         r.held_answer = c;
@@ -1392,8 +1047,6 @@ pub const Server = struct {
         return c;
     }
 
-    /// A request ended: the gate hears first, then the machines that
-    /// wait on it.
     fn onEnded(r: *Server, key: u64, status: u16, how: http.Ending, challenge: ?[]const u8, bytes: u32) Error!void {
         if (r.kept(key) != null) {
             if (how == .rejected) {
@@ -1402,13 +1055,10 @@ pub const Server = struct {
                 try r.runAuth(null);
             } else {
                 r.unkeep(key);
-                // A broken stream says nothing about the token; any reply
-                // means it got past the server's check.
                 _ = try r.auth.ended(key, if (how == .broken) .forgotten else .answered);
                 try r.runAuth(null);
             }
         }
-        // An answer fx could not read ends the call like any other HTTP failure, but as malformed.
         if (how == .unreadable) if (r.logicalFor(key)) |l| {
             l.malformed = true;
             l.refused_bytes = bytes;
@@ -1421,11 +1071,6 @@ pub const Server = struct {
         try r.onEndedDomain(key, status, if (how == .rejected or how == .unreadable) .http_failure else how);
     }
 
-    /// Whether the end of an HTTP request for a `tools/list` is an answer that refuses the list. The server
-    /// answered, so this is no lost page, unless another flow reads the ending: a sign-in (401, and 403 with a
-    /// challenge), a 2025 session's end (404), or nothing that came back at all (no status, a broken stream, an
-    /// answer over the limit). Any other status, a 2xx body that is no message and a 2xx answer that is no JSON
-    /// are refusals.
     fn httpListRefusal(how: http.Ending, status: u16, in_session: bool) ?tools.Refusal {
         return switch (how) {
             .rejected => null,
@@ -1435,8 +1080,6 @@ pub const Server = struct {
         };
     }
 
-    /// A `tools/list` ended with no usable answer: refused when an HTTP ending carried an answer that no other
-    /// flow reads, failed when it did not.
     fn listFailed(r: *Server, l: *const Logical) Error!void {
         r.page_needs_auth = l.needs_auth;
         if (l.list_why) |why| if (!l.needs_auth and !l.unrenewed) {
@@ -1459,8 +1102,6 @@ pub const Server = struct {
         try r.endAttempt(l, key, how, status);
     }
 
-    /// A 2026 attempt ended without an answer: the table forgets it, and the
-    /// exchange decides.
     fn endAttempt(r: *Server, l: *Logical, id: request.Id, how: http.Ending, status: u16) Error!void {
         l.id = null;
         try r.stepRequest(.{ .transport_lost = id });
@@ -1468,7 +1109,6 @@ pub const Server = struct {
             if (l.what == .discover) try r.stepEra(era.classifyDiscoverHttp(r.detector.config, status, null));
             return r.stepExchange(l, .http_failure);
         }
-        // Another attempt would bring the same answer again (HTTP-14).
         if (how == .too_large) {
             r.losing_oversized = true;
             defer r.losing_oversized = false;
@@ -1489,8 +1129,6 @@ pub const Server = struct {
                     return .page_refused;
                 }
                 if (f.code == wire.code.invalid_params and r.catalog.pending == .next) {
-                    // The first invalid cursor only restarts the listing, which refuses nothing, so the words stay
-                    // those of the last refusal. A second one, after the restart, refuses the list.
                     if (r.catalog.restarts != 0) r.refuse(.error_reply, 0);
                     return .invalid_cursor;
                 }
@@ -1506,11 +1144,8 @@ pub const Server = struct {
                     r.refuse(tools.refusalOf(err), 0);
                     return .page_refused;
                 };
-                // `x-mcp-header` is a 2026 annotation: a 2025 server's tools
-                // keep theirs unchecked, as nothing projects them.
                 r.store.check_headers = !r.legacyEra();
                 const added = r.store.addPage(r.gpa, page) catch |err| switch (err) {
-                    // Running out of memory says nothing about what the server sent.
                     error.OutOfMemory => return .page_failed,
                     else => |decode| {
                         r.refuse(tools.refusalOf(decode), 0);
@@ -1523,10 +1158,6 @@ pub const Server = struct {
         }
     }
 
-    // ---- input_required rounds ----
-
-    /// The fields a call's next request adds: answers when the chain sends
-    /// them, and the last round's requestState when it echoes one.
     fn retryOf(l: *const Logical) mrtr.Retry {
         const answering = l.chain.responded > 0;
         return .{
@@ -1536,8 +1167,6 @@ pub const Server = struct {
         };
     }
 
-    /// A round's exchange ended: an input_required answer is read into the
-    /// call's own memory and given to the chain; anything else ends it.
     fn roundEnded(r: *Server, l: *Logical, outcome: http_modern.Outcome) Error!void {
         const answer: mrtr_core.Answer = switch (outcome) {
             .result => if (r.held_answer) |a| switch (a) {
@@ -1555,7 +1184,6 @@ pub const Server = struct {
     fn readRound(r: *Server, l: *Logical, raw: []const u8) Error!mrtr_core.Answer {
         const bytes = try l.arena.allocator().dupe(u8, raw);
         mrtr.parse(bytes, &l.round) catch return .malformed;
-        // An elicitation the client declared but can't show.
         for (l.round.slice()) |q| if (q.kind == .elicitation and mrtr.supported(r.options.client.capabilities, q)) {
             var form: elicitation.Form = .{};
             _ = elicitation.parse(q.params orelse return .malformed, &form) catch return .malformed;
@@ -1573,8 +1201,6 @@ pub const Server = struct {
         if (r.tracer()) |t| try mrtr_core.writeTrace(t, l.chain_instance, &l.chain, &out);
         for (out.effects()) |effect| switch (effect) {
             .send => |s| {
-                // Each round is a new request with a new id, and its own
-                // exchange, traced under its own instance.
                 l.exchange = .init(r.options.exchange, .call);
                 l.id = null;
                 if (s.round > 1) l.instance = try l.arena.allocator().print("x{d}.{d}", .{ l.handle, s.round });
@@ -1590,8 +1216,6 @@ pub const Server = struct {
                             .none => .failure,
                             inline else => |tag| @field(CallOutcome, @tagName(tag)),
                         },
-                        // Only a lost stream leaves the call maybe run, and a server that
-                        // answered something fx could not read.
                         .maybe_ran = o == .lost or l.malformed,
                         .timed_out = l.timed_out,
                         .answer = if (o == .result or o == .failure) r.held_answer else null,
@@ -1607,9 +1231,6 @@ pub const Server = struct {
         };
     }
 
-    // ---- 2025 sessions ----
-
-    /// The era core asked for initialize: over HTTP that starts a session.
     fn startSession(r: *Server) Error!void {
         if (r.legacy == null) r.legacy = .init(&r.legacy_slots, r.options.session);
         try r.stepLegacy(.start);
@@ -1632,7 +1253,6 @@ pub const Server = struct {
         }
         switch (effect) {
             .post_initialize => {
-                // A new session; the old one's elicitations are over.
                 try r.endElicitations();
                 r.first_listen = true;
                 r.listen_pending = false;
@@ -1644,18 +1264,14 @@ pub const Server = struct {
                 try era.writeInitialized(&body.writer);
                 const key = r.auxKey();
                 r.initialized_key = key;
-                // Everything after it waits for its answer, so it gets the
-                // request timeout too.
                 try r.timers.append(r.gpa, .{ .kind = .{ .initialized = key }, .due_ms = r.now() + r.options.timeouts.idle_ms });
                 try r.sendLegacy(key, .post, body.written(), null);
             },
             .post => |id| {
-                // A held post for a request that was cancelled meanwhile.
                 const req = r.legacy.?.find(id) orelse return;
                 if (req.state == .posted) try r.postLegacy(id);
             },
             .post_cancel => |id| {
-                // The request id, as the cancellation names it.
                 var body: std.Io.Writer.Allocating = .init(r.gpa);
                 defer body.deinit();
                 var w: wire.Writer = try .notification(&body.writer, "notifications/cancelled", .{});
@@ -1671,7 +1287,6 @@ pub const Server = struct {
             },
             .arm_resume => |a| try r.timers.append(r.gpa, .{ .kind = .{ .resume_stream = a.id }, .due_ms = r.now() + a.after_ms }),
             .open_listen => {
-                // Held sends run later: the session may have closed meanwhile.
                 if (r.legacy.?.listen != .open or r.legacy.?.phase != .ready) return;
                 const key = r.auxKey();
                 r.listen_key = key;
@@ -1694,9 +1309,6 @@ pub const Server = struct {
                 try r.sendLegacy(key, .delete, null, null);
             },
             .deliver => |d| {
-                // Nothing reads its stream now, so one still open is closed,
-                // after an answer too. A disconnect cancels nothing in
-                // 2025; notifications/cancelled did.
                 if (d.outcome == .result) try r.closeKey(d.id, .answered) else {
                     try r.stepRequest(.{ .transport_lost = d.id });
                     try r.closeKey(d.id, .forgotten);
@@ -1706,15 +1318,12 @@ pub const Server = struct {
         }
     }
 
-    /// The first listening GET opened, was refused, or ended, or the
-    /// wait for it is over: the session's held requests go out.
     fn listenSettled(r: *Server) Error!void {
         if (!r.listen_pending) return;
         r.listen_pending = false;
         try r.releaseHeldSends();
     }
 
-    /// The initialized POST ended: the sends held for it go out, in order.
     fn releaseHeldSends(r: *Server) Error!void {
         r.initialized_key = null;
         var held = r.held_sends;
@@ -1723,7 +1332,6 @@ pub const Server = struct {
         for (held.items) |effect| try r.legacyEffect(effect);
     }
 
-    /// POSTs initialize, without a session id, as a new request.
     fn sendInitialize(r: *Server) Error!void {
         const l = try r.newLogical(.initialize, .idempotent);
         const id = try r.newRequest(.initialize);
@@ -1741,7 +1349,6 @@ pub const Server = struct {
         try r.send(id, .post, body.written(), headers.items);
     }
 
-    /// POSTs a list or call in the current session.
     fn postLegacy(r: *Server, id: request.Id) Error!void {
         const l = r.logicalFor(id) orelse return;
         l.last_event_id = null;
@@ -1751,8 +1358,6 @@ pub const Server = struct {
         try r.sendLegacy(id, .post, body.written(), null);
     }
 
-    /// Sends with the session's headers: the agreed version, the session id,
-    /// and Last-Event-ID to resume.
     fn sendLegacy(r: *Server, key: u64, method: http.Method, body: ?[]const u8, last_event_id: ?[]const u8) Error!void {
         var arena: std.heap.ArenaAllocator = .init(r.gpa);
         defer arena.deinit();
@@ -1760,9 +1365,7 @@ pub const Server = struct {
         const version = r.detector.config.legacy[r.legacy_version];
         try http_headers.sessionHeaders(arena.allocator(), method == .get, version, r.session_id, last_event_id, &headers);
         r.send(key, method, body, headers.items) catch |err| switch (err) {
-            // Nothing could go out: the same as a stream that broke at once.
             error.TooManyInFlight, error.ConcurrencyUnavailable => if (key < aux_base) {
-                // Nothing went out, so a call this ends lost is reported as a broken stream.
                 if (r.logicalFor(key)) |l| {
                     l.lost_why = .stream_broken;
                     l.lost_status = 0;
@@ -1777,9 +1380,6 @@ pub const Server = struct {
         try r.sendLegacy(r.auxKey(), method, body, last_event_id);
     }
 
-    /// A 2025 server's ping gets an empty result, and an elicitation goes
-    /// to the elicitation table; other requests get -32601, since the
-    /// client declares no capabilities that take them.
     fn answerServerRequest(r: *Server, q: wire.ServerRequest) Error!void {
         if (std.mem.eql(u8, q.method, "elicitation/create")) return r.askElicitation(.request, q.id, q.params orelse "{}");
         var body: std.Io.Writer.Allocating = .init(r.gpa);
@@ -1794,7 +1394,6 @@ pub const Server = struct {
     fn onSession(r: *Server, key: u64, id: []const u8) Error!void {
         const l = r.logicalFor(key) orelse return;
         if (l.what != .initialize) return;
-        // An id the client couldn't echo safely fails the initialize.
         if (!http_headers.validSessionId(id)) {
             r.bad_session = true;
             return;
@@ -1805,7 +1404,6 @@ pub const Server = struct {
 
     fn onEventId(r: *Server, key: u64, event_id: ?[]const u8, retry_ms: ?u32) Error!void {
         if (r.legacy == null) return;
-        // Only ids that are safe to send back make a stream resumable.
         const id = if (event_id) |e| if (http_headers.validEventId(e)) e else null else null;
         if (key == r.listen_key) {
             if (id) |e| {
@@ -1820,7 +1418,6 @@ pub const Server = struct {
         if (id != null or retry_ms != null) try r.stepLegacy(.{ .event_seen = .{ .id = key, .has_id = id != null, .retry_ms = retry_ms } });
     }
 
-    /// A result replaces the instructions, with none when it has none.
     fn keepInstructions(r: *Server, body: @FieldType(wire.Response, "body")) Error!void {
         if (body != .result) return;
         var found: [1]?[]const u8 = .{null};
@@ -1829,7 +1426,6 @@ pub const Server = struct {
         r.instructions = null;
         const raw = found[0] orelse return;
         const text = (try wire.decodeString(r.gpa, raw)) orelse return;
-        // Without escapes it is the result's own bytes, which don't last.
         r.instructions = if (wire.plainString(raw) != null) try r.gpa.dupe(u8, text) else text;
     }
 
@@ -1848,7 +1444,6 @@ pub const Server = struct {
             if (r.listen_last_event_id) |v| r.gpa.free(v);
             r.listen_last_event_id = null;
             try r.stepLegacy(.{ .initialize_answered = .{ .session = r.session_id != null } });
-            // A new session may hold different tools.
             if (!first) try r.stepCatalog(.{ .process_started = .legacy });
         } else {
             try r.stepLegacy(.initialize_failed);
@@ -1858,33 +1453,23 @@ pub const Server = struct {
     }
 
     fn onInitializeEnded(r: *Server, l: *Logical, key: u64) Error!void {
-        // An answer would have freed it: initialize ended without one.
         l.used = false;
         try r.stepRequest(.{ .transport_lost = key });
         try r.initializeFailed(l, .{ .initialize_error = false });
     }
 
-    /// A 2025 initialize timed out. It can't be cancelled, so nothing else
-    /// ends it: its stream is closed, and the session fails as if the stream
-    /// had ended.
     fn onInitializeTimedOut(r: *Server, l: *Logical, id: request.Id) Error!void {
         l.used = false;
         try r.closeKey(id, .forgotten);
         try r.initializeFailed(l, .initialize_timed_out);
     }
 
-    /// A 2025 initialized notification went unanswered for the request
-    /// timeout. Every later send waits for it, so the session can't go on:
-    /// it fails with the reason. Nothing reads its answer now, so its POST
-    /// is closed here; the teardown doesn't know of it.
     fn onInitializedTimedOut(r: *Server) Error!void {
         if (r.initialized_key) |key| try r.closeKey(key, .forgotten);
         r.initialized_key = null;
         r.emit(.{ .failed = .initialized_timed_out });
     }
 
-    /// The session's initialize ended without an answer: a first one fails
-    /// detection with `event`, a later one fails the session.
     fn initializeFailed(r: *Server, l: *const Logical, event: era.Event) Error!void {
         const first = r.detector.state == .initializing;
         try r.stepLegacy(.initialize_failed);
@@ -1895,9 +1480,6 @@ pub const Server = struct {
         const s = &r.legacy.?;
         const req = s.find(key) orelse return;
         if (req.state != .posted and req.state != .resuming) return;
-        // A 404 is the session's end even with a JSON-RPC error in its body,
-        // as the TypeScript SDK sends; a failed resume answers nothing. The
-        // end of the request decides (in a 2025 session).
         if (status == 404 or (req.state == .resuming and status >= 300)) return;
         try r.stepRequest(.{ .response_received = .{ .id = key, .response = if (body == .result) .result else .peer_error } });
         switch (l.what) {
@@ -1913,19 +1495,14 @@ pub const Server = struct {
         const req = s.find(key) orelse return;
         if (req.state != .posted and req.state != .resuming) return;
         const event: http_legacy.Event = if (status == 404)
-            // `expired` takes a request without a session id for a refusal.
             .{ .expired = key }
         else if (status >= 300)
             .{ .refused = key }
         else switch (how) {
-            // A stream that ended or broke before the answer, which the
-            // server may have closed to be polled.
             .complete, .accepted, .broken => .{ .broke = key },
-            // Resuming would bring the same answer again (LHTTP-11).
             .too_large => .{ .too_large = key },
             .http_failure, .rejected, .unreadable => .{ .refused = key },
         };
-        // The same branches as `event` above, so a call that this ending loses carries the reason.
         l.lost_why = if (status == 404) .session_expired else if (status >= 300) .resume_refused else switch (how) {
             .complete, .accepted => .stream_ended,
             .broken => .stream_broken,
@@ -1938,8 +1515,6 @@ pub const Server = struct {
         try r.stepLegacy(event);
     }
 
-    /// Any refusal of the listening GET but a session 404 means the
-    /// server offers no stream.
     fn onListenEnded(r: *Server, status: u16, how: http.Ending) Error!void {
         r.listen_key = null;
         try r.stepLegacy(if (status == 404 and r.session_id != null)
@@ -1951,11 +1526,8 @@ pub const Server = struct {
         try r.listenSettled();
     }
 
-    /// A list or call in a 2025 session ended, over either transport: the
-    /// host hears.
     fn legacyDelivered(r: *Server, id: request.Id, outcome: http_legacy.Outcome) Error!void {
         const l = r.logicalFor(id) orelse return;
-        // A call's -32042 error lists URL elicitations the host gets first.
         if (l.what == .call and outcome == .result) if (r.held_answer) |a| if (a == .failure and a.failure.code == url_elicitation_required) {
             try r.requiredElicitations(a.failure.data);
         };
@@ -1963,7 +1535,6 @@ pub const Server = struct {
             .called = .{
                 .handle = l.handle,
                 .outcome = switch (outcome) {
-                    // Input_required has no place in a 2025 session.
                     .result => if (r.held_answer) |a| switch (a) {
                         .failure => .failure,
                         .input_required => .malformed,
@@ -1973,8 +1544,6 @@ pub const Server = struct {
                     .failed, .none => if (l.needs_auth) .needs_auth else if (l.unrenewed) .auth_unavailable else if (l.malformed) .malformed else .http_failure,
                     .cancelled => if (l.malformed) .malformed else .cancelled,
                 },
-                // Only a lost stream leaves the call maybe run, and a server that answered
-                // something fx could not read.
                 .maybe_ran = outcome == .lost or l.malformed,
                 .timed_out = l.timed_out,
                 .answer = if (outcome == .result) r.held_answer else null,
@@ -1989,16 +1558,11 @@ pub const Server = struct {
         l.used = false;
     }
 
-    // ---- Elicitation, 2025 sessions ----
-
-    /// A server request (`id`) or an entry of a -32042 error (no id).
     fn askElicitation(r: *Server, origin: elicit_core.Origin, id: ?[]const u8, params: []const u8) Error!void {
         var form: elicitation.Form = .{};
         const read: ?elicitation.Request = elicitation.parse(params, &form) catch null;
         const mode: elicit_core.Mode = if (read) |q| q.mode else .form;
         const eid = if (read) |q| if (mode == .url) q.elicitation_id else null else null;
-        // A -32042 error lists URL elicitations with an id; any other
-        // entry is skipped.
         if (origin == .required and eid == null) return;
         try r.stepElicit(.{ .asked = .{ .origin = origin, .mode = mode, .eid = eid != null, .readable = read != null } }, .{ .id = id, .eid = eid, .params = params });
     }
@@ -2015,7 +1579,6 @@ pub const Server = struct {
         try r.stepElicit(.session_ended, .{});
     }
 
-    /// The slot whose held id (or elicitationId) is the token `field` of `params` names.
     fn heldSlot(r: *const Server, params: ?[]const u8, field: []const u8, comptime which: enum { id, eid }) ?u8 {
         var found: [1]?[]const u8 = undefined;
         wire.objectFields(params orelse return null, &.{field}, &found) catch return null;
@@ -2042,8 +1605,6 @@ pub const Server = struct {
         if (r.tracer()) |t| try elicit_core.writeTrace(t, "remote", &r.elicit, event, &out);
         for (out.effects()) |effect| switch (effect) {
             .show => |slot| {
-                // The params stay until the slot is used again, so an
-                // `elicit` the host hasn't read yet stays valid.
                 const h = &r.elicit_held[slot];
                 const params = try r.gpa.dupe(u8, with.params);
                 r.gpa.free(h.params);
@@ -2080,12 +1641,6 @@ pub const Server = struct {
         };
     }
 
-    // ---- OAuth ----
-
-    /// Every request goes out through here: it is kept until it ends, and the
-    /// gate puts the token on it, or holds it for a refresh. The gate's answer
-    /// for this request is posted at once, so a send that can't go out is the
-    /// caller's to handle, as before.
     fn send(r: *Server, key: u64, method: http.Method, body: ?[]const u8, headers: []const std.http.Header) Error!void {
         {
             var arena: std.heap.ArenaAllocator = .init(r.gpa);
@@ -2095,13 +1650,11 @@ pub const Server = struct {
             for (headers, copies[0..headers.len]) |h, *c| c.* = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
             try r.outbox.append(r.gpa, .{ .key = key, .method = method, .body = if (body) |b| try a.dupe(u8, b) else null, .headers = copies, .arena = arena });
         }
-        // The outbox owns the copies now: `unkeep` frees them, once.
         const sent: Error!void = blk: {
             r.auth.beforeSend(key) catch |err| break :blk err;
             break :blk r.runAuth(key);
         };
         sent catch |err| {
-            // It never went out: the gate forgets it too.
             if (r.kept(key) != null) {
                 r.unkeep(key);
                 _ = r.auth.ended(key, .forgotten) catch {};
@@ -2123,9 +1676,6 @@ pub const Server = struct {
         };
     }
 
-    /// Closes request `key`'s stream and tells the gate how it ended:
-    /// `.answered` once its answer is in, though the server may have left the
-    /// stream open, or `.forgotten` when it is dropped unanswered.
     fn closeKey(r: *Server, key: u64, how: auth_client.Ending) Error!void {
         r.client.cancel(key);
         if (r.kept(key) == null) return;
@@ -2134,8 +1684,6 @@ pub const Server = struct {
         try r.runAuth(null);
     }
 
-    /// Carries out what the OAuth side asked for. A post of `now_key` fails
-    /// to the caller; any other that can't go out ends as a broken stream.
     fn runAuth(r: *Server, now_key: ?u64) Error!void {
         while (r.auth.actions.items.len > 0) {
             const action = r.auth.actions.orderedRemove(0);
@@ -2156,7 +1704,6 @@ pub const Server = struct {
                 .refresh_ended => r.emit(.refresh_ended),
             }
         }
-        // A refresh that went out gets `refresh_ms` to be answered.
         const key = r.auth.refresh_key;
         if (key != 0 and key != r.refresh_timed) {
             r.refresh_timed = key;
@@ -2164,8 +1711,6 @@ pub const Server = struct {
         }
     }
 
-    /// Posts a kept request with the token's `Authorization`, in
-    /// the kept headers' spare slot; `send` copies them all.
     fn dispatch(r: *Server, key: u64, token: u32) Error!void {
         const k = r.kept(key) orelse return;
         var count = k.headers.len - 1;
@@ -2176,13 +1721,6 @@ pub const Server = struct {
         try r.client.send(key, k.method, k.body, k.headers[0..count]);
     }
 
-    /// The gate gave up on `key`. Before the era is known that stops detection.
-    /// Otherwise a request ends as the server's 401: the server never read
-    /// it, whether it waited for a sign-in or for a renewal that got no usable
-    /// answer, so a call never counts as maybe run. A listen whose renewal
-    /// got no usable answer ends as a broken stream instead, so it listens
-    /// again after its backoff rather than stopping for good, as anything
-    /// else does, such as the listening GET.
     fn authGaveUp(r: *Server, key: u64, why: auth_core.GiveUp) Error!void {
         r.unkeep(key);
         if (key < aux_base) if (r.logicalFor(key)) |l| {
@@ -2195,10 +1733,6 @@ pub const Server = struct {
         try r.onEndedDomain(key, if (why == .needs_sign_in) 401 else 0, if (why == .needs_sign_in) .http_failure else .broken);
     }
 
-    /// A rejection says nothing about the era. Detection stops, as a new run
-    /// with its own traces: for a sign-in, the host signs in and detects
-    /// again; for a refresh that got no usable answer, the start failed and
-    /// the server starts again after its backoff, keeping its login.
     fn abortDetection(r: *Server, why: auth_core.GiveUp) Error!void {
         for (&r.logicals) |*l| if (l.used and (l.what == .discover or l.what == .initialize)) {
             if (l.id) |id| {
@@ -2217,20 +1751,12 @@ pub const Server = struct {
         r.emit(.{ .failed = if (why == .needs_sign_in) .needs_auth else .auth_unavailable });
     }
 
-    /// Detection starts over as a new run, with its own era and session
-    /// trace instance.
     fn newEraRun(r: *Server) void {
         r.detector = .init(r.options.era);
         r.era_run += 1;
         r.era_instance = std.mem.print(&r.era_instance_buf, "remote.{d}", .{r.era_run}) catch "remote.n";
     }
 
-    // ---- shared machines ----
-
-    /// Arms a request's timer. Accepted progress re-arms a request's idle timer
-    /// with a new generation, and the one it replaces could only fire to be
-    /// ignored, so it is replaced in place: one idle timer per request, however
-    /// much progress comes.
     fn armRequestTimer(r: *Server, timer: request.Timer, after_ms: u32) Error!void {
         const due_ms = r.now() + after_ms;
         if (timer.kind == .idle) for (r.timers.items) |*t| {
@@ -2246,8 +1772,6 @@ pub const Server = struct {
         var out: request.Output = .{};
         r.table.step(event, &out) catch return;
         if (r.tracer()) |t| try request.writeTrace(t, "remote", &out);
-        // A timeout comes with its cancel first: mark it before either runs. So does a grace
-        // that ran out, which ends the call as malformed.
         for (out.effects()) |effect| if (effect == .deliver) switch (effect.deliver.outcome) {
             .timed_out => if (r.logicalFor(effect.deliver.id)) |l| {
                 l.timed_out = true;
@@ -2255,18 +1779,12 @@ pub const Server = struct {
             .malformed => if (r.logicalFor(effect.deliver.id)) |l| {
                 l.malformed = true;
                 l.refused_bytes = r.refused_bytes;
-                // The server wrote a line fx could not read and no id could tell whose it was. For a list, that is an
-                // answer fx could not use (`tests/tla/mcp/Catalog.tla` `PageUnreadable`) only when the line could be
-                // nobody else's (`markOwnLine`); a call's bad reply that gave the list a grace says nothing about it.
                 if (l.what == .list and l.own_line) l.list_why = .unreadable;
             },
             else => {},
         };
         for (out.effects()) |effect| switch (effect) {
             .write_request => {},
-            // 2026: no cancel message, the exchange's close effect
-            // closes the stream. 2025: the session posts one.
-            // Stdio: notifications/cancelled, as the request names it.
             .send_cancel => |id| if (r.stdio) {
                 var body: std.Io.Writer.Allocating = .init(r.gpa);
                 defer body.deinit();
@@ -2277,12 +1795,9 @@ pub const Server = struct {
                 r.proc.send(.notification, body.written()) catch {};
             } else try r.stepLegacy(.{ .cancel = id }),
             .deliver => |d| if (r.stdio) try r.stdioDelivered(d.id, d.outcome) else switch (d.outcome) {
-                // 2026: closing the stream cancels it. 2025: a call or list's
-                // cancel goes through the session, but initialize has none.
                 .timed_out, .malformed => if (r.logicalFor(d.id)) |l| {
                     if (r.legacy == null) try r.stepExchange(l, .cancel) else if (l.what == .initialize) try r.onInitializeTimedOut(l, d.id);
                 },
-                // The server ended the listen; its stream closes.
                 .ended => if (r.logicalFor(d.id)) |l| {
                     try r.stepSubs(.{ .final = .{ .id = d.id, .end = .server_cancelled } });
                     try r.stepExchange(l, .cancel);
@@ -2297,8 +1812,6 @@ pub const Server = struct {
                     if (t.kind == .request and t.kind.request.id == id) _ = r.timers.swapRemove(i) else i += 1;
                 }
             },
-            // The timer of a refused line that no request holds any more: only refused timers
-            // have this generation, and each line has one timer, so this removes at most one.
             .disarm_refused => |epoch| {
                 var i: usize = 0;
                 while (i < r.timers.items.len) {
@@ -2317,15 +1830,12 @@ pub const Server = struct {
         if (r.tracer()) |t| try era.writeTrace(t, r.era_instance, &out);
         for (out.effects()) |effect| switch (effect) {
             .send_discover => |i| {
-                // Detection went back to probing; a session started for
-                // the fallback is dropped.
                 r.legacy = null;
                 try r.endElicitations();
                 const l = try r.newLogical(.{ .discover = i }, .idempotent);
                 if (r.stdio) try r.sendAttempt(l) else try r.stepExchange(l, .send);
             },
             .send_initialize => if (r.stdio) try r.sendAttempt(try r.newLogical(.initialize, .idempotent)) else try r.startSession(),
-            // Over HTTP the session posts it once initialize is answered.
             .send_initialized => if (r.stdio) {
                 var body: std.Io.Writer.Allocating = .init(r.gpa);
                 defer body.deinit();
@@ -2334,8 +1844,6 @@ pub const Server = struct {
             },
             .arm_probe_timer => |a| try r.timers.append(r.gpa, .{ .kind = .{ .probe = a.probe }, .due_ms = r.now() + r.startLeft(a.after_ms) }),
             .ready => |v| {
-                // The catalog starts over for each new process or detection
-                // run; a new 2025 session in a run does that too.
                 const run = if (r.stdio) r.era_generation else r.era_run;
                 const first = r.catalog_generation != run;
                 r.catalog_generation = run;
@@ -2343,33 +1851,26 @@ pub const Server = struct {
                 r.stray_len = 0;
                 r.emit(.{ .ready = era.versionName(r.detector.config, v).? });
                 if (first) try r.stepCatalog(.{ .process_started = if (v == .legacy) .legacy else .modern });
-                // The listens a process exit ended go out again.
                 if (r.stdio and v != .legacy and !r.subs.up) try r.stepSubs(.transport_up);
                 if (first and v != .legacy and r.options.listen_tools) try r.listen(0, subscription.bit(.tools), false);
             },
             .failed => |f| {
-                // Stdio: a process that can't be detected is stopped, and the
-                // next start is a new one.
                 if (r.stdio) r.proc.stop() catch {};
                 r.emit(.{ .failed = .{ .era = f } });
             },
         };
     }
 
-    /// A page was read: what it left out joins the count of the listing in progress.
     fn gatherDropped(r: *Server, added: tools.Added) void {
         r.gathering_dropped.merge(added.dropped());
     }
 
-    /// The listing ended with a list: the gathered tools and what the pages left out become the published ones.
     fn publishStore(r: *Server) void {
         r.store.publish();
         r.dropped = r.gathering_dropped;
         r.gathering_dropped = .{};
     }
 
-    /// The listing ended with no list, or restarts: the pages gathered so far, and their count, go. The published list
-    /// and its count stay.
     fn discardStore(r: *Server) void {
         r.store.discard();
         r.gathering_dropped = .{};
@@ -2381,8 +1882,6 @@ pub const Server = struct {
         const was_fresh = r.catalog.cache == .fresh;
         r.catalog.step(event, &out) catch return;
         if (r.tracer()) |t| try catalog.writeTrace(t, "remote", &out);
-        // A host has nothing to drop before the first list, unless one is
-        // being listed: what that listing brings is already old.
         const changed = r.catalog.generation != generation and (r.catalog.cache != .none or r.catalog.listing);
         if (changed or (was_fresh and r.catalog.cache != .fresh)) r.emit(.tools_stale);
         for (out.effects()) |effect| switch (effect) {
@@ -2402,15 +1901,11 @@ pub const Server = struct {
                 r.page_needs_auth = false;
                 try r.relisted(false);
             },
-            // The last list goes out unless the page needs a sign-in, which
-            // every call from that list would need too.
             .serve_last => {
                 r.discardStore();
                 r.emit(.{ .tools = .{ .ok = !r.page_needs_auth, .fresh = false, .needs_auth = r.page_needs_auth } });
                 r.page_needs_auth = false;
                 try r.relisted(false);
-                // Still stale: a host that keeps its copy asks again next
-                // time.
                 r.emit(.tools_stale);
             },
             .serve => r.emit(.{ .tools = .{ .ok = true, .fresh = true } }),
@@ -2418,16 +1913,11 @@ pub const Server = struct {
         };
     }
 
-    /// Calls waiting for a re-list after -32020 go on.
     fn relisted(r: *Server, ok: bool) Error!void {
         if (r.stdio or r.legacy != null) return;
         for (&r.logicals) |*l| if (l.used and l.exchange.phase == .relisting) try r.stepExchange(l, .{ .relisted = ok });
     }
 
-    // ---- Subscriptions ----
-
-    /// Sends a listen for `sub` as a new 2026 exchange; its id comes with
-    /// the attempt.
     fn listen(r: *Server, sub: u8, filter: subscription.Filter, resend: bool) Error!void {
         if (!resend and !r.subs.canOpen(sub)) return;
         const l = try r.newLogical(.listen, .call);
@@ -2442,17 +1932,13 @@ pub const Server = struct {
         r.subs.step(event, &out);
         if (r.tracer()) |t| try subscription.writeTrace(t, "remote", &r.subs, event, &out);
         for (out.effects()) |effect| switch (effect) {
-            // The tool list is refreshed when the host next needs it.
             .deliver => |d| if (d.kind == .tools) try r.stepCatalog(.invalidated),
             .acknowledged => |a| r.emit(.{ .listening = a.filter }),
             .ended => |e| r.emit(.{ .listen_ended = e.end }),
-            // On 2026 HTTP the stream closes; on stdio
-            // notifications/cancelled goes out.
             .cancel_listen => |id| if (r.logicalFor(id)) |l| {
                 try r.stepRequest(.{ .cancel_requested = id });
                 if (!r.stdio) try r.stepExchange(l, .cancel);
             },
-            // On stdio the listens go out again when the process is back.
             .arm_retry => |a| if (!r.stdio) try r.timers.append(r.gpa, .{ .kind = .{ .relisten = .{ .sub = a.sub, .generation = a.generation } }, .due_ms = r.now() + a.after_ms }),
             .relisten => |sub| try r.listen(sub, r.subs.subs[sub].asked, true),
         };
@@ -2472,7 +1958,6 @@ pub const Server = struct {
                 .probe => |probe| try r.stepEra(.{ .probe_timer_fired = probe }),
                 .expiry => |generation| try r.stepCatalog(.{ .expired = generation }),
                 .resume_stream => |id| {
-                    // A resume that finds the session changed, or not ready, ends the call lost.
                     if (r.logicalFor(id)) |l| l.lost_why = .session_changed;
                     try r.stepLegacy(.{ .resume_due = id });
                 },
@@ -2481,8 +1966,6 @@ pub const Server = struct {
                 .backoff => |handle| if (r.logicalByHandle(handle)) |l| try r.stepChain(l, .backoff_elapsed),
                 .relisten => |x| try r.stepSubs(.{ .retry_due = .{ .sub = x.sub, .generation = x.generation } }),
                 .initialized => |key| if (r.initialized_key == key) try r.onInitializedTimedOut(),
-                // No answer in time is no answer: the refresh fails, the
-                // tokens stay, and what waits for it fails.
                 .refresh => |key| if (r.auth.refresh_key == key) {
                     r.client.cancel(key);
                     _ = try r.auth.fetched(key, 0, "", null, "");
@@ -2495,28 +1978,23 @@ pub const Server = struct {
 };
 
 test {
-    // Behavior is tested by the conformance suite and the Bun driver, which
-    // run cli/conformance.zig on this; this makes sure everything compiles.
     std.testing.refAllDecls(Server);
 }
 
 test "a send that fails after the outbox took its copy frees the copy once" {
     var r: Server = undefined;
-    // No request may start, so each waits for a slot and nothing reaches the network.
     try r.init(std.testing.io, std.testing.allocator, .{
         .link = .{ .http = .{ .url = "http://127.0.0.1:1/mcp", .max_in_flight = 0 } },
         .client = .{ .info = .{ .name = "test", .version = "0" } },
     });
     defer r.deinit();
     const headers = [_]std.http.Header{.{ .name = "accept", .value = "application/json" }};
-    // Requests wait until every place is taken; the next fails once kept.
     var key: u64 = 1;
     const failed = while (key < 100) : (key += 1) {
         r.send(key, .post, "{}", &headers) catch |err| break err;
     } else return error.TestUnexpectedResult;
     try std.testing.expectEqual(error.TooManyInFlight, failed);
     try std.testing.expectEqual(@as(u64, 33), key);
-    // The one that failed keeps nothing; the others stay kept.
     try std.testing.expect(r.kept(key) == null);
     try std.testing.expect(r.kept(key - 1) != null);
 }
@@ -2529,7 +2007,6 @@ fn refusedTimers(r: *const Server) usize {
 
 test "a bad line and progress in turns, a thousand times, leave the server one refused timer for its one request" {
     var r: Server = undefined;
-    // Nothing is sent: the requests are only counted, so the timers are the server's own.
     try r.init(std.testing.io, std.testing.allocator, .{
         .link = .{ .http = .{ .url = "http://127.0.0.1:1/mcp", .max_in_flight = 4 } },
         .client = .{ .info = .{ .name = "test", .version = "0" } },
@@ -2542,7 +2019,6 @@ test "a bad line and progress in turns, a thousand times, leave the server one r
         try r.stepRequest(.{ .progress_received = .{ .token = 1, .value = @floatFromInt(round) } });
         try std.testing.expectEqual(@as(usize, 0), refusedTimers(&r));
     }
-    // The line then still gives the request its full deadline, and the request's end drops it.
     try r.stepRequest(.{ .refused_line = null });
     try std.testing.expectEqual(@as(usize, 1), refusedTimers(&r));
     try r.stepRequest(.{ .response_received = .{ .id = 1, .response = .result } });
@@ -2565,13 +2041,11 @@ test "a line with no readable id gives a grace to the request whose stream carri
     try r.stepRequest(.{ .send = .normal });
     try r.stepRequest(.{ .send = .normal });
 
-    // An SSE event on request 2's stream: request 2 has a grace, and 1 and 3 have none.
     try r.onRefusedLine(error.InvalidJson, "not json", 2);
     try std.testing.expectEqual(@as(usize, 1), refusedTimers(&r));
     try std.testing.expect(!holdsGrace(&r, 1));
     try std.testing.expect(holdsGrace(&r, 2));
     try std.testing.expect(!holdsGrace(&r, 3));
-    // Stdio has one stream, so its line is about every request that has no grace.
     try r.onRefusedLine(error.InvalidJson, "not json", null);
     try std.testing.expectEqual(@as(usize, 2), refusedTimers(&r));
     try std.testing.expect(holdsGrace(&r, 1));
@@ -2583,21 +2057,18 @@ test "an excerpt of a line is valid UTF-8: a byte that is no part of a sequence,
     const got = excerptOf(20, &buf, "a\xffb\xc3\xa9\xe2\x82c\x1b");
     try std.testing.expect(std.unicode.utf8ValidateSlice(got));
     try std.testing.expectEqualStrings("a?b\xc3\xa9??c?", got);
-    // Cut at the limit, with a lead byte whose sequence would run past it.
     var short: [4 + 3]u8 = undefined;
     const cut = excerptOf(4, &short, "ab\xe2\x82\xac\xe2\x82\xac");
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
 }
 
 fn stdioTestServer(r: *Server) !void {
-    // Nothing starts the process: only the requests and their lines are real.
     try r.init(std.testing.io, std.testing.allocator, .{
         .link = .{ .stdio = .{ .argv = &.{"fx-test-never-started"} } },
         .client = .{ .info = .{ .name = "test", .version = "0" } },
     });
 }
 
-/// A `tools/list` waiting for its answer on a stdio server, and its request's id.
 fn listInFlight(r: *Server) !request.Id {
     const l = try listLogical(r);
     l.id = try r.newRequest(.normal);
@@ -2616,11 +2087,9 @@ test "a list reply that fx matched by its id but could not read ends the list at
     try deep.appendNTimes(alloc, '[', 5000);
     try deep.appendNTimes(alloc, ']', 5000);
     const cases = [_]struct { rest: []const u8, words: []const u8 }{
-        // Bad parts after the id: not JSON, nested past the scanner's stack, a repeated key.
         .{ .rest = "\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[nope]}", .words = "the answer is not a readable tool list" },
         .{ .rest = deep.items, .words = "the answer is not a readable tool list" },
         .{ .rest = "\"jsonrpc\":\"2.0\",\"result\":{},\"result\":{}", .words = "a field is written twice" },
-        // A line that decodes but is no reply, as a server's error is not what it said.
         .{ .rest = "\"jsonrpc\":\"1.0\",\"result\":{\"tools\":[]}", .words = "the answer is not a readable tool list" },
     };
     for (cases) |case| {
@@ -2631,7 +2100,6 @@ test "a list reply that fx matched by its id but could not read ends the list at
         const line = try alloc.print("{{\"id\":{d},{s}}}", .{ id, case.rest });
         defer alloc.free(line);
         try r.onRefusedLine(refusalError(line), line, null);
-        // The list ended with its refusal, and no grace is left waiting for 30 s.
         try std.testing.expect(r.logicalFor(id) == null);
         try std.testing.expectEqual(@as(usize, 0), refusedTimers(&r));
         try std.testing.expect(r.catalog.refused);
@@ -2646,14 +2114,12 @@ test "a refused line that names no request in flight is ignored, and gives no gr
     const id = try listInFlight(&r);
     var line: [96]u8 = undefined;
 
-    // An id read before the bad part, for a request that is not in flight, is a stray like any late reply.
     const stray = try std.mem.print(&line, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":nope}}", .{id + 1});
     try r.onRefusedLine(error.InvalidJson, stray, null);
     try std.testing.expectEqual(@as(usize, 0), refusedTimers(&r));
     try std.testing.expect(!holdsGrace(&r, id));
     try std.testing.expect(r.logicalFor(id) != null);
 
-    // Lines that name nothing, however it comes about, still give it a grace.
     const after = try std.mem.print(&line, "{{\"jsonrpc\":\"2.0\",\"result\":nope,\"id\":{d}}}", .{id});
     try r.onRefusedLine(error.InvalidJson, after, null);
     try std.testing.expect(holdsGrace(&r, id));
@@ -2672,7 +2138,6 @@ test "two ids on a refused line name no request, and give every request in fligh
     try std.testing.expect(r.logicalFor(id) != null);
 }
 
-/// Ends the grace of the one refused line the server holds, as the server's own loop does when its timer is due.
 fn fireRefusedTimer(r: *Server) !void {
     for (r.timers.items, 0..) |t, at| if (t.kind == .request and t.kind.request.kind == .refused) {
         _ = r.timers.swapRemove(at);
@@ -2681,7 +2146,6 @@ fn fireRefusedTimer(r: *Server) !void {
     return error.TestExpectedRefusedTimer;
 }
 
-/// An HTTP server with room for requests, so a list can be in flight on a stream.
 fn streamTestServer(r: *Server) !void {
     try r.init(std.testing.io, std.testing.allocator, .{
         .link = .{ .http = .{ .url = "http://127.0.0.1:1/mcp", .max_in_flight = 4 } },
@@ -2695,7 +2159,6 @@ test "a list whose line has its id after the part fx cannot read is refused when
     defer r.deinit();
     const id = try listInFlight(&r);
     var line: [96]u8 = undefined;
-    // The id comes after the bad part, so the line names no request: the list waits out the grace, and says nothing meanwhile.
     const unnamed = try std.mem.print(&line, "{{\"jsonrpc\":\"2.0\",\"result\":nope,\"id\":{d}}}", .{id});
     try r.onRefusedLine(error.InvalidJson, unnamed, null);
     try std.testing.expect(holdsGrace(&r, id));
@@ -2724,9 +2187,7 @@ test "a list whose SSE event names no request is refused when its grace runs out
     try streamTestServer(&r);
     defer r.deinit();
     const id = try listInFlight(&r);
-    // The list's POST is out, as it is while its stream is read; nothing here sends it.
     r.logicalFor(id).?.exchange.phase = .posted;
-    // An event on the list's own stream that is no JSON-RPC message: the stream says which request it is about.
     try r.onRefusedLine(error.InvalidJson, "not json", id);
     try std.testing.expect(holdsGrace(&r, id));
     try std.testing.expect(r.listRefusal() == null);
@@ -2736,12 +2197,10 @@ test "a list whose SSE event names no request is refused when its grace runs out
     try std.testing.expectEqualStrings("the answer is not a readable tool list", r.listRefusal() orelse return error.TestExpectedRefusal);
 }
 
-/// Ends every grace the server holds, as its loop does when each timer is due.
 fn fireAllRefusedTimers(r: *Server) !void {
     while (refusedTimers(r) > 0) try fireRefusedTimer(r);
 }
 
-/// A call in flight beside the list, as a second request on the one stdio connection.
 fn callInFlight(r: *Server) !request.Id {
     const l = try r.newLogical(.call, .call);
     l.id = try r.newRequest(.normal);
@@ -2754,8 +2213,6 @@ test "a bad line that a call in flight could have written does not refuse the li
     defer r.deinit();
     const list = try listInFlight(&r);
     const call = try callInFlight(&r);
-    // The call's reply is a line with no readable id: stdio gives each request in flight a grace, and the line
-    // can be the list's as little as it can be the call's.
     try r.onRefusedLine(error.InvalidJson, "not json", null);
     try std.testing.expect(holdsGrace(&r, list));
     try std.testing.expect(holdsGrace(&r, call));
@@ -2774,7 +2231,6 @@ test "a later bad line, when the list is the one request left, is the list's own
     const list = try listInFlight(&r);
     const call = try callInFlight(&r);
     try r.onRefusedLine(error.InvalidJson, "not json", null);
-    // The call is answered; the list is the one request left, and the server writes another line fx cannot read.
     try r.stepRequest(.{ .response_received = .{ .id = call, .response = .result } });
     try r.onRefusedLine(error.InvalidJson, "still not json", null);
 
@@ -2800,7 +2256,6 @@ test "a list is still the one request a bad line can be about while a listen is 
 }
 
 fn pageTestServer(r: *Server) !void {
-    // No request goes out: it waits for a place, and there is none.
     try r.init(std.testing.io, std.testing.allocator, .{
         .link = .{ .http = .{ .url = "http://127.0.0.1:1/mcp", .max_in_flight = 0 } },
         .client = .{ .info = .{ .name = "test", .version = "0" } },
@@ -2819,14 +2274,11 @@ test "the words of a refusal are those of the last answer that refused the list,
     const c = &r.catalog;
     try c.step(.{ .process_started = .modern }, &out);
 
-    // A list that is no list is refused, with its words.
     try c.step(.need, &out);
     try c.step(try r.pageEvent(.{ .result = .{ .raw = "{\"tools\":7}", .kind = .complete } }), &out);
     try std.testing.expect(c.refused);
     try std.testing.expectEqualStrings("\"tools\" is not a list", (r.listRefusal() orelse return error.TestExpectedRefusal));
 
-    // The next listing has a second page, and its cursor is invalid: that restarts the listing and refuses nothing,
-    // so the words are still the refusal's.
     try c.step(.need, &out);
     try c.step(try r.pageEvent(.{ .result = .{ .raw = "{\"tools\":[],\"nextCursor\":\"c\"}", .kind = .complete } }), &out);
     const first = try r.pageEvent(failurePage(wire.code.invalid_params));
@@ -2836,7 +2288,6 @@ test "the words of a refusal are those of the last answer that refused the list,
     try std.testing.expect(c.refused);
     try std.testing.expectEqualStrings("\"tools\" is not a list", (r.listRefusal() orelse return error.TestExpectedRefusal));
 
-    // A second invalid cursor, after the restart, refuses the list: now the words are the error's.
     try c.step(try r.pageEvent(.{ .result = .{ .raw = "{\"tools\":[],\"nextCursor\":\"c\"}", .kind = .complete } }), &out);
     const second = try r.pageEvent(failurePage(wire.code.invalid_params));
     try c.step(second, &out);
@@ -2854,7 +2305,6 @@ test "a later listing's first invalid cursor only restarts it, and leaves the wo
     const last: @FieldType(wire.Response, "body") = .{ .result = .{ .raw = "{\"tools\":[]}", .kind = .complete } };
     try c.step(.{ .process_started = .modern }, &out);
 
-    // Listing 1 restarts once, on its first invalid cursor, and ends.
     try c.step(.need, &out);
     try c.step(try r.pageEvent(more), &out);
     try c.step(try r.pageEvent(failurePage(wire.code.invalid_params)), &out);
@@ -2862,14 +2312,12 @@ test "a later listing's first invalid cursor only restarts it, and leaves the wo
     try c.step(try r.pageEvent(last), &out);
     try std.testing.expect(!c.refused);
 
-    // Listing 2 is refused, with its words.
     try c.step(.invalidated, &out);
     try c.step(.need, &out);
     try c.step(try r.pageEvent(.{ .result = .{ .raw = "{\"tools\":7}", .kind = .complete } }), &out);
     try std.testing.expect(c.refused);
     try std.testing.expectEqualStrings("\"tools\" is not a list", r.listRefusal() orelse return error.TestExpectedRefusal);
 
-    // Listing 3 has its own count: its first invalid cursor restarts it, and the words are still listing 2's.
     try c.step(.need, &out);
     try c.step(try r.pageEvent(more), &out);
     const first = try r.pageEvent(failurePage(wire.code.invalid_params));
@@ -2881,28 +2329,22 @@ test "a later listing's first invalid cursor only restarts it, and leaves the wo
 }
 
 test "an HTTP ending refuses a tool list, unless another flow reads it" {
-    // A status that nothing else reads, with no message in the body, is an answer that refuses the list. The number is the status.
     for ([_]u16{ 400, 403, 404, 405, 408, 410, 500, 502, 504, 301 }) |status| {
         try std.testing.expectEqual(@as(?tools.Refusal, .http_status), Server.httpListRefusal(.http_failure, status, false));
     }
-    // 429 and 503 are refusals too, and say the server is temporarily unavailable.
     for ([_]u16{ 429, 503 }) |status| {
         try std.testing.expectEqual(@as(?tools.Refusal, .http_unavailable), Server.httpListRefusal(.http_failure, status, false));
         try std.testing.expectEqual(@as(?tools.Refusal, .http_unavailable), Server.httpListRefusal(.http_failure, status, true));
     }
-    // A 2xx answer that is no JSON, and a 2xx body that is no message.
     try std.testing.expectEqual(@as(?tools.Refusal, .not_json), Server.httpListRefusal(.http_failure, 200, false));
     try std.testing.expectEqual(@as(?tools.Refusal, .not_json), Server.httpListRefusal(.http_failure, 200, true));
     try std.testing.expectEqual(@as(?tools.Refusal, .unreadable), Server.httpListRefusal(.unreadable, 200, false));
 
-    // The sign-in reads a 401, and a 403 with a challenge.
     try std.testing.expectEqual(@as(?tools.Refusal, null), Server.httpListRefusal(.rejected, 401, false));
     try std.testing.expectEqual(@as(?tools.Refusal, null), Server.httpListRefusal(.rejected, 403, true));
-    // A 2025 session's 404 is the session's end; without a session it is an answer.
     try std.testing.expectEqual(@as(?tools.Refusal, null), Server.httpListRefusal(.http_failure, 404, true));
     try std.testing.expectEqual(@as(?tools.Refusal, .http_status), Server.httpListRefusal(.http_failure, 404, false));
     try std.testing.expectEqual(@as(?tools.Refusal, .http_status), Server.httpListRefusal(.http_failure, 500, true));
-    // Nothing came back: no status, a broken stream, an answer over the limit, or one read in full.
     try std.testing.expectEqual(@as(?tools.Refusal, null), Server.httpListRefusal(.http_failure, 0, false));
     for ([_]http.Ending{ .broken, .too_large, .complete, .accepted }) |how| {
         try std.testing.expectEqual(@as(?tools.Refusal, null), Server.httpListRefusal(how, 200, false));
@@ -2913,7 +2355,6 @@ fn listLogical(r: *Server) !*Logical {
     var out: catalog.Output = .{};
     try r.catalog.step(.{ .process_started = .modern }, &out);
     try r.catalog.step(.need, &out);
-    // The request the listing would send: nothing goes out, as no session is ready.
     return r.newLogical(.list, .idempotent);
 }
 
@@ -2939,8 +2380,6 @@ test "a tool list that ends with an HTTP answer is refused with the status in it
         try r.listFailed(l);
         try std.testing.expectEqualStrings("the list is not valid JSON", (r.listRefusal() orelse return error.TestExpectedRefusal));
     }
-    // A 429 or a 503 is the same refusal, with its status told apart; a later refusal of another kind and a published
-    // list take it back.
     {
         var r: Server = undefined;
         try pageTestServer(&r);
@@ -2960,7 +2399,6 @@ test "a tool list that ends with an HTTP answer is refused with the status in it
         try std.testing.expectEqualStrings("the server answered the list with HTTP 403", (r.listRefusal() orelse return error.TestExpectedRefusal));
         try std.testing.expectEqual(@as(u16, 0), r.listUnavailable());
     }
-    // A request that waits for a sign-in, and one that had no answer, refuse nothing.
     {
         var r: Server = undefined;
         try pageTestServer(&r);
@@ -2993,24 +2431,20 @@ test "what a listing leaves out is counted over every page, and a listing that i
     const last = "{\"tools\":[{\"name\":\"b\",\"inputSchema\":{}},{\"name\":\"b\",\"inputSchema\":{}}]}";
 
     r.gatherDropped(try r.store.addPage(gpa, try tools.parsePage(first)));
-    // Nothing is published until the listing ends, so the first page's count is not the list's yet.
     try std.testing.expectEqual(@as(u32, 0), r.droppedTools().total());
     r.gatherDropped(try r.store.addPage(gpa, try tools.parsePage(last)));
     r.publishStore();
-    // Two pages, each leaving tools out: the count is of the whole list, not of the last page.
     try std.testing.expectEqual(@as(usize, 2), r.toolList().len());
     const got = r.droppedTools();
     try std.testing.expectEqual(@as(u32, 3), got.total());
     try std.testing.expectEqual(@as(u32, 2), got.counts[@backingInt(tools.Drop.repeated_name)]);
     try std.testing.expectEqual(@as(u32, 1), got.counts[@backingInt(tools.Drop.unnamed)]);
 
-    // A later listing that ends with no list leaves the older list served, and the count that describes it.
     r.gatherDropped(try r.store.addPage(gpa, try tools.parsePage(first)));
     r.discardStore();
     try std.testing.expectEqual(@as(usize, 2), r.toolList().len());
     try std.testing.expectEqual(@as(u32, 3), r.droppedTools().total());
 
-    // What the discarded listing counted is gone: the next list that keeps every tool says nothing is left out.
     _ = try r.store.addPage(gpa, try tools.parsePage("{\"tools\":[{\"name\":\"c\",\"inputSchema\":{}}]}"));
     r.publishStore();
     try std.testing.expectEqual(@as(usize, 1), r.toolList().len());
@@ -3024,7 +2458,6 @@ test "the first tool list is on its way only while the server lists with no list
     try std.testing.expect(!r.listingFirstTools());
     r.catalog.listing = true;
     try std.testing.expect(r.listingFirstTools());
-    // A later listing serves the list it has meanwhile.
     r.catalog.cache = .stale;
     try std.testing.expect(!r.listingFirstTools());
     r.catalog.cache = .fresh;
@@ -3037,12 +2470,10 @@ test "a listing that fails drops what its pages left out, and the published coun
     try stdioTestServer(&r);
     defer r.deinit();
     const gpa = std.testing.allocator;
-    // A list is published with two tools left out.
     r.gatherDropped(try r.store.addPage(gpa, try tools.parsePage("{\"tools\":[{\"name\":\"a\",\"inputSchema\":{}},{\"name\":\"a\",\"inputSchema\":{}},{\"inputSchema\":{}}]}")));
     r.publishStore();
     try std.testing.expectEqual(@as(u32, 2), r.droppedTools().total());
 
-    // The next listing counts five more on its first page, and then its process is lost: no list comes of it.
     const id = try listInFlight(&r);
     r.gatherDropped(.{ .duplicate = 5 });
     try r.stepRequest(.{ .transport_lost = id });

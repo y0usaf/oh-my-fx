@@ -1,7 +1,3 @@
-//! Locates the git repository that contains a workspace root the way git's
-//! discovery does, reading only data: `.git` directories, `.git` files with a
-//! `gitdir:` pointer (linked worktrees and submodules), and `commondir`.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const bounded_read = @import("bounded_read.zig");
@@ -11,23 +7,14 @@ const Allocator = std.mem.Allocator;
 const max_metadata_bytes: usize = 4096;
 
 pub const Layout = struct {
-    /// Absolute directory holding `.git`; repository paths are relative to it.
     worktree_root: []const u8,
-    /// Absolute per-worktree git directory, holding `HEAD` and `index`.
     git_dir: []const u8,
-    /// Absolute shared git directory, holding `config` and `info/exclude`.
     common_dir: []const u8,
-    /// Workspace root relative to `worktree_root`: empty, or `a/b` without
-    /// a leading or trailing slash.
     prefix: []const u8,
 };
 
 pub const DiscoverError = error{ OutOfMemory, InvalidGitFile };
 
-/// Returns the innermost repository containing the absolute directory
-/// `start`, or null when there is none. All memory belongs to `arena`. As in
-/// git, a `.git` file that is not a valid `gitdir:` pointer is an error, and a
-/// `.git` directory that is not a git directory is skipped.
 pub fn discover(arena: Allocator, start: []const u8) DiscoverError!?Layout {
     std.debug.assert(std.Io.Dir.path.isAbsolute(start));
     const normalized = try std.Io.Dir.path.resolveAlloc(arena, &.{start});
@@ -53,9 +40,6 @@ pub fn discover(arena: Allocator, start: []const u8) DiscoverError!?Layout {
     }
 }
 
-/// Whether the absolute directory `dir` holds a repository of its own, as
-/// git's is_nonbare_repository_dir decides: a `.git` git directory or a valid
-/// `gitdir:` file. An invalid `.git` file does not count.
 pub fn hasOwnRepository(arena: Allocator, dir: []const u8) Allocator.Error!bool {
     const found = layoutAt(arena, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -81,8 +65,6 @@ fn layoutAt(arena: Allocator, dir: []const u8) DiscoverError!?Layout {
     }
 }
 
-/// git's read_gitfile: `gitdir: <path>`, relative to the `.git` file's
-/// directory.
 fn readGitFile(arena: Allocator, dir: []const u8, dot_git: []const u8) Allocator.Error!?[]const u8 {
     const content = switch (try bounded_read.readAbsolute(arena, dot_git, max_metadata_bytes)) {
         .content => |bytes| bytes,
@@ -97,12 +79,6 @@ fn readGitFile(arena: Allocator, dir: []const u8, dot_git: []const u8) Allocator
 
 const GitDirs = struct { git_dir: []const u8, common_dir: []const u8 };
 
-/// git's is_git_directory: a valid `HEAD` in the git directory, and `objects`
-/// and `refs` directories in the common directory, which `commondir` may
-/// relocate. Discovery must accept exactly the directories git accepts, or git
-/// would walk past one fx stopped at and use another repository's config. A
-/// symlinked `HEAD`, which git accepts when it points into `refs/`, is
-/// rejected here; safe git then refuses because git and fx disagree.
 fn gitDirs(arena: Allocator, git_dir: []const u8) Allocator.Error!?GitDirs {
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), git_dir, .{}) catch return null;
     defer dir.close(io_mod.getIo());
@@ -128,11 +104,8 @@ fn gitDirs(arena: Allocator, git_dir: []const u8) Allocator.Error!?GitDirs {
     return .{ .git_dir = git_dir, .common_dir = common_dir };
 }
 
-/// git reads at most 255 bytes of `HEAD` when validating it.
 const max_head_bytes: usize = 255;
 
-/// git's validate_headref for a regular file: a symbolic ref into `refs/`,
-/// or a detached object id in either hash format.
 fn validHead(content: []const u8) bool {
     if (content.len < 4) return false;
     if (std.mem.startsWith(u8, content, "ref:")) {
@@ -148,8 +121,6 @@ fn hexPrefix(content: []const u8, len: usize) bool {
     return true;
 }
 
-/// Returns the branch `HEAD` points at (`refs/heads/<name>`), or null when
-/// detached or unreadable. Memory belongs to `arena`.
 pub fn currentBranch(arena: Allocator, layout: Layout) Allocator.Error!?[]const u8 {
     const head_path = try std.Io.Dir.path.join(arena, &.{ layout.git_dir, "HEAD" });
     const content = switch (try bounded_read.readAbsolute(arena, head_path, max_metadata_bytes)) {
@@ -237,8 +208,6 @@ test "layout discovery rejects bad gitdir files and skips non-git .git directori
     const outer = (try discover(arena, try std.Io.Dir.path.join(arena, &.{ root, "outer/inner" }))).?;
     try std.testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ root, "outer" }), outer.worktree_root);
     try std.testing.expectEqualStrings("inner", outer.prefix);
-    // The test directory may itself sit inside a checkout, so only require
-    // that discovery does not stop inside it.
     if (try discover(arena, try std.Io.Dir.path.join(arena, &.{ root, "plain/sub" }))) |enclosing| {
         try std.testing.expect(!std.mem.startsWith(u8, enclosing.worktree_root, root));
     }
@@ -251,7 +220,6 @@ test "layout discovery accepts exactly the git directories git accepts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try makeTestRepo(tmp.dir, "outer/.git");
-    // Without `refs`, git skips the inner directory and uses the outer one.
     try writeTestFile(tmp.dir, "outer/no-refs/.git/HEAD", "ref: refs/heads/main\n");
     try tmp.dir.createDirPath(std.testing.io, "outer/no-refs/.git/objects");
     try makeTestRepo(tmp.dir, "outer/bad-head/.git");

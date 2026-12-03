@@ -1,22 +1,14 @@
-//! Compiles hook matchers and tests values against them. A matcher is a name
-//! list such as `Edit|Write`, a regular expression, or `*` for every value.
-
 const std = @import("std");
 const limits = @import("limits.zig");
 
-/// Errors from compiling a matcher.
 const CompileError = std.mem.Allocator.Error || error{ InvalidMatcher, MatcherTooLong };
 
-/// The most instructions one compiled program may hold.
 const max_program = 4096;
 
-/// The deepest group nesting a pattern may use.
 const max_group_depth = 32;
 
-/// One set of bytes, as stored by a character class.
 const ClassSet = std.bit_set.Static(256);
 
-/// One instruction of a compiled program. All addresses are instruction indexes.
 const Inst = union(enum) {
     byte: u8,
     any,
@@ -28,14 +20,10 @@ const Inst = union(enum) {
     assert_end,
 };
 
-/// A compiled matcher. Owns its memory; free it with deinit.
 pub const Matcher = struct {
     kind: Kind,
-    /// Owned copies of the names of a name list.
     names: [][]u8 = &.{},
-    /// Owned program of a regular expression.
     program: []Inst = &.{},
-    /// Owned classes of a regular expression.
     classes: []ClassSet = &.{},
 
     const Kind = enum { all, names, regex };
@@ -48,7 +36,6 @@ pub const Matcher = struct {
         self.* = undefined;
     }
 
-    /// Whether `value` matches. Allocates nothing; safe to call from many threads at once.
     pub fn matches(self: *const Matcher, value: []const u8) bool {
         switch (self.kind) {
             .all => return true,
@@ -96,7 +83,6 @@ pub const Matcher = struct {
         }
     }
 
-    /// For tool events: whether the fx tool name, or one of its Claude Code names, matches.
     pub fn matchesTool(self: *const Matcher, fx_name: []const u8) bool {
         if (self.matches(fx_name)) return true;
         for (claudeNames(fx_name)) |name| {
@@ -106,15 +92,12 @@ pub const Matcher = struct {
     }
 };
 
-/// One list of Pike VM states and the set that keeps each state out of it twice.
 const List = struct {
     states: [max_program]u16,
     count: usize,
     seen: std.bit_set.Static(max_program),
 };
 
-/// Adds `start` and every state reachable from it through empty instructions.
-/// `pos` decides the two anchors. Nothing is allocated.
 fn addState(
     program: []const Inst,
     list: *List,
@@ -159,7 +142,6 @@ fn addState(
     }
 }
 
-/// Compiles `pattern`. The caller owns the result.
 pub fn compile(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matcher {
     if (pattern.len > limits.matcher_bytes) return error.MatcherTooLong;
     if (pattern.len == 0 or std.mem.eql(u8, pattern, "*")) return .{ .kind = .all };
@@ -167,7 +149,6 @@ pub fn compile(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Match
     return compileRegex(alloc, pattern);
 }
 
-/// Whether every byte of the pattern belongs to a name list.
 fn isNameList(pattern: []const u8) bool {
     for (pattern) |c| {
         switch (c) {
@@ -178,7 +159,6 @@ fn isNameList(pattern: []const u8) bool {
     return true;
 }
 
-/// Compiles a pattern of names separated by `|`, skipping empty parts.
 fn compileNames(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matcher {
     var parts: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -198,7 +178,6 @@ fn compileNames(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matc
     return .{ .kind = .names, .names = try parts.toOwnedSlice(alloc) };
 }
 
-/// The Claude Code names of an fx tool, or an empty slice.
 fn claudeNames(fx_name: []const u8) []const []const u8 {
     const table = [_]struct { fx: []const u8, names: []const []const u8 }{
         .{ .fx = "shell", .names = &.{"Bash"} },
@@ -219,7 +198,6 @@ fn claudeNames(fx_name: []const u8) []const []const u8 {
     return &.{};
 }
 
-/// One parsed node of a regular expression.
 const Node = union(enum) {
     empty,
     literal: u8,
@@ -227,19 +205,15 @@ const Node = union(enum) {
     class: u16,
     assert_start,
     assert_end,
-    /// Two or more alternatives.
     alt: []*Node,
-    /// A sequence, possibly empty.
     concat: []*Node,
     repeat: struct { node: *Node, kind: RepeatKind },
 };
 
 const RepeatKind = enum { star, plus, optional };
 
-/// One item read inside a character class.
 const ClassItem = union(enum) { byte: u8, set: ClassSet };
 
-/// Parses a pattern into a tree. All nodes come from the arena the caller passes.
 const Parser = struct {
     alloc: std.mem.Allocator,
     pattern: []const u8,
@@ -326,7 +300,7 @@ const Parser = struct {
     }
 
     fn parseGroup(self: *Parser) CompileError!*Node {
-        self.index += 1; // past '('
+        self.index += 1;
         if (self.peek() == '?') {
             if (self.index + 1 >= self.pattern.len or self.pattern[self.index + 1] != ':') return error.InvalidMatcher;
             self.index += 2;
@@ -355,8 +329,6 @@ const Parser = struct {
         return self.node(.{ .class = index });
     }
 
-    /// Reads one escape sequence and returns the byte or the set it stands for. An escaped letter or
-    /// digit other than the classes above is invalid, so `\b`, `\n`, and `\1` never match as letters.
     fn readEscape(self: *Parser) CompileError!ClassItem {
         if (self.index + 1 >= self.pattern.len) return error.InvalidMatcher;
         const c = self.pattern[self.index + 1];
@@ -376,7 +348,7 @@ const Parser = struct {
     }
 
     fn parseClass(self: *Parser) CompileError!*Node {
-        self.index += 1; // past '['
+        self.index += 1;
         var negated = false;
         if (self.peek() == '^') {
             negated = true;
@@ -399,7 +371,7 @@ const Parser = struct {
                 .set => |extra| mergeSet(&set, extra),
                 .byte => |low| {
                     if (self.isRangeStart()) {
-                        self.index += 1; // past '-'
+                        self.index += 1;
                         const high = switch (try self.classItem()) {
                             .byte => |b| b,
                             .set => return error.InvalidMatcher,
@@ -417,7 +389,6 @@ const Parser = struct {
         return self.classNode(set);
     }
 
-    /// Whether the next bytes start a range, as in `a-z`; a `-` before `]` is literal.
     fn isRangeStart(self: *const Parser) bool {
         if (self.peek() != '-') return false;
         if (self.index + 1 >= self.pattern.len) return false;
@@ -432,7 +403,6 @@ const Parser = struct {
     }
 };
 
-/// Turns a parsed tree into a program, patching every forward address afterwards.
 const Emitter = struct {
     alloc: std.mem.Allocator,
     program: std.ArrayList(Inst) = .empty,
@@ -506,7 +476,6 @@ const Emitter = struct {
     }
 };
 
-/// Compiles a pattern that is a regular expression.
 fn compileRegex(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matcher {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -528,14 +497,12 @@ fn compileRegex(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matc
     return .{ .kind = .regex, .program = program, .classes = classes };
 }
 
-/// Adds every byte from `low` to `high` to the set.
 fn addRange(set: *ClassSet, low: u8, high: u8) void {
     var index: usize = low;
     const last: usize = high;
     while (index <= last) : (index += 1) set.set(index);
 }
 
-/// Adds every byte of `extra` to `target`.
 fn mergeSet(target: *ClassSet, extra: ClassSet) void {
     const byte_values = std.math.maxInt(u8) + 1;
     var index: usize = 0;

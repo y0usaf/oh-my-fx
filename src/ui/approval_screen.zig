@@ -205,8 +205,6 @@ const spaced_file_approval_chrome_rows = [_]FileApprovalChromeRow{
     .{ .row = .hint },
 };
 
-// The same chrome with the request's explanation under the question, as the
-// command screen shows it.
 const compact_file_approval_chrome_rows_with_reason = [_]FileApprovalChromeRow{
     .dotted_divider,
     .{ .row = .header },
@@ -299,9 +297,6 @@ fn paintFileApproval(
     defer out.deinit();
 
     try out.writer.writeAll("\x1b[?25l\x1b[H");
-    // A normal file review rewrites every visible row. Avoid clearing the
-    // alternate buffer on wheel and arrow redraws so unchanged chrome does
-    // not flash before the review is repainted.
     if (clear_display or layout.rows < file_screen_min_rows) {
         try out.writer.writeAll("\x1b[2J");
     }
@@ -586,9 +581,6 @@ fn commandMaxScrollRows(command: []const u8, content_width: usize, row_count: u1
     return visual_rows -| @as(usize, row_count);
 }
 
-// The wider tiers keep the wheel-scroll notice as long as it fits (it is the
-// only cue that the review scrolls); the tail tiers reuse the shared approval
-// ladder so reworded copy cannot drift.
 const command_review_amendment_hints = [_][]const u8{
     "1–3 choose now    ↑↓ options    tab amend    wheel scroll    enter confirm    esc cancel",
     "1–3 choose now    ↑↓ options    wheel scroll    enter confirm    esc cancel",
@@ -642,9 +634,6 @@ pub fn documentWheelDelta(direction: input_action.MouseWheel) i32 {
     };
 }
 
-/// The screen's rows for `rows` terminal rows. A request with an explanation
-/// gets the reason row only when all of its chrome still fits, so the header
-/// and the choices never scroll away for it.
 fn fileScreenLayout(rows: u16, explained: bool) FileScreenLayout {
     std.debug.assert(rows >= file_screen_min_rows);
 
@@ -770,10 +759,6 @@ fn writeFileChromeRow(
     return composed.complete;
 }
 
-/// Walks the review exactly as it is painted: chunked viewport reads,
-/// terminal-safe encoding, prefix-aware wrapping. Measurement and painting
-/// must share this walk so the document layout cannot drift from the painted
-/// rows. Returns the total visual row count.
 const FileReviewSource = union(enum) {
     full: *const diff_mod.FileReview,
     preview: diff_mod.FileChangePreview,
@@ -1363,7 +1348,6 @@ fn writeComposedRow(
     text: []const u8,
 ) !void {
     try writer.print("\x1b[{d};1H", .{row});
-    // Clear before writing so a full-width transcript row cannot erase itself after a wrap reset.
     try writer.writeAll(ui_render.reset_style);
     try writer.writeAll("\x1b[K");
     try writer.writeAll(text);
@@ -1448,9 +1432,6 @@ fn appendReviewPrefix(
         writer,
         reviewNumberWidth(line) -| display_width.visibleWidth(number_text),
     );
-    // The number and +/- sign carry the marker accent (green/red); the line
-    // text stays neutral. Falls back to the neutral statusline color when no
-    // marker style is set.
     const marker_style = reviewMarkerStyle(line.op);
     try writer.writeAll(if (marker_style.len != 0) marker_style else ui_render.statusline_style);
     try writer.writeAll(number_text);
@@ -2162,8 +2143,6 @@ test "file approval screen says why the safety review gave no decision" {
     try std.testing.expect(try approval.syncRequest(alloc, request));
     try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
-    // Spaced and compact chrome, down to the smallest screen that holds all
-    // of it with the reason; below that the reason gives way to the header.
     for ([_]u16{ 24, 12, 9, 8 }) |rows| {
         var screen_state = interaction_state.ApprovalScreenState{};
         var screen = try paintTest(alloc, approval.projection().?, &screen_state, &.{}, .{}, testLayout(rows, 120), true);

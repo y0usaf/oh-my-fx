@@ -1,33 +1,3 @@
-// One process of an app that keeps libfx sessions and its own Workflow SDK
-// runs in one World, for queue-recovery.ts. It runs in Node, which lets it
-// put a fake clock under world-local's queue: Bun does not take the patch.
-//
-//   node recovery-process.mjs <plan.json>
-//
-// The plan, a JSON file, says what this process does:
-//
-//   dir        the World's data folder
-//   first      the app's first process: it recovers nothing, so it reports
-//              no restart
-//   recover    whether starting the World recovers its active runs
-//              (false: libfx's own local() World)
-//   namespace  this process's WORKFLOW_QUEUE_NAMESPACE, or none
-//   agent      the libfx agent's name, "default" or another
-//   lateAgent  create the agent only after the World started
-//   race       start new sessions and turns while the World starts
-//   sessions   how many new libfx sessions to create, each with one turn
-//   appRuns    how many runs of the app's own workflow to create
-//   turns      ids of earlier sessions to prompt once the World started
-//   resume     ids of earlier sessions to resume (a turn a crash left open)
-//   crash      leave one more session with a turn held mid-step, print
-//              {"op":"ready"}, and wait to be killed
-//   known      ids of the runs earlier processes created, whose status it
-//              reports at the end with the runs it created
-//
-// It prints one JSON event per line, in an order the model can take:
-// "restart" with the messages recovery queued, each "deliver" of a recovery
-// message, each "create" with the namespace the World stored for the run,
-// each "turn" with its outcome, and each run's "status" at the end.
 import { readFileSync } from "node:fs";
 import timersPromises from "node:timers/promises";
 import { syncBuiltinESMExports } from "node:module";
@@ -38,12 +8,6 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// The fake clock: world-local sleeps through node:timers/promises before it
-// delivers a message again (5 s after a refusal, up to 256 deliveries) and
-// before a delayed message. Patched before world-local loads, sleeps of a
-// second or more run on real time until `flush()`, which advances fake time
-// 30 minutes, past every redelivery the World would make, and hands what is
-// still pending back to real time.
 const realSleep = timersPromises.setTimeout;
 const clock = { fake: false, now: 0, pending: [] };
 timersPromises.setTimeout = (ms, value, options) => {
@@ -74,8 +38,6 @@ async function flush(totalMs = 30 * 60_000, stepMs = 5000) {
 const { createDurableAgentFactory, memory } = await import("../../../../sdk/durable.js");
 const { restartedWorldAt, createAppRun } = await import("../../../../sdk/tests/restarted-world.mjs");
 
-// A turn: its events, its `result`, and `cancel()`; a handoff stops it and
-// stores nothing more.
 function turnOf(body, onHandoff) {
   const events = [];
   let wake = null;
@@ -104,12 +66,9 @@ function turnOf(body, onHandoff) {
   };
 }
 
-// The steps the "hold" input's turn reached; it waits at its second step.
 const held = { reached: null };
 const holding = new Promise((resolve) => { held.reached = resolve; });
 
-// A harness whose turn of `input` is three steps, each one record, with the
-// turn's start and end marked.
 const harness = () => ({
   async open({ store }) {
     const loaded = await store.load();
@@ -165,8 +124,6 @@ const harness = () => ({
 
 const createAgent = createDurableAgentFactory({ harness, defaultDurability: async () => memory(), name: "createRecoveryAgent" });
 
-// How a turn ended: "ran" when it reached its end, "failed" otherwise, as
-// when the World has failed the session's run and refuses its writes.
 async function outcomeOf(start) {
   try {
     let timer;
@@ -184,12 +141,10 @@ const restarted = await restartedWorldAt(plan.dir, { recover: plan.recover !== f
 let agent = null;
 const makeAgent = async () => {
   agent = createAgent({ durability: restarted.durability, ...(plan.agent && plan.agent !== "default" ? { name: plan.agent } : {}) });
-  // The agent takes the World's deliveries from now on.
   await agent.newSessionId();
 };
 const created = [];
 const turns = [];
-// A new session with one turn: the turn creates its run.
 const newSession = async () => {
   const session = agent.session();
   const outcome = await outcomeOf(() => session.prompt("alpha"));
@@ -212,7 +167,6 @@ if (plan.first) {
   await starting;
   if (plan.lateAgent) {
     await makeAgent();
-    // A late agent's turns race the World's redeliveries instead.
     if (plan.race) race();
   }
   await turnsOfEvents();
@@ -220,8 +174,6 @@ if (plan.first) {
   await Promise.all(racing);
 }
 
-// What recovery queued: the first delivery of each message, all of which the
-// fake clock let through.
 const firstDeliveries = new Map();
 for (const delivery of restarted.deliveries) {
   const key = `${delivery.runId} ${delivery.queueName}`;
@@ -233,8 +185,6 @@ const queuedIds = new Set(queued.map((message) => message.runId));
 const createEvent = async (runId, kind) => ({ op: "create", runId, kind, ns: (await restarted.run(runId)).namespace ?? "none" });
 
 if (!plan.first) {
-  // A session raced in while the World listed its runs: it was created
-  // before the listing exactly when recovery queued it.
   const before = created.filter((runId) => queuedIds.has(runId));
   for (const runId of before) emit(await createEvent(runId, "libfx"));
   emit({ op: "restart", agents: plan.agent && plan.agent !== "default" ? "named" : "default", recover: plan.recover !== false, queued });

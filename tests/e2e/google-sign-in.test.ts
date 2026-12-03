@@ -582,7 +582,6 @@ tmuxTest(
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);
-    // The terms line links its URL under the host, so a wrapped row never splits it (FXC-602).
     const connectedScrollback = await session.captureFullScrollback();
     expect(connectedScrollback.replace(/\s+/g, " ")).toContain("Unpaid Services Terms: ai.google.dev");
     expect(connectedScrollback).not.toContain("https://ai.google.dev");
@@ -842,12 +841,10 @@ tmuxTest(
     expect(pane).not.toContain("Out of credits");
     expect(pane).not.toContain("I added credits, retry");
 
-    // Notices wrap to the pane width, so join the wrapped rows before reading them.
     const scrollback = (await session.captureFullScrollback()).replace(/\n +/g, " ");
     const matches = scrollback.match(/Daily limit reached for gemini-4-neon; resets in/g) ?? [];
     expect(matches).toHaveLength(1);
     expect(scrollback).toContain("Switch models: /model");
-    // The wrap can fall after the slash of /provider, which the join above turns into "/ provider".
     expect(scrollback).toMatch(/Use a Gemini API key: \/ ?provider google api-key/);
 
     await session.sendKeys("2");
@@ -930,8 +927,6 @@ tmuxTest(
     }
     expect(await session.capturePaneEscapes()).toContain(`\x1b]8;;${upgradeUrl}\x1b\\`);
 
-    // The turn ends on that one message: no request waits under it, so the
-    // fix it names opens at once.
     await session.sendText("/provider google api-key");
     const keyPane = await session.waitForPane(
       (value) => value.includes("Paste or type a key") && value.includes("enter save"),
@@ -966,7 +961,6 @@ test("fx login google announces provider switch when changing from gateway and s
       "New chats now use Google with gemini-4-neon. To go back, run fx provider gateway.\n",
   );
 
-  // Re-running while settings.provider is already google prints nothing extra.
   const second = spawnFxLoginGoogle({ HOME: home, ...google.env });
   expect((await fetch(await second.urlPromise, { redirect: "follow" })).status).toBe(200);
   const secondResult = await second.closePromise;
@@ -1000,7 +994,6 @@ const apiKeyInvalidBody = {
   },
 };
 
-/// One Gemini reply that streams `text` and completes.
 function geminiTextReply(text: string): Response {
   const id = "int_reply_1";
   const events: Array<[string, unknown]> = [
@@ -1023,9 +1016,6 @@ function geminiTextReply(text: string): Response {
   return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 }
 
-/// A Gemini server that answers each interaction with the next of
-/// `failures` while it fails, and with `reply` once `succeed` is called.
-/// It keeps every interaction body it was sent.
 function startScriptedGemini(failures: Array<() => Response>, reply: string) {
   const bodies: string[] = [];
   let failing = true;
@@ -1057,8 +1047,6 @@ function startScriptedGemini(failures: Array<() => Response>, reply: string) {
 
 type LogEntry = { kind: string; reason?: string };
 
-/// Every saved root session's log lines. A home with no saved session has
-/// none.
 function rootSessionLogs(home: string): LogEntry[][] {
   const store = join(home, ".fx", "sessions", "v2");
   if (!existsSync(store)) return [];
@@ -1073,8 +1061,6 @@ function rootSessionLogs(home: string): LogEntry[][] {
   return logs;
 }
 
-/// What `fx` and `fx -c` would call an unfinished turn in `home`: one still
-/// open, or one a crash or a closed window ended.
 function unfinishedTurns(home: string): string[] {
   const found: string[] = [];
   for (const lines of rootSessionLogs(home)) {
@@ -1090,10 +1076,8 @@ function unfinishedTurns(home: string): string[] {
 
 type AccountErrorCase = {
   name: string;
-  /// Signs in to the Google plan, or uses a Gemini API key.
   route: "plan" | "api-key";
   failures: Array<() => Response>;
-  /// Text the account error shows, once the turn has ended on it.
   notice: string;
 };
 
@@ -1180,15 +1164,11 @@ for (const scenario of accountErrorCases) {
       await first.session.waitForSessionEnd(TIMEOUT);
       expect(readFileSync(first.stderrPath, "utf8")).toBe("");
 
-      // The turn ended on the error, so the log has no turn that a later
-      // launch calls interrupted or sends again.
       expect(unfinishedTurns(home)).toEqual([]);
       cpSync(join(home, ".fx"), join(copiedHome, ".fx"), { recursive: true });
       gemini.succeed();
       const sentBefore = gemini.bodies.length;
 
-      // Plain fx points at no interrupted turn: by the time its own reply
-      // shows, the hint would have been written after the first frame.
       const plain = await launch(copiedHome, "", "plain");
       await plain.session.sendText("Say hello");
       await plain.session.waitForText("Hello from Gemini", TIMEOUT);
@@ -1197,9 +1177,6 @@ for (const scenario of accountErrorCases) {
       expect(readFileSync(plain.stderrPath, "utf8")).toBe("");
       await plain.session.kill();
 
-      // fx -c opens the session with the failed message and sends nothing
-      // on its own: a resend would go out at launch, before the message
-      // typed after it.
       const sentBeforeContinue = gemini.bodies.length;
       const continued = await launch(home, "-c", "continue");
       await continued.session.sendText("Say hello again");

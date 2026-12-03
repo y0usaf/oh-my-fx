@@ -66,7 +66,6 @@ fn runUpdates(harness: *Harness, alloc: std.mem.Allocator, count: usize) !void {
     for (0..count) |index| try harness.update(alloc, index);
 }
 
-/// Times one update with the monotonic clock. Tests pass their own clock.
 const Clock = struct {
     io: std.Io,
 
@@ -88,9 +87,6 @@ fn measureP95(clock: anytype, harness: *Harness, alloc: std.mem.Allocator) !u64 
     return p95(&samples);
 }
 
-/// Times updates on both harnesses in alternation within one window, so a
-/// slowdown during the window, such as a move to a slower CPU core, affects
-/// both sets of samples alike.
 fn measurePairedP95(
     clock: anytype,
     first: *Harness,
@@ -138,9 +134,6 @@ fn comparisonRatio(io: std.Io, alloc: std.mem.Allocator, reverse: bool) !u64 {
     }
     return ratio(candidate_p95, baseline_p95);
 }
-/// Measures a fresh fixture and one with 5,000 more updates of history in
-/// the same window, so the ratio reflects the history and not a change in
-/// CPU speed between two separate windows.
 fn measure_growth(io: std.Io, alloc: std.mem.Allocator) !GrowthObservation {
     var fresh = try Harness.init(alloc, .candidate);
     defer fresh.transcript.deinit(alloc);
@@ -299,7 +292,6 @@ test "paired growth measurement cancels a slowdown during the window" {
         fn time(self: *@This(), harness: *Harness, alloc: std.mem.Allocator, index: usize) !u64 {
             try harness.update(alloc, index);
             self.calls += 1;
-            // The machine runs 2.5 times slower for the second half of the window.
             return if (self.calls > samples_per_batch) 2_500 else 1_000;
         }
     };

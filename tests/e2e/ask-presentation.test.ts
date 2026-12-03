@@ -136,7 +136,6 @@ const MCP_TOOL = "mcp_fixture_echo";
 const MCP_MODEL = "openai/gpt-5";
 const MCP_TIMEOUT = 60_000;
 
-/** A profile whose MCP fixture asks one form, with `field` as its only question. */
 function writeMcpFormProfile(root: { root: string; home: string }, field: Record<string, unknown>): void {
   mkdirSync(join(root.home, ".fx"), { recursive: true });
   writeFileSync(
@@ -165,12 +164,6 @@ function directCommand(args: string[]): string {
 
 const openOutputWatchers: Array<ReturnType<typeof watch>> = [];
 
-/**
- * Resolves with the raw pane output once it holds `needle`. The pipe copies the
- * output to the file asynchronously, so each write to the folder checks the file
- * again. The test's own timeout ends a wait that never sees `needle`; afterEach
- * closes any watcher still open.
- */
 function readOutputUntil(path: string, needle: string): Promise<string> {
   return new Promise((resolve) => {
     let watcher: ReturnType<typeof watch> | undefined;
@@ -218,7 +211,6 @@ function fakeGatewayStreamingText(lines: string[], delayMs: number) {
   );
 }
 
-/** A profile whose MCP fixture asks for one form field with the given schema. */
 function createMcpFormRoot(field: Record<string, unknown>) {
   const root = createRoot();
   mkdirSync(join(root.home, ".fx"), { recursive: true });
@@ -249,7 +241,6 @@ function mcpFormEnv(home: string, gateway: ReturnType<typeof startFakeGateway>) 
   return { ...gatewayEnv(home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined };
 }
 
-/** Real permission prompts: the settings file picks "ask", so the env must not override it. */
 function permissionAskEnv(home: string, gateway: ReturnType<typeof startFakeGateway>) {
   return { ...gatewayEnv(home, gateway), FX_PERMISSION_MODE: undefined, NO_COLOR: undefined };
 }
@@ -264,14 +255,11 @@ function createAskPermissionRoot() {
   return root;
 }
 
-/** Whitespace removed, so a sentence that wrapped at any column still matches. */
 function withoutWhitespace(text: string): string {
   return text.replace(/\s+/g, "");
 }
 
 describe("fx ask presentation", () => {
-  // Every gateway override points at the fake gateway or at a closed port, so no test request leaves the machine,
-  // even when the base URL is refused and fx falls back to the default gateway.
   function envWithBaseUrl(
     home: string,
     gateway: ReturnType<typeof startFakeGateway>,
@@ -334,7 +322,6 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
-  // A `://` later in a password or a query is no scheme: the warning still hides everything up to the last `@`.
   test("a FX_GATEWAY_BASE_URL with no scheme shows no credentials or query before a later ://", async () => {
     const root = createRoot();
     const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
@@ -358,8 +345,6 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
-  // std.http writes a base URL's path into the request line as it is, so a CR LF there would start a header of the
-  // value's own. fx refuses such a value even on a loopback host, and its warning keeps the bytes escaped on one line.
   for (const [name, path] of [
     ["a CR LF", "/v1\r\nX-Injected: 1"],
     ["a space", "/v1 x"],
@@ -552,7 +537,6 @@ describe("fx ask presentation", () => {
     };
     const shellTool = firstRequest.tools.find(({ name }) => name === "shell");
     const shellSchema = shellTool?.inputSchema;
-    // No-save asks advertise the process-only fields, flat with one action enum.
     expect(Object.keys(shellSchema?.properties ?? {})).toEqual([
       "action",
       "command",
@@ -584,7 +568,6 @@ describe("fx ask presentation", () => {
     expect(gateway.requests[5]!.body).toContain("nested");
     expect(existsSync(nestedExecMarker)).toBe(true);
     expect(gateway.requests[6]!.body).toContain("neighbor-exec");
-    // The refused tty run never reached the terminal store.
     expect(
       existsSync(join(root.home, ".fx"))
         ? Array.from(new Bun.Glob("**/terminal/state/record-*.json").scanSync({
@@ -613,8 +596,6 @@ describe("fx ask presentation", () => {
 
     expect(result.code).toBe(0);
     expect(gateway.requests).toHaveLength(2);
-    // The follow-up request carries the shell result as JSON text, so its
-    // quotes arrive escaped.
     const followUp = gateway.requests[1]!.body;
     expect(followUp).toContain("waited-done");
     expect(followUp).toContain(JSON.stringify('"state":"completed"').slice(1, -1));
@@ -822,7 +803,6 @@ describe("fx ask presentation", () => {
       expect(scrollback).toContain(FAKE_GATEWAY_MODEL);
       expect(scrollback).not.toContain("Run /help for commands");
       expect(scrollback).not.toContain("Inspect fixture.txt and render the response.");
-      // Each group's only call is its header, and the failed read is marked.
       expect(pane).toContain("● Reading fixture.txt");
       expect(pane).toContain("Between groups.");
       expect(pane).toContain("● Failed: Reading missing.txt: Path not found: missing.txt");
@@ -842,9 +822,6 @@ describe("fx ask presentation", () => {
   test.skipIf(!tmuxAvailable())(
     "TTY stdout names each command by its program, also when the secret mask changes its arguments",
     async () => {
-      // A message with escaped quotes after a key name the secret mask reads,
-      // and a command with a secret before it: their rows read as the TUI's
-      // and a resumed session's do, not as core's raw status line.
       const message =
         "Reviewer: fix the trace mask now. A double-quoted value (for example API_KEY=\\\"...\\\") stays in plain text.";
       for (const width of [60, 120]) {
@@ -878,7 +855,6 @@ describe("fx ask presentation", () => {
           .split("\n")
           .map((line) => line.trimEnd())
           .filter((line) => /^[●├└] /.test(line));
-        // Both run the same script, so one row counts them.
         expect({ width, rows }).toEqual({ width, rows: ["● Running sh send.sh · 2 calls"] });
       }
     },
@@ -888,10 +864,6 @@ describe("fx ask presentation", () => {
   test.skipIf(!tmuxAvailable())(
     "TTY stdout names a session's interact and stop by the program the session runs, not its secret",
     async () => {
-      // A background command with a secret before it, longer than a row, then
-      // an interact and a stop on its session: their status lines name the
-      // session's launch command, and the rows name its program, as the TUI's
-      // do.
       const secret = "FAKEVALUE" + "1234567890".repeat(5);
       const root = createRoot();
       const gateway = startFakeGateway([
@@ -917,7 +889,6 @@ describe("fx ask presentation", () => {
         .split("\n")
         .map((line) => line.trimEnd())
         .filter((line) => /^[●├└] /.test(line));
-      // The interact and the stop act on one session, so one row counts them.
       expect(rows).toEqual(["● Ran a command ✓", "├ Still running: Running sleep", "└ Stopping sleep · 2 calls"]);
       expect(scrollback).not.toContain("FAKEVALUE");
     },
@@ -927,9 +898,6 @@ describe("fx ask presentation", () => {
   test.skipIf(!tmuxAvailable())(
     "TTY stdout names a session's interact and stop by the session's program also when they send a null or empty command",
     async () => {
-      // Strict-schema models send null, "" or "null" for the fields an action
-      // does not use, and the shell tool drops them before it runs, so these
-      // calls act on the session as the ones above do.
       const secret = "FAKEVALUE" + "1234567890".repeat(5);
       const root = createRoot();
       const gateway = startFakeGateway([
@@ -1003,9 +971,6 @@ describe("fx ask presentation", () => {
       const held = heldFakeGatewayFinalText();
       const gateway = startFakeGateway([() => held.response]);
       gateways.push(gateway);
-      // The terminal's own `^C` echo lands at the cursor, in a cell fx thinks
-      // is blank, and stays there (FXC-2858). This test is about fx's rows, so
-      // the terminal does not echo the key.
       const fx = [FX_BIN, "ask", "--auto", "--no-save", "Cancel mid line."].map(shellQuote).join(" ");
       const session = await TmuxSession.create({
         isolated: true,
@@ -1018,7 +983,6 @@ describe("fx ask presentation", () => {
       });
       sessions.push(session);
       held.send("Streaming **bold");
-      // The open bold run waits for its close, so only the word before it shows.
       await session.waitForText("Streaming", TIMEOUT);
       await session.sendKeys("C-c");
       await session.waitForText("Streaming **bold", TIMEOUT);
@@ -1031,14 +995,7 @@ describe("fx ask presentation", () => {
     TIMEOUT * 2,
   );
 
-  // tmux's "Pane is dead" row is not fx's output. tmux draws it only once
-  // it has the command's exit status, which can come after it marks the
-  // pane dead, and on CI it can still be missing when the capture runs.
-  // So the rows leave it out, with the blank rows after fx's output. Only
-  // the exact row goes, so another row that starts with the same words stays.
   const tmuxDeadPaneRow = /^Pane is dead \(status \d+, [^)]*\)$/;
-  // tmux's default `remain-on-exit-format`, the same in tmux 3.4, 3.6 and
-  // 3.6a. It draws the rows that `tmuxDeadPaneRow` matches.
   const tmuxDeadPaneFormat =
     "Pane is dead (#{?#{!=:#{pane_dead_status},},status #{pane_dead_status},}" +
     "#{?#{!=:#{pane_dead_signal},},signal #{pane_dead_signal},}, #{t:pane_dead_time})";
@@ -1052,11 +1009,6 @@ describe("fx ask presentation", () => {
     while (rows.length > 0 && rows[rows.length - 1] === "") rows.pop();
     return rows;
   };
-  // A run is over once the shell prints its exit marker and tmux marks
-  // the pane dead, which it does after it reads the last output. A
-  // session that is gone can show no marker, so the wait fails at once
-  // then, and it gives up well before the test's own timeout, so a
-  // failure shows the pane.
   const waitForExit = async (target: TmuxSession) => {
     await target.waitForPane((pane) => {
       if (pane.includes("__FX_EXIT_0__")) return true;
@@ -1068,15 +1020,11 @@ describe("fx ask presentation", () => {
 
   test("screen rows leave out only tmux's own Pane is dead row", () => {
     const ownRow = "Pane is dead is a row at column 0 that tmux did not draw.";
-    // The rows tmux 3.4 and 3.6a draw when the pane's command exits.
     expect(rowsOf(`${ownRow}\n__FX_EXIT_0__\n\nPane is dead (status 0, Wed Nov 25 21:27:52 2026)\n\n`))
       .toEqual([ownRow, "__FX_EXIT_0__"]);
     expect(rowsOf(`${ownRow}\n__FX_EXIT_3__\n\nPane is dead (status 3, Thu Nov  5 09:07:02 2026)\n`))
       .toEqual([ownRow, "__FX_EXIT_3__"]);
     expect(rowsOf("")).toEqual([]);
-    // A row for a pane that a signal ended stays. Each run in these tests
-    // exits with status 0 after its exit marker, so a signal row means the run
-    // did not end cleanly, and the comparison shows it instead of hiding it.
     const signalRow = "Pane is dead (signal 15, Wed Nov 25 21:27:52 2026)";
     expect(rowsOf(`${ownRow}\n\n${signalRow}\n`)).toEqual([ownRow, "", signalRow]);
   });
@@ -1104,13 +1052,8 @@ describe("fx ask presentation", () => {
       await waitForExit(session);
       const rows = rowsOf(await session.captureFullScrollback());
 
-      // fx indents its reply rows by two columns.
       expect(rows).toContain(`  ${reply}`);
-      // tmux may not have drawn its row yet, so the format is checked as text.
-      // Its expansion would not help: tmux fills in the status and time at the
-      // same moment it draws the row.
       expect(session.remainOnExitFormat()).toBe(tmuxDeadPaneFormat);
-      // A row tmux did draw matches the pattern, so it is not left.
       expect(rows.filter((row) => row.startsWith("Pane is dead ("))).toEqual([]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
@@ -1158,8 +1101,6 @@ describe("fx ask presentation", () => {
       held.send(calibration);
       await session.waitForText("Calibration bold line.", TIMEOUT);
       held.send(openRun);
-      // An open bold run waits for its close, so no raw marker or unstyled word shows.
-      // The screen settles once fx has shown all it will of the open run.
       const plainOpen = await session.waitForStableScrollback((value) => value.includes("Streaming"), 5_000, 300);
       expect(plainOpen).not.toContain("**");
       expect(plainOpen.split("\n").some((row) => row.includes("Streaming bold"))).toBe(false);
@@ -1285,7 +1226,6 @@ describe("fx ask presentation", () => {
   test.skipIf(!tmuxAvailable())(
     "NO_COLOR and TERM=dumb render like --no-color",
     async () => {
-      // Both standard variables turn fx ask's color off.
       for (const env of [{ NO_COLOR: "1" }, { NO_COLOR: undefined, TERM: "dumb" }]) {
         const root = createRoot();
         const gateway = startFakeGateway([fakeGatewayFinalText(MARKDOWN)]);
@@ -1509,9 +1449,6 @@ describe("fx ask presentation", () => {
     "TTY tables on a four-column pane keep their styles and links out of the text after them",
     async () => {
       const root = createRoot();
-      // At four columns a table gets two cells, so each field is cut to fit.
-      // A cut that drops a close would carry the bold or the link into the
-      // paragraph after the table.
       const answer = [
         "| **Alpha** | PlainCol |",
         "|---|---|",
@@ -1546,14 +1483,10 @@ describe("fx ask presentation", () => {
       });
       sessions.push(session);
 
-      // The exit marker wraps across rows on a four-column pane.
       await session.waitForPane((pane) => pane.replace(/\n/g, "").includes("__FX_EXIT_0__"), TIMEOUT);
       const lines = (await session.captureFullScrollbackEscapes()).split("\n");
       const visible = (line: string) =>
         line.replace(/\x1b\[[0-9;]*m|\x1b\]8;[^\x1b\x07]*(?:\x1b\\|\x07)/g, "").trim();
-      // The paragraphs wrap two cells a row ("Af", "te", "r1"), and the plain
-      // fields are cut to "Pl" and "x:". tmux may start a row with a reset;
-      // any other escape on these rows is a style or link carried over.
       const plain = lines.filter((line) => ["Af", "te", "r1", "r2", "r3", "Pl", "x:"].includes(visible(line)));
       expect(plain).toHaveLength(12);
       expect(plain.filter((line) => line.replace(/\x1b\[0?m/g, "").includes("\x1b"))).toEqual([]);
@@ -1922,7 +1855,6 @@ describe("fx ask presentation", () => {
       expect(scrollback).toContain("Header verified.");
       expect(scrollback).not.toContain("Run /help for commands");
       expect(scrollback).not.toContain("Secret prompt text that must not echo.");
-      // Version carries bright/white hint style and model metadata carries dim style.
       expect(escaped).toMatch(
         /\x1b\[1m\x1b\[38;5;255m𝒇x\x1b\[0m \x1b\[38;5;255mv[^\x1b]+\x1b\[38;5;245m · anthropic\/claude-sonnet-5\.5 · high · fast · fx ask --help/,
       );
@@ -1935,7 +1867,6 @@ describe("fx ask presentation", () => {
     "a shell snapshot fallback in terminal mode is a notice on its own row",
     async () => {
       const root = createRoot();
-      // A 9 MB alias exceeds the 8 MiB capture limit, so the snapshot falls back once.
       writeStartupFiles(
         root.home,
         "alias fxbig=\"$(head -c 9000000 /dev/zero | tr '\\0' x)\"\n" +
@@ -2115,8 +2046,6 @@ describe("fx ask presentation", () => {
     TIMEOUT,
   );
 
-  // `fx ask` shows no question, so the prose before one ends its line as it
-  // does before any other tool.
   const ASK_QUESTION = { questions: [{ question: "Choose next step?", options: [{ label: "Run tests" }, { label: "Stop" }] }] };
   for (const [placement, settings, call] of [
     ["direct", {}, { name: "ask_user_question", input: ASK_QUESTION }],
@@ -2482,7 +2411,6 @@ describe("fx ask presentation", () => {
       ]);
       gateways.push(gateway);
 
-      // With stdin from /dev/null the approval prompt is unavailable, so the call is refused with guidance.
       const session = await TmuxSession.create({
         isolated: true,
         cmd: terminalCommand(["ask", "--no-save", "Install the blocked skill."], "/dev/null"),
@@ -2494,7 +2422,6 @@ describe("fx ask presentation", () => {
       });
       sessions.push(session);
 
-      // A refused call ends the run with status 1, so no later reply prints.
       await session.waitForText("__FX_EXIT_1__", MCP_TIMEOUT);
 
       const scrollback = await session.captureFullScrollback();
@@ -2517,7 +2444,6 @@ describe("fx ask presentation", () => {
       ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
       gateways.push(gateway);
 
-      // fx is the pane's own process, so the Ctrl-C reaches fx and no wrapper shell.
       const session = await TmuxSession.create({
         isolated: true,
         cmd: directCommand(["ask", "--auto", "--no-save", "Fill the form, then cancel it."]),
@@ -2539,12 +2465,9 @@ describe("fx ask presentation", () => {
       expect(scrollback).toMatch(/^MCP server fixture requests Release note \(required\)\s*$/m);
       expect(scrollback).toMatch(/^Reason: Choose the next step\s*$/m);
       expect(scrollback).toMatch(/^Enter a value: \^C\s*$/m);
-      // fx ends by re-raising SIGINT, which a shell reports as exit 130. tmux 3.6 names the
-      // signal "2" in its dead-pane line and tmux 3.6a names it "int".
       expect(session.paneStatus()).toEqual({ dead: true, status: null });
       expect(scrollback).toMatch(/Pane is dead \(signal (2|int),/);
 
-      // The restore sequence comes after the last autowrap change, and it turns autowrap on.
       const output = await readOutputUntil(outputPath, "\x1b[?25h\x1b[?7h");
       const lastAutowrapOff = output.lastIndexOf("\x1b[?7l");
       expect(output.lastIndexOf("\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
@@ -2554,7 +2477,6 @@ describe("fx ask presentation", () => {
   );
 });
 
-// Both login shells read these files, so the tests hold for zsh and bash.
 function writeStartupFiles(home: string, body: string): void {
   writeFileSync(join(home, ".zshrc"), body);
   writeFileSync(join(home, ".bash_profile"), body);
@@ -2615,13 +2537,10 @@ describe("fx ask shell startup files", () => {
       expect(gateway.requests[index]!.body).toContain(`PATH=${marker}`);
     }
     expect(gateway.requests[5]!.body).toContain("FX_RELOADED_ALIAS");
-    // One capture, and one more after the edit: never once per command.
     expect(startupLoads(root.home)).toBe(2);
     expect(result.stderr).not.toContain("shell snapshot unavailable");
   }, TIMEOUT);
 
-  // Wrappers such as Socket Firewall's `pnpm` call a helper whose name starts
-  // with `_`, which completion functions share.
   test("a startup-file wrapper that calls an underscore helper runs through the snapshot", async () => {
     const root = createRoot();
     writeStartupFiles(
@@ -2644,7 +2563,6 @@ describe("fx ask shell startup files", () => {
     expect(result.code).toBe(0);
     expect(gateway.requests[1]!.body).toContain("FX_WRAPPED_HELPER_OK fxwrapped install");
     expect(gateway.requests[1]!.body).not.toContain("command not found");
-    // The capture is the only full startup, so the command ran from the snapshot.
     expect(startupLoads(root.home)).toBe(1);
     expect(result.stderr).not.toContain("shell snapshot unavailable");
   }, TIMEOUT);
@@ -2663,8 +2581,6 @@ describe("fx ask shell startup files", () => {
     );
 
     expect(result.code).toBe(0);
-    // The snapshot runs the command through eval, so each shell reports the
-    // error under `eval` instead of under its own name; see shell-eval-error.ts.
     expect(result.stderr).not.toContain("shell snapshot unavailable");
     expect(gateway.requests[1]!.body).toMatch(EVAL_ERROR_PREFIX);
     expect(gateway.requests[1]!.body).toContain("The shell could not parse this command");
@@ -2672,8 +2588,6 @@ describe("fx ask shell startup files", () => {
 
   test("startup files the snapshot cannot capture fall back with one notice", async () => {
     const root = createRoot();
-    // A 9 MB alias exceeds the 8 MiB capture limit, while full startup still
-    // works for every command.
     writeStartupFiles(
       root.home,
       "printf 'loaded\\n' >> \"$HOME/rc.log\"\n" +
@@ -2696,16 +2610,13 @@ describe("fx ask shell startup files", () => {
     const notice = "shell snapshot unavailable (the captured state exceeded 8 MiB)";
     expect(occurrences(result.stderr, `fx ask: warning: ${notice}`)).toBe(1);
     expect(occurrences(gateway.requests[1]!.body, notice)).toBe(1);
-    // The later request repeats the history, so one notice in total.
     expect(occurrences(gateway.requests[2]!.body, notice)).toBe(1);
     expect(occurrences(gateway.requests[2]!.body, "FX_FULL_STARTUP_ALIAS")).toBe(2);
-    // The failed capture plus one full startup per command.
     expect(startupLoads(root.home)).toBe(3);
   }, TIMEOUT);
 
   test("a fallback notice still appears when the snapshot recovers in the same run", async () => {
     const root = createRoot();
-    // The first startup run, the capture, kills its own shell; later runs work.
     writeStartupFiles(
       root.home,
       "if [ ! -e \"$HOME/fault-fired\" ]; then : > \"$HOME/fault-fired\"; kill -9 $$; fi\n" +

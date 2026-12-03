@@ -1,7 +1,3 @@
-//! Fuzz target for the MCP engine's wire decoder. The engine in `src/mcp/`
-//! imports only the standard library and its own files, so the target that
-//! feeds it generated server lines lives here with the host.
-
 const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
 
@@ -41,19 +37,12 @@ const url_hosts = [_][]const u8{
     "[]",           "[]:]",         "[::1]:foo]",          "[::1]:80]",     "[::1]:",        "[::1]:65536",
     "[::1]]",       "[::1]::1]",    "[::1]evil.test:8080",
 };
-/// What an IPv6 literal is built from: its inside, what follows the first `]`, and so the empty `[]`, a second `]`, a
-/// port that is empty, too big or not digits, and junk after a port.
 const url_bracket_insides = [_][]const u8{ "", "::1", "::2", "fe80::1", "a", "[::1]" };
 const url_bracket_afters = [_][]const u8{
     "", "]", "x", ":", ":80", ":0", ":65536", ":foo", ":+80", ":8_0", ":\xd9\xa8", ":]", ":80]", ":foo]", "]:80", ":80:80", "\xc2\xa0",
 };
 const url_tails = [_][]const u8{ "", "/x", ":8080/x", " ", "\xc2\xa0", "\\x", "?q", "#f", "/\xc3\xa9", "@evil.test/x", "x" };
 
-/// The engine used to show a URL question only when `discovery.parseUrl` read the URL and `secureOrLoopback` held. The
-/// rule it shares with core now (`mcp.elicitation_url.classify`) may show fewer URLs and must never show another one.
-/// Bytes given are the URL as written. With none, it is built from a scheme, a host and a tail that fuzzed bytes
-/// almost never spell: percent-encoded hosts, an IPv6 literal with junk after it or none inside it, and bytes outside
-/// printable ASCII.
 fn fuzzElicitationUrl(_: void, smith: *testing.Smith) !void {
     var buffer: [512]u8 = undefined;
     const given = buffer[0..smith.sliceWeightedBytes(&buffer, &.{
@@ -78,10 +67,8 @@ fn fuzzElicitationUrl(_: void, smith: *testing.Smith) !void {
         url_bracket_afters[smith.valueRangeAtMost(u8, 0, url_bracket_afters.len - 1)],
         url_tails[smith.valueRangeAtMost(u8, 0, url_tails.len - 1)],
     });
-    // The engine's rules for a bracketed authority and for a space or control character are core's.
     try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
     try testing.expectEqual(mcp.elicitation_url.hasSpaceOrControl(url), url_authority.hasSpaceOrControl(url));
-    // And so is the rule for the port of a host that is not bracketed.
     try testing.expectEqual(mcp.elicitation_url.authorityPortIsBad(url), url_authority.authorityPortIsBad(url));
     if (mcp.elicitation_url.classify(url) != .ok) return;
     try testing.expect(mcp.auth.discovery.parseUrl(url) != null);
@@ -95,7 +82,6 @@ test "the engine's bracketed-authority rule and the one core and the gateway sha
             return err;
         };
     }
-    // Every scheme, bracket content and tail the fuzz target builds.
     for (url_schemes) |scheme| for (url_hosts) |host| for (url_tails) |tail| {
         var built: [128]u8 = undefined;
         const url = try std.mem.print(&built, "{s}://{s}{s}", .{ scheme, host, tail });
@@ -149,19 +135,13 @@ test "every saved input of the mcp_input_round fuzz target starts with the lengt
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_input_round);
 }
 
-/// More than the round's own limit (128 KiB) and a key, so a saved input at that edge fits.
 const max_fuzz_round_bytes = 144 * 1024;
 
-/// The engine reads a round into slices of its bytes. Core's reader of those slices must refuse or accept as the
-/// tree path does for the same round written as `{key:request,...}`, with the same reason, and an accepted round
-/// keeps each key as the engine's slice, and the state is the engine's slice too.
 fn fuzzInputRound(_: void, smith: *testing.Smith) !void {
     var buffer: [max_fuzz_round_bytes]u8 = undefined;
     var generated: std.ArrayList(u8) = .empty;
     defer generated.deinit(testing.allocator);
     const given = buffer[0..smith.slice(&buffer)];
-    // Bytes given are the round as written. With none, the round is built around one member at a bound, so a search
-    // reaches the limits that fuzzed bytes almost never spell.
     const bytes = if (given.len > 0) given else try generateRound(smith, &generated);
     var round: mcp.mrtr.Round = undefined;
     mcp.mrtr.parse(bytes, &round) catch return;
@@ -169,7 +149,6 @@ fn fuzzInputRound(_: void, smith: *testing.Smith) !void {
         try expectWithin(bytes, state);
         try testing.expect(state.len >= 2 and state[0] == '"' and state[state.len - 1] == '"');
     }
-    // The question UI is never asked about a round with no request.
     if (round.count == 0) return;
 
     var raw: [mcp.mrtr.max_requests]core_mrtr.RawRequest = undefined;
@@ -215,8 +194,6 @@ fn fuzzInputRound(_: void, smith: *testing.Smith) !void {
 const round_head = "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"message\":\"Continue?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}";
 const fuzz_string_bound = 64 * 1024;
 
-/// One request whose params hold a member of a kind and a size that straddles the limit for it: nesting depth, the
-/// bytes of a string decoded from escapes, items, members, or the bytes of a name.
 fn generateRound(smith: *testing.Smith, out: *std.ArrayList(u8)) ![]const u8 {
     const alloc = testing.allocator;
     try out.appendSlice(alloc, round_head);
@@ -302,8 +279,6 @@ const fuzz_methods = [_][]const u8{ "\"ping\"", "\"notifications/tools/list_chan
 
 const FuzzField = struct { key: []const u8, value: []const u8 };
 
-/// Builds a message `decode` must accept and checks that it returns exactly
-/// the values that went in.
 fn fuzzWellFormedWire(alloc: Allocator, smith: *testing.Smith) !void {
     var id_text: [24]u8 = undefined;
     const id_number: u64 = smith.value(u32);
@@ -342,7 +317,6 @@ fn fuzzWellFormedWire(alloc: Allocator, smith: *testing.Smith) !void {
             }
         },
     }
-    // Fields the decoder skips: an unknown key and a key written with escapes.
     if (smith.value(bool)) {
         fields[count] = .{ .key = if (smith.value(bool)) "\"x\"" else "\"\\u0078\"", .value = "[1,{\"y\":null}]" };
         count += 1;
@@ -404,12 +378,6 @@ fn fuzzWellFormedWire(alloc: Allocator, smith: *testing.Smith) !void {
     }
 }
 
-// ---- objectFields: the same name, written with different escapes ----
-
-/// A fuzz input is one byte string that this reads as a script: how many members
-/// the object has, and for each its name (one the reader asks for, a name that
-/// only looks like one, or an unasked name), how each letter is written, and its
-/// value.
 const MemberScript = struct {
     bytes: []const u8,
     at: usize = 0,
@@ -421,15 +389,10 @@ const MemberScript = struct {
     }
 };
 
-/// The names the reader asks for, as the engine asks for them.
 const member_names = [_][]const u8{ "mode", "isError", "id", "requestState" };
 
-/// Values that stay one token however the object is scanned.
 const member_values = [_][]const u8{ "true", "false", "7", "\"s\"", "{\"a\":[1,{\"b\":null}]}", "[]", "\"\\u00e9\\\\\"" };
 
-/// Code points that make a name look like another one without being it: NUL,
-/// a letter that is none of the asked names', a dotless i, an accent, an
-/// astral code point, and the four that JSON can write as a short escape.
 const member_marks = [_]u21{ 0x00, 'x', 0x131, 0xe9, 0x1f600, '/', '"', '\\', '\n' };
 
 fn appendMemberHex(alloc: Allocator, out: *std.ArrayList(u8), unit: u16, upper: bool) !void {
@@ -442,7 +405,6 @@ fn appendMemberHex(alloc: Allocator, out: *std.ArrayList(u8), unit: u16, upper: 
     }
 }
 
-/// The letter of the short escape JSON has for `point`, if it has one.
 fn shortEscape(point: u21) ?u8 {
     return switch (point) {
         '"' => '"',
@@ -457,10 +419,6 @@ fn shortEscape(point: u21) ?u8 {
     };
 }
 
-/// `points` as a JSON string token. A code point is written plainly when JSON
-/// allows it and the style says so, as its short escape (`\/`, `\"`, `\\`, `\n`)
-/// when it has one and the style says so, otherwise as a `\uXXXX` escape in
-/// either case of hex digit, or as a surrogate pair above U+FFFF.
 fn appendMemberName(alloc: Allocator, out: *std.ArrayList(u8), points: []const u21, s: *MemberScript) !void {
     try out.append(alloc, '"');
     for (points) |point| {
@@ -483,8 +441,6 @@ fn appendMemberName(alloc: Allocator, out: *std.ArrayList(u8), points: []const u
     try out.append(alloc, '"');
 }
 
-/// The fields `std.json` is asked for: it refuses a field written twice,
-/// however either one is spelled, and skips every other name.
 const MemberFields = struct {
     mode: ?std.json.Value = null,
     isError: ?std.json.Value = null,
@@ -520,7 +476,6 @@ fn fuzzMemberNames(_: void, smith: *testing.Smith) !void {
                 }
             },
             4 => {
-                // A name that only looks like an asked one.
                 const base = member_names[script.next() % member_names.len];
                 const op = script.next() % 4;
                 const mark = member_marks[script.next() % member_marks.len];
@@ -564,8 +519,6 @@ fn fuzzMemberNames(_: void, smith: *testing.Smith) !void {
     var duplicated = false;
     for (counts) |c| duplicated = duplicated or c > 1;
 
-    // The law for the two-token form that `mrtr.zig` uses: two keys are one name exactly when
-    // std.json decodes them to the same text, however each is spelled.
     for (0..members) |i| for (i + 1..members) |j| {
         const a = object.items[key_spans[i][0]..key_spans[i][1]];
         const b = object.items[key_spans[j][0]..key_spans[j][1]];
@@ -580,8 +533,6 @@ fn fuzzMemberNames(_: void, smith: *testing.Smith) !void {
     var found: [member_names.len]?[]const u8 = undefined;
     const engine: wire.DecodeError!void = wire.objectFields(object.items, &member_names, &found);
 
-    // The law: the engine refuses the object exactly when std.json refuses it for
-    // a field written twice, and otherwise reads each field as std.json decodes it.
     const typed = std.json.parseFromSliceLeaky(MemberFields, arena, object.items, .{ .ignore_unknown_fields = true });
     if (typed) |fields| {
         if (engine) |_| {} else |err| return memberDisagrees(object.items, "refused ({s}) an object std.json reads", .{@errorName(err)});
@@ -620,7 +571,6 @@ fn fuzzWire(_: void, smith: *testing.Smith) !void {
     var input: std.ArrayList(u8) = .empty;
     defer input.deinit(alloc);
     try appendFuzzObject(alloc, smith, &input, 0);
-    // Sometimes break the line: a byte or a piece goes in somewhere.
     for (0..smith.valueRangeAtMost(u8, 0, 2)) |_| {
         const at = smith.index(input.items.len + 1);
         if (smith.value(bool)) {
@@ -655,8 +605,6 @@ fn fuzzWire(_: void, smith: *testing.Smith) !void {
         }
     } else |_| {}
 
-    // Walking the whole line field by field reaches the end only when the
-    // line is valid JSON.
     var fields: wire.Fields = undefined;
     fields.init(line) catch return;
     while (true) {
@@ -667,7 +615,6 @@ fn fuzzWire(_: void, smith: *testing.Smith) !void {
     try testing.expect(valid);
 }
 
-/// Reads one more byte string after the line and gives it to the array decoder: it returns, with a result or an error.
 fn fuzzArrayElements(smith: *testing.Smith) void {
     var buffer: [256]u8 = undefined;
     const bytes = buffer[0..smith.slice(&buffer)];
@@ -676,10 +623,6 @@ fn fuzzArrayElements(smith: *testing.Smith) void {
 
 const envelope_names = [_][]const u8{ "jsonrpc", "id", "method", "params", "result", "error" };
 
-/// What `wire.responseId` must read from `line`, found by walking it member by member with a plain `std.json.Scanner`,
-/// without the engine's reader: the top-level `id` read before the line went wrong, and none when the line writes `id` twice,
-/// has a `method`, or goes wrong inside its `params` (`tests/tla/mcp/Request.tla` `RefusedNaming`). An `id` nested in a value,
-/// or after the bad part, is never read. The fuzzed lines nest only a few levels, so the engine's own depth limit does not come in.
 fn expectedResponseId(alloc: Allocator, line: []const u8) ?wire.RequestId {
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
     defer arena_state.deinit();
@@ -718,8 +661,6 @@ fn expectedResponseId(alloc: Allocator, line: []const u8) ?wire.RequestId {
     }
 }
 
-/// A returned slice is one whole JSON value inside the line, with nothing
-/// around it.
 fn expectFuzzValue(alloc: Allocator, line: []const u8, value: []const u8) anyerror!void {
     try testing.expect(value.len > 0);
     try testing.expect(@intFromPtr(value.ptr) >= @intFromPtr(line.ptr));
@@ -753,7 +694,6 @@ fn expectFuzzString(alloc: Allocator, line: []const u8, raw: []const u8) anyerro
     try expectFuzzValue(alloc, line, raw);
 }
 
-/// `decodeString` reads a string token the way `std.json` does.
 fn expectFuzzStringText(alloc: Allocator, raw: []const u8) !void {
     const expected = try std.json.parseFromSlice([]const u8, alloc, raw, .{});
     defer expected.deinit();
@@ -762,7 +702,6 @@ fn expectFuzzStringText(alloc: Allocator, raw: []const u8) !void {
     try testing.expectEqualStrings(expected.value, decoded);
 }
 
-/// A method is a string written without escapes, returned without quotes.
 fn expectFuzzMethod(line: []const u8, method: []const u8) !void {
     try testing.expect(std.mem.findScalar(u8, method, '\\') == null);
     try testing.expect(std.mem.findScalar(u8, method, '"') == null);
@@ -770,11 +709,6 @@ fn expectFuzzMethod(line: []const u8, method: []const u8) !void {
     try testing.expectEqual(@as(u8, '"'), (method.ptr - 1)[0]);
 }
 
-// ---- Elicitation answers: the same string, written with different escapes ----
-
-/// A fuzz input is one byte string that this reads as a script: where the string
-/// sits in a form, whether the answer holds the same string, how many code
-/// points it has, and for each one a code point and how each side spells it.
 const EscapeScript = struct {
     bytes: []const u8,
     at: usize = 0,
@@ -786,9 +720,6 @@ const EscapeScript = struct {
     }
 };
 
-/// Code points that sit on the edges of the escape rules: a short escape, a
-/// control, ASCII, two- and three-byte UTF-8, and the first and last of the
-/// astral planes, which JSON writes as a surrogate pair.
 const escape_code_points = [_]u21{
     'a', 'A', 0xe9, '/', '"', '\\', '\n', 0x00, 0x1f, 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x1f600, 0x10ffff,
 };
@@ -810,9 +741,6 @@ fn appendHex4(alloc: Allocator, out: *std.ArrayList(u8), unit: u16, upper: bool)
     }
 }
 
-/// `code_points` as a JSON string token. Each is written the way `style` says:
-/// plainly when JSON allows it, as a `\uXXXX` escape in either case of hex
-/// digit (a surrogate pair above U+FFFF), or as a short escape when there is one.
 fn appendSpelled(alloc: Allocator, out: *std.ArrayList(u8), code_points: []const u21, s: *EscapeScript) !void {
     try out.append(alloc, '"');
     for (code_points) |code_point| {
@@ -848,8 +776,6 @@ fn appendSpelled(alloc: Allocator, out: *std.ArrayList(u8), code_points: []const
     try out.append(alloc, '"');
 }
 
-/// The string `token` holds, as `std.json` reads it: the host reads a form and
-/// an answer with it.
 fn decodedByStdJson(arena: Allocator, token: []const u8) ![]const u8 {
     return std.json.parseFromSliceLeaky([]const u8, arena, token, .{});
 }
@@ -869,7 +795,6 @@ fn fuzzEscapedStrings(_: void, smith: *testing.Smith) !void {
     for (server_points[0..count]) |*code_point| code_point.* = escapeCodePoint(&script);
     var answer_points = server_points;
     if (!same) {
-        // One code point differs, or the answer is a code point shorter.
         const change = escapeCodePoint(&script);
         if (change == answer_points[count - 1]) {
             if (count == 1) return;
@@ -882,8 +807,6 @@ fn fuzzEscapedStrings(_: void, smith: *testing.Smith) !void {
     var answer: std.ArrayList(u8) = .empty;
     try appendSpelled(arena, &answer, answer_points[0..answer_count], &script);
 
-    // The same two strings as names in one form. Two names that decode alike are one name, so a form that holds both
-    // is unreadable; and a `required` name that decodes like a property's key finds that property.
     const want = try decodedByStdJson(arena, server.items);
     const got = try decodedByStdJson(arena, answer.items);
     const alike = std.mem.eql(u8, want, got);
@@ -907,9 +830,6 @@ fn fuzzEscapedStrings(_: void, smith: *testing.Smith) !void {
         }
     }
 
-    // The length of a string. A form that limits a string to as many code points as `std.json` decodes from the
-    // server's string takes that string, and refuses a string one code point longer or shorter. The answer the
-    // script made is taken exactly when it decodes to that many code points.
     const limit = std.unicode.utf8CountCodepoints(want) catch unreachable;
     var longer: std.ArrayList(u8) = .empty;
     try longer.appendSlice(arena, server.items[0 .. server.items.len - 1]);
@@ -960,8 +880,6 @@ fn fuzzEscapedStrings(_: void, smith: *testing.Smith) !void {
     const request = mcp.elicitation.parse(params, &form) catch return;
     const accepted = if (mcp.elicitation.check(request.mode, &form, .{ .action = .accept, .content = content })) true else |_| false;
 
-    // The law: the engine accepts the answer exactly when the two strings are
-    // the same string once decoded, as `std.json` decodes them.
     const matches = alike or (place != 0 and std.mem.eql(u8, got, "zz"));
     if (accepted != matches) {
         std.debug.print("the engine {s} {s}, std.json says {s}: server wrote {s}, answer wrote {s}\n", .{
@@ -985,10 +903,6 @@ test "every saved input of the mcp_elicitation_escapes fuzz target starts with t
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_elicitation_escapes);
 }
 
-// ---- the grace for a refused line that names no request ----
-//
-// `src/mcp/core/request.zig` holds the rules, and `tests/tla/mcp/Request.tla` states them.
-
 test "a fuzzed run of requests, lines that name no request, replies, progress and timers ends each request once and ends only a silent request that has a grace as malformed" {
     try testing.fuzz({}, fuzzGrace, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_request_grace.*),
@@ -999,11 +913,6 @@ test "every saved input of the mcp_request_grace fuzz target starts with the len
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_request_grace);
 }
 
-/// Each byte is one step: its last decimal digit picks the step and the rest picks a request, so a
-/// saved input reads as a short script. 0 to 2 send a normal request, initialize or a listen; 3 is a
-/// refused line that names no request, on the connection (an even request number) or on one request's
-/// stream (an odd one); 4 fires a grace timer; 5 answers a request; 6 is progress;
-/// 7 fires a request's idle timer; 8 cancels; 9 loses the transport.
 fn fuzzGrace(_: void, smith: *testing.Smith) !void {
     const request = mcp.core.request;
     var slots: [4]request.Slot = undefined;
@@ -1011,7 +920,6 @@ fn fuzzGrace(_: void, smith: *testing.Smith) !void {
     var out: request.Output = .{};
     var raw: [160]u8 = undefined;
     const len = smith.slice(&raw);
-    // What the rules say each request holds, by id: a grace, or an ending already delivered.
     var armed: [256]bool = @splat(false);
     var ended: [256]bool = @splat(false);
     var kinds: [256]request.Kind = @splat(.normal);
@@ -1042,7 +950,6 @@ fn fuzzGrace(_: void, smith: *testing.Smith) !void {
                 const scope: ?request.Id = if (arg % 2 == 0) null else index;
                 for (table.slots) |slot| fresh += @intFromBool(slot.used and slot.kind == .normal and !armed[@intCast(slot.id)] and (scope == null or slot.id == scope.?));
                 try table.step(.{ .refused_line = scope }, &out);
-                // One timer covers every request the line finds without a grace, and none when it finds none.
                 var arms: usize = 0;
                 for (out.effects()) |effect| switch (effect) {
                     .arm_timer => |arm| arms += @intFromBool(arm.timer.kind == .refused),
@@ -1061,7 +968,6 @@ fn fuzzGrace(_: void, smith: *testing.Smith) !void {
             6 => {
                 was_progress = table.progressCount(index);
                 try table.step(.{ .progress_received = .{ .token = index, .value = @floatFromInt(arg) } }, &out);
-                // Progress that the table accepts clears the request's grace.
                 if (table.progressCount(index) != was_progress) armed[@intCast(index)] = false;
             },
             7 => {
@@ -1107,8 +1013,6 @@ test "a token endpoint's answer is read within the OAuth rules on fuzzed bytes a
 }
 
 test "every saved input of the OAuth answers target holds the length of the body it names, and the status that follows" {
-    // The target's first read is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), and its
-    // second is the status, which the fuzzer reads as 8 bytes (little-endian) whose value is an index into the statuses.
     for (@import("fuzz_corpus").mcp_oauth_answers) |input| {
         testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < 7) catch |err| {
             std.debug.print("saved input \"{f}\"\n", .{@import("fuzz_seed").preview(input)});
@@ -1117,12 +1021,6 @@ test "every saved input of the OAuth answers target holds the length of the body
     }
 }
 
-/// What a token endpoint's answer can make the engine say or do, whatever its bytes and status: every reader
-/// returns, `tokenFailure` gives exactly the words `expectedTokenFailure` gives (the answer's error code when it is
-/// non-empty and printable, with its description after ": " when it has text, and otherwise fx's own phrase for
-/// that answer), and `refreshRefusal` refuses a refresh only with one of fx's own codes, at the status it was given
-/// and a status that can refuse, and with a code that `tokenFailure` shows too. The description is shown as the
-/// server sent it, because every surface that shows it escapes it.
 fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
     const oauth = mcp.auth.oauth;
     var buffer: [1024]u8 = undefined;
@@ -1148,8 +1046,6 @@ fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
     try testing.expect(std.mem.startsWith(u8, words, refusal.code));
 }
 
-/// The words `tokenFailure` gives for `body` at `status`, written again from its rules. A code may hold ": " or
-/// start with "its ", so only the body can say what the words must be.
 fn expectedTokenFailure(a: std.mem.Allocator, status: u16, body: []const u8) ![]const u8 {
     var fields: [4]?[]const u8 = .{ null, null, null, null };
     const json = if (wire.objectFields(body, &.{ "error", "error_description", "token_type", "access_token" }, &fields)) true else |_| false;
@@ -1200,12 +1096,6 @@ test "every saved input of the mcp_challenge fuzz target starts with the length 
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_challenge);
 }
 
-/// What a server's challenge can make the engine keep, whatever its bytes:
-/// every value lies inside the header, the error and its description stay
-/// under their bounds, a step-up is named only when the header says so, and
-/// reading the same header twice gives the same answer. The words shown to
-/// the person are made terminal-safe at the place they are printed
-/// (`login_words.zig`), not here.
 fn fuzzChallenge(_: void, smith: *testing.Smith) anyerror!void {
     const discovery = mcp.auth.discovery;
     var buffer: [2048]u8 = undefined;
@@ -1222,22 +1112,13 @@ fn fuzzChallenge(_: void, smith: *testing.Smith) anyerror!void {
     try expectSameText(c.resource_metadata, d.resource_metadata, value.len);
     try expectSameText(c.scope, d.scope, value.len);
     try testing.expectEqual(c.insufficient_scope, d.insufficient_scope);
-    // The error a server names and its description, kept for the words fx shows:
-    // bounded where they are kept, so a huge header can't fill a screen or a log.
     try expectSameText(c.error_code, d.error_code, discovery.max_error_bytes);
     try expectSameText(c.description, d.description, discovery.max_description_bytes);
     try testing.expectEqual(@as(usize, 240), discovery.max_description_bytes);
-    // Cut at a character, never inside one, when the bytes were UTF-8.
     if (c.description) |text| if (std.unicode.utf8ValidateSlice(value)) try testing.expect(std.unicode.utf8ValidateSlice(text));
-    // A step-up is named only when the header spells the name where a value can hold it.
     if (c.insufficient_scope) try testing.expect(spellsStepUp(value));
 }
 
-/// Whether `value` spells `insufficient_scope` where the parser could read it as one value: as the plain
-/// bytes (an unquoted token, or a quoted string without escapes), or inside a quoted string whose
-/// escapes spell it, such as `"insuffic\ient_scope"` (RFC 9110 5.6.4: a backslash and the byte after
-/// it). A backslash outside a quoted string is part of the value, and an escaped backslash (`\\`) is a
-/// backslash in it, so neither spells the name. A quoted string may also run to the end of the header.
 fn spellsStepUp(value: []const u8) bool {
     const name = "insufficient_scope";
     if (std.mem.find(u8, value, name) != null) return true;
@@ -1258,21 +1139,15 @@ fn spellsStepUp(value: []const u8) bool {
 }
 
 test "the step-up law reads escapes only inside a quoted string" {
-    // The name, plain or quoted.
     try testing.expect(spellsStepUp("Bearer error=insufficient_scope"));
     try testing.expect(spellsStepUp("Bearer error=\"insufficient_scope\", scope=\"a\""));
-    // A quoted-pair spells it: the same word.
     try testing.expect(spellsStepUp("Bearer error=\"insuffic\\ient_scope\""));
     try testing.expect(spellsStepUp("Bearer error=\"\\insufficient_scope\""));
-    // The header the fuzzer found, after a first challenge that was not one, and a quoted string with no end.
     try testing.expect(spellsStepUp("\"alm=\"a\", Bearer error=\"insuffic\\ient_scope\",Q="));
     try testing.expect(spellsStepUp("Bearer error=\"insuffic\\ient_scope"));
-    // An escaped backslash is a backslash in the value, so it does not spell the name.
     try testing.expect(!spellsStepUp("Bearer error=\"insuffic\\\\ient_scope\""));
-    // Outside a quoted string a backslash is part of the value.
     try testing.expect(!spellsStepUp("Bearer error=insuffic\\ient_scope"));
     try testing.expect(!spellsStepUp("Bearer error=x, scope=insuffic\\ient_scope"));
-    // A backslash before a byte the name does not have there, or none of the name at all.
     try testing.expect(!spellsStepUp("Bearer error=\"insuffic\\xient_scope\""));
     try testing.expect(!spellsStepUp("Bearer error=\"invalid_token\""));
 }

@@ -1,18 +1,4 @@
 #!/usr/bin/env bun
-// One life of a libfx process for tests/tla/drivers/durable/resume_notice.ts.
-// It opens an agent on a journal kept in a file, starts a turn or resumes the
-// open one, runs it to its end, closes the agent, and prints one JSON line.
-// The driver starts it with a clean environment and kills it to crash it.
-//
-//   bun resume_notice_run.mjs --backend native|wasm --store <file>
-//     (--prompt <text> | --resume) [--yield] [--fence <file>] [--hang-first-append]
-//
-// The store is one JSON event per line, written synchronously, so a kill
-// leaves exactly what was stored. Once the file --fence names exists, the
-// store refuses every append as fenced, as it does when another worker took
-// the session over. With --hang-first-append the life's first append never
-// lands. --yield gives the turn a deadline long past, so it stops at its
-// first chance. The model gateway is FX_GATEWAY_BASE_URL and nothing else.
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -65,7 +51,6 @@ const persistence = {
   },
 };
 
-// The model list is fetched from the public Gateway; it goes to the fake one.
 let outside = 0;
 const localFetch = (input, init) => {
   const url = new URL(String(input?.url ?? input));

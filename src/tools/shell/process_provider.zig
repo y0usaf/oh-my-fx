@@ -42,9 +42,6 @@ fn matchToken(
     return tokenMatch(captureToken(context, alloc, pid), expected);
 }
 
-/// Only a process that is gone is `.missing`. One that exists but cannot be
-/// read is `.unavailable`: the terminal store takes over a record whose owner
-/// is `.missing`, and leaves one whose owner is `.unavailable` alone.
 fn tokenMatch(
     captured: process_provider.ProviderError!process_identity.ProcessInstanceToken,
     expected: process_identity.ProcessInstanceToken,
@@ -162,7 +159,6 @@ const SystemMacOS = struct {
         );
     }
 
-    /// The text of `kern.bootsessionuuid` in `buffer`, or null when the read fails.
     fn bootSessionUuid(buffer: *[64]u8) ?[]const u8 {
         var len: usize = buffer.len;
         if (sysctlbyname("kern.bootsessionuuid", buffer, &len, null, 0) != 0) return null;
@@ -170,8 +166,6 @@ const SystemMacOS = struct {
     }
 };
 
-/// The provider's error for one macOS capture. Only a process that is gone is
-/// `ProcessNotFound`.
 fn macOSProviderToken(
     comptime Macos: type,
     pid: std.posix.pid_t,
@@ -188,11 +182,6 @@ fn captureMacOSTokenWith(
 ) !process_identity.ProcessInstanceToken {
     var info: darwin_pidinfo.BsdInfo = undefined;
     const read = Macos.bsdInfo(pid, &info);
-    // A zero or negative return says why in errno: ESRCH means the process is
-    // gone. Anything else, such as EPERM for a process that a setuid program
-    // such as `sudo` owns, means it exists and this user cannot read it. It
-    // must not count as gone, because the terminal store ends a record whose
-    // owner is.
     if (read.len <= 0) return switch (read.errno) {
         .SRCH => error.ProcessNotFound,
         else => error.ProcessIdentityUnavailable,
@@ -243,13 +232,6 @@ fn signalProcess(
     return terminateTracked(&tracker, pid);
 }
 
-/// Ends the tree under `pid`: SIGTERM, then SIGKILL for what outlives a short
-/// wait. A tree that no signal reached is gone only when the scan and the
-/// delivery were complete. A process that cannot be read, or whose signal is
-/// refused, as a root-owned one is for a user without the capability, still
-/// lives: the caller must not finish a close because of it. The tracker never
-/// tracks a process the scan could not read, so the SIGKILL never reaches one.
-/// `tracker` is a `process_tree.Tracker`, or a scripted one in tests.
 fn terminateTracked(
     tracker: anytype,
     pid: std.posix.pid_t,
@@ -287,8 +269,6 @@ const ScriptedRead = union(enum) {
     negative: std.c.E,
 };
 
-/// A `proc_pidinfo` and a boot session read that answer as the test scripted
-/// them, so the zero-return cases run on every platform.
 const ScriptedMacOS = struct {
     var bsd: ScriptedRead = .filled;
     var boot_session: ?[]const u8 = "00112233-4455-6677-8899-AABBCCDDEEFF";
@@ -429,8 +409,6 @@ test "a macOS process that cannot be read matches as unavailable, and one that i
 test "macOS reports pid 1 as unreadable to a normal user, never as gone" {
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     if (std.c.geteuid() == 0) return error.SkipZigTest;
-    // pid 1 always exists. A macOS that lets this user read it has no denial
-    // to show.
     _ = captureToken(null, std.testing.allocator, "1") catch |err| {
         try std.testing.expect(err == error.ProcessIdentityUnavailable);
         const expected = try process_identity.ProcessInstanceToken.parse(scripted_token);
@@ -443,8 +421,6 @@ test "macOS reports pid 1 as unreadable to a normal user, never as gone" {
     return error.SkipZigTest;
 }
 
-/// A tracker that answers as the test scripted it, so `terminateTracked` runs
-/// without a process that fx may not read or signal.
 const ScriptedTracker = struct {
     scan_incomplete: bool = false,
     refresh_error: ?anyerror = null,
@@ -490,7 +466,6 @@ test "a signal that reaches no process and met a scan that skipped one is indete
 }
 
 test "a signal that reaches no process because the delivery was refused is indeterminate, not gone" {
-    // EPERM on the capture or on the kill, as for a root-owned process.
     var tracker: ScriptedTracker = .{ .delivery_incomplete = true };
     try std.testing.expectError(
         error.ProcessIdentityIndeterminate,
@@ -563,8 +538,6 @@ test "signalling a process this user owns ends it" {
     try std.testing.expect(term == .signal);
 }
 
-/// A libc read that fails with no errno of its own, so the errno it reports is
-/// whatever an earlier call left behind, unless the shared reader clears it.
 const StaleErrnoRaw = struct {
     var errno: c_int = 0;
 

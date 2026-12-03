@@ -15,7 +15,6 @@ LLVM_BIN = pathlib.Path(os.environ.get("FX_PGSO_LLVM_BIN", "/opt/homebrew/opt/ll
 LIBLLVM = (LLVM_BIN.parent / "lib" / ("libLLVM.dylib" if sys.platform == "darwin" else "libLLVM.so")).resolve()
 AVAILABLE = (LLVM_BIN / "llvm-as").is_file() and LIBLLVM.is_file()
 
-# The production module layout; alignment decisions depend on it.
 TARGET = (
     'target datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"\n'
     'target triple = "aarch64-apple-macosx15.0.0-unknown"\n'
@@ -166,7 +165,6 @@ class IrSizeTests(LlvmCase):
 
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn(f'"marked_functions": {sum(marked for _, marked in cases)}', result.stdout)
-        # The pipeline validates this output before it records the identity.
         _require_bitcode_header(output)
         ir = subprocess.run(
             [str(LLVM_BIN / "llvm-dis"), str(output), "-o", "-"], check=True, capture_output=True, text=True
@@ -193,8 +191,6 @@ class IrSizeTests(LlvmCase):
         self.assertFalse(output.exists())
 
 
-# A struct's default value, 1,064 bytes: 1,024 zero bytes, then an i32, a
-# pointer, padding, and an i64. Its defined bytes are far past sparse-constants' leaf limits.
 DEFAULT_VALUE = (
     "%Default = type { [128 x i64], i32, ptr, [3 x i32], i64 }\n"
     "@target = internal global i32 7\n"
@@ -203,8 +199,6 @@ DEFAULT_VALUE = (
     + MEMCPY
     + "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"
 )
-# Fill a buffer with 0xAB, copy the default value over it, and exit 0 only
-# when every zero word, the i32, the pointer, and the i64 read back.
 DEFAULT_VALUE_MAIN = (
     "define i32 @main() {\n"
     "entry:\n"
@@ -244,13 +238,6 @@ DEFAULT_VALUE_MAIN = (
     "  ret i32 1\n"
     "}\n"
 )
-# Copy only the first 1,048 bytes of the default value, which end inside its
-# zero [3 x i32] and leave out its i64, over a buffer filled with 0xAB. Copy
-# the same bytes of @reference, an external constant the pass leaves alone,
-# over a second such buffer, and exit 0 only when the two buffers match byte
-# for byte. The four padding bytes after the i32 (1,028 to 1,031) are
-# undefined in both constants, and the interpreter leaves whatever memory held
-# there, so the comparison skips them.
 PARTIAL_COPY_MAIN = (
     "@reference = constant %Default "
     "{ [128 x i64] zeroinitializer, i32 7, ptr @target, [3 x i32] zeroinitializer, i64 -1 }, align 8\n"
@@ -290,7 +277,6 @@ PARTIAL_COPY_MAIN = (
 @unittest.skipUnless(AVAILABLE and (LLVM_BIN / "lli").is_file(), "pinned LLVM with libLLVM and lli is not installed")
 class ZeroFilledCopyTests(LlvmCase):
     def exit_code(self, bitcode: pathlib.Path) -> int:
-        # LLVM's interpreter runs the module the same way on any host.
         result = subprocess.run(
             [str(LLVM_BIN / "lli"), "--force-interpreter", str(bitcode)], capture_output=True, text=True
         )
@@ -414,12 +400,10 @@ class ZeroFilledCopyTests(LlvmCase):
         self.assertNotIn("@default", ir)
         body = ir.split("define i32 @main", 1)[1].split("\n}", 1)[0]
         stores = [line.strip() for line in body.splitlines() if line.strip().startswith("store ")]
-        # 1 i64 for len + 6 i64 + 1 i8 for the 49-byte URL = 8 stores (not 50).
         self.assertEqual(8, len(stores), stores)
         self.assertEqual(0, self.exit_code(output))
 
     def test_large_mostly_zero_struct_with_over_64_small_leaves_is_zero_filled(self) -> None:
-        # 70 nonzero i32 leaves = 280 bytes (<= 512) inside a 40 KiB constant.
         values = ", ".join(f"i32 {n + 1}" for n in range(70))
         source = self.assemble(
             "many_leaves",
@@ -454,16 +438,13 @@ class ZeroFilledCopyTests(LlvmCase):
         return "".join(f"\\{b:02X}" if b < 32 or b >= 127 or b in (34, 92) else chr(b) for b in raw)
 
     def test_coalesced_byte_runs_cover_all_widths_high_bits_and_every_byte(self) -> None:
-        # Build a 4096-byte buffer with multiple zero-separated runs exercising
-        # i64, i32, i16, and i8 widths, unaligned offsets, high-bit bytes
-        # (0x80..0xff), a single-zero gap, and a run at the end of the array.
         buf = bytearray(4096)
         runs = [
-            (3, bytes(range(0x80, 0x8F))),  # 15 bytes -> i64 + i32 + i16 + i8
-            (19, b"\xFF\xFE\xFD\xFC\xFB\xFA\xF9"),  # 7 bytes after single zero -> i32 + i16 + i8
-            (41, b"\x91\x92\x93\x94\x95\x96"),  # 6 bytes -> i32 + i16
-            (60, b"\xA1\xA2\xA3"),  # 3 bytes -> i16 + i8
-            (4092, b"\xD1\xD2\xD3\xD4"),  # 4 bytes at tail -> i32
+            (3, bytes(range(0x80, 0x8F))),
+            (19, b"\xFF\xFE\xFD\xFC\xFB\xFA\xF9"),
+            (41, b"\x91\x92\x93\x94\x95\x96"),
+            (60, b"\xA1\xA2\xA3"),
+            (4092, b"\xD1\xD2\xD3\xD4"),
         ]
         for off, data in runs:
             buf[off:off + len(data)] = data
@@ -526,7 +507,6 @@ class ZeroFilledCopyTests(LlvmCase):
             "  %rc = select i1 %ok, i32 0, i32 1\n"
             "  ret i32 %rc\n}\n"
         )
-        # Big-endian module datalayout: check exact big-endian integer words.
         be_ll = self.root / "coalesce_be.ll"
         be_bc = self.root / "coalesce_be.bc"
         be_ll.write_text('target datalayout = "E-m:e-p:64:64-i64:64-n32:64-S128"\n' + body, encoding="utf-8")
@@ -540,7 +520,6 @@ class ZeroFilledCopyTests(LlvmCase):
         self.assertIn(f"store i16 {int.from_bytes(sample[12:14], 'big')},", ir_be)
         self.assertIn("store i8 -113,", ir_be)
 
-        # Missing datalayout: falls back safely to 15 single-byte i8 stores.
         nodl_ll = self.root / "coalesce_nodl.ll"
         nodl_bc = self.root / "coalesce_nodl.bc"
         nodl_ll.write_text(body, encoding="utf-8")
@@ -555,9 +534,8 @@ class ZeroFilledCopyTests(LlvmCase):
 
     def test_partial_copy_splitting_coalesced_store_skips_safely(self) -> None:
         buf = bytearray(4096)
-        buf[0:12] = bytes(range(1, 13))  # i64 at 0..8, i32 at 8..12
+        buf[0:12] = bytes(range(1, 13))
         lit = self._ir_bytes(bytes(buf))
-        # Partial copy of 5 bytes cuts across the coalesced i64 store at 0..8.
         source = self.assemble(
             "partial_split",
             f'@src = internal unnamed_addr constant [4096 x i8] c"{lit}", align 8\n'
@@ -587,7 +565,6 @@ class ZeroFilledCopyTests(LlvmCase):
     def test_zero_filled_copy_enforces_128_vs_129_leaf_boundary(self) -> None:
         for count, expected_zero_filled in ((128, 1), (129, 0)):
             with self.subTest(leaves=count):
-                # Alternating nonzero/zero bytes prevent coalescing, so each nonzero byte is 1 leaf.
                 buf = bytearray(4096)
                 for idx in range(count):
                     buf[idx * 2] = (idx % 250) + 1
@@ -631,7 +608,6 @@ class ZeroFilledCopyTests(LlvmCase):
 
 
 def _blob_layout(ir: str) -> tuple[bytes, dict[str, int]]:
-    """The overlaid blob's bytes and each alias's offset into it."""
     line = next(l for l in ir.splitlines() if l.startswith("@pgso.overlaid_constants = "))
     literal = line.split(' c"', 1)[1].rsplit('"', 1)[0]
     raw, i = bytearray(), 0
@@ -650,7 +626,6 @@ def _blob_layout(ir: str) -> tuple[bytes, dict[str, int]]:
     return bytes(raw), offsets
 
 
-# Cold (minsize) copies of three error-union results and one null optional.
 OVERLAY = (
     "%Big = type { [120 x i8] }\n"
     "%Small = type { [40 x i8] }\n"
@@ -700,7 +675,6 @@ class OverlayConstantTests(LlvmCase):
         self.assertEqual(17, int.from_bytes(blob[offsets["big_b"] + 120:][:2], "little"))
         self.assertEqual(9, int.from_bytes(blob[offsets["small"] + 40:][:2], "little"))
         self.assertEqual(0, blob[offsets["none"] + 120])
-        # Loads through the aliases still fold to the original defined bytes.
         folded = self.root / "folded.bc"
         subprocess.run([str(LLVM_BIN / "opt"), "-passes=instsimplify", str(output), "-o", str(folded)], check=True)
         folded_ir = self.text(folded)
@@ -765,8 +739,6 @@ if __name__ == "__main__":
     unittest.main()
 
 
-# Two regions that differ only in an instruction's constant, 16 or 8898, next
-# to a constant expression that nests the constant 16.
 NESTED_CONSTANT = """@real_io = internal global { ptr, ptr, i8 } zeroinitializer, align 8
 @sink = global i64 0
 """ + "".join(
@@ -783,7 +755,6 @@ NESTED_CONSTANT = """@real_io = internal global { ptr, ptr, i8 } zeroinitializer
     for name, offset in (("first", 16), ("second", 8898))
 )
 
-# `low` is in bounds when x < 4; `high` is out of bounds when end > len.
 REVERSED_COMPARE = "@sink = global i64 0\n" + "".join(
     f"""define i64 @{name}(ptr %app, {parameters}) {{
   %v = load i64, ptr %app, align 8
@@ -800,10 +771,6 @@ REVERSED_COMPARE = "@sink = global i64 0\n" + "".join(
     )
 )
 
-# Pairs of regions that differ only in one i1 or i16 constant, where the
-# first region's constant equals the value one of its exits returns to tell
-# the caller where to continue. `slash_menu` is the shape of the slash menu
-# test: an optional result, an `orelse` panic, and a bool argument.
 EXIT_SELECTORS = {
     "slash_menu": """declare void @layout(ptr)
 declare void @widths(ptr, i1)
@@ -878,10 +845,6 @@ bad:
     ),
 }
 
-# llvm-reduce's reduction of six fx footer functions. The outliner gives the
-# two regions one outlined function with two copies of the exit PHI and two
-# output blocks, and nothing branches to either block, so neither call site's
-# result is ever stored.
 DROPPED_OUTPUT = """declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg) #0
 define fastcc i16 @row() {
   br label %a
@@ -1328,7 +1291,6 @@ ZERO_FILL_STATE = (
     "@state = internal unnamed_addr global { [8192 x i8], i32, ptr, i64 } "
     "{ [8192 x i8] undef, i32 255, ptr @target, i64 0 }, align 8\n"
 )
-# Returns 255 + 7 when both restored fields read back.
 ZERO_FILL_MAIN = (
     "define i32 @main() {\n"
     "entry:\n"
@@ -1354,8 +1316,6 @@ class ZeroFillGlobalTests(LlvmCase):
         ).stdout
 
     def exit_code(self, bitcode: pathlib.Path) -> int:
-        # LLVM's interpreter runs the module the same way on any host; JIT
-        # compiling its macOS target fails on Linux.
         result = subprocess.run(
             [str(LLVM_BIN / "lli"), "--force-interpreter", str(bitcode)], capture_output=True, text=True
         )
@@ -1373,7 +1333,6 @@ class ZeroFillGlobalTests(LlvmCase):
         self.assertIn("@state = internal unnamed_addr global { [8192 x i8], i32, ptr, i64 } zeroinitializer", ir)
         self.assertIn("@target = internal global i32 7", ir)
         body = ir[ir.index("define i32 @main()") :]
-        # The stores come after the entry allocas and before the first read.
         self.assertLess(body.index("alloca i32"), body.index("store i32 255"))
         self.assertLess(body.index("store i32 255"), body.index("%count = load"))
         self.assertLess(body.index("store ptr @target"), body.index("%count = load"))
@@ -1388,16 +1347,12 @@ class ZeroFillGlobalTests(LlvmCase):
         self.assertIn('"zero_filled_globals": 1', result.stdout)
         body = self.text(output)
         body = body[body.index("define internal i32 @main.main()") :]
-        # LLVM's interpreter cannot start at an alias, so the plain-`main`
-        # test above is the one that runs both modules.
         self.assertLess(body.index("store i32 255"), body.index("%count = load"))
         self.assertLess(body.index("store ptr @target"), body.index("%count = load"))
 
     def test_globals_that_must_keep_their_initializer_are_untouched(self) -> None:
         kept = (
-            # Too many nonzero bytes to restore.
             "@dense = internal global [1024 x i64] [" + ", ".join(["i64 1"] * 1024) + "], align 8\n"
-            # Too small to save a page.
             "@small = internal global { [1024 x i8], i32 } { [1024 x i8] undef, i32 1 }, align 4\n"
             "@constant = internal unnamed_addr constant { [8192 x i8], i32 } { [8192 x i8] undef, i32 1 }, align 4\n"
             "@external = global { [8192 x i8], i32 } { [8192 x i8] undef, i32 1 }, align 4\n"
@@ -1429,8 +1384,6 @@ ERROR_NAMES = (
     "@__zig_error_name_table = internal unnamed_addr constant [4 x { ptr, i64 }] [{ ptr, i64 } undef, "
     "{ ptr, i64 } { ptr @n1, i64 3 }, { ptr, i64 } { ptr @n2, i64 6 }, { ptr, i64 } { ptr @n3, i64 1 }], align 8\n"
 )
-# Reads a name the way Zig's `@errorName` does: 16 times its length plus its
-# first byte, plus 1000 times the byte after it, which must be the NUL.
 ERROR_NAME_SCORE = (
     "define internal i64 @score(i64 %e) {\n"
     "start:\n"
@@ -1450,8 +1403,6 @@ ERROR_NAME_SCORE = (
     "  ret i64 %score\n"
     "}\n"
 )
-# A PHI that merges a table entry with a local slice, as in
-# `core.indexer.bounded_read.readWith`.
 ERROR_NAME_MERGED = (
     "define internal i64 @merged(i1 %from_table, i64 %e) {\n"
     "start:\n"
@@ -1474,7 +1425,6 @@ ERROR_NAME_MERGED = (
     "  ret i64 %sum\n"
     "}\n"
 )
-# (3*16 + 'F') + (6*16 + 'B') + (1*16 + 'Q') + (6 + 'B') + (2 + 'F') = 521.
 ERROR_NAME_MAIN = (
     "define i32 @main() {\n"
     "start:\n"
@@ -1493,9 +1443,6 @@ ERROR_NAME_MAIN = (
 )
 
 
-# The IR outliner can move a name copy into a function that other callers
-# share, as `outlined_ir_func_140` does for `core.indexer.bounded_read.readWith`.
-# `@copied` scores a name as `@score` does; `@copied_local` passes a local pair.
 ERROR_NAME_COPIED = (
     "define internal void @copy_pair(ptr %from, ptr %to) {\n"
     "start:\n"
@@ -1538,7 +1485,6 @@ ERROR_NAME_COPIED = (
     "  %length = load i64, ptr %length_at, align 8\n"
     "  ret i64 %length\n"
     "}\n"
-    # (3*16 + 'F') + (1*16 + 'Q') + 4 = 219.
     "define i32 @main() {\n"
     "start:\n"
     "  %a = call i64 @copied(i64 1)\n"
@@ -1592,7 +1538,6 @@ class CompactErrorNameTests(LlvmCase):
         ir = self.cleaned_ir(output)
         self.assertNotIn("@__zig_error_name_table", ir)
         self.assertEqual(1, ir.count("call { ptr, i64 } @pgso.error_name("))
-        # The shared copy is unchanged, so its other callers are too.
         self.assertIn("%name = load ptr, ptr %from, align 8", ir)
         self.assertEqual(2, ir.count("call void @copy_pair("))
         self.assertEqual(219, self.exit_code(source))
@@ -1634,7 +1579,6 @@ class CompactErrorNameTests(LlvmCase):
         self.assertNotIn("@__zig_error_name_table", ir)
         self.assertEqual(1, ir.count("call { ptr, i64 } @pgso.error_name("))
         self.assertIn("select i1 %use_alt, i64 0, i64 %e", ir)
-        # "BarBaz" (len 6, 'B' 66 = 72) + "Alt!" (len 4, 'A' 65 = 69) = 141
         self.assertEqual(141, self.exit_code(source))
         self.assertEqual(self.exit_code(source), self.exit_code(output))
 
@@ -1685,7 +1629,6 @@ class CompactErrorNameTests(LlvmCase):
         ir = self.cleaned_ir(output)
         self.assertNotIn("@__zig_error_name_table", ir)
         self.assertEqual(2, ir.count("call { ptr, i64 } @pgso.error_name("))
-        # "Foo" (3 + 70 = 73) + "BarBaz" (6 + 66 = 72) + "Alt!" (4 + 65 = 69) = 214
         self.assertEqual(214, self.exit_code(source))
         self.assertEqual(self.exit_code(source), self.exit_code(output))
 
@@ -1724,7 +1667,6 @@ class CompactErrorNameTests(LlvmCase):
         ir = self.cleaned_ir(output)
         self.assertNotIn("@__zig_error_name_table", ir)
         self.assertEqual(2, ir.count("call { ptr, i64 } @pgso.error_name("))
-        # "BarBaz" (6 + 66 = 72) + len("Foo") (3) = 75
         self.assertEqual(75, self.exit_code(source))
         self.assertEqual(self.exit_code(source), self.exit_code(output))
 
@@ -1768,7 +1710,6 @@ class CompactErrorNameTests(LlvmCase):
         self.assertEqual(2, summary["spilled_reads"])
         ir = self.cleaned_ir(output)
         self.assertNotIn("@__zig_error_name_table", ir)
-        # const arm index 2 -> "BarBaz" ('B'=66 + len 6 = 72); dyn arm index 1 -> "Foo" ('F'=70 + len 3 = 73) => 145
         self.assertEqual(145, self.exit_code(source))
         self.assertEqual(self.exit_code(source), self.exit_code(output))
 
@@ -2033,7 +1974,6 @@ class CompactErrorNameTests(LlvmCase):
             check=True,
         )
         asm = asm_path.read_text(encoding="utf-8")
-        # Both spill slots must be 16-byte aligned in x86_64 codegen, never placed at 8(%rsp).
         self.assertNotIn("leaq\t8(%rsp),", asm)
 
     def test_catchswitch_phi_predecessor_skips_safely_and_verifies(self) -> None:
@@ -2252,7 +2192,6 @@ class ColdMemopsTests(LlvmCase):
         self.assertIn("llvm.memcpy.p0.p0.i64", hot_body)
         self.assertNotIn("@memcpy(", hot_body)
 
-        # Verify llc emits real calls for cold_fn and keeps hot_fn inline.
         asm = subprocess.check_output(
             [str(LLVM_BIN / "llc"), "-filetype=asm", "-O=2", str(output), "-o", "-"],
             text=True,

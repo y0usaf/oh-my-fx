@@ -1,8 +1,3 @@
-// A second implementation of spec/FuzzyMatch.tla, operator by operator,
-// over the model's character atoms. The drivers use it only to compute
-// expectations fast for large and random runs; the `oracle` stage of
-// verify.ts checks it against TLC on the edge table and seeded random cases,
-// and every planted oracle bug in mutations.json must be caught there.
 import { TIER_RANK, type AtomField, type Match, type Tier } from "./lib.ts";
 
 const UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -61,7 +56,6 @@ export function words(s: string[]): string[][] {
 export const compact = (s: string[]) => s.filter(isWordChar);
 export const hasWordChar = (s: string[]) => s.some(isWordChar);
 
-/// R9, with `i` counting from 0.
 export function wordStart(f: string[], i: number): boolean {
   if (!isWordChar(f[i]!)) return false;
   if (i === 0) return true;
@@ -115,9 +109,6 @@ function worst(tiers: Tier[]): Tier {
   return tiers.reduce((a, b) => (TIER_RANK[b] < TIER_RANK[a] ? b : a));
 }
 
-/// R1 to R7. `field` counts from 1, as in the model.
-/// R12: the most characters a query can have and still match by words or
-/// letters in order.
 export const MAX_FUZZY_CHARS = 64;
 
 export function match(q: string[], fs: AtomField[]): Match {
@@ -126,10 +117,8 @@ export function match(q: string[], fs: AtomField[]): Match {
   const whole = fs.map((fd) => wholeTier(fd, t));
   const top = best(whole);
   if (TIER_RANK[top] >= TIER_RANK.substring) return { tier: top, field: whole.indexOf(top) + 1 };
-  // R12: a longer query matches only as typed.
   if (t.length > MAX_FUZZY_CHARS) return { tier: "none", field: 0 };
   const ws = words(t).filter(hasWordChar);
-  // R6: only punctuation, and no field holds it as typed.
   if (ws.length === 0) return { tier: "none", field: 0 };
   const per = ws.map((w) => fs.map((fd) => wordTier(fd, w)));
   const level = per.map(best);
@@ -137,12 +126,10 @@ export function match(q: string[], fs: AtomField[]): Match {
   return { tier: worst(level), field: Math.min(...per.map((row, j) => row.indexOf(level[j]!) + 1)) };
 }
 
-/// R10 and R11: the 1-based indexes a listing shows, in order.
 export function listing(items: AtomField[][], q: string[], mode: "ranked" | "filtered"): number[] {
   const matches = items.map((fs) => match(q, fs));
   const shown = items.map((_, i) => i + 1).filter((i) => matches[i - 1]!.tier !== "none");
   if (mode === "filtered") {
-    // R11: the as-typed matches when there are any, otherwise every match.
     const asTyped = shown.filter((i) => TIER_RANK[matches[i - 1]!.tier] >= TIER_RANK.substring);
     return asTyped.length > 0 ? asTyped : shown;
   }

@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""A small stand-in for the L1 log, used only to self-test the trace tooling.
-
-It writes a real file with O_APPEND, fsync and simulated crashes, and emits
-one trace line per step. The state in each line is read back from the actual
-file bytes, the same way the Zig trace hook must do it. Not a design
-reference for the Zig code.
-
-usage: stand_in_log.py LOG_PATH TRACE_PATH [keep_torn_tail]
-"""
 import json
 import os
 import sys
@@ -21,7 +12,6 @@ class Log:
         self.status, self.pending, self.seq = "open", None, 0
 
     def disk(self):
-        """Abstraction function: file bytes -> (line count, tail done, seqs)."""
         with open(self.path, "rb") as f:
             data = f.read()
         torn = len(data) > 0 and not data.endswith(b"\n")
@@ -42,7 +32,6 @@ class Log:
         }) + "\n")
 
     def begin_write(self):
-        """First half of one write(): the newline is not on disk yet."""
         self.seq += 1
         line = json.dumps({"v": 1, "seq": self.seq, "kind": "item"}).encode() + b"\n"
         half = len(line) // 2
@@ -68,8 +57,6 @@ class Log:
         self.emit("ProcessCrash")
 
     def power_loss(self, keep, tear):
-        """Simulated: keep `keep` complete lines (at least durable), then tear
-        the last kept line if it was never fsynced."""
         if self.status != "down":
             os.close(self.fd)
         with open(self.path, "rb") as f:
@@ -83,7 +70,6 @@ class Log:
         self.emit("PowerLoss")
 
     def recover(self):
-        """open(.resume): cut a torn tail, fsync, reopen for append."""
         with open(self.path, "rb") as f:
             data = f.read()
         if data and not data.endswith(b"\n") and self.bug != "keep_torn_tail":
@@ -102,11 +88,11 @@ def scenario(path, trace_path, bug=None):
     with open(trace_path, "w") as trace:
         log = Log(path, trace, bug)
         log.begin_write(); log.finish_write()
-        log.begin_write(); log.finish_write(); log.fsync()   # 2 acknowledged lines
-        log.begin_write(); log.process_crash()                # torn 3rd line
-        log.recover()                                         # must cut it
-        log.begin_write(); log.finish_write()                 # new 3rd line, not fsynced
-        log.power_loss(keep=3, tear=True)                     # machine crash tears it
+        log.begin_write(); log.finish_write(); log.fsync()
+        log.begin_write(); log.process_crash()
+        log.recover()
+        log.begin_write(); log.finish_write()
+        log.power_loss(keep=3, tear=True)
         log.recover()
         log.begin_write(); log.finish_write(); log.fsync()
 

@@ -1,12 +1,8 @@
-// What the mcp-v2-model scenarios share: private fixture folders outside
-// every repository, the real fx binary with a scratch HOME, fixture logs,
-// the credential files, loopback probes, and evidence files.
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TraceRecord } from "./trace";
 
 export const FIXTURE = join(import.meta.dirname, "fixtures", "stdio-server.ts");
-/** The engine models' fake Streamable HTTP server with fake OAuth, used read-only. */
 export const HTTP_FAKE = join(import.meta.dirname, "../mcp/fakes/http.ts");
 export const BUN = process.execPath;
 
@@ -22,7 +18,6 @@ export function fixture(root: string, name: string): Fixture {
   return { base, home, workspace, control, serverLog: join(base, "servers.jsonl"), traceLog: join(base, "fx-trace.log") };
 }
 
-/** fx's environment: scratch HOME, no Keychain, no browser, no sound, a fake gateway key. */
 export function fxEnv(f: Fixture, extra: Record<string, string> = {}): Record<string, string> {
   return {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
@@ -40,12 +35,7 @@ export function fxEnv(f: Fixture, extra: Record<string, string> = {}): Record<st
   };
 }
 
-/** A stdio server entry for mcp.json running the fixture. */
 export function stdioServer(f: Fixture, name: string, extra: Record<string, string> = {}) {
-  // These traces model the session's own engine (HostLifecycle.tla and its
-  // neighbors): its starts, reloads, and stops. A server shared between
-  // sessions runs in the owner instead, which SharedServers.tla and the
-  // owner's tests cover, so these servers stay in the session.
   return { command: BUN, args: [FIXTURE], shared: false, env: { FIXTURE_NAME: name, FIXTURE_LOG: f.serverLog, FIXTURE_CONTROL: f.control, ...extra } };
 }
 
@@ -56,24 +46,17 @@ export function writeProject(f: Fixture, servers: Record<string, unknown>) {
   writeFileSync(join(f.workspace, ".mcp.json"), JSON.stringify({ mcpServers: servers }, null, 2));
 }
 
-// ---- sign-in against the fake HTTP server ----
-
 export const MODERN = "2026-07-28";
 const SIGN_IN_RULES = [
   { method: "server/discover", result: { resultType: "complete", supportedVersions: [MODERN], capabilities: { tools: {} } } },
   { method: "tools/list", result: { resultType: "complete", tools: [{ name: "echo", inputSchema: { type: "object" } }] } },
 ];
 
-/** One line of the fake server's log; `gate` and `issued` come from its OAuth gate (fakes/oauth.ts). */
 export interface FakeEntry {
   t: number; dir?: string; path?: string; form?: Record<string, string>; json?: { redirect_uris?: string[] };
   token?: string | null; status?: number; method?: string; grant?: string;
 }
 
-/**
- * The fake Streamable HTTP server with fake OAuth (`HTTP_FAKE`), serving one echo tool.
- * `gate` adds to the OAuth config: `refuseTokens`, `tokenFault` (fakes/oauth.ts).
- */
 export async function startFake(f: Fixture, server: Record<string, unknown> = {}, gate: Record<string, unknown> = {}) {
   if (!existsSync(HTTP_FAKE)) throw new Error(`harness: the fake HTTP server is missing at ${HTTP_FAKE}`);
   const rules = join(f.base, "rules.json"), auth = join(f.base, "auth.json"), log = join(f.base, "http-fake.jsonl");
@@ -96,10 +79,6 @@ export async function startFake(f: Fixture, server: Record<string, unknown> = {}
 export const redemptions = (entries: ReturnType<Awaited<ReturnType<typeof startFake>>["entries"]>) =>
   entries.filter((e) => e.dir === "auth" && e.path?.endsWith("/token") && e.form?.grant_type === "authorization_code");
 
-/**
- * The first request the MCP endpoint decided for each token a sign-in brought (an authorization code's, not a
- * refresh's), in the order issued: what the server said to that login's token.
- */
 export function checkAnswers(entries: FakeEntry[]): { token: string; t: number; status: number; result: "accept" | "refuse" | "fail" }[] {
   const out: { token: string; t: number; status: number; result: "accept" | "refuse" | "fail" }[] = [];
   const issued = entries.filter((e) => e.dir === "issued" && e.token && e.grant === "authorization_code").map((e) => e.token!);
@@ -107,13 +86,11 @@ export function checkAnswers(entries: FakeEntry[]): { token: string; t: number; 
     const first = entries.find((e) => e.dir === "gate" && e.token === token);
     if (!first) continue;
     const status = first.status ?? 0;
-    // Only a 401 refuses a token: any other answer that isn't a success is a failure to check it.
     out.push({ token, t: first.t, status, result: status >= 200 && status < 300 ? "accept" : status === 401 ? "refuse" : "fail" });
   }
   return out;
 }
 
-/** `fx mcp login --no-browser web` with stdin left open, its output read as it comes. */
 export async function cliLogin(binary: string, f: Fixture) {
   const child = Bun.spawn([binary, "mcp", "login", "--no-browser", "web"], { cwd: f.workspace, env: fxEnv(f), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   let out = "", err = "";
@@ -128,7 +105,6 @@ export async function cliLogin(binary: string, f: Fixture) {
 
 export interface Ran { args: string[]; code: number; stdout: string; stderr: string; ms: number }
 
-/** Runs the binary once, with an explicit timeout; every run is appended to `runs.jsonl`. */
 export async function runFx(binary: string, f: Fixture, args: string[], env: Record<string, string>, timeoutMs = 30_000): Promise<Ran> {
   const started = Date.now();
   const child = Bun.spawn([binary, ...args], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
@@ -157,9 +133,6 @@ export async function waitFor<T>(what: string, probe: () => T | undefined | null
   }
 }
 
-/** A GET to a loopback port: "open" when something answered, "closed" when
- * the connection was refused, and "reset" when a listener that was closing
- * dropped it while it waited to be accepted, so a caller probes again. */
 export async function probe(port: number, path = "/favicon.ico"): Promise<{ result: "open" | "closed" | "hang" | "reset"; status?: number }> {
   try {
     const response = await fetch(`http://127.0.0.1:${port}${path}`, { signal: AbortSignal.timeout(2000) });
@@ -174,15 +147,11 @@ export async function probe(port: number, path = "/favicon.ico"): Promise<{ resu
   }
 }
 
-// ---- credentials ----
-
 export const credDir = (f: Fixture) => join(f.home, ".fx", "mcp-credentials");
 export const storePath = (f: Fixture) => join(credDir(f), "credentials-v3.json");
-/** The store older builds keep, which this one never opens (MixedBuilds.tla). */
 export const olderStorePath = (f: Fixture) => join(credDir(f), "credentials-v2.json");
 export const v1Path = (f: Fixture) => join(credDir(f), "credentials.json");
 
-/** A v1 login as v1's store keeps it (mcp_auth_store.zig, its own test's shape). */
 export function v1Entry(name: string, url: string) {
   return {
     server_identity: name, token_type: "Bearer", endpoint: url, resource: url, issuer: "http://127.0.0.1:9",
@@ -197,7 +166,6 @@ export function writeV1(f: Fixture, entries: object[]) {
   writeFileSync(v1Path(f), JSON.stringify({ version: 1, credentials: entries }), { mode: 0o600 });
 }
 
-/** The documents as the model sees them: the store's kind and entries; v1's logins. */
 export function observeStores(f: Fixture) {
   let kind = "absent", entries: string[] = [];
   if (existsSync(storePath(f))) {
@@ -216,7 +184,6 @@ export function save(path: string, value: unknown) {
   writeFileSync(path, typeof value === "string" ? value : JSON.stringify(value, null, 2));
 }
 
-/** Server log lines as trace records, in time order with the harness's own. */
 export function merge(...lists: TraceRecord[][]): TraceRecord[] {
   return lists.flat().map((r, k) => ({ r, k })).sort((a, b) => (a.r.at ?? 0) - (b.r.at ?? 0) || a.k - b.k).map((x) => x.r);
 }

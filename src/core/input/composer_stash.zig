@@ -7,11 +7,6 @@ const vertical_navigation = @import("vertical_navigation.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Composer state set aside while the model picker shortcut borrows the
-/// composer as the catalog menu's query box. `capture` moves the state out of
-/// the live composer, leaving it empty for the picker flow; `restore` moves it
-/// back verbatim, tearing down whatever the flow left behind. Neither performs
-/// I/O, so the round trip cannot lose the draft to a partial failure.
 pub const State = struct {
     edit: editor_state.State = .{},
     entities: registered_entities.State = .{},
@@ -19,8 +14,6 @@ pub const State = struct {
     vertical_navigation: vertical_navigation.State = .{},
     history_nav: composer_history.State.NavigationSnapshot = .{},
 
-    /// Non-owning view of the live composer state the stash moves in and out.
-    /// Callers retain ownership of every referenced state value.
     pub const ComposerView = struct {
         edit: *editor_state.State,
         entities: *registered_entities.State,
@@ -44,8 +37,6 @@ pub const State = struct {
         return stash;
     }
 
-    /// Consumes the stash: the flow-era composer state is torn down and the
-    /// stashed state moves back in, leaving the stash empty.
     pub fn restore(self: *State, alloc: Allocator, view: ComposerView) void {
         view.edit.deinit(alloc);
         view.entities.deinit(alloc);
@@ -58,14 +49,10 @@ pub const State = struct {
         self.* = .{};
     }
 
-    /// True when the stash holds something the person typed or attached,
-    /// including a draft that history browsing set aside behind an empty
-    /// composer, which Down would bring back.
     pub fn holdsInput(self: *const State) bool {
         return inputHeld(&self.edit, &self.entities, self.history_nav.draftView());
     }
 
-    /// The same rule as `holdsInput`, for the live composer.
     pub fn composerHoldsInput(
         edit: *const editor_state.State,
         entities: *const registered_entities.State,
@@ -91,8 +78,6 @@ pub const State = struct {
             browsed.skill_tokens.len > 0;
     }
 
-    /// Puts `text` into a stash that holds no input as one fresh edit: Undo,
-    /// Down, and the next typed key find nothing from before it.
     pub fn fillEmpty(self: *State, alloc: Allocator, text: []const u8) Allocator.Error!void {
         try self.edit.setText(alloc, text);
         self.edit_history.reset(alloc);
@@ -143,7 +128,6 @@ test "composer stash round trip preserves draft text, cursor, and selection" {
     try std.testing.expectEqual(@as(?usize, null), edit.selection_anchor);
     try std.testing.expectEqual(@as(?usize, null), vertical.preferred_column);
 
-    // The borrowing flow runs on the fresh composer.
     try edit.input.appendSlice(alloc, "query");
     edit.cursor = 5;
 
@@ -202,7 +186,6 @@ test "composer stash round trip preserves registered entities" {
     try std.testing.expectEqual(@as(usize, 0), entities.skill_tokens.items.len);
     try std.testing.expectEqual(@as(usize, 1), entities.next_paste_id);
 
-    // Flow-era registrations (e.g. a paste into the menu query) are torn down.
     try entities.pasted_blocks.append(alloc, .{
         .id = 99,
         .text = try alloc.dupe(u8, "flow"),
@@ -252,7 +235,6 @@ test "composer stash round trip preserves undo history and drops flow edits" {
     defer stash.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), history.undo_stack.items.len);
 
-    // Flow-era edits record their own undo entries, all discarded on restore.
     try edit.input.appendSlice(alloc, "x");
     var flow_edit = try history.prepare(alloc, 0, "", "x", 0, 1);
     history.commit(alloc, &flow_edit);
@@ -307,7 +289,6 @@ test "composer stash holds input for typed text and for each registered entity" 
 test "composer stash holds a draft that history browsing set aside behind an empty composer" {
     const alloc = std.testing.allocator;
 
-    // Browsing that started from an empty composer sets aside nothing.
     var browsed_empty: State = .{};
     defer browsed_empty.deinit(alloc);
     browsed_empty.history_nav = .{ .draft = .{}, .index = 0 };
@@ -363,7 +344,6 @@ test "composer stash and live composer hold a browsed draft's pasted blocks and 
     });
     try std.testing.expect(browsed_image_token.holdsInput());
 
-    // The live composer reads the same rule through its history.
     const edit: editor_state.State = .{};
     const entities: registered_entities.State = .{};
     var history: composer_history.State = .{};

@@ -52,11 +52,6 @@ pub const ParsedCommand = union(enum) {
     unknown,
 };
 
-/// How a chord's slash command is carried out. `run_now` runs the real
-/// command at once; it only reads state or flips a reversible setting, and
-/// never touches the draft. `open_catalog` reuses the native Ctrl+P flow,
-/// which lends the composer and restores the draft. `preview` writes the
-/// exact command into an empty composer, and it runs only on Enter.
 pub const ChordCommandRoute = enum { run_now, open_catalog, preview, refuse };
 
 pub fn chordCommandRoute(parsed: ParsedCommand) ChordCommandRoute {
@@ -66,8 +61,6 @@ pub fn chordCommandRoute(parsed: ParsedCommand) ChordCommandRoute {
         .ultrafast => |rest| if (ultrafastReadOrToggle(rest)) .run_now else .preview,
         .model => |query| if (blankArgs(query)) .open_catalog else .preview,
         .credits, .statusline, .notifications => .preview,
-        // A profile can be written by an agent. Enter on a prepared draft
-        // is not authorization to run a privileged or unclassified command.
         else => .refuse,
     };
 }
@@ -76,8 +69,6 @@ fn blankArgs(rest: []const u8) bool {
     return std.mem.trim(u8, rest, " \t").len == 0;
 }
 
-/// `/ultrafast` with no argument or `status` reads state; `on` and `off` flip a
-/// reversible mode, as `/fast` does.
 fn ultrafastReadOrToggle(rest: []const u8) bool {
     const arg = std.mem.trim(u8, rest, " \t");
     return std.ascii.eqlIgnoreCase(arg, "") or std.ascii.eqlIgnoreCase(arg, "status") or
@@ -229,8 +220,6 @@ pub fn parse(registry: SlashRegistry, cmd: []const u8) ParsedCommand {
     return .unknown;
 }
 
-/// The notice for a removed slash command, which names its replacement, or
-/// null for any other command. `cmd` is the whole composer text.
 pub fn removedSlashNotice(cmd: []const u8) ?[]const u8 {
     const end = std.mem.findScalar(u8, cmd, ' ') orelse cmd.len;
     if (std.mem.eql(u8, cmd[0..end], "/setup")) return "/setup was removed; use /provider";

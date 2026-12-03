@@ -1,25 +1,3 @@
-// `bun run verify` from tests/tla/mcp_call/: the one gate for the `fx mcp
-// call` bridge design. In order, and every step must pass:
-//
-//   1. the pinned TLC and the Java that runs it;
-//   2. TLC on McpCall.tla: MCMcpCall.cfg (every safety law, every fault)
-//      and MCQueue.cfg (two requests waiting at once), which also write their
-//      state graphs, and MCDrained.cfg (the liveness law);
-//   3. the core's own tests, `zig test src/core/mcp_host/mcp_call.zig`;
-//   4. the harness, built from the real src/core/mcp_host/mcp_call.zig;
-//   5. spec to code: every distinct transition of both graphs replayed
-//      against the real core;
-//   6. code to spec: scripted and random traces with faults, checked by TLC;
-//   7. every planted bug in the spec caught by its property;
-//   8. every planted bug in the code caught in both directions;
-//   9. traceability: DESIGN.md accounts for every question, rule, and law,
-//      and rejects designs that drop one.
-//
-// The binary stage in design/FINISH.md (D1) is still open, so nothing here runs
-// the fx binary yet.
-//
-// Settings: FX_MCP_CALL_SEED (default 20261029), FX_MCP_CALL_TRACES (random
-// traces, default 300), FX_TLA_OUT (where the report goes).
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { REPO_ROOT, outDir, writeJson } from "../lib/tlc.ts";
@@ -31,7 +9,6 @@ import { checkTraceability } from "./traceability.ts";
 
 const seed = Number(process.env.FX_MCP_CALL_SEED ?? "20261029");
 const randomTraces = Number(process.env.FX_MCP_CALL_TRACES ?? "300");
-// TLC's distinct-state count does not depend on the worker count.
 const workers = ["-workers", "auto"];
 const out = outDir("mcp-call");
 const report: Record<string, unknown> = { started: new Date().toISOString(), seed, randomTraces, out };
@@ -44,7 +21,6 @@ function stage(name: string, ok: boolean, summary: string) {
   if (!ok) failures.push(name);
 }
 
-/// TLC's final counts: "N states generated, M distinct states found, 0 states left on queue."
 function finalCounts(output: string) {
   const match = /^(\d+) states generated, (\d+) distinct states found, (\d+) states left on queue\.$/m.exec(output);
   return { generated: Number(match?.[1] ?? NaN), distinct: Number(match?.[2] ?? NaN), left: Number(match?.[3] ?? NaN) };
@@ -56,8 +32,6 @@ try {
   stage("toolchain", true, `tla2tools.jar sha256 ${toolchain.jarSha256.slice(0, 12)}, ${toolchain.javaVersion}`);
 
   let at = performance.now();
-  // The safety configs write the state graphs the sweeps replay. Liveness
-  // is checked once, on the whole graph, rather than as TLC goes.
   const configs = [
     { name: "MCMcpCall.cfg", dir: "model", args: ["-dump", "dot,actionlabels", join(out, "model", "graph")] },
     { name: "MCQueue.cfg", dir: "queue", args: ["-dump", "dot,actionlabels", join(out, "queue", "graph")] },
@@ -113,7 +87,6 @@ try {
   stage("spec mutations", specBugs.every((bug) => bug.caught), `${specBugs.filter((bug) => bug.caught).length} of ${specBugs.length} caught, ${elapsed(at)}`);
 
   at = performance.now();
-  // The small queue graph first: a bug it shows is found without a sweep of the large one.
   const codeBugs = await codeMutations(join(out, "code-mutations"), [...graphs].reverse(), seed, Math.min(randomTraces, 150));
   report.codeMutations = codeBugs;
   for (const bug of codeBugs) console.log(`  ${bug.caught ? "caught" : "MISSED"} ${bug.id} by ${bug.expect}: alone ${bug.detail.alone}, full ${bug.detail.full}; spec to code ${bug.detail.specToCode}`);
@@ -122,8 +95,6 @@ try {
   const trace = checkTraceability();
   report.traceability = trace;
   for (const problem of trace.problems) console.log(`  ${problem}`);
-  // The check itself must reject a design that drops a rule, names a check
-  // that does not exist, or leaves a question unanswered.
   const design = readFileSync(join(MODEL_DIR, "design", "DESIGN.md"), "utf8");
   const broken = [
     ["a missing rule row", design.replace(/^\| R6 \|.*\n/m, "")],

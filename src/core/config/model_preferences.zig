@@ -21,7 +21,6 @@ pub const Preferences = struct {
         try self.putOwned(alloc, provider, owned);
     }
 
-    /// Takes model only on success.
     fn putOwned(self: *Preferences, alloc: std.mem.Allocator, provider: model_provider.ProviderId, model: []u8) !void {
         for (self.entries.items) |*entry| if (entry.provider.eqlProvider(provider)) {
             alloc.free(entry.model);

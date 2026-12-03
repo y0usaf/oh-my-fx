@@ -1,16 +1,9 @@
-// What a subagent's `fx mcp call` may run. The fake model starts a subagent, which makes
-// shell calls; each call's answer and the tools/call lines the small server saw are read.
-// The view the subagent's profile gives it and the deny rules of the mode it runs in decide
-// the call, and whether the tool's list was loaded when the command began does not.
-// tests/tla/drivers/mcp_host/subagent-access.test.ts runs the same scripts against the model.
 import { describe, expect, test } from "bun:test";
 import { FX_BIN } from "../evals/eval-helpers";
 import { LARGE_RESULT, LARGE_TOOL, LIST_CHANGE_RELEASE, NOT_SET_VARIABLE, OTHER_TOOL, SMALL_RESULT, SMALL_TOOL, runPaths, seen, shellStep, type PathsRun } from "./mcp-rules-paths";
 
-/** What `fx mcp call` and `fx mcp call help` both say when fx has no MCP tool by that name for this agent. */
 const noSuchTool = (tool: string) => `No MCP tool named ${tool} is available to this agent. Find tool names with fx mcp call search.`;
 
-/** The words fx mcp call prints, with its exit code 5, when the agent may not call the tool. */
 const refusal = (tool: string) => `fx mcp call: ${tool} did not run. ${noSuchTool(tool)}`;
 
 const call = (run: PathsRun, tool: string) => seen(run, "bridge_call", tool).text;
@@ -87,7 +80,6 @@ describe("a subagent's fx mcp call", () => {
   }, 240_000);
 
   test("tells fx mcp call and help why a tool can't be used, in the words toolbox open uses for it", async () => {
-    // The small server exits at once, so its tool exists but its server is unavailable.
     const run = await runPaths({
       bin: FX_BIN, mode: "full", agent: "child", rules: {}, down: true,
       only: [`open_tool:${SMALL_TOOL}`, `bridge_call:${SMALL_TOOL}`, `bridge_help:${SMALL_TOOL}`], label: "server-down",
@@ -114,9 +106,6 @@ describe("a subagent's fx mcp call", () => {
     expect(run.fixtureCalls).toEqual(["echo"]);
   }, 240_000);
 
-  // A subagent's view is limited. A tool the rules hide, or one on a server outside its profile, is not there for it,
-  // so what that tool's server is doing (held, down, or waiting for a login) is none of its business: the same words
-  // as a tool that does not exist. The main agent's view is not limited, and it hears why, as `toolbox open` always has.
   type Extra = Array<"keyed" | "locked">;
   const SERVERS = [
     { state: "down", server: "fixture", tool: SMALL_TOOL, extra: [] as Extra, down: true, why: "MCP server 'fixture' is unavailable: its process exited" },
@@ -142,7 +131,6 @@ describe("a subagent's fx mcp call", () => {
         expectRefused(run.texts.call!, tool);
         expect(run.texts.help).toContain("exit=1");
         expect(run.texts.help).toContain(`fx mcp call: ${noSuchTool(tool)}`);
-        // `toolbox open` says what it says of a tool that does not exist at all.
         expect(run.texts.open!.replaceAll(tool, "TOOL")).toBe(run.texts.open_unknown!.replaceAll("mcp_nothing_here", "TOOL"));
         for (const text of [run.texts.call!, run.texts.help!, run.texts.open!]) {
           for (const word of ["needs a login", "is unavailable", `needs ${NOT_SET_VARIABLE}`, "set before fx starts"]) expect(text).not.toContain(word);
@@ -152,8 +140,6 @@ describe("a subagent's fx mcp call", () => {
     }
   }
 
-  // Two servers whose names share a prefix: `linear`, which never loads, and `linear_dev`, which does. A tool name that
-  // `linear_dev`'s list lacks could be a tool of either by its spelling, and no list or alias binds it, so neither is blamed.
   test("blames no server for a name that two servers' names could own, and the one that could only be one's", async () => {
     const ghost = "mcp_linear_dev_ghost";
     const run = await runPaths({
@@ -163,7 +149,6 @@ describe("a subagent's fx mcp call", () => {
         shellStep("help", mcp(`help ${ghost}`)),
         { id: "open", name: "toolbox", args: { open: ghost } },
         { id: "open_unknown", name: "toolbox", args: { open: "mcp_nothing_here" } },
-        // `linear_dev`'s own tool runs, and a name only `linear` could own still hears why `linear` is held.
         shellStep("twin_call", mcp("mcp_linear_dev_echo '{\"text\":\"hi\"}'")),
         shellStep("linear_call", mcp("mcp_linear_list '{}'")),
         { id: "linear_open", name: "toolbox", args: { open: "mcp_linear_list" } },
@@ -219,8 +204,6 @@ describe("a subagent's fx mcp call", () => {
       extra: [
         shellStep("search_first", mcp("search echo")),
         shellStep("call_before", mcp(`${added} '{"text":"hello"}'`)),
-        // The server's file says it sent list_changed, not that fx read it. fx has read it when a search lists the tool,
-        // so the step polls the search, for at most POLLS tries, and only then does the call run.
         shellStep("change_list", `{ touch ${LIST_CHANGE_RELEASE}; ${listsTheTool}; }`),
         shellStep("call_after", mcp(`${added} '{"text":"hello"}'`)),
       ],

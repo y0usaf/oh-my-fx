@@ -37,13 +37,8 @@ const vertical_navigation = @import("vertical_navigation.zig");
 const Allocator = std.mem.Allocator;
 const ImageBlocks = kill_ring.ImageBlocks;
 
-/// A model picker that borrows the composer as its query box: Ctrl+P, whose
-/// flow runs through the catalog and its inline effort and fast stages, or
-/// the `/model` picker opened for one agent's model, from a card's "Change
-/// model" or that agent's worker (`model_choice_target`).
 pub const ModelPicker = enum { ctrl_p, agent_choice };
 
-/// The person's draft a model picker set aside, and that picker.
 pub const ModelPickerDraft = struct {
     picker: ModelPicker,
     draft: composer_stash.State,
@@ -69,20 +64,9 @@ pub const Runtime = struct {
     kill_ring: kill_ring.State = .{},
     edit_history: edit_history.State = .{},
     vertical_navigation: vertical_navigation.State = .{},
-    /// Set while a model picker borrows the composer as its query box: the
-    /// person's draft, set aside once when the picker opened, and the picker
-    /// that set it aside. Every close gives it back once
-    /// (`giveBackModelPickerDraft`).
     model_picker_draft: ?ModelPickerDraft = null,
-    /// Set while `/usage` opens over an existing composer draft (e.g. via a
-    /// personal shortcut) and borrows the composer as its search box.
     usage_draft: ?composer_stash.State = null,
-    /// The draft the composer held when the `/effort` menu opened. The menu
-    /// borrows the composer as its query box and gives the draft back when
-    /// it closes, as the model picker shortcut does.
     effort_menu_draft: ?composer_stash.State = null,
-    /// Set while the help menu opens over a draft (e.g. via a personal
-    /// shortcut) and borrows the composer as its query box.
     help_menu_draft: ?composer_stash.State = null,
 
     pub fn initInto(self: *Runtime) void {
@@ -112,9 +96,6 @@ pub const Runtime = struct {
         if (self.help_menu_draft) |*draft| draft.deinit(alloc);
     }
 
-    /// Opens the help menu and sets a draft aside, so the menu's query starts
-    /// empty and the draft comes back when it closes. A typed `/help` opens
-    /// over an empty composer and sets nothing aside.
     pub fn openHelpMenu(self: *Runtime) void {
         if (!self.help_menu.active and self.help_menu_draft == null and self.composerHoldsInput()) {
             self.help_menu_draft = composer_stash.State.capture(self.composerStashView());
@@ -122,9 +103,6 @@ pub const Runtime = struct {
         self.help_menu.open();
     }
 
-    /// Closes the help menu and clears its query, so the query is never kept
-    /// as the draft, and gives back a draft the menu set aside. False when
-    /// the menu was not open.
     pub fn closeHelpMenu(self: *Runtime, alloc: Allocator, reason: []const u8) bool {
         if (!self.help_menu.active) return false;
         self.help_menu.close();
@@ -144,9 +122,6 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// Opens the `/effort` menu and sets the composer's draft aside, so the
-    /// menu's query starts empty and the draft comes back when it closes.
-    /// Leaves everything as it was when the menu cannot open.
     pub fn openEffortMenu(
         self: *Runtime,
         alloc: Allocator,
@@ -158,11 +133,6 @@ pub const Runtime = struct {
         if (self.effort_menu_draft == null) self.effort_menu_draft = composer_stash.State.capture(self.composerStashView());
     }
 
-    /// Closes the `/effort` menu, clears its query from the composer, and
-    /// gives back the draft `openEffortMenu` set aside. Every surface that
-    /// takes the footer from the menu calls it first, so Enter never reaches
-    /// a menu that is not on screen and the query is never kept as a draft.
-    /// False when the menu was not open.
     pub fn cancelEffortMenu(self: *Runtime, alloc: Allocator, reason: []const u8) bool {
         if (!self.effort_menu.active) return false;
         debug_trace.logf("input", "effort menu closed and its query cleared reason={s} query_bytes={d} pasted_blocks={d} image_tokens={d} skill_tokens={d} draft_restored={}", .{
@@ -183,31 +153,21 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// Sets the person's draft aside so `picker` can use the composer as its
-    /// query box. A draft already set aside stays: it is the person's, and
-    /// what the composer holds now is a picker's query.
     pub fn setDraftAsideForModelPicker(self: *Runtime, picker: ModelPicker) void {
         if (self.model_picker_draft != null) return;
         self.model_picker_draft = .{ .picker = picker, .draft = composer_stash.State.capture(self.composerStashView()) };
     }
 
-    /// The model picker whose draft is set aside, if one is.
     pub fn modelPickerHoldingDraft(self: *const Runtime) ?ModelPicker {
         const set_aside = self.model_picker_draft orelse return null;
         return set_aside.picker;
     }
 
-    /// As `giveBackModelPickerDraft`, only when `picker` set the draft aside:
-    /// the end of one picker's choice never gives back a draft a newer
-    /// picker set aside, which would land in that picker's query box.
     pub fn giveBackModelPickerDraftOf(self: *Runtime, alloc: Allocator, picker: ModelPicker) bool {
         if (self.modelPickerHoldingDraft() != picker) return false;
         return self.giveBackModelPickerDraft(alloc);
     }
 
-    /// Gives the set-aside draft back verbatim, text, cursor and selection,
-    /// and drops whatever the picker left in the composer. False when no
-    /// draft waits.
     pub fn giveBackModelPickerDraft(self: *Runtime, alloc: Allocator) bool {
         var set_aside = self.model_picker_draft orelse return false;
         self.model_picker_draft = null;
@@ -274,8 +234,6 @@ pub const Runtime = struct {
         return false;
     }
 
-    /// True when the composer holds something the person typed or attached,
-    /// including a draft that history browsing set aside behind it.
     pub fn composerHoldsInput(self: *const Runtime) bool {
         return composer_stash.State.composerHoldsInput(&self.edit_state, &self.entities, &self.composer_history);
     }
@@ -421,7 +379,6 @@ test "closing /usage gives back a draft that history browsing set aside behind t
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
     defer runtime.deinit(alloc);
-    // Up recalled an entry over a typed draft, and the entry was cleared.
     try runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
     runtime.composer_history.index = 0;
     runtime.composer_history.draft = .{};
@@ -446,8 +403,6 @@ test "runtime initInto preserves defaults without copying file picker scratch bu
     var expected: Runtime = .{};
     @memset(expected.picker.file_completion.raw_query[0..], 0xa5);
     @memset(expected.picker.file_completion.lookup_query[0..], 0xa5);
-    // The effort menu's options are undefined past `option_count`, so both
-    // get the same defined value instead of comparing undefined bytes.
     @memset(expected.effort_menu.options[expected.effort_menu.option_count..], .auto);
     @memset(actual.effort_menu.options[actual.effort_menu.option_count..], .auto);
 

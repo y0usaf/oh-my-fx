@@ -1,46 +1,3 @@
-// Runs the built fx binary along tests/tla/auth/SubscriptionRefresh.tla and has
-// TLC check every run it observes (SubscriptionRefreshTrace.tla).
-//
-// Each subscription run is one `fx status --json` or `fx ask --json --no-save`
-// on a fresh profile whose saved Grok or Codex login has a chosen expiry,
-// against a local fake issuer and provider. The status runs cover the
-// expiries at the edges of i64 and of the one-minute margin. The ask runs
-// start from an expired login, and the fake issuer answers the refresh with
-// every reply the model knows: a rotated refresh token or none, a usable,
-// missing, or overflowing lifetime, the same account or another, and a save
-// that works or fails because the auth file was made read-only. Two more ask
-// runs start from the smallest i64.
-//
-// Each MCP run is one `fx mcp show fixture --json` on a fresh profile whose
-// saved MCP login has a chosen expires_at_ms and skew_ms, both at the edges of
-// i64 among them, against a local MCP server that takes the saved token and
-// the one a refresh brings, and a token endpoint that answers one refresh.
-// fx asks the saved expiry and skew before its first request: a login that is
-// due is refreshed and saved first (due), and one that is not goes out as
-// saved (sent).
-//
-// For each run the driver records the outcome (the expiry read as expired or
-// live, the prompt answered, the login signed out, the account changed, the
-// save failed, the MCP request due or sent, an integer overflow abort, or any
-// other crash) and what is left of the saved login. TLC replays the runs
-// through the model's own actions. --self-check also replays them through the
-// model of fx before the PR (ClearAtTake and Saturating FALSE, SendAdd
-// "plain") and the model of this PR's head before the MCP fix (SendAdd
-// "plain"), which must each reject them.
-//
-// fx runs only through `env -i` with every variable written out: a temporary
-// HOME and FX_HOME, FX_DISABLE_KEYCHAIN=1, FX_SOUND=0, the fake endpoints, and
-// a fake gateway key and URL. The fake gateway counts every request it gets; a
-// run that reaches it, or that asks the fakes for anything the scenario does
-// not expect, fails the driver.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/auth/driver.ts
-//   bun tests/tla/drivers/auth/driver.ts --self-check --jobs 8
-//
-// Exit codes: 0 every run accepted (and the self-check rejected), 1 a run the
-// model cannot produce or the fakes did not expect, 2 a toolchain or harness
-// failure.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary, targetHelpers, targetModule } from "../lib/context";
@@ -64,16 +21,12 @@ type Observation = Case & {
 type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 
 const NO_REPLY: ModelReply = { rotated: false, lifetime: "none", account: "none", save: "none" };
-// The one-minute margin of a subscription login (Skew in the model).
 const SUBSCRIPTION_SKEW_MODEL = 6;
 const ACCOUNT = "acct_tla_driver";
 const OTHER_ACCOUNT = "acct_tla_other";
 const ANSWER = "AUTH_DRIVER_ANSWER";
 const tlaDir = join(TLA_ROOT, "auth");
 
-// The saved expiries, as the auth file holds them, and their place on the
-// model's range (Bound 128, Skew 6, Now 60). The map keeps their order and
-// where each lies against i64's minimum plus the margin, zero, and now.
 type Expiry = { name: string; json: () => string; model: number };
 const HOUR = 3_600_000;
 const EXPIRIES: Expiry[] = [
@@ -89,10 +42,6 @@ const EXPIRIES: Expiry[] = [
 ];
 const byName = (name: string) => EXPIRIES.find((e) => e.name === name)!;
 
-// The skew_ms an MCP login saves, as the credential holds it, and its place on
-// the same range. fx adds it to the clock (about 1.8e12 ms), so the model's Now
-// of 60 stands for that and each skew keeps its place against the sum's
-// overflow: the values from 2^63 - 1 - now upward overflow, the rest do not.
 type Skew = { name: string; json: string; model: number };
 const SKEWS: Skew[] = [
   { name: "i64-min", json: "-9223372036854775808", model: -128 },
@@ -146,7 +95,6 @@ function cases(): Case[] {
 
 function accessToken(provider: Provider, account: string, tag: string): string {
   if (provider === "grok") return `grok-${tag}`;
-  // No `exp` claim, so a reply without expires_in leaves Codex no lifetime.
   const payload = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: account } })).toString("base64url");
   return `header.${payload}.${tag}`;
 }
@@ -161,7 +109,6 @@ function tokenReply(c: SubscriptionCase): string {
   return body + "}";
 }
 
-/** The fake issuer and provider for one run, and a fake gateway that must stay unused. */
 function startFakes(c: SubscriptionCase, authPath: string, helpers: any) {
   const requests: string[] = [];
   const unexpected: string[] = [];
@@ -270,7 +217,6 @@ function fileState(authPath: string, provider: Provider): FileState {
     if (saved.refresh_token === `${provider}-refresh`) return "saved";
     if (saved.refresh_token === `${provider}-refresh-next`) return "rotated";
   } catch {
-    // An unreadable or partly written file is not a state the model has.
   }
   return "unknown";
 }
@@ -292,7 +238,6 @@ function classify(c: SubscriptionCase, exit: number | null, signal: string | nul
   if (exit === 0 && typeof json?.output === "string" && json.output.includes(ANSWER)) return "answered";
   if (exit === 1) {
     switch (json?.error) {
-      // The failed refresh deleted the login, so fx asks to sign in again.
       case "MissingCredentials":
         return "signed_out";
       case "CredentialAuthorityChanged":
@@ -366,11 +311,6 @@ const MCP_REFRESH_SAVED = "mcp-refresh-saved-driver";
 const MCP_REFRESH_NEXT = "mcp-refresh-next-driver";
 const MCP_CLIENT_ID = "fx-mcp-auth-test";
 
-/**
- * A local MCP server that takes the saved access token and the one a refresh
- * brings, and the token endpoint beside it, which answers a refresh with the
- * second. Anything else it is asked for is recorded as unexpected.
- */
 async function startMcpFakes() {
   const fixtures = await targetModule("fixtures/mcp-modern-http.ts");
   const upstream = fixtures.startModernMcpHttpFixture("json");
@@ -390,7 +330,6 @@ async function startMcpFakes() {
         if (token !== MCP_ACCESS_SAVED && token !== MCP_ACCESS_FRESH) return new Response("", { status: 401 });
         const headers = new Headers(request.headers);
         headers.set("connection", "close");
-        // No pooled connection between the two fakes: a socket the fixture just closed must not be reused.
         return await fetch(upstream.url, { method: request.method, headers, keepalive: false, ...(body === "" ? {} : { body }) });
       }
       if (path === "/token") {
@@ -432,7 +371,6 @@ async function startMcpFakes() {
   };
 }
 
-/** The login store as fx saved it: the refresh token it holds tells whether a refresh ran. */
 function mcpFileState(storePath: string): FileState {
   if (!existsSync(storePath)) return "deleted";
   try {
@@ -443,7 +381,6 @@ function mcpFileState(storePath: string): FileState {
     if (saved.refresh === MCP_REFRESH_SAVED) return "saved";
     if (saved.refresh === MCP_REFRESH_NEXT) return "rotated";
   } catch {
-    // An unreadable or partly written store is not a state the model has.
   }
   return "unknown";
 }
@@ -479,7 +416,6 @@ async function runMcpCase(c: McpCase, scratch: string): Promise<Observation> {
     writeFileSync(join(fxDir, "mcp.json"), JSON.stringify({
       mcp: { fixture: { type: "http", url, oauth: { client_id: MCP_CLIENT_ID, scopes: ["tools.read"] }, startup_timeout_ms: 5_000 } },
     }));
-    // The credential's numbers are written as text: JavaScript cannot hold 2^63 - 1.
     const credential = `{"access":${str(MCP_ACCESS_SAVED)},"refresh":${str(MCP_REFRESH_SAVED)},"expires_at_ms":${c.expiry.json()},` +
       `"skew_ms":${c.skew.json},"token_endpoint":${str(`${fakes.base}/token`)},"revocation_endpoint":${str(`${fakes.base}/revoke`)},` +
       `"resource":${str(url)},"client_id":${str(MCP_CLIENT_ID)},"client_secret":null,"method":"none"}`;
@@ -555,12 +491,10 @@ function observedModule(observations: Observation[]): string {
   ].join("\n");
 }
 
-// The model the runs are replayed through: the design, or fx as it was.
 type Model = "design" | "before-pr" | "before-mcp-fix";
 const MODELS: Record<Model, { fixed: "TRUE" | "FALSE"; sendAdd: string }> = {
   design: { fixed: "TRUE", sendAdd: "saturate" },
   "before-pr": { fixed: "FALSE", sendAdd: "plain" },
-  // This PR's head before the MCP fix: the subscription logins were fixed.
   "before-mcp-fix": { fixed: "TRUE", sendAdd: "plain" },
 };
 
@@ -593,7 +527,6 @@ async function runTrace(observations: Observation[], model: Model, parent: strin
   return { verdict: "TOOL_ERROR", dir };
 }
 
-// The first run the model cannot produce: the shortest rejected prefix.
 async function firstMismatch(observations: Observation[], model: Model, parent: string): Promise<Observation | null> {
   let low = 1;
   let high = observations.length;

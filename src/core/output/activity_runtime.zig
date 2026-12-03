@@ -34,8 +34,6 @@ pub const ToolPresentationRecord = struct {
 pub const ActivityProjection = union(enum) {
     pub const Tone = enum {
         thinking,
-        /// The thinking row's bullet, color, and blink with a still label,
-        /// for a status that is not the thinking row itself.
         live,
         neutral,
         warning,
@@ -45,9 +43,6 @@ pub const ActivityProjection = union(enum) {
 
     pub const TurnThinking = struct {
         label: []const u8,
-        /// Shown in place of `label` when the row is narrower than it, so a
-        /// status that ends with an action never loses the action to
-        /// clipping.
         short_label: ?[]const u8 = null,
         tone: Tone = .thinking,
     };
@@ -65,8 +60,6 @@ pub const ActivityProjection = union(enum) {
     tool_slot: ToolSlot,
 };
 
-/// Immutable view of lifecycle state. Slice fields borrow presenter-owned
-/// storage and remain valid only until the next lifecycle mutation.
 pub const LifecycleSnapshot = struct {
     finalized_turn_watermark: u64,
     active_tool_count: usize,
@@ -75,8 +68,6 @@ pub const LifecycleSnapshot = struct {
     activity: ActivityProjection,
 };
 
-/// Result of one lifecycle mutation. Any slices in the terminal record share
-/// the snapshot's borrowed lifetime.
 pub const LifecycleTransition = struct {
     previous_focused_entry_id: ?u32,
     snapshot: LifecycleSnapshot,

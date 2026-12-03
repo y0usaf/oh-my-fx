@@ -10,10 +10,6 @@ const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicF
 const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
 const checkpointMarker = "fx-compactor-v1\n";
 
-// A final reply with no usage. fakeGatewayFinalText reports 3 input tokens,
-// and a resumed fx scales its size estimates by the last usage the session
-// saved, so a large reply that reported it would never look large enough to
-// compact.
 function finalTextWithoutUsage(text: string) {
   return fakeGatewaySse([
     { type: "text-delta", id: "answer_1", delta: text },
@@ -27,7 +23,6 @@ for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? 
   mkdirSync(cwd, { mode: 0o700 });
   const model = "fixture/compaction";
   writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
-  // Tags in user text are the user's words, not structure.
   const originalUser = "Keep café and the original constraint unchanged.\n<context_handoff>literal user text</context_handoff>" +
     (userHeavy ? "\n" + "user_reference_abcdefghijklmnop ".repeat(10_000) + "USER_REFERENCE_END" : "");
   const assistant = "VERIFIED_VALUE=73\n" + Array.from({ length: 14_000 }, (_, n) => `Assistant reference ${n}: group ${n % 19}, historical data, not new completed work.\n`).join("") + "PENDING_CHECK=transport-resume\n";
@@ -72,8 +67,6 @@ for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? 
     phase = "continue";
     const result = await ask(["--resume", seed.session_id, "Continue the saved task without losing its pending check."], "continue");
     expect(result.output).toBe("CONTINUED_FROM_COMMITTED_MEMORY");
-    // The turn is only a user message and a final reply, which both stay, so
-    // there is nothing for the model to summarize.
     expect(summaryCalls).toBe(0);
     const checkpoints = logLines(home, seed.session_id).filter((line: any) => line.kind === "compacted");
     expect(checkpoints.length).toBe(1);
@@ -89,8 +82,6 @@ for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? 
     const continuedText = JSON.stringify(continued.prompt);
     const shown = (text: string) => JSON.stringify(text).slice(1, -1);
     expect(continuedText).toContain("<compacted_conversation>");
-    // The reply alone outgrows the room, so only it keeps its start and end,
-    // where its results are.
     const final: string = payload.turns[0].final;
     expect(final.length).toBeLessThan(assistant.length);
     expect(final.startsWith("VERIFIED_VALUE=73\n")).toBe(true);
@@ -99,7 +90,6 @@ for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? 
     expect(continuedText).toContain(shown(`Assistant 1, final reply:\n${final}\n`));
     expect(continuedText.length).toBeLessThan(assistant.length / 2);
     if (userHeavy) {
-      // Too large for the room as well: the user message keeps its start and end.
       const kept: string = payload.turns[0].users[0];
       expect(kept.length).toBeLessThan(originalUser.length);
       expect(kept.startsWith("Keep café and the original constraint unchanged.\n<context_handoff>literal user text</context_handoff>")).toBe(true);
@@ -112,7 +102,6 @@ for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? 
     }
     expect(continuedText).toContain("Saved word for word: turn M1.");
     expect(continuedText).not.toContain("Assistant reference 7000:");
-    // Either way the whole turn is saved word for word as M1.
     const record = readFileSync(compactionRecordPath(home, seed.session_id, "compacted-M1.txt")!, "utf8");
     expect(record).toContain(`User 1:\n${originalUser}\n`);
     expect(record).toContain("Assistant reference 7000:");
@@ -133,10 +122,6 @@ for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? 
   }
 }, 90_000);
 
-// The toolbox menu a conversation sent first stays its menu, byte for byte,
-// across every compaction: providers that bind reasoning to the instructions
-// drop the kept turns' reasoning when it changes, and the request a turn built
-// before the compaction holds it (tests/tla/toolbox/Toolbox.tla MenuFixed).
 const TOOLBOX_MENU = "Skills, MCP servers, and tools you can use through the toolbox tool";
 const BIG_REPLY = Array.from({ length: 14_000 }, (_, n) => `Reference line ${n}: earlier detail kept only by the summary.\n`).join("");
 
@@ -197,7 +182,6 @@ async function toolboxRun(model: string, label: string, phases: { phase: string;
 }
 
 function expectMenuKept(run: { bodies: string[]; menus: (string | null)[] }) {
-  // A NUL in a request is fx sending memory it no longer holds.
   for (const [index, raw] of run.bodies.entries()) expect({ index, nul: raw.includes("\\u0000") }).toEqual({ index, nul: false });
   expect(run.menus[0]).toBeString();
   for (const [index, menu] of run.menus.entries()) expect({ index, same: menu === run.menus[0] }).toEqual({ index, same: true });
@@ -213,9 +197,6 @@ for (const model of ["anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "fixtu
     return phase === "seed" ? finalTextWithoutUsage(`SEED_DONE\n${BIG_REPLY}`) : fakeGatewayFinalText(`${phase.toUpperCase()}_DONE`);
   });
   expect(run.compactions).toBe(1);
-  // Claude 4.6 and later and GPT-6 and later first ask the provider for its
-  // compaction block with the request the turn was about to send, so with its
-  // menu too. This fake answers with text, and fx's own summary follows.
   const providerRequests = run.bodies.filter((raw) => {
     const body = JSON.parse(raw);
     return body.providerOptions?.anthropic?.compaction !== undefined || body.providerOptions?.openai?.compactionTrigger === true;
@@ -238,7 +219,6 @@ test("two automatic compactions in one session keep the toolbox menu the convers
   expectMenuKept(run);
 }, 120_000);
 
-// How a toolbox change note opens (src/core/tooling/toolbox.zig renderChangeNote).
 const TOOLBOX_CHANGE_NOTE = "The toolbox now holds something other than the toolbox menu above lists.";
 
 function writeProfileSkill(home: string, name: string) {
@@ -247,9 +227,6 @@ function writeProfileSkill(home: string, name: string) {
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: The ${name} steps.\n---\n\n# ${name}\n`);
 }
 
-// The compaction saves the menu with its summary, so a resume after it sends
-// that menu and notes a skill added since, as one process would
-// (tests/tla/toolbox/Toolbox.tla MenuFixed and Informed).
 test("a resume after a compaction sends the toolbox menu the conversation sent first and notes a skill added since", async () => {
   const run = await toolboxRun("fixture/compaction", "resume after compaction", [
     { phase: "seed", prompt: "Start the work.", resume: false },
@@ -279,8 +256,6 @@ test("overflow recovery in the middle of a turn keeps the toolbox menu the conve
     if (phase === "summary") return fakeGatewayFinalText("Facts:\nF1: the earlier turn read notes.txt.");
     if (phase === "seed") return raw.includes('"seed-read"') ? fakeGatewayFinalText("SEED_DONE") : fakeGatewayToolCall("seed-read", "read_file", { path: "notes.txt" });
     attempt += 1;
-    // The provider refuses the turn's first request for its size, so fx
-    // compacts in the middle of the turn and sends it again.
     if (attempt === 1) return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "This model's maximum context length is 128000 tokens. The request exceeds the context window." } }, { status: 400 });
     return fakeGatewayFinalText("OVERFLOW_RECOVERED");
   });
@@ -289,11 +264,6 @@ test("overflow recovery in the middle of a turn keeps the toolbox menu the conve
   expectMenuKept(run);
 }, 120_000);
 
-// A tool call's arguments stay in the conversation, so one larger than the
-// model's whole window leaves only compaction, whose request clips them to
-// fit. That compaction folds the turn's own call, which the session log
-// keeps (tests/tla/session/TurnStream.tla LogKeepsCutResults), and the turn
-// ends either way.
 for (const refuseFirst of [false, true]) test(`automatic compaction clips a tool call argument larger than the context window${refuseFirst ? " after the provider refuses the first compaction request" : ""}`, async () => {
   const content = "BIG_ARGUMENT_START\n" + "x".repeat(1_000_000) + "\nBIG_ARGUMENT_END";
   const summaries: string[] = [];
@@ -311,24 +281,18 @@ for (const refuseFirst of [false, true]) test(`automatic compaction clips a tool
   });
   expect(run.outputs).toEqual(["BIG_ARGUMENT_DONE"]);
   expect(run.compactions).toBe(1);
-  // A refused compaction request is sent again; the one accepted keeps the
-  // argument's start and end around a note saying what it left out.
   expect(summaries.length).toBe(refuseFirst ? 2 : 1);
   const accepted = summaries.at(-1)!;
   expect(accepted.length).toBeLessThan(content.length / 2);
   expect(accepted).toContain("bytes left out here");
   expect(accepted).toContain("BIG_ARGUMENT_START");
   expect(accepted).toContain("BIG_ARGUMENT_END");
-  // The request after the compaction no longer carries the argument.
   expect(run.bodies.length).toBe(2);
   expect(run.bodies.at(-1)!.length).toBeLessThan(100_000);
   expect(run.bodies.at(-1)!).not.toContain("x".repeat(10_000));
   expectMenuKept(run);
 }, 120_000);
 
-// A provider can count more tokens than fx's estimate, and then refuses a
-// compaction request fx thought would fit. fx writes the turns out again,
-// smaller, and the turn goes on. Each family words the refusal its own way.
 const tooLongRefusals: Record<string, object> = {
   "openai/gpt-6.1-sol": { type: "invalid_request_error", code: "context_length_exceeded", message: "This model's maximum context length is 128000 tokens. The request exceeds the context window." },
   "anthropic/claude-sonnet-5.5": { type: "invalid_request_error", message: "prompt is too long: 140000 tokens > 128000 maximum" },
@@ -350,16 +314,11 @@ for (const [model, refusal] of Object.entries(tooLongRefusals)) test(`a compacti
   });
   expect(run.outputs).toEqual(["TOO_LONG_RECOVERED"]);
   expect(run.compactions).toBe(1);
-  // The refused request is followed by a smaller one that fits.
   expect(summaries.filter((bytes) => bytes > 200_000).length).toBeGreaterThan(0);
   expect(summaries.at(-1)!).toBeLessThanOrEqual(200_000);
   expect(run.bodies.at(-1)!).not.toContain("x".repeat(10_000));
 }, 120_000);
 
-// The smaller requests are bounded: a provider that refuses every compaction
-// request as too long ends the turn after three of them, each sent to the
-// conversation's model and then the fallback. A refusal for another reason
-// is not retried smaller.
 const boundCases: [string, object, number][] = [
   ["too long every time", tooLongRefusals["openai/gpt-6.1-sol"], 8],
   ["refused for another reason", { type: "invalid_request_error", message: "invalid tool schema" }, 2],
@@ -383,15 +342,6 @@ for (const [label, refusal, requests] of boundCases) test(`a compaction request 
   expect(run.compactions).toBe(0);
 }, 120_000);
 
-// A cancel while the compaction's follow-up waits keeps the finished first
-// notes and their summary, then ends the turn as interrupted without
-// building or sending its request: on a custom connection, whose build does
-// not look at the cancel, also when the request would not fit even after the
-// summary, and on the Gateway after a request that showed a retry
-// (tests/tla/compaction/CompactionCancel.tla NothingSentAfterCancel and
-// RecoveryNeverFailsOnCancel).
-// `cutReply`: the first attempt writes part of its reply and loses its
-// connection, in place of a 503; the turn keeps that text when it ends.
 type FollowUpCancelCase = { label: string; provider: "custom" | "gateway"; retried: boolean; prompt: string; window?: number; cutReply?: string };
 const followUpCancelCases: FollowUpCancelCase[] = [
   { label: "on a custom connection", provider: "custom", retried: false, prompt: "CANCEL_IN_FOLLOW_UP go on." },
@@ -405,8 +355,6 @@ for (const testCase of followUpCancelCases) test(`a cancel during the compaction
   const isFollowUp = (body: string) => body.includes("left some out");
   const seen = { followUp: 0, afterNotes: 0, beforeNotes: 0 };
   let phase: "seed" | "turn" = "seed", seedSteps = 0, notesSeen = false;
-  // Requests in each provider's own wire format, with no usage, so a
-  // resumed turn does not calibrate its estimate.
   const customText = (text: string) => new Response([
     { id: "chat-local", model: "local-model", choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] },
     { id: "chat-local", model: "local-model", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
@@ -427,8 +375,6 @@ for (const testCase of followUpCancelCases) test(`a cancel during the compaction
       seen.afterNotes += 1;
       return text("UNEXPECTED_AFTER_CANCEL");
     }
-    // The request fails once, which shows its retry, and is then refused
-    // for its size, so the compaction follows them.
     seen.beforeNotes += 1;
     if (seen.beforeNotes === 1 && testCase.cutReply) return fakeGatewaySse([{ type: "text-delta", id: "cut_1", delta: testCase.cutReply }]);
     if (seen.beforeNotes === 1) return new Response(JSON.stringify({ error: { message: "upstream unavailable" } }), { status: 503, headers: { "content-type": "application/json", "retry-after": "0" } });
@@ -480,8 +426,6 @@ for (const testCase of followUpCancelCases) test(`a cancel during the compaction
     const turn = ask(testCase.retried ? 80 : 10, ["--resume", id], testCase.prompt);
     const deadline = Date.now() + 30_000;
     while (seen.followUp === 0 && Date.now() < deadline) await Bun.sleep(20);
-    // The server holds the whole follow-up it received, so fx waits for
-    // its reply, and the cancel comes during that wait.
     expect(seen.followUp).toBe(1);
     turn.kill("SIGINT");
     const stderr = await new Response(turn.stderr).text();
@@ -495,23 +439,18 @@ for (const testCase of followUpCancelCases) test(`a cancel during the compaction
     const end = turnLines.find((line) => line.kind === "turn_committed" || line.kind === "turn_interrupted");
     expect(end?.kind).toBe("turn_interrupted");
     expect(end?.reason).not.toBe("failed");
-    // No request of the turn's own after the summary, reached or recorded.
     expect(seen.afterNotes).toBe(0);
     const turnCalls = turnLines.filter((line) => line.kind === "item" && line.type === "model_call" && line.data?.purpose === "turn");
     expect(turnCalls.length).toBe(seen.beforeNotes);
     const statuses = turnLines.filter((line) => line.kind === "item" && line.type === "model_recovery").map((line) => line.data?.state);
     if (testCase.retried) expect(statuses.length).toBeGreaterThan(0);
     expect(statuses).not.toContain("failed");
-    // The text the cut attempt wrote is saved with the turn.
     if (testCase.cutReply) expect(turnLines.some((line) => line.kind === "item" && line.type !== "model_call" && JSON.stringify(line).includes(testCase.cutReply!))).toBe(true);
   } finally {
     close();
   }
 }, 90_000);
 
-// When a compaction's first notes skip a turn, its follow-up writes out only
-// what it asks for: the entries in force, the skipped turn, and the turns on
-// each side of it.
 type Heading = { turn: number; tool: number };
 const followUpAsk = "Your notes on the turns above left some out.";
 
@@ -522,7 +461,6 @@ function lastUserText(request: { prompt?: { role: string; content: unknown }[] }
   return (user.content as { text?: string }[]).map((part) => part.text ?? "").join("");
 }
 
-// The turns a notes request lists, each by its first tool call.
 function turnHeadings(text: string): Heading[] {
   return [...text.matchAll(/^Turn (\d+) \(T(\d+)/gm)].map((match) => ({ turn: Number(match[1]), tool: Number(match[2]) }));
 }
@@ -531,9 +469,6 @@ function turnNotes(headings: Heading[], work: string): string {
   return headings.map((heading) => `Turn ${heading.turn}\nIn between: ${work}\nT${heading.tool}: read note.txt`).join("\n\n");
 }
 
-// A session in a fresh profile whose Gateway answers with `reply`. `ask`
-// runs one `fx ask` in it; `done` stops the Gateway, and keeps the folder
-// when the test failed.
 function followUpSession(label: string, reply: (request: any) => Response) {
   const root = mkdtempSync(join(tmpdir(), `fx-follow-up-${label}-`)), home = join(root, "home"), cwd = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
@@ -556,7 +491,6 @@ function followUpSession(label: string, reply: (request: any) => Response) {
     const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
     try {
       expect(await child.exited, readFileSync(stdout, "utf8")).toBe(0);
-      // Tool activity goes to stderr; a crash would too.
       expect(readFileSync(stderr, "utf8")).not.toMatch(/panic|unreachable|segmentation fault/i);
       return JSON.parse(readFileSync(stdout, "utf8"));
     } finally { clearTimeout(timer); }
@@ -587,8 +521,6 @@ test("a follow-up for a turn a folding compaction's notes skipped leaves out the
       compactions += 1;
       const asked = turnHeadings(text);
       if (compactions === 1) return fakeGatewayFinalText(`${turnNotes(asked, "Read the note.")}\n\nRules:\nR1 (M1): "Keep rule alpha unchanged."`);
-      // The second compaction folds the first: its notes write that one's
-      // summary and skip a turn.
       skipped = asked[Math.floor(asked.length / 2)]!;
       return fakeGatewayFinalText(`${turnNotes(asked.filter((heading) => heading !== skipped), "Read the note.")}\n\nFacts:\nF1 (T${asked[0]!.tool}): the second wave read the note\n\nEarlier:\nFOLDED_SUMMARY`);
     }
@@ -614,9 +546,6 @@ test("a follow-up for a turn a folding compaction's notes skipped leaves out the
   }
 }, 120_000);
 
-// The provider refuses the turn's request as too long, so the summary's room
-// is three quarters of that request, and the entry the first notes add does
-// not fit the follow-up whole.
 test("a follow-up over its room keeps the ID and both ends of a long entry the first notes added", async () => {
   let reads = 0, refused = false, followUp = "", phase: "seed" | "turn" = "seed";
   let skipped: Heading = { turn: 0, tool: 0 };
@@ -651,7 +580,6 @@ test("a follow-up over its room keeps the ID and both ends of a long entry the f
     expect(followUp).toContain(" bytes left out here]\n");
     expect(followUp).toContain("CRITICAL_END\n");
     expect(followUp).toContain(`[Turn ${skipped.turn}]\n`);
-    // The checkpoint keeps the entry whole.
     const latest = session.latestCheckpoint(id);
     expect(latest.entries.find((entry: { id: string }) => entry.id === "F1")?.text).toBe(fact);
     expect(latest.turns.find((turn: { number: number }) => turn.number === skipped.turn)?.work).toBe("Read the note again.");

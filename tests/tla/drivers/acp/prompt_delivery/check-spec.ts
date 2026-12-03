@@ -1,15 +1,7 @@
-// Exhaustive TLC check of tests/tla/acp/AcpPromptDelivery.tla plus its
-// planted bugs: each mutant must violate the property it names, checked
-// alone, which shows that property catches that mistake. The rules have not
-// landed in src/acp/ yet, so there is no driver of fx here; the model's
-// Today configs, in tests/tla/acp/check.sh, show fx's ACP path now.
-//
-//   bun tests/tla/drivers/acp/prompt_delivery/check-spec.ts
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SPEC_DIR, outDir, runTlc, sha256File, tlcToolchain, writeJson } from "./tlc";
 
-/// `msgs` names the message set in MCAcpPromptDelivery.tla the mutant needs.
 type Mutant = { id: string; note: string; from: string; to: string; expect: string; msgs?: "MCMsgs" | "MCRefusals" };
 
 const MUTANTS: Mutant[] = [
@@ -120,8 +112,6 @@ const MUTANTS: Mutant[] = [
 const SPEC_FILES = ["AcpPromptDelivery.tla", "MCAcpPromptDelivery.tla", "MCAcpPromptDelivery.cfg", "MCAcpPromptDeliveryRefusals.cfg"];
 const ACTION_PROPERTIES = new Set(["AnsweredOnce", "ReplyEndContinues", "LateRunTogether", "ImageSteerRefused", "PendingRefused", "OwnerHasNoDelivery"]);
 
-/// Checks a mutant against its target property alone, so a kill shows that
-/// property catches the mistake whichever one TLC would check first.
 function targetCfg(target: string, msgs: string): string {
   return [
     "CONSTANTS",

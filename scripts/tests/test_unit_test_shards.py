@@ -18,8 +18,6 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 def fake_src(root: pathlib.Path, files: dict[str, int]) -> pathlib.Path:
-    """Writes `files`, each a path from src/ without `.zig` and its number of
-    named tests, under root/src."""
     src = root / "src"
     for namespace, count in files.items():
         path = src / f"{namespace}.zig"
@@ -30,8 +28,6 @@ def fake_src(root: pathlib.Path, files: dict[str, int]) -> pathlib.Path:
 
 
 def unit_cache_keys(workflow: str) -> list[str]:
-    """Every literal ci-unit-* Zig cache key in `workflow`, quoted or not, with
-    or without a trailing comment; keys built from an expression are left out."""
     keys = []
     for value in re.findall(r"(?m)^[ \t]+cache-key:[ \t]*(.+?)[ \t]*$", workflow):
         value = re.sub(r"[ \t]+#.*$", "", value).strip()
@@ -43,8 +39,6 @@ def unit_cache_keys(workflow: str) -> list[str]:
 
 
 def unsaved_unit_cache_keys(folder: pathlib.Path, saved: set[str]) -> list[tuple[str, str]]:
-    """Each workflow in `folder`, `*.yml` or `*.yaml`, with a literal unit cache
-    key that main does not save, as (file name, key)."""
     return [
         (workflow.name, key)
         for workflow in workflow_files(folder)
@@ -89,8 +83,6 @@ def write_zig(src: pathlib.Path, rel: str, text: str) -> None:
 
 
 def session_manager_src(root: pathlib.Path) -> pathlib.Path:
-    """A src/ whose session manager API imports its storage, fault, and trace
-    files, each with one test, as the hook build compiles them."""
     src = root / "src"
     write_zig(
         src,
@@ -109,7 +101,6 @@ SHARD_CHECK = "python3 -m scripts.unit_test_shards check"
 
 
 def with_line_commented(ci: str, needle: str) -> str:
-    """`ci` with the one line that holds `needle` commented out."""
     lines = [line for line in ci.splitlines(keepends=True) if needle in line]
     if len(lines) != 1:
         raise AssertionError(f"expected one line with {needle!r}, found {len(lines)}")
@@ -117,20 +108,16 @@ def with_line_commented(ci: str, needle: str) -> str:
 
 
 def without_yaml_comments(ci: str) -> str:
-    """`ci` with `#` comments removed, and the spaces they leave at a line's end too."""
     return re.sub(r"[ \t]+$", "", shards._without_comments(ci, shards._YAML_COMMENT), flags=re.M)
 
 
 def live_section(ci: str) -> str:
-    """The e2e_acp_live job's text, with `#` comments removed, up to its first `zig build`."""
     live = without_yaml_comments(ci)
     live = live[live.index("\n  e2e_acp_live:\n") :]
     return live[: live.index("zig build")]
 
 
 def write_and_build_offsets(ci: str) -> tuple[int, int]:
-    """The offsets of the imports write and the shard build in the Test step, with
-    `#` comments removed; -1 for one that is missing."""
     ci = without_yaml_comments(ci)
     test_step = ci[ci.index("  zig_mode:\n") :]
     test_step = test_step[test_step.index("      - name: Test\n") :]
@@ -139,8 +126,6 @@ def write_and_build_offsets(ci: str) -> tuple[int, int]:
 
 
 def shard_run_problems(ci: str) -> list[str]:
-    """What the CI workflow lacks to run every unit shard and the check, with `#`
-    comments removed. An empty list means it has all of them."""
     ci = without_yaml_comments(ci)
     found = []
     if "scripts.tests.test_unit_test_shards" not in ci:
@@ -189,8 +174,6 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertEqual(["real", "b"], shards._named_tests(path))
 
     def test_finding_named_tests_is_linear_on_blank_lines(self) -> None:
-        # An indent pattern that may cross lines scans every blank line after
-        # each line start, which is quadratic: seconds at this size.
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "a.zig"
             path.write_text(" \n" * 40_000 + "const x = 1;\n", encoding="utf-8")
@@ -200,9 +183,6 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertLess(elapsed, 1.0, f"took {elapsed:.2f} s")
 
     def test_overlapping_filters_share_a_shard(self) -> None:
-        # "core.runner." is a substring of "core.runner.vercel.stream.test.",
-        # and "main." of "core.runner.runner_main.test.", so they must share
-        # a shard.
         files = {
             "core/runner/journal": 50,
             "core/runner/vercel/stream": 50,
@@ -273,12 +253,9 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertIn("is missing", shards.imports_problems(src)[0])
             (src / shards.IMPORTS_FILE).write_text(shards.imports_text(found), encoding="utf-8")
             self.assertEqual([], shards.imports_problems(src))
-            # CI writes the list before each shard builds, so a new test
-            # file needs no list update in the pull request that adds it.
             (src / "core/three").mkdir()
             (src / "core/three/new.zig").write_text('test "new" {}\n', encoding="utf-8")
             self.assertEqual([], shards.imports_problems(src))
-            # A listed file that is gone breaks every test build.
             (src / "tools/two/run.zig").unlink()
             found = shards.imports_problems(src)
             self.assertEqual(1, len(found), found)
@@ -286,8 +263,6 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertIn('    _ = @import("core/one/file.zig");\n', shards.imports_text({"core/one/file": 1}))
 
     def test_the_imports_file_may_only_import_test_files(self) -> None:
-        # The module boundary checks skip this file, so it must not import a
-        # module's inner file unless that file has tests of its own.
         files = {"core/one/file": 5, "core/two/inner": 0}
         with tempfile.TemporaryDirectory() as tmp:
             src = fake_src(pathlib.Path(tmp), files)
@@ -299,7 +274,6 @@ class UnitTestShardTests(unittest.TestCase):
             found = shards.imports_problems(src)
             self.assertEqual(1, len(found), found)
             self.assertIn("core/two/inner.zig, which has no named tests", found[0])
-            # The list ends on line 7, so an extra line at the end is line 8.
             helper_first = listed.replace("test {\n", "pub fn helper() void {}\ntest {\n")
             for text, where in (
                 (listed + 'const inner = @import("core/two/inner.zig");\n', " (line 8)"),
@@ -308,9 +282,7 @@ class UnitTestShardTests(unittest.TestCase):
                 # zig fmt keeps a line comment between @import and its bracket.
                 (listed + 'pub const inner = @import // comment\n    ("core/two/inner.zig");\n', " (line 8)"),
                 (listed + "pub fn helper() void {}\n", " (line 8)"),
-                # Of several bad lines, the first one is named.
                 (helper_first + 'const inner = @import("core/two/inner.zig");\n', " (line 5)"),
-                # A header line may hold any text, so only the count of
                 # @import tokens catches this one, and no line is named.
                 (listed + '//! @import("core/two/inner.zig")\n', ""),
             ):
@@ -353,7 +325,6 @@ class UnitTestShardTests(unittest.TestCase):
         text = (REPO_ROOT / "src" / shards.IMPORTS_FILE).read_text(encoding="utf-8")
         for namespace in shards.OUTSIDE_FX_TESTS:
             with self.subTest(namespace):
-                # A stale entry would hide a file's tests from every shard.
                 path = REPO_ROOT / "src" / f"{namespace}.zig"
                 self.assertTrue(path.is_file())
                 self.assertTrue(shards._named_tests(path))
@@ -381,13 +352,10 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertEqual(0, check.returncode, check.stderr)
 
     def test_every_unit_cache_key_names_a_shard_main_saves(self) -> None:
-        # On main, setup-zig restores only its exact key, and main saves only
-        # the shard keys, so a bare ci-unit-ReleaseSafe key always misses there.
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         count = int(re.search(r"UNIT_SHARD_COUNT: (\d+)", without_yaml_comments(ci)).group(1))
         saved = {f"ci-unit-ReleaseSafe-{i}" for i in range(count)}
         self.assertEqual([], unsaved_unit_cache_keys(REPO_ROOT / ".github" / "workflows", saved))
-        # Quotes or a trailing comment must not hide a key.
         for written in ('"ci-unit-ReleaseSafe"', "'ci-unit-ReleaseSafe'", "ci-unit-ReleaseSafe  # old"):
             with self.subTest(written=written):
                 self.assertEqual(["ci-unit-ReleaseSafe"], unit_cache_keys(f"        with:\n          cache-key: {written}\n"))
@@ -395,8 +363,6 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertIn("cache-key: ci-build-ReleaseSafe\n", live_section(ci))
 
     def test_reading_unit_cache_keys_is_linear_on_blank_lines(self) -> None:
-        # An indent that may cross lines retries every later blank line from
-        # each line start, which is quadratic: seconds at this size.
         workflow = " \n" * 40_000 + "        with:\n          cache-key: ci-unit-ReleaseSafe\n"
         start = time.perf_counter()
         self.assertEqual(["ci-unit-ReleaseSafe"], unit_cache_keys(workflow))
@@ -404,7 +370,6 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
 
     def test_a_yaml_workflow_is_checked_for_unit_cache_keys_too(self) -> None:
-        # GitHub runs .yaml workflows as well, so the key check reads them.
         with tempfile.TemporaryDirectory() as folder:
             root = pathlib.Path(folder)
             (root / "old.yaml").write_text("        with:\n          cache-key: ci-unit-ReleaseSafe\n", encoding="utf-8")
@@ -513,8 +478,6 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertIn("nothing: no file imports it", found[0])
 
     def test_check_prints_its_problems_safely(self) -> None:
-        # A listed import comes from the repository, so its control bytes print
-        # as \xNN and cannot drive the terminal.
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp)
             (src / shards.IMPORTS_FILE).write_text(shards.imports_text({"missing\x1b]52;c;aGk=\x07": 1}), encoding="utf-8")
@@ -528,7 +491,6 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertIn("imports src/missing\\x1b]52;c;aGk=\\x07.zig, which is gone", stderr.getvalue())
 
     def test_a_list_line_that_is_not_utf8_is_checked_and_printed_safely(self) -> None:
-        # The list file keeps its bytes, so check names the line instead of crashing.
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp)
             (src / shards.IMPORTS_FILE).write_bytes(shards.imports_text({"missing\udcff": 1}).encode("utf-8", "surrogateescape"))
@@ -719,8 +681,6 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertIn("does not wire 'zig build test-session-manager (hooks)' into test_step", found[0])
 
     def test_removing_the_real_hook_test_step_line_fails_for_hook_only_files(self) -> None:
-        # The non-hook line `session_manager_test_step.dependOn(&run_session_manager_hook_tests.step);`
-        # contains the hook snippet, so a removed `test_step` line must still fail.
         build_zig = (REPO_ROOT / "build.zig").read_text(encoding="utf-8")
         hook_step = "    test_step.dependOn(&run_session_manager_hook_tests.step);\n"
         self.assertEqual(1, build_zig.count(hook_step))
@@ -833,9 +793,6 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
 
     def test_comment_stripping_is_linear_on_unclosed_quotes(self) -> None:
-        # Each input is one line of 50,000 unclosed quote pairs. A pattern that
-        # retries from every quote in the line takes seconds, so one generous
-        # bound catches that without flaking on a busy CI runner.
         cases = {
             "unclosed double quotes": '"\\' * 50_000 + "\n",
             "a single quote before each double quote": "'\"\\" * 50_000 + "\n",

@@ -1,14 +1,3 @@
-//! Drives `src/core/mcp_host/runtime.zig`, `src/mcp/engine.zig`, `src/core/mods/pins.zig`,
-//! and `src/core/mods/store.zig` under stdin/stdout line control for
-//! `tests/tla/drivers/mods/driver.ts` (`serve-walk`), stepping through
-//! `tests/tla/mods/ModServe.tla`.
-//!
-//! Subcommands:
-//! - `lab_serve reader <root> <name> <--cleanup|--no-cleanup>`
-//! - `lab_serve changer <root> <name>`
-//!
-//! Imports relative to `src/` because `driver.ts` builds it from a staged
-//! copy of `src/` so `runtime.zig` mutants compile in one module graph.
 
 const std = @import("std");
 const io_mod = @import("core/shared/io.zig");

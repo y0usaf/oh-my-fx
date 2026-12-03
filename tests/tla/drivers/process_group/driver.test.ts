@@ -1,18 +1,3 @@
-// Drives the built fx along tests/tla/process_group/ProcessGroup.tla. Each
-// run starts fx with a custom connection whose sign-in helper starts a child
-// in the helper's own process group and then waits, sends one ending signal
-// while the helper runs, and maps what it sees to the spec: who handled each
-// signal when fx started, the signal sent, how fx ended, and whether the
-// helper or its child still runs. TLC must confirm that the spec can reach
-// that state. A helper or child left running is a state the spec cannot
-// reach (NoGroupAfterEnd), so such a run fails.
-//
-// The spec's "int" stands for SIGINT and SIGTERM, which `fx ask` and the
-// terminal UI handle themselves, and its "hup" for SIGHUP, which `fx ask`
-// leaves at its default and the terminal UI handles. A closed terminal
-// window sends the terminal UI SIGHUP. `fx mod add` handles none of them,
-// and its git runs in a group of its own too: a fake ssh stalls the clone
-// and starts a child of its own.
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -37,7 +22,6 @@ type Case = {
 type Observation = { ending: Ending | "running"; left: boolean };
 
 const FX = fxBin();
-// TLC searches the whole model to reject a state, which takes about two minutes.
 const TLC_TIMEOUT_MS = 300_000;
 
 const cases: Case[] = [
@@ -53,13 +37,11 @@ const cases: Case[] = [
   { name: "mod-add-hup", mode: "mod-add", send: "SIGHUP", start: { int: "dfl", hup: "dfl" }, sent: "hup", ending: "hup" },
 ];
 
-/** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {
   const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout ?? "";
   return out.split("\n").map(line => Number(line.trim())).filter(value => Number.isInteger(value) && value > 0);
 }
 
-/** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
 function processRuns(pid: number): boolean {
   const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
   const stat = (ps.stdout ?? "").trim();
@@ -75,11 +57,6 @@ async function waitFor(check: () => boolean, timeoutMs: number): Promise<boolean
   return check();
 }
 
-/**
- * A helper that starts a child in the background, which stays in the
- * helper's process group, writes both pids, and then waits: for a minute, or,
- * with `answers`, for three seconds before it prints a token.
- */
 function installHelper(home: string, answers: boolean): { path: string; helperFile: string; childFile: string } {
   const dir = join(home, "helpers");
   mkdirSync(dir, { recursive: true });
@@ -113,7 +90,6 @@ async function drive(c: Case): Promise<Observation> {
   try {
     const connection = (f.settings.providers as Record<string, Record<string, unknown>>).local;
     Object.assign(connection, { auth: { type: "command", command: [helper.path] } });
-    // The terminal UI runs the helper after its first frame to list models.
     if (c.mode === "tui") Object.assign(connection, { fetch_models: true });
     f.save();
     const env = Object.fromEntries(
@@ -135,8 +111,6 @@ async function drive(c: Case): Promise<Observation> {
       else process.kill(fxPid, c.send);
       if (!(await waitFor(() => !processRuns(fxPid), 10000))) throw new Error(`${c.name}: fx did not end`);
       const status = c.send === "close" ? null : session.recordedExitStatus();
-      // A closed window ends the pane's shell too, so nothing records fx's
-      // status; fx ended by the hang-up.
       ending = c.send === "close" ? "hup" : exitEnding(null, status);
     } else {
       const argv = c.mode === "ask-nohup"
@@ -144,7 +118,6 @@ async function drive(c: Case): Promise<Observation> {
         : c.mode === "mod-add"
           ? [FX, "mod", "add", "--yes", "ssh://example.invalid/repo.git"]
           : [FX, "ask", "--no-save", "hello"];
-      // The fake ssh is the helper script: it never answers git.
       if (c.mode === "mod-add") env.GIT_SSH_COMMAND = helper.path;
       const child = Bun.spawn(argv, { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       if (!(await waitFor(started, 10000))) {
@@ -152,7 +125,6 @@ async function drive(c: Case): Promise<Observation> {
         throw new Error(`${c.name}: the helper never started`);
       }
       readPids();
-      // git, the leader of the fake ssh's group, is fx's child.
       if (c.mode === "mod-add") pids.push(...childPids(child.pid));
       child.kill(c.send as NodeJS.Signals);
       const exited = await Promise.race([child.exited.then(() => true), Bun.sleep(20000).then(() => false)]);
@@ -164,14 +136,12 @@ async function drive(c: Case): Promise<Observation> {
   } finally {
     if (session) await session.kill();
     for (const pid of pids) {
-      // A process that is already gone is the expected case.
       try { process.kill(pid, "SIGKILL"); } catch {}
     }
     f.close();
   }
 }
 
-/** Whether the spec can reach the state this run ended in. */
 async function reachable(c: Case, observed: Observation): Promise<boolean> {
   const dir = outDir(`process-group-driver-${c.name}`);
   const groups = observed.left ? `\\E r \\in Runs : group[r] = "alive"` : `\\A r \\in Runs : group[r] /= "alive"`;

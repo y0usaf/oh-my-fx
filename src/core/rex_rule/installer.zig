@@ -1,6 +1,3 @@
-//! Runs the Rex resume rule once per process, as a background task, and
-//! hands back its outcome when the app asks for it. `start` does no disk work.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -12,8 +9,8 @@ const rex_cli = @import("rex_cli.zig");
 pub const StartArgs = struct {
     env: gate.Env,
     workspace_root: []const u8,
-    state_dir: []const u8, // <fx home>/rex
-    sessions_dir: []const u8, // real path of fx's sessions/v2 folder
+    state_dir: []const u8,
+    sessions_dir: []const u8,
     exe_path: ?[]const u8,
     setting_on: bool,
     pid: u32,
@@ -23,19 +20,15 @@ const trace_scope = "rex_rule";
 
 pub const Installer = struct {
     started: bool = false,
-    /// Set when the attempt ends with no task, such as a failed environment check.
     immediate: ?apply.Outcome = null,
     job: ?*Job = null,
     future: ?std.Io.Future(void) = null,
     taken: bool = false,
 
-    /// Starts the attempt once; later calls do nothing. Copies what it needs from `args`.
-    /// `alloc` must be safe to use from a second thread, since the attempt runs there.
     pub fn start(self: *Installer, alloc: std.mem.Allocator, args: StartArgs) void {
         if (self.started) return;
         self.started = true;
         if (comptime builtin.single_threaded) {
-            // A single-threaded build, such as a WASM surface, has no thread to run the attempt on.
             self.immediate = .none;
             return;
         }
@@ -57,7 +50,6 @@ pub const Installer = struct {
         self.job = job;
     }
 
-    /// The outcome once the attempt has ended, returned once; null before that.
     pub fn takeOutcome(self: *Installer) ?apply.Outcome {
         if (self.taken) return null;
         const outcome = if (self.job) |job| blk: {
@@ -68,7 +60,6 @@ pub const Installer = struct {
         return outcome;
     }
 
-    /// Cancels the attempt, kills a running `rex` child, and waits for the task to end. Fast.
     pub fn stopForProcessExit(self: *Installer) void {
         if (comptime builtin.single_threaded) return;
         const job = self.job orelse return;
@@ -79,7 +70,6 @@ pub const Installer = struct {
         }
     }
 
-    /// Frees everything. Calls stopForProcessExit first.
     pub fn deinit(self: *Installer) void {
         self.stopForProcessExit();
         if (self.job) |job| job.destroy();
@@ -87,9 +77,6 @@ pub const Installer = struct {
     }
 };
 
-/// One attempt. Its arena owns every copy and every path. The attempt task is
-/// the only user of the arena while it runs, and the starting thread frees the
-/// job only after the attempt has been awaited.
 const Job = struct {
     alloc: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -104,7 +91,6 @@ const Job = struct {
     finished: std.atomic.Value(bool) = .init(false),
     outcome: apply.Outcome = .none,
 
-    /// Null when the environment check fails. No task runs then.
     fn create(alloc: std.mem.Allocator, args: StartArgs) !?*Job {
         const job = try alloc.create(Job);
         job.* = .{
@@ -164,7 +150,6 @@ const test_pid: u32 = 4242;
 const wait_deadline_ms: i64 = 5000;
 const poll_step_ms: u64 = 20;
 
-/// The start args for a passing environment, with every path under `root`.
 fn passingArgs(a: std.mem.Allocator, root: []const u8) !StartArgs {
     return .{
         .env = .{
@@ -189,7 +174,6 @@ fn waitOutcome(installer: *Installer) !apply.Outcome {
     while (true) {
         if (installer.takeOutcome()) |outcome| return outcome;
         if (io_mod.awakeMilliTimestamp() - started > wait_deadline_ms) return error.InstallerTimedOut;
-        // The outcome is an atomic with no event to block on, so the test polls it under a deadline.
         io_mod.sleep(poll_step_ms * std.time.ns_per_ms);
     }
 }

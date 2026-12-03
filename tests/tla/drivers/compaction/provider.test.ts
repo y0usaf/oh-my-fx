@@ -1,28 +1,3 @@
-// Walks fx's provider compaction along tests/tla/compaction/ProviderCompaction.tla.
-//
-// TLC simulates behaviors of DriveSpec (provider-compaction-drive.cfg), and
-// each one runs on the built fx against tests/e2e/provider-compaction-gateway.ts,
-// one `fx ask --resume last` per turn with the turn's model (m1 is
-// anthropic/claude-fable-5.2, m2 openai/gpt-6.1-sol). Every AddStep is one
-// agent request: a shell call, or the turn's final answer. The driver makes a
-// step large when a later compaction must cut right after it, and runs a turn
-// that compacts at FX_AUTO_COMPACT_PERCENT=10 and every other turn at 80, so
-// fx compacts exactly where the behavior does. The provider answers each
-// compaction with its block, a failure (an error status, a reply without a
-// block, an empty or cut-off stream, an oversized block), or never; then the
-// driver kills fx, as a crash before the commit.
-//
-// Spec to binary: every agent request must send what the model state sends
-// at that AddStep, and every compaction request what the model's compaction
-// sends to the provider. Binary to spec: TLC replays every request fx sent
-// through ProviderCompactionTrace.tla, and the run passes only when it stops
-// on ReplayIncomplete. A behavior the driver cannot force on fx is skipped
-// with its reason.
-//
-//   FX_TLA_TRACES  behaviors to simulate (default 12)
-//   FX_TLA_DEPTH   steps per behavior (default 40)
-//   FX_TLA_SEED    TLC's seed (default 1)
-//   FX_TLA_FILES   comma-separated behavior files to replay instead
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -53,7 +28,6 @@ type Plan = { agents: Agent[]; compactions: Compaction[]; turns: Turn[]; first: 
 
 const item = (k: string, n = 0, m = "none", b = 0): Item => ({ k, n, m, b });
 
-/** What fx sends for the model's saved items to `model` (ProviderCompaction Wire). */
 function wire(ctx: Value[], model: string): Item[] {
   return (ctx as Rec[]).map((saved) => {
     if (saved.k === "block") return saved.m === model ? item("block", 0, saved.m) : item("fx");
@@ -65,7 +39,6 @@ function wire(ctx: Value[], model: string): Item[] {
   });
 }
 
-/** The fields two items must share to count as the same. */
 function shape(items: Item[]): string[] {
   return items.map((one) => {
     if (one.k === "user") return `user ${one.n}`;
@@ -81,7 +54,6 @@ function plan(states: State[]): Plan | { skip: string } {
   const compactions: Compaction[] = [];
   const turns: Turn[] = [];
   const big = new Set<number>();
-  // The steps each compaction that keeps turns keeps.
   const keptSteps: number[][] = [];
   let failures = 0;
   for (let i = 1; i < states.length; i += 1) {
@@ -109,8 +81,6 @@ function plan(states: State[]): Plan | { skip: string } {
         const turn = turns.at(-1)!;
         turn.low = true;
         if (answer.kind === "hold") turn.crash = true;
-        // fx's window cuts right after the newest step that does not fit,
-        // so that step is the one made large.
         const last = older.at(-1);
         if (!last || last.k !== "step") return { skip: "the cut follows no step" };
         big.add(last.n);
@@ -119,10 +89,6 @@ function plan(states: State[]): Plan | { skip: string } {
       }
     }
   }
-  // fx can't stop inside a turn: a behavior that ends with its turn open and
-  // no compaction asked gets one more request, the turn's final reply, sent
-  // as the model would send its next step. After a reply the model has not
-  // committed yet, that request goes unchecked.
   const end = states.at(-1)!;
   const ending = (end.pending as Record<string, Value>).state;
   if ((end.open as number) !== 0 && ending !== "asked") {
@@ -131,12 +97,8 @@ function plan(states: State[]): Plan | { skip: string } {
       expected: ending === "none" ? wire(end.ctx as Value[], end.model as string) : null,
     });
   }
-  // fx's window never keeps a large step, even one a later compaction made
-  // large.
   if (keptSteps.some((steps) => steps.some((one) => big.has(one)))) return { skip: "a large step would be kept" };
   for (const agent of agents) agent.big = big.has(agent.step);
-  // A turn that compacts at 10 % would compact early if a large step were
-  // still saved before its planned compaction.
   let at = 0;
   for (let i = 1; i < states.length; i += 1) {
     const after = states[i]!;
@@ -152,8 +114,6 @@ function plan(states: State[]): Plan | { skip: string } {
   return { agents, compactions, turns, first: states[0]!.model as string };
 }
 
-/// Simulates into a folder of its own, so it reads only the behaviors this
-/// run wrote, whatever else shares `artifacts`.
 function simulate(out: string, traces: number, depth: number, seed: number): string[] {
   const dir = mkdtempSync(join(out, "traces-"));
   const { java, jar } = tlcToolchain();
@@ -167,7 +127,6 @@ function simulate(out: string, traces: number, depth: number, seed: number): str
   return readdirSync(dir).filter((name) => name.startsWith("t_")).sort().map((name) => join(dir, name));
 }
 
-/** The model's view of one request fx sent: its items after the instructions. */
 function abstract(request: any, stepOf: Map<number, number>, ownerOf: Map<number, string>, blockAt: Map<string, number>): Item[] {
   const prompt = request.body.prompt as Array<{ role: string; content: unknown }>;
   const items: Item[] = [];
@@ -196,7 +155,6 @@ function abstract(request: any, stepOf: Map<number, number>, ownerOf: Map<number
       continue;
     }
     const sent = item(provider.signaturesOf(message).length > 0 ? "step" : "text", step, ownerOf.get(step)!);
-    // One reply can reach the request as more than one message.
     const previous = items.at(-1);
     if (previous && previous.n === step && (previous.k === "step" || previous.k === "text")) {
       if (sent.k === "step") previous.k = "step";
@@ -225,11 +183,6 @@ async function replay(file: string, out: string): Promise<{ status: "pass" | "fa
   const stepOf = new Map<number, number>();
   const ownerOf = new Map<number, string>(planned.agents.map((agent) => [agent.step, agent.owner]));
   let agentAt = 0, compactionAt = 0;
-  // fx retries a compaction request the provider failed with a retryable
-  // status or a cut-off stream. A retry is the same request from the same
-  // fx process: it gets the same answer and is not another compaction of
-  // the model. A later turn may send the same request again after a crash,
-  // and that one is the model's next compaction.
   const retries = new Set<number>();
   let previous: { prompt: string; answer: Compaction["answer"] } | null = null;
   let child: ReturnType<typeof Bun.spawn> | null = null;
@@ -324,7 +277,6 @@ async function replay(file: string, out: string): Promise<{ status: "pass" | "fa
     if (JSON.stringify(sent) !== JSON.stringify(wanted)) reasons.push(`compaction ${index + 1} (request ${request.index}) sent [${sent}], the model sends [${wanted}]`);
   });
 
-  // Binary to spec: TLC replays what fx sent.
   const requests = traced.map((request: any) => {
     const items = abstract(request, stepOf, ownerOf, blockAt);
     const produces = request.kind === "agent" ? stepOf.get(request.index) ?? 0 : 0;

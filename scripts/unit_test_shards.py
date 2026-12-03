@@ -1,34 +1,3 @@
-"""Split fx's own unit tests into CI shards by test name.
-
-Zig names a unit test after its file's path from src/, such as
-`core.agent.runtime.assistant_stream.test.streams text` for a test in
-src/core/agent/runtime/assistant_stream.zig. `zig build test-fx` takes
-`-Dtest-filter` values and compiles only the tests whose names contain one of
-them, so each shard compiles about a third of the tests.
-
-Zig compiles a file's tests only when it reads the file, and in a filtered
-build the tests that reached a file may be filtered out. So
-src/unit_test_files.zig imports every file with named tests, and src/main.zig
-imports it from an unnamed test, which every shard keeps. CI writes that file
-with `imports` before each shard builds, so a new test file needs no update to
-the copy in git; the full `zig build test` reaches every file without it.
-`check` fails when the copy names a file that is gone, which breaks every
-test build, or a file without named tests, or imports anything outside its
-list, since the module boundary checks skip this file. Files whose tests run
-in another build are listed in OUTSIDE_FX_TESTS.
-
-The script groups the test files by folder, gives each group the filter of its
-path, and keeps groups whose filters can match each other's test names in the
-same shard, because a filter is a substring match and cannot be anchored. It
-then deals the groups to the shards, largest first, by their number of tests.
-The split comes from the source tree on every run, so a new folder needs no
-list entry, and every named test belongs to exactly one shard.
-
-Usage:
-  python3 -m scripts.unit_test_shards filters <index> <count>
-  python3 -m scripts.unit_test_shards check <count>
-  python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
-"""
 
 from __future__ import annotations
 
@@ -45,8 +14,6 @@ BUILD_ZIG = REPO_ROOT / "build.zig"
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 IMPORTS_FILE = "unit_test_files.zig"
 
-# Builds that are separate from fx's own test binary and that CI shard 0's
-# `zig build test` runs unconditionally (`test_step.dependOn(...)` in build.zig).
 TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "zig build test-session-manager": (
         "core/session_manager/api.zig",
@@ -84,8 +51,6 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
 }
 
-# Files with named tests that fx's own test binary does not build, each with
-# the build that runs them.
 OUTSIDE_FX_TESTS = {
     "core/session_manager/api": "zig build test-session-manager",
     "core/session_manager/catalog": "zig build test-session-manager",
@@ -104,10 +69,6 @@ OUTSIDE_FX_TESTS = {
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
 }
 
-# A named test: `test "description"` or `test identifier`. A description that
-# is not closed on its line names no test, and the indent before `test` stays
-# on its line: one that crossed lines would rescan every blank line after each
-# line start, which is quadratic.
 _NAMED_TEST = re.compile(r'^[ \t]*test\s+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
 
 
@@ -117,8 +78,6 @@ def _named_tests(path: pathlib.Path) -> list[str]:
 
 
 def test_names(src: pathlib.Path = SRC) -> dict[str, list[str]]:
-    """Maps each file with named tests in fx's own test binary, as its path
-    from src/ without `.zig`, to its test descriptions."""
     names = {}
     for path in sorted(src.rglob("*.zig")):
         namespace = path.relative_to(src).with_suffix("").as_posix()
@@ -131,14 +90,10 @@ def test_names(src: pathlib.Path = SRC) -> dict[str, list[str]]:
 
 
 def test_files(src: pathlib.Path = SRC) -> dict[str, int]:
-    """Maps each file with named tests in fx's own test binary to its number
-    of named tests."""
     return {namespace: len(found) for namespace, found in test_names(src).items()}
 
 
 def group_of(namespace: str) -> str:
-    """The folder a file's tests are filtered by: two path parts, or three
-    under core/, which holds most of fx."""
     parts = namespace.split("/")
     depth = 3 if parts[0] == "core" and len(parts) > 3 else 2
     return "/".join(parts[:depth])
@@ -153,8 +108,6 @@ def test_name_prefix(namespace: str) -> str:
 
 
 def plan(files: dict[str, int], count: int) -> list[list[str]]:
-    """Deals the groups of `files` into `count` shards, each a sorted list of
-    groups."""
     if count < 1:
         raise ValueError("the shard count must be at least 1")
     sizes: dict[str, int] = defaultdict(int)
@@ -168,8 +121,6 @@ def plan(files: dict[str, int], count: int) -> list[list[str]]:
             group = parent[group]
         return group
 
-    # A group whose filter matches another group's test names must share its
-    # shard, or those tests would compile and run in two shards.
     for namespace in files:
         prefix = test_name_prefix(namespace)
         for group in sizes:
@@ -200,9 +151,6 @@ def filters(files: dict[str, int], index: int, count: int) -> list[str]:
 
 
 def problems(files: dict[str, int], count: int, names: dict[str, list[str]] | None = None) -> list[str]:
-    """Lists every test that no shard or more than one shard selects, and every
-    shard with no tests. Without `names`, it checks each file's test name
-    prefix only."""
     shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count)]
     found = []
     for namespace in files:
@@ -219,7 +167,6 @@ def problems(files: dict[str, int], count: int, names: dict[str, list[str]] | No
 
 
 def imports_text(files: dict[str, int]) -> str:
-    """The text of src/unit_test_files.zig for `files`."""
     lines = [
         "//! Written by `python3 -m scripts.unit_test_shards imports`; do not edit.",
         "//! Imports every file with named unit tests, so a test build that",
@@ -236,23 +183,14 @@ _IMPORT_LINE = re.compile(r'^    _ = @import\("([^"]+)"\);$', re.MULTILINE)
 
 
 # The @import builtin itself: Zig allows space, a line break, or a line
-# comment between it and its bracket.
 _ANY_IMPORT = re.compile(r'@import(?![A-Za-z0-9_])')
-# The only lines imports_text writes: its header, blank lines, the test
-# block, and the list lines.
 _ALLOWED_LINE = re.compile(r'^(?://!.*|test \{|\}|    _ = @import\("[^"]+"\);)?$')
 
 
 def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = None) -> list[str]:
-    """Lists what is wrong with src/unit_test_files.zig: an import that is not
-    one of its list lines, or a listed file that is gone or has no named tests.
-    The module boundary checks skip this file, so it may import only files
-    with tests of their own. `files` is `test_files(src)` when the caller has
-    it already."""
     path = src / IMPORTS_FILE
     if not path.is_file():
         return [f"src/{IMPORTS_FILE} is missing"]
-    # The file keeps its bytes, so a line that is not UTF-8 is named, not a crash.
     text = path.read_text(encoding="utf-8", errors="surrogateescape")
     fix = f"run python3 -m scripts.unit_test_shards imports > src/{IMPORTS_FILE}"
     listed = _IMPORT_LINE.findall(text)
@@ -270,26 +208,18 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
     return found
 
 
-# A string on one line, which a comment marker may sit inside, or a Zig `//`
-# line comment. An unclosed string runs to the line's end: a closed-only
-# pattern would retry from each quote inside it, which is quadratic.
 _DOUBLE_QUOTED = r'"(?:[^"\\\n]|\\.?)*(?:"|$)'
 _ZIG_CHAR_LITERAL = r"'(?:[^'\\\n]|\\.?)*(?:'|$)"
 _YAML_SINGLE_QUOTED = r"'(?:[^'\n]|'')*'"
 _ZIG_COMMENT = re.compile(rf"({_ZIG_CHAR_LITERAL}|{_DOUBLE_QUOTED})|//[^\n]*", re.M)
-# A YAML or shell `#` comment starts after a space or at a line's start.
 _YAML_COMMENT = re.compile(rf"({_YAML_SINGLE_QUOTED}|{_DOUBLE_QUOTED})|(?<!\S)#[^\n]*", re.M)
 
 
 def _without_comments(text: str, comment: re.Pattern[str]) -> str:
-    """`text` with each comment removed, except a marker inside a string."""
     return comment.sub(lambda match: match.group(1) or "", text)
 
 
 def _has_snippet(text: str, snippet: str) -> bool:
-    """Whether `snippet`, with its spaces collapsed, starts at a word boundary in
-    `text`. A longer name that ends with it, such as
-    `session_manager_test_step.dependOn(...)` or `mystep="test"`, does not count."""
     pattern = r"(?<![A-Za-z0-9_])" + re.escape(" ".join(snippet.split()))
     return re.search(pattern, text) is not None
 
@@ -311,8 +241,6 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
             reachable.add(current.relative_to(src_resolved).as_posix())
         except ValueError:
             continue
-        # The reader every repository script uses, so space, comments, and
-        # zig fmt's trailing comma inside the call never hide an import.
         for _, rel in import_paths(current.read_text(encoding="utf-8", errors="replace")):
             if not rel.endswith(".zig"):
                 continue
@@ -320,8 +248,6 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
                 target = (current.parent / rel).resolve()
                 found = target not in seen and target.is_file()
             except (OSError, ValueError):
-                # A path with a NUL or a lone surrogate names no file; Zig
-                # rejects it too.
                 continue
             if found:
                 queue.append(target)
@@ -335,8 +261,6 @@ def outside_problems(
     build_zig_text: str | None = None,
     ci_yml_text: str | None = None,
 ) -> list[str]:
-    """Proves every OUTSIDE_FX_TESTS entry names a real build that CI shard 0's
-    `zig build test` runs and that reaches that file."""
     build_text = BUILD_ZIG.read_text(encoding="utf-8") if build_zig_text is None else build_zig_text
     ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
     normalized_build = " ".join(_without_comments(build_text, _ZIG_COMMENT).split())
@@ -384,7 +308,6 @@ def outside_problems(
 
 
 def usage_error(argv: list[str]) -> str | None:
-    """Why the shard index or count in `argv` is not usable, if it is not."""
     numbers = argv[2:]
     if not all(re.fullmatch(r"-?[0-9]+", value) for value in numbers):
         return f"the shard index and count must be whole numbers, not {' '.join(numbers)}"
@@ -415,7 +338,6 @@ def run(argv: list[str]) -> int:
         names = test_names()
         files = {namespace: len(found) for namespace, found in names.items()}
         found = imports_problems(SRC, files) + outside_problems() + problems(files, int(argv[2]), names)
-        # A problem names paths and imports from the repository.
         for line in found:
             print(display(line), file=sys.stderr)
         return 1 if found else 0

@@ -1,26 +1,4 @@
 #!/bin/sh
-# Model-check a wait on a running shell command and its quiet notice with
-# TLC, and require each config's expected verdict.
-#
-# quiet-wait.cfg and quiet-wait-deep.cfg are the design and must pass. Each
-# quiet-wait-mutation-*.cfg plants one defect, and the rule it names must
-# catch it:
-#
-#   notice-any-quiet   the notice shows for any quiet time     NoticeRule
-#   notice-when-done   the notice shows on a finished command  NoticeRule
-#   end-at-crossing    a wait ends early at the quiet crossing NoEarlyEnd
-#   cross-unarmed      an unarmed wait reports a crossing      CrossingNeedsUnder
-#   never-cross        a wait never reports a crossing         CrossingReported
-#   steer-never-cross  a steering yield reports no crossing    CrossingReported
-#   no-rearm           output during a wait does not arm it    CrossingReported
-#   ceiling-late       a wait runs one tick past its ceiling   WaitBounded
-#   hold-ignored       a held wait ends at ceiling or steer    HeldWaitStaysOpen
-#
-# Needs Java 11+ and tla2tools.jar, as ../README.md describes.
-#
-# Usage:
-#   ./check.sh
-#   ./check.sh quiet-wait quiet-wait-mutation-no-rearm
 set -eu
 
 cd "$(dirname "$0")"

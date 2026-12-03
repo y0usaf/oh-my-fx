@@ -1,15 +1,6 @@
-// Pieces of a fake Gemini Interactions server for fx's auto-mode safety
-// reviews: Google's thought-signature check, and the replies a turn and its
-// review need.
 
-/** The thought step fx sends before a function call that has no saved signature. */
 export const SKIP_THOUGHT_STEP = { type: "thought", signature: "skip_thought_signature_validator" };
 
-/**
- * The 400 message Gemini 3 and later models return, as Google does, for a
- * function call in the request with no signed thought before it in the same
- * model turn. Null when every call is signed.
- */
 export function unsignedFunctionCallError(body: any): string | null {
   const input = body?.input;
   if (!Array.isArray(input)) return null;
@@ -34,7 +25,6 @@ export function isPermissionReviewRequest(body: any): boolean {
   return Array.isArray(body?.tools) && body.tools.some((tool: any) => tool?.name === "permission_decision");
 }
 
-/** The step just before the review's pending call, and the call itself. */
 export function pendingCallSteps(body: any): { before: unknown; call: any } {
   const input: any[] = Array.isArray(body?.input) ? body.input : [];
   let index = -1;
@@ -80,7 +70,6 @@ export function textReply(model: string, id: string, text: string): Response {
   ]);
 }
 
-/** One function call, after a signed thought when `signature` is given. */
 export function functionCallReply(params: {
   model: string;
   id: string;

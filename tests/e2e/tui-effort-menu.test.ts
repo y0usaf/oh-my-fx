@@ -1,9 +1,3 @@
-// `/effort` opens a footer menu of the current model's reasoning effort
-// levels, like the `/model` menu, and `/effort <level>` applies one directly.
-// Ctrl+T steps through default and the model's levels without opening anything.
-// Every view of the menu is read back from the recorded tape through
-// `fx replay`, and the highlight from the bytes fx wrote for it, so these
-// tests check what the terminal showed, not the live pane alone.
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -65,18 +59,13 @@ afterEach(async () => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-/// A shell on `model` over a fake gateway whose catalog gives `MODEL` four
-/// levels and `PLAIN_MODEL` none, recording every byte to a tape. Returns once
-/// the catalog has been served, so `/effort` sees the levels.
 async function launch(options: {
   model?: string;
   catalog?: typeof catalog;
   width?: number;
   height?: number;
   respond?: (body: string) => Response | Promise<Response>;
-  /// Writes files into the workspace before fx starts, such as a skill.
   prepare?: (workspace: string) => void;
-  /// Command-line arguments for fx, such as `--instances 2`.
   args?: string;
 } = {}): Promise<Shell> {
   const root = mkdtempSync(join(tmpdir(), "fx-effort-menu-"));
@@ -124,13 +113,10 @@ async function launch(options: {
   shell = { session, gateway, root, home, tape, trace, stderrPath };
   await session.waitForComposer(10_000);
   await session.waitForPane(() => catalogServed > 0, 10_000);
-  // The shell adopts the served catalog on its next loop turn.
   await Bun.sleep(300);
   return shell;
 }
 
-/// Presses `key` and waits until the pane shows something new. A moved
-/// highlight changes only styles, so the pane is compared with them.
 async function press(session: TmuxSession, key: string): Promise<void> {
   const before = await session.capturePaneEscapes();
   await session.sendKeys(key);
@@ -148,9 +134,6 @@ async function quit(current: Shell): Promise<void> {
   shell = null;
 }
 
-/// What the `/effort` menu shows in `grid`, or null: its `Effort` title
-/// with the level count and the model, then one row per level, the one in
-/// use marked `current`.
 type EffortMenuView = { count: number; model: string; levels: string[]; current: string | null };
 
 function effortMenu(grid: string[]): EffortMenuView | null {
@@ -171,7 +154,6 @@ function effortMenu(grid: string[]): EffortMenuView | null {
   return { count: Number(header[1]), model: header[2] ?? "", levels, current };
 }
 
-/// Each grid of the tape that shows the menu, in order, with its frame.
 function menuViews(current: Pick<Shell, "tape" | "root">, label: string): { frame: number; grid: string[]; menu: EffortMenuView }[] {
   const grids = replayGrids(FX_BIN, current.tape, join(current.root, `${label}.frames`));
   const views: { frame: number; grid: string[]; menu: EffortMenuView }[] = [];
@@ -182,11 +164,6 @@ function menuViews(current: Pick<Shell, "tape" | "root">, label: string): { fram
   return views;
 }
 
-/// The level highlighted after each keystroke in the tape that `key`
-/// matches, read from the bytes fx wrote before the next keystroke: the label
-/// it drew bold. fx repaints only the cells that changed, so a move redraws
-/// the old level dim and the new one bold, with bold set apart from the color
-/// that follows it.
 function highlightsAfter(current: Shell, key: RegExp): string[] {
   const frames = readTapeFrames(current.tape, { ignoreTruncatedTail: true });
   const keystrokes = keystrokeFrames(current.tape);
@@ -205,9 +182,6 @@ function highlightsAfter(current: Shell, key: RegExp): string[] {
 
 type Traced = { session: TmuxSession; tape: string; trace: string };
 
-/// Waits for `text` in the `/effort` menu after `/effort` and Enter. CI keeps
-/// no tape or trace, so when the menu does not show it this prints what fx
-/// read and what its input code did, then fails as the wait failed.
 async function waitForEffortMenu(current: Traced, text = "Effort 5"): Promise<void> {
   try {
     await current.session.waitForText(text, 5_000);
@@ -217,13 +191,9 @@ async function waitForEffortMenu(current: Traced, text = "Effort 5"): Promise<vo
   }
 }
 
-/// Each read fx made from the terminal, with its time in milliseconds since
-/// the epoch, and fx's last input trace lines, which carry the same clock and
-/// say whether Enter reached the submit step.
 function effortMenuDiagnostics(current: Traced): string {
   const lines = ["The /effort menu did not open. Input fx read, oldest first:"];
   try {
-    // The tape header holds its start time after the magic, columns, and rows.
     let atMs = Number(readFileSync(current.tape).readBigInt64LE(9));
     for (const frame of readTapeFrames(current.tape, { ignoreTruncatedTail: true })) {
       atMs += frame.deltaMs;
@@ -245,9 +215,6 @@ function effortMenuDiagnostics(current: Traced): string {
 const ARROW = /^\x1b(?:\[|O)[AB]$/;
 const TAB = /^\t$/;
 
-/// The running column `/effort ` opens under the composer in `grid`, or
-/// null: the levels it lists, as `/model`'s effort column lists them, and the
-/// status line under it.
 function effortColumn(grid: string[]): { composer: string; levels: string[]; status: string } | null {
   const rows = grid.map((row) => row.trimEnd());
   const composer = rows.findLastIndex((row) => /^┃ \/effort\b/.test(row));
@@ -255,7 +222,6 @@ function effortColumn(grid: string[]): { composer: string; levels: string[]; sta
   const end = rows.findIndex((row, at) => at > composer + 1 && /^─+$/.test(row));
   if (end < 0) return null;
   const levels = rows.slice(composer + 2, end).map((row) => row.trim()).filter((row) => row !== "");
-  // A level is one word; the slash command list under a typed `/effort` is not.
   if (levels.length === 0 || levels.some((level) => !/^[\w.-]+$/.test(level))) return null;
   return { composer: rows[composer]!, levels, status: rows[end + 1] ?? "" };
 }
@@ -283,20 +249,15 @@ test.skipIf(!tmuxAvailable())("/effort lists the model's levels with the one in 
   const { session } = current;
   await session.sendText("/effort");
   await waitForEffortMenu(current);
-  // ↑ from the first level wraps to the last, as the /model menu does.
   for (const key of ["Up", "Down", "Down", "Down", "Down"]) await press(session, key);
   await session.sendKeys("Enter");
   await session.waitForText("Reasoning effort set to high for acme/thinker", 5_000);
   expect(savedEffort(current)).toBe("high");
 
-  // Opened again, the menu marks and highlights the level now in use. Esc
-  // closes it without a change.
   await session.sendText("/effort");
   await waitForEffortMenu(current, "high     current");
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Effort 5"), 5_000);
-  // A typed character stays in the composer as the menu's query, and Esc
-  // closes the menu.
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await session.sendLiteral("x");
@@ -315,8 +276,6 @@ test.skipIf(!tmuxAvailable())("/effort lists the model's levels with the one in 
   expect(highlightsAfter(current, ARROW)).toEqual(["xhigh", "default", "low", "medium", "high"]);
   const reopened = views.find((view) => view.menu.current === "high");
   expect(reopened?.menu.levels).toEqual(LEVELS);
-  // The menu leaves no row in the transcript; the one line Enter added names
-  // the level once.
   const grids = replayGrids(FX_BIN, current.tape, join(current.root, "apply-final.frames"));
   const last = [...grids.entries()].sort((a, b) => a[0] - b[0]).at(-1)![1].join("\n");
   expect(count(last, "Reasoning effort set to high for acme/thinker")).toBe(1);
@@ -347,14 +306,11 @@ test.skipIf(!tmuxAvailable())("/effort <level> applies the level directly, and t
     .filter((request) => request.body.includes(prompt))
     .map((request) => JSON.parse(request.body) as { reasoning?: string })[0];
   expect(turn("first question")?.reasoning).toBe("xhigh");
-  // The model's default sends no effort at all.
   expect(turn("second question")).not.toHaveProperty("reasoning");
   expect(menuViews(current, "direct")).toEqual([]);
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("/effort on GPT-6 keeps the session's first effort and sends the change as an update before the next message", async () => {
-  // GPT-6 drops its whole prompt cache when the request's own effort changes
-  // (D106).
   const gpt6 = "openai/gpt-6.1-sol";
   const current = await launch({ model: gpt6, catalog: [{ ...catalog[0]!, id: gpt6 }, catalog[1]!] });
   const { session, gateway } = current;
@@ -391,8 +347,6 @@ test.skipIf(!tmuxAvailable())("typing over the open /effort menu filters its lev
   const { session, gateway } = current;
   await session.sendText("/effort");
   await waitForEffortMenu(current);
-  // The typed text stays in the composer as the query, and the first match
-  // is highlighted.
   await session.sendLiteral("h");
   await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
   await press(session, "Down");
@@ -400,9 +354,6 @@ test.skipIf(!tmuxAvailable())("typing over the open /effort menu filters its lev
   await session.waitForText("Reasoning effort set to xhigh for acme/thinker", 5_000);
   expect(savedEffort(current)).toBe("xhigh");
 
-  // A query with no match lists no level, and Enter neither applies one nor
-  // sends the query as a prompt: Backspace still edits the menu's query, and
-  // an empty query lists every level again with the one in use highlighted.
   await session.sendText("/effort");
   await waitForEffortMenu(current, "xhigh    current");
   await session.sendLiteral("zz");
@@ -440,7 +391,6 @@ test.skipIf(!tmuxAvailable())("Ctrl+P over the open /effort menu closes it with 
   await session.waitForPane((pane) => pane.includes("Models 1"), 5_000);
   await session.sendKeys("Enter");
   await session.waitForText(`* Switched to ${PLAIN_MODEL}`, 5_000);
-  // The effort query is not given back as a draft when the /model menu closes.
   await session.waitForPane((pane) => /^┃ *$/m.test(pane) && !pane.includes("Models "), 5_000);
   expect(savedEffort(current)).toBeUndefined();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
@@ -455,8 +405,6 @@ test.skipIf(!tmuxAvailable())("a typed $ over the open /effort menu is part of i
   await waitForEffortMenu(current);
   await session.sendLiteral("$");
   await session.waitForPane((pane) => pane.includes("Effort 0") && pane.includes("No levels found.") && /^┃ \$$/m.test(pane), 5_000);
-  // Enter applies nothing for a query with no match, even the level that
-  // was highlighted before the $.
   await session.sendKeys("Enter");
   await session.sendKeys("BSpace");
   await session.sendLiteral("x");
@@ -485,7 +433,6 @@ test.skipIf(!tmuxAvailable())("Tab over the open /effort menu leaves its query a
   await session.waitForPane((pane) => !pane.includes("Effort 5"), 5_000);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
-  // No frame showed a completion that Tab wrote into the query.
   const rows = [...replayGrids(FX_BIN, current.tape, join(current.root, "tab.frames")).values()]
     .flatMap((grid) => grid.map((row) => row.trimEnd()));
   expect(rows).not.toContain("┃ /effort high");
@@ -502,7 +449,6 @@ test.skipIf(!tmuxAvailable())("the /effort menu sets an image draft aside while 
   await session.sendLiteral("/effort");
   await session.sendKeys("Enter");
   await waitForEffortMenu(current);
-  // The query starts empty: the image waits outside the composer.
   await session.sendLiteral("h");
   await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
@@ -521,8 +467,6 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
     respond: (body) => {
       if (!body.includes("first question")) return fakeGatewayFinalText("ANSWER");
       attempts += 1;
-      // A dropped stream, which fx resends, then a reply no retry can fix,
-      // so the turn stops and gives the prompt back.
       if (attempts === 1) return held.then(() => new Response("", { headers: { "content-type": "text/event-stream" } }));
       return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
     },
@@ -575,8 +519,6 @@ test.skipIf(!tmuxAvailable())("switching models from the out-of-credits card clo
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
   await quit(current);
-  // The card gives the prompt back before it opens the picker, and that
-  // closes the menu first.
   expect(readFileSync(current.trace, "utf8")).toContain("effort menu closed and its query cleared reason=failed_prompt_restored query_bytes=1");
 }, TIMEOUT);
 
@@ -586,9 +528,6 @@ async function bracketPaste(session: TmuxSession, text: string): Promise<void> {
   await session.sendHexBytes([...Buffer.from(`\x1b[200~${text}\x1b[201~`)].map((byte) => byte.toString(16).padStart(2, "0")));
 }
 
-/// The images the last user message in a request body carries. The test
-/// model has no vision, so fx lists each pending image by name in an
-/// `<available_images>` block instead of sending its bytes.
 function userImages(body: string): number {
   const prompt = (JSON.parse(body) as { prompt: { role: string; content: { type: string; text?: string }[] | string }[] }).prompt;
   const content = prompt.findLast((entry) => entry.role === "user")?.content;
@@ -605,7 +544,6 @@ test.skipIf(!tmuxAvailable())("Ctrl+U, Ctrl+C, and Ctrl+D over the open /effort 
   await bracketPaste(session, image);
   await session.waitForPane((pane) => /^┃ \[Image 1\]/m.test(pane), 5_000);
 
-  // Ctrl+U clears only the query; the menu stays.
   await session.sendLiteral("/effort");
   await session.sendKeys("Enter");
   await waitForEffortMenu(current);
@@ -613,12 +551,10 @@ test.skipIf(!tmuxAvailable())("Ctrl+U, Ctrl+C, and Ctrl+D over the open /effort 
   await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
   await session.sendKeys("C-u");
   await session.waitForPane((pane) => pane.includes("Effort 5") && /^┃ *$/m.test(pane), 5_000);
-  // Ctrl+C closes the menu and gives the draft back.
   await session.sendLiteral("h");
   await session.waitForPane((pane) => pane.includes("Effort 2"), 5_000);
   await session.sendKeys("C-c");
   await session.waitForPane((pane) => !pane.includes("Effort ") && /^┃ \[Image 1\]/m.test(pane), 5_000);
-  // Ctrl+D on an empty query closes the menu too, and fx keeps running.
   await session.sendLiteral("/effort");
   await session.sendKeys("Enter");
   await waitForEffortMenu(current);
@@ -650,7 +586,6 @@ test.skipIf(!tmuxAvailable())("an image path pasted over the open /effort menu s
   await session.waitForPane((pane) => pane.includes("Effort 0") && pane.includes("secret.png") && !pane.includes("[Image 1]"), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Effort ") && /^┃ *$/m.test(pane), 5_000);
-  // Enter on the empty composer starts nothing; the next prompt carries no image.
   await session.sendKeys("Enter");
   await session.sendText("hello");
   await session.waitForText("ANSWER", 10_000);
@@ -669,7 +604,6 @@ test.skipIf(!tmuxAvailable())("Ctrl+Y over the open /effort menu yanks no killed
   writeFileSync(image, Buffer.from(ONE_PIXEL_PNG, "base64"));
   await bracketPaste(session, image);
   await session.waitForPane((pane) => /^┃ \[Image 1\]/m.test(pane), 5_000);
-  // Ctrl+U kills the image token, and its image, into the kill ring.
   await session.sendKeys("C-u");
   await session.waitForPane((pane) => /^┃ *$/m.test(pane), 5_000);
   await session.sendText("/effort");
@@ -679,7 +613,6 @@ test.skipIf(!tmuxAvailable())("Ctrl+Y over the open /effort menu yanks no killed
   await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Effort ") && /^┃ *$/m.test(pane), 5_000);
-  // Enter on the empty composer starts nothing; the next prompt carries no image.
   await session.sendKeys("Enter");
   await session.sendText("hello");
   await session.waitForText("ANSWER", 10_000);
@@ -784,7 +717,6 @@ test.skipIf(!tmuxAvailable())("a level chosen during a turn applies to the next 
   const second = gateway.requests.findIndex((request) => request.body.includes("second question"));
   expect(bodies[first]).not.toHaveProperty("reasoning");
   expect(bodies[second]?.reasoning).toBe("xhigh");
-  // The menu opened over the running turn, above its activity row.
   const views = menuViews(current, "turn");
   expect(views[0]?.grid.some((row) => row.includes("Thinking"))).toBe(true);
 }, TIMEOUT);
@@ -801,18 +733,15 @@ test.skipIf(!tmuxAvailable())("a short terminal shows one level at a time, ↓ s
   await quit(current);
 
   const views = menuViews(current, "short");
-  // One level shows under the title, and each ↓ shows the next one.
   const shown = views.map((view) => view.menu.levels);
   expect(shown.every((levels) => levels.length === 1)).toBe(true);
   expect([...new Set(shown.map((levels) => levels[0]))]).toEqual(LEVELS);
-  // The menu leaves the end of the transcript in view rather than cover it.
   for (const view of views) expect(view.grid.map((row) => row.trimEnd())).toContain(kept);
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("Tab opens /effort's running column, as Tab opens /model's: ↑↓ previews a level, Tab completes it, and Enter applies it", async () => {
   const current = await launch();
   const { session } = current;
-  // Tab on a partial command completes it and opens the column.
   await session.sendLiteral("/eff");
   await session.sendKeys("Tab");
   await session.waitForText("xhigh", 5_000);
@@ -823,8 +752,6 @@ test.skipIf(!tmuxAvailable())("Tab opens /effort's running column, as Tab opens 
   await session.waitForText("Reasoning effort set to medium for acme/thinker", 5_000);
   expect(savedEffort(current)).toBe("medium");
 
-  // Tab on the whole command opens it on the level in use; typing filters
-  // it, Tab writes the highlighted level out, and Enter applies it.
   await session.sendLiteral("/effort");
   await session.sendKeys("Tab");
   await session.waitForText("xhigh", 5_000);
@@ -836,12 +763,10 @@ test.skipIf(!tmuxAvailable())("Tab opens /effort's running column, as Tab opens 
   await session.waitForText("Reasoning effort set to xhigh for acme/thinker", 5_000);
   expect(savedEffort(current)).toBe("xhigh");
 
-  // A level with no match runs as the command, which names the levels.
   await session.sendText("/effort tur");
   await session.waitForText("tur is not available for acme/thinker; levels: default, low, medium,", 5_000);
   expect(savedEffort(current)).toBe("xhigh");
 
-  // /model keeps its own effort column after the model.
   await session.sendLiteral("/model");
   await session.sendKeys("Tab");
   await session.waitForText("acme/plain", 5_000);
@@ -854,12 +779,10 @@ test.skipIf(!tmuxAvailable())("Tab opens /effort's running column, as Tab opens 
 
   const views = columnViews(current, "column");
   expect(views[0]).toMatchObject({ composer: "┃ /effort", levels: LEVELS });
-  // ↓ moved the preview in the status line with the highlight.
   expect(views.some((view) => view.status === "auto · thinker · medium" && view.levels.length === LEVELS.length)).toBe(true);
   expect(views.some((view) => view.composer === "┃ /effort x" && view.levels.join() === "xhigh")).toBe(true);
   expect(views.some((view) => view.composer === "┃ /effort xhigh" && view.levels.join() === "xhigh")).toBe(true);
   expect(highlightsAfter(current, ARROW).slice(0, 2)).toEqual(["low", "medium"]);
-  // Tab on `/eff` starts at the first level; Tab on `/effort` at the one in use.
   const [partial, whole] = highlightsAfter(current, TAB);
   expect(partial).toBe("default");
   expect(whole).toBe("medium");
@@ -883,8 +806,6 @@ test.skipIf(!tmuxAvailable())("a model without levels opens no /effort column, a
 test.skipIf(!tmuxAvailable())("Ctrl+T steps from default through the model's levels and back to default, and the next request carries the one in use", async () => {
   const current = await launch();
   const { session, gateway } = current;
-  // Over the open /effort menu, Ctrl+T closes it and steps from the level in
-  // use, here from default to the lowest, whatever the menu highlights.
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await press(session, "Up");
@@ -892,8 +813,6 @@ test.skipIf(!tmuxAvailable())("Ctrl+T steps from default through the model's lev
   await session.waitForPane((pane) => !pane.includes("Effort 5") && pane.includes("auto · thinker · low"), 5_000);
   expect(savedEffort(current)).toBe("low");
 
-  // The status line names each level, and the draft stays as typed. After
-  // the highest level comes default, which the status line leaves out.
   await session.sendLiteral("keep this draft");
   for (const level of ["medium", "high", "xhigh", "default", "low", "medium"]) {
     await session.sendKeys("C-t");
@@ -907,7 +826,6 @@ test.skipIf(!tmuxAvailable())("Ctrl+T steps from default through the model's lev
   }
   const pane = await session.capturePane();
   expect(pane).toMatch(/^┃ keep this draft$/m);
-  // The shortcut writes nothing to the transcript.
   expect(pane).not.toContain("Reasoning effort");
 
   await session.sendKeys("Enter");
@@ -920,7 +838,6 @@ test.skipIf(!tmuxAvailable())("Ctrl+T steps from default through the model's lev
     .filter((request) => request.body.includes("keep this draft"))
     .map((request) => JSON.parse(request.body) as { reasoning?: string })[0];
   expect(sent?.reasoning).toBe("medium");
-  // Only the /effort command opened the menu, before any level was chosen.
   const views = menuViews(current, "cycle");
   expect(views.length).toBeGreaterThan(0);
   expect(views.every((view) => view.menu.current === "default")).toBe(true);
@@ -940,8 +857,6 @@ test.skipIf(!tmuxAvailable())("Ctrl+T on a model without levels says why and sav
   expect(menuViews(current, "plain-cycle")).toEqual([]);
 }, TIMEOUT);
 
-/// A shell on a custom model connection (`fixtures/chat-completions.ts`)
-/// whose model declares `levels`, recording every byte to a tape.
 async function launchCustom(levels: Record<string, Record<string, unknown>>, settings: Record<string, unknown> = {}) {
   const f = configuredProvider();
   Object.assign((f.settings.providers.local.model_metadata as any)["local-model"], { reasoning_efforts: levels });
@@ -976,7 +891,6 @@ test.skipIf(!tmuxAvailable())("on a custom connection, /effort lists the levels 
   try {
     await session.sendText("/effort");
     await waitForEffortMenu(current, "Effort 3");
-    // default, high, low: Down twice reaches low.
     await press(session, "Down");
     await press(session, "Down");
     await session.sendKeys("Enter");
@@ -1019,10 +933,6 @@ test.skipIf(!tmuxAvailable())("on a custom connection, an effort the model does 
     f.close();
   }
 }, TIMEOUT);
-
-// Other menus hold the composer as their query too: Help, Settings, the
-// session list, the MCP list, the command skills menu, and the model picker.
-// Under each, the composer text is only that query.
 
 test.skipIf(!tmuxAvailable())("in the /help menu, a pasted image path stays query text and the next prompt carries no image", async () => {
   const current = await launch();
@@ -1077,7 +987,6 @@ test.skipIf(!tmuxAvailable())("in the /help menu, a pasted $skill opens no skill
   await bracketPaste(session, "$demo");
   await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ \$demo$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
-  // No skill list waits under the menu to show once it closes.
   await session.waitForPane((pane) => !pane.includes("Commands ") && !pane.includes("Skills ") && /^┃ *$/m.test(pane), 5_000);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
@@ -1091,7 +1000,6 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
     respond: (body) => {
       if (!body.includes("first question")) return fakeGatewayFinalText("ANSWER");
       attempts += 1;
-      // A dropped stream, which fx resends, then a reply no retry can fix.
       if (attempts === 1) return held.then(() => new Response("", { headers: { "content-type": "text/event-stream" } }));
       return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
     },
@@ -1121,7 +1029,6 @@ test.skipIf(!tmuxAvailable())("B1881 E1: a failed prompt that fx gives back clos
     respond: (body) => {
       if (!body.includes("first question")) return fakeGatewayFinalText("ANSWER");
       attempts += 1;
-      // A dropped stream, which fx resends, then a reply no retry can fix.
       if (attempts === 1) return held.then(() => new Response("", { headers: { "content-type": "text/event-stream" } }));
       return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
     },
@@ -1150,7 +1057,6 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
     respond: (body) => {
       if (!body.includes("first question")) return fakeGatewayFinalText("ANSWER");
       attempts += 1;
-      // A dropped stream, which fx resends, then a reply no retry can fix.
       if (attempts === 1) return held.then(() => new Response("", { headers: { "content-type": "text/event-stream" } }));
       return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
     },
@@ -1179,7 +1085,6 @@ test.skipIf(!tmuxAvailable())("in the agent list, Space after a model name switc
   await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL}`), 5_000);
   await session.sendLiteral(" x");
   await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL} x`) && pane.includes("Agents "), 5_000);
-  // The first Esc clears the search, the second closes the list.
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
@@ -1221,7 +1126,6 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
     respond: (body) => {
       if (!body.includes("first question")) return fakeGatewayFinalText("ANSWER");
       attempts += 1;
-      // A dropped stream, which fx resends, then a reply no retry can fix.
       if (attempts === 1) return held.then(() => new Response("", { headers: { "content-type": "text/event-stream" } }));
       return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
     },
@@ -1246,9 +1150,6 @@ function outOfCredits(): Response {
   }), { status: 402, headers: { "content-type": "application/json" } });
 }
 
-/// Sends `prompt`, types `draft` while its turn runs, then lets the turn run
-/// out of credits once `release` is called and picks the card's "Switch to
-/// another model", which lends the composer to the model picker.
 async function openCardModelPicker(session: TmuxSession, prompt: string, draft: string, release: () => void): Promise<void> {
   await session.sendText(prompt);
   await session.waitForText("Thinking", 10_000);
@@ -1275,7 +1176,6 @@ test.skipIf(!tmuxAvailable())("Ctrl+X over a card's model picker gives the draft
   const { session } = current;
   await openCardModelPicker(session, "quota question", "KEEP MY DRAFT", release);
   await session.sendKeys("C-x");
-  // The list's search box starts empty and lists both instances.
   await session.waitForPane((pane) => pane.includes("Agents 2") && /^┃ *$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ KEEP MY DRAFT$/m.test(pane), 5_000);
@@ -1290,8 +1190,6 @@ test.skipIf(!tmuxAvailable())("Enter on a pasted /model <id> <effort> in a card'
     respond: (body) => {
       if (!body.includes("quota question")) return fakeGatewayFinalText("ANSWER");
       attempts += 1;
-      // The first attempt runs out of credits; the one the switch resends
-      // is answered.
       return attempts === 1 ? held.then(outOfCredits) : fakeGatewayFinalText("ANSWER");
     },
   });
@@ -1304,9 +1202,6 @@ test.skipIf(!tmuxAvailable())("Enter on a pasted /model <id> <effort> in a card'
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
 }, TIMEOUT);
 
-/// The menus whose query box is the composer, each with the command that
-/// opens it and what shows while it is open. `/effort` and `/usage` have
-/// their own tests.
 const COMPOSER_MENUS: { menu: string; open: string; shown: (pane: string) => boolean }[] = [
   { menu: "help", open: "/help", shown: (pane) => pane.includes("Commands ") },
   { menu: "settings", open: "/settings", shown: (pane) => pane.includes("←→ change") },
@@ -1316,8 +1211,6 @@ const COMPOSER_MENUS: { menu: string; open: string; shown: (pane: string) => boo
   { menu: "mcp", open: "/mcp", shown: (pane) => pane.includes("MCP servers") },
 ];
 
-/// A demo skill for `/skills`, and a project MCP server for `/mcp` that
-/// waits for approval, so it never starts.
 function prepareComposerMenus(workspace: string): void {
   const dir = join(workspace, ".agents", "skills", "demo");
   mkdirSync(dir, { recursive: true });
@@ -1328,7 +1221,6 @@ function prepareComposerMenus(workspace: string): void {
 test.skipIf(!tmuxAvailable())("Ctrl+C closes each menu that borrows the composer and clears its query, and a later Ctrl+C still arms the exit", async () => {
   const current = await launch({ prepare: prepareComposerMenus });
   const { session } = current;
-  // A saved turn gives /resume a session to list.
   await session.sendText("hello");
   await session.waitForText("ANSWER", 10_000);
   await session.waitForComposer(10_000);
@@ -1346,8 +1238,6 @@ test.skipIf(!tmuxAvailable())("Ctrl+C closes each menu that borrows the composer
     expect(await session.capturePane()).not.toContain("press ctrl+c again to exit");
     expect(session.isAlive()).toBe(true);
   }
-  // With no menu open, Ctrl+C arms the exit as before, and Ctrl+D on the
-  // empty composer exits.
   await session.sendKeys("C-c");
   await session.waitForText("press ctrl+c again to exit", 5_000);
   await session.sendKeys("C-d");

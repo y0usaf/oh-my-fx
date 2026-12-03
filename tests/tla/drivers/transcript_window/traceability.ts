@@ -1,16 +1,3 @@
-// Traceability: design/DESIGN.md's laws, the checks that enforce them, and
-// the files those checks live in must agree.
-//
-//   - every law in the Laws table has an Enforcement row, and the reverse;
-//   - every enforcement entry resolves: `inv:` is an invariant the spec
-//     defines and an MC config lists, `prop:` a property one lists, `trace:` a
-//     name TraceTranscriptWindow.cfg checks, `test:` an inline test in the
-//     core, `check:` a stage verify.ts runs;
-//   - every invariant and property a config lists belongs to a law (TypeOK,
-//     StartsAtInit, and ConformsToSpec are the harness's own);
-//   - every name GOAL.md's checks cite exists in the spec;
-//   - every model-checkable law has a planted bug in mutations.json, so each
-//     one is shown to fail when broken.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CORE_SOURCE, MODEL_DIR, configNames, specFiles } from "./lib.ts";

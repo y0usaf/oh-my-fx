@@ -1,18 +1,3 @@
-//! Reads a clipboard image off the input loop, for `/paste` and Ctrl+V.
-//!
-//! osascript can take seconds to export a large image, so `start` returns at
-//! once and an `std.Io` task runs the export. The export stops at `timeout`,
-//! or when shutdown sets the cancel flag, which kills osascript within one
-//! poll (`image_attachments.loadClipboardImageAttachment`). The loop takes
-//! the finished read in its fact collection with `take` and attaches the
-//! image to the agent that asked (`image_commands.zig`). A read that finds
-//! no image ends as its `NoImage` says: `/paste` shows a notice, and Ctrl+V
-//! pastes the clipboard text instead. One read runs at a time: `start`
-//! refuses a second until the first is taken.
-//!
-//! `tests/tla/clipboard_read/ClipboardRead.tla` models the read, and
-//! `tests/tla/drivers/clipboard_read/driver.ts` checks the built fx against it.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -23,15 +8,12 @@ const Allocator = std.mem.Allocator;
 const CaptureBudget = image_attachments.CaptureBudget;
 const ClipboardImageAttachment = image_attachments.ClipboardImageAttachment;
 
-/// How long osascript may run before the read stops it.
 pub const default_timeout: std.Io.Clock.Duration = .{ .clock = .awake, .raw = .fromSeconds(5) };
 
-/// How a read ended.
 pub const Outcome = union(enum) {
     image: ClipboardImageAttachment,
     no_image,
     timed_out,
-    /// Any other failure, `error.Cancelled` at shutdown included.
     failed: anyerror,
 
     pub fn deinit(self: *Outcome, alloc: Allocator) void {
@@ -52,30 +34,20 @@ pub const Outcome = union(enum) {
     }
 };
 
-/// What the loop does when a read finds no image: `/paste` and an empty
-/// paste show a notice, and Ctrl+V pastes the clipboard text.
 pub const NoImage = enum { notice, paste_text };
 
-/// A read the loop took. `requester` is the agent that asked, compared by
-/// address only and never read, or null once that agent has closed
-/// (`Runtime.forget`). `on_no_image` is what the read was started with. The
-/// caller owns `outcome`.
 pub const Finished = struct {
     requester: ?*const anyopaque,
     on_no_image: NoImage,
     outcome: Outcome,
 };
 
-/// Exports the clipboard image within a budget. `supported` is false where
-/// fx cannot read clipboard images, which makes `start` a silent no-op.
 pub const Loader = struct {
     ctx: ?*anyopaque = null,
     load: *const fn (?*anyopaque, Allocator, CaptureBudget) anyerror!ClipboardImageAttachment,
     supported: bool = true,
 };
 
-/// osascript on macOS. Over SSH the caller asks the terminal for the image
-/// instead and never starts this read (`image_commands.ctrlVAsksTerminalForImage`).
 pub const system_loader: Loader = .{
     .load = loadSystemClipboard,
     .supported = builtin.target.os.tag == .macos,
@@ -89,8 +61,6 @@ pub const Start = enum { started, busy, unsupported };
 
 const Phase = enum { idle, reading, done };
 
-/// One per app, on the loop thread. The read's task writes only `phase`
-/// and `outcome`, under `mutex`, and reads `cancel`.
 pub const Runtime = struct {
     loader: Loader = system_loader,
     timeout: std.Io.Clock.Duration = default_timeout,
@@ -98,17 +68,11 @@ pub const Runtime = struct {
     phase: Phase = .idle,
     outcome: ?Outcome = null,
     cancel: std.atomic.Value(bool) = .init(false),
-    /// The running read's task, which `take` and `deinit` await. Loop
-    /// thread only.
     task: ?std.Io.Future(void) = null,
     requester: ?*const anyopaque = null,
-    /// Loop thread only.
     on_no_image: NoImage = .notice,
-    /// Tests only: the next task fails to start with this error.
     test_spawn_error: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
 
-    /// Starts a read for `requester` and returns at once. `.busy` while a
-    /// read is running or waiting to be taken.
     pub fn start(self: *Runtime, alloc: Allocator, requester: *const anyopaque, on_no_image: NoImage) !Start {
         if (comptime builtin.single_threaded) return .unsupported;
         if (!self.loader.supported) return .unsupported;
@@ -117,8 +81,6 @@ pub const Runtime = struct {
         });
     }
 
-    /// `start` with the budget's deadline and test hook given; the runtime
-    /// adds its cancel flag.
     fn startWithin(self: *Runtime, alloc: Allocator, requester: *const anyopaque, on_no_image: NoImage, budget: CaptureBudget) !Start {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -145,8 +107,6 @@ pub const Runtime = struct {
         return .started;
     }
 
-    /// The export blocks on osascript, so it must run beside the loop, never
-    /// inline: `concurrent`, not `async`.
     fn startTask(self: *Runtime, alloc: Allocator, budget: CaptureBudget) !std.Io.Future(void) {
         if (comptime builtin.is_test) {
             if (self.test_spawn_error) |err| return err;
@@ -163,7 +123,6 @@ pub const Runtime = struct {
         self.phase = .done;
     }
 
-    /// The finished read, once; null while one runs or none was started.
     pub fn take(self: *Runtime) ?Finished {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -175,7 +134,6 @@ pub const Runtime = struct {
         self.outcome = null;
         self.phase = .idle;
         self.mutex.unlock(io);
-        // The task stored its outcome last, so it is returning.
         if (self.task) |*task| task.await(io);
         self.task = null;
         const requester = self.requester;
@@ -190,18 +148,12 @@ pub const Runtime = struct {
         return .{ .requester = requester, .on_no_image = on_no_image, .outcome = outcome };
     }
 
-    /// `agent` is closing: a read it started finishes without it, so a new
-    /// agent at the same address never takes its image.
     pub fn forget(self: *Runtime, agent: *const anyopaque) void {
         if (self.requester != agent) return;
         self.requester = null;
         debug_trace.logf("images", "event=clipboard_read_requester_closed", .{});
     }
 
-    /// Stops a read in flight and awaits its task, which kills osascript at
-    /// its next poll, so shutdown never waits out the deadline
-    /// (`ClipboardRead.tla` ShutdownNeverWaitsForDeadline). A finished read
-    /// nobody took is freed and logged as dropped.
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         self.cancel.store(true, .seq_cst);
         if (self.task) |*task| task.await(io_mod.getIo());
@@ -218,16 +170,11 @@ pub const Runtime = struct {
     }
 };
 
-// Tests. The loaders below stand in for osascript: no test reads the real
-// clipboard.
-
-/// Blocks until released or cancelled, then ends as `verdict` says.
 const ScriptedLoader = struct {
     entered: std.atomic.Value(u32) = .init(0),
     release: std.atomic.Value(bool) = .init(false),
     cancelled: std.atomic.Value(u32) = .init(0),
     verdict: std.atomic.Value(u8) = .init(@backingInt(Verdict.no_image)),
-    /// Bounds a test that forgets to release the loader.
     max_wait_ms: u32 = 10_000,
 
     const Verdict = enum(u8) { no_image, timed_out, failed };
@@ -289,7 +236,6 @@ test "a clipboard read returns at once while the export blocks, refuses a second
 
     try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
     try waitEntered(&scripted);
-    // The export is still blocked: nothing to take, and a second paste is refused.
     try std.testing.expect(runtime.take() == null);
     try std.testing.expectEqual(Start.busy, try runtime.start(std.testing.allocator, &agent_b, .notice));
     try std.testing.expectEqual(@as(u32, 1), scripted.entered.load(.seq_cst));
@@ -303,7 +249,6 @@ test "a clipboard read returns at once while the export blocks, refuses a second
     try std.testing.expect(runtime.take() == null);
     try std.testing.expect(runtime.task == null);
 
-    // Taken, so the next paste reads again, here for Ctrl+V.
     try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_b, .paste_text));
     scripted.finish(.timed_out);
     var second = try waitTake(&runtime);
@@ -312,7 +257,6 @@ test "a clipboard read returns at once while the export blocks, refuses a second
     try std.testing.expectEqual(@as(?*const anyopaque, &agent_b), second.requester);
     try std.testing.expectEqual(NoImage.paste_text, second.on_no_image);
 
-    // A refused start does not change what the running read was started for.
     try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .paste_text));
     try std.testing.expectEqual(Start.busy, try runtime.start(std.testing.allocator, &agent_b, .notice));
     scripted.finish(.no_image);
@@ -362,7 +306,6 @@ test "a finished clipboard image nobody took is freed at shutdown" {
     const dir = try std.testing.allocator.dupe(u8, runtime.outcome.?.image.source_dir);
     defer std.testing.allocator.free(dir);
 
-    // The testing allocator reports a leak if deinit drops the image.
     runtime.deinit(std.testing.allocator);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, dir, .{}));
 }
@@ -409,8 +352,6 @@ test "a clipboard read is silent where clipboard images are unsupported" {
     try std.testing.expect(runtime.take() == null);
 }
 
-/// A clock the test moves: each budget check is one tick, and the deadline
-/// passes at `deadline_tick`.
 const TickClock = struct {
     ticks: std.atomic.Value(u32) = .init(0),
     deadline_tick: u32,
@@ -427,15 +368,12 @@ test "a clipboard read times out at its deadline and not before" {
     var runtime: Runtime = .{ .loader = scripted.loader() };
     defer runtime.deinit(std.testing.allocator);
 
-    // A deadline the real clock has reached times out at the first check.
     const passed = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
     try std.testing.expectEqual(Start.started, try runtime.startWithin(std.testing.allocator, &agent_a, .notice, .{ .deadline = passed }));
     var first = try waitTake(&runtime);
     defer first.outcome.deinit(std.testing.allocator);
     try std.testing.expect(first.outcome == .timed_out);
 
-    // On the test's clock every check before the deadline tick keeps the
-    // read waiting, and the check at the deadline tick stops it.
     var clock: TickClock = .{ .deadline_tick = 50 };
     try std.testing.expectEqual(Start.started, try runtime.startWithin(std.testing.allocator, &agent_a, .notice, .{
         .test_hook = .{ .ctx = &clock, .check = TickClock.check },
@@ -461,9 +399,6 @@ test "1000 clipboard reads in a row are each started, finished, and taken once" 
     try std.testing.expectEqual(@as(u32, 1000), scripted.entered.load(.seq_cst));
 }
 
-/// Plays one sequence of loop steps against a runtime and checks its rules
-/// after each: one read at a time, each read taken once with its own
-/// outcome, requester, and no-image mode, and nothing left once shut down.
 fn playSequence(next: anytype) !void {
     var scripted: ScriptedLoader = .{};
     var runtime: Runtime = .{ .loader = scripted.loader() };
@@ -557,7 +492,6 @@ const RandomSteps = struct {
 
 test "clipboard reads keep one read at a time on fuzzed step sequences" {
     try std.testing.fuzz({}, fuzzClipboardRead, .{
-        // Each byte is one step, read with the flag or verdict it needs.
         .corpus = &(.{ "", "\x00\x01\x01\x00\x02", "\x00\x00\x03\x00\x01\x02\x02", "\x00\x01\x05\x04\x00\x02" } ++
             @import("fuzz_corpus").clipboard_read.*),
     });
@@ -575,8 +509,6 @@ test "clipboard reads keep one read at a time on seeded random step sequences" {
     }
 }
 
-/// Finishes after a random short delay, so the task stores its outcome at
-/// different moments relative to the loop's take and shutdown.
 const JitterLoader = struct {
     prng: std.Random.DefaultPrng,
     mutex: std.Io.Mutex = .init,
@@ -608,8 +540,6 @@ test "clipboard reads survive the worker finishing at any moment around take and
                 try std.testing.expect(runtime.take() == null);
             }
         }
-        // Whatever the task has done by now, shutdown awaits it and frees
-        // anything left exactly once.
         runtime.deinit(std.testing.allocator);
         try std.testing.expect(runtime.task == null);
         try std.testing.expect(runtime.outcome == null);

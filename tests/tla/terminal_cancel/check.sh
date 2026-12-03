@@ -1,10 +1,4 @@
 #!/bin/sh
-# Model-check TerminalCancel: the terminal client's cancel path for the code
-# before the one-hold change (current), the code now (design_a), and the
-# planted mutant that splits design_a's hold again (mutant_a). Each expected
-# violation prints its last steps. The simulate configs run random behaviors
-# of design_a in ideal and nonideal conditions; SIM_RUNS sets how many
-# (default 20000).
 set -eu
 
 cd "$(dirname "$0")"
@@ -22,8 +16,6 @@ TerminalCancel simulate-ideal simulate $sim
 TerminalCancel simulate-nonideal simulate $sim
 EOF
 
-# Print the last steps of one TLC error trace: the step label and the
-# variables that matter for the cancel path.
 show_trace() {
     echo "trace of $1 (last steps):"
     grep -E "is violated|Temporal properties were violated" "$tlc_work/$1.log" || true

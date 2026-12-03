@@ -52,9 +52,7 @@ function fixture(label: string) {
     assert(!/panic|aborted/i.test(outcome.stderr), outcome.stderr);
     return { outcome, json: JSON.parse(outcome.stdout) };
   };
-  // While fx may still run, or after a kill, a half-written last line is left out.
   const lines = (id: string): any[] => parseCompleteJsonlLines(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
-  // After `ask`, which checks that fx exited 0 on its own: a torn last line is a bug.
   const endedLines = (id: string): any[] => parseEndedJsonlLines(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
   const evidence = (ids: string[], models: Model[]): RuntimeEvidence => ({
     version: 1, sessionsRoot, sessionIds: ids, wiringTrace: trace,
@@ -171,8 +169,6 @@ test("TLC accepts actual parent/child work and retains every expected child log"
   for (let iteration = 0; iteration < repetitions; iteration++) {
     const run = fixture("child-work");
     const gateway = startDynamicFakeGateway((body: string) => {
-      // The child's own turn, the parent's turn its report starts, the
-      // parent after the child's receipt, and the parent's first turn.
       if (body.includes("Report the child marker.") && !body.includes('"toolCallId":"tlc-delegate"')) return fakeGatewayFinalText("TLC_CHILD_ANSWER");
       if (body.includes("TLC_CHILD_ANSWER")) return fakeGatewayFinalText("TLC_PARENT_DONE");
       if (body.includes('"toolCallId":"tlc-delegate"')) return fakeGatewayFinalText("TLC_PARENT_WAITING");
@@ -180,7 +176,6 @@ test("TLC accepts actual parent/child work and retains every expected child log"
     }, { classifierDecision: "clear" });
     try {
       const result = await run.ask(gateway, ["Delegate the TLC marker report."]);
-      // The child's report starts the parent's last turn.
       expect(result.json.final_output).toBe("TLC_PARENT_DONE");
       const parent = result.json.session_id;
       const childEvents = run.endedLines(parent).filter(line => line.kind === "child_spawned" || line.kind === "child_finished");

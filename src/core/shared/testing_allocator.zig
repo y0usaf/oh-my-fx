@@ -1,18 +1,5 @@
-//! Allocators for tests: one with a repeatable allocation sequence, one
-//! that counts what code holds, and one that checks what code wipes before
-//! it gives a block back.
-
 const std = @import("std");
 
-/// `std.testing.allocator` without in-place resizing.
-///
-/// `std.heap.SafeAllocator` never reuses memory, so whether a small allocation
-/// grows in place depends on how full its bucket is, which differs between
-/// otherwise identical runs. Refusing every resize makes each growth allocate,
-/// copy, and free, so the allocation sequence depends only on the code under
-/// test. Use it as the backing allocator for
-/// `std.testing.checkAllAllocationFailures` and for allocation-count
-/// comparisons.
 pub const no_resize: std.mem.Allocator = .{
     .ptr = undefined,
     .vtable = &.{
@@ -31,17 +18,10 @@ fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usi
     std.testing.allocator.rawFree(memory, alignment, ret_addr);
 }
 
-/// Fails exactly one allocation, the `fail_index`th one, and forwards the rest
-/// to `child`. `std.testing.FailingAllocator` fails every allocation from its
-/// fail index on, so an out-of-memory error that code swallows is masked by the
-/// next allocation, which also fails. Here a swallowed error shows as a success
-/// after `induced` is set, so a sweep over every index can catch it.
 pub const OneShotFailure = struct {
     child: std.mem.Allocator,
     fail_index: usize,
-    /// Allocations asked for so far.
     index: usize = 0,
-    /// Whether the allocation at `fail_index` was asked for and refused.
     induced: bool = false,
 
     pub fn allocator(self: *OneShotFailure) std.mem.Allocator {
@@ -81,8 +61,6 @@ test "OneShotFailure refuses its one allocation and forwards the rest" {
     a.free(third);
 }
 
-/// Counts the bytes `child` holds for its user, now and at most, for tests
-/// that bound what code keeps while it works and after.
 pub const LiveBytes = struct {
     child: std.mem.Allocator,
     live: usize = 0,
@@ -146,16 +124,9 @@ test "LiveBytes counts what its child holds now and at most" {
     try std.testing.expectEqual(@as(usize, 0), counted.live);
 }
 
-/// `std.testing.allocator` that looks at each block as it is given back and
-/// counts the ones that still hold `needle`, such as a token the code under
-/// test must wipe first. It never resizes a block in place, and `remap`
-/// moves the block the way libc's realloc can, giving back the old block as
-/// it is, so every growth gives back a block for it to look at.
 pub const ReleaseScan = struct {
     needle: []const u8,
-    /// Blocks given back.
     released: usize = 0,
-    /// Blocks given back that still held `needle`.
     holding: usize = 0,
 
     pub fn allocator(self: *ReleaseScan) std.mem.Allocator {
@@ -167,7 +138,6 @@ pub const ReleaseScan = struct {
         } };
     }
 
-    /// Fails unless blocks were given back and none of them held `needle`.
     pub fn expectWiped(self: *const ReleaseScan) !void {
         try std.testing.expect(self.released > 0);
         try std.testing.expectEqual(@as(usize, 0), self.holding);
@@ -212,9 +182,6 @@ test "ReleaseScan counts the blocks given back that still hold the needle" {
     try std.testing.expectEqual(@as(usize, 2), scan.holding);
 }
 
-/// A turn's arena for a tool call's test. Like the agent loop's, it frees
-/// nothing until `deinit`; it also counts the bytes it is asked for, so a test
-/// can check that a call left only its result there. Use it from one thread.
 pub const TurnArena = struct {
     arena: std.heap.ArenaAllocator,
     requested_bytes: usize = 0,
@@ -273,9 +240,6 @@ test "a turn arena counts what it is asked for and keeps it until deinit" {
     try std.testing.expectEqual(@as(usize, 128), turn.requested_bytes);
 }
 
-/// `std.testing.allocator` that counts the bytes it gives out, so a test can
-/// see that a call used it, as its `ctx.scratch_allocator`, and still frees
-/// everything. Use it from one thread.
 pub const Counting = struct {
     requested_bytes: usize = 0,
 

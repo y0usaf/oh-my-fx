@@ -197,7 +197,6 @@ test('status reports missing installation without contacting Slack', async () =>
   expect(f.calls).toHaveLength(0);
 });
 
-// Only the config endpoint answers: install reads it before it waits for the browser.
 function slackConfigOrigin(): string {
   const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
     if (new URL(request.url).pathname === '/api/slack/install/config') return Response.json({ client_id: '123.456', app_id: 'AFX', team_id: 'TVERCEL', scope: 'app_mentions:read', redirect_uri: 'https://fx.sh/api/slack/oauth/callback' });
@@ -207,7 +206,6 @@ function slackConfigOrigin(): string {
   return `http://127.0.0.1:${server.port}`;
 }
 
-// The two progress lines are written before the wait, so a quiet exit leaves only them on stderr.
 const progressLines = /^Authorize the workspace installation in your browser\. Keep fx running\.\nOpen on this computer: \S+\n$/;
 
 function slackHangupEnv(home: string, origin: string) {
@@ -233,8 +231,6 @@ for (const stdin of ['devnull', 'pipe'] as const) {
   }, 30_000);
 }
 
-// A stderr terminal that hung up before fx started leaves no terminal to write
-// its prompt to. stdout is a file, as a script that redirects --json runs it.
 for (const [label, argv] of [['text', ['slack', 'install']], ['--json', ['slack', 'install', '--json']]] as const) {
   test(`FXC-2595: fx slack install exits 129 when its stderr terminal hung up before it started, in ${label} mode`, async () => {
     const home = mkdtempSync(join(tmpdir(), 'fx-slack-closed-'));
@@ -254,7 +250,6 @@ test('FXC-2595: fx slack install --json with stdout in a file keeps waiting on a
   expect(existsSync(join(home, '.fx/slack/installation.json'))).toBe(false);
 }, 30_000);
 
-// A fake `open` and `xdg-open` on PATH, which log the URL they are given.
 function fakeOpener() {
   const root = mkdtempSync(join(tmpdir(), 'fx-slack-opener-'));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
@@ -283,8 +278,6 @@ test('FXC-2615: fx slack install exits 141 with empty stdout when its stderr is 
   const home = mkdtempSync(join(tmpdir(), 'fx-slack-reader-gone-'));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
   const stdoutPath = join(home, 'stdout.log');
-  // stderr is a pipe whose read end is closed before fx starts, so its first write fails with a broken pipe. stdout is a file.
-  // The runner prints fx's exit status as a shell does: 128 plus the signal when a signal ended it.
   const runner = [
     'import os, subprocess, sys',
     'r, w = os.pipe()',

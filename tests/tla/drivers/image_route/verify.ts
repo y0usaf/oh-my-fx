@@ -1,24 +1,3 @@
-// `bun run verify` from tests/tla/image_route/: the one gate for the image
-// route design. In order, and every step must pass:
-//
-//   1. the pinned TLC and the Java that runs it;
-//   2. TLC on ImageRoute.tla with MCImageRoute.cfg, which also writes the
-//      state graph;
-//   3. the harness, built from the real src/core/images/image_route.zig;
-//   4. spec to code: every graph edge replayed against the real core;
-//   5. code to spec: scripted and random traces with faults, checked by TLC;
-//   6. binary to spec: `fx ask` turns of the built binary, a matrix and
-//      random sessions, each checked by TLC against the model, and doctored
-//      observations the check must reject;
-//   7. every planted bug in the spec caught by its property;
-//   8. every planted bug in the code caught in both directions;
-//   9. traceability: DESIGN.md accounts for every question, rule, and law.
-//
-// Settings: FX_IMAGE_ROUTE_SEED (default 20261019), FX_IMAGE_ROUTE_TRACES
-// (random traces, default 300), FX_IMAGE_ROUTE_BINARY_SESSIONS (random
-// binary sessions, default 8), FX_BIN (the binary, default zig-out/bin/fx,
-// which `zig build` must have built from this checkout), FX_TLA_OUT (where
-// the report goes).
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { binary } from "../lib/context.ts";
@@ -84,7 +63,6 @@ try {
   }
   report.binaryToSpec = { ok: turns.ok, sessions: turns.sessions, turns: turns.turns, observationsPath: turns.observationsPath, mismatches: turns.mismatches, doctored: doctored.map((entry) => entry.name), rejected: doctoredRejected };
   const first = turns.mismatches[0];
-  // Each doctored copy needs a turn of its kind, so all four must exist.
   stage("binary to spec", turns.ok && doctored.length === 4 && doctoredRejected.length === doctored.length,
     turns.ok
       ? `${turns.turns} turns over ${turns.sessions} sessions of ${binary} as the model decides; rejects ${doctoredRejected.length} of ${doctored.length} doctored observations; ${elapsed(at)}`
@@ -107,8 +85,6 @@ try {
   const trace = checkTraceability();
   report.traceability = trace;
   for (const problem of trace.problems) console.log(`  ${problem}`);
-  // The check itself must reject a design that drops a rule, names a check
-  // that does not exist, or leaves a question unanswered.
   const design = readFileSync(join(MODEL_DIR, "design", "DESIGN.md"), "utf8");
   const broken = [
     ["a missing rule row", design.replace(/^\| R5 \|.*\n/m, "")],

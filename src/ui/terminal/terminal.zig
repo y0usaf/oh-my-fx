@@ -265,7 +265,6 @@ test "a descriptor that was closed is gone, without a crash" {
 }
 
 test "terminalInputGone is false for /dev/zero, a character device that is not a terminal" {
-    // macOS poll reports POLLNVAL for /dev/zero, so it reads as a hang-up there, as it did before #2605.
     if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
     const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{});
     defer zero_file.close(io_mod.getIo());
@@ -293,7 +292,6 @@ test "requireTerminals calls a hung-up pty on either side a hang-up, never not a
     const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.slave);
     try terminal_hangup.requireTerminals(pty.slave, pty.slave);
-    // While the master is open, a live terminal beside a non-terminal is never a hang-up.
     const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
     defer zero_file.close(io_mod.getIo());
     try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(null_file.handle, pty.slave));
@@ -301,15 +299,8 @@ test "requireTerminals calls a hung-up pty on either side a hang-up, never not a
     try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(zero_file.handle, pty.slave));
     try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(pty.slave, zero_file.handle));
     _ = std.c.close(pty.master);
-    // Linux no longer counts the slave as a terminal once the master closes;
-    // macOS still does. Either way a pair with the hung-up slave on one side
-    // must read as a hang-up, not as "not a terminal", which would let a
-    // command start work on a terminal that is gone, even when the other side
-    // is /dev/null.
     try std.testing.expectError(error.TerminalHungUp, terminal_hangup.requireTerminals(null_file.handle, pty.slave));
     try std.testing.expectError(error.TerminalHungUp, terminal_hangup.requireTerminals(pty.slave, null_file.handle));
-    // Both sides hung up: Linux sees no terminal and probes; macOS still sees
-    // two terminals, and the caller's own read or write then finds the hang-up.
     if (comptime builtin.target.os.tag == .linux) {
         try std.testing.expectError(error.TerminalHungUp, terminal_hangup.requireTerminals(pty.slave, pty.slave));
     } else {
@@ -443,7 +434,6 @@ test "isNullDevice matches /dev/null by device number, so no pty counts as /dev/
     defer null_file.close(io_mod.getIo());
     try std.testing.expect(terminal_hangup.isNullDevice(null_file.handle));
 
-    // Three ptys stay open, so one may share /dev/null's inode number on Linux: only the device number may tell them apart.
     const first = try test_pty.TestPty.open();
     defer {
         _ = std.c.close(first.master);

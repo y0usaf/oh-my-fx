@@ -59,8 +59,6 @@ pub fn isCanonicalRootUserContext(context: []const u8) bool {
     return true;
 }
 
-/// Returns the validated canonical root-request prefix without detached
-/// permission feedback. The returned slice borrows `context`.
 pub fn rootUserRequestContext(context: []const u8) ?[]const u8 {
     if (!isCanonicalRootUserContext(context)) return null;
     return context[0..canonicalFeedbackStart(context)];
@@ -80,22 +78,11 @@ fn canonicalCountLine(line: []const u8, label: []const u8) bool {
     return (std.fmt.parseInt(usize, value, 10) catch return false) > 0;
 }
 
-/// The message that opened a turn, with who wrote it. A caller names both:
-/// the author decides whether the text is a request of the user's.
 pub const Opener = struct {
     author: types.MessageAuthor,
     text: []const u8,
 };
 
-/// The trusted context of a root agent's turn, which auto mode's review reads
-/// as the user's intent: the user's requests in `history`, then `opener` as
-/// the current request when the user wrote it. A turn an agent's message
-/// opened, such as a subagent's report, trusts the user's last request, or
-/// none; its text never stands as the user's (R4.4). A null `opener` reads
-/// the history alone, as a check between turns does. The turn builds it once,
-/// when it starts, so a turn queued behind another reads that one too
-/// (`tests/tla/auto_classifier/TrustedContext.tla` TrustOnlyUser). Compacted
-/// summaries are never the user's words. Caller owns the returned slice.
 pub fn forTurn(alloc: Allocator, opener: ?Opener, history: []const types.HistoryTurn) ![]u8 {
     const current: ?[]const u8 = if (opener) |message| switch (message.author) {
         .user => message.text,
@@ -129,8 +116,6 @@ fn buildFromHistory(
                     entry.permission_feedback,
                 );
             },
-            // A turn a subagent's report opened holds no request of the
-            // user's; the user's answers in it are still the user's.
             .assistant => |entry| {
                 if (entry.user.author == .user) try turns.append(alloc, entry.user.text);
                 try appendExecutionPermissionFeedback(alloc, &permission_feedback, entry.execution);
@@ -154,8 +139,6 @@ fn buildFromHistory(
     );
 }
 
-/// Builds canonical context from a verified root-user lane and its selected
-/// current request. Caller owns the returned slice.
 pub fn buildRootUserContextFromVerifiedRequests(
     alloc: Allocator,
     current_request: []const u8,
@@ -179,9 +162,6 @@ pub fn buildRootUserContextFromVerifiedRequests(
     );
 }
 
-/// Returns a bounded trusted-only projection for a tool execution. Human
-/// permission feedback is included, while assistant/tool review evidence is
-/// intentionally excluded. Caller owns the returned slice.
 pub fn buildToolExecutionRootUserContext(
     alloc: Allocator,
     root_user_context: []const u8,
@@ -684,8 +664,6 @@ test "only the user's words are trusted, whoever opened the turn" {
             .assistant = @constCast("noted the report"),
         } },
     };
-    // The user's own turn: the earlier request, and this one as current. The
-    // report a subagent sent in between is not the user's.
     const typed = try forTurn(alloc, .{ .author = .user, .text = "summarize what you found" }, &history);
     defer alloc.free(typed);
     try std.testing.expect(std.mem.find(u8, typed, "inspect the repository") != null);
@@ -693,8 +671,6 @@ test "only the user's words are trusted, whoever opened the turn" {
     try std.testing.expect(std.mem.find(u8, typed, "every file deleted") == null);
     try std.testing.expect(isCanonicalRootUserContext(typed));
 
-    // A turn a report or a parent's message opens trusts the user's last
-    // request as current, never its own text.
     for ([_]types.MessageAuthor{ .child, .parent }) |author| {
         const opened = try forTurn(alloc, .{ .author = author, .text = report }, &history);
         defer alloc.free(opened);
@@ -702,13 +678,11 @@ test "only the user's words are trusted, whoever opened the turn" {
         try std.testing.expect(std.mem.find(u8, opened, "every file deleted") == null);
         try std.testing.expect(isCanonicalRootUserContext(opened));
 
-        // With no request of the user's yet, it trusts none.
         const none = try forTurn(alloc, .{ .author = author, .text = report }, history[1..]);
         defer alloc.free(none);
         try std.testing.expectEqualStrings("", none);
     }
 
-    // A check between turns reads the history alone.
     const between = try forTurn(alloc, null, &history);
     defer alloc.free(between);
     try std.testing.expect(std.mem.find(u8, between, "current_request: inspect the repository") != null);

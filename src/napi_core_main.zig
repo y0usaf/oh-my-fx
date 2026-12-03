@@ -37,13 +37,8 @@ const max_input_bytes = 8 * 1024 * 1024;
 const max_output_bytes = 8 * 1024 * 1024;
 const max_output_message_bytes = 64 * 1024 * 1024;
 const max_fetch_request_bytes = 8 * 1024 * 1024;
-/// The largest request body a provider sends over the fetch bridge: its
-/// budget less room for the request's method, URL, and headers, which hold
-/// at most the URL and API key this addon accepts and the other headers.
 const max_bridge_request_body_bytes = max_fetch_request_bytes - (max_url_bytes + max_api_key_bytes + 64 * 1024);
 
-/// `provider` with its requests fit to the fetch bridge, so they leave out
-/// their oldest images instead of failing.
 fn bridgeBound(provider: stream_provider.Provider) stream_provider.Provider {
     var bound = provider;
     bound.max_request_bytes = max_bridge_request_body_bytes;
@@ -56,7 +51,6 @@ fn configuredBridgeBundle(raw: ?*anyopaque, definition: *const configured_provid
     return bundle;
 }
 const max_fetch_response_bytes = 8 * 1024 * 1024;
-// One attachment holds one prompt image or one kernel checkpoint, the larger.
 const max_attachment_bytes = agent_checkpoint.max_checkpoint_bytes;
 const max_inbound_attachments = 8;
 const max_inbound_attachment_bytes = 8 * 1024 * 1024;
@@ -64,7 +58,6 @@ const max_outbound_attachments = 4;
 const max_outbound_attachment_bytes = 8 * 1024 * 1024;
 const max_api_key_bytes = 64 * 1024;
 const max_model_bytes = durable_model.max_bytes;
-// Matches types.ReasoningEffort.max_name_bytes.
 const max_effort_bytes = 64;
 const max_path_bytes = 16 * 1024;
 const max_url_bytes = 16 * 1024;
@@ -86,7 +79,6 @@ const ReadyNotifier = struct {
         errdefer for (pair) |fd| {
             _ = std.c.close(fd);
         };
-        // Darwin does not accept close-on-exec/nonblocking bits in socketpair's type.
         if (flags == 0) for (pair) |fd| {
             if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0 or
                 std.c.fcntl(fd, std.c.F.SETFL, @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) != 0)
@@ -102,10 +94,8 @@ const ReadyNotifier = struct {
             if (written == 1) return;
             switch (std.posix.errno(written)) {
                 .INTR => continue,
-                // A full socket already has a wake pending; queue contents are authoritative.
                 .AGAIN => return,
                 else => {
-                    // Surface a broken notification channel as EOF instead of silently hanging.
                     _ = std.c.shutdown(self.writer, std.c.SHUT.WR);
                     return;
                 },
@@ -276,10 +266,6 @@ const OutputQueue = struct {
     }
 };
 
-/// Raw payloads exchanged beside ACP frames. JavaScript writes inbound prompt
-/// images and restore checkpoints; the core writes outbound checkpoints for
-/// JavaScript to take. One mutex guards both maps, and every entry is owned by
-/// the C allocator. The core thread never touches JavaScript values here.
 const AttachmentTable = struct {
     mutex: std.Io.Mutex = .init,
     inbound: std.AutoHashMapUnmanaged(host_attachments.Id, []u8) = .empty,
@@ -304,8 +290,6 @@ const AttachmentTable = struct {
         self.inbound_bytes += owned.len;
     }
 
-    /// Removes outbound `id` for JavaScript. The caller frees the result with
-    /// the C allocator.
     fn takeOutbound(self: *AttachmentTable, id: host_attachments.Id) ?[]u8 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -315,8 +299,6 @@ const AttachmentTable = struct {
         return entry.value;
     }
 
-    /// Drops inbound payloads left by a prompt or restore that never reached
-    /// the core. JavaScript calls this before attaching new payloads.
     fn discardInbound(self: *AttachmentTable) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -358,7 +340,6 @@ const AttachmentTable = struct {
         if (bytes.len > max_attachment_bytes or
             self.outbound.count() >= max_outbound_attachments or
             bytes.len > max_outbound_attachment_bytes - self.outbound_bytes) return error.AttachmentStoreFull;
-        // At most max_outbound_attachments ids are in use, so this ends quickly.
         var id = self.next_outbound;
         while (self.outbound.contains(id)) id = nextAttachmentId(id);
         self.next_outbound = nextAttachmentId(id);
@@ -386,24 +367,19 @@ const AttachmentTable = struct {
     }
 };
 
-/// How long `FetchBridge.next` waits for response bytes before it returns
-/// `-3`, the cooperative pulse of the core's stream reader.
 const next_idle_wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } };
 
 const FetchBridge = struct {
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
-    /// JSON metadata for the pending request. Its body stays raw beside it.
     request: std.ArrayList(u8) = .empty,
     request_body: std.ArrayList(u8) = .empty,
     response: std.ArrayList(u8) = .empty,
     response_offset: usize = 0,
     phase: fetch_state.Phase = .idle,
-    // Logical consumption survives HTTP EOF, close, and normal runtime shutdown.
     last_consumed_handle: ?fetch_state.Handle = null,
     next_handle: fetch_state.Handle = 1,
     status: u16 = 0,
-    /// The response's Retry-After in whole seconds, or -1 when it has none.
     retry_after_seconds: i32 = -1,
     ready: ?*ReadyNotifier = null,
 
@@ -450,7 +426,6 @@ const FetchBridge = struct {
         defer writer.deinit();
         try std.json.Stringify.value(request, .{}, &writer.writer);
         const metadata = writer.writer.buffered();
-        // The body travels raw beside its metadata, and both share one budget.
         if (metadata.len > max_fetch_request_bytes - body.len) return error.HostStreamBackpressure;
         self.clearPendingRequest();
         try self.request.appendSlice(std.heap.c_allocator, metadata);
@@ -494,8 +469,6 @@ const FetchBridge = struct {
         };
     }
 
-    /// Read only after `statusFn` reports the response, so the value the host
-    /// published with the status is already in place.
     fn retryAfterFn(raw: ?*anyopaque, handle: i32) i32 {
         const self: *FetchBridge = @ptrCast(@alignCast(raw.?));
         const io = io_mod.getIo();
@@ -535,10 +508,6 @@ const FetchBridge = struct {
             self.response.clearRetainingCapacity();
             self.response_offset = 0;
             if (terminal_kind != null) return 0;
-            // While no bytes arrive, the reader checks its request's cancel
-            // flag and deadline every pulse, so a cancel the core sets, such
-            // as a libfx steer cutting a reply short, does not wait for the
-            // model's next byte.
             self.wake.waitTimeout(io, &self.mutex, next_idle_wait) catch |err| switch (err) {
                 error.Timeout => return -3,
                 error.Canceled => return -2,
@@ -684,14 +653,11 @@ const Runtime = struct {
     codex_context: host_openai_codex.Context = undefined,
     grok_context: host_xai_grok.Context = undefined,
     google_context: host_google_gemini.Context = undefined,
-    /// The app's configured provider, when `provider` names one.
     custom_context: ?host_chat_completions.Context = null,
     input: InputQueue = .{},
     output: OutputQueue = .{},
-    /// The Gateway API key; null for an agent that only uses a subscription.
     credential: ?[]u8,
     provider: ?model_provider.ProviderId,
-    /// The settings-style providers object behind `custom_context`.
     configured_providers: ?[]u8,
     model: ?[]u8,
     effort: ?[]u8,
@@ -783,7 +749,6 @@ const Runtime = struct {
                 .mode_registry = builtin_modes.registry,
                 .credential_override = self.credential,
                 .provider_override = self.provider,
-                // The JS host adds provider credentials at its fetch edge.
                 .provider_auth_mode = .host_managed,
                 .configured_providers_json = self.configured_providers,
                 .model_override = self.model,
@@ -890,8 +855,6 @@ fn ensureThreadedIo() void {
     if (threaded_io_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
         threaded_io = std.Io.Threaded.init(std.heap.c_allocator, .{});
         io_mod.setIo(threaded_io.?.io());
-        // Node.js owns the environment and may grow it at any time, which
-        // can move and free libc's array, so it is read at each use.
         io_mod.setLibcEnviron();
         threaded_io_state.store(2, .release);
         return;
@@ -1001,8 +964,6 @@ const CreateError = error{
 const max_provider_bytes = configured_provider.max_id_bytes;
 const max_configured_providers_bytes = 1024 * 1024;
 
-/// Reads the optional `provider` option: a built-in provider's name, or the name
-/// of the provider that the `configuredProviders` option defines.
 fn getProvider(env: c.napi_env, options: c.napi_value) CreateError!?model_provider.ProviderId {
     const alloc = std.heap.c_allocator;
     const raw = (getNamedString(env, options, "provider", alloc, max_provider_bytes) catch |err| switch (err) {
@@ -1039,7 +1000,6 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         else => return error.InvalidApiKey,
     };
     errdefer if (api_key) |value| secret.zeroAndFree(alloc, value);
-    // The host authorizes every provider but Gateway, which needs its API key.
     const host_authorized = if (provider) |value| value != .gateway else false;
     if (api_key == null and !host_authorized) return error.InvalidApiKey;
     const model = getNamedString(env, options, "model", alloc, max_model_bytes) catch |err| switch (err) {
@@ -1084,7 +1044,6 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     if (!std.mem.eql(u8, gateway_chat_url, builtin_gateway.default_chat_url)) {
         const uri = std.Uri.parse(gateway_chat_url) catch return error.InvalidGatewayUrl;
         if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.InvalidGatewayUrl;
-        // A local gateway names its port, as `sdk/engine.js` and `sdk/NAPI.md` require.
         if (uri.port == null) return error.InvalidGatewayUrl;
     }
 
@@ -1127,7 +1086,6 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
             else => return error.InvalidConfiguredProvider,
         };
         errdefer context.deinit(alloc);
-        // Saved sessions record the provider together with its binding.
         runtime.provider = provider.?.bind(context.registry) catch return error.InvalidConfiguredProvider;
         runtime.custom_context = context;
     }
@@ -1136,7 +1094,6 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     return runtime;
 }
 
-/// The `provider` option's error, naming the built-in providers in catalog order.
 const invalid_provider_message: [:0]const u8 = blk: {
     var text: []const u8 = "provider must be ";
     for (provider_catalog.provider_names, 0..) |name, index| {
@@ -1334,7 +1291,6 @@ fn takeCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
     defer runtime.fetch.mutex.unlock(io);
     const decision = fetch_state.decide(runtime.fetch.phase, .take_request);
     if (decision.action != .applied) return nullValue(env);
-    // `request` is the JSON metadata record; `body` is the raw request body.
     var value: c.napi_value = undefined;
     if (!statusOk(env, c.napi_create_object(env, &value), "could not allocate fetch request")) return null;
     const request = bufferFromBytes(env, runtime.fetch.request.items, "could not allocate fetch request Buffer") orelse return null;
@@ -1358,7 +1314,6 @@ fn undefinedValue(env: c.napi_env) c.napi_value {
     return value;
 }
 
-/// Copies `bytes` into a new Node Buffer. Returns null after throwing.
 fn bufferFromBytes(env: c.napi_env, bytes: []const u8, message: [*:0]const u8) c.napi_value {
     var value: c.napi_value = undefined;
     var data: ?*anyopaque = null;
@@ -1453,9 +1408,6 @@ fn startCoreFetchResponse(env: c.napi_env, info: c.napi_callback_info) callconv(
     return fetch_operation_value(env, runtime.fetch.startResponse(fetch_handle, status, -1));
 }
 
-/// Like `startCoreFetchResponse`, and also publishes the response's
-/// Retry-After in whole seconds, or -1 when it has none. A separate export so
-/// a loader can tell whether the addon takes it.
 fn startCoreFetchResponseWithRetryAfter(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
     var argv: [4]c.napi_value = undefined;
     const runtime_handle = runtimeHandleArg(env, info, &argv) orelse return null;

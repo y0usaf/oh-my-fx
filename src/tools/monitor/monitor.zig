@@ -1,10 +1,3 @@
-//! The `monitor` tool: start a command whose output reaches the agent as
-//! messages, list the agent's monitors, and stop one. A monitor is the shell
-//! tool's captured command, started with `yield_time_ms` 0, so the same
-//! permission rules, sandbox runner, and process cleanup apply to it. The
-//! app's loop reads each monitor's output and posts the events
-//! (`src/core/app/app_monitor_runtime.zig`).
-
 const std = @import("std");
 const monitor = @import("../../core/monitor/monitor.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -19,13 +12,8 @@ const Allocator = std.mem.Allocator;
 
 pub const Action = enum { start, list, stop };
 
-/// The longest label, in bytes. A label defaults to the start of the command.
 const max_label_bytes: usize = 48;
 
-/// How long `start` watches a new command before it calls it a monitor. A
-/// command that ends in this time, such as one that fails on a bad argument,
-/// gets no monitor: the agent gets its output and how it ended at once,
-/// instead of a "started" that its first event then contradicts.
 const first_look_ms: u32 = 2000;
 
 pub const Input = struct {
@@ -57,7 +45,6 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         .start => if (std.mem.trim(u8, command, " \t\r\n").len == 0)
             return .{ .failure = try ctx.allocator.dupe(u8, "monitor start requires a command") }
         else if (command.len > monitor.saved.max_command_bytes)
-            // A restart note holds the whole command, so a longer one belongs in a script.
             return .{ .failure = try ctx.allocator.print("monitor command is longer than {d} bytes: put it in a script and run that", .{monitor.saved.max_command_bytes}) },
         .stop => if (id.len == 0)
             return .{ .failure = try ctx.allocator.dupe(u8, "monitor stop requires the id that start returned") },
@@ -79,7 +66,6 @@ fn inputDeinit(ptr: *anyopaque, alloc: Allocator) void {
     alloc.destroy(input);
 }
 
-/// One terminal-safe line of at most `max_label_bytes`.
 fn cleanLabel(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
     var encoded = try text_utils.encodeTerminalSafeInline(alloc, raw, max_label_bytes);
     defer encoded.deinit(alloc);
@@ -102,16 +88,10 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
     if (registry.count() >= monitor.max_monitors) return .{
         .failure = try ctx.allocator.print("monitor limit reached: {d} monitors run. Stop one first.", .{monitor.max_monitors}),
     };
-    // A monitor is a shell run that returns at once and keeps running, so a
-    // cancel of this turn leaves it running (`shell.zig` `withoutSteeringYield`).
     const shell_args = try shellArguments(ctx.allocator, .{ .action = "run", .command = input.command, .yield_time_ms = 0 });
     defer ctx.allocator.free(shell_args);
-    // A monitor's output is read once a second, so its command may print more
-    // between two reads than a shell run keeps.
     var start_ctx = ctx;
     start_ctx.max_command_output_bytes = monitor.max_unread_output_bytes;
-    // The shell's own result never reaches the agent, so its hold on the
-    // command's output is kept here instead of in this call's result.
     var shell_commit: ?result_commit.Token = null;
     start_ctx.result_commit_sink = &shell_commit;
     const started = runShell(start_ctx, shell_args) catch |err| {
@@ -133,8 +113,6 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
                 };
             };
             defer ctx.allocator.free(id);
-            // Give back what the shell read, so the first look and the
-            // monitor's first event see all of the command's output.
             if (shell_commit) |token| token.cancel();
             if (try firstLook(ctx, id)) |ended| return .{ .failure = ended };
             registry.add(id, input.label, input.command) catch |err| {
@@ -153,21 +131,15 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
     }
 }
 
-/// Watches command `id` for `first_look_ms`. Returns the failure text when it
-/// ended in that time, and null when it still runs. Its output stays on the
-/// command's entry for the monitor's first event, and nothing else reads the
-/// entry yet: the loop reads only listed monitors.
 fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.DispatchError!?[]u8 {
     const runtime = ctx.managed_executions orelse return null;
     var prepared = runtime.wait(ctx.allocator, id, first_look_ms, ctx.cancel_flag) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => {
-            // The turn was cancelled while the monitor started: start none.
             stopQuietly(ctx, id);
             return try ctx.allocator.dupe(u8, "monitor not started: the turn was cancelled while it started, so its command was stopped.");
         },
         else => {
-            // No look at it: treat it as running, and the loop reports its end.
             debug_trace.logf("monitor", "event=first_look_skipped id={s} reason={s}", .{ id, @errorName(err) });
             return null;
         },
@@ -185,8 +157,6 @@ fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.D
     return try endedText(ctx.allocator, snapshot.output_delta, monitor.endedOf(snapshot.state));
 }
 
-/// The failure for a command whose shell result already reports its end,
-/// read from that result's `output_delta` and `exit_code`.
 fn endedAtOnce(alloc: Allocator, body: []const u8) Allocator.Error![]u8 {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -203,8 +173,6 @@ fn endedAtOnce(alloc: Allocator, body: []const u8) Allocator.Error![]u8 {
     return endedText(alloc, output, ended);
 }
 
-/// "monitor not started", how the command ended, and its output as an event
-/// would show it. Caller frees it.
 fn endedText(alloc: Allocator, output: []const u8, ended: monitor.event.Ended) Allocator.Error![]u8 {
     const how = switch (ended) {
         .exit_code => |code| try alloc.print("it exited with code {d}", .{code}),
@@ -227,8 +195,6 @@ fn endedText(alloc: Allocator, output: []const u8, ended: monitor.event.Ended) A
 fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const shell_args = try shellArguments(ctx.allocator, .{ .action = "stop", .session_id = input.id });
     defer ctx.allocator.free(shell_args);
-    // Out of the registry first, so the stop sends no end event: this call
-    // is its answer. A stop that fails puts the monitor back.
     const kept = registry.removeKeeping(input.id) orelse return .{
         .failure = try ctx.allocator.print("No monitor has id {s}. Use action=list to see them.", .{input.id}),
     };
@@ -244,9 +210,6 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
             return .{ .success = try ctx.allocator.print("Monitor {s} stopped.", .{input.id}) };
         },
         .failure, .rich => {
-            // The stop kills the command before it reads the result, so a
-            // read the loop held at that moment can fail it. A command that
-            // no longer runs is stopped.
             if (stillRunning(ctx, input.id)) {
                 registry.restore(input.id, kept);
                 return stopped;
@@ -265,12 +228,9 @@ fn stillRunning(ctx: tool_dispatch.DispatchContext, id: []const u8) bool {
     return state == .running;
 }
 
-/// Stops a command the monitor could not register, so none runs unlisted.
 fn stopQuietly(ctx: tool_dispatch.DispatchContext, id: []const u8) void {
     const shell_args = shellArguments(ctx.allocator, .{ .action = "stop", .session_id = id, .force = true }) catch return;
     defer ctx.allocator.free(shell_args);
-    // The stop's result is read here and thrown away, so its hold on the
-    // command's output is released here too, never left in the caller's sink.
     var stop_ctx = ctx;
     var stop_commit: ?result_commit.Token = null;
     stop_ctx.result_commit_sink = &stop_commit;
@@ -297,8 +257,6 @@ fn shellArguments(alloc: Allocator, value: anytype) Allocator.Error![]u8 {
     return out.toOwnedSlice();
 }
 
-/// The `session_id` a shell result names, owned. A result without one means
-/// the command had ended and left nothing to monitor.
 fn sessionId(alloc: Allocator, body: []const u8) error{ OutOfMemory, NoSessionId }![]u8 {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

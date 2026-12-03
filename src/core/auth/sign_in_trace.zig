@@ -1,30 +1,15 @@
-//! Bounded, always-on sign-in breadcrumbs for the user-initiated `/trace`
-//! report: each wait for the fx login's `auth.lock`, each refresh of the
-//! saved login and its request to the issuer, and each prompt that stopped
-//! for its credential. A shared trace then shows why a prompt waits for a
-//! sign-in even when FX_TRACE is off. Callers supply enum and error names,
-//! counts, and durations only, never a token, an account, or a prompt. A
-//! second ring keeps only the newest failed events, so a failure stays in the
-//! report however many successful events come after it.
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 pub const ring_capacity = 32;
-/// Failed events kept apart from the window, so later events never push them
-/// out.
 pub const failure_ring_capacity = 32;
 const max_detail_bytes = 256;
 
 pub const Kind = enum {
-    /// A wait for the fx login's `auth.lock`, which every fx process that
-    /// shares the login takes before it reads, refreshes, or saves it.
     lock_wait,
-    /// One refresh of the saved fx login, from taking the lock to its result.
     refresh,
-    /// The request to the issuer inside a refresh.
     issuer,
-    /// A prompt that stopped for its credential, or went on after a sign-in.
     prompt,
 };
 
@@ -35,8 +20,6 @@ pub const Event = struct {
     kind: Kind = .refresh,
     detail_len: u16 = 0,
     truncated: bool = false,
-    /// One byte longer than the kept detail, so a cut can see whether the
-    /// next byte continues a UTF-8 sequence.
     detail_buf: [max_detail_bytes + 1]u8 = @splat(0),
 
     pub fn name(self: *const Event) []const u8 {
@@ -57,13 +40,11 @@ fn Ring(comptime capacity: usize) type {
         stored: usize = 0,
         total: u64 = 0,
 
-        /// Stores `event` as the newest, numbered by this ring's count.
         fn append(self: *Self, event: Event) void {
             self.keep(event);
             self.events[(self.head + capacity - 1) % capacity].sequence = self.total;
         }
 
-        /// Stores `event` as the newest with the sequence number it carries.
         fn keep(self: *Self, event: Event) void {
             self.total +|= 1;
             self.events[self.head] = event;
@@ -92,28 +73,20 @@ fn Ring(comptime capacity: usize) type {
     };
 }
 
-/// The screen an agent's prompt is on, for a `prompt` record: `subagent`
-/// for a subagent's own view, else `main`.
 pub fn screenName(agent: anytype) []const u8 {
     const Agent = @TypeOf(agent.*);
     if (comptime !@hasField(Agent, "role")) return "main";
     return if (agent.role == .subagent) "subagent" else "main";
 }
 
-/// Records that the prompt of turn `turn_id` on `agent`'s screen now waits
-/// for a sign-in, whichever path held it: only Enter, a sign-in, or a
-/// change of source or team sends it on.
 pub fn recordPromptWaitsForSignIn(agent: anytype, turn_id: u64) void {
     record(.prompt, true, "outcome=waits_for_sign_in screen={s} turn_id={d}", .{ screenName(agent), turn_id });
 }
 
 var mutex: std.Io.Mutex = .init;
-// Zero-initialized storage stays in .bss; unused slots are never read.
 var ring: Ring(ring_capacity) = std.mem.zeroes(Ring(ring_capacity));
 var failures: Ring(failure_ring_capacity) = std.mem.zeroes(Ring(failure_ring_capacity));
 
-/// Records one sign-in event. Any thread may call it: a prompt's refresh runs
-/// on its own thread and a request's on the worker's.
 pub fn record(kind: Kind, failed: bool, comptime fmt: []const u8, args: anytype) void {
     var event: Event = .{
         .timestamp_ms = io_mod.milliTimestamp(),
@@ -129,19 +102,15 @@ pub fn record(kind: Kind, failed: bool, comptime fmt: []const u8, args: anytype)
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     ring.append(event);
-    // Under the same lock, and with the window's sequence number, so a kept
-    // failure and its line in the window carry the same `sequence`.
     if (event.failed) failures.keep(ring.newest().?.*);
 }
 
-/// Cuts the formatted detail back to `max_detail_bytes`, on a UTF-8 boundary.
 fn keepDetail(event: *Event, written: usize) void {
     const kept = text_utils.utf8PrefixByBytes(event.detail_buf[0..written], max_detail_bytes);
     if (kept.len < written) event.truncated = true;
     event.detail_len = @intCast(kept.len);
 }
 
-/// Copies the newest events into `out`, oldest first.
 pub fn snapshot(out: []Event) usize {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
@@ -149,8 +118,6 @@ pub fn snapshot(out: []Event) usize {
     return ring.snapshot(out);
 }
 
-/// Copies the newest kept failed events into `out`, oldest first. Later
-/// events never remove them; only newer failures and `reset` do.
 pub fn snapshotFailures(out: []Event) usize {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
@@ -158,7 +125,6 @@ pub fn snapshotFailures(out: []Event) usize {
     return failures.snapshot(out);
 }
 
-/// Events recorded this session, including any the window no longer holds.
 pub fn total() u64 {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
@@ -166,8 +132,6 @@ pub fn total() u64 {
     return ring.total;
 }
 
-/// Failed events recorded this session, including any the failure ring no
-/// longer holds.
 pub fn failureCount() u64 {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
@@ -248,8 +212,6 @@ test "sign-in events from several threads at once are all counted, in order" {
     var done: std.atomic.Value(bool) = .init(false);
     var ordered: std.atomic.Value(bool) = .init(true);
     {
-        // Joins every thread on each exit, a failed spawn included, before the
-        // stack values they point at go away.
         const reader = try std.Thread.spawn(.{}, Worker.read, .{ &done, &ordered });
         defer reader.join();
         defer done.store(true, .release);
@@ -262,8 +224,6 @@ test "sign-in events from several threads at once are all counted, in order" {
     }
 
     try std.testing.expect(ordered.load(.acquire));
-    // The ring is the process's own, and a refresh thread that an earlier test
-    // left running can add its events, so the counts are lower bounds.
     try std.testing.expect(total() >= writers * per_writer);
     try std.testing.expect(failureCount() >= writers * per_writer / 4);
     var events: [ring_capacity]Event = undefined;

@@ -46,46 +46,33 @@ pub const OutputFormat = enum {
     json,
 };
 
-/// Process exit status when the command line itself is wrong: an unknown
-/// command, an unknown or invalid flag, or a missing or bad argument. Work
-/// that fails after the command line is accepted exits 1.
 pub const usage_exit_code: u8 = 2;
 
-/// Whether a hook runs. `trusted` runs, `waiting` needs the person's trust, `changed` was trusted but its command or a
-/// file it runs changed since, so it does not run until the person trusts it again, and `disabled` is switched off by the person.
 pub const HookStatus = enum { trusted, waiting, changed, disabled };
 
-/// One hook as `fx hook list` and `fx hook show` report it.
 pub const HookRow = struct {
     id: []const u8,
     event: []const u8,
-    /// Null when the hook has no matcher.
     matcher: ?[]const u8,
-    /// The shell text, or the argv items joined by spaces.
     command: []const u8,
     layer: []const u8,
-    /// The file the hook came from, as fx read it.
     file: []const u8,
     status: HookStatus,
-    /// Set when fx's own agent trusted the hook. Only a trusted hook has it.
     trusted_by_agent: bool = false,
 };
 
-/// A problem fx found while it read a hook file.
 pub const HookProblem = struct {
     file: []const u8,
     where: []const u8,
     message: []const u8,
 };
 
-/// `fx hook list`, as text or JSON. Both formats come from this one snapshot.
 pub const HookListSnapshot = struct {
     enabled: bool,
     workspace: []const u8,
     trust_refused: bool,
     hooks: []const HookRow = &.{},
     problems: []const HookProblem = &.{},
-    /// The hook files fx reads. Text lists them when there are no hooks; JSON leaves them out.
     checked_files: []const []const u8 = &.{},
 
     pub fn render(self: HookListSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
@@ -159,15 +146,12 @@ pub const HookListSnapshot = struct {
     }
 };
 
-/// `fx hook show ID`, as text or JSON.
 pub const HookShowSnapshot = struct {
     hook: HookRow,
-    /// The only hook type fx runs today.
     hook_type: []const u8 = "command",
     timeout_ms: u32,
     on_failure: []const u8,
     named_files: []const []const u8 = &.{},
-    /// How many files the command named past the cap. Trust does not cover them, so the person must see the count.
     named_files_dropped: usize = 0,
 
     pub fn render(self: HookShowSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
@@ -230,7 +214,6 @@ pub const HookShowSnapshot = struct {
     }
 };
 
-/// One hook run, as `fx hook log` reads it from the run log.
 pub const HookLogEntry = struct {
     time_ms: i64,
     event: []const u8,
@@ -244,12 +227,9 @@ pub const HookLogEntry = struct {
     notices: usize,
 };
 
-/// `fx hook log`: the most recent hook runs, oldest first. Text and JSON come from this one snapshot.
 pub const HookLogSnapshot = struct {
-    /// The current run log, as fx reads it.
     file: []const u8,
     entries: []const HookLogEntry = &.{},
-    /// Lines in the shown range that did not parse. They are counted, not shown.
     skipped_lines: usize = 0,
 
     pub fn render(self: HookLogSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
@@ -309,7 +289,6 @@ pub const HookLogSnapshot = struct {
     }
 };
 
-/// The table `fx hook log` prints: TIME, EVENT, MATCH, RAN, DECISION, BY. A reason goes on the line after its row.
 fn writeHookLogTable(arena: Allocator, w: *std.Io.Writer, entries: []const HookLogEntry) !void {
     const header = [_][]const u8{ "TIME", "EVENT", "MATCH", "RAN", "DECISION", "BY" };
     const cells = try arena.alloc([6][]const u8, entries.len + 1);
@@ -342,7 +321,6 @@ fn writeHookLogTable(arena: Allocator, w: *std.Io.Writer, entries: []const HookL
     }
 }
 
-/// `2023-11-14 17:13:20` in local time, or `unknown` outside the supported range.
 fn formatLogTime(buf: *[19]u8, ms: i64) []const u8 {
     const reading = local_time.local(ms) orelse return "unknown";
     return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
@@ -355,32 +333,26 @@ fn formatLogTime(buf: *[19]u8, ms: i64) []const u8 {
     }) catch "unknown";
 }
 
-/// One notice a hook left during `fx hook test`.
 pub const HookNoticeRow = struct {
     kind: []const u8,
     hook_id: []const u8,
     text: []const u8,
 };
 
-/// `fx hook test EVENT`: the answer the matching hooks gave, merged the way fx merges it. Text and JSON come from this one snapshot.
 pub const HookTestSnapshot = struct {
     event: []const u8,
-    /// The value the hooks matched on, when the person gave one.
     match: ?[]const u8 = null,
     ran: usize,
     trust_refused: bool,
-    /// Matching hooks that waited for trust and did not run, because fx's own agent runs only trusted hooks.
     skipped_waiting: usize = 0,
     decision: []const u8,
     reason: ?[]const u8 = null,
     decided_by: ?[]const u8 = null,
     updated_input: ?[]const u8 = null,
-    /// True when `updated_input` is raw JSON, as a PreToolUse answer carries it. Otherwise JSON writes it as a string.
     updated_input_is_json: bool = false,
     additional_context: ?[]const u8 = null,
     continue_reason: ?[]const u8 = null,
     stop_reason: ?[]const u8 = null,
-    /// Always a JSON string: a PostToolUse answer may be plain text or JSON.
     updated_output: ?[]const u8 = null,
     retry: bool = false,
     notices: []const HookNoticeRow = &.{},
@@ -471,7 +443,6 @@ pub const HookTestSnapshot = struct {
     }
 };
 
-/// Writes a string as JSON, or `null` when it is absent.
 fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) !void {
     if (value) |text| {
         try text_utils.writeJsonCompact(text, writer);
@@ -480,24 +451,19 @@ fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) !void {
     }
 }
 
-/// Says how many matching hooks fx's own agent skipped because they wait for trust. Writes nothing for zero.
 fn writeSkippedWaiting(writer: *std.Io.Writer, count: usize) !void {
     if (count == 0) return;
     try writer.print("Skipped {d} waiting {s}: fx's own agent runs only trusted hooks.\n", .{ count, if (count == 1) "hook" else "hooks" });
 }
 
-/// Writes `label: value` when the value is present.
 fn writeTextOptionalLine(writer: *std.Io.Writer, label: []const u8, value: ?[]const u8) !void {
     const text = value orelse return;
     try writer.print("{s}: {f}\n", .{ label, text_utils.terminalSafe(text) });
 }
 
-/// `fx hook trust`: the hooks this call trusted, and the trust file. Text names them; JSON carries the ids.
 pub const HookTrustSnapshot = struct {
     trusted: []const []const u8,
-    /// The trust file, as fx reads and writes it.
     file: []const u8,
-    /// Set when fx's own agent recorded the trust.
     by_agent: bool = false,
 
     pub fn render(self: HookTrustSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
@@ -549,11 +515,9 @@ pub const HookTrustSnapshot = struct {
     }
 };
 
-/// `fx hook enable` and `fx hook disable`: the state one hook now has in this workspace.
 pub const HookStateSnapshot = struct {
     id: []const u8,
     disabled: bool,
-    /// The trust file, as fx reads and writes it.
     file: []const u8,
 
     pub fn render(self: HookStateSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
@@ -588,7 +552,6 @@ pub const HookStateSnapshot = struct {
     }
 };
 
-/// The fields a hook row shares between list and show, without the braces.
 fn writeHookRowFields(writer: *std.Io.Writer, hook: HookRow) !void {
     try writer.writeAll("\"id\":");
     try text_utils.writeJsonCompact(hook.id, writer);
@@ -610,13 +573,11 @@ fn writeHookRowFields(writer: *std.Io.Writer, hook: HookRow) !void {
     if (hook.trusted_by_agent and hook.status == .trusted) try writer.writeAll(",\"trusted_by\":\"agent\"");
 }
 
-/// The status a person reads: `trusted (by agent)` when fx's own agent trusted the hook, otherwise the status name.
 fn hookStatusText(hook: HookRow) []const u8 {
     if (hook.status == .trusted and hook.trusted_by_agent) return "trusted (by agent)";
     return @tagName(hook.status);
 }
 
-/// The table `fx hook list` prints: ID, EVENT, MATCHER, STATUS, FILE. The last column is not padded.
 fn writeHookTable(arena: Allocator, w: *std.Io.Writer, hooks: []const HookRow) !void {
     const header = [_][]const u8{ "ID", "EVENT", "MATCHER", "STATUS", "FILE" };
     const cells = try arena.alloc([5][]const u8, hooks.len + 1);
@@ -664,8 +625,6 @@ fn writeHookSummary(w: *std.Io.Writer, hooks: []const HookRow, trust_refused: bo
     if (changed > 0) try w.print(", {d} changed since trusted", .{changed});
     if (disabled > 0) try w.print(", {d} disabled", .{disabled});
     try w.writeByte('.');
-    // The hint names the first hook that needs the person's trust. A changed hook comes first, since it was trusted
-    // before. It is left out when the trust file is refused, since the trust command would refuse too.
     if (!trust_refused) {
         if (firstWithStatus(hooks, .changed)) |hook| {
             try w.print(" Run fx hook trust {f} to trust it again.", .{text_utils.terminalSafe(hook.id)});
@@ -676,7 +635,6 @@ fn writeHookSummary(w: *std.Io.Writer, hooks: []const HookRow, trust_refused: bo
     try w.writeByte('\n');
 }
 
-/// The first hook with `status`, or null when no hook has it.
 fn firstWithStatus(hooks: []const HookRow, status: HookStatus) ?HookRow {
     for (hooks) |hook| {
         if (hook.status == status) return hook;
@@ -684,20 +642,16 @@ fn firstWithStatus(hooks: []const HookRow, status: HookStatus) ?HookRow {
     return null;
 }
 
-/// A path as the person sees it: `~/.fx` when the profile is the default one.
 fn displayPath(arena: Allocator, path: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     try profile_paths.writeDisplayText(&out.writer, path);
     return try out.toOwnedSlice();
 }
 
-/// `text` as a table cell, in arena memory, with control bytes escaped. The table measures the cell,
-/// so the width it pads to is the width the terminal shows.
 fn safeCell(arena: Allocator, text: []const u8) ![]u8 {
     return arena.print("{f}", .{text_utils.terminalSafe(text)});
 }
 
-/// Writes a path the way a person reads it, with control bytes escaped.
 fn writeSafePath(alloc: Allocator, writer: *std.Io.Writer, path: []const u8) !void {
     var display: std.Io.Writer.Allocating = .init(alloc);
     defer display.deinit();
@@ -705,7 +659,6 @@ fn writeSafePath(alloc: Allocator, writer: *std.Io.Writer, path: []const u8) !vo
     try writer.print("{f}", .{text_utils.terminalSafe(display.written())});
 }
 
-/// Writes a timeout in seconds without rounding: 60000 is `60`, 1500 is `1.5`.
 fn writeSeconds(writer: *std.Io.Writer, ms: u32) std.Io.Writer.Error!void {
     try writer.print("{d}", .{ms / 1000});
     const fraction = ms % 1000;
@@ -720,8 +673,6 @@ fn writeSeconds(writer: *std.Io.Writer, ms: u32) std.Io.Writer.Error!void {
     try writer.print(".{s}", .{digits[0..len]});
 }
 
-/// Process exit status for a command whose terminal hung up: 128 + SIGHUP, the
-/// status a shell reports for a process SIGHUP ended. WASI has no signals, so 1.
 pub const terminal_hung_up_exit_code: u8 = if (host_target.is_wasm)
     1
 else
@@ -749,7 +700,6 @@ pub const CommandFailureSnapshot = struct {
 
 pub const UsageSnapshot = struct {
     snapshot: *const usage.Snapshot,
-    /// The period the totals and model rows cover.
     period: usage.Period = .month,
 
     pub fn render(
@@ -771,7 +721,6 @@ pub const UsageSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
 
-        // The period stays in UTC days, the days AI Gateway reports by.
         try out.writer.print("Usage ({s}, UTC) from AI Gateway", .{v.period.label()});
         if (v.fetched_at_ms) |ms| try writeLocalClock(&out.writer, ", updated ", ms);
         try out.writer.writeByte('\n');
@@ -814,7 +763,6 @@ pub const UsageSnapshot = struct {
         return try out.toOwnedSlice();
     }
 
-    /// A ChatGPT plan through Codex: the plan, credits and each limit window.
     fn renderCodexText(self: UsageSnapshot, alloc: Allocator) ![]u8 {
         const s = self.snapshot;
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -868,7 +816,6 @@ pub const UsageSnapshot = struct {
         return try out.toOwnedSlice();
     }
 
-    /// A Grok plan: its allowance this period, by product, and its credits.
     fn renderGrokText(self: UsageSnapshot, alloc: Allocator) ![]u8 {
         const s = self.snapshot;
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -978,8 +925,6 @@ pub const UsageSnapshot = struct {
     }
 };
 
-/// Tokens by period, then records, habits and the most used plugins and
-/// skills. Missing numbers read `-`.
 fn writeCodexProfileText(writer: *std.Io.Writer, alloc: Allocator, s: *const usage.Snapshot, p: usage.codex.Profile) !void {
     try writer.writeAll("Tokens        ");
     const periods = [_]struct { value: ?u64, label: []const u8 }{
@@ -1011,7 +956,6 @@ fn writeCodexProfileText(writer: *std.Io.Writer, alloc: Allocator, s: *const usa
     try writer.writeByte('\n');
 }
 
-/// Each model's and surface's share of `period`, largest first.
 fn writeCodexSharesText(writer: *std.Io.Writer, alloc: Allocator, s: *const usage.Snapshot, period: usage.Period) !void {
     var buf: [usage.codex.max_shares]usage.codex.Share = undefined;
     inline for (.{ "model", "surface" }) |what| {
@@ -1036,26 +980,22 @@ fn writeOptionalCount(writer: *std.Io.Writer, value: ?u64) !void {
     if (value) |v| try writer.print("{d}", .{v}) else try writer.writeAll("-");
 }
 
-/// `<prefix>08:14 PDT` for a timestamp in milliseconds, in local time.
 fn writeLocalClock(writer: *std.Io.Writer, prefix: []const u8, ms: i64) !void {
     try writer.writeAll(prefix);
     const reading = local_time.local(ms) orelse return writer.writeAll("unknown");
     try writeClock(writer, &reading);
 }
 
-/// `08:14 PDT`.
 fn writeClock(writer: *std.Io.Writer, reading: *const local_time.Reading) !void {
     try writer.print("{d:0>2}:{d:0>2} {s}", .{ reading.hour, reading.minute, reading.zoneName() });
 }
 
-/// `Oct 11, 2026`.
 fn formatDate(buf: *[24]u8, reading: *const local_time.Reading) []const u8 {
     const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     const month = months[reading.month.numeric() - 1];
     return std.mem.print(buf, "{s} {d}, {d}", .{ month, reading.day, reading.year }) catch "Unknown";
 }
 
-/// `Refresh failed: <why>.`, naming the service the numbers come from.
 fn writeUsageFailure(writer: *std.Io.Writer, failure: usage.Failure, service: []const u8) !void {
     try writer.writeAll("Refresh failed: ");
     switch (failure) {
@@ -1073,7 +1013,6 @@ fn writeUsageFailure(writer: *std.Io.Writer, failure: usage.Failure, service: []
     try writer.writeAll(".\n");
 }
 
-/// `$12.50` for an amount in US cents, or `-`.
 fn writeOptionalCents(writer: *std.Io.Writer, value: ?i64) !void {
     const cents: u64 = @intCast(@max(value orelse return writer.writeAll("-"), 0));
     try writer.print("${d}.{d:0>2}", .{ cents / 100, cents % 100 });
@@ -1113,22 +1052,15 @@ pub fn workspaceErrorMessage(err: anyerror) ?[]const u8 {
 
 pub const ConfigUnknownSetting = struct {
     key: settings_keys.UnknownKey,
-    /// Where the key is: `~/.fx/settings.json` or `.fx.json`.
     file: []const u8,
     suggestion: ?[]const u8 = null,
 };
 
-/// `fx config list` and `fx config get` in git's format: one `key=value`
-/// per line, lowest precedence first, with the origin first and a tab when
-/// asked.
 pub const ConfigSnapshot = struct {
     entries: []const settings_entries.Entry,
-    /// Keys fx doesn't know. The JSON form lists them; the text form leaves
-    /// them to the warnings on stderr.
     unknown: []const ConfigUnknownSetting = &.{},
     workspace_root: []const u8,
     show_origin: bool = false,
-    /// `fx config get` of one plain key prints the value alone.
     value_only: bool = false,
 
     pub fn render(self: ConfigSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
@@ -1209,12 +1141,9 @@ pub const ConfigSnapshot = struct {
     }
 };
 
-/// What `fx config set` or `fx config unset` did to the profile settings, as
-/// one line naming the key, the value, and the file, like other setters.
 pub const ConfigChangeSnapshot = struct {
     unset: bool,
     key: []const u8,
-    /// The saved value; null for `unset`.
     value: ?std.json.Value = null,
     changed: bool,
 
@@ -1246,8 +1175,6 @@ pub const ConfigChangeSnapshot = struct {
     }
 };
 
-/// A settings value as `fx config` prints it: text and numbers as they are,
-/// lists and objects as compact JSON.
 fn writeConfigValue(writer: *std.Io.Writer, alloc: Allocator, value: std.json.Value) !void {
     switch (value) {
         .string => |text| try writeTerminalSafe(writer, alloc, text),
@@ -1415,12 +1342,10 @@ fn writeTerminalSafe(writer: *std.Io.Writer, alloc: Allocator, raw: []const u8) 
     try writer.writeAll(encoded.bytes);
 }
 
-/// A terminal-safe copy of `raw`, allocated with `alloc`.
 fn safeText(alloc: Allocator, raw: []const u8) ![]const u8 {
     return (try text_utils.encodeTerminalSafe(alloc, raw, std.math.maxInt(usize))).bytes;
 }
 
-/// How many entries a panel list holds, or `none`.
 fn countText(alloc: Allocator, count: usize) ![]const u8 {
     return if (count == 0) "none" else alloc.print("{d}", .{count});
 }
@@ -1470,9 +1395,7 @@ fn writeConnectedProvidersText(writer: *std.Io.Writer, auth: auth_runtime.Status
     if (!wrote_provider) try writer.writeAll("none");
 }
 
-/// What `fx doctor` found when it checked one configured MCP server.
 pub const McpServerResult = struct {
-    /// The server's name, as the runtime knows it.
     name: []const u8,
     connection: Connection,
     authentication: Authentication,
@@ -1485,10 +1408,7 @@ pub const McpLocalSnapshot = struct {
     servers: []const mcp_health.ConfiguredServerSnapshot = &.{},
     configuration_issues: []const mcp_health.ConfigurationIssue = &.{},
     inspection_error: ?[]const u8 = null,
-    /// `checked` once doctor has asked each server for its tools.
     connection_check: enum { not_checked, checked } = .not_checked,
-    /// What doctor found for each server it checked. A server with no entry
-    /// reads `not_checked`, as every server does for `fx status`.
     results: []const McpServerResult = &.{},
 
     fn resultFor(self: McpLocalSnapshot, name: []const u8) McpServerResult {
@@ -1559,22 +1479,17 @@ pub const McpLocalSnapshot = struct {
     }
 };
 
-/// What `fx status` says about the hooks in this workspace: the counts of the same load `fx hook list`
-/// makes. The other fields are counts; `problems` lists each problem, for `fx doctor`.
 pub const HooksSummary = struct {
     enabled: bool,
     count: usize,
     trusted: usize,
     waiting: usize,
-    /// Hooks that changed since they were trusted. They do not run until the person trusts them again.
     changed: usize = 0,
     disabled: usize,
     trust_refused: bool,
     problems: []const HookProblem,
 };
 
-/// The hooks state a status snapshot carries. `not_checked` leaves the hooks out, as the `/status`
-/// panel does. `unavailable` says the hook files could not be read; the trace says why.
 pub const HooksStatus = union(enum) {
     not_checked,
     unavailable,
@@ -1602,8 +1517,6 @@ pub const ModProviderView = struct {
     protocol: []const u8,
     base_url: []const u8,
     command: ?[]const []const u8 = null,
-    /// Each environment variable whose value the connection sends to
-    /// `base_url`, so the person sees which secrets a mod's provider reads.
     sends: []const ModProviderSend = &.{},
 };
 
@@ -1619,25 +1532,21 @@ pub const ModProfileView = struct {
 
 pub const ModMcpHeader = struct {
     name: []const u8,
-    /// The environment variable the header's value comes from, or null for a fixed value.
     env: ?[]const u8 = null,
 };
 
 pub const ModMcpView = struct {
     name: []const u8,
     transport: []const u8,
-    /// A stdio server's program as the mod wrote it, relative to the mod folder.
     command: ?[]const u8 = null,
     args: []const []const u8 = &.{},
     url: ?[]const u8 = null,
-    /// Each environment variable the server reads, once.
     variables: []const []const u8 = &.{},
     headers: []const ModMcpHeader = &.{},
 };
 
 pub const ModAssetsView = struct {
     skills: []const []const u8 = &.{},
-    /// Valid skills past the listed ones; the list holds at most the scanner's cap.
     skills_more: usize = 0,
     profiles: []const ModProfileView = &.{},
     profiles_more: usize = 0,
@@ -2014,8 +1923,6 @@ fn writeModMcpText(w: *std.Io.Writer, arena: Allocator, servers: []const ModMcpV
     if (servers.len > shown) try w.print("    and {d} more\n", .{servers.len - shown});
 }
 
-/// Writes the header with every valid entry counted, the first listed entries,
-/// and "and N more" for the rest, listed or not.
 fn writeModAssetNameList(w: *std.Io.Writer, arena: Allocator, label: []const u8, items: []const []const u8, more: usize) !void {
     const total = items.len + more;
     if (total == 0) return;
@@ -2027,8 +1934,6 @@ fn writeModAssetNameList(w: *std.Io.Writer, arena: Allocator, label: []const u8,
     if (total > shown) try w.print("    and {d} more\n", .{total - shown});
 }
 
-/// Each list holds the first listed entries; `<list>_more_count` counts the
-/// valid entries past them, so a list's full size is its length plus that count.
 fn writeModAssetsJson(jw: *std.json.Stringify, assets: ModAssetsView) !void {
     try jw.objectField("skills");
     try jw.write(assets.skills);
@@ -2089,9 +1994,7 @@ fn writeModMcpJson(jw: *std.json.Stringify, servers: []const ModMcpView) !void {
 
 pub const StatusSnapshot = struct {
     model: []const u8,
-    /// Where startup found `model`: FX_MODEL, settings, or default.
     model_origin: ?[]const u8 = null,
-    /// The reasoning effort a new session starts with, when the caller resolved one.
     effort: ?types.ReasoningEffort = null,
     provider_endpoint: ?[]const u8 = null,
     provider: model_provider.ProviderId = .gateway,
@@ -2104,27 +2007,16 @@ pub const StatusSnapshot = struct {
     mcp_config_error: ?[]const u8 = null,
     mcp_config_warning: ?mcp_contract.ProfileConfigWarning = null,
     permission_mode: types.PermissionMode,
-    /// The session modes ACP offers and the one a new session starts in,
-    /// when the caller has a mode registry with modes.
     modes: ?SessionModes = null,
-    /// The slash commands ACP offers, so a client can show them before an
-    /// ACP session exists. Empty when omitted.
     commands: []const SessionCommand = &.{},
     workspace_root: []const u8,
-    /// The interactive shell's session, which only the `/status` panel
-    /// shows. `fx status` runs outside any session and leaves it null.
     session: ?ShellSession = null,
-    /// Why the profile settings could not be read, for the `/status` panel.
-    /// The credential they select is then unknown, so no auth row is shown.
     settings_error: ?[]const u8 = null,
-    /// fx's folder: `$FX_HOME`, or `~/.fx` expanded. Shown when set.
     fx_home: ?[]const u8 = null,
     history_turns: usize,
     session_permission_grants: usize,
     agent_step_limit: usize,
-    /// Requested Ultrafast mode. The serving provider may still fall back.
     ultrafast_requested: bool = false,
-    /// The hooks in this workspace. `fx status` fills it; the `/status` panel leaves it `.not_checked`.
     hooks: HooksStatus = .not_checked,
 
     pub const SessionModes = struct {
@@ -2142,17 +2034,13 @@ pub const StatusSnapshot = struct {
     };
 
     pub const ShellSession = union(enum) {
-        /// No session could be created, so the shell saves nothing.
         unavailable,
         open: struct {
             id: []const u8,
-            /// `fx --resume <id>` opens it now: its log is on disk (D90).
             saved: bool,
         },
     };
 
-    /// The `/status` panel's rows, in order, the session first. Everything
-    /// is allocated with `alloc`, which should be an arena.
     pub fn panelRows(self: StatusSnapshot, alloc: Allocator) ![]PanelRow {
         var rows: std.ArrayList(PanelRow) = .empty;
         if (self.session) |session| try rows.append(alloc, .{ .label = "Session", .value = switch (session) {
@@ -2164,8 +2052,6 @@ pub const StatusSnapshot = struct {
         } });
         try rows.append(alloc, .{ .label = "Model", .value = try safeText(alloc, self.model) });
         if (self.provider != .gateway) {
-            // A configured provider's name lives in `self.provider`, this
-            // call's copy, so it is copied out with the rest.
             try rows.append(alloc, .{ .label = "Provider", .value = try safeText(alloc, providerDisplayName(&self.provider)) });
         }
         if (self.provider_endpoint) |endpoint| {
@@ -2424,14 +2310,9 @@ pub const StatusSnapshot = struct {
     }
 };
 
-/// One line of a read-only footer panel, such as `/status` and
-/// `/permissions` open. Both texts are terminal-safe.
 pub const PanelRow = struct {
-    /// Empty for an entry of a list.
     label: []const u8,
     value: []const u8,
-    /// An entry of the list the labeled row above it counts, drawn as a
-    /// bullet under its value.
     item: bool = false,
 };
 
@@ -2441,15 +2322,11 @@ pub const PermissionsSnapshot = struct {
     grants: []const types.PermissionGrant,
     rules: types.PermissionRuleSet = .{},
     runtime_grants_available: bool = true,
-    /// The open saved session's remembered rules, which only the
-    /// `/permissions` panel shows. `fx permissions` leaves it null.
     saved_rules: ?[]const SavedRule = null,
 
     pub const SavedRule = struct {
-        /// What `/permissions revoke` takes.
         id: u64,
         decision: []const u8,
-        /// The tool and arguments the rule matches, as it was remembered.
         identity: []const u8,
     };
 
@@ -2481,9 +2358,6 @@ pub const PermissionsSnapshot = struct {
         return try out.toOwnedSlice();
     }
 
-    /// The `/permissions` panel's rows, in order: the mode, each list with
-    /// its count and entries, and how to change them. Everything is
-    /// allocated with `alloc`, which should be an arena.
     pub fn panelRows(self: PermissionsSnapshot, alloc: Allocator) ![]PanelRow {
         var rows: std.ArrayList(PanelRow) = .empty;
         try rows.append(alloc, .{ .label = "Mode", .value = permissions.permissionModeDisplayLabel(self.mode) });
@@ -2543,8 +2417,6 @@ pub const PermissionsSnapshot = struct {
     }
 };
 
-/// What fx offers for one listed model: the same efforts and speed lanes a session on that model
-/// exposes. `efforts` excludes `auto`, which every model accepts.
 pub const ModelDetail = struct {
     name: ?[]const u8 = null,
     efforts: model_capabilities.ReasoningEffortOptions = .{},
@@ -2554,7 +2426,6 @@ pub const ModelDetail = struct {
 
 pub const ModelListSnapshot = struct {
     ids: []const []const u8,
-    /// One per id when the provider's catalog describes its models; empty otherwise.
     details: []const ModelDetail = &.{},
     provider: model_provider.ProviderId = .gateway,
     limit: ?usize = null,
@@ -2699,8 +2570,6 @@ pub const ModelListSnapshot = struct {
     }
 };
 
-/// How `fx sessions` and `fx sessions --live` print their text: color and
-/// width for a terminal, and the clock and home folder rows read from.
 pub const ListStyle = session_list_text.Style;
 
 pub const SessionListSnapshot = struct {
@@ -2838,12 +2707,9 @@ fn writeSessionDisplayJsonFields(writer: *std.Io.Writer, summary: session_store.
 
 pub const SessionDetailSnapshot = struct {
     state: session_codec.DurableSessionState,
-    /// `--tail`: only the last this many turns, each under its own number.
     tail: ?usize = null,
-    /// The `<id>/<agent>` a subagent was read by.
     address: ?[]const u8 = null,
 
-    /// Index of the first turn shown: the last `tail` of them, or all.
     fn firstShown(self: SessionDetailSnapshot) usize {
         const count = self.tail orelse return 0;
         return self.state.history.len - @min(count, self.state.history.len);
@@ -2912,7 +2778,6 @@ pub const SessionDetailSnapshot = struct {
 };
 
 test "--tail keeps the last turns under their own numbers for every length and count" {
-    // Seeded, so a failure names its case and replays.
     var prng = std.Random.DefaultPrng.init(0x7a11);
     const random = prng.random();
     var summary_text = "summary".*;
@@ -2995,7 +2860,6 @@ test "session detail text shows saved control bytes as escapes and keeps lines a
         const text = try shown.renderText(alloc);
         defer alloc.free(text);
         try std.testing.expect(text_utils.isTerminalSafeText(text));
-        // Lines and tabs stay, and a CRLF ends a line.
         try std.testing.expect(std.mem.find(u8, text, "ask \\x1b]0;owned\\x07\nline two\ttab\n") != null);
         try std.testing.expect(std.mem.find(u8, text, "tool_name: shell\\x07\n") != null);
         try std.testing.expect(std.mem.find(u8, text, "completed_tools: shell\\x07\n") != null);
@@ -3007,8 +2871,6 @@ test "session detail text shows saved control bytes as escapes and keeps lines a
     }
 }
 
-/// `fx sessions --live`: each session an fx process has open now, with its
-/// subagents, nested under the subagent that started them.
 pub const LiveSessionListSnapshot = struct {
     sessions: []const session_store.LiveSession,
     all_workspaces: bool = false,
@@ -3230,18 +3092,12 @@ pub const SessionForkSnapshot = struct {
     }
 };
 
-/// What `fx sessions convert` did (D61): counts, then one line per session
-/// it skipped.
 pub const SessionConvertSnapshot = struct {
     converted: usize,
     busy: usize,
     unreadable: usize,
     skipped: []const Skipped,
-    /// Each file a converted session was converted without, which its
-    /// earlier folder keeps.
     left_out: []const LeftOut = &.{},
-    /// Each subagent an older fx saved that no conversion takes, kept as it
-    /// is, with why no fx opens it.
     kept: []const Kept = &.{},
 
     pub const Kept = struct {
@@ -3251,23 +3107,15 @@ pub const SessionConvertSnapshot = struct {
 
     pub const Skipped = struct {
         id: []const u8,
-        /// `SessionBusy` or `InvalidSessionFormat`.
         code: []const u8,
-        /// The file and the reason, for an unreadable session.
         reason: ?[]const u8,
     };
 
     pub const LeftOut = struct {
-        /// The converted session.
         id: []const u8,
-        /// The session that kept the file: `id`, or one of its subagents.
         member: []const u8,
         file: []const u8,
-        /// `too_large`, a side file over `limit`, which is `bytes` long; or
-        /// `not_regular`, `unreadable` or `too_deep`, hosted terminal state
-        /// the copy can't take.
         cause: []const u8,
-        /// Why, as a clause.
         reason: []const u8,
         bytes: u64,
         limit: u64,
@@ -3284,8 +3132,6 @@ pub const SessionConvertSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         try out.writer.print("converted {d}, busy {d}, unreadable {d}\n", .{ self.converted, self.busy, self.unreadable });
-        // Ids, file names, and reasons come from v1 session folders, which
-        // are outside text: each field shows as one terminal-safe line (R4.6).
         const safe = text_utils.terminalSafeTextLine;
         for (self.skipped) |skipped| {
             if (skipped.reason) |reason| {
@@ -3307,7 +3153,6 @@ pub const SessionConvertSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         try out.writer.print("{{\"kind\":\"sessions_convert\",\"converted\":{d},\"busy\":{d},\"unreadable\":{d}", .{ self.converted, self.busy, self.unreadable });
-        // A skip fails the command; its error names the first one.
         if (self.skipped.len > 0) {
             try out.writer.writeAll(",\"error\":");
             try text_utils.writeJsonCompact(self.skipped[0].code, &out.writer);
@@ -3351,7 +3196,6 @@ test "fx sessions convert shows a v1 file name's escape bytes as text, and JSON 
     defer alloc.free(text);
     try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
-    // A line break in a name cannot start a line of its own.
     try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, text, "\n"));
     try std.testing.expect(std.mem.find(u8, text, "root: converted without terminal/bad\\x1b[31m\\x1b]999;owned\\x07\\x0aroot: converted without forged \u{1f469}\u{200d}\u{1f4bb} because") != null);
     try std.testing.expect(std.mem.find(u8, text, "img: unreadable: images/bad\\x1b[31mimg.png can't be read") != null);
@@ -3435,7 +3279,6 @@ test "fx sessions convert names each subagent it keeps as it is, in text and JSO
 }
 
 pub const DoctorSnapshot = struct {
-    /// The fx version that ran the checks.
     version: []const u8 = "",
     workspace_root: []const u8,
     model: []const u8,
@@ -3458,17 +3301,10 @@ pub const DoctorSnapshot = struct {
     }
 
     pub const TextStyle = struct {
-        /// Colors the status marks, headings, and fixes; for a terminal
-        /// that allows color.
         color: bool = false,
-        /// The terminal's width. A long value, detail, or fix then wraps
-        /// at a space and goes on under its own column, so the columns
-        /// stay whole. Null, as for a pipe, writes each on one line.
         columns: ?usize = null,
     };
 
-    /// The report a person reads: what doctor ran with, then each check
-    /// under its group, then the totals.
     pub fn renderTextStyled(self: DoctorSnapshot, alloc: Allocator, style: TextStyle) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
@@ -3488,7 +3324,6 @@ pub const DoctorSnapshot = struct {
         try w.writeAll("\n\n");
 
         try writeDoctorField(w, alloc, "Workspace", self.workspace_root, style.columns);
-        // Each value is built whole first, so it wraps as one.
         var value: std.Io.Writer.Allocating = .init(alloc);
         defer value.deinit();
         const v = &value.writer;
@@ -3515,7 +3350,6 @@ pub const DoctorSnapshot = struct {
             var shown = false;
             for (self.checks) |entry| {
                 if (DoctorGroup.of(entry.name) != group) continue;
-                // The header already names the workspace.
                 if (std.mem.eql(u8, entry.name, "workspace") and entry.status == .ok) continue;
                 if (!shown) {
                     try w.writeByte('\n');
@@ -3633,24 +3467,16 @@ pub const CreditsSnapshot = struct {
     balance: ?[]const u8 = null,
     used: ?[]const u8 = null,
     plan: ?[]const u8 = null,
-    /// The team's Token Pass credit, a separate balance, while it has an
-    /// active Token Pass.
     token_pass: ?TokenPassCredit = null,
-    /// The Gateway said the team has no active Token Pass (`token_pass: null`),
-    /// as opposed to a reply that does not mention Token Pass.
     no_token_pass: bool = false,
     raw_json: ?[]const u8 = null,
     err_message: ?[]const u8 = null,
 
     pub const TokenPassCredit = struct {
-        /// The credit left, or null when the Gateway could not read it.
         remaining: ?[]const u8 = null,
-        /// When the credit resets, as the Gateway writes it.
         resets_at: ?[]const u8 = null,
     };
 
-    /// Frees provider-owned fields. `raw_json` remains borrowed presentation
-    /// input and is not released here.
     pub fn deinit(self: *CreditsSnapshot, alloc: Allocator) void {
         if (self.balance) |value| alloc.free(value);
         if (self.used) |value| alloc.free(value);
@@ -3850,9 +3676,6 @@ pub const UpgradeSnapshot = struct {
                 }
             },
             .up_to_date => {
-                // fx refuses an older target, a dev build with a lower build number
-                // or a stable release with a lower version, so the line names the
-                // running build, not the target's.
                 const running_known = self.current_revision.len > 0;
                 const revision = if (running_known) self.current_revision else self.latest_revision;
                 const version = if (running_known) self.current else self.latest;
@@ -3976,7 +3799,6 @@ fn countDoctorChecks(checks: []const doctor_runtime.Check) DoctorCheckCounts {
     return counts;
 }
 
-/// The groups `fx doctor` shows its checks under, in this order.
 const DoctorGroup = enum {
     install,
     config,
@@ -4033,20 +3855,11 @@ fn doctorStatusMark(status: doctor_runtime.CheckStatus) []const u8 {
 }
 
 const doctor_field_width = 13;
-/// The check name column, wide enough for `mcp_config`.
 const doctor_name_width = 11;
-/// Where a check's detail starts: two spaces, the mark, a space, the name.
 const doctor_detail_column = 4 + doctor_name_width;
-/// Where a fix's text starts, after `fix: ` under the detail.
 const doctor_fix_column = doctor_detail_column + "fix: ".len;
-/// Below this many columns for the text, wrapping would leave too little on
-/// each line, so the text is written whole and the terminal wraps it.
 const doctor_min_wrap_width = 20;
 
-/// Writes `raw` made terminal-safe, starting at column `indent`. With a
-/// known `columns`, it breaks at the last space that fits before the edge
-/// and starts each next line at `indent`; a word wider than a whole line
-/// breaks at the edge, between whole characters, emoji sequences included.
 fn writeDoctorWrapped(w: *std.Io.Writer, alloc: Allocator, raw: []const u8, indent: usize, columns: ?usize) !void {
     const width = columns orelse return writeTerminalSafe(w, alloc, raw);
     if (width < indent + doctor_min_wrap_width) return writeTerminalSafe(w, alloc, raw);
@@ -4056,7 +3869,6 @@ fn writeDoctorWrapped(w: *std.Io.Writer, alloc: Allocator, raw: []const u8, inde
     var first = true;
     while (rest.len > 0) {
         var line = display_width.wrapCutIgnoringAnsi(rest, width - indent);
-        // A single character wider than the line still takes one line.
         if (line.len == 0) line = rest[0..display_width.displayUnitAt(rest, 0).byte_len];
         if (!first) {
             try w.writeByte('\n');
@@ -4080,7 +3892,6 @@ fn writeDoctorField(w: *std.Io.Writer, alloc: Allocator, label: []const u8, valu
     try w.writeByte('\n');
 }
 
-/// SGR codes for the doctor report, written only when color is on.
 const DoctorPaint = struct {
     color: bool,
 
@@ -4193,9 +4004,6 @@ fn writeSessionUserTurnText(writer: *std.Io.Writer, alloc: Allocator, user: type
     }
 }
 
-/// Saved text as a terminal can show it: lines and tabs stay, and every
-/// other control byte becomes a visible escape, so a model's or a tool's
-/// own sequences never reach the terminal.
 fn writeTextBlock(writer: *std.Io.Writer, alloc: Allocator, text: []const u8) !void {
     if (text.len == 0) {
         try writer.writeAll("(empty)\n");
@@ -4757,8 +4565,6 @@ test "doctor's MCP rows say what doctor found for each server it checked" {
     };
     const text = try doctor.renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
-    // The text names how many servers there are; each server's own result
-    // is a check line, and the JSON carries every field.
     try std.testing.expect(std.mem.find(u8, text, "  MCP          3 servers\n") != null);
     const json = try doctor.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(json);
@@ -4855,7 +4661,6 @@ test "model list explains public-only and rejected-credential catalogs" {
         json,
     );
 
-    // An API key hides nothing, so the note must stay absent.
     const quiet_text = try shown.renderText(alloc);
     defer alloc.free(quiet_text);
     try std.testing.expect(std.mem.find(u8, quiet_text, "team-private") == null);
@@ -5002,7 +4807,6 @@ test "core session list snapshot text and json stay stable" {
     script_session.history_len = 1;
     const script_text = try (SessionListSnapshot{ .sessions = @as(*const [1]session_store.SessionSummary, &script_session) }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(script_text);
-    // The language is in JSON only.
     try std.testing.expect(std.mem.find(u8, script_text, "\nUntitled session      1  just now  legacy\n") != null);
     try std.testing.expect(std.mem.find(u8, script_text, "Latin") == null);
 
@@ -5011,7 +4815,6 @@ test "core session list snapshot text and json stay stable" {
     long_session.title = @constCast(long_title);
     const long_text = try (SessionListSnapshot{ .sessions = @as(*const [1]session_store.SessionSummary, &long_session) }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(long_text);
-    // Outside a terminal a title prints whole.
     try std.testing.expect(std.mem.find(u8, long_text, "\n" ++ long_title ++ "      3  just now  abc\n") != null);
 
     const warning_text = try (SessionListSnapshot{
@@ -5046,7 +4849,6 @@ test "core session list text reads updated times in the local zone" {
     defer local_time.test_zone = .utc;
     const text = try (SessionListSnapshot{ .sessions = &sessions, .style = .{ .now_ms = 1_800_000_000_000 } }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
-    // 2023-11-14 22:13:20 UTC is already the 15th in IST.
     try std.testing.expect(std.mem.find(u8, text, "\nUntitled session      0  2023-11-15  local\n") != null);
 }
 
@@ -5544,7 +5346,6 @@ test "doctor text wraps long values, details, and fixes under their own columns 
     };
     const text = try snapshot.renderTextStyled(std.testing.allocator, .{ .columns = 50 });
     defer std.testing.allocator.free(text);
-    // The path has no space, so it breaks at the edge.
     const workspace =
         "  Workspace    /Users/example/Developer/a-very-lon\n" ++
         "               g-folder-name-for-wrapping\n";
@@ -5558,12 +5359,10 @@ test "doctor text wraps long values, details, and fixes under their own columns 
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| try std.testing.expect(display_width.visibleWidth(line) <= 50);
 
-    // Without a width, as for a pipe, each stays on one line.
     const piped = try snapshot.renderText(std.testing.allocator);
     defer std.testing.allocator.free(piped);
     try std.testing.expect(std.mem.find(u8, piped, "  ! install    another fx at /usr/local/bin/fx is on PATH; a shell may run it instead\n") != null);
 
-    // Too narrow to leave 20 columns for the text: written whole.
     const narrow = try snapshot.renderTextStyled(std.testing.allocator, .{ .columns = 30 });
     defer std.testing.allocator.free(narrow);
     try std.testing.expectEqualStrings(piped, narrow);
@@ -5571,8 +5370,6 @@ test "doctor text wraps long values, details, and fixes under their own columns 
 
 test "doctor text wraps every header value, and breaks a long word between whole emoji" {
     const smile = "\u{1F600}";
-    // 18 two-column emoji in one word: 36 columns, more than the 35 left
-    // after the 15-column indent at a width of 50.
     const emoji_word = text_utils.repeat(smile, 18);
     const checks = [_]doctor_runtime.Check{.{ .name = "skills", .status = .warn, .detail = emoji_word, .fix = "rename it" }};
     const snapshot = DoctorSnapshot{
@@ -5589,7 +5386,6 @@ test "doctor text wraps every header value, and breaks a long word between whole
         "               and-more-words-after-it\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "  Auth         AI_GATEWAY_API_KEY \u{00b7} team\n" ++
         "               a-team-with-a-long-name-too\n") != null);
-    // 17 emoji fill 34 columns; the 18th would cross the edge.
     try std.testing.expect(std.mem.find(u8, text, "  ! skills     " ++ text_utils.repeat(smile, 17) ++ "\n               " ++ smile ++ "\n") != null);
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| try std.testing.expect(display_width.visibleWidth(line) <= 50);
@@ -5740,7 +5536,6 @@ test "core credits snapshot leaves out a Token Pass balance the Gateway could no
     defer std.testing.allocator.free(body);
     try std.testing.expectEqualStrings("token_pass_resets_at=2026-12-05T08:00:00.000Z", body);
 
-    // JSON keeps the object, so it still says the team has Token Pass.
     const json = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(json);
     try std.testing.expectEqualStrings(
@@ -5814,7 +5609,6 @@ test "core upgrade snapshot renders errors and statuses" {
     defer std.testing.allocator.free(up_to_date_text);
     try std.testing.expectEqualStrings("fx is already up to date (v0.2.9)\n", up_to_date_text);
 
-    // A refused older stable release names the running version.
     const older_text = try (UpgradeSnapshot{
         .current = "0.0.2",
         .latest = "0.0.1",
@@ -6078,7 +5872,6 @@ test "usage text and JSON render a Grok plan's allowance and credits" {
     );
 
     {
-        // West of UTC, the reset falls on the previous calendar day.
         local_time.test_zone = .{ .offset_s = -5 * std.time.s_per_hour, .name = "EST" };
         defer local_time.test_zone = .utc;
         const local_text = try (UsageSnapshot{ .snapshot = &snapshot }).render(alloc, .text);
@@ -6139,8 +5932,6 @@ test "usage text and JSON render a Codex plan's limits" {
     defer snapshot.deinit();
     const contract: UsageSnapshot = .{ .snapshot = &snapshot };
 
-    // With activity: tokens by period, records, habits, and shares by model
-    // and surface for the period asked for.
     var with_profile = snapshot;
     var limits = snapshot.codex_usage.?;
     limits.profile = .{
@@ -6629,7 +6420,6 @@ test "slack text reads the access expiry in the local zone" {
         .app_id = null,
         .team_id = null,
         .bot_user_id = null,
-        // 2026-10-15 00:00 UTC.
         .expires_at_ms = 20741 * std.time.ms_per_day,
         .refresh_expires_at_ms = null,
     };
@@ -6668,7 +6458,6 @@ pub fn writePlainBuildLabel(
     });
 }
 
-/// Caller owns the returned slice.
 pub fn oneOffHeaderMessageStyled(alloc: Allocator, color: bool) ![]u8 {
     const channel = update_target.Channel.parse(build_options.update_channel) orelse .stable;
     var label_buf: [plain_build_label_bytes]u8 = undefined;

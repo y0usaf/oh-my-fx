@@ -709,7 +709,6 @@ test "FXC-2539: web_fetch transport failure path returns OutOfMemory at every al
     try std.testing.expect(saw_oom);
     try std.testing.expect(saw_non_oom);
 
-    // A socket's WriteFailed is a failed fetch, not out of memory, and keeps its failure body.
     var write_failed = MockTransport{ .err = error.WriteFailed };
     defer write_failed.deinit(alloc);
     const outcome = try fetchConvertedOutcome(.{ .allocator = alloc }, "https://example.com/docs", write_failed.transport());

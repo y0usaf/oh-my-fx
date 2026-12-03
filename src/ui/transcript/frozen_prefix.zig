@@ -1,19 +1,3 @@
-//! The frozen prefix: the renderer's state after the entries that belong to
-//! finished turns, kept so the next preparation renders only the entries
-//! after them.
-//!
-//! Every reuse is checked by content. A slot holds the key its entries had
-//! when it was captured: a hash of those entries, the render action each one
-//! got, the width, and the styles. A preparation resumes from the slot only
-//! when the same entries hash to the same key now, so an entry changed in
-//! place, a removed entry, a new width, or a different tool grouping makes it
-//! render everything again rather than show stale rows.
-//!
-//! The slots live in the transcript runtime. The mutation shadows cloned from
-//! it borrow its store, so a commit's preparation reuses the prefix too.
-//! In test builds, the oracle in `source_preparation.zig` checks every resumed
-//! render against a full one.
-
 const std = @import("std");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
@@ -23,21 +7,15 @@ const TranscriptEntry = transcript_blocks.TranscriptEntry;
 const EntryRenderAction = transcript_blocks.EntryRenderAction;
 const PreparationResume = transcript_blocks.PreparationResume;
 
-/// The two renders that walk every entry: the prepared flow the painter
-/// uses, and the plain transcript bytes the store keeps.
 pub const Mode = enum { prepared, plain };
 
 pub const Slot = struct {
     key: u64,
     state: PreparationResume,
-    /// The allocator `state` and `lines` use.
     alloc: Allocator,
     lines: ?Lines = null,
 };
 
-/// The hard lines of a prepared prefix that end at or before its last newline,
-/// with their visual rows, so a preparation measures only the lines after
-/// them. `starts` holds every line start below `complete_end`.
 pub const Lines = struct {
     complete_end: usize,
     starts: []usize,
@@ -46,8 +24,6 @@ pub const Lines = struct {
 
 pub const FrozenPrefix = struct {
     slots: [2]?Slot = .{ null, null },
-    /// Preparations that resumed, that found no valid slot, and captures,
-    /// for tests and traces.
     hits: u64 = 0,
     misses: u64 = 0,
     captures: u64 = 0,
@@ -56,8 +32,6 @@ pub const FrozenPrefix = struct {
         for (&self.slots) |*slot| clear(slot);
     }
 
-    /// The slot for `mode` when it covers at most `limit` entries and they
-    /// still hash to its key.
     pub fn valid(
         self: *FrozenPrefix,
         mode: Mode,
@@ -74,7 +48,6 @@ pub const FrozenPrefix = struct {
         return &slot.state;
     }
 
-    /// Takes ownership of `state`, captured with `alloc`, replacing the slot.
     pub fn store(self: *FrozenPrefix, mode: Mode, slot_key: u64, state: PreparationResume, alloc: Allocator) void {
         const slot = &self.slots[@backingInt(mode)];
         clear(slot);
@@ -82,16 +55,11 @@ pub const FrozenPrefix = struct {
         self.captures += 1;
     }
 
-    /// The cached lines of the slot for `mode`, when they have been attached.
     pub fn lines(self: *const FrozenPrefix, mode: Mode) ?*const Lines {
         const slot = &(self.slots[@backingInt(mode)] orelse return null);
         return if (slot.lines) |*value| value else null;
     }
 
-    /// Attaches the lines of the slot's prefix, taken from the line index of a
-    /// render that starts with the prefix bytes. Does nothing when the slot
-    /// has lines, has no complete line, or `bytes` does not start with its
-    /// prefix.
     pub fn attachLines(
         self: *FrozenPrefix,
         mode: Mode,
@@ -107,9 +75,6 @@ pub const FrozenPrefix = struct {
         if (complete_end > bytes.len or !std.mem.eql(u8, bytes[0..complete_end], prefix[0..complete_end])) return;
         var count: usize = 0;
         while (count < starts.len and starts[count] < complete_end) count += 1;
-        // Both copies exist before `slot.lines` is written: a literal with a
-        // `try` inside writes its earlier fields into the slot first, and the
-        // errdefer would leave the slot holding freed starts.
         const owned_starts = try slot.alloc.dupe(usize, starts[0..count]);
         errdefer slot.alloc.free(owned_starts);
         const owned_rows = try slot.alloc.dupe(u16, visual_rows[0..count]);
@@ -136,9 +101,6 @@ pub const FrozenPrefix = struct {
     }
 };
 
-/// The entries before this index belong to finished turns: it is just after
-/// the last turn summary, which closes a turn. No tool group spans it, since
-/// a group belongs to one step of one turn.
 pub fn boundary(entries: []const TranscriptEntry) usize {
     var index = entries.len;
     while (index > 0) {
@@ -155,10 +117,6 @@ fn actionsFor(actions: []const EntryRenderAction, count: usize) []const EntryRen
     return if (actions.len == 0) &.{} else actions[0..count];
 }
 
-/// The content key of a prefix: its entries, their render actions, the width,
-/// and the styles, the sent-message card's own styles too. A key covers every entry of the finished turns and is
-/// checked on every preparation, so it folds small fields with an integer mix
-/// and hashes each byte payload once, instead of streaming every field.
 pub fn key(
     mode: Mode,
     entries: []const TranscriptEntry,
@@ -199,11 +157,8 @@ fn flags(a: bool, b: bool) u64 {
 fn hashEntry(start: u64, entry: TranscriptEntry) u64 {
     var h = mix(start, @backingInt(std.meta.activeTag(entry)));
     switch (entry) {
-        // Most entries are tool and status lines, so these are keyed field by
-        // field. A new field must be keyed here too.
         .raw_bytes => |value| {
             comptime std.debug.assert(@typeInfo(@TypeOf(value)).@"struct".field_names.len == 8);
-            // `tail_trimmed` only marks freed tail entries for Ctrl+O page filtering, not inline paint.
             _ = value.tail_trimmed;
             h = mix(h, value.id);
             h = mix(h, @bitCast(value.created_at_ms));
@@ -216,15 +171,12 @@ fn hashEntry(start: u64, entry: TranscriptEntry) u64 {
                 .uncomputed, .empty => {},
             }
         },
-        // The text buffer's capacity differs between clones; only its bytes count.
         .assistant_turn => |value| {
             h = mix(h, value.id);
             h = mix(h, @bitCast(value.created_at_ms));
             h = mix(h, flags(value.inline_hidden, false));
             h = mix(h, bytesHash(value.segments.text.items));
         },
-        // An image's decoded bytes can be large and do not change how the
-        // prompt renders; its identity and size do.
         .user_turn => |value| {
             var hasher = std.hash.Wyhash.init(0);
             std.hash.autoHash(&hasher, value.id);
@@ -267,7 +219,6 @@ fn hashAction(start: u64, action: EntryRenderAction) u64 {
     };
 }
 
-/// One line's provenance as a word: its tag in the low byte, then its fields.
 fn provenanceWord(line: transcript_blocks.LineProvenance) u64 {
     const tag: u64 = @backingInt(std.meta.activeTag(line));
     return switch (line) {
@@ -280,9 +231,6 @@ fn provenanceWord(line: transcript_blocks.LineProvenance) u64 {
         .block_separator, .boundary_blank, .capped_continuation, .unattributed, .empty_transcript => tag,
     };
 }
-
-// ---------------------------------------------------------------------------
-// Tests
 
 const testing = std.testing;
 
@@ -317,8 +265,6 @@ test "the key changes with an entry, an action, the width, and the styles" {
     try testing.expect(base != key(.prepared, &entries, &actions, 81, .{}));
     try testing.expect(base != key(.prepared, &entries, &actions, 80, .{ .dim_style = "\x1b[2m" }));
     try testing.expect(base != key(.plain, &entries, &.{}, 80, .{}));
-    // A sent message draws in the card's styles, so a theme or setting
-    // change to them changes the key too.
     defer user_message_card.setFillEnabled(false);
     user_message_card.setFillEnabled(!user_message_card.fillEnabled());
     try testing.expect(base != key(.prepared, &entries, &actions, 80, .{}));
@@ -358,13 +304,10 @@ test "a slot is valid only while its entries hash the same" {
     rendered.deinit(alloc);
     store.store(.plain, key(.plain, entries[0..2], &.{}, 80, .{}), captured.?, alloc);
     try testing.expect(store.valid(.plain, &entries, &.{}, 80, .{}, 3) != null);
-    // The boundary moved before the slot, or the width changed.
     try testing.expect(store.valid(.plain, &entries, &.{}, 80, .{}, 1) == null);
     try testing.expect(store.valid(.plain, &entries, &.{}, 70, .{}, 3) == null);
-    // An entry inside the prefix changed in place.
     const changed = [_]TranscriptEntry{ rawEntry(1, "uno\n", .unknown_raw), rawEntry(2, "0s\n", .turn_summary), rawEntry(3, "live\n", .tool_status) };
     try testing.expect(store.valid(.plain, &changed, &.{}, 80, .{}, 3) == null);
-    // An entry after it did not matter.
     const later = [_]TranscriptEntry{ rawEntry(1, "one\n", .unknown_raw), rawEntry(2, "0s\n", .turn_summary), rawEntry(3, "done\n", .tool_status) };
     try testing.expect(store.valid(.plain, &later, &.{}, 80, .{}, 3) != null);
     store.discard(.plain);

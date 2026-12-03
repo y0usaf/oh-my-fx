@@ -1,23 +1,4 @@
 #!/usr/bin/env python3
-"""Measure interactive launch latency: keypress to first fx frame.
-
-Each run starts fx on a fresh pseudo-terminal, answers the terminal queries a
-fast emulator answers (background color, cursor position, color scheme,
-device attributes), and timestamps the output. After a fixed window it sends
-Ctrl+D and records exit latency plus the process's CPU time and peak RSS.
-
-Binaries are interleaved round-robin, after unrecorded warmup launches, so
-every candidate sees the same machine load. Results depend on the profile and
-working directory in use: by default fx runs with the caller's environment and
-HOME, which is what users feel. Pass --isolated-home for a reproducible empty
-profile. Auto-upgrade is disabled, and a binary that changes on disk during
-the run invalidates the results.
-
-Usage:
-  python3 benchmarks/first_frame.py                              # ./zig-out/bin/fx, 30 runs
-  python3 benchmarks/first_frame.py --binary /tmp/fx-base --binary ./zig-out/bin/fx
-  python3 benchmarks/first_frame.py --isolated-home --cwd /tmp --runs 50 --json out.json
-"""
 
 import argparse
 import fcntl
@@ -38,7 +19,6 @@ import time
 DEFAULT_MARKER = "Run /help"
 EOF_EXIT_TIMEOUT_S = 10.0
 
-# (pattern, reply). A None reply answers DECRQM for the captured mode.
 QUERY_REPLIES = [
     (re.compile(rb"\x1b\]11;\?(?:\x1b\\|\x07)"), b"\x1b]11;rgb:1d1d/1f1f/2121\x1b\\"),
     (re.compile(rb"\x1b\]10;\?(?:\x1b\\|\x07)"), b"\x1b]10;rgb:e5e5/e5e5/e5e5\x1b\\"),
@@ -53,11 +33,6 @@ QUERY_REPLIES = [
 
 
 def query_replies(chunk, background_reply=True):
-    """Return the bytes a responsive terminal would send back for `chunk`.
-
-    Without `background_reply`, act like a terminal that ignores the OSC 11
-    background color query but answers everything else.
-    """
     out = b""
     for pattern, reply in QUERY_REPLIES if background_reply else QUERY_REPLIES[1:]:
         for match in pattern.finditer(chunk):
@@ -66,7 +41,6 @@ def query_replies(chunk, background_reply=True):
 
 
 def percentile(values, p):
-    """Nearest-rank percentile; None for an empty sample."""
     if not values:
         return None
     ordered = sorted(values)
@@ -228,7 +202,6 @@ def main():
 
     env = dict(os.environ)
     env.pop("TMUX", None)
-    # fx updates its own executable in place; a measured binary must not change.
     env.setdefault("FX_AUTO_UPGRADE", "0")
     env.setdefault("TERM_PROGRAM", "ghostty")
     env["TERM"] = "xterm-256color"

@@ -1,9 +1,3 @@
-//! First-party lifecycle hook providers.
-//!
-//! The Herdr provider reports semantic foreground state for interactive work.
-//! Notification hooks live in `notifications` and keep sound policy outside
-//! the Core hook harness.
-
 const std = @import("std");
 const hooks = @import("../core/hooks/hooks.zig");
 const herdr = @import("hooks/herdr.zig");
@@ -13,9 +7,6 @@ pub const Client = herdr.Client;
 
 pub fn Runtime(comptime App: type) type {
     return struct {
-        /// Turns herdr on from the environment and reports the session and
-        /// an idle pane. Later changes come from `reconcile`, so one agent's
-        /// turn ending can't mark the pane idle while another works.
         pub fn configure(app: *App, active_session_id: ?[]const u8) !void {
             app.herdr.initFromEnv(app.alloc);
             if (!app.herdr.enabled) return;
@@ -27,12 +18,6 @@ pub fn Runtime(comptime App: type) type {
             app.herdr.announce();
         }
 
-        /// Reports the busiest agent's state when it changed: blocked over
-        /// working, and working over idle. The main loop runs it after each
-        /// pass, since it owns every agent's prompts. When a turn began or
-        /// went on since the last pass, it reports working first, so a turn
-        /// that ends before this pass looks, as one can right after an
-        /// answer, still shows as working.
         pub fn reconcile(app: *App) void {
             if (!app.herdr.enabled) return;
             const began_work = app.agentsBeganWork();
@@ -99,7 +84,6 @@ const RecordingClient = struct {
     }
 };
 
-/// The tags of `app_agents_runtime.Busiest`, for the test apps below.
 const TestBusiest = enum { needs_approval, has_question, needs_you, working, idle };
 
 test "an app that knows its busiest agent reports the pane state only on a change" {
@@ -127,8 +111,6 @@ test "an app that knows its busiest agent reports the pane state only on a chang
 
     try Provider.configure(&app, null);
     const view = app.lifecycle_runtime.freeze();
-    // One agent's turn ending says nothing about the others, so no
-    // lifecycle hook reports.
     try std.testing.expect(!view.hasPostTurnEnd());
     try std.testing.expect(!view.hasAttentionRequired());
 
@@ -180,14 +162,11 @@ test "a turn that went on and ended between two passes reports working before id
     defer app.lifecycle_runtime.deinit();
     try Provider.configure(&app, null);
 
-    // A question waits; the user answers it, and the turn ends before the
-    // next pass looks.
     app.busiest = .has_question;
     Provider.reconcile(&app);
     app.busiest = .idle;
     app.began_work = true;
     Provider.reconcile(&app);
-    // A turn that is still working when the pass looks reports working once.
     app.busiest = .working;
     app.began_work = true;
     Provider.reconcile(&app);

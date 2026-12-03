@@ -1,8 +1,3 @@
-//! The block an answered question batch leaves in the transcript: each
-//! question under its batch ordinal, with the muted answer hanging beneath.
-//! The transcript keeps the answers and lays the block out at the width of
-//! every paint, so it wraps like the text around it after a resize.
-
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -14,8 +9,6 @@ const transcript_blocks = @import("transcript_blocks.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Copies `answers` and every string in them. The caller owns the result and
-/// frees it with `freeAnswers`.
 pub fn dupeAnswers(alloc: Allocator, answers: []const types.QuestionAnswer) ![]types.QuestionAnswer {
     const owned = try alloc.alloc(types.QuestionAnswer, answers.len);
     var copied: usize = 0;
@@ -49,7 +42,6 @@ pub fn answersRetainedBytes(answers: []const types.QuestionAnswer) usize {
     return total;
 }
 
-/// Styles for Markdown shown outside the assistant's text, in the active theme.
 pub fn markdownStyles() transcript_blocks.Styles {
     return .{
         .reset_style = ui_render.reset_style,
@@ -58,12 +50,8 @@ pub fn markdownStyles() transcript_blocks.Styles {
     };
 }
 
-/// Declared, not inferred: the transcript renderer calls `compose`, and the
-/// Markdown renderer it calls renders transcript entries in turn.
 pub const ComposeError = error{ OutOfMemory, WriteFailed };
 
-/// The rows of `answers` at `cols`. The answer pairs are borrowed. The caller
-/// owns the result.
 pub fn compose(
     alloc: Allocator,
     answers: []const types.QuestionAnswer,
@@ -87,9 +75,6 @@ fn writeQuestionAnswer(
     number: usize,
     cols: u16,
 ) !void {
-    // The question is numbered by its position in the batch; the muted
-    // answer hangs beneath, aligned under the question text. Pure
-    // typography, so the block never reads as a tool group.
     var prefix_buf: [16]u8 = undefined;
     const question_prefix = std.mem.print(&prefix_buf, "  {d}) ", .{number}) catch "  ";
     var indent_buf: [16]u8 = undefined;
@@ -104,9 +89,6 @@ fn writeQuestionAnswer(
     try writeField(writer, indent, indent, answer, cols, ui_render.statusline_style);
 }
 
-/// Writes the question as Markdown, as the prompt showed it, with its rows
-/// hanging under the first text column. Returns false, with nothing written,
-/// when the Markdown draws nothing or the terminal is too narrow for it.
 fn writeMarkdownQuestion(
     alloc: Allocator,
     writer: *std.Io.Writer,
@@ -115,8 +97,6 @@ fn writeMarkdownQuestion(
     question: []const u8,
     cols: u16,
 ) !bool {
-    // Rendered rows start after the transcript's gutter, which the ordinal
-    // prefix takes the place of.
     const gutter: usize = 2;
     if (indent.len < gutter or cols < indent.len + 4) return false;
     const render_cols: u16 = @intCast(cols - (indent.len - gutter));
@@ -124,8 +104,6 @@ fn writeMarkdownQuestion(
 
     const rendered = markdown_document.renderRows(alloc, question, render_cols, markdownStyles()) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        // The question still shows, as plain text, as it does when the
-        // terminal is too narrow for its Markdown.
         debug_trace.logf("question", "answered question markdown failed err={s}; drawn as plain text", .{@errorName(err)});
         return false;
     };
@@ -145,9 +123,6 @@ fn writeMarkdownQuestion(
     return true;
 }
 
-// Wraps like the main transcript: soft wrap at word boundaries inside each
-// hard line, with continuation rows hanging under the field's first text
-// column. Long fields never trail off with an ellipsis.
 fn writeField(
     writer: *std.Io.Writer,
     first_prefix: []const u8,
@@ -180,9 +155,6 @@ pub const WrappedTextLine = struct {
     next_start: usize,
 };
 
-/// The next row of `text` from `start` that fits `content_width` columns:
-/// it breaks at a space when one fits, at a hard line break, or inside a word
-/// only when the word alone is wider than the row.
 pub fn nextWrappedTextLine(text: []const u8, start: usize, content_width: usize) WrappedTextLine {
     if (start >= text.len) return .{ .content_end = text.len, .next_start = text.len };
 

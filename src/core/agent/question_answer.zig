@@ -5,8 +5,6 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Most questions one `ask_user_question` call may ask. The tool schema, the
-/// argument parser, and saved-result decoding all share this bound.
 pub const max_questions: u32 = 20;
 
 const EncodeError = Allocator.Error || error{
@@ -30,8 +28,6 @@ fn writeEncodedJson(
     try writer.writeAll("]");
 }
 
-/// Encodes ordered question entries and answers as an owned JSON result.
-/// The caller owns the returned slice and must free it with `alloc`.
 pub fn encodeJson(
     alloc: Allocator,
     entries: []const types.QuestionBatchEntry,
@@ -49,8 +45,6 @@ pub fn encodeJson(
     return out.toOwnedSlice();
 }
 
-/// Decodes a successful question result. Returned strings borrow from `output`
-/// or allocations in `arena`; both must outlive the returned answers.
 pub fn decodeJson(
     arena: Allocator,
     output: []const u8,

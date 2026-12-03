@@ -1,98 +1,4 @@
 #!/usr/bin/env bash
-# Decide which of CI's long model checks a change needs.
-#
-# Usage: detect-ci-need.sh <base-revision> <head-revision>
-#
-# libfx: the SDK durable model check, four parts that run
-# scripts/sdk-model-check.sh side by side, model-checks tests/tla/sdk/ and
-# drives libfx along its state graphs, which takes about 45 minutes in all. A
-# pull request runs it only when it touches code libfx owns: sdk/, the SDK
-# models in tests/tla/sdk/, their drivers in tests/tla/drivers/*.mjs and
-# tests/tla/drivers/sdk/, the shared driver code in tests/tla/drivers/lib/,
-# the shared TLC code in tests/tla/lib/, the Node-API and WebAssembly core
-# entry points, src/acp/, src/core/hosts/, src/core/session_manager/, or
-# scripts/sdk-model-check.sh.
-#
-# mcp: the TLA+ MCP jobs, the engine models and driver and the host models and
-# drivers (three parts of one job: the SignIn model, the other models, and the
-# drivers), model-check tests/tla/mcp/ and tests/tla/mcp_host/ and drive the
-# MCP engine and fx along them. They run in parallel and take 7 to 28 minutes.
-# A pull request runs them only when it touches src/mcp/,
-# src/core/mcp_host/, src/core/mcp/, src/core/shared/net_connect.zig (the
-# connect its model Connect.tla checks), those models, their drivers in
-# tests/tla/drivers/mcp/, tests/tla/drivers/mcp_host/, and
-# tests/tla/drivers/lib/, the shared TLC code in tests/tla/lib/ (the MCP
-# driver's bridge runs it), the MCP fixtures in tests/e2e/fixtures/, or the
-# helpers the drivers load: tests/e2e/tmux-helpers.ts,
-# tests/evals/eval-helpers.ts, tests/e2e/render-lab/tape.ts,
-# tests/e2e/mcp-rules-paths.ts, and tests/e2e/conditional-guidance-oracle.ts.
-#
-# The MCP jobs also run for three files outside those folders: two that the
-# host models check and the host drivers run, src/core/app/app_mcp_runtime.zig
-# (HostSwap.tla, HostLifecycle.tla, SignIn.tla) and src/builtins/mcp.zig
-# (ConfigEdit.tla, HostSwap.tla), and src/core/hosts/native_keychain.zig, whose
-# keychain_process_timeout is CallMax in StoreLockBudget.tla.
-# tests/e2e/fixtures/mcp-modern-http.ts also starts the subagent check, because
-# its accepted-input driver loads it. Files that only call into the host, such
-# as src/main.zig and src/core/tooling/tool_runtime.zig, are checked by the run
-# on main. src/acp/sessions.zig (appendMcpConfigs) is also modeled by
-# ConfigEdit.tla, but a change to it starts only the libfx and ACP jobs, not
-# these MCP jobs, so when you change appendMcpConfigs, run
-# tests/tla/mcp_host/check.sh --model ConfigEdit and
-# bun test ./tests/tla/drivers/mcp_host/config-edit.test.ts by hand, or run
-# gh workflow run ci.yml --ref <branch>.
-#
-# transcript_window: the TLA+ transcript window job model-checks
-# tests/tla/transcript_window/ and drives the window's core along the model
-# both ways. A pull request runs it only when it touches
-# src/ui/transcript/transcript_window*, that model, its drivers in
-# tests/tla/drivers/transcript_window/, the driver code they share:
-# tests/tla/drivers/lib/ and tests/tla/drivers/graph.mjs, or the helpers
-# those drivers load: tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
-# and tests/evals/eval-helpers.ts.
-#
-# subagent: the TLA+ subagent and session-write models job model-checks the
-# design configs of tests/tla/subagent/ and the session-write, live sessions,
-# and accepted-input models in tests/tla/session/, and drives a built fx along
-# them, which takes a few minutes. A pull request runs it only when it touches
-# src/core/subagent/, src/core/session/, src/core/agent/worker_runtime.zig,
-# src/core/agent/runtime/parallel_execution.zig,
-# src/core/app/app_session_runtime.zig, those models, their drivers in
-# tests/tla/drivers/subagent/, tests/tla/drivers/session/write.test.ts,
-# tests/tla/drivers/session/live.test.ts, and
-# tests/tla/drivers/session/accepted-input.test.ts, the shared code in
-# tests/tla/lib/ and tests/tla/drivers/lib/, or the helpers those drivers load:
-# tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts, and
-# tests/evals/eval-helpers.ts.
-#
-# managed_execution: the TLA+ shell quiet notice model job model-checks the
-# design configs of tests/tla/managed_execution/ and drives quiet_notice.zig
-# and a built fx along the model. A pull request runs it only when it touches
-# src/core/execution/quiet_notice.zig,
-# src/core/execution/managed_execution.zig, src/tools/shell/, that model, its
-# drivers in tests/tla/drivers/managed_execution/, the shared code in
-# tests/tla/lib/, tests/tla/drivers/lib/, and tests/tla/drivers/graph.mjs, or
-# the helpers those drivers load: tests/e2e/tmux-helpers.ts and
-# tests/evals/eval-helpers.ts.
-#
-# acp: the TLA+ ACP models and drivers job model-checks tests/tla/acp/ and
-# drives the built fx acp along those models. A pull request runs it only when
-# it touches src/acp/, those models, their drivers in tests/tla/drivers/acp/,
-# the code they share: tests/tla/drivers/lib/ and tests/tla/lib/, or the
-# helpers the drivers load: the fake Gateway in tests/e2e/tmux-helpers.ts,
-# tests/evals/eval-helpers.ts, and the saved-session helpers in
-# tests/e2e/saved-sessions.ts.
-#
-# All six run when the change touches build.zig, build.zig.zon,
-# .github/workflows/ci.yml, this script, or scripts/ci-diff-base.sh, which picks
-# the base it diffs against. A change to shared code the checks also run, such
-# as the agent loop, is checked by the run on main. Set CI_NEED_REQUESTED to a
-# reason to force every check.
-#
-# Writes libfx, mcp, transcript_window, subagent, managed_execution, and acp,
-# each true or false, to $GITHUB_OUTPUT and the reasons to $GITHUB_STEP_SUMMARY
-# when those files are set. Exits non-zero when either revision cannot be read,
-# so the checks fail instead of passing without having looked at the change.
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
@@ -185,8 +91,6 @@ while IFS= read -r -d '' path; do
       require_libfx "$path: libfx SDK changed" ;;
     tests/tla/sdk/* | scripts/sdk-model-check.sh)
       require_libfx "$path: libfx model or its check changed" ;;
-    # Before the libfx drivers: in a case pattern * also matches /, so the
-    # *.mjs pattern below would take these folders' .mjs files too.
     tests/tla/drivers/mcp/* | tests/tla/drivers/mcp_host/*)
       require_mcp "$path: MCP driver changed" ;;
     tests/tla/drivers/acp/*)
@@ -211,7 +115,6 @@ while IFS= read -r -d '' path; do
       require_transcript_window "$path: shared driver code changed"
       require_managed_execution "$path: shared driver code changed" ;;
     tests/tla/drivers/*.mjs)
-      # The other drivers' folders hold other models' code.
       if [[ "${path#tests/tla/drivers/}" != */* ]]; then
         require_libfx "$path: libfx driver changed"
       fi ;;
@@ -220,7 +123,6 @@ while IFS= read -r -d '' path; do
     src/acp/*)
       require_libfx "$path: code libfx owns changed"
       require_acp "$path: ACP code changed" ;;
-    # Before the src/core/hosts/* arm below, which would match this file and stop there.
     src/core/hosts/native_keychain.zig)
       require_libfx "$path: code libfx owns changed"
       require_mcp "$path: the keychain timeout StoreLockBudget.tla checks changed" ;;
@@ -228,7 +130,6 @@ while IFS= read -r -d '' path; do
       require_libfx "$path: code libfx owns changed" ;;
     src/mcp/* | src/core/mcp_host/* | src/core/mcp/* | src/core/shared/net_connect.zig)
       require_mcp "$path: MCP code changed" ;;
-    # Each on a line of its own, so that a change to the list above never meets one to this.
     src/core/app/app_mcp_runtime.zig)
       require_mcp "$path: the host's leases, swaps and sign-in sink changed" ;;
     src/builtins/mcp.zig)
@@ -257,7 +158,6 @@ while IFS= read -r -d '' path; do
       require_acp "$path: shared TLC script changed" ;;
     tests/e2e/mcp-rules-paths.ts | tests/e2e/conditional-guidance-oracle.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
-    # Before the mcp-* arm below, which would match this file and stop there.
     tests/e2e/fixtures/mcp-modern-http.ts)
       require_mcp "$path: a file the MCP drivers load changed"
       require_subagent "$path: a file the accepted-input driver loads changed" ;;
@@ -272,16 +172,12 @@ while IFS= read -r -d '' path; do
     tests/e2e/fixtures/mcp-* | tests/e2e/render-lab/tape.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
   esac
-  # The transcript window drivers load these helpers too. The arms above
-  # match them first, so they are checked here on their own.
   case "$path" in
     tests/e2e/tmux-helpers.ts | tests/e2e/saved-sessions.ts | tests/evals/eval-helpers.ts)
       require_transcript_window "$path: a file the transcript window drivers load changed" ;;
   esac
 done < "$tmp"
 
-# Prints whether one check runs, and why. The reasons follow the name and
-# whether it is needed.
 report() {
   local name="$1" needed="$2"
   shift 2
@@ -303,8 +199,6 @@ report() {
   fi
 }
 
-# The ${array[@]+...} form keeps an empty array from tripping set -u in bash
-# 3.2, which macOS ships.
 report libfx "$libfx" ${libfx_reasons[@]+"${libfx_reasons[@]}"}
 report MCP "$mcp" ${mcp_reasons[@]+"${mcp_reasons[@]}"}
 report "transcript window" "$transcript_window" ${transcript_window_reasons[@]+"${transcript_window_reasons[@]}"}

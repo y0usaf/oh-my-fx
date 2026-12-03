@@ -169,7 +169,6 @@ class DetectCiNeedTests(unittest.TestCase):
         ), libfx=False, mcp=True)
 
     def test_host_files_outside_the_mcp_folders_need_the_mcp_check(self) -> None:
-        # The host models check these (HostSwap.tla, HostLifecycle.tla, SignIn.tla, ConfigEdit.tla).
         self.commit_each((
             "src/core/app/app_mcp_runtime.zig",
             "src/builtins/mcp.zig",

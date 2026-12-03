@@ -1,33 +1,3 @@
-// Runs web_fetch's address admission along tests/tla/web/FetchAdmission.tla
-// and has TLC check every hop it observes (FetchAdmissionTrace.tla).
-//
-// Two sources of hops, both the real code:
-//
-//   - lab.zig runs `fetch` from src/tools/web/http_fetch.zig on DNS answer
-//     sets: a fixed list of edge cases (the DNS64 answers from issue #1184,
-//     NAT64 addresses that wrap private ones, the RFC 8215 local-use prefix,
-//     IPv4-compatible and IPv4-mapped forms, answer sets that mix them) and
-//     seeded random sets drawn from a pool that covers every address form.
-//   - The built fx binary (FX_BIN, or zig-out/bin/fx) runs `fx ask` against a
-//     local fake gateway that asks for web_fetch on IP literals. The run goes
-//     through `env -i` and, on macOS, `sandbox-exec` with outbound connections
-//     allowed only to localhost, so an admitted address fails at its dial on
-//     this machine and fx reports a transport failure; a refused one never
-//     gets there. Elsewhere the binary part is skipped.
-//
-// The driver maps each address to the model's [form, v4] record with its own
-// table of the RFC prefixes, apart from fx's code, then writes the hops as
-// FetchAdmissionObserved.tla. The run is ACCEPTED when the design (Rule
-// "fixed") can produce every hop.
-//
-// --self-check also requires the model of fx before the change (Rule "today")
-// to reject the same hops, and builds the lab on copies of src/ with a planted
-// bug in isPublicIpv6, each of which the design must reject.
-//
-// Usage:
-//   bun tests/tla/drivers/web/driver.ts [--self-check] [--seed N] [--random N] [--no-binary]
-//
-// Exits 0 when ACCEPTED, 1 when REJECTED, and 2 for a harness or tool failure.
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,15 +28,11 @@ function fail(code: number, message: string): never {
   process.exit(code);
 }
 
-// --- Address forms, from the RFCs -------------------------------------------
-
 const V4_CLASSES = [
   "public", "this_network", "private", "shared", "loopback", "link_local", "ietf",
   "documentation", "relay", "benchmark", "multicast", "reserved",
 ] as const;
 
-// RFC 6890 and the IANA IPv4 special-purpose registry, plus multicast and
-// the reserved block (which holds the limited broadcast address).
 const V4_SPECIAL: Array<[number[], number, string]> = [
   [[0, 0, 0, 0], 8, "this_network"],
   [[10, 0, 0, 0], 8, "private"],
@@ -102,7 +68,6 @@ function parseIpv4(text: string): number[] | null {
 }
 
 function parseIpv6(text: string): number[] | null {
-  // A dotted IPv4 tail, as in ::ffff:192.0.2.1, stands for the last two groups.
   const dotted = /^(.*:)(\d+\.\d+\.\d+\.\d+)$/.exec(text);
   if (dotted) {
     const ip4 = parseIpv4(dotted[2]!);
@@ -128,8 +93,6 @@ function parseIpv6(text: string): number[] | null {
 const equalBytes = (bytes: number[], start: number, expected: number[]) =>
   expected.every((byte, index) => bytes[start + index] === byte);
 
-/// The model's record for one address, from RFC 6052, 8215, 4291, 6890,
-/// 3056, 4380, 3849, and 9637.
 function abstractAddress(text: string): Address {
   const ip4 = parseIpv4(text);
   if (ip4) return { form: "ipv4", v4: v4Class(ip4) };
@@ -139,22 +102,20 @@ function abstractAddress(text: string): Address {
   if (equalBytes(bytes, 0, [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0])) return { form: "nat64", v4: v4Class(tail) };
   if (equalBytes(bytes, 0, [0x00, 0x64, 0xff, 0x9b, 0x00, 0x01])) return { form: "nat64_local", v4: v4Class(tail) };
   if (equalBytes(bytes, 0, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff])) return { form: "mapped", v4: v4Class(tail) };
-  if (equalBytes(bytes, 0, Array(15).fill(0))) return { form: "local6", v4: "none" }; // :: and ::1
+  if (equalBytes(bytes, 0, Array(15).fill(0))) return { form: "local6", v4: "none" };
   if (equalBytes(bytes, 0, Array(12).fill(0))) return { form: "compat", v4: v4Class(tail) };
   if ((bytes[0]! & 0xe0) === 0x20) {
-    const teredoOrIetf = bytes[0] === 0x20 && bytes[1] === 0x01 && (bytes[2]! & 0xfe) === 0x00; // 2001::/23
-    const documentation = equalBytes(bytes, 0, [0x20, 0x01, 0x0d, 0xb8]) || // 2001:db8::/32
-      (bytes[0] === 0x3f && (bytes[1]! & 0xf0) === 0xf0); // 3fff::/20
-    const sixToFour = bytes[0] === 0x20 && bytes[1] === 0x02; // 2002::/16
+    const teredoOrIetf = bytes[0] === 0x20 && bytes[1] === 0x01 && (bytes[2]! & 0xfe) === 0x00;
+    const documentation = equalBytes(bytes, 0, [0x20, 0x01, 0x0d, 0xb8]) ||
+      (bytes[0] === 0x3f && (bytes[1]! & 0xf0) === 0xf0);
+    const sixToFour = bytes[0] === 0x20 && bytes[1] === 0x02;
     return { form: teredoOrIetf || documentation || sixToFour ? "special6" : "global6", v4: "none" };
   }
   return { form: "local6", v4: "none" };
 }
 
-// --- Cases --------------------------------------------------------------------
-
 const FIXED_CASES: string[][] = [
-  ["64:ff9b::40ef:6d41", "64:ff9b::40ef:7b41", "64.239.123.65", "64.239.109.65"], // issue #1184
+  ["64:ff9b::40ef:6d41", "64:ff9b::40ef:7b41", "64.239.123.65", "64.239.109.65"],
   ["64:ff9b::40ef:7b41"],
   ["64.239.123.65", "64:ff9b::7f00:1"],
   ["64:ff9b::40ef:7b41", "64:ff9b::a9fe:a9fe"],
@@ -184,7 +145,6 @@ const POOL = [
   "::1", "::", "fc00::1", "fe80::1", "ff02::1",
 ];
 
-// mulberry32: small, seedable, and the same in every runtime.
 function rng(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -203,8 +163,6 @@ function cases(): string[][] {
     const size = 1 + Math.floor(next() * 4);
     out.push(Array.from({ length: size }, () => POOL[Math.floor(next() * POOL.length)]!));
   }
-  // A large answer set: 32 A records and their 32 DNS64 records, then the
-  // same with one answer that wraps loopback.
   const big: string[] = [];
   for (let i = 1; i <= 32; i++) {
     big.push(`64.239.123.${i}`);
@@ -214,8 +172,6 @@ function cases(): string[][] {
   return out;
 }
 
-// --- The lab: fetch from http_fetch.zig on DNS answers ---------------------------
-
 const LAB_ROOT = [
   "pub const http_fetch = @import(\"tools/web/http_fetch.zig\");",
   "pub const url_policy = @import(\"tools/web/url_policy.zig\");",
@@ -223,8 +179,6 @@ const LAB_ROOT = [
   "",
 ].join("\n");
 
-/// Copies src/ into `dir`, applies `edit` to url_policy.zig, and builds lab.zig
-/// against the copy. Returns the binary.
 function buildLab(dir: string, edit: (source: string) => string = (source) => source): string {
   const src = join(dir, "src");
   cpSync(join(REPO_ROOT, "src"), src, { recursive: true });
@@ -273,14 +227,11 @@ function runLab(bin: string, dir: string, sets: string[][]): Observation[] {
   });
 }
 
-// --- The built binary on IP literals ------------------------------------------------
-
 const LITERALS = [
   "64:ff9b::40ef:7b41", "64:ff9b::40ef:6d41", "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b::a00:1",
   "64:ff9b:1::5db8:d822", "64:ff9b::1:5db8:d822", "0064:FF9B:0000:0000:0000:0000:7F00:0001", "::a9fe:a9fe",
   "::ffff:64.239.123.65", "2606:4700:4700::1111",
 ];
-// Spellings std.Io.net.Ip6Address.parse does not read; fx must refuse them.
 const MALFORMED = ["64:ff9b::127.0.0.1", "64:ff9b::64.239.123.65", "::ffff:40ef:7b41"];
 const SANDBOX = "(version 1)(allow default)(deny network-outbound (remote ip \"*:*\"))(allow network-outbound (remote ip \"localhost:*\"))";
 
@@ -378,8 +329,6 @@ async function runBinary(dir: string): Promise<Observation[] | null> {
   return observations;
 }
 
-// --- TLC ------------------------------------------------------------------------
-
 const tla = (address: Address) => `[form |-> "${address.form}", v4 |-> "${address.v4}"]`;
 const tlaSet = (addresses: Address[]) => `{${[...new Set(addresses.map(tla))].join(", ")}}`;
 
@@ -420,7 +369,6 @@ async function runTrace(observations: Observation[], rule: string, parent: strin
   return { verdict: "TOOL_ERROR", dir };
 }
 
-// The first observation the model cannot produce: the shortest rejected prefix.
 async function firstMismatch(observations: Observation[], rule: string, parent: string): Promise<Observation | null> {
   let low = 1;
   let high = observations.length;
@@ -434,8 +382,6 @@ async function firstMismatch(observations: Observation[], rule: string, parent: 
   return observations[low - 1] ?? null;
 }
 
-// Planted bugs in isPublicIpv6 (src/tools/web/url_policy.zig), each one
-// expression of the fix.
 const PLANTED: Array<{ name: string; target: string; planted: string }> = [
   {
     name: "no-embedded-check",

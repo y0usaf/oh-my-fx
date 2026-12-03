@@ -88,8 +88,6 @@ function startJevStub(decision: "clear" | "caution" = "clear") {
   return stub;
 }
 
-// A System One endpoint that answers 200 and drops the connection partway
-// through the body.
 function startCutJevStub() {
   let requests = 0;
   const body = JSON.stringify(jevResponse("clear"));
@@ -235,7 +233,6 @@ describe("review model override", () => {
       expect(result.stderr).not.toContain("panic");
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
       expect(result.stdout).not.toContain(EXECUTED_MARKER);
-      // A cut-off answer is sent again until the retry budget ends.
       expect(jev.requests()).toBeGreaterThan(1);
     },
     TIMEOUT,
@@ -245,7 +242,6 @@ describe("review model override", () => {
     "a proxy that rejects its credentials (407) ends the Jev review at once, without a retry",
     async () => {
       const root = createIsolatedRoot();
-      // An HTTPS_PROXY that answers every CONNECT with 407.
       const connects: string[] = [];
       const proxy = Bun.listen({
         hostname: "127.0.0.1",
@@ -270,8 +266,6 @@ describe("review model override", () => {
           env: overrideEnv(root, gateway, {
             FX_REVIEW_MODEL: JEV_MODEL_ID,
             TYPESAFE_API_KEY: "e2e-typesafe-key",
-            // Not loopback, so the review goes through the proxy; the fake
-            // gateway is loopback and stays direct.
             TYPESAFE_BASE_URL: "https://jev.invalid/v1/systemone",
             HTTPS_PROXY: `http://127.0.0.1:${proxy.port}`,
             https_proxy: undefined,
@@ -455,7 +449,6 @@ describe("review model override", () => {
       );
       expect(result.code).toBe(0);
       expect(result.stdout).not.toContain(EXECUTED_MARKER);
-      // A 500 is sent again until the retry budget ends.
       expect(gateway.evaluationRequests.length).toBeGreaterThan(1);
       expect(gateway.classifierRequests).toHaveLength(0);
     },

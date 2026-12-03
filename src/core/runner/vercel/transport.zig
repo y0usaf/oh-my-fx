@@ -1,8 +1,3 @@
-//! The HTTP side of the built-in remote runner (spec 3.10, R2, R4.8): the
-//! origin each request goes to, the token it carries, and the one request
-//! function that setup and run calls share. Every request has the call's
-//! cancel flag and a deadline, and its response body is bounded.
-
 const std = @import("std");
 const io_mod = @import("../../shared/io.zig");
 const secret = @import("../../auth/secret.zig");
@@ -10,13 +5,9 @@ const gateway_client = @import("../../../gateway/client.zig");
 const credentials = @import("credentials.zig");
 
 pub const default_origin = "https://api.vercel.com";
-/// The variable the caller reads for the override (spec 3.10, registered in R5.1).
 pub const override_env = "FX_TEST_VERCEL_API_URL";
-/// The token every request carries while the test override is honored (spec 3.10).
 pub const test_token = "fx-test-token";
-/// The deadline of one request, from its start to the end of its body (R2.3).
 pub const request_deadline_ms: i64 = 10_000;
-/// The largest response body one request reads (R3.7).
 pub const max_response_bytes: usize = 256 * 1024;
 
 pub const Kind = enum { default, loopback_test, ignored_override };
@@ -26,10 +17,6 @@ pub const BaseUrl = struct {
     origin: []const u8,
 };
 
-/// The origin for a request. `FX_TEST_VERCEL_API_URL` is honored only as a
-/// loopback origin with a canonical port and nothing after it. Any other
-/// value, an empty one included, is ignored: the origin stays the default,
-/// and the caller traces that once.
 pub fn resolveBaseUrl(override: ?[]const u8) BaseUrl {
     const value = override orelse return .{ .kind = .default, .origin = default_origin };
     if (isLoopbackOrigin(value)) return .{ .kind = .loopback_test, .origin = value };
@@ -49,7 +36,6 @@ fn isLoopbackOrigin(value: []const u8) bool {
     return validPort(port_text);
 }
 
-/// Decimal, one to five digits, no leading zero, value 1 to 65535.
 fn validPort(text: []const u8) bool {
     if (text.len == 0 or text.len > 5 or text[0] == '0') return false;
     var port: u32 = 0;
@@ -60,8 +46,6 @@ fn validPort(text: []const u8) bool {
     return port >= 1 and port <= 65535;
 }
 
-/// The token a request carries. While the override is honored, the real token
-/// is never sent, even though fx read it for R2 and R3 (spec 3.10, AC-30).
 pub fn bearerToken(base: BaseUrl, real: credentials.Token) []const u8 {
     return switch (base.kind) {
         .loopback_test => test_token,
@@ -69,15 +53,11 @@ pub fn bearerToken(base: BaseUrl, real: credentials.Token) []const u8 {
     };
 }
 
-/// One request. `step` names the caller's step in the trace line; the trace
-/// names the step and the HTTP status only (U12, R4.8), never the path, the
-/// body, the token or a header.
 pub const Call = struct {
     step: []const u8,
     method: std.http.Method,
     path: []const u8,
     body: ?[]const u8 = null,
-    /// The most body bytes this call reads. Setup's replies are larger than sandbox replies (U5).
     max_bytes: usize = max_response_bytes,
 };
 
@@ -98,10 +78,6 @@ pub const RequestError = std.mem.Allocator.Error || error{
     InvalidPath,
 };
 
-/// Sends one call. It fails with `error.Cancelled` once `cancel_flag` is set,
-/// with `error.Timeout` after `request_deadline_ms`, and with `error.BodyTooLarge`
-/// past `call.max_bytes`. A redirect is not followed, so the token never
-/// goes to another host. The caller owns the response and frees it with `deinit`.
 pub fn request(
     alloc: std.mem.Allocator,
     cancel_flag: *std.atomic.Value(bool),
@@ -156,9 +132,6 @@ fn perform(
     return gateway_client.runBoundedHttpOperation(Response, alloc, cancel_flag, deadline, &operation);
 }
 
-/// The URL of a call: the origin, then the path. The path must start with `/`
-/// and hold no whitespace or control byte, so the origin's host is the host of
-/// every request: the authority ends at the first `/` after the origin.
 pub fn requestUrl(alloc: std.mem.Allocator, base: BaseUrl, path: []const u8) RequestError![]u8 {
     if (path.len == 0 or path[0] != '/') return error.InvalidPath;
     for (path) |byte| {
@@ -167,9 +140,6 @@ pub fn requestUrl(alloc: std.mem.Allocator, base: BaseUrl, path: []const u8) Req
     return alloc.print("{s}{s}", .{ base.origin, path });
 }
 
-/// The work one bounded request does on its own thread. The connection opens on
-/// an open job (`openRequestOnJob`), which owns its client, so no connection
-/// outlives this call, and nothing of this call is read after it returns.
 const Operation = struct {
     alloc: std.mem.Allocator,
     url: []const u8,
@@ -200,7 +170,6 @@ const Operation = struct {
             defer self.alloc.free(copy);
             try req.sendBodyComplete(copy);
         } else if (self.method.requestHasBody()) {
-            // std asserts that a body-less send is for a method without a body, so a POST sends an empty body.
             var empty: [0]u8 = .{};
             try req.sendBodyComplete(&empty);
         } else {
@@ -241,8 +210,6 @@ pub fn traceFailure(trace: credentials.Trace, step: []const u8, err: anyerror) v
     const text = std.mem.print(&buffer, "vercel request: step {s}, failed {s}", .{ step, @errorName(err) }) catch return;
     trace.write(text);
 }
-
-// --- Tests ---------------------------------------------------------------
 
 const test_server = @import("test_server.zig");
 

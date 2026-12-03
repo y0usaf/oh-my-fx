@@ -1,52 +1,23 @@
-//! What a subagent's profile set when the subagent started. fx saves it with
-//! the child, on each of its spawn lines (`src/core/subagent/child_state.zig`),
-//! so a restart, a resume in another repository, or an edit of the profile
-//! file cannot change what the child may do.
-//!
-//! Only what the profile itself set is saved: its tool list, its MCP server
-//! list, and its permission mode, with where it came from. What a profile left
-//! unset has no entry, and follows the agent that started the child, live. The
-//! lists are saved as written, patterns included, so fx's own tools and the
-//! live MCP servers still decide what they name. A profile's prompt, model,
-//! effort, and description are not saved here. The prompt is read again by
-//! name, from the folder of the source saved here. The model and effort are
-//! kept in memory until the child's first turn starts, and then saved in the
-//! child's own preferences, so a child that is lost before that turn loses
-//! them (`tests/tla/session_manager/system-design.md` D34).
-//!
-//! The spawn line's data is kept small (4096 bytes in the session manager,
-//! because every snapshot holds it for every child), so a block that would not
-//! leave room for the rest of it is not saved (`max_bytes`).
-
 const std = @import("std");
 const profiles = @import("profiles.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The key of the block in a spawn line's data.
 pub const key = "started_with";
 
-/// The most bytes of a saved block. A spawn line's data holds at most 4096, and
-/// the rest of it (the name, the fingerprint, the profile's name, a purpose)
-/// takes about 450 at most.
 pub const max_bytes: usize = 3072;
 
 const version: u32 = 1;
 
 pub const StartedWith = struct {
-    /// Where the profile came from. A mod's, a repository's, and fx's own
-    /// profiles never set a mode, and fx's own set no lists.
     source: profiles.Source,
-    /// Set when `source == .mod`: the name of the mod that supplied it.
     mod_name: ?[]const u8 = null,
     permission_mode: ?types.PermissionMode = null,
-    /// A list the profile set, as written. Null when it set none.
     tools: ?[]const []const u8 = null,
     mcp_servers: ?[]const []const u8 = null,
 };
 
-/// What `profile` set. The result borrows `profile`.
 pub fn of(profile: *const profiles.Profile) StartedWith {
     return .{
         .source = profile.source,
@@ -57,9 +28,6 @@ pub fn of(profile: *const profiles.Profile) StartedWith {
     };
 }
 
-/// The profile named `name` that `started` describes, for an agent that is
-/// started in it. It has no prompt and no description. The result borrows
-/// `name` and `started`.
 pub fn toProfile(started: StartedWith, name: []const u8) profiles.Profile {
     return .{
         .name = name,
@@ -81,8 +49,6 @@ const Wire = struct {
     mcp_servers: ?[]const []const u8 = null,
 };
 
-/// The block as fx saves it: one JSON object with nothing in it for what the
-/// profile left unset. The caller checks `fits`. The text belongs to `arena`.
 pub fn encode(arena: Allocator, started: StartedWith) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     std.json.Stringify.value(Wire{
@@ -95,30 +61,16 @@ pub fn encode(arena: Allocator, started: StartedWith) Allocator.Error![]u8 {
     return out.toOwnedSlice();
 }
 
-/// Whether an encoded block leaves room in a spawn line's data.
 pub fn fits(encoded: []const u8) bool {
     return encoded.len <= max_bytes;
 }
 
 const Read = union(enum) {
-    /// The data has no block: a child from before blocks, or one a profile
-    /// did not start.
     none,
-    /// The data has a block that fx would not have written.
     invalid,
     started: StartedWith,
 };
 
-/// The block in a spawn line's `data`, if fx wrote it. What it accepts is a
-/// block whose parsed value is what `encode` gives for what it says: the same
-/// keys in the same order with values fx can write. Another JSON spelling of
-/// that value, with spaces or `\u` escapes, reads the same. Anything else, such
-/// as a version fx does not know, an unknown key, a mode on a repository's
-/// profile, or a repeated key anywhere in the data, reads as `.invalid`, and
-/// the child is treated as if it had none. A repeated key is the one way saved
-/// data fails to parse and still gets here: data cut short breaks its log line,
-/// which fx refuses with the whole session, and a repeated key in a field the
-/// child's own load reads fails that load first. The result belongs to `arena`.
 pub fn read(arena: Allocator, spawn_data: []const u8) Allocator.Error!Read {
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, spawn_data, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -186,7 +138,6 @@ fn names(arena: Allocator, value: std.json.Value) Allocator.Error!?[]const []con
     return out;
 }
 
-/// A copy of `started` that `alloc` owns. Free it with `free`.
 pub fn dupe(alloc: Allocator, started: StartedWith) Allocator.Error!StartedWith {
     const mod_name = if (started.mod_name) |text| try alloc.dupe(u8, text) else null;
     errdefer if (mod_name) |text| alloc.free(text);
@@ -243,11 +194,9 @@ test "a block holds only what the profile set, and nothing for what it left unse
     const arena = arena_state.allocator();
     var failure: ?[]const u8 = null;
 
-    // A profile that sets nothing: fx's own `agent`, a copy of its parent.
     const builtin = profiles.builtin(profiles.agent_name).?;
     try testing.expectEqualStrings("{\"v\":1,\"from\":\"builtin\"}", try encode(arena, of(&builtin)));
 
-    // A realistic profile of the user's own.
     const reviewer = try profiles.parse(
         arena,
         "reviewer",
@@ -265,9 +214,6 @@ test "a block holds only what the profile set, and nothing for what it left unse
     );
     try testing.expectEqual(@as(usize, 129), encoded.len);
 
-    // A repository's profile that sets a tool list and no servers has no
-    // server entry, and one that sets none has no list, which differs from an
-    // empty list.
     const project = try profiles.parse(arena, "helper", .project, "{\"description\": \"Helps\", \"permission_mode\": \"yolo\", \"tools\": []}", "", &failure);
     try testing.expectEqualStrings("{\"v\":1,\"from\":\"project\",\"tools\":[]}", try encode(arena, of(&project)));
 }
@@ -293,7 +239,6 @@ test "a block read back from a spawn line is what was written" {
     try testing.expect(!profiles.allowsTool(&built, "shell", &.{}));
     try testing.expect(!profiles.allowsMcpServer(&built, "github"));
 
-    // Data with no block, or that is not an object, has none.
     try testing.expectEqual(Read.none, try read(arena, "{\"agent\":\"reviewer\",\"fingerprint\":\"ab\"}"));
     try testing.expectEqual(Read.none, try read(arena, "[]"));
     try testing.expectEqual(Read.none, try read(arena, "not json"));
@@ -304,33 +249,22 @@ test "a block fx would not write reads as invalid" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const cases = [_][]const u8{
-        // A version fx does not know, or none.
         "{\"v\":2,\"from\":\"home\"}",
         "{\"from\":\"home\"}",
-        // No source, or one fx does not have.
         "{\"v\":1}",
         "{\"v\":1,\"from\":\"elsewhere\"}",
-        // A key fx does not write.
         "{\"v\":1,\"from\":\"home\",\"model\":\"openai/gpt-5\"}",
-        // A repository's or fx's own profile never sets a mode.
         "{\"v\":1,\"from\":\"project\",\"permission_mode\":\"yolo\"}",
         "{\"v\":1,\"from\":\"builtin\",\"permission_mode\":\"ask\"}",
-        // fx's own profiles set no lists.
         "{\"v\":1,\"from\":\"builtin\",\"tools\":[]}",
-        // A mode fx does not have, including a name `PermissionMode.parse` takes.
         "{\"v\":1,\"from\":\"home\",\"permission_mode\":\"full-access\"}",
         "{\"v\":1,\"from\":\"home\",\"permission_mode\":3}",
-        // Lists that are not lists of names.
         "{\"v\":1,\"from\":\"home\",\"tools\":\"read_file\"}",
         "{\"v\":1,\"from\":\"home\",\"tools\":[\"\"]}",
         "{\"v\":1,\"from\":\"home\",\"tools\":[7]}",
         "{\"v\":1,\"from\":\"home\",\"mcp_servers\":[null]}",
-        // The keys in the order fx writes them.
         "{\"from\":\"home\",\"v\":1}",
-        // A repeated key, which the parser refuses, so the data does not parse.
-        // (The same data with a repeated key outside the block is checked below.)
         "{\"v\":1,\"from\":\"home\",\"tools\":[\"glob_files\"],\"tools\":[\"read_file\"]}",
-        // Not an object.
         "[]",
         "\"home\"",
         "null",
@@ -339,12 +273,8 @@ test "a block fx would not write reads as invalid" {
         const spawn = try arena.print("{{\"fingerprint\":\"ab\",\"started_with\":{s}}}", .{block});
         try testing.expectEqual(Read.invalid, try read(arena, spawn));
     }
-    // A name longer than a profile may list.
     const long = try arena.print("{{\"started_with\":{{\"v\":1,\"from\":\"home\",\"tools\":[\"{s}\"]}}}}", .{text_utils.repeat("x", profiles.max_list_entry_bytes + 1)});
     try testing.expectEqual(Read.invalid, try read(arena, long));
-    // A repeated key outside the block makes the data not parse too, so a block
-    // in it is not believed. Data that does not parse and has no block stays
-    // without one.
     try testing.expectEqual(Read.invalid, try read(arena, "{\"extra\":1,\"extra\":2,\"started_with\":{\"v\":1,\"from\":\"home\"}}"));
     try testing.expectEqual(Read.none, try read(arena, "{\"extra\":1,\"extra\":2}"));
 }
@@ -358,7 +288,6 @@ test "a block spelled with spaces or escapes reads as the block it says, and is 
     const expected: StartedWith = .{ .source = .project, .tools = &.{ "read_file", "glob_files" } };
     try testing.expect(eql(expected, got.started));
     try testing.expectEqualStrings("{\"v\":1,\"from\":\"project\",\"tools\":[\"read_file\",\"glob_files\"]}", try encode(arena, got.started));
-    // Spelled another way, a value fx would not write is still refused.
     try testing.expectEqual(Read.invalid, try read(arena, "{\"started_with\": { \"v\": 1, \"from\": \"pr\\u006fject\", \"permission_mode\": \"yolo\" } }"));
 }
 
@@ -398,8 +327,6 @@ fn fuzzRead(_: void, smith: *std.testing.Smith) anyerror!void {
     switch (try read(arena, spawn)) {
         .none, .invalid => {},
         .started => |started| {
-            // What is accepted is what `encode` writes: it fits, a mode only
-            // comes with a profile of the user's own, and fx's own set no lists.
             const encoded = try encode(arena, started);
             try testing.expect(fits(encoded));
             if (started.source != .home) try testing.expect(started.permission_mode == null);
@@ -407,7 +334,6 @@ fn fuzzRead(_: void, smith: *std.testing.Smith) anyerror!void {
             const spawn_again = try arena.print("{{\"{s}\":{s}}}", .{ key, encoded });
             const again = try read(arena, spawn_again);
             try testing.expect(again == .started and eql(started, again.started));
-            // The profile built from it allows exactly what its lists say.
             const built = toProfile(started, "fuzz");
             try testing.expectEqual(started.tools != null, profiles.setsTools(&built));
             try testing.expectEqual(started.mcp_servers != null, profiles.setsMcpServers(&built));
@@ -470,8 +396,6 @@ test "a mod profile started_with round trips with its mod name and never carries
     try testing.expectEqual(profiles.Source.mod, built.source);
     try testing.expectEqualStrings("alpha", built.mod_name.?);
 
-    // Invalid combinations and unknown future sources read as `.invalid`
-    // without failing the session (matching `child_state.savedStartedWith`).
     const invalid_cases = [_][]const u8{
         "{\"started_with\":{\"v\":1,\"from\":\"mod\"}}",
         "{\"started_with\":{\"v\":1,\"from\":\"home\",\"mod\":\"alpha\"}}",

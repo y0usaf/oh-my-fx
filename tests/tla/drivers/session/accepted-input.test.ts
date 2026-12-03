@@ -1,16 +1,3 @@
-// Runs the real fx binary along tests/tla/session/AcceptedInput.tla (Design
-// "a2"): launches fx in tmux with a fake gateway and the stalled HTTP MCP
-// fixture across five scenarios covering Submit during a held MCP call,
-// delivery at a steering boundary, retract via Up, /new, SIGKILL, -c, and
-// resubmitting restored composer text as a new prompt. After each step the
-// driver reads fx's session log (`input_accepted`, `input_delivered`,
-// `input_withdrawn`, `item user` and `steering`) and tmux pane (`┋` rows,
-// composer, scrollback notices), and TLC checks each trace against the "a2"
-// spec (`AcceptedInputTrace.tla`).
-//
-// Planted deviations from a kept trace must be rejected, an empty trace must
-// return TOOL_ERROR, and running against an fx binary built before EB-03
-// (`FX_BIN=<base>`) must reject the kill scenario trace.
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -193,9 +180,6 @@ async function checkTrace(observations: Observation[], dir: string): Promise<Tra
   return result;
 }
 
-// ---------------------------------------------------------------------------
-// Helpers for driving fx in tmux and mapping log + pane to observations
-
 function createFixture(prefix: string) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   const home = join(root, "home");
@@ -349,7 +333,6 @@ interface PromptSpec {
   text: string;
 }
 
-// fx keeps its resume notice as a steering item, and an old log keeps it as a user turn.
 const resumeNoticeText = "Resuming from unexpected session interruption.";
 const oldResumeNote = "<session_resumed>";
 
@@ -357,7 +340,6 @@ function isResumeNotice(line: any): boolean {
   return line.kind === "item" && line.type === "steering" && line.data?.text === resumeNoticeText;
 }
 
-// A continued turn repeats its prompt as a user item after its turn_continued marker.
 function countHostResumeItems(lines: any[]): number {
   let continued = false;
   let count = 0;
@@ -427,7 +409,6 @@ function observe(opts: {
   const scrollback = opts.scrollback ?? "";
   const screen = opts.pane === undefined ? [] : opts.prompts.filter((p) => hasQueuedRow(pane, p.text)).map((p) => p.id);
   const compText = opts.pane === undefined ? "" : composerText(pane);
-  // Withdraw puts text back in the edit buffer locally; AcceptedInput models crash/resume composer restore.
   const composer =
     opts.pane === undefined || opts.op === "withdraw"
       ? []
@@ -463,9 +444,6 @@ function observe(opts: {
 }
 
 let keptKillTrace: Observation[] | null = null;
-
-// ---------------------------------------------------------------------------
-// Scenarios
 
 test.skipIf(!tmuxAvailable())(
   "scenario 1: prompt submitted during held MCP call survives SIGKILL and restores on -c",
@@ -670,7 +648,6 @@ test.skipIf(!tmuxAvailable())(
       observations.push(restartObs);
       expect(composerText(resumed.pane)).toBe(p2);
 
-      // Submit the restored composer text as a brand-new prompt.
       active.sendKeysImmediate(["Enter"]);
       await resubmitHeld;
       await waitForCondition(
@@ -1071,9 +1048,6 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT,
 );
-
-// ---------------------------------------------------------------------------
-// Planted rejections and empty trace guard
 
 test.skipIf(!tmuxAvailable())("planted: missing input_accepted on submit is rejected", async () => {
   if (!keptKillTrace) throw new Error("kill scenario must pass first");

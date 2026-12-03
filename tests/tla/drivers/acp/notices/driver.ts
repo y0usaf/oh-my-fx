@@ -1,24 +1,3 @@
-// Runtime driver for tests/tla/acp/AcpNotices.tla: runs the built `fx acp`
-// against a local fake Gateway, once for a client that advertises ACP v1
-// Session Notices and once for one that does not, and has TLC check each
-// turn the client saw through tests/tla/acp/AcpNoticesTrace.tla. It also
-// checks, for the notices client, that the turn's agent messages match what
-// session/load replays, except an HTTP failure, which fx doesn't save.
-//
-// The text of every cause that ends a turn must reach a notices client as an
-// agent message, never a notice. Plans cover an HTTP failure, a second empty
-// reply, a provider error event (with and without a finish), and a
-// response-language failure that ends the turn after its one correction; the
-// step limit's text goes out through the second empty reply's callback. A
-// language correction that works ends nothing, and has a plan too.
-//
-//   bun tests/tla/drivers/acp/notices/driver.ts                # after zig build
-//   bun tests/tla/drivers/acp/notices/driver.ts --stress 100   # adds one turn with 100 stalls
-//
-// FX_BIN names another binary. No live model calls: every fx process gets
-// its environment written out in full, with a fake key and the fake
-// Gateway's URLs, and each turn checks the fake Gateway saw the requests the
-// plan expects.
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,29 +8,19 @@ const SPEC_DIR = join(REPO_ROOT, "tests", "tla", "acp");
 const MODEL = "openai/gpt-5";
 const SPECS = ["AcpNotices.tla", "AcpNoticesTrace.tla"];
 
-// ------------------------------------------------------------------- plans --
-
-// What the fake Gateway answers each model request with.
 type Reply =
-  | "reply" //          text, then stop
-  | "empty_other" //    no text, stops for `other`: fx nudges once, then fails
-  | "empty_stop" //     no text, stops: fx shows and saves "Done."
-  | "unauthorized" //   HTTP 401
-  | "length_text" //    text cut by the output limit
-  | "length_tools" //   only a tool call cut by the output limit
-  | "partial_eof" //    text, then the stream ends without a finish
-  | "tool_step" //      text and a glob_files call
-  | "invalid_request_event" //      an invalid_request_error event, then finish `error`
-  | "invalid_request_no_finish" //  the same event with no finish: the code wins
-  | "wrong_language"; //            text in another script than the prompt's
+  | "reply"
+  | "empty_other"
+  | "empty_stop"
+  | "unauthorized"
+  | "length_text"
+  | "length_tools"
+  | "partial_eof"
+  | "tool_step"
+  | "invalid_request_event"
+  | "invalid_request_no_finish"
+  | "wrong_language";
 
-// requests is how many model requests the fake Gateway must see. replay
-// says whether the notices client's agent messages must match what
-// session/load replays: fx saves no HTTP failure (it saves "fx stopped
-// before this turn finished"), and saves no partial answer it restarted.
-// rpcError says the turn ends with a JSON-RPC error instead of a stop
-// reason, so the text a client got is the only reason it ended. expectKind
-// names the kind of text the turn must have sent as an agent message.
 export type Plan = {
   name: string;
   replies: Reply[];
@@ -59,10 +28,7 @@ export type Plan = {
   replay: boolean;
   rpcError?: boolean;
   expectKind?: string;
-  // The kind of text a notices client must get as a notice.
   expectNotice?: string;
-  // The exact number of updates the client gets: a plain client must not get
-  // a chunk beyond the text, such as a line break.
   observed?: number;
 };
 
@@ -73,16 +39,11 @@ const PLANS: Plan[] = [
   { name: "auth-failure", replies: ["unauthorized"], requests: 1, replay: false },
   { name: "length-cut-text", replies: ["length_text", "reply"], requests: 2, replay: true },
   { name: "length-cut-tools", replies: ["length_tools", "length_tools", "reply"], requests: 3, replay: true },
-  // The third cut in a row ends the turn: a warning that the reply may be
-  // incomplete, then the reply fx saves, which says it ran none of the calls.
   { name: "length-cut-three-times", replies: ["length_tools", "length_tools", "length_tools"], requests: 3, replay: true, expectKind: "saved_reply", expectNotice: "system" },
   { name: "restart-after-partial", replies: ["partial_eof", "reply"], requests: 2, replay: false },
-  // The turns below end on a provider error or a language failure, so the
-  // prompt answers with a JSON-RPC error and the text is the only reason.
   { name: "provider-error-event", replies: ["invalid_request_event"], requests: 1, replay: false, rpcError: true, expectKind: "turn_failure_notice", observed: 1 },
   { name: "provider-error-no-finish", replies: ["invalid_request_no_finish"], requests: 1, replay: false, rpcError: true, expectKind: "turn_failure_notice", observed: 1 },
   { name: "language-failure", replies: ["wrong_language", "wrong_language"], requests: 2, replay: false, rpcError: true, expectKind: "turn_failure_notice", observed: 1 },
-  // The correction works, so nothing ends the turn and no failure text is sent.
   { name: "language-corrected", replies: ["wrong_language", "reply"], requests: 2, replay: true },
 ];
 
@@ -137,17 +98,12 @@ function respond(reply: Reply, n: number): Response {
         { type: "error", error: { code: "invalid_request_error", message: "NOTICE_CHECK_INVALID_NO_FINISH" } },
       ]);
     case "wrong_language":
-      // The prompt is English; Han script is a clear mismatch.
       return fakeGatewaySse([{ type: "text-delta", id: `t${n}`, delta: "我会先检查锁文件和依赖清单。" }, stop]);
   }
 }
 
-// ------------------------------------------------------------- abstraction --
-
 export type Observation = { kind: string; blank: boolean; type: "message" | "notice"; severity: string; same: boolean; text: string };
 
-// The kind of text fx emitted, read from the text a client got. A text no
-// rule names is "unknown", which no step of the spec matches.
 export function classify(raw: string): string {
   const text = raw.trim();
   if (/^(REPLY|PARTIAL|STEP)_\d+$/.test(text)) return "assistant";
@@ -156,17 +112,11 @@ export function classify(raw: string): string {
   if (/^The model stopped without a reply \(.*\)\. Continue with a follow-up prompt if needed\.$/.test(text)) return "turn_failure";
   if (/^Agent step limit reached|^Repeated malformed tool arguments/.test(text)) return "turn_failure";
   if (text === "Done.") return "saved_reply";
-  // The reply fx saves when a cut reply ends the turn (outputLimitEndNotice in
-  // src/core/agent/runtime/orchestrator.zig). It comes before the rule for the
-  // notes that fx goes on, which start the same way.
   if (/^The reply reached (its output limit|the output limit of \d+ tokens)( \d+ times in a row)? before (it was complete, so fx stopped the turn|its tool calls were complete, so fx did not run them)\./.test(text)) return "saved_reply";
   if (/Restarted the answer$|^Response interrupted\. Restarting\.$/.test(text)) return "restarted";
   if (/^The reply reached (its|the) output limit/.test(text)) return "operational";
-  // Warnings: emitProviderLengthNotice in assistant_stream.zig, and the
-  // reporting failure after a file change in tool_batch.zig.
   if (/^The response hit the provider's length limit and may be incomplete\.$|^fx saved the file change, but could not report all of it\.$/.test(text)) return "system";
   if (/authentication failed · HTTP \d{3}$|^HTTP \d{3}/.test(text)) return "http_failure";
-  // The text that ends a turn on a provider error event or a language failure.
   if (/NOTICE_CHECK_INVALID_/.test(text)) return "turn_failure_notice";
   if (/^The model answered in a different language\./.test(text)) return "turn_failure_notice";
   if (/^\[context\]|^skill discovery /.test(text)) return "context";
@@ -189,8 +139,6 @@ function observe(updates: any[]): Observation[] {
   }
   return out;
 }
-
-// --------------------------------------------------------------- ACP client --
 
 class Acp {
   private buffer = "";
@@ -221,7 +169,6 @@ class Acp {
     })();
   }
 
-  // Sends a request and returns its response with the notifications that came first.
   async call(method: string, params: Record<string, unknown>, timeoutMs = 60_000): Promise<{ response: any; notes: any[] }> {
     const id = this.nextId++;
     this.log.push({ dir: "out", id, method, params });
@@ -256,8 +203,6 @@ class Acp {
   }
 }
 
-// ------------------------------------------------------------------ runner --
-
 export type Client = "notices" | "plain";
 
 export async function runPlan(plan: Plan, client: Client, binary: string, dir: string) {
@@ -278,7 +223,6 @@ export async function runPlan(plan: Plan, client: Client, binary: string, dir: s
     return respond(reply, served);
   }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
 
-  // Written out in full: nothing comes from the driver's own environment.
   const env: Record<string, string> = {
     HOME: home,
     PATH: "/usr/bin:/bin",
@@ -352,8 +296,6 @@ export async function runPlan(plan: Plan, client: Client, binary: string, dir: s
   return { observations, served, stopReason, rpcError, exits, stderr, error, live, replay };
 }
 
-// ---------------------------------------------------------------- TLC side --
-
 const tla = (value: string) => JSON.stringify(value);
 
 function obsModule(observations: Observation[], notices: boolean): string {
@@ -401,8 +343,6 @@ async function validate(observations: Observation[], notices: boolean, dir: stri
   return result;
 }
 
-// -------------------------------------------------------------------- main --
-
 function argValue(name: string): string | undefined {
   const index = process.argv.indexOf(name);
   return index === -1 ? undefined : process.argv[index + 1];
@@ -414,7 +354,6 @@ async function main() {
   const stress = Number(argValue("--stress") ?? "0");
   const only = argValue("--only");
   const plans = [...PLANS, ...(stress > 0 ? [stressPlan(stress)] : [])].filter((plan) => !only || new RegExp(only).test(plan.name));
-  // With no plan, only the controls would run, and the run would pass.
   if (plans.length === 0) {
     console.error(`--only ${only} matches no plan. Plans: ${PLANS.map((plan) => plan.name).join(", ")}`);
     process.exit(2);
@@ -435,8 +374,6 @@ async function main() {
       if (run.error) problems.push(run.error);
       if (checked && checked.verdict !== "ACCEPTED") problems.push(`TLC ${checked.verdict}`);
       if (run.served !== plan.requests) problems.push(`fake Gateway served ${run.served} model requests, expected ${plan.requests}`);
-      // The text that ends a turn is an agent message for every client: a
-      // notice may be ignored, and the turn's only other answer is an error.
       if (plan.observed !== undefined && run.observations.length !== plan.observed) {
         problems.push(`the client got ${run.observations.length} updates, expected ${plan.observed}: ${run.observations.map((o) => `${o.type}/${o.kind}`).join(", ")}`);
       }
@@ -461,7 +398,6 @@ async function main() {
     }
   }
 
-  // Controls: the bridge tells a conforming turn from one with the bug.
   const notice = (kind: string, severity = "info"): Observation => ({ kind, blank: false, type: "notice", severity, same: false, text: "" });
   const message = (kind: string, same = false): Observation => ({ kind, blank: false, type: "message", severity: "-", same, text: "" });
   const controls = [

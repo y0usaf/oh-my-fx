@@ -252,15 +252,11 @@ pub fn SubmitRuntime(comptime App: type) type {
             };
         }
 
-        /// Sends the `fx "<prompt>"` prompt once the first frame is on screen,
-        /// through the same path as typing it and pressing Enter. The prompt
-        /// belongs to the first instance, so it waits while another is shown.
         pub fn collectLaunchPromptFacts(app: *App, max_prompt_history: usize) !void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
             const agent = agents.screenAgentOf(app);
             const prompt = agent.submission.launch_prompt orelse return;
             if (app.shell.render_requests.hasReason(.first_frame)) return;
-            // Typed input waits out a live session switch; so does this.
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agent.session_persistence.pending_live_session_policy != null) return;
             }
@@ -279,8 +275,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             try submit(app, max_prompt_history);
         }
 
-        /// Frees a launch prompt that was never sent, such as when fx exits
-        /// before its first frame.
         pub fn discardLaunchPrompt(app: *App, reason: []const u8) void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
             const agent = &app.main_agent;
@@ -311,8 +305,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 };
                 pending = &agent.submission.pending.?;
             }
-            // A prompt that parked for a setting change's hook check continues once the check has finished. The gate
-            // clears its pending change only in `take`, and the finish applies the result before this runs (R2.1).
             if (pending.phase == .awaiting_hook_check) {
                 if (holdsForHookCheck(app)) return;
                 pending.phase = .adopted;
@@ -387,8 +379,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 if (readiness == .pending and skillRefreshStillHolds(app, pending)) return;
             }
 
-            // A setting change waits for its hooks (R2.1). The prompt waits with it, and nothing starts. The turn-start hold
-            // stays with the prompt, so no turn begins before the check is applied.
             if (holdsForHookCheck(app)) {
                 pending.phase = .awaiting_hook_check;
                 debug_trace.eventf(
@@ -493,8 +483,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                     );
                     return false;
                 }
-                // The removed prompt never ran, so the next one tells the
-                // model its earlier shell handles are gone.
                 if (carried_stale_note) {
                     if (comptime agents.hasAgentField(App, "session") and @hasDecl(@TypeOf(agent.session), "returnStaleShellHandles")) {
                         agent.session.returnStaleShellHandles(pending.draft.turn_id);
@@ -592,9 +580,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             pending.deinit(app.alloc);
         }
 
-        /// Whether a prompt whose skill refresh has not finished keeps
-        /// waiting for it. Past the limit, the prompt goes with the catalog
-        /// fx already has, and the refresh goes on in the background.
         fn skillRefreshStillHolds(app: *App, pending: *PendingSubmission) bool {
             const now_ms = awakeNowMs(app);
             const started_ms = pending.skill_refresh_wait_started_ms orelse {
@@ -612,8 +597,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             return false;
         }
 
-        /// The awake clock the skill refresh limit reads. A test app that
-        /// declares `awakeNowMs` steps it to the limit exactly.
         fn awakeNowMs(app: *App) i64 {
             if (comptime @hasDecl(App, "awakeNowMs")) return app.awakeNowMs();
             return io_mod.awakeMilliTimestamp();
@@ -688,19 +671,11 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         pub fn submit(app: *App, max_prompt_history: usize) !void {
-            // A pending upgrade restart never holds a prompt: it goes out at
-            // once, and the restart waits for the next idle moment. Only in
-            // the moment after the held turns were let go for the relaunch
-            // does the text stay in the composer. `/quit` still quits.
-            // A host that never upgrades itself has no restart to wait for.
             const restart_waits = comptime runtime_profile.allows(App, .auto_upgrade) and @hasField(App, "upgrader") and @hasField(@FieldType(App, "upgrader"), "restart");
             const restart: app_upgrade_runtime.PromptRestart = if (comptime restart_waits)
                 (if (submitsQuit(app) or submitsNothing(app)) .go else app_upgrade_runtime.Runtime(App).restartWhenIdleForPrompt(app))
             else
                 .go;
-            // The held turns go on only after this submit has queued the
-            // prompt or refused it, so the steering's cancel is set before a
-            // held turn wakes and sees it (`worker_runtime.holdForRestart`).
             defer if (restart == .go_release_held_turns) {
                 if (comptime @hasDecl(App, "cancelTurnYields")) app.cancelTurnYields();
             };
@@ -722,7 +697,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "submission")) {
                 if (agents.screenAgentOf(app).submission.compaction_pending and !pendingAuthRoutesLocalCommand(app, agents.screenAgentOf(app))) return;
                 if (agents.screenAgentOf(app).submission.pending) |pending| {
-                    // A held prompt, for a credential or a hook check, lets a local command run, as the credential hold does.
                     const route_local_command = (pending.phase == .awaiting_auth or pending.phase == .awaiting_hook_check) and
                         pendingAuthRoutesLocalCommand(app, agents.screenAgentOf(app));
                     if (!route_local_command and
@@ -731,8 +705,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                     {
                         if (comptime @hasDecl(App, "retryPendingPromptCredential")) {
                             switch (try App.retryPendingPromptCredential(app, agents.screenAgentOf(app))) {
-                                // The prompt waits for a new refresh again, and
-                                // its `/trace` record says it went on.
                                 .pending => {
                                     const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "retry");
                                     std.debug.assert(resumed);
@@ -827,16 +799,12 @@ pub fn SubmitRuntime(comptime App: type) type {
 
             const trimmed = std.mem.trim(u8, expanded.text, " \t\r\n");
 
-            // Nothing to send: no turn is readied for it.
             if (trimmed.len == 0 and agents.screenAgentOf(app).pending_images.items.len == 0) {
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 app.shell.render_requests.request(.footer);
                 return;
             }
 
-            // On a subagent's screen the text is that subagent's own turn, as
-            // on main, readied first so its profile limits it. Its work opens
-            // only once the text is queued.
             const own_turn = if (comptime @hasDecl(App, "prepareSubagentOnScreen"))
                 app.prepareSubagentOnScreen(agents.screenAgentOf(app)) catch |err| {
                     debug_trace.logf("host", "own turn refused agent={s} reason={s}", .{ app.screenAgentId(), @errorName(err) });
@@ -930,7 +898,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             );
             defer image_occurrences.deinit(app.alloc);
 
-            // One mapping owns both placeholder IDs and attachment order.
             const visual_text = if (staged_images) |*images|
                 try mapSubmittedImages(
                     app.alloc,
@@ -1012,9 +979,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             }
         }
 
-        /// The instance a notice on a subagent's screen sends the user back
-        /// to, and the key that opens the agent list to pick it; `main` and
-        /// ↓ for an app without instances.
         fn homeHint(app: *App, name_buf: []u8) struct { name: []const u8, key: []const u8 } {
             if (comptime @hasDecl(App, "subagentHome")) {
                 if (app.subagentHome(name_buf)) |home| return .{ .name = home.name, .key = home.key };
@@ -1022,10 +986,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             return .{ .name = "main", .key = "↓" };
         }
 
-        /// `/resume`, `/new`, `/fork`, `/clear`, and `/reset` replace main's
-        /// session, so they don't run on a subagent's screen. On a
-        /// subagent they would swap its saved conversation for a fresh one
-        /// that is never saved. Returns true when it refused.
         fn refuseSessionCommandOnSubagentScreen(app: *App, command: *const command_specs.SlashSpec) !bool {
             if (comptime !@hasDecl(App, "subagentOnScreen")) return false;
             if (!app.subagentOnScreen()) return false;
@@ -1049,8 +1009,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             return true;
         }
 
-        /// Whether a setting change waits for its ConfigChange check, so a submitted prompt waits too (R2.1). An App
-        /// without a hook gate never waits.
         fn holdsForHookCheck(app: *App) bool {
             if (comptime !@hasField(App, "hook_gate")) return false;
             return app.hook_gate.isPending();
@@ -1063,10 +1021,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             return true;
         }
 
-        /// A prompt that queues behind active work, or a command that needs a
-        /// credential, must not wait on a credential refresh: the input loop
-        /// would freeze until the network answers. The turn's worker, or the
-        /// command's own background lookup, renews a due token.
         fn preflightQueuedPrompt(app: *App, agent: *AppAgent) !bool {
             if (comptime @hasDecl(App, "admitQueuedPromptCredential")) {
                 return App.admitQueuedPromptCredential(app, agent);
@@ -1092,10 +1046,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             return app.slashRegistry().lookup(text[0..command_end]);
         }
 
-        /// Sends `text` as the user's next prompt, the way Enter sends plain
-        /// composer text: a turn that is already running queues it. The
-        /// composer has already cleared its draft, so a refused prompt gets a
-        /// notice rather than vanishing. Only `/sandbox setup` calls this.
         pub fn submitUserPrompt(app: *App, text: []const u8) !void {
             if (app.subagentOnScreen()) {
                 try app.writeDomainNotice(.{
@@ -1114,15 +1064,11 @@ pub fn SubmitRuntime(comptime App: type) type {
             }, true);
         }
 
-        /// Whether the composer holds exactly `/quit` (or an alias of it),
-        /// which still runs while fx waits to restart for an upgrade.
         fn submitsQuit(app: *App) bool {
             const text = std.mem.trim(u8, app.input_runtime.edit_state.input.items, " \t\r\n");
             return command_specs.matchesSlashExact(app.slashRegistry(), text, .quit);
         }
 
-        /// Whether Enter sends nothing: an empty composer with no images, so
-        /// a waiting upgrade restart stays as it is.
         fn submitsNothing(app: *App) bool {
             if (std.mem.trim(u8, app.input_runtime.edit_state.input.items, " \t\r\n").len > 0) return false;
             return agents.screenAgentOf(app).pending_images.items.len == 0;
@@ -1302,10 +1248,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             prompt: []const u8,
             skill_tokens: []const registered_entities.SkillTokenSpan,
         ) !PromptAdmission {
-            // Sending a prompt loads an MCP config changed outside this
-            // session, then clears the MCP notices the user has seen. What a
-            // load just brought, such as a server that needs a login, hasn't
-            // been seen yet, so it stays on the status line.
             const mcp_loaded = if (comptime @hasDecl(App, "refreshMcpHostForPrompt")) app.refreshMcpHostForPrompt(agent) else false;
             if (comptime @hasField(App, "mcp") and @hasDecl(@FieldType(App, "mcp"), "dismissHostStatus")) {
                 if (!mcp_loaded) app.mcp.dismissHostStatus();
@@ -1752,7 +1694,6 @@ pub fn SubmitRuntime(comptime App: type) type {
         };
 
         const ImageOccurrence = struct {
-            /// Coordinates before collision-driven ID rewriting.
             span: Span,
             attachment_index: usize,
             source_id: usize,
@@ -2207,13 +2148,11 @@ test "a prompt parked for a hook check keeps its turn-start hold and cannot queu
 
     try std.testing.expect(pending.markFrameCommitted());
     try pending.markAdopted();
-    // The runtime parks an adopted prompt in this phase while a setting change waits for its hooks.
     pending.phase = .awaiting_hook_check;
     try std.testing.expect(pending.ownsTurnStartHold());
     try std.testing.expect(!pending.markQueued());
     try std.testing.expectError(error.InvalidPendingPhase, pending.markAdopted());
 
-    // Released after the check is applied, it queues like any adopted prompt.
     pending.phase = .adopted;
     try std.testing.expect(pending.markQueued());
     try std.testing.expect(!pending.ownsTurnStartHold());
@@ -2508,8 +2447,6 @@ const PendingLifecycleFake = struct {
     credential_checks: usize = 0,
     skill_refresh: enum { pending, current, failed } = .current,
     skill_refresh_checks: usize = 0,
-    /// The awake clock `SubmitRuntime` reads for the skill refresh limit;
-    /// null reads the real one.
     awake_now_ms: ?i64 = null,
 
     fn deinit(self: *PendingLifecycleFake) void {
@@ -2706,14 +2643,12 @@ test "pending submission goes with the current skill catalog when its refresh pa
     try std.testing.expectEqual(@as(?i64, started_ms), app.agent().submission.pending.?.skill_refresh_wait_started_ms);
     try std.testing.expect(app.agent().worker.held);
 
-    // One millisecond before the limit, the prompt still waits.
     app.awake_now_ms = started_ms + submission_state.skill_refresh_wait_ms - 1;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
     try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
     try std.testing.expect(app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
 
-    // At the limit, the refresh still has not finished: the prompt goes.
     app.awake_now_ms = started_ms + submission_state.skill_refresh_wait_ms;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
     try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);

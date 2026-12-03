@@ -1,4 +1,3 @@
-//! Pure workspace capture policy. No filesystem, process or session I/O.
 const std = @import("std");
 const sort_utils = @import("../shared/sort_utils.zig");
 const repo_path = @import("../shared/repo_path.zig");
@@ -11,19 +10,12 @@ pub const Limits = struct {
 };
 
 pub const Candidate = struct {
-    /// One candidate per repository-relative path; the caller collapses index
-    /// stages for unmerged paths. Paths are borrowed by the selection.
     path: []const u8,
     tracked: bool,
     present: bool = true,
     skip_worktree: bool = false,
-    /// Tracked only: the index holds the path but HEAD's tree does
-    /// not, as for a staged new file. The caller sets it only for
-    /// sensitive names.
     new_in_index: bool = false,
-    /// Untracked only: the file's start holds a PEM private key.
     holds_private_key: bool = false,
-    /// lstat size, never the size of a symlink's target.
     bytes: u64 = 0,
     kind: enum { file, symlink, gitlink } = .file,
 };
@@ -34,18 +26,11 @@ pub const Exclusion = struct {
 };
 
 pub const Selection = struct {
-    /// Paths to refresh from the worktree with Git: file/symlink content or
-    /// a gitlink's current HEAD, never a recursive read of its contents. Paths
-    /// borrow candidate/previous strings; only the slices are owned.
     read: []const []const u8,
-    /// Absent skip-worktree paths whose current index mode/OID must be retained.
     keep_index: []const []const u8,
     remove: []const []const u8,
     excluded: []const Exclusion,
 
-    /// Conservative eligibility, not proof that a later commit will match.
-    /// Ignored paths never become candidates, so any exclusion, or differing
-    /// conversions, loses it.
     pub fn canCompareTrees(self: Selection, conversions_differ: bool) bool {
         return !conversions_differ and self.excluded.len == 0;
     }
@@ -60,8 +45,6 @@ pub const Selection = struct {
 
 pub const SelectError = Allocator.Error || error{ InvalidPath, DuplicatePath };
 
-/// Returns owned slices borrowing input paths. Caller calls deinit.
-/// Candidates must include tracked paths absent on disk, not just a listing.
 pub fn select(alloc: Allocator, candidates: []const Candidate, previous: []const []const u8, limits: Limits) SelectError!Selection {
     for (candidates) |entry| try validatePath(entry.path);
     for (previous) |path| try validatePath(path);
@@ -80,11 +63,6 @@ pub fn select(alloc: Allocator, candidates: []const Candidate, previous: []const
     defer remove.deinit(alloc);
     var excluded: std.ArrayList(Exclusion) = .empty;
     defer excluded.deinit(alloc);
-    // When the limit binds, untracked files outside dependency and build
-    // folders take the places first, in path order, and files inside such
-    // folders get what is left. Otherwise a fresh `node_modules` or `.venv`,
-    // which sorts before most source paths, could take every place and leave
-    // out every file the user wrote.
     var outside_eligible: usize = 0;
     for (sorted) |entry| {
         if (!entry.tracked and untrackedReason(entry, limits) == null and !inGeneratedFolder(entry.path)) outside_eligible += 1;
@@ -124,8 +102,6 @@ pub fn select(alloc: Allocator, candidates: []const Candidate, previous: []const
         try read.append(alloc, entry.path);
         admitted.* += 1;
     }
-    // read and keep are sorted subsequences of sorted candidates. Previous
-    // paths no longer admitted must leave the persistent capture index.
     for (previous) |path| {
         if (!containsPath(read.items, path) and !containsPath(keep.items, path)) try remove.append(alloc, path);
     }
@@ -153,30 +129,21 @@ pub const Reason = enum {
     too_large,
     file_limit,
     submodule,
-    /// The untracked listing did not finish before the capture's deadline.
     untracked_timeout,
     timeout,
     not_git,
     git_refused,
     index_sparse,
     capture_locked,
-    /// The folder's git directory belongs to another checkout, such as a
-    /// `.git` symlink into another repository.
     foreign_git_dir,
     cancelled,
     budget,
-    /// The repository's worktree root is the filesystem root, the home
-    /// folder, or above it, such as a home kept as a dotfiles repository, so
-    /// fx never captures it.
     private_root,
     inconsistent,
     io_error,
-    /// The caller passed a malformed session id or repository path.
     invalid_request,
 };
 
-/// Why an untracked candidate is left out whatever the count limit: gone,
-/// sensitive, a nested repository, or too large. Null when it may be admitted.
 fn untrackedReason(entry: Candidate, limits: Limits) ?@FieldType(Exclusion, "reason") {
     if (!entry.present) return .missing;
     if (isSensitive(entry.path) or entry.holds_private_key) return .sensitive;
@@ -185,9 +152,6 @@ fn untrackedReason(entry: Candidate, limits: Limits) ?@FieldType(Exclusion, "rea
     return null;
 }
 
-/// Whether a folder above `path` has a name that package managers, virtual
-/// environments, and build tools use for files they write, compared without
-/// case. Such files only lose their turn under the count limit.
 fn inGeneratedFolder(path: []const u8) bool {
     const names = [_][]const u8{
         "node_modules", "bower_components", ".yarn",         ".pnpm-store", "vendor",
@@ -211,14 +175,9 @@ fn validatePath(path: []const u8) error{InvalidPath}!void {
     if (!repo_path.isValid(path)) return error.InvalidPath;
 }
 
-/// Names that usually hold credentials, compared without case: a disk that
-/// ignores case opens `.ENV` as `.env`, and `ID_RSA` is still a key. It also
-/// covers key folders, cloud and cluster credentials, Terraform variables and
-/// shell histories.
 pub fn isSensitive(path: []const u8) bool {
     const slash = std.mem.findScalarLast(u8, path, '/');
     const base = if (slash) |i| path[i + 1 ..] else path;
-    // A key folder, cloud config or cluster config above the file.
     var folders = std.mem.splitScalar(u8, if (slash) |i| path[0..i] else "", '/');
     var previous: ?[]const u8 = null;
     while (folders.next()) |folder| {
@@ -241,19 +200,13 @@ pub fn isSensitive(path: []const u8) bool {
     for ([_][]const u8{ ".pem", ".key", ".p12", ".keystore", ".jks", ".tfvars", ".tfvars.json" }) |suffix| {
         if (std.ascii.endsWithIgnoreCase(base, suffix)) return true;
     }
-    // Shells and tools keep command histories in dot files ending `_history`.
     if (std.ascii.startsWithIgnoreCase(base, ".") and std.ascii.endsWithIgnoreCase(base, "_history")) return true;
-    // A service account key is a JSON file whose name says what it is.
     if (std.ascii.startsWithIgnoreCase(base, "service-account") and std.ascii.endsWithIgnoreCase(base, ".json")) return true;
-    // Docker keeps registry logins in `~/.docker/config.json`; any other
-    // `config.json` is ordinary.
     if (std.ascii.eqlIgnoreCase(base, "config.json")) {
         const parent_path = path[0 .. slash orelse return false];
         const parent = if (std.mem.findScalarLast(u8, parent_path, '/')) |i| parent_path[i + 1 ..] else parent_path;
         return std.ascii.eqlIgnoreCase(parent, ".docker");
     }
-    // kubectl keeps cluster credentials in `~/.kube/config`; any other
-    // `config` file is ordinary.
     if (std.ascii.eqlIgnoreCase(base, "config")) {
         const parent_path = path[0 .. slash orelse return false];
         const parent = if (std.mem.findScalarLast(u8, parent_path, '/')) |i| parent_path[i + 1 ..] else parent_path;
@@ -355,8 +308,6 @@ test "capture selection excludes sensitive untracked names and respects exact si
         .{ .path = "exact", .tracked = false, .bytes = 10 },
         .{ .path = "large", .tracked = false, .bytes = 11 },
     };
-    // A path the previous capture held that is no longer a candidate, such
-    // as one that became ignored, leaves the capture index.
     const result = try select(alloc, &entries, &.{"now-ignored"}, .{ .untracked_file_bytes = 10 });
     defer result.deinit(alloc);
     try expectPaths(&.{"exact"}, result.read);
@@ -411,8 +362,6 @@ test "capture selection has deterministic untracked count admission and does not
 
 test "capture selection gives untracked places to files outside dependency and build folders first" {
     const alloc = std.testing.allocator;
-    // A fresh virtual environment and package folder sort before the
-    // user's own files.
     const entries = [_]Candidate{
         .{ .path = ".venv/lib/a.py", .tracked = false },
         .{ .path = ".venv/lib/b.py", .tracked = false },
@@ -423,8 +372,6 @@ test "capture selection gives untracked places to files outside dependency and b
     };
     const result = try select(alloc, &entries, &.{}, .{ .untracked_count = 3 });
     defer result.deinit(alloc);
-    // The user's files are in; the one place left goes to the first
-    // generated file in path order, and the result stays sorted.
     try expectPaths(&.{ ".venv/lib/a.py", "main.py", "src/app.py", "tracked.txt" }, result.read);
     try std.testing.expectEqual(@as(usize, 2), result.excluded.len);
     try std.testing.expectEqualStrings(".venv/lib/b.py", result.excluded[0].path);
@@ -444,7 +391,6 @@ test "capture selection gives a generated folder the places of files left out fo
     };
     const result = try select(alloc, &entries, &.{}, .{ .untracked_count = 3, .untracked_file_bytes = 10 });
     defer result.deinit(alloc);
-    // `.env` and `huge.bin` take no place, so one is left for the folder.
     try expectPaths(&.{ "a", "b", "node_modules/x/i.js" }, result.read);
     try std.testing.expectEqual(@as(usize, 3), result.excluded.len);
     try std.testing.expectEqual(.file_limit, result.excluded[2].reason);
@@ -463,7 +409,6 @@ test "capture selection admits files outside generated folders in path order whe
     const result = try select(alloc, &entries, &.{}, .{ .untracked_count = 2, .untracked_file_bytes = 10 });
     defer result.deinit(alloc);
     try expectPaths(&.{ "a.txt", "b.txt" }, result.read);
-    // A file left out for its size takes no place.
     try std.testing.expectEqual(@as(usize, 3), result.excluded.len);
     try std.testing.expectEqual(.too_large, result.excluded[0].reason);
     try std.testing.expectEqualStrings("big.bin", result.excluded[0].path);

@@ -1,8 +1,3 @@
-// SignIn: real sign-ins against the engine models' fake Streamable HTTP server with
-// fake OAuth (../mcp/fakes/http.ts): discovery,
-// registration, an authorization URL the harness follows itself (no browser),
-// the loopback callback, and the code redemption the fake logs. Checked
-// against SignIn.tla through SignInTrace.tla.
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,19 +8,12 @@ import { checkTrace, type TraceRecord } from "./trace";
 
 const { stdoutFrames } = await targetModule("render-lab/tape.ts");
 
-/** Whether the credential store holds a login for `web`: the model's `saved`. */
 function storeHoldsLogin(f: Fixture): boolean {
   return existsSync(storePath(f)) && readFileSync(storePath(f), "utf8").includes("\"name\":\"web\"");
 }
 
-/**
- * The model's `check` record for the first request that carried each token the fake
- * issued, and `store`: whether the login is kept. `ended` is when fx exited.
- */
 function confirmRecords(f: Fixture, fake: { entries: () => import("./driver").FakeEntry[] }, ended: number, login = 1, unrenewed = false): TraceRecord[] {
   const answers = checkAnswers(fake.entries());
-  // `unrenewed`: the 401 started a refresh, and the token endpoint gave it no usable answer. The model's
-  // answer for that is `refuse_unrenewed`: the 401 stands.
   return [
     ...answers.map((a) => ({ event: "check", data: { login, result: unrenewed && a.result === "refuse" ? "refuse_unrenewed" : a.result }, at: Math.min(a.t, ended - 1) })),
   ];
@@ -49,7 +37,6 @@ async function signInScenario(name: string, tamper: boolean, opts: { gate?: Reco
     const before = await probe(port);
     expect(before).toEqual({ result: "open", status: 404 });
     records.push({ event: "probe", data: { login: 1, result: "open" }, at: at() });
-    // A form posted to the loopback listener (not a bridged sign-in) is refused, and the wait goes on.
     records.push({ event: "callback", data: { login: 1, state: 0, kind: "form_foreign" }, at: at() });
     const form = await fetch(`http://127.0.0.1:${port}/callback`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "code=x&state=y" });
     expect(form.status).toBe(404);
@@ -59,7 +46,6 @@ async function signInScenario(name: string, tamper: boolean, opts: { gate?: Reco
     expect(state).toBe(authorize.searchParams.get("state"));
     let stray: { status: number; open: string } | undefined;
     if (tamper) {
-      // A return with a state fx never made gets a 404 and the wait goes on.
       const wrong = new URL(location.toString());
       wrong.searchParams.set("state", "not-the-state-fx-made");
       records.push({ event: "callback", data: { login: 1, state: 0, kind: "get" }, at: at() });
@@ -70,7 +56,6 @@ async function signInScenario(name: string, tamper: boolean, opts: { gate?: Reco
       stray = { status: reply.status, open: still.result };
       save(join(f.base, "stray.json"), { location: wrong.toString(), ...stray });
     }
-    // Recorded when sent: fx answers the page and redeems before this fetch returns.
     records.push({ event: "callback", data: { login: 1, state: 1, kind: "get" }, at: at() });
     const back = await fetch(location.toString());
     save(join(f.base, "callback.json"), { location: location.toString(), status: back.status, body: (await back.text()).slice(0, 400) });
@@ -99,28 +84,20 @@ test("control: a sign-in redeems the code of the callback whose state matches, t
   expect(r.tokens.length).toBe(1);
   expect(r.after.result).toBe("closed");
   expect(readFileSync(join(r.f.home, ".fx", "mcp-credentials", "credentials-v3.json"), "utf8")).toContain("\"name\":\"web\"");
-  // Signed in only after the server took a request with the new token.
   expect(r.checks.map((c) => c.result)).toEqual(["accept"]);
   expect(r.verdict.verdict).toBe("ACCEPTED");
 }, 120_000);
 
-// Fixed. Before the fix a return with a state fx never made ended the
-// sign-in ("Couldn't sign in to web"), so anything that could reach the port
-// could cancel it. It fails that way on the code before.
 test("contract: a return whose state isn't the live sign-in's gets a 404 and the sign-in goes on; its own return still signs in (trace ACCEPTED)", async () => {
   const r = await signInScenario("signin-wrong-state", true);
   expect(r.stray).toEqual({ status: 404, open: "open" });
   expect(r.code).toBe(0);
   expect(r.out).toContain("Signed in to web.");
-  // Only the sign-in's own code is redeemed.
   expect(r.tokens.length).toBe(1);
   expect(r.after.result).toBe("closed");
   expect(r.verdict.verdict).toBe("ACCEPTED");
 }, 120_000);
 
-// Fixed. A return whose iss names another authorization server is
-// never redeemed; before the fix fx called it "the sign-in page returned an
-// error". It fails that way on the code before.
 test("contract: a return naming another issuer redeems nothing, and fx says the answer wasn't for this sign-in", async () => {
   const f = fixture(artifacts, "signin-wrong-iss");
   const fake = await startFake(f, { iss: "wrong" });
@@ -144,9 +121,6 @@ test("contract: a return naming another issuer redeems nothing, and fx says the 
   } finally { fake.stop(); }
 }, 120_000);
 
-// A pasted address goes to the sign-in without
-// the listener's state check. One with a state fx never made is never
-// redeemed; before the fix fx called it "the sign-in page returned an error".
 test("contract: a pasted return with a state fx never made redeems nothing, and fx says the answer wasn't for this sign-in", async () => {
   const f = fixture(artifacts, "signin-pasted-wrong-state");
   const fake = await startFake(f);
@@ -170,11 +144,6 @@ test("contract: a pasted return with a state fx never made redeems nothing, and 
   } finally { fake.stop(); }
 }, 120_000);
 
-// Fixed. Before the fix a second `/mcp login` closed the first one's
-// listener, the port the browser comes back to, while the engine kept the
-// first flow and ignored the second, so no return could finish the sign-in
-// (SignIn.tla FlowHasListener). On the code before it fails here: the second
-// `/mcp login` never shows an address.
 test("contract: a login asked for again while one waits is that login: the same address, its port stays open, and its return signs in (trace ACCEPTED)", async () => {
   const f = fixture(artifacts, "signin-again");
   const fake = await startFake(f);
@@ -182,8 +151,6 @@ test("contract: a login asked for again while one waits is that login: the same 
   const shell = new Shell(f);
   const records: TraceRecord[] = [];
   const tapePath = join(f.base, "shell.fxtape");
-  // Once the transcript has linked a sign-in page n + 1 times, the addresses
-  // those links open, each once: a repaint writes a link again.
   const addresses = async (n: number) => {
     const deadline = Date.now() + 20_000;
     for (;;) {
@@ -212,7 +179,6 @@ test("contract: a login asked for again while one waits is that login: the same 
 
     records.push({ event: "login", at: Date.now() });
     await shell.tui.sendText("/mcp login web");
-    // The second login links the first one's address, and no other.
     expect(await addresses(1)).toEqual([first]);
     const still = await probe(port);
     records.push({ event: "probe", data: { login: 1, result: still.result }, at: Date.now() });
@@ -237,7 +203,6 @@ test("contract: a login asked for again while one waits is that login: the same 
     expect(still.result).toBe("open");
     expect(back.status).toBe(200);
     expect(tokens.length).toBe(1);
-    // The second request started nothing: one client, registered once.
     expect(fake.entries().filter((e) => e.path?.endsWith("/register")).length).toBe(1);
     expect(after.result).toBe("closed");
     expect(verdict.verdict).toBe("ACCEPTED");
@@ -249,10 +214,6 @@ test("contract: a login asked for again while one waits is that login: the same 
   }
 }, 150_000);
 
-// A reload applies in place, so a change that leaves the server alone leaves
-// its sign-in going; one that removes the server ends it and says so, and the
-// shell never keeps saying "Signing in" without a listener
-// (IndicatorImpliesListener). Before the in-place reload, any change ended it.
 test("contract: a reload that leaves a server alone keeps its sign-in going, and removing the server closes its listener and says why (trace ACCEPTED)", async () => {
   const f = fixture(artifacts, "signin-reload");
   const fake = await startFake(f);
@@ -286,7 +247,6 @@ test("contract: a reload that leaves a server alone keeps its sign-in going, and
     await shell.tui.sendText("/mcp remove web");
     await shell.tui.waitForText("Removed web", 10_000);
     let after = await probe(port);
-    // A probe the closing listener drops is no answer either way: probe again.
     for (let k = 0; k < 30 && (after.result === "open" || after.result === "reset"); k++) { await Bun.sleep(100); after = await probe(port); }
     records.push({ event: "probe", data: { login: 1, result: after.result }, at: Date.now() });
     await Bun.sleep(3_000);
@@ -309,12 +269,6 @@ test("contract: a reload that leaves a server alone keeps its sign-in going, and
   }
 }, 150_000);
 
-// ---- The server's answer to the new login decides the sign-in (SignIn.tla CheckFirst) ----
-//
-// The ClickState report: the sign-in said "Signed in" and every request after it got
-// 401 invalid_token, because the server refused the login's token. Before the fix
-// each of these fails: fx reports the sign-in as it came out of the token exchange.
-
 const REFUSE = { refuseTokens: { error: "invalid_token", description: "No authorization provided" } };
 
 test("contract: a server that refuses the new login ends the sign-in with its error, exit 1, and the login is never saved (trace ACCEPTED)", async () => {
@@ -323,15 +277,11 @@ test("contract: a server that refuses the new login ends the sign-in with its er
   expect(r.out).not.toContain("Signed in");
   expect(r.err).toContain("Couldn't sign in to web: web refused the new login (invalid_token: \"No authorization provided\").");
   expect(r.code).toBe(1);
-  // A refused token is never written, so no other fx process can take it (NeverTakeRefused).
   expect(r.saved).toBe(false);
   expect(r.tokens.length).toBe(1);
   expect(r.verdict.verdict).toBe("ACCEPTED");
 }, 120_000);
 
-// The 401 starts a refresh, and the token endpoint gives it no usable answer (a 500). The 401 is still the
-// server's answer to the new login, so the sign-in ends refused and nothing is saved. Before the fix the
-// failed refresh ended the check as "couldn't check": the refused token was saved and reported as signed in.
 test("contract: a server that refuses the new login, whose refresh then answers 500, still ends the sign-in with its error, exit 1, and the login is never saved (trace ACCEPTED)", async () => {
   const r = await signInScenario("signin-refused-unrenewed", false, { gate: REFUSE, server: { refreshError: "server_error", refreshStatus: 500 }, unrenewed: true });
   expect(r.checks.map((c) => c.result)).toEqual(["refuse"]);
@@ -365,7 +315,6 @@ for (const fault of ["500", "drop"] as const) {
 }
 
 test("contract: a check request that gets no answer ends at the server's timeout, with the login kept and the note, exit 0 (trace ACCEPTED)", async () => {
-  // operation_timeout_ms and startup_timeout_ms accept 1 ms and up, so the real timeout path runs in seconds.
   const r = await signInScenario("signin-check-hang", false, { gate: { tokenFault: "hang" }, web: { startup_timeout_ms: 1500, operation_timeout_ms: 1500 } });
   expect(r.checks.map((c) => c.result)).toEqual(["fail"]);
   expect(r.out).toContain("Signed in to web, but fx couldn't check the login with it.");
@@ -374,9 +323,6 @@ test("contract: a check request that gets no answer ends at the server's timeout
   expect(r.verdict.verdict).toBe("ACCEPTED");
 }, 120_000);
 
-// The login is kept only once the server has answered, so fx killed while the check
-// request is in flight leaves nothing saved: the next start needs a login, with no
-// reason, as for any server never signed in to.
 test("crash recovery: fx killed while the check request is in flight leaves no saved login, and the server needs a login", async () => {
   const f = fixture(artifacts, "signin-killed-mid-check");
   const fake = await startFake(f, {}, { tokenFault: "hang" });
@@ -386,7 +332,6 @@ test("crash recovery: fx killed while the check request is in flight leaves no s
     const url = await waitFor("the authorization URL", () => /\n\s+(http\S+)\n/.exec(login.out())?.[1], 30_000);
     const redirect = await fetch(url, { redirect: "manual" });
     await (await fetch(new URL(redirect.headers.get("location")!).toString())).text();
-    // The check request reached the server and hangs there.
     await waitFor("the check request", () => fake.entries().find((e) => e.dir === "gate" && e.token), 30_000);
     login.child.kill("SIGKILL");
     await login.child.exited;
@@ -400,8 +345,6 @@ test("crash recovery: fx killed while the check request is in flight leaves no s
   } finally { fake.stop(); }
 }, 120_000);
 
-// Stress: the same refusing server, sign-in after sign-in. None is reported as signed in
-// or left saved, and each costs one exchange and one check. FX_TLA_SIGNIN_STRESS sets the count.
 test("stress: repeated sign-ins to a server that refuses every login never report one or save one", async () => {
   const rounds = Number(process.env.FX_TLA_SIGNIN_STRESS ?? 6);
   const f = fixture(artifacts, "signin-refused-stress");
@@ -422,9 +365,6 @@ test("stress: repeated sign-ins to a server that refuses every login never repor
   } finally { fake.stop(); }
 }, 600_000);
 
-// The trace check itself, with no fx run: a sign-in that waits for the server's answer
-// is a behavior of SignIn.tla (CheckFirst), and each of fx before the fix, a refused login
-// that is kept, and a refused login that is reported as signed in is not.
 describe("the trace check holds SignIn.tla's check rules", () => {
   const start: TraceRecord[] = [
     { event: "login" },

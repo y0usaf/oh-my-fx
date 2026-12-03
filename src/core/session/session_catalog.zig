@@ -20,14 +20,11 @@ pub const LoadState = enum {
 pub const ResumeFailure = enum {
     open_elsewhere,
     being_updated,
-    /// The session's custom connection changed or was removed in settings
-    /// (`config_runtime.sessionConnectionNotice`).
     connection_changed,
     connection_removed,
     unavailable,
 };
 
-/// What the picker's row says when opening its session failed with `err`.
 pub fn classifyResumeFailure(err: anyerror) ResumeFailure {
     return switch (err) {
         error.SessionBusy => .open_elsewhere,
@@ -40,8 +37,6 @@ pub fn classifyResumeFailure(err: anyerror) ResumeFailure {
     };
 }
 
-/// What fx says when opening a session failed with `failure`: on its row,
-/// or in a notice that names it once the selection moved away.
 pub fn resumeFailureText(failure: ResumeFailure) []const u8 {
     return switch (failure) {
         .open_elsewhere => "This session is open in another fx. Close it there, then press enter to retry.",
@@ -64,14 +59,8 @@ pub fn summaryAt(
     return &summaries[pickerFilter(summaries, null, query, .any).at(display_index) orelse return null];
 }
 
-/// Which summaries a filter considers: every one, or only those the resume
-/// picker can open.
 const Candidates = enum { any, resumable };
 
-/// The sessions the resume picker lists for `query` from newest-first
-/// `summaries`, in `workspace_root` or every workspace when it is null,
-/// kept in their order (`fuzzy_match.Filter`): the ones that match as typed
-/// when any does, and otherwise every match.
 pub fn pickerFilter(
     summaries: []const session_store.SessionSummary,
     workspace_root: ?[]const u8,
@@ -98,10 +87,6 @@ const PickerMatches = struct {
     }
 };
 
-/// One resume picker page from newest-first `summaries`: up to `limit` that
-/// the picker lists for `query` in `workspace_root`, after `continuation`.
-/// `has_more` is set only when another listed summary follows, so loading
-/// more always has a match to show. Caller owns the returned page.
 pub fn resumablePage(
     alloc: Allocator,
     summaries: []const session_store.SessionSummary,
@@ -152,8 +137,6 @@ pub fn relativeActivityAge(buf: []u8, updated_at_ms: i64, now_ms: i64) []const u
     return std.mem.print(buf, "{d}d ago", .{@divFloor(delta_ms, std.time.ms_per_day)}) catch "recently";
 }
 
-// Same buckets as relativeActivityAge without the " ago" suffix, for tight
-// single-line layouts: "now", "5m", "2h", "1d".
 pub fn relativeActivityAgeCompact(buf: []u8, updated_at_ms: i64, now_ms: i64) []const u8 {
     const delta_ms: i64 = @max(0, now_ms - updated_at_ms);
     if (delta_ms < std.time.ms_per_min) return "now";
@@ -166,8 +149,6 @@ pub fn relativeActivityAgeCompact(buf: []u8, updated_at_ms: i64, now_ms: i64) []
     return std.mem.print(buf, "{d}d", .{@divFloor(delta_ms, std.time.ms_per_day)}) catch "recently";
 }
 
-/// A session matches by its title, or by the words of its workspace path or
-/// preview.
 fn sessionMatch(summary: session_store.SessionSummary, query: []const u8) ?fuzzy_match.Match {
     return fuzzy_match.match(query, &.{
         .{ .text = displayTitle(summary) },
@@ -205,13 +186,10 @@ test "session catalog filters titles previews and workspace paths" {
     try std.testing.expectEqualStrings("one", summaryAt(&summaries, "footer", 0).?.id);
     try std.testing.expect(summaryAt(&summaries, "missing", 0) == null);
 
-    // Words in any order, and letters in order from a title word.
     try std.testing.expectEqualStrings("one", summaryAt(&summaries, "renderer fix", 0).?.id);
     try std.testing.expectEqualStrings("one", summaryAt(&summaries, "fxrndr", 0).?.id);
     try std.testing.expectEqualStrings("two", summaryAt(&summaries, "rvw", 0).?.id);
     try std.testing.expectEqual(@as(usize, 1), filteredCount(&summaries, "rvw"));
-    // Words may come from the preview and the workspace path together, but
-    // a path never matches letters in order.
     try std.testing.expectEqualStrings("one", summaryAt(&summaries, "footer alpha", 0).?.id);
     try std.testing.expectEqual(@as(usize, 0), filteredCount(&summaries, "wrktrs"));
 }

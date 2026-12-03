@@ -5,15 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type FakeVercelApi, type FakeVercelUser, startFakeVercelApi } from "./fixtures/fake-vercel-api";
 
-// The built-in runner's login and in-chat setup, for the sandbox tests.
-// fx reads `fakeLoginToken` as VERCEL_TOKEN. While FX_TEST_VERCEL_API_URL is
-// honored, fx sends `fakeApiToken` instead of the login (spec AC-30), so the fake
-// answers the user check with 200, and any other token with 403.
-
-/** The value fx reads as VERCEL_TOKEN. It is fake, and the fake API refuses it. */
 export const fakeLoginToken = "fx-test-login";
 
-/** The token the fake API signs in. fx sends it while its test override is honored. */
 export const fakeApiToken = "fx-test-token";
 
 export type SetupProject = { id: string; name: string };
@@ -48,22 +41,17 @@ export const fakeOtherUser: FakeVercelUser = {
 
 export type RemoteSetupFixture = {
   api: FakeVercelApi;
-  /** The environment of an fx process: its login, and the fake's loopback URL. */
   env: Record<string, string>;
-  /** The config's remote section for one team and project of the fake, for a user. */
   remoteFor(team: SetupTeam, project: SetupProject, userId?: string): Record<string, string>;
-  /** The remote section for the first team and its first project. */
   remote: Record<string, string>;
   stop(): void;
 };
 
-/** Computes `{fx_home}/sandbox/state/{repoKey}` matching `consent.repoKey`. */
 export function repoKeyFor(userId: string, repoRoot: string): string {
   const canonical = realpathSync(repoRoot);
   return createHash("sha256").update(`${userId}\n${canonical}`).digest("hex").slice(0, 16);
 }
 
-/** Writes `{home}/.fx/sandbox/state/{repoKey}/consent.json` for a repository and destination. */
 export function seedConsent(
   home: string,
   userId: string,
@@ -86,7 +74,6 @@ export function seedConsent(
   );
 }
 
-/** Writes Vercel CLI `auth.json` and optional `config.json` (`currentTeam`) in `home`. */
 export function writeCliLoginAndTeam(
   home: string,
   options: { token?: string; currentTeam?: string } = {},
@@ -104,7 +91,6 @@ export function writeCliLoginAndTeam(
   }
 }
 
-/** Starts a fake Vercel API. Stop it with `stop` when the test ends. */
 export function startRemoteSetupFixture(
   options: { teams?: SetupTeam[]; user?: FakeVercelUser; macRoots?: string[]; padding?: { team: number; project: number } } = {},
 ): RemoteSetupFixture {
@@ -141,12 +127,6 @@ export function startRemoteSetupFixture(
   };
 }
 
-/**
- * Checks, once per file, what the fake saw. The fake logs statuses, not
- * headers, so the proof is by status: the user check was answered, every
- * answer was a success (the fake signs in only the test token, so each
- * success carried it), no request was refused, and the login never appears.
- */
 export function expectRemoteLoginNeverSent(api: FakeVercelApi): void {
   const userChecks = api.log.filter((entry) => entry.route === "user");
   expect(userChecks.length).toBeGreaterThan(0);

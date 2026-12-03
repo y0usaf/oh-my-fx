@@ -20,26 +20,15 @@ pub const Bundle = struct {
         gateway_prompt_caching: bool = false,
         fx_search: bool = false,
         vision_fallback: bool = false,
-        /// The model the image fallback asks, borrowed from the provider's
-        /// definition. Null: fx's own vision model, which the gateway serves.
         vision_model: ?[]const u8 = null,
-        /// Whether a request carries fx's output limit. ChatGPT's Codex
-        /// endpoint chooses its own and rejects the parameter.
         sends_output_limit: bool = true,
-        /// Whether the provider's model catalog lists every model it accepts.
-        /// Only then is a subagent model override checked against the catalog
-        /// before the child starts; otherwise the override passes through.
         authoritative_model_catalog: bool = false,
-        /// Whether the provider's catalog declares each model's effort levels
-        /// so unsupported `--effort` should emit a session notice when known.
         declares_effort_levels: bool = false,
     };
 
     capabilities: Capabilities = .{},
     presentation: ?*const provider_catalog.Entry = null,
     auth_strategy: ?AuthStrategy = null,
-    /// Fixed low-cost model used for session title generation side calls.
-    /// Null disables generated titles for the provider.
     title_model: ?[]const u8 = null,
     fallback_model_capabilities_fn: *const fn ([]const u8) model_capabilities.Capabilities = emptyModelCapabilities,
     agent_stream: ?stream_provider.Provider = null,
@@ -68,13 +57,11 @@ pub const Set = struct {
     grok: Bundle,
     google: Bundle,
     definitions: []const @import("../config/configured_provider.zig").Definition = &.{},
-    /// Builds a configured provider's bundle; `configured_context` is passed through.
     configured_fn: ?*const fn (?*anyopaque, *const @import("../config/configured_provider.zig").Definition) Bundle = null,
     configured_context: ?*anyopaque = null,
 
     pub fn select(self: Set, provider: model_provider.ProviderId) Bundle {
         return switch (provider) {
-            // Built-in labels have static storage.
             .gateway => named(self.gateway, provider.label()),
             .codex => named(self.codex, provider.label()),
             .grok => named(self.grok, provider.label()),
@@ -84,7 +71,6 @@ pub const Set = struct {
                 const registry = @import("../config/configured_provider.zig").Registry{ .definitions = self.definitions };
                 const bound = provider.bind(registry) catch break :blk .{};
                 const definition = registry.get(bound.label()).?;
-                // The id is borrowed from `definitions`, which outlive the bundle.
                 break :blk named(factory(self.configured_context, definition), definition.id);
             },
         };
@@ -233,6 +219,5 @@ test "a custom connection's stream carries its id for the trace" {
 
     const selected = providers.select(model_provider.parse("local-llama").?);
     try std.testing.expectEqualStrings("local-llama", selected.agent_stream.?.trace_name);
-    // The name borrows the definition, not the caller's provider value.
     try std.testing.expect(selected.agent_stream.?.trace_name.ptr == definitions[0].id.ptr);
 }

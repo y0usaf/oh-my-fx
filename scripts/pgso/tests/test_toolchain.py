@@ -237,7 +237,6 @@ esac"""
                 self.discover()
 
     def test_discover_rejects_invalid_zig_sdk_settings(self) -> None:
-        # 0.17.0's key alone is not 0.17.1's stub.
         for text in ("invalid", "[]", '{"Version":"unknown"}', '{"MinimalDisplayName":"26.4"}'):
             (self.zig_sdk / "SDKSettings.json").write_text(text)
             with self.subTest(text=text), self.assertRaises(PgsoError):

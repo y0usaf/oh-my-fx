@@ -461,8 +461,6 @@ fn composeOnboardingPickerRow(
     return row;
 }
 
-/// The device page as a link, the way Codex and Grok open theirs; null when
-/// the address can't be a link target or the row is too narrow for it.
 fn vercelOpenLabel(buf: []u8, url: []const u8, width: u16) ?[]const u8 {
     if (!text_utils.isLinkTarget(url)) return null;
     const label = std.mem.print(
@@ -728,13 +726,8 @@ pub fn activeListPickerReservedRows(terminal_rows: u16, input_extra: u16, banner
     return @min(input_presentation.max_model_picker_rows, available_rows);
 }
 
-/// The @ file picker grows past the list picker's six rows when the terminal
-/// has room, because the file a user wants is often just below row 6.
 const max_file_picker_rows: u16 = 10;
 
-/// The @ file picker keeps the list picker's height, and grows up to
-/// `max_file_picker_rows` while at least five transcript rows stay visible
-/// above it.
 pub fn filePickerReservedRows(terminal_rows: u16, input_extra: u16, banner_rows: u16) u16 {
     const fixed_rows: u16 = 5 +| input_extra +| banner_rows;
     const minimum_transcript_rows: u16 = 5;
@@ -742,8 +735,6 @@ pub fn filePickerReservedRows(terminal_rows: u16, input_extra: u16, banner_rows:
     return @max(activeListPickerReservedRows(terminal_rows, input_extra, banner_rows), grown);
 }
 
-/// File rows in a file picker of `picker_rows` rows; a status line, when
-/// shown, takes the first row.
 pub fn filePickerItemRows(picker_rows: u16, has_status: bool) u16 {
     return picker_rows -| @intFromBool(has_status and picker_rows > 1);
 }
@@ -899,8 +890,6 @@ pub noinline fn composePickerOptionRow(
 
 const picker_annotation_separator = " · ";
 
-/// The widest visible label among the rows that have an annotation. The caller
-/// passes it to every annotated row, so their separators share one column.
 pub fn annotatedLabelColumnWidth(items: []const []const u8, annotations: []const []const u8) usize {
     var widest: usize = 0;
     for (items, 0..) |item, i| {
@@ -910,8 +899,6 @@ pub fn annotatedLabelColumnWidth(items: []const []const u8, annotations: []const
     return widest;
 }
 
-/// `label_column_width` pads the label before the separator. When the padded
-/// label and annotation do not fit, the annotation is dropped and the label clips.
 pub noinline fn composePickerOptionRowAnnotated(
     alloc: Allocator,
     kind: input_presentation.PickerKind,
@@ -927,9 +914,6 @@ pub noinline fn composePickerOptionRowAnnotated(
     if (width_usize == 0 or start_col == 0 or start_col > width) return row;
 
     if (start_col > 1) try row_text.appendAbsoluteColumn(alloc, &row, start_col);
-    // Model, provider, model-catalog, and effort pickers signal selection by
-    // brightness alone, like the question panel; other pickers keep the filled row.
-    // Exhaustive over PickerKind; `.usage` draws through composeAndPushUsageMenuRows.
     const selected_style = switch (kind) {
         .model_stage, .copy_stage, .provider_stage, .models, .effort, .usage => ui_render.selected_completion_style,
         .file, .slash, .skills, .help, .settings, .sessions, .fork, .agents, .mcp, .auth => ui_render.approval_button_inactive_style,
@@ -1292,9 +1276,6 @@ pub fn mixedSlashCompletionCount(registry: command_specs.SlashRegistry, prefix: 
     return command_count + skill_runtime.skillMenuFilterQueryCount(skills, .all, prefix[1..]);
 }
 
-/// Skills join the slash menu only while the text can still name one: not
-/// under a command's own argument completion, and not once a known command
-/// and whitespace are typed, since the rest is that command's argument.
 fn slashMenuListsSkills(registry: command_specs.SlashRegistry, prefix: []const u8) bool {
     if (prefix.len == 0 or prefix[0] != '/') return false;
     if (command_specs.argCompletionAnchor(prefix) != 0) return false;
@@ -1521,8 +1502,6 @@ fn composeSlashMenuRow(
     errdefer row.deinit(alloc);
     if (width == 0) return row;
 
-    // Selection is signaled by brightness alone (like the model picker); no
-    // caret marker. The two-column indent stays fixed so rows stay aligned.
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
     try row.appendSlice(alloc, "  ");
 
@@ -1717,7 +1696,6 @@ test "file picker grows to ten rows while five transcript rows stay visible" {
     try std.testing.expectEqual(@as(u16, 10), filePickerReservedRows(40, 0, 0));
     try std.testing.expectEqual(@as(u16, 10), filePickerReservedRows(24, 0, 0));
     try std.testing.expectEqual(@as(u16, 8), filePickerReservedRows(18, 0, 0));
-    // Short terminals keep the list picker's height.
     try std.testing.expectEqual(@as(u16, 6), filePickerReservedRows(16, 0, 0));
     try std.testing.expectEqual(@as(u16, 6), filePickerReservedRows(12, 0, 0));
     try std.testing.expectEqual(@as(u16, 1), filePickerReservedRows(6, 0, 0));
@@ -2815,7 +2793,6 @@ test "sign-in stage renders the complete device authorization screen" {
     }
     for ([_][]const u8{
         "Sign in with Vercel",
-        // The device page is a link, not its address printed out.
         "Open   \x1b]8;id=fx-vercel-auth;https://vercel.test/verify\x1b\\\x1b[4mAuthorize with Vercel\x1b[24m\x1b]8;;\x1b\\",
         "Code   TEST-CODE",
         "Waiting for authorization",
@@ -2825,7 +2802,6 @@ test "sign-in stage renders the complete device authorization screen" {
     }
     try std.testing.expect(std.mem.find(u8, screen.items, "Open   https://") == null);
 
-    // Too narrow for the link: the address, clipped, and no link left open.
     var narrow = try composeAuthPickerRow(alloc, view, 2, 7, 24);
     defer narrow.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, narrow.items, "Open   https://") != null);

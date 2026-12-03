@@ -7,10 +7,6 @@ pub const Profile = enum {
     user,
 };
 
-/// Captured-command startup semantics bound into permission admission.
-///
-/// The shell path is part of explicit native profiles so execution cannot
-/// silently switch environments after permission has been granted.
 pub const Environment = union(enum) {
     legacy,
     clean: []const u8,
@@ -34,9 +30,6 @@ pub const Environment = union(enum) {
     }
 };
 
-/// Where an admitted command runs: this machine, the kept remote
-/// sandbox, or a fresh isolated sandbox. A grant binds it, so a grant for one
-/// placement never approves another.
 pub const Placement = types.CommandPlacement;
 
 const permission_identity_prefix = "@fx-terminal-env:";
@@ -44,9 +37,7 @@ const tty_permission_identity_prefix = "@fx-shell-mode:tty:";
 const placement_permission_identity_prefix = "@fx-placement:";
 const remote_placement_tag = "remote:";
 const isolated_placement_tag = "isolated/";
-/// The name of the default profile, which every isolated run without a profile uses.
 pub const default_profile_name = "default";
-/// The longest profile name fx accepts. The error texts that name the rule use it too.
 pub const max_profile_name_len: usize = 40;
 
 pub fn isExplicitPermissionCommandIdentity(value: []const u8) bool {
@@ -55,8 +46,6 @@ pub fn isExplicitPermissionCommandIdentity(value: []const u8) bool {
         std.mem.startsWith(u8, value, placement_permission_identity_prefix);
 }
 
-/// Binds shell startup to a retained command grant. Legacy callers keep the
-/// plain-command identity; terminal profile calls bind the selected shell.
 pub fn permissionCommandIdentity(
     alloc: std.mem.Allocator,
     environment: Environment,
@@ -79,10 +68,6 @@ pub fn ttyPermissionCommandIdentity(
     return std.mem.concat(alloc, u8, &.{ tty_permission_identity_prefix, identity });
 }
 
-/// Which project a placed command runs in. A grant names the project, so it
-/// never covers another project, and a grant made before a project exists does
-/// not cover a run after setup (spec A1). `setup` is a remote run whose project is
-/// not set up yet. `provider` is a third-party provider, which names no project.
 pub const Destination = union(enum) {
     project: []const u8,
     setup,
@@ -92,9 +77,6 @@ pub const Destination = union(enum) {
 const setup_destination_text = "setup";
 const provider_destination_text = "provider";
 
-/// Writes a project id so it holds no `:`. Letters, digits, `_` and `-` stay as
-/// they are; every other byte becomes `%xx`, so the id stays readable to a
-/// reviewer and cannot end the destination early.
 fn writeProjectId(writer: *std.Io.Writer, id: []const u8) !void {
     for (id) |byte| {
         if (std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-') {
@@ -105,10 +87,6 @@ fn writeProjectId(writer: *std.Io.Writer, id: []const u8) !void {
     }
 }
 
-/// Binds a permission identity to its placement and destination. A local command
-/// keeps the identity it had before placements existed, so saved grants still
-/// match it. An isolated command names its profile, and a null profile means
-/// `default`, so the two bind the same grant. The caller owns the returned slice.
 pub fn placementPermissionCommandIdentity(
     alloc: std.mem.Allocator,
     placement: Placement,
@@ -139,10 +117,6 @@ pub fn placementPermissionCommandIdentity(
     };
 }
 
-/// Removes the prefix that `placementPermissionCommandIdentity` writes: the
-/// placement, the profile of an isolated run, and the destination. An unknown
-/// placement name, a profile name outside `a-z 0-9 _ -`, or a missing destination
-/// leaves the identity unchanged.
 fn withoutPlacement(identity: []const u8) []const u8 {
     if (!std.mem.startsWith(u8, identity, placement_permission_identity_prefix)) return identity;
     const rest = identity[placement_permission_identity_prefix.len..];
@@ -158,14 +132,11 @@ fn withoutPlacement(identity: []const u8) []const u8 {
     return identity;
 }
 
-/// Skips the destination that starts `text`, up to its `:`. `unchanged` is the
-/// whole identity, returned when no destination ends in `text`.
 fn withoutDestination(text: []const u8, unchanged: []const u8) []const u8 {
     const end = std.mem.findScalar(u8, text, ':') orelse return unchanged;
     return text[end + 1 ..];
 }
 
-/// A profile name is 1 to 40 characters of `a-z`, `0-9`, `_`, and `-`.
 pub fn isProfileName(name: []const u8) bool {
     if (name.len == 0 or name.len > max_profile_name_len) return false;
     for (name) |byte| {
@@ -190,8 +161,6 @@ fn formatPermissionCommandIdentity(
     );
 }
 
-/// Removes the opaque placement and environment prefixes only for configured permission-rule
-/// matching and human-facing policy display. Session grants retain it.
 pub fn commandFromPermissionIdentity(identity: []const u8) []const u8 {
     const placed_identity = withoutPlacement(identity);
     const environment_identity = if (std.mem.startsWith(
@@ -344,8 +313,6 @@ test "placement identities keep local grants and separate sandbox grants" {
     try std.testing.expectEqualStrings(isolated, isolated_default);
     try std.testing.expectEqualStrings("zig build test", commandFromPermissionIdentity(media));
 
-    // A grant for one project never covers another project, and a grant made
-    // before setup (`setup`) never covers the run after it.
     const other_project = try placementPermissionCommandIdentity(alloc, .remote, null, .{ .project = "prj_2" }, base);
     defer alloc.free(other_project);
     const before_setup = try placementPermissionCommandIdentity(alloc, .remote, null, .setup, base);
@@ -359,7 +326,6 @@ test "placement identities keep local grants and separate sandbox grants" {
     try std.testing.expectEqualStrings("zig build test", commandFromPermissionIdentity(before_setup));
     try std.testing.expectEqualStrings("zig build test", commandFromPermissionIdentity(provider));
 
-    // A project id with a colon or a space cannot end the destination early.
     const odd = try placementPermissionCommandIdentity(alloc, .remote, null, .{ .project = "a:b c" }, base);
     defer alloc.free(odd);
     try std.testing.expectEqualStrings("@fx-placement:remote:a%3ab%20c:zig build test", odd);

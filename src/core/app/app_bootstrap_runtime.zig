@@ -52,7 +52,6 @@ const SessionAssemblyFacts = struct {
     effort: []const u8,
     system_prompt_bytes: ?usize,
     tool_names: []const []const u8,
-    /// Null while the launch skill discovery is still running.
     skill_count: ?usize,
     mcp_servers: []const SessionAssemblyMcpServer,
 };
@@ -60,8 +59,6 @@ const SessionAssemblyFacts = struct {
 const session_tool_name_preview_max = 8;
 const session_mcp_server_preview_max = 10;
 
-/// Pure formatter for the full-only session assembly record. Facts in,
-/// bounded body text out; no I/O, no app state.
 fn writeSessionAssemblyBody(
     writer: *std.Io.Writer,
     facts: SessionAssemblyFacts,
@@ -168,21 +165,13 @@ pub fn Runtime(comptime App: type) type {
             provider: ?model_provider.ProviderId = null,
             model: ?[]const u8 = null,
             effort: ?types.ReasoningEffort = null,
-            /// `model` or `effort` came from the launch profile rather than
-            /// `--model`, `--effort`, or `FX_MODEL`. The first instance starts
-            /// with them, but later instances don't inherit them as the
-            /// process's choice, so `/launch <profile>` applies its own.
             model_from_profile: bool = false,
             effort_from_profile: bool = false,
             fast: ?bool = null,
             ultrafast: ?bool = null,
-            /// Borrowed from the launch arguments; StartupState dupes on apply.
             provider_order: ?[]const []const u8 = null,
             provider_strict: ?bool = null,
-            /// `--permission-mode` for this launch; the saved mode is untouched.
             permission_mode: ?types.PermissionMode = null,
-            /// This launch replaces an older build after an update
-            /// (`--upgrade-relaunch`), so it takes over that build's screen.
             upgrade_relaunch: bool = false,
         };
 
@@ -283,7 +272,6 @@ pub fn Runtime(comptime App: type) type {
             app_session_runtime.Runtime(App).enableSessionStores(app, &app.main_agent);
         }
 
-        // Neutral one-line summary inline; the full detail stays behind Ctrl+O.
         fn writeCollapsedStartupNotice(app: *App, topic: []const u8, summary_lead: []const u8, detail: []const u8) !void {
             const summary = try app.alloc.print("{s} (ctrl+o to view)", .{summary_lead});
             defer app.alloc.free(summary);
@@ -291,14 +279,9 @@ pub fn Runtime(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = topic, .tone = .neutral, .body = detail, .visibility = .full_only }, true);
         }
 
-        /// Starts skill discovery on the catalog refresh worker so the first
-        /// frame does not wait for it, and queues the discovery notice for
-        /// when it lands. Prompts already wait for a current catalog. Returns
-        /// false when the host loads skills inline.
         fn beginStartupSkillsLoad(app: *App) !bool {
             if (comptime host_target.is_wasm or !@hasDecl(App, "requestSkillsRefresh")) return false;
             const dir = (try skill_loading.resolveManagedSkillsDir(std.heap.c_allocator)) orelse return false;
-            // An empty catalog records the managed directory the refresh scans.
             app.skills.replaceLoaded(std.heap.c_allocator, dir, &.{}, &.{}) catch |err| {
                 std.heap.c_allocator.free(dir);
                 return err;
@@ -308,9 +291,6 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Records skill discovery issues in the full transcript only. Most
-        /// roots belong to other agent tools, so the inline transcript stays
-        /// quiet. Claiming the body keeps later skill calls from repeating it.
         pub fn writeSkillDiagnosticsNotice(app: *App, agent: *AppAgent) !void {
             if (app.skills.diagnostics.len == 0) return;
             var notice_writer: std.Io.Writer.Allocating = .init(app.alloc);
@@ -324,10 +304,6 @@ pub fn Runtime(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = "skills", .tone = .neutral, .body = skills_body, .visibility = .full_only }, true);
         }
 
-        /// Hands a Keychain-backed launch credential to an auth worker so the
-        /// first frame does not wait for it. Resumed sessions, and launches
-        /// whose worker cannot start, resolve it inline as before. Returns
-        /// whether the credential is still pending.
         fn beginDeferredCredential(app: *App, startup: *startup_state.StartupState) !bool {
             const request = startup.deferred_credential orelse return false;
             startup.deferred_credential = null;
@@ -349,20 +325,12 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        /// Writes one full-only record describing what this session assembled:
-        /// provider/model/effort, system prompt size, advertised tools, skill
-        /// catalog size, and MCP server states. Live-session only; resume does
-        /// not replay it, matching other full-only startup detail.
         fn writeSessionAssemblyNotice(app: *App, agent: *AppAgent, provider_label: []const u8) !void {
             var mcp_servers: std.ArrayList(SessionAssemblyMcpServer) = .empty;
-            // Names are duped: the statuses are released with their arena
-            // before the body is rendered.
             defer {
                 for (mcp_servers.items) |server| app.alloc.free(server.name);
                 mcp_servers.deinit(app.alloc);
             }
-            // Names, states and tool counts only: the first frame never waits
-            // for saved logins to be read.
             if (comptime @hasDecl(App, "mcpHostStatusesNow")) {
                 var statuses_arena: std.heap.ArenaAllocator = .init(app.alloc);
                 defer statuses_arena.deinit();
@@ -449,8 +417,6 @@ pub fn Runtime(comptime App: type) type {
             });
             defer startup.deinit(app.alloc);
 
-            // Later instances start from the selection a launch profile's
-            // model replaced for the first one. Owned.
             var seed_model: ?[]u8 = null;
             defer if (seed_model) |model| app.alloc.free(model);
             const seed_model_source = startup.model_source;
@@ -464,8 +430,6 @@ pub fn Runtime(comptime App: type) type {
                 app.adoptWorkspaceAccess(startup.takeWorkspaceAccess());
             }
             const credential_deferred = try beginDeferredCredential(app, &startup);
-            // Sign-outs a provider did not confirm are revoked on a worker, so
-            // the first frame does not wait for them (`pending_revocation`).
             if (comptime @hasDecl(@TypeOf(app.auth), "beginKeptSignOutRetry")) app.auth.beginKeptSignOutRetry();
             if (startup.takeCredential()) |credential_value| {
                 var credential = credential_value;
@@ -478,10 +442,6 @@ pub fn Runtime(comptime App: type) type {
                 startup.credential_load_failure,
                 startup.credential_onboarding_skipped,
             );
-            // A deferred credential runs the inventory and onboarding steps
-            // when it arrives, so the first frame does not wait for them. An
-            // active credential needs no onboarding, so a fresh launch probes
-            // the other sources after its first frame.
             const can_defer_inventory = comptime @hasDecl(@TypeOf(app.auth), "deferStartupSourceInventory");
             const inventory_deferred = can_defer_inventory and
                 !credential_deferred and
@@ -506,7 +466,6 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
-                // Own theme protocol bytes even under FX_THEME; probing stays gated.
                 app.terminal_input_runtime.terminal_theme_monitor.start();
                 if (startup.theme_monitor_enabled) {
                     app.terminal.enableThemeNotifications() catch |err| {
@@ -539,8 +498,6 @@ pub fn Runtime(comptime App: type) type {
                 try provider_runtime.replaceModel(app, selected_model);
             }
             const active_model = provider_runtime.modelOf(app, agent);
-            // Per-launch --effort/--fast flags shape runtime state only; the
-            // configured and stored preferences keep their pre-flag values.
             const persisted_effort = startup.effort;
             const persisted_fast_mode = startup.fast_mode;
             const persisted_ultrafast_mode = startup.configured_ultrafast_mode;
@@ -566,7 +523,6 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "token_pass_check")) {
                 app.token_pass_check.start_model_source = startup.model_source;
             }
-            // Every later instance starts from what the first did.
             if (comptime @hasField(App, "instances")) {
                 try app.instances.seed.capturePreferences(
                     app.alloc,
@@ -584,8 +540,6 @@ pub fn Runtime(comptime App: type) type {
                     launch_overrides.provider,
                 );
             }
-            // `--permission-mode` and its shortcuts reach every instance,
-            // and are never saved.
             const permission_mode = launch_overrides.permission_mode orelse startup.permission_mode;
             app_permission_runtime.Runtime(App).initMode(app, agent, permission_mode);
             app.permission_engine.replaceRules(app.alloc, startup.takePermissionRules());
@@ -611,7 +565,6 @@ pub fn Runtime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 agent.session_persistence.workspace_capture = startup.workspace_capture;
             }
-            // Worker-owned memory uses the C allocator, matching worker deinit.
             try agent.worker.setProviderRouting(std.heap.c_allocator, startup.provider_order, startup.provider_strict);
             app.context_enabled = startup.context_enabled;
             if (comptime !host_target.is_wasm and @hasField(App, "sandbox_policy")) {
@@ -706,11 +659,8 @@ pub fn Runtime(comptime App: type) type {
                     );
                 }
                 try app.writeTranscriptClassified(welcome_message, true, .welcome);
-                // Fresh sessions only: on resume the transcript must stay
-                // empty until the deferred session load replays history.
                 try writeSessionAssemblyNotice(app, agent, startup.provider.label());
             }
-            // A deferred catalog reports its discovery issues when it lands.
             if (!skills_deferred) try writeSkillDiagnosticsNotice(app, agent);
             if (comptime @hasField(App, "auth")) {
                 if (!credential_deferred) {
@@ -1246,15 +1196,12 @@ test "app_bootstrap_runtime applies interactive launch flag overrides" {
     try std.testing.expect(app.fast_mode);
     try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
     try std.testing.expect(app.agent().effort.eql(types.ReasoningEffort.literal("low")));
-    // Stored preferences keep the configured values; the flags stay per-launch.
     try std.testing.expect(capture.configured_effort.eql(types.ReasoningEffort.literal("high")));
     try std.testing.expect(!capture.configured_fast_mode);
-    // --fast binds to the launch model so the footer indicator reflects it.
     try std.testing.expect(capture.configured_fast_mode_model_bound);
     try std.testing.expect(capture.configured_ultrafast_mode);
     try std.testing.expectEqual(@as(?bool, false), capture.ultrafast_process_override);
     try std.testing.expectEqualStrings("configured-model", capture.configuredModel());
-    // The process overrides carry the flag values so a resume re-applies them.
     try std.testing.expect(capture.effort_process_override.?.eql(types.ReasoningEffort.literal("low")));
     try std.testing.expectEqual(@as(?bool, true), capture.fast_process_override);
     try std.testing.expectEqual(@as(?model_provider.ProviderId, null), capture.provider_process_override);
@@ -1356,7 +1303,6 @@ test "app_bootstrap_runtime transfers startup state and starts a fresh session" 
     try std.testing.expectEqual(@as(usize, 6), events.len);
     try std.testing.expectEqualStrings("load_skills", events[0]);
     try std.testing.expectEqualStrings("welcome", events[1]);
-    // The session's full-only assembly notice, right after the welcome.
     try std.testing.expectEqualStrings("welcome", events[2]);
     try std.testing.expectEqualStrings("begin_fresh", events[3]);
     try std.testing.expectEqualStrings("enable_stores", events[4]);
@@ -1572,7 +1518,6 @@ test "app_bootstrap_runtime records a full-only session assembly record" {
 
     try runBootstrapForTest(&app, &capture);
 
-    // A full-only notice after the welcome, where the session started.
     const written = app.transcript.items;
     try std.testing.expect(std.mem.startsWith(u8, written, "welcome\n"));
     const record = written["welcome\n".len..];

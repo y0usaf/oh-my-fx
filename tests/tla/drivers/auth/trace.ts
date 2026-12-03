@@ -1,16 +1,3 @@
-// The trace bridge for tests/tla/auth/SharedLoginRefreshTrace.tla, the way
-// drivers/mcp_host/trace.ts bridges its models: it writes TraceObs.tla from
-// the ordered log of tests/e2e/shared-login-fakes.ts and runs TLC with
-// sentinel invariants. NotDone is violated exactly when the whole log is a
-// behavior of the wrapper; NotDoneClean and NotDoneDirty then tell whether
-// that match keeps every rule.
-//
-// Verdicts:
-//   ACCEPTED      the log matches and keeps every rule
-//   VIOLATES      the log matches and breaks a rule (`broken` names them)
-//   REJECTED      no match: `firstBad` is the first record no prefix match takes
-//   INCONCLUSIVE  an empty log
-//   TOOL_ERROR    anything else
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SharedLoginEvent } from "../../../e2e/shared-login-fakes";
@@ -29,7 +16,6 @@ export type Verdict = {
 
 type Value = string | number | boolean | { [key: string]: Value } | Value[];
 
-/** TLA+ for a JSON value: arrays are sets and objects are records. */
 function tla(value: Value): string {
   if (typeof value === "string") return JSON.stringify(value);
   if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
@@ -56,7 +42,6 @@ function traceObs(records: SharedLoginEvent[], procs: string[]): string {
 
 const MODULE = "SharedLoginRefreshTrace";
 
-/** Checks one run's log against SharedLoginRefreshTrace.tla; writes everything under `dir`. */
 export async function checkTrace(records: SharedLoginEvent[], procs: string[], dir: string): Promise<Verdict> {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const text = JSON.stringify(records, null, 2);
@@ -83,7 +68,6 @@ export async function checkTrace(records: SharedLoginEvent[], procs: string[], d
 
   const whole = await run("match", records, "NotDone");
   if (unmatched(whole)) {
-    // The longest prefix that matches; the record after it is the first the model can't take.
     let lo = 0;
     let hi = records.length - 1;
     while (lo < hi) {

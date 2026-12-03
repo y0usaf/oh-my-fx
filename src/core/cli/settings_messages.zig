@@ -1,6 +1,3 @@
-//! Messages about settings keys fx doesn't know, shared by `fx doctor` and
-//! `fx config`.
-
 const std = @import("std");
 const cli_flags = @import("cli_flags.zig");
 const settings_keys = @import("../config/settings_keys.zig");
@@ -8,16 +5,12 @@ const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The known key closest to `name` within two edits, if any.
 pub fn closest(name: []const u8, known: []const []const u8) ?[]const u8 {
     var nearest: cli_flags.Nearest = .{ .word = name };
     for (known) |candidate| nearest.offer(candidate);
     return nearest.best;
 }
 
-/// `unknown setting status_line.contxt in ~/.fx/settings.json (did you mean
-/// status_line.context?)`, for a key found in a settings file. Caller owns the
-/// result.
 pub fn formatUnknownSetting(alloc: Allocator, key: settings_keys.UnknownKey, display_path: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -30,8 +23,6 @@ pub fn formatUnknownSetting(alloc: Allocator, key: settings_keys.UnknownKey, dis
     return out.toOwnedSlice();
 }
 
-/// `permission_mode yolo in ~/.fx/settings.json is an older name for
-/// full-access; set permission_mode to full-access`. Caller owns the result.
 pub fn formatOldYolo(alloc: Allocator, workspace: ?[]const u8, display_path: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -41,8 +32,6 @@ pub fn formatOldYolo(alloc: Allocator, workspace: ?[]const u8, display_path: []c
     return out.toOwnedSlice();
 }
 
-/// `unknown setting fast_mdoe (did you mean fast_mode?)`, for a key typed on
-/// the command line. Caller owns the result.
 pub fn formatUnknownPath(alloc: Allocator, part: settings_keys.UnknownPart) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -52,8 +41,6 @@ pub fn formatUnknownPath(alloc: Allocator, part: settings_keys.UnknownPart) ![]u
     return out.toOwnedSlice();
 }
 
-/// Keys and workspace paths come from the command line or a settings file, so
-/// they are written terminal-safe.
 fn writeDotted(writer: *std.Io.Writer, parent: ?[]const u8, name: []const u8) !void {
     if (parent) |value| try writer.print("{f}.", .{text_utils.terminalSafe(value)});
     try writer.print("{f}", .{text_utils.terminalSafe(name)});

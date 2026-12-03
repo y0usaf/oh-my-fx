@@ -23,13 +23,8 @@ pub const FailureDiagnostics = struct {
     }
 };
 
-/// Gateway error bodies are small; anything larger is not one.
 const max_error_body_bytes: usize = 64 * 1024;
 
-/// Reports whether a Gateway error body records a provider attempt rejected
-/// with HTTP 413. Gateway returns the status of the last provider it tried,
-/// so a size rejection from one provider can arrive as a 400 from a later
-/// fallback. Malformed or unrecognized bodies report false.
 pub fn providerRejectedRequestSize(alloc: Allocator, err_body: []const u8) bool {
     if (err_body.len > max_error_body_bytes) return false;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, err_body, .{}) catch return false;
@@ -61,8 +56,6 @@ fn objectPath(root: std.json.Value, keys: []const []const u8) ?std.json.Value {
 
 test "a provider 413 behind a Gateway fallback reports a size rejection" {
     const alloc = std.testing.allocator;
-    // Shapes Gateway returned on 2026-10-07 for a 34 MB request to
-    // anthropic/claude-haiku-4.5, reduced to the fields that matter.
     const default_route =
         \\{"error":{"message":"Bad Request","type":"AI_APICallError","param":{"statusCode":400}},
         \\"providerMetadata":{"gateway":{"routing":{"resolvedProvider":"anthropic","modelAttemptCount":1,
@@ -89,7 +82,6 @@ test "a provider 413 behind a Gateway fallback reports a size rejection" {
     try std.testing.expect(!providerRejectedRequestSize(alloc, "{\"providerMetadata\":[]}"));
 }
 
-/// Returned diagnostics are owned by the caller and freed by calling `deinit`.
 pub fn collect(alloc: Allocator, payload: []const u8, err_body: ?[]const u8) FailureDiagnostics {
     return .{
         .schema = if (err_body) |body| gateway_error_format.formatSchemaDiagnostic(alloc, body) catch null else null,

@@ -1,9 +1,3 @@
-//! Request fields a custom model connection's settings add to a request body
-//! (`configured_provider.zig`): a model's own `request` fields and the fields
-//! of each effort level it declares. A fragment is a JSON object whose keys
-//! go into the top level of the body. fx keeps the fields it writes itself,
-//! so a fragment that names one fails when settings load
-//! (`tests/tla/configured_provider/ConfiguredRequest.tla` OwnedKeysKeepFxValue).
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 
@@ -11,21 +5,17 @@ const Allocator = std.mem.Allocator;
 
 pub const max_fields = 32;
 pub const max_key_bytes = 128;
-/// The serialized size of one fragment.
 pub const max_bytes = 16 * 1024;
 pub const max_depth = 16;
 
 pub const Error = Allocator.Error || error{
-    /// Not an object, an empty key, or a value nested too deeply.
     InvalidRequestFields,
-    /// A key fx writes itself.
     ReservedRequestField,
     LimitExceeded,
 };
 
 pub const Field = struct {
     key: []const u8,
-    /// The value as JSON text.
     value_json: []const u8,
 };
 
@@ -40,15 +30,10 @@ pub const Fragment = struct {
     }
 };
 
-/// Copies `value` into `alloc`, which owns the result: the caller frees it by
-/// freeing each key and value and then the field list, or by using an arena.
-/// `reserved` lists the fields fx writes for the connection's protocol.
 pub fn parse(alloc: Allocator, value: std.json.Value, reserved: []const []const u8) Error!Fragment {
     return parseReporting(alloc, value, reserved, null);
 }
 
-/// `parse`, setting `refused` to the key that made it fail when a key did, so
-/// the person can be told which one. The key borrows `value`.
 pub fn parseReporting(alloc: Allocator, value: std.json.Value, reserved: []const []const u8, refused: ?*?[]const u8) Error!Fragment {
     if (value != .object) return error.InvalidRequestFields;
     if (value.object.count() > max_fields) return error.LimitExceeded;
@@ -105,10 +90,6 @@ fn withinDepth(value: std.json.Value, remaining: usize) bool {
     return true;
 }
 
-/// Writes `,"key":value` for every field: the model's own request fields
-/// first, then the chosen level's. A field both set goes out once, with the
-/// level's value (`tests/tla/configured_provider/ConfiguredRequest.tla`
-/// LevelBeatsRequest).
 pub fn write(writer: *std.Io.Writer, request: Fragment, level: Fragment) std.Io.Writer.Error!void {
     for (request.fields) |field| {
         if (!level.has(field.key)) try writeField(writer, field);
@@ -123,9 +104,6 @@ fn writeField(writer: *std.Io.Writer, field: Field) std.Io.Writer.Error!void {
     try writer.writeAll(field.value_json);
 }
 
-/// `std.testing.allocator` without in-place resizing, so the allocation
-/// sequence repeats (`src/core/shared/testing_allocator.zig`, which this
-/// file cannot import).
 const no_resize: Allocator = .{
     .ptr = undefined,
     .vtable = &.{ .alloc = testAlloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = testFree },
@@ -186,7 +164,6 @@ test "request fragment refuses fx's own fields, other shapes, and anything past 
     const reserved = [_][]const u8{ "model", "messages" };
     try std.testing.expectError(error.ReservedRequestField, testParse(arena, "{\"temperature\":1,\"messages\":[]}", &reserved));
     try std.testing.expectError(error.ReservedRequestField, testParse(arena, "{\"model\":\"other\"}", &reserved));
-    // Only the top level is fx's: a nested key of the same name is the server's.
     _ = try testParse(arena, "{\"extra_body\":{\"model\":\"x\"},\"Model\":1}", &reserved);
     for ([_][]const u8{ "[]", "null", "\"temperature\"", "3", "{\"\":1}" }) |json| {
         try std.testing.expectError(error.InvalidRequestFields, testParse(arena, json, &reserved));
@@ -201,7 +178,6 @@ test "request fragment refuses fx's own fields, other shapes, and anything past 
     _ = try testParse(arena, deep.items, &reserved);
     const deeper = try std.mem.replaceOwned(u8, arena, deep.items, "1", "[1]");
     try std.testing.expectError(error.InvalidRequestFields, testParse(arena, deeper, &reserved));
-    // The same bound holds for objects inside objects.
     var nested: std.ArrayList(u8) = .empty;
     try nested.appendSlice(arena, "{\"a\":");
     for (0..max_depth) |_| try nested.appendSlice(arena, "{\"b\":");
@@ -233,7 +209,6 @@ test "request fragment refuses fx's own fields, other shapes, and anything past 
 fn testParseAllocations(alloc: Allocator) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"a\":{\"b\":[1,2]},\"c\":\"d\",\"model\":1}", .{});
     defer parsed.deinit();
-    // The reserved key comes last, after two fields were copied.
     if (parse(alloc, parsed.value, &.{"model"})) |_| {
         return error.TestUnexpectedResult;
     } else |err| switch (err) {

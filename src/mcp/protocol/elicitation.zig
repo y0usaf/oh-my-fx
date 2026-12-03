@@ -1,12 +1,3 @@
-//! Elicitation, both eras: reading an `elicitation/create` request into
-//! a form or a URL, the defaults a host pre-fills, and reading the
-//! host's answer, whose form content is checked against the schema before
-//! anything is sent. Keys, enum values, and defaults
-//! stay the server's raw JSON tokens. An answer's key or choice matches one
-//! by the string the two tokens spell, not by their bytes (`wire.sameString`):
-//! the host writes the answer back with `std.json`, which drops escapes the
-//! server used. Nothing here allocates. Pure.
-
 const std = @import("std");
 const wire = @import("wire.zig");
 const mrtr = @import("mrtr.zig");
@@ -16,30 +7,21 @@ const core = @import("../core/elicitation.zig");
 pub const Mode = core.Mode;
 pub const Action = core.Action;
 
-/// Properties in one form.
 pub const max_fields = 32;
 
-/// `choice` is a single-select enum, `choices` a multi-select one.
 pub const Kind = enum { string, number, integer, boolean, choice, choices };
-/// An unknown format is shown but not checked.
 pub const Format = enum { none, email, uri, date, date_time };
 
 pub const Field = struct {
-    /// The property's key as the server wrote it: a JSON string token.
     key: []const u8,
     kind: Kind,
     required: bool = false,
-    /// Raw JSON string tokens, for the host to show.
     title: ?[]const u8 = null,
     description: ?[]const u8 = null,
-    /// The raw JSON default, for the host to pre-fill.
     default: ?[]const u8 = null,
     format: Format = .none,
-    /// Bounds: the value for numbers, the length in code points for
-    /// strings, the number of items for `choices`.
     min: ?f64 = null,
     max: ?f64 = null,
-    /// The raw array of a choice's options: `enum`, `oneOf`, or `anyOf`.
     options: ?[]const u8 = null,
 };
 
@@ -54,24 +36,13 @@ pub const Form = struct {
 
 pub const Request = struct {
     mode: Mode,
-    /// A raw JSON string token.
     message: []const u8,
-    /// URL mode: the URL, written without escapes.
     url: []const u8 = "",
-    /// 2025 URL mode: a raw JSON string token.
     elicitation_id: ?[]const u8 = null,
 };
 
-/// A request the client can't show. 2025 answers it -32602; a 2026
-/// round with one ends its call `malformed`.
 pub const Error = error{Unreadable};
 
-/// Reads `params` into a request, and a form's fields into `form`, whose
-/// slices point into `params`. Unreadable: no string `message`, a mode other
-/// than form or url, a form whose `requestedSchema` isn't a flat object of
-/// the spec's primitive properties, a `required` name with no property, more
-/// than `max_fields` properties, or a URL that `elicitation_url.classify` calls
-/// unreadable. An unsafe URL is read: the host declines it and says why.
 pub fn parse(params: []const u8, form: *Form) Error!Request {
     form.count = 0;
     var f: [5]?[]const u8 = undefined;
@@ -92,8 +63,6 @@ pub fn parse(params: []const u8, form: *Form) Error!Request {
     return .{ .mode = .url, .message = message, .url = url, .elicitation_id = f[4] };
 }
 
-/// The modes `capabilities` (the client's, a JSON object) declares, read as
-/// `protocol/mrtr.zig` reads them.
 pub fn declared(capabilities: []const u8) core.Config {
     return .{
         .form = mrtr.supported(capabilities, .{ .key = "", .kind = .elicitation, .raw = "", .params = "{}" }),
@@ -165,8 +134,6 @@ fn readField(key: []const u8, schema: []const u8) Error!Field {
     return field;
 }
 
-/// A non-empty array of strings (`enum`) or of objects with a string
-/// `const` and an optional string `title` (`oneOf`, `anyOf`).
 fn readOptions(options: []const u8, plain: bool) Error![]const u8 {
     var elements: wire.Elements = undefined;
     elements.init(options) catch return error.Unreadable;
@@ -191,7 +158,6 @@ fn readFormat(raw: []const u8) Format {
     return std.meta.stringToEnum(Format, name) orelse .none;
 }
 
-/// A number, or for lengths and counts a non-negative integer.
 fn bound(raw: ?[]const u8, count: bool) Error!?f64 {
     const value = raw orelse return null;
     const x = std.fmt.parseFloat(f64, value) catch return error.Unreadable;
@@ -200,17 +166,15 @@ fn bound(raw: ?[]const u8, count: bool) Error!?f64 {
 }
 
 pub const Option = struct {
-    /// A raw JSON string token: what an answer holds.
     value: []const u8,
     title: ?[]const u8,
 };
 
-/// Walks a choice's options. Stays in place between `init` and the last `next`.
 pub const Options = struct {
     elements: wire.Elements,
 
     pub fn init(o: *Options, field: *const Field) wire.DecodeError!void {
-        try o.elements.init(field.options.?); // read by `parse`
+        try o.elements.init(field.options.?);
     }
 
     pub fn next(o: *Options) ?Option {
@@ -222,8 +186,6 @@ pub const Options = struct {
     }
 };
 
-/// The form's defaults as content, `{}` when it has none: what the host
-/// pre-fills.
 pub fn writeDefaults(form: *const Form, out: *std.Io.Writer) std.Io.Writer.Error!void {
     try out.writeByte('{');
     var first = true;
@@ -237,28 +199,18 @@ pub fn writeDefaults(form: *const Form, out: *std.Io.Writer) std.Io.Writer.Error
     try out.writeByte('}');
 }
 
-/// The host's answer: an action, and content exactly when a form is
-/// accepted.
 pub const Answer = struct { action: Action, content: ?[]const u8 = null };
 
 pub const AnswerError = error{
-    /// Not an answer: no known action, or content where it doesn't belong
-    /// or none where it does.
     InvalidAnswer,
-    /// Form content that fails the schema.
     InvalidContent,
 };
 
-/// Checks an answer to a request in `mode`, with `form` its fields: content
-/// exactly with a form accept, holding only the schema's keys, each once,
-/// every required one, and values of the right type within their bounds,
-/// formats, and options.
 pub fn check(mode: Mode, form: *const Form, answer: Answer) AnswerError!void {
     if ((answer.action == .accept and mode == .form) != (answer.content != null)) return error.InvalidAnswer;
     if (answer.content) |content| if (!validContent(form, content)) return error.InvalidContent;
 }
 
-/// Reads and checks an answer the host wrote as JSON (2026's input responses).
 pub fn readAnswer(mode: Mode, form: *const Form, raw: []const u8) AnswerError!Answer {
     var f: [2]?[]const u8 = undefined;
     wire.objectFields(raw, &.{ "action", "content" }, &f) catch return error.InvalidAnswer;
@@ -268,7 +220,6 @@ pub fn readAnswer(mode: Mode, form: *const Form, raw: []const u8) AnswerError!An
     return answer;
 }
 
-/// Writes an answer as JSON: `{"action":...}` and the content, if any.
 pub fn writeAnswer(out: *std.Io.Writer, answer: Answer) std.Io.Writer.Error!void {
     try out.print("{{\"action\":\"{s}\"", .{@tagName(answer.action)});
     if (answer.content) |content| {
@@ -331,8 +282,6 @@ fn isOption(f: *const Field, value: []const u8) bool {
     return false;
 }
 
-/// Structural checks of the spec's four formats, on strings written
-/// without escapes.
 fn validFormat(format: Format, raw: []const u8) bool {
     if (format == .none) return true;
     const s = wire.plainString(raw) orelse return false;
@@ -357,7 +306,6 @@ fn uri(s: []const u8) bool {
     return !elicitation_url.hasSpaceOrControl(s);
 }
 
-/// YYYY-MM-DD, a real day.
 fn date(s: []const u8) bool {
     if (s.len != 10 or s[4] != '-' or s[7] != '-') return false;
     const y = digits(s[0..4]) orelse return false;
@@ -369,7 +317,6 @@ fn date(s: []const u8) bool {
     return d <= days[m - 1];
 }
 
-/// HH:MM:SS, an optional fraction, and Z or an offset (RFC 3339).
 fn time(s: []const u8) bool {
     if (s.len < 9 or s[2] != ':' or s[5] != ':') return false;
     if ((digits(s[0..2]) orelse 99) > 23 or (digits(s[3..5]) orelse 99) > 59 or (digits(s[6..8]) orelse 99) > 60) return false;
@@ -394,12 +341,9 @@ fn digits(s: []const u8) ?u32 {
     return x;
 }
 
-// ---- tests ----
-
 const testing = std.testing;
 
 test "a uri or email answer with a space or a control byte is refused, and a plain one is kept" {
-    // JSON can carry DEL (0x7f) unescaped; every other control byte must be escaped, which `plainString` refuses.
     for ([_][]const u8{ "\"https://example.test/x\x7f\"", "\"https://example.test/my path\"", "\"https://example.test/\tx\"" }) |raw| {
         try std.testing.expect(!validFormat(.uri, raw));
     }
@@ -420,7 +364,6 @@ test "reads the spec's form and URL examples" {
     try testing.expectEqualStrings("\"name\"", form.fields[0].key);
     try testing.expect(form.fields[0].required);
 
-    // No mode means form.
     _ = try parse(
         \\{"message":"m","requestedSchema":{"type":"object","properties":{"name":{"type":"string","description":"Your full name"},"email":{"type":"string","format":"email"},"age":{"type":"number","minimum":18}},"required":["name","email"]}}
     , &form);
@@ -484,7 +427,6 @@ test "refuses what the client can't show" {
         ,
     };
     for (cases) |params| try testing.expectError(error.Unreadable, parse(params, &form));
-    // HTTP to a loopback host is fine.
     _ = try parse(
         \\{"mode":"url","message":"m","url":"http://127.0.0.1:8080/x"}
     , &form);
@@ -507,7 +449,6 @@ test "an unsafe URL is read, so that the host declines it and says why; only an 
 }
 
 test "a Punycode or non-ASCII host is read like any other: the host warns about it" {
-    // `classifyHost` in src/core/mcp/elicitation.zig and the consent question that uses it do the warning.
     var form: Form = .{};
     _ = try parse(
         \\{"mode":"url","message":"m","url":"https://www.xn--pple-43d.com/login"}
@@ -620,9 +561,6 @@ test "the declared modes are read as multi round-trip requests read them" {
     try testing.expectEqual(core.Config{}, declared("{}"));
 }
 
-/// A JSON string the server writes with an escape, and the bytes the host
-/// sends for the same value: `runtime.zig` parses fx's answer with `std.json`
-/// and writes it back, which spells a value out without escapes.
 const EscapeCase = struct { name: []const u8, written: []const u8, sent: []const u8 };
 const escape_cases = [_]EscapeCase{
     .{ .name = "\\u00e9 (non-ASCII)", .written = "\"caf\\u00e9\"", .sent = "\"café\"" },
@@ -636,14 +574,11 @@ const escape_cases = [_]EscapeCase{
     .{ .name = "no escape", .written = "\"plain\"", .sent = "\"plain\"" },
 };
 
-/// What the host writes for the string token `written`: parsed and written
-/// back, as `elicitAnswer` and `inputValues` in `runtime.zig` do.
 fn hostWrites(arena: std.mem.Allocator, written: []const u8) ![]const u8 {
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, written, .{ .parse_numbers = false });
     return std.json.Stringify.valueAlloc(arena, value, .{});
 }
 
-/// Whether the engine accepts `content` for a form built from `schema`.
 fn accepts(arena: std.mem.Allocator, properties: []const u8, content: []const u8) !bool {
     const params = try arena.print("{{\"message\":\"m\",\"requestedSchema\":{{\"type\":\"object\",\"properties\":{s}}}}}", .{properties});
     var form: Form = .{};
@@ -652,8 +587,6 @@ fn accepts(arena: std.mem.Allocator, properties: []const u8, content: []const u8
     return true;
 }
 
-/// Every case the engine refuses, named, so a failure lists them all. The test fails when the text is not empty,
-/// and `expectEqualStrings` prints it.
 fn expectAllAccepted(comptime what: []const u8, comptime shape: fn (std.mem.Allocator, EscapeCase, []const u8) anyerror!bool) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -661,7 +594,7 @@ fn expectAllAccepted(comptime what: []const u8, comptime shape: fn (std.mem.Allo
     var refused: std.ArrayList(u8) = .empty;
     for (escape_cases) |c| {
         const sent = try hostWrites(arena, c.written);
-        try testing.expectEqualStrings(c.sent, sent); // the table says what the host writes
+        try testing.expectEqualStrings(c.sent, sent);
         if (!try shape(arena, c, sent)) {
             try refused.print(arena, "refused a valid {s}: written {s}, sent {s}, escape {s}\n", .{ what, c.written, sent, c.name });
         }
@@ -705,7 +638,6 @@ test "a multi-select value the server wrote with an escape is accepted as the ho
     try expectAllAccepted("multi-select value", multiSelectValueIsAccepted);
 }
 
-/// A form whose properties are `properties`, as the server's text.
 fn formOf(arena: std.mem.Allocator, properties: []const u8, required: ?[]const u8) ![]const u8 {
     return arena.print(
         "{{\"message\":\"m\",\"requestedSchema\":{{\"type\":\"object\",\"properties\":{s}{s}}}}}",
@@ -714,14 +646,11 @@ fn formOf(arena: std.mem.Allocator, properties: []const u8, required: ?[]const u
 }
 
 test "two names that are one name once decoded make the form unreadable, as a repeated name does" {
-    // JSON gives `"A"` and `"\u0041"` the same name, which is how `std.json`
-    // reads them in the host and in the ACP projection. This is the one
-    // behavior change for such a form: it used to hold two fields.
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const repeats = [_][]const u8{
-        "{\"A\":{\"type\":\"string\"},\"A\":{\"type\":\"string\"}}", // today's words for a raw repeat
+        "{\"A\":{\"type\":\"string\"},\"A\":{\"type\":\"string\"}}",
         "{\"A\":{\"type\":\"string\"},\"\\u0041\":{\"type\":\"string\"}}",
         "{\"\\u0041\":{\"type\":\"string\"},\"A\":{\"type\":\"string\"}}",
         "{\"caf\\u00e9\":{\"type\":\"string\"},\"café\":{\"type\":\"string\"}}",
@@ -733,7 +662,6 @@ test "two names that are one name once decoded make the form unreadable, as a re
         var form: Form = .{};
         try testing.expectError(error.Unreadable, parse(try formOf(arena, properties, null), &form));
     }
-    // Names that only look alike stay two fields.
     var form: Form = .{};
     _ = try parse(try formOf(arena, "{\"A\":{\"type\":\"string\"},\"\\u0042\":{\"type\":\"string\"},\"a\":{\"type\":\"string\"}}", null), &form);
     try testing.expectEqual(@as(usize, 3), form.slice().len);
@@ -756,12 +684,10 @@ test "a required name written with an escape names the key it spells" {
         _ = try parse(try formOf(arena, properties, pair.required), &form);
         try testing.expect(form.slice()[0].required);
     }
-    // A required field is still required, whichever way its name is spelled.
     var required: Form = .{};
     _ = try parse(try formOf(arena, "{\"\\u0041\":{\"type\":\"boolean\"}}", "[\"A\"]"), &required);
     try testing.expectError(error.InvalidContent, check(.form, &required, .{ .action = .accept, .content = "{}" }));
     try check(.form, &required, .{ .action = .accept, .content = "{\"A\":true}" });
-    // A required name that no key spells is still unreadable.
     var form: Form = .{};
     try testing.expectError(error.Unreadable, parse(try formOf(arena, "{\"A\":{\"type\":\"string\"}}", "[\"\\u0042\"]"), &form));
 }
@@ -796,14 +722,14 @@ test "an invalid escape or a lone surrogate is unreadable in a form and invalid 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const bad_names = [_][]const u8{
-        "\"a\\q\"", // not an escape
-        "\"a\\u12\"", // too few hex digits
-        "\"a\\u12zz\"", // not hex digits
-        "\"\\ud83d\"", // lone high surrogate
-        "\"\\ude00\"", // lone low surrogate
-        "\"\\ud83dx\"", // high surrogate then a plain character
-        "\"\\ud83d\\u0041\"", // high surrogate then another escape
-        "\"\\ude00\\ud83d\"", // the pair the wrong way round
+        "\"a\\q\"",
+        "\"a\\u12\"",
+        "\"a\\u12zz\"",
+        "\"\\ud83d\"",
+        "\"\\ude00\"",
+        "\"\\ud83dx\"",
+        "\"\\ud83d\\u0041\"",
+        "\"\\ude00\\ud83d\"",
     };
     for (bad_names) |name| {
         var form: Form = .{};
@@ -832,7 +758,6 @@ test "the check is the same when the answer escapes and the form does not" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for (escape_cases) |c| {
-        // The form holds the decoded text, and the answer is the escaped token.
         const properties = try arena.print("{{{s}:{{\"type\":\"boolean\"}}}}", .{c.sent});
         try testing.expect(try accepts(arena, properties, try arena.print("{{{s}:true}}", .{c.written})));
     }
@@ -857,12 +782,10 @@ test "a very long name and value written entirely with escapes are accepted, wit
     try testing.expect(try accepts(arena, as_key, try arena.print("{{{s}:true}}", .{plain})));
     const as_choice = try arena.print("{{\"c\":{{\"type\":\"string\",\"enum\":[{s}]}}}}", .{escaped});
     try testing.expect(try accepts(arena, as_choice, try arena.print("{{\"c\":{s}}}", .{plain})));
-    // One code point fewer is a different string.
     try testing.expect(!try accepts(arena, as_choice, try arena.print("{{\"c\":{s}\"}}", .{plain[0 .. plain.len - 2]})));
 }
 
 test "a form at its field limit, with every name and choice escaped and long, takes the host's answer" {
-    // Stress: max_fields properties, each name 600 code points written as \u escapes, each with two escaped choices.
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -884,7 +807,6 @@ test "a form at its field limit, with every name and choice escaped and long, ta
             try name_escaped.appendSlice(arena, "\\u0061");
             try name_plain.append(arena, 'a');
         }
-        // The index tells the names apart: two digits, escaped.
         try name_escaped.print(arena, "\\u{x:0>4}\\u{x:0>4}", .{ '0' + i / 10, '0' + i % 10 });
         try name_plain.print(arena, "{d}{d}", .{ i / 10, i % 10 });
         try properties.print(arena, "\"{s}\":{{\"type\":\"string\",\"enum\":[\"\\u00e9{s}\",\"\\ud83d\\ude00\"]}}", .{ name_escaped.items, name_escaped.items });
@@ -894,7 +816,6 @@ test "a form at its field limit, with every name and choice escaped and long, ta
     try properties.append(arena, '}');
     try plain_properties.append(arena, '}');
     try content.append(arena, '}');
-    // The same form written without escapes is within the engine's limits.
     if (!try accepts(arena, plain_properties.items, content.items)) {
         std.debug.print("refused the form written without escapes, so the limits and not the escapes are at fault\n", .{});
         return error.TestUnexpectedResult;
@@ -906,7 +827,6 @@ test "a form at its field limit, with every name and choice escaped and long, ta
 }
 
 test "a form or an answer cut anywhere, inside an escape or not, is refused cleanly" {
-    // Fault injection: every prefix of a valid escaped form is unreadable, and every prefix of a valid escaped answer is invalid.
     const form_text =
         \\{"message":"m","requestedSchema":{"type":"object","properties":{"caf\u00e9":{"type":"string","enum":["\ud83d\ude00","a\/b"]}},"required":["caf\u00e9"]}}
     ;

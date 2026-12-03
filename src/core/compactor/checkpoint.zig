@@ -1,19 +1,3 @@
-//! The saved form of a context compaction checkpoint.
-//!
-//! A checkpoint's `summary` string holds `marker` followed by the JSON of a
-//! `Payload`: every turn since the last fold with its user messages and final
-//! reply exact, a summary of what the assistant did in between and a line for
-//! each tool call; the session's rules, facts, decisions and status as
-//! entries that are only ever added; the skills and MCP tools it used; one
-//! summary standing in for the earlier compactions saved whole as L1 through
-//! L<ledger_count>; and how many turns and tool calls are saved word for word
-//! (M1 through M<turn_count>, T1 through T<tool_count>). Every session codec
-//! keeps treating the string as opaque text. Checkpoints written before this format
-//! hold model-visible text directly and keep working.
-//!
-//! This file is the one place that tells the formats apart and renders what
-//! the model reads.
-
 const std = @import("std");
 const trace = @import("trace.zig");
 const records = @import("records.zig");
@@ -23,64 +7,35 @@ const json_decode = @import("../shared/json_decode.zig");
 const Allocator = std.mem.Allocator;
 
 pub const marker = "fx-compactor-v1\n";
-/// How checkpoints written by the previous compactor begin.
 const legacy_handoff_open = "<context_handoff>";
 
-/// One tool call as the compacted conversation lists it.
 pub const Tool = struct {
-    /// Saved whole as T<number>.
     number: usize,
-    /// What code knows of the call: the tool, what it was given and how it
-    /// ended.
     line: []const u8,
-    /// Why it was used and what it showed, from the model; may be empty.
     why: []const u8 = "",
 };
 
-/// One compacted turn: its user messages and final reply word for word, what
-/// the assistant did in between, and a line for each tool call. Once written
-/// it never changes.
 pub const Turn = struct {
-    /// Saved word for word as M<number>. Zero only for user messages carried
-    /// over from an older checkpoint format, which have no saved turn.
     number: usize = 0,
-    /// The message that started the turn, then any the user added while it
-    /// ran, exact.
     users: []const []const u8 = &.{},
-    /// What the assistant did before its final reply, summarized.
     work: []const u8 = "",
-    /// The assistant's final reply, exact. Empty when the turn ended without
-    /// one.
     final: []const u8 = "",
-    /// The turn's tool calls are T<first_tool> through T<last_tool>; zero when
-    /// it made none.
     first_tool: usize = 0,
     last_tool: usize = 0,
-    /// A line for each tool call. Empty in payloads written before them.
     tools: []const Tool = &.{},
 };
 
-/// The turn that was still running when it was compacted. Its first user
-/// message stays in the conversation right after the checkpoint.
 pub const OpenTurn = struct {
-    /// Messages the user added while it ran, exact.
     users: []const []const u8 = &.{},
-    /// What the assistant has done so far, summarized.
     work: []const u8 = "",
-    /// Its exact text so far, kept so the saved turn is complete once the
-    /// turn ends.
     text: []const u8 = "",
     first_tool: usize = 0,
     last_tool: usize = 0,
     tools: []const Tool = &.{},
 };
 
-/// The letters of entry IDs, in the order their sections are shown: rules,
-/// facts, decisions, status, open.
 pub const entry_kinds = "RFDSO";
 
-/// The IDs an entry says it replaces, like `S1` in `...; replaces S1`.
-/// `arena` owns the list.
 pub fn replacedIds(arena: Allocator, text: []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var at: usize = 0;
@@ -97,27 +52,19 @@ pub fn replacedIds(arena: Allocator, text: []const u8) Allocator.Error![]const [
     return out.items;
 }
 
-/// Whether `word` is an entry ID, such as R3.
 pub fn isEntryId(word: []const u8) bool {
     if (word.len < 2 or std.mem.findScalar(u8, entry_kinds, word[0]) == null) return false;
     for (word[1..]) |byte| if (!std.ascii.isDigit(byte)) return false;
     return true;
 }
 
-/// One entry of the session's rules, facts, decisions or status. Entries are
-/// only ever added; a newer one may say it replaces an older one.
 pub const Entry = struct {
-    /// Like `R3`. Its letter names its section.
     id: []const u8,
-    /// The whole entry as written, starting with its ID.
     text: []const u8,
 };
 
-/// A skill or MCP tool the work used, found in its tool calls.
 pub const Used = struct {
     kind: Kind,
-    /// A skill's location as the agent loaded it, or an MCP tool's name like
-    /// `mcp_linear_list_issues`.
     name: []const u8,
     calls: usize = 1,
     first_tool: usize = 0,
@@ -127,93 +74,40 @@ pub const Used = struct {
 };
 
 pub const Payload = struct {
-    /// The session's rules, facts, decisions and status, oldest first. After
-    /// earlier compactions' ledgers are saved away, only their rules, status
-    /// and open entries still in force stay here.
     entries: []const Entry = &.{},
-    /// Skills and MCP tools used, in the order first used.
     used: []const Used = &.{},
-    /// One summary of everything before `turns`: of the ledgers saved as L1
-    /// through L<ledger_count>, or in payloads written before the entries, of
-    /// the earlier conversation.
     earlier: []const u8 = "",
-    /// The compacted turns, oldest first.
     turns: []const Turn = &.{},
     open: ?OpenTurn = null,
-    /// Turns and tool calls are numbered through these counts.
     turn_count: usize = 0,
     tool_count: usize = 0,
-    /// Each compaction saves the one before it whole as L1, L2, and so on.
     ledger_count: usize = 0,
-    /// The highest number of each kind of entry, in `entry_kinds` order,
-    /// counting entries only a saved ledger still holds. New entries are
-    /// numbered above them.
     highest: [entry_kinds.len]usize = @splat(0),
-    /// False when the session is not saved, so no turn or tool call can be
-    /// opened later.
     saved: bool = true,
-    /// The provider's own compaction block, when the conversation's model
-    /// wrote one: requests to that model send it in place of the compacted
-    /// turns, and requests to any other model read the rest of this payload.
     provider: ?ProviderBlock = null,
-    /// The runtime context the requests after fx's own summary are sent
-    /// with, one system message text each, when the summary starts a new
-    /// copy. Later requests send it unchanged, so nothing after the summary
-    /// changes (D94). Empty when the copy is kept elsewhere: in `provider`'s
-    /// block, or with the turn that captured it.
     runtime_context: []const []const u8 = &.{},
-    /// The toolbox menu the conversation sent before this compaction, which
-    /// every later request sends unchanged (D103,
-    /// `tests/tla/toolbox/Toolbox.tla` MenuFixed). Null in checkpoints written
-    /// before it, and for a conversation that sent none; an older fx ignores
-    /// it.
     toolbox_menu: ?ToolboxMenu = null,
 };
 
-/// A conversation's toolbox menu as a checkpoint keeps it.
 pub const ToolboxMenu = struct {
-    /// The lead and the menu, as the requests send them.
     text: []const u8,
-    /// `toolbox.entriesHash` of what the menu lists.
     entries_hash: u64,
 };
 
-/// The toolbox menu a checkpoint keeps, or null when it keeps none.
 pub fn toolboxMenu(arena: Allocator, summary: []const u8) Allocator.Error!?ToolboxMenu {
     const payload = try parse(arena, summary) orelse return null;
     return payload.toolbox_menu;
 }
 
-/// A compaction block a provider wrote over the turns a checkpoint replaces
-/// (`tests/tla/compaction/ProviderCompaction.tla` KeepCompaction and
-/// WholeCompaction).
 pub const ProviderBlock = struct {
-    /// The provider authority that holds it, as `model_provider.ProviderId`
-    /// names it.
     provider: []const u8,
-    /// The model that wrote it; only that model reads it.
     model: []const u8,
-    /// The reply's text: Anthropic's summary, or empty for OpenAI's sealed
-    /// item.
     text: []const u8 = "",
-    /// The reply's parts as its provider replay records them.
     parts_json: []const u8,
-    /// How many whole turns the compaction kept right after the block. Their
-    /// reasoning from any other model goes as text: that model reads fx's
-    /// summary in place of the block, so the reasoning would follow a prefix
-    /// it was never written after (ProviderCompaction.tla KeptAfterBlock).
     kept_turns: usize = 0,
-    /// The runtime context the turns after the block were sent with, one
-    /// system message text each. Later requests send it unchanged, so
-    /// nothing before those turns changes (D94).
     runtime_context: []const []const u8 = &.{},
-    /// The effort the compaction request named, for a model that takes
-    /// effort changes as messages. Later requests name it too, so the block's
-    /// reasoning stays valid (D106). An older block has none.
     reasoning_anchor: ?[]const u8 = null,
 
-    /// Leaves out an absent anchor, so a block without one keeps the bytes an
-    /// fx from before anchors wrote.
     pub fn jsonStringify(self: ProviderBlock, writer: anytype) !void {
         try writer.beginObject();
         inline for (.{ "provider", "model", "text", "parts_json", "kept_turns", "runtime_context" }) |name| {
@@ -228,28 +122,20 @@ pub const ProviderBlock = struct {
     }
 };
 
-/// The provider block a checkpoint holds, or null for fx's own summary.
 pub fn providerBlock(arena: Allocator, summary: []const u8) Allocator.Error!?ProviderBlock {
     const payload = try parse(arena, summary) orelse return null;
     return payload.provider;
 }
 
-/// The runtime context a checkpoint keeps for the requests after it: its
-/// provider block's, or the one fx's own summary saved. Empty when it keeps
-/// none, as in a checkpoint written before either field. `arena` owns the
-/// result.
 pub fn savedRuntimeContext(arena: Allocator, summary: []const u8) Allocator.Error![]const []const u8 {
     const payload = try parse(arena, summary) orelse return &.{};
     if (payload.provider) |block| return block.runtime_context;
     return payload.runtime_context;
 }
 
-/// The highest number of each kind of entry `payload` has used, in
-/// `entry_kinds` order.
 pub fn highestIds(payload: Payload) [entry_kinds.len]usize {
     var highest = payload.highest;
     for (payload.entries) |entry| {
-        // A saved checkpoint is read back from disk, where an ID may be malformed.
         if (!isEntryId(entry.id)) continue;
         const kind = std.mem.findScalar(u8, entry_kinds, entry.id[0]).?;
         const number = std.fmt.parseUnsigned(usize, entry.id[1..], 10) catch continue;
@@ -258,8 +144,6 @@ pub fn highestIds(payload: Payload) [entry_kinds.len]usize {
     return highest;
 }
 
-/// `id` names an entry numbered no higher than the highest of its kind, so
-/// it was used, whether or not `entries` still holds it.
 pub fn wasUsed(id: []const u8, highest: [entry_kinds.len]usize) bool {
     if (!isEntryId(id)) return false;
     const kind = std.mem.findScalar(u8, entry_kinds, id[0]).?;
@@ -267,7 +151,6 @@ pub fn wasUsed(id: []const u8, highest: [entry_kinds.len]usize) bool {
     return number > 0 and number <= highest[kind];
 }
 
-/// Returns the checkpoint string for `payload`. Caller owns it.
 pub fn encode(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -280,15 +163,10 @@ fn isPayload(summary: []const u8) bool {
     return std.mem.startsWith(u8, summary, marker);
 }
 
-/// True when the checkpoint stands in for everything before it, so earlier
-/// raw turns and older checkpoints are no longer part of the context.
 pub fn replacesPriorContext(summary: []const u8) bool {
     return isPayload(summary) or std.mem.startsWith(u8, summary, legacy_handoff_open);
 }
 
-/// Checkpoints written by the previous compactor name a state file in the
-/// session's tool-results store that holds the user messages word for word
-/// and the summary, as `fx-compaction-state-v1 <handle> <bytes> <sha256>`.
 pub const LegacyStateRef = struct {
     handle: []const u8,
     bytes: usize,
@@ -297,7 +175,6 @@ pub const LegacyStateRef = struct {
 
 const legacy_state_tag = "fx-compaction-state-v1 ";
 
-/// The state file named by an older checkpoint, if it names one.
 pub fn legacyStateRef(summary: []const u8) ?LegacyStateRef {
     if (isPayload(summary)) return null;
     const start = (std.mem.find(u8, summary, legacy_state_tag) orelse return null) + legacy_state_tag.len;
@@ -312,10 +189,6 @@ pub fn legacyStateRef(summary: []const u8) ?LegacyStateRef {
     return ref;
 }
 
-/// Reads the previous compactor's state file. Its user messages become
-/// unnumbered turns, since that compactor saved no turns or tool calls.
-/// Returns null when the bytes do not match the checkpoint or do not parse.
-/// `arena` owns the result.
 pub fn parseLegacyState(arena: Allocator, ref: LegacyStateRef, bytes: []const u8) Allocator.Error!?Payload {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
@@ -339,8 +212,6 @@ pub fn parseLegacyState(arena: Allocator, ref: LegacyStateRef, bytes: []const u8
     return .{ .earlier = state.summary, .turns = turns };
 }
 
-/// Parses a payload checkpoint. Returns null for older formats and for a
-/// damaged payload, which is traced. `arena` owns everything returned.
 pub fn parse(arena: Allocator, summary: []const u8) Allocator.Error!?Payload {
     if (!isPayload(summary)) return null;
     const payload = json_decode.parseFromSliceLeaky(Payload, arena, summary[marker.len..], .{
@@ -356,19 +227,14 @@ pub fn parse(arena: Allocator, summary: []const u8) Allocator.Error!?Payload {
 }
 
 fn unreadable(summary: []const u8, reason: []const u8) ?Payload {
-    // Every prompt parses the checkpoint, so this stays out of the bounded
-    // /trace ring.
     debug_trace.logf("context_compaction", "checkpoint payload unreadable bytes={d} err={s}; using its raw text", .{ summary.len, reason });
     return null;
 }
 
-/// What the model reads for a payload checkpoint. Caller owns it.
 pub fn render(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
     return renderWith(alloc, payload, true);
 }
 
-/// What `render` writes for `payload` except the text of its turns
-/// (`renderTurn`), which goes after a line break inside it. Caller owns it.
 pub fn renderFrame(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
     return renderWith(alloc, payload, false);
 }
@@ -402,7 +268,6 @@ fn renderWith(alloc: Allocator, payload: Payload, with_turns: bool) Allocator.Er
     return text.toOwnedSlice(alloc);
 }
 
-/// Appends what `render` writes for `turn`, which ends at a line break.
 pub fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Allocator.Error!void {
     if (turn.number > 0) try text.print(alloc, "Turn {d}\n", .{turn.number});
     for (turn.users, 0..) |user, index| {
@@ -421,8 +286,6 @@ pub fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Alloca
     }
 }
 
-/// A line for each tool call, or only their range in payloads written
-/// before the lines.
 fn appendTools(alloc: Allocator, text: *std.ArrayList(u8), heading: []const u8, tools: []const Tool, first: usize, last: usize) Allocator.Error!void {
     if (tools.len > 0) {
         try text.print(alloc, "{s}:\n", .{heading});
@@ -439,8 +302,6 @@ fn appendTools(alloc: Allocator, text: *std.ArrayList(u8), heading: []const u8, 
     }
 }
 
-/// The session's entries under their sections, each in the order added, an
-/// entry a later one replaces marked so.
 fn appendEntries(alloc: Allocator, text: *std.ArrayList(u8), entries: []const Entry) Allocator.Error!void {
     var scratch_state: std.heap.ArenaAllocator = .init(alloc);
     defer scratch_state.deinit();
@@ -473,13 +334,10 @@ fn appendEntries(alloc: Allocator, text: *std.ArrayList(u8), entries: []const En
     }
 }
 
-/// What a note or entry that failed a check ends with.
 pub const check_mark = " [check: ";
 
-/// What follows an entry a later one replaces, before the later one's ID.
 pub const replaced_mark = " (replaced by ";
 
-/// Says what check marks mean, when the payload has one.
 fn appendCheckNote(alloc: Allocator, text: *std.ArrayList(u8), payload: Payload) Allocator.Error!void {
     if (!hasCheckMark(payload)) return;
     try text.appendSlice(alloc, "A note or entry marked [check: ...] says something code could not confirm in the saved turns and tool calls; confirm it there before relying on it.\n");
@@ -506,13 +364,11 @@ fn appendLabel(alloc: Allocator, text: *std.ArrayList(u8), who: []const u8, numb
     if (number > 0) try text.print(alloc, " {d}", .{number});
 }
 
-/// `T3` or `T3–T9`.
 fn appendRange(alloc: Allocator, text: *std.ArrayList(u8), prefix: u8, first: usize, last: usize) Allocator.Error!void {
     try text.print(alloc, "{c}{d}", .{ prefix, first });
     if (last > first) try text.print(alloc, "–{c}{d}", .{ prefix, last });
 }
 
-/// The skills and MCP tools the work used, each with its calls.
 fn appendUsed(alloc: Allocator, text: *std.ArrayList(u8), used: []const Used) Allocator.Error!void {
     if (used.len == 0) return;
     try text.appendSlice(alloc, "Skills and MCP tools used:\n");
@@ -556,16 +412,6 @@ fn appendSavedLine(alloc: Allocator, text: *std.ArrayList(u8), payload: Payload)
     try text.appendSlice(alloc, "), with read_tool_result.\n");
 }
 
-/// The first way `payload` breaks the checkpoint's shape in what it keeps of
-/// `earlier` and what it adds, or null. Code, not the model, writes the
-/// shape, so a problem here is a bug and the checkpoint must not be saved:
-/// - what `earlier` kept is unchanged, turn by turn and entry by entry, and
-///   no saved ledger or entry number it counted goes missing;
-/// - the new turns are numbered on from `earlier` through `turn_count`, each
-///   with its user message;
-/// - every new tool call has one line, in order within its turn, and they
-///   run through `tool_count`;
-/// - every entry has a well-formed ID of its own that starts its text.
 pub fn shapeProblem(earlier: Payload, payload: Payload) ?[]const u8 {
     if (payload.turns.len < earlier.turns.len) return "an earlier turn is missing";
     for (earlier.turns, payload.turns[0..earlier.turns.len]) |before, after| {
@@ -612,8 +458,6 @@ fn sameTurn(a: Turn, b: Turn) bool {
     return true;
 }
 
-/// Tool lines numbered within T<first> through T<last>, in order, each after
-/// `previous.*`, which moves to the last of them.
 fn toolsProblem(tools: []const Tool, first: usize, last: usize, count: usize, previous: *usize) ?[]const u8 {
     if (first > last or last > count) return "a turn's tool calls are out of range";
     for (tools) |tool| {
@@ -631,8 +475,6 @@ fn linesAbove(tools: []const Tool, number: usize) usize {
     return count;
 }
 
-/// Model-visible text for a payload checkpoint, or null for older formats.
-/// A damaged payload yields its raw text so the session stays usable.
 pub fn modelText(alloc: Allocator, summary: []const u8) Allocator.Error!?[]u8 {
     if (!isPayload(summary)) return null;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -745,8 +587,6 @@ test "a provider block keeps the request effort it was written at, and an older 
     const arena = arena_state.allocator();
     const runtime_context = [_][]const u8{"ctx"};
     const block: ProviderBlock = .{ .provider = "gateway", .model = "openai/gpt-6.1-sol", .parts_json = "[]", .kept_turns = 2, .runtime_context = &runtime_context };
-    // The bytes an fx from before the anchor wrote for this block, and still
-    // writes for a block without one.
     const older = "{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"text\":\"\",\"parts_json\":\"[]\",\"kept_turns\":2,\"runtime_context\":[\"ctx\"]}";
     var plain: std.Io.Writer.Allocating = .init(arena);
     try std.json.Stringify.value(block, .{}, &plain.writer);
@@ -767,7 +607,6 @@ test "a provider block keeps the request effort it was written at, and an older 
 
 test "the turn in progress shows its summary, added messages and tools" {
     const alloc = testing.allocator;
-    // Written before tool lines, so its tools show as a range.
     const text = try render(alloc, .{
         .turns = &.{},
         .open = .{ .users = &.{"use the staging db"}, .work = "Ran the migration dry run (T1).", .text = "exact text", .first_tool = 1, .last_tool = 1 },
@@ -840,7 +679,6 @@ test "the shape check passes what compaction builds and names what breaks it" {
     bad.entries = &.{ earlier.entries[0], .{ .id = "S1", .text = "tests pass" } };
     try testing.expectEqualStrings("an entry does not start with its ID", shapeProblem(earlier, bad).?);
 
-    // A folded compaction keeps its ledgers and the numbers used so far.
     var folded = earlier;
     folded.ledger_count = 2;
     folded.highest = .{ 0, 4, 0, 0, 0 };
@@ -890,8 +728,6 @@ test "a checkpoint keeps the conversation's toolbox menu, and one written before
     try testing.expectEqualStrings("lead\n- review", kept.text);
     try testing.expectEqual(std.math.maxInt(u64), kept.entries_hash);
 
-    // An fx from before the field wrote the same bytes without it: it reads
-    // with no menu, and written again keeps every other field's bytes.
     const new_bytes = try encode(arena, without);
     const null_field = ",\"toolbox_menu\":null";
     try testing.expect(std.mem.endsWith(u8, new_bytes, null_field ++ "}"));
@@ -900,7 +736,6 @@ test "a checkpoint keeps the conversation's toolbox menu, and one written before
     try testing.expect(read.toolbox_menu == null);
     try testing.expectEqualStrings(new_bytes, try encode(arena, read));
     try testing.expect(try toolboxMenu(arena, older) == null);
-    // Other checkpoints hold no menu.
     try testing.expect(try toolboxMenu(arena, legacy_handoff_open ++ "summary") == null);
 }
 
@@ -943,7 +778,6 @@ test "older checkpoints yield their exact users from the named state file" {
     try testing.expectEqualStrings("Earlier work.", payload.earlier);
     try testing.expectEqual(@as(usize, 0), payload.tool_count);
     try testing.expectEqual(@as(usize, 0), payload.turn_count);
-    // Bytes that do not match the checkpoint are not trusted.
     try testing.expect(try parseLegacyState(arena, ref, state[0 .. state.len - 1]) == null);
     try testing.expect(legacyStateRef(legacy_handoff_open ++ "no state here") == null);
     try testing.expect(legacyStateRef(marker ++ "{}") == null);
@@ -955,7 +789,6 @@ test "a payload saved before the summary kept a runtime context reads the same, 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const empty_field = ",\"runtime_context\":[]";
-    // fx before the field wrote these same bytes without it.
     const current = try encode(arena, sample_payload);
     const at = std.mem.find(u8, current, empty_field).?;
     const older = try std.mem.concat(arena, u8, &.{ current[0..at], current[at + empty_field.len ..] });

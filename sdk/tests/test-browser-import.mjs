@@ -1,12 +1,7 @@
 #!/usr/bin/env node
-// libfx/browser does no work on import, so a server can render a client
-// component that imports it. Its modules reach no Node.js code, and each .wasm
-// is named in the module of the factory that loads it, so a bundler emits only
-// the .wasm an app uses.
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 
-// Every fetch and WebAssembly compile counts as work.
 const calls = [];
 const record = (name, original) => function (...args) {
   calls.push(name);
@@ -18,13 +13,10 @@ for (const name of ["compile", "compileStreaming", "instantiate", "instantiateSt
 }
 
 const browser = await import("../browser.js");
-// A client component creates its agent at module scope, which a server render
-// runs too.
 const agent = browser.createFxAgent();
 assert.equal(typeof agent.session, "function");
 assert.deepEqual(calls, [], `importing libfx/browser and creating an agent did work: ${calls.join(", ")}`);
 
-// The modules browser.js reaches, by following their relative imports.
 const nodeOnly = new Set(["node.js", "node.cjs", "node-wasm.js", "bundled-asset.js", "skills-node.js"]);
 const importPattern = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)["']([^"']+)["']/g;
 const sources = new Map();
@@ -42,8 +34,6 @@ while (queue.length) {
   }
 }
 
-// browser.js only re-exports, so a bundler that skips unused re-exports never
-// compiles the factory modules an app does not call.
 const statements = sources.get("browser.js").split("\n").filter((line) => line.trim() && !line.startsWith("//"));
 for (const line of statements) assert.match(line, /^export \{[^}]+\} from "\.\/[a-z-]+\.js";$/, `browser.js must only re-export: ${line}`);
 

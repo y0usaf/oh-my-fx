@@ -1,15 +1,8 @@
 name: macOS
 
-# Linux CI covers everything that behaves the same on every platform. These
-# checks run only for changes that can behave differently on macOS; see
-# scripts/detect-macos-need.sh. Add the ci:macos label or dispatch this
-# workflow to request them for any other change.
-
 on:
   pull_request:
     types: [opened, synchronize, reopened]
-  # The merge queue runs the required checks on each pull request on top of
-  # the newest main before it merges.
   merge_group:
   workflow_dispatch:
     inputs:
@@ -18,8 +11,6 @@ on:
         type: boolean
         default: false
 
-# Dispatched ci:macos runs use refs/heads/<branch>, so they stay out of the
-# pull request's concurrency group and never cancel a running PR check.
 concurrency:
   group: macos-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -36,11 +27,8 @@ jobs:
       needed: ${{ steps.detect.outputs.needed }}
       sdk_native: ${{ steps.detect.outputs.sdk_native }}
     steps:
-      # A dispatch diffs the branch against main, so it runs at least the checks
-      # its pull request run would.
       - uses: actions/checkout@v4
         with:
-          # 0 is falsy in expressions, so the dispatch case must come last.
           fetch-depth: ${{ github.event_name != 'workflow_dispatch' && 2 || 0 }}
 
       - name: Decide whether this change needs macOS
@@ -101,8 +89,6 @@ jobs:
           version: "0.17.1"
           use-cache: false
 
-      # Both E2E shards run this binary on other runners, so build for the
-      # baseline CPU rather than the build runner's.
       - name: Build
         run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
 
@@ -150,7 +136,6 @@ jobs:
       - name: Restore the executable bit
         run: chmod +x zig-out/bin/fx
 
-      # Some E2E fixtures build small Zig helpers.
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
@@ -173,14 +158,11 @@ jobs:
         run: bun install --frozen-lockfile
         working-directory: tests/e2e
 
-      # The fake Vercel API runs the sandbox scripts with GNU find, GNU coreutils and bash 4.4, as the Linux sandbox has them.
-      # The shard weights decide which shard runs runner.test.ts and sandbox-provider.test.ts, so both shards install them.
       - name: Install the GNU tools the runner E2E files need
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install --quiet bash coreutils findutils
 
-      # A failing session fault grid row writes what it saw here (tests/e2e/sessions.test.ts, keepGridEvidence).
       - name: Run this shard of the macOS platform E2E files
         working-directory: tests/e2e
         shell: bash
@@ -198,9 +180,6 @@ jobs:
           printf '  %s\n' "${files[@]}"
           ./ci-run-files.sh "${files[@]}"
 
-      # A file that fails and then passes on its retry leaves the job green, so this runs whatever the job's result.
-      # The folder holds files only when a row failed, and nothing is uploaded when it is empty. The name carries the
-      # attempt, because a rerun of the job cannot upload under a name the run already has.
       - name: Keep what a failing E2E row saw
         if: always()
         uses: actions/upload-artifact@v4
@@ -222,10 +201,6 @@ jobs:
           zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe
           npm run --prefix sdk test:node-napi
 
-  # Real fx processes take the MCP credential store's lock on the macOS
-  # Keychain, slowed, frozen, and killed, and TLC checks each run against
-  # tests/tla/mcp_host/StoreLockBudget.tla. Linux CI runs the other MCP host
-  # drivers; this one needs the Keychain.
   store-lock:
     name: macOS arm64 MCP store lock driver
     needs: [detect, build]

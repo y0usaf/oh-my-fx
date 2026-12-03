@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { onlySessionId, sessionDir } from "./saved-sessions";
 
-// The shared tmux helper imports eval helpers; do not load repository dotenv files.
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAKE_GATEWAY_MODEL, TmuxSession, shellQuote, fakeGatewayFinalText, fakeGatewaySse, startDynamicFakeGateway, startFakeGateway, tmuxAvailable,
   turnSettled,
@@ -16,8 +15,6 @@ const TIMEOUT = 30_000;
 const NAVIGATION = "esc close · pgup/pgdn scroll";
 const marker = (n: number) => `WINDOW_C${String(n).padStart(2, "0")}`;
 const markers = (count: number) => Array.from({ length: count }, (_, n) => marker(n));
-/// About `bytes` of words that never repeat, so every screen of it differs and
-/// a page move always changes the pane.
 function filler(reply: number, bytes: number): string {
   const words: string[] = [];
   for (let size = 0, n = 0; size < bytes; n += 1) {
@@ -50,23 +47,17 @@ function countOccurrences(text: string, needle: string): number {
   return count;
 }
 
-/// The cycle markers on a page, leaving out the resume notice, which names the
-/// session after its first prompt.
 function pageMarkers(page: string): string[] {
   const rows = page.split("\n").filter((line) => !line.includes("session resumed:")).join("\n");
   return [...rows.matchAll(/WINDOW_C\d\d/g)].map((match) => match[0]);
 }
 
-/// A saved session of `cycles` compaction cycles, two turns each. The first
-/// prompt of cycle n carries its marker, and every reply is about
-/// `replyBytes` of text ending in "reply <request number>".
 async function buildSession(cycles: number, replyBytes: number) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-transcript-window-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
   mkdirSync(workspace);
-  // Each cycle takes four requests: two turns and the two a /compact makes.
   const gateway = startFakeGateway(
     Array.from({ length: cycles * 4 + 20 }, (_, index) => fakeGatewayFinalText(`${filler(index, replyBytes)} reply ${index}`)),
   );
@@ -87,9 +78,7 @@ async function buildSession(cycles: number, replyBytes: number) {
   await session.waitForComposer(TIMEOUT);
   let log = "";
   for (let n = 0; n < cycles; n += 1) {
-    // Two turns a cycle: /compact finds no context after a single turn.
     for (const text of [`${marker(n)} first turn`, `second turn of cycle ${n}`]) {
-      // Replies go out in request order, so this turn's reply names `before`.
       const before = gateway.requests.length;
       await session.sendText(text);
       await waitFor(() => gateway.requests.length > before, `the request for ${text}`);
@@ -106,7 +95,6 @@ async function buildSession(cycles: number, replyBytes: number) {
   return { session, gateway, root, home, workspace, env };
 }
 
-/// Sends one key and returns the pane once it changes, or after 3 s.
 async function press(session: Session, key: string, before: string): Promise<{ pane: string; moved: boolean }> {
   const deadline = Date.now() + 3_000;
   await session.sendKeys(key);
@@ -118,9 +106,6 @@ async function press(session: Session, key: string, before: string): Promise<{ p
   return { pane: await session.capturePane(), moved: false };
 }
 
-/// Opens Ctrl+O, pages up until three presses move nothing, closes it, and
-/// returns each cycle marker in the order it first appeared, with the last
-/// page before it closed.
 async function walkUp(session: Session): Promise<{ seen: string[]; top: string }> {
   await session.sendHexBytes(["0f"]);
   await session.waitForText(NAVIGATION, TIMEOUT);
@@ -129,8 +114,6 @@ async function walkUp(session: Session): Promise<{ seen: string[]; top: string }
   const note = (page: string) => {
     for (const found of pageMarkers(page)) if (!seen.includes(found)) seen.push(found);
   };
-  // Markers on one page show oldest first; newest-first order across pages
-  // comes from reading each page bottom up.
   const noteBottomUp = (page: string) => note(page.split("\n").reverse().join("\n"));
   noteBottomUp(pane);
   for (let stuck = 0, presses = 0; stuck < 3 && presses < 1_000; presses += 1) {
@@ -148,8 +131,6 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
   test(
     "Ctrl+O reaches every cycle of a session past 1 MiB of text, and a resume holds only the newest",
     async () => {
-      // Six cycles of two 100 KB replies: past the 1 MiB the main screen used
-      // to keep, so the oldest cycle is only in the session log.
       const cycles = 6;
       const built = await buildSession(cycles, 100_000);
       let session: Session | null = built.session;
@@ -164,8 +145,6 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
           cmd: `${shellQuote(binary)} --resume ${id}`, cwd: built.workspace, env: built.env, width: 200, height: 60, isolated: true,
         });
         await session.waitForComposer(TIMEOUT);
-        // The newest cycle's first prompt is far above the screen: read the
-        // whole scrollback once the resume has replayed it.
         let scrollback = "";
         const resumed = session;
         await waitFor(() => pageMarkers(scrollback).includes(marker(cycles - 1)), "the resumed cycle in scrollback", async () => {
@@ -188,9 +167,6 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
       const built = await buildSession(4, 20_000);
       let session: Session | null = built.session;
       try {
-        // Quit and resume so only cycle 3 is in memory and cycles 0..2 are
-        // read from the log, then flip one byte of cycle 1's second prompt
-        // so that line's checksum fails.
         const id = onlySessionId(built.home);
         const log = join(sessionDir(built.home, id), "log.jsonl");
         await session.sendText("/quit");
@@ -212,13 +188,9 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
         });
         await session.waitForComposer(TIMEOUT);
         const walk = await walkUp(session);
-        // The search for cycle 1's start stops at the damage, so Ctrl+O
-        // goes from cycle 2 to the log's first cycle.
         expect(walk.seen).toEqual([marker(3), marker(2), marker(0)]);
         expect(walk.top).toContain("part of older history couldn't be read · fx doctor");
         expect(walk.top).not.toContain("couldn't load older history");
-        // Reopened, Ctrl+O can show the page it built without reading the
-        // log again; the damaged line is still there, so it still says so.
         await session.sendHexBytes(["0f"]);
         await session.waitForText("esc close", TIMEOUT);
         const reopened = await session.capturePane();
@@ -398,7 +370,6 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
       const workspace = join(root, "workspace");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspace, { recursive: true });
-      // Block session store creation with a regular file at ~/.fx/sessions (also effective under CAP_DAC_OVERRIDE).
       writeFileSync(join(home, ".fx", "sessions"), "store-blocked\n");
       writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
 
@@ -465,7 +436,6 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
         );
         expect(readFileSync(join(home, ".fx", "sessions"), "utf8")).toBe("store-blocked\n");
 
-        // Open Ctrl+O and confirm all 40 command output lines appear without "full output unavailable".
         await session.sendHexBytes(["0f"]);
         await session.waitForText(NAVIGATION, TIMEOUT);
         const pages: string[] = [await session.capturePane()];

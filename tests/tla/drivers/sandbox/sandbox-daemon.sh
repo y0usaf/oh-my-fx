@@ -1,15 +1,4 @@
 #!/bin/sh
-# A stand-in for a remote sandbox for the sandbox driver. The driver starts it
-# before each run, in its own session, outside fx's process tree, as a remote
-# sandbox runs a command outside fx. fx's cleanup of its own descendants cannot
-# reach a command that runs here.
-#
-# The provider fixture hands each command over through the spool folder:
-# job-N.cwd and job-N.cmd. The daemon starts the command in its own session,
-# writes the command's pid to job-N.pid, and its exit status to job-N.status.
-# The fixture asks for a kill by creating job-N.kill; the daemon then sends
-# SIGTERM to each process the command started, child first, by pid. The wrapper
-# stays alive, so it still writes the command's status.
 spool=$1
 echo $$ > "$spool/daemon.pid"
 

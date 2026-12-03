@@ -1,23 +1,10 @@
-//! Server-Sent Events, the parts MCP uses: `data` lines joined
-//! into one event, which a blank line ends; the `id` field, which sets the
-//! stream's last event id; and `retry`, the reconnection time. Comments (lines
-//! starting with `:`) and `event` are ignored. 2026 streams can't be
-//! resumed, so only 2025 sessions use `id` and `retry`.
-//! Pure: the caller reads each line, without its ending, onto the end of the
-//! event's buffer (`io/lines.zig`), which it owns, so a large event is read
-//! into one buffer once.
-
 const std = @import("std");
 
 pub const Error = error{OutOfMemory};
 
-/// One dispatched event. `id` is valid until the next call.
 pub const Event = struct {
-    /// The joined `data` lines, the event's buffer; null when it had none.
     data: ?[]const u8,
-    /// The stream's last event id, when this event set it.
     id: ?[]const u8,
-    /// The reconnection time, when this event set it.
     retry_ms: ?u32,
 };
 
@@ -31,12 +18,6 @@ pub const Parser = struct {
         p.last_id.deinit(gpa);
     }
 
-    /// Takes the line at the end of `buf`, from `mark`. A data line's value
-    /// stays there, after a LF when data came before, so `buf` holds the
-    /// event's data and nothing else; any other line is read and cut off.
-    /// An empty line ends the event: when it carried data, an id, or a
-    /// retry, returns it, its data `buf`'s items, which the caller then takes
-    /// or clears.
     pub fn line(p: *Parser, gpa: std.mem.Allocator, buf: *std.ArrayList(u8), mark: usize) Error!?Event {
         const text = buf.items[mark..];
         if (text.len == 0) {
@@ -68,13 +49,11 @@ pub const Parser = struct {
         if (text[0] == ':') return null;
         const value = text[start..];
         if (std.mem.eql(u8, field, "id")) {
-            // The SSE standard ignores an id containing NUL.
             if (std.mem.findScalar(u8, value, 0) != null) return null;
             p.last_id.clearRetainingCapacity();
             try p.last_id.appendSlice(gpa, value);
             p.set_id = true;
         } else if (std.mem.eql(u8, field, "retry")) {
-            // Only ASCII digits count; larger values saturate.
             if (value.len == 0) return null;
             var ms: u32 = 0;
             for (value) |c| {
@@ -92,8 +71,6 @@ const testing = std.testing;
 
 const Seen = struct { data: ?[]const u8, id: ?[]const u8, retry_ms: ?u32 };
 
-/// Reads each line onto the buffer, as `io/lines.zig` does, and takes each
-/// event's data as the HTTP reader does.
 fn feed(p: *Parser, text: []const u8, out: *std.ArrayList(Seen)) !void {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
@@ -138,10 +115,10 @@ test "reports ids and retry values, including a priming event" {
     defer p.deinit(testing.allocator);
     var events: std.ArrayList(Seen) = .empty;
     defer freeAll(&events);
-    try feed(&p, "id: e-1\nretry: 500\ndata: \n\n" ++ // priming: an id and empty data
-        "data: {\"x\":1}\n\n" ++ // no id: the last one stays, but this event didn't set it
-        "id: e-2\n\n" ++ // an id alone is still an event
-        "retry: 5x\nid: bad\x00\n\n" ++ // ignored: non-digit retry, an id with NUL
+    try feed(&p, "id: e-1\nretry: 500\ndata: \n\n" ++
+        "data: {\"x\":1}\n\n" ++
+        "id: e-2\n\n" ++
+        "retry: 5x\nid: bad\x00\n\n" ++
         "retry: 99999999999\n\n", &events);
     try testing.expectEqual(@as(usize, 4), events.items.len);
     try testing.expectEqualStrings("", events.items[0].data.?);

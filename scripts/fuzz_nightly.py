@@ -1,28 +1,3 @@
-"""Nightly fuzzing driver for `.github/workflows/fuzz.yml`.
-
-`matrix` prints the job matrix from `tests/fuzz/targets.json`.
-
-`run` builds one target's instrumented test binary with a single iteration,
-then fuzzes it in rounds of `zig build fuzz --fuzz=<iterations>` until its
-time budget is spent. Zig keeps the fuzzer's corpus in `.zig-cache/f/`
-between rounds, so each round continues where the last one stopped. The
-build has its own timeout, so a round that outlives its timeout is a hang
-rather than a slow build or an exhausted budget. When a round fails, `run` recovers the failing input,
-confirms it by replaying it as a saved input of the target, and writes it to
-the output folder with the log and `result.json`.
-
-`report` opens the target's GitHub issue, or comments on it when one is
-already open.
-
-`check` runs one Debug fuzz search (`zig build fuzz --fuzz=<iterations>`,
-without `-Doptimize=`) and verifies the registered `Fuzz test:` and a
-non-zero `Coverage:` line, used by `.github/workflows/fuzz-debug-search.yml`.
-
-Two Zig 0.17 behaviors shape this script. `zig build --fuzz` exits 0 even
-when it finds a failure, so a round is judged by its `error: test` line. The
-input it copies to `.zig-cache/f/crash` can be empty, so the inputs are also
-read from the fuzzer's `in<N>` files.
-"""
 
 from __future__ import annotations
 
@@ -44,15 +19,11 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 REGISTRY_PATH = pathlib.PurePosixPath("tests/fuzz/targets.json")
 CORPUS_PATH = pathlib.PurePosixPath("tests/fuzz/corpus")
 
-# Zig 0.17 `std.Build.abi.fuzz.MmapInputHeader`, little-endian: pc_digest
-# (u64), instance_id (u32), test_i (u32), len (u32). The input follows it.
 INPUT_HEADER = struct.Struct("<QIII")
 INPUT_FILE_NAME = re.compile(r"in[0-9a-f]+")
 
 DEFAULT_BUDGET_SECONDS = 20 * 60
 DEFAULT_CHECK_ITERATIONS = 1000
-# Compiling the instrumented test binary has taken up to about seven minutes
-# on a hosted runner, so it gets its own limit instead of a round's.
 DEFAULT_BUILD_TIMEOUT_SECONDS = 15 * 60
 DEFAULT_ROUND_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_REPLAY_TIMEOUT_SECONDS = 10 * 60
@@ -81,8 +52,6 @@ class Target:
 
 @dataclasses.dataclass(frozen=True)
 class Outcome:
-    """What one `zig build` invocation printed. `returncode` is None when the
-    invocation ran past its timeout and was killed."""
 
     output: str
     returncode: int | None
@@ -130,8 +99,6 @@ def fuzz_command(
     *,
     optimize: str | None = "ReleaseSafe",
 ) -> list[str]:
-    """`zig build fuzz` for one target. Without iterations it only replays the
-    target's saved inputs."""
     command = ["zig", "build", "fuzz"]
     if optimize is not None:
         command.append(f"-Doptimize={optimize}")
@@ -142,8 +109,6 @@ def fuzz_command(
 
 
 def run_process(command: Sequence[str], cwd: pathlib.Path, timeout: float) -> Outcome:
-    """Runs `command` in its own process group, so a timeout also stops the
-    fuzzer processes the build runner started."""
     process = subprocess.Popen(
         list(command),
         cwd=cwd,
@@ -202,7 +167,6 @@ def check_debug_fuzz(
 
 
 def clear_fuzzer_inputs(cache: pathlib.Path) -> None:
-    """Removes inputs left by earlier runs, keeping the fuzzer's corpus."""
     inputs = cache / "f"
     if not inputs.is_dir():
         return
@@ -212,8 +176,6 @@ def clear_fuzzer_inputs(cache: pathlib.Path) -> None:
 
 
 def recover_inputs(cache: pathlib.Path) -> list[bytes]:
-    """Every input the fuzzer was running when it stopped, without duplicates,
-    starting with the one the build runner saved when it is not empty."""
     inputs_dir = cache / "f"
     found: list[bytes] = []
     crash = inputs_dir / "crash"
@@ -248,15 +210,11 @@ def confirm_reproducer(
     timeout: float,
     runner: Runner,
 ) -> bytes | None:
-    """Replays each candidate as a saved input of the target and returns the
-    first one that fails or hangs. Returns None when the target's replay
-    already fails without a candidate, since no candidate can then be blamed."""
     if not candidates:
         return None
     if runner(fuzz_command(target.name, None), root, timeout).returncode != 0:
         return None
     folder = root / CORPUS_PATH / target.name
-    # Deepest first, so the cleanup below can remove each one once it is empty.
     created = [path for path in (folder, *folder.parents) if path.is_relative_to(root) and not path.exists()]
     folder.mkdir(parents=True, exist_ok=True)
     try:
@@ -288,17 +246,12 @@ def fuzz_target(
     runner: Runner = run_process,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict:
-    """Builds `target`, then fuzzes it until the budget is spent or a round
-    does not end cleanly, then writes `fuzz.log`, `result.json`, and any
-    confirmed reproducer to `out_dir`. Returns the result."""
     out_dir.mkdir(parents=True, exist_ok=True)
     cache = root / ".zig-cache"
     clear_fuzzer_inputs(cache)
     deadline = clock() + budget
     log: list[str] = []
     rounds = 0
-    # One iteration compiles the binary that every round reuses. A build that
-    # runs out of time has not started fuzzing, so it is not a hang.
     outcome = runner(fuzz_command(target.name, 1), root, build_timeout)
     status = classify(outcome, target.test)
     if status == STATUS_HANG:
@@ -407,7 +360,6 @@ def report(
     commit: str,
     gh: GhRunner = run_gh,
 ) -> str:
-    """Comments on the target's open issue, or opens one. Returns the action."""
     title = issue_title(result["target"])
     body = issue_body(result, run_url, commit)
     listed = gh(

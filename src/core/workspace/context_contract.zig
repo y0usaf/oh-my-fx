@@ -37,7 +37,6 @@ pub const ApplicableTarget = struct {
     kind: TargetKind,
 };
 
-/// Returns owned target storage whose paths remain owned by `images`.
 pub fn applicableTargetsForImages(
     alloc: Allocator,
     images: []const types.ImageAttachment,
@@ -50,11 +49,6 @@ pub fn applicableTargetsForImages(
     return targets;
 }
 
-/// What a host's attachments bring to a turn's project context: the files the
-/// user named by absolute path, and the sources the host could not use as
-/// files, such as a remote URI. The runtime delivers them as a note on the
-/// turn's own message, not in the instructions, so the instructions stay as
-/// the provider cached them. The turn borrows the storage; the host owns it.
 pub const AttachedFiles = struct {
     targets: []const ApplicableTarget = &.{},
     omissions: []const ContextOmissionInput = &.{},
@@ -75,8 +69,6 @@ pub const OmissionReason = enum {
     symlink,
     selection_cap,
     host_unreadable,
-    /// The caller's instruction filter left the file out. Last, so the backing
-    /// integers of the earlier reasons stay as they are.
     hook_denied,
 
     pub fn label(self: OmissionReason) []const u8 {
@@ -95,58 +87,35 @@ pub const OmissionReason = enum {
     }
 };
 
-/// One project instruction file read through a host. `bytes` is owned by the
-/// allocator passed to `InstructionFileReader.read` and holds the first
-/// `@min(total_bytes, max_bytes)` bytes.
 pub const InstructionFile = struct {
     bytes: []u8,
     total_bytes: u64,
 };
 
 pub const InstructionFileError = Allocator.Error || error{
-    /// The host has no instruction file access.
     HostUnreadable,
-    /// The host failed, timed out, or returned malformed or non-UTF-8 content.
     Unreadable,
-    /// The path is outside what the host allows fx to read.
     UnsafePath,
 };
 
-/// Reads project instruction files (AGENTS.md) through an embedding host.
 pub const InstructionFileReader = struct {
     read_fn: *const fn (Allocator, path: []const u8, max_bytes: usize) InstructionFileError!?InstructionFile,
-    /// Largest prefix one read copies; callers never request more.
     max_read_bytes: usize,
 
-    /// Returns null when the file does not exist. The read may block on the host.
     pub fn read(self: InstructionFileReader, alloc: Allocator, path: []const u8, max_bytes: usize) InstructionFileError!?InstructionFile {
         return self.read_fn(alloc, path, max_bytes);
     }
 };
 
-/// Where the default provider finds project instruction files.
 pub const InstructionFiles = union(enum) {
-    /// The local filesystem, with HOME taken from the environment.
     filesystem,
-    /// A host workspace. `home` is an absolute host path borrowed from the
-    /// composing host for the lifetime of the registry that carries it.
     host: struct {
         home: []const u8,
         reader: InstructionFileReader,
     },
-    /// A host workspace exists but cannot read instruction files. The provider
-    /// reports the omission instead of silently skipping AGENTS.md.
     host_unreadable,
-    /// No workspace exists, so there are no instruction files to read.
     none,
 
-    /// A stamp of the instruction file at `path` as this source reads it, so
-    /// a later turn can tell whether the file changed since a context note
-    /// delivered it (D93). A local file is stamped by the metadata of the file
-    /// the rules come from, through a symlink too, as the indexer stamps its
-    /// sources: inode, size, and modification and change times. A host file
-    /// has no metadata here, so it is stamped by the bytes the host returns.
-    /// Never 0; returns 0 when the file cannot be read.
     pub fn sourceStamp(self: InstructionFiles, alloc: Allocator, path: []const u8) u64 {
         var hasher = std.hash.Wyhash.init(0);
         switch (self) {
@@ -168,7 +137,6 @@ pub const InstructionFiles = union(enum) {
             },
             .host_unreadable, .none => return 0,
         }
-        // 53 bits stay exact for any JSON reader of the saved session.
         return (hasher.final() & ((@as(u64, 1) << 53) - 1)) | 1;
     }
 };
@@ -225,32 +193,21 @@ fn hashUsize(hasher: *std.crypto.hash.sha2.Sha256, value: usize) void {
     hasher.update(&bytes);
 }
 
-/// Why fx is about to load an instruction file, as hooks name it.
 pub const InstructionLoadReason = enum {
-    /// The profile, project, or launch-ancestor file, loaded when the context gathers.
     session_start,
-    /// A folder file that a tool call's target or an attachment reaches.
     nested_traversal,
 };
 
-/// Asks whether an instruction file may load. fx leaves the file out, and records a
-/// `hook_denied` omission, when `allow` returns false. `stamp` is the file's `sourceStamp`.
 pub const InstructionFilter = struct {
     context: *anyopaque,
     allow: *const fn (context: *anyopaque, path: []const u8, reason: InstructionLoadReason, stamp: u64) bool,
 };
 
-/// The context of a session's instructions. It names no file a turn attaches,
-/// since those would change the instructions the provider cached: a turn's
-/// attachments reach the model as a note, through `LaterContextInput`
-/// (`AttachedFiles`).
 pub const InitialContextInput = struct {
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
     context_limits: context_limits.Values = .{},
-    /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
-    /// Asked before each instruction file loads. Null loads every file.
     instruction_filter: ?InstructionFilter = null,
 };
 
@@ -260,29 +217,19 @@ pub const LaterContextInput = struct {
     targets: []const ApplicableTarget,
     delivered_sources: []const []const u8,
     evaluated_endpoints: []const []const u8,
-    /// Delivered sources that may get a reminder when a target reaches them:
-    /// rules an earlier turn's note delivered and this turn has not reminded.
     remind_sources: []const []const u8 = &.{},
-    /// Attachments the host could not use as files, which the selection
-    /// reports with the rules it delivers.
     omissions: []const ContextOmissionInput = &.{},
     omission_summary: ?ContextOmissionSummary = null,
     context_limits: context_limits.Values = .{},
-    /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
-    /// Asked before each instruction file loads. Null loads every file.
     instruction_filter: ?InstructionFilter = null,
 };
 
-/// Owns provider-produced context bytes and delivery-state additions. The
-/// caller must call deinit with the allocator passed to the provider.
 pub const ProviderContext = struct {
     content: ?[]u8 = null,
     delivered_sources: [][]u8 = &.{},
     evaluated_endpoints: [][]u8 = &.{},
     notices: [][]u8 = &.{},
-    /// One reminder line per `reminded_sources` entry: the targets reached
-    /// rules from `LaterContextInput.remind_sources` again.
     reminders: ?[]u8 = null,
     reminded_sources: [][]u8 = &.{},
 
@@ -305,8 +252,6 @@ pub const ProviderContext = struct {
     }
 };
 
-/// Owns gathered contribution bytes and provenance. The caller must call
-/// deinit with the allocator passed to gatherDefaultSnapshot or dupe.
 pub const GatheredContextSnapshot = struct {
     contribution: ?GatheredContribution = null,
     delivered_sources: [][]u8 = &.{},
@@ -383,9 +328,6 @@ pub const HostWorkspaceContext = struct {
     home: []const u8,
 };
 
-/// How this turn's requests run, beside the model that the turn context already
-/// names. Names and switches only: a provider's name, never its binding,
-/// endpoint, or credential.
 pub const TurnSelectionNames = struct {
     provider: []const u8,
     effort: []const u8,
@@ -400,12 +342,7 @@ pub const TransientContextInput = struct {
     interactive: bool,
     permission_mode: types.PermissionMode,
     model: []const u8 = "",
-    /// The agent's subagents as one runtime note, written by its subagent
-    /// host (`Runtime.teamNote` in src/core/subagent/tool_host.zig); null
-    /// when it has none.
     subagents: ?[]const u8 = null,
-    /// Provider, effort, and speed for the turn context's `model:` line. Null
-    /// when the host does not track them, and then only the model is written.
     turn_selection: ?TurnSelectionNames = null,
 };
 
@@ -455,8 +392,6 @@ pub fn selectNoApplicableProjectContext(_: Allocator, _: LaterContextInput) Prov
 
 pub const Registry = struct {
     default_provider: Provider,
-    /// Every gather and selection routed through this registry reads project
-    /// instruction files from this source, so later context matches startup.
     instruction_files: InstructionFiles = .filesystem,
 
     pub fn defaultProvider(self: Registry) Provider {
@@ -797,8 +732,6 @@ test "image attachments project to borrowed file context targets" {
 }
 
 test "the instructions' context cannot name a file a turn attaches" {
-    // A file named there would change the instructions the provider cached;
-    // attachments reach the model as a note through LaterContextInput.
     try std.testing.expect(!@hasField(InitialContextInput, "targets"));
     try std.testing.expect(!@hasField(InitialContextInput, "omissions"));
     try std.testing.expect(!@hasField(InitialContextInput, "omission_summary"));
@@ -1178,13 +1111,10 @@ test "an instruction file's stamp follows a symlink to its rules and reads a hos
     const first = local.sourceStamp(alloc, link);
     try std.testing.expect(first != 0);
     try std.testing.expectEqual(first, local.sourceStamp(alloc, link));
-    // Editing the file the link names changes the stamp, though the link
-    // itself is untouched.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "CLAUDE.md", .data = "V2 edited" });
     try std.testing.expect(local.sourceStamp(alloc, link) != first);
     try std.testing.expectEqual(@as(u64, 0), local.sourceStamp(alloc, missing));
 
-    // A host path need not exist on this disk: the host's bytes stamp it.
     const Host = struct {
         var text: []const u8 = "H1";
         fn read(read_alloc: Allocator, path: []const u8, max_bytes: usize) InstructionFileError!?InstructionFile {

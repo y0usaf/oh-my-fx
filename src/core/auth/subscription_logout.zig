@@ -1,6 +1,3 @@
-//! Signs out of a subscription login (Codex, Grok): deletes the saved login,
-//! keeps its refresh token for a retry, then revokes it. Also retries kept sign-outs.
-
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const oauth = @import("oauth.zig");
@@ -14,23 +11,15 @@ const Allocator = std.mem.Allocator;
 pub const LogoutResult = struct {
     deletion: subscription_session.DeleteOutcome,
     revocation_failed: bool,
-    /// The unconfirmed revocation's token is kept, and fx revokes it later
-    /// (`pending_revocation`).
     retry_kept: bool = false,
 };
 
-/// A deleted subscription login, with its refresh token kept for the revocation.
 pub const LocalLogout = struct {
     result: LogoutResult,
-    /// Owned by the caller; release it with `secret.zeroAndFree`.
     refresh_token: ?[]u8 = null,
-    /// Whether `refresh_token` is kept to revoke later (`pending_revocation`).
-    /// Forget it once its revocation is confirmed.
     kept: bool = false,
 };
 
-/// `store` is the provider's session module, `revoke` its `revokeToken`, and
-/// `trace_label` the provider's name in debug trace lines.
 pub fn Provider(
     comptime store: type,
     comptime source: pending_revocation.Source,
@@ -46,12 +35,10 @@ pub fn Provider(
             return logoutIn(alloc, pending_revocation.Place.of(source), transport, before_revocation);
         }
 
-        /// Deletes the saved login without contacting the provider; the caller revokes the returned token, then releases it.
         pub fn logoutLocally(alloc: Allocator) !LocalLogout {
             return logoutLocallyIn(alloc, pending_revocation.Place.of(source));
         }
 
-        /// Revokes the sign-outs that earlier logouts kept because the provider did not confirm them (`pending_revocation.retry`).
         pub fn retryKeptSignOuts(
             alloc: Allocator,
             transport: oauth_transport.Provider,
@@ -88,7 +75,6 @@ pub fn Provider(
             return result;
         }
 
-        /// Deletes the saved login first, so a failed deletion never leaves a revoked token on disk.
         fn logoutLocallyIn(alloc: Allocator, place: pending_revocation.Place) !LocalLogout {
             var mutation = (try store.beginExistingMutation()) orelse return .{ .result = .{
                 .deletion = .missing,
@@ -108,12 +94,9 @@ pub fn Provider(
                 var session = loaded;
                 defer session.deinit(alloc);
                 refresh_token = try alloc.dupe(u8, session.refresh_token);
-                // Kept before the login is deleted, so a revocation that never
-                // completes still leaves the token for a later retry.
                 kept = pending_revocation.keepIn(alloc, place, .{ .refresh_token = session.refresh_token });
             }
             const deletion = mutation.delete() catch |err| {
-                // The login is still saved, so its token must not be revoked later.
                 if (kept) pending_revocation.forgetIn(alloc, place, refresh_token.?);
                 return err;
             };
@@ -129,17 +112,11 @@ pub fn Provider(
     };
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-
 const testing = std.testing;
 
 const saved_token = "refresh-1";
 const max_token_bytes = 64;
 
-/// Set only by test g, which reads the kept state while the fake delete runs.
-/// Zig runs the tests of this file one at a time on one thread, and test g
-/// clears it before it returns.
 var delete_probe: ?DeleteProbe = null;
 
 const DeleteProbe = struct {
@@ -197,7 +174,6 @@ fn FakeProvider(comptime login: FakeLogin) type {
     return Provider(FakeStore(login), .codex, fakeRevoke, "Fake");
 }
 
-/// What the fake revoke and the notice saw, and the answer the fake revoke gives.
 const Recorder = struct {
     answer: anyerror!void = {},
     revoke_calls: usize = 0,

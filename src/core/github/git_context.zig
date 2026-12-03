@@ -18,7 +18,6 @@ pub const Snapshot = struct {
     }
 };
 
-/// What one git query reports.
 pub const Part = enum { inside, branch, log, status, staged, unstaged };
 
 const Query = struct {
@@ -33,18 +32,10 @@ const log_query: Query = .{ .part = .log, .subcommand = .log, .args = &.{ "--one
 const status_query: Query = .{ .part = .status, .subcommand = .status, .args = &.{ "--short", "--branch" } };
 const staged_query: Query = .{ .part = .staged, .subcommand = .diff, .args = &.{ "--stat", "--cached" } };
 const unstaged_query: Query = .{ .part = .unstaged, .subcommand = .diff, .args = &.{"--stat"} };
-/// Every git command the snapshot runs. The ones that read the index come
-/// last, so a slow or blocked index still leaves the branch and the commits.
 const queries = [_]Query{ inside_query, branch_query, log_query, status_query, staged_query, unstaged_query };
 
-/// The most output `queryParts` reads from one query; a query that prints
-/// more is left out.
 const trace_output_limit: usize = 1024 * 1024;
 
-/// Captures the working directory's git state through safe git. When fx
-/// cannot run git safely there, every section reads as unavailable and the
-/// snapshot does not claim the directory is outside a repository, so `fx pr`
-/// still starts and its agent can inspect the files directly.
 pub fn snapshot(alloc: Allocator) !Snapshot {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -53,7 +44,6 @@ pub fn snapshot(alloc: Allocator) !Snapshot {
     return snapshotFromParts(alloc, parts);
 }
 
-/// A refusal does not claim the directory is outside a repository.
 fn snapshotFromParts(alloc: Allocator, parts: Parts) !Snapshot {
     return .{
         .in_git_repo = parts.refused != null or parts.in_git_repo,
@@ -61,19 +51,12 @@ fn snapshotFromParts(alloc: Allocator, parts: Parts) !Snapshot {
     };
 }
 
-/// Why `queryParts` has no value for a part it asked git for.
 pub const Unfinished = enum {
-    /// The deadline passed before the query finished or started.
     timeout,
-    /// A signal ended the query's git.
     signal,
 };
 
-/// What each git query printed, or null when it failed or printed nothing:
-/// trimmed for the snapshot, and without the line breaks at its end for
-/// `queryParts`. Owned by the allocator given to `queryParts`.
 pub const Parts = struct {
-    /// Why safe git refused to run; every query is then null.
     refused: ?safe_git.Refusal = null,
     in_git_repo: bool = false,
     branch: ?[]u8 = null,
@@ -81,11 +64,8 @@ pub const Parts = struct {
     log: ?[]u8 = null,
     staged: ?[]u8 = null,
     unstaged: ?[]u8 = null,
-    /// The parts that git did not finish, and why. Set only by `queryParts`.
     unfinished: std.enums.EnumMap(Part, Unfinished) = .{},
-    /// Whether `queryParts`'s deadline passed.
     timed_out: bool = false,
-    /// The signal that ended a query's git, when one did.
     signal: ?u32 = null,
 
     pub fn deinit(self: *Parts, alloc: Allocator) void {
@@ -95,7 +75,6 @@ pub const Parts = struct {
         self.* = undefined;
     }
 
-    /// Keeps what the query for `part` printed; `self` then owns `text`.
     fn set(self: *Parts, alloc: Allocator, part: Part, text: ?[]u8) void {
         switch (part) {
             .inside => {
@@ -111,12 +90,6 @@ pub const Parts = struct {
     }
 };
 
-/// Runs the snapshot's git queries in `cwd`, an absolute path, through safe
-/// git, for `/trace`, within `budget_ms` in all: safe git's own checks and
-/// every query share it. Each command runs in its own process group, which
-/// the deadline terminates and reaps, and the queries after it do not
-/// start. `/trace` runs on the terminal's thread, so this bounds how long
-/// the terminal waits.
 pub fn queryParts(alloc: Allocator, cwd: []const u8, budget_ms: u32) Allocator.Error!Parts {
     const deadline_ms: i64 = io_mod.milliTimestamp() + budget_ms;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -165,8 +138,6 @@ pub fn queryParts(alloc: Allocator, cwd: []const u8, budget_ms: u32) Allocator.E
     return result;
 }
 
-/// Names each part `/trace` leaves out of its git record because git did not
-/// finish it.
 fn logUnfinished(parts: Parts, budget_ms: u32) void {
     if (!debug_trace.isScopeEnabled("core")) return;
     var buffer: [160]u8 = undefined;
@@ -183,25 +154,14 @@ fn logUnfinished(parts: Parts, budget_ms: u32) void {
     });
 }
 
-/// How a git command run for `/trace` ended.
 const Outcome = union(enum) {
-    /// What it wrote to stdout when it exited 0. Owned by the caller.
     output: []u8,
-    /// It could not start, exited with an error, or printed more than its
-    /// limit.
     failed,
-    /// A signal ended it.
     signal: u32,
 };
 
-/// The direct read-only executor runs commands only on macOS and Linux.
 const direct_supported = builtin.target.os.tag == .macos or builtin.target.os.tag == .linux;
 
-/// Runs `argv`, a safe git command, in `cwd` through the direct read-only
-/// executor with safe git's environment. The command runs in its own process
-/// group, which the executor terminates and reaps when `deadline_ms` passes;
-/// then this returns `error.TimeoutExpired`. Where the executor does not
-/// run, such as WebAssembly, the command fails.
 fn runBefore(
     alloc: Allocator,
     argv: []const []const u8,
@@ -251,8 +211,6 @@ fn runDirect(
     return .failed;
 }
 
-/// Runs one of safe git's own checks before the deadline `context` points
-/// to.
 fn runCheckBefore(
     context: ?*const anyopaque,
     arena: Allocator,
@@ -267,9 +225,6 @@ fn runCheckBefore(
     };
 }
 
-/// `stdout` without the line breaks at its end, or null when nothing is
-/// left, so its first line keeps the spaces git starts it with. Takes
-/// ownership of `stdout`; the caller owns the result.
 fn withoutTrailingNewline(alloc: Allocator, stdout: []u8) Allocator.Error!?[]u8 {
     const kept = std.mem.trimEnd(u8, stdout, "\r\n");
     if (kept.len > 0 and kept.len == stdout.len) return stdout;
@@ -278,8 +233,6 @@ fn withoutTrailingNewline(alloc: Allocator, stdout: []u8) Allocator.Error!?[]u8 
     return try alloc.dupe(u8, kept);
 }
 
-/// `stdout` without the whitespace around it, or null when nothing is left.
-/// Takes ownership of `stdout`; the caller owns the result.
 fn trimmedOwned(alloc: Allocator, stdout: []u8) Allocator.Error!?[]u8 {
     const trimmed = std.mem.trim(u8, stdout, " \t\r\n");
     if (trimmed.len > 0 and trimmed.len == stdout.len) return stdout;
@@ -288,7 +241,6 @@ fn trimmedOwned(alloc: Allocator, stdout: []u8) Allocator.Error!?[]u8 {
     return try alloc.dupe(u8, trimmed);
 }
 
-/// The snapshot's queries, run in the process's directory with no deadline.
 fn partsFrom(alloc: Allocator, prepared: safe_git.Prepared) !Parts {
     const ready = switch (prepared) {
         .ready => |ready| ready,
@@ -317,7 +269,6 @@ fn prepareHere(arena: Allocator) Allocator.Error!safe_git.Prepared {
     return safe_git.prepare(arena, cwd);
 }
 
-/// Memory belongs to `arena`.
 fn buildGitArgv(arena: Allocator, ready: safe_git.Ready, query: Query) Allocator.Error![]const []const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     try safe_git.appendCommand(arena, &argv, ready, query.subcommand);
@@ -346,7 +297,6 @@ fn runGit(alloc: Allocator, ready: safe_git.Ready, query: Query) !?[]u8 {
     };
     defer alloc.free(result.stderr);
 
-    // A git that a signal ended has no exit code.
     if (!result.term.success()) {
         alloc.free(result.stdout);
         return null;
@@ -484,10 +434,6 @@ test "a refused safe git reads as unavailable and still claims a repository" {
     try std.testing.expect(!outside.in_git_repo);
 }
 
-/// A repository on `trace-probe` with one commit and an unstaged change to
-/// `tracked.txt`. With `.fifo`, its index is a FIFO that nothing writes, so
-/// `git status` and `git diff` wait on it for good while `git log` and `git
-/// branch` do not read it. Skips without git or `mkfifo`.
 fn testRepo(arena: Allocator, dir: std.Io.Dir, index: enum { file, fifo }) ![]const u8 {
     if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
     const root = try io_mod.dirRealpathAlloc(arena, dir, ".");
@@ -528,7 +474,6 @@ test "trace git keeps the spaces git starts its first line with" {
     try std.testing.expect(parts.in_git_repo);
     try std.testing.expectEqualStrings("trace-probe", parts.branch.?);
     try std.testing.expect(std.mem.startsWith(u8, parts.status.?, "## trace-probe\n M tracked.txt"));
-    // `git diff --stat` starts each file's line with a space.
     try std.testing.expect(std.mem.startsWith(u8, parts.unstaged.?, " tracked.txt | 2 +-\n"));
     try std.testing.expect(parts.staged == null);
 }
@@ -545,7 +490,6 @@ test "trace git stops at its deadline, ends the waiting query, and keeps what fi
     var parts = try queryParts(std.testing.allocator, repo, budget_ms);
     defer parts.deinit(std.testing.allocator);
     const elapsed = io_mod.milliTimestamp() - started;
-    // No trusted git at a fixed system path.
     if (parts.refused != null) return error.SkipZigTest;
 
     try std.testing.expect(parts.timed_out);
@@ -558,8 +502,6 @@ test "trace git stops at its deadline, ends the waiting query, and keeps what fi
     }
     for ([_]Part{ .inside, .branch, .log }) |part| try std.testing.expect(!parts.unfinished.contains(part));
     try std.testing.expect(parts.signal == null);
-    // SIGTERM ends the git waiting on the FIFO at once, and the executor
-    // reaps it before it returns; SIGKILL would follow 800 ms later.
     try std.testing.expect(elapsed < budget_ms + 2_000);
 }
 

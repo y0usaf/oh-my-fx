@@ -1,8 +1,3 @@
-//! The push of the built-in runner (spec V2, V5): the lock, the listing through the
-//! indexer and the `include` walk, the diff against `manifest.json`, the tar.gz bodies
-//! sent by `fs/write`, the deletion list, and the manifest, which is written only after
-//! the push succeeds. Outside code imports `vercel.zig`, not this file.
-
 const std = @import("std");
 const collections = @import("../../shared/collections.zig");
 const io_mod = @import("../../shared/io.zig");
@@ -14,13 +9,9 @@ const attempt = @import("attempt.zig");
 const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
 
-/// The most file bytes one push may send (N2).
 pub const max_push_bytes: u64 = 512 * 1024 * 1024;
-/// The file bytes one tar.gz body holds before the next body begins (V5: one per 32 MiB).
 pub const max_chunk_input_bytes: u64 = 32 * 1024 * 1024;
-/// The most entries one `include` walk visits (V5).
 pub const max_include_entries: usize = 10_000;
-/// The time one `include` walk may take, in milliseconds (V5).
 pub const include_budget_ms: i64 = 5_000;
 
 const io_buffer_bytes: usize = 64 * 1024;
@@ -30,11 +21,8 @@ const max_run_id_bytes: usize = 64;
 pub const busy_detail = "another remote run in this repository did not finish its file sync within 60 s";
 
 pub const Options = struct {
-    /// Names the deletion list, `.git/fx-delete-{run_id}`. Letters, digits, `-` and `_` only.
     run_id: []const u8,
-    /// Repository paths sent even when git ignores them (V5). Isolated runs pass none.
     include: []const []const u8 = &.{},
-    /// The bring-back roots (V9). The list reaches the sandbox as `.git/fx-bring-back` when it changes.
     bring_back: []const []const u8 = &.{},
     lock_wait_ms: u64 = config_write.lock_wait_ms,
     push_cap_bytes: u64 = max_push_bytes,
@@ -46,19 +34,13 @@ pub const Options = struct {
 pub const Result = struct {
     sent_files: usize,
     deleted_files: usize,
-    /// False when a listing was cut short. A short listing deletes nothing remotely (V5).
     scan_complete: bool,
-    /// `include` paths that were missing or unsafe (N17).
     missing_include: []const []const u8,
-    /// Whether the sandbox was set up again during this call.
     generation_reset: bool,
-    /// The session the push ran in, after any recovery (V3). The exec that follows uses it (V6, V12).
     session: sandbox.Session,
-    /// The size change this call made or failed to make (V3, N18). Printed once per run.
     size_note: sandbox.SizeNote,
 };
 
-/// Runs V2 (the lock, held through V3 to V5), V3 through the sandbox, and V5.
 pub fn push(ctx: *sandbox.Context, options: Options) sandbox.Outcome(Result) {
     return sandbox.settle(Result, ctx, pushInner(ctx, options));
 }
@@ -78,21 +60,15 @@ fn pushInner(ctx: *sandbox.Context, options: Options) sandbox.Error!Result {
     return pushAttempts(ctx, options, &session);
 }
 
-/// An isolated push (I3): the lock, then every listed file into a sandbox this run created. No sync
-/// record is read or written.
 pub fn pushIsolated(ctx: *sandbox.Context, options: Options, session: *sandbox.Session) sandbox.Outcome(Result) {
     return sandbox.settle(Result, ctx, pushIsolatedInner(ctx, options, session));
 }
 
-/// An isolated push takes no lock: it shares no manifest, pending record or sandbox with the
-/// persistent path, and its staged chunk has a name of its own (see `pushAttempt`).
 fn pushIsolatedInner(ctx: *sandbox.Context, options: Options, session: *sandbox.Session) sandbox.Error!Result {
     if (!validRunId(options.run_id)) return sandbox.refuse(ctx, "push", 0, "the run id is not valid");
     return pushAttempts(ctx, options, session);
 }
 
-/// Runs the push. Each answer that is not ok goes through `attempt.plan`, which allows one repair of a
-/// missing R (V5) and one recovery of an ended session (V3). An isolated push never recovers (I3).
 fn pushAttempts(ctx: *sandbox.Context, options: Options, session: *sandbox.Session) sandbox.Error!Result {
     while (true) {
         switch (try pushAttempt(ctx, options, session)) {
@@ -133,7 +109,6 @@ fn goneStatusOf(outcome: attempt.Outcome) u16 {
 
 const Answer = union(enum) {
     done: Result,
-    /// The push's answer was not ok. `attempt.plan` decides what happens next.
     refused: attempt.Outcome,
 };
 
@@ -207,8 +182,6 @@ fn pushAttempt(ctx: *sandbox.Context, options: Options, session: *sandbox.Sessio
     return .{ .done = resultOf(candidates.items.len, deletions.len, &listing, session) };
 }
 
-/// V5: a sync record the reader would not accept is refused before anything is sent (N2), so
-/// the runner never writes a record it cannot read back.
 fn refuseUnreadableRecord(ctx: *sandbox.Context, manifest: *const sandbox.Manifest, files: sandbox.FileMap, excludes: ?[]const u8, roots: ?[]const u8, generation: []const u8) sandbox.Error!void {
     const record: sandbox.Manifest = .{
         .generation = generation,
@@ -238,7 +211,6 @@ fn resultOf(sent: usize, deleted: usize, listing: *const Listing, session: *cons
 const Repo = struct {
     ctx: *sandbox.Context,
     root: std.Io.Dir,
-    /// The staged chunk's name in the state folder: one per push, so two pushes never share it.
     chunk: []const u8 = chunk_name,
 };
 
@@ -255,7 +227,6 @@ const Listing = struct {
     nodes: NodeMap,
     missing: []const []const u8,
     complete: bool,
-    /// The ignore sources outside the tree, read as data (V5).
     excludes: indexer.IgnoreFiles,
 };
 
@@ -263,7 +234,6 @@ const Candidate = struct {
     rel: []const u8,
     node: Node,
     sha256: []const u8,
-    /// The link target of a symbolic link; empty for a file.
     target: []const u8,
 };
 
@@ -272,8 +242,6 @@ const Digest = struct {
     target: []const u8,
 };
 
-/// The listing: the indexer's files (git's ignore rules read as data), then the `include`
-/// paths. A short listing is marked incomplete, and an incomplete one deletes nothing.
 fn listTree(repo: Repo, options: Options) sandbox.Error!Listing {
     const ctx = repo.ctx;
     var scanned = indexer.scan(ctx.alloc, ctx.repo_root, .{}, ctx.cancel) catch |err| return switch (err) {
@@ -305,7 +273,6 @@ fn listTree(repo: Repo, options: Options) sandbox.Error!Listing {
     return listing;
 }
 
-/// A file the indexer listed. It was read as a folder entry, so it is re-read without following links.
 fn addPath(repo: Repo, nodes: *NodeMap, rel: []const u8) sandbox.Error!void {
     if (!safeRelative(rel)) return sandbox.refuse(repo.ctx, "scan", 0, "a listed path is not a safe relative path");
     const stat = statNoFollow(repo.root, rel) catch |err| switch (err) {
@@ -329,8 +296,6 @@ fn addNode(repo: Repo, nodes: *NodeMap, rel: []const u8, stat: std.Io.File.Stat)
     });
 }
 
-/// One `include` path (V5). A missing or unsafe path is reported (N17). A folder is walked
-/// without following links, skipping nested `.git` folders, within the entry and time limits.
 fn addInclude(repo: Repo, nodes: *NodeMap, missing: *std.ArrayList([]const u8), walk: *Walk, path: []const u8) sandbox.Error!void {
     const ctx = repo.ctx;
     if (!safeRelative(path)) return markMissing(ctx, missing, path);
@@ -381,7 +346,6 @@ fn walkDir(repo: Repo, nodes: *NodeMap, dir: std.Io.Dir, prefix: []const u8, wal
     }
 }
 
-/// The entry and time limits of the `include` walks, shared by every path in one push.
 const Walk = struct {
     started_ms: i64,
     budget_ms: i64,
@@ -396,8 +360,6 @@ const Walk = struct {
     }
 };
 
-/// The listing against `manifest.json` (V5). A file goes in when its size or mtime differs,
-/// and then only when its SHA-256 differs too.
 fn planChanges(repo: Repo, manifest: *const sandbox.Manifest, listing: *const Listing, candidates: *std.ArrayList(Candidate)) sandbox.Error!void {
     var entries = listing.nodes.iterator();
     while (entries.next()) |entry| {
@@ -462,7 +424,6 @@ fn addsFiles(manifest: *const sandbox.Manifest, candidates: []const Candidate) b
     return false;
 }
 
-/// The manifest as it will be once this push succeeds.
 fn nextFiles(alloc: Allocator, manifest: *const sandbox.Manifest, candidates: []const Candidate, deletions: []const []const u8) Allocator.Error!sandbox.FileMap {
     var next: sandbox.FileMap = .empty;
     var entries = manifest.files.iterator();
@@ -478,29 +439,19 @@ fn nextFiles(alloc: Allocator, manifest: *const sandbox.Manifest, candidates: []
     return next;
 }
 
-/// What the last body of a push carries besides files (V5). The lists are NUL-terminated.
 const Metadata = struct {
     delete_name: []const u8,
     deletions: []const u8,
-    /// The manifest's paths after the push, when that list changed; otherwise null.
     pushed: ?[]const u8,
-    /// The new marker, when files were sent.
     generation: ?[]const u8,
-    /// The ignore rules for `R/.git/info/exclude`, when they changed; otherwise null.
     excludes: ?[]const u8,
-    /// The bring-back roots for `.git/fx-bring-back`, when they changed; otherwise null (V9).
     bring_back_roots: ?[]const u8 = null,
-    /// The pending names for `.git/fx-pending-back`, when they changed; otherwise null (V9).
     pending_back: ?[]const u8 = null,
-    /// The paths this push sent, written as `sent_name` when a pending range exists (V9).
     sent: ?[]const u8 = null,
     sent_name: []const u8 = "",
     now_s: u64,
 };
 
-/// The pending names the sandbox should hold (V9), NUL-terminated, and the hash to keep once they
-/// are written. `write` is set when they differ from the stored hash, or when the session was set up
-/// again, so a list left in the sandbox by an earlier generation is never used.
 const PendingNames = struct {
     write: ?[]const u8,
     hex: ?[]const u8,
@@ -514,15 +465,11 @@ fn pendingFor(alloc: Allocator, manifest: *const sandbox.Manifest, forced: bool)
     return .{ .write = bytes, .hex = hex };
 }
 
-/// Whether the sandbox may hold pending runs (V9). A pending folder that cannot be read counts as
-/// present: the sent list is then written, which costs bytes and never drops a file wrongly.
 fn mayHavePending(ctx: *sandbox.Context) bool {
     const found = sandbox.readPending(ctx.alloc, ctx) catch return true;
     return found.len > 0;
 }
 
-/// The paths this push sent, NUL-terminated, for `.git/fx-sent-{run_id}` (V9). The script drops them
-/// from the pending range, because the sandbox now holds the Mac's version of each of them.
 fn sentNames(alloc: Allocator, candidates: []const Candidate) Allocator.Error![]const u8 {
     const rels = try alloc.alloc([]const u8, candidates.len);
     for (candidates, rels) |candidate, *rel| rel.* = candidate.rel;
@@ -541,8 +488,6 @@ fn metadataFor(ctx: *sandbox.Context, run_id: []const u8, deletions: []const []c
     };
 }
 
-/// The bring-back roots the sandbox should hold (V9), as NUL-terminated paths, and the hash to
-/// keep once they are written. `write` is set only when they differ from the stored hash.
 const Roots = struct {
     write: ?[]const u8,
     hex: ?[]const u8,
@@ -556,9 +501,6 @@ fn rootsFor(alloc: Allocator, manifest: *const sandbox.Manifest, roots: []const 
     return .{ .write = bytes, .hex = hex };
 }
 
-/// The size and mtime of each file under the bring-back roots, read at run start (V9). The walk is
-/// the `include` walk, with its entry and time limits, so a large root is cut short, not read whole.
-/// A cut walk leaves files out of the baseline, and a file out of it counts as changed.
 pub fn bringBackBaseline(ctx: *sandbox.Context, roots: []const []const u8) sandbox.Error![]const sandbox.BringBackFile {
     if (roots.len == 0) return &.{};
     const io = io_mod.getIo();
@@ -577,9 +519,6 @@ pub fn bringBackBaseline(ctx: *sandbox.Context, roots: []const []const u8) sandb
     return files.toOwnedSlice(ctx.alloc);
 }
 
-/// The ignore rules the sandbox should hold (V5), and the hash to keep once they are written.
-/// `write` is set only when they differ from the hash the manifest holds. When a source
-/// could not be read, nothing is written and the stored hash stays.
 const Excludes = struct {
     write: ?[]const u8,
     hex: ?[]const u8,
@@ -594,8 +533,6 @@ fn excludesFor(alloc: Allocator, manifest: *const sandbox.Manifest, listing: *co
     return .{ .write = bytes, .hex = hex };
 }
 
-/// The excludes file, then the repository's `info/exclude`, each ended by a newline, so git's
-/// later source wins as it does on the Mac.
 fn combinedExcludes(alloc: Allocator, ignores: indexer.IgnoreFiles) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     for ([_]?[]const u8{ ignores.excludes_file, ignores.info_exclude }) |part| {
@@ -631,8 +568,6 @@ fn nulTerminatedKeys(alloc: Allocator, files: *const sandbox.FileMap) Allocator.
     return out.written();
 }
 
-/// Sends one tar.gz body (V5). It is built into a temporary file in the state folder, so its
-/// length is known and memory stays bounded. The answer is ok, R missing, or a 404 or 410.
 fn sendChunk(repo: Repo, session: *sandbox.Session, batch: []const Candidate, metadata: ?Metadata) sandbox.Error!attempt.Outcome {
     const ctx = repo.ctx;
     const io = io_mod.getIo();
@@ -656,7 +591,6 @@ fn sendChunk(repo: Repo, session: *sandbox.Session, batch: []const Candidate, me
     }
 }
 
-/// The staged chunk is a private file in S, created only under the V2 lock, so `exclusive` holds.
 fn openChunk(ctx: *sandbox.Context, name: []const u8) anyerror!std.Io.File {
     return ctx.state_dir.dir.createFile(io_mod.getIo(), name, .{
         .read = true,
@@ -665,9 +599,7 @@ fn openChunk(ctx: *sandbox.Context, name: []const u8) anyerror!std.Io.File {
     });
 }
 
-/// The temporary chunk is always removed. A missing one is the normal case, so the error is ignored.
 fn removeChunk(ctx: *sandbox.Context, name: []const u8) void {
-    // A chunk that stays is removed by the next push before any request (V5), so the error is not kept.
     ctx.state_dir.dir.deleteFile(io_mod.getIo(), name) catch {};
 }
 
@@ -711,15 +643,12 @@ fn writeMetadata(tar: *std.tar.Writer, metadata: Metadata) anyerror!void {
     if (metadata.sent) |sent| try tar.writeFileBytes(metadata.sent_name, sent, options);
 }
 
-/// A path under the repository root, opened or stat-ed without following any link on the way.
 const Parent = struct {
     dir: std.Io.Dir,
     owned: bool,
     base: []const u8,
 };
 
-/// Opens the folder that holds `rel`, one component at a time. A symbolic link on the way is
-/// `error.Unsafe`, and a missing folder is `error.FileNotFound`.
 fn openParent(root: std.Io.Dir, rel: []const u8) anyerror!Parent {
     const io = io_mod.getIo();
     const slash = std.mem.findScalarLast(u8, rel, '/') orelse return .{ .dir = root, .owned = false, .base = rel };
@@ -770,13 +699,11 @@ fn readLinkNoFollow(alloc: Allocator, root: std.Io.Dir, rel: []const u8) anyerro
     return alloc.dupe(u8, buffer[0..length]);
 }
 
-/// A failure while reading a path, named for the user. A path that crosses a link is said so.
 fn pathFailure(ctx: *sandbox.Context, step: []const u8, err: anyerror) sandbox.Error {
     if (err == error.Unsafe) return sandbox.refuse(ctx, step, 0, "a path crosses a symbolic link");
     return sandbox.refuseError(ctx, step, err);
 }
 
-/// A path that stays inside the root: relative, no empty, `.` or `..` part, no NUL byte.
 fn safeRelative(path: []const u8) bool {
     if (path.len == 0 or path[0] == '/') return false;
     if (std.mem.findScalar(u8, path, 0) != null) return false;
@@ -805,7 +732,6 @@ pub fn mtimeNs(stat: std.Io.File.Stat) i64 {
     return std.math.cast(i64, stat.mtime.nanoseconds) orelse 0;
 }
 
-/// The whole seconds of a time in nanoseconds, never negative (tar stores seconds).
 fn secondsOf(ns: i64) u64 {
     return @intCast(@divFloor(@max(ns, 0), std.time.ns_per_s));
 }
@@ -861,7 +787,6 @@ fn seedSandbox(state_dir: *io_mod.VerifiedDir) !void {
     try io_mod.durableReplaceVerified(testing.allocator, state_dir, "sandbox.json", seed_sandbox);
 }
 
-/// A manifest with the given generation and (path, content) files, each recorded as the content was.
 fn seedManifest(arena: Allocator, state_dir: *io_mod.VerifiedDir, generation: []const u8, files: []const [2][]const u8) !void {
     var map: sandbox.FileMap = .empty;
     for (files) |pair| {
@@ -890,8 +815,6 @@ fn writeRepoFile(tmp: *testing.TmpDir, name: []const u8, data: []const u8) !void
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = name, .data = data });
 }
 
-/// A complete git folder for the repository (its HEAD, objects and refs), so the indexer
-/// finds this repository and not an outer one. `exclude` is `info/exclude`.
 fn makeGitDir(tmp: *testing.TmpDir, exclude: []const u8) !void {
     const io = io_mod.getIo();
     try tmp.dir.createDirPath(io, "repo/.git/info");
@@ -901,7 +824,6 @@ fn makeGitDir(tmp: *testing.TmpDir, exclude: []const u8) !void {
     try writeRepoFile(tmp, "repo/.git/info/exclude", exclude);
 }
 
-/// One entry of a tar.gz body the test server kept.
 const Entry = struct {
     name: []const u8,
     kind: std.tar.FileKind,
@@ -1254,8 +1176,6 @@ fn decompressed(arena: Allocator, gz: []const u8) ![]u8 {
     return out.written();
 }
 
-/// Walks the raw tar headers. It fails on any PAX extended header (typeflag `x` or `g`), and
-/// returns how many GNU long-name or long-link headers (`L` or `K`) it found (V5).
 fn countGnuHeaders(raw: []const u8) !usize {
     var offset: usize = 0;
     var count: usize = 0;
@@ -1655,10 +1575,7 @@ test "a cancel during the push ends it as Cancelled, and the upload does not han
     try expectNoChunk(&state_dir);
 }
 
-/// Cancels once the test server has counted the stalled upload's request, so the cancel lands
-/// while the push waits on the upload.
 fn cancelWhenServed(server: *test_server.Server, cancel: *std.atomic.Value(bool)) void {
-    // A missing request still cancels: the push then ends, and the test fails on its own expectation.
     server.waitServed(1) catch {};
     cancel.store(true, .seq_cst);
 }

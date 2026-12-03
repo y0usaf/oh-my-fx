@@ -1,15 +1,4 @@
 #!/usr/bin/env bash
-# List the user-facing controls a change adds or removes: env vars, flags,
-# top-level commands, slash commands, and settings keys.
-#
-# Usage:
-#   surface_diff.sh                     changes since the merge base with origin/main, including uncommitted work
-#   surface_diff.sh --base <rev>        changes since the merge base with <rev>
-#   surface_diff.sh --diff-file <path>  read a unified diff from a file
-#
-# Output lines look like "+ flag --fast-diff  src/builtins/commands.zig".
-# A "+" means added, a "-" means removed. Matches come from string literals, so
-# test fixtures and sentinels can appear; check each line against the rules.
 set -euo pipefail
 
 base="origin/main"

@@ -75,8 +75,6 @@ fn loadRecent(
     return error.PromptHistoryResponseTooLarge;
 }
 
-/// The prompts in the host's JSON list, each read only from a JSON string
-/// (`json_decode.Text`). Caller owns the entries and their text.
 fn loadedEntries(alloc: Allocator, bytes: []const u8) ![]prompt_history_provider.LoadedEntry {
     const parsed = try json_decode.parseFromSlice([]const json_decode.Text, alloc, bytes, .{});
     defer parsed.deinit();
@@ -131,8 +129,6 @@ test "a host's prompt history reads each prompt only from a JSON string" {
     }
     try std.testing.expectEqual(@as(usize, 2), entries.len);
     try std.testing.expectEqualStrings("caf\u{e9}", entries[1].text);
-    // An array of numbers is no prompt, even when its bytes are UTF-8, such
-    // as a terminal's escape sequence.
     for ([_][]const u8{ "[[255]]", "[[27,91,50,74]]", "[\"ok\",[72,105]]" }) |raw| {
         try std.testing.expectError(error.UnexpectedToken, loadedEntries(alloc, raw));
     }

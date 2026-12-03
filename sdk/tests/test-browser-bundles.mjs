@@ -1,11 +1,4 @@
 #!/usr/bin/env node
-// Builds an agent-only app and a terminal app against an installed libfx with
-// esbuild and Vite, and checks that each bundle carries only what its app
-// uses: the agent's WebAssembly host and fx-core.wasm, or the terminal's and
-// fx-term.wasm, and never the Node.js native loader. Run
-// `npm ci --prefix sdk/tests/tools` first.
-//
-//   node sdk/tests/test-browser-bundles.mjs <libfx.tgz>
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -21,7 +14,6 @@ const apps = {
   agent: 'import { createFxAgent } from "libfx/browser";\nglobalThis.fxAgent = createFxAgent();\n',
   terminal: 'import { createFxTerminal, xtermAdapter } from "libfx/browser";\nglobalThis.startFx = (term) => createFxTerminal({ terminal: xtermAdapter(term) });\n',
 };
-// libfx's modules for Node.js, which a browser bundle must never carry.
 const nodeOnly = ["node.js", "node.cjs", "node-wasm.js", "bundled-asset.js", "skills-node.js"];
 const expected = {
   agent: { has: ["browser-agent.js", "engine.js", "wasm-runtime.js", "wasm-module.js", "durable.js"], lacks: ["browser-terminal.js", "wasm-terminal.js", "fx-sdk.js"], wasm: "fx-core", other: "fx-term" },
@@ -42,8 +34,6 @@ async function emitted(dir) {
   return { wasm: files.filter((name) => name.endsWith(".wasm")).map((name) => name.split("/").pop()).sort(), js };
 }
 
-// The bundle reaches no Node.js code: no platform package, and no Node.js
-// built-in.
 function assertBrowserOnly(name, js) {
   assert.doesNotMatch(js, /@libfx\/libfx-/, `${name} names a native addon package`);
   assert.doesNotMatch(js, /["'`]node:[a-z_/]+["'`]/, `${name} imports a Node.js built-in`);
@@ -56,8 +46,6 @@ try {
   for (const [name, source] of Object.entries(apps)) {
     const want = expected[name];
 
-    // esbuild leaves `new URL` assets alone, so its metafile shows which of
-    // libfx's modules each bundle carries.
     const esbuildApp = resolve(temp, `esbuild-${name}`);
     await mkdir(esbuildApp);
     await writeFile(resolve(esbuildApp, "main.js"), source);
@@ -71,9 +59,6 @@ try {
     for (const file of [...want.lacks, ...nodeOnly]) assert.ok(!carried.includes(file), `esbuild ${name} bundle carries ${file}`);
     assertBrowserOnly(`esbuild ${name}`, (await emitted(resolve(esbuildApp, "dist"))).js);
 
-    // Vite copies the .wasm of every module it compiles. Its default build
-    // copies both, though the app's code names only its own. With Rolldown's
-    // lazy barrel optimization it compiles only the modules the app reaches.
     for (const lazyBarrel of [false, true]) {
       const viteApp = resolve(temp, `vite-${name}${lazyBarrel ? "-lazy" : ""}`);
       await mkdir(viteApp);

@@ -382,8 +382,6 @@ fn initialFooterReservation(
     };
 }
 
-/// The footer's last row on screen. A short terminal can plan the hint row
-/// below the screen when a prompt keeps its minimum rows.
 fn lastFooterRowOnScreen(rows: FooterRows, terminal_rows: u16) u16 {
     return @min(rows.hint, terminal_rows);
 }
@@ -1066,9 +1064,6 @@ pub fn composeFooterFrame(
     if (input.input_visible) {
         frame.cursor = .{ .row = cursor_row, .col = cursor_col };
     } else {
-        // Phone terminal apps scroll the view only far enough to keep the
-        // cursor above the on-screen keyboard, so a hidden cursor waits on the
-        // footer's last row to keep the whole prompt in view.
         frame.cursor = .{ .row = lastFooterRowOnScreen(rows, shell.layout.rows), .col = 1 };
         frame.cursor_visible = false;
     }
@@ -1088,18 +1083,12 @@ fn composeTranscriptViewerFooterFrame(
         .full => if (shell.transcript_archive_failed)
             "couldn't load older history · pgup to retry · esc close"
         else if (shell.transcript_archive_damaged)
-            // fx doctor names the session and the command that copies its
-            // good turns; the scroll hint goes, as for a failed read, so it
-            // fits 80 columns.
             "part of older history couldn't be read · fx doctor · esc close"
         else
             "esc close · pgup/pgdn scroll",
         .inline_mode => unreachable,
     };
 
-    // The footer is the keys alone, on the bottom row, under the
-    // transcript's own indent, gray, with no bar: the bar belongs to the
-    // composer and to prompts. An armed Ctrl+C says so in their place.
     const keys = if (input.ctx.ctrl_c_pending) "press ctrl+c again to exit" else navigation;
     var keys_row: std.ArrayList(u8) = .empty;
     if (width > 2) {
@@ -1378,7 +1367,6 @@ test "transcript viewer footer is its keys alone on one row" {
     var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
     defer frame.deinit(alloc);
 
-    // The keys take the status row's place; the mode and model stay off it.
     try std.testing.expectEqual(@as(usize, 1), frame.rows.items.len);
     try expectFrameRowTextTrimmed(
         &frame,
@@ -1388,7 +1376,6 @@ test "transcript viewer footer is its keys alone on one row" {
     );
     try std.testing.expect(!frame.cursor_visible);
 
-    // An armed Ctrl+C says so on that row instead.
     planner_input.ctx.ctrl_c_pending = true;
     const armed_plan = planFooterPaint(&shell, planner_input);
     var armed_frame = try composeFooterFrame(alloc, &shell, planner_input, armed_plan.paint);
@@ -1437,7 +1424,6 @@ test "transcript viewer footer says when older history could not load or is dama
     };
     for ([_]struct { failed: bool, damaged: bool, text: []const u8 }{
         .{ .failed = true, .damaged = false, .text = "  couldn't load older history · pgup to retry · esc close" },
-        // A failed read says to retry even when an earlier read hit damage.
         .{ .failed = true, .damaged = true, .text = "  couldn't load older history · pgup to retry · esc close" },
         .{ .failed = false, .damaged = true, .text = "  part of older history couldn't be read · fx doctor · esc close" },
         .{ .failed = false, .damaged = false, .text = "  esc close · pgup/pgdn scroll" },

@@ -1,15 +1,3 @@
-/**
- * Live check that each provider takes and answers the resend of a reply its
- * output limit cut off.
- *
- * A proxy in front of AI Gateway answers the turn's first model request itself
- * with a reply that spent its whole limit on reasoning before a tool call it
- * cut off, the way a model stuck in its reasoning stops. Every other request
- * goes to the real model, so the resend fx sends next, without the cut-off call
- * and at low effort, has to be accepted and answered by the provider. Run one
- * model with `EVAL_MODEL=<id> bun test length-resend.test.ts`, or every model
- * in `EVAL_MODELS` with `bun run eval:matrix`. It makes billed calls.
- */
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -49,7 +37,6 @@ interface AgentRequest {
   status: number;
 }
 
-/** Cuts off the first agent request and forwards everything else upstream. */
 function startCuttingProxy(upstream = DEFAULT_UPSTREAM) {
   const agentRequests: AgentRequest[] = [];
   const upstreamAbort = new AbortController();
@@ -121,7 +108,6 @@ describe("length-resend cutting proxy", () => {
     const proxy = startCuttingProxy(`http://127.0.0.1:${upstream.port}`);
     let clientDone: Promise<unknown> | undefined;
     try {
-      // First agent call is answered directly by the cutting proxy; the second forwards upstream.
       const first = await fetch(`${proxy.url}/v4/ai/language-model`, {
         method: "POST",
         body: JSON.stringify({ prompt: [], tools: [] }),
@@ -184,7 +170,6 @@ describe.skipIf(!HAS_API_KEY)(`eval: length-cut resend (${EVAL_MODEL})`, () => {
       expect(JSON.parse(result.stdout).final_output).toContain(ANSWER);
       expect(existsSync(join(workspace, SENTINEL))).toBe(false);
 
-      // The cut-off reply, then the resend the provider took and answered.
       expect(proxy.agentRequests.length).toBeGreaterThanOrEqual(2);
       const [first, resend] = proxy.agentRequests;
       expect(first!.body.reasoning).toBeUndefined();

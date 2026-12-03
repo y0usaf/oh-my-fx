@@ -43,9 +43,7 @@ pub const Action = union(enum) {
 pub const QuestionInputEvent = union(enum) {
     none,
     redraw,
-    /// Answer stored, but at least one batch entry remains unanswered.
     decision: u8,
-    /// Every batch entry has `answer != null`.
     all_decided,
     cancelled,
     limit_exceeded,
@@ -53,9 +51,6 @@ pub const QuestionInputEvent = union(enum) {
 
 pub const FreeformInsertResult = edit_contract.InsertResult;
 
-/// Always-on synthetic option appended to every entry by the prompt so the
-/// user has a freeform escape hatch when none of the model's options fit.
-/// The model never sees or chooses this slot.
 pub const freeform_option_label = "Other";
 
 pub const OwnedQuestionOption = struct {
@@ -66,17 +61,12 @@ pub const OwnedQuestionOption = struct {
 
 pub const OwnedQuestionEntry = struct {
     question: []const u8,
-    /// The question and descriptions are Markdown; see
-    /// `types.QuestionBatchEntry.markdown`.
     markdown: bool = false,
     submission: @FieldType(types.QuestionBatchEntry, "submission") = .none,
     submission_buffer: ?[]u8 = null,
     options: std.ArrayList(OwnedQuestionOption) = .empty,
     choice_index: u8 = 0,
     confirmed_choice_index: ?u8 = null,
-    /// Either borrowed from an option label or a slice into
-    /// `confirmed_freeform_buffer.items`, or encoded in `submission_buffer`.
-    /// Non-null once confirmed.
     answer: ?[]const u8 = null,
     freeform_buffer: std.ArrayList(u8) = .empty,
     confirmed_freeform_buffer: std.ArrayList(u8) = .empty,
@@ -123,8 +113,6 @@ pub const QuestionPrompt = struct {
     active: bool = false,
     entries: std.ArrayList(OwnedQuestionEntry) = .empty,
     current_index: u8 = 0,
-    /// The subagent that asked, while main's screen shows its question;
-    /// empty for the agent's own. Borrowed from the subagent.
     asker: []const u8 = "",
 
     pub fn deinit(self: *QuestionPrompt, alloc: Allocator) void {
@@ -136,8 +124,6 @@ pub const QuestionPrompt = struct {
         return self.active;
     }
 
-    /// Returns a borrowed immutable view of the active prompt. Every slice in
-    /// the projection remains valid only until the next prompt mutation.
     pub fn projection(self: *const QuestionPrompt) ?Projection {
         if (!self.active) return null;
         const current_index: usize = self.current_index;
@@ -199,8 +185,6 @@ pub const QuestionPrompt = struct {
         self.entries.clearRetainingCapacity();
     }
 
-    /// Rebuild the prompt from a batch of entries. No-op when the
-    /// incoming payload is byte-for-byte identical to the current one.
     pub fn syncFrom(
         self: *QuestionPrompt,
         alloc: Allocator,
@@ -209,7 +193,6 @@ pub const QuestionPrompt = struct {
         return self.syncFromOptions(alloc, entries, true);
     }
 
-    /// Rebuild the prompt without the synthetic freeform slot.
     pub fn syncChoicesFrom(
         self: *QuestionPrompt,
         alloc: Allocator,
@@ -308,7 +291,6 @@ pub const QuestionPrompt = struct {
         return true;
     }
 
-    /// Label the user currently has highlighted in the active entry.
     pub fn selectedLabel(self: QuestionPrompt) ?[]const u8 {
         if (!self.active or self.entries.items.len == 0) return null;
         if (self.current_index >= self.entries.items.len) return null;
@@ -437,8 +419,6 @@ pub const QuestionPrompt = struct {
         return self.entries.items[self.current_index].freeform_buffer.items.len;
     }
 
-    /// Empties the selected freeform slot in place; the field stays selected
-    /// so the user can continue editing or cancel the batch.
     pub fn clearFreeformDraft(self: *QuestionPrompt, reason: []const u8) void {
         if (!self.isFreeformSelected()) return;
         var entry = &self.entries.items[self.current_index];
@@ -501,7 +481,6 @@ pub const QuestionPrompt = struct {
         choice_index: u8,
     };
 
-    /// The returned buffer is borrowed until the next prompt mutation.
     pub fn freeformCursorView(self: *const QuestionPrompt) ?FreeformCursorView {
         if (!self.isFreeformSelected()) return null;
         const entry = self.entries.items[self.current_index];
@@ -587,7 +566,6 @@ pub const QuestionPrompt = struct {
         _ = edit_contract.deleteRange(&entry.freeform_buffer, &entry.freeform_cursor, entry.freeform_cursor, end);
     }
 
-    /// Inserts a bracketed-paste payload at the active freeform cursor.
     pub fn insertFreeformSlice(self: *QuestionPrompt, alloc: Allocator, bytes: []const u8, max_len: usize) !FreeformInsertResult {
         if (!self.isFreeformSelected()) return .inactive;
         if (bytes.len == 0) return .inserted;
@@ -620,9 +598,6 @@ pub const QuestionPrompt = struct {
         entry.freeform_cursor = start;
     }
 
-    /// Step back to the previous entry without touching its stored
-    /// answer, so the user can revisit and submit it again.
-    /// Returns `.none` when already on the first entry.
     pub fn retreatToPrevious(self: *QuestionPrompt) QuestionInputEvent {
         if (!self.active or self.current_index == 0) return .none;
         self.entries.items[self.current_index].freeform_preferred_column = null;
@@ -631,10 +606,6 @@ pub const QuestionPrompt = struct {
         return .redraw;
     }
 
-    /// Store the selected label (or freeform buffer contents) into
-    /// `entries[current_index].answer`. Returns `.all_decided` once every
-    /// entry has an answer; otherwise advances to the next unanswered entry
-    /// and returns `.decision(answered_index)`.
     fn advanceOnDecision(self: *QuestionPrompt, alloc: Allocator) !QuestionInputEvent {
         if (self.entries.items.len == 0) return .none;
         const answered_index = self.current_index;
@@ -644,7 +615,6 @@ pub const QuestionPrompt = struct {
         if (entry.options.items.len == 0) return .none;
         const idx: usize = @min(entry.choice_index, entry.options.items.len - 1);
         const opt = entry.options.items[idx];
-        // Value-only prompts can accept blank strings; custom multiple-choice answers cannot.
         if (opt.is_freeform_slot and entry.submission == .none and entry.options.items.len > 1 and
             std.mem.trimStart(u8, entry.freeform_buffer.items, &std.ascii.whitespace).len == 0)
         {
@@ -1158,14 +1128,12 @@ test "question prompt submit advances through a multi-entry batch" {
     };
     try prompt.syncFrom(std.testing.allocator, &entries);
 
-    // Submitting entry 0 (selection A1) commits the borrowed label and advances.
     switch (try prompt.apply(std.testing.allocator, .submit)) {
         .decision => |idx| try std.testing.expectEqual(@as(u8, 0), idx),
         else => return error.TestExpectedDecision,
     }
     try std.testing.expectEqual(@as(u8, 1), prompt.current_index);
 
-    // Submitting B2 as the last entry completes the batch.
     prompt.moveChoice(1);
     try std.testing.expectEqualStrings("B2", prompt.selectedLabel().?);
     try std.testing.expectEqual(QuestionInputEvent.all_decided, try prompt.apply(std.testing.allocator, .submit));
@@ -1210,7 +1178,6 @@ test "question prompt carries the markdown mark and replaces a prompt that diffe
     try std.testing.expect(prompt.projection().?.current_entry.?.question_markdown);
     try std.testing.expectEqual(@as(u8, 0), currentChoiceIndex(&prompt));
 
-    // The same payload again leaves the prompt as it is.
     prompt.moveChoice(1);
     try prompt.syncFrom(std.testing.allocator, &markdown);
     try std.testing.expectEqual(@as(u8, 1), currentChoiceIndex(&prompt));
@@ -1420,7 +1387,7 @@ test "moveChoice off freeform preserves buffer for re-entry" {
     try std.testing.expectEqual(@as(u8, 2), currentChoiceIndex(&prompt));
     try std.testing.expectEqualStrings("hi", prompt.entries.items[0].freeform_buffer.items);
 
-    prompt.moveChoice(1); // back to freeform
+    prompt.moveChoice(1);
     try std.testing.expectEqual(@as(u8, 3), currentChoiceIndex(&prompt));
     try std.testing.expect(prompt.isFreeformSelected());
     try std.testing.expectEqualStrings("hi", prompt.entries.items[0].freeform_buffer.items);
@@ -1537,7 +1504,7 @@ test "freeformCursorLeft and Right move cursor inside buffer" {
     prompt.freeformCursorRight();
     prompt.freeformCursorRight();
     prompt.freeformCursorRight();
-    prompt.freeformCursorRight(); // clamps at end
+    prompt.freeformCursorRight();
     try std.testing.expectEqual(@as(usize, 5), prompt.entries.items[0].freeform_cursor);
 }
 
@@ -1790,7 +1757,6 @@ test "compact submission keeps input distinct from actions and choice prompts cl
     try prompt.syncFrom(alloc, &.{entry});
     try std.testing.expect(prompt.isFreeformSelected());
     for ("Decline") |byte| _ = try prompt.apply(alloc, .{ .insert_ascii = byte });
-    // Refresh must preserve the draft and its submission contract.
     try prompt.syncFrom(alloc, &.{entry});
     try std.testing.expectEqual(.all_decided, try prompt.apply(alloc, .submit));
     try std.testing.expectEqualStrings("{\"value\":\"Decline\"}", prompt.entries.items[0].answer.?);
@@ -1825,12 +1791,8 @@ test "compact submission allocation failure preserves the unanswered input" {
 test "question prompt keeps a full ask batch consistent under seeded random input" {
     const question_answer = @import("question_answer.zig");
     const batch_len = question_answer.max_questions;
-    // Pages are indexed with this type, and the prompt parks at the batch
-    // length once every page is answered.
     comptime std.debug.assert(batch_len <= std.math.maxInt(@FieldType(QuestionPrompt, "current_index")));
     const option_count = 6;
-    // The synthetic freeform slot follows the model's options; two more
-    // ordinals exercise out-of-range selection.
     const ordinal_count = option_count + 3;
 
     const alloc = std.testing.allocator;
@@ -1855,12 +1817,9 @@ test "question prompt keeps a full ask batch consistent under seeded random inpu
             return count;
         }
 
-        /// Checks one event against the prompt and returns true once the
-        /// batch is fully decided.
         fn check(prompt: *const QuestionPrompt, event: QuestionInputEvent, answered: *usize) !bool {
             const len = prompt.entries.items.len;
             const now = answeredCount(prompt);
-            // Navigation and re-answering never drop an earlier answer.
             try std.testing.expect(now >= answered.*);
             answered.* = now;
             switch (event) {
@@ -1907,9 +1866,6 @@ test "question prompt keeps a full ask batch consistent under seeded random inpu
             };
             decided = try Walk.check(&prompt, event, &answered);
         }
-        // Pages the walk left unanswered take their first option. The walk
-        // may have parked on an answered page, which costs one extra
-        // selection before each selection answers a new page.
         var remaining = batch_len - answered + 1;
         while (!decided) : (remaining -= 1) {
             try std.testing.expect(remaining > 0);

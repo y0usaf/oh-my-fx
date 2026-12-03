@@ -1,7 +1,3 @@
-//! The ACP side of the libfx journal. A journaled session sends each event
-//! to the host as a `libfx/journal_append` notification, in `seq` order, and
-//! opens from the events the host stored through `libfx/journal_open`.
-//! The events themselves are `core/agent/runtime/journal.zig`'s.
 const std = @import("std");
 const observation = @import("../core/agent/runtime/observation.zig");
 const jsonrpc = @import("jsonrpc.zig");
@@ -21,15 +17,12 @@ const Allocator = std.mem.Allocator;
 
 pub const Event = journal.Event;
 pub const max_load_bytes = journal.max_load_bytes;
-/// What a save of the running turn is for (`Journal.yieldsAt`).
 pub const QuiesceKind = quiesce.Boundary.Kind;
 
-/// A host's id for a turn, kept in place so copying a journal copies it.
 pub const TurnId = struct {
     bytes: [journal.max_turn_id_bytes]u8 = undefined,
     len: u8 = 0,
 
-    /// `id` is at most `journal.max_turn_id_bytes` long.
     pub fn of(id: ?[]const u8) TurnId {
         const value = id orelse return .{};
         std.debug.assert(value.len <= journal.max_turn_id_bytes);
@@ -43,83 +36,32 @@ pub const TurnId = struct {
     }
 };
 
-/// One session's journal. Its owner serializes every call with the
-/// session's write mutex, so events reach the host in `seq` order.
 pub const Journal = struct {
-    /// The connection's writer, which outlives every session on it.
     writer: *jsonrpc.Writer,
     cursor: journal.Cursor = .{},
-    /// Whether the last progress event still stands, as the fold sees it.
     progress_open: bool = false,
-    /// The turn a crash left open, its running calls answered, until the
-    /// host resumes it or starts another turn. Owned by the session's
-    /// allocator.
     pending_resume: ?session_codec.RecoveryCheckpoint = null,
-    /// Which step of the pending resume answers the calls the crash left
-    /// running, when it left any. The host may have the resume run them again.
     pending_resume_answered: ?usize = null,
-    /// Set when a turn starts: its first progress carries the prompt, or the
-    /// resolution of a resumed turn, and must be stored before the model
-    /// sees it. Also set when the next progress places inputs.
     barrier_next_progress: bool = false,
-    /// Inputs taken for the next model request; its progress places them.
-    /// Owned by the session's allocator.
     placed_next: std.ArrayList([]const u8) = .empty,
-    /// Inputs the pending resume accepted and never placed, in order. Owned
-    /// by the session's allocator.
     pending_inputs: []journal.PendingInput = &.{},
-    /// Follow-ups the journal holds that no turn ran, until the host takes
-    /// them. Owned by the session's allocator.
     pending_follow_ups: []journal.PendingInput = &.{},
-    /// Accepted follow-ups no turn has placed yet. A snapshot waits for none.
     follow_ups_waiting: usize = 0,
-    /// Steers the open turn accepted and has not placed. A snapshot where a
-    /// turn yielded waits for none, since it carries no inputs. A withdrawn
-    /// input leaves the count as it is, which only skips such a snapshot.
     steers_waiting: usize = 0,
-    /// The follow-up the running turn runs, until a progress places it.
-    /// Owned by the session's allocator.
     placing_follow_up: ?[]u8 = null,
-    /// The progress whose barrier a cancel interrupted: the turn commits
-    /// from it as interrupted. Owned by the session's allocator.
     cancelled_progress: ?session_codec.RecoveryCheckpoint = null,
-    /// The host's id for the starting turn, until its first progress names
-    /// it; then the open turn's, until it ends; then the last turn's.
     next_turn_id: TurnId = .{},
     open_turn_id: TurnId = .{},
     last_turn_id: TurnId = .{},
-    /// When the running turn stops: the host's time, if it gave one, and
-    /// whether the prompt has sent a model request yet (`src/core/quiesce/`).
     quiesce: quiesce.State = .{},
-    /// The host stores every input before it hands it in, so a progress that
-    /// places one, or a turn's first, need not wait for the host.
     inputs_durable: bool = false,
-    /// The pending resume is a turn that yielded: it continues without being
-    /// told it was interrupted.
     pending_resume_yielded: bool = false,
-    /// The abrupt deaths the journal's events count for the pending resume's
-    /// turn (`journal.Folded.open_crashes`). Zero without a pending resume.
     pending_resume_crashes: u8 = 0,
-    /// The abrupt deaths the open turn's events count, as the fold reads them,
-    /// so a snapshot of the turn keeps them. Zero without an open turn.
     open_crashes: u8 = 0,
-    /// The host keeps an image store: events and snapshots name the images
-    /// in `stored_images` instead of holding their bytes.
     image_store: bool = false,
-    /// The newest images the session keeps when the host keeps a store;
-    /// older ones keep only their names (`dropOutsideWindow`).
     image_window: session_codec.ImageWindow = .{},
-    /// The images the host's store holds: those it said it stored before it
-    /// sent their prompt, and those an open resolved from it. Owned by the
-    /// session's allocator.
     stored_images: session_codec.StoredImages = .{},
-    /// The calls of the pending resume's answering step that no result was
-    /// recorded for: the ones answered as possibly run. Owned by the
-    /// session's allocator.
     pending_resume_ambiguous: []types.ToolCall = &.{},
-    /// The last progress this journal sent in the open turn, so the next can
-    /// carry only what is new. Its hashes are owned by the session's
-    /// allocator; `stale` once its turn ended or a snapshot took the turn in.
     last_progress: ?LastProgress = null,
 
     const LastProgress = struct {
@@ -141,12 +83,10 @@ pub const Journal = struct {
         journal.freePendingInputs(alloc, self.takeFollowUps());
     }
 
-    /// Names the turn that is starting; its first progress records the name.
     pub fn nameNextTurn(self: *Journal, id: ?[]const u8) void {
         self.next_turn_id = TurnId.of(id);
     }
 
-    /// Hands the follow-ups the journal held to the caller, who owns them.
     pub fn takeFollowUps(self: *Journal) []journal.PendingInput {
         const follow_ups = self.pending_follow_ups;
         self.pending_follow_ups = &.{};
@@ -167,15 +107,11 @@ pub const Journal = struct {
         self.dropPendingInputs(alloc);
     }
 
-    /// The calls the crash left running in the pending resume that recorded
-    /// no result, answered as possibly run unless the host has the resume
-    /// run them again. Borrowed from the journal.
     pub fn ambiguousCalls(self: *const Journal) []const types.ToolCall {
         if (self.pending_resume == null) return &.{};
         return self.pending_resume_ambiguous;
     }
 
-    /// Hands the pending resume's inputs to the caller, who owns them.
     pub fn takePendingInputs(self: *Journal) []journal.PendingInput {
         const inputs = self.pending_inputs;
         self.pending_inputs = &.{};
@@ -187,9 +123,6 @@ pub const Journal = struct {
         self.pending_inputs = &.{};
     }
 
-    /// Records inputs taken for the next model request. Its progress places
-    /// them and is a barrier, so the request never carries an input the
-    /// journal could lose.
     pub fn notePlaced(self: *Journal, alloc: Allocator, ids: []const []const u8) Allocator.Error!void {
         if (ids.len == 0) return;
         try self.placed_next.ensureUnusedCapacity(alloc, ids.len);
@@ -197,16 +130,10 @@ pub const Journal = struct {
         if (!self.inputs_durable) self.barrier_next_progress = true;
     }
 
-    /// Starts a turn's time limit: `yield_at_ms` is when it stops, or null.
     pub fn startYieldClock(self: *Journal, yield_at_ms: ?i64) void {
         _ = quiesce.step(&self.quiesce, .{ .start = .{ .stop_at_ms = yield_at_ms } });
     }
 
-    /// Whether the progress just sent at `now_ms`, a save of kind `kind`, is
-    /// where the turn yields: its time limit has passed, or its host asked it
-    /// to stop (`stop_requested`, from `libfx/yield`). Only the save right
-    /// before a model request can be, and the first request of a prompt always
-    /// goes out, so each prompt makes progress however late it starts.
     pub fn yieldsAt(self: *Journal, now_ms: i64, kind: QuiesceKind, stop_requested: bool) bool {
         return quiesce.step(&self.quiesce, .{ .boundary = .{
             .now_ms = now_ms,
@@ -215,9 +142,6 @@ pub const Journal = struct {
         } }) == .yield;
     }
 
-    /// Keeps `checkpoint`, the progress a yield stopped at, as the pending
-    /// resume, so this session can continue it as a later process would.
-    /// `session_alloc` owns the copy.
     pub fn keepYielded(self: *Journal, session_alloc: Allocator, checkpoint: session_codec.RecoveryCheckpoint) Allocator.Error!void {
         const owned = try checkpoint.dupe(session_alloc);
         self.dropPendingResume(session_alloc);
@@ -231,11 +155,6 @@ pub const Journal = struct {
         self.placed_next.clearRetainingCapacity();
     }
 
-    /// Settles inputs taken for a model request that never went out because
-    /// their turn ended first. The model never saw them: the journal dropped
-    /// the steers with their turn, and the follow-up the turn ran is
-    /// withdrawn, since that turn ran and ended. `session_alloc` owns the
-    /// placed ids.
     pub fn endUnplaced(self: *Journal, alloc: Allocator, session_alloc: Allocator, session_id: []const u8) !void {
         if (self.placing_follow_up) |id| {
             try self.append(alloc, session_id, .{ .input_withdrawn = id });
@@ -249,18 +168,12 @@ pub const Journal = struct {
         self.clearPlaced(session_alloc);
     }
 
-    /// Hands the progress a cancelled barrier interrupted to the caller, who
-    /// owns it.
     pub fn takeCancelledProgress(self: *Journal) ?session_codec.RecoveryCheckpoint {
         const checkpoint = self.cancelled_progress;
         self.cancelled_progress = null;
         return checkpoint;
     }
 
-    /// Sends the open turn so far and the model its next request goes to,
-    /// placing the inputs taken since the last progress. After the turn's
-    /// first, a progress carries only what is new since the one before it,
-    /// unless anything earlier changed. `session_alloc` owns the placed ids.
     pub fn appendProgress(
         self: *Journal,
         alloc: Allocator,
@@ -287,8 +200,6 @@ pub const Journal = struct {
             .turn_id = self.next_turn_id.slice(),
             .delta = delta,
         } }, self.barrier_next_progress);
-        // The next progress extends this one. Without a copy of its hashes it
-        // carries everything, which is always correct.
         if (self.last_progress) |*last| last.hashes.deinit(session_alloc);
         self.last_progress = null;
         if (hashes.dupe(session_alloc)) |owned| {
@@ -310,15 +221,10 @@ pub const Journal = struct {
         self.clearPlaced(session_alloc);
     }
 
-    /// Sends `event` as the session's next entry. On failure the cursor
-    /// stays put, so the next event takes the same `seq`.
     pub fn append(self: *Journal, alloc: Allocator, session_id: []const u8, event: Event) !void {
         return self.appendMarked(alloc, session_id, event, false);
     }
 
-    /// `append`, telling the host with `barrier` that fx waits for the event
-    /// to be stored before it goes on, so the host can store the events
-    /// nobody waits for more lazily.
     pub fn appendMarked(self: *Journal, alloc: Allocator, session_id: []const u8, event: Event, barrier: bool) !void {
         var params: std.Io.Writer.Allocating = .init(alloc);
         defer params.deinit();
@@ -334,8 +240,6 @@ pub const Journal = struct {
         try params.writer.writeByte('}');
         try self.writer.writeNotification(alloc, "libfx/journal_append", params.written());
         self.cursor = next;
-        // Matches the fold: intents and compaction leave the open turn
-        // standing.
         switch (event) {
             .turn_progress => self.progress_open = true,
             .turn_committed, .turn_progress_cleared => {
@@ -343,9 +247,7 @@ pub const Journal = struct {
                 self.open_crashes = 0;
                 self.last_turn_id = self.open_turn_id;
                 self.open_turn_id = .{};
-                // A turn's steers end with it.
                 self.steers_waiting = 0;
-                // The next turn's first progress carries all of it.
                 if (self.last_progress) |*last| last.stale = true;
             },
             .input_accepted => |input| switch (input.kind) {
@@ -356,14 +258,10 @@ pub const Journal = struct {
         }
     }
 
-    /// The images events and snapshots name, when the host keeps a store.
     pub fn storedImages(self: *const Journal) ?*const session_codec.StoredImages {
         return if (self.image_store) &self.stored_images else null;
     }
 
-    /// Records a prompt image the host stored before it sent it, under
-    /// `name`, which counts only when it is the image's digest. A name that
-    /// does not match leaves the image inline.
     pub fn noteStoredImage(
         self: *Journal,
         alloc: Allocator,
@@ -379,12 +277,6 @@ pub const Journal = struct {
         try self.stored_images.add(alloc, name);
     }
 
-    /// Keeps the session within its image window when the host keeps a
-    /// store: each image of `history` (owned by `history_alloc`) older than
-    /// the window loses its bytes and keeps its name. A turn's images join the
-    /// window once the turn enters the history; until then they stay outside
-    /// it, as an open keeps the open turn's (`keepNeededImages`), so a session
-    /// opened at any point holds the images the running one held.
     pub fn dropOutsideWindow(
         self: *Journal,
         alloc: Allocator,
@@ -430,16 +322,11 @@ pub const Journal = struct {
         if (dropped > 0) debug_trace.logf("session", "event=libfx_images_dropped count={d} reason=image_window max_images={d} max_bytes={d}", .{ dropped, self.image_window.max_images, self.image_window.max_bytes });
     }
 
-    /// Records that a call of the running batch finished, with what the
-    /// model sees of it. Nothing waits for it to be stored: a crash before
-    /// the next progress answers the call with it instead of with "may have
-    /// partly run".
     pub fn recordToolResult(self: *Journal, alloc: Allocator, session_id: []const u8, result: journal.ToolResult) !void {
         if (!self.progress_open) return;
         try self.append(alloc, session_id, .{ .tool_result = result });
     }
 
-    /// The follow-up a starting turn runs: its first progress places it.
     pub fn placeFollowUp(self: *Journal, alloc: Allocator, id: []const u8) Allocator.Error!void {
         const owned = try alloc.dupe(u8, id);
         errdefer alloc.free(owned);
@@ -448,39 +335,26 @@ pub const Journal = struct {
         self.placing_follow_up = owned;
     }
 
-    /// Whether the session is at a point a snapshot can stand for: no turn
-    /// open or waiting to resume, and no follow-up waiting for its turn.
     pub fn quiet(self: *const Journal) bool {
         return !self.progress_open and self.pending_resume == null and
             self.follow_ups_waiting == 0 and self.cursor.next_seq > 1;
     }
 
-    /// Whether the session is at a turn that yielded and nothing else waits:
-    /// no call a crash left running, no input for the turn, no follow-up. A
-    /// snapshot can stand for it with the open turn in it.
     pub fn yieldedQuiet(self: *const Journal) bool {
         return self.progress_open and self.pending_resume != null and self.pending_resume_yielded and
             self.pending_resume_answered == null and self.pending_inputs.len == 0 and
             self.steers_waiting == 0 and self.follow_ups_waiting == 0;
     }
 
-    /// Records that a snapshot holding the open turn went to the host. A load
-    /// from it starts the turn from the snapshot, without the progress record
-    /// the snapshot folded, so the turn's next progress carries all of it
-    /// instead of extending that record.
     pub fn noteOpenTurnSnapshot(self: *Journal) void {
         if (self.last_progress) |*last| last.stale = true;
     }
 
-    /// Records that the open turn ended without a history entry. A turn
-    /// with no progress on record needs no event.
     pub fn clearProgress(self: *Journal, alloc: Allocator, session_id: []const u8) !void {
         if (!self.progress_open) return;
         try self.append(alloc, session_id, .turn_progress_cleared);
     }
 
-    /// Records that the open turn resumed after `crashes` abrupt deaths. It is
-    /// a barrier: the host stores it before fx reruns or sends anything.
     pub fn noteResumed(self: *Journal, alloc: Allocator, session_id: []const u8, crashes: u8) !void {
         try self.appendMarked(alloc, session_id, .{ .turn_resumed = crashes }, true);
         self.open_crashes = crashes;
@@ -489,15 +363,10 @@ pub const Journal = struct {
 
 pub const Opened = struct {
     turns: usize,
-    /// A crash left a turn open; `resume` continues it.
     resumable: bool,
-    /// The host's ids for the open turn and the last turn that ended.
     open_turn_id: TurnId = .{},
     last_turn_id: TurnId = .{},
-    /// The open turn yielded; the resume continues it without the notice.
     yielded: bool = false,
-    /// What the snapshot recorded about the agent that saved it, owned by the
-    /// `alloc` passed to `open` (`Meta.free`); empty without one.
     checkpoint_meta: checkpoint_codec.Meta = .{},
 };
 
@@ -536,8 +405,6 @@ fn executionOf(turn: *types.HistoryTurn) ?*types.ExecutionMemory {
     };
 }
 
-/// An image the window counts: a prompt's, or one a tool returned, counted
-/// together in the order they entered the session.
 const HeldImage = union(enum) {
     prompt: *types.ImageAttachment,
     tool: *types.ToolImage,
@@ -545,36 +412,23 @@ const HeldImage = union(enum) {
 
 const MissingImages = std.array_hash_map.Auto(session_codec.ImageName, usize);
 
-/// What the image window counts for one image.
 const WindowSize = union(enum) {
-    /// Its bytes: those it holds, or for an image an open has yet to stage,
-    /// the size its record gives (`unstaged`).
     bytes: usize,
-    /// One the session dropped, which keeps every older image out.
     dropped,
-    /// One with neither bytes nor a name, which only a host reference
-    /// describes, and so holds nothing.
     none,
 };
 
-/// What the window counts for `image`, as the session holds it.
 fn windowSize(image: types.ImageAttachment) WindowSize {
     if (image.inline_data) |bytes| return .{ .bytes = bytes.len };
     return if (image.droppedFromSession()) .dropped else .none;
 }
 
-/// What the window counts for a tool image: its decoded bytes, whether the
-/// host stored it or the session holds it inline, as one the store refused
-/// or an older libfx saved. One with only a host reference holds nothing.
 fn toolWindowSize(image: types.ToolImage) WindowSize {
     if (image.droppedFromSession()) return .dropped;
     if (image.data.len == 0) return .none;
     return .{ .bytes = @import("../core/shared/base64_decode.zig").standard.calcSizeForSlice(image.data) catch image.data.len };
 }
 
-/// The name of a tool image's bytes, which one held inline takes when it
-/// leaves the window, so it is saved dropped like a stored one; null for
-/// bytes that are not base64.
 fn inlineToolImageName(alloc: Allocator, data: []const u8) Allocator.Error!?session_codec.ImageName {
     const decoder = @import("../core/shared/base64_decode.zig").standard;
     const size = decoder.calcSizeForSlice(data) catch return null;
@@ -584,26 +438,20 @@ fn inlineToolImageName(alloc: Allocator, data: []const u8) Allocator.Error!?sess
     return session_codec.imageNameOf(bytes);
 }
 
-/// An image an open has yet to stage, with the size its record gives.
 const Unstaged = struct { name: session_codec.ImageName, size: usize };
 
-/// The name and size of `image` when it is one an open has yet to stage: it
-/// reads such an image as one without bytes, which `missing` names.
 fn unstaged(image: types.ImageAttachment, missing: *const MissingImages) ?Unstaged {
     if (!image.droppedFromSession()) return null;
     const name = session_codec.imageName(image.snapshot_sha256.?) orelse return null;
     return .{ .name = name, .size = missing.get(name) orelse return null };
 }
 
-/// `unstaged` for a tool image, which an open reads by name without bytes.
 fn unstagedTool(image: types.ToolImage, missing: *const MissingImages) ?Unstaged {
     if (!image.droppedFromSession()) return null;
     const name = image.name.?;
     return .{ .name = name, .size = missing.get(name) orelse return null };
 }
 
-/// Appends what the window counts for one image to `sizes`, oldest first,
-/// and returns whether it counted.
 fn countSize(alloc: Allocator, sizes: *std.ArrayList(?usize), size: WindowSize) Allocator.Error!bool {
     switch (size) {
         .bytes => |bytes| try sizes.append(alloc, bytes),
@@ -613,11 +461,6 @@ fn countSize(alloc: Allocator, sizes: *std.ArrayList(?usize), size: WindowSize) 
     return true;
 }
 
-/// Leaves in `images.missing` only the names of images the window keeps, so
-/// the host stages none the session would drop. The window counts the
-/// history alone, as it did when the last turn entered it
-/// (`Journal.dropOutsideWindow`); the open turn's images, its prompt's and
-/// its tools', are always needed.
 fn keepNeededImages(
     alloc: Allocator,
     images: *session_codec.ImageResolver,
@@ -652,7 +495,6 @@ fn keepNeededImages(
     if (open_execution) |execution| for (execution.tool_steps) |step| for (step.tool_results) |result| for (result.tool_images) |image| {
         if (unstagedTool(image, &images.missing)) |found| try needed.put(images.alloc, found.name, found.size);
     };
-    // A result the open turn recorded before a crash answers its call again.
     for (open_finished) |finished| for (finished.images) |image| {
         if (unstagedTool(image, &images.missing)) |found| try needed.put(images.alloc, found.name, found.size);
     };
@@ -661,8 +503,6 @@ fn keepNeededImages(
     images.missing = needed;
 }
 
-/// Counts the images of `user_images` an open read, each with its name when
-/// it is one the host has yet to stage.
 fn countOpenedImages(
     alloc: Allocator,
     sizes: *std.ArrayList(?usize),
@@ -677,8 +517,6 @@ fn countOpenedImages(
     }
 }
 
-/// Counts the tool images of `execution` an open read, as `countOpenedImages`
-/// counts a prompt's.
 fn countOpenedToolImages(
     alloc: Allocator,
     sizes: *std.ArrayList(?usize),
@@ -693,17 +531,6 @@ fn countOpenedToolImages(
     };
 }
 
-/// Rebuilds a fresh session from the host's events, after `snapshot` when
-/// the host stored one, and starts its journal after them. A turn a crash
-/// left open becomes the pending resume, with every call it left running
-/// answered as possibly run, for the model to decide about unless the host
-/// has the resume run it again (`rerunCalls`); `session_alloc` owns it.
-/// With `inputs_durable`, the host stores every input before handing it in.
-/// Named images resolve through `images`, which holds what the host staged;
-/// when one is missing the session stays unopened and `error.ImagesMissing`
-/// leaves every missing name in `images.missing`. With `image_store` the
-/// journal names stored images from then on, and the session keeps only the
-/// newest images `window` holds: an older one is neither needed nor kept.
 pub fn open(
     alloc: Allocator,
     session_alloc: Allocator,
@@ -743,7 +570,6 @@ pub fn open(
     if (image_store and images.missing.count() > 0) {
         try keepNeededImages(alloc, images, folded.history, if (folded.open_turn) |turn| turn.user else null, if (folded.open_turn) |turn| turn.execution else null, folded.finished, window);
     }
-    // A history missing an image it keeps is not the one saved: open none.
     if (images.missing.count() > 0) {
         debug_trace.logf("session", "event=libfx_journal_images_missing count={d}", .{images.missing.count()});
         return error.ImagesMissing;
@@ -765,7 +591,6 @@ pub fn open(
         .image_window = window,
     };
     errdefer state.deinit(session_alloc);
-    // An image the open resolved is in the store; one it read inline is not.
     if (image_store) for (images.resolved.keys()) |name| try state.stored_images.add(session_alloc, name);
     try state.dropOutsideWindow(alloc, alloc, runtime.agent.history.items);
     const checkpoint = folded.open_turn orelse {
@@ -795,11 +620,6 @@ pub fn open(
     } };
 }
 
-/// An owned copy of `pending` ready to continue, as `session_codec.resumedCheckpoint`
-/// builds it: unless the turn yielded, the model is told once per turn that the session was
-/// interrupted; then it sees the inputs the turn accepted and never placed,
-/// and the attempt budget starts over, so repeated crashes never turn into a
-/// refusal to resume.
 pub fn resumeCheckpoint(
     alloc: Allocator,
     pending: session_codec.RecoveryCheckpoint,
@@ -814,15 +634,6 @@ pub fn resumeCheckpoint(
     return session_codec.resumedCheckpoint(alloc, pending, stop, texts);
 }
 
-/// Forgets a response whose calls never reached the journal. After a
-/// completed response with calls, the progress saved marks their outcome
-/// uncertain, but only the calls' intent records them, and only a call that
-/// is safe to run twice starts before its intent is stored. With no intent
-/// after it, none of the response's calls with effects ran, so the model is
-/// asked again instead of being made to reconcile calls it cannot see. A
-/// failed response whose calls are all local needs nothing here: fx never
-/// runs them, so its progress marks them unexecuted. `running` is how many
-/// calls the journal recorded and did not answer.
 fn forgetUnrecordedCalls(turn: *session_codec.RecoveryCheckpoint, running: usize) void {
     if (running > 0 or turn.tool_state != .uncertain) return;
     debug_trace.logf("session", "event=libfx_journal_response_dropped reason=calls_never_recorded assistant_bytes={d}", .{turn.assistant_source.len});
@@ -830,7 +641,6 @@ fn forgetUnrecordedCalls(turn: *session_codec.RecoveryCheckpoint, running: usize
     turn.assistant_source = @constCast("");
 }
 
-/// Owned copies of the calls in `calls` that `finished` has no result for.
 fn unfinishedCalls(alloc: Allocator, calls: []const types.ToolCall, finished: []const journal.Finished) Allocator.Error![]types.ToolCall {
     var kept: std.ArrayList(types.ToolCall) = .empty;
     errdefer {
@@ -853,13 +663,6 @@ fn finishedResult(finished: []const journal.Finished, id: []const u8) ?journal.F
     return null;
 }
 
-/// Answers each call the crash left running, as one more step of the open
-/// turn, so the model sees every call it made answered: a call whose result
-/// was recorded as it finished gets that result; any other, a result saying
-/// it may have partly run, so the model decides whether to run it again. The
-/// response that made the calls, with any text the model wrote before them,
-/// is now that step, so the turn continues after its tools. Borrows `calls`,
-/// `finished` and the turn's text; allocates in `scratch`.
 fn answerRunning(scratch: Allocator, turn: *session_codec.RecoveryCheckpoint, calls: []types.ToolCall, finished: []const journal.Finished) Allocator.Error!void {
     if (calls.len == 0) return;
     const results = try scratch.alloc(types.PersistedToolResult, calls.len);
@@ -881,21 +684,9 @@ fn answerRunning(scratch: Allocator, turn: *session_codec.RecoveryCheckpoint, ca
     };
     turn.execution.tool_steps = steps;
     turn.assistant_source = @constCast("");
-    // The answers are a finished step now, so the turn goes on as a plain resend
-    // after its notice, as the CLI's does (`session_codec.resumedCheckpoint`): the
-    // model reads no prompt about a confirmed tool.
     turn.tool_state = .none;
 }
 
-/// Runs again each call of `checkpoint`'s step `step_index`, the step that
-/// answers the calls a crash left running, that `runner.rerun` says the host
-/// asked to run again, under the id the model gave it, and puts what
-/// `runner.run` returns in place of the answer that it may have partly run.
-/// Every other call keeps that answer, for the model to decide about. Stops
-/// at the first call `runner.run` returns null for (the turn is being
-/// cancelled or handed off), so that call and every later one keep it too.
-/// `alloc` owns `checkpoint` and the results put in it. Returns how many
-/// calls ran again.
 pub fn rerunCalls(
     alloc: Allocator,
     checkpoint: *session_codec.RecoveryCheckpoint,
@@ -974,7 +765,6 @@ test "inputs taken for a request that never went out are not placed by the next 
     defer progress.deinit(alloc);
 
     try session.notePlaced(alloc, &.{"steer-1"});
-    // Its turn ended before the next progress; the next turn starts.
     try session.endUnplaced(alloc, alloc, "session");
     try session.appendProgress(alloc, alloc, "session", progress, "fake/model");
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "steer-1") == null);
@@ -995,7 +785,6 @@ test "a progress places the follow-up its turn runs" {
     try session.appendProgress(alloc, alloc, "session", progress, "fake/model");
     try std.testing.expectEqual(@as(usize, 0), session.follow_ups_waiting);
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "\"inputs\":[\"follow-1\"]") != null);
-    // Nothing is left to settle when the turn ends.
     try session.endUnplaced(alloc, alloc, "session");
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "input_withdrawn") == null);
 }
@@ -1009,8 +798,6 @@ test "a host's stop request yields the turn at the request save after its first"
     defer session.deinit(alloc);
 
     session.startYieldClock(null);
-    // The prompt's first request goes out, and a compaction or another save
-    // never stops the turn.
     try std.testing.expect(!session.yieldsAt(0, .request, true));
     try std.testing.expect(!session.yieldsAt(0, .compaction, true));
     try std.testing.expect(!session.yieldsAt(0, .other, true));
@@ -1054,7 +841,6 @@ test "a turn's id reaches its first progress only, and is the last turn's once t
     try std.testing.expect(session.open_turn_id.slice() == null);
     try std.testing.expectEqualStrings("turn-1", session.last_turn_id.slice().?);
 
-    // A turn the host did not name ends with no last id.
     session.nameNextTurn(null);
     try session.appendProgress(alloc, alloc, "session", progress, "fake/model");
     try session.clearProgress(alloc, "session");
@@ -1073,7 +859,6 @@ test "a response whose calls never reached the journal is asked for again" {
     try std.testing.expectEqual(session_codec.RecoveryToolState.none, lost.tool_state);
     try std.testing.expectEqualStrings("", lost.assistant_source);
 
-    // Calls the journal recorded are answered instead.
     var recorded = progress;
     recorded.tool_state = .uncertain;
     recorded.assistant_source = @constCast("Let me look that up.");
@@ -1081,7 +866,6 @@ test "a response whose calls never reached the journal is asked for again" {
     try std.testing.expectEqual(session_codec.RecoveryToolState.uncertain, recorded.tool_state);
     try std.testing.expectEqualStrings("Let me look that up.", recorded.assistant_source);
 
-    // A response cut off before any call keeps its text to continue from.
     var partial = progress;
     partial.assistant_source = @constCast("The answer is");
     forgetUnrecordedCalls(&partial, 0);
@@ -1089,7 +873,6 @@ test "a response whose calls never reached the journal is asked for again" {
     try std.testing.expectEqualStrings("The answer is", partial.assistant_source);
 }
 
-/// Runs again the calls in `ids`, except `stop_at`, which it reports as cancelled.
 const TestRerunner = struct {
     ids: []const []const u8,
     stop_at: ?[]const u8 = null,
@@ -1127,7 +910,6 @@ test "a progress after its turn's first carries only what is new, and the next t
     var progress = try testProgress(alloc);
     defer progress.deinit(alloc);
 
-    // A turn's first progress is one fx waits for; the host hears so.
     session.barrier_next_progress = true;
     try session.appendProgress(alloc, alloc, "session", progress, "fake/model");
     session.barrier_next_progress = false;
@@ -1141,7 +923,6 @@ test "a progress after its turn's first carries only what is new, and the next t
     try std.testing.expect(std.mem.find(u8, second, "\"user\"") == null);
     try std.testing.expect(std.mem.find(u8, second, "\"barrier\"") == null);
 
-    // A call's result goes out as it finishes, with nothing waiting for it.
     try session.recordToolResult(alloc, "session", .{ .id = "call-1", .name = "lookup", .failed = false, .output = "done" });
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "\"type\":\"tool_result\"") != null);
 
@@ -1163,13 +944,11 @@ test "a progress after a snapshot that holds its turn carries all of it" {
     defer progress.deinit(alloc);
 
     try session.appendProgress(alloc, alloc, "session", progress, "fake/model");
-    // A load from the snapshot has no record for the next progress to extend.
     session.noteOpenTurnSnapshot();
     const next = capture.frames.items.len;
     try session.appendProgress(alloc, alloc, "session", progress, "fake/model");
     try std.testing.expect(std.mem.find(u8, capture.frames.items[next..], "\"base\"") == null);
     try std.testing.expect(std.mem.find(u8, capture.frames.items[next..], "\"user\"") != null);
-    // The progress after that one extends it again.
     const after = capture.frames.items.len;
     try session.appendProgress(alloc, alloc, "session", progress, "fake/model");
     try std.testing.expect(std.mem.find(u8, capture.frames.items[after..], "\"base\":2,") != null);
@@ -1180,16 +959,12 @@ test "a turn resumed again keeps its one resume notice where it was" {
     var progress = try testProgress(alloc);
     defer progress.deinit(alloc);
 
-    // A turn cut off during its first request is resumed, and the model is told.
     var first = try resumeCheckpoint(alloc, progress, &.{}, false);
     defer first.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), first.execution.steering.len);
     try std.testing.expectEqualStrings(continuation.resume_notice, first.execution.steering[0].text);
     try std.testing.expectEqual(@as(usize, 0), first.execution.steering[0].after_tool_step_count);
 
-    // It runs a step after the notice and is cut off again. The next resume
-    // keeps that notice, the turn's only one, before the step, and places the
-    // input the crashed turn accepted after the step.
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     var calls = [_]types.ToolCall{.{ .id = "call-1", .name = "read", .arguments_json = "{}" }};
@@ -1208,8 +983,6 @@ test "a turn resumed again keeps its one resume notice where it was" {
     try std.testing.expectEqual(@as(usize, 1), steering[1].after_tool_step_count);
     try std.testing.expectEqual(@as(usize, 0), second.consumed_provider_attempts);
 
-    // A turn that yielded continues without a notice, and keeps one it already
-    // has where it was.
     var quiet = try resumeCheckpoint(alloc, progress, &.{}, true);
     defer quiet.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), quiet.execution.steering.len);
@@ -1294,7 +1067,6 @@ test "a resumed turn runs again the calls the host asks for and leaves the rest 
     try std.testing.expectEqual(@as(usize, 2), reran);
     try std.testing.expectEqual(@as(usize, 2), ran.items.len);
     const results = answered.execution.tool_steps[0].tool_results;
-    // Every call keeps its place, so results reach the model in its order.
     try std.testing.expectEqualStrings("call-1", results[0].tool_call_id);
     try std.testing.expectEqualStrings("ran again as call-1", results[0].output);
     try std.testing.expectEqual(types.PersistedToolStatus.success, results[0].status);
@@ -1322,12 +1094,9 @@ test "a resume cancelled during a rerun keeps that call and the later ones answe
     try std.testing.expectEqualStrings("ran again as call-1", results[0].output);
     try std.testing.expectEqualStrings(session_adapter.unfinished_tool_output, results[1].output);
     try std.testing.expectEqualStrings(session_adapter.unfinished_tool_output, results[2].output);
-    // A step index past the turn's steps runs nothing.
     try std.testing.expectEqual(@as(usize, 0), try rerunCalls(alloc, &answered, 5, TestRerunner{ .ids = &ids, .ran = &ran }, null));
 }
 
-/// An inline image of `size` bytes for the window tests, every field owned by
-/// `alloc`; `types.freeImageAttachment` frees it.
 fn windowTestImage(alloc: Allocator, id: usize, size: usize) !types.ImageAttachment {
     const bytes = try alloc.alloc(u8, size);
     errdefer alloc.free(bytes);
@@ -1355,12 +1124,10 @@ test "the image window drops the oldest history images, and not for an open turn
         turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("look"), .images = image[0..1] }, .assistant = @constCast("ok") } };
     }
 
-    // Two images at most: the two newest of history.
     try session.dropOutsideWindow(alloc, alloc, &history);
     try std.testing.expect(images[0].droppedFromSession());
     try std.testing.expect(images[1].inline_data != null and images[2].inline_data != null);
 
-    // An open turn has not entered the history, so its image moves nothing.
     var pending = try testProgress(alloc);
     pending.user.images = try alloc.alloc(types.ImageAttachment, 1);
     pending.user.images[0] = try windowTestImage(alloc, 4, 10);
@@ -1370,8 +1137,6 @@ test "the image window drops the oldest history images, and not for an open turn
     try std.testing.expect(session.pending_resume.?.user.images[0].inline_data != null);
 }
 
-/// A one-image slice a tool returned, `size` bytes as base64, named as the
-/// host stored it unless `named` is false; `types.freeToolImages` frees it.
 fn windowTestToolImages(alloc: Allocator, size: usize, named: bool) ![]types.ToolImage {
     const bytes = try alloc.alloc(u8, size);
     defer alloc.free(bytes);
@@ -1413,8 +1178,6 @@ test "the image window counts a turn's tool images after its prompt's, inline on
     var tools: [2][]types.ToolImage = undefined;
     for (&tools) |*images| images.* = try windowTestToolImages(alloc, 10, true);
     defer for (tools) |images| types.freeToolImages(alloc, images);
-    // A tool image the session holds inline, as one the store refused, the
-    // oldest tool image here.
     const unstored = try windowTestToolImages(alloc, 12, false);
     defer types.freeToolImages(alloc, unstored);
     var unstored_bytes: [12]u8 = undefined;
@@ -1426,9 +1189,6 @@ test "the image window counts a turn's tool images after its prompt's, inline on
     history[1] = .{ .assistant = .{ .user = .{ .text = @constCast("two"), .images = prompts[1..2] }, .assistant = @constCast("ok"), .execution = windowTestToolStep(&results[1], &steps[1], tools[0]) } };
     history[2] = .{ .assistant = .{ .user = .{ .text = @constCast("three") }, .assistant = @constCast("ok"), .execution = windowTestToolStep(&results[2], &steps[2], tools[1]) } };
 
-    // Two images at most: the newest two tool images, in the order they
-    // entered; every older one leaves, keeping its name. The inline one
-    // counts as any image does, and takes the name of its bytes.
     try session.dropOutsideWindow(alloc, alloc, &history);
     try std.testing.expect(prompts[0].droppedFromSession());
     try std.testing.expect(unstored[0].droppedFromSession());
@@ -1444,7 +1204,6 @@ test "an open needs the newest tool images its window keeps, and every one of th
     defer staged.deinit(alloc);
     var resolver: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
     defer resolver.deinit();
-    // Three tool images the host has not staged yet, read as names alone.
     var names: [3]session_codec.ImageName = undefined;
     var images: [3][1]types.ToolImage = undefined;
     for (&names, &images, 0..) |*name, *image, index| {
@@ -1488,7 +1247,6 @@ test "an open needs only the named images its window keeps, and every image of t
     defer staged.deinit(alloc);
     var resolver: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
     defer resolver.deinit();
-    // Four named images the host has not staged yet, oldest first.
     var names: [4]session_codec.ImageName = undefined;
     var images: [4]types.ImageAttachment = undefined;
     for (&names, &images, 0..) |*name, *image, index| {
@@ -1506,14 +1264,11 @@ test "an open needs only the named images its window keeps, and every image of t
         turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("look"), .images = image[0..1] }, .assistant = @constCast("ok") } };
     }
 
-    // The window counts the history alone: its two newest, and the open
-    // turn's image as well.
     try reset(&resolver, &names);
     try keepNeededImages(alloc, &resolver, &history, .{ .text = @constCast("now"), .images = images[3..4] }, null, &.{}, .{ .max_images = 2 });
     try std.testing.expectEqual(@as(usize, 3), resolver.missing.count());
     try std.testing.expect(!resolver.missing.contains(names[0]));
 
-    // An open turn larger than the window keeps all of its images.
     try reset(&resolver, &names);
     try keepNeededImages(alloc, &resolver, history[0..2], .{ .text = @constCast("now"), .images = images[2..4] }, null, &.{}, .{ .max_images = 1 });
     try std.testing.expectEqual(@as(usize, 3), resolver.missing.count());

@@ -87,8 +87,6 @@ pub const ModelMenuProjection = struct {
     selected_index: usize = 0,
     window_start: usize = 0,
     query: []const u8 = "",
-    /// Whether the team has Token Pass. Only then does the menu name Token
-    /// Pass and lead with its models.
     token_pass: bool = false,
 
     pub fn providerFilter(self: ModelMenuProjection) model_cache_runtime.ModelProviderFilter {
@@ -120,11 +118,8 @@ pub const SessionMenuProjection = struct {
     query: []const u8 = "",
     now_ms: i64 = 0,
     selection_failure: ?session_catalog.ResumeFailure = null,
-    /// The rows are a listing's first part; the rest still loads.
     rest_loading: bool = false,
-    /// The session the picker opens, whose row shows it opening.
     opening_id: ?[]const u8 = null,
-    /// Animation phase of the opening row's loading marker.
     marker_phase: i16 = 0,
 
     pub fn filteredItemCount(self: SessionMenuProjection) usize {
@@ -148,8 +143,6 @@ pub const SessionMenuProjection = struct {
         return std.mem.eql(u8, id, summary.id);
     }
 
-    /// Whether a listed row shows its session opening, so the frame keeps
-    /// its loading marker blinking.
     pub fn showsOpening(self: SessionMenuProjection) bool {
         if (self.opening_id == null or self.load_state != .ready) return false;
         var index: usize = 0;
@@ -161,12 +154,9 @@ pub const SessionMenuProjection = struct {
 };
 
 pub const ForkMenuProjection = struct {
-    /// The session's prompts, oldest first.
     points: []const session_adapter.Session.ForkPoint = &.{},
     selected: usize = 0,
     window_start: usize = 0,
-    /// While the menu asks whether the fork takes copies of the session's
-    /// subagents: how many it can copy (D97).
     question: ?usize = null,
 
     pub fn active(self: ForkMenuProjection) bool {
@@ -174,14 +164,10 @@ pub const ForkMenuProjection = struct {
     }
 };
 
-/// What the `/effort` menu shows: the current model's reasoning effort
-/// levels, the one in use, and the one highlighted.
 pub const EffortMenuProjection = struct {
     active: bool = false,
     model: []const u8 = "",
-    /// The levels that match the query: `default`, then the model's levels.
     levels: []const types.ReasoningEffort = &.{},
-    /// The level in use, or null when the query leaves it out.
     current: ?usize = null,
     selected: usize = 0,
     window_start: usize = 0,
@@ -199,67 +185,34 @@ pub fn effortMenuProjection(menu: *const effort_menu.State) EffortMenuProjection
     };
 }
 
-/// How much an agent's state asks of the user, which decides how bright the
-/// agent list draws it.
 pub const AgentStateTone = enum {
-    /// Nothing is going on.
     idle,
-    /// It is working, or finished since the user last looked.
     active,
-    /// It waits for the user: an approval, a question, or a request only
-    /// the user can continue.
     needs_user,
 };
 
-/// One row of the agent list: an open instance or one of its subagents, and
-/// how it is doing.
 pub const AgentsMenuRow = struct {
-    /// How fx names it: "main", "fx 3" while several instances are open, or
-    /// a subagent's own name, such as "reviewer".
     name: []const u8,
-    /// A subagent, drawn on its instance's branch.
     subagent: bool = false,
-    /// A subagent's own subagent, drawn on its parent's branch.
     nested: bool = false,
-    /// Its session's title, or empty before it has one.
     title: []const u8,
-    /// What a subagent is for, the one line its parent started it with, which
-    /// the row shows while it has no title; empty for an instance and for a
-    /// subagent with none.
     purpose: []const u8 = "",
-    /// The agent profile it runs in, or empty for the main one, which the
-    /// list leaves unnamed.
     profile: []const u8 = "",
-    /// What it is doing, such as "needs approval", or "working 12s" while a
-    /// subagent is in a tool call, for as long as that call has run.
     state: []const u8,
     state_tone: AgentStateTone = .idle,
-    /// The model its turns use, as the agent's settings name it, such as
-    /// "anthropic/claude-opus-4-7"; empty when unknown.
     model: []const u8 = "",
-    /// Its reasoning effort, such as "high", when the model takes one and
-    /// it is not the default; else empty.
     effort: []const u8 = "",
 };
 
-/// The agent list ↓ and Ctrl+X open: every open agent in switch order, each
-/// instance followed by its own subagents.
 pub const AgentsMenuProjection = struct {
     rows: []const AgentsMenuRow = &.{},
     selected: usize = 0,
     window_start: usize = 0,
-    /// Delete closes the selected row: a subagent's, or an instance's while
-    /// another stays open.
     selected_closable: bool = false,
-    /// The selected row is an instance's, not a subagent's.
     selected_instance: bool = false,
-    /// The first Delete armed the selected row's close.
     close_armed: bool = false,
-    /// What the user typed in the composer to search the list; `rows` holds
-    /// the agents that match it.
     search: []const u8 = "",
 
-    /// A search that matches nothing still shows the list, with no rows.
     pub fn active(self: AgentsMenuProjection) bool {
         return self.rows.len > 0 or self.search.len > 0;
     }
@@ -359,8 +312,6 @@ pub fn workspaceMenuProjection(
     };
 }
 
-/// A read-only panel such as `/status` opens: its title, its rows, how far
-/// they are scrolled, and whether they do not all fit, so its hint offers ↑↓.
 pub const InfoPanelProjection = struct {
     active: bool = false,
     title: []const u8 = "",
@@ -452,7 +403,6 @@ pub const RenderContext = struct {
     compaction: @import("../../core/output/compaction_activity.zig").Snapshot = .{},
     pending_prompt_activity: bool = false,
     completed_assistant_presentation_tail: bool = false,
-    // Pacer emitting visible text, including the post-finish tail drain.
     writing_response: bool = false,
     has_api_key: bool,
     model: []const u8,
@@ -479,7 +429,6 @@ pub const RenderContext = struct {
     provider_query_active: bool = false,
     provider_picker_stage: picker_state.ProviderPickerStage = .provider,
     provider_picker_completions: []const []const u8 = &.{},
-    /// Parallel to `provider_picker_completions`; an empty entry renders no annotation.
     provider_picker_annotations: []const []const u8 = &.{},
     provider_picker_detail_lines: []const []const u8 = &.{},
     provider_picker_completion_index: usize = 0,
@@ -495,8 +444,6 @@ pub const RenderContext = struct {
     file_completions_loading: bool = false,
     file_completions_failed: bool = false,
     inline_completion_suffix: []const u8 = "",
-    /// A request waits for the sign-in fx opened for it, so the auth picker
-    /// shows while the turn is active.
     auth_picker_during_turn: bool = false,
     auth_picker: auth_runtime.PickerView = .{
         .active = false,
@@ -519,35 +466,19 @@ pub const RenderContext = struct {
     usage_menu: UsageMenuProjection = .{},
     workspace_menu: WorkspaceMenuProjection = .{},
     upgrade_status: []const u8 = "",
-    /// The agent indicator on the footer's right, such as "fx 2/3 ↓": the
-    /// agent on screen and the key that opens the agent list. Empty with a
-    /// single agent.
     agent_label: []const u8 = "",
-    /// A hidden agent waiting on an answer, shown on the right.
     waiting_note: []const u8 = "",
-    /// What MCP has to say, after the notes above on the right.
     mcp_status: []const u8 = "",
-    /// The `/hook` command that runs, such as "Running /hook test… Esc twice stops it", shown with the other statuses.
     hook_status: []const u8 = "",
-    /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
-    /// Hidden subagents working, such as "1 subagent working", shown on the
-    /// right after the status above it; it gives way first when the row is short.
     working_note: []const u8 = "",
-    /// The activity row while the agent on screen is idle and its own
-    /// subagents still work, such as "• waiting on 3 subagents · ↓ to view".
     subagent_wait: []const u8 = "",
-    /// When `subagent_wait`'s clock started, 0 without one; its bullet blinks
-    /// in step with that clock's seconds.
     subagent_wait_since_ms: i64 = 0,
     danger_status: []const u8 = "",
     danger_status_compact: []const u8 = "",
     esc_clear_armed: bool = false,
     esc_interrupt_armed: bool = false,
     question: ?question_prompt.Projection = null,
-    /// The wait a view shows as a card for a subagent's item that only the
-    /// person can continue. It takes the block the question panel takes, and
-    /// never shows beside one.
     wait_card: ?*const wait_card.WaitCardPrompt = null,
     statusline: ui_render.StatuslineItems = .{},
     activity: ActivityProjection = .none,
@@ -564,8 +495,6 @@ pub fn activeCompactCommandMenu(ctx: RenderContext) ?CompactCommandMenuProjectio
 
 pub const steering_composer_gap_rows: u16 = 1;
 pub const max_steering_message_rows: u16 = 2;
-/// Rows a message layout holds: steering previews show two, fork menu
-/// prompts three.
 pub const max_message_layout_rows: u16 = 3;
 
 pub const SteeringMessageLayout = struct {
@@ -592,7 +521,6 @@ fn steering_unit_width(raw: []const u8) usize {
     return width + display_width.visibleWidth(raw[safe_start..]);
 }
 
-/// The offset past the lines of only spaces and tabs that begin at `start`.
 fn skipBlankLines(message: []const u8, start: usize) usize {
     var offset = start;
     while (true) {
@@ -607,10 +535,6 @@ fn skipBlankLines(message: []const u8, start: usize) usize {
     }
 }
 
-/// Borrows at most `max_message_layout_rows` visible row slices; measurement and
-/// painting share this layout. Blank lines around text take no row, so a preview
-/// never shows an empty row or a lone `…` for them. A message with no text, such
-/// as a queued image-only one, keeps its single row so its marker still shows.
 pub fn steering_message_layout(
     message: []const u8,
     width: u16,
@@ -739,7 +663,6 @@ test "steering preview layout skips blank lines, so they draw no empty row or lo
     try std.testing.expectEqualStrings("only line", trailing.rows[0]);
     try std.testing.expect(!trailing.truncated);
 
-    // A message with no text keeps one row, as a queued image-only message needs.
     for ([_][]const u8{ "", " \n\t\n" }) |no_text| {
         const blank = steering_message_layout(no_text, 20, false, 2);
         try std.testing.expectEqual(@as(u16, 1), blank.row_count);
@@ -747,7 +670,6 @@ test "steering preview layout skips blank lines, so they draw no empty row or lo
     }
     try std.testing.expectEqual(@as(u16, 2), steeringBannerRowsForMessages(&.{" \n "}, true, 80));
 
-    // A queued steering message with a blank line reserves its two real rows.
     try std.testing.expectEqual(@as(u16, 3), steeringBannerRowsForMessages(&.{"first\n\nthird"}, true, 80));
 }
 
@@ -834,15 +756,12 @@ pub fn frameOwnedActivityProjection(
     if (compaction != .none) return compaction;
     const turn = turnActivityProjection(buf, shell, ctx);
     if (turn == .none and ctx.subagent_wait.len > 0) {
-        // Narrow rows drop the key hint rather than wrap onto a second row.
         const short = if (std.mem.find(u8, ctx.subagent_wait, " · ")) |end| ctx.subagent_wait[0..end] else null;
         return fitStatusLabel(.{ .label = ctx.subagent_wait, .short_label = short, .tone = .live }, shell.layout.cols);
     }
     return turn;
 }
 
-/// A status with a short form shows it when the full label is wider than the
-/// row, so the action at the end of a "needs you" line is never clipped.
 fn fitStatusLabel(thinking: ActivityProjection.TurnThinking, cols: u16) ActivityProjection {
     const short = thinking.short_label orelse return .{ .turn_thinking = thinking };
     if (cols == 0 or display_width.visibleWidthIgnoringAnsi(thinking.label) <= cols) {
@@ -876,15 +795,11 @@ pub fn frameActivityBlink(ctx: RenderContext) ?bool {
         }
     }
     if (subagentWaitShown(ctx)) {
-        // No turn clock while idle: blink on the wait's own clock, so each
-        // displayed second is one on/off period.
         return activity_status.activityBlinkVisible(.{ .turn_started_ms = ctx.subagent_wait_since_ms }, ctx.now_ms);
     }
     return activity_status.activityBlinkVisible(ctx.stream, ctx.now_ms);
 }
 
-/// Whether the activity row is the "waiting on N subagents" one: nothing of
-/// the agent's own turn is going on or still being written out.
 fn subagentWaitShown(ctx: RenderContext) bool {
     return ctx.subagent_wait.len > 0 and !ctx.stream.active and !ctx.pending_prompt_activity and
         !ctx.writing_response and !ctx.completed_assistant_presentation_tail;
@@ -948,12 +863,9 @@ fn appendConnectedToolLabel(
     const marker_bytes = label[marker_start..marker_end];
     const line_end = std.mem.findScalar(u8, label[marker_end..], '\n') orelse label[marker_end..].len;
 
-    // The live label arrives with the formatter's bold styling; the connected
-    // row belongs to the dimmed group block, so restyle it plain gray.
     var connected: std.ArrayList(u8) = .empty;
     defer connected.deinit(alloc);
     try connected.appendSlice(alloc, ui_render.statusline_style);
-    // `■` is the cancelled marker older sessions recorded before `▪`.
     if (std.mem.eql(u8, marker_bytes, "●") or std.mem.eql(u8, marker_bytes, "▪") or std.mem.eql(u8, marker_bytes, "■")) {
         try connected.appendSlice(alloc, "└");
         try appendWithoutAnsi(alloc, &connected, label[marker_end .. marker_end + line_end]);
@@ -1174,14 +1086,11 @@ test "an idle agent waiting on its subagents shows a live row that a turn or que
     const waiting = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking;
     try std.testing.expectEqualStrings("• waiting on 3 subagents · ↓ to view", waiting.label);
     try std.testing.expectEqual(ActivityProjection.Tone.live, waiting.tone);
-    // A row narrower than the label drops the key hint instead of wrapping.
     shell.layout.cols = 30;
     try std.testing.expectEqualStrings("• waiting on 3 subagents", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     shell.layout.cols = 0;
-    // Without a clock, the frame phase drives the blink.
     ctx.now_ms = 10_000;
     try std.testing.expectEqual(@as(?bool, null), frameActivityBlink(ctx));
-    // With a clock, each of its seconds starts with the bullet on.
     ctx.subagent_wait_since_ms = 10_300;
     ctx.now_ms = 10_500;
     try std.testing.expectEqual(@as(?bool, true), frameActivityBlink(ctx));
@@ -1451,8 +1360,6 @@ test "frame-owned activity shows live streaming token progress" {
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
 
-    // Pacer caught up mid-response and is waiting on the next chunk: the
-    // Generating phase holds instead of flipping inside every gap.
     var drained_ctx = ctx;
     drained_ctx.writing_response = false;
     var drained_buf: [256]u8 = undefined;
@@ -1464,8 +1371,6 @@ test "frame-owned activity shows live streaming token progress" {
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
 
-    // The model moved on to a tool payload that prints nothing: only the phase
-    // word changes while the marker, turn clock, and token totals remain.
     var composing_ctx = drained_ctx;
     composing_ctx.stream.phase = .running;
     composing_ctx.stream.turn_started_ms = 1_000;

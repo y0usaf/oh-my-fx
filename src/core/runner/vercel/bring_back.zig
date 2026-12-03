@@ -1,9 +1,3 @@
-//! The bring-back of a run (V9): after the command ends, or after a run that stopped, the
-//! sandbox's changed files come back to the Mac under the write rules. The sandbox runs one fixed
-//! script (`script`) under the lock. The host decodes its base64 output in fixed steps, reads the
-//! gzip tar as a stream, and writes each file through a temp file and a rename. Outside code
-//! imports only `vercel.zig`.
-
 const std = @import("std");
 const config_write = @import("../config_write.zig");
 const display_width = @import("../../shared/display_width.zig");
@@ -52,16 +46,11 @@ const Baselines = struct {
     }
 };
 
-/// The most files one run writes. The script applies the same limit before it streams (V9).
 pub const max_files_per_run: usize = sandbox.max_back_files;
-/// The most bytes one run writes (V9).
 pub const max_bytes_per_run: u64 = sandbox.max_back_bytes;
-/// A file over this size is never brought back (V9, the script's size test).
 pub const max_file_bytes: u64 = sandbox.max_back_file_bytes;
-/// The tar reader's name buffers. A longer name is refused by the reader.
 const tar_name_bytes: usize = 4096;
 const io_buffer_bytes: usize = 64 * 1024;
-/// The decoded bytes produced per step. A multiple of 3, the size of one base64 group.
 const decode_bytes: usize = 768;
 const temp_prefix = ".fx-bring-back.";
 const temp_suffix = ".tmp";
@@ -74,19 +63,6 @@ const word_linked = "linked ";
 const word_deferred = "deferred ";
 const word_gone = "gone ";
 
-/// The sandbox side of V9. `$1` is this run's stamp name, `$2` the number of pending stamp names
-/// that follow, each marked `b` when its run carries a baseline and `n` when not. The pending paths
-/// are read from `.git/fx-pending-back`, never passed as arguments. The files to bring back are taken
-/// in this order, without repeats: the files newer than this run's stamp, then the older pending
-/// range, then the pending paths. The paths this run's push sent, in `.git/fx-sent-{run}`, are
-/// dropped from the pending range only. The script takes files while they fit `max_back_files` and
-/// `max_back_bytes` by size, and stdout is the base64 of a gzip tar of those. A file that does not
-/// fit, and every file after it, is printed on stderr as `deferred <escaped path>`, where a backslash
-/// is written twice, a line feed as backslash n and a carriage return as backslash r. Other stderr
-/// notes are `root <stamp>`, `missing <stamp>` and `covered <stamp>` for each pending stamp,
-/// `skipped <size> <mtime>` for each file over the size limit, and `dropped <n>` for the ignored
-/// files that were not pushed, and `linked <n>` for the pending names whose folder in the sandbox is
-/// a link, which count as not regular files (N8).
 pub const script = fillLimits(script_source);
 
 fn fillLimits(comptime text: []const u8) []const u8 {
@@ -285,53 +261,38 @@ const script_source =
     \\exit $status
 ;
 
-/// What the bring-back did with the sandbox's files. Each count feeds one note (N8, N9, N14).
 pub const Counts = struct {
     written: usize = 0,
-    /// Changed on this Mac during the run, so the Mac's version stays (N9).
     kept: usize = 0,
     skipped_kind: usize = 0,
     skipped_path: usize = 0,
     skipped_git: usize = 0,
     skipped_case: usize = 0,
     skipped_folder: usize = 0,
-    /// A file over 64 MiB that N8 had not counted yet, with this size and mtime (V9 `skipped`).
     skipped_big: usize = 0,
-    /// Past the run's file or byte cap and kept as pending for the next run (N8). An isolated run
-    /// counts every file past the cap here, because it has no next run.
     over_cap: usize = 0,
-    /// Past the cap and past `sandbox.max_pending_names`, so no later run is told about them (N8).
     over_untracked: usize = 0,
-    /// Files git ignores and that were not pushed. The script counts them; no note shows them.
     dropped: usize = 0,
 };
 
 pub const Report = struct {
     counts: Counts,
-    /// The paths past the caps, which the next run brings back (`manifest.pending_back`).
     pending: []const []const u8,
 };
 
 pub const Result = union(enum) {
     done: Report,
-    /// The bring-back did not finish. The detail is terminal-safe text for the note.
     failed: []const u8,
 };
 
-/// What a run hands its bring-back: its run id, the bring-back roots, and its own baseline, the
-/// size and mtime of each root file at run start (V9).
 pub const Input = struct {
     run_id: []const u8,
     roots: []const []const u8,
     own_baseline: []const sandbox.BringBackFile,
-    /// How long the lock may be waited for. Tests shorten it.
     lock_wait_ms: u64 = config_write.lock_wait_ms,
-    /// The lock's clock and try, which tests replace to hold the lock busy.
     lock_ops: io_mod.LockOps = .{},
 };
 
-/// Runs the bring-back of one run (V9). It holds the lock from the first request to the last
-/// write. Pending runs are read first; the oldest one whose stamp still exists sets the walk.
 pub fn run(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, input: Input) Result {
     const io = io_mod.getIo();
     var lock = io_mod.acquireTimedAdvisoryLockCancellableWithOps(ctx.state_dir, sync.lock_name, input.lock_wait_ms, ctx.cancel, input.lock_ops) catch |err| return .{ .failed = switch (err) {
@@ -387,10 +348,6 @@ pub fn run(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, inpu
     return .{ .done = .{ .counts = counts, .pending = pending.names } };
 }
 
-/// The end of a bring-back (V9, N8): the manifest gets the over-cap names and the spent stamps, and then the pending records whose
-/// stamps were covered or missing are removed. The records go only after the manifest is written, so a failed
-/// write, or a crash before the removal, leaves each record for the next run, which walks it again and writes
-/// nothing twice. Returns the failure detail, or null.
 fn commitRun(
     ctx: *sandbox.Context,
     apply: *Apply,
@@ -421,9 +378,6 @@ fn commitRun(
     return null;
 }
 
-/// The stamps a committed bring-back spends (V9): this run's own stamp, then each pending stamp it covered.
-/// Only stamp names are kept, each once, and at most `sandbox.max_spent_stamps`. A stamp past the cap stays
-/// in the sandbox unrecorded, and nothing reads it again.
 fn spentStamps(arena: Allocator, own_stamp: []const u8, covered: []const []const u8) Allocator.Error![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     try addSpent(arena, &names, own_stamp);
@@ -436,10 +390,6 @@ fn addSpent(arena: Allocator, names: *std.ArrayList([]const u8), name: []const u
     try names.append(arena, name);
 }
 
-/// The script's arguments (see `script`): this run's stamp, the count of pending stamps, the count of spent
-/// stamps and the spent stamps, then the pending stamps oldest first. The pending names are not arguments: they reach the sandbox in
-/// `.git/fx-pending-back`. Each pending run's baseline is indexed by its stamp for the root the
-/// script reports back.
 fn buildArgs(
     arena: Allocator,
     baselines: *Baselines,
@@ -469,7 +419,6 @@ fn baselineMapOf(arena: Allocator, files: []const sandbox.BringBackFile) Allocat
     return map;
 }
 
-/// Oldest first by start time. A run has one pending entry, so the list is short.
 fn sortOldestFirst(items: []sandbox.Pending) void {
     var index: usize = 1;
     while (index < items.len) : (index += 1) {
@@ -480,7 +429,6 @@ fn sortOldestFirst(items: []sandbox.Pending) void {
     }
 }
 
-/// A source that hands the fuzzed text over as one chunk, then ends.
 const OneChunk = struct {
     bytes: []const u8,
     given: bool = false,
@@ -493,9 +441,6 @@ const OneChunk = struct {
     }
 };
 
-/// The script's stdout as fuzzed bytes: base64 of a gzip tar, decoded and applied through the real
-/// write rules into a temporary folder (V9). Each file it writes is one whose name passes the path
-/// rules, and each is recorded once.
 fn fuzzBackArchive(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -526,7 +471,6 @@ fn fuzzBackArchive(_: void, smith: *std.testing.Smith) !void {
     try testing.expectEqual(counts.written, manifest.brought.count());
 }
 
-/// The inverse of `unescapeName`, used only to check that a deferred path survives the round trip.
 fn escapeForTest(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (text) |byte| switch (byte) {
@@ -538,8 +482,6 @@ fn escapeForTest(arena: Allocator, text: []const u8) Allocator.Error![]const u8 
     return out.items;
 }
 
-/// The text the script prints on stderr, and a name the path rules accept (V9). A deferred line that
-/// unescapes escapes back to the same text, and an accepted name has no empty, dot, or `.git` part.
 fn fuzzBackText(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -682,7 +624,6 @@ fn listed(names: []const []const u8, stamp: []const u8) bool {
     return false;
 }
 
-/// True when `rel` is one of the roots or is inside one (V9).
 fn underRoot(roots: []const []const u8, rel: []const u8) bool {
     for (roots) |root| {
         if (std.mem.eql(u8, rel, root)) return true;
@@ -691,9 +632,6 @@ fn underRoot(roots: []const []const u8, rel: []const u8) bool {
     return false;
 }
 
-/// A run that ends without a bring-back leaves a pending record (V9). A stop or an unknown result
-/// always does, without a baseline. A finished command does only when its bring-back failed, and
-/// then with its baseline. A command that was not sent never ran, so it leaves nothing.
 pub fn notePending(context: *sandbox.Context, run_id: []const u8, started_ms: i64, baseline: []const sandbox.BringBackFile, outcome: exec.Outcome, brought_failed: bool) sandbox.Error!void {
     const write: sandbox.PendingWrite = switch (outcome) {
         .stopped, .stopped_unsent, .unknown, .gone => .{ .run_id = run_id, .started_ms = started_ms, .baseline = null },
@@ -703,9 +641,6 @@ pub fn notePending(context: *sandbox.Context, run_id: []const u8, started_ms: i6
     try sandbox.writePending(context, write);
 }
 
-/// I3: the bring-back of an isolated run, into `destination` (`{S}/runs/{run_id}/`). It holds no
-/// lock, reads and writes no manifest or pending record, and tests no Mac file, because the folder is
-/// new. The V9 path and name rules and the caps still apply.
 pub fn runIsolated(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, input: Input, destination: std.Io.Dir) Result {
     var manifest = sandbox.emptyManifest();
     var baselines: Baselines = .empty;
@@ -739,7 +674,6 @@ pub fn runIsolated(arena: Allocator, ctx: *sandbox.Context, session_id: []const 
     return .{ .done = .{ .counts = counts, .pending = &.{} } };
 }
 
-/// Sends the script and applies its archive. Null means it finished; otherwise the detail.
 fn fetch(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, request: []const u8, apply: *Apply, notes: *Notes) ?[]const u8 {
     const path = sandbox.commandPath(ctx, session_id) catch return "out of memory";
     var body: std.Io.Reader = .fixed(request);
@@ -765,7 +699,6 @@ fn fetch(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, reques
     return null;
 }
 
-/// Reads the gzip tar that `reader` holds, one entry at a time, and applies each one.
 fn applyArchive(reader: *std.Io.Reader, apply: *Apply) !void {
     var window: [flate.max_window_len]u8 = undefined;
     var decompress = flate.Decompress.init(reader, .gzip, &window);
@@ -775,7 +708,6 @@ fn applyArchive(reader: *std.Io.Reader, apply: *Apply) !void {
     while (try iterator.next()) |file| try apply.entry(file, &iterator);
 }
 
-/// The request body: the script as one argument, then its arguments (see `script`).
 fn encodeRequest(arena: Allocator, cwd: []const u8, args: []const []const u8) ![]u8 {
     var all: std.ArrayList([]const u8) = .empty;
     try all.appendSlice(arena, &.{ "-c", script, "fx" });
@@ -794,8 +726,6 @@ const PathResult = union(enum) {
 
 const Refusal = enum { path, git };
 
-/// The path rules for one archive name (V9). The name is relative, has no `..`, no empty
-/// part and no `.` part, and no part that is `.git` in the sense of `isGitName`.
 fn checkPath(name: []const u8) PathResult {
     var clean = name;
     if (std.mem.startsWith(u8, clean, "./")) clean = clean[2..];
@@ -808,9 +738,6 @@ fn checkPath(name: []const u8) PathResult {
     return .{ .ok = clean };
 }
 
-/// The code points that git's HFS+ check ignores in a name (CVE-2014-9390): on HFS+ the
-/// name ".g" + U+200C + "it" is ".git". The list is fixed: U+200C to U+200F, U+202A to
-/// U+202E, U+206A to U+206F, and U+FEFF.
 fn isHfsIgnored(code_point: u21) bool {
     return switch (code_point) {
         0x200C...0x200F, 0x202A...0x202E, 0x206A...0x206F, 0xFEFF => true,
@@ -818,9 +745,6 @@ fn isHfsIgnored(code_point: u21) bool {
     };
 }
 
-/// True when one name component is `.git` in any case, once the HFS+ ignored code points
-/// are removed. U+0131 (dotless i) uppercases to I, so it counts as i. ASCII comparison
-/// gives the Unicode answer for this word: no other non-ASCII code point folds to g, i or t.
 fn isGitName(part: []const u8) bool {
     const word = ".git";
     var matched: usize = 0;
@@ -838,23 +762,18 @@ fn isGitName(part: []const u8) bool {
     return matched == word.len;
 }
 
-/// One note line from the script's stderr (V9). The text parts point into the line.
 pub const Note = union(enum) {
     root: []const u8,
     missing: []const u8,
     covered: []const u8,
-    /// `size mtime` of one file over the size limit.
     skipped: []const u8,
     dropped: usize,
     linked: usize,
-    /// A path the script deferred, still escaped (`\\`, `\n`, `\r`). `deferredBack` unescapes it.
     deferred: []const u8,
-    /// A path listed in `.git/fx-pushed` that the sandbox no longer has, still escaped. Its record leaves `files` (V9).
     gone: []const u8,
     other,
 };
 
-/// Parses one stderr line of the script. A line that is not one of its notes is `other`.
 pub fn parseNote(line: []const u8) Note {
     if (wordOf(line, word_root)) |name| return if (sandbox.validStampName(name)) .{ .root = name } else .other;
     if (wordOf(line, word_missing)) |name| return if (sandbox.validStampName(name)) .{ .missing = name } else .other;
@@ -877,7 +796,6 @@ fn wordOf(line: []const u8, word: []const u8) ?[]const u8 {
     return if (std.mem.startsWith(u8, line, word)) line[word.len..] else null;
 }
 
-/// `size mtime`: a decimal size, then a non-empty time, and nothing more.
 fn isSkippedText(text: []const u8) bool {
     var fields = std.mem.splitScalar(u8, text, ' ');
     const size = fields.next() orelse return false;
@@ -887,7 +805,6 @@ fn isSkippedText(text: []const u8) bool {
     return true;
 }
 
-/// The script's stderr notes, copied out of the stream, so they outlive each line.
 const Notes = struct {
     alloc: Allocator,
     root: ?[]const u8 = null,
@@ -922,8 +839,6 @@ const Notes = struct {
 
 const BadEscape = error{BadEscape};
 
-/// Reverses the script's escaping of a deferred path: `\\` is a backslash, `\n` a line feed and
-/// `\r` a carriage return. Any other backslash, or a trailing one, is malformed.
 fn unescapeName(arena: Allocator, escaped: []const u8) (Allocator.Error || BadEscape)![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var index: usize = 0;
@@ -945,8 +860,6 @@ fn unescapeName(arena: Allocator, escaped: []const u8) (Allocator.Error || BadEs
     return out.items;
 }
 
-/// The paths the script deferred, unescaped and checked by the archive's path rules (V9). A
-/// malformed or refused path is counted with the other refusals and is not kept.
 fn deferredBack(arena: Allocator, notes: *const Notes, counts: *Counts) Allocator.Error![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     for (notes.deferred.items) |escaped| {
@@ -968,9 +881,6 @@ fn deferredBack(arena: Allocator, notes: *const Notes, counts: *Counts) Allocato
     return names.items;
 }
 
-/// The pending names of a run (V9): `names` is `manifest.pending_back`, this run's over-cap names
-/// then the deferred ones, without repeats, at most `sandbox.max_pending_names`. `untracked` counts
-/// the unique names past that limit: their files are only counted (N8).
 pub const PendingBack = struct {
     names: []const []const u8,
     untracked: usize,
@@ -994,8 +904,6 @@ fn pendingBack(arena: Allocator, overflow: []const []const u8, deferred: []const
     return .{ .names = names.items, .untracked = untracked };
 }
 
-/// Each `skipped` size and mtime counts once, until it changes (V9). A file that is counted is
-/// not brought back, and its pair is kept in the manifest.
 fn countSkipped(arena: Allocator, manifest: *sandbox.Manifest, notes: *const Notes, counts: *Counts) Allocator.Error!void {
     var list: std.ArrayList([]const u8) = .empty;
     try list.appendSlice(arena, manifest.skipped);
@@ -1007,23 +915,18 @@ fn countSkipped(arena: Allocator, manifest: *sandbox.Manifest, notes: *const Not
     manifest.skipped = list.items;
 }
 
-/// The base64 text of the script's stdout, as bytes. It holds one decoded step at a time.
 const Feed = struct {
     reader: std.Io.Reader,
     source: Source,
     io_buffer: [io_buffer_bytes]u8,
     decoded: [decode_bytes]u8,
-    /// Decoded bytes not yet given to the reader.
     pending: []const u8,
-    /// Base64 text not yet decoded.
     chunk: []const u8,
-    /// Base64 characters of a group that is not complete yet.
     carry: [4]u8,
     carry_len: usize,
 
     const vtable: std.Io.Reader.VTable = .{ .stream = streamFeed };
 
-    /// Sets the feed up in place. The reader keeps a pointer to this feed, so it never moves.
     fn init(self: *Feed, source: Source) void {
         self.source = source;
         self.pending = &.{};
@@ -1044,7 +947,6 @@ const Feed = struct {
         return take;
     }
 
-    /// Decodes the next base64 characters into `decoded`. False at the end of the text.
     fn decodeStep(self: *Feed) !bool {
         if (self.chunk.len == 0) {
             const next = try self.source.next();
@@ -1073,7 +975,6 @@ const Feed = struct {
     }
 };
 
-/// Where the feed's base64 text comes from: the next stdout chunk, or null at the end.
 const Source = struct {
     context: *anyopaque,
     next_fn: *const fn (context: *anyopaque) anyerror!?[]const u8,
@@ -1083,11 +984,8 @@ const Source = struct {
     }
 };
 
-/// The open stream as a `Source`. Stdout lines are base64 text. Stderr lines are the script's
-/// notes. The exit line ends the text.
 const LineSource = struct {
     opened: *stream.Stream,
-    /// Holds one parsed line at a time. It is reset before each read.
     scratch: std.heap.ArenaAllocator,
     notes: *Notes,
     exit_code: ?i64 = null,
@@ -1117,20 +1015,16 @@ const LineSource = struct {
     }
 };
 
-/// The write rules (V9) for each file the archive holds.
 const Apply = struct {
     arena: Allocator,
     root: std.Io.Dir,
     manifest: *sandbox.Manifest,
     counts: *Counts,
     overflow: *std.ArrayList([]const u8),
-    /// Null in unit tests, where no manifest is written.
     ctx: ?*sandbox.Context,
     roots: []const []const u8,
-    /// Each stamp's baseline, keyed by the stamp name the script reports as its root.
     baselines: *Baselines,
     notes: *const Notes,
-    /// Each name the archive has listed, so a repeated path is dropped (V9).
     seen: std.array_hash_map.String(void) = .empty,
     max_files: usize,
     max_bytes: u64,
@@ -1202,9 +1096,6 @@ const Apply = struct {
         }
     }
 
-    /// Opens the folder that holds the file, one level at a time, without following links
-    /// (V9). A missing folder is created. A link, a file, or a name spelled differently from
-    /// the Mac's entry refuses the path. Null means it was refused and counted.
     fn openParent(self: *Apply, parent_path: []const u8, opened: *std.ArrayList(std.Io.Dir)) !?std.Io.Dir {
         const io = io_mod.getIo();
         var dir = self.root;
@@ -1231,11 +1122,6 @@ const Apply = struct {
         return dir;
     }
 
-    /// The decision for one file whose content is already in its temp file (V9). Content equal
-    /// to the manifest's `files` record or to the Mac's file is dropped. A tracked file is written
-    /// only when the Mac file still matches its record. Any other file is written when the Mac file
-    /// is unchanged since the run started (a root file only), or matches the `brought` record, or
-    /// when neither file exists. Then the caps apply.
     fn decide(self: *Apply, parent: std.Io.Dir, base: []const u8, rel: []const u8, new_sha: []const u8, size: u64) !Target {
         const io = io_mod.getIo();
         const tracked = self.manifest.files.get(rel);
@@ -1249,7 +1135,6 @@ const Apply = struct {
         };
         if (!try hasExactName(parent, base)) return .case;
         if (mac.kind != .file) return .kept;
-        // A link or FIFO that appears after the kind check is kept too, as the check keeps one.
         const mac_sha = hashNamed(parent, base) catch |err| switch (err) {
             error.DurablePathUnsafe => return .kept,
             else => return err,
@@ -1268,8 +1153,6 @@ const Apply = struct {
         return .kept;
     }
 
-    /// The Mac file is missing. A tracked file the user deleted stays deleted, and so does a root
-    /// file that existed at run start. Any other file is written.
     fn missingTarget(self: *const Apply, tracked: bool, was: ?sandbox.BringBackFile, size: u64) Target {
         if (tracked or was != null) return .kept;
         return self.fits(size);
@@ -1284,15 +1167,12 @@ const Apply = struct {
         return underRoot(self.roots, rel);
     }
 
-    /// The baseline entry of `rel` under the root the script reported, or null.
     fn baselineOf(self: *const Apply, rel: []const u8) ?sandbox.BringBackFile {
         const name = self.notes.root orelse return null;
         const map = self.baselines.getPtr(name) orelse return null;
         return map.get(rel);
     }
 
-    /// Records a written file before the next one is written (V9). The record goes to the manifest
-    /// in memory, and to the journal under the lock, fsynced. The manifest is rewritten once, in finish.
     fn recordWritten(self: *Apply, rel: []const u8, parent: std.Io.Dir, base: []const u8, size: u64, sha: []const u8) !void {
         const stat = try parent.statFile(io_mod.getIo(), base, .{ .follow_symlinks = false });
         const record: journal.Record = .{
@@ -1306,8 +1186,6 @@ const Apply = struct {
         if (self.ctx) |ctx| try journal.append(self.arena, ctx.state_dir, record);
     }
 
-    /// Writes the manifest once, from the records this bring-back applied (V9), then removes the
-    /// journal they were in. If the write fails, the journal stays for the next run's fold.
     fn finish(self: *Apply) !void {
         self.manifest_writes += 1;
         const ctx = self.ctx orelse return;
@@ -1323,7 +1201,6 @@ const Apply = struct {
     }
 };
 
-/// Writes the archive's content to a new temp file in `parent`, with the mode V9 gives.
 fn writeTemp(parent: std.Io.Dir, name: []const u8, mode: std.posix.mode_t, file: std.tar.Iterator.File, iterator: *std.tar.Iterator) !void {
     const io = io_mod.getIo();
     var temp = try parent.createFile(io, name, .{
@@ -1337,8 +1214,6 @@ fn writeTemp(parent: std.Io.Dir, name: []const u8, mode: std.posix.mode_t, file:
     try writer.interface.flush();
 }
 
-/// True when the folder holds an entry spelled exactly `name`. A case-insensitive file
-/// system finds a file under any case, so the spelling is checked here (V9).
 fn hasExactName(dir: std.Io.Dir, name: []const u8) !bool {
     const io = io_mod.getIo();
     var entries = dir.iterate();
@@ -1348,10 +1223,8 @@ fn hasExactName(dir: std.Io.Dir, name: []const u8) !bool {
     return false;
 }
 
-/// The SHA-256 of a file's content, as lowercase hex, read in steps.
 fn hashNamed(parent: std.Io.Dir, name: []const u8) ![64]u8 {
     const io = io_mod.getIo();
-    // No link is followed, so a hash never reads a file outside the root, and a FIFO is refused without a wait.
     var file = try io_mod.openExistingReadOnlyRegularFile(parent, name, .no_follow);
     defer file.close(io);
     var buffer: [io_buffer_bytes]u8 = undefined;
@@ -1717,7 +1590,6 @@ fn testManifest(arena: Allocator, files: []const struct { path: []const u8, sha:
     };
 }
 
-/// An `Apply` for a test: no roots, no baseline, no manifest on disk.
 fn testApply(arena: Allocator, root: std.Io.Dir, manifest: *sandbox.Manifest, counts: *Counts, overflow: *std.ArrayList([]const u8), baselines: *Baselines, notes: *const Notes, roots: []const []const u8, max_files: usize) Apply {
     return .{
         .arena = arena,
@@ -1829,7 +1701,6 @@ test "a file written but never journaled counts as changed on this machine when 
     defer tmp.cleanup();
     const io = io_mod.getIo();
 
-    // The bring-back wrote "written" and crashed before its journal line. The Mac copy changed after that.
     try tmp.dir.writeFile(io, .{ .sub_path = "unjournaled.txt", .data = "mac-edit" });
     var manifest = try testManifest(arena, &.{});
     const archive = try buildArchive(arena, &.{.{ .name = "unjournaled.txt", .data = "written" }});
@@ -1878,7 +1749,6 @@ test "a journal that cannot be removed after the manifest is written is reported
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     apply.ctx = &context;
 
-    // A folder where the journal file belongs cannot be removed as a file.
     try state_dir.dir.createDir(io, journal.file_name, std.Io.File.Permissions.fromMode(0o700));
     try testing.expectError(error.JournalNotRemoved, apply.finish());
 }
@@ -1908,7 +1778,6 @@ test "a failed manifest write keeps every covered pending record for the next ru
     };
     const baseline = [_]sandbox.BringBackFile{.{ .rel = "out/app", .size = 7, .mtime_ns = 9 }};
     try notePending(&context, "0123456789abcdef", 42, &baseline, .{ .exited = 0 }, true);
-    // A folder where manifest.json belongs makes the manifest write fail.
     try state_dir.dir.createDir(io, "manifest.json", std.Io.File.Permissions.fromMode(0o700));
     const ordered = try sandbox.readPending(arena, &context);
     var manifest = try testManifest(arena, &.{});
@@ -1922,7 +1791,6 @@ test "a failed manifest write keeps every covered pending record for the next ru
 
     const detail = commitRun(&context, &apply, &manifest, &.{"zig-out/bin/over-cap.txt"}, ordered, &notes, &.{});
     try testing.expectEqualStrings("the manifest could not be written", detail.?);
-    // The record stays, so the next run walks the stamp again and rebuilds the over-cap names.
     const pending = try sandbox.readPending(arena, &context);
     try testing.expectEqual(@as(usize, 1), pending.len);
     try testing.expectEqualStrings("0123456789abcdef", pending[0].run_id);
@@ -2053,7 +1921,6 @@ test "a pending record that outlives a committed bring-back is walked again, and
         .{ .name = "two.txt", .data = "2" },
     });
 
-    // The first run writes one.txt, leaves two.txt past its cap, and commits the manifest.
     var manifest = try testManifest(arena, &.{});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
@@ -2066,8 +1933,6 @@ test "a pending record that outlives a committed bring-back is walked again, and
     try apply.finish();
     try testing.expectEqual(@as(usize, 1), counts.written);
 
-    // A crash after the commit and before the pending record is removed leaves the record. The next run
-    // reads the manifest from disk and walks the same archive again.
     var next_manifest = try sandbox.readManifest(&context);
     var next_counts: Counts = .{};
     var next_overflow: std.ArrayList([]const u8) = .empty;
@@ -2081,7 +1946,6 @@ test "a pending record that outlives a committed bring-back is walked again, and
     try testing.expectEqual(@as(usize, 0), next_overflow.items.len);
     try testing.expectEqual(@as(usize, 2), next_manifest.brought.count());
 
-    // The next run commits, and its covered record is removed.
     const pending = try sandbox.readPending(arena, &context);
     try testing.expectEqual(@as(usize, 1), pending.len);
     try next_notes.covered.append(arena, pending[0].stamp);

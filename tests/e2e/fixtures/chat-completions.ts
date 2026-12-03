@@ -2,8 +2,6 @@ import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome } from "../../evals/eval-helpers";
 
-/// `cachedTokens` adds the detail a server that caches prompts reports, as
-/// `fixtures/custom-endpoint-captures/chat-text.sse` shows it.
 export function completion(model: string, text = "local reply", inputTokens = 12, cachedTokens?: number) {
   const details = cachedTokens === undefined ? {} : { prompt_tokens_details: { cached_tokens: cachedTokens } };
   const chunks = [
@@ -22,14 +20,10 @@ export function toolCompletion(model: string, name: string, args: unknown, callI
   return new Response(chunks.map(value => `data: ${JSON.stringify(value)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
 }
 
-/// A response whose headers never arrive, for a server that accepts a request
-/// and then says nothing. The fixture's `close()` ends it.
 export function neverAnswers(): Promise<Response> {
   return new Promise(() => {});
 }
 
-/// A streamed reply that sends one empty assistant chunk and then stops
-/// sending, without closing.
 export function stallsAfterFirstChunk(model: string): Response {
   const first = { id: "chat-stall", model, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] };
   const body = new ReadableStream({
@@ -42,9 +36,6 @@ export function stallsAfterFirstChunk(model: string): Response {
 
 type Reply = Response | Promise<Response>;
 
-/// `routes` answers paths other than `/v1/chat/completions`, such as
-/// `/v1/models`; a path with no route answers 500, so a request fx should not
-/// make fails loudly.
 export function createConfiguredProviderFixture(respond?: (body: any) => Reply, routes: Record<string, (body: any) => Reply> = {}) {
   const home = realpathSync(createIsolatedTestHome());
   const workspace = join(home, "workspace");

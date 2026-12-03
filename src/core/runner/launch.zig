@@ -1,21 +1,13 @@
-//! The launch of one placed shell command. It is the one POSIX shell string that starts the
-//! runner as a local command (spec L3): `exec` of the quoted argv, run by `/bin/sh -c`. A
-//! built-in run takes the L1 values, and a third-party provider takes the L2 values. This
-//! module is pure: no I/O and no clock.
 const std = @import("std");
 const command_environment = @import("../execution/command_environment.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const runner_main = @import("runner_main.zig");
 
-/// Extra provider arguments for isolated runs with one profile name.
 pub const Profile = struct {
     name: []const u8,
     args: []const []const u8,
 };
 
-/// The L1 values of the built-in runner. The host passes the values it loaded, so the
-/// runner never reads the config file. The login token itself never goes in the launch:
-/// only its SHA-256 hex does.
 pub const Builtin = struct {
     team_id: []const u8,
     team_slug: []const u8,
@@ -28,40 +20,19 @@ pub const Builtin = struct {
     vcpus: ?u8 = null,
 };
 
-/// What the provider needs to start one placed run. The strings are borrowed
-/// for the calls that use them.
 pub const Launch = struct {
-    /// The provider program and its first arguments. The built-in runner's argv
-    /// is `fx __fx_runner__`.
     provider: []const []const u8,
-    /// Passed to the provider before its subcommand. A third-party provider only.
     provider_args: []const []const u8 = &.{},
-    /// The state folder. A built-in run gets its keyed folder (spec L5).
     state_dir: []const u8,
-    /// The workspace root that remote runs mirror.
     workspace_root: []const u8,
-    /// Variables passed to remote runs.
     env: []const []const u8 = &.{},
-    /// Extra provider arguments for isolated runs, by profile name.
     profiles: []const Profile = &.{},
-    /// How long the provider waits after SIGTERM before SIGKILL.
     grace_ms: u32,
-    /// Set for the built-in runner (L1). Null for a third-party provider (L2).
     builtin: ?Builtin = null,
 };
 
 pub const InvocationError = error{ LocalPlacement, UnknownProfile } || std.mem.Allocator.Error;
 
-/// The one POSIX shell string that runs `command` through the runner in `cwd`. `exec` is the
-/// only word left bare. Every other word is quoted by `command_lex.quoteWord`, which leaves a
-/// word bare only when it is safe as it is. The caller owns the result, which is allocated with
-/// `alloc` and freed with it. The quoted words are built in a scratch arena, which is freed
-/// before this returns, so only the result outlives the call.
-///
-/// `timeout_ms` is the call's own timeout. It is passed to the built-in runner only (L1).
-/// A remote run passes `--env` for each name in `launch.env`. An isolated run passes `--profile`
-/// with the profile's arguments, and `default` when `profile` is null. A profile other than
-/// `default` must be in `launch.profiles`. A local command has no runner, so it is an error.
 pub fn invocation(
     alloc: std.mem.Allocator,
     launch: *const Launch,
@@ -77,7 +48,6 @@ pub fn invocation(
     return alloc.dupe(u8, text);
 }
 
-/// Builds the invocation text in `arena`, which the caller frees.
 fn buildInvocation(
     arena: std.mem.Allocator,
     launch: *const Launch,
@@ -125,8 +95,6 @@ fn buildInvocation(
     return out.toOwnedSlice(arena);
 }
 
-/// A deep copy that owns its strings, so it outlives the arena that built the
-/// source. Every field is copied here, so a new field cannot be dropped by a copy.
 pub fn duplicate(source: *const Launch, alloc: std.mem.Allocator) std.mem.Allocator.Error!Launch {
     return .{
         .provider = try dupeStrings(alloc, source.provider),
@@ -168,7 +136,6 @@ fn dupeBuiltin(alloc: std.mem.Allocator, value: Builtin) std.mem.Allocator.Error
     };
 }
 
-/// Appends `word` after a space, as one shell word.
 fn appendWord(arena: std.mem.Allocator, out: *std.ArrayList(u8), word: []const u8) !void {
     try out.append(arena, ' ');
     try out.appendSlice(arena, try command_lex.quoteWord(arena, word));
@@ -183,8 +150,6 @@ fn appendPair(arena: std.mem.Allocator, out: *std.ArrayList(u8), flag: []const u
     try appendWord(arena, out, value);
 }
 
-/// The extra arguments for `name`. `default` needs no entry in `profiles`. Any
-/// other name must have one.
 fn profileArgs(launch: *const Launch, name: []const u8) error{UnknownProfile}![]const []const u8 {
     for (launch.profiles) |profile| {
         if (std.mem.eql(u8, profile.name, name)) return profile.args;
@@ -350,7 +315,6 @@ test "invocation quotes a command with quotes, dollars, spaces, and newlines" {
         null,
         null,
     );
-    // Each `'` becomes `'\''`, and the newline stays inside the quotes.
     try testing.expectEqualStrings(
         "exec /opt/fx/vercel.sh --scope team run --mode isolated --root /Users/example/repo " ++
             "--cwd /Users/example/repo --state /Users/example/.fx/sandbox/state " ++
@@ -363,8 +327,6 @@ test "the provider receives each word and the quoted command unchanged" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // The provider is a shell that prints each argument in brackets, so the
-    // output shows every word exactly as the provider received it.
     const provider = [_][]const u8{
         "/bin/sh",
         "-c",
@@ -397,7 +359,6 @@ test "the provider receives each word and the quoted command unchanged" {
 }
 
 test "invocation under the caller's allocator frees its quoted words" {
-    // std.testing.allocator fails this test if a quoted word outlives the call.
     const text = try invocation(
         testing.allocator,
         &test_launch,

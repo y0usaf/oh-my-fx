@@ -1,16 +1,3 @@
-//! The agent list ↓, Ctrl+X, and `/agents` open: a count, then one row per
-//! open agent, in columns. Each fx comes first, named "main", or "fx 2"
-//! while several are open, with its subagents under it on a branch, and a
-//! subagent's own subagents under that one. A profile other than main
-//! comes last:
-//!
-//!   Agents 4
-//!
-//!   main          Fix the login bug   working         opus 4-7 high
-//!   ├ reviewer    Review the parser   needs approval  opus 4-7
-//!   │ └ checker   Check one fix       working         opus 4-7
-//!   └ tester      Run the auth tests  idle            gpt-5.4-mini  tester
-
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const picker_presentation = @import("picker_presentation.zig");
@@ -24,26 +11,18 @@ const Allocator = std.mem.Allocator;
 const AgentsMenuProjection = render_input.AgentsMenuProjection;
 const AgentsMenuRow = render_input.AgentsMenuRow;
 
-/// The count and the blank row under it.
 const heading_rows: u16 = 2;
-/// The most agents shown before the list scrolls.
 const max_agent_rows: u16 = 10;
-/// The most rows the list takes.
 pub const max_inline_rows: u16 = heading_rows + max_agent_rows;
-/// The heading shows once the list also has room for this many agents, or
-/// for all of them.
 const agents_beside_heading: usize = 3;
 
 const untitled = "new session";
 
-/// The columns a subagent's row gives its branch.
 fn branchWidth(row: AgentsMenuRow) usize {
     if (!row.subagent) return 0;
     return if (row.nested) 2 * branch_width else branch_width;
 }
 
-/// Whether no later row of `rows[index]`'s branch follows: the next one on
-/// it, past any of its own subagents, before the branch it hangs off ends.
 fn lastOnBranch(rows: []const AgentsMenuRow, index: usize) bool {
     const nested = rows[index].nested;
     for (rows[index + 1 ..]) |next| {
@@ -54,7 +33,6 @@ fn lastOnBranch(rows: []const AgentsMenuRow, index: usize) bool {
     return true;
 }
 
-/// The row of the subagent nested row `index` hangs off.
 fn parentRow(rows: []const AgentsMenuRow, index: usize) usize {
     var at = index;
     while (at > 0 and rows[at].nested) at -= 1;
@@ -62,14 +40,11 @@ fn parentRow(rows: []const AgentsMenuRow, index: usize) usize {
 }
 const column_gap: usize = 2;
 const branch_width: usize = 2;
-/// The widest state, "needs approval".
 const max_state_width: usize = 14;
 const max_name_width: usize = 22;
 const max_profile_width: usize = 16;
 const max_model_width: usize = 24;
 const model_label_bytes = 160;
-/// The title keeps this much room, or its own width when that is less,
-/// before the profile and then the model give up theirs.
 const min_title_width: usize = 14;
 
 fn indentWidth(width: u16) usize {
@@ -86,8 +61,6 @@ pub fn menuRowCount(projection: AgentsMenuProjection, row_budget: u16) u16 {
     return @intCast(@min(row_budget, headingRowCount(projection, row_budget) + projection.rows.len));
 }
 
-/// The first agent shown: `projection.window_start`, moved only as far as it
-/// takes to show the selected one, so the list scrolls at its edges.
 pub fn windowStart(projection: AgentsMenuProjection, row_budget: u16) usize {
     return picker_presentation.updateEdgeScrollPickerWindowStart(
         projection.window_start,
@@ -97,16 +70,11 @@ pub fn windowStart(projection: AgentsMenuProjection, row_budget: u16) usize {
     );
 }
 
-/// Its session's title, else what a subagent is for, else `untitled`. The
-/// purpose is model-written text like the title, and `appendCell` draws both
-/// through the same escaping and display-width cut.
 fn titleOf(row: AgentsMenuRow) []const u8 {
     if (row.title.len > 0) return row.title;
     return if (row.purpose.len > 0) row.purpose else untitled;
 }
 
-/// The model as the status line names it, then its effort, such as
-/// "opus 4-7 high"; empty when the model is unknown. May use `buf`.
 fn modelLabel(row: AgentsMenuRow, buf: *[model_label_bytes]u8) []const u8 {
     if (row.model.len == 0) return "";
     var compact_buf: [96]u8 = undefined;
@@ -115,20 +83,13 @@ fn modelLabel(row: AgentsMenuRow, buf: *[model_label_bytes]u8) []const u8 {
     return std.mem.print(buf, "{s}{s}{s}", .{ model, separator, row.effort }) catch row.model;
 }
 
-/// The width of each column, the same for every row of the list. A width of
-/// 0 leaves that column out.
 const Columns = struct {
-    /// A subagent's branch included.
     name: usize,
     title: usize,
     state: usize,
     profile: usize,
     model: usize,
 
-    /// Every column as wide as its widest value in `projection`, in `width`
-    /// columns after `indent`. A title too long for its room is cut, and a
-    /// narrow terminal leaves out the profile, then the model, so the name,
-    /// title, and state always fit.
     fn of(projection: AgentsMenuProjection, width: usize, indent: usize) Columns {
         var name: usize = 0;
         var title: usize = 0;
@@ -149,7 +110,6 @@ const Columns = struct {
         profile = @min(profile, max_profile_width);
         model = @min(model, max_model_width);
 
-        // One column stays free at the right edge, as in the session list.
         const fixed = indent + name + column_gap + column_gap + state;
         const room = (width -| 1) -| fixed;
         const title_floor = @min(title, min_title_width);
@@ -164,7 +124,6 @@ const Columns = struct {
         };
     }
 
-    /// A column `width` wide and the gap before it.
     fn columnRoom(width: usize) usize {
         return if (width > 0) column_gap + width else 0;
     }
@@ -186,10 +145,6 @@ const Columns = struct {
     }
 };
 
-/// Pads `line` to column `start`, then adds `text` in `style`, cut to
-/// `width` columns. A name or title comes from a prompt, which another agent
-/// may have written, so its control bytes show as escapes. Empty text adds
-/// nothing, so a row never ends in padding.
 fn appendCell(
     alloc: Allocator,
     line: *std.ArrayList(u8),
@@ -217,9 +172,6 @@ fn composeAgentRow(alloc: Allocator, projection: AgentsMenuProjection, index: us
     const selected = index == projection.selected;
     const indent = indentWidth(width);
     const columns: Columns = .of(projection, width, indent);
-    // Selection is the whole row bold and bright, as in the session list.
-    // An unselected row is dim, with its name and what it is doing in plain
-    // text, and a state that waits for the user bright.
     const dim = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
     const plain = if (selected) ui_render.selected_completion_style else "";
     const state_style = if (selected) ui_render.selected_completion_style else switch (row.state_tone) {
@@ -234,9 +186,6 @@ fn composeAgentRow(alloc: Allocator, projection: AgentsMenuProjection, index: us
     var name_start = indent;
     var name_width = columns.name;
     if (row.subagent) {
-        // The branch runs down a fx's subagents and ends at the last one, and
-        // a subagent's own subagents hang off it on a branch of their own. It
-        // is dim on every row, the selected one too, so it reads as one line.
         try line.appendSlice(alloc, ui_render.dim_style);
         if (row.nested) try line.appendSlice(alloc, if (lastOnBranch(rows, parentRow(rows, index))) "  " else "│ ");
         try line.appendSlice(alloc, if (lastOnBranch(rows, index)) "└ " else "├ ");
@@ -252,7 +201,6 @@ fn composeAgentRow(alloc: Allocator, projection: AgentsMenuProjection, index: us
     try appendCell(alloc, &line, columns.profileStart(indent), row.profile, columns.profile, dim);
     if (display_width.visibleWidthIgnoringAnsi(line.items) <= width) return line;
 
-    // Too narrow for even the name and state: cut the row at the edge.
     var clipped: std.ArrayList(u8) = .empty;
     errdefer clipped.deinit(alloc);
     try row_text.appendClipped(alloc, &clipped, line.items, width);
@@ -307,8 +255,6 @@ const armed_instance_hint_variants = [_][]const u8{
     "press delete again to close this instance",
 };
 
-/// Delete closes a subagent's or an instance's row after a second press
-/// confirms it; while there is a search, it erases the search instead.
 pub fn hintVariants(projection: AgentsMenuProjection) []const []const u8 {
     if (projection.close_armed) return if (projection.selected_instance) &armed_instance_hint_variants else &armed_hint_variants;
     if (projection.search.len > 0) return &search_hint_variants;
@@ -317,28 +263,22 @@ pub fn hintVariants(projection: AgentsMenuProjection) []const []const u8 {
 }
 
 test "agents menu hints run strictly widest to narrowest, so every variant can show" {
-    // The footer shows the first variant that fits, so a variant no narrower
-    // than the one before it never shows.
     for ([_][]const []const u8{ &hint_variants, &closable_hint_variants, &search_hint_variants }) |variants| {
         for (variants[1..], 0..) |variant, index| {
             try std.testing.expect(display_width.visibleWidth(variant) < display_width.visibleWidth(variants[index]));
         }
     }
-    // At 32 columns the plain list still says what Enter does.
     const at_32 = for (hint_variants) |variant| {
         if (display_width.visibleWidth(variant) <= 32) break variant;
     } else hint_variants[hint_variants.len - 1];
     try std.testing.expect(std.mem.find(u8, at_32, "enter switch") != null);
 }
 
-/// The visible text of row `row_index`, and whether it is drawn selected.
-/// Caller owns the text.
 fn testRow(projection: AgentsMenuProjection, row_index: u16, width: u16, row_budget: u16) !struct { text: []u8, selected: bool } {
     const alloc = std.testing.allocator;
     var row = try composeAgentsMenuRow(alloc, projection, row_index, width, row_budget);
     defer row.deinit(alloc);
     const selected = std.mem.find(u8, row.items, ui_render.selected_completion_style) != null;
-    // The row as a terminal shows it.
     var grid = try vt_emulator.Grid.init(alloc, width, 1);
     defer grid.deinit();
     try grid.feed(row.items);
@@ -419,7 +359,6 @@ test "the agent list draws an unselected row dim, with its name plain and a stat
     defer alloc.free(expected_waiting);
     try std.testing.expectEqualStrings(expected_waiting, waiting.items);
 
-    // The branch stays dim on the selected row.
     const chosen: AgentsMenuProjection = .{ .rows = &test_team, .selected = 2 };
     var last = try composeAgentsMenuRow(alloc, chosen, 4, 80, max_inline_rows);
     defer last.deinit(alloc);
@@ -449,14 +388,11 @@ test "the agent list draws the model after the state, and a profile other than m
     }
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
-    // Main runs in the main profile, so nothing follows its model.
     try grid.rowTextTrimmed(3, &text);
     try std.testing.expectEqualStrings("  main      Fix the login bug   working         opus 4-7 high", text.items);
     text.clearRetainingCapacity();
     try grid.rowTextTrimmed(4, &text);
     try std.testing.expectEqualStrings("  ├ tester  Run the auth tests  needs approval  gpt-5.4-mini   tester", text.items);
-    // The model and the profile after it are dim, as the title is; the
-    // state waiting for the user is not.
     const title = grid.cellAt(4, 13).?;
     const state = grid.cellAt(4, 33).?;
     const model = grid.cellAt(4, 49).?;
@@ -533,7 +469,6 @@ test "a failed or stopped subagent's state fits the state column, wide and narro
         .{ .name = "docs", .subagent = true, .title = "", .state = "idle" },
     };
     const projection: AgentsMenuProjection = .{ .rows = &rows };
-    // The column is as wide as the widest state shown, "stopped".
     try expectRows(projection, 80, max_inline_rows, &.{
         "  Agents 4",
         "",
@@ -542,7 +477,6 @@ test "a failed or stopped subagent's state fits the state column, wide and narro
         "  ├ tester   Run the auth tests  stopped  gpt-5.4-mini",
         "  └ docs     new session         idle",
     });
-    // Narrower, the model goes first, and the state always fits.
     try expectRows(projection, 48, max_inline_rows, &.{
         "  Agents 4",
         "",
@@ -562,8 +496,6 @@ test "a failed or stopped subagent's state fits the state column, wide and narro
 }
 
 test "a stopped row that shows what its subagent is for keeps the state column, wide and narrow" {
-    // After a quit and a resume, a subagent whose turn the quit cut short has
-    // no title yet, so its row shows its purpose and says `stopped`.
     const rows = [_]AgentsMenuRow{
         .{ .name = "main", .title = "Fix the login bug", .state = "idle" },
         .{ .name = "scout", .subagent = true, .title = "", .purpose = "日本語日本語日本語日本語", .state = "stopped" },
@@ -579,8 +511,6 @@ test "a stopped row that shows what its subagent is for keeps the state column, 
             "  └ docs   Write the docs.           idle",
         });
     }
-    // Narrower, the title cell takes what is left: a cut keeps whole wide
-    // characters, and the state column stays under one column on every row.
     try expectRows(projection, 40, max_inline_rows, &.{
         "  Agents 3",
         "",
@@ -648,14 +578,11 @@ test "a subagent with no title shows what it is for in the title's place, and a 
 }
 
 test "a purpose is drawn as a title is: control bytes, bidi overrides, and wide characters are escaped or counted, and a cut keeps whole characters" {
-    // An escape sequence, a right-to-left override, CJK, and an emoji.
     const wide = [_]AgentsMenuRow{
         .{ .name = "main", .title = "Fix the login bug", .state = "idle" },
         .{ .name = "scout", .subagent = true, .title = "", .purpose = "Audit \x1b[2J\u{202e}日本語 \u{1F642} logic", .state = "working", .state_tone = .active },
         .{ .name = "docs", .subagent = true, .title = "", .purpose = "Write", .state = "idle" },
     };
-    // The state column starts under the same column on every row, so the wide
-    // characters count as the columns they take.
     try expectRows(.{ .rows = &wide }, 80, max_inline_rows, &.{
         "  Agents 3",
         "",
@@ -669,7 +596,6 @@ test "a purpose is drawn as a title is: control bytes, bidi overrides, and wide 
         try std.testing.expect(text_utils.isTerminalSafe(row.text));
     }
 
-    // Too narrow for all of it: the cut lands between whole wide characters.
     const long = [_]AgentsMenuRow{.{ .name = "scout", .subagent = true, .title = "", .purpose = "日本語日本語日本語日本語", .state = "idle" }};
     try expectRows(.{ .rows = &long }, 30, 1, &.{
         "  └ scout  日本語日本…   idle",
@@ -695,7 +621,6 @@ test "the agent list scrolls to keep the selected agent in view, and a branch th
     rows[0] = .{ .name = "main", .title = "t", .state = "idle" };
     for (rows[1..], 1..) |*row, at| row.* = .{ .name = names[at..][0..1], .subagent = true, .title = "t", .state = "idle" };
     var projection: AgentsMenuProjection = .{ .rows = &rows, .selected = 0 };
-    // Two rows hold no heading: both go to agents.
     try expectRows(projection, 80, 2, &.{
         "  main  t  idle",
         "  ├ b   t  idle",
@@ -710,7 +635,6 @@ test "the agent list scrolls to keep the selected agent in view, and a branch th
     defer std.testing.allocator.free(bottom.text);
     try std.testing.expect(bottom.selected);
 
-    // Five rows hold the heading and three agents.
     projection.selected = 5;
     projection.window_start = windowStart(projection, 5);
     try expectRows(projection, 80, 5, &.{

@@ -1,6 +1,5 @@
 const std = @import("std");
 
-/// Matches a permission-rule pattern against a candidate: `*` matches any run of characters, including none, and `?` matches one character. Everything else matches itself.
 pub fn match(pattern: []const u8, candidate: []const u8) bool {
     var pattern_index: usize = 0;
     var candidate_index: usize = 0;

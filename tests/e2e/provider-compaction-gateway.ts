@@ -1,17 +1,3 @@
-// A fake AI Gateway that checks preserved reasoning the way Claude 4.6+ and
-// OpenAI GPT-6+ do, for provider-compaction.test.ts and the TLA+ driver in
-// tests/tla/drivers/compaction/.
-//
-// Every reply's reasoning is signed with a SIG_<label> value and bound to the
-// request that produced it. A later request that sends that reasoning after
-// anything else, with the provider's own blocks read as the conversation they
-// stand for, is an edit: the fake answers it with the provider's 400. The
-// compaction request (providerOptions.anthropic.compaction or
-// openai.compactionTrigger) is answered with frames recorded from AI Gateway
-// (fixtures/provider-compaction/, AI SDK streamText, test billing lane), each
-// with its own block key, or with the failure the caller asks for. A model
-// outside those two families gets unsigned reasoning and no check, as a
-// provider without preserved reasoning answers.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { FakeGatewayModel } from "./tmux-helpers";
@@ -31,9 +17,7 @@ export type Family = {
   name: FamilyName;
   model: string;
   signed: (signature: string) => Record<string, unknown>;
-  /** The block key of a part fx sends back, or null for any other part. */
   blockKey: (part: any) => string | null;
-  /** A recorded compaction reply whose block carries `key`. */
   compactionReply: (key: string) => string;
 };
 
@@ -67,7 +51,6 @@ export function familyOf(model: string): Family {
   return model.startsWith("openai/") ? FAMILIES.openai : FAMILIES.anthropic;
 }
 
-/** Whether the model binds its reasoning to what came before it. */
 export function bindsReasoning(model: string): boolean {
   return model.startsWith("anthropic/") || model.startsWith("openai/");
 }
@@ -93,7 +76,6 @@ export function leadingSystem(prompt: Message[]): number {
   return index;
 }
 
-/** A system message that carries only a GPT-6 effort update. */
 export function isEffortUpdate(message: Message): boolean {
   return message.role === "system" && (message.providerOptions as any)?.openai?.reasoningEffortUpdate !== undefined;
 }
@@ -102,7 +84,6 @@ export function isCompactionRequest(body: Body): boolean {
   return body.providerOptions?.anthropic?.compaction !== undefined || body.providerOptions?.openai?.compactionTrigger === true;
 }
 
-/** fx's own summary: its notes request, after the conversation or alone. */
 export function isFxSummaryRequest(body: Body): boolean {
   return JSON.stringify(body.prompt).includes("You write compaction notes");
 }
@@ -112,12 +93,10 @@ export function lastUserText(body: Body): string {
   return JSON.stringify(user?.content ?? "");
 }
 
-/** The signatures one message carries. */
 export function signaturesOf(message: Message): string[] {
   return JSON.stringify(message.content).match(SIGNATURE) ?? [];
 }
 
-/** The block key one message carries, for any family. */
 export function blockKeyOf(message: Message): string | null {
   if (message.role !== "assistant" || !Array.isArray(message.content)) return null;
   for (const part of message.content as unknown[]) {
@@ -140,15 +119,8 @@ function signedReasoning(family: Family | null, label: string, text: string): ob
   ];
 }
 
-/** A reply: a shell call that echoes, or the turn's final answer. `hold`
- * never answers; `overflow` refuses the request for its size; `refused`
- * refuses it with a 400 that fx does not send again; `length` spends its
- * output limit reasoning, with nothing to run or show, and reports
- * `inputTokens` as the request's size. */
 export type StepReply = { kind: "tool"; text?: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refused" } | { kind: "refuses_updates" } | { kind: "length"; inputTokens: number };
 
-/** The 400 the AI Gateway returns when the model's own provider fails and
- * a fallback that takes no effort update messages refuses the request. */
 function updateRefusal(model: string): Response {
   const message = "Configuration updates are only supported by GPT-6 and later models";
   const type = "AI_UnsupportedFunctionalityError";
@@ -158,7 +130,6 @@ function updateRefusal(model: string): Response {
   }, { status: 400 });
 }
 
-/** How the provider answers a compaction request. `hold` never answers. */
 export type CompactionReply =
   | { kind: "block" }
   | { kind: "status"; status: number }
@@ -167,8 +138,6 @@ export type CompactionReply =
   | { kind: "empty" }
   | { kind: "cut" }
   | { kind: "oversized" }
-  /** The 400 the AI Gateway returns when a fallback that takes no effort
-   * update messages answers in place of the model's own provider. */
   | { kind: "refuses_updates" }
   | { kind: "hold" };
 
@@ -177,23 +146,16 @@ export type Observed = {
   model: string;
   kind: "agent" | "compaction" | "fx_summary";
   body: Body;
-  /** For a compaction answered with a block, its key. */
   block?: string;
-  /** Signatures the reply carried. */
   signatures: string[];
 };
 
 export type ProviderGatewayOptions = {
   models: FakeGatewayModel[];
-  /** The model fx asks for when a request carries no model header. */
   defaultModel: string;
   step: (request: Observed) => StepReply;
   compaction: (request: Observed) => CompactionReply;
-  /** Called when a held compaction or step request arrives. */
   onHold?: (request: Observed) => void;
-  /** Whether this request's signatures and blocks are checked; always when
-   * unset. A test that makes a log as an older fx saved it turns the checks
-   * off while it does: replies are still signed and recorded. */
   checksSignatures?: () => boolean;
 };
 
@@ -205,10 +167,6 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
   const counts = { provider: 0, fx: 0, blocks: 0 };
   let gateway: ReturnType<typeof startDynamicFakeGateway>;
 
-  // What a reply's reasoning is bound to: the prompt before it, with each
-  // block read as what it covers. An effort update message binds nothing:
-  // GPT-6 kept an earlier turn's reasoning usable with the update before it
-  // removed (measured live, round 12, seq 294-299). Every other message binds.
   const canonical = (family: Family, prompt: Message[]): unknown[] => {
     const out: unknown[] = [];
     for (const message of prompt) {
@@ -257,8 +215,6 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
         case "block": {
           counts.blocks += 1;
           const key = `BLK_${counts.blocks}_${family.name}`;
-          // The block stands for the conversation it summarized, after the
-          // instructions that stay in front of it.
           blocks.set(key, { family: family.name, covers: canonical(family, body.prompt).slice(leadingSystem(body.prompt)) });
           request.block = key;
           return new Response(family.compactionReply(key), { headers: { "content-type": "text/event-stream" } });
@@ -270,8 +226,6 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
         case "no_block":
           return fakeGatewaySse([{ type: "text-delta", id: "t", delta: "I cannot summarize this." }, { type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage: usage(raw) }]);
         case "answer":
-          // The model answered the conversation, with its signed reasoning,
-          // instead of compacting it.
           return fakeGatewaySse([
             ...signedReasoning(family, `answer${request.index}`, "Answer the question."),
             { type: "text-delta", id: "t", delta: "Here is my answer." },

@@ -1,24 +1,3 @@
-// Walks fx's quiet notice (src/core/execution/quiet_notice.zig) along its
-// model, tests/tla/managed_execution/QuietWait.tla.
-//
-// TLC writes the model's state graph. Four of its variables (`under`,
-// `outDuring`, `spellCrosses`, `heldLate`) and the last result are history the
-// code does not keep. Edges that look the same to the code, the same action from
-// the same visible state to the same visible state, are walked once: the driver
-// walks to each such edge along a shortest path, so every transition the code
-// can tell apart is checked at least once, and then follows seeded random paths.
-// Each model step becomes operations for lab.zig, which runs the real module at
-// the times the driver's clock gives. After every step the lab's state, and
-// the end, crossing, arm, and notice of every wait that ends, must match the
-// model.
-//
-// Usage (from the repository root):
-//   bun tests/tla/drivers/managed_execution/walk.ts
-//   bun tests/tla/drivers/managed_execution/walk.ts --self-check
-//   bun tests/tla/drivers/managed_execution/walk.ts --walks 1000 --steps 80 --seed 7
-//
-// Exit codes: 0 every walk matched, 1 a mismatch (or a self-check that was
-// not rejected), 2 a toolchain or build failure.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
@@ -45,8 +24,6 @@ type Hop = { from: string; to: string; label: string };
 type Step = Hop & { ops: Op[] };
 type Walk = { steps: Step[] };
 
-// The driver's model: QuietWait.tla constants for the graph it walks, and
-// how many lab milliseconds one model tick takes.
 const Limit = 2;
 const MaxCeil = 3;
 const QSat = Limit + 1;
@@ -77,7 +54,6 @@ function fail(code: number, message: string): never {
   process.exit(code);
 }
 
-// mulberry32: small, seedable, and the same in every runtime.
 function rng(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -139,12 +115,8 @@ async function loadGraph(out: string): Promise<Graph> {
   return { states, next, init };
 }
 
-// What the code can see of a model state: everything but the ghosts and the
-// last result.
 const codeView = (s: Model) => JSON.stringify([s.cmd, s.quiet, s.waiting, s.ceil, s.waitAge, s.armed, s.polled, s.held, s.steerDue]);
 
-// The operations one model step becomes, at the driver's clock `now` after
-// the step's time has passed.
 function opsFor(label: string, t: Model, now: number): Op[] {
   switch (label) {
     case "Output": return [{ op: "output", now }];
@@ -172,9 +144,6 @@ function stepsFor(graph: Graph, hops: Hop[]): Step[] {
   return steps;
 }
 
-// Each walk picks among the next steps in proportion to
-// 1 / (1 + how often their action was taken so far), so rare actions such as
-// a finish during a wait are exercised as often as a tick.
 function randomWalks(graph: Graph, seed: number): Walk[] {
   const random = rng(seed);
   const walks: Walk[] = [];
@@ -201,8 +170,6 @@ function randomWalks(graph: Graph, seed: number): Walk[] {
   return walks;
 }
 
-// A shortest path to every state, then one walk per edge the code can tell
-// apart.
 function edgeWalks(graph: Graph): { walks: Walk[]; edges: number; distinct: number } {
   const parent = new Map<string, Hop | null>([[graph.init, null]]);
   const queue = [graph.init];
@@ -250,9 +217,6 @@ function runLab(bin: string, walks: Walk[], out: string, name: string): Result[]
 
 type Mismatch = { walk: number; step: number; label: string; path: string[]; field: string; model: unknown; real: unknown };
 
-// The refinement mapping: what the model's next state says the lab must
-// report. `tamper` expects a notice one tick early, to prove the checks can
-// fail.
 function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean): { mismatches: Mismatch[]; seen: Map<string, number> } {
   const mismatches: Mismatch[] = [];
   const seen = new Map<string, number>();
@@ -271,7 +235,6 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
         failed = true;
         mismatches.push({ walk: w, step: i, label: step.label, path: walk.steps.slice(0, i + 1).map((x) => x.label), field, model, real });
       };
-      // Time passed; the code has not looked.
       if (own.length === 0) return;
       for (const result of own) if (result.error) expect("lab error", null, result.error);
       const real = own[own.length - 1]!;
@@ -324,7 +287,6 @@ const coverage = [...outcome.seen.entries()].sort((a, b) => b[1] - a[1]).map(([l
 console.log(`steps per action: ${coverage}`);
 
 if (options.selfCheck) {
-  // Planted defects in the module, each a line of quiet_notice.zig changed.
   const source = readFileSync(module, "utf8");
   const mutants = [
     { name: "never arms a wait on new output", target: "if (!due) next.armed = true;", planted: "if (!due) next.armed = wait.armed;" },

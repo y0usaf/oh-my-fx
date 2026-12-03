@@ -8,14 +8,8 @@ const url_authority = @import("../shared/url_authority.zig");
 
 const Allocator = std.mem.Allocator;
 
-// Sign in with Vercel supports exactly openid, email, profile and offline_access,
-// and silently filters anything else. fx only needs identity plus a refresh token,
-// so it asks for those two and nothing more. An earlier `use:ai-gateway` entry was
-// never a real scope: it was dropped on every grant and bought nothing.
 pub const default_scope = "openid offline_access";
 
-/// Returns the first requested scope the issuer did not grant. A silently reduced
-/// grant is otherwise invisible until some later request fails with a 401.
 pub fn missingGrantedScope(requested: []const u8, granted: []const u8) ?[]const u8 {
     var wanted = std.mem.tokenizeScalar(u8, requested, ' ');
     while (wanted.next()) |scope| {
@@ -131,12 +125,6 @@ pub const TokenTypeHint = enum {
     refresh_token,
 };
 
-/// Whether a refresh forced by a 401 for `rejected_token` rotates a saved
-/// login that holds `saved_access_token`, and is `saved_expired` when past
-/// its refresh deadline: only while it still holds the rejected token or is
-/// past that deadline. Otherwise another fx already replaced it, and rotating
-/// again would make the token every other fx holds fail too
-/// (`tests/tla/auth/SharedLoginRefresh.tla` NoRedundantRotation).
 pub fn rejectedLoginRotates(saved_access_token: []const u8, rejected_token: []const u8, saved_expired: bool) bool {
     return saved_expired or std.mem.eql(u8, saved_access_token, rejected_token);
 }
@@ -167,7 +155,6 @@ pub fn pkceChallengeAlloc(alloc: Allocator, verifier: []const u8) ![]u8 {
 }
 
 pub fn isLoopbackHttpUrl(url: []const u8) bool {
-    // std.http writes the path into the request line as it is, so a CR or LF there would start a header.
     if (url_authority.hasSpaceOrControl(url)) return false;
     if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
@@ -299,9 +286,6 @@ pub fn refreshToken(
     return parseTokenSet(alloc, bytes);
 }
 
-/// Runs once just before a logout asks the issuer to revoke its login, so the
-/// command can say what it waits for. A logout with nothing to revoke never
-/// runs it.
 pub const BeforeRevocation = struct {
     context: *const anyopaque,
     run: *const fn (context: *const anyopaque) void,
@@ -511,7 +495,6 @@ pub const QueryError = std.mem.Allocator.Error || error{
     EmptyQueryValue,
 };
 
-/// Returns an owned decoded value for the first matching form/query key.
 pub fn queryValueAlloc(
     alloc: Allocator,
     query: []const u8,
@@ -526,7 +509,6 @@ pub fn queryValueAlloc(
     return error.MissingQueryParameter;
 }
 
-/// Returns an owned non-empty decoded value for the first matching key.
 pub fn queryValueNonEmptyAlloc(
     alloc: Allocator,
     query: []const u8,
@@ -550,8 +532,6 @@ const PercentDecodeDetailedError = std.mem.Allocator.Error || error{
     InvalidPercentDigit,
 };
 
-/// The value can be an authorization code, so the buffer it is decoded into is
-/// wiped when it is refused or shrunk. The result comes straight from `alloc`.
 fn percentDecodeAllocDetailed(alloc: Allocator, value: []const u8) PercentDecodeDetailedError![]u8 {
     var wiping: secret.Wiping = .init(alloc);
     const wiping_alloc = wiping.allocator();
@@ -709,7 +689,6 @@ fn requiredPositiveInteger(object: std.json.ObjectMap, key: []const u8) !i64 {
 }
 
 test "a loopback endpoint override refuses a bracketed host with text after it, and keeps a loopback one" {
-    // `std.Uri.parse` reads the first as host `[::1]` and port 43123, dropping `evil.test`.
     for ([_][]const u8{ "http://[::1]evil.test:43123/token", "http://[::1]x:43123/token", "http://[::1]:43123]x/token", "http://[]:43123/token" }) |url| {
         std.testing.expect(!isLoopbackHttpUrl(url)) catch |err| {
             std.debug.print("url {s}\n", .{url});
@@ -982,7 +961,6 @@ test "a reduced grant names the scope the issuer withheld" {
         "offline_access",
         missingGrantedScope("openid offline_access", "openid").?,
     );
-    // The scope fx used to request was never advertised, so every grant dropped it.
     try std.testing.expectEqualStrings(
         "use:ai-gateway",
         missingGrantedScope("openid offline_access use:ai-gateway", "openid offline_access").?,
@@ -1043,7 +1021,6 @@ test "oauth parsers reject non-object JSON" {
     try std.testing.expectError(OAuthError.OAuthRequestFailed, mapOAuthHttpError(std.testing.allocator, "42"));
 }
 
-/// An issuer that answers every request with `reply`.
 const ReplyTransport = struct {
     reply: []const u8,
 
@@ -1096,7 +1073,6 @@ test "an OAuth device poll, refresh, or revocation gives back no block that stil
         .device_authorization_endpoint = @constCast("https://vercel.com/device"),
         .token_endpoint = @constCast("https://vercel.com/token"),
     };
-    // A short secret, and one long enough to outgrow a buffer that grows.
     var long: [2048]u8 = @splat('x');
     @memcpy(long[0.."SECRET_MARK".len], "SECRET_MARK");
     for ([_][]const u8{ "SECRET_MARK", &long }) |value| {
@@ -1137,9 +1113,6 @@ test "an OAuth reply refused after its token was copied gives back no block that
 }
 
 test "decoding a callback value gives back no block that still holds it, also when it is refused" {
-    // Safe build modes overwrite every block `free` gives back, so the wipes of
-    // the refused values show only in ReleaseFast and ReleaseSmall builds. The
-    // decoded code shrinks by realloc, which shows in every mode.
     var scan: testing_allocator.ReleaseScan = .{ .needle = "AUTH_CODE_MARK" };
     const alloc = scan.allocator();
     const code = try queryValueNonEmptyAlloc(alloc, "state=S1&code=AUTH_CODE_MARK%2Bplus", "code");
@@ -1162,15 +1135,10 @@ test "decoding a callback value gives back no block that still holds it, also wh
 test "an OAuth reply gives back no block that still holds its secrets on fuzzed replies" {
     try std.testing.fuzz({}, fuzzReplySecrets, .{
         .corpus = &(@import("fuzz_seed").slices(.{
-            // A token reply with two long tokens, a Bearer type, and a lifetime.
             "\x00\x00\x80\x01\x00\x80\x03\x00\x00\x05\x02\x3c",
-            // A device authorization reply.
             "\x02\x00\x10\x07\x00\x00\x08\x00\x00\x05\x02\x3c",
-            // Escaped tokens, so only their decoded copies hold the marker.
             "\x00\x01\x00\x01\x01\x00\x03\x00\x00\x05\x02\x3c",
-            // A reply cut off inside its refresh token.
             "\x00\x00\x40\x01\x00\xff\x05\x02\x3c\xc0",
-            // A reply refused after its token was copied: the type is a number.
             "\x00\x00\x08\x03\x02\x00",
         }) ++ @import("fuzz_corpus").oauth_reply_secrets.*),
     });
@@ -1180,14 +1148,8 @@ test "every saved input of the oauth_reply_secrets fuzz target starts with the l
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").oauth_reply_secrets);
 }
 
-/// Builds a reply from a fuzzed recipe, three bytes a field, in which only
-/// the secret fields carry the marker; one byte left over cuts the reply
-/// short. Then parses it every way fx parses a reply. Whether a parse
-/// succeeds, refuses the reply, or finds no JSON, no block it gives back may
-/// still hold the marker.
 fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
     const marker = "SECRET_MARK";
-    // The fields below index 3 are the secrets.
     const names = [_][]const u8{
         "access_token", "refresh_token", "device_code", "token_type",       "scope",
         "expires_in",   "interval",      "user_code",   "verification_uri",

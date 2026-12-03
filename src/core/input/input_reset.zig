@@ -14,8 +14,6 @@ const debug_trace = @import("../shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Non-owning view of the Core state affected by current-input and session
-/// resets. Callers retain ownership of every referenced state value.
 pub const State = struct {
     edit: *editor_state.State,
     picker: *picker_state.State,

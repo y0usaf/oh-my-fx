@@ -1,20 +1,11 @@
 name: TLA+ custom model connections
 
-# Checks the custom model connection models in tests/tla/configured_provider/:
-# TLC on every config, planted mutations included, then the driver, which
-# runs the built fx along the models against local fake servers, walks
-# src/gateway/request_deadlines.zig through its lab, and plants bugs that it
-# must catch. It runs only on request: on a pull request labeled
-# ci:tla-configured-provider, or when this workflow is dispatched on a branch.
-
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 concurrency:
-  # Adding some other label starts a run that skips the check, so it gets its
-  # own group instead of cancelling a check in progress.
   group: tla-configured-provider-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci:tla-configured-provider' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
@@ -37,13 +28,10 @@ jobs:
       FX_SOUND: "0"
     steps:
       - uses: actions/checkout@v4
-      # The driver runs the built binary and builds a lab around the deadline module.
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          # The build job saves this cache on main for its ReleaseSafe fx
-          # build, so this job does not start from an empty cache.
           cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2

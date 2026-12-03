@@ -11,15 +11,12 @@ import type {
   RenderLabManifest,
 } from "./types";
 
-// The scenario's command row shows its steps in short form.
 export const ACTIVE_TOOL_MARKER = "Running sleep, printf, sleep";
 export const TERMINAL_TOOL_MARKER = "Ran sleep, printf, sleep";
-// Ctrl+O shows the scenario's command in full.
 export const EXPANDED_TERMINAL_TOOL_MARKER = "Ran sleep 1; i=1";
 const ACTIVE_TOOL_FINAL_MARKER = "RENDER_LAB_LOCAL_GATEWAY_OK";
 const OBSERVABILITY_PERMISSION_PROMPT = "Would you like to run the following command?";
 const OBSERVABILITY_PERMISSION_REVIEW = "Permission needed";
-// The shell prompt the scenarios print before each fx launch.
 export const PROMPT_TEXT = "FX_RENDER_LAB%";
 
 export function commandMoreCount(text: string): number | null {
@@ -571,8 +568,6 @@ function assertActiveActivitySequence(
   const submittedRows = lines.flatMap((line, row) =>
     line.includes(submittedMarker) ? [row] : []
   );
-  // A group with one call has no summary row: the call is the group's
-  // header, so its activity row is also its group row.
   const groupRows = lines.flatMap((line, row) =>
     (line.includes("tool call") || (line.startsWith("● ") && line.includes(activeMarker))) &&
       row < lines.length - 1
@@ -674,8 +669,6 @@ function assertCommandOutputScrollback(
   let previousRow = -1;
   for (let index = 1; index <= 32; index++) {
     const marker = `ACTIVE_TOOL_LINE_${String(index).padStart(2, "0")}`;
-    // Ctrl+O shows a command's output under it at the detail indent, with
-    // no rail; the main screen's railed rows never count.
     const rows = lines.flatMap((line, row) =>
       line.trimStart().startsWith(marker) ? [row] : []
     );
@@ -1037,8 +1030,6 @@ function semanticText(line: string): string {
   return line;
 }
 
-// The active fx starts below the last shell prompt above its footer. Output
-// from an earlier fx session sits above that prompt, so it is not part of the band.
 function activeRegionStart(grid: string[], footer: Footer | undefined): number {
   const end = footer ? footer.input : grid.length;
   for (let index = end - 1; index >= 0; index -= 1) {
@@ -1109,7 +1100,6 @@ function isFooterHintRow(line: string): boolean {
   return text.length > 0 && !isDividerRow(line) && !isInputRow(text);
 }
 
-// Ctrl+O's footer is its keys alone, on the bottom row, under one blank row.
 function hasTranscriptViewerFooter(grid: string[]): boolean {
   let row = grid.length - 1;
   while (row > 0 && isSemanticBlank(grid[row] ?? "")) row -= 1;

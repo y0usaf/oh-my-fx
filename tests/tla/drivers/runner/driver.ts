@@ -1,36 +1,3 @@
-// Checks shell runs and remote runs against tests/tla/runner/RunnerSetup.tla
-// and RemoteRun.tla by trace validation (RunnerSetupTrace.tla and
-// RemoteRunTrace.tla).
-//
-// The models describe the code in src/core/runner/, so the
-// run of the built fx needs --next. --self-check needs only TLC.
-//
-// An observation set describes one scenario. A setup set holds the inputs of
-// each shell call (and its repository), the destination (whether it resolves),
-// fx-sandbox and each repository's consent record at the start, the user's
-// answers to the copy question, and the outcome: where each call ran or that it
-// was refused, the copy questions opened, the yes answers (each writes
-// config.remote and the consent record), and fx-sandbox and the records at the
-// end. A run set is the ordered events of one remote run. TLC accepts a set
-// when the model has a behavior that gives all of it.
-//
-// Usage (from the repository root):
-//   bun tests/tla/drivers/runner/driver.ts --self-check
-//   bun tests/tla/drivers/runner/driver.ts --next          # after zig build
-//   bun tests/tla/drivers/runner/driver.ts --self-check --only ac-05 --jobs 4
-//
-// --self-check reads the hand-written sets in fixtures/*.json, requires TLC
-// to accept each one, then changes each set in the one way its fixture names
-// (a remote run reported as local, a second send, a write over a Mac edit, a
-// prompt after a decline, a yes that was never given, and so on) and requires
-// TLC to reject it. --next runs each fixture's scenario through the built fx
-// against a fake Vercel API (tests/e2e/fixtures/fake-vercel-api.ts) and a fake
-// model gateway, turns what happened into the same sets, and checks and
-// tampers them the same way. Each repository is its own folder and its own ACP
-// session, as in the product.
-//
-// Exit codes: 0 every check met, 1 a check missed, 2 a harness failure or
-// --next without the runner code.
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -40,24 +7,15 @@ import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 const SPEC_DIR = join(TLA_ROOT, "runner");
 const FIXTURES = join(import.meta.dirname, "fixtures");
 
-// ---------------------------------------------------------------------------
-// Observation sets.
-
 const REQUESTS = ["none", "local", "remote"] as const;
 const RULES = ["none", "local", "remote", "isolated"] as const;
 const FLOORS = ["none", "remote", "isolated"] as const;
 const LOGINS = ["none", "expired", "valid", "other_user"] as const;
 const SURFACES = ["interactive", "headless"] as const;
-// accept is a yes to the copy question: the consent, the write, then the run.
-// decline is a no or a dismissal (E8). no_answer is the 15-minute limit (E15),
-// which --next does not wait for.
 const ANSWERS = ["accept", "decline", "no_answer"] as const;
-// A repository's consent record: none, a record for this destination, or one for another destination.
 const CONSENTS = ["none", "dest", "other"] as const;
 const OUTCOMES = ["local", "remote", "isolated", "refused"] as const;
-// The answers that set the decline mark (RunnerSetup.tla FormDecline).
 const MARKING_ANSWERS: readonly string[] = ["decline", "no_answer"];
-// Each repository is one folder, and each folder is one ACP session.
 const REPOS = ["A", "B"] as const;
 const EVENTS = [
   "push_ok", "push_failed", "stop_before_send", "send_ran", "send_not_run", "send_failed", "send_gone", "resumed",
@@ -66,7 +24,6 @@ const EVENTS = [
   "mac_edit", "stop_requested", "kill_sent", "stop_exit",
   "exit_cmd", "exit_125", "exit_143", "exit_255",
 ] as const;
-// The scenarios --self-check must cover, by a fixture's `covers`.
 const REQUIRED_COVERAGE = [
   "AC-2", "AC-3", "AC-4", "AC-5", "AC-6", "AC-7", "AC-8", "AC-9", "AC-10", "AC-11", "AC-12",
   "sub-agent", "login-change",
@@ -91,11 +48,8 @@ type SetupObs = {
   login: Login;
   configured: boolean;
   configValid: boolean;
-  // false when the destination does not resolve: no team, a team not found, or a set project missing.
   destOk: boolean;
-  // fx-sandbox exists at the start.
   sandbox: boolean;
-  // each repository's consent record at the start.
   records: Record<string, Consent>;
   answers: Answer[];
   cancels: Record<string, number>;
@@ -104,11 +58,8 @@ type SetupObs = {
   loginChange: null | { to: Login; before: string };
   outcomes: Record<string, Outcome[]>;
   prompts: number;
-  // yes answers: each one writes config.remote and the consent record.
   writes: number;
-  // fx-sandbox exists at the end.
   sandboxAfter: boolean;
-  // each repository's consent record at the end.
   recordsAfter: Record<string, Consent>;
 };
 
@@ -123,21 +74,19 @@ type RunTamper =
   | "stop-before-id" | "early-bring-back" | "exit-code-lie" | "resend-without-resume"
   | "gone-record-kept";
 
-/// How --next drives a fixture's scenario. Everything else comes from the
-/// setup set's inputs.
 type Drive = {
-  command?: string; // the command each call runs after its marker and pwd
-  faults?: Record<string, unknown>; // fake API faults, set before the run
-  stop?: boolean; // run in the background, then stop it
-  stopWhenExecSent?: boolean; // stop once the exec request reached the fake
-  file?: string; // the repository file the command may change
-  deletes?: boolean; // the command deletes `file` in the sandbox, so its bring back finds it gone (V9)
-  macEdit?: boolean; // edit `file` on the Mac once the command changed it remotely
-  dismiss?: boolean; // the decline is a dismissal of the form, not a No
-  defaultTeam?: boolean; // false: the user has no defaultTeamId
-  cliTeam?: string; // the Vercel CLI's currentTeam, by team id
-  teamSetting?: string; // sandbox_team in settings.json, by slug
-  projectSetting?: string; // sandbox_project in settings.json
+  command?: string;
+  faults?: Record<string, unknown>;
+  stop?: boolean;
+  stopWhenExecSent?: boolean;
+  file?: string;
+  deletes?: boolean;
+  macEdit?: boolean;
+  dismiss?: boolean;
+  defaultTeam?: boolean;
+  cliTeam?: string;
+  teamSetting?: string;
+  projectSetting?: string;
 };
 
 type Fixture = {
@@ -228,8 +177,6 @@ function parseSetup(value: unknown, where: string): SetupObs {
     expect(Array.isArray(outcomesIn[name]) && outcomesIn[name].length > 0, `${where}.outcomes.${name}`, "a non-empty list");
     outcomes[name] = outcomesIn[name].map((o: unknown, i: number) => oneOf(OUTCOMES, o, `${where}.outcomes.${name}[${i}]`));
   }
-  // A consent record for this destination needs the destination to exist (the
-  // model's readiness reads the project, and the fake has no other way to show it).
   for (const repo of repos) {
     expect(records[repo] !== "dest" || (s.sandbox && s.destOk), `${where}.records.${repo}`,
       "a record for this destination needs fx-sandbox and a resolved destination");
@@ -307,14 +254,10 @@ function parseFixture(path: string): Fixture {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Tampers: each changes a set in one way the model forbids.
-
 function copySetup(s: SetupObs): SetupObs {
   return JSON.parse(JSON.stringify(s));
 }
 
-/// The first outcome, in call order, that `match` accepts.
 function findOutcome(s: SetupObs, match: (o: Outcome) => boolean, last = false): [string, number] {
   const all: Array<[string, number]> = [];
   for (const call of Object.keys(s.outcomes).sort()) {
@@ -423,9 +366,6 @@ function tamperRun(r: RunObs, kind: RunTamper): { set: RunObs; why: string } {
   }
 }
 
-// ---------------------------------------------------------------------------
-// TLC.
-
 const str = (value: string) => `"${value}"`;
 const bool = (value: boolean) => (value ? "TRUE" : "FALSE");
 const tuple = (items: string[]) => `<<${items.join(", ")}>>`;
@@ -468,9 +408,6 @@ function setupModule(s: SetupObs): string {
   return lines.join("\n");
 }
 
-/// The trace constants: each input domain is the one value the run observed,
-/// so TraceInit has exactly one initial state. Repos, calls and records are the
-/// ones in the fixture.
 function setupCfg(s: SetupObs): string {
   const calls = Object.keys(s.calls).sort();
   const subs = calls.filter((c) => s.calls[c]!.sub);
@@ -547,9 +484,6 @@ async function verdict(kind: "setup" | "run", set: SetupObs | RunObs, dir: strin
   throw new HarnessError(`TLC failed on ${dir} (exit ${run.exitCode}); see ${join(dir, "tlc.log")}`);
 }
 
-// ---------------------------------------------------------------------------
-// Checks.
-
 type Line = { order: number; text: string; ok: boolean };
 
 type Job = { order: number; label: string; kind: "setup" | "run"; set: SetupObs | RunObs; want: Verdict; dir: string };
@@ -622,22 +556,13 @@ async function selfCheck(only: string | null, parallel: number): Promise<number>
   return summarize(lines, started, out, missing.map((name) => `no fixture covers ${name}`));
 }
 
-// ---------------------------------------------------------------------------
-// --next: the built fx along the same scenarios.
-//
-// Written against the shell runner contracts (decide, admission, readiness
-// and setup, the runner contract, the remote runner, errors E1 to E15 and
-// notes N1 to N16, the config file, and the copy question). It needs
-// src/core/runner/ and stops with a message without it.
-
 const NEXT_MODEL = "openai/gpt-5.5";
 const VALID_TOKEN = "fake-vercel-token-valid";
 const OTHER_TOKEN = "fake-vercel-token-other";
-// The token fx sends to a loopback test endpoint, whatever login it read (transport.zig test_token, AC-30).
 const TEST_TOKEN = "fx-test-token";
 const USER = { id: "user_fake_a", username: "example-a", email: "a@example.com" };
 const OTHER_USER = { id: "user_fake_b", username: "example-b", email: "b@example.com" };
-const HEADLESS_REFUSAL_MS = 5_000; // AC-7
+const HEADLESS_REFUSAL_MS = 5_000;
 const TURN_TIMEOUT_MS = 120_000;
 
 type ToolResult = {
@@ -645,7 +570,7 @@ type ToolResult = {
   call: string;
   turn: number;
   attempt: number;
-  stop: boolean; // the result of the stop of this attempt
+  stop: boolean;
   text: string;
   json: Record<string, any> | null;
 };
@@ -668,7 +593,6 @@ function contentText(content: unknown): string {
   return "";
 }
 
-/// The shell results in one gateway request body, by tool call id.
 function toolResults(body: string): Map<string, string> {
   const results = new Map<string, string>();
   const prompt = (JSON.parse(body) as { prompt?: Array<{ content: unknown }> }).prompt ?? [];
@@ -690,7 +614,6 @@ function parseJson(text: string): Record<string, any> | null {
   }
 }
 
-/// A shell call id: `<call>_t<turn>_a<attempt>`, and `_stop` for its stop.
 function callId(call: string, turn: number, attempt: number) {
   return `${call}_t${turn}_a${attempt}`;
 }
@@ -717,16 +640,12 @@ function commandFor(f: Fixture, call: string) {
   return `${marker(call)}; pwd; ${f.drive.command ?? "true"}`;
 }
 
-// The refusals: E1 to E15 start with this text, and N1, N2, N10, N11, N12 and
-// N16 make the runner exit 125 with a `fx: did not run` line.
 function refused(result: ToolResult): boolean {
   if (result.text.includes("fx did not run this command")) return true;
   if (result.json?.error?.executed === false) return true;
   return result.json?.exit_code === 125 && result.text.includes("fx: did not run");
 }
 
-/// Stops --next when the built fx's shell tool has no `runner` field with
-/// experimental.sandbox_execution on (AC-1): a run would only measure main.
 async function schemaBlocker(): Promise<string | null> {
   const { startDynamicFakeGateway, fakeGatewayFinalText } = await targetHelpers();
   const evalHelpers = await import(pathToFileURL(join(worktree, "tests", "evals", "eval-helpers.ts")).href);
@@ -766,16 +685,11 @@ async function schemaBlocker(): Promise<string | null> {
   }
 }
 
-// The fake account's destinations (tests/e2e/fixtures/fake-vercel-api.ts). A
-// scenario's destination is TEAM_ONE and fx-sandbox, unless it names others.
 const TEAM_ONE = { id: "team_fake_1", slug: "fake-one", name: "Fake 1" };
 const TEAM_TWO = { id: "team_fake_2", slug: "fake-two", name: "Fake 2" };
 const FAKE_WEB = { id: "prj_fake_1", name: "fake-web" };
 const SANDBOX_PROJECT = { id: "prj_sandbox", name: "fx-sandbox" };
 
-/// A scenario's sandbox config: its rules, each repository's floor, and the
-/// remote slot when the scenario starts configured (for the login's user, on
-/// the default destination).
 function sandboxConfig(f: Fixture, world: SetupObs, paths: Record<Repo, string>): string {
   if (!world.configValid) return "{\"rules\": 3}\n";
   const calls = Object.keys(world.calls).sort();
@@ -806,7 +720,6 @@ function sandboxConfig(f: Fixture, world: SetupObs, paths: Record<Repo, string>)
 }
 
 function writeLogin(home: string, login: Login, cliTeam: string | null) {
-  // The Vercel CLI's auth.json and config.json in both places fx reads them (macOS and XDG).
   const places = [
     join(home, "Library", "Application Support", "com.vercel.cli"),
     join(home, ".local", "share", "com.vercel.cli"),
@@ -822,8 +735,6 @@ function writeLogin(home: string, login: Login, cliTeam: string | null) {
   }
 }
 
-/// A small ACP client: requests, the prompt loop, and answers to
-/// elicitation/create and session/request_permission.
 class Acp {
   private buffer = "";
   private waiters: Array<(line: string) => void> = [];
@@ -874,8 +785,6 @@ class Acp {
 
 type NextObservation = { setup?: SetupObs; run?: RunObs; problems: string[] };
 
-/// The world a fixture starts from. A run-only fixture starts ready: the default
-/// destination, fx-sandbox, and the consent of its repository.
 function worldOf(f: Fixture): SetupObs {
   if (f.setup) return f.setup;
   return {
@@ -907,10 +816,8 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
   const evalHelpers = await import(pathToFileURL(join(worktree, "tests", "evals", "eval-helpers.ts")).href);
   const { startFakeVercelApi } = await import(pathToFileURL(join(worktree, "tests", "e2e", "fixtures", "fake-vercel-api.ts")).href);
   const remoteSetup = await import(pathToFileURL(join(worktree, "tests", "e2e", "remote-setup-fixture.ts")).href);
-  // The real path, so the pwd a local run prints matches it.
   const home: string = realpathSync(evalHelpers.createIsolatedTestHome());
   const repos = [...new Set(Object.values(world.calls).map((c) => c.repo))].sort() as Repo[];
-  // No folder name is a prefix of another: the fake API rewrites Mac paths with a plain string replace.
   const paths = Object.fromEntries(REPOS.map((repo) => [repo, join(home, "work", repo === "A" ? "repo" : "second-repo")])) as Record<Repo, string>;
   for (const repo of repos) mkdirSync(paths[repo], { recursive: true });
   mkdirSync(join(home, ".fx", "sandbox"), { recursive: true, mode: 0o700 });
@@ -928,7 +835,6 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
   const configPath = join(home, ".fx", "sandbox", "config.json");
   writeFileSync(configPath, sandboxConfig(f, world, paths), { mode: 0o600 });
   writeLogin(home, world.login, f.drive.cliTeam ?? null);
-  // The consent records start as the fixture says, for the login's user.
   const loginUser = world.login === "other_user" ? OTHER_USER : USER;
   for (const repo of repos) {
     const record = world.records[repo] ?? "none";
@@ -952,8 +858,6 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
     },
     privateRoot: join(home, "vercel-private"),
     macRoots: repos.map((repo) => paths[repo]),
-    // A login change lands after fx read the login and before it is read again (V1):
-    // the test override signs in the other account from then on, and the login file changes too.
     afterRequest: (entry: { route: string }) => {
       if (world.loginChange && !loginChanged && entry.route === "user") {
         loginChanged = true;
@@ -964,15 +868,12 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
   });
   Object.assign(api.faults, f.drive.faults ?? {});
 
-  // Where each call is in the script, by turn.
   let turn = 1;
   const answersLeft = [...(s?.answers ?? [])];
   const answered: Answer[] = [];
   let prompts = 0;
   const cancelsLeft: Record<string, number> = { ...(s?.cancels ?? {}) };
   const cancels: Record<string, number> = Object.fromEntries(calls.map((c) => [c, 0]));
-  // ACP only: fx's own status for each tool call, the stop reason of each prompt
-  // by repository and turn, and each call the driver cancelled, with its turn.
   const toolStatus = new Map<string, string>();
   const stopReasons = new Map<string, string>();
   const cancelledAt: Array<{ call: string; turn: number }> = [];
@@ -1002,11 +903,8 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
       const parsed = parseCallId(id);
       if (parsed && !results.has(id)) results.set(id, { id, ...parsed, text, json: parseJson(text) });
     }
-    // The prompt names the repository of its session, so each session sees only its own calls.
     const label = (/for repo ([AB]), turn/.exec(body)?.[1] ?? repos[0]) as Repo;
     const session = calls.filter((c) => repoOf(c) === label);
-    // A scenario with no sub-agent call has no child. The subagent tool is not
-    // advertised on every surface, so its absence does not mark a child.
     const isChild = session.some((c) => world.calls[c]!.sub) && !body.includes("\"name\":\"subagent\"");
     const mine = session.filter((c) => world.calls[c]!.sub === isChild);
     if (!isChild && session.some((c) => world.calls[c]!.sub)) {
@@ -1020,7 +918,6 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
         }, finishToolCalls]);
       }
     }
-    // The first attempts of this turn go out together, in one response.
     const first = mine.filter((c) => !seen.has(callId(c, turn, 0)));
     if (first.length === mine.length && first.length > 0) return fakeGatewaySse([...first.map((c) => shellCall(c, 0)), finishToolCalls]);
     for (const c of mine) {
@@ -1029,10 +926,6 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
         if (!seen.has(id)) break;
         const result = results.get(id)!;
         if (f.drive.stop && result.json?.state === "running" && !seen.has(`${id}_stop`)) {
-          // A stop while the runner awaits the id stops once the exec request
-          // reached the fake (`stopWhenExecSent`: its command line is held back).
-          // Any other stop waits until the fake sent the command line, so the
-          // id is out before the stop.
           const reached = f.drive.stopWhenExecSent
             ? await until(() => api.log.some((e: any) => e.kind === "exec"), 30_000)
             : await until(() => api.log.some((e: any) => e.kind === "exec" && e.notes.includes("command line sent")), 30_000);
@@ -1065,7 +958,6 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
     FX_MODEL: NEXT_MODEL,
   });
 
-  // Watch the remote and Mac copies of the file while the run goes on (AC-12).
   const watcher = setInterval(() => {
     if (!file || cmdEditAt !== null) return;
     const remote = api.remotePath(file);
@@ -1170,8 +1062,6 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
   writeFileSync(join(dir, "results.json"), `${JSON.stringify([...results.values()], null, 2)}\n`);
 
   const commands: Array<any> = api.commands();
-  // Where a call ran, from positive evidence only: its exec in the fake, or
-  // the local folder path that its pwd printed.
   const whereRan = (result: ToolResult): Outcome => {
     if (result.json?.error?.executed === false) {
       problems.push(`${result.id} was refused as an invalid request: ${result.text}`);
@@ -1180,8 +1070,6 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
     if (refused(result)) return "refused";
     const ran = commands.find((cmd) => cmd.kind === "exec" && cmd.args.join(" ").includes(marker(result.call)));
     if (ran) return ran.sandbox.startsWith("fx-iso-") ? "isolated" : "remote";
-    // A local run prints its own pwd. The floor notice names the folder too,
-    // so only the command's output counts as evidence.
     const root = paths[repoOf(result.call)];
     const output = String(result.json?.output_delta ?? "");
     if (output.includes(root) && !output.includes(api.remotePath(root))) return "local";
@@ -1189,9 +1077,6 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
     return "refused";
   };
 
-  // A call the driver cancelled while its prompt was open returns no tool result.
-  // fx's own status for the call decides; with none, the turn's cancelled stop
-  // reason does. A cancelled call never ran, so the model's outcome is refused.
   const canceledOutcome = (cancel: { call: string; turn: number }): Outcome | null => {
     const prefix = `${cancel.call}_t${cancel.turn}_`;
     const statuses = [...toolStatus.entries()].filter(([id]) => id.startsWith(prefix)).map(([, status]) => status);
@@ -1201,8 +1086,6 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
     return null;
   };
 
-  // The consent record of each repository at the end: "dest" when it is the
-  // record of the destination now in the sandbox config, "other" for any other.
   const consentsAfter = (): Record<string, Consent> => {
     const config = existsSync(configPath) ? parseJson(readFileSync(configPath, "utf8")) : null;
     const slot = config?.remote ?? null;
@@ -1241,7 +1124,6 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
       loginChange: s.loginChange && loginChanged ? s.loginChange : null,
       outcomes,
       prompts: surface === "headless" ? 0 : prompts,
-      // Each yes runs the locked write of config.remote and the consent record.
       writes: answered.filter((a) => a === "accept").length,
       sandboxAfter: world.sandbox || api.log.some((e) => e.route === "createProject" && e.status === 200),
       recordsAfter: consentsAfter(),
@@ -1260,9 +1142,6 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
   return { setup, run, problems };
 }
 
-/// The remote run's events from the fake API's log, its commands, the
-/// driver's own actions and the final tool result, in time order. Times are
-/// Date.now() values; the log's count from the fake's start.
 function remoteRunEvents(
   f: Fixture,
   api: { startedAt: number; log: Array<any> },
@@ -1282,9 +1161,6 @@ function remoteRunEvents(
   const execCmd = exec ? commands.find((cmd) => cmd.id === exec.commandId) : undefined;
   if (seen.stopAt !== null) add(seen.stopAt, 3, "stop_requested");
   if (!exec) {
-    // Nothing reached the sandbox as the command: a failed step before the
-    // exec (N1, N2), a stop before the send, or a request that failed before
-    // it was fully sent.
     const failure = log.find((entry) => entry.status !== null && entry.status >= 400 &&
       ["createSandbox", "getSandbox", "write", "cmd"].includes(entry.route));
     if (exitCode === 143) add(end, 20, "stop_before_send");
@@ -1294,9 +1170,6 @@ function remoteRunEvents(
       add(end, 2, "send_failed");
     }
   } else {
-    // A 410 on the exec is the session ending before the command line (V3): the send is refused, the
-    // one resume (a GET with resume=true, logged as getSandbox) runs, and the exec goes out again.
-    // The fake logs the refused exec with no kind, so it is told apart from the exec that ran.
     const gone = log.find((entry) => entry.route === "cmd" && entry.status === 410);
     add(when(gone ?? exec) - 0.5, 1, "push_ok");
     if (gone) {
@@ -1309,10 +1182,6 @@ function remoteRunEvents(
     const held = Number(f.drive.faults?.delayCommandLineMs) || 0;
     if (dropped) add(end - 1, 4, "no_id");
     else add(when(exec) + held + 1, 4, "id_arrives");
-    // The watcher samples every 20 ms, so a command that writes and exits within
-    // one sample is seen after its exit, or not at all. The command's write came
-    // before its exit, so an edit seen once the command has exited is placed just
-    // before the exit.
     const remoteEdited = seen.remoteFile !== null && existsSync(seen.remoteFile) &&
       readFileSync(seen.remoteFile, "utf8") !== seen.pushed;
     const exitedAt = execCmd?.status === "exited" && execCmd.endedAt !== null ? execCmd.endedAt - 0.5 : null;
@@ -1320,17 +1189,13 @@ function remoteRunEvents(
       ? (exitedAt !== null ? Math.min(seen.cmdEditAt, exitedAt) : seen.cmdEditAt)
       : (remoteEdited ? exitedAt : null);
     if (editAt !== null) add(editAt, 5, "cmd_edits");
-    // The command deleted the pushed file in the sandbox (V9): it is missing once the run has ended.
     const deleted = f.drive.deletes === true && seen.remoteFile !== null && !existsSync(seen.remoteFile);
     if (deleted) add(exitedAt ?? end - 2, 5, "cmd_deletes");
     if (seen.macEditAt !== null) add(seen.macEditAt, 6, "mac_edit");
-    // The fake's idle close (`idleCloseAfterBytes`) ends the exec stream with this note.
     const idle = exec.notes.find((note: string) => note.startsWith("stream closed after"));
     const logs = log.filter((entry) => entry.route === "cmdLogs" && entry.commandId === exec.commandId);
     if (idle) {
       add(logs[0] ? when(logs[0]) - 0.5 : end - 2, 7, "idle_close");
-      // The first stream is the one the idle close ended, so the reattach is the first answered log
-      // read after the exec, not necessarily the first log read.
       const reattach = logs.find((entry) => entry.status === 200 && entry.seq > exec.seq);
       if (reattach) add(when(reattach), 8, "reattach_ok");
       else if (exitCode === 255) add(end - 1, 8, "reattach_lost");
@@ -1374,8 +1239,6 @@ async function next(only: string | null, parallel: number): Promise<number> {
     try {
       jobs = jobsFor(f, sets, out, lines.length);
     } catch (error) {
-      // The run did not record an event this fixture's tampered check needs.
-      // The fixture is missed with that reason, and its accepted checks still run.
       if (!(error instanceof FixtureError)) throw error;
       problems.push(`${f.name}: the tampered check cannot run: ${error.message}`);
       jobs = jobsFor(f, sets, out, lines.length, false);
@@ -1384,8 +1247,6 @@ async function next(only: string | null, parallel: number): Promise<number> {
   }
   return summarize(lines, started, out, problems);
 }
-
-// ---------------------------------------------------------------------------
 
 function option(name: string): string | null {
   const at = process.argv.indexOf(name);

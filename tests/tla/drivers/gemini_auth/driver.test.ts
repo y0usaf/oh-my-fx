@@ -1,11 +1,3 @@
-// GeminiDpopRefresh: real fx processes (`fx ask --provider google` and
-// `fx logout google` from zig-out/bin/fx, or FX_BIN) share one saved Google
-// AI Ultra plan login (`google-auth.json` under `google-auth.lock`) against a
-// fake Google OAuth + Gemini server. Each scenario's ordered log of token
-// requests (with DPoP nonce), issuer answers, disk saves/clears, sign-outs, and
-// kills is checked by TLC through tests/tla/gemini_auth/GeminiDpopRefreshTrace.tla,
-// Design A of tests/tla/gemini_auth/GeminiDpopRefresh.tla. Every real run must
-// be ACCEPTED.
 import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -54,7 +46,6 @@ async function waitForProcessBlockedOrDone(
   void proc.done.then(finish);
   if (earlyEvent) void earlyEvent.then(finish);
 
-  // Deadline guard: fail the wait if neither the trace line nor process exit arrives in time.
   const timer = setTimeout(() => {
     if (settled) return;
     settled = true;
@@ -461,14 +452,12 @@ test(
       async (w) => {
         const p1 = spawnGoogleAsk(w, "p1", binary);
         const closeStream = await got200Signal.promise;
-        // Kill p1 by PID right at the fake's 200 signal, before p1 can save google-auth.json.
         process.kill(p1.pid, "SIGKILL");
         w.noteKill("p1");
         r1 = await p1.done;
         closeStream();
         diskAfterKill = readGoogleAuthDisk(w.home);
 
-        // p2 runs next under the dropped lock, reads unpersisted rt=0, gets invalid_grant, and clears.
         const p2 = spawnGoogleAsk(w, "p2", binary);
         r2 = await p2.done;
       },
@@ -502,7 +491,6 @@ test(
       serverNonce: 0,
     };
 
-    // 1. NonceRetryAtMostOnce: 3rd /token request in the same refresh attempt.
     const thirdNonceRetry: GeminiAuthEvent[] = [
       { event: "token_req", data: { p: "p1", rt: 0, nonce: 0 } },
       { event: "token_nonce", data: { p: "p1", nonce: 1 } },
@@ -514,7 +502,6 @@ test(
     expect(v1.verdict).toBe("VIOLATES");
     expect(v1.broken).toContain("NonceRetryAtMostOnce");
 
-    // 2. NoSpentRefresh: p2 sends rt=0 after p1 redeemed it without dying mid-rotation.
     const spentRefresh: GeminiAuthEvent[] = [
       { event: "token_req", data: { p: "p1", rt: 0, nonce: 0 } },
       { event: "token_ok", data: { p: "p1", access: 1, rt: 1, nonce: 1 } },
@@ -525,7 +512,6 @@ test(
     expect(v2.verdict).toBe("VIOLATES");
     expect(v2.broken).toContain("NoSpentRefresh");
 
-    // 3. NoLostUpdate + NoStaleOverwrite: a save regresses rt, access, and nonce.
     const staleSave: GeminiAuthEvent[] = [
       { event: "token_req", data: { p: "p1", rt: 0, nonce: 0 } },
       { event: "token_ok", data: { p: "p1", access: 2, rt: 2, nonce: 2 } },
@@ -539,7 +525,6 @@ test(
     expect(v3.broken).toContain("NoLostUpdate");
     expect(v3.broken).toContain("NoStaleOverwrite");
 
-    // 4. ClearOnlyWithCause: clear after 503 (no invalid_grant, no sign_out).
     const clearOn503: GeminiAuthEvent[] = [
       { event: "token_req", data: { p: "p1", rt: 0, nonce: 0 } },
       { event: "token_fail", data: { p: "p1", status: 503 } },
@@ -549,7 +534,6 @@ test(
     expect(v4.verdict).toBe("VIOLATES");
     expect(v4.broken).toContain("ClearOnlyWithCause");
 
-    // 5. SignOutSticks: save after sign_out restores the login.
     const saveAfterSignOut: GeminiAuthEvent[] = [
       { event: "token_req", data: { p: "p1", rt: 0, nonce: 0 } },
       { event: "sign_out", data: { none: 0 } },
@@ -560,7 +544,6 @@ test(
     expect(v5.verdict).toBe("VIOLATES");
     expect(v5.broken).toContain("SignOutSticks");
 
-    // 6. REJECTED: API replay without prior 401.
     const unrejectedReplay: GeminiAuthEvent[] = [
       { event: "api_send", data: { p: "p1", access: 0 } },
       { event: "api_answer", data: { p: "p1", access: 0, ok: true } },
@@ -570,7 +553,6 @@ test(
     expect(v6.verdict).toBe("REJECTED");
     expect(v6.firstBad?.index).toBe(2);
 
-    // 7. INCONCLUSIVE: empty trace.
     const v7 = await checkTrace([], baseCfg, join(artifacts, "control-empty"));
     expect(v7.verdict).toBe("INCONCLUSIVE");
 

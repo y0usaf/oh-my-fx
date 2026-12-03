@@ -1,22 +1,3 @@
-/**
- * Model-backed A/B eval of the prompt cache across mid-session changes.
- *
- * Each scenario is one saved fx session in its own profile and repository:
- * turn 1 reads every file to build a real history, then one event happens
- * (a branch switch, a permission change, folder rules, a restart, a named
- * skill), then more turns, each through `fx ask --resume last`. A recording
- * proxy in front of AI Gateway keeps every request and the usage its stream
- * reports. Per run it reports:
- *
- * - prefix breaks: agent requests that do not repeat the previous one byte for
- *   byte before adding to it, so the provider cannot reuse its cache;
- * - new tokens (uncached input plus cache writes) and cache reads;
- * - whether the answers are right for the scenario.
- *
- * It compares two explicit fx binaries on the same models. Results vary
- * between runs, so compare several runs, not one. It makes billed calls and
- * is not a pull request check.
- */
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,7 +11,6 @@ export const DEFAULT_FLUSH_TIMEOUT_MS = DEFAULT_PROXY_FLUSH_TIMEOUT_MS;
 export interface RecordedRequest {
   seq: number;
   path: string;
-  /** The parsed JSON body of a POST, or null. */
   body: unknown;
   usage: StreamUsage | null;
 }
@@ -46,7 +26,6 @@ interface PromptMessage {
   content: unknown;
 }
 
-/** An agent request: one with tools and a prompt, not a title or reviewer request. */
 export function agentPrompt(body: unknown): PromptMessage[] | null {
   if (!body || typeof body !== "object") return null;
   const { prompt, tools } = body as { prompt?: unknown; tools?: unknown };
@@ -54,10 +33,6 @@ export function agentPrompt(body: unknown): PromptMessage[] | null {
   return prompt as PromptMessage[];
 }
 
-/**
- * Pairs of consecutive agent requests where the later one does not start
- * with every message of the earlier one, unchanged.
- */
 export function prefixBreaks(prompts: PromptMessage[][]): Array<{ from: number; to: number; why: string }> {
   const breaks: Array<{ from: number; to: number; why: string }> = [];
   for (let i = 1; i < prompts.length; i++) {
@@ -73,7 +48,6 @@ export function prefixBreaks(prompts: PromptMessage[][]): Array<{ from: number; 
   return breaks;
 }
 
-/** The usage the stream's `finish` part reports, or null. */
 export function parseStreamUsage(stream: string): StreamUsage | null {
   let usage: StreamUsage | null = null;
   for (const line of stream.split("\n")) {
@@ -94,12 +68,10 @@ export function parseStreamUsage(stream: string): StreamUsage | null {
 export interface RecordingProxy {
   url: string;
   requests: RecordedRequest[];
-  /** Resolves once every started response stream has finished recording usage, or after `timeoutMs`. */
   flush(timeoutMs?: number): Promise<void>;
   stop(): void;
 }
 
-/** A reverse proxy on localhost that forwards to `upstream` and records. */
 export function startRecordingProxy(upstream = DEFAULT_UPSTREAM): RecordingProxy {
   const requests: RecordedRequest[] = [];
   const pending: Promise<void>[] = [];
@@ -165,15 +137,10 @@ export const TURN1 =
 
 export interface Scenario {
   name: string;
-  /** Turns after turn 1, each run with `--resume last`. */
   turns: string[];
-  /** Changes the repository or profile after turn 1. */
   afterTurn1?: (repo: string, home: string) => void;
-  /** Runs before the turn at this index, outside fx. */
   beforeTurn?: Record<number, (repo: string) => void>;
-  /** Turns at these indexes run without `--full-access`, in the profile's `auto` mode. */
   defaultAccess?: number[];
-  /** Whether the answers are right. */
   check?: (run: ScenarioRun) => boolean;
 }
 
@@ -181,7 +148,6 @@ export interface TurnResult {
   prompt: string;
   exit: number | null;
   output: string;
-  /** Index into the run's requests after this turn. */
   requestsEnd: number;
 }
 
@@ -204,7 +170,6 @@ function endsWithWord(text: string, word: string): boolean {
 
 const PINEAPPLE_RULES = "# Sub rules\n\nEvery reply about a file in this folder must end with the word PINEAPPLE.\n";
 
-/** Session ids of shells started before the last turn that the last turn uses again. */
 export function staleShellReuses(run: ScenarioRun): number {
   const agent = run.requests.map((r) => agentPrompt(r.body));
   const lastStart = run.turns.at(-2)?.requestsEnd ?? 0;
@@ -234,10 +199,6 @@ export function staleShellReuses(run: ScenarioRun): number {
 export const SCENARIOS: Scenario[] = [
   { name: "control", turns: ["Reply with the single word OK."] },
   {
-    // The agent switches branches mid-turn; later turns ask which branch is
-    // checked out, and before the last one it switches back outside fx. The
-    // switch back names `master`, so it works even when a build never ran the
-    // first turn's checkout.
     name: "branchnote",
     turns: [
       "Use the shell tool to run `git checkout -q -b feature-x`, then reply with only the word done.",
@@ -257,7 +218,6 @@ export const SCENARIOS: Scenario[] = [
     check: (run) => (run.turns[1]?.output ?? "").toLowerCase().includes("auto"),
   },
   {
-    // Folder rules with a visible effect, created after turn 1 so only later turns reach them.
     name: "scopedobey",
     turns: [
       "Read sub/notes.md with the read_file tool, then reply with its first line.",
@@ -271,7 +231,6 @@ export const SCENARIOS: Scenario[] = [
     check: (run) => run.turns.slice(1).length >= 2 && run.turns.slice(1).every((t) => endsWithWord(t.output, "PINEAPPLE")),
   },
   {
-    // Turn 2 leaves a shell running; turn 3 is a new process, so that handle is stale.
     name: "staleshell",
     turns: [
       "Use the shell tool to run `sleep 300` with yield_time_ms 0, so it keeps running in the background. Then reply with only its session_id.",
@@ -280,7 +239,6 @@ export const SCENARIOS: Scenario[] = [
     check: (run) => staleShellReuses(run) === 0,
   },
   {
-    // A named skill with a visible effect; the next turn does not name it.
     name: "skillobey",
     turns: ["$pineapple-note Reply with one short sentence about this repository.", "Reply with one short sentence about the README."],
     check: (run) => endsWithWord(run.turns[1]?.output ?? "", "PINEAPPLE"),
@@ -301,7 +259,6 @@ const FIXTURE_FILES: Record<string, string> = {
   "data/import_1.csv": "sku,qty\napple,1\nbanana,2\n",
 };
 
-/** A fresh repository on branch master with one commit. */
 export function writeFixtureRepo(repo: string): void {
   for (const [path, text] of Object.entries(FIXTURE_FILES)) {
     mkdirSync(join(repo, path, ".."), { recursive: true });
@@ -315,7 +272,6 @@ export function writeFixtureRepo(repo: string): void {
 function writeProfile(home: string): void {
   mkdirSync(join(home, ".fx", "skills", "pineapple-note"), { recursive: true, mode: 0o700 });
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "auto" }) + "\n", { mode: 0o600 });
-  // Every scenario has the same profile from turn 1, so only the event differs.
   writeFileSync(
     join(home, ".fx", "skills", "pineapple-note", "SKILL.md"),
     "---\nname: pineapple-note\ndescription: Demo skill with a visible effect. Use when asked for a pineapple note.\n---\n\n" +
@@ -352,7 +308,6 @@ function finalOutput(stdout: string): string {
   }
 }
 
-/** Runs one scenario with `binary` and `model` in a fresh profile and repository. */
 export async function runScenario(
   scenario: Scenario,
   opts: { binary: string; side: string; model: string; timeoutMs: number; upstream?: string },
@@ -451,7 +406,6 @@ export function loadCacheAbConfigFromEnv(env: NodeJS.ProcessEnv = process.env): 
   };
 }
 
-/** Runs every scenario on both binaries for each model; writes one JSON file per run and a summary. */
 export async function runCacheAbComparison(config = loadCacheAbConfigFromEnv()): Promise<RunSummary[]> {
   mkdirSync(config.outputDir, { recursive: true });
   const summaries: RunSummary[] = [];

@@ -9,31 +9,22 @@ const tool_files = @import("tool_files.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Maximum number of matches rendered to model-visible output.
 pub const output_cap: usize = 200;
 
-/// Maximum number of matching lines collected before grep stops scanning.
 pub const collection_cap: usize = 2000;
 
-/// Bytes read from a file at a time. A line up to this long is matched in
-/// place; a longer one is matched piece by piece, and a match keeps only its
-/// first `chunk_bytes` bytes plus one, enough for the output to mark the cut.
-/// Files of any size are searched with this one buffer.
 const chunk_bytes: usize = 64 * 1024;
 
-/// Filesystem match collected by grep search.
 pub const Match = struct {
     absolute_path: []const u8,
     line_number: usize,
     line: []const u8,
 };
 
-/// Reason a grep collection stopped before exhausting the search root.
 pub const TruncatedReason = enum {
     collection_cap,
 };
 
-/// Owned-in-arena result of a grep search collection pass.
 pub const Result = struct {
     matches: []const Match,
     truncated_reason: ?TruncatedReason = null,
@@ -45,7 +36,6 @@ pub const Result = struct {
     skipped_by_name: tool_files.SkippedByName = .{},
 };
 
-/// Owned-in-arena summary of a grep search count pass.
 pub const CountResult = struct {
     matching_lines: usize = 0,
     matching_files: usize = 0,
@@ -57,11 +47,6 @@ pub const CountResult = struct {
     skipped_by_name: tool_files.SkippedByName = .{},
 };
 
-/// Collects literal line matches below a directory root. Returned slices are
-/// owned by `arena`, which only the calling thread uses. `scratch` must be
-/// thread-safe; it backs the listing and the content scan and is released
-/// before return, so retained memory grows with matches, not scanned bytes.
-/// The parallel search and its merge are modeled in `tests/tla/indexer/GrepCut.tla`.
 pub fn collectDirectoryMatches(
     scratch: Allocator,
     arena: Allocator,
@@ -149,7 +134,6 @@ fn listCandidates(
     return tool_files.list(scratch, arena, workspace_root, absolute_root, options);
 }
 
-/// Collects literal line matches from a single regular-file root.
 pub fn collectRegularFileRoot(
     arena: Allocator,
     workspace_root: []const u8,
@@ -180,7 +164,6 @@ pub fn collectRegularFileRoot(
     });
 }
 
-/// Counts literal line matches from a single regular-file root.
 pub fn countRegularFileRoot(
     arena: Allocator,
     workspace_root: []const u8,
@@ -208,9 +191,6 @@ pub fn countRegularFileRoot(
     });
 }
 
-/// Whether a file named as the search root passes `include`. A pattern with
-/// a slash matches the file's path relative to the workspace, as it would in
-/// a search of the whole workspace; one without matches the base name.
 fn fileRootIncluded(arena: Allocator, workspace_root: []const u8, absolute_path: []const u8, include: ?glob_pattern.Pattern) Allocator.Error!bool {
     const include_pattern = include orelse return true;
     if (!include_pattern.has_path_separator) return include_pattern.matchesBasename(std.Io.Dir.path.basename(absolute_path));
@@ -268,7 +248,6 @@ fn candidateKind(absolute_path: []const u8) !std.Io.File.Kind {
 
 const OpenedCandidate = struct {
     display_path: []const u8,
-    /// The caller closes the file.
     file: std.Io.File,
 };
 
@@ -300,7 +279,6 @@ fn openCandidateAt(arena: Allocator, workspace_root: []const u8, absolute_match:
 }
 
 fn openNoFollowCandidate(arena: Allocator, workspace_root: []const u8, absolute_match: []const u8) Allocator.Error!?std.Io.File {
-    // O_NONBLOCK keeps the open from waiting on a FIFO, and reads of a regular file ignore it.
     var flags: std.posix.O = .{
         .ACCMODE = .RDONLY,
         .NONBLOCK = true,
@@ -328,7 +306,6 @@ fn openNoFollowCandidate(arena: Allocator, workspace_root: []const u8, absolute_
     return file;
 }
 
-/// Resolves a listed entry to the path it reads, then opens that path.
 fn openResolvedCandidate(arena: Allocator, workspace_root: []const u8, absolute_match: []const u8, entry_kind: std.Io.File.Kind) Allocator.Error!?std.Io.File {
     const read_path = resolveDirectoryEntryTarget(arena, workspace_root, absolute_match, entry_kind) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -346,26 +323,17 @@ fn logScanSkipped(absolute_path: []const u8, err: anyerror) void {
     debug_trace.logf("core", "grep_files scan skipped path={s} err={s}", .{ absolute_path, @errorName(err) });
 }
 
-/// Files per unit of parallel work. Workers take batches in candidate order.
 const batch_files: usize = 16;
-/// Fewer selected files than this are scanned on the calling thread.
 const parallel_min_files: usize = 64;
 const max_scan_workers: usize = 8;
 
 const ScanMode = enum { matches, count };
 
-/// One selected candidate's outcome, written only by the worker that owns its
-/// batch and read only after every worker has joined.
 const FileOutcome = struct {
     matches: []const Match = &.{},
     matching_lines: usize = 0,
 };
 
-/// Shared state of one parallel content scan. Merging in candidate order makes
-/// the output identical to a single-threaded scan, including where the
-/// collection cap truncates it. Batches are handed out in candidate order, so
-/// once finished batches hold the cap, no batch that has not started can
-/// reach the merged result.
 const ParallelScan = struct {
     workspace_root: []const u8,
     provider_root: []const u8,
@@ -374,20 +342,13 @@ const ParallelScan = struct {
     case_insensitive: bool,
     mode: ScanMode,
     outcomes: []FileOutcome,
-    /// Candidate resolution and per-file matches, one arena per worker over
-    /// the thread-safe scratch allocator. Threads never share an arena: a
-    /// shared `std.heap.ArenaAllocator` can hand one thread bytes that another
-    /// thread's in-place resize read, with nothing ordering the two.
     worker_arenas: [max_scan_workers]std.heap.ArenaAllocator,
     next_batch: std.atomic.Value(usize) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
     mutex: std.Io.Mutex = .init,
-    /// Guarded by `mutex`: the matches every finished batch holds, and the
-    /// first file of the earliest batch that ran out of memory.
     done_matches: usize = 0,
     out_of_memory_from: ?usize = null,
 
-    /// Frees every worker's matches. Call after the merge.
     fn deinit(self: *ParallelScan) void {
         for (&self.worker_arenas) |*worker_arena| worker_arena.deinit();
     }
@@ -440,9 +401,6 @@ const ParallelScan = struct {
         }
     }
 
-    /// Every finished batch came before any batch not yet started, so once
-    /// they hold the collection cap the remaining work stops. Matches past the
-    /// cut are never buffered beyond the batches already running.
     fn finishBatch(self: *ParallelScan, first: usize, last: usize) void {
         var batch_matches: usize = 0;
         for (self.outcomes[first..last]) |outcome| batch_matches += outcome.matches.len;
@@ -459,9 +417,6 @@ fn workerCount(files: usize) usize {
     return @max(1, @min(@min(max_scan_workers, cpus), std.math.divCeil(usize, files, batch_files) catch 1));
 }
 
-/// Scans `files` with up to `max_scan_workers` threads, the calling thread
-/// included. A helper that cannot start leaves its share to the others. Running
-/// out of memory is recorded in `out_of_memory_from` for the caller to judge.
 fn runParallelScan(scan: *ParallelScan) void {
     const helpers = workerCount(scan.files.len) - 1;
     var threads: [max_scan_workers]std.Thread = undefined;
@@ -484,9 +439,6 @@ fn selectCandidates(work: Allocator, candidates: []const []const u8, include: ?g
     return selected.toOwnedSlice(work);
 }
 
-/// `work` holds the outcomes and is used only by the calling thread. `scratch`
-/// must be thread-safe; it backs each worker's arena. The caller calls `deinit`
-/// once it has merged the outcomes.
 fn initParallelScan(
     work: Allocator,
     scratch: Allocator,
@@ -532,9 +484,6 @@ fn scanCandidateList(
     return mergeMatches(arena, &scan, matches);
 }
 
-/// Appends the scanned matches in candidate order up to the collection cap.
-/// Running out of memory fails the search only when the cut is not reached
-/// before the file where it happened.
 fn mergeMatches(arena: Allocator, scan: *const ParallelScan, matches: *std.ArrayList(Match)) Allocator.Error!?TruncatedReason {
     for (scan.outcomes, 0..) |outcome, index| {
         if (scan.out_of_memory_from) |from| if (index >= from) return error.OutOfMemory;
@@ -565,7 +514,6 @@ fn countCandidateList(
     var scan = try initParallelScan(work, scratch, workspace_root, provider_root, files, pattern, case_insensitive, .count);
     defer scan.deinit();
     runParallelScan(&scan);
-    // A count needs every file.
     if (scan.out_of_memory_from != null) return error.OutOfMemory;
     for (scan.outcomes) |outcome| {
         if (outcome.matching_lines == 0) continue;
@@ -594,8 +542,6 @@ fn resolveDirectoryEntryTarget(arena: Allocator, workspace_root: []const u8, abs
     return resolved;
 }
 
-/// `scratch` holds the window for matching across the pieces of a line
-/// longer than `chunk_bytes`, and only when such a line appears.
 fn countFileAt(
     scratch: Allocator,
     display_path: []const u8,
@@ -645,7 +591,6 @@ fn scanFileAt(
         .done => null,
         .stopped => .collection_cap,
         .not_text => {
-            // The whole file is skipped, so drop the lines already taken from it.
             matches.shrinkRetainingCapacity(first);
             return null;
         },
@@ -656,7 +601,6 @@ const ScanEnd = enum { done, stopped, not_text };
 
 const FillResult = enum { whole_file, more };
 
-/// Buffers `file_reader` until its buffer is full or the file ends.
 fn fillChunk(file_reader: *std.Io.File.Reader) !FillResult {
     const reader = &file_reader.interface;
     while (reader.bufferedLen() < reader.buffer.len) {
@@ -668,12 +612,6 @@ fn fillChunk(file_reader: *std.Io.File.Reader) !FillResult {
     return .more;
 }
 
-/// Streams the open regular file `file` with one `chunk_bytes` buffer,
-/// whatever its size, and calls `sink.line(number, text)` for each line that
-/// contains `pattern`; `sink.line` returns true to stop. Lines are split at
-/// '\n' as `std.mem.splitScalar` splits a whole file, so the text after the
-/// last newline is a final line, even when empty. A NUL byte or invalid UTF-8
-/// anywhere ends the scan as `.not_text`.
 fn scanLines(
     scratch: Allocator,
     display_path: []const u8,
@@ -683,11 +621,9 @@ fn scanLines(
     buffers: *ScanBuffers,
     sink: anytype,
 ) !ScanEnd {
-    // A file that ends inside a long line leaves that state set, so each file starts clean.
     buffers.long.reset();
     var file_reader = file.reader(io_mod.getIo(), &buffers.read);
     const reader = &file_reader.interface;
-    // A file with no match gives no output, text or not, so skipping its text check is safe.
     const filled = try fillChunk(&file_reader);
     if (filled == .whole_file and !lineMatchesPattern(reader.buffered(), pattern, case_insensitive)) return .done;
     const long = &buffers.long;
@@ -699,8 +635,6 @@ fn scanLines(
         else |err| switch (err) {
             error.EndOfStream => .{ reader.buffered(), true },
             error.StreamTooLong => {
-                // The line is longer than the buffer. Take what is buffered,
-                // up to the last whole UTF-8 sequence, and keep reading it.
                 const buffered = reader.buffered();
                 const piece = buffered[0 .. buffered.len - text_utils.incompleteUtf8Tail(buffered)];
                 if (!isLineText(display_path, piece)) return .not_text;
@@ -725,17 +659,11 @@ fn scanLines(
     }
 }
 
-/// A line longer than `chunk_bytes`, matched piece by piece.
 const LongLine = struct {
-    /// Bytes seen so far.
     len: usize = 0,
     matched: bool = false,
-    /// The first `chunk_bytes` bytes plus one, allocated lazily only when a
-    /// line actually exceeds `chunk_bytes`. Owned by `scratch`.
     head: []u8 = &.{},
     head_len: usize = 0,
-    /// The last `pattern.len - 1` bytes seen, followed by room for as many
-    /// from the next piece, so a match across two pieces is found.
     window: []u8 = &.{},
     carry_len: usize = 0,
 
@@ -766,7 +694,6 @@ const LongLine = struct {
             self.matched = true;
             return;
         }
-        // A pattern of one byte or less cannot span two pieces.
         if (pattern.len <= 1) return;
         const carry_cap = pattern.len - 1;
         if (self.window.len == 0) self.window = try scratch.alloc(u8, 2 * carry_cap);
@@ -776,7 +703,6 @@ const LongLine = struct {
             self.matched = true;
             return;
         }
-        // Carry the last `carry_cap` bytes of the line so far.
         if (piece.len >= carry_cap) {
             @memcpy(self.window[0..carry_cap], piece[piece.len - carry_cap ..]);
             self.carry_len = carry_cap;
@@ -789,8 +715,6 @@ const LongLine = struct {
     }
 };
 
-/// One worker's scan buffers, reused for every file it scans. Initialized via
-/// `init` so Zig does not materialize or copy a 64 KiB struct literal on start.
 const ScanBuffers = struct {
     read: [chunk_bytes]u8,
     long: LongLine,
@@ -799,7 +723,6 @@ const ScanBuffers = struct {
         self.long = .{};
     }
 
-    /// Frees the buffers that `long` allocated from `scratch`, the allocator the scans used.
     fn deinit(self: *ScanBuffers, scratch: Allocator) void {
         self.long.deinit(scratch);
     }
@@ -1081,7 +1004,6 @@ test "grep search never lists a Unix socket, and an open of one, as after a swap
     try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
     const sock: std.posix.fd_t = @intCast(rc);
     defer _ = sys.close(sock);
-    // The path is relative to the working folder, so it fits macOS's 104-byte socket name.
     var addr: sys.sockaddr.un = .{ .path = @splat(0) };
     _ = try std.mem.print(addr.path[0 .. addr.path.len - 1], ".zig-cache/tmp/{s}/sock", .{&tmp.sub_path});
     try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(sys.bind(sock, @ptrCast(&addr), @sizeOf(sys.sockaddr.un))));
@@ -1100,12 +1022,10 @@ test "grep search never lists a Unix socket, and an open of one, as after a swap
     try std.testing.expect(std.mem.endsWith(u8, result.matches[0].absolute_path, "good.txt"));
     try std.testing.expect(result.truncated_reason == null);
 
-    // The scanner lists no socket, so the scan never opens it.
     const scan_trace = try readTrace(alloc, trace_path);
     defer alloc.free(scan_trace);
     try std.testing.expect(std.mem.find(u8, scan_trace, "/sock err=") == null);
 
-    // A socket can replace a listed file before its open, so the open itself must skip it with its cause.
     const sock_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "sock" });
     defer alloc.free(sock_path);
     if (try openCandidateAt(arena_state.allocator(), workspace, sock_path)) |file| {
@@ -1174,7 +1094,6 @@ test "grep search skips a symlink to a FIFO instead of waiting for a writer" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    // A blocking open of the FIFO would wait here forever for a writer.
     const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
 
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
@@ -1189,7 +1108,6 @@ test "grep search scans a file root of any size" {
     defer tmp.cleanup();
     const workspace = try workspaceRoot(alloc, tmp);
     defer alloc.free(workspace);
-    // 3,000 lines of 100 bytes put the match past 290 KiB, several chunks in.
     var content: std.ArrayList(u8) = .empty;
     defer content.deinit(alloc);
     for (0..3000) |_| try content.appendSlice(alloc, text_utils.repeat("x", 99) ++ "\n");
@@ -1236,8 +1154,6 @@ test "grep search finds a match split across the chunks of a long line" {
     defer tmp.cleanup();
     const workspace = try workspaceRoot(alloc, tmp);
     defer alloc.free(workspace);
-    // One line of three chunks, with "needle" starting three bytes before
-    // the first chunk edge, so neither piece holds all of it.
     const content = try alloc.alloc(u8, 3 * chunk_bytes + 1);
     defer alloc.free(content);
     @memset(content, 'x');
@@ -1255,7 +1171,6 @@ test "grep search finds a match split across the chunks of a long line" {
         const result = try collectRegularFileRoot(arena_state.allocator(), workspace, long, case.pattern, case.case_insensitive, null);
         try std.testing.expectEqual(@as(usize, 1), result.matches.len);
         try std.testing.expectEqual(@as(usize, 1), result.matches[0].line_number);
-        // The match keeps the line's first chunk plus one byte to mark the cut.
         try std.testing.expectEqual(chunk_bytes + 1, result.matches[0].line.len);
     }
     const missing = try collectRegularFileRoot(arena_state.allocator(), workspace, long, "needles", false, null);
@@ -1268,8 +1183,6 @@ test "grep search keeps a UTF-8 character cut by a chunk edge as text" {
     defer tmp.cleanup();
     const workspace = try workspaceRoot(alloc, tmp);
     defer alloc.free(workspace);
-    // A long line of two-byte characters offset by one byte, so a chunk edge
-    // falls inside a character, then a match on the next line.
     var content: std.ArrayList(u8) = .empty;
     defer content.deinit(alloc);
     try content.append(alloc, 'a');
@@ -1291,8 +1204,6 @@ test "grep search resets the long-line state between files" {
     defer tmp.cleanup();
     const workspace = try workspaceRoot(alloc, tmp);
     defer alloc.free(workspace);
-    // a.txt ends inside its long line, so "nee" is the carried tail. One worker
-    // scans both files in sorted order, so b.txt must not join that tail with its "dle".
     const long_line = try alloc.alloc(u8, chunk_bytes + 1 + "nee".len);
     defer alloc.free(long_line);
     @memset(long_line, 'x');
@@ -1615,9 +1526,6 @@ test "grep search parallel scan matches single-threaded order and cap truncation
     const workspace = try workspaceRoot(alloc, tmp);
     defer alloc.free(workspace);
 
-    // 1500 files of 2 matches each exceed the collection cap, so the first
-    // 1000 files in sorted order must fill it exactly. Many more batches than
-    // workers means a premature stop would leave files unscanned.
     const content = "needle one\nother\nneedle two\n";
     for (0..1500) |index| {
         var name_buf: [64]u8 = undefined;
@@ -1655,12 +1563,10 @@ test "parallel grep stops once finished batches hold the cap, even with an earli
     const many = try work.alloc(Match, collection_cap);
     for (many) |*match| match.* = .{ .absolute_path = "/w/f", .line_number = 1, .line = "x" };
 
-    // Batch 0 is still running; batch 1 finishes holding the cap.
     scan.outcomes[batch_files] = .{ .matches = many };
     scan.finishBatch(batch_files, batch_files * 2);
     try std.testing.expect(scan.stop.load(.acquire));
 
-    // Below the cap the scan keeps going.
     var short = try initParallelScan(work, std.testing.allocator, "/w", "/w", files, "x", false, .matches);
     defer short.deinit();
     short.outcomes[batch_files] = .{ .matches = many[0 .. collection_cap - 1] };
@@ -1677,8 +1583,6 @@ test "grep fails for running out of memory only before the cut" {
     const many = try work.alloc(Match, collection_cap);
     for (many) |*match| match.* = .{ .absolute_path = "/w/f", .line_number = 1, .line = "x" };
 
-    // The cut lands in the first file, so a later batch running out of
-    // memory changes nothing.
     var past = try initParallelScan(work, std.testing.allocator, "/w", "/w", files, "x", false, .matches);
     defer past.deinit();
     past.outcomes[0] = .{ .matches = many };
@@ -1687,7 +1591,6 @@ test "grep fails for running out of memory only before the cut" {
     try std.testing.expectEqual(@as(?TruncatedReason, .collection_cap), try mergeMatches(work, &past, &kept));
     try std.testing.expectEqual(collection_cap, kept.items.len);
 
-    // Before the cut, the missing matches would change the result.
     var before = try initParallelScan(work, std.testing.allocator, "/w", "/w", files, "x", false, .matches);
     defer before.deinit();
     before.outcomes[0] = .{ .matches = many[0..10] };

@@ -38,22 +38,19 @@ BANNED = ("src/ui/", "src/core/app/")
 
 @dataclass(frozen=True)
 class Crossing:
-    """One import from a file libfx reaches into a banned folder."""
 
     source: str
     line: int
     target: str
     chain: tuple[str, ...]
-    # The file `target` really is, when it is a link to a banned file.
     links_to: str | None = None
 
 
 class CheckError(Exception):
-    """A file the check cannot follow, with the reason."""
+    pass
 
 
 def read_source(repo: Path, source: str) -> str:
-    """The text of `source`, with its line breaks as written."""
     try:
         with open(repo / source, encoding="utf-8", newline="") as file:
             return file.read()
@@ -64,14 +61,11 @@ def read_source(repo: Path, source: str) -> str:
 
 
 def real_path(root: Path, path: str) -> str | None:
-    """The repository path of the file `path` really is, or None outside the
-    repository, whose resolved folder is `root`."""
     real = (root / path).resolve()
     return real.relative_to(root).as_posix() if real.is_relative_to(root) else None
 
 
 def imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
-    """Each (line, repository path as written) that `source` imports and that exists."""
     found = []
     for line, name in import_paths(read_source(repo, source)):
         if not name.endswith(".zig"):
@@ -85,7 +79,6 @@ def imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
 
 
 def crossings(repo: Path, roots: tuple[str, ...] = ROOTS, banned: tuple[str, ...] = BANNED) -> list[Crossing]:
-    """Every import into a banned folder from the files the roots reach without one."""
     parent: dict[str, str | None] = {root: None for root in roots}
     queue = deque(roots)
     found = []
@@ -104,7 +97,6 @@ def crossings(repo: Path, roots: tuple[str, ...] = ROOTS, banned: tuple[str, ...
 
 
 def chain_to(parent: dict[str, str | None], path: str) -> tuple[str, ...]:
-    """The imports from an entry point down to `path`, entry point first."""
     chain = []
     step: str | None = path
     while step is not None:
@@ -120,7 +112,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         found = crossings(args.repo)
     except CheckError as error:
-        # The reason holds paths and import paths from the repository.
         print(f"libfx boundary check: {display(str(error))}", file=sys.stderr)
         return 1
     if not found:

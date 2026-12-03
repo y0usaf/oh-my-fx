@@ -1,20 +1,3 @@
-// Drives the built `fx ask` through HeadlessClose.tla's ends in the middle
-// of a turn.
-//
-// TLC checks the model first: under headless-close-ask.cfg every rule holds,
-// and under the two current configs, fx before the change, SIGTERM breaks
-// CloseResumes and SIGHUP breaks NoFalseCrash. The real run then holds
-// `fx ask`'s request at the fake gateway and ends fx with each signal:
-//
-// - SIGTERM and SIGHUP close: the turn stays open with its record marked
-//   clean (NoFalseCrash), and `fx --resume` sends the request again on its
-//   own (CloseResumes);
-// - SIGINT cancels: the turn is ended `cancel` (InterruptCancels).
-//
-//   bun test ./tests/tla/drivers/cli_hangup/headless_close.test.ts
-//
-// Needs tmux, Java with tla2tools.jar, and a built fx (FX_BIN or
-// zig-out/bin/fx).
 import { expect, test } from "bun:test";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -55,15 +38,10 @@ function sessionWithPrompt(saved: any, home: string, prompt: string): string | n
 
 type Record = { phase: number; clean: boolean; deaths: number };
 
-// The newest `recovery` piece in the log: `{"record":"<64 hex>"}`, whose
-// byte 1 is the phase (1 = sending), bit 0 of byte 2 is `clean_exit`, and
-// byte 7 counts abrupt deaths (`src/core/recovery/recovery.zig` encode), or
-// null once a saved response cleared it.
 function newestRecord(log: string): Record | null {
   let found: Record | null = null;
   for (const match of log.matchAll(/"record":(null|"([0-9a-f]{64})")/g)) {
     if (match[2] === undefined) {
-      // A cleared record: the response that ends its request was saved.
       found = null;
       continue;
     }
@@ -73,9 +51,6 @@ function newestRecord(log: string): Record | null {
   return found;
 }
 
-// How the log ended its turn: the reason of its `turn_interrupted` line,
-// "completed" for `turn_completed`, or null for a turn left open. fx handled
-// the signal and closed the log itself, so a torn last line is a bug.
 function turnEnd(log: string): string | null {
   let end: string | null = null;
   for (const entry of parseEndedJsonlLines(log) as any[]) {
@@ -161,8 +136,6 @@ async function startRun(name: string): Promise<Run> {
   };
 }
 
-// Starts `fx ask` with its request held, sends `signal`, and returns how fx
-// ended and the saved session's log.
 async function askAndSignal(run: Run, signal: NodeJS.Signals) {
   const saved = await targetModule("saved-sessions.ts");
   const child = spawn(binary, ["ask", run.prompt], {
@@ -215,9 +188,7 @@ for (const signal of ["SIGTERM", "SIGHUP"] as const) {
       const { end, id, log, stderr } = await askAndSignal(run, signal);
       expect(end.signal).toBe(signal);
       expect(stderr).not.toContain("panic");
-      // CloseResumes: the turn stays open for the next launch.
       expect({ rule: "CloseResumes", end: turnEnd(log) }).toEqual({ rule: "CloseResumes", end: null });
-      // NoFalseCrash: the record of the send on the wire is marked clean.
       const record = newestRecord(log);
       expect(record).not.toBeNull();
       expect({ rule: "NoFalseCrash", ...record! }).toEqual({ rule: "NoFalseCrash", phase: 1, clean: true, deaths: 0 });
@@ -235,7 +206,6 @@ test("fx ask cancels on SIGINT: the turn ends and nothing resumes it", async () 
     const { end, log, stderr } = await askAndSignal(run, "SIGINT");
     expect(end.code === 130 || end.signal === "SIGINT").toBe(true);
     expect(stderr).not.toContain("panic");
-    // InterruptCancels: the turn is ended as cancelled, so no launch continues it.
     expect({ rule: "InterruptCancels", end: turnEnd(log) }).toEqual({ rule: "InterruptCancels", end: "cancel" });
   } finally {
     run.stop();

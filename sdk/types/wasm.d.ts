@@ -1,5 +1,3 @@
-// `libfx/wasm` (fx-sdk.js): the WebAssembly SDK with no packaged asset paths,
-// so every factory takes its `wasm` explicitly.
 import type { FxEngine, FxEngineOptions, FxTerminal, FxTerminalOptions, FxWasmSource } from "./libfx.cjs";
 
 export {
@@ -89,20 +87,14 @@ export type {
   PersistenceLoadResult,
 } from "./libfx.cjs";
 
-/** Options for `createFxEngine()` from `libfx/wasm`. */
 export type FxWasmEngineOptions = FxEngineOptions & {
-  /** The `fx-core.wasm` asset. */
   wasm: FxWasmSource;
 };
 
-/** Options for `createFxTerminal()` from `libfx/wasm`. */
 export type FxWasmTerminalOptions = FxTerminalOptions & {
-  /** The `fx-term.wasm` asset. */
   wasm: FxWasmSource;
 };
 
-/** One session on one fx core, with no durability of its own. Requires JSPI. */
 export declare function createFxEngine(options: FxWasmEngineOptions): Promise<FxEngine>;
 
-/** The interactive terminal harness on WebAssembly. Requires JSPI. */
 export declare function createFxTerminal(options: FxWasmTerminalOptions): Promise<FxTerminal>;

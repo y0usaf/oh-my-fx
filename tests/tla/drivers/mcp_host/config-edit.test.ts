@@ -1,11 +1,3 @@
-// ConfigEdit: the real `fx mcp add`, `remove` and `list --json`, each scenario
-// in its own HOME and workspace, over the files the commands edit: the
-// profile's ~/.fx/mcp.json and the workspace's .mcp.json. The harness records
-// what it saw of each command (its outcome from fx's own words, whether the
-// file's bytes changed) and what `list` loads, and checked against
-// ConfigEdit.tla. A test named "guard:" holds on the code before the reader
-// check. "fault:", "crash:" and "stress:" tests drive the same commands at the
-// edges and past normal size, and are not checked by TLC.
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -28,20 +20,15 @@ const entryOf = (cls: Cls) => ({
 });
 const argsOf = (cls: Cls) => (cls === "bad" ? [BAD_URL] : cls === "auth" ? [OK_URL, "--header", "Authorization=Bearer abc"] : [OK_URL]);
 
-/** The files before a scenario's first command, as the model describes them. */
 interface Spec {
   st: "absent" | "ok" | "deep" | "broken";
   ent?: Partial<Record<string, Cls>>;
-  /** The profile's misspelled servers key: after the real one, after 70 other keys, or holding 64 entries that aren't servers first. */
   typo?: "key" | "last" | "wide";
-  /** The server the misspelled key holds: a name of NAMES, or (by default) one that isn't. */
   holds?: string;
   both?: boolean;
-  /** Over 64 top-level keys, with no misspelled key. */
   big?: boolean;
 }
 
-/** An unrelated key nested past the limit an edit writes back (64 levels) and past the 256 the JSON writer holds. */
 const DEEP_LEVELS = 300;
 const nested = (levels: number): unknown => Array.from({ length: levels }).reduce<unknown>((inner) => [inner], []);
 
@@ -70,7 +57,6 @@ class Scenario {
     this.paths = { profile: join(this.f.home, ".fx", "mcp.json"), project: join(this.f.workspace, ".mcp.json") };
     const model = (file: File, spec: Spec) => ({
       st: spec.st,
-      // What the misspelled key holds, as the model says it: nothing, a server of NAMES, or another one.
       typo: file === "profile" && spec.typo ? (spec.holds && NAMES.includes(spec.holds) ? spec.holds : "other") : "no-typo",
       both: file === "profile" && !!spec.both,
       big: file === "profile" && (!!spec.big || spec.typo === "last" || spec.typo === "wide"),
@@ -99,7 +85,6 @@ class Scenario {
     const ran = await this.run(["mcp", "remove", file === "project" ? "--project" : "--global", name]);
     const outcome = ran.stdout.startsWith("Removed ") ? "removed" : ran.stderr.startsWith("Couldn't remove ") ? "refused" : ran.stderr.startsWith("No MCP server named ") ? (ran.stderr.trimEnd().includes("\n") ? "hinted" : "missing") : `unexpected: ${ran.stdout}${ran.stderr}`;
     expect(outcome === "removed" ? ran.code === 0 : ran.code === 1).toBe(true);
-    // The hint is one more line, and it names the file and the key.
     if (outcome === "hinted") expect(ran.stderr.trimEnd().split("\n")[1]).toMatch(/^\S+ is in ~\/\.fx\/mcp\.json, but the key (that starts with )?"[^"]*"/);
     this.records.push({ event: "remove", data: { file, name, outcome, same: sha(this.paths[file]) === before } });
     return ran;
@@ -114,12 +99,10 @@ class Scenario {
     return loaded;
   }
 
-  /** What `fx status --json` lists from the file, and the entries of it that its configuration issues note as skipped. */
   async inspect(file: File) {
     const ran = await this.run(["status", "--json"]);
     expect(ran.code, ran.stderr).toBe(0);
     const mcp = JSON.parse(ran.stdout).mcp as { servers: { name: string; source: string }[]; configuration_issues: string[] };
-    // The project's servers have the source "workspace".
     const source = file === "profile" ? "profile" : "workspace";
     const shown = mcp.servers.filter((server) => server.source === source && NAMES.includes(server.name)).map((server) => server.name).sort();
     const noted = mcp.configuration_issues
@@ -132,11 +115,6 @@ class Scenario {
     return { shown, noted };
   }
 
-  /**
-   * The servers a real `fx acp` session that asks for the profile's servers (`_meta.fx.profileMcpServers`) lists: the
-   * names the model's first request holds in its list of MCP servers. The session's project servers are left out, as
-   * a project server runs only once the person approves it.
-   */
   async acp() {
     const { startFakeGateway, fakeGatewayFinalText } = await targetHelpers();
     const model = "openai/gpt-5";
@@ -153,7 +131,6 @@ class Scenario {
     let buffer = "";
     const readLine = async (): Promise<string> => {
       while (!buffer.includes("\n")) {
-        // A session that never answers ends with the test's own timeout, and the `finally` stops it.
         const next = await reader.read();
         if (next.done) throw new Error("fx acp ended before it answered");
         buffer += decoder.decode(next.value);
@@ -195,15 +172,12 @@ class Scenario {
     }
   }
 
-  /** The harness edits a file itself, as an editor would, without fx's lock. */
   tamper(kind: string, file: File, name = "a", cls: Cls = "ok") {
     const path = this.paths[file];
-    // Only the kinds that edit a document read it; the others replace the file.
     const replaces = ["breaks", "repairs", "deletes"].includes(kind);
     const doc = !replaces && existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>) : {};
     const write = () => writeFileSync(path, JSON.stringify(doc));
     switch (kind) {
-      // The key holds the server `name` when that is one of NAMES, and a server that isn't one of them otherwise.
       case "typo_appears": doc.mcp_servers = { [NAMES.includes(name) ? name : "z"]: { command: "x" } }; write(); break;
       case "typo_fixed": for (const key of ["mcp_servers", "servers"]) delete doc[key]; write(); break;
       case "grows": Object.assign(doc, fillers(70)); write(); break;
@@ -228,7 +202,6 @@ class Scenario {
 }
 
 let pathFault: string | null = null;
-/** tests/tla/drivers/lib/path-fault.c, built once per run: fails every rename inside a folder, and records each hit. */
 function pathFaultLibrary(): string {
   if (pathFault) return pathFault;
   const library = join(artifacts, "path-fault.dylib");
@@ -343,12 +316,10 @@ test("a name that only the misspelled key holds gets a hint with the key, a name
   expect(hinted.stdout).toBe("");
   expect(hinted.stderr.split("\n")[0]).toBe("No MCP server named b in ~/.fx/mcp.json.");
   expect(hinted.stderr.split("\n")[1]).toContain('b is in ~/.fx/mcp.json, but the key "mcp_servers" looks like a misspelling of "mcpServers"');
-  // An entry of the real key is refused, as before; a name that is nowhere is only "No MCP server named".
   await s.remove("profile", "a");
   const nowhere = await s.remove("profile", "c");
   expect(nowhere.stderr).toBe("No MCP server named c in ~/.fx/mcp.json.\n");
   expect(bytes()).toBe(before);
-  // The key is fixed by hand: the name is a plain miss. A key that appears between two commands is found by the next one.
   s.tamper("typo_fixed", "profile");
   const plain = await s.remove("profile", "b");
   expect(plain.stderr).toBe("No MCP server named b in ~/.fx/mcp.json.\n");
@@ -377,19 +348,16 @@ test("a file nested past the limit is read, and refused by add and remove, until
   const s = new Scenario("config-edit-deep", { st: "deep", ent: { a: "ok" } }, { st: "deep", ent: { b: "ok" } });
   const bytes = () => [s.paths.profile, s.paths.project].map(sha);
   const before = bytes();
-  // The reader loads both files, so each server is listed, and a remove finds its name and says why it can't edit.
   expect(await s.list("profile")).toEqual(["a"]);
   const added = await s.add("profile", "c", "ok");
   expect(added.stderr).toContain("is nested more than 64 levels deep");
   const removed = await s.remove("profile", "a");
   expect(removed.stderr).toStartWith("Couldn't remove a from ~/.fx/mcp.json: the file is nested more than 64 levels deep");
-  // A name the file doesn't hold is a plain miss, as in any file.
   await s.remove("profile", "c");
   await s.add("project", "c", "ok");
   await s.remove("project", "b");
   expect(await s.list("project")).toEqual(["b"]);
   expect(bytes()).toEqual(before);
-  // Flattened by hand, the file is edited again; nested again, it is refused again.
   s.tamper("flattens", "profile");
   await s.add("profile", "c", "ok");
   await s.remove("profile", "a");
@@ -399,13 +367,10 @@ test("a file nested past the limit is read, and refused by add and remove, until
   await s.verify();
 }, 240_000);
 
-// ---- edges ----
-
 test("fault: add and remove fail cleanly when the project folder is read-only, or the file is past the read limit", async () => {
   const s = new Scenario("config-edit-fault", { st: "ok", ent: { a: "ok" } }, { st: "ok", ent: { a: "ok" } });
   const before = sha(s.paths.project);
 
-  // The workspace folder is read-only: the project file can't be replaced. (fx makes ~/.fx private again itself, so only .mcp.json shows this.)
   chmodSync(s.f.workspace, 0o500);
   try {
     const add = await s.run(["mcp", "add", "--no-login", "--project", "web", OK_URL]);
@@ -419,7 +384,6 @@ test("fault: add and remove fail cleanly when the project folder is read-only, o
   }
   expect(sha(s.paths.project)).toBe(before);
 
-  // A profile past the 1 MiB read limit is refused by name, not rewritten.
   writeFileSync(s.paths.profile, JSON.stringify({ mcpServers: {}, pad: "x".repeat(1_100_000) }));
   const large = sha(s.paths.profile);
   const tooBig = await s.run(["mcp", "add", "--no-login", "web", OK_URL]);
@@ -428,7 +392,6 @@ test("fault: add and remove fail cleanly when the project folder is read-only, o
   expect(sha(s.paths.profile)).toBe(large);
 }, 240_000);
 
-// The shim is built with macOS calls (F_GETPATH, renameatx_np), so this runs on macOS only; CI's TLA job is Linux.
 test.skipIf(process.platform !== "darwin")("fault: a write the system refuses leaves the profile as it was, and an entry the reader skips never reaches the write", async () => {
   const s = new Scenario("config-edit-refused-write", { st: "ok", ent: { a: "ok" } }, NONE);
   const folder = realpathSync(join(s.f.home, ".fx"));
@@ -446,7 +409,6 @@ test.skipIf(process.platform !== "darwin")("fault: a write the system refuses le
   const reached = hits();
   expect(reached).toBeGreaterThan(0);
 
-  // An entry the reader skips is refused before the write, so the system's refusal is never reached.
   const skipped = await runFx(binary, s.f, ["mcp", "add", "--no-login", "web2", BAD_URL], env, 60_000);
   expect(skipped.code).toBe(1);
   expect(sha(s.paths.profile)).toBe(before);
@@ -461,7 +423,6 @@ test("fault: twenty fx processes adding at once each keep their entry, and the e
   const saved = Object.keys(JSON.parse(readFileSync(s.paths.profile, "utf8")).mcpServers).sort();
   expect(saved).toEqual([...names].sort());
 
-  // Half of them are entries the reader skips: those are refused, whatever the order the processes take the lock in.
   const mixed = await Promise.all(names.map((name, i) => s.run(["mcp", "add", "--no-login", `m${i}`, ...argsOf(i % 2 === 0 ? "ok" : "bad")])));
   const after = Object.keys(JSON.parse(readFileSync(s.paths.profile, "utf8")).mcpServers);
   expect(after.filter((n) => n.startsWith("m") && Number(n.slice(1)) % 2 === 1)).toEqual([]);
@@ -469,21 +430,15 @@ test("fault: twenty fx processes adding at once each keep their entry, and the e
   save(join(s.f.base, "parallel.json"), mixed.map((r) => ({ code: r.code, ms: r.ms })));
 }, 240_000);
 
-// How many adds a kill must end for the test to say anything about a kill mid-add, and how many adds it may make
-// to get there. Under 16 busy loops on 8 CPUs it took 40 to 98 adds to end 5, so the limit leaves room for a runner
-// that is slower still.
 const KILLS_AT_LEAST = 5;
 const ADDS_AT_MOST = 240;
 
 test("crash: a kill at any moment of an add leaves the profile as it was or as the add made it, and the next fx takes the lock", async () => {
   const s = new Scenario("config-edit-crash", { st: "ok", ent: { a: "ok" } }, NONE);
-  // Seeded, so a failure replays: the kill delays come from this generator.
   let state = 20261110;
   const next = () => ((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32);
   const log: { i: number; cls: string; delayMs: number; exited: number | null }[] = [];
   let kills = 0;
-  // An add takes a few milliseconds, so the delays scale with how long one takes here: a delay is up to one and a half times an add.
-  // The first add of a run is slow (a cold binary, a busy runner), so one add warms up and the fastest of five more sets the span.
   const warm = await s.run(["mcp", "add", "--no-login", "warm", OK_URL]);
   expect(warm.code).toBe(0);
   const probes: number[] = [];
@@ -494,8 +449,6 @@ test("crash: a kill at any moment of an add leaves the profile as it was or as t
   }
   const probeMs = Math.min(...probes);
   const spanMs = Math.max(probeMs, 4) * 1.5;
-  // A busy runner can still end many adds before their kill lands, so after 40 adds the test goes on until a kill
-  // has ended KILLS_AT_LEAST of them, up to ADDS_AT_MOST adds.
   let adds = 0;
   for (let i = 0; i < ADDS_AT_MOST && (i < 40 || kills < KILLS_AT_LEAST); i++) {
     adds = i + 1;
@@ -506,20 +459,16 @@ test("crash: a kill at any moment of an add leaves the profile as it was or as t
     await Bun.sleep(delayMs);
     child.kill("SIGKILL");
     const code = await child.exited;
-    // A kill that lands after the add has finished ends nothing, and a refused add exits 1 by itself: only the SIGKILL counts.
     if (child.signalCode === "SIGKILL") kills += 1;
     log.push({ i, cls, delayMs, exited: code });
     const text = readFileSync(s.paths.profile, "utf8");
     const doc = JSON.parse(text) as { mcpServers: Record<string, unknown> };
     const names = Object.keys(doc.mcpServers);
-    // Whole file: the old bytes, or the old entries and this one.
     if (text !== before) expect(names.filter((n) => n !== `k${i}` && !before.includes(`"${n}"`))).toEqual([]);
-    // An entry the reader skips is never there, killed or not.
     expect(names.filter((n) => n.startsWith("k") && Number(n.slice(1)) % 2 === 1)).toEqual([]);
   }
   save(join(s.f.base, "kills.json"), { seed: 20261110, adds, kills, probes, log });
   console.log(`CRASH adds=${adds} killed_by_sigkill=${kills} span_ms=${spanMs} probe_ms=${probeMs} probes=${probes.join(",")}`);
-  // The seeded delays must end a good share of the adds in the middle of their work.
   expect(kills).toBeGreaterThanOrEqual(KILLS_AT_LEAST);
   const next1 = await s.run(["mcp", "add", "--no-login", "after", OK_URL]);
   expect(next1.code).toBe(0);
@@ -549,7 +498,6 @@ test("stress: add and remove on a profile with 1,000 servers stay fast, and the 
   expect(names).not.toContain("s500");
   save(join(s.f.base, "timings.json"), timings);
   console.log(`STRESS servers=1000 ${Object.entries(timings).map(([k, v]) => `${k}=${v}`).join(" ")}`);
-  // Parsing the file a few times per command must stay far inside a second or two on a busy machine.
   for (const [what, ms] of Object.entries(timings)) expect({ what, ok: ms < 8000 }).toEqual({ what, ok: true });
 }, 240_000);
 

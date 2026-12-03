@@ -1,10 +1,3 @@
-//! Multi Round-Trip Requests (MRTR): reading the input requests of a 2026 round
-//! for the question UI. The engine (`src/mcp/protocol/mrtr.zig`) is the one
-//! reader of the round: it splits it into keys, requests and state. Here each
-//! request's form is read from the slices it found, and the key stays the raw
-//! JSON string token the server wrote, so the answer goes back under it as it
-//! came.
-
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -29,11 +22,8 @@ pub const Error = error{
     InvalidInputRequired,
     InvalidInputResponses,
     UnsupportedInputRequest,
-    /// A question whose mode fx cannot take, such as the URL question of a 2025-03-26 or 2025-06-18 server. It stays its
-    /// own error, so the user hears `elicitation_interaction.declinedText`'s words for it, and not a form's.
     UnsupportedMode,
     MetadataLimitExceeded,
-    /// A URL question whose URL fx cannot read, or will not open (`elicitation.classifyUrl`): the user hears which.
     InvalidUrl,
     InsecureUrl,
 } || Allocator.Error || std.Io.Writer.Error;
@@ -65,7 +55,6 @@ const RequestPayload = union(enum) {
 };
 
 pub const InputRequest = struct {
-    /// A JSON string token, as the answer writes it.
     key: []u8,
     payload: RequestPayload,
 
@@ -76,10 +65,6 @@ pub const InputRequest = struct {
     }
 };
 
-/// One input request of a round as the engine read it, slices of the server's
-/// own bytes that the caller keeps valid. `key` is a JSON string token, quotes
-/// and escapes as written. `raw` is the request object and `params` its
-/// `params`, null when it has none.
 pub const RawRequest = struct {
     pub const Kind = enum { elicitation, sampling, roots };
 
@@ -89,8 +74,6 @@ pub const RawRequest = struct {
     params: ?[]const u8,
 };
 
-/// The requests of a question: `raw` when the engine's round gave them, else
-/// `json`, the text form a 2025 question and a test give.
 pub fn readRequests(
     alloc: Allocator,
     raw: []const RawRequest,
@@ -102,9 +85,6 @@ pub fn readRequests(
     return readRawRequests(alloc, raw, wire, limits);
 }
 
-/// Reads the form of each request in `raw`. The round gets the answer the text form gets: the size limit is on the
-/// round as that form writes it, `{key:request,...}`, and every request is checked against `validateJsonBounds`'s
-/// bounds by `scanRequestBounds`, which reads its text once and builds no tree, before any request's form is read.
 fn readRawRequests(
     alloc: Allocator,
     raw: []const RawRequest,
@@ -143,7 +123,6 @@ fn readRawRequests(
     return requests;
 }
 
-/// The bytes of the name a key token spells once decoded. The token is only decoded to be measured.
 fn keyLength(alloc: Allocator, token: []const u8) Error!usize {
     var scratch: std.heap.ArenaAllocator = .init(alloc);
     defer scratch.deinit();
@@ -161,12 +140,6 @@ const BoundsFrame = struct {
     names: collections.StringArrayMap(void) = .empty,
 };
 
-/// Whether the JSON text of one request goes past a bound of `validateJsonBounds`, read as the tree
-/// `parseRequestJsonForWire` builds from it: a value deeper than `max_depth` (the request is level 1), a string or
-/// a number of more than `max_string_bytes`, a name of more than `max_name_bytes`, or an array or object of more
-/// than `max_collection_items`. Text that is no JSON, or an object that repeats a name, is `InvalidInputRequired`,
-/// as it is when the tree is built, and it is found whatever else the text holds. One pass over the text, with
-/// memory in proportion to it: no tree.
 fn scanRequestBounds(alloc: Allocator, text: []const u8, limits: Limits) Error!bool {
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
@@ -248,13 +221,11 @@ fn scanRequestBounds(alloc: Allocator, text: []const u8, limits: Limits) Error!b
     }
 }
 
-/// A value starts inside `frames`: whether it is deeper than `max_depth`, and one more item of an array.
 fn startValue(frames: []BoundsFrame, limits: Limits) bool {
     if (frames.len > 0 and !frames[frames.len - 1].object) frames[frames.len - 1].members += 1;
     return frames.len + 1 > limits.max_depth;
 }
 
-/// A value inside `frames` is over: an object then waits for its next name.
 fn endValue(frames: []BoundsFrame) void {
     if (frames.len > 0 and frames[frames.len - 1].object) frames[frames.len - 1].expect_key = true;
 }
@@ -413,7 +384,6 @@ fn freeRequests(alloc: Allocator, requests: []InputRequest) void {
 
 test "the keys of a round the engine read stay the tokens the server wrote, in order" {
     const alloc = std.testing.allocator;
-    // An escape, a non-ASCII character, an astral code point as a surrogate pair, a quote, a backslash and a slash.
     const keys = [_][]const u8{
         "\"\\u0061b\"",
         "\"caf\\u00e9 \\ud83d\\ude00 é 😀\"",
@@ -452,7 +422,6 @@ test "a round the engine read is refused when a key or a form is not one fx can 
     try std.testing.expectError(error.MetadataLimitExceeded, readRequests(alloc, &.{formRaw(long_key)}, "", .modern_mcp, .{}));
     const kept = try readRequests(alloc, &.{formRaw(ok_key)}, "", .modern_mcp, .{});
     freeRequests(alloc, kept);
-    // The name counts once decoded: 256 bytes written as escapes are 256 bytes of name, and 257 are too many.
     try std.testing.expectError(error.MetadataLimitExceeded, readRequests(alloc, &.{formRaw("\"" ++ text_utils.repeat("\\u006b", 257) ++ "\"")}, "", .modern_mcp, .{}));
     for ([_][]const u8{ "\"\"", "\"\\ud800\"", "\"\\u00\"", "k" }) |key| {
         try std.testing.expectError(error.InvalidInputRequired, readRequests(alloc, &.{formRaw(key)}, "", .modern_mcp, .{}));
@@ -505,13 +474,11 @@ test "a question whose mode fx cannot take stays one error, and every other refu
     const url = "\"message\":\"m\",\"url\":\"https://example.test/x\",\"elicitationId\":\"e\"";
     const Case = struct { wire: elicitation.Wire, params: []const u8, want: []const u8 };
     const cases = [_]Case{
-        // A 2025-03-26 and 2025-06-18 server has no modes: a -32042 URL question and an explicit mode are not for fx.
         .{ .wire = .legacy_mcp_2025_06, .params = "{\"mode\":\"url\"," ++ url ++ "}", .want = "UnsupportedMode" },
         .{ .wire = .legacy_mcp_2025_06, .params = "{\"mode\":\"form\"," ++ form ++ "}", .want = "UnsupportedMode" },
         .{ .wire = .modern_mcp, .params = "{\"mode\":\"banana\"," ++ form ++ "}", .want = "UnsupportedMode" },
         .{ .wire = .modern_mcp, .params = "{\"mode\":7," ++ form ++ "}", .want = "UnsupportedMode" },
         .{ .wire = .acp, .params = "{" ++ form ++ "}", .want = "UnsupportedMode" },
-        // The rest are refused as they were: the form's words, the limit's, and the link's.
         .{ .wire = .modern_mcp, .params = "{\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}}", .want = "InvalidInputRequired" },
         .{ .wire = .modern_mcp, .params = "{\"message\":\"m\"}", .want = "InvalidInputRequired" },
         .{ .wire = .modern_mcp, .params = "[]", .want = "InvalidInputRequired" },
@@ -562,7 +529,6 @@ fn nestedIn(a: Allocator, depth: usize) ![]u8 {
     return a.print("{s}0{s}", .{ open, close });
 }
 
-/// The answer a request gets from the text form and from the engine's slices, by the name of its error.
 fn answerNames(alloc: Allocator, params_tail: []const u8, request_tail: []const u8) ![2][]const u8 {
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
@@ -593,8 +559,6 @@ test "a round of the engine's slices gets the answer the text form gets at the d
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // The round is level 0, the request 1, its params or one more member of it 2, and a member's value 3 or 2. A value
-    // may sit at level 32, and nothing deeper.
     for ([_]struct { depth: usize, in_params: bool, expected: []const u8 }{
         .{ .depth = 29, .in_params = true, .expected = "ok" },
         .{ .depth = 30, .in_params = true, .expected = "MetadataLimitExceeded" },
@@ -611,8 +575,6 @@ test "a round of the engine's slices gets the answer the text form gets at the s
     defer arena.deinit();
     const a = arena.allocator();
     const bound = 64 * 1024;
-    // A string counts the bytes it spells once decoded. A string of 64 KiB written as escapes alone is larger than the
-    // round may be, so each case writes plain text first and escapes after it.
     for ([_]struct { plain: usize, piece: []const u8, count: usize, expected: []const u8 }{
         .{ .plain = bound, .piece = "", .count = 0, .expected = "ok" },
         .{ .plain = bound - 1, .piece = "s", .count = 2, .expected = "MetadataLimitExceeded" },
@@ -652,7 +614,6 @@ test "a round of the engine's slices gets the answer the text form gets at the c
         try expectAnswer(case.expected, object, "");
         try expectAnswer(case.expected, "", object);
     }
-    // A name of 256 bytes in an object fx does not read is kept, and one of 257 is not, written plain or with escapes.
     for ([_]struct { piece: []const u8, count: usize, expected: []const u8 }{
         .{ .piece = "k", .count = 256, .expected = "ok" },
         .{ .piece = "k", .count = 257, .expected = "MetadataLimitExceeded" },
@@ -668,7 +629,6 @@ test "a round of the engine's slices gets the answer the text form gets for a re
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // A repeated name is refused wherever it sits, written the same way or not, and it wins over a bound that is passed.
     const deep = try a.print(",\"y\":{s}", .{try nestedIn(a, 40)});
     for ([_]struct { params_tail: []const u8, request_tail: []const u8 }{
         .{ .params_tail = ",\"x\":{\"a\":0,\"a\":1}", .request_tail = "" },
@@ -681,9 +641,7 @@ test "a round of the engine's slices gets the answer the text form gets for a re
         const both = try a.print("{s}{s}", .{ case.request_tail, deep });
         try expectAnswer("InvalidInputRequired", case.params_tail, both);
     }
-    // The same name in two objects, or at two levels, is no repeat.
     try expectAnswer("ok", ",\"x\":{\"a\":0},\"y\":{\"a\":0,\"b\":{\"a\":0}}", ",\"z\":{\"a\":0}");
-    // A string that spells half a surrogate pair is no JSON text, and is refused before a bound is read.
     try expectAnswer("InvalidInputRequired", ",\"x\":\"\\ud800\"", "");
     try expectAnswer("InvalidInputRequired", ",\"x\":\"\\ud800\"", deep);
 }
@@ -707,7 +665,6 @@ test "the text form still answers as it did: its keys are written back as tokens
     const alloc = std.testing.allocator;
     const requests = try readRequests(alloc, &.{}, "{\"a\\u0062\":{\"method\":\"roots/list\"},\"c\":{\"method\":\"sampling/createMessage\",\"params\":{}}}", .modern_mcp, .{});
     defer freeRequests(alloc, requests);
-    // A key is read once and written as std.json writes it, so an escape in the text form comes back as the character.
     try std.testing.expectEqualStrings("\"ab\"", requests[0].key);
     try std.testing.expectEqualStrings("\"c\"", requests[1].key);
     try std.testing.expectError(error.InvalidInputRequired, readRequests(alloc, &.{}, "{\"bad\":{\"method\":\"custom/request\",\"params\":{}}}", .modern_mcp, .{}));
@@ -738,7 +695,6 @@ test "input requests nested past the server depth limit are refused before the p
     const past_limit = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(error.MetadataLimitExceeded, parseRequestJsonForWire(failing.allocator(), past_limit, .modern_mcp, .{}));
-    // At the limit the text still reaches the parse, which is the first allocation that fails here.
     var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, parseRequestJsonForWire(reached.allocator(), at_limit, .modern_mcp, .{}));
 }

@@ -138,11 +138,9 @@ test "processQueuedPrompt Esc after a missing finish ends the turn without synth
     var fixture = PromptFixture{};
 
     const config = fixture.config();
-    // Esc while the request waits to retry ends the turn.
     hooks.cancel_on_auto_retry_status = config.cancel_flag;
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
-    // Esc keeps the existing cancel branch: the turn is saved as interrupted.
     try std.testing.expectEqual(@as(usize, 1), hooks.finish_event_count);
     try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
     try std.testing.expect(hooks.history_turns.items[0] == .interrupted);
@@ -165,7 +163,6 @@ test "processQueuedPrompt Esc after partial text without finish proof keeps it i
     var fixture = PromptFixture{};
 
     const config = fixture.config();
-    // Esc while the request waits to retry ends the turn.
     hooks.cancel_on_auto_retry_status = config.cancel_flag;
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
@@ -192,7 +189,6 @@ test "processQueuedPrompt Esc after tool calls without finish proof runs none of
     var fixture = PromptFixture{};
     var config = fixture.config();
     config.agent_step_limit = 1;
-    // Esc while the request waits to retry ends the turn.
     hooks.cancel_on_auto_retry_status = config.cancel_flag;
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
@@ -223,7 +219,6 @@ test "processQueuedPrompt preserves finish precedence over malformed argument re
         omit_finish: bool = false,
         expected: Expected,
     };
-    // The retryable cases wait to resend; Esc during the wait ends the turn.
     const cases = [_]Case{
         .{ .omit_finish = true, .expected = .interrupted },
         .{ .finish_reason = .provider_error, .expected = .interrupted },
@@ -237,9 +232,6 @@ test "processQueuedPrompt preserves finish precedence over malformed argument re
             .finish_reason = case.finish_reason,
             .omit_finish = case.omit_finish,
         };
-        // A cut-off reply with nothing usable gets a note twice, and the
-        // third cut reply in a row ends the turn
-        // (`tests/tla/agent_runtime/OutputLimit.tla` EndsAfterThird).
         const completions = [_]FakeCompletion{ reply, reply, reply };
         const requests: usize = if (case.expected == .length_limited) 3 else 1;
         var gateway = FakeGateway.init(alloc, completions[0..requests]);
@@ -249,7 +241,6 @@ test "processQueuedPrompt preserves finish precedence over malformed argument re
         var fixture = PromptFixture{};
 
         const config = fixture.config();
-        // Esc while the request waits to retry ends the turn.
         hooks.cancel_on_auto_retry_status = config.cancel_flag;
         switch (case.expected) {
             .interrupted => try runFakePrompt(&gateway, &hooks, config, fixture.job()),
@@ -363,8 +354,6 @@ test "processQueuedPrompt stops repeated malformed calls before another provider
     try std.testing.expectEqual(@as(usize, 1), hooks.finalization_count);
     try std.testing.expectEqual(@as(usize, 1), hooks.finish_event_count);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
-    // fx saved this failed turn, so the host hears that it kept it
-    // (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut).
     try std.testing.expectEqual(@as(?types.ProviderCompletionDisposition, .kept_failure), hooks.finalized_disposition);
     try std.testing.expectEqualStrings(notice, hooks.history_assistant_text.?);
     try std.testing.expectEqualStrings(notice, hooks.finish_assistant_text.?);
@@ -418,7 +407,6 @@ test "processQueuedPrompt continues with steering queued before a repeated-malfo
     defer gateway.deinit();
     const steering = [_][]const u8{"stop repeating the broken call"};
     var hooks = FakeAgentRuntimeDeps.init(alloc);
-    // Step-top boundaries are takes 1-3; the terminal-exit boundary is take 4.
     hooks.steering_messages = &steering;
     hooks.steering_take_at = 4;
     defer hooks.deinit();
@@ -426,8 +414,6 @@ test "processQueuedPrompt continues with steering queued before a repeated-malfo
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
-    // The turn continued instead of ending: the fourth request carries the
-    // queued steering, and the malformed-stop notice never rendered.
     try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
     try expectBodyContains(&gateway, 3, "user_steering");
     try expectBodyContains(&gateway, 3, "stop repeating the broken call");
@@ -450,7 +436,6 @@ test "processQueuedPrompt continues with steering queued before a length-limited
     defer gateway.deinit();
     const steering = [_][]const u8{"narrow the scope"};
     var hooks = FakeAgentRuntimeDeps.init(alloc);
-    // Step-top boundary is take 1; the length-limited terminal boundary is take 2.
     hooks.steering_messages = &steering;
     hooks.steering_take_at = 2;
     defer hooks.deinit();
@@ -521,11 +506,8 @@ test "processQueuedPrompt step limit pushes configured notice and finish event" 
         hooks.history_turns.items[0],
     ) orelse return error.TestExpectedTurnSummary;
     try std.testing.expectEqual(hooks.finish_summary.?, propagated_summary);
-    // A step-limit stop carries its own disposition, so a host can tell it
-    // from every other failed turn (`tests/tla/acp/AcpStopReasons.tla`).
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
     try std.testing.expectEqual(@as(?types.ProviderCompletionDisposition, .step_limited), hooks.finalized_disposition);
-    // An explicit disposition wins over kept_failure, and the turn is saved.
     try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
 }
 
@@ -633,14 +615,10 @@ test "a cancelled turn is reported before the commands steering detached are sto
         try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
         try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
-        // Asked before the report: a prompt typed once the turn is reported
-        // can join its ending as steering.
         const asked = logIndex(&hooks, "hook:explicit_cancel").?;
         const reported = logIndex(&hooks, "event:turn_finished").?;
         const finished = logIndex(&hooks, "event:finish_prompt").?;
         try std.testing.expect(asked < reported);
-        // A stop that waits seconds on a stubborn command never holds the
-        // turn's end, and a turn steering ended stops nothing.
         if (logIndex(&hooks, "hook:stop_steering_detached")) |stopped| {
             try std.testing.expect(explicit_cancel);
             try std.testing.expect(finished < stopped);
@@ -656,7 +634,6 @@ test "an Interrupt hook runs once when the user stops the turn" {
 
     var user_fixture = try UserStopFixture.init(alloc);
     defer user_fixture.deinit(alloc);
-    // Each run appends a line, so the file shows how many times the hook ran.
     const marker_path = try std.Io.Dir.path.join(arena, &.{ user_fixture.workspace, "interrupt_marker.txt" });
     const hooks_json = try arena.print(
         "{{\"hooks\":{{\"Interrupt\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"echo ran >> '{s}'\"}}]}}]}}}}",
@@ -670,7 +647,6 @@ test "an Interrupt hook runs once when the user stops the turn" {
     defer gateway.deinit();
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
-    // The host says the cancel came from the user, not from steering.
     deps.steering_detached_explicit_cancel = true;
     var fixture = PromptFixture{};
     var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
@@ -705,7 +681,6 @@ test "an Interrupt hook does not run for a steering interruption" {
     defer gateway.deinit();
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
-    // The host says steering ended the turn, so the cancel is not the user's.
     deps.steering_detached_explicit_cancel = false;
     var fixture = PromptFixture{};
     var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
@@ -764,14 +739,6 @@ test "partial stream failure persists failed terminal reason" {
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 
-// Every way a turn can end as failed or paused: a finished prompt is attached
-// exactly where fx saves the turn in the history, and the host hears
-// `kept_failure` for a failed turn it saved. An explicit disposition stays.
-// The next request is built from the saved history, so a saved turn is a turn
-// the next request holds (`tests/tla/acp/AcpStopReasons.tla`
-// RefusalLeavesTurnOut, DroppedTurnRefuses).
-/// A provider-run tool that does not only read, so fx cannot tell whether
-/// a failed attempt that started it ran it. The same tool gateway_flow uses.
 const provider_publish_tool = blk: {
     var spec = builtin_tools.web_search;
     spec.name = "provider_publish";
@@ -791,20 +758,14 @@ test "a failed turn answers kept_failure exactly when fx saves it, for every end
         name: []const u8,
         completions: []const FakeCompletion,
         outcome: types.TurnPresentationOutcome = .failed,
-        /// The turn is in the saved history, with a finished prompt attached.
         saved: bool,
-        /// What `processQueuedPrompt` returns, when it fails.
         err: ?anyerror = null,
-        /// A disposition the ending passes itself.
         explicit: ?types.ProviderCompletionDisposition = null,
-        /// A Stop hook that continues once, so the first reply is a retained candidate.
         stop_hook: bool = false,
         recovery_checkpoint: bool = false,
         step_limit: ?usize = null,
-        /// The provider tool does more than read, so its registry says so.
         publish_registry: bool = false,
     }{
-        // The turn is left out.
         .{
             .name = "an HTTP failure with nothing to keep",
             .completions = &.{.{ .status = .bad_request, .err_body = "bad" }},
@@ -827,7 +788,6 @@ test "a failed turn answers kept_failure exactly when fx saves it, for every end
             .recovery_checkpoint = true,
             .publish_registry = true,
         },
-        // The turn is saved.
         .{
             .name = "an HTTP failure after partial text",
             .completions = &.{.{ .chunks = &.{"partial"}, .status = .bad_request, .err_body = "bad" }},
@@ -869,7 +829,6 @@ test "a failed turn answers kept_failure exactly when fx saves it, for every end
             .err = error.TestProviderFailure,
             .stop_hook = true,
         },
-        // An ending that names its own disposition keeps it.
         .{
             .name = "the step limit",
             .completions = &.{.{ .tool_calls = &read_call }},
@@ -916,7 +875,6 @@ test "a failed turn answers kept_failure exactly when fx saves it, for every end
             std.debug.print("ending: {s}\n", .{case.name});
             return err;
         };
-        // A finished prompt is attached exactly where the turn is saved.
         std.testing.expectEqual(case.saved, hooks.finish_event_count == 1) catch |err| {
             std.debug.print("ending: {s}: finish event count {d}\n", .{ case.name, hooks.finish_event_count });
             return err;
@@ -1036,8 +994,6 @@ test "processQueuedPrompt step limit writes active debug trace" {
 
 test "common Stop sees a cut answer joined with the reply that finished it" {
     const alloc = std.testing.allocator;
-    // A reply cut at its output limit never reaches Stop: fx asks the model
-    // to go on, and Stop sees the whole answer.
     var gateway = FakeGateway.init(alloc, &.{
         .{
             .content = "candidate",
@@ -1079,7 +1035,6 @@ test "common Stop sees a cut answer joined with the reply that finished it" {
         "candidate and the rest",
         deps.history_turns.items[0].assistant.execution.tool_steps[0].assistant.?,
     );
-    // A finished turn carries no provider disposition to finalization.
     try std.testing.expectEqual(@as(?types.ProviderCompletionDisposition, null), deps.finalized_disposition);
 }
 
@@ -1237,9 +1192,6 @@ test "common Stop continues once with original history and joined presentation" 
     );
     try expectBodyContains(&follow_gateway, 0, "candidate");
     try expectBodyContains(&follow_gateway, 0, "final");
-    // The hook's message was in the last request of the turn, so the saved
-    // turn keeps it where it was sent and the provider's prompt cache still
-    // covers that request.
     try expectBodyContainsInOrder(&follow_gateway, 0, &.{
         "candidate",
         "Continue the turn. fx hook context:\\nverify the answer",
@@ -1251,7 +1203,6 @@ test "common Stop continues once with original history and joined presentation" 
     );
 }
 
-/// A temp profile and workspace for a user hooks runtime, set up as the user-hook tests set them up.
 const UserStopFixture = struct {
     tmp: std.testing.TmpDir,
     home: []u8,
@@ -1281,7 +1232,6 @@ const UserStopFixture = struct {
         self.* = undefined;
     }
 
-    /// Writes the profile's hooks file, then starts a user hooks runtime that reads it.
     fn startRuntime(self: *UserStopFixture, alloc: std.mem.Allocator, hooks_json: []const u8) !runtime_lifecycle.UserHooksRuntime {
         const file_path = try profile_paths.rootPath(alloc, self.home, &.{"hooks.json"});
         defer alloc.free(file_path);
@@ -1298,8 +1248,6 @@ const UserStopFixture = struct {
         return runtime;
     }
 
-    /// Trusts every hook in `hooks_json`, as `fx hook trust --all` does, so the runtime runs them. The digests
-    /// come from the trust API, and the file keeps the trust it already has.
     fn trustHooks(self: *const UserStopFixture, alloc: std.mem.Allocator, hooks_json: []const u8) !void {
         var parsed = try hooks_engine.config.parse(alloc, hooks_json, .{ .layer = .profile, .workspace_root = self.workspace });
         defer parsed.deinit(alloc);
@@ -1329,8 +1277,6 @@ const overflow_completions = [_]FakeCompletion{
     .{ .content = "CONTEXT_OVERFLOW_RECOVERED" },
 };
 
-/// Runs a turn with one prior tool turn whose first request overflows the context window.
-/// The turn compacts once and retries, unless a PreCompact hook blocks the compaction.
 fn runOverflowTurn(gateway: *FakeGateway, deps: *FakeAgentRuntimeDeps, lifecycle: runtime_lifecycle.LifecycleContext) !void {
     var fixture = PromptFixture{};
     return runOverflowTurnWith(gateway, deps, lifecycle, &fixture);
@@ -1379,7 +1325,6 @@ test "a PreCompact hook blocks an automatic compaction" {
     lifecycle.user_hooks = &runtime;
     lifecycle.scope.session_id = "session-1";
 
-    // With the compaction blocked, the overflow stays unresolved and the turn fails before any retry.
     runOverflowTurn(&gateway, &deps, lifecycle) catch |err| try std.testing.expect(err == error.ContextCapacityExceeded);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     const written = try readHookOutput(alloc, &user_fixture, "workspace/block.txt");
@@ -1393,8 +1338,6 @@ test "a PreCompact hook blocks an automatic compaction" {
     for (deps.history_turns.items) |turn| try std.testing.expect(turn != .compacted_summary);
 }
 
-/// Presses Esc once the PreCompact hook has started, as a person, or
-/// steering, does while the hook runs.
 const CancelWhenHookStarts = struct {
     dir: std.Io.Dir,
     started: []const u8,
@@ -1416,10 +1359,6 @@ test "a cancel during PreCompact hooks keeps the reply text an attempt wrote bef
     const alloc = std.testing.allocator;
     const partial = [_][]const u8{"PARTIAL_BEFORE_HOOKS"};
     const steering = [_][]const u8{"STEER_DURING_HOOKS"};
-    // The first attempt writes part of its reply and loses its connection,
-    // and the resend overflows, so a compaction starts and runs its hook.
-    // Steering joins in the same step, whose next pass runs the hook again,
-    // compacts, and sends the steered request.
     const completions = [_]FakeCompletion{
         .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed },
         .{ .status = .bad_request, .err_body = overflow_error_body },
@@ -1429,9 +1368,6 @@ test "a cancel during PreCompact hooks keeps the reply text an attempt wrote bef
     for ([_]bool{ false, true }) |steered| {
         var user_fixture = try UserStopFixture.init(alloc);
         defer user_fixture.deinit(alloc);
-        // The hook waits until the cancel stops it; it runs at once if the
-        // turn compacts again. Its marker's path comes from the environment,
-        // so the command names no file that changes after it was trusted.
         const marker = try std.Io.Dir.path.join(alloc, &.{ user_fixture.workspace, "started" });
         defer alloc.free(marker);
         try user_fixture.env.put("HOOK_MARKER_PATH", marker);
@@ -1459,7 +1395,6 @@ test "a cancel during PreCompact hooks keeps the reply text an attempt wrote bef
         try result;
 
         if (steered) {
-            // The steering joins the turn after the cut attempt's text.
             try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
             try expectBodyContainsInOrder(&gateway, 3, &.{ "PARTIAL_BEFORE_HOOKS", "STEER_DURING_HOOKS" });
             try test_support.expectNewlineBeforeText(&deps, "STEERED_DONE");
@@ -1491,7 +1426,6 @@ test "PreCompact context reaches the summary request" {
     lifecycle.scope.session_id = "session-1";
 
     try runOverflowTurn(&gateway, &deps, lifecycle);
-    // Request 1 is the summary request; the hook's context is its instructions.
     try expectBodyContains(&gateway, 1, "Additional instructions for this summary:\\nkeep the file names");
 }
 
@@ -1516,9 +1450,7 @@ test "a PostCompact hook runs once after a compaction" {
     lifecycle.scope.session_id = "session-1";
 
     try runOverflowTurn(&gateway, &deps, lifecycle);
-    // The overflow, the summary and the retry: three requests.
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
-    // Fails by name when the hook left no marker: the hook file did not load, or PostCompact did not run.
     var marker_file = user_fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/post.txt", .{}) catch |err| {
         std.debug.print("PostCompact left no marker ({s}): its hook did not run after the committed compaction\n", .{@errorName(err)});
         return error.PostCompactMarkerMissing;
@@ -1553,17 +1485,13 @@ test "a PostModelSwitch note reaches the next turn once" {
     var fixture = PromptFixture{};
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
     try expectBodyContains(&gateway, 0, "the new model is faster");
-    // Turn two starts from turn one's saved turn, as a resumed session does.
     var follow_job = fixture.job();
     follow_job.history = deps.history_turns.items;
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), follow_job, lifecycle);
-    // The note is saved with turn one as steering, so turn two's request carries it from history, once.
-    // Its context is not queued again.
     try expectBodyContains(&gateway, 1, "the new model is faster");
     try std.testing.expectEqual(@as(usize, 1), countNeedle(gateway.request_bodies.items[1], "the new model is faster"));
 }
 
-/// Asks for one more turn only while the check is not already a continuation.
 const stop_continue_once_script =
     \\input=$(cat)
     \\case "$input" in
@@ -1573,12 +1501,10 @@ const stop_continue_once_script =
     \\
 ;
 
-/// A Stop hook that always asks for another turn.
 const stop_always_continue_file =
     \\{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"printf '%s' '{\"decision\":\"block\",\"reason\":\"again\"}'"}]}]}}
 ;
 
-/// How many times `needle` appears in a saved assistant turn: its reply and the text of each tool step.
 fn countInSavedAssistant(turn: types.AssistantHistoryTurn, needle: []const u8) usize {
     var total = countNeedle(turn.assistant, needle);
     for (turn.execution.tool_steps) |step| {
@@ -1620,7 +1546,6 @@ test "a user Stop hook makes the turn continue once" {
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     try expectBodyContains(&gateway, 1, "check the tests");
     try std.testing.expectEqualStrings("second reply", deps.history_turns.items[0].assistant.assistant);
-    // The first reply is saved once, in the turn's tool steps, not again as the final reply.
     try std.testing.expectEqual(@as(usize, 1), countInSavedAssistant(deps.history_turns.items[0].assistant, "first reply"));
 }
 
@@ -1647,7 +1572,6 @@ test "a user Stop hook continues at most three times per turn" {
 
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
 
-    // One model call for the first reply and one for each of the three continuations.
     try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
     try std.testing.expectEqualStrings("reply 4", deps.history_turns.items[0].assistant.assistant);
 }
@@ -1669,7 +1593,6 @@ test "a user Stop hook makes a terminal completion continue once" {
     var runtime = try user_fixture.startRuntime(alloc, hooks_json);
     defer runtime.deinit();
 
-    // The first reply ran a provider tool and stops, so it is a terminal provider completion.
     const provider_calls = [_]ToolCall{.{
         .id = "call_search",
         .name = "perplexity_search",
@@ -1693,7 +1616,6 @@ test "a user Stop hook makes a terminal completion continue once" {
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     try expectBodyContains(&gateway, 1, "check the tests");
     try std.testing.expectEqualStrings("final", deps.history_turns.items[0].assistant.assistant);
-    // The first reply is saved once, in the turn's tool steps, not again as the final reply.
     try std.testing.expectEqual(@as(usize, 1), countInSavedAssistant(deps.history_turns.items[0].assistant, "candidate"));
 }
 
@@ -1882,7 +1804,6 @@ test "a StopFailure hook sees a failed model request" {
 
     var user_fixture = try UserStopFixture.init(alloc);
     defer user_fixture.deinit(alloc);
-    // The hook appends its input, so a second run would show up as a second copy.
     const seen_path = try std.Io.Dir.path.join(arena, &.{ user_fixture.workspace, "stop_failure_input.json" });
     const hooks_json = try arena.print(
         "{{\"hooks\":{{\"StopFailure\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"cat >> '{s}'\"}}]}}]}}}}",
@@ -1920,7 +1841,6 @@ test "the next turn extends the request that carried a Stop hook's message" {
     const Case = struct {
         name: []const u8,
         completions: []const test_support.FakeCompletion,
-        /// The request that carries the hook's message, which ends the turn.
         last_request: usize,
     };
     const cases = [_]Case{
@@ -2134,7 +2054,6 @@ test "common Stop later provider failure ends on Esc with candidate still visibl
     const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
 
     const config = fixture.config();
-    // Esc while the request waits to retry ends the turn.
     deps.cancel_on_auto_retry_status = config.cancel_flag;
     try runFakePromptWithLifecycle(
         &gateway,
@@ -2153,7 +2072,6 @@ test "common Stop later provider failure ends on Esc with candidate still visibl
         deps.finalized_outcome.?,
     );
     try std.testing.expectEqual(@as(usize, 1), deps.finish_event_count);
-    // The last checkpoint written before Esc still carries the candidate.
     const checkpoint = deps.recovery_checkpoints.items[deps.recovery_checkpoints.items.len - 1];
     try std.testing.expectEqualStrings("", checkpoint.assistant_source);
     try std.testing.expectEqual(@as(usize, 1), checkpoint.execution.tool_steps.len);
@@ -2271,8 +2189,6 @@ test "common Stop step limit retains candidate and current-turn execution" {
 
 test "common Stop length-limited tool failure retains candidate" {
     const alloc = std.testing.allocator;
-    // The call is cut off mid-arguments and no step is left, so the cut
-    // reply ends the turn.
     const calls = [_]ToolCall{
         toolCall("call_read", "read_file", "{\"path\":\"READ"),
     };
@@ -2362,7 +2278,6 @@ test "common Stop handler errors fail open" {
     }
 }
 
-/// A prompt the worker owns, allocated the way its queue frees it.
 fn ownedWorkerPrompt(alloc: std.mem.Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
         .author = .user,
@@ -2376,8 +2291,6 @@ fn ownedWorkerPrompt(alloc: std.mem.Allocator, text: []const u8) !worker_runtime
     };
 }
 
-/// A Stop hook during whose first run the user submits a steer, admitted the
-/// way the terminal admits a prompt typed while a turn runs.
 const SteerDuringStop = struct {
     alloc: std.mem.Allocator,
     worker: *worker_runtime.WorkerRuntime,
@@ -2426,8 +2339,6 @@ test "common Stop steer submitted during the hook joins the turn for every final
     };
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
-        // The turn starts the way the worker loop starts one, and the agent
-        // takes its steering, cancel flag, and events from that worker.
         var worker = worker_runtime.WorkerRuntime{};
         defer worker.deinit(alloc);
         try worker.admitInteractivePrompt(alloc, try ownedWorkerPrompt(alloc, "user prompt"));
@@ -2458,8 +2369,6 @@ test "common Stop steer submitted during the hook joins the turn for every final
         );
         worker.finishProcessing();
 
-        // The steer reaches the turn's next request, and the turn ends once,
-        // with the updated reply.
         try std.testing.expectEqual(@as(usize, 2), handler.calls);
         try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
         try expectBodyContainsInOrder(&gateway, 1, &.{ "First answer", "user_steering", "also check the docs" });
@@ -2467,13 +2376,10 @@ test "common Stop steer submitted during the hook joins the turn for every final
         try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items.len);
         try std.testing.expect(deps.history_turns.items[0] == .assistant);
         try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items[0].assistant.execution.steering.len);
-        // Nothing is left over to run as a later turn.
         try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
     }
 }
 
-/// Runs one turn the way the worker loop starts it, with `deps` taking its
-/// steering and the mail its hand-off posts from that worker.
 fn runTurnOnWorker(alloc: std.mem.Allocator, gateway: *FakeGateway, deps: *FakeAgentRuntimeDeps) !void {
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
@@ -2502,7 +2408,6 @@ test "an empty reply gives way to mail that lands while it waits, so no nudge go
 
     try runTurnOnWorker(alloc, &gateway, &deps);
 
-    // One wait, no longer than a second, and the report is the second request.
     try std.testing.expectEqual(@as(usize, 1), deps.handoff_wait_calls);
     try std.testing.expectEqual(@as(i64, 1000), deps.handoff_wait_bound_ms);
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
@@ -2558,7 +2463,6 @@ test "a second empty reply waits for nothing, because the nudge's check closed t
 
     try runTurnOnWorker(alloc, &gateway, &deps);
 
-    // Only the first empty reply asked the hand-off; the second ended the turn.
     try std.testing.expectEqual(@as(usize, 1), deps.handoff_wait_calls);
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
 }
@@ -2633,7 +2537,6 @@ test "common Stop HTTP failure ends on Esc with candidate still visible" {
     const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
 
     const config = fixture.config();
-    // Esc while the request waits to retry ends the turn.
     deps.cancel_on_auto_retry_status = config.cancel_flag;
     try runFakePromptWithLifecycle(
         &gateway,
@@ -2643,8 +2546,6 @@ test "common Stop HTTP failure ends on Esc with candidate still visible" {
         testLifecycleContext(view, alloc, fixture.workspace_root),
     );
 
-    // Esc during the HTTP wait takes the existing cancel branch, which saves
-    // the turn as interrupted without flushing the failed attempt's text.
     try std.testing.expectEqual(@as(usize, 1), handler.calls);
     try std.testing.expect(textContains(&deps, "candidate"));
     try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items.len);
@@ -2850,7 +2751,6 @@ test "common Stop interruption keeps only completed calls from a partially attem
         turn.execution.tool_steps[1].tool_results[0].output,
     );
 
-    // The interrupted turn is saved and read back the way a resume reads it.
     const session_adapter = @import("../../../session/session_adapter.zig");
     var store = try session_adapter.Store.open(alloc, result_dir);
     defer store.deinit(alloc);
@@ -2991,7 +2891,6 @@ test "a turn a compaction cut keeps its summarized step in the session log, and 
     const runtime_deps = deps.deps();
     var finalization = TurnFinalizationGuard.init(&runtime_deps, 1, testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp/workspace"));
     defer finalization.deinit();
-    // A compaction inside the turn summarized its first step.
     finalization.compacted_execution = .{ .tool_steps = 1 };
     var fixture = PromptFixture{};
     var summary = TurnSummaryAccumulator{ .turn_started_at_ms = io_mod.milliTimestamp() };
@@ -3000,8 +2899,6 @@ test "a turn a compaction cut keeps its summarized step in the session log, and 
     const live = deps.history_turns.items[0];
     try std.testing.expectEqual(@as(usize, 1), live.assistant.execution.tool_steps.len);
 
-    // Saved as a host saves it: the turn is open, the compaction's line
-    // names the cut, and the finished turn commits.
     var store = try session_adapter.Store.open(alloc, home);
     defer store.deinit(alloc);
     var model = "test-model".*;
@@ -3037,7 +2934,6 @@ test "a turn a compaction cut keeps its summarized step in the session log, and 
             self.ids.deinit(std.testing.allocator);
         }
     };
-    // The transcript a resume draws, Ctrl+O's too, shows the summarized step.
     var shown: ShownCalls = .{};
     defer shown.deinit();
     try resumed.visitHistory(alloc, &shown);
@@ -3045,8 +2941,6 @@ test "a turn a compaction cut keeps its summarized step in the session log, and 
     try std.testing.expectEqualStrings(folded_call.id, shown.ids.items[0]);
     try std.testing.expectEqualStrings(kept_call.id, shown.ids.items[1]);
 
-    // The model gets the same next request either way: the summary, then the
-    // turn from the cut, as fx's history keeps it once the host saved it.
     var restored = try resumed.restore(alloc);
     defer restored.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), restored.history.len);
@@ -3236,8 +3130,6 @@ test "common Stop failure excludes a later call without a result" {
         &replay,
         deps.history_turns.items,
     );
-    // The hook's message sat between the candidate and the next step in the
-    // request, so the saved turn keeps it there, as fx's own message.
     try std.testing.expectEqual(@as(usize, 5), replay.items.len);
     try std.testing.expectEqualStrings("candidate", replay.items[1].content.?);
     try std.testing.expectEqualStrings("Continue the turn. fx hook context:\nverify", replay.items[2].content.?);
@@ -3517,7 +3409,6 @@ test "TurnFinalizationGuard leaves a yielded turn open and still releases its te
     try finalization.track_agent_terminal_lease("terminal-owned");
 
     finalization.leaveOpenForResume();
-    // A finish after it, as a caller's catch might try, changes nothing.
     try finalization.finish(.failed, null, null);
 
     try std.testing.expectEqual(TurnFinalizationGuard.State.yielded, finalization.state);
@@ -3662,9 +3553,6 @@ test "TurnFinalizationGuard runs PostTurnEnd after failed finish prompt publicat
     try std.testing.expectEqual(@as(?types.ProviderCompletionDisposition, .completed), hook_capture.dispositions[0]);
 }
 
-/// A hooks file whose one hook for `event` runs `command`.
-/// The hook file that runs `command` for `event`. The command is escaped as a JSON string, so a
-/// command with quotes or backslashes still makes a file the loader can read.
 fn startEventHooksJson(alloc: std.mem.Allocator, event: []const u8, command: []const u8) ![]u8 {
     var escaped: std.ArrayList(u8) = .empty;
     defer escaped.deinit(alloc);
@@ -3675,7 +3563,6 @@ fn startEventHooksJson(alloc: std.mem.Allocator, event: []const u8, command: []c
     return std.mem.concat(alloc, u8, &.{ "{\"hooks\":{\"", event, "\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"", escaped.items, "\"}]}]}}" });
 }
 
-/// Reads what a test hook wrote, from under the fixture's tmp dir.
 fn readHookOutput(alloc: std.mem.Allocator, fixture: *UserStopFixture, name: []const u8) ![]u8 {
     var file = try fixture.tmp.dir.openFile(io_mod.getIo(), name, .{});
     defer file.close(io_mod.getIo());
@@ -3733,7 +3620,6 @@ test "SessionStart reports resume for a session that has history" {
     var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
-    // The first turn of session-1 saves one history turn. Session-2 then starts with that history.
     lifecycle.scope.session_id = "session-1";
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
     try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items.len);
@@ -3779,7 +3665,6 @@ test "a SubagentStart hook runs for a subagent turn" {
     try std.testing.expectEqualStrings("ran\n", written);
 }
 
-/// The hook output is exactly one line: the hook's input, then the newline its `echo` adds.
 fn expectSingleLine(text: []const u8) !void {
     try std.testing.expect(text.len > 0 and text[text.len - 1] == '\n');
     try std.testing.expect(std.mem.find(u8, text[0 .. text.len - 1], "\n") == null);
@@ -3924,16 +3809,12 @@ test "TurnFinalizationGuard fills kept_failure only for a failed finish with a f
         expected: ?types.ProviderCompletionDisposition,
     };
     const cases = [_]Case{
-        // The rule: failed, no disposition, a finished prompt.
         .{ .outcome = .failed, .disposition = null, .finished = true, .expected = .kept_failure },
-        // A turn fx did not save has no finished prompt.
         .{ .outcome = .failed, .disposition = null, .finished = false, .expected = null },
-        // An explicit disposition always wins.
         .{ .outcome = .failed, .disposition = .step_limited, .finished = true, .expected = .step_limited },
         .{ .outcome = .failed, .disposition = .length_limited, .finished = true, .expected = .length_limited },
         .{ .outcome = .failed, .disposition = .length_limited, .finished = false, .expected = .length_limited },
         .{ .outcome = .failed, .disposition = .kept_failure, .finished = false, .expected = .kept_failure },
-        // No other outcome is a failure.
         .{ .outcome = .completed, .disposition = null, .finished = true, .expected = null },
         .{ .outcome = .completed, .disposition = .completed, .finished = true, .expected = .completed },
         .{ .outcome = .interrupted, .disposition = null, .finished = true, .expected = null },
@@ -3964,7 +3845,6 @@ test "TurnFinalizationGuard fills kept_failure only for a failed finish with a f
         }) else null;
         try finalization.finish(case.outcome, case.disposition, finished);
 
-        // The host hears it, and so does the PostTurnEnd hook.
         try std.testing.expectEqual(case.expected, deps.finalized_disposition);
         try std.testing.expectEqual(@as(usize, 1), hook_capture.calls);
         try std.testing.expectEqual(case.expected, hook_capture.dispositions[0]);

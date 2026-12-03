@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""Check what real fx runs did against V1Conversion.tla, with TLC.
-
-    check_conversion.py --request REQUEST.json --report DIR
-    check_conversion.py --selftest
-
-REQUEST records a real run: {"version": 1, "ids": {"root": ID,
-"child": ID or null, "fresh": [ID, ...]}, "observations": [...]}, one
-observation per real step, as V1ConversionTrace.tla describes. The verdict
-is printed as JSON and kept in DIR with TLC's log and its generated inputs:
-ACCEPTED (exit 0) only when TLC reached its sentinel with every observation
-matched; REJECTED (1) when TLC ran to the end without matching them all;
-INCONCLUSIVE (2) for malformed or empty evidence; TOOL_ERROR (3) otherwise.
-"""
 import argparse
 import hashlib
 import json
@@ -33,7 +20,6 @@ REQUESTS = {"open", "all", "crash", "open2", "recover"}
 ANSWERS = {"none", "opened", "converted", "busy", "unreadable", "notfound",
            "recovered", "healthy", "unsalvageable", "inv2"}
 STATUS = {"none", "import", "fresh", "salvage"}
-# A member's damage, as the v1 writer's own `fx session recover` judges it.
 DAMAGES = {"ok", "salvage", "lost"}
 EXIT = {"ACCEPTED": 0, "REJECTED": 1, "INCONCLUSIVE": 2, "TOOL_ERROR": 3}
 
@@ -51,7 +37,6 @@ def tla_fun(mapping, render):
 
 
 def model_ids(ids):
-    """Real id -> model id: the root "r", the child "c", fresh sessions "n1".."""
     root, child, fresh = ids.get("root"), ids.get("child"), ids.get("fresh", [])
     if not isinstance(root, str) or not root:
         raise Inconclusive("the request names no root id")
@@ -129,7 +114,6 @@ def model_obs(request):
                 "denied": denied,
                 "held": sorted(names[i] for i in held),
                 "keeps": sorted(names[i] for i in keeps),
-                # An id the run does not know can never match the model's listing.
                 "listed": sorted({names[i] for i in listed if i in names} | ({"unknown"} if unknown else set())),
             })
         except KeyError as missing:
@@ -214,12 +198,10 @@ def verify(request, report):
 
 
 def selftest():
-    """Planted observation sequences: each must get its verdict."""
     ids = {"root": "R", "child": None, "fresh": []}
 
     def ob(k, v1=0, pub="none", base=0, extra=0, ans="none", dirty=False, listed=None, bad="ok", r="R", held=(),
            denied=False, ans2="none", salvaged=None, keeps=()):
-        # `salvaged`: the status of the fresh id S a salvage copies into.
         fresh = {} if salvaged is None else {"S": salvaged}
         return {"k": k, "r": r, "ans": ans, "ans2": ans2, "v1": {"R": v1}, "pub": {"R": pub, **fresh},
                 "base": {"R": base, **{i: 0 for i in fresh}}, "extra": {"R": extra, **{i: 0 for i in fresh}},
@@ -276,7 +258,6 @@ def selftest():
         ("planted: the v1 folder deleted before its copy was published",
          [made, ob("crash", dirty=True)], "REJECTED"),
     ]
-    # Salvage (D64): the copy lands in the fresh id S; the v1 session stays.
     salvage_ids = {"root": "R", "child": None, "fresh": ["S"]}
     broken = ob("damage", v1=1, bad="salvage", salvaged="none")
     lost = ob("damage", v1=1, bad="lost", salvaged="none")

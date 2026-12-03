@@ -25,15 +25,11 @@ const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 const restore_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?25h\x1b[?7h\n";
 const prepare_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?7l";
 const thinking_activity_label = "• Thinking";
-/// Autowrap is on only while an outside prompt prints; see `beginOutsidePrompt`.
 const outside_prompt_terminal_sequence = "\x1b[?7h";
 
-/// The tools and workspace a started command's row is read against
-/// (`TranscriptRuntime.nameStartedCommand`). Borrowed from `fx ask`'s run.
 pub const CommandRows = struct {
     registry: tool_dispatch.Registry,
     workspace_root: []const u8,
-    /// The run's terminal sessions, for the row of a call that acts on one.
     sessions: tooling_presentation.LiveSessions,
 };
 
@@ -45,18 +41,10 @@ pub const Runtime = struct {
     thinking: bool = true,
     terminal_prepared: bool = false,
     finished: bool = false,
-    /// True once `deinit` has run. The value stays in its owner's frame, so the owner's teardown can still read it.
     freed: bool = false,
-    /// True once an outside prompt has restarted this presentation. Tool events
-    /// for calls that started before the prompt have no row here; see `pushToolLifecycle`.
     restarted_below_prompt: bool = false,
     pending_error: ?anyerror = null,
-    /// What names a started command's row as the TUI does (R1.4); `fx ask`
-    /// sets it once its tools are known. Null leaves core's status line.
     command_rows: ?CommandRows = null,
-    /// Taken by every push, so only one thread writes the live area at a time.
-    /// `beginOutsidePrompt` takes it too and keeps it until `endOutsidePrompt`,
-    /// so pushes from other threads wait while a prompt owns the screen.
     mutex: std.Io.Mutex = .init,
 
     pub fn init(
@@ -79,7 +67,6 @@ pub const Runtime = struct {
         );
     }
 
-    /// For tests in other modules: a presentation on `stdout_file` with a fixed layout, with no terminal probe.
     pub fn initConfiguredForTest(
         alloc: Allocator,
         header: ui_render.AskHeader,
@@ -118,7 +105,6 @@ pub const Runtime = struct {
         return self;
     }
 
-    /// A presentation whose live area starts at `cursor`, with no transcript yet.
     fn initBare(
         alloc: Allocator,
         no_color: bool,
@@ -162,10 +148,8 @@ pub const Runtime = struct {
         if (!self.finished) {
             if (self.thinking and self.pending_error == null) {
                 self.thinking = false;
-                // Best-effort clear on teardown; stdout may already be closed.
                 self.render() catch {};
             }
-            // Best-effort restore on teardown; stdout may already be closed.
             self.restoreTerminal() catch {};
         }
         self.shell.deinit(self.alloc);
@@ -193,12 +177,10 @@ pub const Runtime = struct {
         self.render() catch |err| return self.failWith(err);
     }
 
-    /// The open tail is applied at once: `fx ask` writes committed text without a pacer.
     fn pushAssistantTail(raw: *anyopaque, alloc: std.mem.Allocator, events: []assistant_presentation.Event) !void {
         const self: *Runtime = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.unlock();
-        // On an error `events` stays the caller's, as `SemanticPresentationSink.assistant_tail` says.
         try self.checkPendingError();
         const id = self.shell.stageAssistantTail(alloc, events);
         self.shell.applyStagedAssistantTail(self.alloc, id);
@@ -323,13 +305,11 @@ pub const Runtime = struct {
         if (self.pending_error == null) self.pending_error = err;
     }
 
-    /// Records `err` as the pending failure and returns it unchanged.
     fn failWith(self: *Runtime, err: anytype) @TypeOf(err) {
         self.rememberFailure(err);
         return err;
     }
 
-    /// Draws rows that are still pending.
     fn renderPending(self: *Runtime) !void {
         if (!self.shell.render_requests.hasPending()) return;
         try self.render();
@@ -341,9 +321,6 @@ pub const Runtime = struct {
 
         var source = try self.shell.prepareTranscriptSource(self.alloc, null);
         defer source.deinit(self.alloc);
-        // A presentation restarted below a prompt can hold only rows that paint
-        // nothing, such as a marker entry, until a push adds visible rows. Keep the
-        // request pending for that push instead of asking the renderer for a paint.
         if (source.preview.natural_visual_rows == 0) {
             attempt.restore();
             return;
@@ -468,11 +445,6 @@ pub const Runtime = struct {
         try self.writeTerminalBytes(restore_terminal_sequence);
     }
 
-    /// Called before a prompt writes below the presentation. Pending rows are
-    /// drawn first, so the screen is complete. Autowrap is on while the prompt
-    /// prints, so a long prompt line wraps instead of overwriting its last column.
-    /// On success the lock stays held until `endOutsidePrompt`, so no other
-    /// thread can write while the prompt owns the screen.
     pub fn beginOutsidePrompt(self: *Runtime) !void {
         self.lock();
         errdefer self.unlock();
@@ -484,21 +456,13 @@ pub const Runtime = struct {
         } else {
             self.renderPending() catch |err| return self.failWith(err);
         }
-        // The presentation's last row can end mid-line, so the prompt starts on a fresh row.
         if (self.shell.shadow_vt.?.cursor_col > 1) self.writeTerminalBytes("\r\n") catch |err| return self.failWith(err);
         self.writeTerminalBytes(outside_prompt_terminal_sequence) catch |err| return self.failWith(err);
     }
 
-    /// Called after a prompt has read its answers. The rows the prompt wrote
-    /// stay as they are: the presentation starts a new live area below the
-    /// cursor, so it never paints over them. Releases the lock that
-    /// `beginOutsidePrompt` took.
     pub fn endOutsidePrompt(self: *Runtime) void {
         defer self.unlock();
         if (self.finished or !self.terminal_prepared) return;
-        // The presentation never saw the rows the prompt wrote or the echoed answer,
-        // so the cursor comes from the terminal. The layout is the one the presentation
-        // last drew with: a resize during the prompt is applied at the next draw.
         const layout = self.shell.layout;
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt);
@@ -506,10 +470,6 @@ pub const Runtime = struct {
         self.restartBelow(layout, cursor) catch |err| self.rememberFailure(err);
     }
 
-    /// Replaces the finished live area with an empty one at `cursor`. The old
-    /// transcript is dropped, not repainted: its rows are already on screen above.
-    /// Only the live area changes. The lock, the pending error and the shared
-    /// flags stay as they are, so the caller's lock still covers the new area.
     fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition) !void {
         const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled);
         self.shell.deinit(self.alloc);
@@ -619,13 +579,8 @@ const PaintContext = struct {
     }
 };
 
-/// Why the terminal is probed. Startup also sets the theme. A probe after an
-/// outside prompt only reads the cursor: the theme is already set, and the
-/// prompt must not change it.
 const TerminalProbe = enum { startup, after_outside_prompt };
 
-/// The one terminal probe: raw mode on stdin, then the cursor position. Without
-/// an answer from the terminal, the last row of `layout` is used.
 fn probeTerminal(
     terminal: *shell_runtime.TerminalState,
     layout: types.Layout,
@@ -634,7 +589,6 @@ fn probeTerminal(
 ) shell_runtime.CursorPosition {
     const fallback = shell_runtime.CursorPosition{ .row = layout.rows, .col = 1 };
     const sets_theme = probe == .startup;
-    // A light/dark pin was applied before presentation setup; leave it alone.
     const theme_locked = ui_render.themeInputLocked();
     if (sets_theme and !theme_locked) {
         const fallback_light = if (no_color) false else ui_render.explicitThemeOverride() orelse false;
@@ -648,8 +602,6 @@ fn probeTerminal(
     if (sets_theme and !no_color and !theme_locked) {
         const theme = ui_render.detectTheme(std.heap.c_allocator, terminal);
         if (shared_theme.sourceName()) |name| {
-            // Custom themes resolve after detection picks the variant, same
-            // rule as the interactive shell.
             var theme_source: shared_theme.PinnedSource = .{};
             defer theme_source.deinit(std.heap.c_allocator);
             const custom = theme_source.resolveNamed(std.heap.c_allocator, name, theme.light, .{ .truecolor = ui_render.truecolorIsEnabled() }) catch null;
@@ -902,7 +854,6 @@ test "ask presentation leaves a refused tail's events to the caller after a writ
     };
     const write_err = observed orelse return error.TestExpectedError;
 
-    // The stream frees the events itself when the sink fails, so the sink must not.
     const events = try alloc.alloc(assistant_presentation.Event, 1);
     events[0] = .{ .text = try alloc.dupe(u8, "tail after the hang-up") };
     const sink = runtime.semanticSink();
@@ -956,11 +907,9 @@ test "ask presentation shows transient thinking row on init and clears it on tex
     );
     defer runtime.deinit();
 
-    // First frame shows transient thinking below the header.
     try std.testing.expect(try testShadowContains(alloc, &runtime, "𝒇x v"));
     try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_activity_label));
 
-    // Streaming text clears the transient thinking row completely.
     try runtime.pushText("Final answer.\n");
     try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_activity_label));
     try std.testing.expect(!try testShadowContains(alloc, &runtime, "•"));
@@ -1108,7 +1057,6 @@ test "ask presentation neutralizes thinking row styling under no_color" {
 
     const bytes = try readTmpFile(alloc, tmp.dir, "ask-nocolor-thinking.log");
     defer alloc.free(bytes);
-    // Neutral presentation emits no color SGR codes (38;/48;) for header or thinking row.
     try std.testing.expect(std.mem.find(u8, bytes, "\x1b[38;") == null);
     try std.testing.expect(std.mem.find(u8, bytes, "\x1b[48;") == null);
     try std.testing.expect(std.mem.find(u8, bytes, "\x1b[2J") == null);

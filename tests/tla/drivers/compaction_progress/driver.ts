@@ -1,28 +1,3 @@
-// Walks the number on fx's compaction row (src/core/output/compaction_progress.zig,
-// through the compaction_activity.State that owns it) along its model,
-// tests/tla/compaction_progress/CompactionProgress.tla.
-//
-// TLC writes the model's state graph. The driver walks to every edge the
-// code can tell apart, along a shortest path, and then follows seeded random
-// paths. Each model step becomes an event for lab.zig, which runs the real
-// code at the model's time in milliseconds, also when the model sets its
-// clock back or forward. After every step the number the code's row shows,
-// its phase,
-// and the marks behind the number must match the model's next state. Each
-// model tick is 20,000 ms, so the code's arithmetic gives the model's whole
-// numbers.
-//
-// --self-check plants nine defects, one line each, in copies of the code
-// and requires the walks to reject every copy, then requires a wrong
-// expectation to be rejected too.
-//
-// Usage (from the repository root):
-//   bun tests/tla/drivers/compaction_progress/driver.ts
-//   bun tests/tla/drivers/compaction_progress/driver.ts --self-check
-//   bun tests/tla/drivers/compaction_progress/driver.ts --walks 2000 --steps 60 --seed 7
-//
-// Exit codes: 0 every walk matched, 1 a mismatch (or a self-check that was
-// not rejected), 2 a toolchain or build failure.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
@@ -46,7 +21,6 @@ type Result = {
 type Step = { label: string; from: string; to: string; ops: Op[] };
 type Walk = { steps: Step[] };
 
-// The driver's model: CompactionProgress.tla constants for the graph it walks.
 const MaxTime = 5;
 const MaxBacks = 1;
 const TICK_MS = 20_000;
@@ -76,7 +50,6 @@ function fail(code: number, message: string): never {
   process.exit(code);
 }
 
-// mulberry32: small, seedable, and the same in every runtime.
 function rng(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -88,8 +61,6 @@ function rng(seed: number): () => number {
   };
 }
 
-// The lab builds compaction_activity.zig as its module; the file's own import of
-// compaction_progress.zig comes along from the same folder.
 function buildLab(moduleSource: string, out: string, name: string): string {
   const bin = join(out, name);
   const build = Bun.spawnSync(
@@ -139,12 +110,9 @@ async function loadGraph(out: string): Promise<Graph> {
   return { states, next, init };
 }
 
-// What the code can see of a model state: everything but the count of times
-// the clock was set back, which only bounds the model.
 const codeView = (s: Model) =>
   JSON.stringify([s.now, s.phase, s.floor, s.base, s.notes, s.waiting, s.waited, s.seen, s.row]);
 
-// The operations one model step becomes, at the model's time in ms.
 function opsFor(label: string, s: Model, t: Model): Op[] {
   const now = t.now * TICK_MS;
   switch (label) {
@@ -173,9 +141,6 @@ function stepsFor(graph: Graph, hops: { from: string; to: string; label: string 
   return steps;
 }
 
-// Each walk picks among the next steps in proportion to
-// 1 / (1 + how often their action was taken so far), so rare actions such
-// as Settle are exercised as often as a tick.
 function randomWalks(graph: Graph, seed: number): Walk[] {
   const random = rng(seed);
   const walks: Walk[] = [];
@@ -202,8 +167,6 @@ function randomWalks(graph: Graph, seed: number): Walk[] {
   return walks;
 }
 
-// One walk per edge the code can tell apart: the shortest path from the
-// initial state to the edge's source, then the edge.
 function edgeWalks(graph: Graph): { walks: Walk[]; edges: number; distinct: number } {
   const parent = new Map<string, { from: string; label: string } | null>([[graph.init, null]]);
   const queue = [graph.init];
@@ -251,9 +214,6 @@ const walkOps = (walks: Walk[]) => walks.flatMap((walk) => walk.steps.flatMap((s
 
 type Mismatch = { walk: number; step: number; label: string; path: string[]; field: string; model: unknown; real: unknown };
 
-// The refinement mapping: what the model's next state says the code must
-// show after each step. `tamper` expects the row one higher after a tick
-// while the model summarizes, to prove the checks can fail.
 function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean): { mismatches: Mismatch[]; seen: Map<string, number> } {
   const mismatches: Mismatch[] = [];
   const seen = new Map<string, number>();
@@ -314,7 +274,6 @@ const coverage = [...outcome.seen.entries()].sort((a, b) => b[1] - a[1]).map(([l
 console.log(`steps per action: ${coverage}`);
 
 if (options.selfCheck) {
-  // Planted defects in the code, each a line of one source file changed.
   const folder = join(REPO_ROOT, "src", "core", "output");
   const files = ["compaction_activity.zig", "compaction_progress.zig"];
   const mutants = [
@@ -384,7 +343,6 @@ if (options.selfCheck) {
         writeFileSync(join(dir, file), source);
         continue;
       }
-      // The target must be one line of the file, so the copy differs by exactly that line.
       if (source.split(mutant.target).length !== 2) fail(2, `self-check: the target line for "${mutant.name}" is not exactly once in ${file}`);
       writeFileSync(join(dir, file), source.replace(mutant.target, mutant.planted));
     }

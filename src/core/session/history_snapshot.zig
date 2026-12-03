@@ -1,31 +1,3 @@
-//! Binary replay cache for a session's conversation event log.
-//!
-//! Replaying `events.jsonl` costs a full JSON decode of every frame on every
-//! resume. This module mirrors the log one-to-one into `history-cache.bin` —
-//! the same frames in a compact binary encoding — so resume validates and
-//! replays from the cache at memcpy speed instead of parsing JSON.
-//!
-//! Contract:
-//! * The log is always the authority. The cache is a disposable derivation.
-//! * Every frame is length-prefixed and CRC32-checked, so a torn or partial
-//!   write degrades to a shorter *valid prefix* instead of an error.
-//! * The cache binds to the log by watermark: the last frame records the log
-//!   byte range and CRC of the log line it was written from. A load verifies
-//!   the covered length and the final covered line against the real log; a
-//!   mismatch (rewritten, truncated, or replaced log) discards the cache. An
-//!   in-place, length-preserving rewrite of a middle log line is deliberately
-//!   invisible to the watermark (see the middle-rewrite pin test); the log
-//!   format never rewrites middle lines, so the binding targets real edits.
-//! * A log that grew since the cache was written is fine: the cache covers a
-//!   prefix and the caller replays the suffix from the log.
-//! * The binary schema binds to `conversation_schema_version` (the log's own
-//!   schema contract) plus a cache format version; a bump of either
-//!   invalidates older caches instead of misparsing them. Payload edits that
-//!   keep the log schema must bump the cache format version.
-//! * The cache is written only by the open-time scan tee on writable session
-//!   opens; nothing appends at commit time. Read-only loads use it but never
-//!   create it.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const session_event = @import("session_event.zig");
@@ -36,23 +8,10 @@ const Allocator = std.mem.Allocator;
 
 pub const file_name = "history-cache.bin";
 
-const magic = "fx-history-cache\x1a\n"; // 18 bytes; all offsets use magic.len
-// Image source references extend the binary payload without changing the log schema.
+const magic = "fx-history-cache\x1a\n";
 const format_version: u16 = 3;
-/// Frames carry 32-bit lengths; a single log line can be large (embedded tool
-/// output), so the cap stays generous. Anything larger is a corrupt cache.
 const max_frame_bytes: u32 = 1024 * 1024 * 1024;
-/// Bounds the in-memory frame index built while verifying.
 const max_frames: usize = 4 * 1024 * 1024;
-
-// ---------------------------------------------------------------------------
-// Generic binary codec
-//
-// Handles the exact shapes used by session events: integers, bools, enums,
-// optionals, byte strings, slices of structs/strings, structs, and tagged
-// unions. Anything else fails to compile, so the codec can never silently
-// mis-encode a newly introduced field type.
-// ---------------------------------------------------------------------------
 
 const DecodeError = error{ InvalidCache, OutOfMemory };
 
@@ -172,17 +131,12 @@ fn decodeAny(comptime T: type, alloc: Allocator, cur: *ByteCursor) DecodeError!T
     }
 }
 
-/// Fields added to the encoded types after the last release that wrote
-/// caches. No cache holds their bytes, so they decode as null and consume
-/// nothing; each must be optional. Reading released caches depends on this
-/// list staying exact.
 fn absentFromCaches(comptime T: type, comptime field_name: []const u8) bool {
     return (T == types.CommittedFilePresentation and std.mem.eql(u8, field_name, "review_lines")) or
         (T == session_event.ConversationUser and std.mem.eql(u8, field_name, "input_id")) or
         (T == session_event.ConversationSteering and std.mem.eql(u8, field_name, "input_id"));
 }
 
-/// Frees a decoded value tree. Only needed when decoding without an arena.
 fn freeAny(alloc: Allocator, comptime T: type, value: T) void {
     switch (@typeInfo(T)) {
         .optional => if (value) |inner| freeAny(alloc, std.meta.Child(T), inner),
@@ -205,48 +159,19 @@ fn freeAny(alloc: Allocator, comptime T: type, value: T) void {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Frame layout
-//
-// header: magic ++ u64 cache format version ++ u64 conversation schema
-//         version ++ u64 session id length ++ session id bytes
-// frame:  u32 frame_len (bytes of crc ++ payload that follow)
-//         u32 crc32(payload)
-//         payload: u64 log_offset ++ u32 log_bytes ++ u32 line_crc32 ++
-//                  encoded ConversationEnvelope
-// ---------------------------------------------------------------------------
-
 pub const FrameMeta = struct {
-    /// Offset of this frame inside the cache file.
     file_offset: u64,
-    /// Offset of the corresponding line inside events.jsonl.
     log_offset: u64,
-    /// Byte length of the corresponding log line.
     log_bytes: u32,
-    /// CRC32 of the corresponding log line bytes.
     line_crc: u32,
 };
 
-// The codec normalizes every integer to an 8-byte little-endian value, so the
-// header is magic ++ u64 version ++ u64 fingerprint ++ u64 id length.
 const header_len_min = magic.len + 8 + 8 + 8;
-/// Byte offset of `seq` inside a frame payload: log_offset, log_bytes and
-/// line_crc (8 bytes each, codec-normalized) precede the envelope, whose own
-/// schema_version u64 precedes seq.
 const envelope_seq_offset = 24 + 8;
-
-// ---------------------------------------------------------------------------
-// Verification
-//
-// verify() reads the header and every frame once, CRC-checking as it goes. A
-// torn or corrupt tail ends the valid prefix instead of failing. The result
-// carries the frame index used by Cursor for random access.
-// ---------------------------------------------------------------------------
 
 pub const Verified = struct {
     file: std.Io.File,
     frames: []FrameMeta,
-    /// Log bytes covered by the cache prefix.
     covered_log_bytes: u64,
     last_seq: u64,
 
@@ -257,11 +182,6 @@ pub const Verified = struct {
     }
 };
 
-/// Opens and verifies the cache for `session_id` against the already-open log
-/// file. Returns null when the cache is absent, structurally invalid, belongs
-/// to another session or schema, or its watermark does not match the log. Pure
-/// read: callers on read-only paths can use this; only writable callers should
-/// delete or rebuild.
 pub fn openAndVerify(
     alloc: Allocator,
     dir: *io_mod.VerifiedDir,
@@ -277,7 +197,7 @@ pub fn openAndVerify(
     defer if (!keep_file) file.close(io_mod.getIo());
 
     var frames: std.ArrayList(FrameMeta) = .empty;
-    defer frames.deinit(alloc); // no-op after a successful toOwnedSlice
+    defer frames.deinit(alloc);
 
     var header: [header_len_min]u8 = undefined;
     const header_read = file.readPositionalAll(io_mod.getIo(), &header, 0) catch return null;
@@ -308,7 +228,7 @@ pub fn openAndVerify(
         const payload = alloc.alloc(u8, frame_len - 4) catch return error.OutOfMemory;
         defer alloc.free(payload);
         const read = file.readPositionalAll(io_mod.getIo(), payload, file_offset + 8) catch |err| return err;
-        if (read != payload.len) break; // torn tail: valid prefix ends here
+        if (read != payload.len) break;
         if (std.hash.Crc32.hash(payload) != want_crc) break;
         if (payload.len < envelope_seq_offset + 8) break;
         const log_offset = std.mem.readInt(u64, payload[0..8], .little);
@@ -316,11 +236,9 @@ pub fn openAndVerify(
         const line_crc_wide = std.mem.readInt(u64, payload[16..24], .little);
         const log_bytes = std.math.cast(u32, log_bytes_wide) orelse break;
         const line_crc = std.math.cast(u32, line_crc_wide) orelse break;
-        // The envelope prefix is schema_version (u64) then seq (u64); reading
-        // seq directly avoids a full decode in the verify pass.
         const seq = std.mem.readInt(u64, payload[envelope_seq_offset..][0..8], .little);
         if (seq != expected_seq) break;
-        if (log_offset != covered_log_bytes) break; // frames must mirror the log prefix exactly
+        if (log_offset != covered_log_bytes) break;
         try frames.append(alloc, .{
             .file_offset = file_offset,
             .log_offset = log_offset,
@@ -335,8 +253,6 @@ pub fn openAndVerify(
     if (frames.items.len == 0) return null;
     if (covered_log_bytes > log_len) return null;
 
-    // Authority check: the last covered log line must still hash to the CRC
-    // recorded when the cache frame was written.
     const tail = frames.items[frames.items.len - 1];
     const tail_bytes = alloc.alloc(u8, tail.log_bytes) catch return error.OutOfMemory;
     defer alloc.free(tail_bytes);
@@ -354,14 +270,6 @@ pub fn openAndVerify(
     };
 }
 
-// ---------------------------------------------------------------------------
-// Cursor
-//
-// Sequential and random access over a verified cache. next() decodes frames in
-// order; seekLogOffset() positions the cursor at the frame whose log offset
-// matches, mirroring how the replay seeks into events.jsonl.
-// ---------------------------------------------------------------------------
-
 pub const Cursor = struct {
     file: std.Io.File,
     frames: []const FrameMeta,
@@ -371,7 +279,6 @@ pub const Cursor = struct {
         self.index = 0;
     }
 
-    /// Positions the cursor at the frame covering `log_offset`.
     pub fn seekLogOffset(self: *Cursor, log_offset: u64) DecodeError!void {
         var lo: usize = 0;
         var hi: usize = self.frames.len;
@@ -383,7 +290,6 @@ pub const Cursor = struct {
         self.index = lo;
     }
 
-    /// Decodes the next frame into memory owned by `arena`.
     pub fn next(self: *Cursor, arena: Allocator) DecodeError!?session_event.ConversationEnvelope {
         if (self.index >= self.frames.len) return null;
         const meta = self.frames[self.index];
@@ -395,9 +301,9 @@ pub const Cursor = struct {
         const read = self.file.readPositionalAll(io_mod.getIo(), payload, meta.file_offset + 8) catch return error.InvalidCache;
         if (read != payload.len) return error.InvalidCache;
         var cursor = ByteCursor{ .bytes = payload };
-        _ = cursor.takeInt() catch return error.InvalidCache; // log_offset
-        _ = cursor.takeInt() catch return error.InvalidCache; // log_bytes
-        _ = cursor.takeInt() catch return error.InvalidCache; // line_crc
+        _ = cursor.takeInt() catch return error.InvalidCache;
+        _ = cursor.takeInt() catch return error.InvalidCache;
+        _ = cursor.takeInt() catch return error.InvalidCache;
         const envelope = try decodeAny(session_event.ConversationEnvelope, arena, &cursor);
         if (cursor.pos != cursor.bytes.len) return error.InvalidCache;
         self.index += 1;
@@ -421,19 +327,10 @@ fn openCacheFile(dir: *io_mod.VerifiedDir, mode: std.Io.Dir.OpenFileOptions.Mode
     return file;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-/// A conversation v0.0.14 saved, with the history cache that release wrote
-/// beside its log (`tests/fixtures/v1-sessions/generate.ts`).
 const fixture_session_id = "rtXn8_Z6_NNt";
 
-/// Copies the fixture session's log and history cache into `dir` and returns
-/// the log's bytes, owned by the caller.
 fn copyFixtureSession(alloc: Allocator, dir: std.Io.Dir) ![]u8 {
     const io = std.testing.io;
-    // `source_root` is relative to the build root, where tests run.
     const path = @import("test_paths").source_root ++ "/../tests/fixtures/v1-sessions/remembered/sessions/" ++ fixture_session_id;
     var source = try std.Io.Dir.cwd().openDir(io, path, .{});
     defer source.close(io);
@@ -490,7 +387,6 @@ test "history snapshot codec rejects a truncated payload" {
     var verified = (try openAndVerify(alloc, &dir, fixture_session_id, log_file, log.len)).?;
     defer verified.deinit(alloc);
 
-    // The first frame's payload: three integers, then the envelope.
     var head: [8]u8 = undefined;
     _ = try verified.file.readPositionalAll(std.testing.io, &head, verified.frames[0].file_offset);
     const payload = try alloc.alloc(u8, std.mem.readInt(u32, head[0..4], .little) - 4);
@@ -523,7 +419,6 @@ test "history snapshot verify, cursor, and watermark authority" {
     defer verified.deinit(alloc);
     try std.testing.expectEqual(@as(u64, log.len), verified.covered_log_bytes);
 
-    // Every frame decodes to its log line's event, in order.
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var cursor = Cursor{ .file = verified.file, .frames = verified.frames };
@@ -544,7 +439,6 @@ test "history snapshot verify, cursor, and watermark authority" {
     try cursor.seekLogOffset(second_offset.?);
     try std.testing.expectEqual(@as(u64, 2), (try cursor.next(arena.allocator())).?.seq);
 
-    // Wrong session id, a shrunk log, and a rewritten tail all invalidate.
     try std.testing.expect((try openAndVerify(alloc, &dir, "another-id12", log_file, log.len)) == null);
     try std.testing.expect((try openAndVerify(alloc, &dir, fixture_session_id, log_file, log.len - 1)) == null);
     {
@@ -565,8 +459,6 @@ test "history snapshot rejects version two caches before decoding" {
     var log_file = try tmp.dir.openFile(std.testing.io, "events.jsonl", .{});
     defer log_file.close(std.testing.io);
     {
-        // Version two encoded images without their source tag, so its frames
-        // would misdecode; the header check refuses the file first.
         var cache = try tmp.dir.openFile(std.testing.io, file_name, .{ .mode = .read_write });
         defer cache.close(std.testing.io);
         var version: [8]u8 = undefined;
@@ -593,7 +485,6 @@ test "history snapshot verification tolerates a torn tail as a shorter prefix" {
         break :blk whole.frames.len;
     };
     {
-        // A plausible frame header with no payload after the last frame.
         var cache = try tmp.dir.openFile(std.testing.io, file_name, .{ .mode = .read_write });
         defer cache.close(std.testing.io);
         const fake: [8]u8 = .{ 0, 64, 0, 0, 1, 2, 3, 4 };
@@ -631,18 +522,18 @@ fn appendCacheFrame(
     try appendCacheInt(&payload, alloc, log_offset);
     try appendCacheInt(&payload, alloc, line_bytes.len);
     try appendCacheInt(&payload, alloc, std.hash.Crc32.hash(line_bytes));
-    try appendCacheInt(&payload, alloc, 3); // schema_version
+    try appendCacheInt(&payload, alloc, 3);
     try appendCacheInt(&payload, alloc, seq);
     try appendCacheInt(&payload, alloc, @bitCast(ts_ms));
     try payload.append(alloc, @backingInt(event_tag));
     switch (event_tag) {
         .user => {
             try appendCacheBytes(&payload, alloc, text);
-            try appendCacheInt(&payload, alloc, 0); // images.len
-            try payload.append(alloc, 0); // work_id == null; released v3 caches omit input_id
+            try appendCacheInt(&payload, alloc, 0);
+            try payload.append(alloc, 0);
         },
         .steering => {
-            try appendCacheBytes(&payload, alloc, text); // released v3 caches omit input_id
+            try appendCacheBytes(&payload, alloc, text);
         },
         else => unreachable,
     }

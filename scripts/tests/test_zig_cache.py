@@ -1,11 +1,3 @@
-"""Checks that every workflow job restores a Zig cache that main saves.
-
-.github/actions/setup-zig restores the cache its `cache-key` names, and
-.github/actions/save-zig-cache saves it, only on main. A job that restores a
-key no job saves on main starts from an empty cache on every run. A save step
-reads the outputs of its job's own setup-zig step, `id: zig`; without that step
-it has no key to save.
-"""
 
 from __future__ import annotations
 
@@ -28,8 +20,6 @@ def unquoted(value: str) -> str:
 
 
 def job_steps(job: str) -> list[str]:
-    """The text of each step of `job`, after its `- `. A step's first key is on
-    its first line with no indent, and its other keys are at eight spaces."""
     return STEP_START.split(job)[1:]
 
 
@@ -44,7 +34,6 @@ def step_input(step: str, name: str) -> str | None:
 
 
 def runs_on_push(workflow: str) -> bool:
-    """Whether a push starts `workflow`, which is how main runs it."""
     block = header_line("", "on").search(workflow)
     if block is None:
         return False
@@ -53,8 +42,6 @@ def runs_on_push(workflow: str) -> bool:
 
 
 def saved_key_matches(saved: str, key: str) -> bool:
-    """Whether restoring `key` finds the cache a job saves under `saved`. Each
-    expression in `saved`, such as `${{ matrix.shard }}`, stands for any value."""
     if saved == key:
         return True
     if EXPRESSION.search(key):
@@ -64,9 +51,6 @@ def saved_key_matches(saved: str, key: str) -> bool:
 
 
 def zig_cache_problems(workflows: dict[str, str]) -> list[str]:
-    """Every restore of a key that no job saves on main, and every save step
-    without a setup-zig step with id zig in its job, in `workflows`, which maps
-    each workflow's file name to its text."""
     found = []
     saved = []
     restored = []
@@ -119,7 +103,6 @@ ON_PUSH = "on:\n  push:\n    branches: [main]\n  pull_request:\njobs:\n"
 class ZigCacheTests(unittest.TestCase):
     def test_every_job_restores_a_cache_main_saves(self) -> None:
         workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
-        # An empty read would pass with nothing checked.
         self.assertIn("ci.yml", workflows)
         self.assertEqual([], zig_cache_problems(workflows))
 

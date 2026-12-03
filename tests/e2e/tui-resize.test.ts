@@ -1,7 +1,3 @@
-/**
- * Resize cases deliver SIGWINCH through tmux and locate the inline footer by
- * structure, not by absolute terminal row.
- */
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync, execSync } from "node:child_process";
 import {
@@ -1495,7 +1491,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
         const tracePath = join(root, "trace.log");
         const stderrPath = join(root, "stderr.log");
         writeFileSync(stderrPath, "");
-        // Never change the developer's tmux prefix, bindings, or server state.
         const socketName = `fx-resize-${mode}-${process.pid}-${Date.now()}`;
         const tmux = (...args: string[]) => execFileSync(
           "tmux",
@@ -1504,7 +1499,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
         ).trim();
         let client: ReturnType<typeof Bun.spawn> | undefined;
         try {
-          // Isolate configuration too: the shared helper expects window index 0.
           tmux("-f", "/dev/null", "new-session", "-d", "-s", "bootstrap", "sleep 120");
           session = await createResizeSession({
             isolated: true,
@@ -1556,7 +1550,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             terminal: {
               cols: 120,
               rows: 40,
-              data() {}, // Drain client output; pane and trace helpers own assertions.
+              data() {},
             },
           });
           await waitForFormat("#{session_attached}", "1");
@@ -1573,8 +1567,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
           await active.waitForText(draft, 5_000);
 
           const beforeMode = readTraceLines(tracePath).length - 1;
-          // send-keys bypasses the client's prefix table. These are real PTY
-          // keystrokes, so choose-tree -Zs also exercises its implicit zoom.
           terminal.write(mode === "choose-tree" ? "\x01s" : "\x01[");
           const paneMode = mode === "choose-tree" ? "tree-mode" : "copy-mode";
           await waitForFormat("#{pane_mode}", paneMode);
@@ -1587,12 +1579,9 @@ describe.skipIf(SKIP)("tui: resize", () => {
           expect(attemptLine(settled, "tmux_clear_history_complete")).toBeDefined();
           expect(format("#{pane_mode}")).toBe(paneMode);
           expect(format("#{pane_in_mode}")).toBe("1");
-          // Also catch a delayed mode exit after the committed frame.
           await Bun.sleep(250);
           expect(format("#{pane_mode}")).toBe(paneMode);
 
-          // Leave intentionally, then prove neither the prefix nor the quit key
-          // leaked into the composer and that ordinary editing still works.
           const beforeExit = readTraceLines(tracePath).length - 1;
           terminal.write("q");
           await waitForFormat("#{pane_in_mode}", "0");
@@ -1625,7 +1614,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
               }
             }
           } finally {
-            // afterEach still owns the TmuxSession fixture and temporary files.
             try { tmux("kill-server"); } catch {}
           }
         }
@@ -1830,8 +1818,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       });
       await session.waitForComposer(10_000);
       await session.sendText("stream the resize marker command");
-      // The loop's row shows its steps in short form, with the `seq` its
-      // word list runs.
       await session.waitForText("Running seq, printf, sleep", TIMEOUT);
 
       const resizeCount = committedResizeFrameCount(tracePath);
@@ -1907,7 +1893,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
         })}\n\ndata: [DONE]\n\n`));
         streams[turn].close();
       };
-      // Long inert link destinations make each row large without thousands of rows.
       const inertRow = (marker: string) => Array.from({ length: 14 }, (_, index) =>
         `[${index === 0 ? marker : "."}](https://example.invalid/${"x".repeat(1000)})`
       ).join("") + "\n\n";
@@ -2019,7 +2004,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
         mkdirSync(workspace);
         writeFileSync(join(home, ".fx", "settings.json"), "{}");
         writeFileSync(stderrPath, "");
-        // Keep geometry and logical rows identical; only the old retained payload differs.
         writeFileSync(join(workspace, "old.txt"), "S".repeat(large ? 1_040_000 : 8_000) + "\n");
         writeFileSync(join(workspace, "new.txt"), "N".repeat(80_000) + "\n");
         writeFileSync(join(workspace, "probe.sh"), [
@@ -2117,7 +2101,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
           for (let index = 0; index < labels.length; index++) {
             expect(lines.filter(line => line.includes(labels[index]!))).toEqual([paragraphs[index]!]);
           }
-          // Trim cell padding, never newlines: missing or added spacers must fail too.
           const normalized = lines.join("\n");
           for (let index = 1; index < oldParagraphs.length; index++) {
             expect(normalized).toContain(`${oldParagraphs[index - 1]}\n\n${oldParagraphs[index]}`);
@@ -2161,13 +2144,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
           writeFileSync(releasePath, "go");
           if (viewerCols) {
             const eventsPath = join(sessionDir(home, onlySessionId(home)), "log.jsonl");
-            // The main composer and text tail are hidden. Wait for the actual saved
-            // assistant and its following completion record, not a viewer repaint.
             await session.waitForPane((pane) => {
               expect(session!.paneStatus().dead).toBe(false);
               expect(pane).toContain(fullFooter);
               const text = readFileSync(eventsPath, "utf8");
-              // A concurrent append may end mid-record; parseCompleteJsonlLines skips it.
               const records = parseCompleteJsonlLines<any>(text);
               const assistantIndex = records.findIndex(record =>
                 record.kind === "item" && record.type === "assistant" && record.data?.text === laterResponse
@@ -2695,7 +2675,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
         "WRAP_REPRO_END",
         "",
       ].join("\n");
-      // Split both paragraph prefixes across deltas, including a spaces-only delta.
       const chunks = [
         "Recommended fix\n\n9. Continue polling while ready.\n ",
         "  ",
@@ -2770,8 +2749,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
           .toBe(normalize(source.replace(/^- /gm, "• ")));
         expect(countOccurrences(scrollback, "I recommend checking")).toBe(4);
 
-        // Ordered numbers are right-aligned, so the markers of items 9 and
-        // 10 end in the same column and their text starts two columns later.
         expect(lines[rows[1]!]!.indexOf("9. Continue")).toBe(4);
         expect(lines[rows[2]!]!.indexOf("10. I recommend")).toBe(3);
         for (const [start, end, firstIndent, indent, marker] of [
@@ -3138,7 +3115,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
           FX_TRACE_LOG: tracePath,
           FX_TRACE_SCOPES:
             "frame_schedule,frame_diff,frame_commit,scroll,resize,input",
-          // The selected slash row is found by its color, so this session keeps it.
           NO_COLOR: undefined,
         },
         width: 120,
@@ -4269,8 +4245,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
         ["display-message", "-p", "-t", session.name, "#{pane_tty}"],
         { encoding: "utf8", stdio: "pipe" },
       ).trim();
-      // Drift the terminal position without updating fx's shadow grid. Tmux
-      // can then answer the resize probe while reconciliation is still blocked.
       writeFileSync(paneTty, "\x1b[3A");
       await session.resizeWindow(120, 40, 0);
       execFileSync("tmux", ["send-keys", "-t", session.name, "-l", "x"], {
@@ -4729,8 +4703,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const headerRow = grid.findIndex((row) => row.includes("Run /help for commands"));
       expect(headerRow, grid.join("\n")).toBeGreaterThanOrEqual(shellRows.length);
 
-      // Nothing moved into tmux's history, so the full capture begins with the
-      // shell's first row, the same as the screen.
       const scrollback = (await session.captureFullScrollback()).split("\n");
       expect(scrollback[0], scrollback.join("\n")).toBe(shellRows[0]);
       for (const row of shellRows) {
@@ -4869,8 +4841,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
         rawBackgroundRequests,
       );
 
-      // tmux answers fx's background query from the pane's style, as a real
-      // terminal reports its own colors.
       setPaneBackground(session, "#ffffff");
       sendRawTmuxBytes(
         session,
@@ -4888,7 +4858,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
         backgroundRequests + 1,
       );
       await waitForTraceText(tracePath, "theme_update_settled light=true rgb=terminal");
-      // The redraw in the new theme clears the screen, and the trace says so.
       await waitForTraceText(tracePath, "event=theme_change_redraw dropped=terminal_screen_and_scrollback");
       await waitForTapeOutputCount(tapePath, "\x1b[3J", resetCountBefore + 1);
 
@@ -4919,7 +4888,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       trace = readFileSync(tracePath, "utf8");
       fenceRequests = countOccurrences(trace, "theme_query_requested kind=response_fence");
       backgroundRequests = countOccurrences(trace, "theme_query_requested kind=background");
-      // The notification says light, but the terminal's dark background wins.
       setPaneBackground(session, "#000000");
       sendRawTmuxBytes(
         session,
@@ -4961,8 +4929,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       tempDirs.push(root);
       mkdirSync(join(home, ".fx", "themes"), { recursive: true });
       mkdirSync(workspace, { recursive: true });
-      // A theme pair named like the files editors ship: fx follows the
-      // terminal from one variant to its sibling.
       writeFileSync(
         join(home, ".fx", "themes", "probe-dark.json"),
         JSON.stringify({ type: "dark", name: "probe-dark", colors: { inline_code: "#88C0D0", link: "#81A1C1" } }),
@@ -5010,7 +4976,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.sendText("Show prose and a table with code and links.");
       await session.waitForText("CUSTOM_THEME_TAIL", TIMEOUT);
 
-      // The text before the last full redraw is the screen fx drew last.
       const lastRedraw = (): string => {
         const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
         return stdout.slice(stdout.lastIndexOf("\x1b[3J"));
@@ -5028,8 +4993,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const resets = (): number =>
         countOccurrences(Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString(), "\x1b[3J");
 
-      // A second instance takes the screen, so the first one's transcript is
-      // hidden when the terminal turns light.
       await session.sendText("/launch");
       await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
       await session.waitForComposer(TIMEOUT);
@@ -5039,7 +5002,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await waitForTraceText(tracePath, "theme_update_settled light=true");
       await waitForTapeOutputCount(tapePath, "\x1b[3J", resetsBefore + 1);
 
-      // Back on the first instance, its transcript shows the light colors.
       resetsBefore = resets();
       await session.sendKeys("C-x");
       await session.waitForText("enter switch", TIMEOUT);
@@ -5050,7 +5012,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("CUSTOM_THEME_TAIL", TIMEOUT);
       expectColors(lastRedraw(), light, dark);
 
-      // And with it on screen, the flip back to dark recolors it again.
       resetsBefore = resets();
       setPaneBackground(session, "#000000");
       sendRawTmuxBytes(session, "custom-theme-to-dark", Buffer.from("\x1b[?997;1n"));

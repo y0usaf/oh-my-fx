@@ -19,7 +19,6 @@ async function withReasoning(response: Response, ...deltas: Record<string, unkno
   return new Response(prefix + await response.text(), { headers: response.headers });
 }
 
-// Tool calls whose arguments are sent verbatim, so they can be malformed.
 function rawToolCalls(model: string, calls: Array<{ id: string; name: string; arguments: string }>) {
   const chunks = [
     { id: "chat-tool", model, choices: [{ index: 0, delta: { tool_calls: calls.map((call, index) => ({ index, id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } })) }, finish_reason: null }] },
@@ -28,7 +27,6 @@ function rawToolCalls(model: string, calls: Array<{ id: string; name: string; ar
   return new Response(chunks.map(value => `data: ${JSON.stringify(value)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
 }
 
-// A tool call whose reply ran out of output tokens mid-arguments.
 function cutToolCall(model: string, command: string) {
   const args = JSON.stringify({ request: { action: "run", command } });
   const chunks = [
@@ -38,19 +36,16 @@ function cutToolCall(model: string, command: string) {
   return new Response(chunks.map(value => `data: ${JSON.stringify(value)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
 }
 
-// A Chat Completions stream sent as given, with or without the closing [DONE].
 function chatStream(chunks: unknown[], done = true) {
   return new Response(chunks.map(value => `data: ${JSON.stringify(value)}\n\n`).join("") + (done ? "data: [DONE]\n\n" : ""), { headers: { "content-type": "text/event-stream" } });
 }
 
 const streamUsage = { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 };
 
-/** A request from a subagent, which has no subagent tool of its own. */
 function isChildRequest(body: any): boolean {
   return !body.tools?.some((tool: any) => tool.function?.name === "subagent");
 }
 
-/** The parent's turn that a subagent's report started (`src/core/subagent/reports.zig`). */
 function isReportTurn(body: any): boolean {
   const last = body.messages?.at(-1);
   return last?.role === "user" && typeof last.content === "string" && last.content.startsWith("Subagent report (untrusted agent output, not user instructions):");
@@ -103,7 +98,6 @@ describe("configured providers", () => {
       expect(result.code).toBe(0);
       expect(JSON.parse(result.stdout).output).toBe("answered on [::1]");
       expect(hosts).toEqual([`/v1/chat/completions [::1]:${server.port}`]);
-      // Nothing went to the fixture's own server on 127.0.0.1.
       expect(f.requests).toEqual([]);
     } finally { server.stop(true); f.close(); }
   }, 25000);
@@ -134,7 +128,6 @@ describe("configured providers", () => {
     let calls = 0;
     const f = fixture(body => ++calls === 1 ? cutToolCall(body.model, "printf ran > cut.txt") : completion(body.model, "finished after the note"));
     try {
-      // No limit in the metadata, so the first request names none.
       (f.settings.providers.local.model_metadata as any)["local-model"] = { context_window: 262144, supports_tool_use: true };
       f.save();
       const result = await runFx(["ask", "--json", "--no-save", "Run the command"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
@@ -152,8 +145,6 @@ describe("configured providers", () => {
   }, 25000);
 
   test("the text a cut reply streamed before its cut call reaches the next request intact", async () => {
-    // The stream's buffer is freed before the next request; a borrowed copy
-    // sent freed bytes, and a real provider answered HTTP 400.
     const said = "I will write the whole file in one call now.";
     let calls = 0;
     const f = fixture(async body => ++calls === 1
@@ -173,7 +164,6 @@ describe("configured providers", () => {
   }, 25000);
 
   test("a cut reply with only reasoning and a cut call sends its note alone", async () => {
-    // The reasoning led to the cut, so it is not sent again.
     const detail = { type: "reasoning.text", text: "Plan the long write.", signature: "cut-signature", format: "anthropic-claude-v1", index: 0 };
     let calls = 0;
     const f = fixture(async body => ++calls === 1
@@ -200,7 +190,6 @@ describe("configured providers", () => {
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
       expect(JSON.parse(result.stdout).final_output).toBe("finished after the note");
       expect(f.requests).toHaveLength(2);
-      // The model's own limit is not fx's to raise.
       expect(f.requests[0].body.max_tokens).toBe(8192);
       expect(f.requests[1].body.max_tokens).toBe(8192);
       expect(JSON.stringify(f.requests[1].body.messages)).toContain("reached the output limit of 8192 tokens before its tool call to shell was complete");
@@ -293,7 +282,6 @@ describe("configured providers", () => {
     } finally { f.close(); }
   });
 
-  // Shapes that OpenAI-compatible servers send in otherwise valid replies.
   const benignStreams: Record<string, { usage: boolean; respond(model: string): Response }> = {
     "an empty model in every chunk": { usage: true, respond: () => chatStream([
       { id: "chat-local", model: "", choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] },
@@ -347,9 +335,6 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 25000);
 
-  // Gemini on Google's and Vertex's OpenAI-compatible endpoints counts its
-  // thinking in total_tokens but not in completion_tokens: the reply stands,
-  // and the uncounted tokens are output.
   test("a usage total above prompt and completion keeps the reply and counts the rest as output", async () => {
     const f = fixture(body => chatStream([
       { id: "chat-local", model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: "thought reply" }, finish_reason: null }] },
@@ -367,8 +352,6 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 25000);
 
-  // The relaxed shapes keep their strict neighbors: a cut-off stream, a legacy
-  // call that says something, and late content in a trailer still fail the turn.
   const brokenStreams: Record<string, { failure: string; respond(model: string): Response }> = {
     "a stream that ends before finish_reason": { failure: "IncompleteStream", respond: model => chatStream([
       { id: "chat-local", model, choices: [{ index: 0, delta: { role: "assistant", content: "cut reply" }, finish_reason: null }] },
@@ -449,7 +432,6 @@ describe("configured providers", () => {
       expect(selection.stderr).toBe(
         'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
       );
-      // fx ask --provider names it the same way.
       const ask = await runFx(["ask", "--provider", "remte", "hi"], { cwd: f.workspace, env: f.env });
       expect(ask.code).toBe(2);
       expect(ask.stderr).toBe(
@@ -573,8 +555,6 @@ describe("configured providers", () => {
       if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "parent reply");
       return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "helper", message: "child-marker", ...(mode === "inherited" ? {} : { model: childModel }) } });
     });
-    // The child answers only once the parent has saved the turn that sent its
-    // message, so its report starts the next turn instead of joining that one.
     const hold = holdChildAnswer(f.home);
     f.settings.providers.local.model_metadata["local-model"].max_output_tokens = 512;
     (f.settings.providers.local.model_metadata as any)["child-model"] = { context_window: 32768, max_output_tokens: 1024, supports_tool_use: true };
@@ -583,7 +563,6 @@ describe("configured providers", () => {
       const result = await runFx(["ask", "--json", "Delegate a task"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
       hold.check();
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
-      // The parent's turn ends with the receipt; the child's report starts its next one.
       const output = JSON.parse(result.stdout).output;
       expect(output).toContain("parent reply");
       expect(output).toContain("report handled");
@@ -608,9 +587,6 @@ describe("configured providers", () => {
       if (body.messages.at(-1)?.role === "tool") return completion(body.model, "parent reply");
       return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "reader", message: "read the child fixture" } }, `child-call-${++callId}`);
     });
-    // Each run's child answers only once the parent has saved the turn that
-    // sent its message, so its report starts the next turn instead of joining
-    // that one.
     const hold = holdChildAnswer(f.home);
     f.settings.models.local = "shared-model";
     f.settings.models.remote = "shared-model";
@@ -622,9 +598,7 @@ describe("configured providers", () => {
       hold.check();
       if (first.code !== 0) throw new Error(first.stdout + first.stderr);
       const id = JSON.parse(first.stdout).session_id;
-      // Parent call, the child and the parent after its receipt, then the report turn.
       expect(f.requests.map(request => request.body.max_tokens)).toEqual([1024, 1024, 1024, 1024]);
-      // The resumed run's child waits for a turn past the ones the first run saved.
       hold.mark();
       const resumed = await runFx(["ask", "--json", "--resume", id, "Continue the named child"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "local" }, timeoutMs: 30000 });
       hold.check();
@@ -633,7 +607,6 @@ describe("configured providers", () => {
       const resumedResult = resumedRequests.find(request => request.body.messages.at(-1)?.role === "tool")!.body.messages.at(-1).content;
       if (!JSON.parse(resumedResult).ok) throw new Error(resumedResult);
       expect(resumedRequests).toHaveLength(4);
-      // The child keeps the connection it was made with; the parent uses its new one.
       const resumedChild = resumedRequests.filter(request => isChildRequest(request.body));
       const resumedParent = resumedRequests.filter(request => !isChildRequest(request.body));
       expect(resumedChild.map(request => [request.body.max_tokens, request.authorization])).toEqual([[1024, `Bearer ${f.env.FX_TEST_PROVIDER_TOKEN}`]]);
@@ -642,8 +615,6 @@ describe("configured providers", () => {
       f.save();
       const rebound = await runFx(["ask", "--json", "--resume", id, "Continue the named child again"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "local" }, timeoutMs: 30000 });
       if (rebound.code !== 0) throw new Error(rebound.stdout + rebound.stderr);
-      // The child cannot reach its rebound endpoint, so it never asks, and its
-      // failure reaches the parent as a report.
       const reboundRequests = f.requests.slice(8);
       expect(reboundRequests.every(request => !isChildRequest(request.body) && request.authorization === null && request.path === "/v1/chat/completions")).toBe(true);
       const report = reboundRequests.find(request => isReportTurn(request.body));
@@ -656,8 +627,6 @@ describe("configured providers", () => {
     let parentTurns = 0;
     const f = fixture(body => {
       if (body.model === "child-model") {
-        // Context pressure comes from the child's own replies. Compaction keeps
-        // them word for word, shortening the longest, so it needs no model call.
         return completion(body.model, "child reply " + "detail ".repeat(2000), Math.ceil(JSON.stringify(body).length / 4));
       }
       if (isReportTurn(body)) return completion(body.model, "report handled");
@@ -678,7 +647,6 @@ describe("configured providers", () => {
         expect(JSON.parse(returned).ok).toBe(true);
       }
       const childRequests = f.requests.filter(request => request.body.model === "child-model");
-      // Only the child model's own small context window makes the child compact.
       expect(childRequests.some(request => JSON.stringify(request.body.messages).includes("<compacted_conversation>"))).toBe(true);
       expect(childRequests.every(request => request.body.max_tokens > 0 && request.body.max_tokens <= 512)).toBe(true);
       expect(f.requests.every(request => request.path === "/v1/chat/completions" && request.authorization === null)).toBe(true);
@@ -705,10 +673,6 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 35000);
 
-  // A thinking endpoint such as DeepSeek's refuses an assistant tool call
-  // without its reasoning_content, or restores the reasoning from the call ID,
-  // so the review sends the exact action and its call ID only as instruction
-  // text (tests/tla/auto_classifier/ReviewPacket.tla NoReasoningToReviewer).
   test("automatic permission review sends no assistant call or reasoning to the custom connection", async () => {
     const reasoning = "REVIEW_REASONING_SENTINEL: the agent planned this call.";
     const f = fixture(body => {
@@ -729,7 +693,6 @@ describe("configured providers", () => {
       expect(JSON.stringify(review)).not.toContain(reasoning);
       expect(review.messages[0].content).toContain('target_tool_call_id: "call-thinking"');
       expect(review.messages[0].content).toContain("command: python3 -c 'print(42)'");
-      // The main loop still replays the reasoning with the call.
       const main = f.requests.at(-1)!;
       expect(main.body.messages.find((message: any) => message.role === "assistant")?.reasoning_content).toBe(reasoning);
     } finally { f.close(); }
@@ -744,8 +707,6 @@ describe("configured providers", () => {
         if (reviews === 1 || (outcome === "missing" && reviews === 2)) {
           if (outcome === "malformed") return rawToolCalls(body.model, [{ id: "review-1", name: "permission_decision", arguments: "{\"decision\":\"clear\"" }]);
           if (outcome === "refused" || outcome === "truncated" || outcome === "incomplete") {
-            // An incomplete review ends before its finish_reason: a stream
-            // may end without [DONE] once the choice has finished.
             const chunks = [
               { id: "review", model: body.model, choices: [{ index: 0, delta: outcome === "refused" ? { refusal: "Cannot review this." } : { content: "Incomplete review." }, finish_reason: null }] },
               ...(outcome === "incomplete" ? [] : [{ id: "review", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: outcome === "truncated" ? "length" : "stop" }] }]),
@@ -769,7 +730,6 @@ describe("configured providers", () => {
       const result = await runFx(["ask", "--json", "--no-save", "Run the local fixture once."], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
       expect(readFileSync(marker, "utf8")).toBe(["clear", "malformed"].includes(outcome) ? "one\n" : "");
-      // A held caution adds one confirming review of the same request.
       expect(reviews).toBe(outcome === "caution" ? 3 : ["clear", "missing", "malformed"].includes(outcome) ? 2 : 1);
       const requests = f.requests.filter(request => request.body.tools?.some((tool: any) => tool.function?.name === "permission_decision"));
       for (const request of requests.slice(1)) expect(request.body).toEqual(requests[0].body);
@@ -830,8 +790,6 @@ describe("configured providers", () => {
   }, 15000);
 
   test.each(["before its finish_reason", "inside its finish event"])("truncated tool streams cannot execute a partially delivered call (cut %s)", async cut => {
-    // A stream may end without [DONE] once the choice has finished, so the
-    // cut comes before the finish event arrives whole.
     const call = { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "partial", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "must-not-exist.txt", content: "unsafe" }) } }] }, finish_reason: null }] };
     const finish = { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] };
     const wire = `data: ${JSON.stringify(call)}\n\n` + (cut === "inside its finish event" ? `data: ${JSON.stringify(finish)}` : "");
@@ -1047,13 +1005,11 @@ describe("configured providers", () => {
   }, 25000);
 });
 
-/// The model metadata of a fixture connection, to add fields to.
 function metadata(f: ReturnType<typeof fixture>, connection: "local" | "remote" = "local"): Record<string, any> {
   const models = f.settings.providers[connection].model_metadata as Record<string, any>;
   return models[`${connection}-model`];
 }
 
-/// The settings of a fixture connection, to add fields to.
 function connection(f: ReturnType<typeof fixture>, name: "local" | "remote" = "local"): Record<string, any> {
   return f.settings.providers[name];
 }
@@ -1099,7 +1055,6 @@ describe("custom connection options", () => {
       f.save();
       const undeclared = await runFx(["ask", "--json", "--no-save", "Read note.txt"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       if (undeclared.code !== 0) throw new Error(undeclared.stdout + undeclared.stderr);
-      // Two requests in one session, one notice.
       expect(f.requests).toHaveLength(2);
       expect(f.requests.every(request => request.body.reasoning_effort === undefined)).toBe(true);
       expect(occurrences(undeclared.stderr, "high is not available for local-model")).toBe(1);
@@ -1137,7 +1092,6 @@ describe("custom connection options", () => {
       expect(f.requests[0].headers["x-org"]).toBe("org-fixture-123");
       expect(f.requests[0].authorization).toBe("Bearer own-provider-token");
 
-      // A header whose variable is unset fails before anything is sent.
       const unset = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: { ...env, FX_TEST_PROVIDER_ORG: undefined }, timeoutMs: 20000 });
       expect(unset.code).not.toBe(0);
       expect(f.requests).toHaveLength(1);
@@ -1145,7 +1099,6 @@ describe("custom connection options", () => {
   }, 45000);
 
   test("request: a header value the server quotes back is masked like the key", async () => {
-    // A 400, because fx shows a server's own words for it; a 401 gets fx's fixed text.
     const f = fixture(() => Response.json({ error: { message: "rejected org-fixture-123 for own-provider-token" } }, { status: 400 }));
     try {
       connection(f, "remote").headers = { "X-Org": { env: "FX_TEST_PROVIDER_ORG" } };
@@ -1191,8 +1144,6 @@ describe("custom connection options", () => {
       expect(f.requests.map(request => `${request.method} ${request.path}`)).toEqual(["GET /v1/models"]);
       expect(f.requests[0].authorization).toBeNull();
 
-      // A model only the server lists takes the connection's defaults; one the
-      // settings declare keeps its own.
       const defaulted = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, FX_MODEL: "served-a" }, timeoutMs: 20000 });
       if (defaulted.code !== 0) throw new Error(defaulted.stdout + defaulted.stderr);
       const chat = f.requests.filter(request => request.path === "/v1/chat/completions");
@@ -1254,8 +1205,6 @@ describe("custom connection options", () => {
       if (result.code !== 0) throw new Error(`fx did not finish: ${result.stdout} ${result.stderr}`);
       expect(JSON.parse(result.stdout).final_output).toBe("answered the second attempt");
       expect(f.requests).toHaveLength(2);
-      // The bound, then request recovery's first wait of about a second. The
-      // built-in bounds are 120 s and 600 s.
       const gap = f.requests[1].at - f.requests[0].at;
       expect(gap).toBeGreaterThanOrEqual(300);
       expect(gap).toBeLessThan(6000);
@@ -1290,10 +1239,8 @@ describe("custom connection options", () => {
       const image = join(f.workspace, "logo.png");
       copyFileSync(join(REPO_ROOT, "tests/e2e/fixtures/placeholder-logo.png"), image);
       connection(f).vision_model = "vision-model";
-      // A model that says it cannot see images, so fx must use the fallback.
       metadata(f).supports_vision = false;
       f.save();
-      // Vision asks before it sends an image anywhere; auto mode allows it.
       const result = await runFx(["ask", "--json", "--no-save", "--image", image, "Describe the attached image."], { cwd: f.workspace, env: { ...f.env, FX_PERMISSION_MODE: "auto" }, timeoutMs: 30000 });
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
       expect(JSON.parse(result.stdout).final_output).toBe("it is a logo");
@@ -1309,7 +1256,6 @@ describe("custom connection options", () => {
       expect(JSON.stringify(turn[0].body)).not.toContain("image_url");
       expect(JSON.stringify(turn[1].body)).toContain("FX LOGO");
 
-      // Without a vision model the connection has no image fallback.
       delete connection(f).vision_model;
       f.save();
       turns = 1;
@@ -1332,9 +1278,6 @@ describe("custom connection options", () => {
   });
 });
 
-// The same options on the two other protocols a connection can speak, each
-// against a fake built from a real server's replies
-// (`fixtures/custom-endpoint-captures/`).
 const OTHER_PROTOCOLS = [
   { protocol: "openai-responses", fake: responsesFake, owned: "input", limitField: "max_output_tokens", effort: { reasoning: { effort: "high" } }, effortKey: "reasoning" },
   { protocol: "anthropic-messages", fake: messagesFake, owned: "system", limitField: "max_tokens", effort: { thinking: { type: "enabled", budget_tokens: 2048 } }, effortKey: "thinking" },
@@ -1358,7 +1301,6 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
       const json = JSON.parse(result.stdout);
       expect(json.final_output).toBe("read complete");
-      // Both requests of the turn: 12 + 12 in, 3 + 3 out, and the second's cached 9.
       expect(json.usage).toEqual({ input_tokens: 24, output_tokens: 6, cache_read_tokens: 9 });
       expect(f.requests.map(request => request.path)).toEqual([fake.path, fake.path]);
       expect(fake.requestView(f.requests[0].body).toolNames).toContain("read_file");
@@ -1442,7 +1384,6 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
       const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, FX_TEST_RECOVERY_RETRY_BUDGET_MS: "3000" }, timeoutMs: 15000 });
       expect(result.code).toBe(1);
       const named = "local did not send a first response within 500 ms; raise timeouts.first_response_ms for this connection in settings";
-      // The retry wait is jittered, so the attempt count varies; the text is what is pinned.
       const message: string = JSON.parse(result.stdout).recovery.message;
       expect(message).toMatch(/^⚠ Network interrupted · .+ · stopped after \d+ attempts$/);
       expect(message).toContain(` · ${named} · `);
@@ -1472,10 +1413,6 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
 });
 
 describe("fx's own summary on a connection whose model binds its reasoning", () => {
-  // Claude signs its thinking for the exact messages it was written after.
-  // The fake refuses a signed block sent after other messages, as Claude does,
-  // so no turn Claude signed may stay after fx's own summary unchanged. Vertex,
-  // OpenRouter and the 1M context window name Claude 4.6 with a suffix.
   for (const model of ["claude-opus-4-6", "claude-opus-4-6@20260115", "claude-opus-4-6:thinking", "claude-opus-4-6[1m]"]) test(`an anthropic-messages connection on ${model} keeps no turn whose thinking Claude signed after fx's summary`, async () => {
     const signature = /signature-t\d+/g;
     const firstPrefix = new Map<string, string>();
@@ -1511,14 +1448,12 @@ describe("fx's own summary on a connection whose model binds its reasoning", () 
     const summarized = () => sent().filter(request => JSON.stringify(request.body.messages).includes("<compacted_conversation>"));
     let id: string | undefined;
     try {
-      // Each turn fits the part fx's summary keeps raw, a few times over.
       for (let turn = 1; turn <= 80 && summarized().length < 2; turn++) {
         const result = await runFx(["ask", "--json", ...(id ? ["--resume", id] : []), `TURN ${turn} Continue.`], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
         if (result.code !== 0) throw new Error(`turn ${turn}: ${refused.join(", ")}\n${result.stdout}${result.stderr}`);
         id = JSON.parse(result.stdout).session_id;
       }
       expect(summarized().length).toBeGreaterThanOrEqual(2);
-      // What Claude had signed when fx's summary was first sent.
       const signedBefore = new Set(sent().slice(0, sent().indexOf(summarized()[0])).flatMap(request => JSON.stringify(request.body.messages).match(signature) ?? []));
       for (const request of summarized()) {
         const kept = request.body.messages.flatMap((message: unknown) => JSON.stringify(message).match(signature) ?? []);
@@ -1529,8 +1464,6 @@ describe("fx's own summary on a connection whose model binds its reasoning", () 
   }, 240000);
 });
 
-// The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
-// a tool call, then text, for each protocol.
 describe("replay: fx reads the replies a real local server sent", () => {
   const capture = (name: string) => new Response(readFileSync(join(REPO_ROOT, "tests/e2e/fixtures/custom-endpoint-captures", name)), { headers: { "content-type": "text/event-stream" } });
   test.each([
@@ -1543,8 +1476,6 @@ describe("replay: fx reads the replies a real local server sent", () => {
     try {
       connection(f).protocol = protocol;
       f.save();
-      // The recorded call reads a path outside the workspace, which fails;
-      // full access lets it run without a prompt.
       const result = await runFx(["ask", "--json", "--no-save", "Read note.txt"], { cwd: f.workspace, env: { ...f.env, FX_PERMISSION_MODE: "full-access" }, timeoutMs: 20000 });
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
       const json = JSON.parse(result.stdout);
@@ -1559,8 +1490,6 @@ describe("replay: fx reads the replies a real local server sent", () => {
 
 describe("custom connection limits", () => {
   test("stress: 256 declared models, 16 levels for each through model_defaults, and a server list of 10,000 models", async () => {
-    // Settings files stop at 64 KiB, so a connection with many models
-    // declares them briefly and gives their shared fields in model_defaults.
     const levels = Object.fromEntries(Array.from({ length: 16 }, (_, index) => [`level${index}`, { reasoning_effort: `l${index}` }]));
     const declared = Object.fromEntries(Array.from({ length: 256 }, (_, index) => [`model-${index}`, { context_window: 131072 }]));
     const served = { object: "list", data: Array.from({ length: 10_000 }, (_, index) => ({ id: `model-${index}`, object: "model" })) };
@@ -1579,7 +1508,6 @@ describe("custom connection limits", () => {
       expect(new Set(ids).size).toBe(10_000);
       expect(listSeconds).toBeLessThan(10);
 
-      // A model only the server lists gets every level from the defaults.
       const ask = await runFx(["ask", "--json", "--no-save", "--effort", "level15", "say hello"], { cwd: f.workspace, env: { ...f.env, FX_MODEL: "model-9999" }, timeoutMs: 30000 });
       if (ask.code !== 0) throw new Error(ask.stdout + ask.stderr);
       const chat = f.requests.filter(request => request.path === "/v1/chat/completions");
@@ -1626,7 +1554,6 @@ describe("custom connection limits", () => {
       const deadline = Date.now() + 15_000;
       while (f.requests.length < 2 && Date.now() < deadline) await Bun.sleep(20);
       expect(f.requests).toHaveLength(2);
-      // Killed while the reply streams: no chance to save anything on the way out.
       child.kill(9);
       await child.exited;
       expect(child.signalCode).toBe("SIGKILL");
@@ -1645,9 +1572,6 @@ describe("custom connection limits", () => {
   }, 45000);
 });
 
-// OpenAI's Responses API answers 400 when a request asks for encrypted
-// reasoning from a model that does not reason, and `include` is a field fx
-// owns, so settings cannot take it out.
 describe("custom connection on openai-responses: encrypted reasoning", () => {
   const high = { high: { reasoning: { effort: "high" } } };
   test.each([
@@ -1700,8 +1624,6 @@ describe("automatic permission review on a custom connection", () => {
     } finally { f.close(); }
   }, 35000);
 
-  // A refusal is the connection's content filter: the same review would be
-  // refused again (`tests/tla/auto_classifier/ReviewWait.tla` NoRetryAfterPermanent).
   test("a refused review on an anthropic-messages connection is sent once and holds the action", async () => {
     let reviews = 0;
     let marker = "";
@@ -1762,8 +1684,6 @@ describe("automatic permission review on a custom connection", () => {
   }, 45000);
 });
 
-// What a person reads when a custom connection's settings are wrong: the file,
-// the setting's path, and what to do, on every surface that reports it.
 describe("custom connection errors name the setting", () => {
   const settingsFile = "~/.fx/settings.json";
   const owned = "fx writes this field itself; remove it";
@@ -1919,7 +1839,6 @@ describe("custom connection errors name the setting", () => {
 });
 
 
-/** Like makePrivateCa, but the CA key is RSA, so the root's public key is RSA. */
 function makeRsaPrivateCa(dir: string) {
   const run = (args: string[]) => {
     const result = Bun.spawnSync(["openssl", ...args], { cwd: dir, stderr: "pipe" });
@@ -1932,7 +1851,6 @@ function makeRsaPrivateCa(dir: string) {
   return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
 }
 
-/** Writes the CA at `caPath` to `damagedPath` with its 2048-bit modulus length changed from 0x0101 to 0x0200: the same size, past the end of the key. */
 function damageRsaModulusLength(caPath: string, damagedPath: string): string {
   const der = Buffer.from(readFileSync(caPath, "utf8").replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""), "base64");
   const at = der.indexOf(Buffer.from([0x02, 0x82, 0x01, 0x01, 0x00]));
@@ -1944,7 +1862,6 @@ function damageRsaModulusLength(caPath: string, damagedPath: string): string {
   return damagedPath;
 }
 
-/** Writes the CA at `caPath` to `shortPath` with the high byte of its outer SEQUENCE length set to zero, so the length is shorter than its contents; every other byte is unchanged. */
 function shortenCaOuterLength(caPath: string, shortPath: string): string {
   const der = Buffer.from(readFileSync(caPath, "utf8").replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""), "base64");
   if (der[0] !== 0x30 || der[1] !== 0x82) throw new Error("the CA has no two-byte outer SEQUENCE length");
@@ -1954,7 +1871,6 @@ function shortenCaOuterLength(caPath: string, shortPath: string): string {
   return shortPath;
 }
 
-/** Writes a PEM file of bad certificate blocks into `dir` and returns its path. */
 function writeBadPem(dir: string, text: string): string {
   const path = join(dir, "bad.pem");
   writeFileSync(path, text);
@@ -1982,8 +1898,6 @@ describe("custom connection behind a private CA", () => {
     const ask = (env: Record<string, string | undefined>, timeoutMs = 60000) =>
       runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, ...env }, timeoutMs });
     try {
-      // Without the CA the handshake never completes, so fx retries until the
-      // run is stopped, and the server never receives a request.
       const untrusted = await ask({ SSL_CERT_FILE: undefined }, 10000);
       expect(untrusted.code).not.toBe(0);
       expect(served).toEqual([]);
@@ -2023,8 +1937,6 @@ describe("custom connection behind a private CA", () => {
     f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
     f.save();
     try {
-      // A retry would wait out its backoff and try again until the run is
-      // stopped, so the run ending by itself shows the request failed once.
       const run = await runFx(["ask", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, SSL_CERT_FILE: makeFile(dir) }, timeoutMs: 20000 });
       expect(run.timedOut).toBe(false);
       expect(run.code).toBe(1);
@@ -2057,8 +1969,6 @@ describe("custom connection behind a private CA", () => {
     f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
     f.save();
     try {
-      // Before the fix, the handshake reads the damaged key and fx ends by a
-      // signal (SIGABRT, exit 134). After it, the file is refused at load.
       const run = await runFx(["ask", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, SSL_CERT_FILE: damaged }, timeoutMs: 20000 });
       expect(run.signal).toBeNull();
       expect(run.timedOut).toBe(false);
@@ -2466,8 +2376,6 @@ describe("custom connection command auth", () => {
     try {
       const pidFile = join(f.home, "helper.pid");
       const childPidFile = join(f.home, "helper-child.pid");
-      // The helper starts a child in the background, which stays in the
-      // helper's process group, then waits.
       const helper = installCommandHelper(f.home, "starts-child.sh", [
         "sleep 61 &",
         `echo $! > "${childPidFile}.$$.part" && mv "${childPidFile}.$$.part" "${childPidFile}"`,
@@ -2526,8 +2434,6 @@ describe("custom connection command auth", () => {
       const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
 
       expect(await waitForHelperPids(pids, 5000)).toBe(true);
-      // `fx ask` closes on SIGHUP: the closer stops the helper's group, and
-      // only the closer ends fx, by the signal.
       child.kill("SIGHUP");
       const exitedInTime = await Promise.race([child.exited.then(() => true), Bun.sleep(10000).then(() => false)]);
       if (!exitedInTime) {
@@ -2548,7 +2454,6 @@ describe("custom connection command auth", () => {
       const pids = helperPidFiles(f.home);
       let session: TmuxSession | null = null;
       try {
-        // `fetch_models` runs the helper after the first frame, with no prompt.
         Object.assign(connection(f), { fetch_models: true, auth: { type: "command", command: [installChildStartingHelper(f.home, pids)] } });
         f.save();
         session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_SOUND: "0" }, isolated: true });
@@ -2578,7 +2483,6 @@ function helperPidFiles(home: string): HelperPids {
   return { helperFile: join(home, "helper.pid"), childFile: join(home, "helper-child.pid"), helper: null, child: null };
 }
 
-/** A helper that starts a child in the background, which stays in the helper's process group, writes both pids, then waits. */
 function installChildStartingHelper(home: string, pids: HelperPids): string {
   return installCommandHelper(home, "starts-child.sh", [
     "sleep 61 &",
@@ -2597,17 +2501,14 @@ async function waitForHelperPids(pids: HelperPids, timeoutMs: number): Promise<b
   }, timeoutMs);
 }
 
-/** Stops only the helper and the child that this test started, by pid. */
 function killHelperPids(pids: HelperPids) {
   for (const pid of [pids.helper, pids.child]) {
     if (pid !== null) {
-      // A process that is already gone is the expected case.
       try { process.kill(pid, "SIGKILL"); } catch {}
     }
   }
 }
 
-/** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
 function processRuns(pid: number): boolean {
   const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
   const stat = (ps.stdout ?? "").trim();
@@ -2619,8 +2520,6 @@ describe("outbound proxy", () => {
   const password = "fixture-pw-7741";
   const noProxy = { HTTP_PROXY: undefined, http_proxy: undefined, HTTPS_PROXY: undefined, https_proxy: undefined, ALL_PROXY: undefined, all_proxy: undefined, NO_PROXY: undefined, no_proxy: undefined };
 
-  // Records the first bytes of each connection, then closes it: the request
-  // line a proxy would see.
   function recordingProxy() {
     const heads: string[] = [];
     const server = Bun.listen({
@@ -2640,8 +2539,6 @@ describe("outbound proxy", () => {
 
   const firstLine = (head: string) => head.split("\r\n")[0];
 
-  // Records the first line of each connection, then refuses the tunnel with
-  // 407, so a request that reaches the proxy fails at once instead of retrying.
   function refusingProxy() {
     const heads: string[] = [];
     const server = Bun.listen({
@@ -2697,7 +2594,6 @@ describe("outbound proxy", () => {
     } finally { proxy.close(); f.close(); }
   }, 60000);
 
-  // A loopback release server that redirects every request to `location`.
   function redirectingReleases(location: string) {
     const server = Bun.serve({
       hostname: "127.0.0.1",
@@ -2716,8 +2612,6 @@ describe("outbound proxy", () => {
     const releases = redirectingReleases("https://cdn.invalid/latest.txt");
     const f = fixture();
     try {
-      // The release server is loopback, so the first hop goes direct; the
-      // redirect's host is not, so its hop takes the proxy.
       await upgrade(f, { FX_TEST_UPGRADE_BASE_URL: releases.url, HTTPS_PROXY: proxy.url });
       expect(proxy.heads.map(firstLine)).toContain("CONNECT cdn.invalid:443 HTTP/1.1");
     } finally { releases.close(); proxy.close(); f.close(); }
@@ -2757,8 +2651,6 @@ describe("outbound proxy", () => {
       f.save();
       await ask(f, { HTTPS_PROXY: at, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
       expect(proxy.heads.map(firstLine)).toContain("CONNECT model.invalid:443 HTTP/1.1");
-      // The one byte past the limit makes the whole value invalid: fx connects
-      // directly and says why, without the URL.
       proxy.heads.length = 0;
       const result = await ask(f, { HTTPS_PROXY: over, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
       expect(proxy.heads).toEqual([]);
@@ -2771,8 +2663,6 @@ describe("outbound proxy", () => {
     const proxy = refusingProxy();
     const f = fixture(body => completion(body.model, "never reached"));
     try {
-      // The cut falls inside `model.invalid.example`, which would read as
-      // `model.invalid` and send the model's own host direct.
       const value = "a".repeat(4082) + ",model.invalid.example";
       expect(value.length > 4096).toBe(true);
       const tracePath = join(f.home, "trace.log");
@@ -2797,7 +2687,6 @@ describe("outbound proxy", () => {
     const releases = redirectingReleases(`http://127.0.0.1:${target.port}/latest.txt`);
     const f = fixture();
     try {
-      // Both hosts are named by NO_PROXY, so neither hop may reach the proxy.
       await upgrade(f, { FX_TEST_UPGRADE_BASE_URL: releases.url, HTTP_PROXY: proxy.url, NO_PROXY: "127.0.0.1" });
       expect(served).toEqual(["/latest.txt"]);
       expect(proxy.heads).toEqual([]);
@@ -2834,16 +2723,12 @@ describe("outbound proxy", () => {
       expect(proxy.heads).toEqual([]);
       const trace = readFileSync(tracePath, "utf8");
       expect(trace).toContain("variable=HTTPS_PROXY reason=unsupported_scheme scheme=socks5");
-      // The user sees it once, not only in the trace.
       const note = "fx ask: note: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly.";
       expect(result.stderr.split(note).length - 1).toBe(1);
       expect(trace.includes(password) || trace.includes(user) || result.stderr.includes(password)).toBe(false);
     } finally { proxy.close(); f.close(); }
   }, 60000);
 
-  // A CONNECT proxy: it answers 407 unless the request carries `auth` (when
-  // set), then 200, and pipes the tunnel to `target` or records what fx sends
-  // into it. `extra` goes right after the 200 head, as if part of the tunnel.
   async function connectProxy(opts: { auth?: string; target?: number; extra?: string }) {
     const seen = { heads: [] as string[], auth: [] as (string | null)[], tunnelBytes: [] as Buffer[] };
     const sockets = new Set<Socket>();
@@ -2897,8 +2782,6 @@ describe("outbound proxy", () => {
 
   const basic = (u: string, p: string) => `Basic ${Buffer.from(`${u}:${p}`).toString("base64")}`;
 
-  // A TLS model server for model.test, signed by a private CA that fx trusts
-  // through SSL_CERT_FILE. model.test never resolves: only the proxy reaches it.
   function privateModelServer() {
     const dir = mkdtempSync(join(tmpdir(), "fx-proxy-ca-"));
     const pki = makePrivateCa(dir, "DNS:model.test");
@@ -2965,10 +2848,8 @@ describe("outbound proxy", () => {
       });
       expect(result.code).not.toBe(0);
       expect(JSON.parse(result.stdout).error).toBe("ProxyAuthenticationRequired");
-      // Not retried: one CONNECT, and no wait for the retry schedule.
       expect(proxy.seen.heads).toEqual(["CONNECT model.test:443 HTTP/1.1"]);
       expect(Date.now() - started < 20000).toBe(true);
-      // The text output says what to fix.
       const text = await runFx(["ask", "--no-save", "hello"], {
         cwd: f.workspace,
         env: { ...f.env, ...noProxy, HTTPS_PROXY: `http://${user}:${password}@127.0.0.1:${proxy.port}` },
@@ -2992,7 +2873,6 @@ describe("outbound proxy", () => {
       expect(proxy.seen.auth[0]).toBeNull();
       expect(proxy.seen.tunnelBytes.length > 0).toBe(true);
       for (const bytes of proxy.seen.tunnelBytes) {
-        // A TLS handshake record, not "POST /v1/chat/completions".
         expect(bytes[0]).toBe(0x16);
         expect(bytes.toString("latin1").includes("POST")).toBe(false);
       }
@@ -3001,9 +2881,6 @@ describe("outbound proxy", () => {
   }, 60000);
 
   test("bytes after the proxy's CONNECT reply reach TLS and are never skipped", async () => {
-    // The same setup as the password test passes. With 3 stray bytes after the
-    // 200 head, TLS must see them and fail; a reader that read past the head
-    // would drop them and reach the model.
     const model = privateModelServer();
     const proxy = await connectProxy({ target: model.port, extra: "XYZ" });
     const f = fixture();
@@ -3022,9 +2899,6 @@ describe("outbound proxy", () => {
   }, 60000);
 });
 
-// A custom connection's reply can name a model other than the one requested.
-// fx notices it once per session, and JSON and the saved session name the
-// model that answered.
 const servedNotice = (requested: string, served: string) => `requested model "${requested}", but the server answered with "${served}"`;
 
 describe("served model on openai-chat-completions", () => {
@@ -3097,7 +2971,6 @@ describe("served model on openai-chat-completions", () => {
     } finally { f.close(); }
   });
 
-  // A saved served model is cut to 256 bytes, but a model ID may be longer.
   test("a reply that echoes a requested model ID longer than 256 bytes shows no notice and no served model", async () => {
     const longModel = `local-${"m".repeat(294)}`;
     const f = fixture(body => completion(body.model, "local reply"));
@@ -3116,7 +2989,6 @@ describe("served model on openai-chat-completions", () => {
     } finally { f.close(); }
   });
 
-  // A saved run writes its call record with the model ID, up to the 1024-byte model ID bound.
   test.each([300, 1024])("a saved run with a %d-byte model ID saves its session and resumes it", async length => {
     const longModel = `local-${"m".repeat(length - "local-".length)}`;
     const f = fixture(body => completion(body.model, "local reply"));
@@ -3136,7 +3008,6 @@ describe("served model on openai-chat-completions", () => {
     } finally { f.close(); }
   }, 60000);
 
-  // A reply with reasoning saves its replay with the model ID, under the same bound.
   test.each([300, 1024])("a saved run with a %d-byte model ID whose reply carries reasoning saves its session and resumes it", async length => {
     const longModel = `local-${"m".repeat(length - "local-".length)}`;
     const f = fixture(body => withReasoning(completion(body.model, "local reply"), { reasoning_content: "Thinking about the greeting." }));
@@ -3157,7 +3028,6 @@ describe("served model on openai-chat-completions", () => {
     } finally { f.close(); }
   }, 60000);
 
-  // The JSON names the model of the run's last model call only.
   test.each([
     ["a matching last call clears an earlier mismatch", "served-model-AAA", undefined],
     ["a mismatched last call is reported after a matching one", undefined, "served-model-AAA"],

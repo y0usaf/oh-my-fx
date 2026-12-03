@@ -1,18 +1,13 @@
-//! Builds the JSON fx writes to a hook's stdin, and reads what a command hook
-//! printed into the answer fx acts on.
-
 const std = @import("std");
 const event = @import("event.zig");
 const answer = @import("answer.zig");
 
-/// What a command hook left behind when it exited.
 const Exit = struct {
     code: u8,
     stdout: []const u8,
     stderr: []const u8,
 };
 
-/// Builds the JSON object fx writes to a hook's stdin. The caller owns the result.
 pub fn buildInput(alloc: std.mem.Allocator, ev: event.Event) std.mem.Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -65,18 +60,13 @@ fn writeInputObject(json: *std.json.Stringify, ev: event.Event) std.Io.Writer.Er
     try json.endObject();
 }
 
-/// What a shell prints when `sh <script>` cannot open the script. dash says "No such file",
-/// bash says "No such file or directory", and older dash says "Can't open". A Stop hook whose
-/// script is missing exits 2 with one of these, and that must stay a failure, not a continue.
 const missing_script_texts = [_][]const u8{ "No such file", "Can't open" };
 
-/// The first line of `text`, without the white space around it. Borrows `text`.
 pub fn firstLine(text: []const u8) []const u8 {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     return trimmed[0..(std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len)];
 }
 
-/// Whether stderr names a script that the shell could not open.
 fn namesMissingScript(err: []const u8) bool {
     for (missing_script_texts) |text| {
         if (std.mem.find(u8, err, text) != null) return true;
@@ -84,8 +74,6 @@ fn namesMissingScript(err: []const u8) bool {
     return false;
 }
 
-/// Reads what a command hook printed, following Claude Code's rules for `name`.
-/// Slices in the result borrow `exit` or memory from `arena`, which must outlive the result.
 pub fn readOutput(
     arena: std.mem.Allocator,
     name: event.EventName,
@@ -131,7 +119,6 @@ pub fn readOutput(
     return exitFailure(exit.code, first_line);
 }
 
-/// The answer an exit code of 2 stands for on this event.
 fn exit2Answer(name: event.EventName, err: []const u8) answer.Answer {
     switch (name) {
         .pre_tool_use, .permission_request, .user_prompt_submit, .instructions_loaded, .pre_compact, .config_change, .pre_model_switch => {
@@ -150,7 +137,6 @@ fn exit2Answer(name: event.EventName, err: []const u8) answer.Answer {
     }
 }
 
-/// Whether plain stdout text becomes added context for this event.
 fn takesPlainText(name: event.EventName) bool {
     return switch (name) {
         .user_prompt_submit, .session_start, .post_model_switch, .pre_compact => true,
@@ -166,7 +152,6 @@ fn exitFailure(code: u8, detail: []const u8) answer.Result {
     return .{ .failure = .{ .kind = .exit_code, .exit_code = code, .detail = detail } };
 }
 
-/// Turns one parsed JSON object on stdout into an answer.
 fn jsonResult(
     arena: std.mem.Allocator,
     name: event.EventName,
@@ -194,8 +179,6 @@ fn jsonResult(
         }
     }
 
-    // "suppressOutput" is accepted and ignored.
-
     if (object.get("decision")) |field| {
         if (field != .string) return invalidOutput("decision must be a string");
         var reason: ?[]const u8 = null;
@@ -214,18 +197,13 @@ fn jsonResult(
                 },
                 .post_tool_batch => a.stop_reason = reason orelse "A hook stopped the turn.",
                 .stop, .subagent_stop => a.continue_reason = reason orelse "A Stop hook asked fx to keep going.",
-                // A permission request takes its decision only from hookSpecificOutput.decision,
-                // so a top-level block there is ignored.
                 .permission_request => {},
-                // Any other event that cannot deny gets the deny here, and the merge drops it
-                // with a notice, as it does for every answer the event does not accept.
                 else => {
                     a.decision = .deny;
                     a.reason = reason;
                 },
             }
         } else if (std.mem.eql(u8, field.string, "approve")) {
-            // Same rule as block: a permission request reads only hookSpecificOutput.decision.
             if (name != .permission_request) {
                 a.decision = .allow;
                 a.reason = reason;
@@ -272,7 +250,6 @@ fn jsonResult(
         if (name == .pre_tool_use) {
             if (inner.get("updatedInput")) |field| {
                 if (field != .object) return invalidOutput("updatedInput must be an object");
-                // writeJson stringifies at most stringify_max_depth levels, so a larger caller limit cannot allow more.
                 if (nestsBeyond(field, @min(updated_input_max_depth, stringify_max_depth))) return invalidOutput("updatedInput nests too deeply");
                 a.updated_input = try writeJson(arena, field);
             }
@@ -356,15 +333,8 @@ fn jsonResult(
     return .{ .answer = a };
 }
 
-/// The most arrays and objects one value may nest and still be stringified:
-/// std.json.Stringify asserts this depth in safe builds (its private
-/// `checked_to_fixed_depth` is 256). src/core/shared/json_depth.zig keeps the
-/// same number for the rest of fx, but the hooks engine may not import it, so
-/// it keeps its own copy here.
 const stringify_max_depth: usize = 256;
 
-/// Whether `value` nests more than `levels` further arrays or objects. The walk
-/// stops at the limit, so a deeper value is never followed past it.
 fn nestsBeyond(value: std.json.Value, levels: usize) bool {
     switch (value) {
         .array => |array| {
@@ -385,7 +355,6 @@ fn nestsBeyond(value: std.json.Value, levels: usize) bool {
     }
 }
 
-/// Writes a JSON value back as text in the arena.
 fn writeJson(arena: std.mem.Allocator, value: std.json.Value) std.mem.Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     defer out.deinit();
@@ -738,14 +707,12 @@ test "a block decision follows the event" {
         .stdout = text,
         .stderr = "",
     }));
-    // SessionStart cannot deny. The answer still arrives as a deny, and the merge drops it with a notice.
     try std.testing.expectEqual(answer.Decision.deny, session.decision);
     try std.testing.expectEqualStrings("r", session.reason.?);
     try std.testing.expect(session.additional_context == null);
     try std.testing.expect(session.continue_reason == null);
     try std.testing.expect(session.stop_reason == null);
 
-    // A permission request reads only hookSpecificOutput.decision, so a top-level block is ignored.
     const permission = try answerOf(try readOutput(arena, .permission_request, .proceed, 256, .{
         .code = 0,
         .stdout = text,
@@ -914,8 +881,6 @@ test "a pre tool use hook's updated input nested past the stringify limit is an 
     try std.testing.expectEqual(answer.FailureKind.invalid_output, failure.kind);
     try std.testing.expectEqualStrings("updatedInput nests too deeply", failure.detail);
 
-    // The object adds one level: 255 arrays in it nest 256 levels, the most
-    // Stringify takes, and 256 arrays nest one more.
     const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 255)});
     const kept = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, 256, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
     try std.testing.expect(kept.updated_input != null);
@@ -952,12 +917,10 @@ test "a hook's updated input for a carried tool use stays within the stringify l
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // The object is one level, so 254 arrays in it make the 255 levels a carried call takes.
     const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 254)});
     const kept = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, 255, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
     try std.testing.expect(kept.updated_input != null);
 
-    // 255 arrays make 256 levels, one past what a carried call takes.
     const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 255)});
     const refused = try failureOf(try readOutput(arena, .pre_tool_use, .proceed, 255, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
     try std.testing.expectEqual(answer.FailureKind.invalid_output, refused.kind);
@@ -969,7 +932,6 @@ test "a hook's updated input stays within the stringify limit when a caller pass
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // The object is one level, so 255 arrays in it make 256 levels, the most Stringify takes, and 256 arrays make 257.
     const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 255)});
     const kept = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, 300, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
     try std.testing.expect(kept.updated_input != null);

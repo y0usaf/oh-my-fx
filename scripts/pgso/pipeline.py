@@ -23,12 +23,6 @@ from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
 from scripts.pgso.toolchain import DEFAULT_TARGET, Toolchain
 
 
-# Zig 0.17 emits array bitcasts as per-element loops that the optimizer later
-# folds into single loads. Instrumentation runs before loop unrolling, so it
-# would count every element. Unroll constant-trip loops first, in both the
-# generation and use pipelines, so their CFG hashes keep matching. Unrolling
-# without the surrounding instcombine and simplifycfg left the ui-activity
-# benchmark about 11% slower than a plain O2 build.
 PROFILE_PREPARATION_PASSES = (
     "function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,"
     "instcombine<no-verify-fixpoint>,simplifycfg)"
@@ -42,8 +36,6 @@ GENERATION_FLAGS = (
     f"-passes={PROFILE_PREPARATION_PASSES},default<O2>",
 )
 
-# Apply the profile to the whole program before outlining, so the outliner
-# sees the accepted whole-program optimization and profile metadata.
 USE_FLAGS = (
     "--disable-vp",
     "-pgo-kind=pgo-instr-use-pipeline",
@@ -52,33 +44,18 @@ USE_FLAGS = (
     f"-passes={PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
 
-# Each outliner input first goes through `ir_size.py expand-constant-exprs`,
-# `ir_size.py swap-compares`, and `ir_size.py widen-constants`, and each
-# output through `ir_size.py check-outlined`: the outliner can fold a constant
-# nested in a constant expression into a parameter that carries a different
-# constant, pass a greater-than comparison's operands in the wrong order, and
-# replace the constant an exit returns with a parameter (see ir_size.py).
 IR_OUTLINER_FLAGS = (
     "-passes=iroutliner",
 )
 
-# The outliner can also leave an outlined function's output stores where
-# nothing reaches them (`ir_size.py dropped-outputs`). Each round marks the
-# callers of such functions `nooutline` and outlines again from the same
-# input; a function still found after this many rounds fails the build.
 IR_OUTLINER_ROUNDS = 4
 
-# The platform adds the symbols that stay external (`public_api_flags`).
 OUTLINE_CLEANUP_FLAGS = (
     "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
 )
 
-# Zig writes raw bitcode. LLVM's own writer, which the IR size passes use,
-# wraps Darwin bitcode in the 0x0B17C0DE wrapper header.
 BITCODE_MAGICS = (b"BC\xc0\xde", b"\xde\xc0\x17\x0b")
 
-# Drop the constants that `ir_size.py sparse-constants` left without uses and
-# the ones `ir_size.py overlay-constants` replaced with aliases.
 SPARSE_CLEANUP_FLAGS = (
     "-passes=globaldce,verify",
 )
@@ -110,8 +87,6 @@ ARTIFACT_LAYOUTS = {
         "approval-review-bench",
         "approval-review.bc",
     ),
-    # Linux only: scripts/pgso/unit_tests.py runs the unit tests on
-    # transformed code.
     "unit_tests": ("install-test", "fx-test", "unit-tests.bc"),
 }
 
@@ -125,7 +100,6 @@ class ArtifactSpec:
     selector: str = "fx"
 
     def __post_init__(self) -> None:
-        # Platform modules import this one, so load the registry here.
         from scripts.pgso import platforms
 
         try:
@@ -278,12 +252,10 @@ class PipelinePaths:
 
     @property
     def startup_profiles(self) -> pathlib.Path:
-        """One kept profile per startup scenario, written during training."""
         return self.profiles / "startup"
 
     @property
     def startup_order(self) -> pathlib.Path:
-        """The startup functions in first-use order, for the candidate link."""
         return self.logs / "startup-order.txt"
 
 
@@ -291,12 +263,10 @@ class PipelinePaths:
 class CandidateEvidence:
     artifact: ArtifactEvidence
     sha256: str
-    # The platform's candidate metadata (`inspect_candidate`).
     metadata: Any
     version_output: str
 
 
-# LLVM IR names, for ordering the outlined helpers after their callers.
 _LLVM_FUNCTION_NAME = re.compile(
     r'@("(?:[^"\\]|\\[0-9a-fA-F]{2})*"|[A-Za-z$._][A-Za-z$._0-9]*)\('
 )
@@ -376,7 +346,6 @@ def zig_build_argv(
 
 
 def zig_build_env(paths: PipelinePaths) -> dict[str, str]:
-    # `zig build` takes its global cache only from the environment.
     environment = os.environ.copy()
     environment["ZIG_GLOBAL_CACHE_DIR"] = str(paths.global_cache)
     return environment
@@ -389,8 +358,6 @@ def ir_size_argv(
     output: pathlib.Path | None,
     options: Sequence[str] = (),
 ) -> tuple[str, ...]:
-    """`output` is None for the commands that only read their input,
-    check-outlined and dropped-outputs."""
     return (
         sys.executable,
         str(toolchain.ir_size),
@@ -425,9 +392,6 @@ def profile_use_argv(
     *,
     production_flags: bool = False,
 ) -> tuple[str, ...]:
-    # A benchmark trained on its own workload uses the higher cold cutoff, so
-    # its IR keeps the functions that workload runs speed-shaped. The measured
-    # benchmark candidates pass `production_flags` to build the way fx does.
     profile = profile_path or paths.merged_profile
     production = production_flags or paths.selector == "fx"
     flags = USE_FLAGS if production else BENCHMARK_USE_FLAGS
@@ -482,13 +446,6 @@ def candidate_object_argv(
     *,
     production_flags: bool = False,
 ) -> tuple[str, ...]:
-    # A second outliner pass can fold sequences exposed by the first. It runs
-    # wherever the outliner runs: AArch64, and cold code on Linux x86_64. On
-    # AArch64, each size-optimized function also saves and restores its
-    # callee-saved registers through a shared frame helper instead of inline.
-    # The measured benchmark candidates pass `production_flags` so the heavy
-    # gates measure the code generation fx ships. A benchmark trained on its
-    # own workload keeps the default code generation.
     production = production_flags or paths.selector == "fx"
     codegen_flags = FX_CODEGEN_FLAGS if production else ()
     return (
@@ -503,8 +460,6 @@ def candidate_object_argv(
     )
 
 
-# A ReleaseSafe build of fx takes about 7 minutes on the PGSO runners and the
-# unit test executable up to about 13, so this only ends a build that hangs.
 ZIG_BUILD_TIMEOUT_S = 1800
 
 
@@ -528,18 +483,10 @@ def build_control(
     return paths.control_binary
 
 
-# Zig 0.17.1 writes `-femit-llvm-bc` after LLVM has optimized the module, but
-# PGSO instruments and optimizes the module Zig generated, which is what 0.17.0
-# wrote there. Only `--verbose-llvm-bc=PATH` still writes that module, and
-# `zig build` can't pass it to one step, so `pgso-ir` runs with `--verbose` and
-# the compile it printed runs again with the flag. With no binary to emit, that
-# compile stops before LLVM's passes.
 _VERBOSE_COMMAND = "info(verbose): "
 
 
 def unoptimized_bitcode_argv(build_output: str, bitcode: pathlib.Path) -> tuple[str, ...]:
-    """The compile `zig build pgso-ir --verbose` printed, changed to write the
-    module Zig generated to `bitcode` and nothing else."""
     compiles = [
         line.split(_VERBOSE_COMMAND, 1)[1]
         for line in build_output.splitlines()
@@ -556,7 +503,6 @@ def unoptimized_bitcode_argv(build_output: str, bitcode: pathlib.Path) -> tuple[
         if argument not in ("-femit-llvm-bc", "--listen=-", "-fno-emit-bin")
         and not argument.startswith("-femit-bin")
     ]
-    # Without `--listen=-`, `zig test` would run the tests it built.
     no_exec = ("--test-no-exec",) if kept[1:2] == ["test"] else ()
     return (*kept, *no_exec, "-fno-emit-bin", f"--verbose-llvm-bc={bitcode}")
 
@@ -578,14 +524,8 @@ def emit_bitcode(
     if build.stdout_truncated or build.stderr_truncated:
         raise PgsoError("pgso-ir output was truncated before its compile command")
     compile_argv = unoptimized_bitcode_argv(build.stdout + "\n" + build.stderr, paths.bitcode)
-    # A compile is not byte-identical to the one before it: the path of the
-    # builtin.zig Zig generates, which the debug info records, changes on
-    # every fresh compile. A later emit in the same run must match the first,
-    # so the module is kept under the hash of the optimized one `pgso-ir`
-    # installed, which a `zig build` cache hit installs again unchanged.
     _require_nonempty_file(paths.bitcode, "pgso-ir bitcode")
     kept = paths.ir_cache / "pgso-unoptimized" / f"{sha256_file(paths.bitcode)}.bc"
-    # `pgso-ir` installed the optimized module here; it must not survive.
     paths.bitcode.unlink()
     if kept.is_file():
         shutil.copyfile(kept, paths.bitcode)
@@ -598,7 +538,6 @@ def emit_bitcode(
             log_path=paths.logs / "emit-unoptimized-bitcode.json",
         )
     _require_nonempty_file(paths.bitcode, "ReleaseSafe LLVM bitcode")
-    # Zig's own writer never wraps; LLVM's wraps Darwin bitcode.
     with paths.bitcode.open("rb") as stream:
         if stream.read(4) != BITCODE_MAGICS[0]:
             raise PgsoError(f"ReleaseSafe LLVM bitcode was not written by Zig: {paths.bitcode}")
@@ -607,8 +546,6 @@ def emit_bitcode(
         staged = kept.with_name(kept.name + ".staged")
         shutil.copyfile(paths.bitcode, staged)
         os.replace(staged, kept)
-    # Every job derives instrumentation and profile use from this file, so
-    # the helper attributes are part of the recorded bitcode identity.
     staged = paths.bitcode.with_name(paths.bitcode.name + ".staged")
     run_checked(
         ir_size_argv(toolchain, "outline-helpers", paths.bitcode, staged),
@@ -640,9 +577,6 @@ def _check_size_pass_not_skipped(
     selector: str,
     allowed_reasons: Sequence[str] = (),
 ) -> None:
-    """Fail loudly for the shipped `fx` artifact when a whole-module size pass
-    skips unexpectedly; for non-`fx` artifacts (unit tests, benchmarks), warn
-    and continue while keeping the skip in the pass summary log."""
     try:
         summary = json.loads(stdout)
     except json.JSONDecodeError as error:
@@ -664,11 +598,6 @@ def _check_size_pass_not_skipped(
 
 
 def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None:
-    """Replace copies of mostly undefined constants with their defined stores,
-    pack the constants that are still referenced into one blob, move
-    mostly empty writable globals to zero-fill, read error names through one
-    function over a compact table, and for `fx` lower cold constant-length
-    memory intrinsics to `nobuiltin` libc calls."""
     rewritten = paths.profile_use_bitcode.with_name(
         paths.profile_use_bitcode.name + ".sparse"
     )
@@ -1025,11 +954,6 @@ def keep_startup_profile(
     output: pathlib.Path,
     log_path: pathlib.Path,
 ) -> None:
-    """Merge one startup scenario's raw profiles into `output`.
-
-    The raw profiles stay in place for the shared training merge, which
-    deletes them.
-    """
     if not raw_profiles:
         raise PgsoError("startup scenario produced no raw profile")
     if output.exists():
@@ -1040,13 +964,10 @@ def keep_startup_profile(
 
 
 def _bare_profile_name(name: str) -> str:
-    # Profile records name a function as `<module>;<name>`.
     return name.split(";", 1)[1] if ";" in name else name
 
 
 def executed_functions(show_text: str) -> set[str]:
-    """The functions with a nonzero block count in `llvm-profdata show
-    --all-functions --counts` output."""
     executed: set[str] = set()
     current: str | None = None
     for line in show_text.splitlines():
@@ -1063,11 +984,6 @@ def executed_functions(show_text: str) -> set[str]:
 
 
 def remove_profile_records(text: str, names: set[str]) -> tuple[str, set[str]]:
-    """Drop the records of `names` from a text profile.
-
-    Returns the remaining text and the names whose records were removed.
-    Header lines, comments, and the temporal trace block stay.
-    """
     lines = text.splitlines(keepends=True)
     kept: list[str] = []
     removed: set[str] = set()
@@ -1078,7 +994,6 @@ def remove_profile_records(text: str, names: set[str]) -> tuple[str, set[str]]:
             kept.append(line)
             index += 1
             continue
-        # A record runs from its name to the next blank line.
         end = index
         while end < len(lines) and lines[end].strip():
             end += 1
@@ -1099,19 +1014,6 @@ def exempt_cold_startup_functions(
     scenarios: Sequence[str],
     benchmark_profiles: Sequence[pathlib.Path] = (),
 ) -> dict[str, object]:
-    """Keep profile use from compiling the cold startup functions for size.
-
-    Profile use marks the functions it judges cold `minsize`, and that slows
-    short commands such as `fx help`. This applies the production profile
-    once, then removes from `paths.merged_profile` the records of the startup
-    functions that came out `minsize`, so the real profile use and the
-    benchmark relinks treat them as unprofiled. Hot startup functions, those
-    the build inlined away, and those any of `benchmark_profiles` executes
-    keep their records: the heavy benchmarks build from the production
-    profile, so removing a record they rely on slows them. It also writes the
-    startup functions in first-use order to `paths.startup_order`, which the
-    link places first and `apply_profile` keeps out of outlining.
-    """
     validate_bitcode_hash(paths.bitcode, expected_bitcode_sha256)
     startup_profiles = [paths.startup_profiles / f"{name}.profdata" for name in scenarios]
     for profile in startup_profiles:
@@ -1257,13 +1159,6 @@ def apply_profile(
     no_outline_functions: pathlib.Path | None = None,
     production_flags: bool = False,
 ) -> pathlib.Path:
-    """Apply the profile, then outline and clean up the result.
-
-    The functions listed in `no_outline_functions`, one per line, are marked
-    `nooutline` first, so neither outliner moves their code into shared
-    helpers placed elsewhere. `production_flags` gives a benchmark the
-    production profile-use flags.
-    """
     validate_bitcode_hash(paths.bitcode, expected_bitcode_sha256)
     profile = profile_path or paths.merged_profile
     _require_nonempty_file(profile, "merged profile")
@@ -1426,13 +1321,6 @@ def _outline_excluding_dropped_outputs(
     output: pathlib.Path,
     name: str,
 ) -> None:
-    """Outline `source` into `output`, and while the outliner drops an
-    outlined function's output stores, mark that function's callers
-    `nooutline` and outline `source` again.
-
-    Each round is logged in `outline-rounds-{name}.json`. The caller's
-    check-outlined fails on anything still dropped after the last round.
-    """
     excluded: list[str] = []
     excluded_list = paths.logs / f"outline-excluded-{name}.txt"
     marked = source.with_name(source.name + ".excluded.bc")
@@ -1500,8 +1388,6 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
             r"llvm\.[su](?:add|sub|mul)\.with\.overflow"
         ),
         "integer overflow panic": re.compile(r"integer overflow"),
-        # Release builds panic through crash_panic.SimplePanic, whose messages
-        # are whole string constants; FullPanic formats a value after a colon.
         "bounds panic": re.compile(r'index out of bounds(?:: index |\\00")'),
         "error-unwrapping panic": re.compile(r'attempt to unwrap error(?:: |\\00")'),
         "null-unwrapping panic": re.compile(r"attempt to use null value"),

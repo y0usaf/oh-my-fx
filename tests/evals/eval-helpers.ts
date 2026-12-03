@@ -1,4 +1,3 @@
-// Model-backed eval helpers. Requires a built binary and AI_GATEWAY_API_KEY.
 import { expect } from "bun:test";
 import { execFileSync, execSync, spawn as nodeSpawn } from "node:child_process";
 import {
@@ -15,7 +14,6 @@ import { join, resolve } from "node:path";
 export const FX_BIN = resolve(import.meta.dirname, "../../zig-out/bin/fx");
 export const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
-/** The Codex and Grok client versions this build of fx sends, read from its source. */
 export const pinnedClientVersions = (() => {
   const source = readFileSync(join(REPO_ROOT, "src/core/gateway/provider_versions.zig"), "utf8");
   const pinned = (name: string) => {
@@ -104,10 +102,6 @@ export interface EvalResult {
 }
 
 export interface EvalOptions {
-  /**
-   * Wall-clock budget for the whole run. fx is stopped when it runs out, and
-   * the same value is fx's default limit for shell commands.
-   */
   timeoutSec?: number;
   cwd?: string;
   model?: string;
@@ -176,7 +170,6 @@ export function buildEvalProcessEnv(
 }
 
 export function buildEvalArgs(prompt: string, timeoutSec: number): string[] {
-  // fx reads --timeout in seconds.
   return [
     "ask",
     "--auto",
@@ -231,7 +224,6 @@ export async function runEval(
 
       let timedOut = false;
       const timer = setTimeout(() => {
-        // fx may have exited already with its close event still pending.
         timedOut =
           child.exitCode === null &&
           child.signalCode === null &&
@@ -463,8 +455,6 @@ export function assertFirstTerminalExecMatches(
   expect(pattern.test(first?.command_result?.command ?? "")).toBe(true);
 }
 
-// Generic fx CLI runner for deterministic command coverage.
-
 export interface FxRunResult {
   stdout: string;
   stderr: string;
@@ -475,12 +465,9 @@ export interface FxRunResult {
   elapsedMs: number;
   pid: number | null;
   processStateAtTimeout: string;
-  // Empty unless needsProcessSnapshot says to take it.
   processStateAfterClose: string;
 }
 
-// A system-wide ps can take seconds on a busy machine, so a plain nonzero
-// exit, which many tests expect, skips it unless the caller asks for it.
 export function needsProcessSnapshot(
   close: { code: number | null; signal: NodeJS.Signals | null; timedOut: boolean },
   requested = false,
@@ -503,15 +490,12 @@ function captureFxProcessState(): string {
   }
 }
 
-/// The credentials fx reads from the environment.
 export const CREDENTIAL_ENV_KEYS = [
   "AI_GATEWAY_API_KEY",
   "VERCEL_OIDC_TOKEN",
   "VERCEL_TOKEN",
 ] as const;
 
-/// Names that a developer's shell, or a long-lived tmux server, can hold and
-/// that must reach a test's fx only when the test sets them itself.
 export const DEFAULT_UNSET_ENV_KEYS = [
   ...CREDENTIAL_ENV_KEYS,
   "FX_TEST_GATEWAY_CHAT_URL",
@@ -545,31 +529,19 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_SLACK_ORIGIN",
   "FX_TEST_USAGE_CLOCK_FILE",
   "FX_PERMISSION_MODE",
-  // A developer's provider choice would send a test to a login it did not set up.
   "FX_PROVIDER",
   "FX_HOME",
-  // A developer's terminal recording would start on every test's fx, and the
-  // bridge of the fx session that started their tmux server would point
-  // `fx mcp call` at that session.
   "FX_DEBUG_RECORD",
   "FX_DEBUG_RECORD_SILENT_BANNER",
-  // A developer's review recording would save every test's safety reviews.
   "FX_DEBUG_REVIEW_RECORD",
   "FX_RECORD",
   "FX_RECORD_INPUT",
   "FX_MCP_CALL_SOCKET",
   "FX_MCP_CALL_TOKEN",
-  // A terminal that supports program resume, such as Rex, gives each shell a
-  // token, and every test's fx would then send resume reports with it.
   "OSC7577_TOKEN",
-  // A Rex tab gives each shell these, and a test's fx must never reach the
-  // developer's Rex through them.
   "REX_BIN_DIR",
   "REX_BLOCK",
   "REX_SERVER",
-  // fx reads its test holds, fault injections, and timing overrides in release
-  // builds, so a switch left in the outer shell would change every test's fx.
-  // A test that sets one passes it explicitly.
   "FX_TEST_ACP_COMMIT_FAIL",
   "FX_TEST_APPROVAL_SCREEN_FAIL",
   "FX_TEST_AUTH_LOCK_CONTENTION",
@@ -633,11 +605,6 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_ACP_PERMISSION_RELEASE",
 ] as const;
 
-/// The environment a test starts fx with: `inherited` without
-/// `DEFAULT_UNSET_ENV_KEYS`, then `own` on top, so each key the caller sets,
-/// even one on that list, reaches fx as given. With `keepCredentials` the
-/// inherited credentials stay, for runs on the developer's own key, such as
-/// evals and live tests.
 export function fxChildEnv(
   own: Record<string, string | undefined> = {},
   options: { keepCredentials?: boolean; inherited?: Record<string, string | undefined> } = {},
@@ -657,8 +624,6 @@ export async function runFx(
     env?: Record<string, string | undefined>;
     stdin?: string | Uint8Array;
     timeoutMs?: number;
-    // Take the process snapshot on any nonzero exit, for a caller that
-    // prints it when fx fails.
     processSnapshot?: boolean;
   } = {},
 ): Promise<FxRunResult> {
@@ -669,14 +634,10 @@ export async function runFx(
   const { cwd, timeoutMs = 15_000 } = opts;
 
   return new Promise<FxRunResult>((resolvePromise) => {
-    // Evals and live tests run on the developer's own key, so runFx keeps it.
     const env: Record<string, string | undefined> = fxChildEnv({
       NO_COLOR: "1",
       HOME: process.env.HOME ?? "",
       PATH: process.env.PATH ?? "",
-      // Spawned runs must stay silent: fx plays host audio through afplay on
-      // macOS even when stdout and stderr are pipes. A test that exercises
-      // sound passes its own FX_SOUND value.
       FX_SOUND: "0",
     }, { keepCredentials: true, inherited: { ...dotEnvVars, ...process.env } });
     for (const [key, value] of Object.entries(opts.env ?? {})) {
@@ -766,7 +727,6 @@ export function tapTextStream(
       controller = c;
     },
     cancel() {
-      // Keep draining upstream until EOF or abort even if the client stops early.
       clientOpen = false;
     },
   });
@@ -780,7 +740,6 @@ export function tapTextStream(
           try {
             controller.enqueue(value);
           } catch {
-            // Client closed concurrently; finish recording until upstream closes.
             clientOpen = false;
           }
         }
@@ -791,7 +750,6 @@ export function tapTextStream(
         try {
           controller.close();
         } catch {
-          // Client closed concurrently.
         }
       }
     } catch (err) {
@@ -799,7 +757,6 @@ export function tapTextStream(
         try {
           controller.error(err);
         } catch {
-          // Client closed concurrently.
         }
       }
     }

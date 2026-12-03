@@ -1,15 +1,3 @@
-//! Atomic mod store under `~/.fx/mods/` following `tests/tla/mods/ModStore.tla` (Design "b").
-//!
-//! Layout under `<root>`:
-//! - `.store/<name>-<token>/`  versioned mod copy (`<token>` is 16 lowercase hex chars)
-//! - `<name>`                  symlink to `.store/<name>-<token>` when enabled
-//! - `<name>.off`              symlink to `.store/<name>-<token>` when disabled
-//! - `.<name>.link-<token>`    temp symlink renamed over the live link during `update`
-//! - `.locks/`                 advisory lock directory owned by the caller's `Ops`
-//!
-//! Imports only `std` and `manifest.zig` so tests and TLA+ labs can build this
-//! module standalone (`RULES.md` R1.7, R3.9).
-
 const std = @import("std");
 const manifest = @import("manifest.zig");
 pub const pins = @import("pins.zig");
@@ -25,7 +13,6 @@ const store_dir_name = pins.store_dir_name;
 const isVersionFolderForMod = pins.isVersionFolderForMod;
 const formatVersionFolder = pins.formatVersionFolder;
 const isLowerHex = pins.isLowerHex;
-/// A top-level git folder is never copied into a version, from a folder or a clone.
 const source_git_dir_name = ".git";
 const off_suffix = ".off";
 const temp_link_infix = ".link-";
@@ -67,7 +54,6 @@ pub const ModProblem = enum {
     unreadable,
 };
 
-/// Borrowed slices are owned by the caller's `alloc`; call `deinit(alloc)` when not using an arena.
 pub const Mod = struct {
     version: []const u8,
     on: bool,
@@ -134,7 +120,6 @@ pub const ListedMod = struct {
     problem: ?ModProblem = null,
 };
 
-/// Owns all allocated slices; call `deinit(alloc)` to release them.
 pub const Listing = struct {
     mods: []ListedMod = &.{},
     over_limit: bool = false,
@@ -201,8 +186,6 @@ pub fn defaultFillToken(_: ?*anyopaque, io: std.Io, out_hex: *[token_hex_bytes]u
 
 fn defaultStep(_: ?*anyopaque, _: Step) void {}
 
-/// `record`, when given, is written as `record_file_name` into the new version
-/// folder before the switch, so the switch makes it visible with the mod.
 pub fn add(alloc: std.mem.Allocator, store: Store, name: []const u8, source_dir: []const u8, record: ?[]const u8) !Outcome {
     return runChange(alloc, store, .add, name, source_dir, record);
 }
@@ -219,8 +202,6 @@ pub fn remove(alloc: std.mem.Allocator, store: Store, name: []const u8) !Outcome
     return runChange(alloc, store, .remove, name, "", null);
 }
 
-/// Best-effort cleanup of unlinked, unpinned version folders, leftover temp
-/// links, and stray pin files for `name` under the mod's lock.
 pub fn collect(store: Store, name: []const u8) !Outcome {
     if (!manifest.validName(name)) return .{ .invalid = .bad_name };
     const io = store.ops.io;
@@ -246,10 +227,6 @@ pub fn collect(store: Store, name: []const u8) !Outcome {
     return .ok;
 }
 
-/// Best-effort cleanup of unpinned version folders and pin files belonging to
-/// mods that have neither an enabled nor a disabled link (`ModServe.tla`
-/// `OrphanSweep`). Each candidate is collected under its own mod lock so a
-/// concurrent `add` of that mod is never touched.
 pub fn collectUninstalled(alloc: std.mem.Allocator, store: Store) !void {
     const io = store.ops.io;
     var root_dir = std.Io.Dir.cwd().openDir(io, store.root_path, .{
@@ -286,7 +263,6 @@ pub fn collectUninstalled(alloc: std.mem.Allocator, store: Store) !void {
     }
 
     for (candidates.items) |mod_name| {
-        // Best-effort sweep: a concurrent reader or lock holder keeps the folder.
         _ = collect(store, mod_name) catch {};
     }
 }
@@ -323,8 +299,6 @@ fn parseVersionFolderModName(entry_name: []const u8) ?[]const u8 {
     return mod_name;
 }
 
-/// Cleans up one specific unlinked version `<name>-<token_hex>` under the mod's
-/// lock (`ModUse.tla` `Cleanup(v)`).
 pub fn collectVersion(store: Store, name: []const u8, token_hex: *const [token_hex_bytes]u8) !Outcome {
     if (!manifest.validName(name)) return .{ .invalid = .bad_name };
     const io = store.ops.io;
@@ -377,8 +351,6 @@ pub fn collectVersion(store: Store, name: []const u8, token_hex: *const [token_h
     return .ok;
 }
 
-/// Reads the source record of an installed mod through its link, enabled or
-/// disabled. Null when the mod is not installed or has no record. Owned by `alloc`.
 pub fn readRecord(alloc: std.mem.Allocator, store: Store, name: []const u8) !?[]u8 {
     if (!manifest.validName(name)) return null;
     const io = store.ops.io;
@@ -510,8 +482,6 @@ pub fn load(alloc: std.mem.Allocator, store: Store, name: []const u8) !Loaded {
     };
 }
 
-/// Scans `<root>`, merges `<name>` and `<name>.off`, caps at `manifest.max_mods`,
-/// and sorts entries by base name using `std.sort.insertion`.
 pub fn scanEntries(scratch: std.mem.Allocator, root_dir: std.Io.Dir, io: std.Io) !ScanResult {
     var entries: std.ArrayList(ScannedEntry) = .empty;
     var over_limit = false;
@@ -668,11 +638,8 @@ fn runChange(
 ) !Outcome {
     const outcome = try runChangeLocked(alloc, store, kind, name, source_dir, record);
     if (outcome == .ok and store.ops.collect_after_switch) {
-        // Sweep unpinned leftovers of removed mods after releasing `name`'s lock
-        // so two mod locks are never held at once.
         var sweep_store = store;
         sweep_store.ops.lock_deadline_ms = 0;
-        // The change is done; leftovers a failed sweep leaves go with the next one.
         collectUninstalled(alloc, sweep_store) catch {};
     }
     return outcome;
@@ -692,7 +659,6 @@ fn runChangeLocked(
     var off_name_buf: [manifest.max_name_bytes + off_suffix.len]u8 = undefined;
     const off_name = formatOffName(&off_name_buf, name);
 
-    // Order matches `tests/tla/mods/ModStore.tla` (`Start`, `TakeLock`, `CopyStart`, `CopyDone`, `Switch`, `Collect`).
     store.ops.step(store.ops.ctx, .start);
 
     var lock = switch (try acquireModLock(store, name)) {
@@ -732,7 +698,6 @@ fn runChangeLocked(
     var keep_copy = false;
     var store_rel: []const u8 = "";
     defer if (!keep_copy and store_rel.len > 0) {
-        // The copy is not linked, so `collectForMod` deletes it at the next change of this mod.
         root_dir.deleteTree(io, store_rel) catch {};
     };
 
@@ -772,8 +737,6 @@ fn runChangeLocked(
                 error.PathAlreadyExists => return error.TempLinkCollision,
                 else => return err,
             };
-            // A temp link left here has its own token, so it blocks no later
-            // change, and `collectForMod` deletes it.
             errdefer root_dir.deleteFile(io, temp_name) catch {};
 
             const live_link = if (seen == .on) name else off_name;
@@ -798,9 +761,7 @@ fn runChangeLocked(
     keep_copy = true;
     store.ops.step(store.ops.ctx, .switched);
 
-    // The change is done once the link switched.
     if (store.ops.collect_after_switch) {
-        // What collect cannot delete now is never read, and the next change of this mod collects it.
         collectForMod(root_dir, io, name, off_name) catch {};
     }
     return .ok;
@@ -835,7 +796,6 @@ fn createVersionFolder(
             error.PathAlreadyExists => continue,
             else => return err,
         };
-        // An unlinked version folder left here is deleted by `collectForMod`.
         errdefer store_dir.deleteTree(io, folder_name) catch {};
         return try store_dir.openDir(io, folder_name, .{ .iterate = true, .follow_symlinks = false });
     }
@@ -900,11 +860,6 @@ fn isStoreAddedEntry(depth: usize, name: []const u8) bool {
     return depth == 0 and std.mem.eql(u8, name, record_file_name);
 }
 
-/// SHA-256 over the mod's regular files in sorted relative-path order.
-/// Hashes each file's relative path, NUL, executable bit, size, and bytes,
-/// sharing the store's skip rules (`isSkippedSourceEntry`, `isStoreAddedEntry`)
-/// and never following links inside `dir_path`. Returns null on links, special
-/// files, read errors, or copy limits.
 pub fn treeDigest(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u8) ?[std.crypto.hash.sha2.Sha256.digest_length]u8 {
     return treeDigestInner(alloc, io, dir_path) catch null;
 }
@@ -1269,17 +1224,12 @@ pub fn readManifestAt(
     return readManifestFromDir(arena, mod_dir, io, expected_name);
 }
 
-/// Reads and validates `mod.json` inside `mod_dir`. Checks kind with a no-follow
-/// stat before opening so named pipes and devices never block and links are
-/// refused, then opens no-follow and checks the file kind again.
 pub fn readManifestFromDir(
     arena: std.mem.Allocator,
     mod_dir: std.Io.Dir,
     io: std.Io,
     expected_name: ?[]const u8,
 ) error{OutOfMemory}!ManifestRead {
-    // Checked before opening: opening a named pipe or device can block, and
-    // symbolic links must be refused before reading any bytes.
     const pre_stat = mod_dir.statFile(io, manifest_file_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .{ .problem = .no_manifest },
         error.IsDir, error.NotDir, error.SymLinkLoop => return .{ .problem = .not_regular_file },
@@ -1364,18 +1314,8 @@ fn readBoundedManifest(alloc: std.mem.Allocator, io: std.Io, file: *std.Io.File)
     return readBoundedFile(alloc, io, file, manifest.max_bytes + 1);
 }
 
-/// Bytes that `readBoundedFile` asks for in one step, which is also the size
-/// of its file reader's buffer.
 const bounded_read_chunk_bytes: usize = 8192;
 
-/// Reads all of `file` into memory, owned by `alloc`. A file of `max_bytes` or
-/// more bytes is `error.StreamTooLong`. This is `readFileToEnd` from
-/// `src/core/shared/io.zig`, kept here because this module imports only `std`
-/// and its own folder's `pins.zig` and `manifest.zig`, so the TLA+ labs can
-/// build it standalone (`scripts/check-mods-store-boundary.sh`). It reads with
-/// `readSliceShort`, not `appendRemaining`, which overflows when the file
-/// grows during the read, and it reads a Linux /proc file that reports size 0.
-/// A short step means the stream ended, so the loop stops there.
 fn readBoundedFile(alloc: std.mem.Allocator, io: std.Io, file: *std.Io.File, max_bytes: usize) ![]u8 {
     var read_buf: [bounded_read_chunk_bytes]u8 = undefined;
     var r = file.reader(io, &read_buf);
@@ -1462,7 +1402,6 @@ fn testFillToken(ctx: ?*anyopaque, _: std.Io, out_hex: *[token_hex_bytes]u8) voi
 
 fn testRecordStep(ctx: ?*anyopaque, step: Step) void {
     const state: *TestLockState = @ptrCast(@alignCast(ctx.?));
-    // A lost step fails the test's check of the step list.
     state.steps.append(std.testing.allocator, step) catch {};
 }
 
@@ -1556,10 +1495,8 @@ test "add, load, update, setOn and remove cover the full lifecycle" {
     try std.testing.expect(loaded1.mod.on);
     try std.testing.expect(std.mem.endsWith(u8, loaded1.mod.path, "/glm"));
 
-    // A second add refuses as exists without touching the store.
     try std.testing.expectEqual(Outcome.exists, try add(alloc, s, "glm", src2, null));
 
-    // Disable moves the link to `.off`; disabling again is a no-op ok.
     try std.testing.expectEqual(Outcome.ok, try setOn(alloc, s, "glm", false));
     try std.testing.expectEqual(Outcome.ok, try setOn(alloc, s, "glm", false));
     var loaded_off = try load(alloc, s, "glm");
@@ -1568,7 +1505,6 @@ test "add, load, update, setOn and remove cover the full lifecycle" {
     try std.testing.expect(!loaded_off.mod.on);
     try std.testing.expect(std.mem.endsWith(u8, loaded_off.mod.path, "/glm.off"));
 
-    // Updating while off preserves the off state and collects the old version.
     try std.testing.expectEqual(Outcome.ok, try update(alloc, s, "glm", src2, null));
     var loaded2 = try load(alloc, s, "glm");
     defer loaded2.deinit(alloc);
@@ -1580,7 +1516,6 @@ test "add, load, update, setOn and remove cover the full lifecycle" {
     defer alloc.free(store_sub);
     try std.testing.expectEqual(@as(usize, 1), try countEntriesInDir(store_sub));
 
-    // Enable moves the link back to `glm`; enabling again is a no-op ok.
     try std.testing.expectEqual(Outcome.ok, try setOn(alloc, s, "glm", true));
     try std.testing.expectEqual(Outcome.ok, try setOn(alloc, s, "glm", true));
     var loaded_on = try load(alloc, s, "glm");
@@ -1588,7 +1523,6 @@ test "add, load, update, setOn and remove cover the full lifecycle" {
     try std.testing.expect(loaded_on == .mod);
     try std.testing.expect(loaded_on.mod.on);
 
-    // Remove deletes the link and the versioned copy.
     try std.testing.expectEqual(Outcome.ok, try remove(alloc, s, "glm"));
     try std.testing.expectEqual(@as(usize, 0), try countEntriesInDir(store_sub));
     var after_remove = try load(alloc, s, "glm");
@@ -1626,7 +1560,6 @@ test "missing, busy, bad_name and ambiguous outcomes are returned" {
     try std.testing.expectEqual(Outcome.busy, try remove(alloc, s, "glm"));
     state.busy = false;
 
-    // Create both links for one mod -> ambiguous on mutations and bad on load.
     var root_dir = try std.Io.Dir.cwd().openDir(std.testing.io, root, .{});
     defer root_dir.close(std.testing.io);
     try root_dir.symLink(std.testing.io, ".store/glm-0000000000000001", "glm", .{ .is_directory = true });
@@ -1656,13 +1589,11 @@ test "copy refusals: no_manifest, bad_manifest, name_mismatch, symlink, special_
     defer state.steps.deinit(alloc);
     const s = testStore(root, &state);
 
-    // 1. no_manifest
     const no_mf = try makeTempDirPath(alloc, &tmp, "no_mf");
     defer alloc.free(no_mf);
     try std.testing.expectEqual(Outcome{ .invalid = .no_manifest }, try add(alloc, s, "glm", no_mf, null));
     try std.testing.expectEqual(@as(usize, 0), try countEntriesInDir(store_sub));
 
-    // 2. bad_manifest
     const bad_mf = try makeTempDirPath(alloc, &tmp, "bad_mf");
     defer alloc.free(bad_mf);
     {
@@ -1673,13 +1604,11 @@ test "copy refusals: no_manifest, bad_manifest, name_mismatch, symlink, special_
     try std.testing.expectEqual(Outcome{ .invalid = .bad_manifest }, try add(alloc, s, "glm", bad_mf, null));
     try std.testing.expectEqual(@as(usize, 0), try countEntriesInDir(store_sub));
 
-    // 3. name_mismatch
     const mismatch = try writeModSource(alloc, &tmp, "mismatch", "other", "1.0.0");
     defer alloc.free(mismatch);
     try std.testing.expectEqual(Outcome{ .invalid = .name_mismatch }, try add(alloc, s, "glm", mismatch, null));
     try std.testing.expectEqual(@as(usize, 0), try countEntriesInDir(store_sub));
 
-    // 4. symlink
     const sym_src = try writeModSource(alloc, &tmp, "sym_src", "glm", "1.0.0");
     defer alloc.free(sym_src);
     {
@@ -1690,7 +1619,6 @@ test "copy refusals: no_manifest, bad_manifest, name_mismatch, symlink, special_
     try std.testing.expectEqual(Outcome{ .invalid = .symlink }, try add(alloc, s, "glm", sym_src, null));
     try std.testing.expectEqual(@as(usize, 0), try countEntriesInDir(store_sub));
 
-    // 5. special_file (FIFO)
     const fifo_src = try writeModSource(alloc, &tmp, "fifo_src", "glm", "1.0.0");
     defer alloc.free(fifo_src);
     const fifo_path = try std.Io.Dir.path.join(alloc, &.{ fifo_src, "pipe" });
@@ -1702,13 +1630,11 @@ test "copy refusals: no_manifest, bad_manifest, name_mismatch, symlink, special_
     try std.testing.expectEqual(Outcome{ .invalid = .special_file }, try add(alloc, s, "glm", fifo_src, null));
     try std.testing.expectEqual(@as(usize, 0), try countEntriesInDir(store_sub));
 
-    // 6. too_large by file count (> 4096 files)
     const many_src = try writeModSource(alloc, &tmp, "many_src", "glm", "1.0.0");
     defer alloc.free(many_src);
     {
         var dir = try std.Io.Dir.cwd().openDir(std.testing.io, many_src, .{});
         defer dir.close(std.testing.io);
-        // writeModSource created 2 files (`mod.json` and `bin/helper`). Add 4095 more -> 4097 total.
         for (0..4095) |i| {
             var name_buf: [32]u8 = undefined;
             const file_name = try std.mem.print(&name_buf, "f{d}", .{i});
@@ -1718,7 +1644,6 @@ test "copy refusals: no_manifest, bad_manifest, name_mismatch, symlink, special_
     try std.testing.expectEqual(Outcome{ .invalid = .too_large }, try add(alloc, s, "glm", many_src, null));
     try std.testing.expectEqual(@as(usize, 0), try countEntriesInDir(store_sub));
 
-    // 7. too_large by byte count (> 64 MiB)
     const big_src = try writeModSource(alloc, &tmp, "big_src", "glm", "1.0.0");
     defer alloc.free(big_src);
     {
@@ -1727,7 +1652,6 @@ test "copy refusals: no_manifest, bad_manifest, name_mismatch, symlink, special_
         var f = try dir.createFile(std.testing.io, "blob", .{});
         defer f.close(std.testing.io);
         const chunk: [64 * 1024]u8 = @splat('a');
-        // 1024 * 64 KiB = 64 MiB, which combined with mod.json + bin/helper exceeds 64 MiB.
         for (0..1024) |_| {
             try f.writeStreamingAll(std.testing.io, &chunk);
         }
@@ -1757,7 +1681,6 @@ test "a leftover version folder and temp link from a killed update are collected
     try std.testing.expectEqual(Outcome.ok, try add(alloc, s, "foo", src_foo1, null));
     try std.testing.expectEqual(Outcome.ok, try add(alloc, s, "foo-bar", src_sib, null));
 
-    // Plant leftovers from a killed update of `foo`.
     var root_dir = try std.Io.Dir.cwd().openDir(std.testing.io, root, .{ .iterate = true });
     defer root_dir.close(std.testing.io);
     try root_dir.createDirPath(std.testing.io, ".store/foo-deadbeef01234567");
@@ -1765,7 +1688,6 @@ test "a leftover version folder and temp link from a killed update are collected
 
     try std.testing.expectEqual(Outcome.ok, try update(alloc, s, "foo", src_foo2, null));
 
-    // Leftover folder and temp link are gone; `foo` v2 and `foo-bar` v1 remain.
     try std.testing.expect((try entryKindNoFollow(root_dir, std.testing.io, ".foo.link-deadbeef01234567")) == null);
     const store_sub = try std.Io.Dir.path.join(alloc, &.{ root, ".store" });
     defer alloc.free(store_sub);
@@ -1794,20 +1716,17 @@ test "load returns bad for dangling link, missing manifest, bad manifest and nam
     defer state.steps.deinit(alloc);
     const s = testStore(root, &state);
 
-    // Dangling link.
     try root_dir.symLink(std.testing.io, ".store/dangling-0000000000000001", "dangling", .{ .is_directory = true });
     var d = try load(alloc, s, "dangling");
     defer d.deinit(alloc);
     try std.testing.expect(d == .bad);
 
-    // Target directory missing mod.json.
     try root_dir.createDirPath(std.testing.io, ".store/nomf-0000000000000001");
     try root_dir.symLink(std.testing.io, ".store/nomf-0000000000000001", "nomf", .{ .is_directory = true });
     var nm = try load(alloc, s, "nomf");
     defer nm.deinit(alloc);
     try std.testing.expect(nm == .bad);
 
-    // Target directory with invalid mod.json.
     try root_dir.createDirPath(std.testing.io, ".store/badmf-0000000000000001");
     try writeFileRel(root_dir, ".store/badmf-0000000000000001/mod.json", "{not json");
     try root_dir.symLink(std.testing.io, ".store/badmf-0000000000000001", "badmf", .{ .is_directory = true });
@@ -1815,7 +1734,6 @@ test "load returns bad for dangling link, missing manifest, bad manifest and nam
     defer bm.deinit(alloc);
     try std.testing.expect(bm == .bad);
 
-    // Target directory with mismatched manifest name.
     try root_dir.createDirPath(std.testing.io, ".store/wrong-0000000000000001");
     try writeFileRel(root_dir, ".store/wrong-0000000000000001/mod.json", "{\"name\":\"other\",\"version\":\"1\"}");
     try root_dir.symLink(std.testing.io, ".store/wrong-0000000000000001", "wrong", .{ .is_directory = true });
@@ -1834,13 +1752,11 @@ test "list handles 0 mods, 2 mods, dot entries, both links for one mod and max_m
     var state: TestLockState = .{};
     defer state.steps.deinit(alloc);
 
-    // 0 mods on missing root.
     var empty_missing = try list(alloc, testStore(missing_root, &state));
     defer empty_missing.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), empty_missing.mods.len);
     try std.testing.expect(!empty_missing.over_limit);
 
-    // 0 mods on empty existing root with a dot entry.
     const root = try makeTempDirPath(alloc, &tmp, "mods");
     defer alloc.free(root);
     var root_dir = try std.Io.Dir.cwd().openDir(std.testing.io, root, .{});
@@ -1853,7 +1769,6 @@ test "list handles 0 mods, 2 mods, dot entries, both links for one mod and max_m
     defer empty_list.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), empty_list.mods.len);
 
-    // 2 mods (one on, one off) + dot entry.
     const src_a = try writeModSource(alloc, &tmp, "src_a", "alpha", "1.0.0");
     defer alloc.free(src_a);
     const src_b = try writeModSource(alloc, &tmp, "src_b", "beta", "2.0.0");
@@ -1874,7 +1789,6 @@ test "list handles 0 mods, 2 mods, dot entries, both links for one mod and max_m
     try std.testing.expectEqualStrings("2.0.0", two.mods[1].version.?);
     try std.testing.expect(two.mods[1].problem == null);
 
-    // Both links for one mod -> ambiguous problem in list.
     try root_dir.symLink(std.testing.io, ".store/alpha-0000000000000001", "alpha.off", .{ .is_directory = true });
     var with_ambig = try list(alloc, s);
     defer with_ambig.deinit(alloc);
@@ -1882,7 +1796,6 @@ test "list handles 0 mods, 2 mods, dot entries, both links for one mod and max_m
     try std.testing.expectEqualStrings("alpha", with_ambig.mods[0].name);
     try std.testing.expectEqual(ModProblem.ambiguous, with_ambig.mods[0].problem.?);
 
-    // Exceeding max_mods bounds the list to 32 and sets over_limit.
     for (0..manifest.max_mods + 1) |i| {
         var name_buf: [16]u8 = undefined;
         const m_name = try std.mem.print(&name_buf, "mod-{d:0>2}", .{i});
@@ -1978,7 +1891,6 @@ test "readManifestFromDir refuses links and named pipes without blocking" {
     defer alloc.free(mkfifo_res.stderr);
     try std.testing.expect(mkfifo_res.term == .exited and mkfifo_res.term.exited == 0);
 
-    // 1. mod.json is a symlink to an outside regular file.
     try tmp.dir.createDirPath(io, "sym_file");
     var sym_file_dir = try tmp.dir.openDir(io, "sym_file", .{});
     defer sym_file_dir.close(io);
@@ -1990,7 +1902,6 @@ test "readManifestFromDir refuses links and named pipes without blocking" {
         try std.testing.expect(res == .problem and res.problem == .not_regular_file);
     }
 
-    // 2. mod.json is a symlink to a named pipe (must return immediately, not hang).
     try tmp.dir.createDirPath(io, "sym_fifo");
     var sym_fifo_dir = try tmp.dir.openDir(io, "sym_fifo", .{});
     defer sym_fifo_dir.close(io);
@@ -2002,7 +1913,6 @@ test "readManifestFromDir refuses links and named pipes without blocking" {
         try std.testing.expect(res == .problem and res.problem == .not_regular_file);
     }
 
-    // 3. mod.json itself is a named pipe (must return immediately, not hang).
     try tmp.dir.createDirPath(io, "real_fifo");
     const real_fifo_dir_path = try tmp.dir.realPathFileAlloc(io, "real_fifo", alloc);
     defer alloc.free(real_fifo_dir_path);
@@ -2046,13 +1956,11 @@ test "pin keeps old version during cleanup until released, then cleanup deletes 
     var p1_released = false;
     defer if (!p1_released) p1.release(alloc, std.testing.io);
 
-    // Updating while v1 is pinned keeps v1 in `.store/`.
     try std.testing.expectEqual(Outcome.ok, try update(alloc, s, "glm", src2, null));
     const store_sub = try std.Io.Dir.path.join(alloc, &.{ root, ".store" });
     defer alloc.free(store_sub);
     try std.testing.expectEqual(@as(usize, 2), try countEntriesInDir(store_sub));
 
-    // Releasing v1 and calling `collect` removes v1 and its pin file.
     p1.release(alloc, std.testing.io);
     p1_released = true;
     try std.testing.expectEqual(Outcome.ok, try collect(s, "glm"));
@@ -2086,13 +1994,11 @@ test "cleanup sweeps stray pin files and keeps versions held by a second open of
     var pins_dir = try pins.openOrCreatePrivatePinsDir(root_dir, std.testing.io);
     defer pins_dir.close(std.testing.io);
 
-    // Hold a shared flock on v1's pin file via a direct open in the same process.
     const v1_folder = "glm-1010101010101010";
     var v1_pin = try pins_dir.createFile(std.testing.io, v1_folder, .{ .read = true, .truncate = false });
     defer v1_pin.close(std.testing.io);
     try v1_pin.lock(std.testing.io, .shared);
 
-    // Create two stray pin files (no `.store` folder): one unlocked, one held by another mod's lock.
     const stray_free = "glm-aaaaaaaaaaaaaaaa";
     const stray_busy = "glm-bbbbbbbbbbbbbbbb";
     const other_stray = "other-cccccccccccccccc";
@@ -2106,10 +2012,8 @@ test "cleanup sweeps stray pin files and keeps versions held by a second open of
 
     const store_sub = try std.Io.Dir.path.join(alloc, &.{ root, ".store" });
     defer alloc.free(store_sub);
-    // v1 is kept because its pin file is locked; v2 is live.
     try std.testing.expectEqual(@as(usize, 2), try countEntriesInDir(store_sub));
 
-    // `stray_free` was swept; `v1_folder`, `stray_busy`, and `other_stray` stay.
     try std.testing.expectError(error.FileNotFound, pins_dir.statFile(std.testing.io, stray_free, .{}));
     _ = try pins_dir.statFile(std.testing.io, v1_folder, .{});
     _ = try pins_dir.statFile(std.testing.io, stray_busy, .{});
@@ -2137,14 +2041,11 @@ test "treeDigest hashes regular files in sorted path order, ignores .git and sou
     try writeFileRel(src_dir, "bin/auth", "#!/bin/sh\necho ok\n");
 
     const base = treeDigest(alloc, io, src).?;
-    // Same tree gives the same digest.
     try std.testing.expectEqualSlices(u8, &base, &treeDigest(alloc, io, src).?);
 
-    // Skipped `.git` and store-added `.fx-mod-source.json` do not change the digest.
     try writeFileRel(src_dir, ".git/HEAD", "ref: refs/heads/main\n");
     try std.testing.expectEqualSlices(u8, &base, &treeDigest(alloc, io, src).?);
 
-    // A fresh store copy (including its `.fx-mod-source.json` and stripped `.git`) hashes equal to its source.
     const root = try makeTempDirPath(alloc, &tmp, "root");
     defer alloc.free(root);
     var state: TestLockState = .{};
@@ -2156,28 +2057,23 @@ test "treeDigest hashes regular files in sorted path order, ignores .git and sou
     const installed_digest = treeDigest(alloc, io, link_path).?;
     try std.testing.expectEqualSlices(u8, &base, &installed_digest);
 
-    // Adding `.fx-mod-source.json` directly in a tree does not change its digest either.
     try writeFileRel(src_dir, record_file_name, "{\"source\":\"other\"}");
     try std.testing.expectEqualSlices(u8, &base, &treeDigest(alloc, io, src).?);
 
-    // Changing the executable bit gives a new digest.
     var auth_file = try src_dir.openFile(io, "bin/auth", .{ .mode = .read_write });
     try auth_file.setPermissions(io, std.Io.File.Permissions.fromMode(0o755));
     auth_file.close(io);
     const after_exec = treeDigest(alloc, io, src).?;
     try std.testing.expect(!std.mem.eql(u8, &base, &after_exec));
 
-    // Changing a byte gives a new digest.
     try writeFileRel(src_dir, "bin/auth", "#!/bin/sh\necho hi\n");
     const after_byte = treeDigest(alloc, io, src).?;
     try std.testing.expect(!std.mem.eql(u8, &after_exec, &after_byte));
 
-    // Renaming a file gives a new digest.
     try src_dir.rename("bin/auth", src_dir, "bin/auth2", io);
     const after_rename = treeDigest(alloc, io, src).?;
     try std.testing.expect(!std.mem.eql(u8, &after_byte, &after_rename));
 
-    // A symlink inside the tree returns null.
     try src_dir.symLink(io, "mod.json", "link.json", .{});
     try std.testing.expect(treeDigest(alloc, io, src) == null);
 }
@@ -2205,7 +2101,6 @@ test "collectUninstalled sweeps unpinned versions of removed mods and keeps live
     try std.testing.expectEqual(Outcome.ok, try add(alloc, s, "beta", src_beta, null));
     try std.testing.expectEqual(Outcome.ok, try add(alloc, s, "gamma", src_gamma, null));
 
-    // Pin `alpha` while removing it so its version folder and pin file remain.
     const pin_ops: pins.Ops = .{ .io = io };
     var alpha_pin = switch (try pins.pin(alloc, root, "alpha", pin_ops)) {
         .pinned => |p| p,
@@ -2213,12 +2108,10 @@ test "collectUninstalled sweeps unpinned versions of removed mods and keeps live
     };
     try std.testing.expectEqual(Outcome.ok, try remove(alloc, s, "alpha"));
 
-    // Plant an unpinned stray version of a removed mod `delta`.
     var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
     defer root_dir.close(io);
     try root_dir.createDirPath(io, ".store/delta-0123456789abcdef");
 
-    // While `alpha` is pinned, `collectUninstalled` deletes `delta` but keeps `alpha`, `beta`, and `gamma`.
     try collectUninstalled(alloc, s);
     var store_sub = try root_dir.openDir(io, ".store", .{});
     defer store_sub.close(io);
@@ -2227,7 +2120,6 @@ test "collectUninstalled sweeps unpinned versions of removed mods and keeps live
     defer alloc.free(store_path);
     try std.testing.expectEqual(@as(usize, 3), try countEntriesInDir(store_path));
 
-    // Once `alpha`'s pin releases, an unrelated change (`setOn("gamma", false)`) sweeps `alpha` too.
     alpha_pin.release(alloc, io);
     try std.testing.expectEqual(Outcome.ok, try setOn(alloc, s, "gamma", false));
     var alpha_loaded = try load(alloc, s, "alpha");

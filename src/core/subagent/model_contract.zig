@@ -14,26 +14,15 @@ const Allocator = std.mem.Allocator;
 
 const max_error_code_bytes: usize = 64;
 
-/// Catalog candidates surfaced for ambiguous or unknown model overrides.
 pub const max_model_match_candidates: usize = 4;
 
-/// Outcome of matching a requested model override against the cached catalog.
-/// Returned slices are allocated from the allocator passed to
-/// `matchCatalogModel`; the caller owns them.
 pub const ModelCatalogMatch = union(enum) {
-    /// No catalog entries were available; the override passes through unchanged.
     no_catalog,
-    /// Exactly one catalog entry is the best match.
     matched: []const u8,
-    /// Several entries tie as the best confident match.
     ambiguous: []const []const u8,
-    /// No confident match; carries close but inconclusive entries (may be empty).
     unknown: []const []const u8,
 };
 
-/// Matches a model override against catalog IDs using the same scoring as
-/// interactive `/model` selection. Exact (case-insensitive) IDs and unique
-/// confident matches resolve; confident ties and weak matches do not.
 pub fn matchCatalogModel(
     alloc: Allocator,
     ids: []const []const u8,
@@ -45,11 +34,6 @@ pub fn matchCatalogModel(
             return .{ .matched = try alloc.dupe(u8, id) };
         }
     }
-    // Confident matches contain the query verbatim (case-insensitive). Every
-    // fuzzyModelScore band that may resolve (prefix, substring, suffix after
-    // the provider slash) requires substring membership, while its weaker
-    // token and subsequence bands can reach the same numeric scores without
-    // it, so a score threshold alone would let scrambled paraphrases resolve.
     var confident_best: i32 = 0;
     var confident_count: usize = 0;
     var confident_id: ?[]const u8 = null;
@@ -85,9 +69,6 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// Collects up to `max_model_match_candidates` IDs at the target score,
-/// optionally restricted to substring matches. Returned slices are owned by
-/// the caller.
 fn collectScoredMatches(
     alloc: Allocator,
     ids: []const []const u8,
@@ -111,8 +92,6 @@ fn collectScoredMatches(
 
 pub const Action = enum { message, wait, status, stop, close, approve, deny };
 
-/// The name a subagent gives its own parent in `message{agent}`. No child
-/// can be named it.
 pub const parent_agent = "parent";
 pub const max_message_bytes = domain.max_message_bytes;
 
@@ -145,10 +124,6 @@ pub const RequestInput = union(Action) {
     deny: struct { agent: []const u8, message: ?[]const u8 = null },
 };
 
-/// Creation-time overrides carried by a request. Model and effort default to
-/// the profile's, then the parent's; without a profile the child gets the
-/// parent's tools and settings.
-/// Overrides apply only when a child session is created.
 pub const Override = struct {
     model: ?[]const u8 = null,
     effort: ?types.ReasoningEffort = null,
@@ -160,29 +135,20 @@ pub const Override = struct {
 };
 
 pub const Request = union(Action) {
-    /// Starts a subagent, or sends one a message. Returns at once; the
-    /// subagent reports back on its own.
     message: struct {
         agent: []u8,
         instructions: ?[]u8 = null,
         message: []u8,
-        /// When the subagent reports back on its own; null keeps its rule.
         report: ?reports.Rule = null,
         model: ?[]u8 = null,
         effort: ?types.ReasoningEffort = null,
         profile: ?[]u8 = null,
     },
-    /// Waits until a report or a message arrives.
     wait,
-    /// Lists the caller's subagents, or one of them.
     status: struct { agent: ?[]u8 = null },
-    /// Ends a subagent's running turn and drops what waits for it.
     stop: struct { agent: []u8 },
-    /// Stops one or several subagents and removes them for good, with their conversations.
     close: CloseRequest,
-    /// Allows the approval request the subagent waits on, once.
     approve: struct { agent: []u8 },
-    /// Refuses the approval request the subagent waits on; `message` tells it why.
     deny: struct { agent: []u8, message: ?[]u8 = null },
 
     pub fn deinit(self: *Request, alloc: Allocator) void {
@@ -232,12 +198,10 @@ pub const Request = union(Action) {
         };
     }
 
-    /// Whether the request messages the caller's own parent.
     pub fn toParent(self: Request) bool {
         return self == .message and std.mem.eql(u8, self.message.agent, parent_agent);
     }
 
-    /// Borrows from the request; the request must outlive the returned value.
     pub fn override(self: Request) Override {
         return switch (self) {
             .message => |value| .{ .model = value.model, .effort = value.effort, .profile = value.profile },
@@ -249,11 +213,8 @@ pub const Request = union(Action) {
 pub const ValidationError = error{
     OutOfMemory,
     InvalidAgent,
-    /// `close` with `agents: []` or without `agent`/`agents`.
     EmptyAgentList,
-    /// `close` with `agents` longer than `child_state.max_children`.
     TooManyAgents,
-    /// `stop`, `close`, `approve` or `deny` named "parent", which is no subagent of the caller's.
     InvalidParentTarget,
     InvalidInstructions,
     InvalidMessage,
@@ -261,7 +222,6 @@ pub const ValidationError = error{
     InvalidModel,
     InvalidEffort,
     InvalidProfile,
-    /// A message to the parent names only the message.
     InvalidParentMessage,
 };
 
@@ -350,12 +310,10 @@ pub fn validateRequest(
     };
 }
 
-/// Validates override text without allocating. Returns the parsed effort.
 fn validateOverrideText(
     model: ?[]const u8,
     effort: ?[]const u8,
 ) ValidationError!?types.ReasoningEffort {
-    // The child saves its model, so it is held to the saved model rule here, before any child session exists.
     if (model) |raw| durable_model.validate(raw) catch return error.InvalidModel;
     if (effort) |raw| {
         return types.ReasoningEffort.parse(raw) orelse error.InvalidEffort;
@@ -390,7 +348,6 @@ fn validateUniqueCloseAgents(alloc: Allocator, raw_agents: []const []const u8) V
     return try unique.toOwnedSlice(alloc);
 }
 
-/// Returns an owned copy the caller frees, or null. Never fails on null.
 fn dupeOptional(alloc: Allocator, value: ?[]const u8) ValidationError!?[]u8 {
     return if (value) |raw| try alloc.dupe(u8, raw) else null;
 }
@@ -424,14 +381,10 @@ pub const RejectCode = enum {
 pub const Plan = union(enum) {
     create_persistent,
     continue_persistent,
-    /// The child is working: the message joins its turn, or waits for its
-    /// next one.
     steer_persistent,
     reject: RejectCode,
 };
 
-/// What a `message` to an agent with `snapshot`, or none, does. A one-off
-/// child from an older session can still be listed but takes no messages.
 pub fn plan(request: Request, snapshot: ?Snapshot) Plan {
     std.debug.assert(request == .message);
     const child = snapshot orelse return .create_persistent;
@@ -468,11 +421,6 @@ pub fn requestFingerprint(request: Request) [32]u8 {
             hash.update(value.message);
         },
     }
-    // Overrides extend the identity only when present so that override-less
-    // requests keep their pre-override fingerprints in persisted registries.
-    // The leading NUL is unambiguous: validated request text never contains
-    // NUL, so the override section cannot be confused with task or message
-    // content.
     const override = request.override();
     if (override.present()) {
         hash.update("\x00\x01");
@@ -489,14 +437,11 @@ pub fn requestFingerprint(request: Request) [32]u8 {
         } else {
             hash.update("\x00");
         }
-        // A profile adds its own section, so a request without one keeps the
-        // fingerprint it had before profiles existed.
         if (override.profile) |profile| {
             hash.update("\x00\x02");
             hash.update(profile);
         }
     }
-    // A report rule adds its own section, as a profile does.
     if (request.message.report) |rule| {
         hash.update("\x00\x03");
         hash.update(@tagName(rule));
@@ -510,9 +455,6 @@ pub const Result = struct {
     result: ?[]const u8 = null,
     error_code: ?[]const u8 = null,
     delivery: ?types.SteeringDelivery = null,
-    /// The subagents a call that concerns them all was about: those a
-    /// `wait` waited for, or those a `status` that names none listed, so
-    /// its row can name them, live and after a resume.
     subagents: ?[]const []const u8 = null,
 };
 
@@ -532,7 +474,6 @@ pub fn feedbackResult(delivery: types.SteeringDelivery) Result {
 pub fn encodeResultAlloc(alloc: Allocator, result: Result) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    // An allocating writer fails only when it cannot grow.
     encodeResultWriter(&out.writer, result) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
@@ -675,8 +616,6 @@ test "an empty optional string is refused here, so only the decoder treats one a
     var profile = plain;
     profile.profile = "";
     try std.testing.expectError(error.InvalidProfile, validateRequest(alloc, .{ .message = profile }));
-    // The same holds for an agent: status takes one but does not need it, and
-    // stop and close do need it, so none of the three accepts an empty one here.
     try std.testing.expectError(error.InvalidAgent, validateRequest(alloc, .{ .status = .{ .agent = "" } }));
     try std.testing.expectError(error.InvalidAgent, validateRequest(alloc, .{ .stop = .{ .agent = "" } }));
     try std.testing.expectError(error.InvalidAgent, validateRequest(alloc, .{ .close = .{ .agent = "" } }));
@@ -693,9 +632,6 @@ test "a message with no optional fields is planned on every path, and a present 
     try std.testing.expectEqual(Plan.steer_persistent, plan(plain, .{ .kind = .persistent, .phase = .running }));
     try std.testing.expectEqual(Plan.steer_persistent, plan(plain, .{ .kind = .persistent, .phase = .awaiting_approval }));
 
-    // What the decoder keeps out of a message that asked for nothing: a child
-    // at work refuses instructions, and an existing child refuses an override
-    // (`Runtime.admitManagedWork`).
     var instructed = try validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "next", .instructions = "Review strictly." } });
     defer instructed.deinit(alloc);
     try std.testing.expectEqual(Plan{ .reject = .child_busy }, plan(instructed, .{ .kind = .persistent, .phase = .running }));
@@ -753,8 +689,6 @@ test "creation overrides validate and participate in operation identity" {
     try std.testing.expectEqualStrings("medium", routed.message.effort.?.label());
     try std.testing.expect(plain.override().present() == false);
     try std.testing.expect(routed.override().present());
-    // A message without overrides or a report rule keeps the fingerprint
-    // older sessions saved for it.
     const plain_digest = requestFingerprint(plain);
     const expected_plain = comptime blk: {
         @setEvalBranchQuota(100_000);
@@ -849,8 +783,6 @@ test "model override catalog matching resolves, rejects, and suggests" {
 test "model override catalog matching never resolves token-only paraphrases" {
     const alloc = std.testing.allocator;
     const ids = [_][]const u8{ "openai/gpt-5.6-terra-fast", "anthropic/claude-fable-5.1" };
-    // Every query token appears in the target ID, but the query is not a
-    // substring of it: token-band scores must not resolve silently.
     const result = try matchCatalogModel(alloc, &ids, "gpt 5.6 terra fast");
     try std.testing.expectEqual(@as(usize, 1), result.unknown.len);
     try std.testing.expectEqualStrings("openai/gpt-5.6-terra-fast", result.unknown[0]);
@@ -861,7 +793,6 @@ test "model override catalog matching never resolves token-only paraphrases" {
 test "model override catalog matching keeps weak matches as suggestions" {
     const alloc = std.testing.allocator;
     const ids = [_][]const u8{ "openai/gpt-6-astra", "openai/gpt-5.6-terra" };
-    // Subsequence-only scores never resolve silently; they become suggestions.
     const result = try matchCatalogModel(alloc, &ids, "ogpt");
     try std.testing.expectEqual(@as(usize, 2), result.unknown.len);
     try std.testing.expectEqualStrings("openai/gpt-6-astra", result.unknown[0]);

@@ -48,12 +48,8 @@ pub const http_date_len: usize = 29;
 
 const placeholder_client_id = "GOOGLE_DESKTOP_CLIENT_ID_PLACEHOLDER";
 const placeholder_client_secret = "GOOGLE_DESKTOP_CLIENT_SECRET_PLACEHOLDER";
-// fx's Desktop app client in the `fx-cli` Google Cloud project. Forks must
-// register their own client. The secret comes from the build (build.zig
-// `readGoogleOAuthClientSecret`) and is empty in builds without it.
 const fx_desktop_client_id = "4117256784-doof8aerdr54fofhim6jcsajalvrp9gf.apps.googleusercontent.com";
 const fx_desktop_client_secret = build_options.google_oauth_client_secret;
-// Unit tests keep the placeholder so that no test can reach Google with fx's client.
 pub const client_id = if (builtin.is_test) placeholder_client_id else fx_desktop_client_id;
 pub const client_secret = if (builtin.is_test) placeholder_client_secret else fx_desktop_client_secret;
 
@@ -96,7 +92,6 @@ pub const DisconnectResult = struct {
 
 pub const LocalDisconnect = struct {
     local_deleted: bool,
-    /// Owned by caller; release with `secret.zeroAndFree`.
     refresh_token: ?[]u8 = null,
     kept: bool = false,
 };
@@ -398,8 +393,6 @@ fn pollBrowserToken(
         cancel_flag,
         deadline,
     ) catch |err| {
-        // The exchange error is what the caller needs; a failed reply to the
-        // browser page changes nothing for it.
         if (accepted) |*callback| callback.respond(.failed) catch {};
         return err;
     };
@@ -577,14 +570,12 @@ const LoginInterrupt = if (supports_cli_interrupt) struct {
     };
 };
 
-/// Runs the CLI plan sign-in with `options` and returns the connected email (owned by caller).
 pub fn runLoginWithOptions(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
     options: SignInOptions,
 ) ![]u8 {
-    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
     defer runtime.deinit(alloc);
@@ -626,8 +617,6 @@ pub fn runLoginWithOptions(
             };
         }
         switch (runtime.pollTransition(alloc)) {
-            // The callback listener and the pasted URL have no event to wait on
-            // together, so the wait polls both; 50 ms is fast enough to feel instant.
             .none => {
                 try login_flow.failIfTerminalHungUp(if (stdin_url.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
                 try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
@@ -800,7 +789,6 @@ fn exchangeAuthorizationCode(
     });
     defer body.deinit();
 
-    // Never retry a single-use authorization code.
     var response = try transport.execute(alloc, .{
         .method = .post_form,
         .url = endpoint_url,
@@ -971,8 +959,6 @@ pub fn sourceExists(alloc: Allocator) !bool {
     return true;
 }
 
-/// Writes the active account's terminal-safe email into `out` and returns the
-/// slice, or null when no account is saved or its email is empty.
 pub fn activeEmailInto(alloc: Allocator, out: []u8) ?[]const u8 {
     var account = (google_session.loadActiveAccount(alloc) catch return null) orelse return null;
     defer account.deinit(alloc);
@@ -1238,15 +1224,11 @@ pub fn revokeToken(
     }
 }
 
-/// Removes the target Google account (active when `subject` is null) from this
-/// device without revoking tokens remotely.
 pub fn signOutOnDevice(alloc: Allocator, subject: ?[]const u8) !bool {
     const local = try removeLocalAccount(alloc, subject, false);
     return local.local_deleted;
 }
 
-/// Removes the local account first, keeping its refresh token in
-/// `pending_revocation` so an interrupted or failed remote revoke retries later.
 pub fn disconnectLocally(alloc: Allocator, subject: ?[]const u8) !LocalDisconnect {
     return removeLocalAccount(alloc, subject, true);
 }
@@ -1341,7 +1323,6 @@ pub fn disconnectAccount(
     };
 }
 
-/// Revokes kept Google sign-outs queued in `pending_revocation`.
 pub fn retryKeptSignOuts(
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -1615,8 +1596,6 @@ fn writeStdout(text: []const u8) !void {
 const weekday_names = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
 const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
 
-/// Parses an RFC 9110 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix
-/// seconds, or null if malformed or before 1970-01-01.
 pub fn parseHttpDate(raw: []const u8) ?i64 {
     const s = std.mem.trim(u8, raw, " \t");
     if (s.len != http_date_len) return null;
@@ -1680,9 +1659,6 @@ fn daysFromCivil(year: u16, month: u8, day: u8) i64 {
     const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
     return era * 146097 + doe - 719468;
 }
-
-// ---------------------------------------------------------------------------
-// Tests
 
 const testing = std.testing;
 
@@ -1999,7 +1975,6 @@ test "Google callback rejects state mismatch and cancels neutrally on access_den
     var home = try TestHome.initDefaultClient(alloc);
     defer home.deinit();
 
-    // Pre-existing saved account must survive access_denied.
     try saveTestAccount(alloc, "existing-sub", "ya29.existing", nowSeconds() + 3600, nowSeconds() + 86400, null);
 
     try testing.expectError(
@@ -2177,7 +2152,6 @@ test "Google token response checks required scope and id_token claims" {
     const seed: [dpop.seed_bytes]u8 = @splat(0x11);
     const kp = try dpop.keyPairFromSeed(seed);
 
-    // Missing required scope -> GoogleScopeMissing.
     {
         const key_text = try dpop.encodeSecretKeyAlloc(alloc, kp);
         defer secret.zeroAndFree(alloc, key_text);
@@ -2194,7 +2168,6 @@ test "Google token response checks required scope and id_token claims" {
         );
     }
 
-    // Bad issuer, audience, expiry (beyond 60s skew), and nonce are each refused.
     const bad_iss = try buildTestIdToken(alloc, "https://evil.example", "cid", now_s + 3600, "n1", "sub1", "a@b.com");
     defer alloc.free(bad_iss);
     try testing.expectError(error.GoogleIdTokenInvalidIssuer, validateIdTokenClaims(alloc, bad_iss, "cid", "n1", now_s));
@@ -2244,7 +2217,6 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
     var home = try TestHome.initDefaultClient(alloc);
     defer home.deinit();
 
-    // 1. use_dpop_nonce -> retry once with new nonce -> 200 saves rotated nonce.
     try saveTestAccount(alloc, "sub-1", "ya29.old", nowSeconds() - 10, nowSeconds() + 86400, null);
     const NonceProbe = struct {
         calls: usize = 0,
@@ -2282,7 +2254,6 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
     defer saved_after_200.deinit(alloc);
     try testing.expectEqualStrings("nonce-step-2", saved_after_200.dpop_nonce.?);
 
-    // 2. 503 keeps the saved account.
     try testing.expectError(
         error.GoogleOAuthRequestFailed,
         loadAccess(alloc, FixedResponseTransport(503, "{}").provider(), .force),
@@ -2290,14 +2261,12 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
     var kept = (try google_session.loadActiveAccount(alloc)) orelse return error.TestExpectedKeptGoogleAccount;
     kept.deinit(alloc);
 
-    // 3. invalid_grant removes the account and returns GoogleSignInRequired.
     try testing.expectError(
         error.GoogleSignInRequired,
         loadAccess(alloc, FixedResponseTransport(400, "{\"error\":\"invalid_grant\"}").provider(), .force),
     );
     try testing.expect((try google_session.loadActiveAccount(alloc)) == null);
 
-    // Damaged google-auth.json during refresh returns InvalidGoogleSession cleanly.
     {
         var tmp_fx = try home.tmp.dir.openDir(testing.io, ".fx", .{});
         defer tmp_fx.close(testing.io);
@@ -2313,7 +2282,6 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
         try tmp_fx.deleteFile(testing.io, google_session.auth_file_name);
     }
 
-    // 4. invalid_dpop_proof retries once with server time parsed from Date header.
     try saveTestAccount(alloc, "sub-clock", "ya29.old", nowSeconds() - 10, nowSeconds() + 86400, "nonce-1");
     const ClockProbe = struct {
         calls: usize = 0,
@@ -2353,17 +2321,11 @@ test "Google concurrent loadAccess calls refresh only once" {
     try concurrentRefreshCase(.{});
 }
 
-// A check that fails after the workers end must still join each worker once
-// and free the tokens they saved; a second join of a thread is undefined and
-// aborts the test run on macOS.
 test "a failed check after the concurrent loadAccess workers end joins each worker once" {
     if (builtin.single_threaded) return error.SkipZigTest;
     try testing.expectError(error.CheckFailedAfterJoins, concurrentRefreshCase(.{ .fail_after_joins = true }));
 }
 
-/// Two loadAccess calls race for one stale token: the second waits on the
-/// refresh lock while the first refreshes. `fail_after_joins` fails the case
-/// right after both workers end, as a failed check there would.
 fn concurrentRefreshCase(opts: struct { fail_after_joins: bool = false }) !void {
     const alloc = testing.allocator;
     var home = try TestHome.initDefaultClient(alloc);
@@ -2411,9 +2373,6 @@ fn concurrentRefreshCase(opts: struct { fail_after_joins: bool = false }) !void 
     const transport: oauth_transport.Provider = .{ .context = &probe, .execute_fn = ConcurrentProbe.execute };
     var w1 = Worker{ .transport = transport };
     var w2 = Worker{ .transport = transport };
-    // Registered before the threads start, so they run after the block
-    // below joins them, and a failed wait or check frees the tokens the
-    // workers saved.
     defer if (w1.token) |t| secret.zeroAndFree(alloc, t);
     defer if (w2.token) |t| secret.zeroAndFree(alloc, t);
 
@@ -2423,8 +2382,6 @@ fn concurrentRefreshCase(opts: struct { fail_after_joins: bool = false }) !void 
             held.release.set(io_mod.getIo());
         }
     };
-    // Each thread is joined once, by its defer, on every way out of the
-    // block; the workers are let go before each join.
     {
         var waiter_busy: std.Io.Event = .unset;
         const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
@@ -2582,12 +2539,10 @@ fn formatHttpDateForTest(buf: *[http_date_len]u8, epoch_s: i64) ![]const u8 {
 
 test "HTTP-date formatter rejects years after 9999 without panicking" {
     var buf: [http_date_len]u8 = undefined;
-    // 9999-12-31 23:59:59 GMT formats inside 29 bytes.
     const max_four_digit_s: i64 = 253_402_300_799;
     const ok = try formatHttpDateForTest(&buf, max_four_digit_s);
     try testing.expectEqualStrings("Fri, 31 Dec 9999 23:59:59 GMT", ok);
 
-    // 10000-01-01 00:00:00 GMT and larger epochs return YearOutOfRange cleanly.
     const year_10000_s: i64 = 253_402_300_800;
     try testing.expectError(error.YearOutOfRange, formatHttpDateForTest(&buf, year_10000_s));
     try testing.expectError(error.YearOutOfRange, formatHttpDateForTest(&buf, std.math.maxInt(i64)));
@@ -2660,13 +2615,11 @@ test "Google signOutOnDevice removes local login without revoking, and failed di
     var home = try TestHome.init(alloc, &.{.{ e2e_revoke_url_env, "http://127.0.0.1:1/revoke" }});
     defer home.deinit();
 
-    // Local sign-out sends nothing and deletes the saved account.
     try saveTestAccount(alloc, "sub-local", "ya29.local", nowSeconds() + 3600, nowSeconds() + 86400, null);
     try testing.expect(try signOutOnDevice(alloc, null));
     try testing.expect((try google_session.loadActiveAccount(alloc)) == null);
     try testing.expect(!try signOutOnDevice(alloc, null));
 
-    // Failed disconnect queues the token in pending_revocation, and retryKeptSignOuts clears it when /revoke succeeds.
     try saveTestAccount(alloc, "sub-retry", "ya29.retry", nowSeconds() + 3600, nowSeconds() + 86400, null);
     var fail = ErrorTransport(error.ConnectionRefused){};
     const res = try disconnectAccount(alloc, fail.provider(), null);
@@ -2675,8 +2628,6 @@ test "Google signOutOnDevice removes local login without revoking, and failed di
     try testing.expect(res.retry_kept);
     try pending_revocation.expectKept(pending_revocation.Place.of(.google), &.{"1//saved-refresh"});
 
-    // A kept entry without a live lease (such as from an earlier exited process)
-    // is retried by retryKeptSignOuts and cleared once /revoke succeeds.
     var fx_dir = try home.tmp.dir.openDir(io_mod.getIo(), ".fx", .{});
     defer fx_dir.close(io_mod.getIo());
     const record_json = try alloc.print(
@@ -2765,7 +2716,6 @@ test "Google wrong-state paste drops paste, keeps listener open, and allows brow
     try testing.expect(browser.context.listener != null);
     try testing.expect(browser.context.manual_url == null);
 
-    // The listener stayed open, so a real browser callback with the matching state finishes the sign-in.
     const port = browser.context.listener.?.socket.address.getPort();
     const CallbackSender = struct {
         port: u16,
@@ -2809,7 +2759,6 @@ test "Google wrong-state paste drops paste, keeps listener open, and allows brow
     }
     try testing.expect(browser.context.listener == null);
 
-    // Via SignInRuntime: submitManualCode refuses mismatched state and a valid paste still finishes.
     var runtime: login_flow.SignInRuntime = .{};
     defer runtime.deinit(alloc);
     try testing.expect(try startSignIn(&runtime, alloc, .{ .context = &transport, .execute_fn = ExchangeTransport.execute }));
@@ -2959,7 +2908,6 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
     try testing.expect(retry_fail.failed);
     try pending_revocation.expectKept(pending_revocation.Place.of(.google), &.{"1//stale-refresh"});
 
-    // Clear the in-process lease on disk to simulate the next retry pass in a new process.
     var rec_file2 = try fx_dir.createFile(io_mod.getIo(), "google-revocations.json", .{
         .truncate = true,
         .permissions = .fromMode(0o600),
@@ -3016,9 +2964,6 @@ test "FXC-2465: StdinManualUrlReader.pollFromFd reads end of file from /dev/null
     try testing.expect(reader.closed);
 }
 
-/// Points fd 1 at a target for one test, and ignores SIGPIPE, so a write to a
-/// closed pipe returns EPIPE instead of ending the test process. `restore`
-/// puts back the descriptor and the signal disposition.
 const StdoutAt = struct {
     saved_fd: std.posix.fd_t,
     saved_pipe: std.posix.Sigaction,

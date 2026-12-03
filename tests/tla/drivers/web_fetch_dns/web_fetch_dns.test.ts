@@ -1,10 +1,3 @@
-// Spec-to-code driver for tests/tla/web_fetch_dns/WebFetchDns.tla (design-b.cfg).
-//
-// Runs TLC to dump the reachable state graph of design-b.cfg, drives real
-// `fx ask` and `fx acp` processes through the reachable scenarios using a fake
-// gateway and the FX_TEST_WEB_FETCH_DNS_* seam, and verifies that every state
-// tuple in TLC's graph is either observed by a run or explicitly listed in
-// UNREACHED_STATES with a concrete reason.
 import { describe, expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
@@ -30,11 +23,7 @@ type ModelState = {
 const stateKey = (s: ModelState): string =>
   `${s.fetchPhase}|${s.lookupPhase}|${s.handoff}|c=${s.cancelFlag}|dl=${s.deadlineExpired}|cm=${s.callerMem}|jm=${s.jobMem}`;
 
-// States in design-b.cfg that cannot be isolated in a fast external fx process
-// run, each paired with the reason and the test that pins it.
 const UNREACHED_STATES: Record<string, string> = {
-  // default_hop_timeout_ms is hardcoded to 60_000 ms in src/tools/web/http_fetch.zig;
-  // pinned deterministically by unit test "web_fetch ResolveJob enforces deadline without cancel and resolveDefault routes cancel_flag with null deadline".
   "running|resolving|running|c=false|dl=true|cm=live|jm=live": "60s hardcoded hop deadline; pinned by http_fetch.zig unit test",
   "running|resolving|running|c=true|dl=true|cm=live|jm=live": "60s hardcoded hop deadline; pinned by http_fetch.zig unit test",
   "running|finished|handed|c=false|dl=true|cm=live|jm=live": "60s hardcoded hop deadline; pinned by http_fetch.zig unit test",
@@ -64,15 +53,11 @@ const UNREACHED_STATES: Record<string, string> = {
   "returned_cancelled|finished|handed|c=true|dl=true|cm=freed|jm=freed": "60s hardcoded hop deadline + narrow close_handed race",
   "returned_cancelled|finished|handed|c=true|dl=true|cm=reused|jm=freed": "60s hardcoded hop deadline + narrow close_handed race",
 
-  // Narrow single-poll-window race between LookupComplete(.handed) and CallerWalkAway/FetchTakeSuccess:
-  // pinned by http_fetch.zig unit test "web_fetch ResolveJob frees result when lookup finishes just as cancel arrives".
   "running|finished|handed|c=true|dl=false|cm=live|jm=live": "2ms poll-window race between publish(.handed) and cancel; pinned by http_fetch.zig unit test",
   "returned_cancelled|finished|handed|c=true|dl=false|cm=live|jm=freed": "close_handed race + transient callerMem; pinned by http_fetch.zig unit test",
   "returned_cancelled|finished|handed|c=true|dl=false|cm=freed|jm=freed": "close_handed race + transient callerMem; pinned by http_fetch.zig unit test",
   "returned_cancelled|finished|handed|c=true|dl=false|cm=reused|jm=freed": "close_handed race; pinned by http_fetch.zig unit test",
 
-  // Sub-step callerMem snapshots ("live" / "freed" right after fetch returns before caller frees/continues)
-  // are inside one synchronous return path; pinned under std.testing.allocator + TSan in http_fetch.zig.
   "returned_ok|finished|handed|c=false|dl=false|cm=live|jm=freed": "transient callerMem before ArenaAllocator deinit",
   "returned_ok|finished|handed|c=false|dl=false|cm=freed|jm=freed": "transient callerMem before next turn reuse",
   "returned_ok|finished|handed|c=true|dl=false|cm=live|jm=freed": "transient callerMem before ArenaAllocator deinit",
@@ -314,7 +299,6 @@ describe("WebFetchDns spec-to-code driver", () => {
     const covered = new Set<string>();
     const mark = (s: ModelState) => covered.add(stateKey(s));
 
-    // 1. fx ask SIGINT while lookup is held, then late release after fx exited.
     {
       const ws = createWorkspace();
       const gateway = helpers.startDynamicFakeGateway(() =>
@@ -354,7 +338,6 @@ describe("WebFetchDns spec-to-code driver", () => {
       }
     }
 
-    // 2. fx acp session/cancel while lookup is held, late release, then second prompt succeeds.
     {
       const ws = createWorkspace();
       let turn = 0;
@@ -395,7 +378,6 @@ describe("WebFetchDns spec-to-code driver", () => {
       }
     }
 
-    // 3. fx acp stdin EOF while lookup is held.
     {
       const ws = createWorkspace();
       const gateway = helpers.startDynamicFakeGateway(() =>
@@ -423,7 +405,6 @@ describe("WebFetchDns spec-to-code driver", () => {
       }
     }
 
-    // 4. Lookup finishes before cancel on fx ask (no cancel) and fx acp (cancel arrives after lookup returned).
     {
       const ws = createWorkspace();
       const gateway = helpers.startDynamicFakeGateway((body: string) => {

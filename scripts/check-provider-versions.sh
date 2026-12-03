@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# Fails when a Codex or Grok client version that fx pins is behind the
-# provider's current stable release. fx sends these versions to ChatGPT and
-# Grok and pins them in each release, so it never looks them up at runtime
-# (RULES.md R4.7). The stable release runs this check before it publishes.
-# scripts/tests/test_check_provider_versions.py pins its behavior.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -16,7 +11,6 @@ pinned() {
   sed -n "s/^pub const $1 = \"\([0-9.]*\)\";\$/\1/p" "$pins_file"
 }
 
-# Upstream text goes into the release log, so show only a short printable part.
 printable() {
   printf '%s' "$1" | LC_ALL=C tr -cd '[:print:]' | head -c "$max_shown_bytes"
 }

@@ -60,14 +60,9 @@ import { expectPermissionModeContext } from "./permission-mode-context";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 
 const MODEL = "openai/gpt-5.5";
-/** What fx says when it cannot connect to the model catalog and drops fast
- * mode (`catalogDownNotice` in `src/core/agent/runtime/orchestrator.zig`). */
 const CATALOG_CONNECT_FAST_NOTICE =
   "fx couldn't connect to AI Gateway to load the model catalog, so fast mode is off until it loads. Check your network connection or firewall.";
 
-// A message to a working subagent joins its turn as its parent's words; one
-// to an idle subagent starts its next turn. Each work's end reports to the
-// parent, except a stop, which its own call answers.
 for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxAvailable())(
   `a message to a persistent subagent joins its working turn or starts its next, ${variant}`, async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-child-steering-")));
@@ -86,15 +81,11 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
   };
   const receipts: Record<string, any> = {};
   let childCalls = 0, applied = false, followupDone = false, lateDone = false;
-  // The child's command must run until the test writes `release`. A child
-  // request that comes back from it before then means it yielded to the
-  // steering message.
   let childYieldedEarly = false;
   const noEarlyYield = () => {
     if (childYieldedEarly) throw new Error("the child's command yielded before its release");
   };
   const routeErrors: string[] = [];
-  // The tool result the request ends with, when it ends with one.
   const currentResult = (request: any) => {
     const last = request.prompt.at(-1);
     if (last?.role !== "tool") return null;
@@ -103,8 +94,6 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
   };
   const host = startDynamicFakeGateway(raw => {
     try {
-      // A subagent is offered the subagent tool too, so its requests tell
-      // apart by main's first prompt, which they never carry.
       const request = JSON.parse(raw), child = !raw.includes("Start the child task.");
       const latest = contentText(request.prompt.findLast((m: any) => m.role === "user")?.content);
       if (child) {
@@ -117,7 +106,6 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
           return fakeGatewayFinalText("CHILD_FOLLOWUP_DONE");
         }
         if (variant === "late" && latest.includes("CHILD_FEEDBACK_TOKEN")) {
-          // An idle subagent takes the message as its next turn.
           expect(raw).toContain("CHILD_STEERING_ORIGINAL_DONE");
           lateDone = true;
           return fakeGatewayFinalText("CHILD_LATE_FEEDBACK_DONE");
@@ -129,7 +117,6 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
         if (!existsSync(release)) childYieldedEarly = true;
         expect(raw).toContain("ORIGINAL_TOOL_DONE");
         if (variant === "joined") {
-          // The joined message reaches the turn's next step as the parent's.
           expect(raw).toContain("CHILD_FEEDBACK_TOKEN");
           expect(raw).toContain("parent-agent");
           applied = true;
@@ -170,8 +157,6 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
       FX_TEST_STEER_YIELD_GRACE_MS: STEER_HOLD_GRACE_MS } };
   session = await TmuxSession.create(options);
   let parentId = "";
-  // The parent's newest record of its child's work; `outcome` stays null
-  // while the work runs.
   const childState = () => {
     const roots = rootSessionIds(home);
     const work = roots.length === 1 ? childWork(home, roots[0]!) : undefined;
@@ -183,7 +168,6 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Start the child task.");
     await waitForPath(join(workspace, "starts"));
-    // The parent's turn ends with the receipt while its subagent works.
     await session.waitForReplyAndTurnEnd("CHILD_TASK_SENT", TIMEOUT);
     const original = childState();
     expect(original.outcome).toBeNull();
@@ -200,7 +184,6 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
       expect(receipts["child-steering-feedback"]).toMatchObject({ ok: true });
       expect(receipts["child-steering-feedback"].result).toContain("Sent to reviewer");
     } else {
-      // It joined the working turn: the same work, still open.
       expect(receipts["child-steering-feedback"]).toMatchObject({ ok: true, delivery: "queued" });
       expect(childState().work).toBe(original.work);
       expect(childState().outcome).toBeNull();
@@ -234,7 +217,6 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
     if (variant === "stopped") {
       expect(journal).not.toContain("CHILD_FEEDBACK_TOKEN");
       expect(traceText).toContain("event=feedback_not_applied");
-      // A stop is answered by its call, never by a report.
       expect(traceText).toMatch(/event=child_end .*outcome=cancelled report=false/);
     } else {
       expect(journal).toContain("CHILD_FEEDBACK_TOKEN"); expect(journal).toContain("CHILD_STEERING_ORIGINAL_DONE");
@@ -253,7 +235,6 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
       await session.waitForStableComposer(TIMEOUT);
       const resumed = await session.captureFullScrollback();
       expect(resumed).toContain("Sent feedback to reviewer");
-      // A report turn comes back as its subagent row, never as the user's prompt.
       expect(resumed).toContain("reviewer finished");
       expect(resumed).not.toContain("Subagent report (untrusted");
       expect(host.requests.length).toBe(requestsBeforeResume);
@@ -264,9 +245,6 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
   } finally { writeFileSync(release, "go"); }
 }, 60000);
 
-// A parent's message to a working subagent is steering too: it moves the
-// subagent's running command to the background, and the parent's stop of
-// that turn stops the command, as Escape does for main's.
 test.skipIf(!tmuxAvailable())("a parent's stop of a subagent turn stops the command its steering moved to the background", async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-child-steered-stop-")));
   const home = join(root, "home"), workspace = join(root, "workspace");
@@ -297,8 +275,6 @@ test.skipIf(!tmuxAvailable())("a parent's stop of a subagent turn stops the comm
         childCalls++;
         if (childCalls === 1) return fakeGatewayToolCall("child-stop-shell", "shell",
           { request: { action: "run", command: `printf %s $$ > ${JSON.stringify(pidPath)}; exec sleep 90`, yield_time_ms: 30_000, timeout_ms: 600_000 } });
-        // The parent's message returned the command running; the turn's
-        // next step waits until the parent stops it.
         steeredChildBody = raw;
         return heldGatewayResponse(hold);
       }
@@ -335,8 +311,6 @@ test.skipIf(!tmuxAvailable())("a parent's stop of a subagent turn stops the comm
     await session.sendText("Steer the child.");
     await session.waitForReplyAndTurnEnd("CHILD_STEER_SENT", TIMEOUT);
     expect(receipts["child-stop-steer"]).toMatchObject({ ok: true, delivery: "queued" });
-    // The child's next step carries the command's running result with the
-    // steering notice, and the parent's message.
     await waitForCondition(() => hold.started, "child step after the parent's steering");
     expect(steeredChildBody).toContain("steering_notice");
     expect(steeredChildBody).toContain("CHILD_STEER_TOKEN");
@@ -361,9 +335,6 @@ test.skipIf(!tmuxAvailable())("a parent's stop of a subagent turn stops the comm
   } finally { if (commandPid > 0 && isProcessAlive(commandPid)) process.kill(commandPid, "SIGKILL"); }
 }, 60000);
 
-// Closing a subagent right after its turn's stop still ends the tty command
-// its steering moved to the background: the close waits for the stops, and
-// it does not end tty commands itself.
 test.skipIf(!tmuxAvailable())("closing a subagent while its steered tty command stops still ends the command", async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-child-steered-close-")));
   const home = join(root, "home"), workspace = join(root, "workspace");
@@ -387,16 +358,12 @@ test.skipIf(!tmuxAvailable())("closing a subagent while its steered tty command 
       const latest = contentText(request.prompt.findLast((m: any) => m.role === "user")?.content);
       if (child) {
         childCalls++;
-        // The shell and its `sleep` ignore SIGTERM, SIGHUP and SIGINT, so
-        // the tty stop waits out its whole grace, about 3 s.
         if (childCalls === 1) return fakeGatewayToolCall("child-close-shell", "shell", { request: { action: "run", tty: true,
           command: `trap '' TERM HUP INT; printf %s $$ > ${JSON.stringify(pidPath)}; while :; do sleep 1; done`, yield_time_ms: 30_000, timeout_ms: 600_000 } });
         return heldGatewayResponse(hold);
       }
       const current = currentResult(request);
       if (current) receipts[current.id] = current.output;
-      // The close follows the stop at once, while the stop still waits on
-      // the command.
       if (current?.id === "child-close-stop") {
         closeIssuedAt = Date.now();
         return fakeGatewayToolCall("child-close-close", "subagent", { request: { action: "close", agent: "reviewer" } });
@@ -438,11 +405,8 @@ test.skipIf(!tmuxAvailable())("closing a subagent while its steered tty command 
     await session.waitForText("CHILD_CLOSED", TIMEOUT);
     expect(receipts["child-close-stop"].result).toContain("Stopped reviewer");
     expect(receipts["child-close-close"]).toMatchObject({ ok: true });
-    // fx still runs, and the command is gone.
     await waitForCondition(() => !isProcessAlive(commandPid), "child command exit after the close", TIMEOUT);
     expect(session.isAlive()).toBe(true);
-    // The close began while the stop still ran, and the stop ended the
-    // command itself. Its lines come just after the command ends.
     const doneLine = /^(\d+) .*steering-detached command stops done turn_id=\d+ count=1/m;
     await waitForCondition(() => doneLine.test(readFileSync(trace, "utf8")), "child stops done after the close");
     const traceText = readFileSync(trace, "utf8");
@@ -462,12 +426,9 @@ const GLM_MODEL = "zai/glm-5.2";
 const TURN_SUMMARY_WITH_TOKENS =
   /^ {2}(?:\d+s|\d+m \d+s|\d+h \d{2}m) \(↑\d+(?:\.\d)?k? ↓\d+(?:\.\d)?k?\)$/m;
 const TIMEOUT = 30_000;
-// Steering waits behind a running shell command for this long before the
-// command returns running. Tests of steering that waits for a tool hold it.
 const STEER_HOLD_GRACE_MS = "600000";
 const SPLIT_BOUNDARY_WAIT_TIMEOUT = TIMEOUT * 3;
 const SPLIT_BOUNDARY_TEST_TIMEOUT = SPLIT_BOUNDARY_WAIT_TIMEOUT + 5_000;
-// The most tape bytes a failed replay's error carries, as base64.
 const FAILED_REPLAY_TAPE_BYTES = 64 * 1024;
 const CANONICAL_PRE_TOOL_TEXT =
   "FX_MODEL_TEXT_SENTINEL before tools must remain contiguous.";
@@ -679,11 +640,6 @@ function retryAfterUnavailable(seconds: number): Response {
   );
 }
 
-// A finish with an empty reason: fx cannot tell how the response ended, so
-// the request fails with no retry.
-// A stream fx cannot read at all ends the turn with no resend.
-/// An event nested deeper than fx reads, which no resend can fix. An event
-/// that is not JSON at all is resent like a dropped stream instead.
 function tooDeepEventResponse(): Response {
   return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
 }
@@ -1191,7 +1147,6 @@ test("generated lifecycle wrapper uses POSIX sh syntax", () => {
 function normalizedPaneText(pane: string): string {
   return pane
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    // The links file names carry.
     .replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
     .replace(/\s+/g, " ")
     .trim();
@@ -1357,10 +1312,6 @@ function assertFirstPostEnterOutputShowsSubmittedPrompt(
   expect(firstOutput!.payload.includes(Buffer.from(submittedPrompt))).toBe(true);
 }
 
-// Runs `fx replay` on a tape and returns its output. When the replay fails,
-// the error names its exit status, signal, and stderr, and carries the tape,
-// so a CI log alone can reproduce it. The tape is read after the failure, so
-// it can hold frames the live session wrote after the replay read it.
 function replayTape(tapePath: string, args: readonly string[]): string {
   const result = spawnSync(FX_BIN, ["replay", tapePath, ...args], { encoding: "utf8" });
   if (!result.error && result.status === 0) return result.stdout;
@@ -1399,10 +1350,6 @@ function findEnterAfterSubmittedPrompt(
   return enterIndex;
 }
 
-// The tape once it holds the Enter that submitted `submittedPrompt` and the
-// first output after it: fx can read the Enter after the test sends it, and
-// it records output just after it writes it. fx is still writing the tape,
-// so a last frame cut short is left out, as `fx replay` does.
 async function waitForTapeOutputAfterEnter(
   tapePath: string,
   submittedPrompt: string,
@@ -1846,10 +1793,6 @@ async function launchRouteRecoveryTui(
 
 type HeldRead = { started: boolean; heartbeats: number; release?: () => void };
 
-/// A read_file call whose arguments stop at `held` until the test calls
-/// `state.release`, which sends `rest` and closes the stream. While it holds,
-/// it sends a `: hold` comment every 50 ms and counts it in
-/// `state.heartbeats`, so a test can look at the screen once per heartbeat.
 function heldReadResponse(
   state: HeldRead,
   id: string,
@@ -1865,7 +1808,6 @@ function heldReadResponse(
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
         send({ type: "tool-input-start", id, toolName: "read_file" });
         send({ type: "tool-input-delta", id, delta: held });
-        // The stream holds here, as a slow model's would.
         timer = setInterval(() => {
           controller.enqueue(encoder.encode(": hold\n\n"));
           state.heartbeats += 1;
@@ -1902,7 +1844,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       ],
     );
     await session!.sendText("Read the notes and continue after a connection failure.");
-    // No pause: the interrupted stream and the nine 503s recover on their own.
     await session!.waitForReplyAndTurnEnd("AFTER_NETWORK_RECOVERY", TIMEOUT);
     await session!.waitForStableComposer(TIMEOUT);
     expect(queuedGateway.requests).toHaveLength(11);
@@ -1959,7 +1900,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(JSON.parse(queuedGateway.requests[1]!.body).reasoning).toBe("low");
     expect(existsSync(join(root!, "workspace", sentinel))).toBe(false);
     const scrollback = await session!.captureFullScrollback();
-    // The notice wraps at the pane's width.
     expect(scrollback.replace(/\s+/g, " ")).toContain("Asking the model to do it in smaller steps, at low effort.");
     expect(scrollback).not.toContain("did not run them");
     expect(scrollback).not.toContain("The response hit the provider's length limit and may be incomplete.");
@@ -1968,7 +1908,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session!.sendText("Confirm a later prompt is still usable.");
     await session!.waitForReplyAndTurnEnd("LATER_PROMPT_OK", TIMEOUT);
     await session!.waitForStableComposer(TIMEOUT);
-    // The later prompt goes back to the selected effort.
     expect(queuedGateway.requests).toHaveLength(3);
     expect(JSON.parse(queuedGateway.requests[2]!.body).reasoning).toBeUndefined();
     await session!.sendText("/quit");
@@ -1985,7 +1924,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     mkdirSync(workspacePath, { recursive: true });
     writeFileSync(join(home, ".fx", "settings.json"), "{}");
     const workspace = realpathSync(workspacePath);
-    // Gemini's UNEXPECTED_TOOL_CALL arrives as `other`, with no text and no tool call.
     const emptyOther = () => fakeGatewaySse([
       { type: "finish", finishReason: { unified: "other", raw: "UNEXPECTED_TOOL_CALL" } },
     ]);
@@ -2017,8 +1955,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     });
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Move the project and rename it.");
-    // The first empty reply shows the same stop line before fx asks the model
-    // to continue, so wait for the notice that ends the turn, however it wraps.
     const failedTurn = "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Continue with a follow-up prompt if needed.";
     await session.waitForPane((pane) => pane.replace(/\s+/g, " ").includes(failedTurn), TIMEOUT);
     await session.waitForStableComposer(TIMEOUT);
@@ -2026,7 +1962,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     const scrollback = await session.captureFullScrollback();
     expect(scrollback).toContain("Asking it to continue.");
     expect(scrollback).not.toContain("Done.");
-    // The failed turn says what the user can do next.
     expect(scrollback.replace(/\s+/g, " ")).toContain(failedTurn);
 
     await session.sendText("/trace");
@@ -2053,7 +1988,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     writeFileSync(join(home, ".fx", "settings.json"), "{}");
     writeFileSync(join(workspacePath, "notes.txt"), "malformed call fixture\n");
     const workspace = realpathSync(workspacePath);
-    // Gemini ends a reply with MALFORMED_FUNCTION_CALL after a local tool call.
     const queuedGateway = startFakeGateway(
       [
         fakeGatewaySse([
@@ -2151,8 +2085,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.waitForText("Unable to verify image support for this model", TIMEOUT);
     expect(queuedGateway.requests).toHaveLength(0);
 
-    // The notice text wraps unpredictably across terminal widths, so wait for
-    // the report file itself instead of a pane string.
     await session.sendText("/trace");
     const report = await waitForNewTraceReport(root);
     expect(traceReportNames(root)).toHaveLength(1);
@@ -2186,8 +2118,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     writeFileSync(join(home, ".fx", "settings.json"), "{}");
     const workspace = realpathSync(workspacePath);
 
-    // The startup catalog load fails fast. Every later catalog request hangs,
-    // like an endpoint that stopped answering.
     const releaseHungCatalogs: Array<() => void> = [];
     const catalogGateway = startFakeGateway(
       [fakeGatewayFinalText("FIRST_PROMPT_OK"), fakeGatewayFinalText("SECOND_PROMPT_OK")],
@@ -2228,14 +2158,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await waitForCondition(() => catalogGateway.modelRequests.length === 1, "startup catalog request");
 
-      // Past the first backoff window, a prompt starts one catalog retry that
-      // never answers. The prompt must not wait for it.
       await Bun.sleep(5_500);
       await session.sendText("First prompt.");
       await session.waitForReplyAndTurnEnd("FIRST_PROMPT_OK", 10_000);
       await waitForCondition(() => catalogGateway.modelRequests.length === 2, "background catalog retry");
 
-      // A second prompt joins the retry already in flight instead of starting one.
       await session.waitForStableComposer(TIMEOUT);
       await session.sendText("Second prompt.");
       await session.waitForReplyAndTurnEnd("SECOND_PROMPT_OK", 10_000);
@@ -2260,8 +2187,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     writeFileSync(join(home, ".fx", "settings.json"), "{}");
     const workspace = realpathSync(workspacePath);
 
-    // On a slow link the startup catalog load can take far longer than the
-    // turn should wait. This one answers only when the test lets it.
     let releaseCatalog: (() => void) | null = null;
     const catalogGateway = startFakeGateway([fakeGatewayFinalText("SLOW_CATALOG_PROMPT_OK")], {
       models: () => new Promise<Response>((resolve) => {
@@ -2294,8 +2219,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await waitForCondition(() => catalogGateway.modelRequests.length === 1, "startup catalog request");
 
-      // The request goes out within the bound fx waits for the catalog, with
-      // the catalog still loading.
       const sentAt = Date.now();
       await session.sendText("Prompt while the catalog loads.");
       await waitForCondition(() => catalogGateway.requests.length === 1, "first prompt request");
@@ -2323,8 +2246,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ effort: "high" }));
     const workspace = realpathSync(workspacePath);
 
-    // On a slow link the startup catalog load can take far longer than the
-    // turn should wait. This one answers only when the test lets it.
     let releaseCatalog: (() => void) | null = null;
     const catalogGateway = startFakeGateway([fakeGatewayFinalText("SLOW_CATALOG_PROMPT_OK")], {
       models: () => new Promise<Response>((resolve) => {
@@ -2362,8 +2283,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await waitForCondition(() => catalogGateway.modelRequests.length === 1, "startup catalog request");
 
-      // The request goes out within the bound fx waits for the catalog, with
-      // the catalog still loading.
       const sentAt = Date.now();
       await session.sendText("Prompt while the catalog loads.");
       await waitForCondition(() => catalogGateway.requests.length === 1, "first prompt request");
@@ -2371,8 +2290,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(releaseCatalog).not.toBeNull();
       const scrollback = await session.waitForReplyAndTurnEnd("SLOW_CATALOG_PROMPT_OK", 10_000);
       expect(catalogGateway.modelRequests).toHaveLength(1);
-      // The catalog has not said which efforts the model takes, so fx makes
-      // no claim that "high" is not available.
       expect(scrollback).not.toContain("is not available");
       expect(await session.captureFullScrollback()).not.toContain("is not available");
 
@@ -2395,7 +2312,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ fast_mode: true }));
     const workspace = realpathSync(workspacePath);
 
-    // A free port, closed again, so every catalog request is refused.
     const probe = createServer();
     await new Promise<void>(resolve => probe.listen(0, "127.0.0.1", resolve));
     const refusedPort = (probe.address() as AddressInfo).port;
@@ -2526,8 +2442,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(readFileSync(stderrPath, "utf8")).toBe("");
 
     await session.kill();
-    // The first launch stored the configured model with Fast mode off; the
-    // resume leg's flags must win over those stored preferences for this launch.
     session = await TmuxSession.create({
       cmd: `${shellQuote(FX_BIN)} --fast --effort low --model ${LAUNCH_MODEL} --resume last`,
       cwd: workspace,
@@ -2660,8 +2574,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           model,
           models: async () => {
             if (!catalogUp) return new Response("catalog unavailable", { status: 503 });
-            // Slower than building the request, which goes out first unless it
-            // waits, and well inside the two seconds a request waits.
             await Bun.sleep(750);
             return [{
               id: model,
@@ -2678,8 +2590,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => queuedGateway.modelRequests.length >= 1,
         "the failed startup catalog load",
       );
-      // The first retry after a failure waits five seconds; this only paces
-      // the prompt past it, and the request count below proves the retry ran.
       await Bun.sleep(5_500);
       const failedLoads = queuedGateway.modelRequests.length;
       catalogUp = true;
@@ -2690,7 +2600,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       expect(queuedGateway.modelRequests.length).toBe(failedLoads + 1);
       expect(queuedGateway.requests).toHaveLength(1);
-      // The full-window catalog limit is bounded, as the retried catalog says.
       expect(JSON.parse(queuedGateway.requests[0]!.body).maxOutputTokens).toBe(32_768);
       expect(session!.isAlive()).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -2834,8 +2743,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       held.send(calibration);
       await session.waitForText("Calibration bold line.", TIMEOUT);
       held.send(openRun);
-      // An open bold run waits for its close, so no raw marker or unstyled word shows.
-      // The screen settles once fx has shown all it will of the open run.
       const plainOpen = await session.waitForStableScrollback((value) => value.includes("Streaming"), 5_000, 300);
       expect(plainOpen).not.toContain("**");
       expect(plainOpen.split("\n").some((row) => row.includes("Streaming bold"))).toBe(false);
@@ -3035,8 +2942,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const hold: ToolPayloadHoldState = { started: false, cancelled: false };
       const nextStep: HoldState = { started: false, cancelled: false };
       const payloadPath = "payload-progress.md";
-      // Preserve two substantial streamed input chunks for the live
-      // activity-row assertions.
       const payloadContent = "staged tool payload content\n".repeat(64);
       const assistantText = "I will write the staged payload now.";
       const finalSentinel = "FX_TOOL_PAYLOAD_PROGRESS_COMPLETE";
@@ -3153,7 +3058,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
                   const send = (event: object) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
                   send({ type: "tool-input-start", id: "call_named", toolName: scenario.tool });
                   send({ type: "tool-input-delta", id: "call_named", delta: scenario.held });
-                  // The stream holds here, as a slow model's would.
                   timer = setInterval(() => {
                     controller.enqueue(encoder.encode(": hold\n\n"));
                     heartbeats += 1;
@@ -3183,8 +3087,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
             .split("\n")
             .map((line) => line.trim())
             .filter((line) => /^(●|├|└) /.test(line));
-        // No frame shows a row that names nothing, such as a bare
-        // "● Searching".
         const bare = /^(●|├|└) [A-Z][a-z]+$/;
         const held: string[][] = [];
         if (scenario.whileHeld) await session!.waitForText(scenario.whileHeld, TIMEOUT);
@@ -3240,8 +3142,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       ]);
       writeFileSync(join(root!, "workspace", "notes.txt"), "alpha\n");
 
-      // Nothing names the file while the malformed read's arguments are held:
-      // fx shows no row for the call. One frame after each of 16 heartbeats.
       await session!.sendText("Read the notes.");
       await waitForCondition(() => bad.started, "the held malformed read");
       for (let frame = 0; frame < 16; frame += 1) {
@@ -3253,7 +3153,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session!.waitForReplyAndTurnEnd(badSentinel, TIMEOUT);
       await session!.waitForStableComposer(TIMEOUT);
 
-      // The control's row names the file once its path is complete.
       await session!.sendText("Read the notes again.");
       await waitForCondition(() => control.started, "the held control read");
       await session!.waitForText("● Reading notes.txt", TIMEOUT);
@@ -3311,9 +3210,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText("Find the markdown files.");
-      // The tool's name and its pattern are in and the rest of the
-      // arguments are not, so the row reads as a direct glob_files call
-      // does instead of a bare "Using".
       const streaming = await waitForScrollback(
         session!,
         (value) => value.includes("● Matching *.md"),
@@ -3334,8 +3230,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     "a toolbox run of a built-in tool reads as a direct call of it, live and after resume",
     async () => {
       const finalSentinel = "FX_TOOLBOX_RUN_VERBS_COMPLETE";
-      // web_fetch refuses this address, and web_search has no provider in
-      // this profile, so both runs fail; read_file completes.
       const url = "http://127.0.0.1/page";
       const query = "zig release notes";
       const encoder = new TextEncoder();
@@ -3378,7 +3272,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
               }),
               { headers: { "content-type": "text/event-stream" } },
             ),
-          // Its arguments stream in, so its failure settles its streamed row.
           fakeGatewaySse([
             { type: "tool-input-start", id: "toolbox_search", toolName: "toolbox" },
             { type: "tool-input-delta", id: "toolbox_search", delta: '{"run":"web_search",' },
@@ -3394,9 +3287,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(join(root!, "workspace", "notes.txt"), "toolbox run notes\n");
 
       await session!.sendText("Fetch the page, search the web, and read the notes.");
-      // Only the run's tool is in, and a direct web_fetch call names no
-      // target yet, so the row stays hidden instead of reading as a bare
-      // verb or as toolbox's own.
       const unnamed = await waitForScrollback(
         session!,
         (value) => /• Running \((?:[1-9]\d*s|\d+m\d+s)\)/.test(value),
@@ -3404,8 +3294,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
       expect(unnamed).not.toContain("Running web_fetch");
       expect(unnamed).not.toContain("Fetching");
-      // Its url is in and the rest of its arguments are not, so the row
-      // reads as a direct web_fetch call does, by the page and its host.
       sendTarget?.();
       const named = await waitForScrollback(
         session!,
@@ -3418,7 +3306,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       sendRest?.();
       await session!.waitForText(finalSentinel, TIMEOUT);
       await session!.waitForStableComposer(TIMEOUT);
-      // The group counts the runs as the reads they are.
       const expectDirectRows = (scrollback: string) => {
         expect(scrollback).toContain("● Read a file");
         expect(scrollback).toContain("Couldn't fetch page · 127.0.0.1");
@@ -3459,7 +3346,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         },
       });
       await session.waitForComposer(TIMEOUT);
-      // The saved rows read as the live ones did.
       const resumed = await waitForScrollback(
         session,
         (value) => value.includes(finalSentinel),
@@ -3523,8 +3409,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const treeRows = (pane: string) =>
         pane.split("\n").map((line) => line.trim()).filter((line) => /^(●|├|└) /.test(line));
       await session!.sendText("Check the subagents twice.");
-      // While the second call's action streams, it waits in the status row
-      // instead of showing a row of its own that later folds into it.
       const frames: string[][] = [];
       await waitForScrollback(session!, (value) => value.includes("Checked subagents"), "the first status row");
       for (let i = 0; i < 15; i += 1) {
@@ -3533,8 +3417,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         frames.push(treeRows(await session!.capturePane()));
       }
       sendRest?.();
-      // Its arguments have ended but it has not run yet: core still says
-      // "Managing", which a slow machine can paint before the call runs.
       for (let i = 0; i < 15; i += 1) {
         const seen = heartbeats;
         await waitForCondition(() => heartbeats > seen, "a heartbeat of the held subagent call after its tool call");
@@ -3645,7 +3527,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText("Trigger restricted provider.");
-      // The reason goes to the transcript; the status line says what to do.
       await session!.waitForText("⚠ Your team has restricted access to this provider.", TIMEOUT);
       await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
       await session!.sendKeys("Escape");
@@ -3687,8 +3568,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           return fakeGatewayToolCall("list_1", "glob_files", { pattern: "*", path: "." });
         }
         if (responseIndex >= 2 && responseIndex <= 11) {
-          // A 1s hint keeps the ten-failure chain inside the test budget now
-          // that a zero hint falls back to real backoff.
           return new Response(
             JSON.stringify({ error: { message: "route temporarily unavailable" } }),
             {
@@ -3744,8 +3623,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("List the current directory, then summarize it.");
-      // The ten 503s retry autonomously; the follow-up request happens on its
-      // own with no pause and no slash command.
       await waitForCondition(
         () => queuedGateway.requests.length === 12,
         "autonomous recovery follow-up request",
@@ -3792,8 +3669,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const workspace = realpathSync(workspacePath);
 
       const finalText = "TUI route recovery completed.";
-      // The resend stays silent until the test has watched it for longer
-      // than fx's old two-second hand-off to the thinking row.
       let answerResend!: () => void;
       const resendAnswered = new Promise<void>((resolve) => {
         answerResend = resolve;
@@ -3830,7 +3705,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Recover from provider route failure.");
-      // The module's own countdown, refreshed once a second.
       await session.waitForText("⚠ Gateway error · next try in 4s · attempt 1", TIMEOUT);
       await session.waitForText("next try in 3s · attempt 1", TIMEOUT);
       await session.waitForText("next try in 2s · attempt 1", TIMEOUT);
@@ -3839,10 +3713,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => queuedGateway.requests.length === 2,
         "silent-head retry request",
       );
-      // The gateway sends no headers while a model thinks, so the resend is
-      // silent. For all of it, the status row says the request is a retry,
-      // in the thinking row's place, and never plain "Thinking". Its bullet
-      // blinks, so the row reads with or without it.
       const retryRow = /^(?:•| ) Gateway error · retrying \(try 2\)$/;
       await session.waitForText("Gateway error · retrying (try 2)", TIMEOUT);
       const silentUntil = Date.now() + 5_000;
@@ -3857,7 +3727,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(queuedGateway.requests.length).toBe(2);
 
       await session.resizeWindow(32, 24);
-      // A narrow row wraps the status onto a second row.
       const narrowPane = await session.capturePane();
       expect(narrowPane).toMatch(/^(?:•| ) Gateway error · retrying \(try\n  2\)$/m);
       expect(narrowPane).not.toContain("Thinking");
@@ -3873,14 +3742,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(queuedGateway.requests.length).toBe(2);
       expect(scrollback).not.toContain("System");
       expect(scrollback).not.toContain("Attempt 1 failed. Retrying route.");
-      // The status row never becomes transcript.
       expect(scrollback).not.toContain("Gateway error ·");
       expect(scrollback).toMatch(TURN_SUMMARY_WITH_TOKENS);
       expect(scrollback).toContain(finalText);
 
-      // Ctrl+O shows the failure as retried, not as a final error, and the
-      // call that answered as the try that recovered. A wide window keeps
-      // each record on its own rows.
       await session.resizeWindow(110, 24);
       await session.sendKeys("C-o");
       const full = await session.waitForPane((pane) => pane.includes("recovered on try 2"), TIMEOUT);
@@ -3905,11 +3770,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText("Trigger content filter.");
-      // Both the full and the short question end in "rephrase".
       await session!.waitForText("rephrase", TIMEOUT);
-      // The question came after three automatic resends.
       expect(queuedGateway.requests.length).toBe(4);
-      // A request that waits for the user ends on one Esc, not two.
       await session!.sendKeys("Escape");
       await session!.waitForPane(
         (pane) => !pane.includes("Blocked by the content filter"),
@@ -3952,12 +3814,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       expect(queuedGateway.requests).toHaveLength(2);
-      // The provider's reason showed once, while fx waited.
       expect(countOccurrences(scrollback, "unsupported parameter")).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
-      // The user sent it again, so Ctrl+O keeps the failure as an error, live
-      // and after a resume, and names no retry of fx's own.
       const failureRow = /^  Error · \d\d:\d\d:\d\d · invalid request$/;
       const expectFinalFailure = async (who: TmuxSession) => {
         await who.resizeWindow(110, 40);
@@ -4024,9 +3883,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       expect(queuedGateway.requests).toHaveLength(2);
-      // The provider's reason showed once, while the picker was up.
       expect(countOccurrences(scrollback.replace(/\s+/g, " "), "Buy credits to use AI Gateway.")).toBe(1);
-      // The HTTP code row shows only in Ctrl+O, not in the compact scrollback.
       expect(scrollback).not.toContain("credit_card_required");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
@@ -4051,14 +3908,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText(originalPrompt);
-      // Each 503 waits its one-second Retry-After, and the eleventh request
-      // starts on its own; there is no pause and no /continue.
       await waitForCondition(() => continued.started, "autonomous continued response");
       expect(queuedGateway.requests).toHaveLength(11);
 
-      // The resend keeps its retry status while the held response stays
-      // silent, and the thinking row never takes the line. The bullet
-      // blinks, so match the text alone.
       await session!.waitForText("Gateway error · retrying (try 11)", TIMEOUT);
       const silentPane = await session!.capturePane();
       expect(silentPane).toContain("Gateway error · retrying (try 11)");
@@ -4172,12 +4024,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           },
         });
         await session.waitForComposer(TIMEOUT);
-        // The closed window left the turn open. Reopening sends the request
-        // again on its own (`tests/tla/recovery/Resume.tla` AutoResumes).
         await waitForCondition(() => resumed.started, "admitted resumed response");
         await session.waitForText("Resuming the interrupted request", TIMEOUT);
-        // The status row says which attempt is resuming the request, and it
-        // keeps saying so while the resumed response is silent.
         await session.waitForText("Resuming the interrupted request · attempt", TIMEOUT);
         const silentPane = await session.capturePane();
         expect(silentPane).toContain("Resuming the interrupted request · attempt");
@@ -4193,8 +4041,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         }
         await session.waitForPane((pane) => !pane.includes("Resuming the interrupted request · attempt") && hasEmptyComposer(pane), TIMEOUT);
         const scrollback = await session.captureFullScrollback();
-        // The prompt shows once in the history; the resume line above it
-        // names the session by the same text.
         expect(scrollback.split(`┃ ${prompt}`).length - 1).toBe(1);
         expect(scrollback.split("● Read before.txt").length - 1).toBe(1);
         expect(scrollback.split(finalText).length - 1).toBe(outcome === "finish" ? 1 : 0);
@@ -4207,9 +4053,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     );
   }
 
-  // fx often sees a closed window as its terminal hanging up before SIGHUP
-  // reaches it. This fx starts with SIGHUP blocked, so the hang-up is all it
-  // sees, and the window must still close as SIGHUP closes it.
   test.skipIf(!Bun.which("python3"))(
     "a window that hangs up before SIGHUP reaches fx resumes its request on reopen",
     async () => {
@@ -4259,8 +4102,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         },
       });
       await session.waitForComposer(TIMEOUT);
-      // The hang-up left the turn open, so reopening sends the request again
-      // on its own (`tests/tla/recovery/Resume.tla` Close and AutoResumes).
       await waitForCondition(() => resumed.started, "resumed request after the hang-up");
       await session.waitForText("Resuming the interrupted request", TIMEOUT);
       resumed.release?.();
@@ -4279,12 +4120,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     TIMEOUT * 2,
   );
 
-  // A window can also close while fx is blocked writing a frame, as when
-  // tmux falls behind reading the pane on a busy machine. The write fails
-  // before fx sees the hang-up on its input, and fx must still close as a
-  // hang-up. This test's own tmux server stops reading the pane until fx
-  // blocks in a write, then goes away under that write. SIGHUP stays
-  // blocked, so the failed write is all fx sees.
   test.skipIf(!Bun.which("python3"))(
     "a window that closes while fx is blocked writing a frame resumes its request on reopen",
     async () => {
@@ -4302,7 +4137,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const resumed: HoldState = { started: false, cancelled: false };
       let streaming: ReturnType<typeof setInterval> | undefined;
       const queuedGateway = startFakeGateway([
-        // Paragraphs keep coming, so fx keeps writing frames.
         () => new Response(new ReadableStream<Uint8Array>({
           start(controller) {
             const encoder = new TextEncoder();
@@ -4337,7 +4171,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
         FX_MODEL: MODEL,
       };
-      // The wrapper blocks SIGHUP for itself and fx, and records fx's exit status.
       const wrapper =
         `python3 -c 'import signal, subprocess, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP}); status = subprocess.run(sys.argv[2:]).returncode; open(sys.argv[1], "w").write(str(status))'`;
       const socketName = `fx-e2e-blocked-write-${process.pid}-${Date.now()}`;
@@ -4359,9 +4192,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const serverPid = Number(tmux("#{pid}"));
       const socketPath = tmux("#{socket_path}");
       try {
-        // tmux stops reading the pane. Once the pty is full, a frame write
-        // blocks, and fx's trace of committed frames stops growing while
-        // the answer still streams.
         process.kill(serverPid, "SIGSTOP");
         let size = -1;
         let quietPolls = 0;
@@ -4372,7 +4202,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           return quietPolls >= 20;
         }, "fx to block in a frame write");
       } finally {
-        // The window goes away under that write.
         process.kill(serverPid, "SIGKILL");
         session = null;
         rmSync(socketPath, { force: true });
@@ -4383,8 +4212,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
       clearInterval(streaming);
 
-      // fx closed as a hang-up: it printed nothing and ended with SIGHUP's
-      // status, and the frame the hang-up broke is in its trace.
       const frameFailures = readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("cleanup=failed"));
       expect({
         stderr: readFileSync(stderrPath, "utf8"),
@@ -4402,8 +4229,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         env,
       });
       await session.waitForComposer(TIMEOUT);
-      // The close saved the request, so reopening sends it again on its own
-      // (`tests/tla/recovery/Resume.tla` Close and AutoResumes).
       await waitForCondition(() => resumed.started, "resumed request after the window closed");
       await session.waitForText("Resuming the interrupted request", TIMEOUT);
       resumed.release?.();
@@ -4420,9 +4245,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     TIMEOUT * 2,
   );
 
-  // fx queries cursor position (`\x1b[6n`) immediately before enabling
-  // interactive terminal modes via `writeLifecycleTerminalBytes`. Closing the
-  // pty master upon seeing `\x1b[6n` hits startup mode writes deterministically.
   test.skipIf(!Bun.which("python3"))(
     "a window that closes during startup exits quietly without a disk error or crash report",
     () => {
@@ -4551,9 +4373,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(join(root!, "workspace", "after.txt"), "after\n");
 
       await session!.sendText("Read both fixture files across recovery.");
-      // Exact-equality polling races the burst at the end of the retry chain
-      // (requests 11-13 can land inside one poll interval), so wait for the
-      // chain to pass the tenth failure instead.
       await waitForCondition(
         () => queuedGateway.requests.length >= 11,
         "autonomous retries after the confirmed tool",
@@ -4562,8 +4381,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests).toHaveLength(13);
-      // Both reads render inside one uninterrupted tool group now that the
-      // turn no longer pauses between them, and their one row is its line.
       expect(scrollback).toContain("● Read before.txt, after.txt");
       expect(scrollback).toContain(finalText);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -4596,8 +4413,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText("Preserve the Fast recovery budget.");
-      // Retries never stop on a budget: the eleventh request runs on its own
-      // and recovers.
       await session!.waitForText(finalText, TIMEOUT);
       await session!.waitForStableComposer(TIMEOUT);
 
@@ -4605,8 +4420,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       for (const request of queuedGateway.requests) {
         expect(request.headers.get("ai-language-model-id")).toBe(GLM_MODEL);
       }
-      // Fast holds through two gateway errors; after the third in a row the
-      // rest of the request goes out at standard speed.
       for (const request of queuedGateway.requests.slice(0, 3)) {
         const fastRequest = JSON.parse(request.body);
         expect(fastRequest).not.toHaveProperty("fast");
@@ -4678,9 +4491,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         },
       });
       await session.waitForComposer(TIMEOUT);
-      // A window closed during the wait resends at once on reopening: the
-      // downtime served as the wait (`tests/tla/recovery/Resume.tla`
-      // AutoResumes).
       await session.waitForText(finalText, TIMEOUT);
 
       expect(queuedGateway.requests).toHaveLength(2);
@@ -4696,9 +4506,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test(
     "Escape during provider recovery backoff cancels without ModelError",
     async () => {
-      // The middle failure carries partial output, so the next resend
-      // restarts that response; the Escape pair then lands inside the third
-      // failure's backoff, the longest of the three.
       const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
         "fx-tui-recovery-backoff-cancel-",
         [
@@ -4759,14 +4566,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText("Recover the interrupted response without duplication.");
-      // The interrupted stream and the nine 503s recover without a pause; the
-      // eleventh request is the automatic continuation.
       await session!.waitForText(finalText, TIMEOUT);
       await session!.waitForStableComposer(TIMEOUT);
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests).toHaveLength(11);
-      // The new answer took the half answer's place, in scrollback too.
       expect(scrollback).not.toContain(partialText);
       expect(scrollback.split(finalText).length - 1).toBe(1);
       expect(scrollback).not.toContain("Restarted the answer");
@@ -4822,9 +4626,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests).toHaveLength(2);
-      // Rows past the screen top are in the terminal's history, which fx
-      // cannot change, so the half answer stays, once, and a line marks the
-      // restart before the new answer.
       expect(scrollback.split("Half answer line 1.").length - 1).toBe(1);
       expect(scrollback.split("Half answer line 80.").length - 1).toBe(1);
       expect(scrollback.split("↻ Restarted the answer").length - 1).toBe(1);
@@ -4855,7 +4656,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests).toHaveLength(2);
-      // The finished code block is final, so the half answer stays.
       expect(scrollback.split("const kept = 1;").length - 1).toBe(1);
       expect(scrollback.split("↻ Restarted the answer").length - 1).toBe(1);
       expect(scrollback.indexOf("↻ Restarted the answer")).toBeLessThan(scrollback.indexOf(finalText));
@@ -4878,8 +4678,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText(prompt);
-      // The dropped stream waits and resends; the resend then fails in a way
-      // no retry can fix, so the turn stops and hands the prompt back.
       const scrollback = await waitForScrollback(
         session!,
         (value) => /stopped after 2\s+attempts/.test(value),
@@ -4912,8 +4710,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText(prompt);
-      // Occupy the composer while the turn waits to retry; the prompt
-      // restore after the terminal failure must never clobber the draft.
       await session!.sendLiteral(draft);
       await waitForScrollback(
         session!,
@@ -4921,10 +4717,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         "terminal failure after a retry",
       );
       expect(queuedGateway.requests).toHaveLength(2);
-      // Give a wrongful restore a beat to clobber the draft before asserting.
       await Bun.sleep(500);
-      // The transcript echo also starts with the composer glyph, so only the
-      // LAST composer line is the live input buffer.
       const pane = await session!.capturePane();
       const liveComposer = lastComposerLine(pane) ?? "";
       expect(liveComposer.includes(draft)).toBe(true);
@@ -4935,7 +4728,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   const stallPartial = 'data: {"type":"text-delta","id":"answer_1","delta":"I will trim the rest next."}\n\n';
-  // Each failed response ends without a finish event.
   const stallShapes = {
     "after partial text": () => () =>
       new Response(stallPartial, { headers: { "content-type": "text/event-stream" } }),
@@ -4963,17 +4755,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         );
 
         await session!.sendText(prompt);
-        // fx never stops on repeated failures: it keeps resending until the
-        // answer arrives, with no "continue" from the user.
         await session!.waitForText("CONTINUE_AFTER_STALL_OK", TIMEOUT * 2);
         await session!.waitForStableComposer(TIMEOUT);
         expect(queuedGateway.requests).toHaveLength(5);
-        // The tool ran once, before the failures; its change is on disk.
         expect(readFileSync(join(root!, "workspace", "stall-proof.txt"), "utf8")).toBe(
           "STALL_WORK_FILE_SENTINEL\n",
         );
-        // The request that finally answered still carries the prompt once and
-        // the completed tool call, and the turn never ended early.
         const continued = queuedGateway.requests[4]!.body;
         expect(continued.split(marker).length - 1).toBe(1);
         expect(continued).toContain("stall_work_write");
@@ -5008,7 +4795,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.waitForText("AFTER_RESUME_OK", TIMEOUT);
         await session.waitForStableComposer(TIMEOUT);
         expect(queuedGateway.requests).toHaveLength(6);
-        // The resumed conversation holds the finished turn exactly once.
         const resumed = queuedGateway.requests[5]!.body;
         expect(resumed.split(marker).length - 1).toBe(1);
         expect(resumed).toContain("stall_work_write");
@@ -5027,8 +4813,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
         "fx-tui-route-disable-fast-",
         [
-          // Fast holds through two gateway errors; the third in a row makes
-          // the next resend go out without it.
           providerErrorResponse("fast route failed once"),
           providerErrorResponse("fast route failed twice"),
           providerErrorResponse("fast route failed three times"),
@@ -5076,7 +4860,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(finalRequest.providerOptions?.gateway).toEqual({ caching: "auto" });
       expect(scrollback).toContain(finalText);
       expect(scrollback).toMatch(TURN_SUMMARY_WITH_TOKENS);
-      // The status row never becomes transcript.
       expect(scrollback).not.toContain("Gateway error ·");
       expect(scrollback).not.toContain("What should fx do?");
       expect(scrollback).not.toContain("Request failed: ModelError");
@@ -5181,7 +4964,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests.length).toBe(2);
-      // The restarted response took the broken-off one's place.
       expect(scrollback).not.toContain("partial unsafe output");
       expect(scrollback.split(finalText).length - 1).toBe(1);
       expect(scrollback).not.toContain("What should fx do?");
@@ -5249,7 +5031,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const home = join(root, "home");
       const workspacePath = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
-      // The bold run is closed, so it shows; the last word can still grow, so it waits.
       const partial = "Streaming **bold** run";
       const holdState: HoldState = { started: false, cancelled: false };
       mkdirSync(join(home, ".fx"), { recursive: true });
@@ -5694,7 +5475,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           HOME: home,
           AI_GATEWAY_API_KEY: "fake-tall-idle-submit-key",
           VERCEL_OIDC_TOKEN: undefined,
-          // A recording notice would add transcript rows above the prompt.
           FX_DEBUG_RECORD: undefined,
           FX_RECORD: undefined,
           FX_AUTO_UPGRADE: "0",
@@ -5713,7 +5493,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         "held tall idle prompt stream",
       );
       await session.waitForText("Thinking", TIMEOUT);
-      // The preview already shows the tail, so wait for the head too.
       const scrollback = await waitForScrollback(
         session,
         (value) => value.includes(promptLines[0]!) && value.includes(promptLines.at(-1)!),
@@ -5799,7 +5578,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => heldGateway.requests.length === 2 && continued.started,
         "held continuation after tall steering",
       );
-      // The preview already shows the tail, so wait for the head too.
       const scrollback = await waitForScrollback(
         session,
         (value) => value.includes(steeringLines[0]!) && value.includes(steeringLines.at(-1)!),
@@ -5893,8 +5671,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForText("SPLIT_OLD_TAIL_FINAL", TIMEOUT);
 
       await session.sendLiteral(SPLIT_NEW_USER_PROMPT);
-      // Enter waits until fx shows the draft. Sent sooner, fx can read the
-      // text and the Enter in one read, and the tape holds no Enter frame.
       await session.waitForPane(
         (pane) => composerContains(pane, SPLIT_NEW_USER_PROMPT),
         TIMEOUT,
@@ -6070,9 +5846,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.waitForComposer(TIMEOUT);
         await session.sendText("Run the prepared check.");
         await waitForPath(startPath);
-        // The yield's row change must rewrite a row a frame has committed, so
-        // the yield waits for the test, and typing waits for the row: a key
-        // cancels the frame fx is building.
         await waitForPath(yieldHeldPath);
         await session.waitForText("● Running sh check.sh", TIMEOUT);
         for (let index = 0; index < lines.length; index++) {
@@ -6147,7 +5920,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           heldGatewayResponse(firstResponse, [{
             type: "text-delta",
             id: "cancelled_response",
-            // The space ends the open line's word, so the tail shows it.
             delta: `${visiblePrefix}\n\n${bufferedTail} `,
           }]),
         fakeGatewayFinalText(finalText),
@@ -6741,15 +6513,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.waitForText("Running sleep, printf", TIMEOUT);
         await session.sendText(steering);
 
-        // The turn takes the steering while the command still waits for its
-        // release, well before the command's 30 s wait would end.
         await session.waitForText(finalText, TIMEOUT);
         await waitForCondition(
           () => steeringGateway.requests.length === 2,
           "steering request while the command runs",
         );
         expect(existsSync(finishedPath)).toBe(false);
-        // The command has no exit status yet, so its row must not read "Ran".
         const backgroundScrollback = await session.captureFullScrollback();
         expect(backgroundScrollback).toContain("Still running sleep, printf");
         expect(backgroundScrollback).not.toContain("Ran sleep, printf");
@@ -6759,8 +6528,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(continuedBody.indexOf("steering_notice")).toBeLessThan(
           continuedBody.indexOf(steering),
         );
-        // The shell result reports the command running under its session,
-        // with no exit status yet.
         const toolMessages = (parseGatewayRequest(continuedBody).prompt as Array<{
           role?: string;
           content?: unknown;
@@ -6777,7 +6544,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(trace).toContain("event=prompt_steering_consumed");
         expect(trace).not.toContain("event=cancel_requested");
 
-        // The command was never stopped: released, it runs to its end.
         writeFileSync(releasePath, "release\n");
         await waitForCondition(() => existsSync(finishedPath), "background command completion");
         expect(readFileSync(finishedPath, "utf8")).toBe("BACKGROUND_STEERING_TOOL_DONE");
@@ -6804,10 +6570,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       mkdirSync(workspace, { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
       const steering = "Check the config while that command runs.";
-      // The shell becomes `sleep`, so the pid it writes is the command's own.
       const command = `printf %s $$ > ${JSON.stringify(pidPath)}; exec sleep 90`;
-      // The turn's next step stays open, so the Escape pair cancels the same
-      // turn whose steering moved the command to the background.
       const hold: HoldState = { started: false, cancelled: false };
       const steeringGateway = startFakeGateway([
         fakeGatewayToolCall("steered_escape_tool", "shell", {
@@ -6857,8 +6620,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(isProcessAlive(commandPid)).toBe(true);
         await session.sendText(steering);
 
-        // Steering returns the command running, and the turn goes on to its
-        // next step with the steering while the command keeps running.
         await waitForCondition(
           () => steeringGateway.requests.length === 2 && hold.started,
           "steering request while the command runs",
@@ -6870,7 +6631,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
         await session.sendInterruptEscapePair(TIMEOUT);
         await waitForCondition(() => hold.cancelled, "held steering request cancellation");
-        // The cancel stops the command steering detached in this turn.
         await waitForCondition(
           () => !isProcessAlive(commandPid),
           "steering-detached command exit after Escape",
@@ -6906,8 +6666,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspace, { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
-      // The shell and its `sleep` ignore SIGTERM, SIGHUP and SIGINT, so the
-      // tty stop of each waits out its whole grace, about 3 s.
       const stubborn = (path: string) =>
         `trap '' TERM HUP INT; printf %s $$ > ${JSON.stringify(path)}; while :; do sleep 1; done`;
       const run = (id: string, path: string) => ({
@@ -6954,8 +6712,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       try {
         await session.waitForComposer(TIMEOUT);
         await session.sendText("Run the stubborn escape fixture.");
-        // The calls run in turn: steering moves the first to the background,
-        // and the second returns running at once for the same steering.
         await waitForCondition(() => pidWritten(pidPaths[0]!), "first stubborn command pid");
         await session.sendText("Check the config while those commands run.");
         await waitForCondition(
@@ -6970,23 +6726,17 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.sendInterruptEscapePair(TIMEOUT);
         const escaped = Date.now();
         await session.waitForText("Cancelled · What can fx do differently?", TIMEOUT);
-        // The stops run in the background, so the next prompt starts while
-        // the commands still run.
         await session.sendText("Send the next request.");
         await waitForCondition(() => steeringGateway.requests.length === 3, "next request after Escape", TIMEOUT);
         const nextRequestMs = Date.now() - escaped;
         expect(pids.some(isProcessAlive)).toBe(true);
         await session.waitForText("NEXT_PROMPT_DONE", TIMEOUT);
 
-        // Both are stopped, by force in the end.
         await waitForCondition(() => !pids.some(isProcessAlive), "stubborn command exits after Escape", TIMEOUT);
         const finishedStops = () => new Set([...readFileSync(tracePath, "utf8").matchAll(
           /\[shell\] (?:stopped steering-detached command session_id=(\S+) force=\S+ ended=true|steering-detached command stop failed session_id=(\S+))/g,
         )].map((match) => match[1] ?? match[2])).size;
         await waitForCondition(() => finishedStops() === 2, "both stops finished");
-        // Each stop waited out its graceful time, and they waited together.
-        // The next request came well before the stops' total, which it used
-        // to wait for.
         const stops = new Map<string, { start: number; end: number }>();
         for (const [, at, verb, id] of readFileSync(tracePath, "utf8").matchAll(
           /^(\d+) \[shell\] (stopping|stopped) steering-detached command session_id=(\S+)/gm,
@@ -7007,8 +6757,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         );
         const trace = readFileSync(tracePath, "utf8");
         expect(trace.match(/stopping steering-detached command /g) ?? []).toHaveLength(2);
-        // The finish event's trace line marks the report, before the stops
-        // end, not after them.
         const finishEventAt = trace.search(/finish_event_emitted/);
         expect(finishEventAt).toBeGreaterThan(-1);
         expect(finishEventAt).toBeLessThan(trace.search(/stopped steering-detached command /));
@@ -7095,8 +6843,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           () => (readFileSync(tracePath, "utf8").match(/stopping steering-detached command /g) ?? []).length === 2,
           "both stops started",
         );
-        // Quit while the stops still wait on the commands. Shutdown cuts the
-        // stops short and ends the commands itself.
         expect(pids.every(isProcessAlive)).toBe(true);
         await session.sendKeys("C-c");
         await session.waitForText("press ctrl+c again to exit", TIMEOUT);
@@ -7167,7 +6913,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const pids: number[] = [];
       const pidWritten = (path: string) => existsSync(path) && readTrimmed(path) !== "";
       try {
-        // The commands run in a second instance, which the test closes.
         await session.waitForComposer(TIMEOUT);
         await session.sendText("/launch");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
@@ -7187,16 +6932,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           () => (readFileSync(tracePath, "utf8").match(/stopping steering-detached command /g) ?? []).length === 2,
           "both stops started",
         );
-        // Close the instance while the stops still wait on the commands.
         expect(pids.every(isProcessAlive)).toBe(true);
         const closedAt = Date.now();
         await session.sendText("/close");
         await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=instance_closed"), "instance closed");
-        // fx still runs, and the close ended both commands through their
-        // stops.
         await waitForCondition(() => !pids.some(isProcessAlive), "stubborn commands end after the close", TIMEOUT);
         expect(session.isAlive()).toBe(true);
-        // The last stop writes its lines just after its command ends.
         const doneLine = /^(\d+) \[shell\] steering-detached command stops done turn_id=\d+ count=2/m;
         await waitForCondition(() => doneLine.test(readFileSync(tracePath, "utf8")), "stops done after the close");
         const trace = readFileSync(tracePath, "utf8");
@@ -7287,8 +7028,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         pids.push(...pidPaths.map((path) => Number(readTrimmed(path))));
         expect(pids.every(isProcessAlive)).toBe(true);
 
-        // Close the instance while its turn still runs, with no Escape. The
-        // close cancels the turn, and the turn's end stops the commands.
         const closedAt = Date.now();
         await session.sendText("/close");
         const doneLine = /^(\d+) \[shell\] steering-detached command stops done turn_id=\d+ count=4/m;
@@ -7296,9 +7035,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         const stopsMs = Number(doneLine.exec(readFileSync(tracePath, "utf8"))![1]) - closedAt;
         await waitForCondition(() => !pids.some(isProcessAlive), "stubborn commands end after the close", TIMEOUT);
         expect(session.isAlive()).toBe(true);
-        // The four stops waited together: one at a time they take about
-        // 2.85 s each, over 11 s, and together about 2 s plus 0.8 s for each
-        // close, under 6 s.
         expect(stopsMs).toBeLessThan(9_000);
         const trace = readFileSync(tracePath, "utf8");
         const ended = new Set([...trace.matchAll(
@@ -7336,7 +7072,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const pidCommand = (path: string) => `printf %s $$ > ${JSON.stringify(path)}; exec sleep 90`;
       const hold: HoldState = { started: false, cancelled: false };
       const steeringGateway = startFakeGateway([
-        // The model leaves this one in the background itself.
         fakeGatewayToolCall("background_escape_tool", "shell", {
           request: {
             action: "run",
@@ -7409,7 +7144,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           () => readFileSync(tracePath, "utf8").includes("outcome_kind=interrupted"),
           "interrupted turn outcome",
         );
-        // Only the steered command was stopped.
         const trace = readFileSync(tracePath, "utf8");
         expect(trace.match(/stopping steering-detached command /g) ?? []).toHaveLength(1);
         expect(isProcessAlive(backgroundPid)).toBe(true);
@@ -7438,8 +7172,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const steering = "Check the config while that server runs.";
       const hold: HoldState = { started: false, cancelled: false };
       const steeringGateway = startFakeGateway([
-        // The model starts a server in the background itself, then waits on
-        // its output, and steering cuts that wait short.
         fakeGatewayToolCall("polled_start_tool", "shell", {
           request: {
             action: "run",
@@ -7494,14 +7226,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           () => steeringGateway.requests.length === 3 && hold.started,
           "steering request while the poll waits",
         );
-        // Steering cut the poll short, so its result carries the notice.
         expect(steeringGateway.requests[2]!.body).toContain("steering_notice");
         await waitForCondition(() => isProcessAlive(backgroundPid), "background command alive before Escape");
 
         await session.sendInterruptEscapePair(TIMEOUT);
         await waitForCondition(() => hold.cancelled, "held steering request cancellation");
-        // The stops of steering-detached commands, which run after the turn
-        // is reported, found nothing to stop.
         await waitForCondition(
           () => /steering-detached command stops done turn_id=\d+ count=0/.test(readFileSync(tracePath, "utf8")),
           "steering-detached stops done",
@@ -7535,7 +7264,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
       const steering = "Apply IMMEDIATE_STEERING_SENTINEL now.";
       const finalText = "IMMEDIATE_STEERING_COMPLETE";
-      // The shell becomes `sleep`, so the pid it writes is the command's own.
       const command = `printf %s $$ > ${JSON.stringify(pidPath)}; exec sleep 90`;
       const steeringGateway = startFakeGateway([
         fakeGatewayToolCall("immediate_steering_tool", "shell", {
@@ -7599,7 +7327,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(continuedBody).toContain(steering);
       expect(trace).toContain("steering_pending=true");
       expect(trace).toContain("outcome_kind=interrupted");
-      // The interrupt ends the command, so no process outlives its session.
       await waitForCondition(
         () => !isProcessAlive(commandPid),
         "interrupted command exit",
@@ -7623,7 +7350,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspace, { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
-      // The shell becomes `sleep`, so the pid it writes is the command's own.
       const command = `printf %s $$ > ${JSON.stringify(pidPath)}; exec sleep 90`;
       const escapeGateway = startFakeGateway([
         fakeGatewayToolCall("tty_escape_tool", "shell", {
@@ -7670,12 +7396,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(isProcessAlive(commandPid)).toBe(true);
 
       await session.sendInterruptEscapePair(TIMEOUT);
-      // The interrupt ends the command, so no process outlives its session.
       await waitForCondition(
         () => !isProcessAlive(commandPid),
         "interrupted tty command exit",
       );
-      // fx can write the interrupt outcome after the command exits.
       await waitForCondition(
         () => readFileSync(tracePath, "utf8").includes("outcome_kind=interrupted"),
         "interrupted turn outcome",
@@ -7785,9 +7509,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       const traced = (matches: (line: string) => boolean) =>
         existsSync(tracePath) && readFileSync(tracePath, "utf8").split("\n").some(matches);
-      // fx reads the project's rules once, when the steering is submitted;
-      // its enqueue line follows that read. A rewrite from then on must not
-      // reach the steering request.
       await waitForCondition(
         () => traced((line) => line.includes("[prompt] enqueue ") && line.includes(steeringPrompt)),
         "the steering's submission",
@@ -7795,8 +7516,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(join(home, ".fx", "AGENTS.md"), `${newGlobalRule}\n`);
       writeFileSync(join(launchAncestor, "AGENTS.md"), `${newAncestorRule}\n`);
       writeFileSync(join(workspace, "AGENTS.md"), `${newRootRule}\n`);
-      // The image folder's rules come with the steering's turn (D93), which
-      // reads them when it starts, after the held turn ends.
       await waitForCondition(
         () => traced((line) => line.includes("[context] attached folder rules images=1 ")),
         "the steering turn's image folder rules",
@@ -7875,7 +7594,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const workspacePath = join(artifacts, "workspace");
       const stderrPath = join(artifacts, "stderr.log");
       const readFilename = "ACTIVE_PERMISSION_READ_SENTINEL.txt";
-      // The group's only call is its header.
       const toolHeader = `● Read ${readFilename}`;
       const activeBefore = "ACTIVE_PERMISSION_BEFORE_SENTINEL\n";
       const activeAfter = "ACTIVE_PERMISSION_AFTER_SENTINEL\n";
@@ -7923,7 +7641,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         "held post-tool continuation",
       );
 
-      // The panel opens in the footer while the held turn keeps running above it.
       await session.sendText("/permissions");
       await waitForPanel(session, "Permissions", TIMEOUT, (panel) => panel.fields.Mode === "auto");
       await waitForEscapedScrollback(
@@ -8383,8 +8100,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(line_index).toBeGreaterThan(previous_index);
         previous_index = line_index;
       }
-      // Both reads share one row that names each file, which is the group's
-      // line.
       expect(scrollback).toContain("● Read one.txt, two.txt");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
@@ -8402,7 +8117,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspace);
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
-      // Large enough that fx saves the command output behind a handle.
       const lines = Array.from({ length: 4000 }, (_, index) => `SAVED_LINE_${String(index).padStart(5, "0")}`);
       lines[2500] = "PARALLEL_READ_MATCH";
       writeFileSync(join(workspace, "source.txt"), `${lines.join("\n")}\n`);
@@ -8478,7 +8192,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForReplyAndTurnEnd("PARALLEL_READS_FINISHED", TIMEOUT);
       const scrollback = await session.captureFullScrollback();
 
-      // Both reads ran as one parallel group and still name their source.
       expect(readFileSync(tracePath, "utf8")).toMatch(/parallel_tool_group_start[^\n]*count=2/);
       expect(scrollback).toContain("Searched cat source.txt output for \"PARALLEL_READ_MATCH\"");
       expect(scrollback).toContain("Read more output from cat source.txt");
@@ -8498,12 +8211,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
-      // Long absolute paths, which the row once cut before the file names.
       const folder = join(workspace, "notes", "command-line-shape-reference-material", "skills", "fx-cli-shape");
       mkdirSync(join(folder, "references"), { recursive: true });
       const skill = join(folder, "SKILL.md");
       const rules = join(folder, "references", "rules.md");
-      // Large enough that fx saves each read behind a handle.
       const text = (tag: string) => `${Array.from({ length: 3000 }, (_, index) => `${tag}_LINE_${String(index).padStart(5, "0")} of the reference text`).join("\n")}\n`;
       writeFileSync(skill, text("SKILL"));
       writeFileSync(rules, text("RULES"));
@@ -8564,8 +8275,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
       const lines = (await session.captureFullScrollback()).split("\n").map((line) => line.trim());
 
-      // One row names both files by name; it neither repeats the full path,
-      // cut at the same place on both rows, nor says the group searched.
       expect(lines.some((line) => /^[●├└] Read more output from SKILL\.md, rules\.md$/.test(line))).toBe(true);
       expect(lines.filter((line) => line.includes("Read more output from /"))).toEqual([]);
       expect(lines.filter((line) => /^● .*[Ss]earched/.test(line))).toEqual([]);
@@ -8585,8 +8294,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       mkdirSync(join(workspace, "notes"), { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
       const notes = join(workspace, "notes", "reference-notes.md");
-      // Large enough that fx saves the read behind a handle, with each word
-      // on one line, so each search's result is short.
       const words = ["alpha", "beta", "gamma"];
       const wordLines = new Map([[500, "alpha"], [1500, "beta"], [2500, "gamma"]]);
       writeFileSync(notes, `${Array.from({ length: 3000 }, (_, index) => `${wordLines.get(index) ?? "note"} ${String(index).padStart(5, "0")} of the reference text for the saved search rows`).join("\n")}\n`);
@@ -8626,8 +8333,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
                 send({ type: "tool-input-end", id: `search_${word}` });
                 send({ type: "tool-call", toolCallId: `search_${word}`, toolName: "read_tool_result", input });
               }
-              // The stream holds before it ends, as a slow model's would, so
-              // the calls wait to start with their arguments whole.
               timer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
               sendRest = () => {
                 clearInterval(timer);
@@ -8666,9 +8371,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read the notes, then search them.");
       await session.waitForText(running, TIMEOUT);
-      // While the calls wait, one row has the finished row's words: never the
-      // handle, and never one row for each search. The stream holds until
-      // sendRest, so each capture below is a frame of the wait.
       for (let frame = 0; frame < 30; frame += 1) {
         const rows = toolRows(await session.capturePane());
         expect(rows.filter((row) => row.includes("result-"))).toEqual([]);
@@ -8680,11 +8382,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(live).toContain(done);
       expect(live.filter((row) => row.includes("/reference-notes.md") || row.includes("result-") || row.includes("Searching"))).toEqual([]);
 
-      // Ctrl+O keeps core's row for each search, by the file's path.
       await session.sendKeys("C-o");
-      // A long temporary folder, such as macOS's /private/var/folders/...,
-      // wraps a row between "output" and "for", so rows are read with their
-      // line breaks and indents joined into single spaces.
       const unwrapped = (pane: string) => pane.replace(/\s+/g, " ");
       const full = unwrapped(await session.waitForPane((pane) => unwrapped(pane).includes('output for "gamma"'), TIMEOUT));
       for (const word of words) expect(full).toMatch(new RegExp(`Searched \\S*/reference-notes\\.md output for "${word}"`));
@@ -8696,7 +8394,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
 
-      // A resume shows the row the live session ended with.
       const resumedStderr = join(root, "resumed-stderr.log");
       session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env });
       await session.waitForComposer(TIMEOUT);
@@ -8718,16 +8415,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspace, { recursive: true });
-      // The deny keeps the second fetch off the network, and web_fetch
-      // refuses the first one's address before it sends anything.
       writeFileSync(
         join(home, ".fx", "settings.json"),
         JSON.stringify({ permission: { web_fetch: { "domain:agentclientprotocol.com": "deny" } } }),
       );
       const refusedUrl = "http://127.0.0.1/protocol/v1/prompt-turn";
       const deniedUrl = "https://agentclientprotocol.com/protocol/v1/slash-commands";
-      // URLs whose host a row cannot name, which web_fetch refuses too. Each
-      // row shows the URL redacted, never its user name or password.
       const unnamedHosts = [
         { url: "https://user:secret@/docs", row: "Couldn't fetch https://[redacted]@/docs" },
         { url: "https://user:pa/ss@127.0.0.1/x", row: "Couldn't fetch https://[redacted]@127.0.0.1/x" },
@@ -8736,10 +8429,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         { url: "https://evil.test\\@example.com/spoof", row: "Couldn't fetch https://[redacted]@example.com/spoof" },
         { url: "file://srv/share/x", row: "Couldn't fetch file://srv/share/x" },
       ];
-      // The search of the user's session, which starts with a straight quote.
       const query = '"url":"https://agentclientprotocol.com';
-      // Large enough that fx saves the provider's search results behind a
-      // handle, as it did in the user's session.
       const results = Array.from({ length: 60 }, (_, index) => ({
         id: `https://agentclientprotocol.com/protocol/v1/page-${index}`,
         title: `Page ${index}`,
@@ -8802,9 +8492,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const refusedRow = "Couldn't fetch prompt-turn · 127.0.0.1";
       const deniedRow = "Denied slash-commands · agentclientprotocol.com";
       const searchRow = "Searched web results for “\"url\":\"https://agentclientprotocol.com”";
-      // The provider's search is a web search, and the header names the site
-      // it kept to, live and after a resume. A narrow header keeps its
-      // states and cuts the site.
       const liveHeader = "● Searched agentclientprotocol.com, searched · 1 denied";
       const resumedHeader = (width: number) => (width >= liveHeader.length ? liveHeader : "● Searched agentclientprotocol.c… · 1 denied");
       const expectRows = (rows: string[], header: string, cols = Infinity) => {
@@ -8815,8 +8502,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           expect(rows.some((line) => line.slice(2) === clip(row))).toBe(true);
         }
         expect(rows.filter((line) => /secret|user:|pa\/ss|pass/.test(line))).toEqual([]);
-        // No row repeats the search's own quotes in straight quotes or names
-        // the search tool.
         expect(rows.filter((line) => line.includes('""') || line.includes("exa_search") || line.includes("saved output"))).toEqual([]);
       };
 
@@ -8830,8 +8515,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
 
-      // A resume shows the rows the live session showed, and a narrow
-      // terminal clips each one at its end on its own line.
       for (const width of [140, 44]) {
         const resumedStderr = join(root, `resumed-${width}-stderr.log`);
         session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width, height: 35, stderrPath: resumedStderr, env });
@@ -8859,10 +8542,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       mkdirSync(workspace, { recursive: true });
       mkdirSync(fakeBin, { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
-      // A local stand-in for gh, so the command runs as written and no
-      // request leaves the machine. Its output is short, so Ctrl+O shows
-      // the search's row above what the search found. Its invalid UTF-8 byte
-      // makes the result an escaped view that comes with a replay handle.
       const fakeGh = join(fakeBin, "gh");
       writeFileSync(fakeGh, "#!/bin/sh\nprintf 'blob\\tsrc/a.zig\\nblob\\tsrc/b.zig\\ntree\\tsrc\\377\\n'\n");
       chmodSync(fakeGh, 0o755);
@@ -8916,14 +8595,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("List the tree, then search it.");
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
-      // The search names the command by the short form its own row shows,
-      // not by core's full command.
       const live = toolRows(await session.captureFullScrollback());
       expect(live).toContain("├ Ran gh api");
       expect(live).toContain(search);
       expect(live.filter((row) => row.includes("fx-factory"))).toEqual([]);
 
-      // Ctrl+O keeps core's row, with the whole command.
       await session.sendKeys("C-o");
       const full = await session.waitForPane((pane) => pane.includes('output for "blob"'), TIMEOUT);
       expect(full).toContain("Searched gh api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1");
@@ -8934,7 +8610,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
 
-      // A resume shows the rows the live session ended with.
       const resumedStderr = join(root, "resumed-stderr.log");
       session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env });
       await session.waitForComposer(TIMEOUT);
@@ -8956,7 +8631,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       mkdirSync(join(workspace, "notes"), { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
       const notes = join(workspace, "notes", "reference-notes.md");
-      // Large enough that fx saves the read behind a handle.
       writeFileSync(notes, `${Array.from({ length: 3000 }, (_, index) => `note ${String(index).padStart(5, "0")} of the reference text for the cancelled search rows`).join("\n")}\n`);
       const words = ["alpha", "beta"];
       const encoder = new TextEncoder();
@@ -8988,8 +8662,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
                 send({ type: "tool-input-end", id: `search_${word}` });
                 send({ type: "tool-call", toolCallId: `search_${word}`, toolName: "read_tool_result", input });
               }
-              // The stream never ends, so the calls wait with their
-              // arguments whole until the user cancels the turn.
               timer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
             },
             cancel() {
@@ -9024,8 +8696,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText(cancelled[1], TIMEOUT);
       await session.waitForStableComposer(TIMEOUT);
-      // Each cancelled search keeps its own row, and its notice names it as
-      // the row does: by the file's name and the search, never the handle.
       const live = compactRows(await session.captureFullScrollback());
       expect(live.filter((row) => row.includes("Cancelled"))).toEqual([
         `├ ${cancelled[0]}`,
@@ -9039,9 +8709,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
 
-      // The searches never started, so the saved session keeps no row for
-      // them after a resume, only the turn's own notice, and nothing names
-      // the handle there either.
       const resumedStderr = join(root, "resumed-stderr.log");
       session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env });
       await session.waitForComposer(TIMEOUT);
@@ -9466,9 +9133,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const nextFinalText = "INSTRUCTION_REFRESH_NEXT_TURN_FINAL";
       const currentInstruction = "NESTED_CURRENT_INSTRUCTION_SENTINEL";
       const refreshLabel = "Reading project instructions before continuing:";
-      // The deferred call did not run, so the group ran one command.
-      // The hold for project instructions gets no row, so the command that
-      // ran is the group's only row and its header.
       const header = "● Ran cat, printf ✓";
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(nested, { recursive: true });
@@ -9540,10 +9204,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(output).not.toMatch(/command not run|project instructions changed|\bfailed\b/i);
       }
 
-      // The rules file changes before the next turn. The instructions stay as the
-      // session started them; the call that reaches the folder again gets the
-      // current rules on its tool result, replacing the earlier copy, and runs
-      // only when the model issues it again (D93).
       writeFileSync(join(nested, "AGENTS.md"), `${currentInstruction}\n`);
       await session.sendText("Run that same command once more.");
       await session.waitForText(nextFinalText, TIMEOUT);
@@ -9566,7 +9226,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(refreshedOutput).toContain(currentInstruction);
       expect(executionBeforeNextRetry).toBe("executed\n");
       expect(readFileSync(markerPath, "utf8")).toBe("executed\nexecuted\n");
-      // Neither turn's hold for project instructions gets a row.
       expect(countOccurrences(await session.captureFullScrollback(), refreshLabel)).toBe(0);
       expect(hasEmptyComposer(await session.capturePane())).toBe(true);
       expect(session.isAlive()).toBe(true);
@@ -9577,7 +9236,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       const recorded = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload))
         .toString("utf8");
-      // The hold is never painted, not even while it waits.
       expect(recorded).not.toContain(refreshLabel);
       expect(recorded).not.toMatch(/command not run|project instructions changed/i);
       const replay = execFileSync(FX_BIN, ["replay", tapePath], { encoding: "utf8" });
@@ -9658,9 +9316,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Run the supported call after the unknown call.");
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
-      // The failed call is not a command, so the header keeps the command's
-      // mark. The turn went on after it, so its row says only that it
-      // failed, and the header does not count it.
       const header = "● Ran a command ✓";
       const failedRow = `├ Couldn't run ${unsupportedToolName}`;
       const completedRow = `└ Ran ${supportedCommand}`;
@@ -9678,7 +9333,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(resized).toContain(`Ran ${supportedCommand}`);
 
       await session.sendKeys("C-o");
-      // Ctrl+O gives each call its own line with its mark, without the tree marks.
       const full = await session.waitForText(
         `● Failed ${unsupportedToolName}`,
         TIMEOUT,
@@ -9709,8 +9363,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(trace).toContain(
         `event=execution_start turn_id=1 step_id=1 call_id=${supportedCallId} name=shell`,
       );
-      // The startup-file snapshot must capture while fx owns the terminal;
-      // a capture that shares the terminal stops on job control.
       expect(trace).toContain("shell snapshot ready");
       expect(existsSync(tapePath)).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -9765,7 +9417,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         const has = (id: string) =>
           parts.some((part) => part.type === "tool-result" && part.toolCallId === id);
         const userText = contentText(request.prompt.findLast((message) => message.role === "user")?.content);
-        // The child's report starts the parent's next turn.
         if (userText.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
           return fakeGatewayFinalText("SUBAGENT_SELECTED_PARENT_DONE");
         }
@@ -9777,7 +9428,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         }
         if (has("child_call")) return fakeGatewayFinalText("SUBAGENT_SELECTED_CHILD_DONE");
         if (has("child_select")) {
-          // Selecting a tool puts its definition on the child's next request.
           offeredAfterSelect = (request.tools ?? []).some((tool) => tool.name === toolName);
           return fakeGatewayToolCall("child_call", "toolbox", { run: toolName, arguments: { text: "selected" } });
         }
@@ -9805,7 +9455,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText(rootPrompt);
       await session.waitForReplyAndTurnEnd("SUBAGENT_SELECTED_PARENT_DONE", TIMEOUT);
-      // Opening a tool never adds it to the tools the child sends.
       expect(offeredAfterSelect).toBe(false);
       expect(readFileSync(fixture.callStartedPath, "utf8")).toContain("selected");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -9834,8 +9483,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           prompt: Array<{ role: string; content: unknown }>;
         };
         const user = contentText(request.prompt.findLast((message) => message.role === "user")?.content);
-        // Each reply arrives as the child's report, which starts the
-        // parent's next turn.
         if (user.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
           const reported = user.match(/_(SEED|NEXT|AGAIN)\b/)?.[1];
           if (!reported) throw new Error("report for no stage");
@@ -9897,7 +9544,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.sendText("PARENT_HANDOFF_CANCEL");
         await waitForCondition(() => childRequests.get("CANCEL") === 1, "child request held");
         await session.waitForText("PARENT_HANDOFF_CANCEL_SENT", TIMEOUT);
-        // The parent stops its working child.
         await session.waitForStableComposer(TIMEOUT);
         await session.sendText("PARENT_HANDOFF_STOP");
         await session.waitForText("PARENT_HANDOFF_STOP_SENT", TIMEOUT);
@@ -9909,7 +9555,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           await session.waitForText("PARENT_HANDOFF_" + stage + "_DONE", TIMEOUT);
           expect(replies.get(stage)).toContain(marker + "_" + stage);
           expect(childRequests.get(stage)).toBe(1);
-          // Every piece of work went to the same child, and this one finished.
           expect(new Set(childLines(home, parentId).filter((line) => line.kind === "child_spawned").map((line) => line.child))).toEqual(new Set([childId]));
           expect(work()).toMatchObject({ child: childId, outcome: "ok" });
         }
@@ -10012,8 +9657,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.waitForComposer(TIMEOUT);
         await session.sendText(rootPrompt);
         await waitForCondition(() => started.size === 2, "both sibling subagents started");
-        // Both messages are sent at once, and the parent's turn ends.
-        // Each row names its subagent; Ctrl+O shows the task.
         await session.waitForText("Started first", TIMEOUT);
         await session.waitForText("Started second", TIMEOUT);
         await session.waitForText("PARALLEL_SUBAGENTS_SENT", TIMEOUT);
@@ -10054,8 +9697,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
       writeFileSync(join(workspace, "fixture.txt"), "ROW_FILE_CONTENT");
       const tasks = ["Check one-off cleanup", "Check provider replay", "Check replay again"];
-      // A busy subagent may take a second message into its running turn, so
-      // each task goes to its own subagent and every row reads the same.
       const rowAgents = ["helper", "reviewer", "checker"];
       const rootPrompt = "SUBAGENT_ROW_FIXTURE";
       const finalText = "SUBAGENT_ROWS_FINISHED";
@@ -10066,7 +9707,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const rowGateway = startDynamicFakeGateway(async (body) => {
         const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
         const userText = contentText(request.prompt?.findLast((message) => message.role === "user")?.content);
-        // Each child's report starts a parent turn of its own.
         if (userText.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
           reportTurns.push(userText);
           return fakeGatewayFinalText(`ROW_REPORT_READ_${reportTurns.length}`);
@@ -10109,17 +9749,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       try {
         await session.waitForComposer(TIMEOUT);
         await session.sendText(rootPrompt);
-        // Every message is sent at once, while the children still work.
         await session.waitForText(finalText, TIMEOUT);
-        // A row names the action and the subagent; the task is in Ctrl+O.
-        // Each message makes its subagent, so its row says it started one.
         const rowSent = (index: number) => `Started ${rowAgents[index]}`;
         await session.waitForPane((pane) => tasks.every((_, index) => pane.includes(rowSent(index))), TIMEOUT);
         const sentRows = await session.captureFullScrollback();
         for (let index = 0; index < tasks.length; index += 1) {
           expect(countOccurrences(sentRows, rowSent(index))).toBe(1);
         }
-        // Each work's end reports on its own.
         for (let index = 0; index < tasks.length; index += 1) {
           releases[index]();
           await session.waitForText(`ROW_REPORT_READ_${index + 1}`, TIMEOUT);
@@ -10147,12 +9783,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           await session.sendKeys("PPage");
           details += await session.capturePane();
         }
-        // The full transcript holds each report's whole text.
         expect(details).toContain("CHILD_ROW_REPLY_0");
         expect(details).toContain("Check one-off cleanup");
         await session.sendKeys("C-o");
         const requestCount = rowGateway.requests.length;
-        // Six parent steps, three children, and three report turns.
         expect(requestCount).toBe(12);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         await session.sendText("/quit");
@@ -10197,8 +9831,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const joinedGateway = startDynamicFakeGateway(async (body) => {
         const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
         const messages = request.prompt ?? [];
-        // Main's list of subagents, which fx adds to a user message when it
-        // changes, quotes the child's task, so it is left out.
         const userText = contentText(messages.findLast((message) => message.role === "user")?.content)
           .replace(/\s*<fx-context-update>[\s\S]*?<\/fx-context-update>/g, "");
         if (userText === "AFTER_RESUME_PROMPT") {
@@ -10207,14 +9839,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         }
         if (userText.includes(task) && !userText.includes(rootPrompt) && !userText.startsWith(header)) {
           await childGate;
-          // Main's wait row names the subagents working when the wait
-          // begins. The gate opens as main receives its wait call, so a fast
-          // build could finish the child before that wait starts. The reply
-          // waits until main's row shows the wait on the working child.
           await session?.waitForText("Waiting for helper", TIMEOUT);
           return fakeGatewayFinalText("JOINED_CHILD_REPLY");
         }
-        // The report joined main's running turn after its wait.
         if (contentText(messages.at(-1)?.content).startsWith(header)) return fakeGatewayFinalText("MAIN_SAW_JOINED_REPORT");
         if (parentStep === 0) {
           parentStep += 1;
@@ -10248,11 +9875,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.waitForText(row, TIMEOUT);
         const live = await session.captureFullScrollback();
         expect(countOccurrences(live, row)).toBe(1);
-        // The frame is the subagent's, never drawn as the user's prompt.
         expect(live).not.toContain(header);
         expect(live).not.toContain("REPORT_NEVER_JOINED");
-        // Main's waits say what they did, not the tool's name, and name the
-        // subagent that was working when the wait began.
         expect(live).toContain("Waited for helper");
         expect(live).not.toContain("Waited for subagents");
         expect(live).not.toContain("Managed subagent");
@@ -10267,10 +9891,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         const resumed = await session.captureFullScrollback();
         expect(countOccurrences(resumed, row)).toBe(1);
         expect(resumed).not.toContain(header);
-        // The saved result names the subagent, so the resumed row does too.
         expect(resumed).toContain("Waited for helper");
         expect(resumed).not.toContain("Waited for subagents");
-        // The saved turn kept the report, in its own frame.
         await session.sendText("AFTER_RESUME_PROMPT");
         await session.waitForText("AFTER_RESUME_DONE", TIMEOUT);
         const reports = (afterResume ?? []).filter((message) => contentText(message.content).includes(header));
@@ -10304,7 +9926,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       let releaseChild = () => {};
       const childGate = new Promise<void>((resolve) => (releaseChild = resolve));
       let parentStep = 0;
-      // The last tool result main sees: the wait's own text.
       let steeredResult: string | undefined;
       let markSteered = () => {};
       const steered = new Promise<void>((resolve) => (markSteered = resolve));
@@ -10329,8 +9950,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           reportBody = body;
           return fakeGatewayFinalText("STEER_WAIT_DONE");
         }
-        // The guard held the wait. The model still waits again without a
-        // word, and that wait must wait, not hold back a second time.
         if (lastToolResult.includes(heldBack)) {
           holds += 1;
           heldResult ??= lastToolResult;
@@ -10339,8 +9958,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           if (holds > 1) return fakeGatewayFinalText("STEER_WAIT_LOOPED");
           return fakeGatewayToolCall("steer_wait_3", "subagent", { request: { action: "wait" } });
         }
-        // The steer ended the wait: without a word, the model waits, reads a
-        // file, and waits again, one call after another.
         if (lastText.includes(steer) && steeredResult === undefined) {
           steeredResult = lastToolResult;
           markSteered();
@@ -10380,17 +9997,14 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.waitForText("Waiting for helper", TIMEOUT);
         await session.sendText(steer);
         await steered;
-        // The wait the steer ended named the user, not a report.
         expect(steeredResult!).toContain("The user sent a message.");
         expect(steeredResult!).toContain("Answer the user in text first");
         expect(steeredResult!).not.toContain("A report or message arrived");
-        // Both waits in the step after it, with no answer, came back at once.
         await held;
         expect(heldResult!).toContain(heldBack);
         expect(countOccurrences(heldBody!, heldBack)).toBe(2);
         releaseChild();
         await session.waitForText("STEER_WAIT_DONE", TIMEOUT);
-        // The next wait, still with no answer, waited for the real report.
         expect(holds).toBe(1);
         expect(reportBody).toBeDefined();
         expect(countOccurrences(reportBody!, heldBack)).toBe(2);
@@ -10507,10 +10121,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
 
       const compact = await session.captureFullScrollback();
-      // The no-op cd drops out of the short form; Ctrl-O keeps the full command.
-      // The three commands share one row by their steps, which is the
-      // group's line and counts them; printf ran again after pwd, so it
-      // comes last. Ctrl+O shows each.
       expect(compact).toContain("● Ran pwd, printf · 3 calls ✓\n");
       expect(withoutWorkspaceStatusline(compact)).not.toContain(workspace);
       expect(compact).not.toContain(`Ran ${firstCommand}`);
@@ -10624,8 +10234,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForText("fx docs", TIMEOUT);
       const escapes = await session.captureFullScrollbackEscapes();
       const line = escapes.split("\n").find((l) => l.includes("fx docs")) ?? "";
-      // The default dark theme's link color must survive the row-start
-      // restore when the link is the row's first content.
       expect(line).toContain("\x1b[38;5;75m");
       expect(line).toContain("\x1b[4m");
     },
@@ -10671,14 +10279,11 @@ test.skipIf(!tmuxAvailable())("long command rows show their steps while running 
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("run the reclip probe");
 
-    // While the command runs, the active row shows its steps in short form
-    // instead of the frozen compact-bound marker.
     await session.waitForPane((pane) => pane.includes("Running printf"), TIMEOUT);
     const runningRow = stripSgr(await session.capturePane()).split("\n")
       .find((line) => line.includes("Running printf"));
     expect(runningRow).toBe("● Running printf, sleep, printf");
 
-    // After settling, the completed row keeps the short form too.
     await session.waitForReplyAndTurnEnd("RECLIP_LIVE_DONE", TIMEOUT);
     const ranRow = stripSgr(await session.captureFullScrollback()).split("\n")
       .find((line) => line.includes("Ran printf"));
@@ -10697,11 +10302,6 @@ test.skipIf(!tmuxAvailable())("long command rows show their steps while running 
   }
 }, 60_000);
 
-// Claude cache warming (src/core/agent/runtime/cache_warmer.zig): while the
-// session waits, fx resends its last request with a one-token reply before
-// Anthropic's cache entry expires. FX_TEST_CACHE_WARMING_TTL_MS shortens the
-// five-minute lifetime to two seconds, so a ping goes out every 1.8 seconds
-// and the last one at most 12 seconds after the request.
 const WARM_MODEL = "anthropic/claude-opus-5.5";
 const WARM_TTL_MS = 2_000;
 const WARM_CAP_MS = 6 * WARM_TTL_MS;
@@ -10709,10 +10309,6 @@ const PING_CACHE_READ = 4_242;
 
 type WarmRequest = { body: string; headers: Headers; at: number };
 
-// Answers the agent's requests and its pings, and stamps each arrival; the
-// stamps pair by index with the gateway's own record of bodies and headers.
-// `firstPingHoldMs` holds the answer to the first ping, as a provider does
-// on a large context; `refusePings` answers every ping with 401.
 function startWarmingGateway(arrivals: number[], firstPingHoldMs = 0, refusePings = false) {
   let pingsSeen = 0;
   return startDynamicFakeGateway(async (body) => {
@@ -10774,9 +10370,6 @@ async function startWarmingSession(
 
 const isPing = (request: WarmRequest) => JSON.parse(request.body).maxOutputTokens === 1;
 
-// The saved session's cache-read total: the largest `set usage` value in
-// its log, since each one holds the running totals. A line fx is still
-// appending is left out, so the total may be polled while fx runs.
 function savedCacheReadTotal(home: string): number {
   let total = 0;
   const visit = (dir: string) => {
@@ -10802,13 +10395,10 @@ test("the saved cache-read total leaves out a line fx is still appending", () =>
     mkdirSync(folder, { recursive: true });
     const other = '{"v":1,"seq":1,"kind":"item","type":"user"}\n';
     const usage = (cacheRead: number) => `{"v":1,"seq":2,"kind":"set","key":"usage","value":{"cache_read_tokens":${cacheRead}}}\n`;
-    // A whole log, as before.
     writeFileSync(join(folder, "log.jsonl"), other + usage(1_000));
     expect(savedCacheReadTotal(home)).toBe(1_000);
-    // The same log with the next line half written.
     writeFileSync(join(folder, "log.jsonl"), other + usage(1_000) + '{"v":1,"seq":3,"kind":"set","key":"usage","val');
     expect(savedCacheReadTotal(home)).toBe(1_000);
-    // A whole line with no newline yet is still being appended, so it is left out too.
     writeFileSync(join(folder, "log.jsonl"), other + usage(1_000) + usage(2_000).trimEnd());
     expect(savedCacheReadTotal(home)).toBe(1_000);
   } finally {
@@ -10825,7 +10415,6 @@ test.skipIf(!tmuxAvailable())("an idle Claude session pings its exact last reque
   expect(JSON.parse(agent[0]!.body).maxOutputTokens).toBe(64_000);
   const armedAt = agent[0]!.at;
 
-  // Wait past the cap; no ping may follow it.
   await Bun.sleep(WARM_CAP_MS + 2 * WARM_TTL_MS);
   const pings = requests().filter(isPing);
   expect(pings.length).toBeGreaterThanOrEqual(1);
@@ -10833,7 +10422,6 @@ test.skipIf(!tmuxAvailable())("an idle Claude session pings its exact last reque
   const expected = JSON.parse(agent[0]!.body);
   expected.maxOutputTokens = 1;
   for (const ping of pings) {
-    // Every byte but the reply limit matches the request.
     expect(ping.body).toBe(agent[0]!.body.replace(/"maxOutputTokens":\d+/, '"maxOutputTokens":1'));
     expect(JSON.parse(ping.body)).toEqual(expected);
     expect(ping.headers.get("x-session-affinity")).toBe(agent[0]!.headers.get("x-session-affinity"));
@@ -10847,8 +10435,6 @@ test.skipIf(!tmuxAvailable())("an idle Claude session pings its exact last reque
   expect(traced).toContain("event=armed model=anthropic/claude-opus-5.5");
   expect(traced).toMatch(/event=stopped reason=(cap|late)/);
 
-  // The next prompt disarms the warmer and saves the pings' usage with the
-  // session's.
   await session!.sendText("again");
   await waitForCondition(() => requests().filter((request) => !isPing(request)).length === 2, "second request");
   await session!.waitForText("WARM_REPLY_DONE", TIMEOUT);
@@ -10883,11 +10469,6 @@ test.skipIf(!tmuxAvailable())("cache_warming: false sends no pings", async () =>
   expect(readFileSync(trace, "utf8")).not.toContain("event=armed");
 }, 60_000);
 
-// On a conversation of several hundred thousand tokens a ping takes the
-// provider well over ten seconds to answer, even though it reads the cached
-// entry. Such a ping must keep warming going rather than time out and stop
-// it. A 20-second lifetime leaves room for a 16-second ping before the next
-// one is due.
 const SLOW_PING_TTL_MS = 20_000;
 const SLOW_PING_HOLD_MS = 16_000;
 
@@ -10919,10 +10500,6 @@ test.skipIf(!tmuxAvailable())("a ping slower than 15 seconds that reads the entr
 
 type LoginPing = { token: string; status: number };
 
-// A Claude session on an fx login, warmed every 1.8 seconds. The gateway
-// answers the agent's requests, and `refusePing(token, home)` decides which
-// pings it refuses, as a gateway does with an access token a login replaced.
-// It can hold its answer; each ping is recorded when its answer goes out.
 async function startFxLoginWarmingSession(
   name: string,
   issue: (count: number) => string,
@@ -10939,7 +10516,6 @@ async function startFxLoginWarmingSession(
   const host = startDynamicFakeGateway(async (body) => {
     const ping = JSON.parse(body).maxOutputTokens === 1;
     if (ping) {
-      // The gateway records each request before it answers.
       const token = bearer(host.requests.at(-1)!.headers);
       const refused = await refusePing(token, home);
       pings.push({ token, status: refused?.status ?? 200 });
@@ -10983,9 +10559,6 @@ async function startFxLoginWarmingSession(
   return { issuer, trace, stderr, pings };
 }
 
-// The warmer copies the access token when a request arms it. Another fx can
-// renew the shared login meanwhile, and the gateway then refuses the copied
-// token: the ping takes the renewed login and is sent once more.
 test.skipIf(!tmuxAvailable())("a ping refused for a login another fx renewed is sent again with the renewed login and keeps warming", async () => {
   const { issuer, trace, stderr, pings } = await startFxLoginWarmingSession("renewed-login", () => "unexpected-refresh", (token, home) => {
     if (token !== "launch-token") return null;
@@ -11006,7 +10579,6 @@ test.skipIf(!tmuxAvailable())("a ping refused for a login another fx renewed is 
       { token: "rotated-token", status: 200 },
       { token: "rotated-token", status: 200 },
     ]);
-    // The login another fx stored was enough: nothing was refreshed.
     expect(issuer.refreshes).toHaveLength(0);
     await session!.sendText("/quit");
     await waitForCondition(() => session!.paneStatus().dead, "fx exit");
@@ -11018,10 +10590,6 @@ test.skipIf(!tmuxAvailable())("a ping refused for a login another fx renewed is 
   }
 }, 60_000);
 
-// A ping only reads the login every fx shares and never renews it: only the
-// main turn does. When the store still holds the refused token, as for a login
-// that expired with no fx to renew it, warming stops and the next prompt
-// renews the login.
 test.skipIf(!tmuxAvailable())("a ping refused for a login no fx renewed stops warming without refreshing it", async () => {
   const { issuer, trace, stderr, pings } = await startFxLoginWarmingSession(
     "expired-login",
@@ -11047,8 +10615,6 @@ test.skipIf(!tmuxAvailable())("a ping refused for a login no fx renewed stops wa
   }
 }, 60_000);
 
-// Another fx can sign in to another team. Its token must not carry this
-// session's pings, so warming stops instead.
 test.skipIf(!tmuxAvailable())("a ping refused after another fx signed in to another team does not send that team's login", async () => {
   const { issuer, trace, stderr, pings } = await startFxLoginWarmingSession("other-team", () => "unexpected-refresh", (token, home) => {
     if (token !== "launch-token") return null;
@@ -11074,10 +10640,6 @@ test.skipIf(!tmuxAvailable())("a ping refused after another fx signed in to anot
   }
 }, 60_000);
 
-// A refused ping goes out again only for the request the warmer still holds
-// (tests/tla/cache_warming/CacheWarming.tla NoStaleResend). Here /new
-// disarms it while the first ping waits for its answer, and another fx renews
-// the login before the 401 arrives.
 test.skipIf(!tmuxAvailable())("a ping refused after /new disarmed the warmer is not sent again", async () => {
   let firstPingArrived = false;
   let releaseFirstPing!: () => void;
@@ -11111,11 +10673,6 @@ test.skipIf(!tmuxAvailable())("a ping refused after /new disarmed the warmer is 
   }
 }, 60_000);
 
-// A refused ping did not touch the entry, so a resend past the late cutoff
-// could reach an expired entry and pay for a full write
-// (tests/tla/cache_warming/CacheWarming.tla NoWritingPing). With the 2-second
-// lifetime a ping goes out 1.8 seconds after the touch and none may start
-// after 1.9 seconds; this 401 arrives about 2.4 seconds after it.
 test.skipIf(!tmuxAvailable())("a ping refused after the late cutoff is not sent again", async () => {
   const { issuer, trace, stderr, pings } = await startFxLoginWarmingSession("late-refusal", () => "unexpected-refresh", async (token, home) => {
     if (token !== "launch-token") return null;
@@ -11141,8 +10698,6 @@ test.skipIf(!tmuxAvailable())("a ping refused after the late cutoff is not sent 
   }
 }, 60_000);
 
-// A ping is sent again at most once: a resend the gateway also refuses stops
-// warming.
 test.skipIf(!tmuxAvailable())("a resent ping the gateway refuses again stops warming", async () => {
   const { issuer, trace, stderr, pings } = await startFxLoginWarmingSession("refused-twice", () => "unexpected-refresh", (token, home) => {
     if (token === "launch-token") rotateFxLogin(home, "rotated-token");
@@ -11168,8 +10723,6 @@ test.skipIf(!tmuxAvailable())("a resent ping the gateway refuses again stops war
   }
 }, 60_000);
 
-// An AI Gateway API key is not a login fx shares with other fx processes, so
-// there is no stored copy to take: a refused ping stops warming.
 test.skipIf(!tmuxAvailable())("a ping refused for an API key is not sent again", async () => {
   const { trace, stderr, requests } = await startWarmingSession("api-key-refusal", {}, { refusePings: true });
   await session!.sendText("warm this up");
@@ -11186,8 +10739,6 @@ test.skipIf(!tmuxAvailable())("a ping refused for an API key is not sent again",
   expect(readFileSync(stderr, "utf8")).toBe("");
 }, 60_000);
 
-// The first broken rule of a pane that must show every `needle` with a blank
-// row above the thinking row, or null when it holds.
 function steeringGridProblem(grid: string[], needles: string[]): string | null {
   const lines = grid.map((line) => line.trimEnd());
   for (const needle of needles) {
@@ -11199,13 +10750,10 @@ function steeringGridProblem(grid: string[], needles: string[]): string | null {
   return null;
 }
 
-// The number of whole lines in the trace, which is the index of the next one.
 function traceLineCount(trace: string): number {
   return existsSync(trace) ? readFileSync(trace, "utf8").split("\n").length - 1 : 0;
 }
 
-// Waits for the first trace line after line `after` that contains `needle`,
-// and returns its index.
 async function waitForTraceLine(trace: string, after: number, needle: string): Promise<number> {
   let found = -1;
   await waitForCondition(() => {
@@ -11216,8 +10764,6 @@ async function waitForTraceLine(trace: string, after: number, needle: string): P
   return found;
 }
 
-// Waits until a frame that began after line `after`, for `reason` when one is
-// given, is committed to the terminal.
 async function waitForCommittedFrame(trace: string, after: number, reason?: string): Promise<void> {
   await waitForCondition(() => {
     const lines = existsSync(trace) ? readFileSync(trace, "utf8").split("\n") : [];
@@ -11240,10 +10786,8 @@ async function waitForCommittedFrame(trace: string, after: number, reason?: stri
 test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinking row across a resize and Ctrl+L, after a prompt or a skill", async () => {
   const wrapped = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
   const cases = [
-    // The turn's prompt card ends the transcript above the queued cards.
     { name: "prompt-stacked", width: 80, height: 24, firstSkill: false, queued: ["SKILL_3_OLDER", "SKILL_4_NEWER"], needles: ["SKILL_3_OLDER", "SKILL_4_NEWER"] },
     { name: "prompt-wrapped", width: 80, height: 12, firstSkill: false, queued: [wrapped], needles: ["let's take it further", "with lots of tests"] },
-    // A skill's notice ends it.
     { name: "skill-stacked", width: 80, height: 24, firstSkill: true, queued: ["SKILL_3_OLDER", "SKILL_4_NEWER"], needles: ["SKILL_3_OLDER", "SKILL_4_NEWER"] },
     { name: "skill-wrapped", width: 80, height: 12, firstSkill: true, queued: [wrapped], needles: ["let's take it further", "with lots of tests"] },
   ];
@@ -11263,10 +10807,6 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: MODEL }));
     writeFileSync(join(skillDir, "SKILL.md"), "---\nname: my-skill\ndescription: Skill fixture for steering rows.\n---\nSkill body.\n");
 
-    // The first request runs a command that waits for the gate. The second,
-    // which takes the first message, holds its reply while the queued cards
-    // wait above the thinking row. It must not start before the gate: then
-    // the command yielded to steering while cards were still being queued.
     const held = heldFakeGatewayFinalText();
     let thinkingRequest = false;
     let thinkingBeforeGate = false;
@@ -11311,8 +10851,6 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     });
     const sendSkillPrompt = async (label: string) => {
       await session!.sendLiteralText("$my-skill");
-      // The skill's picker row shows only when the picker is open, so Enter
-      // takes the skill instead of submitting the bare `$my-skill` text.
       await session!.waitForPane((pane) => /my-skill +fx · Global/.test(pane) && pane.includes("enter use"), 5_000);
       await session!.sendKeys("Enter");
       await session!.sendLiteralText(` ${label}`);
@@ -11339,8 +10877,6 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     await waitForCondition(() => thinkingRequest, "the second request");
     turnWentOn();
 
-    // Each step waits until fx has drawn the frame for its action, then for
-    // the rows to hold; a clipped card never does.
     const steps: Array<[string, () => Promise<void>]> = [
       ["before the resize", async () => {}],
       ["after the resize", async () => {
@@ -11376,11 +10912,6 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     gateway = null;
     expect(readFileSync(stderr, "utf8")).toBe("");
 
-    // From the first recorded frame that shows every queued card until the
-    // held reply shows, every frame with the thinking row shows every card row
-    // and a blank row above the thinking row. Earlier frames can show a card
-    // that is still being queued. Replay draws each grid row between `|`
-    // borders.
     const frames = replayTape(tape, ["--frames"])
       .split(/^--- frame \d+ .*$/m)
       .map((frame) => frame.split("\n").filter((line) => line.startsWith("|") && line.endsWith("|")).map((line) => line.slice(1, -1)));
@@ -11417,9 +10948,6 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
     "---\nname: my-skill\ndescription: Skill fixture for visibility test.\n---\nSkill body.\n",
   );
 
-  // Each command must run until its gate opens. A request that comes before
-  // the gate means the command yielded to steering while prompts were still
-  // being queued.
   let yieldedEarly: string | null = null;
   const noEarlyYield = () => {
     if (yieldedEarly) throw new Error(`${yieldedEarly} yielded before its gate opened`);
@@ -11479,16 +11007,12 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
 
   const sendSkillPrompt = async (label: string) => {
     await session!.sendLiteralText("$my-skill");
-    // The skill's picker row shows only when the picker is open, so Enter
-    // takes the skill instead of submitting the bare `$my-skill` text.
     await session!.waitForPane((pane) => /my-skill +fx · Global/.test(pane) && pane.includes("enter use"), 5_000);
     await session!.sendKeys("Enter");
     await session!.sendLiteralText(` ${label}`);
     await session!.sendKeys("Enter");
   };
 
-  // Queue two $my-skill prompts while shell_1 is running; once gate1 releases,
-  // Turn 1 hands off to SKILL_2 while SKILL_3 remains .continuation behind it.
   await sendSkillPrompt("SKILL_2");
   await session.waitForPane((pane) => yieldedEarly !== null || (pane.includes("SKILL_2") && hasEmptyComposer(pane)), 10_000);
   noEarlyYield();
@@ -11500,10 +11024,6 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   await waitForCondition(() => existsSync(started2), "shell_2 started");
   noEarlyYield();
 
-  // While shell_2 runs with SKILL_3 still waiting (.continuation -> older_waits),
-  // submit another $my-skill prompt (admitted as .ordinary). It must be visible
-  // immediately while shell_2 is still blocked on gate2, and stay visible on
-  // every capture and every frame through TURN_4_VISIBLE_DONE.
   await sendSkillPrompt("FOURTH_ORDINARY");
   await session.waitForPane((pane) => yieldedEarly !== null || hasEmptyComposer(pane), 5_000);
   noEarlyYield();
@@ -11512,7 +11032,6 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   const seenBeforeGate2 = visibleWhileBlocked.includes("FOURTH_ORDINARY");
   writeFileSync(gate2, "");
 
-  // A request that came before gate2 opened was flagged when it arrived.
   await session.waitForPane(
     (pane) => yieldedEarly !== null || (pane.includes("TURN_4_VISIBLE_DONE") && hasEmptyComposer(pane) && turnSettled(pane)),
     TIMEOUT,

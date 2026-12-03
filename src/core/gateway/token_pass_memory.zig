@@ -1,9 +1,3 @@
-//! The last answer AI Gateway gave about each team's Token Pass, saved in the
-//! profile as `token-pass.json`, so a session knows it from its first frame.
-//! A team is named by `token_pass.identity`, a hash that holds no secret.
-//! fx checks the answer again as each session starts and saves it when it
-//! changes. A missing or unreadable file, or one that is not a regular
-//! file, means fx knows nothing yet.
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -15,11 +9,8 @@ const Allocator = std.mem.Allocator;
 
 const file_name = "token-pass.json";
 const max_file_bytes: usize = 16 * 1024;
-/// The most teams the file remembers. A new team past this drops the one
-/// saved longest ago.
 const max_teams: usize = 16;
 
-/// The answer saved for `id`, or null when fx has none or cannot read it.
 pub fn load(alloc: Allocator, home: []const u8, id: []const u8) ?token_pass.Answer {
     const path = profile_paths.rootPath(alloc, home, &.{file_name}) catch return null;
     defer alloc.free(path);
@@ -28,8 +19,6 @@ pub fn load(alloc: Allocator, home: []const u8, id: []const u8) ?token_pass.Answ
     return answerIn(alloc, bytes, id);
 }
 
-/// Saves `answer` for `id`, keeping the other teams' answers. Writes nothing
-/// when the file already holds that answer.
 pub fn save(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer) !void {
     const path = try profile_paths.rootPath(alloc, home, &.{file_name});
     defer alloc.free(path);
@@ -47,8 +36,6 @@ pub fn save(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pa
 }
 
 fn readFile(alloc: Allocator, path: []const u8) ?[]u8 {
-    // A FIFO or device in its place must not stall startup, so only an
-    // existing regular file opens.
     var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow) catch |err| {
         if (err != error.FileNotFound) debug_trace.logf("token_pass", "saved answers unreadable err={s}", .{@errorName(err)});
         return null;
@@ -64,8 +51,6 @@ fn parseAnswer(text: []const u8) ?token_pass.Answer {
     return std.meta.stringToEnum(token_pass.Answer, text);
 }
 
-/// The answer `bytes` holds for `id`, or null when it holds none or is not
-/// a saved-answers file.
 fn answerIn(alloc: Allocator, bytes: []const u8, id: []const u8) ?token_pass.Answer {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch {
         debug_trace.logf("token_pass", "saved answers ignored reason=malformed", .{});
@@ -85,8 +70,6 @@ fn teamsOf(value: std.json.Value) ?std.json.ObjectMap {
     return teams.object;
 }
 
-/// The file text with `id` set to `answer`, after the answers `existing`
-/// holds for other teams, oldest first. Caller owns the result.
 fn encodeWith(alloc: Allocator, existing: ?[]const u8, id: []const u8, answer: token_pass.Answer) ![]u8 {
     var kept: std.ArrayList(struct { id: []const u8, answer: token_pass.Answer }) = .empty;
     defer kept.deinit(alloc);
@@ -150,7 +133,6 @@ test "token pass memory: an answer saved for a team loads back for that team onl
     try std.testing.expectEqual(token_pass.Answer.no_pass, load(alloc, home, second).?);
     try std.testing.expectEqual(token_pass.Answer.has_pass, load(alloc, home, first).?);
 
-    // A later answer replaces the team's earlier one.
     try save(alloc, home, first, .no_pass);
     try std.testing.expectEqual(token_pass.Answer.no_pass, load(alloc, home, first).?);
     try std.testing.expectEqual(token_pass.Answer.no_pass, load(alloc, home, second).?);
@@ -170,7 +152,6 @@ test "token pass memory: the file holds no secret and keeps the newest teams" {
         _ = token_pass.identity(buf, .api_key, key, null);
         try save(alloc, home, buf, .has_pass);
     }
-    // The two teams saved first make room for the newest.
     try std.testing.expect(load(alloc, home, &ids[0]) == null);
     try std.testing.expect(load(alloc, home, &ids[1]) == null);
     for (ids[2..]) |*id| try std.testing.expectEqual(token_pass.Answer.has_pass, load(alloc, home, id).?);
@@ -258,8 +239,6 @@ fn fuzzSavedAnswers(_: void, smith: *std.testing.Smith) anyerror!void {
     const answer: token_pass.Answer = if (smith.value(bool)) .has_pass else .no_pass;
     const text = try encodeWith(alloc, bytes, id, answer);
     defer alloc.free(text);
-    // What fx writes reads back with the new answer and stays within what
-    // it reads.
     try std.testing.expectEqual(answer, answerIn(alloc, text, id).?);
     try std.testing.expect(text.len <= max_file_bytes);
 }

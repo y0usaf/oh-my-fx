@@ -64,10 +64,6 @@ fn entryHiddenByActions(
     return entry_actions[index] == .hide;
 }
 
-/// Nominate the entries whose rendered start bytes bound the final flow
-/// prefix: the first entry carrying a live mutation pin, the first rendered
-/// entry of each live tool turn, and a trailing assistant entry. Omitted and
-/// hidden entries contribute no flow bytes and are skipped.
 fn collectFinalityNominations(
     self: anytype,
     alloc: Allocator,
@@ -186,9 +182,6 @@ fn collectFinalityNominations(
         const identity = entry_tool_identities.get(entry_id) orelse continue;
         const turn = turn_nominations.get(identity.turn_id).?;
         if (turn.selected_entry_id != entry_id) continue;
-        // A later assistant entry closes a concrete group once all of its
-        // tools are terminal. Any subsequent tool start after visible text
-        // receives a new presentation-group identity.
         if (assistant_tail_entry_id != null and
             turn.selected_group_id != null and
             turn.selected_group_terminal)
@@ -210,8 +203,6 @@ fn collectFinalityNominations(
     return nominations;
 }
 
-/// Coordinates for the one committed/attempted source, not another text history.
-/// Text remains owned by the recorded entries and the existing committed flow.
 pub const RetentionIdentity = struct {
     pub const TextExtent = struct { entry_id: u32, bytes: usize };
     lines: []const transcript_blocks.LineProvenance = &.{},
@@ -234,8 +225,6 @@ pub const RetentionIdentity = struct {
         return .{ .lines = lines, .text_extents = text_extents, .publication_entries = try alloc.dupe(u32, self.publication_entries), .publication_release_floor = self.publication_release_floor };
     }
 
-    /// Restricts the receipt to the source prefix materialized by a held frame.
-    /// Unpainted entries, including later bytes in the last entry, stay producer-owned.
     pub fn retainPrefix(identity: *RetentionIdentity, alloc: Allocator, entries: []const transcript_blocks.TranscriptEntry, prefix: []const u8, cols: u16) !u32 {
         const hard_lines = try buildHardLineStarts(alloc, prefix);
         defer hard_lines.deinit(alloc);
@@ -466,7 +455,6 @@ pub fn prepareTranscriptSource(
     };
 }
 
-/// Retention needs entry identity even when diagnostic observation is disabled.
 pub fn prepareRetentionSource(self: anytype, alloc: Allocator) !TranscriptPreparationSource {
     var source = try prepareTranscriptSourceInternal(self, alloc, null, null, null, null);
     errdefer source.deinit(alloc);
@@ -474,9 +462,6 @@ pub fn prepareRetentionSource(self: anytype, alloc: Allocator) !TranscriptPrepar
     return source;
 }
 
-/// Entry projections own their following separators and boundary blanks;
-/// other provenance ends publication ownership. Folded command output's optional
-/// entry ID identifies its summary, not a retained conversation projection.
 pub fn publication_owner(previous: ?u32, line: transcript_blocks.LineProvenance) ?u32 {
     return switch (line) {
         .entry => |entry| entry.entry_id,
@@ -550,8 +535,6 @@ fn publicationLineAt(source: *const TranscriptPreparationSource, byte: usize) us
     return line;
 }
 
-/// Keeps only projections already owned by the committed flow. The recorded
-/// store remains capped; successful frame receipts own their eventual release.
 pub fn preservePublicationEntries(
     alloc: Allocator,
     before: *const TranscriptPreparationSource,
@@ -776,9 +759,6 @@ test "rewrite publication projection preserves preview and finality across alloc
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkPublicationProjectionAllocation, .{});
 }
 
-/// Maps boundaries through the producer's retained version of the same source:
-/// the entries that survive, whole. Entry identity, not rendered text
-/// equality, determines which rows survive.
 pub const RetentionRebase = struct {
     before: *const TranscriptPreparationSource,
     retained: *const TranscriptPreparationSource,
@@ -809,8 +789,6 @@ pub const RetentionRebase = struct {
             const identity = self.before.line_provenance[probe];
             if (identity != .entry) continue;
             const range = self.retained_ranges.get(identity.entry) orelse {
-                // Skip the entire absent entry, not a retained-document scan for
-                // each of its old rendered rows.
                 while (probe + 1 < self.before.line_provenance.len and
                     std.meta.eql(self.before.line_provenance[probe + 1], identity)) : (probe += 1)
                 {}
@@ -994,9 +972,6 @@ pub fn renderCompactTranscriptBytes(
     );
 }
 
-/// Takes ownership of a bounded full-transcript visual window and prepares it
-/// for the ordinary transcript surface painter. Ctrl-O uses this only after
-/// the full document source has selected its current visual window.
 pub fn prepareFullTranscriptViewportSource(
     self: anytype,
     alloc: Allocator,
@@ -1049,8 +1024,6 @@ pub fn prepareFullTranscriptViewportSourceInterruptible(
     };
 }
 
-/// Takes ownership of one bounded width-rendered full-transcript window and
-/// builds its reusable line index once on the page worker.
 pub fn prepareIndexedFullTranscriptWindowSourceInterruptible(
     alloc: Allocator,
     bytes: []u8,
@@ -1102,9 +1075,6 @@ fn prepareTranscriptSourceInternal(
     var tracked_entry_start_line: ?usize = null;
     var replaceable_entry_start_byte: ?usize = null;
     var rendered_from_entries = false;
-    // The frozen prefix this preparation resumed from, and the one it
-    // captured. The capture replaces the slot only after the line index is
-    // built from the old slot's lines.
     var prefix_store: ?*frozen_prefix.FrozenPrefix = null;
     var prefix_lines: ?*const frozen_prefix.Lines = null;
     var captured: ?transcript_blocks.PreparationResume = null;
@@ -1172,8 +1142,6 @@ fn prepareTranscriptSourceInternal(
             summary_entry_ids[index] = block.summary_entry_id;
         }
 
-        // A focused or omitted entry changes the projection for this one
-        // preparation; it neither uses nor replaces the shared prefix.
         const plan: PrefixPlan = if (focused_entry_id == null and omitted_entry_id == null)
             planFrozenPrefix(self, .prepared, entry_actions, self.layout.cols)
         else
@@ -1218,10 +1186,6 @@ fn prepareTranscriptSourceInternal(
         errdefer tool_turn_floors.deinit(alloc);
         for (finality_nominations.items, 0..) |nomination, index| {
             const floor_byte = finality_entry_floor_bytes[index] orelse blk: {
-                // An empty assistant tail contributes no mutable rendered
-                // bytes, so the complete prepared flow is final. Other empty
-                // nominations remain conservative because their state may
-                // still mutate an earlier rendered entry.
                 const fallback = switch (nomination.kind) {
                     .assistant_tail => bytes.len,
                     .mutation_pin, .tool_turn => 0,
@@ -1338,8 +1302,6 @@ fn prepareTranscriptSourceInternal(
         omitted_entry_id,
         entry_actions,
     );
-    // A render from entries builds its line index here, extending the frozen
-    // prefix's lines, and the preview sums the same rows.
     var line_index: ?LineIndex = if (rendered_from_entries and bytes.len > 0)
         try buildLineIndex(alloc, bytes, self.layout.cols, prefix_lines, checkpoint)
     else
@@ -1432,8 +1394,6 @@ fn prepareTranscriptSourceInternal(
     return source;
 }
 
-/// How one preparation uses the frozen prefix: the state to resume from, if
-/// it is still valid, and where to capture a new one.
 pub const PrefixPlan = struct {
     store: ?*frozen_prefix.FrozenPrefix = null,
     resume_from: ?*const transcript_blocks.PreparationResume = null,
@@ -1470,9 +1430,6 @@ pub fn planFrozenPrefix(
     };
 }
 
-/// Whether every render that resumed from the frozen prefix is also rendered
-/// in full and compared: in every test build, where a mismatch fails the test,
-/// and never in a release.
 pub const prefix_oracle = builtin.is_test;
 
 fn checkPreparedAgainstFull(
@@ -1515,8 +1472,6 @@ fn checkPreparedAgainstFull(
     return error.TranscriptOracleMismatch;
 }
 
-/// The oracle for a line index extended from a frozen prefix's lines: builds
-/// it from scratch and compares.
 fn checkLineIndexAgainstFull(alloc: Allocator, bytes: []const u8, cols: u16, index: *const LineIndex) !void {
     var full = try buildLineIndex(alloc, bytes, cols, null, null);
     defer full.deinit(alloc);
@@ -1779,8 +1734,6 @@ fn sourceLineCount(alloc: Allocator, bytes: []const u8) !usize {
     return hard_lines.len();
 }
 
-/// A source's line index (`TranscriptPreparationSource.ensureLineIndex`),
-/// built during preparation.
 const LineIndex = struct {
     starts: []usize,
     ends_with_newline: bool,
@@ -1796,10 +1749,6 @@ const LineIndex = struct {
     }
 };
 
-/// Builds the line index of non-empty `bytes`, the same one
-/// `ensureLineIndexInterruptible` builds. When `cached` holds the lines of a
-/// frozen prefix that `bytes` starts with, only the lines after it are
-/// scanned and measured.
 fn buildLineIndex(
     alloc: Allocator,
     bytes: []const u8,
@@ -1858,8 +1807,6 @@ fn buildLineIndex(
     };
 }
 
-/// `line_rows`, when given, holds the visual rows of every hard line of
-/// `bytes` at the layout width, from the line index.
 fn transcriptFlowPreviewFromSourceInterruptible(
     self: anytype,
     alloc: Allocator,

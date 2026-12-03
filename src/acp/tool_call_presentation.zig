@@ -18,7 +18,6 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
 
-/// Maps an internal tool name to the public ACP-facing name.
 pub fn acpToolName(tool_name: []const u8) []const u8 {
     return if (tool_presentation.isProviderSearchAlias(tool_name)) "web_search" else tool_name;
 }
@@ -42,8 +41,6 @@ pub fn mapToolKind(tool_name: []const u8) acp_types.ToolCallKind {
 pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, call: ToolCall) ![]const u8 {
     if (registry.lookup(call.name)) |tool| {
         if (try tool_presentation.formatSubagentPlainAction(arena, call, .identity)) |title| return title;
-        // A read's input is an opaque handle, so its verb alone says nothing
-        // about what it reads.
         if (tool.executor_kind == .read_tool_result) {
             return tool_presentation.formatPlainAction(arena, .{ .tool_registry = registry, .call = call });
         }
@@ -60,9 +57,6 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
     return arena.print("{s}", .{call.name});
 }
 
-/// The call an editor is shown for `call`: for a toolbox run, the tool it
-/// runs with that tool's arguments, under the toolbox call's id; any other
-/// call as it is. Opening and searching show as toolbox, an internal tool.
 pub fn shownCall(arena: Allocator, call: ToolCall) Allocator.Error!ToolCall {
     const run = (try toolbox.carriedCall(arena, call.name, call.arguments_json)) orelse return call;
     var shown = call;
@@ -76,10 +70,6 @@ pub const ToolCallPresentation = struct {
     meta: acp_types.ToolCallMeta,
 };
 
-/// Title and host metadata for one tool call. `mcp_identity`, resolved from
-/// the session's MCP catalog for names outside the tool registry, gives MCP
-/// calls the server's display title or the tool's own name. Out of memory
-/// reaches the caller; other title failures show the generic "Tool call".
 pub fn describeToolCall(
     registry: tool_dispatch.Registry,
     arena: Allocator,
@@ -118,8 +108,6 @@ pub fn activeToolRegistry(state: *const server.ServerState) tool_dispatch.Regist
     return activeToolSet(state).registry;
 }
 
-/// The fields of a shell result (`formatSnapshotRaw` in
-/// src/tools/shell/shell.zig) that a finished call's update shows.
 const ShellResultView = struct {
     state: []const u8,
     output_delta: []const u8,
@@ -129,13 +117,6 @@ const ShellResultView = struct {
 
 const shell_output_cut_marker = "... output truncated ...";
 
-/// Content for a finished `shell` call's tool_call_update, live or replayed.
-/// The model receives a JSON result, but the client is shown what the command
-/// printed: the snapshot fallback notice on its own line when the result
-/// carries one, then the output under the same preview contract as other
-/// tools, marked when the preview or the shell cut it. Returns null unless
-/// `tool_name` is `shell` and `output` is a shell result, so the caller keeps
-/// the generic preview. Caller owns the returned text.
 pub fn shellUpdateContentText(
     alloc: Allocator,
     tool_name: []const u8,
@@ -154,8 +135,6 @@ pub fn shellUpdateContentText(
     defer parsed.deinit();
     const view = parsed.value;
     const preview = toolUpdateContentText(false, view.output_delta);
-    // The preview is a prefix of the output unless the output was replaced by
-    // the unsafe-bytes notice, which is never marked as cut.
     const cut = preview.ptr == view.output_delta.ptr and
         (view.output_truncated or preview.len < view.output_delta.len);
     const marker_break: []const u8 = if (cut and preview.len > 0 and preview[preview.len - 1] != '\n') "\n" else "";
@@ -168,9 +147,6 @@ pub fn shellUpdateContentText(
     });
 }
 
-/// Applies the live path's tool_call_update content contract: unsafe bytes are
-/// replaced with a notice, permission-denied and review-held failures keep
-/// their full text, and everything else is clipped to the 200-byte preview.
 pub fn toolUpdateContentText(is_failure: bool, output: []const u8) []const u8 {
     if (!text_utils.isModelSafeText(output)) {
         debug_trace.logf(
@@ -245,12 +221,10 @@ test "FXC-2322_U1: describeToolCall passes OutOfMemory up instead of the generic
     const file: ToolCall = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
     try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing.allocator(), file, null));
 
-    // An unregistered tool with no MCP identity takes the second title site.
     var failing_unregistered = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     const unregistered: ToolCall = .{ .id = "unregistered", .name = "mcp_fake_echo", .arguments_json = "{}" };
     try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing_unregistered.allocator(), unregistered, null));
 
-    // With an MCP identity, the title comes from the identity and nothing allocates.
     var failing_identified = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     var server_name = "fake".*;
     var tool_name = "echo".*;
@@ -301,7 +275,6 @@ test "shell update content shows the command output instead of the result JSON" 
         "shell",
         "{\"state\":\"completed\",\"output_delta\":\"hello\\n\",\"notice\":\"shell snapshot unavailable (x); startup files run for every command\"}",
     );
-    // Output that merely prints the notice key is output, not a notice.
     try expectShellUpdateContent(
         ",\"notice\":\"x\"",
         "shell",
@@ -316,7 +289,6 @@ test "shell update content keeps the preview bound and marks cut output" {
         "shell",
         "{\"state\":\"completed\",\"output_truncated\":false,\"output_delta\":\"" ++ long ++ "\"}",
     );
-    // The shell already cut the output before the model saw it.
     try expectShellUpdateContent(
         "tail\n" ++ shell_output_cut_marker,
         "shell",

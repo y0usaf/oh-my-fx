@@ -76,8 +76,6 @@ const GracefulExitSigintGuard = if (host_target.is_wasm) struct {
 pub const Config = struct {
     version: []const u8 = "",
     revision: []const u8 = "",
-    /// The build's number on main, or 0 when unknown
-    /// (`update_target.CurrentBuild.build`).
     build_number: u32 = 0,
     build_channel: update_target.Channel = .stable,
     auth_mode: credentials.AuthMode = .local,
@@ -167,9 +165,6 @@ fn runWithDeps(comptime App: type, alloc: Allocator, args: []const [:0]const u8,
     return runInteractiveWithDeps(App, false, &app, alloc, &launch, cfg.auth_mode, deps);
 }
 
-/// Arms the crash record for an interactive run before any of its setup runs, so
-/// a panic in that setup still saves a record. A CLI command arms nothing, and a
-/// panic in it saves no record.
 pub fn armCrashRecord(cfg: Config, args: []const [:0]const u8) void {
     if (!cli_surface.isInteractiveInvocation(cfg.command_catalog, args)) return;
     if (io_mod.homeDir()) |home| crash_panic.prepare(home);
@@ -216,15 +211,10 @@ fn benchEnabled() bool {
     return io_mod.getenv("FX_BENCH") != null;
 }
 
-/// `app` is uninitialized storage that must stay valid until the process
-/// exits: interactive shutdown stops background threads without joining them,
-/// so they can still reach the app after this returns.
 pub fn runInteractive(comptime App: type, app: *App, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode) !RunOutcome {
     return runInteractiveWithDeps(App, false, app, alloc, launch, auth_mode, .{});
 }
 
-/// Runs the interactive product without native CLI dispatch, process replacement,
-/// or a worker thread. Single-threaded hosts must arrange cooperative prompt work.
 pub fn runInteractiveCooperative(comptime App: type, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode) !RunOutcome {
     var app: App = undefined;
     return runInteractiveWithDeps(App, true, &app, alloc, launch, auth_mode, .{});
@@ -234,10 +224,7 @@ fn unavailableCliDispatch(_: ?*anyopaque, _: Allocator, _: []const [:0]const u8,
     return error.UnknownCliCommand;
 }
 
-/// The exit for an interactive launch whose app could not start.
 fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: Allocator, err: anyerror) anyerror!RunOutcome {
-    // This thread is the main loop's: the only one besides agents' workers
-    // that reads an agent (design section 10).
     agents.markLoopThread();
     if (isTerminalHangUp(err)) return .returned;
     switch (err) {
@@ -276,8 +263,6 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             return .{ .exit = 1 };
         },
         error.NoReadableSessions => {
-            // The unreadable sessions can belong to any workspace, so only
-            // the absence of a readable one is tied to this workspace.
             writeStderr(deps, "fx: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `fx doctor` for recovery guidance.\n");
             return .{ .exit = 1 };
         },
@@ -316,7 +301,6 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             return .{ .exit = 1 };
         },
         else => {
-            // A storage fault is named (D29).
             if (v2StorageFaultMessage(err)) |message| {
                 writeStderr(deps, message);
                 return .{ .exit = 1 };
@@ -329,12 +313,8 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
 
 fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *App, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode, deps: RunDeps) !RunOutcome {
     var resume_requested = launch.requested_resume != null;
-    // NO_COLOR keeps the session and removes its colors. Set before
-    // the session starts any other thread.
     if (terminal_env.noColor()) vt_emulator.colors_enabled = false;
     app.* = App.init(alloc, launch, auth_mode) catch |first_err| fresh: {
-        // An update relaunched a session that had no turn, which v2 never
-        // saved (D2): the new build opens a fresh session instead (D81).
         if (first_err == error.SessionNotFound and launch.upgrade_relaunch != null) {
             debug_trace.logf("session", "event=upgrade_relaunch_fresh_session reason=SessionNotFound", .{});
             if (launch.requested_resume) |*target| target.deinit(alloc);
@@ -344,8 +324,6 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         }
         return initFailure(deps, launch, alloc, first_err);
     };
-    // `App.init` built the app in a local and copied it here: whatever holds
-    // a pointer to the app needs this address instead.
     if (@hasDecl(App, "rebindAfterInit")) app.rebindAfterInit(&app.main_agent);
     var app_needs_deinit = true;
     defer if (app_needs_deinit) {
@@ -364,8 +342,6 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         if (@hasDecl(App, "startAutoUpgrade")) app.startAutoUpgrade();
         if (@hasDecl(App, "startFileIndex")) app.startFileIndex();
         startWorkerThread(App, app, deps) catch |err| {
-            // Saved before the terminal is released, as the run error path below
-            // does. What the save left to say is printed once the terminal is back.
             const report: CrashReportOutcome = if (comptime @hasDecl(App, "writeCrashReport")) saveCrashReport(App, app, err) else .skipped;
             defer report.deinit(app.alloc);
             app.releaseTerminal();
@@ -377,27 +353,18 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.startModelCacheWarmup();
         if (resume_requested and @hasDecl(App, "startPendingResume")) app.startPendingResume(&app.main_agent);
     }
-    // A cooperative host paints the resumed session's first frame during the
-    // resume (`commitStartupResumeReplayAnchor`), so the resend queued here
-    // waits for it, as the native branch's call does.
     if (comptime cooperative) {
         if (resume_requested and @hasDecl(App, "startPendingResume")) app.startPendingResume(&app.main_agent);
     }
 
     app.run() catch |err| {
-        // The terminal hung up: its input closed, or a frame write failed
-        // because it hung up (`error.TerminalHungUp` from the frame sink).
         const hung_up = isTerminalHangUp(err);
         if (err == error.TerminalHungUp) {
             debug_trace.logf("core", "interactive run ended: the terminal hung up during a frame write", .{});
         }
-        // Before the terminal is released, which puts back SIGHUP's default
-        // action: a closed window with a turn running ends fx here.
         if (comptime !cooperative and @hasDecl(App, "closeOnHangup")) {
             if (hung_up) app.closeOnHangup();
         }
-        // Saved before the terminal is released, while the renderer state the
-        // report reads is still the one that failed.
         const report: CrashReportOutcome = if (comptime !cooperative and @hasDecl(App, "writeCrashReport")) saveCrashReport(App, app, err) else .skipped;
         defer report.deinit(app.alloc);
         app.releaseTerminal();
@@ -425,14 +392,9 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.takeUpgradeRelaunchRequest()
     else
         null;
-    // A quit the user chose removes the terminal's resume record. An upgrade
-    // relaunch keeps it, since the process and its pid continue. A hang-up or a
-    // signal never reaches this line.
     if (comptime !cooperative and @hasDecl(App, "clearProgramResume")) {
         if (relaunch_request == null) app.clearProgramResume();
     }
-    // The same quit leaves no monitors to restart. An upgrade relaunch and a
-    // crash keep the record, so the resumed session can tell the agent.
     if (comptime !cooperative and @hasDecl(App, "clearMonitorRecord")) {
         if (relaunch_request == null) app.clearMonitorRecord();
     }
@@ -514,10 +476,6 @@ fn reportShutdownFailure(deps: RunDeps, err: anyerror) void {
     writeStderr(deps, text);
 }
 
-/// Marks every fd above stderr close-on-exec before the relaunch replaces
-/// the process: the standard library's `Io.Threaded` keeps a cached
-/// `/dev/null` fd without close-on-exec, so each relaunch kept one more.
-/// A relaunch passes on only argv and stdio.
 fn markFdsCloseOnExec() void {
     if (comptime builtin.target.os.tag != .linux) return;
     const linux = std.os.linux;
@@ -566,9 +524,6 @@ fn writeUpgradeRelaunchFailure(
     writeStderr(deps, message);
 }
 
-/// The environment the relaunch starts with: the current one plus the program
-/// resume token the App keeps. Null when there is no token, or when the copy or
-/// the put fails, so the relaunch then starts with the process environment alone.
 fn relaunchEnvironWithResumeToken(comptime App: type, alloc: Allocator) ?std.process.Environ.Map {
     if (comptime @hasDecl(App, "hasProgramResumeToken")) {
         if (!App.hasProgramResumeToken()) return null;
@@ -662,8 +617,6 @@ fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
     return std.mem.print(buffer, "Resume this session with:\nfx --resume {s}\n", .{session_id});
 }
 
-/// An error that ended the interactive session, in plain words
-/// (`types.plainErrorText`) unless fx has a message of its own for it.
 fn formatUnexpectedError(buffer: []u8, err: anyerror) ![]const u8 {
     const alloc = std.heap.c_allocator;
     if (config_runtime.configuredProviderMessage(alloc, err) catch null) |message| {
@@ -677,8 +630,6 @@ fn formatUnexpectedError(buffer: []u8, err: anyerror) ![]const u8 {
     return std.mem.print(buffer, "fx: {s}\n", .{message});
 }
 
-/// A v2 session that cannot be written at startup, in one sentence; null
-/// for any other error.
 fn v2StorageFaultMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.AccessDenied => profile_paths.displayText("fx: this session cannot be opened for writing: permission denied. Check the permissions under ~/.fx/sessions/v2, then resume again.\n"),
@@ -689,8 +640,6 @@ fn v2StorageFaultMessage(err: anyerror) ?[]const u8 {
     };
 }
 
-/// Why a terminal recording asked for with FX_DEBUG_RECORD could not start,
-/// by the failure `record_tape.startFailure` named.
 fn recordingStartMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.RecordingDiskFull => "fx: unable to start terminal recording: the disk is full. Free some space, or unset FX_DEBUG_RECORD.\n",
@@ -702,7 +651,6 @@ fn recordingStartMessage(err: anyerror) []const u8 {
     };
 }
 
-/// The raw error name goes only to the trace.
 fn reportUnexpectedInteractiveError(deps: RunDeps, err: anyerror) void {
     debug_trace.logf("core", "interactive error err={s}", .{@errorName(err)});
     var buffer: [1024]u8 = undefined;
@@ -710,38 +658,28 @@ fn reportUnexpectedInteractiveError(deps: RunDeps, err: anyerror) void {
     deps.write_stderr(deps.stderr_ctx, message) catch {};
 }
 
-/// The error a closed terminal leaves: nobody is left to read a crash report.
 fn isTerminalHangUp(err: anyerror) bool {
     return err == error.TerminalInputClosed or err == error.TerminalHungUp;
 }
 
-/// What saving the crash report left to say. `skipped` is a hang-up, when nobody
-/// is left to read a report, or an app that has no report to write.
 const CrashReportOutcome = union(enum) {
     skipped,
     saved: trace_report.SavedCrashReport,
     not_saved: anyerror,
 
-    /// Frees the saved path, which the caller owns.
     fn deinit(self: CrashReportOutcome, alloc: Allocator) void {
         if (self == .saved) alloc.free(self.saved.path);
     }
 };
 
-/// Saves the crash report for an unexpected error. A hang-up saves nothing. The
-/// app's save returns the saved report, null when it has nothing to save, or the
-/// error that stopped the save.
 fn saveCrashReport(comptime App: type, app: *App, err: anyerror) CrashReportOutcome {
     if (isTerminalHangUp(err)) return .skipped;
     const saved: ?trace_report.SavedCrashReport = app.writeCrashReport(err) catch |save_err| return .{ .not_saved = save_err };
     const report = saved orelse return .skipped;
-    // The full report is in place. A panic from here on, such as one during
-    // shutdown, must not replace it with the short panic record.
     crash_panic.noteReportSaved();
     return .{ .saved = report };
 }
 
-/// Says where the crash report is, or that it could not be saved.
 fn reportCrashReport(deps: RunDeps, outcome: CrashReportOutcome) void {
     switch (outcome) {
         .skipped => {},
@@ -753,16 +691,11 @@ fn reportCrashReport(deps: RunDeps, outcome: CrashReportOutcome) void {
     }
 }
 
-/// The line that says why a crash report was not saved: the next step when fx
-/// knows one, else the error's name. Error names are short, so the name always
-/// fits `buffer`; the fallback is the same line without the name.
 fn crashReportNotSavedText(buffer: []u8, err: anyerror) []const u8 {
     if (crashReportSaveFaultMessage(err)) |message| return message;
     return std.mem.print(buffer, "fx: crash report not saved ({s})\n", .{@errorName(err)}) catch "fx: crash report not saved\n";
 }
 
-/// The next step for a save error the person can fix, in one sentence, as
-/// `v2StorageFaultMessage` gives for a session; null for any other error.
 fn crashReportSaveFaultMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.AccessDenied => profile_paths.displayText("fx: crash report not saved: permission denied. Check the permissions under ~/.fx/diagnostics, then reproduce the error.\n"),
@@ -777,14 +710,10 @@ fn crashReportSaveFaultMessage(err: anyerror) ?[]const u8 {
     };
 }
 
-/// The note that follows the saved path when the disk did not confirm the save.
 fn syncNote(synced: bool) []const u8 {
     return if (synced) "" else " (not synced to disk)";
 }
 
-/// Says where the crash report was saved, and that the disk did not confirm it
-/// when it did not. A path too long for the buffer gives the folder instead, which
-/// is always short; the trace log records the length.
 fn reportCrashReportSaved(deps: RunDeps, saved: trace_report.SavedCrashReport) void {
     var buffer: [1024]u8 = undefined;
     const message = std.mem.print(&buffer, "fx: crash report saved to {s}{s}\n", .{ saved.path, syncNote(saved.synced) }) catch {
@@ -795,9 +724,6 @@ fn reportCrashReportSaved(deps: RunDeps, saved: trace_report.SavedCrashReport) v
             profile_paths.displayText("fx: crash report saved under ~/.fx/diagnostics (not synced to disk)\n"));
         return;
     };
-    // Ignored on purpose: the report is saved before this line runs, and this line
-    // only says where it is. If stderr is closed or broken, nothing else can tell the
-    // user, and the run returns its error next.
     deps.write_stderr(deps.stderr_ctx, message) catch {};
 }
 
@@ -805,13 +731,8 @@ fn writeStderr(deps: RunDeps, text: []const u8) void {
     deps.write_stderr(deps.stderr_ctx, text) catch {};
 }
 
-/// The status a shell reports for a process SIGPIPE ended: 128 + 13.
 const output_reader_gone_exit_code: u8 = 141;
 
-/// How a command that ended on `err` exits. One whose output reader went
-/// away, as `head` does, ends quietly with SIGPIPE's status, as the commands
-/// that finish before fx's I/O starts do when SIGPIPE ends them. A command whose
-/// terminal hung up ends quietly with SIGHUP's status (`tests/tla/cli_hangup/CliHangup.tla`).
 fn commandFailure(deps: RunDeps, err: anyerror) BeforeInteractiveResult {
     if (isTerminalHangUp(err)) {
         debug_trace.logf("core", "command ended after its terminal hung up err={s}", .{@errorName(err)});
@@ -825,8 +746,6 @@ fn commandFailure(deps: RunDeps, err: anyerror) BeforeInteractiveResult {
     return .{ .exit = 1 };
 }
 
-/// Reports an error that ended a command, such as `fx ask`, in plain words
-/// (`types.plainErrorText`). The raw name goes only to the trace.
 fn tryWriteErrorMessage(deps: RunDeps, err: anyerror) void {
     debug_trace.logf("core", "command error err={s}", .{@errorName(err)});
     const alloc = std.heap.c_allocator;
@@ -946,7 +865,6 @@ fn expectEvents(expected: []const []const u8) !void {
 
 const TestCapture = struct {
     run_result: cli_surface.RunResult,
-    /// The error the command run returns in place of `run_result`.
     cli_error: ?anyerror = null,
     cli_calls: usize = 0,
     seen_config: ?cli_surface.Config = null,
@@ -954,7 +872,6 @@ const TestCapture = struct {
     stdout: std.Io.Writer.Allocating,
     bench_value: ?[]const u8 = null,
     init_error: ?anyerror = null,
-    /// `init_error` fails only the first init.
     init_error_once: bool = false,
     worker_error: ?anyerror = null,
     run_error: ?anyerror = null,
@@ -964,9 +881,7 @@ const TestCapture = struct {
     stdout_calls: usize = 0,
     record_stderr_event: bool = false,
     record_stdout_event: bool = false,
-    /// The path `TestApp.writeCrashReport` returns; null means no report is saved.
     crash_report_path: ?[]const u8 = null,
-    /// The error `TestApp.writeCrashReport` returns instead of saving, when set.
     crash_report_error: ?anyerror = null,
     crash_report_synced: bool = true,
     resume_handoff_id: ?[]const u8 = null,
@@ -974,7 +889,6 @@ const TestCapture = struct {
     raise_sigint_during_deinit: bool = false,
     upgrade_relaunch_path: ?[]const u8 = null,
     upgrade_previous_revision: ?[]const u8 = null,
-    /// Whether `TestApp` reports a program resume token to the relaunch.
     resume_token_kept: bool = true,
     program_resume_clears: usize = 0,
     replace_error: std.process.ReplaceError = error.InvalidExe,
@@ -984,7 +898,6 @@ const TestCapture = struct {
     replace_arg_lens: [5]usize = .{ 0, 0, 0, 0, 0 },
     replace_has_environ: bool = false,
     replace_token_buf: [128]u8 = undefined,
-    /// Null when the replace options carried no OSC7577_TOKEN.
     replace_token_len: ?usize = null,
     fail_unexpected_format: bool = false,
 
@@ -1177,7 +1090,6 @@ const TestApp = struct {
         appendTestEvent("hangup-close");
     }
 
-    /// A copy of the capture's path, owned by the caller, when the test sets one.
     pub fn writeCrashReport(self: *TestApp, _: anyerror) anyerror!?trace_report.SavedCrashReport {
         const capture = active_capture.?;
         if (capture.crash_report_error) |save_error| {
@@ -1928,8 +1840,6 @@ test "app entry treats terminal input closure as abnormal cleanup without stderr
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stderr_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
-    // The hang-up close comes before the terminal is released, while
-    // SIGHUP still reaches the closer.
     try expectEvents(&.{
         "init:none",
         "rebind-after-init",
@@ -2021,7 +1931,6 @@ test "app entry opens a fresh session when an upgrade relaunch hands over a sess
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings("", capture.stderr.written());
-    // The second init has no resume, so no resumed-session warmup runs.
     try expectEvents(&.{ "init:pristine-123", "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
 }
 
@@ -2042,7 +1951,6 @@ test "app entry maps missing saved sessions to exit one" {
     const Case = struct { err: anyerror, stderr: []const u8 };
     for ([_]Case{
         .{ .err = error.NoSavedSessions, .stderr = "fx: no saved sessions for this workspace.\n" },
-        // Only an update's own relaunch opens a fresh session instead (D81).
         .{ .err = error.SessionNotFound, .stderr = "fx: saved session not found.\n" },
         .{
             .err = error.NoReadableSessions,

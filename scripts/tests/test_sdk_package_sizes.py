@@ -1,14 +1,3 @@
-"""Checks how CI runs the libfx package size check.
-
-The SDK package guards job in ci.yml reads the base commit's sizes from an
-artifact (actions: read) and the pull request's labels (pull-requests: read),
-passes the event and the pull request number to the check, and uploads its
-own sizes only on a push to main. Dev Release calls ci.yml, and a called job
-cannot ask for more than its caller gives, so its gate grants the same.
-
-scripts/sdk-package-size-base.sh finds the base's sizes; it runs here against
-a local git remote and a fake gh.
-"""
 
 from __future__ import annotations
 
@@ -40,7 +29,6 @@ SIZES_FILE = "$RUNNER_TEMP/package-sizes.json"
 
 
 def permissions_block(job: str) -> str:
-    """The lines under the job's `permissions:` key, or an empty string."""
     found = re.search(r"(?m)^    permissions:[ \t]*(?:#.*)?\n((?:      .*\n|[ \t]*#.*\n)*)", job)
     return "" if found is None else found.group(1)
 
@@ -141,11 +129,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotEqual([], problems(self.ci, broken))
 
 
-# A fake gh for `gh api <path> [--jq <filter>]`. Artifact lists come from
-# $FAKE_GH_ARTIFACTS, a map from artifact name to a list of artifacts with
-# "id", "expired", and "workflow_run", filtered through the real jq. A zip download writes
-# $FAKE_GH_DIR/<id>.zip. Each path goes to $FAKE_GH_DIR/calls. $FAKE_GH_FAIL
-# makes every call fail.
 FAKE_GH = r'''#!/usr/bin/env python3
 import json, os, pathlib, re, subprocess, sys
 folder = pathlib.Path(os.environ["FAKE_GH_DIR"])
@@ -196,8 +179,6 @@ class BaseScriptTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         root = pathlib.Path(self.temp.name)
         origin = self.origin
-        # Like actions/checkout with fetch-depth 2 on a pull request: a merge
-        # commit whose first parent is the base.
         self.checkout = root / "checkout"
         subprocess.run(["git", "clone", "-q", "--depth=1", f"file://{origin}", str(self.checkout)], check=True)
         git(self.checkout, "config", "user.email", "ci@example.com")
@@ -238,8 +219,6 @@ class BaseScriptTests(unittest.TestCase):
         (self.gh_dir / f"{artifact_id}.zip").write_bytes(data.getvalue())
 
     def entry(self, artifact_id: int, commit: str, expired: bool = False, branch: str = "main", head_repository_id: int = 1) -> dict:
-        """An artifact as the API lists it, uploaded by a run on `branch` at
-        `commit` from repository `head_repository_id`; this repository is 1."""
         return {
             "id": artifact_id,
             "expired": expired,
@@ -279,7 +258,6 @@ class BaseScriptTests(unittest.TestCase):
         self.assertEqual(4, len([call for call in self.calls() if "artifacts?name=" in call]))
 
     def test_none_in_the_last_30_commits(self) -> None:
-        # The 31st commit has sizes, but the walk stops at 30.
         self.artifact(5, {"libfx": {"packed": 1}})
         result = self.run_script({f"sdk-package-sizes-{self.main_commits[-31]}": [self.entry(5, self.main_commits[-31])]})
         self.assertEqual(0, result.returncode, result.stderr)
@@ -294,8 +272,6 @@ class BaseScriptTests(unittest.TestCase):
 
 
     def test_only_a_main_run_of_this_repository_gives_the_base(self) -> None:
-        # The repository is public: a fork's pull request runs its own ci.yml
-        # and can upload an artifact with this name and any sizes.
         self.artifact(11, {"libfx": {"packed": 1}})
         self.artifact(12, {"libfx": {"packed": 100}})
         name = f"sdk-package-sizes-{self.base}"

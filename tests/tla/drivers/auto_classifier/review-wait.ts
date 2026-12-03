@@ -1,18 +1,3 @@
-// Runs the built fx along tests/tla/auto_classifier/ReviewWait.tla: fx ask
-// turns in auto mode whose safety reviewer fails, refuses, or clears, with a
-// main model that tries a held action again. Each run's permission trace
-// log becomes a sequence of model events, and TLC checks it with
-// ReviewWaitTrace.tla. fx ask has no person to ask, so every run checks the
-// hold, the retries, and the second review of the same action; the person's
-// prompt is covered by tests/e2e/auto-mode-reliability.test.ts and
-// tests/e2e/acp.test.ts.
-//
-// Usage:
-//   bun tests/tla/drivers/auto_classifier/review-wait.ts [--self-check] [--fuzz N --seed S]
-//
-// --self-check also checks every run against the "today" design, fx before
-// this model, which must reject at least one run. --fuzz adds N seeded runs
-// with random reviewer answers.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary, targetHelpers, testEnvironment } from "../lib/context";
@@ -21,28 +6,20 @@ import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 const tlaDir = join(TLA_ROOT, "auto_classifier");
 const selfCheck = process.argv.includes("--self-check");
 
-/// What the fake reviewer answers to one send.
 type Answer = "502" | "401" | "clear";
 
 type Case = {
   id: string;
-  /// The reviewer's answers, one per send, in order.
   answers: Answer[];
-  /// How many times the main model tries a held action again.
   retries: number;
 };
 
 type Run = { id: string; events: string[]; ran: number; harness: string | null };
 
 const CASES: Case[] = [
-  // A temporary failure is sent again; past the budget the action holds,
-  // and the same action's second review clears it.
   { id: "retry-then-review-again", answers: ["502", "502", "clear"], retries: 1 },
-  // A sign-in failure is not sent again, and the agent moves on.
   { id: "sign-in-holds", answers: ["401"], retries: 0 },
-  // A temporary failure, then a clear on the second send.
   { id: "retry-clears", answers: ["502", "clear"], retries: 0 },
-  // A refused review holds, and trying again gets a new review.
   { id: "refused-then-review-again", answers: ["401", "clear"], retries: 1 },
 ];
 
@@ -52,7 +29,6 @@ function flag(name: string): number | undefined {
   return Number(process.argv[index + 1]);
 }
 
-/// Seeded cases: a few reviewer answers and up to two tries again.
 function fuzzCases(count: number, seed: number): Case[] {
   let state = seed >>> 0 || 1;
   const next = () => {
@@ -77,7 +53,6 @@ function reviewerResponse(answer: Answer, helpers: any) {
   });
 }
 
-/// The text of the tool result for `callId` in a main-model request.
 function toolResult(body: string, callId: string): string {
   const request = JSON.parse(body) as { prompt?: Array<{ content?: Array<Record<string, any>> }> };
   for (const message of request.prompt ?? []) {
@@ -88,7 +63,6 @@ function toolResult(body: string, callId: string): string {
   return "";
 }
 
-/// The model events in a permission trace log, in order.
 export function eventsOf(log: string): string[] {
   const events: string[] = [];
   for (const line of log.split("\n")) {
@@ -145,8 +119,6 @@ async function runCase(helpers: any, scratch: string, c: Case): Promise<Run> {
         FX_PERMISSION_MODE: "auto",
         FX_TRACE_LOG: tracePath,
         FX_TRACE_SCOPES: "permission",
-        // A 502 waits about a second; the next two-second wait would pass
-        // this budget, so one review sends at most twice.
         FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
       }),
       stdin: "ignore",
@@ -163,7 +135,6 @@ async function runCase(helpers: any, scratch: string, c: Case): Promise<Run> {
     if (exit !== 0) return { id: c.id, events: [], ran: 0, harness: `${c.id}: fx exited ${exit}: ${`${stdout}\n${stderr}`.slice(-600)}` };
     const events = existsSync(tracePath) ? eventsOf(readFileSync(tracePath, "utf8")) : [];
     const ran = existsSync(marker) ? readFileSync(marker, "utf8").split("\n").filter(Boolean).length : 0;
-    // The command ran exactly when a review cleared it.
     const clears = events.filter((event) => event === "clear").length;
     if (ran !== clears) return { id: c.id, events, ran, harness: `${c.id}: ran ${ran} times after ${clears} clears` };
     return { id: c.id, events, ran, harness: null };
@@ -189,8 +160,6 @@ type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 async function check(run: Run, design: string, parent: string): Promise<Verdict> {
   const dir = mkdtempSync(join(parent, `trace-${run.id}-${design}-`));
   writeFileSync(join(dir, "ReviewWaitObserved.tla"), observedModule(run));
-  // One wait unit fits the budget and a second wait does not, as with the
-  // 1.5-second test budget and the 1- then 2-second waits.
   writeFileSync(join(dir, "trace.cfg"), [
     "SPECIFICATION TraceSpec",
     "CONSTANTS",

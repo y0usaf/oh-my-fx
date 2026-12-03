@@ -1,101 +1,53 @@
-//! When to ping a Claude prompt cache entry so it stays alive while fx waits
-//! for the user or for a long tool run. Anthropic keeps an entry for five
-//! minutes after the start of the newest request that read or wrote it; a
-//! ping resends the last real request with a one-token reply just before
-//! then, so the next real request reads the conversation instead of writing
-//! it again at the cache-write price.
-//!
-//! The planner performs no I/O, reads no clock, and never allocates:
-//! `cache_warmer.zig` runs its timer and its pings. It imports only the
-//! standard library, so `tests/tla/drivers/cache_warming/lab.zig` can build
-//! it alone. `tests/tla/cache_warming/CacheWarming.tla` models it.
-
 const std = @import("std");
 
 pub const Timing = struct {
-    /// How long the provider keeps an entry after the start of the newest
-    /// request that read or wrote it.
     ttl_ms: i64,
-    /// No ping starts later than this after the real request that armed
-    /// the planner.
     cap_ms: i64,
 
-    /// Anthropic's default cache lifetime, and the cap the session's owner
-    /// chose: past 30 minutes, a pause rarely ends before the pings cost
-    /// more than the cache write they save.
     pub const claude: Timing = .{ .ttl_ms = 5 * std.time.ms_per_min, .cap_ms = 30 * std.time.ms_per_min };
 
-    /// A ping goes out a tenth of the lifetime before the entry expires.
     pub fn interval(self: Timing) i64 {
         return self.ttl_ms - @divTrunc(self.ttl_ms, 10);
     }
 
-    /// A wake later than this past its planned time, as after the machine
-    /// sleeps, leaves too little of the entry's life to trust: the ping
-    /// could arrive after expiry and pay for a full write.
     pub fn late(self: Timing) i64 {
         return @divTrunc(self.ttl_ms - self.interval(), 2);
     }
 };
 
-/// Why warming stopped.
 pub const Stop = enum {
-    /// A real request went out, the session changed, or fx is closing.
     disarmed,
-    /// The next ping would start past `Timing.cap_ms`.
     cap,
-    /// The timer fired too late to trust the entry.
     late,
-    /// A ping failed.
     failed,
-    /// A ping wrote the entry instead of reading it: the provider evicted
-    /// it, or the ping no longer matches the request.
     missed,
 };
 
-/// How a ping's answer touched the entry.
 pub const Outcome = enum { read, missed, failed };
 
 pub const State = struct {
     armed: bool = false,
-    /// Bumped by every arm and disarm, so an answer to a ping sent for an
-    /// earlier request is recognized as stale.
     generation: u64 = 0,
     request_started_ms: i64 = 0,
-    /// Start of the newest request known to have touched the entry: the
-    /// armed request, or the last ping that read it.
     last_touch_ms: i64 = 0,
-    /// Pings since the planner was armed.
     pings: u32 = 0,
-    /// Generation and start of the ping on the wire.
     in_flight: ?u64 = null,
     in_flight_started_ms: i64 = 0,
-    /// Why warming last stopped.
     stopped: ?Stop = null,
 };
 
 pub const Event = union(enum) {
-    /// A real request completed. It started at `started_ms`; the provider
-    /// keeps the entry for the lifetime from then.
     armed: struct { now_ms: i64, started_ms: i64 },
-    /// The armed request no longer matches the next one.
     disarmed: struct { now_ms: i64 },
-    /// The timer fired.
     woke: struct { now_ms: i64 },
-    /// A ping answered.
     answered: struct { now_ms: i64, generation: u64, outcome: Outcome },
 };
 
 pub const Plan = union(enum) {
-    /// Nothing is armed.
     idle,
-    /// Wake at this time.
     wait_until: i64,
-    /// A ping is on the wire; wait for its answer.
     wait_for_answer,
-    /// Send a ping now for this generation.
     ping: u64,
-    /// Warming stopped; the planner is idle until the next arm.
     stopped: Stop,
 };
 
@@ -108,8 +60,6 @@ pub fn step(state: *State, timing: Timing, event: Event) Plan {
             state.last_touch_ms = armed.started_ms;
             state.pings = 0;
             state.stopped = null;
-            // A reply that streamed for most of the lifetime leaves the
-            // entry too close to expiry to ping.
             if (armed.now_ms > due(state, timing) + timing.late()) return stop(state, .late);
             return afterTouch(state, timing);
         },
@@ -131,8 +81,6 @@ pub fn step(state: *State, timing: Timing, event: Event) Plan {
         .answered => |answered| {
             if (state.in_flight != answered.generation) return next(state, timing);
             state.in_flight = null;
-            // The session moved on while this ping was out: its answer says
-            // nothing about the entry the planner holds now.
             if (!state.armed or answered.generation != state.generation) return next(state, timing);
             return switch (answered.outcome) {
                 .read => read: {
@@ -146,29 +94,17 @@ pub fn step(state: *State, timing: Timing, event: Event) Plan {
     }
 }
 
-/// Why a ping the gateway refused is not sent again.
 pub const ResendSkip = enum {
-    /// The session moved on while the ping was out: it was disarmed or
-    /// armed with another request.
     stale,
-    /// The refusal came past the late cutoff. A refused ping did not touch
-    /// the entry, so a resend could reach an expired one and pay for a full
-    /// write.
     late,
 };
 
-/// Why the ping of `generation`, which the gateway refused with 401, may not
-/// go out again at `now_ms`, or null when it may
-/// (`tests/tla/cache_warming/CacheWarming.tla` NoStaleResend, NoWritingPing).
 pub fn resendSkip(state: *const State, timing: Timing, generation: u64, now_ms: i64) ?ResendSkip {
     if (!state.armed or state.in_flight != generation or state.generation != generation) return .stale;
     if (now_ms > due(state, timing) + timing.late()) return .late;
     return null;
 }
 
-/// Lets the refused ping of `generation` go out again at `now_ms`, unless
-/// `resendSkip` says why not. The resend is the ping that touches the entry,
-/// so its start replaces the refused one's.
 pub fn resend(state: *State, timing: Timing, generation: u64, now_ms: i64) ?ResendSkip {
     if (resendSkip(state, timing, generation, now_ms)) |skip| return skip;
     state.in_flight_started_ms = now_ms;
@@ -179,8 +115,6 @@ fn due(state: *const State, timing: Timing) i64 {
     return state.last_touch_ms + timing.interval();
 }
 
-/// After the entry was touched, plan the next ping, unless it would start
-/// past the cap (`tests/tla/cache_warming/CacheWarming.tla` PastCap).
 fn afterTouch(state: *State, timing: Timing) Plan {
     if (due(state, timing) > state.request_started_ms + timing.cap_ms) return stop(state, .cap);
     return next(state, timing);
@@ -198,27 +132,17 @@ fn stop(state: *State, reason: Stop) Plan {
     return .{ .stopped = reason };
 }
 
-/// What the agent loop knows about a request it might keep warm.
 pub const Candidate = struct {
-    /// The request went through AI Gateway with fx's own credential.
     gateway_with_direct_credential: bool,
     model: []const u8,
-    /// The request was a root turn's, not a subagent's.
     root_turn: bool,
     prompt_caching: bool,
-    /// The request carried a reasoning effort.
     reasoning: bool,
-    /// The model's catalog entry lists effort levels.
     model_has_efforts: bool,
 };
 
 pub const Skip = enum { not_claude, not_gateway, subagent, no_prompt_caching, budget_thinking };
 
-/// Why a request is not kept warm, or null when it is. Claude models with
-/// only budget-based thinking derive the thinking budget apart from the
-/// reply limit, so a one-token ping could still think for thousands of
-/// tokens; models that list effort levels think adaptively and stop at the
-/// limit.
 pub fn skipReason(candidate: Candidate) ?Skip {
     if (!std.mem.startsWith(u8, candidate.model, "anthropic/")) return .not_claude;
     if (!candidate.gateway_with_direct_credential) return .not_gateway;
@@ -254,7 +178,6 @@ test "an armed request is pinged six times, then warming stops at the 30-minute 
         try testing.expectEqual(Plan{ .wait_until = now + claude.interval() }, after);
     }
     try testing.expectEqual(@as(u32, 6), pinged);
-    // The last ping went out at 27 minutes; the next would start past 30.
     try testing.expectEqual(@as(i64, 27 * min), now);
     try testing.expect(!state.armed);
 }
@@ -285,10 +208,7 @@ test "a disarm ends warming and makes the ping on the wire stale" {
     _ = step(&state, claude, .{ .armed = .{ .now_ms = 1_000, .started_ms = 0 } });
     const generation = step(&state, claude, .{ .woke = .{ .now_ms = 270_000 } }).ping;
     try testing.expectEqual(Plan{ .stopped = .disarmed }, step(&state, claude, .{ .disarmed = .{ .now_ms = 270_100 } }));
-    // A real request armed the planner again before the old ping answered.
     try testing.expectEqual(Plan.wait_for_answer, step(&state, claude, .{ .armed = .{ .now_ms = 272_000, .started_ms = 270_100 } }));
-    // The old ping's failure does not stop the new arm
-    // (`tests/tla/cache_warming/CacheWarming.tla` NoStaleStop).
     try testing.expectEqual(Plan{ .wait_until = 270_100 + 270_000 }, step(&state, claude, .{ .answered = .{ .now_ms = 272_500, .generation = generation, .outcome = .failed } }));
     try testing.expect(state.armed);
     try testing.expectEqual(@as(?u64, null), state.in_flight);
@@ -316,7 +236,6 @@ test "a refused ping goes out again until the late cutoff, and the resend's star
     var state: State = .{};
     _ = step(&state, claude, .{ .armed = .{ .now_ms = 1_000, .started_ms = 0 } });
     const generation = step(&state, claude, .{ .woke = .{ .now_ms = 270_000 } }).ping;
-    // The cutoff is 285 seconds after the touch, as for a late wake.
     try testing.expectEqual(@as(?ResendSkip, .late), resendSkip(&state, claude, generation, 285_001));
     try testing.expectEqual(@as(?ResendSkip, null), resend(&state, claude, generation, 285_000));
     try testing.expectEqual(@as(i64, 285_000), state.in_flight_started_ms);
@@ -340,11 +259,9 @@ test "a refused ping is not sent again after a disarm or a newer arm" {
     const old = step(&disarmed, claude, .{ .woke = .{ .now_ms = 270_000 } }).ping;
     _ = step(&disarmed, claude, .{ .disarmed = .{ .now_ms = 270_100 } });
     try testing.expectEqual(@as(?ResendSkip, .stale), resend(&disarmed, claude, old, 270_200));
-    // A newer request armed the planner while the old ping was out.
     _ = step(&disarmed, claude, .{ .armed = .{ .now_ms = 272_000, .started_ms = 270_100 } });
     try testing.expectEqual(@as(?ResendSkip, .stale), resend(&disarmed, claude, old, 272_100));
     try testing.expectEqual(@as(i64, 270_000), disarmed.in_flight_started_ms);
-    // No ping is on the wire at all.
     var idle: State = .{};
     _ = step(&idle, claude, .{ .armed = .{ .now_ms = 1_000, .started_ms = 0 } });
     try testing.expectEqual(@as(?ResendSkip, .stale), resend(&idle, claude, idle.generation, 2_000));
@@ -378,7 +295,6 @@ test "only Claude requests through AI Gateway with fx's credential are kept warm
     other = base;
     other.prompt_caching = false;
     try testing.expectEqual(@as(?Skip, .no_prompt_caching), skipReason(other));
-    // Budget-only thinking (Claude Sonnet 4.5) leaks thinking past a one-token reply.
     other = base;
     other.model_has_efforts = false;
     try testing.expectEqual(@as(?Skip, .budget_thinking), skipReason(other));

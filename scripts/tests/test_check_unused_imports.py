@@ -1,4 +1,3 @@
-"""Tests for scripts/check_unused_imports.py on small Zig sources."""
 
 from __future__ import annotations
 
@@ -20,9 +19,6 @@ def unused(source: str) -> list[str]:
 
 class CheckUnusedImportsTests(unittest.TestCase):
     def test_only_the_white_space_zig_reads_separates_tokens(self) -> None:
-        # The white space the import reader reads, and no other: Zig rejects
-        # a form feed, a vertical tab, or a no-break space between tokens, so
-        # each is a token of its own and never joins the names around it.
         for gap in ("\f", "\v", "\u00a0"):
             with self.subTest(gap=repr(gap)):
                 kinds = [token.kind for token in check_unused_imports.tokens(f"a{gap}b")]
@@ -145,7 +141,6 @@ class CheckUnusedImportsTests(unittest.TestCase):
             self.assertEqual(unused(source), ["step"], head)
 
     def test_every_label_form_after_an_expression_start_is_no_use(self) -> None:
-        # After `return`, only the label rule can tell the name is not a use.
         for labeled in (
             "step: { break :step 1; }",
             "step: while (true) { break :step 1; }",
@@ -182,17 +177,13 @@ class CheckUnusedImportsTests(unittest.TestCase):
         self.assertEqual(unused(source), ["name"])
 
     def test_a_tag_that_shares_the_name_counts_as_a_use(self) -> None:
-        # Never a false positive: a tag of the same name hides an unused import.
         self.assertEqual(unused('const limits = @import("limits.zig");\nconst E = enum { limits, other };\n'), [])
 
     def test_reading_is_linear_on_unclosed_quotes(self) -> None:
-        # One line of 20,000 unclosed quote pairs. A closed-only string or char
-        # pattern retries from every quote, which is quadratic: seconds here.
         cases = {
             "double": '"\\' * 20_000,
             "single then double": "'\"\\" * 20_000,
             "quoted names": '@"\\' * 20_000,
-            # A closed-only char pattern backtracks over each way to pair these.
             "backslashes in a char": "'" + "\\" * 40,
             "backslashes in a string": '"' + "\\" * 40,
         }
@@ -204,8 +195,6 @@ class CheckUnusedImportsTests(unittest.TestCase):
                 self.assertLess(elapsed, 1.0, f"{label} took {elapsed:.2f} s")
 
     def test_checking_is_linear_in_the_number_of_imports(self) -> None:
-        # Each import used once, and one unused. A scan of every token for each
-        # import is quadratic: many seconds at this size.
         lines = [f'const m{i} = @import("m{i}.zig");' for i in range(20_000)]
         lines += [f"const u{i} = m{i}.x;" for i in range(1, 20_000)]
         start = time.perf_counter()
@@ -218,14 +207,11 @@ class CheckUnusedImportsTests(unittest.TestCase):
         source = 'const a = @import("a.zig");\nconst s = "x\\\nconst b = a.f;\n'
         self.assertEqual(unused(source), [])
         self.assertEqual(unused('const a = @import("a.zig");\nconst s = "a.f\nconst t = 1;\n'), ["a"])
-        # A char literal ends at its line too.
         self.assertEqual(unused('const a = @import("a.zig");\nconst c = \'x\nconst t = a.f;\n'), [])
         self.assertEqual(unused('const a = @import("a.zig");\nconst c = \'a.f\nconst t = 1;\n'), ["a"])
-        # An unclosed quoted name names nothing, so it hides no unused import.
         self.assertEqual(unused('const ab = @import("x.zig");\nconst s = @"abc\n'), ["ab"])
 
     def test_an_unclosed_quoted_name_or_import_path_names_nothing(self) -> None:
-        # An escaped quote at the line's end does not close the name or path.
         for text in ('@"abc\\"', '@"\\"', '@"\\\\\\"'):
             with self.subTest(text):
                 self.assertEqual([], [(t.kind, t.text) for t in check_unused_imports.tokens(text + "\n")])
@@ -234,12 +220,10 @@ class CheckUnusedImportsTests(unittest.TestCase):
         self.assertEqual(unused('const a = @import("x.zig\\"\n);\n'), [])
 
     def test_a_quoted_name_is_read_with_its_escapes_decoded(self) -> None:
-        # Zig compares names after decoding, so these all name one import.
         self.assertEqual(unused('const @"a b" = @import("std");\nconst t = @"a\\x20b".mem;\n'), [])
         self.assertEqual(unused('const ab = @import("x.zig");\nconst t = @"a\\x62".f;\n'), [])
         self.assertEqual(unused('const @"a\\u{62}" = @import("x.zig");\nconst t = ab.f;\n'), [])
         self.assertEqual(unused('const @"a\\x20b" = @import("x.zig");\n'), ["a b"])
-        # Simple escapes decode as Zig reads them.
         self.assertEqual(unused('const @"a\\"b" = @import("x.zig");\nconst t = @"a\\x22b".f;\n'), [])
         self.assertEqual(unused('const @"a\\\\b" = @import("x.zig");\nconst t = @"a\\x5cb".f;\n'), [])
         self.assertEqual(unused('const @"a\\nb" = @import("x.zig");\nconst t = @"a\\x0ab".f;\n'), [])
@@ -254,8 +238,6 @@ class CheckUnusedImportsTests(unittest.TestCase):
                 self.assertEqual(unused(source), [])
 
     def test_a_quoted_name_is_never_a_keyword_or_punctuation(self) -> None:
-        # @"break", @"while" and @"." are names, however they are spelled, so
-        # they do not make the name next to them a label or a member.
         cases = {
             "field named break": ('const S = struct {\n    {q}: N.mem.Allocator,\n};\n', ('@"break"', '@"\\x62reak"')),
             "sentinel named while": ('const {q0} = 0;\nconst T = [N:{q}]u8;\n', ('@"while"', '@"\\x77hile"')),
@@ -316,8 +298,6 @@ class MainTests(unittest.TestCase):
         self.assertIn("src/a.zig:1: io", err)
 
     def test_printed_names_and_paths_cannot_drive_the_terminal(self) -> None:
-        # A quoted name is printed decoded, so its control bytes and the bytes
-        # that are not UTF-8 are written as \xNN, as are those in a path.
         source = (
             b'const @"\\x1b[31mhi\\x1b[0m" = @import("std");\n'
             b'const @"\\x1b]52;c;aGk=\\x07" = @import("std");\n'
@@ -342,7 +322,6 @@ class MainTests(unittest.TestCase):
             self.assertIn(shown, err)
 
     def test_a_path_that_is_not_utf8_is_checked_and_printed_safely(self) -> None:
-        # Git lists the path's bytes; the bytes that are not UTF-8 print as \\xNN.
         path = "src/b\udc9b\udcff.zig"
         with tempfile.TemporaryDirectory() as tmp:
             try:

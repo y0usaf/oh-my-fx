@@ -1,8 +1,3 @@
-//! Asks the terminal for the clipboard image when fx cannot read the
-//! clipboard itself, such as over SSH, and attaches the image once the reply
-//! is complete. `src/ui/terminal/clipboard_protocol.zig` owns the protocol;
-//! the App's terminal input runtime owns the reader.
-
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
@@ -29,7 +24,6 @@ fn inputLimitsForApp(comptime App: type) paste_framing.InputLimits {
 
 pub fn Runtime(comptime App: type) type {
     return struct {
-        /// Writes the request, unless one is still outstanding.
         pub fn request(app: *App) !void {
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
             reader.begin(io_mod.milliTimestamp(), image_attachments.max_image_bytes) catch {
@@ -54,17 +48,12 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("clipboard", "clipboard image requested from terminal", .{});
         }
 
-        /// Applies the reader's deadlines and handles finished requests and
-        /// paste-event listings. Runs after the theme monitor's `poll` and
-        /// before more input.
         pub fn collectFacts(app: *App) !void {
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
             const now_ms = io_mod.milliTimestamp();
             if (app.terminal_input_runtime.terminal_theme_monitor.takeDroppedClipboardStart()) {
                 reader.dropReplyStart(app.alloc, now_ms);
             }
-            // A reply whose rest waits unread was only read late, so a due
-            // deadline waits while terminal bytes wait.
             if (!(reader.due(now_ms) and terminalInputWaiting(app))) reader.poll(app.alloc, now_ms);
             try handleImageOutcome(app);
             try handleTextOutcome(app);
@@ -88,8 +77,6 @@ pub fn Runtime(comptime App: type) type {
                 try disablePasteEventsAfterDenial(app);
                 return;
             }
-            // A menu or the model picker may have taken the composer while the
-            // terminal answered; an image placeholder would land in its query.
             if (outcome == .image and input_paste_runtime.PasteEditRuntime(App).composerBorrowedAsQuery(app)) {
                 debug_trace.logf(
                     "clipboard",
@@ -237,8 +224,6 @@ pub fn Runtime(comptime App: type) type {
             const input_rt = app_input_runtime.Runtime(App);
             const paste_rt = input_paste_runtime.PasteEditRuntime(App);
             const agent = agents.screenAgentOf(app);
-            // As with a bracketed paste, a sign-in that takes a code opens its
-            // code entry for the paste, unless a prompt hides it.
             if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "signInEntryActive")) {
                 if (!input_rt.modalPromptShows(app, agent)) app_auth_runtime.Runtime(App).openCodeEntryForPaste(app);
             }
@@ -248,9 +233,6 @@ pub fn Runtime(comptime App: type) type {
                 try dropPasteEvent(app, @tagName(capture.owner));
                 return;
             }
-            // Only a paste into the composer closes the menus over it. A
-            // sign-in's paste keeps its entry open, and a prompt takes a
-            // paste as its own input, as with a bracketed paste.
             if (capture.owner == .composer) input_rt.dismissActiveMenusThenRedraw(app, agent);
 
             const image_allowed = capture.owner == .composer and !paste_rt.composerBorrowedAsQuery(app);
@@ -584,8 +566,6 @@ test "terminal clipboard paste event dropped at a question prompt leaves an open
     try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
 }
 
-/// A device sign-in waiting on its browser step. With `accepts_manual_code`,
-/// the person may also paste the code, as a Codex or Google sign-in takes it.
 fn enterTestSignIn(app: *ClipboardTestFakeApp, accepts_manual_code: bool) !void {
     const login_flow = @import("../auth/login_flow.zig");
     const oauth_transport = @import("../auth/oauth_transport.zig");
@@ -641,8 +621,6 @@ test "terminal clipboard paste event over a wait card never opens the sign-in co
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);
 
-    // The card drops the paste, as it drops a bracketed one, so no read
-    // goes out and the code entry behind it stays closed.
     try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
     try TestStd.testing.expectEqualStrings("", app.writtenBytes());
     try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
@@ -692,8 +670,6 @@ test "terminal clipboard paste event reaches a prompt that takes text over a hid
             try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
             try Runtime(ClipboardTestFakeApp).collectFacts(&app);
 
-            // The read goes out for the visible prompt, as a bracketed paste
-            // reaches it, and the hidden picker is left as it was.
             try TestStd.testing.expectEqualStrings(
                 "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\",
                 app.writtenBytes(),
@@ -857,15 +833,12 @@ test "terminal clipboard paste event into the key field answers no card that sho
         app.writtenBytes(),
     );
 
-    // A card shows after fx asked for the text and before the text came.
     app.main_agent.wait_card_prompt.active = true;
     deliverTestClipboardPacket(&app, "type=read:status=OK");
     try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "sk-1\r");
     deliverTestClipboardPacket(&app, "type=read:status=DONE");
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);
 
-    // The paste was the key field's from its start, so its text goes there
-    // and its Enter submits nothing; the card is still waiting.
     try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
     try TestStd.testing.expect(app.auth.apiKeyEntryActive());
     try TestStd.testing.expectEqualStrings("sk-1", app.auth.api_key_input.items);
@@ -880,11 +853,8 @@ test "terminal clipboard paste event into the key field is refused whole when ke
     app.auth.picker_active = true;
     app.auth.picker_stage = .api_key;
 
-    // The field is empty when fx asks for the text.
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);
-    // The person types a key while the terminal reads the clipboard, so
-    // the field has room for 2 more bytes when the 8-byte text comes.
     for (0..TestAuthRuntime.max_api_key_entry_bytes - 2) |_| {
         try TestStd.testing.expect(try app.auth.appendApiKeyByte(alloc, 't'));
     }
@@ -903,8 +873,6 @@ test "terminal clipboard paste event into the key field is refused whole when ke
 test "terminal clipboard paste event fills an open API key field, and a non-code sign-in drops it with notice" {
     const alloc = TestStd.testing.allocator;
 
-    // API key entry active: the key goes into the field, as a bracketed
-    // paste's does, and the field stays open.
     {
         var app = ClipboardTestFakeApp{ .alloc = alloc };
         defer app.deinit();
@@ -930,7 +898,6 @@ test "terminal clipboard paste event fills an open API key field, and a non-code
         try TestStd.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     }
 
-    // Sign-in screen without manual code entry support.
     {
         var app = ClipboardTestFakeApp{ .alloc = alloc };
         defer app.deinit();
@@ -971,7 +938,6 @@ test "terminal clipboard listing on sign-in toggles code entry and syncs catalog
 
     try TestStd.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    // Also verify syncCatalogMenus runs after composer paste.
     var sync_app = ClipboardTestFakeApp{ .alloc = alloc };
     defer sync_app.deinit();
     sync_app.attachWriteSink();
@@ -1059,7 +1025,6 @@ test "terminal clipboard paste-event denial stops proving paste events for a lat
 
 test "terminal clipboard paste-event image denial disables mode 5522 while Ctrl+V denial leaves it on" {
     const alloc = TestStd.testing.allocator;
-    // Paste-event image denial disables mode 5522.
     {
         var app = ClipboardTestFakeApp{ .alloc = alloc };
         defer app.deinit();
@@ -1080,7 +1045,6 @@ test "terminal clipboard paste-event image denial disables mode 5522 while Ctrl+
         );
     }
 
-    // Ctrl+V denial keeps mode 5522 on and uses image_commands notice.
     {
         var app = ClipboardTestFakeApp{ .alloc = alloc };
         defer app.deinit();

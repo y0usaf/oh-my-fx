@@ -1,7 +1,3 @@
-//! What `/usage` shows for one period, built from a cache entry. Pure;
-//! mirrors `ViewOf` in `tests/tla/usage/LeanUsage.tla`: today's numbers count only
-//! when they belong to the current UTC day (`TodayIsToday`).
-
 const std = @import("std");
 const report = @import("report.zig");
 const cache = @import("cache.zig");
@@ -12,7 +8,6 @@ const Allocator = std.mem.Allocator;
 pub const Period = enum {
     today,
     days_7,
-    /// The calendar month so far, in UTC; matches a monthly budget.
     month,
 
     pub const all = [_]Period{ .today, .days_7, .month };
@@ -45,14 +40,10 @@ pub const Period = enum {
 pub const View = struct {
     arena: std.heap.ArenaAllocator,
     period: Period,
-    /// Per-model numbers, highest cost first.
     models: []const report.ModelRow,
     totals: report.Totals,
-    /// Whether today's numbers are present for the current UTC day.
     today_current: bool,
-    /// For 7d and month: whether the finished days were fetched today.
     finished_current: bool,
-    /// When today's numbers were fetched, if any are shown.
     fetched_at_ms: ?i64,
     budget: ?report.Budget,
 
@@ -60,7 +51,6 @@ pub const View = struct {
         self.arena.deinit();
     }
 
-    /// Nothing is cached yet for this period.
     pub fn empty(self: View) bool {
         return !self.today_current and (self.period == .today or !self.finished_current) and self.models.len == 0;
     }
@@ -133,9 +123,6 @@ fn costDescending(_: void, a: report.ModelRow, b: report.ModelRow) bool {
     if (a.totals.total_cost != b.totals.total_cost) return a.totals.total_cost > b.totals.total_cost;
     return std.mem.lessThan(u8, a.model, b.model);
 }
-
-// ---------------------------------------------------------------------------
-// Tests
 
 const testing = std.testing;
 const day_ms = std.time.ms_per_day;

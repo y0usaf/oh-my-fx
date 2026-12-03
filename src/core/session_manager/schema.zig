@@ -1,21 +1,9 @@
-//! The line envelope owned by the manager.
-//!
-//! Every line starts with the same header, in this exact order:
-//!   {"v":1,"seq":7,"ts":1727400000000,"kind":"turn_committed"
-//! Kind fields follow, then `,"crc":"........"}` and a newline (log.zig).
-//! Because the manager writes the header in one canonical form, it is parsed
-//! positionally: no JSON parser runs on the hot path.
-
 const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const testing_corpus = @import("testing_corpus.zig");
 
-/// The format version this manager writes and fully understands. A line
-/// with a newer `v` makes the session read-only.
 pub const version: u32 = 1;
 
-/// Every kind the manager knows. The manager owns this set; fx content
-/// lives inside `data` and `value` fields and is never interpreted here.
 pub const Kind = enum {
     session_created,
     turn_started,
@@ -37,11 +25,8 @@ pub const Header = struct {
     v: u32,
     seq: u64,
     ts_ms: u64,
-    /// Borrowed from the line.
     kind_name: []const u8,
-    /// Null when this version does not know the kind; the fold skips it.
     kind: ?Kind,
-    /// Bytes of the line taken by the header, through the kind's closing quote.
     len: usize,
 };
 
@@ -49,7 +34,6 @@ pub const HeaderError = error{BadHeader};
 
 const max_kind_name_bytes = 32;
 
-/// Appends the canonical header for one line.
 pub fn appendHeader(
     gpa: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -62,9 +46,6 @@ pub fn appendHeader(
     });
 }
 
-/// Parses the header at the start of `line`. Strict: the exact field order,
-/// decimal numbers without leading zeros, `v` and `seq` at least 1, and a
-/// kind name of 1 to 32 lowercase letters or underscores.
 pub fn parseHeader(line: []const u8) HeaderError!Header {
     var p: Cursor = .{ .bytes = line };
     try p.literal("{\"v\":");
@@ -94,32 +75,14 @@ fn isKindChar(c: u8) bool {
     return (c >= 'a' and c <= 'z') or c == '_';
 }
 
-// ---------------------------------------------------------------------------
-// Kind fields: the bytes between `kind` and `crc`
-
 pub const Role = enum { root, child };
 pub const Host = enum { app, ask, acp, sdk, child };
-/// Hosts end a turn with `cancel` or `failed` (D21); the manager writes
-/// `closed` on close and `crash` on reopen.
 pub const Reason = enum { cancel, failed, closed, crash };
-/// How a child's work item ended (D22). Hosts never write `lost`.
 pub const Outcome = enum { ok, failed, cancelled, interrupted, lost };
-/// `language` is the conversation language fx keeps per session, a JSON
-/// string such as `"es"` or `"und-Latn"` (D18); the index lists it.
-/// `client_prompt` (a JSON string) is an ACP client's setting, and
-/// `tool_identities` the MCP tools a session called, which ACP and the
-/// terminal both write (D46). `moved_files` records a session moved off fx's
-/// side folder: its value names the blob that maps old handles to blobs,
-/// and its line lists every moved blob (D47). `compaction_records` names
-/// the blob that maps fx's compactor record names to blobs, and its line
-/// lists the map and the records it adds (D50). `v1_source` is fx's record
-/// of the v1 session a converted one was copied from (D60).
 pub const SetKey = enum { prefs, title, permissions, usage, workspace, language, client_prompt, tool_identities, moved_files, compaction_records, v1_source };
 
 pub const ForkOrigin = struct { id: []const u8, seq: u64 };
 
-/// The fields of one line, by kind. Slices are borrowed. `data`, `value`
-/// and `state` are raw JSON, stored and returned byte for byte.
 pub const Body = union(Kind) {
     session_created: Created,
     turn_started: Turn,
@@ -163,11 +126,8 @@ pub const Body = union(Kind) {
     pub const Turn = struct { turn: u64 };
     pub const Piece = struct {
         turn: u64,
-        /// fx's name for the piece (`steering`, `tool_call`, ...); checked
-        /// by `validItemType`, never interpreted (D17).
         type: []const u8,
         data: []const u8,
-        /// Hashes of the blobs this piece refers to; each exists before the line.
         blobs: []const []const u8 = &.{},
     };
     pub const Compacted = struct { turn: ?u64, data: []const u8 };
@@ -175,12 +135,9 @@ pub const Body = union(Kind) {
     pub const Setting = struct {
         key: SetKey,
         value: []const u8,
-        /// Hashes of the blobs this setting refers to, under the item's
-        /// rule; allowed outside a turn (D47).
         blobs: []const []const u8 = &.{},
     };
 
-    /// The blobs a line refers to: an item's, a setting's, or a large accepted input's.
     pub fn blobRefs(body: Body) []const []const u8 {
         return switch (body) {
             .item => |piece| piece.blobs,
@@ -189,14 +146,11 @@ pub const Body = union(Kind) {
             else => &.{},
         };
     }
-    /// `data` is fx's raw JSON about the child or the work (D22).
     pub const WorkItem = struct { child: []const u8, work_id: []const u8, data: ?[]const u8 = null };
     pub const Finished = struct { child: []const u8, work_id: []const u8, outcome: Outcome, data: ?[]const u8 = null };
     pub const Snapshot = struct { covers_seq: u64, state: []const u8, compaction_offset: ?u64 };
 };
 
-/// Appends the fields of `body`. Strings must be valid UTF-8 and raw values
-/// valid JSON; L4 checks both before anything reaches here.
 pub fn appendBody(gpa: std.mem.Allocator, out: *std.ArrayList(u8), body: Body) error{OutOfMemory}!void {
     var w: FieldWriter = .{ .gpa = gpa, .out = out };
     switch (body) {
@@ -280,21 +234,14 @@ pub fn appendBody(gpa: std.mem.Allocator, out: *std.ArrayList(u8), body: Body) e
 
 pub const BodyError = error{ BadBody, OutOfMemory };
 
-/// A JSON scanner or parser failure as a body error: running out of memory stays itself, anything else is a broken body.
-/// Kept out of line because each type's copy of `Fields.opt` calls it, and a call there is smaller than this check.
 noinline fn bodyError(err: anyerror) BodyError {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.BadBody;
 }
 
-/// Parses the fields of a line of `kind`. Unknown fields are ignored.
-/// Returned slices point into `fields` or into `arena`.
 pub fn parseBody(arena: std.mem.Allocator, kind: Kind, fields: []const u8) BodyError!Body {
     return bodyOf(kind, try Fields.parse(arena, fields));
 }
 
-/// `parseBody` for a whole checked line, newline included. The line is a
-/// JSON object up to its newline, so its fields are read in place rather
-/// than copied; the header and `crc` fields are never body field names.
 pub fn parseLineBody(arena: std.mem.Allocator, kind: Kind, line: []const u8) BodyError!Body {
     if (line.len == 0 or line[line.len - 1] != '\n') return error.BadBody;
     return bodyOf(kind, try Fields.parseObject(arena, line[0 .. line.len - 1]));
@@ -356,13 +303,11 @@ fn bodyOf(kind: Kind, f: Fields) BodyError!Body {
     };
 }
 
-/// The top-level fields of a JSON object fragment, as raw value slices.
 pub const Fields = struct {
     arena: std.mem.Allocator,
     names: []const []const u8,
     values: []const []const u8,
 
-    /// `fields` is empty or `,"a":1,"b":...` as written by `appendBody`.
     pub fn parse(arena: std.mem.Allocator, fields: []const u8) BodyError!Fields {
         if (fields.len == 0) return .{ .arena = arena, .names = &.{}, .values = &.{} };
         if (fields[0] != ',') return error.BadBody;
@@ -373,7 +318,6 @@ pub const Fields = struct {
         return parseObject(arena, object);
     }
 
-    /// `object` is a complete JSON object; slices point into it.
     pub fn parseObject(arena: std.mem.Allocator, object: []const u8) BodyError!Fields {
         return splitObject(arena, object) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -383,17 +327,6 @@ pub const Fields = struct {
 
     const max_split_fields = 24;
 
-    /// The fast path of `parseObject`, for objects as this module writes
-    /// them: no whitespace, unescaped names, at most `max_split_fields`.
-    /// It checks the object's own shape and each value's brackets and string
-    /// ends, and anything else is `Unusual` and goes to the strict path. For
-    /// every object the strict path accepts, both give the same fields.
-    ///
-    /// It does not tokenize inside a value, so for damage there, such as a
-    /// bad literal, number or escape, it can return fields where the strict
-    /// path returns `BadBody`. A line fx wrote holds no such value: each raw
-    /// value passed `checkJson` in `api.zig` when it was appended, and each
-    /// line's CRC is checked before it is parsed.
     fn splitObject(arena: std.mem.Allocator, object: []const u8) (error{ OutOfMemory, Unusual })!Fields {
         var names: [max_split_fields][]const u8 = undefined;
         var values: [max_split_fields][]const u8 = undefined;
@@ -423,14 +356,11 @@ pub const Fields = struct {
         return .{ .arena = arena, .names = try rawCopy([]const u8, arena, names[0..n]), .values = try rawCopy([]const u8, arena, values[0..n]) };
     }
 
-    /// Where the value starting at `i` ends, or null for bytes this writer
-    /// never produces.
     fn valueEnd(bytes: []const u8, i: usize) ?usize {
         if (i >= bytes.len) return null;
         switch (bytes[i]) {
             '"' => return stringEnd(bytes, i),
             '{', '[' => {
-                // Bit `d` of `arrays` is 1 when the bracket open at depth `d` is `[`.
                 const max_nesting = @bitSizeOf(u64);
                 var arrays: u64 = 0;
                 var depth: usize = 0;
@@ -460,10 +390,6 @@ pub const Fields = struct {
                 return null;
             },
             else => {
-                // A number, `true`, `false` or `null`: up to the next
-                // delimiter of the enclosing object. Whitespace before or
-                // after it is `Unusual`, because the strict path trims it
-                // from the value. A valid token has none inside it.
                 var j = i;
                 while (j < bytes.len and bytes[j] != ',' and bytes[j] != '}') j += 1;
                 if (j > i and (isJsonSpace(bytes[i]) or isJsonSpace(bytes[j - 1]))) return null;
@@ -472,8 +398,6 @@ pub const Fields = struct {
         }
     }
 
-    /// Just past the closing quote of the string opening at `open`: the next
-    /// quote not escaped by an odd run of backslashes.
     fn stringEnd(bytes: []const u8, open: usize) ?usize {
         var from = open + 1;
         while (true) {
@@ -485,7 +409,6 @@ pub const Fields = struct {
         }
     }
 
-    /// `arena.dupe` without the safety fill: every element is copied.
     fn rawCopy(comptime T: type, arena: std.mem.Allocator, items: []const T) error{OutOfMemory}![]const T {
         if (items.len == 0) return &.{};
         const bytes = arena.rawAlloc(items.len * @sizeOf(T), .of(T), @returnAddress()) orelse return error.OutOfMemory;
@@ -531,10 +454,6 @@ pub const Fields = struct {
         return (try f.opt(T, field_name)) orelse error.BadBody;
     }
 
-    /// A field's value as `T`, or null when the field is absent or `null`.
-    /// Every text the value holds is read only from a JSON string, the form
-    /// fx writes, at any depth. A JSON string's text is valid UTF-8, as
-    /// `appendJsonString` needs to write it again.
     pub fn opt(f: Fields, comptime T: type, field_name: []const u8) BodyError!?T {
         const value = f.raw(field_name) orelse return null;
         if (std.mem.eql(u8, value, "null")) return null;
@@ -549,8 +468,6 @@ pub const Fields = struct {
     }
 };
 
-/// The elements of a complete JSON array, as raw slices into `array`, so
-/// nested raw values keep their exact bytes.
 pub fn rawElements(arena: std.mem.Allocator, array: []const u8) BodyError![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var scanner = std.json.Scanner.initCompleteInput(arena, array);
@@ -558,7 +475,6 @@ pub fn rawElements(arena: std.mem.Allocator, array: []const u8) BodyError![]cons
     while (true) {
         switch (scanner.peekNextTokenType() catch |err| return bodyError(err)) {
             .array_end => break,
-            // skipValue is unreachable at a closer or the end, so refuse them here.
             .object_end, .end_of_document => return error.BadBody,
             else => {},
         }
@@ -569,11 +485,6 @@ pub fn rawElements(arena: std.mem.Allocator, array: []const u8) BodyError![]cons
     return out.items;
 }
 
-/// Pure: `value` decoded without a second JSON parse, for the common shapes:
-/// a plain unsigned integer, a boolean, or an enum's name in a plain string
-/// (`plainString`). Text takes `jsonText`. Null means "take the full
-/// parse", which then decides. For every value the full parse accepts, both
-/// give the same result.
 fn fastValue(comptime T: type, value: []const u8) ?T {
     switch (@typeInfo(T)) {
         .int => |int| {
@@ -588,10 +499,6 @@ fn fastValue(comptime T: type, value: []const u8) ?T {
     }
 }
 
-/// The content of a JSON string that needs no unescaping, or null. A
-/// backslash starts an escape and a quote ends the string, so neither is
-/// plain. The full parse refuses a string with a control byte or bytes that
-/// are not UTF-8, so this one does too.
 fn plainString(value: []const u8) ?[]const u8 {
     if (value.len < 2 or value[0] != '"' or value[value.len - 1] != '"') return null;
     const inner = value[1 .. value.len - 1];
@@ -601,10 +508,6 @@ fn plainString(value: []const u8) ?[]const u8 {
     return inner;
 }
 
-/// The text a JSON value holds when it is a JSON string, or null when it is
-/// not: a parse of text also takes an array of numbers as its bytes, which
-/// can be any bytes. A JSON string's text is valid UTF-8. Borrows from `raw`
-/// or `arena`.
 pub fn jsonText(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[]const u8 {
     const value = std.mem.trim(u8, raw, json_space);
     if (value.len == 0 or value[0] != '"') return null;
@@ -615,7 +518,6 @@ pub fn jsonText(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[
     };
 }
 
-/// Whether a value of `T` holds text.
 fn holdsText(comptime T: type) bool {
     switch (@typeInfo(T)) {
         .pointer => |ptr| return ptr.size == .slice and (ptr.child == u8 or holdsText(ptr.child)),
@@ -628,9 +530,6 @@ fn holdsText(comptime T: type) bool {
     }
 }
 
-/// Whether every text in a `T` that the full parse read from `tree` came
-/// from a JSON string. That parse checked the rest of the shape, and it
-/// also takes an array of numbers as the bytes of a text.
 fn textFromStrings(comptime T: type, tree: std.json.Value) bool {
     switch (@typeInfo(T)) {
         .pointer => |ptr| {
@@ -672,7 +571,6 @@ const FieldWriter = struct {
         try w.out.print(w.gpa, "{d}", .{value});
     }
 
-    /// `"blobs":[...]`, written only when there is at least one.
     fn blobList(w: FieldWriter, hashes: []const []const u8) error{OutOfMemory}!void {
         if (hashes.len == 0) return;
         try w.key("blobs");
@@ -690,7 +588,6 @@ const FieldWriter = struct {
     }
 };
 
-/// Appends `s` as a JSON string. `s` must be valid UTF-8.
 pub fn appendJsonString(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) error{OutOfMemory}!void {
     std.debug.assert(std.unicode.utf8ValidateSlice(s));
     try out.append(gpa, '"');
@@ -717,20 +614,12 @@ pub fn appendJsonString(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []co
     try out.append(gpa, '"');
 }
 
-/// JSON's whitespace: space, tab, CR and LF. The fast path refuses a value
-/// with it at either end, `api.zig` refuses a raw value that has it there,
-/// and the strict path trims it.
 pub const json_space = " \t\r\n";
 
 pub fn isJsonSpace(byte: u8) bool {
     return std.mem.findScalar(u8, json_space, byte) != null;
 }
 
-// ---------------------------------------------------------------------------
-// Session ids
-
-/// v1's id alphabet, so converted sessions keep their ids, minus the names
-/// the v2 layout reserves: a leading `.` (`.tmp`, `.trash`) and the index files.
 pub fn validId(id: []const u8) bool {
     if (id.len == 0 or id.len > 255 or id[0] == '.') return false;
     if (std.mem.eql(u8, id, "index.jsonl") or std.mem.eql(u8, id, "index.lock")) return false;
@@ -742,11 +631,8 @@ pub fn validId(id: []const u8) bool {
 
 pub const new_id_len = 12;
 
-/// Length of a blob name: a SHA-256 hash in lowercase hex.
 pub const blob_hash_len = 64;
 
-/// Pure: an item type is 1 to 32 of `a-z`, `0-9` and `_` (D17). The name is
-/// fx's; the manager checks only its form.
 pub fn validItemType(name: []const u8) bool {
     if (name.len == 0 or name.len > max_item_type_len) return false;
     for (name) |c| switch (c) {
@@ -766,16 +652,12 @@ pub fn validBlobHash(hash: []const u8) bool {
     return true;
 }
 
-/// The blob name for `bytes`.
 pub fn blobHash(bytes: []const u8) [blob_hash_len]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-/// A fresh id: 9 random bytes as base64url, as v1 does. It never starts
-/// with `-`, so no command reads it as a flag, as `fx session` reads an id
-/// that starts with `--`.
 pub fn newId(io: std.Io, out: *[new_id_len]u8) void {
     var random_bytes: [9]u8 = undefined;
     while (true) {
@@ -808,9 +690,6 @@ const Cursor = struct {
         return value;
     }
 };
-
-// ---------------------------------------------------------------------------
-// Tests
 
 const testing = std.testing;
 
@@ -881,7 +760,6 @@ test "every kind's fields round trip, raw values byte for byte" {
     try testing.expectEqualStrings("p1", created.parent.?);
     try testing.expectEqual(@as(u64, 9), created.forked_from.?.seq);
 
-    // Whitespace, key order and number spelling inside opaque JSON survive.
     const data = "{ \"b\": 1.50, \"a\": [1e3, \"\\u00e9\"] }";
     const item = (try roundTrip(arena, .{ .item = .{ .turn = 4, .type = "steering", .data = data } })).item;
     try testing.expectEqualStrings("steering", item.type);
@@ -1036,7 +914,6 @@ test "ids follow v1's alphabet and avoid the reserved names" {
 }
 
 test "a fresh id never starts with a dash" {
-    // One random id in 64 would start with `-`.
     var id: [new_id_len]u8 = undefined;
     for (0..4096) |_| {
         newId(testing.io, &id);
@@ -1078,8 +955,6 @@ fn fuzzFieldsAgree(_: void, smith: *testing.Smith) anyerror!void {
     try checkFieldsAgree(fuzzFieldsObject(smith, &buffer));
 }
 
-/// The fast path must agree with the strict parse whenever the strict parse
-/// accepts. Otherwise it may refuse, but it must not crash.
 fn checkFieldsAgree(object: []const u8) anyerror!void {
     var strict_arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer strict_arena.deinit();
@@ -1113,8 +988,6 @@ fn sameFields(a: Fields, b: Fields) bool {
     return true;
 }
 
-/// Fills `buf` with one object's text, as this module writes it when the
-/// fuzzer chooses it, and returns the written bytes.
 fn fuzzFieldsObject(smith: *testing.Smith, buf: []u8) []const u8 {
     var f: FieldsFuzzer = .{ .buf = buf, .smith = smith, .spaced = smith.boolWeighted(7, 1) };
     f.object(smith.valueRangeAtMost(u8, 0, 30), 0);
@@ -1122,10 +995,6 @@ fn fuzzFieldsObject(smith: *testing.Smith, buf: []u8) []const u8 {
     return f.buf[0..f.len];
 }
 
-/// Writes one object's text into `buf` from the fuzzer's choices. Writing
-/// stops for good once `buf` is full, so a long object is cut short, not
-/// overrun. Whitespace appears only in some objects (`spaced`), so most
-/// objects are in the form the fast path accepts.
 const FieldsFuzzer = struct {
     buf: []u8,
     len: usize = 0,
@@ -1247,7 +1116,6 @@ const FieldsFuzzer = struct {
         f.byte('"');
     }
 
-    /// A chain of 1 to 70 levels, each an array or an object, around a scalar.
     fn deep(f: *FieldsFuzzer) void {
         const levels = f.smith.valueRangeAtMost(u8, 1, fields_fuzz_max_levels);
         var arrays: [fields_fuzz_max_levels]bool = undefined;
@@ -1263,8 +1131,6 @@ const FieldsFuzzer = struct {
         }
     }
 
-    /// One damage step: swap a closer for the other kind, delete a byte,
-    /// insert a byte, or cut the text short.
     fn damage(f: *FieldsFuzzer) void {
         switch (f.smith.index(4)) {
             0 => f.swapCloser(),
@@ -1335,11 +1201,6 @@ test "a text field reads only from a JSON string of valid UTF-8, at any depth" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // A parse of text also takes an array of numbers as its bytes, and the
-    // fast path took a string's bytes as they were: neither is text fx can
-    // write again (`appendJsonString`).
-    // Inside a list or an object, bytes that are valid UTF-8, such as a
-    // terminal's escape sequence, are still not text fx wrote.
     const f = try Fields.parseObject(arena, "{\"array\":[255],\"escape\":[27,91,50,74],\"raw\":\"/wn\x8f\xb8\",\"text\":\"/w\",\"list\":[[255]],\"list_escape\":[[27,91,50,74]],\"names\":[\"a\",\"b\"],\"origin\":{\"id\":[255],\"seq\":1},\"origin_escape\":{\"id\":[27,91,50,74],\"seq\":1},\"origin_text\":{\"id\":\"p\",\"seq\":1}," ++
         "\"images\":[{\"id\":1,\"path\":[47,119],\"media_type\":\"image/png\",\"snapshot_path\":\"/s\",\"snapshot_sha256\":\"h\"}],\"images_text\":[{\"id\":1,\"path\":\"/w\",\"media_type\":\"image/png\",\"snapshot_path\":\"/s\",\"snapshot_sha256\":\"h\"}]}");
     try std.testing.expectError(error.BadBody, f.opt([]const u8, "array"));
@@ -1362,8 +1223,6 @@ test "jsonText reads one whole JSON string, and nothing else" {
     const arena = arena_state.allocator();
     try std.testing.expectEqualStrings("ok", (try jsonText(arena, " \"ok\" ")).?);
     try std.testing.expectEqualStrings("a\"b", (try jsonText(arena, "\"a\\\"b\"")).?);
-    // Two strings, and a quote no backslash escapes: the full parse refuses
-    // both, so no text is read from them.
     try std.testing.expectEqual(@as(?[]const u8, null), try jsonText(arena, "\"a\" \"b\""));
     try std.testing.expectEqual(@as(?[]const u8, null), try jsonText(arena, "\"a\"b\""));
     try std.testing.expectEqual(@as(?[]const u8, null), try jsonText(arena, "[97]"));
@@ -1379,7 +1238,6 @@ test "Fields fast paths decode exactly what the full parse decodes" {
             const full: ?T = std.json.parseFromSliceLeaky(T, a, raw, .{}) catch null;
             if (fastValue(T, raw)) |got| try std.testing.expectEqual(full orelse return error.FastAcceptedInvalid, got);
         }
-        /// `jsonText`'s fast path.
         fn checkString(a: std.mem.Allocator, raw: []const u8) !void {
             const full: ?[]const u8 = std.json.parseFromSliceLeaky([]const u8, a, raw, .{}) catch null;
             if (plainString(raw)) |got| try std.testing.expectEqualStrings(full orelse return error.FastAcceptedInvalid, got);
@@ -1389,7 +1247,6 @@ test "Fields fast paths decode exactly what the full parse decodes" {
     for ([_][]const u8{ "true", "false", "null", "1" }) |raw| try Cases.check(bool, arena, raw);
     for ([_][]const u8{ "\"app\"", "\"ask\"", "\"sdk\"", "\"a\\u0070p\"", "3" }) |raw| try Cases.check(E, arena, raw);
     for ([_][]const u8{ "\"plain\"", "\"\"", "\"with \\\"quote\\\" inside\"", "\"tab\\t\"", "\"caf\u{e9}\"", "\"/wn\x8f\xb8\"", "\"a\x01b\"", "\"a\" \"b\"", "\"a\"b\"" }) |raw| try Cases.checkString(arena, raw);
-    // Every fast answer above was checked; these must take the fast path.
     try std.testing.expectEqual(@as(?u64, 42), fastValue(u64, "42"));
     try std.testing.expectEqualStrings("plain", plainString("\"plain\"").?);
     try std.testing.expect(plainString("\"a\\nb\"") == null);
@@ -1451,8 +1308,6 @@ test "Fields fast path refuses damaged brackets, and agrees with the strict pars
     };
     try std.testing.expectError(error.Unusual, Fields.splitObject(arena, deep));
     try Same.check(arena, deep);
-    // Whitespace beside a scalar value: the strict path trims it from the value,
-    // so the fast path must refuse the object.
     for ([_][]const u8{ "{\"a\": 1}", "{\"a\":1 }", "{\"a\":1 ,\"b\":2}", "{\"a\": \"x\"}", "{\"a\":\t[1]}", "{\"a\":true\n}" }) |spaced| {
         try std.testing.expectError(error.Unusual, Fields.splitObject(arena, spaced));
         try Same.check(arena, spaced);
@@ -1466,27 +1321,19 @@ test "Fields fast path refuses damaged brackets, and agrees with the strict pars
         }
         break :blk "{\"a\":" ++ open ++ "1" ++ close ++ "}";
     };
-    // Exactly 64 levels still takes the fast path.
     _ = try Fields.splitObject(arena, deepest);
     try Same.check(arena, deepest);
-    // A sibling of the other kind at the same depth: its `{` clears the bit
-    // that the `[` before it set, so the `]` that follows cannot close it.
     const sibling = "{\"a\":[[1],{\"b\":2]]}";
     try std.testing.expectError(error.Unusual, Fields.splitObject(arena, sibling));
     try Same.check(arena, sibling);
-    // The stated limit: damage inside a value, which a line fx wrote never
-    // holds, reaches the caller as fields that the strict parse refuses.
     for ([_][]const u8{ "{\"a\":tue}", "{\"a\":-400806[.022}", "{\"a\":\"\\u0}001\"}", "{\"a\":{\"b\" 1}}", "{\"a\":{b:1}}" }) |object| {
         try std.testing.expectError(error.BadBody, Fields.parseObjectStrict(arena, object));
         _ = try Fields.splitObject(arena, object);
     }
 }
 
-/// Nesting deeper than the fast path's 64 levels and than the 1,032 that the
-/// JSON scanner's first stack block holds, so `skipValue` grows the stack.
 const deep_levels = 1200;
 
-/// `levels` nested arrays around `1`, owned by the caller.
 fn nestedArrays(gpa: std.mem.Allocator, levels: usize) ![]u8 {
     const text = try gpa.alloc(u8, 2 * levels + 1);
     @memset(text[0..levels], '[');
@@ -1503,7 +1350,6 @@ test "the strict object parse reports running out of memory, not a broken body" 
             _ = try Fields.parseObject(arena_state.allocator(), object);
         }
     };
-    // An escaped name makes the scanner copy it.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{"{ \"\\u0061\" : [1, {\"b\": \"x\"}], \"c\": \"y\" }"});
     const deep = try nestedArrays(testing.allocator, deep_levels);
     defer testing.allocator.free(deep);
@@ -1573,7 +1419,6 @@ test "a checked line's escaped string and slice fields report running out of mem
             try testing.expectEqual(2 + long_blob.len, body.item.blobs[0].len);
             try testing.expect(std.mem.startsWith(u8, body.item.blobs[0], "a\n"));
         }
-        // Long enough that decoding it takes a new arena chunk, so a failure lands in the field's own parse.
         const long_blob: [3000]u8 = @splat('b');
     };
     const line = try std.mem.concat(testing.allocator, u8, &.{

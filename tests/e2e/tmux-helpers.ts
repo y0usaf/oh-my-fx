@@ -1,11 +1,3 @@
-/**
- * tmux helper for interactive TUI testing.
- *
- * Creates isolated tmux sessions, sends keystrokes, captures pane
- * output, and provides waitForText polling for assertions.
- *
- * Requires: tmux installed and available in PATH.
- */
 import { execFileSync, execSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -18,9 +10,6 @@ import {
   REPO_ROOT,
 } from "../evals/eval-helpers";
 
-// A pane inherits the tmux server's environment, which a developer's shell
-// may have filled, so a test's tmux launch drops the same names as every
-// other launcher of fx.
 export { DEFAULT_UNSET_ENV_KEYS, fxChildEnv } from "../evals/eval-helpers";
 
 let sessionCounter = 0;
@@ -48,9 +37,6 @@ export function terminalFixtureShell(): string {
   throw new Error("terminal fixtures require Bash or zsh");
 }
 
-/// The tmux option that starts a server with no config file, so a developer's
-/// tmux.conf cannot change a test's server. It acts only when the call starts
-/// the server: a server that already runs keeps the config it loaded.
 export const TMUX_NO_CONFIG = ["-f", "/dev/null"] as const;
 
 const TMUX_RAW_PASTE_FLAGS = (() => {
@@ -71,23 +57,14 @@ export function tmuxRawPasteFlags(): readonly string[] {
   return TMUX_RAW_PASTE_FLAGS;
 }
 
-/// Whether tmux's error says that the server it was asked about does not run:
-/// its socket refuses the connection or is not there. A test's server exits
-/// once its last session ends.
 export function tmuxReportsServerGone(stderr: string): boolean {
   return /^no server running on |^error connecting to .* \((?:No such file or directory|Connection refused)\)$/m.test(stderr);
 }
 
 const PANE_STATUS_FORMAT = "#{pane_id}:#{pane_dead}:#{pane_dead_status}";
 
-/// What tmux answered for `PANE_STATUS_FORMAT`, or the error it printed.
 export type PaneStatusReply = { output: string } | { error: string };
 
-/// Whether the pane at `target` is dead, and its command's exit status when
-/// known, from tmux's `reply`. A pane whose session or whole server is gone
-/// is dead, with `recordedStatus()`, the status the observer wrote. Any other
-/// tmux error throws: it says nothing about the pane, so it must not read as
-/// an exit.
 export function paneStatusFromTmux(
   target: string,
   reply: PaneStatusReply,
@@ -98,7 +75,6 @@ export function paneStatusFromTmux(
     return { dead: true, status: recordedStatus() };
   }
   const [paneId, dead, status] = reply.output.trim().split(":");
-  // display-message exits 0 for a target it cannot find, with no pane_id.
   if (!paneId) return { dead: true, status: recordedStatus() };
   const parsed = status && status.length > 0 ? parseInt(status, 10) : null;
   const parsedStatus = parsed !== null &&
@@ -140,8 +116,6 @@ export function parseSingleChildPid(output: string, parentPid: number): number {
   return pid;
 }
 
-/// A process's whole command line. `-ww` keeps ps from cutting it to a
-/// terminal's width when its output is not a terminal.
 function processCommandLine(pid: number): string {
   try {
     return execFileSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], {
@@ -189,25 +163,19 @@ export function hasEmptyComposer(pane: string): boolean {
 
 const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
-// Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
   /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
   /^⚠ (?:Offline · next try\b|(?:Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · next\b|Gateway refused the login ·(?: next\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
 ];
 
-// The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/footer/render_input.zig).
 const MAX_STATUS_ROW_LINES = 3;
-// A steering message that waits for the next turn boundary sits between the status row and the composer (src/ui/footer/input_presentation.zig).
 const STEERING_BANNER_LINE = /^┋(?: |$)/;
-// Live endings of a `Failure.cause_text` row, from `waitingStatus` and `retryingStatus` in src/core/recovery/recovery.zig.
 const LIVE_CAUSE_ROW_ENDINGS = [
   /· next try in \d+/,
   /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) · attempt \d+/,
   /· retrying \(try \d+\)/,
 ];
-// A retrying row clips its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
 const LIVE_EXPIRED_WAIT_START = /^(?:• |  )[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
-// Rows that end the turn: the expired-wait diagnostic and the stopped row.
 const TERMINAL_CAUSE_ROW = /\bin settings\b|stopped after \d+ attempt/;
 
 function statusRowAboveComposer(pane: string): string[] {
@@ -249,7 +217,6 @@ function statusRowAboveComposer(pane: string): string[] {
 function isLiveCauseStatusRow(row: string[]): boolean {
   const first = row[0];
   if (first === undefined || !/^(?:⚠ |• |  )/.test(first)) return false;
-  // fx breaks a wrapped row at a space, or inside a word wider than the row, so read each break both ways.
   let joined = [first];
   for (const line of row.slice(1)) {
     const continuation = line.replace(/^  /, "");
@@ -261,7 +228,6 @@ function isLiveCauseStatusRow(row: string[]): boolean {
   );
 }
 
-/** The pane shows no running turn: none of the live turn, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
 export function turnSettled(pane: string): boolean {
   if (
     LIVE_TURN_STATUS_ROW.test(pane) ||
@@ -313,11 +279,8 @@ export function fakeShellRun(
   });
 }
 
-// Marks a fake review decision that fx will hold, without reading its stream.
 const HELD_REVIEW_HEADER = "x-fake-review-held";
 
-// A caution without `evidence` reaches fx as an unproven caution, which fx
-// clears. Use fakeGatewayHeldDecision for a review that must hold the action.
 export function fakeGatewayPermissionDecision(
   decision: "clear" | "caution" = "clear",
   toolCallId = "permission_decision_1",
@@ -335,9 +298,6 @@ export function fakeGatewayPermissionDecision(
   return response;
 }
 
-// fx holds an action only when the review names a harm and quotes evidence
-// found in the pending action, so this answers with a system-harm caution
-// that quotes the action line of the review request it receives.
 export function fakeGatewayHeldDecision(
   toolCallId = "permission_decision_1",
   rationale = "test fixture",
@@ -346,10 +306,6 @@ export function fakeGatewayHeldDecision(
     fakeGatewayPermissionDecision("caution", toolCallId, rationale, reviewedActionEvidence(body));
 }
 
-// fx confirms a held decision with a second, identical review request. A fake
-// reviewer answers that confirmation the way it answered the first request,
-// and only that one request, so format and transport retries still take the
-// next queued answer.
 export function confirmationReplay() {
   let held: { body: string; response: Response } | undefined;
   return {
@@ -431,7 +387,6 @@ export function heldFakeGatewayFinalText() {
   let timer: ReturnType<typeof setInterval> | undefined;
   let response: Response | undefined;
   let pendingText: string | undefined;
-  // Parts sent before fx opened the stream, in order.
   const pendingParts: string[] = [];
 
   const stopTimer = () => {
@@ -464,7 +419,6 @@ export function heldFakeGatewayFinalText() {
     ));
     close();
   };
-  // Streams `text` as one more piece of the reply and keeps the rest held.
   const send = (text: string) => {
     if (closed) return;
     const frame = `data: ${JSON.stringify({ type: "text-delta", id: "answer_1", delta: text })}\n\n`;
@@ -512,8 +466,6 @@ export type FakeGatewayResponse =
   | Response
   | ((body: string) => Response | Promise<Response>);
 
-// A title response can also read the request's headers, such as the bearer
-// token fx sent, to answer like a gateway that rejects a stale one.
 export type FakeGatewayTitleResponse =
   | Response
   | ((body: string, headers: Headers) => Response | Promise<Response>);
@@ -521,8 +473,6 @@ export type FakeGatewayTitleResponse =
 export type FakeGatewayModel = {
   id: string;
   type?: string;
-  // AI Gateway marks a model the team's Token Pass pays for, only for a team
-  // with an active pass.
   token_pass?: boolean;
   owned_by?: string;
   released?: number;
@@ -557,21 +507,10 @@ export type FakeGatewayOptions = {
   classifierDecision?: "clear" | "caution";
   classifierResponses?: FakeGatewayResponse[];
   titleResponses?: FakeGatewayTitleResponse[];
-  // Answers usage GETs (`/v1/report`, `/ai-gateway/usage-report`, ChatGPT's
-  // `/backend-api/wham/...`, Grok's `/billing` and `/settings`); see
-  // usage-fakes.ts. Null falls through to the routes below.
   usage?: (url: URL, request: Request) => Response | null | Promise<Response | null>;
-  // Response for the /v4/ai/evaluation-model endpoint (TypeSafe Jev through
-  // the gateway). Defaults to a clear Jev decision.
   evaluationResponse?: FakeGatewayResponse;
 };
 
-// Session title generation calls carry this instruction regardless of the
-// provider protocol. Fake servers route them to their own channel so they
-// never consume queued completion responses; the default is a finish-only
-// stream so the call completes without text deltas (which would pollute
-// SSE trace assertions) and without a usable title, leaving the locally
-// derived title in place for tests that do not opt in.
 export const TITLE_GENERATION_MARKER = "Generate a short title";
 
 export function fakeGatewayTitleDefault() {
@@ -582,9 +521,6 @@ export function fakeGatewayTitleDefault() {
   }]);
 }
 
-// Finish-only Responses-protocol stream for title generation side calls at
-// Codex/Grok fake servers: completes without text deltas and without usable
-// title content, leaving the locally derived session title in place.
 export function fakeResponsesTitleDefault() {
   return new Response(
     'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2,"output_tokens":0}}}\n\n',
@@ -598,8 +534,6 @@ function serveFakeGateway(
 ) {
   const requests: Array<{ body: string; headers: Headers }> = [];
   const classifierRequests: Array<{ body: string; headers: Headers }> = [];
-  // fx's second, identical review of a held action, kept apart so
-  // classifierRequests counts one entry per review.
   const confirmationRequests: Array<{ body: string; headers: Headers }> = [];
   const evaluationRequests: Array<{ body: string; headers: Headers }> = [];
   const classifierResponses = [...(options.classifierResponses ?? [])];
@@ -637,8 +571,6 @@ function serveFakeGateway(
           body: await req.text(),
           headers: new Headers(req.headers),
         });
-        // Mirrors the real AI Gateway evaluation-model envelope: camelCase
-        // usage and confidence under providerMetadata.typesafe.
         const evaluationResponse = options.evaluationResponse ??
           Response.json({
             answers: {
@@ -718,9 +650,6 @@ export function startFakeGateway(
   }, options);
 }
 
-// The Token Pass models of a coding-agent catalog as AI Gateway sends them: a
-// team with an active pass gets `token_pass: true` on each, and any other team
-// gets the same models without the mark.
 export function tokenPassCatalog(hasPass: boolean): FakeGatewayModel[] {
   return [
     { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
@@ -733,18 +662,11 @@ export function tokenPassCatalog(hasPass: boolean): FakeGatewayModel[] {
   ];
 }
 
-// fx asks AI Gateway's credits endpoint whether the team has Token Pass. With
-// no fake gateway, that request would reach the real AI Gateway, so it goes to
-// a closed loopback port, where it fails at once.
 export function localCreditsEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
   if (env.FX_GATEWAY_BASE_URL || env.FX_TEST_GATEWAY_CREDITS_URL) return env;
   return { ...env, FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits" };
 }
 
-// Same server and classifier handling as startFakeGateway, but every
-// completion request is answered by the supplied callback instead of a
-// finite queue. For suites that replay one response indefinitely or switch
-// on their own state.
 export function startDynamicFakeGateway(
   response: (body: string) => Response | Promise<Response>,
   options: FakeGatewayOptions = {},
@@ -752,25 +674,17 @@ export function startDynamicFakeGateway(
   return serveFakeGateway(response, options);
 }
 
-// Serves a fake update channel whose "new" artifact is a wrapper script that
-// logs its argv to argvLogPath and execs the real FX_BIN, so upgrade relaunch
-// tests can drive the handoff without shipping a second binary. The relaunched
-// fx, which the fake upgrade installs, runs with `relaunchEnv`'s variables,
-// such as its own FX_RECORD tape. Each dev revision's wrapper names its
-// revision in a comment, and `setRevision` publishes a newer dev build.
 export function startUpgradeServer(
   root: string,
   argvLogPath: string,
   options: {
     revision?: string;
-    /** The dev release's build number in dev.json; left out when unset. */
     build?: number;
     relaunchEnv?: Record<string, string>;
   } = {},
 ): {
   baseUrl: string;
   setRevision: (revision: string, build?: number) => void;
-  /** How many times fx has read dev.json. */
   devChecks: () => number;
   stop: () => void;
 } {
@@ -845,8 +759,6 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
   };
 }
 
-// Sessions that have not been killed. killLiveTmuxSessions ends them when the
-// test run ends, even when a timed-out test's body is still waiting.
 const liveSessions = new Set<TmuxSession>();
 
 export class TmuxSession {
@@ -863,7 +775,6 @@ export class TmuxSession {
     this.stderrPath = stderrPath;
   }
 
-  /** Why a wait saw nothing: when the session is gone, the program's exit status and the end of its stderr. */
   private endedNote(): string {
     if (this.isAlive()) return "";
     let status = "not recorded";
@@ -955,7 +866,6 @@ export class TmuxSession {
       ["FX_DISABLE_KEYCHAIN", "1"],
       ["FX_TEST_SKIP_ONBOARDING", "1"],
       ["FX_SOUND", "0"],
-      // fx panics if it makes a network request on the input loop.
       ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
     ].flatMap(([key, value]) =>
       Object.prototype.hasOwnProperty.call(env, key) ? [] : [shellQuote(`${key}=${value}`)]
@@ -1175,10 +1085,6 @@ export class TmuxSession {
     await sleep(100);
   }
 
-  // Interrupt active work: the first Escape arms the interrupt gesture, and a
-  // confirming press within the one-second window cancels. The confirm press
-  // is retried once when a runner stall let the arm expire between presses
-  // (the hint reappearing means the second press re-armed instead of firing).
   async sendInterruptEscapePair(hintTimeoutMs = 15_000): Promise<void> {
     await this.sendKeys("Escape");
     await this.waitForText("esc again to interrupt", hintTimeoutMs);
@@ -1331,11 +1237,6 @@ export class TmuxSession {
     }
   }
 
-  /**
-   * Complete pane history including the ANSI sequences emitted by fx.
-   * Keep this separate from the viewport capture so transcript-order tests
-   * inspect all committed output rather than only the visible rows.
-   */
   async captureFullScrollbackEscapes(): Promise<string> {
     try {
       return execFileSync(
@@ -1352,10 +1253,6 @@ export class TmuxSession {
     }
   }
 
-  /**
-   * Current pane title, which is what a terminal renders as the tab label.
-   * fx sets it through OSC 2, so this reads back what the user would see.
-   */
   async paneTitle(): Promise<string> {
     try {
       return execFileSync(
@@ -1371,11 +1268,6 @@ export class TmuxSession {
     }
   }
 
-  /**
-   * Resize the tmux window. Delivers a real SIGWINCH to fx, exercising the
-   * resize pipeline end-to-end. Default post-resize sleep covers the 100 ms
-   * debounce in src/main.zig.
-   */
   async resizeWindow(cols: number, rows: number, settleMs = 250): Promise<void> {
     execSync(`${this.tmuxCommand()} resize-window -t ${this.name} -x ${cols} -y ${rows}`, {
       stdio: "pipe",
@@ -1383,10 +1275,6 @@ export class TmuxSession {
     await sleep(settleMs);
   }
 
-  /**
-   * Capture pane output including raw ANSI escape sequences. Use when you
-   * need to assert on color/style or confirm specific escapes were emitted.
-   */
   async capturePaneEscapes(): Promise<string> {
     try {
       return execSync(`${this.tmuxCommand()} capture-pane -t ${this.name} -e -p -J`, {
@@ -1399,10 +1287,6 @@ export class TmuxSession {
     }
   }
 
-  /**
-   * Copy subsequent raw pane output to a file. Unlike capture-pane, this
-   * preserves control bytes such as BEL before tmux applies them to its grid.
-   */
   startPaneOutputCapture(path: string): void {
     execFileSync(
       "tmux",
@@ -1417,20 +1301,12 @@ export class TmuxSession {
     );
   }
 
-  /**
-   * Grid snapshot of the pane as an array of row strings (ANSI stripped).
-   * Rows are right-padded to the pane width so positional assertions are
-   * stable.
-   */
   async capturePaneGrid(): Promise<string[]> {
     const raw = await this.capturePane();
     if (raw.length === 0) return [];
     return raw.replace(/\n$/, "").split("\n");
   }
 
-  /**
-   * Full snapshot for golden-style assertions.
-   */
   async snapshot(): Promise<{ grid: string[]; escapes: string; alive: boolean }> {
     return {
       grid: await this.capturePaneGrid(),
@@ -1439,10 +1315,6 @@ export class TmuxSession {
     };
   }
 
-  /**
-   * Current pane dimensions as tmux sees them. Handy for sanity checks after
-   * resizeWindow().
-   */
   paneSize(): { cols: number; rows: number } {
     const raw = execSync(
       `${this.tmuxCommand()} display-message -t ${this.name} -p "#{pane_width}x#{pane_height}"`,
@@ -1471,11 +1343,6 @@ export class TmuxSession {
     return value;
   }
 
-  /// The process of the command the session runs. The watcher shell that
-  /// records the exit status is not always the pane's own process: on Linux,
-  /// tmux's bash stays between the pane and the watcher. Every wrapper's command
-  /// line names this session's exit status file and the command's does not, so
-  /// the command is the first child down the chain that does not name it.
   processPid(): number {
     let parent = this.panePid();
     for (let depth = 0; depth < 4; depth += 1) {
@@ -1530,9 +1397,6 @@ export class TmuxSession {
     return paneStatusFromTmux(target, reply, () => this.recordedExitStatus());
   }
 
-  /// The pane's `remain-on-exit-format`, the text tmux expands into its
-  /// "Pane is dead" row. Throws on a tmux error, and when tmux finds no pane:
-  /// `display-message` then still exits 0, with an empty `pane_id`.
   remainOnExitFormat(): string {
     const target = `${this.name}:0.0`;
     const raw = execFileSync(
@@ -1581,7 +1445,6 @@ export class TmuxSession {
       try {
         position = this.cursorPosition();
       } catch (err) {
-        // tmux cannot read the cursor of a session that has ended; say why.
         const note = this.endedNote();
         if (!note) throw err;
         throw new Error(`Cannot read the cursor in ${this.name}; last=${JSON.stringify(lastObserved)}${note}`);
@@ -1654,7 +1517,6 @@ export class TmuxSession {
     );
   }
 
-  /** Waits for a reply's text and its turn's end together. The text can show before the turn ends, so a test that reads saved state or sends the next prompt waits here, not on the text alone. */
   async waitForReplyAndTurnEnd(text: string, timeoutMs = 15_000): Promise<string> {
     return this.waitForPane(
       (pane) => pane.includes(text) && turnSettled(pane),
@@ -1773,13 +1635,10 @@ export class TmuxSession {
     rmSync(this.exitStatusPath, { force: true });
   }
 
-  /// Closes the session's pane, as a closed terminal window does: tmux hangs
-  /// up the pane's program.
   killPane(): void {
     execFileSync("tmux", this.tmuxArgs(["kill-pane", "-t", this.name]), { stdio: "pipe" });
   }
 
-  /// The fx process's exit status once the pane has ended, or null.
   recordedExitStatus(): number | null {
     try {
       const value = Number.parseInt(readFileSync(this.exitStatusPath, "utf8").trim(), 10);
@@ -1800,8 +1659,6 @@ export class TmuxSession {
   }
 }
 
-/// Ends every session that is still running. The test preload calls this once
-/// per run, so a test whose body outlives its timeout cannot leave fx behind.
 export async function killLiveTmuxSessions(): Promise<void> {
   for (const session of [...liveSessions]) await session.kill();
 }

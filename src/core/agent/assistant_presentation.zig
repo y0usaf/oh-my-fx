@@ -13,7 +13,6 @@ pub const builds_previews = inline_render.builds_previews;
 pub const bareUrlEnd = inline_render.bareUrlEnd;
 const block_render = @import("presentation/block_render.zig");
 
-/// Prevents OSC 8 hyperlinks from coalescing across wrapped terminal rows.
 var link_id_counter: u32 = 1;
 
 pub const setInlineCodeTheme = ansi.setInlineCodeTheme;
@@ -29,25 +28,14 @@ pub const CodeBlockCompletion = payload.CodeBlockCompletion;
 pub const ThematicRuleCompletion = payload.ThematicRuleCompletion;
 pub const MarkdownCompletions = payload.MarkdownCompletions;
 
-/// Allocator-owned assistant output queued for root or child presentation.
 pub const Event = union(enum) {
     text: []u8,
     table: TablePayload,
     code_block: CodeBlockPayload,
     thematic_rule,
-    /// An answer attempt starts. It waits for earlier text to show, so the
-    /// host knows where the attempt's output begins.
     attempt_start,
-    /// The text before it is a line fx wrote between steps, such as the
-    /// empty-reply nudge, not the model's. It waits for that text to show,
-    /// so the host can mark the entry that holds it.
     operational_text_shown,
-    /// The attempt broke off and the answer starts over. The host replaces
-    /// what it showed of the attempt when it still can, and otherwise shows
-    /// this line after it.
     attempt_restart: []u8,
-    /// The unfinished tail of the answer, shown until the text it follows is
-    /// committed. It replaces the tail sent before it.
     assistant_tail: []Event,
 
     pub fn clone(self: Event, alloc: Allocator) Allocator.Error!Event {
@@ -118,7 +106,6 @@ fn cloneEventSlice(alloc: Allocator, source: []const Event) Allocator.Error![]Ev
     return out;
 }
 
-/// Frees every event in `events` and the slice itself.
 pub fn freeEventSlice(alloc: Allocator, events: []Event) void {
     for (events) |*event| event.deinit(alloc);
     alloc.free(events);
@@ -188,9 +175,6 @@ const ActiveFootnote = struct {
     append_body: bool,
 };
 
-/// An ordered list item whose number was padded to right-align its marker.
-/// Source lines indented to `content_column` belong to the item and move
-/// right by `shift`, the padding of this item and the items it is nested in.
 const OpenOrderedItem = struct {
     content_column: usize,
     shift: usize,
@@ -198,14 +182,12 @@ const OpenOrderedItem = struct {
 
 pub const MarkdownProcessor = struct {
     line_buf: std.ArrayList(u8) = .empty,
-    /// The current line with its control sequences written as visible text.
     safe_line: std.ArrayList(u8) = .empty,
     pending_top_level_line: std.ArrayList(u8) = .empty,
     pipe_buf: std.ArrayList(u8) = .empty,
     code_buf: std.ArrayList(u8) = .empty,
     code_language: std.ArrayList(u8) = .empty,
     in_code_block: bool = false,
-    /// Set for fenced blocks; null while inside an indented code block.
     code_fence: ?bp.CodeFence = null,
     in_pipe_block: bool = false,
     pipe_last_line_has_lf: bool = false,
@@ -213,19 +195,13 @@ pub const MarkdownProcessor = struct {
     active_definition: bool = false,
     footnotes: std.ArrayList(Footnote) = .empty,
     active_footnote: ?ActiveFootnote = null,
-    /// Preview clone only: how the open line renders. Committed text stays committed.
     open_line_mode: inline_render.Mode = .committed,
-    /// Preview clone only: the footnote whose last body line is still open.
     open_body_note: ?usize = null,
-    /// Preview clone only: the line index of a header row the preview completes while it is open.
     open_pipe_row: ?usize = null,
-    /// Preview clone only: set when an open-end rule changes the open line.
     open_end_fired: bool = false,
-    /// Where new OSC 8 link ids come from. A preview points it at its own counter, so the shared counter never moves.
     link_ids: *u32 = &link_id_counter,
     next_footnote_number: usize = 0,
     previous_line_was_blank: bool = true,
-    /// Innermost last; each entry's shift already includes its parents'.
     open_ordered_items: std.ArrayList(OpenOrderedItem) = .empty,
 
     pub fn openTailByteCount(self: *const MarkdownProcessor) usize {
@@ -268,7 +244,6 @@ pub const MarkdownProcessor = struct {
         self.previous_line_was_blank = true;
     }
 
-    /// A deep copy of the held state, so flushing the copy never touches this processor.
     fn cloneForPreview(self: *const MarkdownProcessor, alloc: Allocator, link_ids: *u32) !MarkdownProcessor {
         var copy = MarkdownProcessor{
             .link_ids = link_ids,
@@ -305,10 +280,6 @@ pub const MarkdownProcessor = struct {
         return copy;
     }
 
-    /// Renders what the held text would commit, as the events a flush of this
-    /// processor produces, without changing this processor
-    /// (tests/tla/assistant_stream/StreamTail.tla CommittedIsPrefixOfFinal). The
-    /// caller owns the events appended to `tail`.
     pub fn renderProvisional(
         self: *const MarkdownProcessor,
         alloc: Allocator,
@@ -324,19 +295,13 @@ pub const MarkdownProcessor = struct {
         if (!preview.in_code_block) {
             const held_bytes = preview.line_buf.items.len;
             dropIncompleteUtf8(&preview.line_buf);
-            // Held pipe rows decide from the whole open line whether a
-            // delimiter row may still follow them, so they look before the cut.
             const held_pipe_rows = preview.in_pipe_block;
             if (held_pipe_rows) {
                 hideBlockMarkersOnlyLine(&preview, &result);
                 try completeOpenTableHeader(alloc, &preview, &result);
             }
-            // The open line shows only what later bytes cannot change, so no
-            // shown word changes its style or kind (FXC-2779). Table rows keep
-            // their own preview.
             if (!opensTableRow(&preview)) {
                 preview.line_buf.shrinkRetainingCapacity(try inline_render.decidedOpenLength(alloc, preview.line_buf.items));
-                // What is left is decided, so it renders as committed text does.
                 preview.open_line_mode = .committed;
             }
             if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
@@ -353,18 +318,15 @@ pub const MarkdownProcessor = struct {
         return result;
     }
 
-    /// The mode for a line: a finished line commits as it is, and the open line of the preview is open text.
     fn inlineMode(self: *const MarkdownProcessor, line_has_lf: bool) inline_render.Mode {
         return if (line_has_lf) .committed else self.open_line_mode;
     }
 
-    /// Marks the footnote body whose last line is the open line, so the preview renders it as open text.
     fn markOpenBodyLine(self: *MarkdownProcessor, line_has_lf: bool) void {
         const active = self.active_footnote orelse return;
         if (!line_has_lf and active.append_body) self.open_body_note = active.index;
     }
 
-    /// The held table rows that the stream has not finished. Committed text has none.
     fn openRows(self: *const MarkdownProcessor) block_render.OpenRows {
         if (!self.open_line_mode.isOpenEnd()) return .{};
         if (self.open_pipe_row) |first| return .{ .first = first, .mode = self.open_line_mode };
@@ -449,11 +411,6 @@ pub const MarkdownProcessor = struct {
         try self.flushFootnotes(alloc, out);
     }
 
-    /// Renders one line of model text. Control bytes, C1 controls, and invalid
-    /// UTF-8 become visible text such as `\x1b[2J` first, so a reply can never
-    /// clear the screen, erase scrollback, or switch the terminal's screen.
-    /// Joiners and other invisible format characters stay, since emoji
-    /// sequences and some scripts need them.
     fn handleModelLine(
         self: *MarkdownProcessor,
         alloc: Allocator,
@@ -563,8 +520,6 @@ pub const MarkdownProcessor = struct {
             self.active_blockquote = null;
         }
 
-        // An indented list marker continues a list, except that a plus sign in
-        // indented-code position stays code so diff-style lines are preserved.
         const indented_list_item = bp.hasIndentedCodePrefix(line) and
             (bp.parseUnorderedList(line) != null or bp.parseOrderedList(line) != null);
         const plus_in_code_position = indented_list_item and self.previous_line_was_blank and tu.leftTrim(line)[0] == '+';
@@ -700,8 +655,6 @@ pub const MarkdownProcessor = struct {
         try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(line, line_has_lf), out, false, &fs, self.link_ids, self.inlineMode(line_has_lf));
     }
 
-    /// Returns how far padded ordered markers move `line`, first closing the
-    /// open items it is not indented into. Blank lines keep items open.
     fn orderedItemShift(self: *MarkdownProcessor, line: []const u8) usize {
         if (tu.isBlankMarkdownLine(line)) return 0;
         const indent = line.len - tu.leftTrim(line).len;
@@ -862,10 +815,6 @@ const max_utf8_sequence_bytes = 4;
 
 const block_marker_bytes = "-=*#>|`_+~";
 
-/// A line made only of block markers and spaces shows nothing until it has
-/// text, since the text after the markers decides what block they open, or
-/// whether they open one at all. Such a line would otherwise reach the block
-/// parser, which reads `** **` as a thematic break.
 fn opensWithBlockMarkersOnly(text: []const u8) bool {
     var rest = std.mem.trim(u8, text, " \t");
     while (rest.len > 0) {
@@ -876,9 +825,6 @@ fn opensWithBlockMarkersOnly(text: []const u8) bool {
     return true;
 }
 
-/// Length of the block marker that starts `text`, or 0: one byte of
-/// `block_marker_bytes`, a list number with its `.` or `)`, a literal bullet,
-/// a footnote label with its `:`, or a definition's `:` (block_parse.zig).
 fn leadingBlockMarkerLength(text: []const u8) usize {
     if (std.mem.findScalar(u8, block_marker_bytes, text[0]) != null or text[0] == ':') return 1;
     if (std.mem.startsWith(u8, text, bp.literal_bullet)) return bp.literal_bullet.len;
@@ -905,29 +851,21 @@ fn digitPrefixLength(text: []const u8) usize {
     return length;
 }
 
-/// What a provisional render found on the held text.
 pub const ProvisionalResult = struct {
-    /// An open-end rule, a hidden block-marker line, or split UTF-8 changed the open line.
     open_end_applied: bool = false,
-    /// The held pipe row was completed with a display delimiter row.
     table_header_completed: bool = false,
 };
 
-/// Frees the events from `first` on, then removes them from `events`.
 pub fn deinitEventsFrom(alloc: Allocator, events: *std.ArrayList(Event), first: usize) void {
     for (events.items[first..]) |*event| event.deinit(alloc);
     events.shrinkRetainingCapacity(first);
 }
 
-/// Frees every event in `events`, then the list.
 pub fn deinitEvents(alloc: Allocator, events: *std.ArrayList(Event)) void {
     deinitEventsFrom(alloc, events, 0);
     events.deinit(alloc);
 }
 
-/// Collects a flush as events in stream order: the text before each table,
-/// code block, or rule, then that block. Its completions are the ones the
-/// stream uses for committed text.
 const EventCollector = struct {
     alloc: Allocator,
     events: *std.ArrayList(Event),
@@ -950,14 +888,12 @@ const EventCollector = struct {
         out.clearRetainingCapacity();
     }
 
-    /// On error the caller still owns the payload and frees it.
     fn deliverTable(raw: *anyopaque, table: TablePayload, out: *std.ArrayList(u8)) anyerror!void {
         const self: *EventCollector = @ptrCast(@alignCast(raw));
         try self.appendPendingText(out);
         try self.events.append(self.alloc, .{ .table = table });
     }
 
-    /// On error the caller still owns the payload and frees it.
     fn deliverCode(raw: *anyopaque, block: CodeBlockPayload, out: *std.ArrayList(u8)) anyerror!void {
         const self: *EventCollector = @ptrCast(@alignCast(raw));
         try self.appendPendingText(out);
@@ -971,9 +907,6 @@ const EventCollector = struct {
     }
 };
 
-/// A row that starts with a pipe and has no delimiter row yet is a table header
-/// the stream has not finished. The preview adds a display-only delimiter row
-/// with the same column count, so the header shows as a table and never as raw pipes.
 fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result: *ProvisionalResult) !void {
     if (preview.in_pipe_block) {
         if (!isSingleHeaderLine(preview.pipe_buf.items)) return;
@@ -983,20 +916,13 @@ fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result
         try appendDelimiterRow(alloc, &preview.pipe_buf, tableColumnCount(header));
         preview.pipe_last_line_has_lf = true;
         result.table_header_completed = true;
-        // The added row stands in for the delimiter row still arriving
-        // (`| :`), so that start shows nothing, or it would show as a body row.
         if (preview.line_buf.items.len > 0) {
             preview.line_buf.clearRetainingCapacity();
             result.open_end_applied = true;
         }
         return;
     }
-    // Escaping keeps spaces, tabs, and pipes, and every escape starts with a
-    // backslash, so a raw line that does not start with a pipe is no header
-    // either. Prose, most of a reply, stops here without a copy.
     if (!startsWithPipe(preview.line_buf.items)) return;
-    // The held line is raw model text. It goes into the table as committed
-    // text does: terminal-safe first, so no escape sequence reaches a cell (R4.6).
     preview.safe_line.clearRetainingCapacity();
     try text_utils.appendTerminalSafeText(alloc, &preview.safe_line, preview.line_buf.items);
     const open = preview.safe_line.items;
@@ -1014,9 +940,6 @@ fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result
     result.table_header_completed = true;
 }
 
-/// True when the committed path turns the open pipe row into a table once a
-/// delimiter row follows it. It runs the committed path on a copy, so the context
-/// the row sits in (a footnote, a quote, a list) decides, as it does for the commit.
 fn wouldFormTable(alloc: Allocator, preview: *const MarkdownProcessor, columns: usize) !bool {
     var copy_link_id = preview.link_ids.*;
     var copy = try preview.cloneForPreview(alloc, &copy_link_id);
@@ -1045,27 +968,15 @@ fn isSingleHeaderLine(pipe_buf: []const u8) bool {
     return pipe_buf.len > 0 and std.mem.findScalar(u8, pipe_buf, '\n') == pipe_buf.len - 1;
 }
 
-/// True when the open line is a table row, which keeps the table preview: a
-/// row that starts with a pipe, or a pipe line that joins a held pipe block.
-/// Any other line ends the pipe block before it renders, as prose that the
-/// open-line rules decide, even right after a table or a line with a `|`.
 fn opensTableRow(p: *const MarkdownProcessor) bool {
     return startsWithPipe(p.line_buf.items) or (p.in_pipe_block and bp.isPipeLine(p.line_buf.items));
 }
 
-/// Only a row that starts with a pipe may be a guessed table header. A list
-/// item, quote, or sentence with a pipe in it, such as `a || b` in inline
-/// code, stays text until a real delimiter row follows it.
 fn startsWithPipe(row: []const u8) bool {
     const trimmed = tu.leftTrim(row);
     return trimmed.len > 0 and trimmed[0] == pipe_byte;
 }
 
-/// The open line after a held header row decides whether the preview adds a
-/// delimiter row. Empty, or the start of a delimiter row with no dash yet
-/// (`|`, `| :`): it adds one. A delimiter row with a dash makes the table by
-/// itself, so the preview waits and does not add a second one. Any other line,
-/// such as a second text row, means the header is not a table.
 fn acceptsDelimiterNext(open: []const u8) bool {
     if (open.len == 0) return true;
     return startsWithPipe(open) and hasOnlyDelimiterBytes(open) and !bp.isSeparatorLine(open);
@@ -1079,7 +990,6 @@ fn hasOnlyDelimiterBytes(line: []const u8) bool {
     return true;
 }
 
-/// Counts the columns of a header row: the unescaped pipes between its outer pipes, plus one.
 fn tableColumnCount(row: []const u8) usize {
     var body = std.mem.trim(u8, row, " \t");
     if (body.len > 0 and body[0] == pipe_byte) body = body[1..];
@@ -1099,8 +1009,6 @@ fn appendDelimiterRow(alloc: Allocator, buf: *std.ArrayList(u8), columns: usize)
     try buf.append(alloc, '\n');
 }
 
-/// Drops the bytes of a multi-byte character that has not finished arriving,
-/// so the preview never shows them as escapes.
 fn dropIncompleteUtf8(held: *std.ArrayList(u8)) void {
     held.shrinkRetainingCapacity(withoutIncompleteUtf8(held.items).len);
 }
@@ -1189,15 +1097,12 @@ test "a streamed preview starts with no copy of the escaped-line scratch buffer"
     defer processor.deinit(alloc);
     var committed: std.ArrayList(u8) = .empty;
     defer committed.deinit(alloc);
-    // A committed line leaves its escaped copy in `safe_line`.
     try processor.push(alloc, "plain prose line\nnext ", &committed);
     try std.testing.expect(processor.safe_line.capacity > 0);
 
     var link_id: u32 = 1;
     var copy = try processor.cloneForPreview(alloc, &link_id);
     defer copy.deinit(alloc);
-    // Each use clears the buffer before it writes, so a preview needs none
-    // of it, and copying it would cost every preview an allocation.
     try std.testing.expectEqual(@as(usize, 0), copy.safe_line.items.len);
     try std.testing.expectEqual(@as(usize, 0), copy.safe_line.capacity);
     try std.testing.expectEqualStrings(processor.line_buf.items, copy.line_buf.items);
@@ -1329,7 +1234,6 @@ test "model control sequences render as visible text while markdown keeps its ow
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
 
-    // A stream can split an escape sequence and a UTF-8 C1 control across chunks.
     try processor.push(alloc, "**bold** \x1b[2J \x1b[?10", &out);
     try processor.push(alloc, "49h \xc2", &out);
     try processor.push(alloc, "\x9b31m \x1b[3J end\n", &out);
@@ -1338,8 +1242,6 @@ test "model control sequences render as visible text while markdown keeps its ow
         out.items,
     );
 
-    // A control byte inside a link target becomes text before the link is
-    // parsed, so the OSC 8 hyperlink fx writes carries no raw control byte.
     out.clearRetainingCapacity();
     try processor.push(alloc, "![alt](https://example.com/\x1bdiagram.png)\n", &out);
     try std.testing.expect(std.mem.find(u8, out.items, "https://example.com/\\x1bdiagram.png") != null);
@@ -1350,12 +1252,10 @@ test "model control sequences render as visible text while markdown keeps its ow
     try std.testing.expect(std.mem.find(u8, out.items, "https://example.com\\x07") != null);
     try std.testing.expect(std.mem.findScalar(u8, out.items, 0x07) == null);
 
-    // Joined emoji keep their zero-width joiner.
     out.clearRetainingCapacity();
     try processor.push(alloc, "team \u{1f469}\u{200d}\u{1f4bb}\n", &out);
     try std.testing.expectEqualStrings("team \u{1f469}\u{200d}\u{1f4bb}\n", out.items);
 
-    // The last line has no newline and reaches the output through flush.
     out.clearRetainingCapacity();
     try processor.push(alloc, "last \x1b]0;title\x07 line", &out);
     try processor.flush(alloc, &out);
@@ -2100,9 +2000,6 @@ test "underscore formatted URLs require exact active markers" {
         try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
     }
 
-    // Trailing underscores are outside the URL, as in GFM autolinks, so the
-    // mismatched runs pair on their shared length and the extra underscore
-    // stays literal next to the styled link.
     const mismatched_run_cases = [_]struct {
         input: []const u8,
         url: []const u8,
@@ -2250,7 +2147,6 @@ test "entity lookup is bounded and a long ampersand line renders in bounded time
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
 
-    // A semicolon farther than the longest accepted name never forms an entity.
     try processor.push(alloc, "&ampersand; &amp;\n", &out);
     try std.testing.expectEqualStrings("&ampersand; &\n", out.items);
 
@@ -3136,9 +3032,6 @@ test "tab indented fence inside a list item closes on a tab indented fence" {
     );
 }
 
-// Known cost of the plus rule: a loose nested list written as "- a", a blank
-// line, then "    + nested" renders the nested line as indented code, while
-// "-" or "*" at the same indent still become list items.
 test "indented plus line after a blank stays indented code" {
     const alloc = std.testing.allocator;
     var processor = MarkdownProcessor{};
@@ -3307,7 +3200,6 @@ const fuzz_markdown_list_pieces = [_][]const u8{
     "`c`",   "\u{754c}",
 };
 
-/// Open items nest strictly inward, and each level pads by at most two.
 fn expectOpenOrderedItemsNested(processor: *const MarkdownProcessor) !void {
     const items = processor.open_ordered_items.items;
     for (items, 0..) |item, i| {
@@ -4006,8 +3898,6 @@ test "line intake buffers partial lines and shows standalone carriage returns as
     try std.testing.expectEqualStrings("run \x1b[38;5;255mzig build\x1b[39m now\n", out.items);
 
     out.clearRetainingCapacity();
-    // Only a line feed ends a line. A carriage return inside one would move the
-    // cursor back over the line's gutter, so it shows as text.
     try processor.push(alloc, "left\rright\n", &out);
     try std.testing.expectEqualStrings("left\\x0dright\n", out.items);
 }
@@ -4091,24 +3981,18 @@ test "emphasis lookahead agrees with links, code spans, and bare URLs" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
 
-    // A backtick inside link text is not a code opener and a star inside a
-    // code span is not a closer.
     try processor.push(alloc, "[use `](https://example.com) **bold** `code`\n[use `](https://example.com) *open `code*`\n", &out);
     try std.testing.expect(std.mem.endsWith(u8, tu.nthLine(out.items, 0).?, " \x1b[1mbold\x1b[22m \x1b[38;5;255mcode\x1b[39m"));
     try std.testing.expect(std.mem.endsWith(u8, tu.nthLine(out.items, 1).?, " *open \x1b[38;5;255mcode*\x1b[39m"));
 
-    // Emphasis around a multi backtick code span still pairs.
     out.clearRetainingCapacity();
     try processor.push(alloc, "See _a ``b`c`` d_ end\n", &out);
     try std.testing.expectEqualStrings("See \x1b[3ma \x1b[38;5;255mb`c\x1b[39m d\x1b[23m end\n", out.items);
 
-    // URL punctuation is never read as markup, and a delimiter that ends a
-    // URL still closes the span around it.
     out.clearRetainingCapacity();
     try processor.push(alloc, "https://example.com/`x*y` **bold** `code`\n", &out);
     try std.testing.expect(std.mem.find(u8, out.items, ";https://example.com/`x*y`\x1b\\") != null);
     try std.testing.expect(std.mem.endsWith(u8, out.items, " \x1b[1mbold\x1b[22m \x1b[38;5;255mcode\x1b[39m\n"));
-    // A trailing delimiter is trimmed from the URL and closes the span.
     out.clearRetainingCapacity();
     try processor.push(alloc, "*see https://example.com/a* and `code`\n", &out);
     try std.testing.expect(std.mem.startsWith(u8, out.items, "\x1b[3msee \x1b]8;id=fx-"));
@@ -4117,9 +4001,6 @@ test "emphasis lookahead agrees with links, code spans, and bare URLs" {
         out.items,
         ";https://example.com/a\x1b\\\x1b[38;5;75m\x1b[4mhttps://example.com/a\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[23m and \x1b[38;5;255mcode\x1b[39m\n",
     ));
-    // Like a GFM autolink, a URL extends to the next whitespace regardless of
-    // active styles, so interior punctuation belongs to the URL and the rest
-    // of the line is read after it.
     out.clearRetainingCapacity();
     try processor.push(alloc, "*https://example.com/a*`some code` **bold** `x`\n", &out);
     try std.testing.expect(std.mem.startsWith(u8, out.items, "*\x1b]8;"));
@@ -4137,11 +4018,6 @@ test "emphasis flanking reads neighbouring code points not bytes" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
 
-    // An em dash, curly quotes, and a fullwidth comma are punctuation, so the
-    // marker beside them opens or closes; CJK letters are word characters,
-    // so a star still delimits between them while an underscore does not.
-    // Letters outside ASCII such as the micro sign are still letters, so an
-    // underscore between them stays intraword.
     try processor.push(alloc, "a\xc2\xb5_b_ and x\xc2\xaa_y_ and \xe3\x80\xb1_z_\n", &out);
     try std.testing.expectEqualStrings("a\xc2\xb5_b_ and x\xc2\xaa_y_ and \xe3\x80\xb1_z_\n", out.items);
     out.clearRetainingCapacity();
@@ -4186,7 +4062,6 @@ test "long lines of unmatched or unbalanced delimiters render in linear time" {
         .{ .prefix = "", .unit = "![", .repeat = 32 * 1024, .suffix = "]\n" },
         .{ .prefix = "", .unit = "[^", .repeat = 32 * 1024, .suffix = "]\n" },
     };
-    // Deeply nested successful pairs must not re-walk consumed ranges.
     out.clearRetainingCapacity();
     line.clearRetainingCapacity();
     for (0..32_000) |_| try line.appendSlice(alloc, "*a ");
@@ -4196,8 +4071,6 @@ test "long lines of unmatched or unbalanced delimiters render in linear time" {
     try processor.push(alloc, line.items, &out);
     try std.testing.expect(@divTrunc(io_mod.nanoTimestamp() - nested_started, std.time.ns_per_ms) < 500);
     try std.testing.expect(std.mem.startsWith(u8, out.items, "\x1b[3ma \x1b[3ma "));
-    // A closer that matches part of its run and then fails to place the rest
-    // must cache that failed remainder instead of rescanning other openers.
     out.clearRetainingCapacity();
     line.clearRetainingCapacity();
     for (0..32_000) |_| try line.appendSlice(alloc, "*a ");
@@ -4698,7 +4571,6 @@ const equal_docs = [_]PreviewDoc{
     .{ .name = "tilde-fence", .source = "~~~js\nlet y = 2\n~~~\n" },
 };
 
-/// Every document the commit checks use: the reply documents, then tables and code.
 const commit_documents = preview_docs ++ equal_docs;
 
 const Chunking = enum { byte1, byte3, word, whole };
@@ -4728,7 +4600,6 @@ fn nextChunkEnd(source: []const u8, start: usize, chunking: Chunking) usize {
     };
 }
 
-/// Pushes `bytes`, or flushes when null, and collects the events it commits.
 fn commitCollect(alloc: Allocator, processor: *MarkdownProcessor, bytes: ?[]const u8, events: *std.ArrayList(Event)) !void {
     var collector = EventCollector{ .alloc = alloc, .events = events };
     const completions = collector.completions();
@@ -4742,7 +4613,6 @@ fn commitCollect(alloc: Allocator, processor: *MarkdownProcessor, bytes: ?[]cons
     try collector.appendPendingText(&out);
 }
 
-/// Renders the provisional tail of `processor` as the text a reader sees.
 fn renderPreviewDisplay(alloc: Allocator, processor: *const MarkdownProcessor, out: *std.ArrayList(u8)) !void {
     var tail: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &tail);
@@ -4768,8 +4638,6 @@ fn appendEventDisplay(alloc: Allocator, event: Event, out: *std.ArrayList(u8)) !
     }
 }
 
-/// The shown text of `events` with ANSI removed: text, then table cells. Code
-/// lines count only with `with_code`, since code may show marks on purpose.
 fn plainOf(alloc: Allocator, events: []const Event, with_code: bool) ![]u8 {
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(alloc);
@@ -4785,7 +4653,6 @@ fn plainOf(alloc: Allocator, events: []const Event, with_code: bool) ![]u8 {
     return stripEscapes(alloc, unlinked);
 }
 
-/// Removes inline code spans, whose marks show on purpose.
 fn withoutInlineCode(alloc: Allocator, bytes: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -4810,8 +4677,6 @@ fn appendTableCells(alloc: Allocator, raw: *std.ArrayList(u8), table: TablePaylo
     }
 }
 
-/// A copy of `events` with adjacent text merged and empty text dropped, so two
-/// runs that split text differently compare equal.
 fn normalizedEvents(alloc: Allocator, events: []const Event) !std.ArrayList(Event) {
     var out: std.ArrayList(Event) = .empty;
     errdefer deinitEvents(alloc, &out);
@@ -4846,8 +4711,6 @@ fn countTag(events: []const Event, tag: std.meta.Tag(Event)) usize {
     return count;
 }
 
-/// Feeds `source` in `chunking` pieces and returns the committed events. With
-/// `check`, every push also renders a provisional tail and checks it.
 fn runPreviewDocument(alloc: Allocator, source: []const u8, chunking: Chunking, check: PreviewCheck, tally: *PreviewTally) !std.ArrayList(Event) {
     link_id_counter = 1;
     var processor = MarkdownProcessor{};
@@ -4890,7 +4753,6 @@ fn checkPreview(alloc: Allocator, processor: *const MarkdownProcessor, check: Pr
     tally.words_checked += try expectHeldWordsShown(alloc, processor, shown);
 }
 
-/// Everything the processor holds, so a preview that changes any of it fails.
 fn heldState(alloc: Allocator, p: *const MarkdownProcessor) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(alloc);
@@ -4948,8 +4810,6 @@ fn stripEscapes(alloc: Allocator, bytes: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-/// Checks the shown preview text: no raw `**`, `~~`, or `](`, no unpaired
-/// backtick, no line that starts with a pipe, and no visible byte escape.
 fn expectNoRawMarks(plain: []const u8) !void {
     for ([_][]const u8{ "**", "~~", "](", "\\x" }) |needle| {
         if (std.mem.find(u8, plain, needle) != null) return error.RawMarkShown;
@@ -4965,11 +4825,8 @@ fn expectNoRawMarks(plain: []const u8) !void {
     }
 }
 
-/// Counts the held words and checks each is in the preview. A line that
-/// rule 4 hides, such as "1.", holds a digit but shows nothing.
 fn expectHeldWordsShown(alloc: Allocator, p: *const MarkdownProcessor, plain: []const u8) !usize {
     var checked: usize = 0;
-    // Only the decided words of the open line show; the rest waits for later bytes.
     const decided = if (p.in_code_block or opensTableRow(p))
         p.line_buf.items
     else
@@ -5045,8 +4902,6 @@ test "provisional text shows every received word" {
     }
 }
 
-/// Replies whose open line is prose, a list item, a heading, or a quote: the
-/// open-line rules decide everything a reader sees of them while they stream.
 const open_line_documents = [_]PreviewDoc{
     .{ .name = "bullets", .source = "Here is the plan:\n\n- First item with a few words\n- Second item that is long enough to wrap onto a second row\n* Star bullet item\n+ Plus bullet item\n\nDone with bullets.\n" },
     .{ .name = "ordered", .source = "Steps:\n\n1. Build the binary\n2. Run the tests\n10. Ship it with a longer line of text\n" },
@@ -5069,10 +4924,8 @@ const open_line_documents = [_]PreviewDoc{
     .{ .name = "joined-graphemes", .source = "A \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} family, \u{1F44D}\u{1F3FD} ok, and \u{304B}\u{3099}\u{304D} kana.\n" },
 };
 
-/// One cell of shown text: a byte and the style it shows in.
 const StyledByte = struct { byte: u8, style: u64 };
 
-/// The bytes of `display` with ANSI removed, each with the SGR and link state it shows in.
 fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
     var out: std.ArrayList(StyledByte) = .empty;
     errdefer out.deinit(alloc);
@@ -5110,16 +4963,11 @@ fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
     return out.toOwnedSlice(alloc);
 }
 
-/// Checks that what a reader sees after a push, the committed text and then the
-/// tail, is a prefix of the final reply cell for cell, with the same style.
-/// SGR state is compared as the sequence of codes that led to it, so two
-/// renders that reach one style by different codes count as different.
 fn expectShownIsFinalPrefix(alloc: Allocator, shown_display: []const u8, final_display: []const u8) !void {
     const shown = try styledBytes(alloc, shown_display);
     defer alloc.free(shown);
     const final = try styledBytes(alloc, final_display);
     defer alloc.free(final);
-    // A tail line ends where the final line goes on, so trailing blanks are not shown cells.
     var len = shown.len;
     while (len > 0 and (shown[len - 1].byte == ' ' or shown[len - 1].byte == '\n')) len -= 1;
     if (len > final.len) return error.ShownCellChanged;
@@ -5161,7 +5009,6 @@ test "a streamed open line never shows a cell that changes later" {
     }
 }
 
-/// An open line and the source prefix whose committed render the tail shows.
 const DecidedCase = struct { open: []const u8, shows: []const u8 };
 
 const decided_cases = [_]DecidedCase{
@@ -5247,7 +5094,6 @@ test "an open line shows only the words whose final form is known" {
     }
 }
 
-/// Counts what the cut-point check compared and skipped.
 const CutTally = struct {
     cuts: usize = 0,
     compared: usize = 0,
@@ -5257,7 +5103,6 @@ const CutTally = struct {
     skipped_open_end: usize = 0,
 };
 
-/// Adds the delimiter row the preview shows under a held header, and returns the bytes to commit.
 fn withDelimiterRow(alloc: Allocator, held: *const MarkdownProcessor, prefix: []const u8, out: *std.ArrayList(u8)) ![]const u8 {
     if (held.in_pipe_block) {
         const header_line = held.pipe_buf.items[0..std.mem.findScalar(u8, held.pipe_buf.items, '\n').?];
@@ -5279,8 +5124,6 @@ fn appendLiteralDelimiter(alloc: Allocator, out: *std.ArrayList(u8), columns: us
     try out.append(alloc, '\n');
 }
 
-/// Checks one cut point: the provisional tail of the first `cut` bytes equals the
-/// events the processor commits for those bytes, unless an open-end rule changed the open line.
 fn expectTailMatchesCommit(alloc: Allocator, source: []const u8, cut: usize, tally: *CutTally) !void {
     tally.cuts += 1;
     link_id_counter = 1;
@@ -5306,7 +5149,6 @@ fn expectTailMatchesCommit(alloc: Allocator, source: []const u8, cut: usize, tal
     defer deinitEvents(alloc, &committed);
     try commitCollect(alloc, &fresh, input, &committed);
     try commitCollect(alloc, &fresh, null, &committed);
-    // What the reader sees: what was committed before the cut, then the tail.
     var shown: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &shown);
     try appendCopies(alloc, &shown, pushed.items);
@@ -5318,12 +5160,6 @@ fn expectTailMatchesCommit(alloc: Allocator, source: []const u8, cut: usize, tal
     tally.compared_table_header += @intFromBool(result.table_header_completed);
 }
 
-/// The commit check above adds the same delimiter row the preview adds, so it
-/// cannot see a wrong guess. This checks the guess against the whole reply: the
-/// line after a guessed header is a real delimiter row, so the preview never
-/// shows a table that the final reply does not have. It holds for real replies
-/// such as `commit_documents`, not for fuzzed text, where a header row may be
-/// followed by anything and the preview cannot know that yet.
 fn expectGuessedDelimiterComesNext(alloc: Allocator, source: []const u8, cut: usize) !void {
     link_id_counter = 1;
     var held = MarkdownProcessor{};
@@ -5479,8 +5315,6 @@ test "a held line and its terminal-safe copy agree on a leading pipe, whatever b
     }
 }
 
-// No lone "\r": a held header split before its "\n" still previews an
-// escaped carriage return that the commit drops (FXC-2391).
 const fuzz_preview_pieces = [_][]const u8{
     "**",                                 "*",     "~~",       "`",      "[",   "](", ")",       "|",
     "| --- |\n",                          "\n",    " ",        "- ",     "1. ", "> ", "# ",      "[^a]: ",
@@ -5540,17 +5374,11 @@ test "provisional previews keep committed output for fuzzed splits" {
 const OpenCase = struct {
     input: []const u8,
     visible: []const u8,
-    /// A styled run that must appear in the preview, such as `ansi.bold_open ++ "bold"`.
     styled: []const u8 = "",
-    /// A word that must sit inside inline code.
     code: []const u8 = "",
     source: []const u8,
 };
 
-// What an open line shows while the stream still sends it: only the whole
-// words before the first mark that has no partner yet (FXC-2779). An opening
-// `**`, backtick, `[`, or `~~` waits for its partner or for the end of the
-// line, so it never shows first as one style and then as another.
 const open_cases = [_]OpenCase{
     .{ .input = "Text with **bold", .visible = "Text with", .source = "an unclosed bold waits" },
     .{ .input = "**incomplete", .visible = "", .source = "an unclosed bold waits" },
@@ -5618,8 +5446,6 @@ fn expectPreviewHas(bytes: []const u8, needle: []const u8) !void {
     if (std.mem.find(u8, bytes, needle) == null) return error.OpenStyleMissing;
 }
 
-// Each named open line previews as its visible text, and as styled text where
-// the case names a style. The preview of an open line never commits anything.
 test "named open lines preview as open text" {
     const alloc = std.testing.allocator;
     for (open_cases) |case| {
@@ -5645,8 +5471,6 @@ test "named open lines preview as open text" {
     }
 }
 
-// Cells of a held table row that the stream has not finished show open text,
-// and only that row: the finished rows above it stay committed.
 test "an open marker-only line never previews as a rule" {
     const alloc = std.testing.allocator;
     const open_lines = [_][]const u8{
@@ -5725,7 +5549,6 @@ test "an open marker line that gains text previews as text, not as a rule" {
     }
     const shown = try displayOf(alloc, tail.items);
     defer alloc.free(shown);
-    // "****w5" opens emphasis with no partner yet, so it waits (FXC-2779).
     try std.testing.expect(std.mem.find(u8, shown, "w5") == null);
     try std.testing.expectEqualStrings("w1\n", shown);
 }
@@ -5744,8 +5567,6 @@ test "open table row shows its open marks as styled text" {
     try expectPreviewHas(preview.items, ansi.bold_open ++ "d");
 }
 
-/// The list from a streamed reply that flashed as a table: two items whose
-/// inline code holds `||`, and no delimiter row anywhere.
 const list_with_pipes_in_code =
     "* **All three fixes:**\n" ++
     "  1. **(a) src/flow.ts:576:** records `cal.object` as mutated.\n" ++
@@ -5753,7 +5574,6 @@ const list_with_pipes_in_code =
     "  3. **(c) src/frame.ts:929:** drops `f.pinned` (`pRoot === root || overlaps(p)`) instead.\n" ++
     "* And sharing is the follow-up.\n";
 
-/// The provisional tail of `source`, held as streamed text. The caller frees the events.
 fn previewTail(alloc: Allocator, source: []const u8, tail: *std.ArrayList(Event)) !void {
     link_id_counter = 1;
     var held = MarkdownProcessor{};
@@ -5799,7 +5619,6 @@ test "an open table header with escape sequences previews them escaped" {
     try std.testing.expectEqual(@as(usize, 1), countTag(tail.items, .table));
     for (tail.items) |event| {
         if (event != .table) continue;
-        // Cells may hold fx's own styles and links, but never the model's escapes.
         for (event.table.rows) |row| for (row.cells) |cell| {
             try std.testing.expect(std.mem.findScalar(u8, cell, 0x07) == null);
             try std.testing.expect(std.mem.find(u8, cell, "\x1b]0;") == null);

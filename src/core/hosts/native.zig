@@ -71,10 +71,6 @@ fn runClipboardCopy(
     }
 }
 
-/// Writes all of `text` to a helper's stdin before `deadline`. The fd is
-/// non-blocking, so a write never waits: it takes what fits and returns the
-/// count. When the pipe is full, the write waits in poll for room, up to the
-/// time left. `written` counts the bytes the helper took, for the caller's trace.
 fn writeClipboardText(
     io: std.Io,
     fd: std.posix.fd_t,
@@ -98,10 +94,6 @@ fn writeClipboardText(
     }
 }
 
-/// Waits until `fd` takes more bytes or `remaining_ms` passes. A signal ends
-/// the wait early, and the caller works out the time left from the deadline
-/// again, so signals cannot stretch the copy past it ("native clipboard copy
-/// keeps its deadline while signals interrupt the wait for room").
 fn waitWritable(fd: std.posix.fd_t, remaining_ms: i64) !void {
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
     switch (poll_once.pollOnce(&fds, remaining_ms) catch return error.WriteFailed) {
@@ -189,8 +181,6 @@ fn run_clipboard_process(
     };
 }
 
-// Publish eager file representations so the pasteboard server owns them after
-// this short-lived process exits.
 fn copy_file_to_clipboard(_: ?*anyopaque, alloc: std.mem.Allocator, path: []const u8) host.ClipboardError!bool {
     if (comptime builtin.target.os.tag != .macos) return false;
 
@@ -247,12 +237,9 @@ fn copy_file_to_clipboard(_: ?*anyopaque, alloc: std.mem.Allocator, path: []cons
 }
 
 const max_clipboard_text_bytes: usize = 16 * 1024 * 1024;
-/// stderr is read only to recognize xclip's "no text" message, which is short.
 const max_clipboard_read_stderr_bytes: usize = 1024;
 const clipboard_child_timeout_seconds = 2;
-/// Free buffer bytes the reader keeps for each read, in bytes.
 const clipboard_read_spare_capacity_bytes: usize = 64;
-/// Exit status xclip uses when the selection has no text target.
 const no_text_exit_code: u8 = 1;
 
 const ClipboardReadOutput = struct {
@@ -266,8 +253,6 @@ const ClipboardReadResult = struct {
     stderr: []u8,
 };
 
-// Both pipes are drained before the child is waited on: a child that fills a
-// pipe cannot exit until it is read, so waiting first would time out large text.
 fn collect_clipboard_read_output(
     alloc: std.mem.Allocator,
     child: *std.process.Child,
@@ -319,8 +304,6 @@ fn run_clipboard_read(
     return .{ .term = term, .text = output.text, .stderr = output.stderr };
 }
 
-/// True when the read failed only because the selection has no text target.
-/// xclip reports that as `Error: target STRING not available` with exit 1.
 fn noTextTarget(term: std.process.Child.Term, stderr: []const u8) bool {
     const code = switch (term) {
         .exited => |exit_code| exit_code,
@@ -332,8 +315,6 @@ fn noTextTarget(term: std.process.Child.Term, stderr: []const u8) bool {
         std.mem.endsWith(u8, message, " not available");
 }
 
-/// Runs a read command. Returns the stdout bytes, owned by the caller, or null
-/// when the read worked but found no text. Every failed read is an error.
 fn runClipboardTextRead(
     alloc: std.mem.Allocator,
     argv: []const []const u8,

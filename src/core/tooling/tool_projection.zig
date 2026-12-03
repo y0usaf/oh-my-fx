@@ -14,15 +14,11 @@ pub const Options = struct {
     permission_mode: types.PermissionMode = .auto,
     permission_rules: types.PermissionRuleSet = .{},
     subagent_available: bool = false,
-    /// Whether this surface runs monitors: only the terminal UI does.
     monitor_available: bool = false,
-    /// Profiles main can start a subagent in, listed beside the `subagent` tool.
     subagent_profiles: []const profiles.Entry = &.{},
-    /// Built-in tools fx lists in the toolbox menu instead of sending.
     behind_toolbox: []const []const u8 = &toolbox.default_behind,
 };
 
-/// The longest profile description shown to the model, on one line.
 const max_profile_description_bytes = 160;
 
 const BuildKind = enum { full, read_only };
@@ -392,21 +388,10 @@ const test_mirror_provider_tool = blk: {
     break :blk spec;
 };
 
-/// Owns the selected registry names and any separate guidance required by
-/// included provider-executed tools. The caller must deinitialize the result
-/// with the allocator passed to the builder.
 pub const EffectiveToolProjection = struct {
-    /// Borrowed registry names selected for model advertisement. The slice
-    /// storage is owned by this projection.
     advertised_names: []const []const u8,
-    /// Exact borrowed built-in schemas selected for model advertisement. The
-    /// slice storage is owned by this projection.
     advertised_functions: []const model_tool_schema.FunctionSchema,
     custom_guidance: []u8,
-    /// The built-in tools behind toolbox that this agent may use: the ones
-    /// `Options.behind_toolbox` names that would be offered if they were
-    /// direct. Toolbox lists, searches, opens, and runs only these. Borrowed
-    /// names; the slice storage is owned by this projection.
     toolbox_builtins: []const []const u8,
 
     pub fn deinit(self: *EffectiveToolProjection, alloc: Allocator) void {
@@ -526,9 +511,6 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
     };
 }
 
-/// The names in `options.behind_toolbox` whose tools this agent is offered,
-/// by the same rule as a direct tool (`builtinOffered`). Caller frees the
-/// slice.
 fn offeredBehindToolbox(alloc: Allocator, tool_set: tool_set_contract.ToolSet, kind: BuildKind, options: Options) Allocator.Error![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     errdefer names.deinit(alloc);
@@ -539,20 +521,14 @@ fn offeredBehindToolbox(alloc: Allocator, tool_set: tool_set_contract.ToolSet, k
     return names.toOwnedSlice(alloc);
 }
 
-/// Whether this agent is offered `tool` at all, wherever it is placed: the
-/// host has it and no rule takes it away with another tool. A tool this
-/// says no to is neither sent nor listed behind toolbox.
 fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_contract.ToolSet, options: Options) bool {
     if (!tool.model_visible) return false;
     if (!includeBuiltinForKind(tool.name, kind, tool_set)) return false;
     if (std.mem.eql(u8, tool.name, "subagent") and !options.subagent_available) return false;
     if (std.mem.eql(u8, tool.name, "monitor") and !options.monitor_available) return false;
-    // fx calls vision by name while attached images wait; it is never offered.
     if (std.mem.eql(u8, tool.name, "vision")) return false;
     if (options.permission_mode != .yolo) {
         if (tool.provider_executed and !providerExecutionIsAllowed(tool.name, options.permission_rules)) return false;
-        // A deny keyed by the tool's name, and for monitor one keyed by
-        // shell, takes it away; admission refuses its calls by the same rule.
         if (permissions.rulesHideTool(options.permission_rules, tool.name)) return false;
     }
     return true;
@@ -569,9 +545,6 @@ fn appendBuiltinTool(
     options: Options,
 ) !void {
     if (!builtinOffered(tool, kind, tool_set, options)) return;
-    // toolbox opens and runs these, so they stay out of the tools list
-    // (`tests/tla/toolbox/Toolbox.tla` ToolsFixed), and with toolbox denied
-    // they're denied too.
     if (toolNameInSet(options.behind_toolbox, tool.name)) return;
     try advertised_names.append(alloc, tool.name);
     if (!tool.provider_executed and tool.write_provider_advertisement_fn == null) {
@@ -595,9 +568,6 @@ fn appendBuiltinTool(
     }
 }
 
-/// Lists the profiles a subagent can start in, for the `subagent` tool's
-/// `profile`. A repository's descriptions are its own text, so each is cut to
-/// one bounded line and marked as the repository's.
 fn writeProfileGuidance(writer: *std.Io.Writer, entries: []const profiles.Entry) !void {
     try writer.writeAll("Agent profiles for the subagent tool's profile, a child's tools, permission mode, model, and prompt. Name one only when the task needs it; without one the child starts in the main profile and gets from you anything it leaves unset:");
     for (entries) |entry| {
@@ -618,9 +588,6 @@ fn writeProfileGuidance(writer: *std.Io.Writer, entries: []const profiles.Entry)
     }
 }
 
-/// A provider-executed tool is never dispatched locally, so an unsettled `ask`
-/// hides it exactly like a `deny`. The tool name doubles as the target pattern
-/// because the provider owns the call and fx never sees its arguments.
 fn providerExecutionIsAllowed(tool_name: []const u8, rules: types.PermissionRuleSet) bool {
     const permission = permissions.permissionNameForTool(tool_name);
     return switch (permissions.ruleDecisionForPermissionPattern(rules, permission, tool_name, .none)) {
@@ -883,12 +850,9 @@ test "toolbox lists a tool behind it only where the agent is offered that tool" 
         .{ .permission = @constCast("shell"), .pattern = @constCast("*"), .action = .deny },
     };
     const cases = [_]struct { options: Options, monitor_listed: bool }{
-        // The surface has no monitors, as with the experiment off or fx ask.
         .{ .options = .{ .behind_toolbox = &behind }, .monitor_listed = false },
-        // A rule that takes the shell tool away takes the monitor tool too.
         .{ .options = .{ .behind_toolbox = &behind, .monitor_available = true, .permission_rules = .{ .rules = &shell_denied } }, .monitor_listed = false },
         .{ .options = .{ .behind_toolbox = &behind, .monitor_available = true }, .monitor_listed = true },
-        // Full access ignores the deny rule, as it does for a direct tool.
         .{ .options = .{ .behind_toolbox = &behind, .monitor_available = true, .permission_mode = .yolo, .permission_rules = .{ .rules = &shell_denied } }, .monitor_listed = true },
     };
     for (cases) |case| {
@@ -917,7 +881,6 @@ test "toolbox leaves out a tool behind it that a rule denies, as the tools list 
         .{ .rules = &monitor_denied, .mode = .auto, .listed = &.{ "install_skill", "shell" }, .left_out = &.{"monitor"} },
         .{ .rules = &shell_denied, .mode = .auto, .listed = &.{"install_skill"}, .left_out = &.{ "shell", "monitor" } },
         .{ .rules = &skill_denied, .mode = .auto, .listed = &.{ "monitor", "shell" }, .left_out = &.{"install_skill"} },
-        // Full access ignores the rules, as it does for a direct tool.
         .{ .rules = &skill_denied, .mode = .yolo, .listed = &.{ "install_skill", "monitor", "shell" }, .left_out = &.{} },
     };
     for (cases) |case| {

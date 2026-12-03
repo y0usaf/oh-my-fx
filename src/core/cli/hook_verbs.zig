@@ -1,7 +1,3 @@
-//! The `fx hook` verbs: how their arguments are read, what each subcommand does, and the text or JSON
-//! each prints. `fx hook` in the shell and `/hook` in the TUI both call `run`, so the two print the same
-//! thing. Output goes to the writers the caller passes in; nothing here reads a terminal.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -19,24 +15,14 @@ const hook_engine = @import("../../hooks/hooks.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// What `run` reads and writes. The writers take the results and the messages; the rest says whose
-/// hooks to look at.
 pub const Context = struct {
     gpa: Allocator,
-    /// Text or JSON results.
     out: *std.Io.Writer,
-    /// Usage errors and other messages that are not results.
     err: *std.Io.Writer,
-    /// The person's home folder, or null when fx has none.
     home: ?[]const u8,
     workspace_root: []const u8,
-    /// Whether `experimental.hooks` is on. `fx hook list` says so; `test` runs hooks either way.
     hooks_enabled: bool,
-    /// Whether this process is fx's own agent (`AI_AGENT=fx`), which may not disable a hook.
-    /// The CLI reads it from the environment when it starts; the TUI's `/hook` job reads it on the UI thread
-    /// when the job is created.
     agent_is_fx: bool,
-    /// Stops the hooks of `test` when set, as Esc does in the TUI. The CLI passes null: its signal handler ends the hook groups (R3.9).
     cancel: ?*const std.atomic.Value(bool) = null,
 };
 
@@ -52,7 +38,6 @@ fn writeStderr(ctx: Context, text: []const u8) !void {
     try ctx.err.writeAll(text);
 }
 
-/// One line of JSON, with its newline.
 fn writeJsonLine(ctx: Context, text: []const u8) !void {
     try writeStdout(ctx, text);
     try writeStdout(ctx, "\n");
@@ -75,14 +60,12 @@ fn writeJsonCommandFailureCode(alloc: Allocator, ctx: Context, kind: []const u8,
     try writeJsonLine(ctx, json);
 }
 
-/// The usage line for `fx hook`.
 fn writeUsage(ctx: Context) !void {
     try writeStderr(ctx, "usage: fx ");
     try writeStderr(ctx, command_specs.topLevelUsage(builtin_commands.top_level_registry, .hook));
     try writeStderr(ctx, "\n");
 }
 
-/// What is wrong with the flags in `args`, or null when they are fine. The caller frees the result.
 fn flagProblem(alloc: Allocator, args: []const [:0]const u8) !?[]u8 {
     const parser: cli_flags.Parser = .init(&builtin_commands.hook_parse_options, args);
     var writer: std.Io.Writer.Allocating = .init(alloc);
@@ -103,12 +86,9 @@ fn writeFlagProblem(alloc: Allocator, ctx: Context, args: []const [:0]const u8) 
     try writeStderr(ctx, "\n");
 }
 
-/// Whether `args` carries `--json`. Each argument is read alone, as the flag parser reads it, so no
-/// flag text is compared by hand.
 fn requestsJson(args: []const [:0]const u8) bool {
     for (args) |arg| {
         var parser: cli_flags.Parser = .init(&builtin_commands.hook_parse_options, &.{arg});
-        // A flag the parser rejects is reported by the full parse, so this look only skips the argument.
         const item = (parser.next() catch null) orelse continue;
         switch (item) {
             .option => |found| if (hook_flag_ids[found.index].? == .json) return true,
@@ -118,26 +98,19 @@ fn requestsJson(args: []const [:0]const u8) bool {
     return false;
 }
 
-/// What `fx hook trust` names: one hook by id, or every hook that waits for trust.
 const HookTrust = union(enum) { id: []const u8, all };
 
-/// What `fx hook test` runs: one event, and optionally a match value and a JSON object of fields.
 const HookTest = struct {
-    /// Null when the word is not an event name; the run reports it.
     event: ?hook_engine.EventName,
     event_word: []const u8,
     match: ?[]const u8 = null,
     input: ?[]const u8 = null,
 };
 
-/// What `fx hook log` shows: how many recent runs.
 const HookLog = struct { limit: usize };
 
-/// The seven verbs of `fx hook`, in the order the usage names them. The `/hook` job and the typo suggestion read it.
 pub const verb_words = [_][]const u8{ "list", "show", "trust", "enable", "disable", "test", "log" };
 
-/// The words after `fx hook`: `list` (or `ls`), `show ID`, `trust`, `enable`, `disable`, `test`, or `log`,
-/// each with `--json` when asked.
 const HookOptions = struct {
     command: union(enum) {
         list,
@@ -154,7 +127,6 @@ const HookOptions = struct {
 const HookFlag = enum { json, all, match, input, limit };
 const hook_flag_ids = cli_flags.idTable(HookFlag, &builtin_commands.hook_parse_options);
 
-/// Reads the words after `fx hook`. `ls` names the list action, as `fx sessions ls` does.
 pub fn parseHookArgs(args: []const [:0]const u8) error{ InvalidHookFlag, HookNeedsCommand, UnknownHookCommand, HookNeedsId, HookTrustNeedsTarget, HookTrustIdAndAll, HookTestNeedsEvent, InvalidHookLimit, TooManyHookArgs }!HookOptions {
     var positional: [2][]const u8 = undefined;
     var positional_len: usize = 0;
@@ -182,7 +154,6 @@ pub fn parseHookArgs(args: []const [:0]const u8) error{ InvalidHookFlag, HookNee
     const word = positional[0];
     const is_test = std.mem.eql(u8, word, "test");
     const is_log = std.mem.eql(u8, word, "log");
-    // Only `test` takes --match and --input, and only `log` takes --limit.
     if ((match_value != null or input_value != null) and !is_test) return error.InvalidHookFlag;
     if (limit_value != null and !is_log) return error.InvalidHookFlag;
     if (is_log) {
@@ -207,7 +178,6 @@ pub fn parseHookArgs(args: []const [:0]const u8) error{ InvalidHookFlag, HookNee
         if (positional_len == 1) return error.HookTrustNeedsTarget;
         return .{ .command = .{ .trust = .{ .id = positional[1] } }, .json = json };
     }
-    // Only `trust` takes --all; every other subcommand refuses it as an unknown flag.
     if (all) return error.InvalidHookFlag;
     if (std.mem.eql(u8, word, "list") or std.mem.eql(u8, word, "ls")) {
         if (positional_len != 1) return error.TooManyHookArgs;
@@ -231,7 +201,6 @@ pub fn parseHookArgs(args: []const [:0]const u8) error{ InvalidHookFlag, HookNee
     return error.UnknownHookCommand;
 }
 
-/// The first word after `fx hook` that is not a flag.
 fn firstHookWord(args: []const [:0]const u8) ?[]const u8 {
     for (args) |arg| {
         if (!std.mem.startsWith(u8, arg, "-")) return arg;
@@ -239,7 +208,6 @@ fn firstHookWord(args: []const [:0]const u8) ?[]const u8 {
     return null;
 }
 
-/// The closest hook word to `word`, for a typo; null when none is close.
 pub fn hookWordSuggestion(word: []const u8) ?[]const u8 {
     if (word.len == 0) return null;
     for (verb_words) |candidate| {
@@ -248,7 +216,6 @@ pub fn hookWordSuggestion(word: []const u8) ?[]const u8 {
     return null;
 }
 
-/// The JSON `kind` a failed `fx hook` call reports: the subcommand's kind when the words name one.
 fn hookOutputKind(args: []const [:0]const u8) []const u8 {
     const word = firstHookWord(args) orelse return "hook";
     if (std.mem.eql(u8, word, "list") or std.mem.eql(u8, word, "ls")) return "hook_list";
@@ -260,7 +227,6 @@ fn hookOutputKind(args: []const [:0]const u8) []const u8 {
     return "hook";
 }
 
-/// The text of a `fx hook` usage error. The caller adds the `fx hook: ` prefix in text.
 fn hookUsageMessage(alloc: Allocator, args: []const [:0]const u8, err: anyerror) ![]u8 {
     return switch (err) {
         error.HookNeedsCommand => alloc.dupe(u8, "needs a command: list, show, trust, enable, disable, test, or log"),
@@ -281,7 +247,6 @@ fn hookUsageMessage(alloc: Allocator, args: []const [:0]const u8, err: anyerror)
     };
 }
 
-/// The command line a hook runs: the shell text, or the argv items joined by spaces.
 fn hookCommandText(arena: Allocator, command: anytype) ![]const u8 {
     return switch (command) {
         .shell => |text| text,
@@ -296,7 +261,6 @@ fn hookCommandText(arena: Allocator, command: anytype) ![]const u8 {
     };
 }
 
-/// The status `fx hook list` shows for hook `index`. `fx status` and `fx doctor` count with it too.
 fn hookStatus(loaded: *const hooks_host.loader.Snapshot, index: usize) output_contracts.HookStatus {
     if (loaded.disabled[index]) return .disabled;
     if (loaded.trusted[index]) return .trusted;
@@ -304,7 +268,6 @@ fn hookStatus(loaded: *const hooks_host.loader.Snapshot, index: usize) output_co
     return .waiting;
 }
 
-/// One loaded hook as the CLI reports it. Strings point into `loaded` or into `arena`.
 fn hookRow(arena: Allocator, loaded: *const hooks_host.loader.Snapshot, index: usize) !output_contracts.HookRow {
     const hook = loaded.hooks[index];
     return .{
@@ -319,8 +282,6 @@ fn hookRow(arena: Allocator, loaded: *const hooks_host.loader.Snapshot, index: u
     };
 }
 
-/// What `fx status` and `fx doctor` say about this workspace's hooks: the same load `fx hook list`
-/// makes, counted by the same status. The problem strings are allocated with `arena`.
 pub fn loadSummary(
     arena: Allocator,
     enabled: bool,
@@ -356,8 +317,6 @@ pub fn loadSummary(
     return summary;
 }
 
-/// The hooks line of `fx status`. A read failure is traced and shown as unavailable: status never
-/// fails because of a hook file.
 pub fn statusHooks(arena: Allocator, enabled: bool, home: ?[]const u8, workspace_root: []const u8) output_contracts.HooksStatus {
     const home_path = home orelse {
         debug_trace.logf("hooks", "status did not read the hooks: no home folder", .{});
@@ -430,7 +389,6 @@ fn writeRendered(alloc: Allocator, ctx: Context, snapshot: anytype, format: outp
     return exit_ok;
 }
 
-/// The names of the events a hook file can use, in the order the engine declares them, joined for a message.
 fn hookEventList(alloc: Allocator) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -441,8 +399,6 @@ fn hookEventList(alloc: Allocator) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-/// The user event whose file name is `name`, such as `PreToolUse`, or null when none is.
-/// Engine-only events such as TurnEnd are never returned, so `fx hook test` cannot run them.
 fn hookEventNamed(name: []const u8) ?hook_engine.EventName {
     for (hook_engine.event.user_events) |event| {
         if (std.mem.eql(u8, event.fileName(), name)) return event;
@@ -450,8 +406,6 @@ fn hookEventNamed(name: []const u8) ?hook_engine.EventName {
     return null;
 }
 
-/// Reads `--input`: a JSON object whose keys become the event's fields. Each value keeps its raw JSON text.
-/// Text nested past what Stringify takes is refused before it is parsed, since each value is stringified below.
 fn parseHookInput(arena: Allocator, text: []const u8) ![]hook_engine.Field {
     if (json_depth.exceedsDepth(text, json_depth.stringify_max_depth)) return error.HookInputTooDeep;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
@@ -470,8 +424,6 @@ fn parseHookInput(arena: Allocator, text: []const u8) ![]hook_engine.Field {
     return fields;
 }
 
-/// `fx hook test EVENT`: runs every hook that matches on a sample event, waiting ones included, and shows the merged answer.
-/// Disabled hooks do not run. It runs even when experimental.hooks is off, so a person can try a hook before turning hooks on.
 fn runHookTest(
     alloc: Allocator,
     ctx: Context,
@@ -510,13 +462,10 @@ fn runHookTest(
         .match_value = test_opts.match,
         .fields = fields,
     };
-    // fx's own agent runs only trusted hooks. A person's run also runs the hooks that wait for trust.
     const trust_required = ctx.agent_is_fx;
     const skipped_waiting = if (trust_required) try runtime.countWaiting(name, test_opts.match) else 0;
     var outcome = (try runtime.dispatch(alloc, event, trust_required, ctx.cancel)) orelse hook_engine.Outcome{};
     defer outcome.deinit(alloc);
-    // A cancelled run has no result: its hooks were stopped, and a hook set to block on failure would only report
-    // that stop as a deny. The caller says the run was cancelled.
     if (ctx.cancel) |flag| {
         if (flag.load(.acquire)) return exit_failure;
     }
@@ -546,10 +495,8 @@ fn runHookTest(
     return writeRendered(alloc, ctx, snapshot, format);
 }
 
-/// How many recent runs `fx hook log` shows when `--limit` is not given.
 const hook_log_default_limit: usize = 20;
 
-/// The `--limit` value: a whole number of at least 1, or the default.
 fn parseHookLimit(text: ?[]const u8) error{InvalidHookLimit}!usize {
     const value = text orelse return hook_log_default_limit;
     const limit = std.fmt.parseInt(usize, value, 10) catch return error.InvalidHookLimit;
@@ -557,10 +504,8 @@ fn parseHookLimit(text: ?[]const u8) error{InvalidHookLimit}!usize {
     return limit;
 }
 
-/// The largest run-log file `fx hook log` reads. The log keeps each file near 1 MiB, so this leaves room.
 const hook_log_max_bytes: usize = 16 * 1024 * 1024;
 
-/// Appends the lines of one run-log file, in order. A missing file adds none; empty lines are skipped.
 fn readRunLogLines(arena: Allocator, path: []const u8, lines: *std.ArrayList([]const u8)) !void {
     const io = io_mod.getIo();
     var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
@@ -576,13 +521,11 @@ fn readRunLogLines(arena: Allocator, path: []const u8, lines: *std.ArrayList([]c
     }
 }
 
-/// Writes the failure for a run log that exists but cannot be read.
 fn runLogReadFailure(alloc: Allocator, ctx: Context, json: bool, arena: Allocator, err: anyerror) !u8 {
     const message = try arena.print("could not read the run log: {s}", .{@errorName(err)});
     return writeHookFailure(alloc, ctx, json, "hook_log", @errorName(err), message);
 }
 
-/// `fx hook log`: the most recent hook runs, oldest first. Reads the run log and the older file it moved aside.
 fn runHookLog(
     alloc: Allocator,
     ctx: Context,
@@ -603,7 +546,6 @@ fn runHookLog(
         if (err == error.OutOfMemory) return err;
         return runLogReadFailure(alloc, ctx, json, arena, err);
     };
-    // The older file's lines come first, so the last `limit` lines are the newest.
     const start = if (lines.items.len > limit) lines.items.len - limit else 0;
     var entries: std.ArrayList(output_contracts.HookLogEntry) = .empty;
     var skipped: usize = 0;
@@ -622,14 +564,12 @@ fn runHookLog(
     return writeRendered(alloc, ctx, snapshot, format);
 }
 
-/// Reads one run-log line. Null when the line is not a JSON object with every field the log writes.
 pub fn parseHookLogLine(arena: Allocator, line: []const u8) !?output_contracts.HookLogEntry {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
     if (parsed != .object) return null;
-    // A line with a missing or wrongly typed field is not a run. The reader counts it as unreadable.
     return readHookLogEntry(parsed.object) catch null;
 }
 
@@ -680,7 +620,6 @@ fn logCount(object: std.json.ObjectMap, key: []const u8) LogFieldError!usize {
     return std.math.cast(usize, number) orelse error.MalformedLogField;
 }
 
-/// Whether a `fx hook` subcommand writes the trust file.
 fn writesTrustFile(command: anytype) bool {
     return switch (command) {
         .list, .show, .@"test", .log => false,
@@ -688,7 +627,6 @@ fn writesTrustFile(command: anytype) bool {
     };
 }
 
-/// The subcommand word fx's own agent may not run, or null when the agent may run it.
 fn agentRefusedWord(command: anytype) ?[]const u8 {
     return switch (command) {
         .disable => "disable",
@@ -696,7 +634,6 @@ fn agentRefusedWord(command: anytype) ?[]const u8 {
     };
 }
 
-/// Writes a `fx hook` failure: a JSON failure with `kind`, `error`, and `code`, or the message on stderr.
 fn writeHookFailure(alloc: Allocator, ctx: Context, json: bool, kind: []const u8, code: []const u8, message: []const u8) !u8 {
     if (json) {
         try writeJsonCommandFailureCode(alloc, ctx, kind, code, message);
@@ -707,14 +644,12 @@ fn writeHookFailure(alloc: Allocator, ctx: Context, json: bool, kind: []const u8
     return exit_failure;
 }
 
-/// Writes the unknown-hook failure. The text names the id; the JSON code is `UnknownHook`.
 fn writeUnknownHook(alloc: Allocator, ctx: Context, json: bool, kind: []const u8, id: []const u8) !u8 {
     const message = try alloc.print("No hook with id \"{f}\" for this workspace.", .{text_utils.terminalSafe(id)});
     defer alloc.free(message);
     return writeHookFailure(alloc, ctx, json, kind, "UnknownHook", message);
 }
 
-/// The refusal text for a trust change: the trust file's own problem, worded as `fx hook list` shows it.
 fn trustRefusedMessage(alloc: Allocator, loaded: *const hooks_host.loader.Snapshot, trust_file: []const u8) ![]u8 {
     for (loaded.problems) |problem| {
         if (std.mem.eql(u8, problem.path, trust_file)) return alloc.print("The trust file was refused: {f}", .{text_utils.terminalSafe(problem.message)});
@@ -722,8 +657,6 @@ fn trustRefusedMessage(alloc: Allocator, loaded: *const hooks_host.loader.Snapsh
     return alloc.dupe(u8, "The trust file was refused.");
 }
 
-/// Records one hook's digest as `trustee` trusted it, with the hook's identity. The label names the hook in the trust
-/// file. Returns whether the store changed.
 fn addTrustedHook(alloc: Allocator, arena: Allocator, store: *hooks_host.trust.Store, loaded: *const hooks_host.loader.Snapshot, index: usize, trustee: hooks_host.trust.Trustee) !bool {
     const hook = loaded.hooks[index];
     const label = try arena.print("{s} hook {s}", .{ hook.event.fileName(), hook.id });
@@ -731,18 +664,13 @@ fn addTrustedHook(alloc: Allocator, arena: Allocator, store: *hooks_host.trust.S
     return store.trustHook(alloc, loaded.digests[index], label, identity, trustee);
 }
 
-/// How long a trust command waits for another fx process to release the trust file. Past it,
-/// the command says the file is busy and changes nothing.
 const trust_lock_wait_ms = 3000;
 
-/// The outcome of taking the trust file's write lock for a command.
 const TrustLock = union(enum) {
     locked: hooks_host.trust.WriteLock,
     failed: u8,
 };
 
-/// Takes the trust file's write lock. When it cannot, writes the failure for `command` and
-/// returns its exit code.
 fn lockTrustFile(
     alloc: Allocator,
     ctx: Context,
@@ -762,7 +690,6 @@ fn lockTrustFile(
     return .{ .locked = lock };
 }
 
-/// The message `fx hook trust` and `fx hook enable` show when the trust file cannot be saved.
 fn trustSaveMessage(arena: Allocator, trust_file: []const u8, err: anyerror) ![]const u8 {
     if (err == error.NoFreeTempName) {
         const folder = std.Io.Dir.path.dirname(trust_file) orelse trust_file;
@@ -772,7 +699,6 @@ fn trustSaveMessage(arena: Allocator, trust_file: []const u8, err: anyerror) ![]
     return arena.print("could not save the trust file: {s}", .{types.plainErrorText(@errorName(err), &words)});
 }
 
-/// `fx hook trust ID` and `fx hook trust --all`. Saves the trust file only when it changes.
 fn runHookTrust(
     alloc: Allocator,
     ctx: Context,
@@ -793,7 +719,6 @@ fn runHookTrust(
         return writeHookFailure(alloc, ctx, json, "hook_trust", "TrustFileRefused", "The trust file was refused: fx could not read it");
     };
     defer store.deinit(alloc);
-    // fx's own agent records its trust as its own. A person's trust replaces an agent's mark.
     const trustee: hooks_host.trust.Trustee = if (ctx.agent_is_fx) .agent else .person;
     var changed = false;
     var trusted: std.ArrayList([]const u8) = .empty;
@@ -826,7 +751,6 @@ fn runHookTrust(
     return writeRendered(alloc, ctx, snapshot, format);
 }
 
-/// `fx hook enable ID` and `fx hook disable ID`. Saves the trust file only when the state changes.
 fn runHookState(
     alloc: Allocator,
     ctx: Context,
@@ -849,7 +773,6 @@ fn runHookState(
         return writeHookFailure(alloc, ctx, json, "hook_state", "TrustFileRefused", "The trust file was refused: fx could not read it");
     };
     defer store.deinit(alloc);
-    // A disabled record can outlive its hook file. Enable clears such a stranded record; disable needs a loaded hook.
     const stranded = !disabled and store.isDisabled(workspace_root, id);
     if (hookIndex(loaded, id) == null and !stranded) return writeUnknownHook(alloc, ctx, json, "hook_state", id);
     if (store.isDisabled(workspace_root, id) != disabled) {
@@ -931,7 +854,6 @@ test "fx hook test parses its event, match, and input" {
         },
         else => return error.TestExpectedEqual,
     }
-    // An unknown event parses; the run answers it with exit 2 and the list of events.
     const unknown = try parseHookArgs(&.{ "test", "Nope" });
     switch (unknown.command) {
         .@"test" => |opts| {
@@ -964,7 +886,6 @@ test "fx hook test refuses an --input nested past the stringify limit" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // The object is one level, so 255 arrays in it make the 256 levels Stringify takes, and 256 arrays make 257.
     const at_limit = try arena.print("{{\"a\":{s}}}", .{try nestedHookInputArrays(arena, 255)});
     const fields = try parseHookInput(arena, at_limit);
     try std.testing.expectEqual(@as(usize, 1), fields.len);
@@ -1013,7 +934,6 @@ test "fx hook parses trust, enable, and disable" {
     try std.testing.expectError(error.HookNeedsId, parseHookArgs(&.{"enable"}));
 }
 
-/// Writes a usage error: a JSON failure when `--json` is in the args, else the message and the usage line.
 fn writeHookUsageError(ctx: Context, alloc: Allocator, args: []const [:0]const u8, err: anyerror) !void {
     if (requestsJson(args)) {
         if (try flagProblem(alloc, args)) |problem| {
@@ -1036,18 +956,13 @@ fn writeHookUsageError(ctx: Context, alloc: Allocator, args: []const [:0]const u
     try writeUsage(ctx);
 }
 
-/// Whether `run` reads the settings and the workspace for these arguments. A usage error reads nothing,
-/// and neither does fx's own agent asking for `disable`, which `run` refuses first.
 pub fn needsSettings(args: []const [:0]const u8, agent_is_fx: bool) bool {
     const opts = parseHookArgs(args) catch return false;
     return !(agent_is_fx and agentRefusedWord(opts.command) != null);
 }
 
-/// Runs the `fx hook` words in `args` and returns the exit code: 0 for a result, 1 for a failure,
-/// 2 for a usage error. Output goes to `ctx.out`, messages to `ctx.err`.
 pub fn run(ctx: Context, args: []const [:0]const u8) u8 {
     return runChecked(ctx, args) catch |err| {
-        // The exit code below still says the command failed, so a message that cannot be written is dropped.
         ctx.err.print("fx hook: {s}\n", .{@errorName(err)}) catch {};
         return exit_failure;
     };
@@ -1059,8 +974,6 @@ fn runChecked(ctx: Context, args: []const [:0]const u8) !u8 {
         try writeHookUsageError(ctx, alloc, args, err);
         return exit_usage;
     };
-    // fx's own agent may not disable a hook. This runs before the home, the settings,
-    // or any file is read, so the answer does not depend on them.
     if (ctx.agent_is_fx) {
         if (agentRefusedWord(opts.command)) |word| {
             const message = try alloc.print("fx hook {s} needs a person, so it does not run inside fx's own agent.", .{word});
@@ -1103,8 +1016,6 @@ fn runChecked(ctx: Context, args: []const [:0]const u8) !u8 {
     }
 }
 
-/// Runs `hook_verbs.run` on its own thread, as the TUI's `/hook` job does, so a test can read the process's signal
-/// dispositions while the run is in progress.
 const TuiLikeRun = struct {
     home: []const u8,
     words: []const [:0]const u8,
@@ -1126,7 +1037,6 @@ const TuiLikeRun = struct {
     }
 };
 
-/// Waits until the hook writes its line to `signal`, which it does before it sleeps, so the run is in progress.
 fn waitForHookStart(signal: *hooks_host.test_signal.Signal) !void {
     var buf: [64]u8 = undefined;
     _ = signal.waitLine(&buf, 5000) catch |err| switch (err) {
@@ -1166,7 +1076,6 @@ test "a /hook test run the way the TUI job runs it leaves the SIGTERM handler al
     defer job.err.deinit();
     var thread = try std.Thread.spawn(.{}, TuiLikeRun.go, .{&job});
     const started = waitForHookStart(&pid_signal);
-    // Read the disposition while the hook runs, then stop the run and join it on every path.
     var during: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.TERM, null, &during);
     job.cancel.store(true, .seq_cst);
@@ -1174,7 +1083,6 @@ test "a /hook test run the way the TUI job runs it leaves the SIGTERM handler al
     try started;
     var after: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.TERM, null, &after);
-    // `handler` is an untagged C union, so compare the handler pointer, the field an install sets.
     try std.testing.expect(during.handler.handler == before.handler.handler);
     try std.testing.expect(after.handler.handler == before.handler.handler);
 }
@@ -1184,7 +1092,6 @@ test "fx's own agent is refused disable before the home or any file is read, and
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer err.deinit();
-    // No home and no workspace: the refusal must come first, so neither is reached.
     const ctx: Context = .{
         .gpa = std.testing.allocator,
         .out = &out.writer,
@@ -1198,7 +1105,6 @@ test "fx's own agent is refused disable before the home or any file is read, and
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "\"code\":\"TrustNeedsPerson\""));
     try std.testing.expectEqual(@as(usize, 0), err.written().len);
     try std.testing.expect(!needsSettings(&.{ "disable", "lint" }, true));
-    // Trust is not refused: it reads the home and the workspace, so it needs the settings.
     try std.testing.expect(needsSettings(&.{ "trust", "lint" }, true));
     try std.testing.expect(needsSettings(&.{ "enable", "lint" }, true));
 }

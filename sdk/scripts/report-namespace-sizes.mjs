@@ -1,13 +1,4 @@
 #!/usr/bin/env node
-// Reports how many code bytes each Zig namespace takes in a libfx artifact that
-// keeps function names: fx-core.wasm (its name section), or the Node-API addon
-// built with -Dlibfx-symbols=true (its ELF .symtab). CI's SDK package guards job
-// prints this report as information only; it never fails on the sizes.
-//
-//   node sdk/scripts/report-namespace-sizes.mjs <file>...
-//
-// The Markdown goes to stdout, and is also appended to $GITHUB_STEP_SUMMARY
-// when that variable is set.
 import { appendFileSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import {
@@ -43,7 +34,6 @@ const PERCENT = 100;
 const TABLE_HEADER = "| Namespace | Bytes | Share | Functions |";
 const TABLE_RULE = "| --- | ---: | ---: | ---: |";
 
-// The longest LEB128 number WASM encodes: a u64, such as a memory64 limit.
 const WASM_MAX_LEB128_BYTES = 10;
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d];
 const WASM_VERSION = 1;
@@ -114,8 +104,6 @@ class ByteCursor {
     return value;
   }
 
-  // Skips a LEB128 number the report does not use, such as a table64 or
-  // memory64 limit, which may be larger than a safe integer.
   skipUleb128() {
     const start = this.offset;
     for (let read = 1; this.readByte() & 0x80; read++) {

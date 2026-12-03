@@ -1,59 +1,3 @@
-//! A turn's workspace captures, while `experimental.workspace_capture` is
-//! on: the repository holding the session's folder, at the turn's start and
-//! end, and each other repository a tool acts in, saved as the session's
-//! `workspace_capture` items (D98).
-//!
-//! A host keeps one `TurnCapture` per session. `begin` runs where the turn
-//! starts, beside the prompt's images, then the host saves the user's
-//! prompt, then `start` takes the start capture as its own `std.Io` task,
-//! beside the turn's first request, and `settle` awaits it before the turn's
-//! first tool acts and again as the turn returns; `reach`, `end`, a fresh
-//! `begin`, and `deinit` settle first too, so the task never outlives its
-//! turn or the session it writes to. `end` runs on the turn's thread before the turn's commit and
-//! returns the token that commit uses; a host that commits on that thread
-//! may ask `token` instead. A failed commit keeps both the token and the end capture,
-//! so a retry of the same turn writes each once; `committed` ends the turn
-//! once a commit lands. A capture that fails, times out, or finds no
-//! repository still records what happened, and nothing here ever fails the
-//! turn.
-//!
-//! A repository whose worktree root is `/`, the home folder, or an
-//! ancestor of it is never captured, so a home folder kept as a dotfiles
-//! repository never enters fx's store: a tool that reaches one captures
-//! nothing, and a session whose folder lies in one records its start and end
-//! as unavailable with reason `private_root`. The trace records each skip
-//! (`isPrivateRoot`).
-//!
-//! In the app, a prompt sent while the previous answer is still drawn
-//! arrives after that turn's end capture and before the UI commits it, as a
-//! steering message or as an ordinary prompt: either begins a new capture
-//! turn, and the session keeps the ended turn's captures for its late
-//! commit (`Session.beginCaptureTurnKeeping`). The worker hands
-//! each ended turn's token to the UI with its finished prompt
-//! (`types.FinishedPrompt.capture_turn`), so every commit uses its own
-//! turn's token. The session holds at most one ended turn: when another
-//! ends first, the older one's captures are dropped, and its commit, still
-//! with its own token, writes none rather than another turn's.
-//!
-//! A capture waits for no maintenance. Retention's `check` decides whether
-//! the profile's captures leave room, within the capture's own deadline;
-//! when maintenance is due it starts in the background, one per process
-//! (`Maintenance`), and the capture is refused as `budget` at once. Captures
-//! stay refused while it runs, and are admitted again once it brings the
-//! space under the target. Hosts call `finishMaintenance` as the process
-//! ends, which gives it `exit_grace_ms` to finish and then cancels it.
-//!
-//! The host's cancel flag (`Context.cancel`) ends a capture early, recorded
-//! as unavailable with reason `cancelled`. It is set only by a cancel that
-//! stops the turn, such as Ctrl+C, an ACP cancel, an `fx ask` interrupt, or
-//! a subagent run's cancel, never by a steer or a subagent's report that
-//! interrupts the model, so a follow-up sent during a capture leaves it
-//! running. Each capture runs as a `std.Io` task that the turn's thread
-//! watches; on cancel the task is cancelled, which stops the git run in
-//! flight (safe_git ends its process group and passes the cancel on), so the
-//! capture ends within a git spawn rather than at its deadline. A capture
-//! begun after the cancel is recorded as cancelled without running, so a
-//! cancelled turn's end capture is too.
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
@@ -72,51 +16,27 @@ const test_controls = @import("turn_capture_test_controls.zig");
 const Allocator = std.mem.Allocator;
 const Session = session_adapter.Session;
 
-/// Whether this build can capture: it needs processes for git and threads
-/// for the indexer, which the libfx kernel and WebAssembly builds do not
-/// use. Hosts leave the start hook unset and skip the end capture when it
-/// is false.
 pub const supported = !build_options.libfx_kernel and !builtin.single_threaded and switch (builtin.target.os.tag) {
     .wasi, .freestanding => false,
     else => true,
 };
 
-/// One budget for a whole capture, every git run included, so a slow
-/// repository delays the turn by at most this much. A worktree's first
-/// capture, which creates its store or capture index, runs on the store's
-/// longer one-time budget instead (`capture_store.zig`).
 pub const deadline_ms: i64 = 2000;
 
-/// Bounds background maintenance, measuring included. It runs at most every
-/// `capture_retention.measure_interval_ms`, and no turn waits for it.
 pub const maintenance_deadline_ms: i64 = 30_000;
 
-/// How long `finishMaintenance` lets a maintenance running at process end
-/// finish before it cancels it.
 pub const exit_grace_ms: i64 = 3000;
 
-/// How often a turn waiting for its capture looks at the cancel flag.
 const cancel_poll_ms: i64 = 10;
 
 pub const Context = struct {
     session: *Session,
-    /// The home the session store uses; captures go under fx's folder in it,
-    /// `~/.fx` or `$FX_HOME` (`profile_paths.rootDir`).
     home: []const u8,
-    /// The folder the session works in; its repository is captured.
     path: []const u8,
-    /// Thread-safe, for the indexer's folder threads; nothing allocated
-    /// with it outlives the call.
     alloc: Allocator,
-    /// The host's flag for a cancel that stops the turn; once set, a capture
-    /// in flight ends and later ones record `cancelled` without running.
-    /// Never a flag a steer sets to interrupt the model, such as
-    /// `WorkerRuntime.worker_cancel_requested`. Null for a host with none.
     cancel: ?*const std.atomic.Value(bool) = null,
 };
 
-/// Where a host's captures go: the session store's home and the folder whose
-/// repository is captured. A subagent run borrows its parent's.
 pub const Target = struct {
     home: []const u8,
     path: []const u8,
@@ -126,73 +46,29 @@ pub const Target = struct {
     }
 };
 
-/// Repositories beyond the session's own that one turn captures, so a turn
-/// that wanders through many repositories delays its tools a bounded time.
 pub const max_reached = 8;
 
-/// Takes, encodes and saves one capture; `record` outside tests. A `skip`
-/// reason saves the capture as unavailable for that reason without taking it.
 const Recorder = fn (context: Context, turn: Session.CaptureTurn, phase: capture_store.Phase, lock: *std.Io.Mutex, trigger_tool: ?[]const u8, skip: ?capture_policy.Reason) void;
 
-/// A repository a tool reached, by worktree root. Owned,
-/// `std.heap.c_allocator`.
 const Reached = struct {
     root: []u8,
-    /// Its start capture is running; a parallel call that reaches the same
-    /// repository waits on `settled` until it is saved.
     saving: bool,
 };
 
-/// One session's turn captures. Hosts call `begin` and `start` on the turn's
-/// thread, `reach` from any tool call, possibly in parallel, `end` on the
-/// turn's thread, and `token` and `committed` from the thread that commits,
-/// which in the app is the UI thread for `committed` only. Every field is read and
-/// written under `mutex`, and no capture runs while it is held.
 pub const TurnCapture = struct {
     mutex: std.Io.Mutex = .init,
-    /// Broadcast whenever a reached repository's start capture is saved.
     settled: std.Io.Condition = .init,
     current: ?Session.CaptureTurn = null,
-    /// `begin` ran and the turn's own start capture has not.
     start_pending: bool = false,
-    /// The task taking the turn's own start capture beside its first
-    /// request (`start`), until `settle` awaits it.
     start_task: ?std.Io.Future(void) = null,
-    /// The start capture runs; `settle` callers that did not take
-    /// `start_task` wait on `settled` until it clears.
     start_running: bool = false,
-    /// Whether this turn's end capture is taken, so a retried commit does
-    /// not take a second one.
     ended: bool = false,
-    /// The worktree root holding the session's folder, found as the turn
-    /// began; null outside a repository. Owned, `std.heap.c_allocator`.
     main_root: ?[]u8 = null,
-    /// `main_root` is private (`isPrivateRoot`): the turn's own start and
-    /// end are recorded as unavailable without a capture.
     main_private: bool = false,
-    /// Other worktree roots the turn's tools reached, each with a start
-    /// capture taken before the first action that reached it (D98).
     reached: std.ArrayList(Reached) = .empty,
-    /// Bumped whenever the turn's repositories are forgotten, so a reach
-    /// that finishes after its turn ended never marks a later turn's entry.
     generation: u64 = 0,
-    /// The capture seam for tests; null takes real captures. A default of
-    /// `&record` would compile captures into builds that cannot take them.
     recorder: ?*const Recorder = null,
 
-    /// Begins the turn's captures: takes the session's capture token. A
-    /// steering message inside a turn still running (`fresh` false) adds
-    /// nothing. A prompt that arrives once the current turn's end capture
-    /// is taken, but before its commit, begins a new turn whether it is
-    /// steering or fresh, as the app delivers a prompt sent while the answer
-    /// is still drawn: the session keeps the ended turn's captures for its
-    /// commit, which carries its own token from `end`, and drops an ended
-    /// turn it kept before (`Session.beginCaptureTurnKeeping`). A fresh
-    /// prompt after a turn that never took its end capture, one abandoned,
-    /// drops that turn's captures. `token` never lends an ended turn's
-    /// token to the next turn. The host saves the user's prompt after this
-    /// and before `start`, so a kill during the start capture keeps the
-    /// prompt.
     pub fn begin(self: *TurnCapture, context: Context, fresh: bool) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -201,24 +77,16 @@ pub const TurnCapture = struct {
             return;
         }
         self.mutex.unlock(io);
-        // A start capture still running belongs to a turn that never settled
-        // it, such as one that ended before any tool or end capture.
         self.settle();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         const ended_turn = if (self.ended) self.current else null;
         self.forgetLocked();
-        // The session keeps the ended turn's captures for its commit.
         self.current = context.session.beginCaptureTurnKeeping(ended_turn);
         self.ended = false;
         self.start_pending = true;
     }
 
-    /// Starts the start capture of the turn `begin` began, once, as a
-    /// `std.Io` task, and returns: the capture runs beside the turn's first
-    /// request, and `settle` awaits it before the turn's first tool acts,
-    /// before `reach` and `end`, and before the next turn. When no task can
-    /// start, the capture runs here.
     pub fn start(self: *TurnCapture, context: Context, lock: *std.Io.Mutex) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -256,9 +124,6 @@ pub const TurnCapture = struct {
         self.start_running = true;
     }
 
-    /// Waits until the turn's start capture is saved, when `start` left it
-    /// running. Safe from any thread, and from several at once, such as tool
-    /// calls running in parallel: one awaits the task and the others wait.
     pub fn settle(self: *TurnCapture) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -276,19 +141,8 @@ pub const TurnCapture = struct {
         while (self.start_running) self.settled.waitUncancelable(io, &self.mutex);
     }
 
-    /// A tool is about to act in `dir`: the first action of the turn in a
-    /// repository other than the session's takes that repository's start
-    /// capture first. `dir` is a command's working folder or the folder of
-    /// a file a mutation writes; it may not exist yet. A parallel call that
-    /// reaches the same repository waits until that capture is saved; calls
-    /// that reach different repositories capture at once. A repository at
-    /// the filesystem root, at the home folder, or above it is never
-    /// captured (`isPrivateRoot`). The trace names every skip but the
-    /// session's own repository and one already captured.
     pub fn reach(self: *TurnCapture, context: Context, dir: []const u8, tool: []const u8, lock: *std.Io.Mutex) void {
         const io = io_mod.getIo();
-        // The session's own start capture comes before any other
-        // repository's.
         self.settle();
         const root = worktreeRoot(dir) orelse {
             traceReachSkipped(context, tool, "no_repository");
@@ -343,15 +197,8 @@ pub const TurnCapture = struct {
         self.settled.broadcast(io);
     }
 
-    /// Saves the end capture once per turn, held for the commit that uses
-    /// the token, and returns that token: null when no turn began. Runs on
-    /// the turn's thread: in the app, as the turn finishes and before its
-    /// finished prompt reaches the UI, which carries the token so the UI's
-    /// commit writes only this turn's captures. A retried commit's second
-    /// call returns the same token without a second capture.
     pub fn end(self: *TurnCapture, context: Context, lock: *std.Io.Mutex) ?Session.CaptureTurn {
         const io = io_mod.getIo();
-        // The start capture comes before the end.
         self.settle();
         self.mutex.lockUncancelable(io);
         const turn = self.current orelse {
@@ -362,7 +209,6 @@ pub const TurnCapture = struct {
             self.mutex.unlock(io);
             return turn;
         }
-        // A reached repository's start capture comes before its end.
         while (self.anySavingLocked()) self.settled.waitUncancelable(io, &self.mutex);
         self.ended = true;
         const private = self.main_private;
@@ -377,7 +223,6 @@ pub const TurnCapture = struct {
         }
         self.mutex.unlock(io);
         debug_trace.logf("workspace", "event=workspace_capture_end session={s} reached={d} thread={d}", .{ context.session.id(), roots.items.len, std.Thread.getCurrentId() });
-        // The end follows the start: a private repository stays uncaptured.
         self.capture(context, turn, .end, lock, null, if (private) .private_root else null);
         for (roots.items) |root| {
             var reached_context = context;
@@ -387,11 +232,6 @@ pub const TurnCapture = struct {
         return turn;
     }
 
-    /// The token of the current turn once its end capture is taken, for a
-    /// host that commits on the turn's own thread right after `end`. Null
-    /// when no turn began or it has not ended. The app's UI never asks: a
-    /// turn there may commit after the next has begun, so it uses the token
-    /// `end` returned, which rides on its finished prompt (D98).
     pub fn token(self: *TurnCapture) ?Session.CaptureTurn {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -399,10 +239,6 @@ pub const TurnCapture = struct {
         return if (self.ended) self.current else null;
     }
 
-    /// The commit that used `used` landed: its captures are written. A
-    /// commit that used no token, or the token of a turn no longer
-    /// current, such as an ended turn a steering message replaced, changes
-    /// nothing here.
     pub fn committed(self: *TurnCapture, used: ?Session.CaptureTurn) void {
         const turn = used orelse return;
         const io = io_mod.getIo();
@@ -415,8 +251,6 @@ pub const TurnCapture = struct {
         self.forgetLocked();
     }
 
-    /// Frees what the turn's repositories hold. The owner calls it once no
-    /// thread uses the captures.
     pub fn deinit(self: *TurnCapture) void {
         self.settle();
         self.forgetLocked();
@@ -445,16 +279,10 @@ pub const TurnCapture = struct {
         for (self.reached.items) |known| std.heap.c_allocator.free(known.root);
         self.reached.clearRetainingCapacity();
         self.generation +%= 1;
-        // A reach waiting on a forgotten repository looks again and finds
-        // its turn over.
         self.settled.broadcast(io_mod.getIo());
     }
 };
 
-/// A turn's own start capture as its task (`TurnCapture.start`). It owns
-/// copies of the context's paths, since the host's strings may change once
-/// `start` returns; the session, lock and cancel flag outlive it because
-/// every way past the turn settles it first.
 const StartJob = struct {
     turn_capture: *const TurnCapture,
     context: Context,
@@ -462,7 +290,6 @@ const StartJob = struct {
     lock: *std.Io.Mutex,
     skip: ?capture_policy.Reason,
 
-    /// Null when the paths cannot be copied; the caller captures in place.
     fn init(turn_capture: *const TurnCapture, context: Context, turn: Session.CaptureTurn, lock: *std.Io.Mutex, skip: ?capture_policy.Reason) ?StartJob {
         const home = std.heap.c_allocator.dupe(u8, context.home) catch return null;
         const path = std.heap.c_allocator.dupe(u8, context.path) catch {
@@ -483,8 +310,6 @@ const StartJob = struct {
     }
 };
 
-/// The start capture runs on the turn's own thread, before the first
-/// request, because no task could take it.
 fn traceStartInPlace(context: Context, reason: []const u8) void {
     debug_trace.logf("workspace", "event=workspace_capture_start_in_place session={s} reason={s}", .{ context.session.id(), reason });
 }
@@ -493,22 +318,16 @@ fn traceReachSkipped(context: Context, tool: []const u8, reason: []const u8) voi
     debug_trace.logf("workspace", "event=workspace_capture_reach_skipped session={s} tool={s} reason={s}", .{ context.session.id(), tool, reason });
 }
 
-/// Whether a repository at `root` is never captured, the session's own or
-/// one a tool reaches, by the store's own rule (`capture_store.isPrivateRoot`).
-/// Out of memory counts as private, so the capture is skipped.
 fn isPrivateRoot(root: []const u8, homes: []const ?[]const u8) bool {
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena_state.deinit();
     return capture_store.isPrivateRoot(arena_state.allocator(), root, homes) catch true;
 }
 
-/// The session ids whose captures one fork copies, source first.
 const ForkPair = struct { from: []const u8, to: []const u8 };
 
 const ForkPlan = struct { profile_root: []const u8, pairs: []const ForkPair };
 
-/// Which captures a fork copies, read from the fork's state on the caller's
-/// thread, owned by `arena`; null, traced, when it cannot be read.
 fn forkPlan(arena: Allocator, home: []const u8, source_id: []const u8, fork: *Session, copies: []const Session.ChildCopy) ?ForkPlan {
     const built = buildForkPlan(arena, home, source_id, fork, copies) catch |err| {
         debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err={s}", .{ source_id, fork.id(), @errorName(err) });
@@ -533,15 +352,6 @@ fn buildForkPlan(arena: Allocator, home: []const u8, source_id: []const u8, fork
     return .{ .profile_root = profile_root, .pairs = pairs.items };
 }
 
-/// Gives a fork the source's workspace captures, so retention keeps them
-/// while the fork's log refers to them (D98): the source session's under the
-/// fork's id, and each copied subagent's under its copy's id. A failure is
-/// traced and the fork stands without those captures. Runs as a `std.Io`
-/// task, so a fork never waits on git or on a store lock another fx holds: each copy
-/// may take up to `deadline_ms`. The owner keeps it until `done`, or until
-/// its own teardown, then calls `finish`, which skips the copies not begun
-/// and waits for the one running. Only the plan is read on the caller's
-/// thread; the task touches no session.
 pub const ForkCopy = struct {
     arena: std.heap.ArenaAllocator,
     plan: ForkPlan,
@@ -549,8 +359,6 @@ pub const ForkCopy = struct {
     finished: std.atomic.Value(bool) = .init(false),
     future: std.Io.Future(void) = undefined,
 
-    /// Starts the copy for a fork just made; null, traced, when it cannot
-    /// start. Owned by the caller until `finish`.
     pub fn start(home: []const u8, source_id: []const u8, fork: *Session, copies: []const Session.ChildCopy) ?*ForkCopy {
         const task = std.heap.c_allocator.create(ForkCopy) catch |err| {
             debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err={s}", .{ source_id, fork.id(), @errorName(err) });
@@ -584,13 +392,10 @@ pub const ForkCopy = struct {
         }
     }
 
-    /// Whether every copy has run, so `finish` returns at once.
     pub fn done(self: *const ForkCopy) bool {
         return self.finished.load(.acquire);
     }
 
-    /// Skips the copies not begun, waits for the one running, and frees
-    /// the task.
     pub fn finish(self: *ForkCopy) void {
         self.cancel.store(true, .release);
         self.future.await(io_mod.getIo());
@@ -612,9 +417,6 @@ fn copyRefs(arena: Allocator, profile_root: []const u8, from: []const u8, to: []
     debug_trace.logf("workspace", "event=workspace_capture_fork_refs from={s} to={s} copied={d} existing={d} conflicting={d} failed_refs={d} failed_stores={d}", .{ from, to, copied.copied, copied.existing, copied.conflicting, copied.failed_refs, copied.failed_stores });
 }
 
-/// Captures, encodes and saves one phase. The capture runs without `lock`,
-/// the host's session write lock, which only the save takes. One deadline
-/// bounds the space check and the capture.
 fn record(context: Context, turn: Session.CaptureTurn, phase: capture_store.Phase, lock: *std.Io.Mutex, trigger_tool: ?[]const u8, skip: ?capture_policy.Reason) void {
     const io = io_mod.getIo();
     var arena_state = std.heap.ArenaAllocator.init(context.alloc);
@@ -626,8 +428,6 @@ fn record(context: Context, turn: Session.CaptureTurn, phase: capture_store.Phas
         return;
     };
     const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(deadline_ms) });
-    // A skipped capture, a cancelled one, or one over the space budget
-    // records why and writes nothing.
     const refused: ?capture_policy.Reason = skip orelse if (cancelRequested(context.cancel)) .cancelled else admitCapture(arena, &process_maintenance, .{
         .home = context.home,
         .profile_root = profile_root,
@@ -670,10 +470,8 @@ fn cancelRequested(cancel: ?*const std.atomic.Value(bool)) bool {
     return flag.load(.acquire);
 }
 
-/// Takes one capture (`capture_store.capture` outside tests).
 const Capturer = fn (arena: Allocator, request: capture_store.Request) Allocator.Error!capture_store.Outcome;
 
-/// One capture running as a `std.Io` task; `done` is set as it returns.
 const CaptureJob = struct {
     arena: Allocator,
     request: capture_store.Request,
@@ -686,20 +484,8 @@ const CaptureJob = struct {
     }
 };
 
-/// Takes the capture, ending it early once `cancel` is set. It runs as a
-/// `std.Io` task while this thread waits, looking at `cancel` every
-/// `cancel_poll_ms`; on cancel, the task is cancelled and awaited. The git
-/// run in flight then stops at once (safe_git ends its process group and
-/// passes the cancel on to the capture's next step), and the capture ends;
-/// one that wrote no commit is recorded as unavailable with reason
-/// `cancelled`. A cancel that reaches the capture outside a git run stops it
-/// at its next one, or at the deadline. A cancel already set runs nothing.
-/// `arena` belongs to the task until it returns. Without a cancel flag, or
-/// when no task can start, the capture runs on this thread.
 fn runCapture(arena: Allocator, cancel: ?*const std.atomic.Value(bool), request_in: capture_store.Request, capturer: *const Capturer) Allocator.Error!capture_store.Outcome {
     const flag = cancel orelse return capturer(arena, request_in);
-    // The store also polls the flag inside each git run, so a cancel stops
-    // a running git even when the task's own cancel was already spent.
     var request = request_in;
     request.cancel = flag;
     if (flag.load(.acquire)) return .{ .status = .unavailable, .reason = .cancelled };
@@ -714,8 +500,6 @@ fn runCapture(arena: Allocator, cancel: ?*const std.atomic.Value(bool), request_
         }
         job.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(cancel_poll_ms), .clock = .awake } }) catch |err| switch (err) {
             error.Timeout => {},
-            // This thread's own task was cancelled: end the capture too,
-            // and leave the cancel for this thread's next step.
             error.Canceled => {
                 io.recancel();
                 cancelled = true;
@@ -735,10 +519,6 @@ fn runCapture(arena: Allocator, cancel: ?*const std.atomic.Value(bool), request_
     return outcome;
 }
 
-/// The worktree root holding `dir`, symlinks resolved, by `repo_root.zig`'s
-/// rules. Reads names and small metadata files only and never runs git, so
-/// a tool's every action can ask. Null outside a repository or for a
-/// relative `dir`. Owned, `std.heap.c_allocator`.
 fn worktreeRoot(dir: []const u8) ?[]u8 {
     if (!std.Io.Dir.path.isAbsolute(dir)) return null;
     const found = (repo_root.find(std.heap.c_allocator, dir) catch |err| {
@@ -752,20 +532,13 @@ fn worktreeRoot(dir: []const u8) ?[]u8 {
     };
 }
 
-/// What `admitCapture` checks for one capture.
 const Admit = struct {
     home: []const u8,
     profile_root: []const u8,
     session_id: []const u8,
-    /// The capture's own deadline; the check never waits past it.
     deadline: std.Io.Clock.Timestamp,
 };
 
-/// Why the profile's captures leave no room for this one, or null when they
-/// do. Never runs maintenance: while `maintenance` runs, every capture is
-/// refused without measuring, and when retention's `check` finds
-/// maintenance due, it starts `maintenance` and refuses this capture. Any
-/// failure here refuses the capture.
 fn admitCapture(arena: Allocator, maintenance: *Maintenance, request: Admit) ?capture_policy.Reason {
     const id = request.session_id;
     if (maintenance.running()) {
@@ -793,32 +566,22 @@ fn admitCapture(arena: Allocator, maintenance: *Maintenance, request: Admit) ?ca
         });
     }
     if (admission.admit) return null;
-    // The record keeps `budget` for everything over the budget; the trace
-    // above has the precise refusal.
     return switch (admission.refusal orelse .over_budget) {
         .over_budget, .busy, .maintenance_failed => .budget,
-        // A measure that ran out of time goes on in the background.
         .measure_failed => if (admission.due) .timeout else .io_error,
         .git_refused => .git_refused,
     };
 }
 
-/// What a request to start maintenance did.
 const Started = enum { started, already_running, failed };
 
-/// Retention's maintenance, run off the turn as a `std.Io` task, one at a
-/// time (`process_maintenance`). The owner calls `finish` before the
-/// process ends.
 const Maintenance = struct {
     mutex: std.Io.Mutex = .init,
     task: ?*MaintenanceTask = null,
-    /// The budget and target checks and maintenance use; tests lower them.
     budget: u64 = capture_retention.budget_bytes,
     target: u64 = capture_retention.target_bytes,
-    /// Runs one maintenance (`capture_retention.admit` outside tests).
     work: *const fn (arena: Allocator, config: capture_retention.Config) Allocator.Error!capture_retention.Admission = &capture_retention.admit,
 
-    /// Whether a maintenance this owner started is still running.
     fn running(self: *Maintenance) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -827,8 +590,6 @@ const Maintenance = struct {
         return !task.finished.load(.acquire);
     }
 
-    /// Starts maintenance of `profile_root` unless one is running. A
-    /// finished one is reaped first.
     fn start(self: *Maintenance, home: []const u8, profile_root: []const u8, key: []const u8) Started {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -848,9 +609,6 @@ const Maintenance = struct {
         return .started;
     }
 
-    /// Lets a running maintenance finish for up to `grace_ms`, then cancels
-    /// it: it stops at its next step, and its git run in flight stops at
-    /// once. Returns once it has ended and is freed.
     fn finish(self: *Maintenance, grace_ms: i64) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -877,19 +635,13 @@ const Maintenance = struct {
     }
 };
 
-/// The process's one maintenance owner.
 var process_maintenance: Maintenance = .{};
 
-/// Ends the process's maintenance, if one runs: it has `exit_grace_ms` to
-/// finish, then is cancelled. Hosts call it once their turns have stopped,
-/// as the process ends: `fx ask`, the app, and the ACP server.
 pub fn finishMaintenance() void {
     if (comptime !supported) return;
     process_maintenance.finish(exit_grace_ms);
 }
 
-/// One maintenance and what it needs, owned by its `Maintenance` until
-/// reaped. It opens its own session store, so it touches no host's.
 const MaintenanceTask = struct {
     arena: std.heap.ArenaAllocator,
     home: []const u8,
@@ -919,7 +671,6 @@ const MaintenanceTask = struct {
         std.heap.c_allocator.destroy(task);
     }
 
-    /// Frees a task that has finished.
     fn reap(task: *MaintenanceTask) void {
         task.future.await(io_mod.getIo());
         task.destroy();
@@ -957,17 +708,12 @@ const MaintenanceTask = struct {
     }
 };
 
-/// The profile's sessions by capture key, listed only when maintenance asks.
 const SessionLookup = struct {
     store: *session_adapter.Store,
     arena: Allocator,
     ids: collections.StringArrayMap([]const u8) = .empty,
     loaded: bool = false,
-    /// Whether this lookup has already listed the catalog a second time for
-    /// a key the first listing lacked.
     relisted: bool = false,
-    /// The catalog could not be read: every session counts as present and
-    /// open, so nothing is evicted.
     unknown: bool = false,
 
     fn view(self: *SessionLookup) capture_retention.Sessions {
@@ -993,9 +739,6 @@ const SessionLookup = struct {
         }
     }
 
-    /// The session id for `key`. A key the listing lacks is looked up
-    /// once more in a fresh listing, since another process may have
-    /// made the session after this one listed the catalog.
     fn idFor(self: *SessionLookup, key: []const u8) ?[]const u8 {
         self.load();
         if (self.ids.get(key)) |id| return id;
@@ -1019,8 +762,6 @@ const SessionLookup = struct {
     }
 };
 
-/// A session in a temporary home, and repositories beside it, for the
-/// tests below.
 const TestSession = struct {
     tmp: std.testing.TmpDir,
     home: []u8,
@@ -1050,7 +791,6 @@ const TestSession = struct {
         t.tmp.cleanup();
     }
 
-    /// Makes `<tmp>/<name>` a repository and returns a folder inside it.
     fn repository(t: *TestSession, name: []const u8) ![]u8 {
         var buf: [256]u8 = undefined;
         try t.tmp.dir.createDirPath(std.testing.io, try std.mem.print(&buf, "repos/{s}/.git", .{name}));
@@ -1058,14 +798,11 @@ const TestSession = struct {
         return std.Io.Dir.path.join(std.testing.allocator, &.{ t.home, "repos", name, "src" });
     }
 
-    /// A context whose home is not above the repositories, so reaching
-    /// them is allowed.
     fn context(t: *TestSession) Context {
         return .{ .session = t.session, .home = "/nonexistent-fx-test-home", .path = t.home, .alloc = std.heap.c_allocator };
     }
 };
 
-/// What the fake recorder saw; the tests run one at a time.
 const FakeRecorder = struct {
     var starts: std.atomic.Value(usize) = .init(0);
     var ends: std.atomic.Value(usize) = .init(0);
@@ -1073,7 +810,6 @@ const FakeRecorder = struct {
     var max_active: std.atomic.Value(usize) = .init(0);
     var saved: std.atomic.Value(bool) = .init(false);
     var skipped: std.atomic.Value(usize) = .init(0);
-    /// Each start capture waits until this many run at once, or 2 s.
     var wait_for: usize = 1;
 
     fn reset(concurrent: usize) void {
@@ -1103,13 +839,9 @@ const FakeRecorder = struct {
     }
 };
 
-/// Holds each start capture until a test opens the gate, and numbers the
-/// start and end saves, and the settles the tests run, in the order they
-/// land.
 const GateRecorder = struct {
     var open: std.Io.Event = .unset;
     var started: std.Io.Event = .unset;
-    /// Set just before the call under test, which must settle first.
     var calling: std.Io.Event = .unset;
     var order = std.atomic.Value(u32).init(0);
     var start_at = std.atomic.Value(u32).init(0);
@@ -1143,14 +875,11 @@ const GateRecorder = struct {
         started.waitUncancelable(std.testing.io);
     }
 
-    /// Opens the gate; a test defers it so a failure never leaves the
-    /// start capture's task waiting.
     fn release() void {
         open.set(std.testing.io);
     }
 };
 
-/// Three tool calls in parallel, each settling before it acts.
 const Settlers = struct {
     var entering = std.atomic.Value(usize).init(0);
     var all_entering: std.Io.Event = .unset;
@@ -1174,15 +903,12 @@ fn endIn(captures: *TurnCapture, context: Context, lock: *std.Io.Mutex) void {
     _ = captures.end(context, lock);
 }
 
-/// Opens the gate once the held capture began and the call under test is
-/// about to run.
 fn releaseOnceCalling() void {
     GateRecorder.waitStarted();
     GateRecorder.calling.waitUncancelable(std.testing.io);
     GateRecorder.release();
 }
 
-/// Runs the turn's start capture beside three settlers; `starter` starts them.
 fn startCaptureBesideSettlers(starter: *testing_threads.Starter) !void {
     var t: TestSession = undefined;
     try t.init();
@@ -1195,19 +921,13 @@ fn startCaptureBesideSettlers(starter: *testing_threads.Starter) !void {
     defer GateRecorder.release();
     const context = t.context();
     captures.begin(context, true);
-    // `start` returns while the capture is held, so the first request goes
-    // out beside it.
     captures.start(context, &lock);
     GateRecorder.waitStarted();
     try std.testing.expectEqual(@as(u32, 0), GateRecorder.start_at.load(.seq_cst));
     var threads: [Settlers.returned_at.len]std.Thread = undefined;
-    // Every settler joins once when this block ends, so a failing step below
-    // cannot join one twice.
     {
         var started: usize = 0;
         defer for (threads[0..started]) |thread| thread.join();
-        // A settler waits in `settle` until the release, and the release runs
-        // after this block, so a failed start must release it before the join.
         errdefer GateRecorder.release();
         for (&threads, 0..) |*thread, index| {
             thread.* = try starter.spawn(Settlers.run, .{ &captures, index });
@@ -1216,12 +936,10 @@ fn startCaptureBesideSettlers(starter: *testing_threads.Starter) !void {
         Settlers.all_entering.waitUncancelable(std.testing.io);
         GateRecorder.release();
     }
-    // Every settle returned after the start capture was saved.
     const saved = GateRecorder.start_at.load(.seq_cst);
     try std.testing.expect(saved > 0);
     for (&Settlers.returned_at) |*at| try std.testing.expect(at.load(.seq_cst) > saved);
     try std.testing.expect(captures.start_task == null and !captures.start_running);
-    // Settling again, as every later tool does, returns at once.
     captures.settle();
 }
 
@@ -1231,8 +949,6 @@ test "the start capture runs beside the turn, and each tool's settle waits until
 }
 
 test "a settler that cannot start still ends the turn's start capture" {
-    // Each settler waits in `settle` until the release, so a failed start must
-    // release it before the join, or the join never returns.
     for ([_]usize{ 1, 2 }) |fail_at| {
         var starter: testing_threads.Starter = .{ .fail_at = fail_at };
         try std.testing.expectError(error.SystemResources, startCaptureBesideSettlers(&starter));
@@ -1260,8 +976,6 @@ test "the end capture of a turn that ran no tool waits for its start capture" {
     try std.testing.expectEqual(@as(u32, 2), GateRecorder.end_at.load(.seq_cst));
 }
 
-/// Runs the next turn and the host's teardown beside a start capture the turn
-/// never settled; `starter` starts the openers.
 fn nextTurnWaitsForUnsettledStart(starter: *testing_threads.Starter) !void {
     var t: TestSession = undefined;
     try t.init();
@@ -1277,8 +991,6 @@ fn nextTurnWaitsForUnsettledStart(starter: *testing_threads.Starter) !void {
         captures.start(context, &lock);
         const opener = try starter.spawn(releaseOnceCalling, .{});
         defer opener.join();
-        // A fresh prompt after a turn that ended without a tool or an end
-        // capture: the old start lands before the new turn begins.
         GateRecorder.calling.set(std.testing.io);
         captures.begin(context, true);
         try std.testing.expectEqual(@as(u32, 1), GateRecorder.start_at.load(.seq_cst));
@@ -1292,7 +1004,6 @@ fn nextTurnWaitsForUnsettledStart(starter: *testing_threads.Starter) !void {
         captures.start(context, &lock);
         const opener = try starter.spawn(releaseOnceCalling, .{});
         defer opener.join();
-        // The host tearing down mid-turn leaves no task behind.
         GateRecorder.calling.set(std.testing.io);
         captures.deinit();
         try std.testing.expectEqual(@as(u32, 1), GateRecorder.start_at.load(.seq_cst));
@@ -1305,14 +1016,10 @@ test "the next turn and teardown wait for a start capture a turn never settled" 
 }
 
 test "a teardown whose opener cannot start still deinits its capture" {
-    // The second block's opener never runs, so the block's own deinit settles
-    // its capture instead of leaving it to the allocator's leak check.
     var starter: testing_threads.Starter = .{ .fail_at = 1 };
     try std.testing.expectError(error.SystemResources, nextTurnWaitsForUnsettledStart(&starter));
 }
 
-/// A start capture that takes `SlowCapture`'s 10 s through `runCapture` and
-/// the turn's cancel flag, the way `record` takes a real one.
 const CancellableRecorder = struct {
     var began: std.Io.Event = .unset;
     var cancelled = std.atomic.Value(bool).init(false);
@@ -1327,7 +1034,6 @@ const CancellableRecorder = struct {
         _ = .{ turn, lock, trigger_tool, skip };
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena_state.deinit();
-        // An allocation failure leaves `cancelled` false, which fails the test.
         const outcome = runCapture(arena_state.allocator(), context.cancel, .{
             .profile_root = "/p",
             .path = context.path,
@@ -1359,8 +1065,6 @@ test "a cancel ends a start capture still running beside the turn's first reques
     var captures: TurnCapture = .{ .recorder = &CancellableRecorder.record };
     defer captures.deinit();
     captures.begin(context, true);
-    // `start` returns while the capture runs, then the person cancels the
-    // turn; a capture taken in place would still hold `start` here.
     captures.start(context, &lock);
     CancellableRecorder.began.waitUncancelable(std.testing.io);
     cancel.store(true, .seq_cst);
@@ -1448,15 +1152,12 @@ test "parallel reaches of different repositories capture at once" {
     const b = try t.repository("b");
     defer std.testing.allocator.free(b);
     captures.begin(context, true);
-    // Both threads join once when this block ends, so a failing assertion below
-    // cannot join one twice.
     {
         const first = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
         defer first.join();
         const second = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, b, &lock });
         defer second.join();
     }
-    // Serialized captures would each wait 2 s alone and never overlap.
     try std.testing.expectEqual(@as(usize, 2), FakeRecorder.max_active.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 2), FakeRecorder.starts.load(.seq_cst));
 }
@@ -1465,8 +1166,6 @@ test "a parallel reach of the same repository waits for its one start capture" {
     var t: TestSession = undefined;
     try t.init();
     defer t.deinit();
-    // Never two at once, so each start capture waits its full 2 s cap,
-    // long enough for the second call to arrive while the first runs.
     FakeRecorder.reset(2);
     var lock: std.Io.Mutex = .init;
     var captures: TurnCapture = .{ .recorder = &FakeRecorder.record };
@@ -1475,19 +1174,14 @@ test "a parallel reach of the same repository waits for its one start capture" {
     const a = try t.repository("a");
     defer std.testing.allocator.free(a);
     captures.begin(context, true);
-    // The reach thread joins once when this block ends, so a failing assertion
-    // below cannot leave it running.
     var saved_when_returned = false;
     {
         const first = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
         defer first.join();
         while (FakeRecorder.starts.load(.seq_cst) == 0) io_mod.sleep(std.time.ns_per_ms);
         captures.reach(context, a, "write_file", &lock);
-        // Read before the first thread joins: an early return from the second
-        // call would show here, while the first thread saves later.
         saved_when_returned = FakeRecorder.saved.load(.seq_cst);
     }
-    // The second call returned only after the start capture was saved.
     try std.testing.expect(saved_when_returned);
     try std.testing.expectEqual(@as(usize, 1), FakeRecorder.starts.load(.seq_cst));
 }
@@ -1511,7 +1205,6 @@ test "a reach racing the turn's commit leaves no repository behind" {
     racer.join();
     try std.testing.expect(captures.current == null);
     try std.testing.expectEqual(@as(usize, 0), captures.reached.items.len);
-    // A reach after the commit has no turn to capture for.
     captures.reach(context, a, "write_file", &lock);
     try std.testing.expectEqual(@as(usize, 1), FakeRecorder.starts.load(.seq_cst));
 }
@@ -1539,9 +1232,7 @@ test "a turn captures at most max_reached other repositories, and its end captur
     _ = captures.end(context, &lock);
     const turn = captures.token();
     try std.testing.expect(turn != null);
-    // The session's own repository and each reached one.
     try std.testing.expectEqual(@as(usize, max_reached + 1), FakeRecorder.ends.load(.seq_cst));
-    // A retried commit reuses the end capture.
     _ = captures.end(context, &lock);
     try std.testing.expectEqual(@as(usize, max_reached + 1), FakeRecorder.ends.load(.seq_cst));
     captures.committed(turn);
@@ -1560,7 +1251,6 @@ test "a steering message after the turn ended begins a new capture turn, and eac
     captures.begin(context, true);
     captures.start(context, &lock);
     captures.settle();
-    // Steering while the turn runs adds nothing.
     const first = captures.current.?;
     captures.begin(context, false);
     captures.start(context, &lock);
@@ -1568,11 +1258,8 @@ test "a steering message after the turn ended begins a new capture turn, and eac
     try std.testing.expectEqual(first, captures.current.?);
     try std.testing.expectEqual(@as(usize, 1), FakeRecorder.starts.load(.seq_cst));
     try std.testing.expectEqual(first, captures.end(context, &lock).?);
-    // A retried end returns the same token without a second capture.
     try std.testing.expectEqual(first, captures.end(context, &lock).?);
     try std.testing.expectEqual(@as(usize, 1), FakeRecorder.ends.load(.seq_cst));
-    // The app's next prompt arrives as steering before the UI commits the
-    // first turn: it takes its own start capture under a new token.
     captures.begin(context, false);
     captures.start(context, &lock);
     captures.settle();
@@ -1580,8 +1267,6 @@ test "a steering message after the turn ended begins a new capture turn, and eac
     try std.testing.expect(second != first);
     try std.testing.expectEqual(@as(usize, 2), FakeRecorder.starts.load(.seq_cst));
     try std.testing.expectEqual(second, captures.end(context, &lock).?);
-    // The UI's late commit of the first turn carries the first token and
-    // leaves the second turn alone.
     captures.committed(first);
     try std.testing.expectEqual(second, captures.current.?);
     try std.testing.expectEqual(second, captures.token().?);
@@ -1590,8 +1275,6 @@ test "a steering message after the turn ended begins a new capture turn, and eac
     try std.testing.expect(captures.current == null);
 }
 
-/// Saves each capture as a real `workspace_capture` item named by `label`
-/// and its phase, such as `A-start`, for tests that read the session's log.
 const SavingRecorder = struct {
     var label: []const u8 = "";
 
@@ -1608,10 +1291,6 @@ const SavingRecorder = struct {
     }
 };
 
-/// Which committed turn, counted from 1 in the order written, holds the
-/// capture of `name` and `phase` (`SavingRecorder`) in session `id`'s log under
-/// `home`; 0 when none does. A turn closed by `turn_interrupted`, as a
-/// superseded one is, holds nothing, since readers drop it whole.
 fn committedTurnOf(home: []const u8, id: []const u8, name: []const u8, phase: capture_store.Phase) !usize {
     const path = try std.Io.Dir.path.join(std.testing.allocator, &.{ home, ".fx", "sessions", "v2", id, "log.jsonl" });
     defer std.testing.allocator.free(path);
@@ -1646,9 +1325,6 @@ test "two turns that end before the UI commits the first: each commit writes onl
     defer captures.deinit();
     const context = t.context();
     const language = @import("../shared/types.zig").ConversationLanguage.default();
-    // Prompt A's answer is still drawn when B arrives as steering after A's
-    // end capture, and C after B's, all before the UI commits A. Each
-    // finished prompt carries the token its end returned.
     const prompts = [_][]const u8{ "A", "B", "C" };
     var tokens: [prompts.len]Session.CaptureTurn = undefined;
     for (prompts, &tokens, 0..) |name, *token, index| {
@@ -1659,7 +1335,6 @@ test "two turns that end before the UI commits the first: each commit writes onl
         captures.settle();
         token.* = captures.end(context, &lock).?;
     }
-    // The UI commits each finished prompt in order with its own token.
     for (prompts, tokens) |name, token| {
         lock.lockUncancelable(std.testing.io);
         defer lock.unlock(std.testing.io);
@@ -1667,8 +1342,6 @@ test "two turns that end before the UI commits the first: each commit writes onl
         captures.committed(token);
     }
     try std.testing.expect(captures.current == null);
-    // The session holds one ended turn, so C's begin dropped A's captures:
-    // A commits none, never B's, and B and C each commit their own.
     try std.testing.expectEqual(@as(usize, 0), try committedTurnOf(t.home, t.session.id(), "A", .start));
     try std.testing.expectEqual(@as(usize, 0), try committedTurnOf(t.home, t.session.id(), "A", .end));
     try std.testing.expectEqual(@as(usize, 2), try committedTurnOf(t.home, t.session.id(), "B", .start));
@@ -1686,9 +1359,6 @@ test "an ordinary prompt after an ended, uncommitted turn keeps that turn's capt
     defer captures.deinit();
     const context = t.context();
     const language = @import("../shared/types.zig").ConversationLanguage.default();
-    // A ended and waits for the UI's late commit when B arrives as an
-    // ordinary prompt, not as steering. C begins fresh after B began but
-    // before B took its end capture: B is abandoned. D then runs alone.
     SavingRecorder.label = "A";
     captures.begin(context, true);
     try t.session.appendProgress(.{ .text = @constCast("A") }, .{}, .{});
@@ -1702,7 +1372,6 @@ test "an ordinary prompt after an ended, uncommitted turn keeps that turn's capt
     captures.settle();
     const b = captures.current.?;
     try std.testing.expect(b != a);
-    // `token` never lends A's token to B's turn.
     try std.testing.expect(captures.token() == null);
     {
         lock.lockUncancelable(std.testing.io);
@@ -1720,16 +1389,11 @@ test "an ordinary prompt after an ended, uncommitted turn keeps that turn's capt
     {
         lock.lockUncancelable(std.testing.io);
         defer lock.unlock(std.testing.io);
-        // B's late commit, had it come, takes nothing.
         try t.session.commitTurnWithCaptures(.{ .assistant = .{ .user = .{ .text = @constCast("C") }, .assistant = @constCast("ok") } }, language, c);
     }
     captures.committed(c);
     try std.testing.expect(captures.current == null);
-    // The abandoned B was never kept as an ended turn: the session holds
-    // nothing of it, waiting for a commit that never comes.
     try std.testing.expectEqual(@as(usize, 0), t.session.captures.items.len);
-    // A, committed after B began, keeps its own start and end; B's start
-    // was dropped with it abandoned; C keeps its own.
     try std.testing.expectEqual(@as(usize, 1), try committedTurnOf(t.home, t.session.id(), "A", .start));
     try std.testing.expectEqual(@as(usize, 1), try committedTurnOf(t.home, t.session.id(), "A", .end));
     try std.testing.expectEqual(@as(usize, 0), try committedTurnOf(t.home, t.session.id(), "B", .start));
@@ -1749,21 +1413,17 @@ test "a session whose folder lies in a private repository records its start and 
     var context = t.context();
     const work_dir = try t.repository("home");
     defer std.testing.allocator.free(work_dir);
-    // The repository is the home folder; the session works in a folder
-    // inside it.
     context.home = std.Io.Dir.path.dirname(work_dir).?;
     context.path = work_dir;
     captures.begin(context, true);
     captures.start(context, &lock);
     captures.settle();
     try std.testing.expectEqual(@as(usize, 1), FakeRecorder.skipped.load(.seq_cst));
-    // A tool acting there captures nothing either.
     captures.reach(context, work_dir, "write_file", &lock);
     try std.testing.expectEqual(@as(usize, 1), FakeRecorder.starts.load(.seq_cst));
     _ = captures.end(context, &lock);
     try std.testing.expectEqual(@as(usize, 2), FakeRecorder.skipped.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 1), FakeRecorder.ends.load(.seq_cst));
-    // A repository that is not private captures as before.
     FakeRecorder.reset(1);
     const other_dir = try t.repository("other");
     defer std.testing.allocator.free(other_dir);
@@ -1775,7 +1435,6 @@ test "a session whose folder lies in a private repository records its start and 
     try std.testing.expectEqual(@as(usize, 0), FakeRecorder.skipped.load(.seq_cst));
 }
 
-/// Plain git for the fork test's fixture, isolated from the user's config.
 const TestGit = struct {
     arena: Allocator,
     env: *std.process.Environ.Map,
@@ -1822,9 +1481,6 @@ test "a fork copy finished at once skips what it has not begun and leaves no tas
         .permission_state = .{},
     });
     defer fork.close();
-    // The app's teardown finishes a copy still running: `finish` cancels
-    // the copies not begun, waits for the one running, and frees the task.
-    // The source has no captures, so whatever ran copies nothing.
     const task = ForkCopy.start(t.home, t.session.id(), fork, &.{}) orelse return error.TestUnexpectedResult;
     task.finish();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1876,11 +1532,8 @@ test "a fork keeps the source's and a copied subagent's captures, even once the 
         .permission_state = .{},
     });
     defer fork.close();
-    // A fork holds the source's turns; its subagent copy is registered
-    // after them.
     try fork.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("delegate") }, .assistant = @constCast("ok") } }, @import("../shared/types.zig").ConversationLanguage.default());
     try fork.appendChildLines(&.{.{ .spawned = .{ .child = fork_child, .work_id = "w1" } }});
-    // The app's fork copy: started as a task, finished once done.
     const task = ForkCopy.start(t.home, t.session.id(), fork, &.{.{ .id = source_child, .work_id = "w1", .outcome = .ok }}) orelse return error.TestUnexpectedResult;
     var waited: usize = 0;
     while (!task.done() and waited < 60_000) : (waited += 1) io_mod.sleep(std.time.ns_per_ms);
@@ -1902,7 +1555,6 @@ test "a fork keeps the source's and a copied subagent's captures, even once the 
     for (pairs) |pair| {
         try std.testing.expectEqualStrings(pair[2], try git.runGit(t.home, &.{ "--git-dir", store, "for-each-ref", "--format=%(objectname)", try prefix(arena, pair[1]) }));
     }
-    // Retention evicts the source's refs; the fork's commits still resolve.
     for (pairs) |pair| {
         const refs = try git.runGit(t.home, &.{ "--git-dir", store, "for-each-ref", "--format=%(refname)", try prefix(arena, pair[0]) });
         var lines = std.mem.splitScalar(u8, refs, '\n');
@@ -1945,9 +1597,6 @@ test "workspace capture maintenance finds a session made after its first catalog
     const arena = arena_state.allocator();
     var lookup: SessionLookup = .{ .store = &t.store, .arena = arena };
     const sessions = lookup.view();
-    // The first question finds the session the fixture made, so it lists the
-    // catalog without a miss and leaves the relist for later. A session
-    // reaches the catalog at its first turn (D2), so the fixture runs one.
     try t.session.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("ok") } }, @import("../shared/types.zig").ConversationLanguage.default());
     try std.testing.expect(!lookup.unknown);
     try std.testing.expect(sessions.exists(sessions.ctx, try capture_store.sessionKey(arena, t.session.id())));
@@ -1959,15 +1608,11 @@ test "workspace capture maintenance finds a session made after its first catalog
         .permission_state = .{},
     });
     defer later.close();
-    // Another process made it, and its first turn put it in the catalog
-    // after this one listed it, so only the relist can find it.
     try later.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("later") }, .assistant = @constCast("ok") } }, @import("../shared/types.zig").ConversationLanguage.default());
     try std.testing.expect(sessions.exists(sessions.ctx, try capture_store.sessionKey(arena, later.id())));
     try std.testing.expect(lookup.relisted);
 }
 
-/// A maintenance for the tests below: it waits until `release` or until
-/// cancelled, then removes `filler` and runs retention's own.
 const TestMaintenance = struct {
     var runs: std.atomic.Value(usize) = .init(0);
     var release: std.atomic.Value(bool) = .init(false);
@@ -1994,7 +1639,6 @@ const TestMaintenance = struct {
         return capture_retention.admit(arena, config);
     }
 
-    /// Waits up to 5 s for `done`.
     fn waitFor(comptime done: fn (*Maintenance) bool, maintenance: *Maintenance) bool {
         var waited: usize = 0;
         while (!done(maintenance) and waited < 5000) : (waited += 1) io_mod.sleep(std.time.ns_per_ms);
@@ -2010,8 +1654,6 @@ const TestMaintenance = struct {
     }
 };
 
-/// A profile whose captures folder holds 64 KiB beside the stores, over the
-/// 16 KiB budget the tests below give their `Maintenance`.
 fn overBudgetProfile(arena: Allocator, home: []const u8) ![]const u8 {
     const profile_root = try profile_paths.rootDir(arena, home);
     const captures = try std.Io.Dir.path.join(arena, &.{ profile_root, "captures" });
@@ -2039,19 +1681,14 @@ test "an over-budget capture is refused at once while one maintenance runs in th
         .deadline = .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(deadline_ms) }),
     };
 
-    // The capture does not wait for the maintenance it starts, which stays
-    // running until released.
     const began = io_mod.milliTimestamp();
     try std.testing.expectEqual(@as(?capture_policy.Reason, .budget), admitCapture(arena, &maintenance, request));
     try std.testing.expect(io_mod.milliTimestamp() - began < 500);
     try std.testing.expect(TestMaintenance.waitFor(TestMaintenance.entered, &maintenance));
-    // A capture while it runs is refused too, and starts no other.
     try std.testing.expectEqual(@as(?capture_policy.Reason, .budget), admitCapture(arena, &maintenance, request));
     try std.testing.expectEqual(maintenance.start(t.home, profile_root, "k"), .already_running);
     try std.testing.expectEqual(@as(usize, 1), TestMaintenance.runs.load(.seq_cst));
 
-    // Once it brings the space under the target, the next capture is
-    // admitted, and no maintenance runs again.
     TestMaintenance.release.store(true, .seq_cst);
     try std.testing.expect(TestMaintenance.waitFor(TestMaintenance.stopped, &maintenance));
     try std.testing.expectEqual(@as(?capture_policy.Reason, null), admitCapture(arena, &maintenance, request));
@@ -2076,7 +1713,6 @@ test "finishing maintenance at teardown cancels one still running and frees it" 
     try std.testing.expect(io_mod.milliTimestamp() - began < 1000);
     try std.testing.expect(TestMaintenance.saw_cancel.load(.seq_cst));
     try std.testing.expect(maintenance.task == null);
-    // Nothing runs, so finishing again returns at once.
     maintenance.finish(exit_grace_ms);
 }
 
@@ -2095,13 +1731,10 @@ test "a maintenance that finishes within the grace is awaited, not cancelled" {
     try std.testing.expectEqual(Started.started, maintenance.start(t.home, profile_root, try capture_store.sessionKey(arena, t.session.id())));
     maintenance.finish(exit_grace_ms);
     try std.testing.expect(!TestMaintenance.saw_cancel.load(.seq_cst));
-    // It ran to the end: the filler is gone and the space measured.
     const usage = try std.Io.Dir.path.join(arena, &.{ profile_root, "captures", "usage" });
     try std.Io.Dir.accessAbsolute(std.testing.io, usage, .{});
 }
 
-/// A capture that takes 10 s unless its task is cancelled, which it reports
-/// as an I/O failure, as a git run a cancel stopped can.
 const SlowCapture = struct {
     var saw_cancel: std.atomic.Value(bool) = .init(false);
     var calls: std.atomic.Value(usize) = .init(0);
@@ -2142,15 +1775,12 @@ test "a cancel ends a capture in flight, recorded as unavailable with reason can
         .deadline = .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(deadline_ms) }),
         .scan_allocator = std.testing.allocator,
     }, &SlowCapture.capture);
-    // The cancel reached the capture's task, well before its 10 s.
     try std.testing.expect(io_mod.milliTimestamp() - began < 1000);
     try std.testing.expect(SlowCapture.saw_cancel.load(.seq_cst));
     try std.testing.expectEqual(capture_store.Status.unavailable, outcome.status);
     try std.testing.expectEqual(@as(?capture_policy.Reason, .cancelled), outcome.reason);
 }
 
-/// A capture that takes 300 ms unless its task is cancelled, for a turn
-/// whose worker a test steers or cancels meanwhile.
 const BriefCapture = struct {
     fn capture(arena: Allocator, request: capture_store.Request) Allocator.Error!capture_store.Outcome {
         _ = .{ arena, request };
@@ -2207,7 +1837,6 @@ test "a follow-up sent during a capture leaves it running, and the user's cancel
         }, &BriefCapture.capture);
         thread.join();
         const finished = try outcome;
-        // The follow-up did interrupt the model.
         try std.testing.expect(worker.isCancelRequested());
         if (user_cancels) {
             try std.testing.expectEqual(capture_store.Status.unavailable, finished.status);
@@ -2256,7 +1885,6 @@ test "a capture begun after the turn's cancel saves cancelled without capturing"
     const saved = t.session.captures.items[0].data;
     try std.testing.expect(std.mem.find(u8, saved, "\"reason\":\"cancelled\"") != null);
     try std.testing.expect(std.mem.find(u8, saved, "\"status\":\"unavailable\"") != null);
-    // Nothing reached fx's store.
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

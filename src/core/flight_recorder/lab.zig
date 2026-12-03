@@ -1,6 +1,3 @@
-//! Test-only executable for driving the flight recorder across SIGKILL and
-//! full-disk tests (`tests/tla/drivers/flight_recorder/`). Not part of `fx`.
-
 const std = @import("std");
 const testing = std.testing;
 const fr = @import("flight_recorder.zig");
@@ -8,7 +5,6 @@ const lab_script = @import("lab_script.zig");
 
 pub const default_payload_bytes: usize = 4 + 8 + 48;
 pub const min_payload_bytes: usize = 4 + 8;
-// Tells a test driver that the recorder runs and its progress file is mapped.
 const ready_line = "{\"ready\":true}\n";
 
 const EmitConfig = struct {
@@ -225,7 +221,6 @@ fn workerMain(ctx: WorkerCtx) void {
             @atomicStore(u64, slot, i, .release);
         }
         if (ctx.delay_us > 0) {
-            // Pacing only: --delay-us spaces out the emits, and a cancelled sleep just emits sooner.
             ctx.io.sleep(.fromNanoseconds(@as(i96, ctx.delay_us) * 1000), .awake) catch {};
         }
     }
@@ -250,12 +245,9 @@ fn runEmit(gpa: std.mem.Allocator, io: std.Io, cfg: EmitConfig) !void {
         .max_session_bytes = cfg.max_session_bytes,
         .sync_interval_ms = cfg.sync_ms,
     });
-    // A recorder that is still running when an error returns is stopped here; the normal path stops it itself.
     var stopped = false;
     errdefer if (!stopped) rec.stop();
 
-    // Wait for the recorder thread's first tick so segment 0 is active before
-    // producers advance progress (when disk is full, tick_count still reaches 1).
     while (rec.inner.tick_count.load(.acquire) == 0) {
         try std.Thread.yield();
     }
@@ -265,8 +257,6 @@ fn runEmit(gpa: std.mem.Allocator, io: std.Io, cfg: EmitConfig) !void {
     defer gpa.free(threads);
 
     var spawned: usize = 0;
-    // Every worker joins once when this block ends, so a failing step below
-    // cannot join one twice.
     {
         defer for (threads[0..spawned]) |t| t.join();
         while (spawned < cfg.thread_count) : (spawned += 1) {
@@ -341,14 +331,12 @@ fn runRead(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
     var total_dropped: u64 = 0;
     var total_newer: u64 = 0;
 
-    // The summary counts every evicted segment once. The segment files it names are skipped, even if they remain.
     var summary = try fr.gaps.Summary.loadOrFresh(gpa, dir, io);
     defer summary.deinit(gpa);
     total_torn +|= summary.totals.torn;
     total_missing +|= summary.totals.missing;
     total_dropped +|= summary.totals.dropped;
     const total_gap_events = summary.totals.events;
-    // A summary entry counted as unreadable claims no counts, so it is reported apart from the totals.
     const total_unreadable_gaps = summary.unreadable;
 
     var it = dir.iterate();
@@ -361,7 +349,6 @@ fn runRead(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
         defer gpa.free(bytes);
 
         var res = fr.read(gpa, bytes) catch |err| {
-            // An `.open` file left by SIGKILL before header initialization has no events.
             if (!parsed.sealed and (err == error.TooShort or err == error.BadMagic)) continue;
             return err;
         };
@@ -483,8 +470,6 @@ test "lab emit and read round trip preserves all indexes" {
         .segment_bytes = 8192,
         .sync_interval_ms = 20,
     });
-    // The recorder stops once, on every way out of this block, before the
-    // folder is read.
     {
         defer rec.stop();
         while (rec.inner.tick_count.load(.acquire) == 0) {

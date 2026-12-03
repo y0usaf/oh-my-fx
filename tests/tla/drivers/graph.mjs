@@ -1,11 +1,6 @@
-// The state graphs tests/tla/sdk/check.sh has TLC write, as the drivers read
-// them, and the walk drive-intake.mjs and drive-images.mjs take along one.
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 
-// A TLA+ value as TLC prints it: numbers, strings, booleans, records (and
-// functions over names, which print as records), sequences, and sets, read
-// as arrays in TLC's order.
 export function parseValue(text) {
   let at = 0;
   const space = () => { while (/\s/.test(text[at] ?? "")) at += 1; };
@@ -65,7 +60,6 @@ export function parseValue(text) {
   return result;
 }
 
-/** The graph check.sh wrote to `path`: each state by id, its successors, and the initial state. */
 export async function loadGraph(path) {
   const dot = await readFile(path, "utf8").catch(() => {
     throw new Error(`${path} is missing; run tests/tla/sdk/check.sh first`);
@@ -86,13 +80,11 @@ export async function loadGraph(path) {
     if (node) {
       const [, id, label] = node;
       const state = {};
-      // One entry per variable; TLC wraps a long value over several lines.
       for (const entry of unescape(label).split(/\n(?=\/\\ )/)) {
         const match = /^\/\\ (\w+) = ([\s\S]*)$/.exec(entry.trim());
         if (match) state[match[1]] = parseValue(match[2].trim());
       }
       states.set(id, state);
-      // `act` is a record with a name, or a tuple whose first item is one.
       if (state.act?.name === "Init" || (Array.isArray(state.act) && state.act[0] === "Init")) init = id;
     }
   }
@@ -100,21 +92,9 @@ export async function loadGraph(path) {
   return { states, next, init };
 }
 
-// Walks the code along `graph`, `walks` times. Each walk opens the code with
-// `open(walk)`, which returns `{ perform(act), settle(), close(), problems }`.
-// Each step is one the model allows from where the walk stands, chosen at
-// random among those that cross an edge no walk has crossed yet, if any;
-// `choose` may narrow that pool. After it the code must show, through
-// `view`, a state the model reaches once the code has taken every step in
-// `autoActs` it can on its own; `nameOf` gives a step's action name. A walk
-// the model does not allow, or whose code reports a problem, prints its path
-// and sets `process.exitCode`, and no more walks run. Returns the steps taken
-// and the edges covered.
 export async function walkGraph({ graph, walks, random, autoActs, nameOf, sameAct, label, view, open, choose = (pool) => pool, verbose = false }) {
   const actOf = (id) => graph.states.get(id).act;
   const successors = (id) => [...(graph.next.get(id) ?? [])].filter((to) => to !== id);
-  // The states the code settles in after a step: every path of the steps it
-  // takes on its own, to where it can take none.
   const settledFrom = (id, edges) => {
     const seen = new Set([id]);
     const queue = [id];

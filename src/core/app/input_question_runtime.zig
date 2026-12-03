@@ -146,8 +146,6 @@ pub fn QuestionRuntime(comptime App: type) type {
                 defer app.alloc.free(text);
                 _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
             } else {
-                // The transcript keeps the answers, not rows, so the block
-                // re-wraps when the terminal is resized.
                 const answers = try question_ui.resolvedAnswers(app.alloc, &agent.question_prompt);
                 defer app.alloc.free(answers);
                 _ = try app.appendQuestionAnswers(answers);
@@ -169,8 +167,6 @@ pub fn QuestionRuntime(comptime App: type) type {
             if (agent.question_prompt.isFreeformSelected()) {
                 switch (action) {
                     .cursor_up => {
-                        // At the top of the freeform draft, Up leaves the
-                        // slot and resumes option navigation.
                         if (!moveFreeformCursorVertical(app, agent, .up)) {
                             agent.question_prompt.moveChoice(-1);
                         }
@@ -203,9 +199,7 @@ pub fn QuestionRuntime(comptime App: type) type {
                         else => {},
                     }
                 },
-                .cursor_right, .word_right => {
-                    // Enter advances; right arrow remains inert to avoid skipping answers.
-                },
+                .cursor_right, .word_right => {},
                 else => {},
             }
         }

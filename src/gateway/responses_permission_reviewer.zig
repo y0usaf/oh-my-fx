@@ -84,7 +84,6 @@ fn buildReviewPayload(
     deadline: std.Io.Clock.Timestamp,
     cancel_flag: *std.atomic.Value(bool),
 ) ![]u8 {
-    // This reviewer does not read stored answers, so it never gets read turns.
     if (follow_up.len > 0) return error.ReadTurnsUnsupported;
     const runtime: *Runtime = @ptrCast(@alignCast(raw));
     const expanded = try vercel_protocol.expandPendingToolReviewMessages(
@@ -193,7 +192,6 @@ const OwnedResult = struct {
     result: stream_provider.Result,
 };
 
-/// The provider admits the review exactly once, before it can be sent.
 const ReviewAdmission = struct {
     evidence: *stream_provider.AttemptEvidence,
     admitted: bool = false,
@@ -262,8 +260,6 @@ fn sendReview(
         .provider_attempt_owner = .transport,
     }, payload) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        // A proxy that rejects its credentials (407) is no network failure,
-        // so the review is not sent again through the same refused tunnel.
         const outcome = permission_auto_classifier.TransportOutcome.ofSendError(err, cancel_flag.load(.seq_cst), gateway_client.networkFailureCause(err));
         const failure = switch (outcome) {
             .failed => |failure| failure,
@@ -403,11 +399,8 @@ test "direct review maps every post-admission outcome" {
     }{
         .{ .payload = "cancelled", .outcome = .cancelled },
         .{ .payload = "timed_out", .outcome = .failed, .kind = .timed_out },
-        // The proxy rejects the same credentials again, so a 407 is not sent
-        // again, while a refused tunnel still is.
         .{ .payload = "proxy_407", .outcome = .failed, .kind = .rejected },
         .{ .payload = "proxy_407_after_cancel", .outcome = .cancelled },
-        // The proxy tunnel spells a cancel `Canceled`.
         .{ .payload = "proxy_canceled", .outcome = .cancelled },
         .{ .payload = "content_filter", .outcome = .failed, .kind = .content_filter },
         .{ .payload = "proxy_refused", .outcome = .failed, .kind = .dropped },

@@ -105,7 +105,6 @@ class PgsoQualificationTests(unittest.TestCase):
         self.assertEqual(95.0, percentile(samples, 0.95))
 
     def test_production_plans_cover_four_startup_and_six_heavy_workloads(self) -> None:
-        # fx doctor waits on network checks, so it is not a startup command.
         self.assertEqual(
             ("help", "version", "status", "sessions"),
             tuple(name for name, _argv in STARTUP_COMMANDS),
@@ -435,7 +434,6 @@ class PgsoQualificationTests(unittest.TestCase):
         hyperfine_calls = [
             command for command in calls if command[0] == str(hyperfine)
         ]
-        # 100 rounds for each of the four startup commands.
         self.assertEqual(400, len(hyperfine_calls))
         for command_start in range(0, len(hyperfine_calls), 100):
             command_rounds = hyperfine_calls[command_start : command_start + 100]
@@ -681,8 +679,6 @@ class PgsoQualificationTests(unittest.TestCase):
         self.assertTrue(results[0].passed)
 
     def fake_ui_activity_runner(self, hyperfine, seconds):
-        """A `run_checked` fake whose Hyperfine times run `index` of `label` in
-        an attempt as `seconds(label, retry, index)`."""
         calls: list[tuple[str, ...]] = []
         runs_so_far: dict[tuple[str, bool], int] = {}
 
@@ -732,8 +728,6 @@ class PgsoQualificationTests(unittest.TestCase):
         hyperfine_calls = [command for command in calls if command[0] == str(hyperfine)]
         self.assertEqual(100, len(hyperfine_calls))
         for round_index, command in enumerate(hyperfine_calls):
-            # The benchmark's own output must reach the round log, so a
-            # failed round shows why it failed.
             self.assertIn("--output=inherit", command)
             self.assertEqual("10", command[command.index("--runs") + 1])
             self.assertEqual("0", command[command.index("--warmup") + 1])
@@ -755,8 +749,6 @@ class PgsoQualificationTests(unittest.TestCase):
         self.assertTrue(result.passed)
 
     def test_a_few_slow_moments_do_not_fail_ui_activity(self) -> None:
-        # Observed on macOS runners: three slow runs of 50 set the candidate's
-        # p95, so a candidate as fast as its control failed both attempts.
         hyperfine = self.ui_activity_hyperfine()
         _, fake_run = self.fake_ui_activity_runner(
             hyperfine,
@@ -772,7 +764,6 @@ class PgsoQualificationTests(unittest.TestCase):
         self.assertAlmostEqual(0.0, result.comparison.p95_change)
 
     def test_a_slow_tail_still_fails_ui_activity(self) -> None:
-        # One run in ten 50% slower leaves the median alone and must still fail.
         hyperfine = self.ui_activity_hyperfine()
         _, fake_run = self.fake_ui_activity_runner(
             hyperfine,
@@ -1043,8 +1034,6 @@ class PgsoQualificationTests(unittest.TestCase):
         self.assertEqual(external, pair.control_binary)
         self.assertEqual(external, read_identity.call_args.args[1])
         self.assertEqual({"minimum_macos": "15.0"}, instrument.call_args.args[2])
-        # The supplement build keeps the benchmark profile-use flags and the
-        # default code generation.
         self.assertNotIn("production_flags", apply.call_args.kwargs)
         self.assertNotIn("production_flags", link.call_args.kwargs)
 
@@ -1155,7 +1144,6 @@ class PgsoQualificationTests(unittest.TestCase):
                 linked,
             )
 
-        # The measured candidates build with the production flags.
         self.assertEqual(len(BENCHMARK_PLANS), apply.call_count)
         self.assertEqual(len(BENCHMARK_PLANS), link.call_count)
         for call in (*apply.call_args_list, *link.call_args_list):

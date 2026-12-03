@@ -1,9 +1,3 @@
-//! Opt-in terminal UI frame observer for deterministic local diagnosis.
-//!
-//! This module never writes terminal bytes. When `FX_UI_OBSERVE_DIR` is set
-//! to an absolute local directory, it writes committed frame sidecars and
-//! honors a one-shot file latch used by the tmux scenario runner.
-
 const std = @import("std");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -563,10 +557,6 @@ const ObservedRow = struct {
     provenance: ?transcript_blocks.LineProvenance,
 };
 
-/// Shared per-row projection of a committed frame: trimmed row text, observed
-/// owner, and provenance with the empty-transcript default applied. The
-/// frames.jsonl record and the armed frame summary must describe the same
-/// frame identically, so both writers walk rows through this iterator.
 const ObservedRowIterator = struct {
     alloc: Allocator,
     surface: *const frame_surface.FrameSurface,
@@ -589,7 +579,6 @@ const ObservedRowIterator = struct {
         self.row_text.deinit(self.alloc);
     }
 
-    /// The returned text slice is valid until the next call.
     fn next(self: *ObservedRowIterator) !?ObservedRow {
         if (self.next_row > self.surface.rows) return null;
         const row = self.next_row;

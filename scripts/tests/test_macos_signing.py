@@ -51,8 +51,6 @@ LIBFX_PUBLISH_STEP_NAME = "      - name: Publish the verified archive with npm t
 
 
 def insert_after_libfx_publish_step(workflow: str, step: str) -> str:
-    """Return the workflow with `step` added as the publish job's last step,
-    right after the npm publish step, which ends that job."""
     _, job_end = workflow_job_span(workflow, "publish")
     before = workflow[:job_end]
     if before and not before.endswith("\n"):
@@ -67,15 +65,10 @@ GOOGLE_CLIENT_SECRET_ONLY = (
 
 
 def local_uses_file(target: pathlib.Path) -> pathlib.Path:
-    """The file a local `uses: ./<target>` reads: a reusable workflow itself,
-    or the action.yml of an action folder."""
     return target if target.suffix in WORKFLOW_SUFFIXES else target / "action.yml"
 
 
 def assert_pgso_caller_passes_only_google_client_secret(test: unittest.TestCase, caller: str) -> None:
-    """A PGSO caller may pass fx's Google OAuth client secret, which the
-    release binaries are built with, and no other secret: signing secrets
-    stay in the signing jobs."""
     test.assertEqual(1, caller.count("secrets:"))
     test.assertIn(GOOGLE_CLIENT_SECRET_ONLY, caller)
     test.assertEqual(1, caller.count("${{ secrets."))
@@ -568,8 +561,6 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         check_job = workflow_job(release, "check-version")
         check_step = workflow_step(check_job, "      - name: Check if release needed\n")
         check_script = textwrap.dedent(check_step.split("        run: |\n", 1)[1])
-        # A push starts a release only when it changes the version; a later
-        # push under the same version skips, and a manual run still releases.
         for event, validate, tag_exists, previous, expected_needed, expected_publish in (
             ("workflow_dispatch", "true", True, "0.0.8", "true", "false"),
             ("workflow_dispatch", "true", False, "0.0.8", "true", "false"),
@@ -827,8 +818,6 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         publish_step = workflow_step(publish_job, LIBFX_PUBLISH_STEP_NAME)
         _, step_script = publish_step.split("        run: |\n", 1)
 
-        # Step keys sit at indent 8 and the run script at indent 10, so this also
-        # finds a second env: after run: |.
         step_lines = publish_step.splitlines()
         key_pattern = re.compile(r"""^( *)(["']?)([A-Za-z_][A-Za-z0-9_]*)\2\s*:\s*(.*?)\s*$""")
         step_keys = [
@@ -866,8 +855,6 @@ class MacosSigningWorkflowTests(unittest.TestCase):
                 self.assertEqual([value], [v for key, v in env_keys if key == name], env_keys)
 
         script_lines = [line.strip() for line in step_script.splitlines()]
-        # The guard must run before anything else in the step, so nothing can
-        # publish or change CHANNEL or NPM_TAG before it decides.
         self.assertEqual("set -euo pipefail", script_lines[0])
         self.assertTrue(
             script_lines[1].startswith('if [ "$CHANNEL" != stable ]'),
@@ -1058,9 +1045,6 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("          name: fx-${{ matrix.name }}\n", package)
 
     def test_the_evidence_artifact_keeps_the_candidate_at_its_root(self) -> None:
-        # package-linux reads candidate/fx and manifest.json from the root of
-        # the evidence artifact, which is the folder `distributed aggregate`
-        # writes them to.
         for workflow_path in (PGSO_LINUX_WORKFLOW_PATH, PGSO_LINUX_X86_64_WORKFLOW_PATH):
             with self.subTest(workflow=workflow_path.name):
                 workflow = workflow_path.read_text(encoding="utf-8")

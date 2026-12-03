@@ -1,13 +1,3 @@
-// Runtime driver: drives the real `fx acp` binary from a worktree through
-// directed and seeded-random speed scenarios, records what a client observes
-// (configOptions projections, JSON-RPC errors, and the lane each prompt sends
-// to a local fake Gateway), and asks TLC whether each observed run is a
-// behavior of tests/tla/acp/AcpSpeed.tla (trace validation via tests/tla/acp/AcpSpeedTrace.tla).
-//
-//   bun tests/tla/drivers/acp/speed/driver.ts --label main   # from the repository root, after zig build
-//
-// No live model calls: completions come from the fake Gateway in the
-// worktree's own tests/e2e/tmux-helpers.ts.
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -16,11 +6,9 @@ import { REPO_ROOT, outDir } from "../../lib/tlc";
 import { sha256File, sha256Text, tlcToolchain, utcStamp, writeJson } from "./tlc";
 import { Acp, NO_VIEW, type Observation, type View, laneOf, validate, viewOf } from "./trace";
 
-// ---------------------------------------------------------------- catalog --
-
-const BOTH = "openai/gpt-6-astra"; // Fast (priority tier) and Ultrafast
-const FAST_ONLY = "openai/test-fast-only-model"; // Fast only
-const PLAIN = "anthropic/test-plain-model"; // neither
+const BOTH = "openai/gpt-6-astra";
+const FAST_ONLY = "openai/test-fast-only-model";
+const PLAIN = "anthropic/test-plain-model";
 const MODELS = [BOTH, FAST_ONLY, PLAIN];
 const SUP_FAST = [BOTH, FAST_ONLY];
 const SUP_ULTRA = [BOTH];
@@ -44,8 +32,6 @@ const CATALOG = [
   },
   { id: PLAIN, name: "Claude Plain", type: "language", owned_by: "anthropic", tags: ["tool-use"] },
 ];
-
-// ------------------------------------------------------------------ plans --
 
 type PlanOp =
   | { op: "fast" | "ultrafast"; value: boolean }
@@ -96,9 +82,6 @@ function randomPlans(count: number, steps: number, seed: number): Plan[] {
     () => to(pick(MODELS)), () => to(pick(MODELS)), () => to(pick(MODELS)),
     () => P, () => P, () => U, () => R,
   ];
-  // The v2 session store saves a chat at its first turn, so resuming earlier
-  // fails with "Session not found" on main too. Resume therefore only follows
-  // a prompt (an explicit assumption in tests/tla/acp/AcpSpeed.tla).
   return Array.from({ length: count }, (_, index) => {
     const name = `r${String(index + 1).padStart(2, "0")}-seed${seed}`;
     const initialModel = pick(MODELS);
@@ -114,22 +97,13 @@ function randomPlans(count: number, steps: number, seed: number): Plan[] {
   });
 }
 
-// ------------------------------------------------------------------ runner --
-
 type Helpers = {
   startDynamicFakeGateway: (respond: (body: string) => Response, options: object) => any;
   fakeGatewayFinalText: (text: string) => Response;
 };
 
-/** One request the fake gateway answered: its number, lane, and the model its header named. */
 type GatewayRequest = { n: number; lane: string; model: string | null };
 
-/**
- * A line for each request a prompt sent that names another model than the
- * session shows. `priorSteps` is the number of observations before the
- * prompt; steps count from 1, as in trace.ts, explain.ts, and
- * AcpSpeedTrace.tla. An empty header names no model, as a missing one does.
- */
 function promptModelMismatches(priorSteps: number, requests: GatewayRequest[], shownModel: string | null): string[] {
   return requests
     .filter((request) => request.model !== shownModel)
@@ -153,13 +127,10 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
 
   const acpLog: object[] = [];
   const gatewayLog: GatewayRequest[] = [];
-  // Each request a prompt sends must name the model the session shows.
   const modelMismatches: string[] = [];
   let completions: string[] = [];
   const gateway = helpers.startDynamicFakeGateway((body: string) => {
     completions.push(body);
-    // fx names the model in the ai-language-model-id header; the body has no
-    // model field. The gateway records each request before it calls this.
     const model = gateway.requests.at(-1)?.headers.get("ai-language-model-id") ?? null;
     gatewayLog.push({ n: gatewayLog.length + 1, lane: laneOf(body), model });
     return helpers.fakeGatewayFinalText(`reply ${gatewayLog.length}`);
@@ -182,9 +153,6 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
     FX_TRACE_SCOPES: "acp,catalog",
   }))) {
     if (value === undefined) continue;
-    // FX_PROVIDER and FX_MODEL are process overrides: fx then resumes every
-    // chat on the process's model instead of the chat's saved one, which no
-    // real ACP host (fx-plus included) does. The Gateway is already the default.
     if (["VERCEL_OIDC_TOKEN", "FX_PROVIDER", "FX_MODEL", "FX_FAST", "FX_ULTRAFAST", "FX_PERMISSION_MODE", "FX_DEBUG_RECORD"].includes(key)) continue;
     env[key] = value;
   }
@@ -273,8 +241,6 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
   return { observations, processes, error, modelMismatches };
 }
 
-// ---------------------------------------------------------------- controls --
-
 function syntheticTrace(): Observation[] {
   const v = (fast: string, ultra: string): View => ({ model: BOTH, fast, ultra });
   return [
@@ -286,16 +252,10 @@ function syntheticTrace(): Observation[] {
   ];
 }
 
-/**
- * Controls for the mismatch lines, which a conforming run never prints: the
- * step number, a missing, empty, or other model, and a prompt that sent
- * several requests.
- */
 function mismatchControls(): Array<{ name: string; expect: string; got: string }> {
   const shown = "anthropic/test-plain-model";
   const request = (n: number, model: string | null): GatewayRequest => ({ n, lane: "standard", model });
   const cases = [
-    // `session/new` is step 1, so the first prompt after it is step 2.
     { name: "mismatch-first-prompt", prior: 1, requests: [request(1, null)], expect: `step 2: request 1 named no model, the session shows ${shown}` },
     { name: "mismatch-empty-header", prior: 3, requests: [request(1, "")], expect: `step 4: request 1 named no model, the session shows ${shown}` },
     { name: "mismatch-model-0", prior: 3, requests: [request(1, "0")], expect: `step 4: request 1 named 0, the session shows ${shown}` },
@@ -321,8 +281,6 @@ function tamper(observations: Observation[]): Observation[] | null {
   }
   return null;
 }
-
-// -------------------------------------------------------------------- main --
 
 function argValue(name: string): string | undefined {
   const index = process.argv.indexOf(name);
@@ -374,8 +332,6 @@ async function main() {
     const run = await runPlan(plan, worktree, helpers, dir);
     const processFailed = run.processes.some((proc) => proc.exit !== 0);
     const checked = run.error ? null : await validate(run.observations, dir, TRACE_CATALOG);
-    // A request that names another model than the session shows fails the run,
-    // even when the lanes it sent conform to the spec.
     const verdict = run.error ? "RUN_ERROR" : processFailed ? "PROCESS_ERROR" : run.modelMismatches.length > 0 ? "MODEL_MISMATCH" : checked!.verdict;
     results.push({ name: plan.name, verdict, steps: run.observations.length, error: run.error, firstDivergence: checked?.firstDivergence ?? null, modelMismatches: run.modelMismatches, processes: run.processes.map((proc) => proc.exit) });
     const where = verdict === "MODEL_MISMATCH"
@@ -384,7 +340,6 @@ async function main() {
     console.log(`${plan.name}: ${verdict} (${run.observations.length} steps)${run.error ? ` ${run.error}` : where}`);
   }
 
-  // Controls show the bridge separates conforming from non-conforming runs.
   const controls = [];
   const synthetic = syntheticTrace();
   controls.push({ name: "synthetic-conforming", expect: "ACCEPTED", got: (await validate(synthetic, join(reportDir, "controls", "synthetic-conforming"), TRACE_CATALOG)).verdict });

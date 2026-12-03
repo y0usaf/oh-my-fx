@@ -26,9 +26,6 @@ try {
   const html = await readFile(join(temp, "index.html"), "utf8");
   assert.match(html, new RegExp(`from "\\./${manifest.browser.file.replaceAll(".", "\\.")}";`));
 
-  // The page loads browser.js and everything it imports, and nothing else.
-  // browser.js imports the engine and the WebAssembly host itself, not the
-  // libfx/wasm entry.
   const names = Object.keys(manifest.modules);
   for (const name of ["browser.js", "browser-agent.js", "browser-terminal.js", "engine.js", "xterm.js", "wasm-runtime.js", "wasm-terminal.js", "wasm-module.js", "core-output.js", "tool-observation.js", "durable.js", "fx-harness.js"]) {
     assert.ok(names.includes(name), `the demo package must carry ${name}`);

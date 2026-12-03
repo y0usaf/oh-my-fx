@@ -42,7 +42,6 @@ const NO_AUTH = {
 
 const serialTest = test.serial;
 
-/** The names of the checks `fx doctor --json` failed, in order. */
 function failedDoctorChecks(stdout: string): string[] {
   return JSON.parse(stdout).checks
     .filter((check: { status: string }) => check.status === "fail")
@@ -149,7 +148,6 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       const settingsPath = join(profile, "settings.json");
       mkdirSync(profile, { recursive: true });
       mkdirSync(workspace);
-      // What `mkdir ~/.fx` and an editor leave behind under umask 0002.
       chmodSync(profile, 0o775);
       writeFileSync(settingsPath, JSON.stringify({ permission_mode: "auto" }) + "\n");
       chmodSync(settingsPath, 0o664);
@@ -175,9 +173,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
 
       const first = await launch("first");
       expect(first).toContain("note: Other users could write to ~/.fx");
-      // The settings loaded, so nothing reports a configuration issue.
       expect(first).not.toContain("configuration issue");
-      // No one else can write to either any more.
       expect(statSync(profile).mode & 0o022).toBe(0);
       expect(statSync(settingsPath).mode & 0o022).toBe(0);
 
@@ -280,7 +276,6 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
     let read = false;
     const fixture = createConfiguredProviderFixture(body => {
       if (!body.tools?.length) return configuredCompletion(body.model, "provider summary");
-      // The first turn reads a file, so compaction has work to summarize.
       if (!read) {
         read = true;
         return configuredToolCompletion(body.model, "read_file", { path: "notes.txt" }, "local-read");
@@ -308,7 +303,6 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       const until = Date.now() + TIMEOUT;
       let committed = false;
       while (Date.now() < until) {
-        // The summary is saved inline on the session's compaction line.
         if (existsSync(storeRoot(fixture.home))) committed = savedSessionIds(fixture.home).some(id => {
           const log = join(sessionDir(fixture.home, id), "log.jsonl");
           return existsSync(log) && readFileSync(log, "utf8").includes("provider summary");
@@ -1139,7 +1133,6 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.waitForText("anthropic/claude-opus-4.8", TIMEOUT);
         expect(readFileSync(settingsPath, "utf8")).toBe(initialSettings);
         await session.sendKeys("Enter");
-        // Gateway order is preserved after fx's default sentinel.
         await session.waitForText("default", TIMEOUT);
         for (let i = 0; i < 2; i += 1) await session.sendKeys("Down");
         await session.waitForText("xhigh", TIMEOUT);
@@ -1804,7 +1797,6 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       });
       expect(inertStatus.code).toBe(0);
       expect(inertStatus.stderr).not.toContain("legacy_workspace_preferences");
-      // No credential here, so doctor's auth check fails and nothing else does.
       const inertDoctor = await runFx(["doctor", "--json"], {
         cwd: workspaceRoot,
         env: { ...NO_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" },

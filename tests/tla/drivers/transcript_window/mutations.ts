@@ -1,11 +1,3 @@
-// Planted bugs from tests/tla/transcript_window/mutations.json.
-//
-// A spec bug must be caught by TLC under exactly the law it names: the check
-// runs a config that lists only that law, with the constants of the config
-// the bug names, and the unmutated spec must pass the same config first, so a
-// catch cannot come from a broken config. A core bug must compile, and the
-// edge sweep must then fail; if it does not, code to spec gets a run, and the
-// bug counts as missed only when both pass.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { codeToSpec } from "./code-to-spec.ts";
@@ -27,7 +19,6 @@ function replaceOnce(text: string, find: string, replace: string, id: string): s
   return text.slice(0, first) + replace + text.slice(first + find.length);
 }
 
-/// A config with the constants of `constantsCfg` that checks only `law`.
 export function singleLawConfig(constantsCfg: string, law: string): string {
   const files = specFiles();
   const block = /CONSTANTS\n([\s\S]*?)\nSPECIFICATION/.exec(files[`${constantsCfg}.cfg`]!)?.[1];

@@ -127,9 +127,6 @@ pub const TailOffsetResolution = struct {
     total_rows: u32,
 };
 
-/// Resolve a viewport offset without retaining transcript content. A pinned
-/// tail follows appended output; an unpinned viewport may preserve its visual
-/// row by increasing its distance from the new tail.
 pub fn resolveTailOffset(request: TailOffsetRequest) TailOffsetResolution {
     const max_rows_from_bottom = request.total_rows -| request.visible_rows;
     var rows_from_bottom = @min(
@@ -458,9 +455,6 @@ fn selectTail(line_visual_rows: []const u16, visible_rows: u16) TailSelection {
     while (start_line > 0) {
         const line_rows = line_visual_rows[start_line - 1];
         if (line_rows > rows_budget) {
-            // Include the overflowing predecessor partially so the top
-            // of the viewport is painted with current content instead
-            // of exposing stale cells from a previous frame.
             if (rows_budget > 0) {
                 start_line -= 1;
                 partial_skip_rows = line_rows - rows_budget;

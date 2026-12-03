@@ -152,8 +152,6 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
     TIMEOUT,
   );
 
-  /// A 60x12 shell over `gateway`, recording to a tape, for the tests of the
-  /// `/status` panel in a terminal too short for all of it.
   async function launchShortTerminal(name: string): Promise<{ stderrPath: string; tapePath: string }> {
     const root = mkdtempSync(join(tmpdir(), `fx-status-${name}-`));
     const home = join(root, "home");
@@ -191,7 +189,6 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
     return { stderrPath, tapePath };
   }
 
-  /// Rows of `scrollback` that hold a labeled line of the `/status` panel.
   function panelLinesIn(scrollback: string): string[] {
     return scrollback.split("\n").filter((row) =>
       ["Session", "Permissions", "Session grants"].some((label) => new RegExp(`^ {2}${label} {2,}\\S`).test(row)));
@@ -204,9 +201,6 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
       const { stderrPath, tapePath } = await launchShortTerminal("compact");
       expect((await session!.captureFullScrollback()).split("Run /help for commands")).toHaveLength(2);
 
-      // Twelve rows leave the panel room for one line at a time. It scrolls
-      // instead of covering the transcript, so the transcript's last row
-      // stays in view.
       const kept = lastTranscriptRow((await session!.capturePane()).split("\n"));
       await session!.sendText("/status");
       const panel = await waitForStatusPanel(session!, 5_000);
@@ -232,7 +226,6 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
       expect(replay.frame_count).toBeGreaterThan(0);
       expect(replay.stdout_bytes).toBeGreaterThan(0);
     },
-    // Reading every line takes a ↓ and two captures a line.
     60_000,
   );
 
@@ -249,7 +242,6 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
       await session!.sendText("/status");
       await waitForStatusPanel(session!, 5_000, (shown) => shown.labels[0] === "Session");
       held.release("FIRST_ANSWER_LINE\n\nSECOND_ANSWER_LINE\n\nTHIRD_ANSWER_LINE");
-      // The answer shows above the panel, which stays open.
       await session!.waitForText("THIRD_ANSWER_LINE", 10_000);
       expect(showsStatusPanel((await session!.capturePane()).split("\n"))).toBe(true);
       await closeStatusPanel(session!, 5_000);

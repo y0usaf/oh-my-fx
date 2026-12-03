@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""Checks fx's `wiring` trace lines against Wiring.tla (WiringTrace.tla).
-
-usage: check_wiring_traces.py FILE...   trace logs written with FX_TRACE=1,
-                                        FX_TRACE_SCOPES=wiring, FX_TRACE_LOG
-       check_wiring_traces.py --selftest
-
-JOBS=N runs N TLC checks at once (default 6).
-
-The adapter writes one line per step (`action=... session=... pid=...`).
-Each process's first store open and last close become Start and Exit; a
-process whose lines stop without Exit gets a Crash. Wiring.tla models one fx
-process at a time, so a file whose processes overlap is skipped and named.
-Exit 0 when every checked trace is accepted.
-"""
 import os
 import re
 import sys
@@ -38,7 +24,6 @@ def parse(path):
 
 
 def steps_for(events):
-    """The Wiring steps, and the sessions they name."""
     order, seen = [], set()
     for pid, *_ in events:
         if pid in seen and order[-1] != pid:
@@ -50,8 +35,6 @@ def steps_for(events):
     for pid in order:
         depth = 0
         mine = [e for e in events if e[0] == pid]
-        # ACP opens its store before tracing starts: its first line is
-        # then a later step, and the process started just before it.
         if mine[0][1] != "StoreOpen":
             steps.append(("Start", "none", "none"))
             depth = 1

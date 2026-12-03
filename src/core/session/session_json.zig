@@ -37,7 +37,6 @@ const TestStoredSession = struct {
     }
 };
 
-/// Renders one session record as JSON; caller owns the returned slice and frees with allocator.free.
 pub const SessionTokenUsage = struct {
     input: u64 = 0,
     output: u64 = 0,
@@ -219,7 +218,6 @@ fn writeStringArrayJson(writer: *std.Io.Writer, items: anytype) !void {
     try writer.writeByte(']');
 }
 
-/// Parses a session summary; caller owns returned fields and frees with SessionSummary.deinit.
 pub fn parseSessionSummary(comptime SessionSummary: type, alloc: Allocator, json_text: []const u8) !SessionSummary {
     var source = std.Io.Reader.fixed(json_text);
     return parseLegacySummaryStreaming(SessionSummary, alloc, &source) catch |err| switch (err) {
@@ -361,7 +359,6 @@ fn parseLegacySummaryStreamingImpl(
     return result;
 }
 
-/// Parses a full stored session; caller owns returned fields and frees with StoredSession.deinit.
 pub noinline fn parseStoredSession(comptime StoredSession: type, alloc: Allocator, json_text: []const u8) !StoredSession {
     return parseLegacyExact(StoredSession, alloc, json_text);
 }
@@ -1059,7 +1056,6 @@ fn parseConversationLanguage(raw: []const u8) !session.ConversationLanguage {
     return session.ConversationLanguage.fromSlice(raw) catch error.InvalidSessionFormat;
 }
 
-/// Parses only the workspace_root field; caller owns a returned string and frees with allocator.free.
 pub fn parseWorkspaceRoot(alloc: Allocator, json_text: []const u8) !?[]u8 {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1675,7 +1671,6 @@ test "legacy cancellation provenance reads old sessions and roundtrips optional 
             defer loaded.deinit(alloc);
             try std.testing.expectEqual(expected, loaded.history[0].interrupted.cancellation_origin);
             try std.testing.expectEqual(types.InterruptedTerminalReason.cancelled, loaded.history[0].interrupted.terminal_reason);
-            // This in-memory writer reports injected allocation failure as WriteFailed.
             const encoded = renderSessionJson(alloc, loaded.id, loaded.created_at_ms, loaded.updated_at_ms, loaded.conversation_language, loaded.workspace_root.?, loaded.history, .{}) catch |err|
                 return if (err == error.WriteFailed) error.OutOfMemory else err;
             defer alloc.free(encoded);

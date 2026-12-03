@@ -19,9 +19,6 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish-libfx.yml"
 WAIT_STEP = "Wait for npm to show every published package"
 VERIFY_STEP = "Download and compare the immutable registry versions"
 VERSION = "1.2.3"
-# The wait step must read npm's answer as JSON, ask npm past its cache, give
-# up on one stalled request within its deadline, and ask the public registry.
-# The fake npm refuses a call that lacks any of these.
 REQUIRED_NPM_FLAGS = (
     "--json",
     "--prefer-online",
@@ -37,10 +34,6 @@ PACKAGES = (
     "@libfx/libfx-linux-x64-gnu",
 )
 
-# The fake npm reads one JSON plan: for each package, how many `npm view`
-# calls answer "not found" before the version shows, or an error code that
-# npm returns every time. With "pretty", it prints its JSON on several
-# lines, as the real npm does.
 FAKE_NPM = r'''#!/usr/bin/env python3
 import json
 import os
@@ -134,7 +127,6 @@ def edit_view_call(script: str, edit) -> str:
 
 
 def add_to_view_call(script: str, options: str) -> str:
-    """Adds options at the end of the npm view call, before its stderr redirect."""
     return edit_view_call(script, lambda line: line.replace(" 2>", f" {options} 2>", 1))
 
 
@@ -149,9 +141,6 @@ def step_script(job: str, step: str) -> str:
 
 
 def wait_step_sets_npm_config(workflow: str) -> bool:
-    """npm reads npm_config_ variables from the workflow's env:, the job's env:,
-    and the whole wait step up to the next step (an env: can follow run: |, and
-    run: | can export one)."""
     top = top_level_block(workflow, "env") if header_line("", "env").search(workflow) else ""
     job = verify_job(workflow)
     header = job[:job.index("\n    steps:\n")]
@@ -171,10 +160,6 @@ def add_package(path: pathlib.Path, name: str) -> None:
 
 class PublishQueueTests(unittest.TestCase):
     def test_every_waiting_publish_keeps_its_place(self) -> None:
-        # CI runs on main can end out of order, so with one waiting run a
-        # newer commit's dev publish could be replaced by an older one's, and
-        # the forward-only check would then hold the dev tag until the next
-        # run.
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
         block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE)
         self.assertIsNotNone(block)
@@ -360,7 +345,6 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
             with self.subTest(later_step=kind):
                 planted_later = workflow[:end] + step + "        env:\n          " + setting + workflow[end:]
                 self.assertFalse(wait_step_sets_npm_config(planted_later), f"{kind}'s env: does not count")
-        # When the wait step is the last step of its job, what follows it is not part of it.
         after_the_job = {
             "a job header": "  later-job:\n    env:\n      " + setting,
             "a job header with a trailing space": "  later-job: \n    env:\n      " + setting,

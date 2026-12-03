@@ -60,7 +60,6 @@ import { parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions"
 
 const TIMEOUT = 30_000;
 const UPGRADE_TIMEOUT = TIMEOUT * 2;
-// The agent list's footer hint, as tui-host-instances.test.ts names it.
 const LIST_HINT = "enter switch";
 const SESSION_PICKER_META_RE = /\bturns?\b/;
 const SELECTED_COMPLETION_SGR = "\x1b[1m\x1b[38;5;255m";
@@ -93,21 +92,17 @@ function fakeShellStop(callId: string, sessionId: string): Response {
   });
 }
 
-/// The line fx prints above the resume command when it exits.
 const RESUME_LABEL = "Resume this session with:";
-/// The command fx prints to continue a session.
 const RESUME_COMMAND = "fx --resume";
 
 function sessionIdFromHome(home: string): string {
   return onlySessionId(home);
 }
 
-/// Session `id`'s log.
 function logOf(home: string, id: string): string {
   return join(sessionDir(home, id), "log.jsonl");
 }
 
-/// Session `id`'s items, each as `{ [type]: data }`.
 function savedItems(home: string, id: string): any[] {
   return logLines(home, id).filter((line: any) => line.kind === "item").map((line: any) => ({ [line.type]: line.data }));
 }
@@ -125,9 +120,6 @@ function manualUpgradeEnv(
   };
 }
 
-// The notices a prompt gets when Ctrl+G's restart holds it: the one fx
-// printed before it sent such prompts at once, and the one it prints once the
-// held turns are let go.
 function heldPromptNotices(text: string): string[] {
   return ["send this after", "send it after the restart"].filter((notice) => text.includes(notice));
 }
@@ -184,8 +176,6 @@ function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
-// A promise a test awaits and a fake server resolves, so the test waits on
-// the event itself. The test's timeout bounds the wait.
 function signal(): { fired: Promise<void>; fire: () => void } {
   let fire = () => {};
   const fired = new Promise<void>((resolve) => {
@@ -194,7 +184,6 @@ function signal(): { fired: Promise<void>; fire: () => void } {
   return { fired, fire };
 }
 
-// `text` without its terminal escape sequences.
 function withoutEscapes(text: string): string {
   return text
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
@@ -202,11 +191,6 @@ function withoutEscapes(text: string): string {
     .replace(/\x1b[@-_]/g, "");
 }
 
-// Which of `texts` fx ever drew, read from the tapes FX_RECORD wrote, one
-// per process: the screen after every write, through fx's own terminal
-// (`fx replay --frames-dir`), and the text of every write, so a line that
-// scrolls off within the write that drew it still counts. Read the tapes
-// after fx exits.
 function tapesShowed(tapes: readonly string[], texts: readonly string[], framesRoot: string): string[] {
   const seen = new Set<string>();
   tapes.forEach((tape, at) => {
@@ -317,12 +301,6 @@ async function waitForCondition(
   throw new Error(`Timed out waiting for ${description}.`);
 }
 
-/// Waits until session `id`'s log holds its interrupted turn. fx traces
-/// `event=interrupt_persisted` when the agent worker builds that turn, and
-/// saves it a little later, when the app thread handles the worker's finish
-/// event (`finish` in `src/core/agent/runtime/finalization.zig`). The
-/// `turn_interrupted` record is the last one that save writes, after the
-/// turn's items and the blobs they name.
 async function waitForSavedInterruptedTurn(
   home: string,
   id: string,
@@ -390,7 +368,6 @@ test.skipIf(!tmuxAvailable())("suspended sessions retain exclusive writer owners
     await tui.sendKeys("Enter");
     await tui.waitForText("AFTER_FOREGROUND_TURN", TIMEOUT);
     await tui.waitForStableComposer(TIMEOUT);
-    // Coming back from the suspend clears the screen, and the trace says so.
     expect(readFileSync(trace, "utf8")).toContain("event=job_control_resume_redraw dropped=terminal_screen_and_scrollback");
     expect(gateway.requests.at(-1)?.body).toContain("DRAFT_SURVIVES_SUSPENSION");
     expect(readFileSync(events).subarray(0, accepted.length).equals(accepted)).toBe(true);
@@ -459,7 +436,6 @@ test.skipIf(!tmuxAvailable())(
       const events = savedText(home, id);
       for (const label of labels) expect(events).toContain(label);
 
-      // Pause after real terminal output, with no synthetic cursor response.
       const launch = `printf '\\033[2J\\033[H'; i=1; while [ "$i" -le 66 ]; do printf 'PRIOR_%03d\\n' "$i"; i=$((i+1)); done; : > ${shellQuote(launchReady)}; while [ ! -f ${shellQuote(launchGate)} ]; do sleep 0.02; done; exec ${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`;
       active = await TmuxSession.create({
         cmd: `/bin/sh -c ${shellQuote(launch)}`,
@@ -521,7 +497,6 @@ async function waitForSessionPickerClosed(session: TmuxSession): Promise<string>
 }
 
 function stripAnsi(text: string): string {
-  // Style codes, and the links file names carry.
   return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
 }
 
@@ -613,7 +588,6 @@ function hasSemanticSymbol(
   return text.includes("\ud83d\udc69");
 }
 
-// `fx replay --frames` draws each captured row between `|` edges.
 function semanticTextLines(text: string): string[] {
   return text.split("\n").map((line) => {
     const plain = stripAnsi(line);
@@ -635,8 +609,6 @@ function findSemanticRowLines(
   );
 }
 
-// Joins a row's description with the lines it wraps onto, skipping the
-// full-transcript viewer chrome between captured pages.
 function wrappedSemanticDescription(lines: string[], index: number): string {
   const parts = [semanticCells(lines[index]!).at(-1) ?? ""];
   for (let next = index + 1; next < lines.length; next += 1) {
@@ -730,10 +702,6 @@ function expectAlignedSemanticTable(
   }
 }
 
-// A narrow table stays a grid: every row keeps a rendered header's borders,
-// and descriptions wider than their column continue on wrapped lines.
-// Replay output holds frames at more than one width, so a row is matched
-// against every rendered header rather than the nearest one above it.
 function expectAlignedWrappedSemanticTable(
   text: string,
   observation: SemanticObservation,
@@ -907,7 +875,6 @@ async function collectFullTranscriptPages(
     pages.push(pane);
     previous = pane;
   }
-  // Paging starts at the bottom and moves up, so reverse into document order.
   return pages.reverse().join("\n");
 }
 
@@ -1049,8 +1016,6 @@ test.skipIf(!tmuxAvailable())(
         expect(gateway.requests).toHaveLength(index + 1);
         expect(gateway.requests[index]!.body).toContain("INTERNAL_SUMMARY_ONLY");
         expect(gateway.requests[index]!.body).toContain("INTERNAL_CALL_506");
-        // The legacy session converted on its first open and its v1 folder went
-        // (D55, D60); its checkpoint is the log's one compaction.
         const compactions = (logLines(home, sessionId) as any[]).filter((line) => line.kind === "compacted").map((line) => line.data.summary);
         expect(compactions).toEqual([summary]);
         expect(existsSync(sessionDir)).toBe(false);
@@ -1124,7 +1089,6 @@ test.skipIf(!tmuxAvailable())(
         active = await TmuxSession.create({
           cmd: `${shellQuote(FX_BIN)} --resume last`,
           cwd: realpathSync(workspace),
-          // A fixed zone, so entry headers show this zone's local time on every machine.
           env: { ...gatewayEnv(home, resumeGateway), TZ: "IST-5:30" },
           stderrPath,
           width: 100,
@@ -1238,7 +1202,6 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-// How a toolbox change note opens (src/core/tooling/toolbox.zig renderChangeNote).
 const TOOLBOX_CHANGE_NOTE = "The toolbox now holds something other than the toolbox menu above lists.";
 
 function writeProfileSkill(home: string, name: string): void {
@@ -1247,8 +1210,6 @@ function writeProfileSkill(home: string, name: string): void {
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: The ${name} steps.\n---\n\n# ${name}\n`);
 }
 
-// Cache markers move to the newest message on purpose; everything else a
-// request sent must start the next one.
 function withoutProviderOptions(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(withoutProviderOptions);
   if (value && typeof value === "object") {
@@ -1407,7 +1368,6 @@ printf '${trailingMarker}   '
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Run the prepared command.");
       const compact = await waitForScrollback(active, doneMarker);
-      // The group's only call is its header, marked with the result.
       expect(compact).toContain("● Ran ./command-output-controls.sh ✓");
       expect(compact).not.toContain(`│ ${ansiMarker}`);
       expect(compact).not.toContain(`│ ${crMarker}`);
@@ -1462,8 +1422,6 @@ printf '${trailingMarker}   '
       expect(fullTail).toContain(splitMarker);
       expect(fullTail).toContain(trailingMarker);
       expect(fullTail).not.toContain("lines more (ctrl+o");
-      // Page up until the head region with the ANSI marker is visible; the
-      // page count varies with session and network record height at the top.
       let fullHead = await active.capturePane();
       for (let page = 0; page < 40 && !fullHead.includes(ansiMarker); page += 1) {
         await active.sendHexBytes(["1b", "5b", "35", "7e"]);
@@ -1581,9 +1539,6 @@ test.skipIf(!tmuxAvailable())(
       JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }),
     );
 
-    // A file past the former 4 MiB edit limit, with the edited block near
-    // its end. The trailing lines are context only the full diff shows: the
-    // tool arguments never contain them and the inline preview cuts off first.
     const oldBlock = Array.from({ length: 10 }, (_, i) => `old-line-${String(i + 1).padStart(2, "0")}`).join("\n");
     const newBlock = Array.from({ length: 10 }, (_, i) => `new-line-${String(i + 1).padStart(2, "0")}`).join("\n");
     const filler = Array.from(
@@ -1631,7 +1586,6 @@ test.skipIf(!tmuxAvailable())(
       await active.kill();
       active = null;
 
-      // The session keeps the diff's rows, not copies of the 5 MiB file.
       expect(treeBytes(storeRoot(home))).toBeLessThan(512 * 1024);
 
       resumedGateway = startFakeGateway([]);
@@ -1681,9 +1635,6 @@ test.skipIf(!tmuxAvailable())(
       JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }),
     );
 
-    // The edited line sits next to a screen clear, a C1 control, and bytes
-    // that are not UTF-8. Drawn raw, the first ended fx and the second
-    // reached the terminal; saved raw, the third failed the session save.
     const original = Buffer.concat([
       Buffer.from("keep\n\x1b[2J\x1b[Hclear-row\n\u009b31mcsi-row\n"),
       Buffer.from([0xff, 0xfe]),
@@ -1800,8 +1751,6 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Run the prepared watcher and stop it.");
       await active.waitForReplyAndTurnEnd("SESSION_LABEL_DONE", TIMEOUT);
       const live = await active.captureFullScrollback();
-      // The launch returned while its command ran on, and the session's input
-      // and its stop join its row, which shows the latest state.
       expect(live).toContain("● Stopped cat, sleep · 3 calls");
       expect(live).not.toContain("Still running cat, sleep");
       expect(live).not.toContain("Observed shell-1");
@@ -1849,7 +1798,6 @@ function gatewaySawNote(gateway: ReturnType<typeof startFakeGateway>): boolean {
   );
 }
 
-/** Where the stale-handle note sits in a request: the role of each message that carries it. */
 function noteRoles(body: unknown): string[] {
   const parsed = typeof body === "string" ? JSON.parse(body) : body;
   return ((parsed as { prompt?: { role: string; content: unknown }[] }).prompt ?? [])
@@ -1912,9 +1860,6 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Is the watcher still running?");
       await active.waitForReplyAndTurnEnd("STALE_NOTE_PHASE2_DONE", TIMEOUT);
       expect(gatewaySawNote(resumedGateway)).toBe(true);
-      // The note rides on the resumed turn's own message, so the instructions
-      // stay as they were cached; the next turn of this process keeps that one
-      // copy and adds no other (D93).
       await active.sendText("And now?");
       await waitForScrollback(active, "STALE_NOTE_PHASE3_DONE");
       expect(resumedGateway.requests).toHaveLength(2);
@@ -2035,7 +1980,6 @@ test.skipIf(!tmuxAvailable())(
       active = await TmuxSession.create({
         cmd: shellQuote(FX_BIN),
         cwd: realpathSync(workspace),
-        // A fixed zone, so entry headers show this zone's local time on every machine.
         env: { ...gatewayEnv(home, gateway), FX_RECORD: tapePath, TZ: "IST-5:30" },
         stderrPath,
         width: 100,
@@ -2056,10 +2000,6 @@ test.skipIf(!tmuxAvailable())(
       expect(expandedAtTail).toContain(tailMarker);
       expect(expandedAtTail).not.toContain("FULL_CTRL_O_LINE_0001");
 
-      // Page up to the head of the retained command output. Content around the
-      // first output line can straddle a page boundary depending on transcript
-      // height, so collect markers across pages instead of requiring them in
-      // one pane.
       let sawLineOne = false;
       let sawToolHeader = false;
       let sawCommandArgument = false;
@@ -2067,10 +2007,8 @@ test.skipIf(!tmuxAvailable())(
         const before = await active.capturePane();
         if (before.includes("FULL_CTRL_O_LINE_0001")) {
           sawLineOne = true;
-          // The head of a 100-line output never shares a viewport with its tail.
           expect(before).not.toContain(tailMarker);
         }
-        // A tool's detail opens with the time it ran.
         if (/^ {4}\d{2}:\d{2}:\d{2}\b/m.test(before)) sawToolHeader = true;
         if (before.includes(commandArgumentTail)) sawCommandArgument = true;
         if (sawLineOne && sawToolHeader && sawCommandArgument) break;
@@ -2121,7 +2059,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText(tailMarker, TIMEOUT);
 
       await active.sendKeys("C-o");
-      // Only the compact view recaps the turn.
       await active.waitForText("Ran 1 command · ", TIMEOUT);
       const restored = await active.capturePane();
       const restoredScrollback = await active.captureFullScrollback();
@@ -2357,16 +2294,12 @@ printf '${tailMarker}\\n'
       expect(partialFull).toContain(futureMarker);
       expect(partialFull).not.toContain(unstableMarker);
       expect(partialFull).not.toContain(tailMarker);
-      // The stable head of the overflowed output sits above the live tail;
-      // page phase varies with session and network record height at the top.
       for (let page = 0; page < 4 && !partialFull.includes(stableMarker); page += 1) {
         await active.sendHexBytes(["1b", "5b", "35", "7e"]);
         partialFull = await active.waitForText(stableMarker, timeout);
       }
       expect(partialFull).toContain(stableMarker);
 
-      // Page up to the scrolled-history region; the page count varies with
-      // session and network record height at the top.
       for (let page = 0; page < 20; page += 1) {
         const pane = await active.capturePane();
         if (pane.includes(historicalSentinel)) break;
@@ -2861,7 +2794,6 @@ test.skipIf(!tmuxAvailable())(
     const finalMarker = "ORDER_REPRO_DONE";
     const prompt =
       "Use the shell tool to run exactly pwd and no other commands. Then reply with the completion marker.";
-    // The group's only call is its header, marked with the result.
     const statusLine = "● Ran pwd ✓";
     const outputLine = workspace;
     const reviewOutputPrefix = workspace.slice(0, 56);
@@ -3222,8 +3154,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForReplyAndTurnEnd(saved, TIMEOUT);
       await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
 
-      // Up recalls the last prompt over a typed draft, and Ctrl+U clears it,
-      // so history browsing holds the draft behind an empty composer.
       await active.sendLiteralText(draft);
       await active.waitForPane((pane) => liveComposerLine(pane).includes(draft), TIMEOUT);
       await active.sendKeys("C-a");
@@ -3236,7 +3166,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("submit or clear the draft before switching sessions", TIMEOUT);
       expect(stripAnsi(await active.capturePane())).not.toContain("Sessions");
 
-      // Down brings the draft back.
       await active.sendKeys("Down");
       await active.waitForPane((pane) => liveComposerLine(pane).includes(draft), TIMEOUT);
       expect(gateway.requests).toHaveLength(1);
@@ -3367,7 +3296,6 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Run the prepared Ctrl-O cancellation check.");
-      // The running row shows the inline script's steps in short form.
       await active.waitForText("Running printf, sleep", TIMEOUT);
 
       await active.sendKeys("C-o");
@@ -3435,7 +3363,6 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Run the prepared command.");
-      // The inline script shows its steps in short form.
       await active.waitForText("Running printf, sleep, printf", TIMEOUT);
 
       await active.sendKeys("C-o");
@@ -3763,7 +3690,6 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Run the prepared command and ask the prepared question.");
-      // The command's row shows its inline script's steps in short form.
       await active.waitForText("printf, sleep", TIMEOUT);
       await active.sendKeys("C-o");
       await active.waitForText(questionMarker, TIMEOUT);
@@ -3835,7 +3761,6 @@ test.skipIf(!tmuxAvailable())(
       active = await TmuxSession.create({
         cmd: shellQuote(FX_BIN),
         cwd: realpathSync(workspace),
-        // A fixed zone, so entry headers show this zone's local time on every machine.
         env: { ...gatewayEnv(home, gateway), TZ: "IST-5:30" },
         stderrPath,
         width: 100,
@@ -3860,7 +3785,6 @@ test.skipIf(!tmuxAvailable())(
         TIMEOUT,
       );
       const grid = fullTranscript.replace(/\n$/, "").split("\n");
-      // A model call's line: its time, the model and the call's details.
       const callLine = /^  \d{2}:\d{2}:\d{2} · gpt-5 · /;
       const before = grid.findIndex((line) => line.includes(beforeMarker));
       const tool = grid.findIndex((line) => line.includes("Ran "));
@@ -3873,11 +3797,9 @@ test.skipIf(!tmuxAvailable())(
       expect(fullTranscript).not.toContain(
         "Permissions: Auto agent approved this request",
       );
-      // The response, the call that wrote it, a blank row, then the tool.
       expect(grid[before + 1], layout).toMatch(callLine);
       expect(grid[before + 2], layout).toBe("");
       expect(tool, layout).toBe(before + 3);
-      // The arguments the tool's line doesn't show, when it ran, its output.
       expect(grid[tool + 1]).toContain("action: run");
       expect(grid[tool + 2]).toContain("yield_time_ms: 30000");
       expect(grid[tool + 3]).toContain("timeout_ms: 600000");
@@ -4528,8 +4450,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("Would you like to run the following command?", actionTimeout);
       await active.sendKeys("1");
       await active.sendKeys("Enter");
-      // The first command's row appears when it starts, with the steps of its
-      // inline script in short form.
       await active.waitForText("Running touch, printf, sleep +1 more", actionTimeout);
       const beforeHandoff = await active.captureFullScrollback();
       expect(countOccurrences(beforeHandoff, bulletMarker)).toBe(1);
@@ -4745,10 +4665,6 @@ test.skipIf(!tmuxAvailable())(
       );
       expect(pageUpViewport).not.toEqual(tailViewport);
 
-      // Two more pages reach the earlier command's retained output, which the
-      // compact view never shows. Match any retained row rather than one
-      // offset: Ctrl-O wraps long command headings, so a page's landing row
-      // depends on their length.
       const retainedSetupRow = /CTRL_O_PRESSURE_SETUP_OUTPUT_0(?:[1-6]\d)/;
       await active.sendHexBytes(["1b", "5b", "35", "7e"]);
       await active.sendHexBytes(["1b", "5b", "35", "7e"]);
@@ -5009,8 +4925,6 @@ test.skipIf(!tmuxAvailable())(
       });
       await contender.sendLiteralText("/");
       await contender.sendLiteralText("/");
-      // The pane's wrapper records fx's exit status as fx exits; tmux can mark
-      // the pane dead many seconds later.
       await waitForCondition(
         () => contender!.recordedExitStatus() !== null,
         "contended resume to exit",
@@ -5128,7 +5042,6 @@ test.skipIf(!tmuxAvailable())(
       contender = await TmuxSession.create({
         cmd: shellQuote(FX_BIN),
         cwd: workspaceRoot,
-        // The selected picker row is found by its color, so this session keeps it.
         env: { ...gatewayEnv(home, contenderGateway), NO_COLOR: undefined },
         stderrPath: contenderStderrPath,
         width: 100,
@@ -5306,11 +5219,9 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
 
     function expectDeferredPresentation(scrollback: string): void {
-      // The failure control ran last, and the deferred call does not count.
       expect(scrollback).toContain("● Ran commands, read a file ✗");
       expect(scrollback).not.toContain("command not run");
       expect(scrollback).not.toContain("1 deferred");
-      // The hold for project instructions gets no row in the compact view.
       expect(scrollback).not.toContain("Reading project instructions before continuing");
       expect(scrollback).not.toContain("Not executed");
       expect(scrollback).not.toContain("├ terminal");
@@ -5321,7 +5232,6 @@ test.skipIf(!tmuxAvailable())(
       expect(scrollback).not.toContain(`● Failed ${command}`);
       expect(scrollback).toContain("Read input.txt");
       expect(scrollback).toContain(`Ran ${command}`);
-      // The failure control's steps show in short form; `exit` drops out.
       expect(scrollback).toContain("Exited 7 printf");
       expect(scrollback).not.toContain("│ exit code 7");
     }
@@ -5380,7 +5290,6 @@ test.skipIf(!tmuxAvailable())(
       expect(detail).toContain(failureCommand);
       expect(detail).not.toContain("command not run");
       expect(detail).not.toContain("1 deferred");
-      // Ctrl+O has no group summary; the failed command's own line says so.
       expect(detail).toMatch(/^● Exited 7 /m);
       expect(readFileSync(resumeStderrPath, "utf8")).toBe("");
 
@@ -5546,8 +5455,6 @@ test.skipIf(!tmuxAvailable())(
       expect(readFileSync(tapePath).includes(Buffer.from(RESUME_LABEL))).toBe(
         false,
       );
-      // The command fills the line below the label by itself, untrimmed, so
-      // selecting that one line copies exactly the command.
       const lines = scrollback.split("\n");
       const printedCommand = lines[lines.indexOf(RESUME_LABEL) + 1];
       expect(printedCommand).toBe(command);
@@ -5604,8 +5511,6 @@ test.skipIf(!tmuxAvailable())(
     let passed = false;
 
     try {
-      // At 40 columns a label and command on one row do not fit, which is
-      // where fx used to indent the command on a second row.
       active = await TmuxSession.create({
         cmd: shellQuote(FX_BIN),
         cwd: workspace,
@@ -5737,7 +5642,6 @@ test.skipIf(!tmuxAvailable())(
 
     try {
       writeFileSync(stderrPath, "");
-      // A bare --resume opens the same picker as -r.
       active = await TmuxSession.create({
         cmd: `${shellQuote(FX_BIN)} --resume`,
         cwd: realpathSync(workspace),
@@ -5778,10 +5682,6 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-/// A session whose newest compaction follows its last turn: two short turns
-/// give /compact older turns to summarize, then an answer taller than the
-/// window, so a resume leaves its start in terminal history and its end on
-/// screen. Turns after those three get `laterAnswers`, in order.
 function compactedSessionFixture(laterAnswers: string[] = []) {
   const root = realpathSync(
     mkdtempSync(join(tmpdir(), "fx-tui-resume-picker-compacted-")),
@@ -5802,7 +5702,6 @@ function compactedSessionFixture(laterAnswers: string[] = []) {
   const answers = [...shortAnswers, `${rows.join("\n\n")}\n\n${tail}`, ...laterAnswers];
   let turns = 0;
   const gateway = startDynamicFakeGateway((body) => {
-    // The compactor asks for its summary with no tools.
     const request = JSON.parse(body) as {
       toolChoice?: { type?: string };
       tools?: unknown[];
@@ -5816,8 +5715,6 @@ function compactedSessionFixture(laterAnswers: string[] = []) {
   return { root, home, workspaceRoot: realpathSync(workspace), stderrPath, rows, tail, shortAnswers, gateway };
 }
 
-/// Runs the fixture's first three turns and /compact in fx, quits, and
-/// returns the saved session's id.
 async function saveSessionEndingInCompaction(
   fixture: ReturnType<typeof compactedSessionFixture>,
 ): Promise<string> {
@@ -5840,8 +5737,6 @@ async function saveSessionEndingInCompaction(
     await active.sendText("Write a long answer before the compaction.");
     await active.waitForPane((pane) => pane.includes(tail) && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
     const sessionId = sessionIdFromHome(home);
-    // With no turn after the compaction, a resume shows the cycle before it,
-    // and the transcript window holds those entries until the next turn ends.
     await active.sendText("/compact");
     await waitForCondition(
       () => logLines(home, sessionId).some((line: any) => line.kind === "compacted"),
@@ -5859,7 +5754,6 @@ async function saveSessionEndingInCompaction(
   }
 }
 
-/// Starts `fx -r` on the fixture's profile and resumes its one session.
 async function resumeFromPicker(
   fixture: ReturnType<typeof compactedSessionFixture>,
 ): Promise<TmuxSession> {
@@ -5892,8 +5786,6 @@ test.skipIf(!tmuxAvailable())(
     try {
       const sessionId = await saveSessionEndingInCompaction(fixture);
       active = await resumeFromPicker(fixture);
-      // A typed character draws a later frame than the resume's own, so the
-      // pane below shows what the resume left on screen.
       await active.sendLiteral("x");
       const pane = stripAnsi(
         await active.waitForPane((value) => composerContains(stripAnsi(value), "x"), TIMEOUT),
@@ -5939,8 +5831,6 @@ test.skipIf(!tmuxAvailable())(
       await saveSessionEndingInCompaction(fixture);
       active = await resumeFromPicker(fixture);
       await active.waitForPane((value) => stripAnsi(value).includes(tail), TIMEOUT);
-      // A resize clears the screen and its scrollback and reprints what the
-      // transcript holds. Before the next turn ends, that is the resumed cycle.
       await active.resizeWindow(120, 32, 500);
       const resized = stripAnsi(
         await active.waitForStableScrollback(
@@ -5954,8 +5844,6 @@ test.skipIf(!tmuxAvailable())(
       }
       expect(stripAnsi(await active.capturePane())).toContain(tail);
 
-      // Under current-session retention (L1, L18, L22), the resumed cycle stays
-      // in memory after the next turn ends and a resize still reprints all of it.
       await active.sendText("Give a short answer after the resume.");
       await active.waitForPane((pane) => pane.includes(reply) && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
       await active.resizeWindow(100, 32, 500);
@@ -6239,7 +6127,6 @@ test.skipIf(!tmuxAvailable())(
       active = await TmuxSession.create({
         cmd: shellQuote(FX_BIN),
         cwd: realpathSync(markdownWorkspace),
-        // The restored code block is checked for its syntax colors.
         env: { ...gatewayEnv(markdownHome, markdownGateway), FX_RECORD: markdownTapePath, NO_COLOR: undefined },
         stderrPath: markdownStderrPath,
         width: 72,
@@ -6440,8 +6327,6 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     const firstAsked = signal();
     const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
-    // When the turn's next request and the queued prompt reach the model:
-    // before or after the restart.
     let continuedAfterRelaunch: boolean | null = null;
     let queuedAfterRelaunch: boolean | null = null;
     const releaseFifo = join(root, "release-held-command");
@@ -6491,14 +6376,10 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("SECOND_PROMPT waits in the queue");
       await active.waitForText("┋ SECOND_PROMPT waits in the queue", TIMEOUT);
 
-      // The queue does not hold the restart: the turn stops at its next step.
       await active.sendHexBytes(["07"]);
       await active.waitForText("restart pending", TIMEOUT);
       expect(await active.capturePane()).not.toContain("restarts when idle");
 
-      // The command ends, the turn stops before its next request, and fx
-      // restarts. Then the turn goes on, and the queued prompt goes out, with
-      // nothing typed.
       writeFileSync(releaseFifo, "release\n");
       await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
       await active.waitForPane((pane) => pane.includes("SECOND_ANSWERED") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
@@ -6528,9 +6409,6 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
-// One press of Ctrl+G never refuses. With a prompt queued behind a running
-// command, the turn stops at its next step and the prompt goes out after the
-// restart; with text in the composer, the restart waits until it is sent.
 for (const blocker of ["queued", "draft", "image"] as const) {
   test.skipIf(!tmuxAvailable())(
     blocker === "queued"
@@ -6555,12 +6433,9 @@ for (const blocker of ["queued", "draft", "image"] as const) {
 
       let active: TmuxSession | null = null;
       const firstAsked = signal();
-      // The first turn runs a command that waits on this FIFO, so a prompt
-      // typed meanwhile sits in the queue until the test releases it.
       const releaseFifo = join(root, "release-held-command");
       execFileSync("mkfifo", [releaseFifo]);
       const command = `read -r _ < ${JSON.stringify(releaseFifo)}; printf HELD_COMMAND_DONE`;
-      // Whether the queued prompt first reached the model before the restart.
       let secondSentBeforeRelaunch: boolean | null = null;
       const gateway = startDynamicFakeGateway(async (body) => {
         if (body.includes("SECOND_PROMPT")) {
@@ -6576,8 +6451,6 @@ for (const blocker of ["queued", "draft", "image"] as const) {
         }
         return fakeGatewayFinalText("Local title");
       }, {
-        // An image prompt goes to a model that takes images natively, so fx
-        // sends the image itself and does not need a vision tool call first.
         models: blocker === "image"
           ? [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use", "vision"] }]
           : undefined,
@@ -6608,23 +6481,18 @@ for (const blocker of ["queued", "draft", "image"] as const) {
           await firstAsked.fired;
           await active.waitForText("Running read", TIMEOUT);
           if (blocker === "image") {
-            // An image the exit cannot carry across the restart.
             const imagePath = join(workspaceRoot, "queued-image.png");
             copyFileSync(join(import.meta.dir, "fixtures", "favicon.png"), imagePath);
             await active.sendText(`/image ${imagePath}`);
             await active.waitForText("attached image: queued-image.png", TIMEOUT);
           }
           await active.sendText("SECOND_PROMPT waits in the queue");
-          // An image prompt's row starts with its image token.
           await active.waitForText(blocker === "image" ? "┋ [Image #1]SECOND_PROMPT waits in the queue" : "┋ SECOND_PROMPT waits in the queue", TIMEOUT);
         } else {
           await active.sendLiteral("SECOND_PROMPT typed, not sent");
           await active.waitForPane((pane) => composerContains(pane, "SECOND_PROMPT typed, not sent"), TIMEOUT);
         }
 
-        // One press is enough: no refusal, and the footer shows the restart.
-        // A queued prompt no longer holds it, so the turn stops at its next
-        // step; a draft waits for idle.
         await active.sendHexBytes(["07"]);
         const pressed = await active.waitForPane(
           (pane) =>
@@ -6638,19 +6506,14 @@ for (const blocker of ["queued", "draft", "image"] as const) {
         expect(relaunched()).toBe(false);
 
         if (blocker !== "draft") {
-          // The command ends; the turn takes the queued prompt, before the
-          // restart for an image and after it for text.
           writeFileSync(releaseFifo, "release\n");
         } else {
           await active.sendKeys("Enter");
         }
         await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
         expect(relaunched()).toBe(true);
-        // A queued prompt goes out after the relaunch, once the turn goes on.
         await active.waitForPane((pane) => pane.includes("SECOND_ANSWERED") && turnSettled(pane), TIMEOUT);
         expect(gateway.requests.some((request) => request.body.includes("SECOND_PROMPT"))).toBe(true);
-        // The image prompt goes out in this process, so the exit cannot drop
-        // its image.
         if (blocker === "image") expect(secondSentBeforeRelaunch).toBe(true);
         expect(readFileSync(stderrPath, "utf8")).not.toContain("relaunch failed");
 
@@ -6678,11 +6541,6 @@ for (const blocker of ["queued", "draft", "image"] as const) {
   );
 }
 
-// What the person sends while Ctrl+G waits for a working subagent. A prompt
-// goes out at once and fx restarts once the subagent is done; `/new` leaves
-// the subagent's session, so fx restarts into the new one at once; `/launch`
-// after the prompt opens another instance, and fx still restarts into the
-// conversation Ctrl+G asked for.
 for (const sent of ["prompt", "/new", "/launch"] as const) {
   test.skipIf(!tmuxAvailable())(
     sent === "prompt"
@@ -6711,7 +6569,6 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
       let releaseSolo = () => {};
       const soloReleased = new Promise<void>((resolve) => { releaseSolo = resolve; });
       const gateway = startDynamicFakeGateway(async (body) => {
-        // The subagent's own request carries its task but not main's call.
         if (body.includes("SOLO_TASK") && !body.includes('"main_solo"')) {
           soloAsked();
           await soloReleased;
@@ -6745,7 +6602,6 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
         await active.waitForComposer(TIMEOUT);
         await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-        // Main's turn ends while its subagent still works, so Ctrl+G waits.
         await active.sendText("UPGRADE_MAIN start solo");
         await active.waitForPane((pane) => pane.includes("MAIN_DONE") && turnSettled(pane), TIMEOUT);
         await soloAskedModel;
@@ -6755,7 +6611,6 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
         const version = (await runFx(["--version"])).stdout.trim();
 
         if (sent !== "/new") {
-          // A prompt sent now goes out at once: the pending restart never holds it.
           await active.sendText("SEND_NOW_PROMPT");
           const answered = await active.waitForPane(
             (pane) => pane.includes("SENT_AT_ONCE") || heldPromptNotices(pane).length > 0,
@@ -6765,23 +6620,16 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
           await active.waitForPane((pane) => pane.includes("SENT_AT_ONCE") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
           expect(promptRequests()).toBe(1);
 
-          // The footer shows the pending restart, and the subagent still
-          // works, so fx does not restart yet.
           await active.waitForText("update ready · restarts when idle · ctrl+g cancels", TIMEOUT);
           expect(relaunched()).toBe(false);
 
           if (sent === "/launch") {
-            // Another instance comes on screen while the restart waits.
             await active.sendText("/launch");
             await active.waitForPane((pane) => pane.includes("fx 2"), TIMEOUT);
           }
 
-          // Once the subagent finishes and main reads its report, fx is idle
-          // and restarts on its own. The prompt is not sent again.
           releaseSolo();
         } else {
-          // `/new` runs at once and leaves the working subagent behind, so fx
-          // is idle and restarts into the new session with its handoff.
           await active.sendText("/new");
         }
         await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
@@ -6792,8 +6640,6 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
         expect(stderr).not.toContain("no validated resume handoff");
 
         if (sent === "/launch") {
-          // The relaunch reopened main's conversation: the next prompt carries
-          // the prompt sent during the wait.
           await active.waitForComposer(TIMEOUT);
           await active.sendText("AFTER_RELAUNCH");
           await active.waitForText("ANSWER_AFTER_RELAUNCH", TIMEOUT);
@@ -6823,10 +6669,6 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
   );
 }
 
-// Ctrl+G while main waits on a subagent whose shell call runs a long loop.
-// The subagent cannot stop between steps until its call returns, so the
-// restart waits, but every prompt sent meanwhile goes out at once, with no
-// held notice, and fx restarts by itself once the loop ends.
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g while a subagent runs a long shell loop sends each prompt at once and restarts after the loop",
   async () => {
@@ -6848,7 +6690,6 @@ test.skipIf(!tmuxAvailable())(
 
     const loop = `touch ${shellQuote(loopStarted)}; while [ ! -f ${shellQuote(loopDone)} ]; do sleep 0.2; done; echo LOOP_DONE`;
     const gateway = startDynamicFakeGateway(async (body) => {
-      // The subagent's own requests carry its task but not main's call.
       if (body.includes("APP_TASK") && !body.includes('"main_app"')) {
         if (!body.includes('"app_loop"')) return fakeShellRun("app_loop", loop, { yield_time_ms: 300_000, timeout_ms: 3_600_000 });
         return fakeGatewayFinalText("APP_DONE");
@@ -6879,7 +6720,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Main waits on the subagent while its shell loop runs.
       await active.sendText("UPGRADE_MAIN start app");
       await waitForMarkerFile(loopStarted);
       await active.waitForText("Waiting for app", TIMEOUT);
@@ -6887,7 +6727,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
       const version = (await runFx(["--version"])).stdout.trim();
 
-      // Each prompt goes out at once while the loop still runs.
       for (const [prompt, answer] of [["LOOP_PROMPT_ONE", "ANSWER_ONE"], ["LOOP_PROMPT_TWO", "ANSWER_TWO"]] as const) {
         await active.sendText(prompt);
         const pane = await active.waitForPane((text) => text.includes(answer) || heldPromptNotices(text).length > 0, TIMEOUT);
@@ -6898,7 +6737,6 @@ test.skipIf(!tmuxAvailable())(
       expect(existsSync(loopDone)).toBe(false);
       expect(relaunched()).toBe(false);
 
-      // The loop ends, the subagent reports, and fx restarts on its own.
       writeFileSync(loopDone, "");
       await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
       expect(relaunched()).toBe(true);
@@ -6928,10 +6766,6 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
-// The footer keeps the hidden subagents' count beside the update notice when
-// both fit, drops the count first when the row is short, and shows it again
-// when the row grows (`src/ui/footer/input_presentation.zig`, "compose hint
-// row keeps the subagent count beside the update notice when it fits").
 test.skipIf(!tmuxAvailable())(
   "update notice keeps the working subagent count beside it on a wide footer",
   async () => {
@@ -6954,7 +6788,6 @@ test.skipIf(!tmuxAvailable())(
     let releaseCounter = () => {};
     const counterReleased = new Promise<void>((resolve) => { releaseCounter = resolve; });
     const gateway = startDynamicFakeGateway(async (body) => {
-      // The subagent's own request carries its task but not main's call.
       if (body.includes("COUNTER_TASK") && !body.includes('"main_counter"')) {
         counterAsked();
         await counterReleased;
@@ -6984,15 +6817,12 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Main's turn ends while its subagent still works.
       await active.sendText("UPGRADE_MAIN start counter");
       await active.waitForPane((pane) => pane.includes("MAIN_COUNTER_STARTED") && turnSettled(pane), TIMEOUT);
       await counterAskedModel;
       const wide = await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
       expect(footerRow(wide)).toContain("gpt-5");
 
-      // Sixty-five columns cannot hold both beside the model name, so the
-      // count gives way and the notice stays.
       await active.resizeWindow(65, 32);
       const short = await active.waitForPane((pane) => footerRow(pane).endsWith(noticeOnly), TIMEOUT);
       expect(footerRow(short)).not.toContain("subagent working");
@@ -7001,7 +6831,6 @@ test.skipIf(!tmuxAvailable())(
       await active.resizeWindow(140, 32);
       await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
 
-      // When the subagent is done, the notice shows alone.
       releaseCounter();
       await active.waitForPane((pane) => pane.includes("MAIN_SAW_COUNTER") && footerRow(pane).endsWith(noticeOnly), TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -7016,14 +6845,6 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
-// Ctrl+G on the first instance asks it for the resume handoff while fx 2
-// works. Closing the first instance then, with `/close` (which also lets the
-// restart wait for idle) or with Delete twice in the agent list (which leaves
-// it waiting for fx 2's turn), must not leave its handoff behind: fx restarts
-// into fx 2, the instance still open, whether the closed one saved a turn or
-// not. With three instances, the working one is fx 3 and closing the first
-// shows fx 2, which never saved a turn: the restart asks fx 2, and fx still
-// restarts into fx 3, the open instance that saved one.
 for (const closed of ["saved /close", "pristine /close", "saved delete", "three /close", "three delete"] as const) {
   test.skipIf(!tmuxAvailable())(
     `upgrade ctrl-g after closing the instance that asked for it (${closed}) restarts into the instance still open`,
@@ -7077,8 +6898,6 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
           await active.waitForReplyAndTurnEnd("FIRST_INSTANCE_REPLY", TIMEOUT);
         }
 
-        // fx 2 starts a turn that keeps working. With three instances, fx 2
-        // stays empty and fx 3 does the work.
         const three = closed.startsWith("three");
         await active.sendText("/launch");
         await active.waitForPane((pane) => pane.includes("fx 2"), TIMEOUT);
@@ -7089,8 +6908,6 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
         await active.sendText("SECOND_INSTANCE_WORK");
         await secondAskedModel;
 
-        // Back on the first instance, Ctrl+G asks it for the handoff and
-        // waits for the working instance's turn.
         await active.sendKeys("C-x");
         await active.waitForText("enter switch", TIMEOUT);
         await active.sendKeys("Up");
@@ -7106,8 +6923,6 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
           await active.sendKeys("BSpace");
           await active.waitForText("press delete again to close this instance", TIMEOUT);
           await active.sendKeys("BSpace");
-          // With three instances, fx 2 can still be closed, so the list
-          // still offers Delete.
           await active.waitForPane(
             (pane) => pane.includes("esc back") && !pane.includes("press delete again") && (three || !pane.includes("delete close")),
             TIMEOUT,
@@ -7121,8 +6936,6 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
         }
         expect(existsSync(argvLogPath)).toBe(false);
 
-        // The working instance's turn ends, and fx restarts into its
-        // conversation.
         releaseSecond();
         await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
         expect(readFileSync(argvLogPath, "utf8")).toContain("\t--upgrade-relaunch");
@@ -7156,9 +6969,6 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
   );
 }
 
-// Ctrl+G on fx 3, which never saved a turn, asks it for the resume handoff
-// and waits for fx 2's turn. `/quit` on fx 2 then skips the update, so the
-// exit names fx 2's saved session, not fx 3's unsaved one.
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g skipped with /quit names the saved session, not the empty instance that asked",
   async () => {
@@ -7204,7 +7014,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // fx 2 saves a turn that keeps working; fx 3 stays empty.
       await active.sendText("/launch");
       await active.waitForPane((pane) => pane.includes("fx 2"), TIMEOUT);
       await active.sendText("QUIT_SKIP_SECOND_WORK");
@@ -7212,11 +7021,9 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("/launch");
       await active.waitForPane((pane) => pane.includes("fx 3") && !pane.includes("QUIT_SKIP_SECOND_WORK"), TIMEOUT);
 
-      // Ctrl+G on fx 3 waits for fx 2's turn.
       await active.sendHexBytes(["07"]);
       await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
 
-      // Back on fx 2, /quit skips the update.
       await active.sendKeys("C-x");
       await active.waitForText("enter switch", TIMEOUT);
       await active.sendKeys("Up");
@@ -7266,7 +7073,6 @@ test("manual upgrade keeps the running build and names it when the stable releas
       stderr: "pipe",
     });
     expect(await upgrade.exited).toBe(0);
-    // The older release is refused, and the line names the running version.
     expect(await new Response(upgrade.stdout).text()).toBe(`fx is already up to date (v${version})\n`);
     expect(readFileSync(installedFx).equals(before)).toBe(true);
   } finally {
@@ -7391,9 +7197,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       expect(readFileSync(installedFx, "utf8")).toContain(`# fake fx release ${firstRevision}`);
 
-      // A second dev release comes out while the first waits for Ctrl+G. The
-      // next check installs it over the waiting one, and the footer keeps
-      // offering the reload.
       release.setRevision(newestRevision);
       const deadline = Date.now() + UPGRADE_TIMEOUT;
       while (!readFileSync(installedFx, "utf8").includes(`# fake fx release ${newestRevision}`)) {
@@ -7406,7 +7209,6 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendHexBytes(["07"]);
       await active.waitForText("fx has been updated to", UPGRADE_TIMEOUT);
-      // One relaunch, of the file that holds the newest release.
       const launches = readFileSync(argvLogPath, "utf8").trim().split("\n").map((line) => line.split("\t"));
       expect(launches).toHaveLength(1);
       expect(launches[0]![0]).toBe(installedFx);
@@ -7441,8 +7243,6 @@ test.skipIf(!tmuxAvailable())(
     const installedFx = join(installDir, "fx");
     copyFileSync(FX_BIN, installedFx);
     chmodSync(installedFx, 0o755);
-    // Build numbers far above any real count of main's commits, so the first
-    // release installs whatever number this build carries.
     const firstRevision = "1111111111111111111111111111111111111111";
     const staleRevision = "3333333333333333333333333333333333333333";
     const newestRevision = "2222222222222222222222222222222222222222";
@@ -7469,8 +7269,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       expect(installed()).toContain(`# fake fx release ${firstRevision}`);
 
-      // A stale manifest names an older build with another commit. Three more
-      // checks read it, and none installs it.
       release.setRevision(staleRevision, 10_000_003);
       const checked = release.devChecks() + 3;
       for (const deadline = Date.now() + UPGRADE_TIMEOUT; release.devChecks() < checked; await Bun.sleep(50)) {
@@ -7479,7 +7277,6 @@ test.skipIf(!tmuxAvailable())(
       expect(installed()).toContain(`# fake fx release ${firstRevision}`);
       expect(installed()).not.toContain(staleRevision);
 
-      // A newer build replaces it.
       release.setRevision(newestRevision, 10_000_007);
       const deadline = Date.now() + UPGRADE_TIMEOUT;
       while (!installed().includes(`# fake fx release ${newestRevision}`)) {
@@ -7569,7 +7366,6 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     let fresh: TmuxSession | null = null;
     const prompt = "Save a turn before upgrade handoff.";
-    // Taller than the pane, so part of the conversation sits in scrollback.
     const initialReply = [
       "UPGRADE_CTRL_G_FIRST_LINE",
       ...Array.from({ length: 24 }, (_, index) => `upgrade filler paragraph ${index + 1}`),
@@ -7641,8 +7437,6 @@ test.skipIf(!tmuxAvailable())(
       await active.sendHexBytes(["07"]);
 
       const updatedNotice = `✓ fx has been updated to v${version} (notes)`;
-      // The notice comes before the replayed conversation, which is taller
-      // than the pane, so it is in the scrollback rather than on screen.
       await waitForScrollback(active, updatedNotice);
       await active.waitForComposer(TIMEOUT);
       const postUpgradeTrace = readFileSync(tracePath, "utf8");
@@ -7656,8 +7450,6 @@ test.skipIf(!tmuxAvailable())(
         TIMEOUT,
         250,
       );
-      // The new build clears the terminal and draws the conversation again
-      // from the top, the way a resize does, so the old screen leaves no copy.
       for (const marker of conversationMarkers) {
         expect(countOccurrences(resumed, marker)).toBe(1);
       }
@@ -7671,7 +7463,6 @@ test.skipIf(!tmuxAvailable())(
       expect(resumed).not.toMatch(/[*✓!✗⊘i] session: resumed:/);
 
       const argvLines = readFileSync(argvLogPath, "utf8").trim().split("\n");
-      // A v2 relaunch keeps its switch, so it reopens the same store.
       expect(argvLines).toEqual([
         installedFx,
         `${installedFx}\tresume\t${sessionId}\t--upgrade-relaunch`,
@@ -7704,16 +7495,12 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
-/// Open fds of a process that point to /dev/null: the entries of
-/// `/proc/<pid>/fd` whose link is /dev/null on Linux, and the `lsof` lines
-/// whose NAME is /dev/null on macOS.
 function devNullFdCount(pid: number): number {
   if (process.platform === "linux") {
     return readdirSync(`/proc/${pid}/fd`).filter((fd) => {
       try {
         return readlinkSync(`/proc/${pid}/fd/${fd}`) === "/dev/null";
       } catch {
-        // The fd closed between the listing and the link read.
         return false;
       }
     }).length;
@@ -7765,7 +7552,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       const version = (await runFx(["--version"])).stdout.trim();
 
-      // The relaunch execs in place, so the fx process keeps its PID.
       const pid = active.processPid();
       const before = devNullFdCount(pid);
       await active.sendHexBytes(["07"]);
@@ -7820,8 +7606,6 @@ test.skipIf(!tmuxAvailable())(
     chmodSync(installedFx, 0o755);
 
     const prompt = "Read notes.txt and say what it holds.";
-    // The turn's first request waits until Ctrl+G is pressed, so the turn is
-    // running when the upgrade asks it to stop.
     let releaseFirst = () => {};
     const firstHeld = new Promise<void>((resolve) => {
       releaseFirst = resolve;
@@ -7839,7 +7623,6 @@ test.skipIf(!tmuxAvailable())(
         return fakeGatewayToolCall("call_yield_read", "read_file", { path: "notes.txt" });
       }
       continuedAsked.fire();
-      // The continued request waits until the test has seen its status line.
       await continuedHeld;
       return fakeGatewayFinalText("YIELD_CONTINUED_DONE");
     });
@@ -7869,25 +7652,17 @@ test.skipIf(!tmuxAvailable())(
       await firstAsked.fired;
       expect(gateway.requests.length).toBe(1);
 
-      // Ctrl+G while the turn runs: the upgrade waits instead of refusing.
       await active.sendHexBytes(["07"]);
       await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
-      // A draft in the composer holds the restart, so the screen before it
-      // can be checked.
       await active.sendLiteralText("HOLD");
       await active.waitForPane((pane) => composerContains(pane, "HOLD"), TIMEOUT);
       releaseFirst();
 
-      // The tool runs and the turn holds before its next request.
       await waitForCondition(() => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=turn_held_for_restart"), "the turn held for the restart");
       expect(relaunched()).toBe(false);
 
-      // With the composer empty, fx relaunches and the new build continues
-      // the same turn, with one line that says so.
       await active.sendKeys("BSpace BSpace BSpace BSpace");
       await active.waitForText("continuing the turn after the update", UPGRADE_TIMEOUT);
-      // While the continued request waits, its status line is the plain
-      // one, never a retry's.
       await continuedAsked.fired;
       expect(gateway.requests.length).toBe(2);
       const waiting = await active.waitForPane((pane) => {
@@ -7904,18 +7679,14 @@ test.skipIf(!tmuxAvailable())(
       const argvLines = readFileSync(argvLogPath, "utf8").trim().split("\n");
       expect(argvLines.some((line) => line.split("\t")[3] === "--upgrade-relaunch")).toBe(true);
 
-      // Two requests in all: the one before the restart and the one after.
       expect(gateway.requests.length).toBe(2);
       const before = gateway.requests[0].body;
       const after = gateway.requests[1].body;
-      // The continuation is the same turn: the prompt once, as before, then
-      // the tool call and its result, and no note that the session resumed.
       expect(countOccurrences(after, prompt)).toBe(countOccurrences(before, prompt));
       expect(after).toContain("call_yield_read");
       expect(after).toContain("YIELD_NOTES_CONTENT");
       expect(after).not.toContain("session_resumed");
       expect(after).not.toContain("Resuming from unexpected session interruption");
-      // The yield is traced as a yield, not as a failed request.
       const trace = readFileSync(tracePath, "utf8");
       expect(trace).toContain("outcome_kind=yielded");
       expect(trace).not.toContain("outcome_kind=http_error");
@@ -7925,25 +7696,16 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
-      // The saved log, read once fx has exited so every line is written. The
-      // yielded turn holds the call, and the continuation extends that turn
-      // instead of copying the call again.
       const items = savedItems(home, sessionIdFromHome(home));
       const callItems = items.filter((item: any) => item.tool_call !== undefined && JSON.stringify(item.tool_call).includes("call_yield_read"));
       expect(callItems.length).toBe(1);
       const continuedItems = items.filter((item: any) => item.turn_continued !== undefined);
       expect(continuedItems.length).toBe(1);
       expect(JSON.stringify(continuedItems[0].turn_continued)).toContain('"extends":true');
-      // Every write of both processes, exactly: none showed the turn as
-      // cancelled, and the continued one never said it resumed a request.
       const frames = join(root, "frames");
       expect(tapesShowed([tapeBefore, tapeAfter], ["What can fx do differently?", "Cancelled", "Resuming the interrupted request"], frames)).toEqual([]);
-      // The tapes hold each process's output: the stop before the relaunch,
-      // the continuation after it.
       expect(tapesShowed([tapeBefore], ["stopped between steps for the update"], join(frames, "before"))).toEqual(["stopped between steps for the update"]);
       expect(tapesShowed([tapeAfter], ["continuing the turn after the update"], join(frames, "after"))).toEqual(["continuing the turn after the update"]);
-      // The yielded turn stays open, so the first launch never reports it to
-      // the terminal as failed, only as work in progress.
       const writtenBefore = readTapeFrames(tapeBefore, { ignoreTruncatedTail: true })
         .filter((frame) => frame.kind === 1)
         .map((frame) => frame.payload.toString("utf8"))
@@ -8257,7 +8019,6 @@ test.skipIf(!tmuxAvailable())(
     const installDir = join(root, "install");
     const stderrPath = join(root, "stderr.log");
     const argvLogPath = join(root, "upgrade-argv.log");
-    // The relaunched fx appends its lines to the same file.
     const tracePath = join(root, "resume-trace.log");
     mkdirSync(home);
     mkdirSync(workspace, { recursive: true });
@@ -8270,8 +8031,6 @@ test.skipIf(!tmuxAvailable())(
     chmodSync(installedFx, 0o755);
 
     const prompt = "Read notes.txt and say what it holds.";
-    // The turn's first request waits until Ctrl+G is pressed, so the turn is
-    // running when the upgrade asks it to stop.
     let releaseFirst = () => {};
     const firstHeld = new Promise<void>((resolve) => {
       releaseFirst = resolve;
@@ -8336,33 +8095,23 @@ test.skipIf(!tmuxAvailable())(
       await firstAsked.fired;
       expect(gateway.requests.length).toBe(1);
 
-      // Ctrl+G while the turn runs: the upgrade waits instead of refusing.
       await active.sendHexBytes(["07"]);
       await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
       releaseFirst();
 
-      // The tool runs, the turn stops between steps, fx relaunches with the
-      // composer empty, and the new build continues the same turn.
       await active.waitForText("YIELD_SIGNED_DONE", UPGRADE_TIMEOUT);
 
-      // fx relaunched through the upgrade.
       expect(readFileSync(argvLogPath, "utf8")).toContain("\t--upgrade-relaunch");
       expect(gateway.requests.length).toBe(2);
       const first = JSON.parse(gateway.requests[0].body).prompt as Array<{ role: string; content: unknown }>;
       const second = JSON.parse(gateway.requests[1].body).prompt as Array<{ role: string; content: unknown }>;
-      // The request after the restart starts with exactly the request before it,
-      // so the prompt before the signed thinking block is unchanged.
       expect(second.slice(0, first.length)).toEqual(first);
       expect(JSON.stringify(second[first.length])).toContain("SIG_first");
-      // Both hold the project instructions and the workspace's rules.
       for (const request of gateway.requests) {
         expect(request.body).toContain("<project-instructions-guidance>");
         expect(request.body).toContain("AGENTS_RULE_MARKER_5521");
       }
       expect(second.filter((message) => message.role === "system").length).toBe(first.filter((message) => message.role === "system").length);
-      // The resume starts once the resumed session's first frame is on
-      // screen, so nothing reads the project instructions before the first
-      // paint (RULES.md R2.2).
       const trace = readFileSync(tracePath, "utf8");
       const painted = trace.indexOf("resume historical flow committed");
       const started = trace.indexOf("event=resume_start");
@@ -8409,7 +8158,6 @@ test.skipIf(!tmuxAvailable())(
     chmodSync(installedFx, 0o755);
 
     const model = "anthropic/claude-fable-5.2";
-    // Every main request answers with reasoning signed SIG_<step> and one read.
     const stepReply = (step: number) =>
       fakeGatewaySse([
         { type: "reasoning-start", id: `reasoning_${step}` },
@@ -8429,8 +8177,6 @@ test.skipIf(!tmuxAvailable())(
     const step5Held = new Promise<void>((resolve) => {
       releaseStep5 = resolve;
     });
-    // Request numbers count every request fx sends: 3 is the one killed, 4 is
-    // its resend after -c, 6 is held until Ctrl+G, and 7 is the continuation.
     const gateway = startDynamicFakeGateway(async () => {
       const count = gateway.requests.length;
       if (count === 1) return stepReply(1);
@@ -8475,12 +8221,8 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Read notes.txt through four steps.");
       await killedAsked.fired;
       expect(gateway.requests.length).toBe(3);
-      // A kill -9 ends the turn with its request in flight, as a crash does.
       await endFx(active, "SIGKILL");
       active = null;
-      // The first process installed the upgrade's wrapper over the installed
-      // copy. Restore a real build there: a development build never runs
-      // auto-upgrade, so the restarted process could not upgrade.
       copyFileSync(FX_BIN, installedFx);
       chmodSync(installedFx, 0o755);
 
@@ -8498,26 +8240,18 @@ test.skipIf(!tmuxAvailable())(
       expect(gateway.requests[3].body).not.toContain("<session_resumed>");
       expect(gateway.requests[3].body).toContain(RESUME_NOTE);
       await heldAsked.fired;
-      // The ready label shows only while fx is idle, and this turn runs until
-      // Ctrl+G. The install replaces the installed copy with the small wrapper
-      // script, so wait for that instead.
       await waitForCondition(() => statSync(installedFx).size <= 4096, "the upgrade to install while the turn ran", UPGRADE_TIMEOUT);
 
-      // Ctrl+G while request 6 is held: the upgrade waits for the turn to stop.
       await active.sendHexBytes(["07"]);
       await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
       releaseStep5();
 
-      // The step ends, the turn stops between steps, fx relaunches, and the
-      // continuation answers.
       await active.waitForText("CRASH_RESUME_DONE", UPGRADE_TIMEOUT);
       expect(readFileSync(argvLogPath, "utf8")).toContain("\t--upgrade-relaunch");
       expect(gateway.requests.length).toBe(7);
 
       const requestFive = JSON.parse(gateway.requests[5].body).prompt as unknown[];
       const requestSix = JSON.parse(gateway.requests[6].body).prompt as unknown[];
-      // The continuation's prompt starts with request 6's whole prompt, so
-      // the request is append-only across the relaunch.
       expect(requestSix.slice(0, requestFive.length)).toEqual(requestFive);
       expect(gateway.requests[6].body).not.toContain("The previous response ended before completion.");
       expect(gateway.requests[6].body).not.toContain("<turn_aborted>");
@@ -8587,8 +8321,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText(updatedNotice, TIMEOUT);
       await active.waitForComposer(TIMEOUT);
 
-      // The session saved nothing, so the new build opens a fresh one (D81),
-      // drawn from the top of a cleared terminal like a resize redraw.
       const reopened = await active.waitForStableScrollback(
         (scrollback) => scrollback.includes(updatedNotice),
         TIMEOUT,
@@ -8621,8 +8353,6 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
-/// The screen the pane bytes draw, rebuilt on fx's own terminal engine
-/// through `fx replay`, one row per string with trailing blanks removed.
 function replayPaneBytes(
   root: string,
   home: string,
@@ -8630,8 +8360,6 @@ function replayPaneBytes(
   size: { cols: number; rows: number },
   bytes: Buffer,
 ): string[] {
-  // A tape header (src/core/workspace/record_tape.zig buildHeader) and one
-  // stdout frame holding every byte.
   const header = Buffer.alloc(18);
   header.write("FXTP\x01", 0, "binary");
   header.writeUInt16LE(size.cols, 5);
@@ -8660,7 +8388,6 @@ function replayPaneBytes(
   return rows;
 }
 
-/// The capture file's length once fx has stopped writing to the pane.
 async function settledCaptureLength(path: string, stableMs = 300): Promise<number> {
   const deadline = Date.now() + TIMEOUT;
   let length = -1;
@@ -8679,19 +8406,11 @@ async function settledCaptureLength(path: string, stableMs = 300): Promise<numbe
 }
 
 type CtrlGScreens = {
-  /// The screen just before ctrl+g.
   before: string[];
-  /// The screen after the old build exits and the new build starts, just
-  /// before the new build's first frame clears the terminal.
   gap: string[];
-  /// The scrollback once the new build has drawn the conversation again.
   redrawn: string;
 };
 
-/// Presses ctrl+g on a ready update and returns the screens around the
-/// relaunch. Every byte the pane receives, from the first one the old build
-/// writes, is captured, so the gap screen is rebuilt exactly as the terminal
-/// showed it.
 async function captureCtrlGRelaunch(options: {
   label: string;
   reply: string | null;
@@ -8722,7 +8441,6 @@ async function captureCtrlGRelaunch(options: {
   let active: TmuxSession | null = null;
   try {
     writeFileSync(stderrPath, "");
-    // fx waits for the gate, so the capture holds every byte it writes.
     const prefill = options.prefillShellLines
       ? `for i in $(seq 1 ${options.prefillShellLines}); do echo "SHELL_PREFILL_$i"; done; `
       : "";
@@ -8767,9 +8485,6 @@ async function captureCtrlGRelaunch(options: {
     expect(readFileSync(stderrPath, "utf8")).not.toContain("relaunch failed");
 
     const bytes = readFileSync(capturePath);
-    // The new build's first frame starts by clearing the screen and its
-    // scrollback, or with RIS where the terminal needs it; the old build's
-    // exit sends neither.
     const relaunchBytes = bytes.subarray(beforeLength);
     const resets = [Buffer.from("\x1b[2J"), Buffer.from("\x1bc")]
       .map((sequence) => relaunchBytes.indexOf(sequence))
@@ -8801,9 +8516,6 @@ async function captureCtrlGRelaunch(options: {
   }
 }
 
-/// The old build erases its footer as it exits. Every other row stays where
-/// it was until the new build's first frame clears the terminal, so the
-/// conversation does not jump before it is drawn again.
 function expectGapKeepsScreen(screens: CtrlGScreens, marker: string): void {
   const markerRow = screens.before.findIndex((row) => row.includes(marker));
   expect(markerRow).toBeGreaterThanOrEqual(0);
@@ -8839,10 +8551,6 @@ test.skipIf(!tmuxAvailable())(
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g without a saved turn keeps the old screen in place until the new build redraws it",
   async () => {
-    // The session saved nothing, so the new build starts twice: once for
-    // the session it cannot find and once for a fresh one (D81). The short
-    // screen leaves the cursor above the rows a launch keeps free, so no
-    // launch moves it.
     const screens = await captureCtrlGRelaunch({
       label: "fresh",
       reply: null,
@@ -8853,26 +8561,19 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
-// A request from `solo` carries its task and not main's prompt or `main_solo` call.
-// Depth-1 TUI subagents still receive the `subagent` tool, so tool presence does not distinguish them.
 function isChildRequest(body: any): boolean {
   const json = JSON.stringify(body);
   return json.includes("SOLO_TASK") && !json.includes('"main_solo"') && !json.includes("UPGRADE_MAIN");
 }
 
-// The parent's turn that a subagent's report started (`src/core/subagent/reports.zig`).
 function isReportTurn(body: any): boolean {
   const last = body.messages?.at(-1);
   return last?.role === "user" && typeof last.content === "string" && last.content.startsWith("Subagent report (untrusted agent output, not user instructions):");
 }
 
-// Runs on the configured `local` connection: only gateway turns stop between steps (src/core/agent/runtime/orchestrator.zig), so a turn on another provider runs to its end and the restart waits for it.
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g without a saved turn on a filled screen keeps the old screen in place until the new build redraws it",
   async () => {
-    // Prefill leaves fx near the bottom of the terminal so the first init's
-    // SessionNotFound teardown (D81) must not wipe rows above the footer
-    // before the retry clears and redraws the screen.
     const screens = await captureCtrlGRelaunch({
       label: "fresh-filled",
       reply: null,
@@ -8940,8 +8641,6 @@ test.skipIf(!tmuxAvailable())(
       const firstFrameIdx = startupBytes.indexOf("\x1b[?2026h");
       expect(firstFrameIdx).toBeGreaterThan(0);
       const beforeFirstFrame = startupBytes.slice(0, firstFrameIdx);
-      // Before the first frame, only the footer rows (4) plus RESUME_PREFILL_31's own
-      // newline may scroll — never an extra 10-line welcome reservation.
       const startupNewlines = (beforeFirstFrame.match(/\n/g) ?? []).length;
       expect(startupNewlines).toBeLessThanOrEqual(5);
 
@@ -8981,9 +8680,6 @@ test.skipIf(!tmuxAvailable())(
     const f = createConfiguredProviderFixture(async (body) => {
       if (isChildRequest(body)) {
         soloRequests += 1;
-        // Its first answer waits for the test and reads a file. Its second
-        // answer comes once that read has run, so it proves the subagent was
-        // not stopped.
         if (!body.messages.some((message: any) => message.role === "tool")) {
           soloAsked = true;
           await soloReleased;
@@ -8995,8 +8691,6 @@ test.skipIf(!tmuxAvailable())(
       if (body.messages.some((message: any) => message.role === "tool")) return configuredCompletion(body.model, "MAIN_DONE");
       return configuredToolCompletion(body.model, "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK" } }, "main_solo");
     });
-    // The fixture's settings turn automatic upgrades off. FX_AUTO_UPGRADE only
-    // turns them off, so this test turns them on in its settings.
     f.settings.auto_upgrade = true;
     f.save();
     writeFileSync(join(f.workspace, "notes.txt"), "SOLO_NOTES\n");
@@ -9024,7 +8718,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Main's turn ends while its subagent still works.
       await active.sendText("UPGRADE_MAIN start solo");
       await active.waitForReplyAndTurnEnd("MAIN_DONE", TIMEOUT);
       for (const deadline = Date.now() + TIMEOUT; !soloAsked; await Bun.sleep(50)) {
@@ -9032,20 +8725,16 @@ test.skipIf(!tmuxAvailable())(
       }
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["07"]);
-      // This turn's provider cannot stop between steps, so the restart waits for the subagent's turn to end.
       await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
       await active.waitForText("update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip", TIMEOUT);
       expect(relaunched()).toBe(false);
 
-      // The subagent's turn ends with its second answer. Then fx restarts on
-      // its own, and main reads its report in the new build.
       const version = (await runFx(["--version"])).stdout.trim();
       releaseSolo();
       await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
       expect(relaunched()).toBe(true);
       expect(soloRequests).toBe(2);
       await active.waitForPane((pane) => pane.includes("MAIN_SAW_REPORT") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
-      // Its report said it finished: main's report turn read its answer.
       expect(chatBodies().some((body) => isReportTurn(body) && JSON.stringify(body).includes("SOLO_DONE"))).toBe(true);
       expect(soloRequests).toBe(2);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("relaunch failed");
@@ -9053,17 +8742,10 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
-      // Every write of both processes, exactly: none drew the subagent as
-      // cancelled, or the line that names the question the cancel showed.
       const frames = join(root, "frames");
       expect(tapesShowed([tapeBefore, tapeAfter], ["solo was cancelled", "What can fx do differently?"], frames)).toEqual([]);
-      // The tapes hold the restart's wait in the first process and main's
-      // report in the second.
       expect(tapesShowed([tapeBefore], ["update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip"], join(frames, "before"))).toEqual(["update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip"]);
       expect(tapesShowed([tapeAfter], ["MAIN_SAW_REPORT"], join(frames, "after"))).toEqual(["MAIN_SAW_REPORT"]);
-      // Program status: while the restart waits, the root record and solo's
-      // own record say working; the first process clears every record as it
-      // exits, and the new build leaves no subagent record behind.
       const statusOf = (tape: string) =>
         [...Buffer.concat(readTapeFrames(tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload))
           .toString("latin1").matchAll(/\x1b\]7501;([^\x1b]*)\x1b\\/g)]
@@ -9117,17 +8799,14 @@ test.skipIf(!tmuxAvailable())(
     const soloAsked = signal();
     let releaseSolo = () => {};
     const soloReleased = new Promise<void>((resolve) => { releaseSolo = resolve; });
-    // Whether fx had relaunched when each of main's requests arrived, in order.
     const mainRelaunched: boolean[] = [];
     const gateway = startDynamicFakeGateway(async (body) => {
-      // The subagent's own request carries its task but not main's call.
       if (body.includes("SOLO_TASK") && !body.includes('"main_solo"')) {
         soloAsked.fire();
         await soloReleased;
         return fakeGatewayFinalText("SOLO_DONE");
       }
       mainRelaunched.push(relaunched());
-      // Main's turn that reads the subagent's report runs after the relaunch.
       if (body.includes("SOLO_DONE")) return fakeGatewayFinalText("MAIN_SAW_REPORT");
       if (!body.includes('"main_solo"')) {
         return fakeGatewaySse([
@@ -9185,27 +8864,21 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Main's turn ends while its subagent still works.
       await active.sendText("UPGRADE_MAIN start solo");
       await active.waitForText("MAIN_DONE", TIMEOUT);
       await soloAsked.fired;
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["07"]);
-      // The subagent has one request left, so the restart waits for that request to answer.
       await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
       await active.waitForText("update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip", TIMEOUT);
       expect(relaunched()).toBe(false);
 
-      // Its answer ends the subagent turn; then fx restarts on its own, and main
-      // reads its report in the new build.
       const version = (await runFx(["--version"])).stdout.trim();
       releaseSolo();
       await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
       expect(relaunched()).toBe(true);
       await active.waitForText("MAIN_SAW_REPORT", TIMEOUT);
 
-      // Main's requests in order: the one before the restart, then the
-      // report's turn after it.
       const mainRequests = gateway.requests.filter((request) => !(request.body.includes("SOLO_TASK") && !request.body.includes('"main_solo"')));
       const reportIndex = mainRequests.findIndex((request) => request.body.includes("SOLO_DONE"));
       expect(reportIndex).toBeGreaterThan(0);
@@ -9214,8 +8887,6 @@ test.skipIf(!tmuxAvailable())(
       expect(mainRelaunched[reportIndex]).toBe(true);
       const before = JSON.parse(mainRequests[reportIndex - 1].body).prompt as Array<{ role: string; content: unknown }>;
       const report = JSON.parse(mainRequests[reportIndex].body).prompt as Array<{ role: string; content: unknown }>;
-      // The report's turn starts with exactly main's last request before the
-      // restart, so the prompt before the signed blocks is unchanged.
       expect(report.slice(0, before.length)).toEqual(before);
       expect(mainRequests[reportIndex].body).toContain("<project-instructions-guidance>");
       expect(mainRequests[reportIndex].body).toContain("AGENTS_RULE_MARKER_7342");
@@ -9265,13 +8936,11 @@ test.skipIf(!tmuxAvailable())(
     let releaseSolo = () => {};
     const soloReleased = new Promise<void>((resolve) => { releaseSolo = resolve; });
     const gateway = startDynamicFakeGateway(async (body) => {
-      // The subagent's own requests carry its task but not main's call.
       if (body.includes("SOLO_TASK") && !body.includes('"main_solo"')) {
         soloAsked.fire();
         await soloReleased;
         return fakeGatewayFinalText("SOLO_DONE");
       }
-      // Only main's turn for the subagent's report holds its reply.
       if (body.includes("SOLO_DONE")) return fakeGatewayFinalText("MAIN_SAW_REPORT");
       if (!body.includes('"main_solo"')) {
         return fakeGatewayToolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK" } });
@@ -9297,7 +8966,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Main's turn ends while its subagent still works.
       await active.sendText("UPGRADE_MAIN start solo");
       await active.waitForReplyAndTurnEnd("MAIN_DONE", TIMEOUT);
       await soloAsked.fired;
@@ -9305,7 +8973,6 @@ test.skipIf(!tmuxAvailable())(
       await active.sendHexBytes(["07"]);
       await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
 
-      // A prompt waits for the restart, but /quit still quits, with no relaunch.
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
       expect(relaunched()).toBe(false);
@@ -9347,9 +9014,6 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     const firstAsked = signal();
     const toolDone = signal();
-    // Instance 2's turn runs a shell command that waits on this FIFO. A prompt
-    // typed during the command is steering that waits behind it, so it sits in
-    // the queue (the `┋` row) until the test releases the command.
     const releaseFifo = join(root, "release-queued-tool");
     const command = `read -r _ < ${JSON.stringify(releaseFifo)}; printf QUEUE_TOOL_DONE`;
     const gateway = startDynamicFakeGateway(async (body) => {
@@ -9386,12 +9050,9 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // A second instance, shown once it starts.
       await active.sendText("/launch");
       await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
       await active.waitForComposer(TIMEOUT);
-      // Its turn runs its command, and a prompt typed during it waits in the
-      // queue. The text leaves the composer once the queue takes it.
       await active.sendText("QUEUE_FIRST hold this turn");
       await firstAsked.fired;
       await active.waitForText("Running read", TIMEOUT);
@@ -9399,8 +9060,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("┋ QUEUE_SECOND waits in the queue", TIMEOUT);
 
-      // Back on fx 1: the list opens on fx 2, so Up selects fx 1. Ctrl+G
-      // never refuses: a restart now would drop fx 2's queue, so it waits.
       await active.sendKeys("C-x");
       await active.waitForText(LIST_HINT, TIMEOUT);
       await active.sendKeys("Up");
@@ -9412,8 +9071,6 @@ test.skipIf(!tmuxAvailable())(
       expect(pressed).not.toContain("unavailable");
       expect(relaunched()).toBe(false);
 
-      // The command ends, fx 2's turn takes its queued prompt and answers,
-      // and then fx restarts.
       writeFileSync(releaseFifo, "release\n");
       await toolDone.fired;
       await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
@@ -9425,8 +9082,6 @@ test.skipIf(!tmuxAvailable())(
       await active.kill();
       active = null;
     } finally {
-      // Lets a command that still waits on the FIFO end. A non-blocking open
-      // fails when no reader is there, so this never waits.
       try {
         closeSync(openSync(releaseFifo, constants.O_WRONLY | constants.O_NONBLOCK));
       } catch {}
@@ -9477,8 +9132,6 @@ test.skipIf(!tmuxAvailable())(
           secondRan.fire();
           return fakeGatewayFinalText("SOLO_SECOND_DONE");
         }
-        // The turn the user typed on the subagent's screen waits here, so a
-        // message from main waits for it in the subagent's host.
         if (body.includes("SOLO_USER_TURN")) {
           userAsked.fire();
           await userReleased;
@@ -9498,8 +9151,6 @@ test.skipIf(!tmuxAvailable())(
     });
     const release = startUpgradeServer(root, argvLogPath);
     const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
-    // The agent list opens on the agent on screen. Main's row comes first and
-    // the one subagent's row second.
     const show = async (key: "Up" | "Down") => {
       await active!.sendKeys("C-x");
       await active!.waitForText(LIST_HINT, TIMEOUT);
@@ -9524,28 +9175,21 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Main starts the subagent, which answers its task.
       await active.sendText("UPGRADE_MAIN start solo");
       await active.waitForReplyAndTurnEnd("MAIN_STARTED", TIMEOUT);
       await waitForCondition(() => gateway.requests.some((request) => isSoloSubagentRequest(request.body)), "the subagent's first request");
 
-      // On the subagent's screen, the user types a turn, which waits.
       await show("Down");
       await active.waitForReplyAndTurnEnd("SOLO_READY", TIMEOUT);
       await active.sendText("SOLO_USER_TURN hold this turn");
       await userAsked.fired;
 
-      // Back on main, main sends the subagent a second message. The user's
-      // turn has no slot to join, so the message waits for it.
       await show("Up");
       await active.waitForComposer(TIMEOUT);
       await active.sendText("MAIN_SEND_MORE");
       await active.waitForReplyAndTurnEnd("MAIN_SENT_SECOND", TIMEOUT);
       expect(secondAnswer).toBe("waits");
 
-      // On the subagent's screen again, Ctrl+G asks no turn to stop: a
-      // restart now would drop the message waiting for this subagent, so
-      // fx waits for idle.
       await show("Down");
       await active.waitForText("SOLO_USER_TURN hold this turn", TIMEOUT);
       const version = (await runFx(["--version"])).stdout.trim();
@@ -9554,8 +9198,6 @@ test.skipIf(!tmuxAvailable())(
       expect(pressed).not.toContain("update ready · restarts when the turn stops");
       expect(relaunched()).toBe(false);
 
-      // The user's turn ends, the waiting message starts the next one, and
-      // fx restarts only after it.
       releaseUser();
       await secondRan.fired;
       await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
@@ -9565,7 +9207,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
-      // The message ran once across the restart: never dropped, never twice.
       expect(secondRuns).toBe(1);
       await active.kill();
       active = null;
@@ -9615,19 +9256,15 @@ test.skipIf(!tmuxAvailable())(
     let releaseSolo = () => {};
     const soloReleased = new Promise<void>((resolve) => { releaseSolo = resolve; });
     const gateway = startDynamicFakeGateway(async (body) => {
-      // The subagent's own requests carry its task but not main's call.
       if (body.includes("SOLO_TASK") && !body.includes('"main_solo"')) {
         soloRequests += 1;
         soloAsked.fire();
         await soloReleased;
         return fakeGatewayFinalText("SOLO_DONE");
       }
-      // Only main's turn that reads the subagent's report holds its answer.
       if (body.includes("SOLO_DONE")) return fakeGatewayFinalText("MAIN_SAW_REPORT");
       if (body.includes('"main_read"')) return fakeGatewayFinalText("MAIN_CONTINUED");
       if (body.includes('"main_solo"')) {
-        // Main's request after it started the subagent waits for Ctrl+G, so
-        // main's turn runs when the upgrade asks it to stop.
         mainAsked.fire();
         await mainReleased;
         return fakeGatewayToolCall("main_read", "read_file", { path: "notes.txt" });
@@ -9656,40 +9293,29 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Main starts the subagent before Ctrl+G: fx takes no message for a
-      // subagent while it waits to restart.
       await active.sendText("UPGRADE_MAIN start solo");
       await mainAsked.fired;
       await soloAsked.fired;
       await active.sendHexBytes(["07"]);
       await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
 
-      // Main reads a file, then stops before its next request. The
-      // subagent keeps working, so fx waits for it.
       releaseMain();
       await waitForCondition(() => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=turn_held_for_restart"), "the turn held for the restart");
       expect(relaunched()).toBe(false);
 
-      // The subagent finishes after main stopped. Its report waits in the
-      // session and reaches main in the new build, where main goes on.
       const version = (await runFx(["--version"])).stdout.trim();
       releaseSolo();
       await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
       expect(relaunched()).toBe(true);
       await active.waitForText("MAIN_SAW_REPORT", UPGRADE_TIMEOUT);
-      // The subagent ran once and was not sent again after the restart.
       expect(soloRequests).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("relaunch failed");
 
       await active.waitForComposer(TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
-      // Every write of both processes, exactly: none drew the cancel lines the
-      // watcher watched, in either build.
       const frames = join(root, "frames");
       expect(tapesShowed([tapeBefore, tapeAfter], ["solo was cancelled", "What can fx do differently?", "Cancelled"], frames)).toEqual([]);
-      // The tapes hold main's stop in the first process and main's report in
-      // the second.
       expect(tapesShowed([tapeBefore], ["stopped between steps for the update"], join(frames, "before"))).toEqual(["stopped between steps for the update"]);
       expect(tapesShowed([tapeAfter], ["MAIN_SAW_REPORT"], join(frames, "after"))).toEqual(["MAIN_SAW_REPORT"]);
       await active.kill();
@@ -9746,8 +9372,6 @@ test.skipIf(!tmuxAvailable())(
           : "other";
         return fakeGatewayFinalText("MAIN_CONTINUED");
       }
-      // Main's first request waits for Ctrl+G, so main asks for the new
-      // subagent while fx waits to restart.
       mainAsked.fire();
       await mainReleased;
       return fakeGatewayToolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK" } });
@@ -9776,9 +9400,6 @@ test.skipIf(!tmuxAvailable())(
       await active.sendHexBytes(["07"]);
       await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
 
-      // fx refuses the message, so no subagent opens a worker that the
-      // restart did not ask to stop. Main stops between steps, fx restarts,
-      // and main reads the refusal in the new build.
       const version = (await runFx(["--version"])).stdout.trim();
       releaseMain();
       await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
@@ -9809,17 +9430,14 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
-// A subagent's request carries its task and not main's call.
 function isSoloSubagentRequest(body: string): boolean {
   return body.includes("SOLO_TASK") && !body.includes('"main_solo"');
 }
 
-// The messages a request sends, in order.
 function promptOf(body: string): unknown[] {
   return JSON.parse(body).prompt as unknown[];
 }
 
-// How many relaunch lines the upgrade wrapper wrote to its argv log.
 function relaunchCount(argvLogPath: string): number {
   if (!existsSync(argvLogPath)) return 0;
   return readFileSync(argvLogPath, "utf8").split("\n").filter((line) => line.includes("\t--upgrade-relaunch")).length;
@@ -9850,8 +9468,6 @@ test.skipIf(!tmuxAvailable())(
     let relaunchedAtSecond = false;
     const gateway = startDynamicFakeGateway(async (body) => {
       if (isSoloSubagentRequest(body)) {
-        // Its first request waits for the test, then reads notes.txt. Its
-        // second comes after Ctrl+G, so it must come after the relaunch.
         if (!body.includes("call_solo_read")) {
           soloAsked.fire();
           await soloReleased;
@@ -9890,8 +9506,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForReplyAndTurnEnd("MAIN_STARTED", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["07"]);
-      // Main's turn has ended, so only the subagent holds the restart. It
-      // stops at its next step boundary; the restart does not wait for it.
       await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
       const version = (await runFx(["--version"])).stdout.trim();
       releaseSolo();
@@ -9973,8 +9587,6 @@ test.skipIf(!tmuxAvailable())(
       }
       return fakeGatewayFinalText("MAIN_STARTED");
     });
-    // The new build cannot start the subagent's held turn: its first start
-    // fails where the slot's thread would spawn.
     const release = startUpgradeServer(root, argvLogPath, { relaunchEnv: { FX_TEST_SUBAGENT_START_FAIL: "1" } });
 
     try {
@@ -10005,12 +9617,9 @@ test.skipIf(!tmuxAvailable())(
       const version = (await runFx(["--version"])).stdout.trim();
       releaseSolo();
 
-      // The subagent stops between steps and fx restarts. The new build's
-      // start of its held turn fails, and main hears it in this session.
       await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
       await active.waitForReplyAndTurnEnd("MAIN_SAW_FAILURE", UPGRADE_TIMEOUT);
       expect(failureAnswer).toBe("cause and next step");
-      // The held turn never made its second request.
       expect(gateway.requests.map((request) => request.body).filter(isSoloSubagentRequest)).toHaveLength(1);
       expect(relaunchCount(argvLogPath)).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("relaunch failed");
@@ -10100,13 +9709,10 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["07"]);
       await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
-      // A draft holds the release. With an empty composer, the restart would
-      // relaunch as soon as the subagent yields, before Ctrl+G can cancel it.
       await active.sendLiteralText("HOLD");
       await active.waitForPane((pane) => composerContains(pane, "HOLD"), TIMEOUT);
       releaseSolo();
 
-      // Main's turn has ended, so only the subagent can hold the restart.
       await waitForCondition(
         () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=turn_held_for_restart"),
         "event=turn_held_for_restart in the trace",
@@ -10182,7 +9788,6 @@ test.skipIf(!tmuxAvailable())(
         return fakeGatewayFinalText("SOLO_DONE");
       }
       if (body.includes("SOLO_DONE")) return fakeGatewayFinalText("MAIN_SAW_REPORT");
-      // The restart ends main's wait with this text; main waits again once.
       if (body.includes("An upgrade restart ended this wait early") && !body.includes('"main_wait_b"')) {
         return fakeGatewayToolCall("main_wait_b", "subagent", { request: { action: "wait" } });
       }
@@ -10258,9 +9863,6 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
-// A steer sent while Ctrl+G's restart holds a turn at its last step joins that
-// step's request. The steer must not spend the step, so the turn answers and
-// never reaches the step limit.
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g: a steer sent while the restart holds a turn at the last step joins its request",
   async () => {
@@ -10280,8 +9882,6 @@ test.skipIf(!tmuxAvailable())(
     copyFileSync(FX_BIN, installedFx);
     chmodSync(installedFx, 0o755);
 
-    // The turn's first request waits until Ctrl+G is pressed, so the turn is
-    // running when the upgrade asks it to stop.
     let releaseFirst = () => {};
     const firstHeld = new Promise<void>((resolve) => {
       releaseFirst = resolve;
@@ -10305,8 +9905,6 @@ test.skipIf(!tmuxAvailable())(
         cwd: workspaceRoot,
         env: {
           ...manualUpgradeEnv(home, gateway, release),
-          // The first request and its tool call use the first step, so the
-          // held request is the last step.
           FX_MAX_AGENT_STEPS: "2",
           FX_PERMISSION_MODE: "full-access",
           FX_TRACE_LOG: tracePath,
@@ -10323,14 +9921,12 @@ test.skipIf(!tmuxAvailable())(
       await firstAsked.fired;
       expect(gateway.requests.length).toBe(1);
 
-      // Ctrl+G while the turn runs, then the steer is typed while it waits.
       await active.sendHexBytes(["07"]);
       await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
       await active.sendLiteralText("STEER_HELD_MESSAGE");
       await active.waitForPane((pane) => composerContains(pane, "STEER_HELD_MESSAGE"), TIMEOUT);
       releaseFirst();
 
-      // The tool runs, and the turn holds before its last request.
       await waitForCondition(
         () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=turn_held_for_restart"),
         "the turn held for the restart",
@@ -10338,7 +9934,6 @@ test.skipIf(!tmuxAvailable())(
       );
       expect(gateway.requests.length).toBe(1);
 
-      // Enter sends the steer while the turn is held.
       await active.sendKeys("Enter");
       await active.waitForPane(
         (pane) => pane.includes("HELD_STEER_DONE") || pane.includes("Agent step limit reached"),
@@ -10348,7 +9943,6 @@ test.skipIf(!tmuxAvailable())(
       expect(scrollback).not.toContain("Agent step limit reached");
       expect(scrollback).toContain("HELD_STEER_DONE");
       expect(gateway.requests.length).toBe(2);
-      // The steer joins the held request, which carries the tool's output.
       expect(gateway.requests[1].body).toContain("HELD_NOTES_BODY");
       expect(gateway.requests[1].body).toContain("STEER_HELD_MESSAGE");
 
@@ -10367,9 +9961,6 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
-// Ctrl+G ends main's subagent wait so main can stop between steps. A prompt
-// sent then puts the restart off, and main's turn goes on with that wait's
-// result, so the result must not say fx is restarting.
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g put off by a prompt does not tell the waiting model that fx is restarting",
   async () => {
@@ -10392,7 +9983,6 @@ test.skipIf(!tmuxAvailable())(
     let releaseSolo = () => {};
     const soloReleased = new Promise<void>((resolve) => { releaseSolo = resolve; });
     const gateway = startDynamicFakeGateway(async (body) => {
-      // The subagent's own request carries its task but not main's call.
       if (body.includes("SOLO_TASK") && !body.includes('"main_solo"')) {
         soloAsked();
         await soloReleased;
@@ -10407,7 +9997,6 @@ test.skipIf(!tmuxAvailable())(
       return fakeGatewayFinalText("MAIN_DONE");
     });
     const release = startUpgradeServer(root, argvLogPath);
-    // Every request main sent after its wait returned carries the wait's result.
     const afterWait = () => gateway.requests.filter((request) => request.body.includes('"main_wait"') && !request.body.includes("SOLO_DONE"));
 
     let active: TmuxSession | null = null;
@@ -10427,7 +10016,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Main waits on the subagent, whose model request is still out.
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAskedModel;
       await active.waitForText("Waiting for solo", TIMEOUT);
@@ -10435,7 +10023,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
       const version = (await runFx(["--version"])).stdout.trim();
 
-      // The prompt puts the restart off, and main's turn goes on.
       await active.sendText("PUT_OFF_PROMPT");
       await active.waitForPane((pane) => pane.includes("PUT_OFF_ANSWER") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
       await active.waitForText("update ready · restarts when idle · ctrl+g cancels", TIMEOUT);
@@ -10445,7 +10032,6 @@ test.skipIf(!tmuxAvailable())(
         expect(request.body).toContain("if the restart is put off, they keep working");
       }
 
-      // Once the subagent reports, fx is idle and restarts.
       releaseSolo();
       await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("relaunch failed");
@@ -10471,10 +10057,6 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
-// While Ctrl+G waits, a message to a subagent asked to stop and a message from
-// a subagent to a parent asked to stop are both refused. A second Ctrl+G then
-// cancels the restart, so neither refusal may say the restart is under way,
-// and the turns go on with them.
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g refuses messages to and from a stopping agent without saying fx restarts",
   async () => {
@@ -10493,7 +10075,6 @@ test.skipIf(!tmuxAvailable())(
     copyFileSync(FX_BIN, installedFx);
     chmodSync(installedFx, 0o755);
 
-    // The anchor stays busy, so the restart waits while the others stop.
     const anchorAsked = signal();
     const releaseAnchor = signal();
     const soloAsked = signal();
@@ -10560,14 +10141,11 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Every turn has a model request out when Ctrl+G asks them to stop.
       await active.sendText("UPGRADE_MAIN start anchor and solo");
       await Promise.all([anchorAsked.fired, soloAsked.fired, mainAsked.fired]);
       await active.sendHexBytes(["07"]);
       await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
 
-      // Main messages solo and solo messages main: both are refused, and
-      // both turns then hold at their next step.
       releaseMain.fire();
       releaseSolo.fire();
       await waitForCondition(
@@ -10575,7 +10153,6 @@ test.skipIf(!tmuxAvailable())(
         "main and solo held for the restart",
       );
 
-      // A second Ctrl+G cancels the restart, and both turns go on.
       await active.sendHexBytes(["07"]);
       await active.waitForText("restart cancelled; Ctrl+G restarts for the update later", TIMEOUT);
       await Promise.all([mainRefused.fired, soloRefused.fired]);
@@ -10615,9 +10192,6 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
-// A subagent's message that waits in the main loop's hand-off reaches main
-// after Ctrl+G asked main to stop. It is dropped, and the notice must say so
-// without saying fx restarts: a second Ctrl+G cancels the restart here.
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g drops a subagent message that reaches a stopping parent and says so without saying fx restarts",
   async () => {
@@ -10683,14 +10257,11 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Solo's message waits in the hand-off while main's request is out.
       await active.sendText("UPGRADE_MAIN start solo");
       await Promise.all([mainAsked.fired, soloPosted.fired, waitForMarkerFile(`${deliveryHeld}.1`)]);
       await active.sendHexBytes(["07"]);
       await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
 
-      // The message reaches main, which is asked to stop: it is dropped. The
-      // release without a number lets solo's later report through too.
       writeFileSync(deliveryRelease, "");
       await waitForCondition(
         () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=held_work_dropped kind=message"),
@@ -10698,7 +10269,6 @@ test.skipIf(!tmuxAvailable())(
       );
       expect(readFileSync(tracePath, "utf8")).not.toContain("DROPPED_MESSAGE_TEXT");
 
-      // A second Ctrl+G cancels the restart; the notice never said fx restarts.
       await active.sendHexBytes(["07"]);
       await active.waitForText("restart cancelled; Ctrl+G restarts for the update later", TIMEOUT);
       const scrollback = await active.captureFullScrollback();
@@ -10732,7 +10302,6 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
-// A crash is not a restart: the held subagent continues from its saved turn, and its report is not the interrupted one.
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g: a kill -9 while a subagent holds continues it on the next launch",
   async () => {
@@ -10801,14 +10370,11 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["07"]);
       await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
-      // A draft holds the release. With an empty composer, the restart would
-      // relaunch as soon as the turn holds, so the draft comes first.
       await active.sendLiteralText("draft held");
       await active.waitForPane((pane) => composerContains(pane, "draft held"), TIMEOUT);
       releaseSolo();
       await waitForCondition(turnHeld, "event=turn_held_for_restart in the trace", UPGRADE_TIMEOUT);
       expect(relaunched()).toBe(false);
-      // Held before its second request: that request has not gone out yet.
       expect(soloBodies()).toHaveLength(1);
 
       const pid = active.processPid();
@@ -10819,7 +10385,6 @@ test.skipIf(!tmuxAvailable())(
       await active.kill();
       active = null;
 
-      // The next launch continues the same session in this home and workspace.
       active = await TmuxSession.create({
         cmd: `${shellQuote(installedFx)} -c`,
         cwd: workspaceRoot,
@@ -10920,8 +10485,6 @@ test.skipIf(!tmuxAvailable())(
       const version = (await runFx(["--version"])).stdout.trim();
       const updatedNotice = `✓ fx has been updated to v${version} (notes)`;
 
-      // No Ctrl+G is sent; once the update is ready and the quiet window
-      // elapses while idle, fx restarts on its own.
       await waitForScrollback(active, updatedNotice, UPGRADE_TIMEOUT * 2);
       await active.waitForComposer(TIMEOUT);
       const resumed = await active.waitForStableScrollback(
@@ -11365,7 +10928,6 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("C-p");
       await active.waitForPane((pane) => pane.includes("Models") && !composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
 
-      // Wait until auto-upgrade replaces the installed binary with the release wrapper while the picker stays open.
       await waitForCondition(
         () => {
           try {
@@ -11385,7 +10947,6 @@ test.skipIf(!tmuxAvailable())(
       expect(relaunched()).toBe(false);
       expect(await active.capturePane()).toContain("Models");
 
-      // Closing the picker restores the draft to the composer, which keeps holding the restart.
       await active.sendKeys("Escape");
       await active.waitForPane(
         (pane) => composerContains(pane, "PICKER_DRAFT") && pane.includes("update ready: ctrl+g to reload"),
@@ -11465,7 +11026,6 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("C-p");
       await active.waitForPane((pane) => pane.includes("Models"), TIMEOUT);
 
-      // Wait until auto-upgrade replaces the installed binary while the picker stays open.
       await waitForCondition(
         () => {
           try {
@@ -11485,7 +11045,6 @@ test.skipIf(!tmuxAvailable())(
       expect(relaunched()).toBe(false);
       expect(await active.capturePane()).toContain("Models");
 
-      // Closing the picker leaves an empty idle composer, so auto-restart happens right away.
       const version = (await runFx(["--version"])).stdout.trim();
       await active.sendKeys("Escape");
       await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
@@ -11556,15 +11115,12 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("attached image: main-draft.png", TIMEOUT);
       await active.waitForPane((pane) => pane.includes("[Image 1]"), TIMEOUT);
 
-      // Switch to instance 2 (`fx 2`), whose composer is empty.
       await active.sendKeys("C-x");
       await active.waitForText("enter switch", TIMEOUT);
       await active.sendKeys("Down");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => !pane.includes("enter switch") && !pane.includes("[Image 1]"), TIMEOUT);
 
-      // Update becomes ready and quiet time elapses; off-screen instance 1's pending image must hold auto-restart,
-      // and manual Ctrl+G on instance 2 must refuse instead of dropping instance 1's image.
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
         (scrollback) => scrollback.includes("update ready: ctrl+g to reload"),
@@ -11573,12 +11129,10 @@ test.skipIf(!tmuxAvailable())(
       );
       expect(relaunched()).toBe(false);
 
-      // Ctrl+G never refuses: the image in instance 1 holds the restart until idle.
       await active.sendHexBytes(["07"]);
       await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
       expect(relaunched()).toBe(false);
 
-      // Switch back to instance 1 and remove the attached image, then the restart proceeds.
       await active.sendKeys("C-x");
       await active.waitForText("enter switch", TIMEOUT);
       await active.sendKeys("Up");
@@ -11648,19 +11202,16 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText("keep this draft");
       await active.waitForText("keep this draft", TIMEOUT);
 
-      // Switch to instance 2 (`fx 2`), whose composer is empty.
       await active.sendKeys("C-x");
       await active.waitForText("enter switch", TIMEOUT);
       await active.sendKeys("Down");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => !pane.includes("enter switch") && !pane.includes("keep this draft"), TIMEOUT);
 
-      // Ctrl+G on instance 2 waits for idle instead of dropping instance 1's draft.
       await active.sendHexBytes(["07"]);
       await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
       expect(relaunched()).toBe(false);
 
-      // Switch back to instance 1 and confirm the draft text is intact.
       await active.sendKeys("C-x");
       await active.waitForText("enter switch", TIMEOUT);
       await active.sendKeys("Up");
@@ -11668,7 +11219,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForPane((pane) => !pane.includes("enter switch") && pane.includes("keep this draft"), TIMEOUT);
       expect(relaunched()).toBe(false);
 
-      // Clearing the draft leaves nothing waiting, so the restart proceeds.
       const version = (await runFx(["--version"])).stdout.trim();
       await active.sendKeys(Array.from({ length: "keep this draft".length }, () => "BSpace").join(" "));
       await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
@@ -11736,8 +11286,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("BROWSED_PRIOR_DONE", TIMEOUT);
       await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
 
-      // Up recalls the last prompt over a typed draft, and Ctrl+U clears it,
-      // so history browsing holds the draft behind an empty composer.
       await active.sendLiteralText("keep this browsed draft");
       await active.waitForPane((pane) => liveComposerLine(pane).includes("keep this browsed draft"), TIMEOUT);
       await active.sendKeys("C-a");
@@ -11746,12 +11294,10 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("C-u");
       await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
 
-      // Ctrl+G never refuses: the browsed-away draft holds the restart until idle.
       await active.sendHexBytes(["07"]);
       await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
       expect(relaunched()).toBe(false);
 
-      // Down brings the draft back, and it still holds the restart.
       await active.sendKeys("Down");
       await active.waitForPane((pane) => liveComposerLine(pane).includes("keep this browsed draft"), TIMEOUT);
       expect(relaunched()).toBe(false);
@@ -11775,10 +11321,6 @@ test.skipIf(!tmuxAvailable())(
     mkdirSync(home);
     mkdirSync(workspace);
     const workspaceRoot = realpathSync(workspace);
-    // Each line carries a sequence a terminal would act on: erase the screen,
-    // erase below the cursor, switch to the alternate screen, erase the
-    // scrollback, set the title, and a C1 CSI. The last line has no newline,
-    // so it reaches the screen through the final flush.
     const reply = [
       "CONTROL_REPLY_START",
       "erase \u001b[2J screen",
@@ -11811,12 +11353,9 @@ test.skipIf(!tmuxAvailable())(
         TIMEOUT,
         250,
       );
-      // The earlier turn is still above the reply: no sequence erased the
-      // screen or scrollback or hid them behind the alternate screen.
       expect(countOccurrences(scrollback, "CONTROL_FIRST_TURN_DONE"), label).toBe(1);
       expect(countOccurrences(scrollback, "CONTROL_REPLY_START"), label).toBe(1);
       for (const text of shownAsText) expect(scrollback, label).toContain(text);
-      // The prompt's and the reply's joined emoji keep their joiner.
       expect(scrollback, label).not.toContain("\\u{200d}");
       expect(await session.paneTitle(), label).not.toContain("CONTROL_TITLE_OWNED");
       expect(readFileSync(stderrPath, "utf8"), label).toBe("");
@@ -11893,7 +11432,6 @@ test.skipIf(!tmuxAvailable())(
     const expectCompactQuestion = (scrollback: string) => {
       expect(scrollback).toContain(`\n  1) ${questionMarker}`);
       expect(scrollback).toContain(`     ${answer}`);
-      // A Markdown question replays in the shape the prompt showed.
       const rows = scrollback.split("\n").map((row) => row.trimEnd());
       const markdown = rows.indexOf(`  2) ${markdownMarker}:`);
       expect(markdown).toBeGreaterThanOrEqual(0);
@@ -12039,8 +11577,6 @@ test.skipIf(!tmuxAvailable())(
     const gateways: Array<ReturnType<typeof startFakeGateway>> = [];
     let active: TmuxSession | null = null;
 
-    // Each answer hangs under its numbered question, aligned with the
-    // question text even once the number has two digits.
     const expectEveryAnswer = (scrollback: string) => {
       const lines = scrollback.split("\n").map((line) => line.trimEnd());
       for (let index = 0; index < batchSize; index += 1) {
@@ -12306,7 +11842,6 @@ test.skipIf(!tmuxAvailable())(
     );
     writeFileSync(stderrPath, "");
 
-    // 400 lines x ~32 chars is about 12.8 KB, past the 4 KB inline budget.
     const spilledLines = Array.from(
       { length: 400 },
       (_, index) => `SPILLED_DIFF_LINE_${String(index + 1).padStart(3, "0")}_0123456789`,
@@ -12347,8 +11882,6 @@ test.skipIf(!tmuxAvailable())(
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       const sessionId = sessionIdFromHome(home);
 
-      // Resume renders the compact row, and the full diff reloads the
-      // snapshots, which stay inside the result's item (D44).
       const resumedGateway = startFakeGateway([]);
       try {
         active = await TmuxSession.create({
@@ -12466,7 +11999,6 @@ printf '${stdoutTail2}\\n'
         pages.push(next);
       }
       const head = pages.at(-1)!;
-      // Output rows sit under the tool at the detail indent.
       expect(head).toMatch(new RegExp(`^ {4}${firstMarker}`, "m"));
       expect(countOccurrences(head, firstMarker)).toBe(1);
       const output = [...pages].reverse().join("\n").split("\n").filter((line) =>
@@ -12791,7 +12323,6 @@ test.skipIf(!tmuxAvailable())(
     mkdirSync(home);
     mkdirSync(workspace);
     const workspaceRoot = realpathSync(workspace);
-    // 12 saved sessions exercise a first page that is taller than the viewport.
     const savedMarkers = Array.from(
       { length: 12 },
       (_, index) => `SESSION_PICKER_ROW_${index}`,
@@ -12978,7 +12509,6 @@ test.skipIf(!tmuxAvailable())(
         const plain = stripAnsi(pane);
         return plain.includes("Sessions 10") && plain.includes("Load more");
       }, TIMEOUT);
-      // A search that matches no saved session has nothing more to load.
       await active.sendLiteralText("NO_SAVED_SESSION_MATCHES");
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
@@ -12986,7 +12516,6 @@ test.skipIf(!tmuxAvailable())(
           plain.includes("No sessions found.") &&
           !plain.includes("Load more");
       }, TIMEOUT);
-      // A search finds the oldest session before its page is loaded.
       await active.sendKeys("C-u");
       await active.sendLiteralText(savedMarkers[0]!);
       await active.waitForPane((pane) => {
@@ -13554,7 +13083,6 @@ test.skipIf(!tmuxAvailable())(
   120_000,
 );
 
-/// The compact view's tool rows and cancellation lines on `screen`.
 function compactToolRows(screen: string): string[] {
   return stripAnsi(screen)
     .split("\n")
@@ -13562,10 +13090,8 @@ function compactToolRows(screen: string): string[] {
     .filter((line) => /^\s*[●├└▪] /.test(line));
 }
 
-/// The notice under a cancelled command, which names no command.
 const CANCELLED_COMMAND_NOTICE = "▪ Cancelled · What can fx do differently?";
 
-/// Checks that Ctrl+O shows `command` in full, then closes it.
 async function expectFullTranscriptShows(session: TmuxSession, command: string, timeout: number) {
   await session.sendKeys("C-o");
   expect(stripAnsi(await session.waitForText(command, timeout))).toContain(`Cancelled ${command}`);
@@ -13644,8 +13170,6 @@ for (const scenario of cancelledRowCases) {
         await active.kill();
         active = null;
 
-        // The live row shows the command's short name, and the notice under
-        // it names no command, so no line holds the full one.
         expect(live).toContain(scenario.row);
         expect(live.filter((line) => line.startsWith("▪"))).toEqual([CANCELLED_COMMAND_NOTICE]);
         expect(live.join("\n")).not.toContain(scenario.command);
@@ -13667,8 +13191,6 @@ for (const scenario of cancelledRowCases) {
         await expectFullTranscriptShows(active, scenario.command, timeout);
         expect(resumedGateway.requests).toHaveLength(0);
 
-        // The saved turn named the command's output when it printed, and
-        // saved the cancelled command item when it didn't.
         const interruption = items.find((item) => item.interruption)!.interruption;
         const marker = items.filter((item) => item.cancelled_command);
         if (scenario.printed) {
@@ -13701,7 +13223,6 @@ for (const scenario of cancelledRowCases) {
   );
 }
 
-/// Calls that are no command, cancelled while they wait at their prompt.
 const cancelledCallCases = [
   {
     name: "a read",
@@ -13714,7 +13235,6 @@ const cancelledCallCases = [
     name: "a web fetch",
     permission: { web_fetch: { "domain:example.com": "ask" } },
     call: () => fakeGatewayToolCall("cancelled-call-fetch", "web_fetch", { url: "https://example.com/docs" }),
-    // The row names the page and its host; Ctrl+O keeps the URL.
     row: "● Cancelled docs · example.com",
     full: "https://example.com/docs",
   },
@@ -13777,16 +13297,12 @@ for (const scenario of cancelledCallCases) {
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        // The row, and the notice under it, read as they did live, with no
-        // second notice of the turn's own.
         const resumed = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
         expect(resumed).toEqual(live);
         expect(resumed.filter((line) => line.startsWith("▪"))).toHaveLength(1);
-        // Ctrl+O gains the call's line, as it has live.
         await expectFullTranscriptShows(active, scenario.full, timeout);
         expect(resumedGateway.requests).toHaveLength(0);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
-        // The session saves the turn as before: no item of its own.
         const items = savedItems(home, onlySessionId(home));
         expect(items.filter((item) => item.cancelled_command || item.cancelled_wait)).toEqual([]);
         passed = true;
@@ -13851,7 +13367,6 @@ test.skipIf(!tmuxAvailable())(
         "the interrupted turn on disk",
         timeout,
       );
-      // Live, the question shows its prompt and never a row.
       const live = compactToolRows(await waitForScrollback(active, "▪ Cancelled", timeout));
       expect(live.filter((line) => !line.startsWith("▪"))).toEqual([]);
       await active.sendText("/quit");
@@ -13868,10 +13383,8 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      // A resume shows no row for it either, only the turn's notice.
       const resumed = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
       expect(resumed).toEqual(["▪ Cancelled · What can fx do differently?"]);
-      // Ctrl+O shows no line of the call's own, and no raw arguments.
       await active.sendKeys("C-o");
       const full = stripAnsi(await active.waitForText("esc close · pgup/pgdn scroll", timeout));
       expect(full).not.toContain("questions:");
@@ -13919,7 +13432,6 @@ test.skipIf(!tmuxAvailable())(
       const seed = await runFx(["ask", "--json", "Save the conversation."], { cwd: workspace, env });
       expect(seed.code).toBe(0);
       const id = JSON.parse(seed.stdout).session_id;
-      // v1 folders a crash left mid-creation, where the converter looks.
       const sessions = join(home, ".fx", "sessions");
       const eventsPath = logOf(home, id);
       const before = readFileSync(eventsPath);
@@ -13945,7 +13457,6 @@ test.skipIf(!tmuxAvailable())(
         await active.waitForStableComposer(TIMEOUT);
         await active.sendText("Continue the saved conversation without tools.");
         await active.waitForPane((pane) => pane.includes(reply) && hasEmptyComposer(pane), TIMEOUT);
-        // The reply shows as it streams, before the turn saves it.
         const savedReplies = () => savedItems(home, id).filter((event) => event.assistant?.text === reply);
         await waitForCondition(() => {
           try { return savedReplies().length > 0; } catch { return false; }
@@ -14005,9 +13516,7 @@ test.skipIf(!tmuxAvailable())(
       const historyPath = logOf(home, sessionId);
       const before = readFileSync(historyPath, "utf8");
       await active.sendText("/compact");
-      // Publication, not the transcript line, gates resume.
       await waitForCondition(() => readFileSync(historyPath, "utf8").includes('"kind":"compacted"'), "durable context checkpoint");
-      // The success line arrives as a queued notice just after the row clears.
       await active.waitForPane((pane) =>
         hasEmptyComposer(pane) &&
         !/Compacting|Stopping compaction/.test(pane) &&
@@ -14017,9 +13526,6 @@ test.skipIf(!tmuxAvailable())(
       const records = parseCompleteJsonlLines<any>(compacted);
       expect(records.filter((record) => record.kind === "compacted")).toHaveLength(1);
       expect(await active.captureFullScrollback()).toMatch(/Context compacted \((?:\d+h)?(?:\d+m)?\d+s\)/);
-      // Plain turns have nothing to summarize, but the earlier message may set
-      // a rule, so the one model call files it; the checkpoint keeps the
-      // earlier message and reply word for word.
       expect(gateway.requests).toHaveLength(4);
       expect(gateway.requests[3].body).toContain(JSON.stringify(`- M1: "${earlierRequest}"`).slice(1, -1));
       const saved: string = records.find((record) => record.kind === "compacted").data.summary;
@@ -14090,7 +13596,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["0f"]);
       await active.waitForPane((pane) => pane.includes("esc close · pgup/pgdn scroll") && pane.includes(tail), TIMEOUT);
-      // The full result is the blob its `artifact_ref` names; hide it.
       const sessionId = sessionIdFromHome(home);
       const ref = savedItems(home, sessionId).find((item) => item.tool_result)!.tool_result.artifact_ref as string;
       expect(ref).toMatch(/^result-[0-9a-f]{64}\.txt$/);
@@ -14199,8 +13704,6 @@ for (const inspectDetails of [false, true]) {
         expect(paneExitMatches(active.paneStatus(), 0)).toBe(true);
         const events = savedItems(home, sessionId);
         expect(events.filter(event => event.tool_result?.call_id === "write-second")).toHaveLength(1);
-        // The write's full diff is saved beside its result, with its lifecycle
-        // id, and the result keeps the preview-only shape older fx versions read.
         expect(events.find(event => event.file_review?.call_id === "write-receipt").file_review.lifecycle_id)
           .toEqual({ turn_id: 2, call_id: "write-receipt" });
         expect(events.find(event => event.tool_result?.call_id === "write-receipt").tool_result.committed_file_presentation.lifecycle_id)
@@ -14244,8 +13747,6 @@ test.skipIf(!tmuxAvailable())("remembered continuation restores the selected con
     expect(tui.paneStatus().status).toBe(0);
     await tui.kill();
   }
-  // fx's exit status once it exits by itself. The pane's wrapper records it as
-  // fx exits; tmux can mark the pane dead many seconds later.
   async function exitStatus(tui: TmuxSession, timeout = TIMEOUT) {
     await tui.waitForPane(() => tui.recordedExitStatus() !== null, timeout);
     return tui.recordedExitStatus();
@@ -14299,8 +13800,6 @@ test.skipIf(!tmuxAvailable())("remembered continuation restores the selected con
     await active.sendKeys("Enter");
     await active.waitForStableComposer(TIMEOUT);
     await close(active); active = null;
-    // Picking B with no turn is not work, so -c still opens A, the session
-    // the app last worked in (D104).
     active = await open(["-c"], "continue-after-pick");
     await active.waitForText("LATER_A_ACTIVITY", TIMEOUT);
     await active.waitForStableComposer(TIMEOUT);
@@ -14310,8 +13809,6 @@ test.skipIf(!tmuxAvailable())("remembered continuation restores the selected con
     for (const label of ["select-a", "select-b", "reselect-a", "empty-window", "continue-a", "continue-after-pick"]) {
       expect(readFileSync(join(root, label + ".stderr"), "utf8")).toBe("");
     }
-    // A v1 bookmark fx cannot read, in a profile the new store remembers
-    // nothing for, is named as such (D86).
     const unread = join(root, "unread-home");
     const bookmark = join(unread, ".fx", "continue", createHash("sha256").update(workspace).digest("hex"));
     mkdirSync(join(unread, ".fx", "continue"), { recursive: true, mode: 0o700 });
@@ -14339,13 +13836,6 @@ test.skipIf(!tmuxAvailable())("resumed command rows reclip to live width after t
   const sessionDir = join(home, ".fx", "sessions", sessionId);
   mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
 
-  // The session was created in a workspace that no longer applies, then later
-  // lived in `workspace`: origin and current roots differ, which used to
-  // blank the replay root and withhold session labels and reclip metadata for
-  // every absolute-path command. Written in the modern durable format
-  // (schema-4 metadata plus events.jsonl frames); the legacy single-file
-  // format cannot express diverging roots because its loader never reads
-  // origin_workspace_root.
   const oldWorkspace = join(root, "old-workspace");
   const tail = "a".repeat(60);
   const command = `cd ${workspace}/alpha && printf '${tail}' && printf 'done'`;
@@ -14433,17 +13923,10 @@ test.skipIf(!tmuxAvailable())("resumed command rows reclip to live width after t
       stderrPath,
     });
     const scrollback = await waitForScrollback(active, "RECLIP_MOVED_REPLY");
-    // The replayed row abbreviates against the live workspace and reclips to
-    // the live width instead of keeping the frozen compact-bound marker.
-    // The launch and its observe share one session row, which is the group's
-    // header and shows the launch command's steps in short form. The observe
-    // found the command ended, so the row says it ran.
     const row = scrollback.split("\n").find((line) => line.includes("Ran printf"));
     expect(row).toBeDefined();
     expect(row!).toContain(" · 2 calls");
     expect(row!).not.toContain("...");
-    // Session-action rows resolve the launch command through the live root
-    // instead of falling back to the raw session id.
     expect(scrollback).toContain("Ran printf");
     expect(scrollback).not.toContain("Observed printf");
     expect(scrollback).not.toContain("Ran shell-1");
@@ -14458,11 +13941,6 @@ test.skipIf(!tmuxAvailable())("resumed command rows reclip to live width after t
   }
 }, 60_000);
 
-// Auto-resume: a request fx was running when it died or its window closed
-// goes out again on the next `-c`, as `tests/tla/recovery/Resume.tla`
-// models it.
-
-// The text a resumed request carries for the model (`src/core/continuation/continuation.zig` `resume_notice`).
 const RESUME_NOTE = "Resuming from unexpected session interruption.";
 
 function resumeFixture(prefix: string) {
@@ -14500,7 +13978,6 @@ async function launchFx(
   return { session, stderrPath };
 }
 
-/// Kills fx the way the test names it and waits for the process to go.
 async function endFx(session: TmuxSession, signal: "SIGKILL" | "SIGHUP" | "SIGINT") {
   const pid = session.processPid();
   process.kill(pid, signal);
@@ -14537,14 +14014,11 @@ test.skipIf(!tmuxAvailable())(
       active = second.session;
       const pane = await active.waitForText("RESUMED_ANSWER_7310", TIMEOUT);
       expect(pane).toContain("Resuming the interrupted request");
-      // The killed turn reads as stopped, not as a failure.
       expect(pane).toContain("⚠ fx stopped before this turn finished");
       expect(pane).not.toContain("✗ Failed");
-      // The note is for the model; the transcript never shows it.
       expect(pane).not.toContain(RESUME_NOTE);
       const resumed = gateway.requests.slice(before).find((request) => request.body.includes(RESUME_NOTE));
       expect(resumed).toBeTruthy();
-      // The model sees the interrupted prompt before the note.
       expect(resumed!.body).toContain("Plan the trip.");
       await active.waitForComposer(TIMEOUT);
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
@@ -14575,7 +14049,6 @@ test.skipIf(!tmuxAvailable())(
         await helperMayReply;
         return fakeGatewayFinalText(report);
       }
-      // The turn the helper's report opens on main.
       if (body.includes(report)) {
         if (!resumed) {
           reportTurnReached();
@@ -14605,7 +14078,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("DELEGATED_8C", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
       releaseHelper();
-      // The report's turn is in flight on main when fx dies.
       await reportTurnStarted;
       await endFx(active, "SIGKILL");
       active = null;
@@ -14617,8 +14089,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       const review = gateway.classifierRequests.find((request) => request.body.includes("probe_8c"));
       expect(review).toBeTruthy();
-      // The user's own request stands as the turn's request; the report,
-      // which a subagent wrote, never does (R4.4).
       expect(review!.body).toContain(userTask);
       expect(review!.body).not.toContain("REPORT_8C");
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
@@ -14647,7 +14117,6 @@ test.skipIf(!tmuxAvailable())(
         await helperMayReply;
         return fakeGatewayFinalText(report);
       }
-      // The turn the helper's report opens on main.
       if (body.includes(report)) {
         if (!sentShell) {
           sentShell = true;
@@ -14661,7 +14130,6 @@ test.skipIf(!tmuxAvailable())(
             request: { action: "message", agent: "helper", message: helperTask },
           });
         }
-        // A report never cuts a running command short, so it waits behind it.
         return fakeShellRun("sleep-call-9q", "sleep 30");
       }
       return fakeGatewayFinalText("UNEXPECTED");
@@ -14677,18 +14145,13 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText(userTask);
       await active.waitForText("Running sleep", TIMEOUT);
       releaseHelper();
-      // The report joins the user's running turn and waits for its command.
       await waitForCondition(() => traced("mail=report delivery=joined"), "the report to reach main's turn", TIMEOUT);
-      // The user stops that turn, and the report starts the next one once the
-      // stopped turn has ended.
       await active.sendInterruptEscapePair();
       await active.waitForText("REPORT_TURN_DONE_9Q", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
       expect(traced("event=steering_deferred_to_next_turn")).toBe(true);
       const review = gateway.classifierRequests.find((request) => request.body.includes("probe_9q"));
       expect(review).toBeTruthy();
-      // The user's request stands as the turn's request; the report, which a
-      // subagent wrote, never does (R4.4).
       expect(review!.body).toContain(userTask);
       expect(review!.body).not.toContain("REPORT_9Q");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -14701,8 +14164,6 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-// 12 rows lets the resume handoff and the resent request's note land in the same few frames,
-// so the short screen makes the note push rows off.
 test.skipIf(!tmuxAvailable())(
   "a crash resume in a short terminal keeps every earlier row in the terminal history",
   async () => {
@@ -14767,8 +14228,6 @@ test.skipIf(!tmuxAvailable())(
 test.skipIf(!tmuxAvailable())(
   "a request fx was killed during keeps the project rules when it goes out again on the next -c",
   async () => {
-    // Built by hand, not with resumeFixture, so the workspace sits below HOME
-    // and fx loads the rules in the workspace's AGENTS.md.
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-auto-resume-rules-")));
     const home = join(root, "home");
     mkdirSync(join(home, ".fx"), { recursive: true });
@@ -14811,7 +14270,6 @@ test.skipIf(!tmuxAvailable())(
 
       type Message = { role: string; content: unknown };
       const promptOf = (body: string) => JSON.parse(body).prompt as Message[];
-      // The project instructions system message: the guidance and the rules.
       const rulesOf = (body: string) =>
         promptOf(body).filter(
           (message) =>
@@ -14826,13 +14284,9 @@ test.skipIf(!tmuxAvailable())(
       expect(resumed).toBeTruthy();
       expect(rulesOf(killed!.body)).toHaveLength(1);
       expect(JSON.stringify(rulesOf(killed!.body))).toContain("AGENTS_RULE_MARKER_7311");
-      // The resumed request sends the same project instructions as before.
       expect(rulesOf(resumed!.body)).toEqual(rulesOf(killed!.body));
       await active.waitForComposer(TIMEOUT);
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
-      // The resume starts once the resumed session's first frame is on
-      // screen, so nothing reads the project instructions before the first
-      // paint (RULES.md R2.2).
       const trace = readFileSync(tracePath, "utf8");
       const painted = trace.indexOf("resume historical flow committed");
       const started = trace.indexOf("event=resume_start");
@@ -14847,8 +14301,6 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-/// A gateway that holds every request for `prompt` and its resumes, so each
-/// launch dies with a send in flight, and answers other requests with `other`.
 function holdingGateway(prompt: string, other: (body: string) => Response = () => fakeGatewayFinalText("UNRELATED")) {
   let notify: () => void = () => {};
   let held = 0;
@@ -14887,7 +14339,6 @@ test.skipIf(!tmuxAvailable())(
       await heldAtLeast(1);
       await endFx(first, "SIGKILL");
 
-      // Plain fx points at the turn and starts fresh, sending nothing.
       const plain = await launchFx(fixture, gateway, "", "plain");
       sessions.push(plain.session);
       await plain.session.waitForText(hint, TIMEOUT);
@@ -14897,7 +14348,6 @@ test.skipIf(!tmuxAvailable())(
       expect(readFileSync(plain.stderrPath, "utf8")).toBe("");
       await plain.session.kill();
 
-      // While -c works on it, the turn is not interrupted.
       const resumed = (await launchFx(fixture, gateway, "-c", "resumed")).session;
       sessions.push(resumed);
       await heldAtLeast(2);
@@ -14928,14 +14378,12 @@ test.skipIf(!tmuxAvailable())(
       await heldAtLeast(1);
       await endFx(first, "SIGKILL");
 
-      // The hint's own advice works from the fresh session: /resume, pick the turn.
       const plain = await launchFx(fixture, gateway, "", "plain");
       sessions.push(plain.session);
       await plain.session.waitForText("Interrupted turn · /resume to continue", TIMEOUT);
       expect(held()).toBe(1);
       await plain.session.sendText("/resume");
       await waitForSessionPicker(plain.session);
-      // The interrupted session is the only one listed; the held request proves which one resumed.
       await plain.session.waitForPane((pane) => SESSION_PICKER_META_RE.test(stripAnsi(pane)), TIMEOUT);
       await plain.session.sendKeys("Enter");
       await heldAtLeast(2);
@@ -14950,8 +14398,6 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-/// The notice fx shows when a turn has crashed fx three times
-/// (`src/core/recovery/recovery.zig` crash_loop_notice).
 const LOOP_NOTICE = "This turn crashed fx three times, so fx stopped it. Send a message to go on.";
 
 test.skipIf(!tmuxAvailable())(
@@ -14973,8 +14419,6 @@ test.skipIf(!tmuxAvailable())(
       if (body.includes(next)) return fakeGatewayFinalText("LOOP_NEXT_8812");
       if (body.includes(RESUME_NOTE)) {
         continuations += 1;
-        // The first continuation holds on the wire. The second runs a slow
-        // step, so the third kill lands while a tool runs.
         return continuations === 1 ? holdOnWire() : fakeShellRun("loop-slow-1", "sleep 30");
       }
       if (body.includes(prompt)) return holdOnWire();
@@ -14982,23 +14426,19 @@ test.skipIf(!tmuxAvailable())(
     });
     let active: TmuxSession | null = null;
     try {
-      // Kill 1: the first request is on the wire.
       active = (await launchFx(fixture, gateway, "", "first")).session;
       await active.sendText(prompt);
       await waitForCondition(() => onWire >= 1, "the first request on the wire");
       await endFx(active, "SIGKILL");
 
-      // Relaunch 1 continues at once. Kill 2 lands with its request on the wire.
       active = (await launchFx(fixture, gateway, "-c", "second")).session;
       await waitForCondition(() => onWire >= 2, "the first continuation on the wire");
       await endFx(active, "SIGKILL");
 
-      // Relaunch 2 continues at once and runs the slow step. Kill 3 lands while it runs.
       active = (await launchFx(fixture, gateway, "-c", "third")).session;
       await active.waitForText("sleep 30", TIMEOUT);
       await endFx(active, "SIGKILL");
 
-      // Relaunch 3 is the guard: the reason, no key hint, and no request.
       const beforeGuard = gateway.requests.length;
       const guarded = await launchFx(fixture, gateway, "-c", "guard");
       active = guarded.session;
@@ -15006,22 +14446,17 @@ test.skipIf(!tmuxAvailable())(
       const noticeLine = pane.split("\n").find((line) => line.includes(LOOP_NOTICE)) ?? "";
       expect(noticeLine).not.toMatch(/Enter|Esc/);
       expect(pane).not.toContain("request failed");
-      // The composer is back once the stopped turn has ended, so no later
-      // request can come from it.
       await active.waitForComposer(TIMEOUT);
       expect(gateway.requests.length).toBe(beforeGuard);
       expect(readFileSync(guarded.stderrPath, "utf8")).toBe("");
 
-      // Relaunch 4 finds no interrupted turn: no notice, and nothing resumes.
       await endFx(active, "SIGHUP");
       const fourth = await launchFx(fixture, gateway, "-c", "fourth");
       active = fourth.session;
-      // A launch that resumes nothing is ready for a message at once.
       await active.waitForComposer(TIMEOUT);
       expect(await active.capturePane()).not.toContain("crashed fx three times");
       expect(gateway.requests.length).toBe(beforeGuard);
 
-      // A new message goes on from the stopped turn, and its request holds the turn's work once.
       await active.sendText(next);
       await active.waitForText("LOOP_NEXT_8812", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
@@ -15039,7 +14474,6 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 5,
 );
 
-/// The gateway's answer to a request that has no credit left to run on.
 function outOfCredits(): Response {
   return new Response(JSON.stringify({
     error: { code: "credit_card_required", message: "Buy credits to use AI Gateway." },
@@ -15056,8 +14490,6 @@ test.skipIf(!tmuxAvailable())(
     const gateway = startDynamicFakeGateway(async (body) => {
       if (body.includes("Crash me.")) {
         crashSends += 1;
-        // The first two sends are killed on the wire. The send after /resume
-        // meets out of credits, so the question it asks is the later one.
         if (crashSends <= 2) {
           onWire += 1;
           return new Promise<Response>(() => {});
@@ -15070,7 +14502,6 @@ test.skipIf(!tmuxAvailable())(
     });
     let active: TmuxSession | null = null;
     try {
-      // Two kills with the send on the wire, then a resume that goes on at once.
       active = (await launchFx(fixture, gateway, "", "first")).session;
       await active.sendText("Crash me.");
       await waitForCondition(() => onWire >= 1, "the first send on the wire");
@@ -15079,8 +14510,6 @@ test.skipIf(!tmuxAvailable())(
       await waitForCondition(() => onWire >= 2, "the second send on the wire");
       await endFx(active, "SIGKILL");
 
-      // "1" picks the picker's retry, and the Enter right after it reaches
-      // the composer while the status still says the request waits.
       const tracePath = join(fixture.root, "third-trace.log");
       const third = await launchFx(fixture, gateway, "", "third", { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "recovery" });
       active = third.session;
@@ -15094,22 +14523,16 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       expect(payments).toBe(2);
 
-      // The crashed request resumes at once, and its own out-of-credits answer
-      // asks. The earlier Enter must not have answered that question.
       await active.sendText("/resume");
       await waitForSessionPicker(active);
       await active.sendKeys("Enter");
       await waitForCondition(() => crashSends === 3, "the resumed send");
       await active.waitForText("Out of credits. What should fx do?", TIMEOUT);
-      // The resumed request has taken the early Enter and dropped it.
       await waitForCondition(() => /event=answer_dropped/.test(readFileSync(tracePath, "utf8")), "the early Enter dropped");
       expect(crashSends).toBe(3);
-      // The user's own answer retries it.
       await active.sendKeys("1 Enter");
       await active.waitForText("RESUMED_AFTER_CREDITS_5522", TIMEOUT);
       expect(crashSends).toBe(4);
-      // The early Enter did reach the request's continue, and the resumed
-      // request dropped it.
       expect(readFileSync(tracePath, "utf8")).toMatch(/event=answer_dropped .*event=user_continue origin=start/);
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
@@ -15141,7 +14564,6 @@ test.skipIf(!tmuxAvailable())(
       await heldAtLeast(3);
       const pane = await active.capturePane();
       expect(pane).not.toContain(LOOP_NOTICE);
-      // A closed window reads as stopped, not as cancelled.
       expect(pane).toContain("⚠ fx stopped before this turn finished");
       expect(pane).not.toContain("⊘ Cancelled");
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
@@ -15158,7 +14580,6 @@ const NORMAL_TTY_FLAGS = ["isig", "icanon", "echo"];
 const CLOSE_RECORDED_MARK = "fx-close-recorded";
 const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
 
-/// The flags of `stty -a` that are on. A raw tty has them off.
 function enabledTtyFlags(sttyOutput: string): string[] {
   const words = new Set(sttyOutput.split(/\s+/));
   return NORMAL_TTY_FLAGS.filter((flag) => words.has(flag));
@@ -15173,9 +14594,6 @@ function alternateScreenOn(session: TmuxSession): boolean {
   return state === "1";
 }
 
-/// Starts fx in a wrapper that writes the tty mode to `ttyAfterPath` once fx
-/// exits, then prints CLOSE_RECORDED_MARK into the pane, which the test waits
-/// for. The pane stays open, so its screen can be read after the exit.
 async function launchFxRecordingTty(
   fixture: ReturnType<typeof resumeFixture>,
   gateway: ReturnType<typeof startFakeGateway>,
@@ -15251,8 +14669,6 @@ function singleWrapperChildPid(session: TmuxSession): number {
   return Number(children[0]);
 }
 
-/// Sends `signal` to fx, the wrapper's one child, and waits for the wrapper
-/// to record the tty mode, which it does only after fx has exited.
 async function signalFxRecordingTty(
   launch: Awaited<ReturnType<typeof launchFxRecordingTty>>,
   signal: NodeJS.Signals,
@@ -15526,8 +14942,6 @@ test.skipIf(!tmuxAvailable())(
     const gateway = startDynamicFakeGateway(async (body) => {
       if (body.includes(RESUME_NOTE)) {
         continuations += 1;
-        // The first continuation holds on the wire. The second runs a slow
-        // step, so the third close lands while a tool runs.
         if (continuations === 1) {
           onWire += 1;
           return new Promise<Response>(() => {});
@@ -15543,33 +14957,28 @@ test.skipIf(!tmuxAvailable())(
     });
     let active: TmuxSession | null = null;
     try {
-      // Close 1: the request is on the wire.
       active = (await launchFx(fixture, gateway, "", "first")).session;
       await active.sendText(prompt);
       await waitForCondition(() => onWire >= 1, "the first request on the wire");
       const id = sessionIdFromHome(fixture.home);
       await endFx(active, "SIGHUP");
 
-      // Relaunch 1 continues at once. Close 2 lands with its request on the wire.
       active = (await launchFx(fixture, gateway, "-c", "second")).session;
       await waitForCondition(() => onWire >= 2, "the first continuation on the wire");
       expect(await active.capturePane()).not.toContain(LOOP_NOTICE);
       await endFx(active, "SIGHUP");
 
-      // Relaunch 2 continues at once and runs the slow step. Close 3 lands while it runs.
       active = (await launchFx(fixture, gateway, "-c", "third")).session;
       await active.waitForText("sleep 30", TIMEOUT);
       expect(await active.capturePane()).not.toContain(LOOP_NOTICE);
       await endFx(active, "SIGHUP");
 
-      // Relaunch 3 continues at once, and its request answers.
       const fourth = await launchFx(fixture, gateway, "-c", "fourth");
       active = fourth.session;
       const pane = await active.waitForText("CLOSED_RESUMED_3381", TIMEOUT);
       expect(pane).not.toContain(LOOP_NOTICE);
       await active.waitForComposer(TIMEOUT);
       expect(continuations).toBe(3);
-      // None of the three closes counted as a death: every continuation's marker says 0.
       expect(continuedCrashes(fixture.home, id)).toEqual([0, 0, 0]);
       expect(readFileSync(fourth.stderrPath, "utf8")).toBe("");
     } finally {
@@ -15609,10 +15018,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("TOOL_RESUMED_4402", TIMEOUT);
       const resumed = gateway.requests.slice(before).find((request) => request.body.includes(RESUME_NOTE));
       expect(resumed).toBeTruthy();
-      // The call that was running is answered as possibly run, so the model
-      // decides whether running it again is safe.
       expect(resumed!.body).toContain("fx stopped while this tool was running");
-      // The answer to the running call comes before the notice, which is last.
       expect(requestMessages(resumed!.body).at(-1)).toBe(RESUME_NOTE);
       expect(resumed!.body.indexOf("fx stopped while this tool was running")).toBeLessThan(resumed!.body.lastIndexOf(RESUME_NOTE));
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
@@ -15719,7 +15125,6 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-/// The model-facing messages of a gateway request, as text.
 function requestMessages(body: string): string[] {
   const prompt = (JSON.parse(body).prompt ?? []) as Array<{ role: string; content: unknown }>;
   return prompt.map((message) =>
@@ -15736,7 +15141,6 @@ test.skipIf(!tmuxAvailable())(
     let reached: () => void = () => {};
     const inFlight = new Promise<void>((resolve) => (reached = resolve));
     const gateway = startDynamicFakeGateway(async (body) => {
-      // A later message's history holds the resume too, so match it first.
       if (body.includes("Name the river.")) return fakeGatewayFinalText("FOLLOW_UP_7310");
       if (body.includes(RESUME_NOTE)) return fakeGatewayFinalText("PLAIN_RESUMED_5120");
       if (body.includes("Name the capital.")) {
@@ -15759,15 +15163,12 @@ test.skipIf(!tmuxAvailable())(
       const resumed = gateway.requests.slice(before).find((request) => request.body.includes(RESUME_NOTE));
       expect(resumed).toBeTruthy();
       const messages = requestMessages(resumed!.body);
-      // The stopped turn reads as the user's own request, followed by the note.
       expect(messages.filter((text) => text.includes("Name the capital.")).length).toBe(1);
       expect(resumed!.body).not.toContain("<turn_aborted>");
       expect(resumed!.body).not.toContain("The previous response ended before completion.");
-      // No tool ran, so the note does not ask the model to check one.
       expect(resumed!.body).not.toContain("A tool that was running may have partly run.");
       expect(messages.at(-1)).toBe(RESUME_NOTE);
 
-      // The next message sees the resume as the resume request did.
       await active.sendText("Name the river.");
       await active.waitForText("FOLLOW_UP_7310", TIMEOUT);
       const followUp = gateway.requests.find((request) => request.body.includes("Name the river."));
@@ -15831,9 +15232,6 @@ test.skipIf(!tmuxAvailable())(
       const resumed = gateway.requests.slice(before).find((request) => request.body.includes(prompt));
       expect(resumed).toBeTruthy();
       const messages = requestMessages(resumed!.body);
-      // One stopped request, resumed once as far as the model can tell: the
-      // turn continues, and a resume closed before anything came back leaves
-      // its notice, which the next resume does not repeat.
       expect(messages.filter((text) => text.includes(prompt)).length).toBe(1);
       expect(messages.filter((text) => text.includes(RESUME_NOTE)).length).toBe(1);
       expect(resumed!.body).not.toContain("<turn_aborted>");
@@ -15847,13 +15245,6 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 4,
 );
 
-// A save cut short. A crash in the middle of writing a log line leaves part
-// of the line and no newline, and the next launch cuts it, so fx reads the
-// save before it. A save's send starts only after its write returns, so a
-// cut save never hides a send that went out, and an answered turn's
-// `turn_end` item keeps it from going out again.
-
-/// A 503 that asks for a wait of `seconds`.
 function retryAfterUnavailable(seconds: number): Response {
   return new Response(JSON.stringify({ error: { message: "provider temporarily unavailable" } }), {
     status: 503,
@@ -15863,11 +15254,6 @@ function retryAfterUnavailable(seconds: number): Response {
 
 type SavedRecord = { phase: number; clean: boolean; attempt: number };
 
-/// The records session `id` saved, oldest first, read from the layout
-/// `src/core/recovery/recovery.zig` documents: byte 1 the phase (1 sending,
-/// 2 waiting), byte 2 bit 0 a clean exit, bytes 4 and 5 the attempt. The
-/// abrupt deaths are not in the record; see `continuedCrashes`. A cleared
-/// record reads as null.
 function savedRecords(home: string, id: string): (SavedRecord | null)[] {
   return savedItems(home, id)
     .filter((item) => "recovery" in item)
@@ -15879,17 +15265,12 @@ function savedRecords(home: string, id: string): (SavedRecord | null)[] {
     });
 }
 
-/// The abrupt deaths each continuation of session `id` counted, oldest first:
-/// the `crashes` of its `turn_continued` marker (0 without one).
 function continuedCrashes(home: string, id: string): number[] {
   return savedItems(home, id)
     .filter((item) => "turn_continued" in item)
     .map((item) => item.turn_continued?.crashes ?? 0);
 }
 
-/// Cuts session `id`'s log inside line `index`, as a crash while writing it
-/// would: the lines before it stay, half of it remains without its newline,
-/// and nothing after it was written. Returns that line, parsed.
 function tearLogAt(home: string, id: string, index: number): any {
   const path = logOf(home, id);
   const lines = readFileSync(path, "utf8").split("\n");
@@ -15899,8 +15280,6 @@ function tearLogAt(home: string, id: string, index: number): any {
   return JSON.parse(line);
 }
 
-/// The index of session `id`'s newest `recovery` line: the latest save.
-/// A `model_recovery` status line may follow it.
 function lastRecoveryLine(home: string, id: string): number {
   const lines = parseCompleteJsonlLines<any>(readFileSync(logOf(home, id), "utf8"));
   return lines.findLastIndex((line: any) => line.kind === "item" && line.type === "recovery");
@@ -15915,7 +15294,6 @@ test.skipIf(!tmuxAvailable())(
       if (body.includes(RESUME_NOTE)) return fakeGatewayFinalText("TORN_SEND_RESUMED_4417");
       if (!body.includes("Retry me.")) return fakeGatewayFinalText("UNRELATED");
       sends += 1;
-      // The first send fails; the retry stays on the wire.
       return sends === 1 ? retryAfterUnavailable(1) : new Promise<Response>(() => {});
     });
     let active: TmuxSession | null = null;
@@ -15928,8 +15306,6 @@ test.skipIf(!tmuxAvailable())(
       await endFx(active, "SIGKILL");
       active = null;
 
-      // The crash cuts the retry's save in half, so nothing after it, such as
-      // its status line, was written.
       const records = savedRecords(fixture.home, id);
       expect(records.at(-2)?.phase).toBe(2);
       expect(records.at(-1)).toMatchObject({ phase: 1, attempt: 2 });
@@ -15939,8 +15315,6 @@ test.skipIf(!tmuxAvailable())(
       active = (await launchFx(fixture, gateway, "-c", "second")).session;
       await active.waitForText("TORN_SEND_RESUMED_4417", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
-      // fx read the wait's save, which no send followed, but the turn still
-      // ended in a crash, so its marker counts that death.
       expect(continuedCrashes(fixture.home, id).at(-1)).toBe(1);
     } finally {
       await active?.kill();
@@ -15960,7 +15334,6 @@ test.skipIf(!tmuxAvailable())(
       if (body.includes(RESUME_NOTE)) return fakeGatewayFinalText("TORN_WAIT_RESUMED_6203");
       if (!body.includes("Wait for me.")) return fakeGatewayFinalText("UNRELATED");
       sends += 1;
-      // A long wait, so fx is killed while it waits.
       return retryAfterUnavailable(20);
     });
     let active: TmuxSession | null = null;
@@ -15975,9 +15348,6 @@ test.skipIf(!tmuxAvailable())(
       await endFx(active, "SIGKILL");
       active = null;
 
-      // The crash cuts the wait's save in half, so nothing after it, such as
-      // its status line, was written, and the save before it, the first send's,
-      // is what the next launch reads.
       expect(savedRecords(fixture.home, id).at(-2)).toMatchObject({ phase: 1, attempt: 1 });
       const torn = tearLogAt(fixture.home, id, lastRecoveryLine(fixture.home, id));
       expect(torn).toMatchObject({ kind: "item", type: "recovery" });
@@ -15985,9 +15355,6 @@ test.skipIf(!tmuxAvailable())(
       active = (await launchFx(fixture, gateway, "-c", "second")).session;
       await active.waitForText("TORN_WAIT_RESUMED_6203", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
-      // fx can no longer tell the failed send from one in flight, so it
-      // counts the crash: one too many at worst, never one too few. The count
-      // is the newest turn_continued marker's, since the record keeps none.
       expect(continuedCrashes(fixture.home, id).at(-1)).toBe(1);
       expect(sends).toBe(1);
     } finally {
@@ -16018,7 +15385,6 @@ test.skipIf(!tmuxAvailable())(
       await endFx(active, "SIGKILL");
       active = null;
 
-      // The crash cuts the commit line in half; nothing after it was written.
       const commit = logLines(fixture.home, id).findIndex((line: any) => line.kind === "turn_committed");
       expect(savedItems(fixture.home, id).some((item) => "turn_end" in item)).toBe(true);
       expect(tearLogAt(fixture.home, id, commit)).toMatchObject({ kind: "turn_committed" });
@@ -16678,12 +16044,6 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-// After `--resume`, fx writes the saved history into scrollback a batch of
-// rows a frame. A footer that grows before the last batch, such as a sent
-// prompt's card, a resent request's activity row, or a composer of several
-// lines, used to stop the batches: a turn drew nothing until it ended, and
-// the history landed in scrollback with gaps and repeats. The first frame
-// that sees the taller footer now writes the rest at once.
 const DRAIN_PROMPT = "Read the three files.";
 const DRAIN_DONE = "DRAIN_ROWS_DONE_41c2";
 const DRAIN_HISTORY = /^  history line (\d{5}) /;
@@ -16692,27 +16052,16 @@ const DRAIN_TYPED = "typed while the history lands";
 
 type DrainCase = {
   lines: number;
-  /// `launch` passes the prompt to `fx --resume`; `typed` sends it as soon
-  /// as the composer shows; `pasted` pastes it on two lines as soon as the
-  /// composer shows, and sends it once the history is written; `none` sends
-  /// nothing.
   send: "launch" | "typed" | "pasted" | "none";
-  /// Runs while the history is still being written, before a typed prompt.
   duringDrain?: (terminal: TmuxSession, committed: () => boolean) => Promise<void>;
-  /// Types `DRAIN_TYPED` while the frame after the prompt is written.
   typeDuringFinish?: boolean;
-  /// `duringDrain` writes the rest of the history itself, so a typed
-  /// prompt finds it written.
   drainEndsBeforeSend?: boolean;
 };
 
-/// `text` as one bracketed paste, in the hex form `sendHexBytes` takes.
 function pastedHex(text: string): string[] {
   return [...Buffer.from(`\x1b[200~${text}\x1b[201~`)].map((byte) => byte.toString(16).padStart(2, "0"));
 }
 
-/// Each numbered history line in `scrollback`: once, in order, and above
-/// the prompt's one row.
 function drainScrollbackFacts(scrollback: string, lines: number) {
   const rows = scrollback.split("\n");
   const numbers: number[] = [];
@@ -16739,9 +16088,6 @@ function drainScrollbackFacts(scrollback: string, lines: number) {
   };
 }
 
-/// The publication frames in the trace: the rows each one planned before the
-/// footer grew, the rows the frame that saw the taller footer planned, and
-/// how many frames after it still left part of the history unwritten.
 function drainFrames(trace: string) {
   const lines = trace.split("\n");
   const finishAt = lines.findIndex((line) => line.includes("source_state=recovering") && line.includes("finish_at_new_top=true"));
@@ -16757,8 +16103,6 @@ function drainFrames(trace: string) {
   };
 }
 
-/// Saves a session whose answer is `lines` numbered lines, resumes it, and
-/// runs one turn that reads a.txt and then waits on its second request.
 async function resumeLongHistory(options: DrainCase) {
   const root = mkdtempSync(join(tmpdir(), "fx-resume-drain-"));
   const home = join(root, "home");
@@ -16787,7 +16131,6 @@ async function resumeLongHistory(options: DrainCase) {
     return hold.response;
   }, { models: [{
     id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"],
-    // Large enough that 18000 lines do not start a compaction.
     context_window: 2_000_000, max_tokens: 8192,
   }] });
   const env = {
@@ -16821,7 +16164,6 @@ async function resumeLongHistory(options: DrainCase) {
     const committed = () => trace().includes("resume historical flow committed");
     let pastedScrollback: ReturnType<typeof drainScrollbackFacts> | null = null;
     if (options.typeDuringFinish) {
-      // The frame after the prompt has planned the rest and is writing it.
       await waitForCondition(() => drainFrames(trace()).finish_frame_rows > DRAIN_ROWS_PER_FRAME, "the frame after the prompt");
       await terminal.sendLiteral(DRAIN_TYPED);
     }
@@ -16831,12 +16173,9 @@ async function resumeLongHistory(options: DrainCase) {
       await waitForCondition(committed, "the resumed history in scrollback", 90_000);
     } else {
       if (options.send === "typed") {
-        // Unless `duringDrain` wrote it, the history is still being written,
-        // so the prompt lands in the middle of it.
         expect(committed()).toBe(options.drainEndsBeforeSend === true);
         await terminal.sendText(DRAIN_PROMPT);
       } else if (options.send === "pasted") {
-        // The taller composer alone writes the rest of the history.
         expect(committed()).toBe(false);
         await terminal.sendHexBytes(pastedHex(`${DRAIN_PROMPT}\nThen answer.`));
         await waitForCondition(committed, "the history after the paste");
@@ -16846,7 +16185,6 @@ async function resumeLongHistory(options: DrainCase) {
         await terminal.sendKeys("Enter");
       }
       await waitForCondition(() => held, "the turn's second request");
-      // The turn's rows show while it runs, not when it ends.
       const pane = await terminal.waitForPane(
         (text) => text.split("\n").some((row) => row.trimEnd() === `┃ ${DRAIN_PROMPT}`) && text.includes("● Read a.txt"),
         10_000,
@@ -16869,8 +16207,6 @@ async function resumeLongHistory(options: DrainCase) {
   }
 }
 
-/// What every prompt case must show: the whole history once and in order
-/// above the prompt, and one frame that wrote the rest once the footer grew.
 function expectFinishedDrain(result: Awaited<ReturnType<typeof resumeLongHistory>>, lines: number) {
   expect(result.scrollback).toEqual({
     history_rows: lines, repeats: 0, out_of_order: 0, first_missing: [], prompt_rows: 1, prompt_below_history: true,
@@ -16895,7 +16231,6 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
 
   test("a prompt pasted on two lines before the history is written: the taller composer writes it, once, in order", async () => {
     const result = await resumeLongHistory({ lines: 6000, send: "pasted" });
-    // Before the prompt is sent, the whole history is there.
     expect(result.pastedScrollback).toMatchObject({ history_rows: 6000, repeats: 0, out_of_order: 0, first_missing: [] });
     expect(result.frames.finished).toBe(true);
     expect(result.frames.finish_frame_rows).toBeGreaterThan(DRAIN_ROWS_PER_FRAME);
@@ -16911,8 +16246,6 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
   }, TIMEOUT * 6);
 
   test("a resize while the history is written, then a prompt: the history lands once, in order", async () => {
-    // A resize clears the screen and writes the whole history in one frame,
-    // so the prompt after it has nothing left to finish.
     const result = await resumeLongHistory({
       lines: 6000,
       send: "typed",
@@ -16947,13 +16280,6 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
   }, TIMEOUT * 4);
 
   for (const lines of [40, 6000]) test(`a request sent again at resume writes the history at once, and a restored prompt comes back once, ${lines} lines`, async () => {
-    // A prompt that waited in the queue when fx was killed comes back in the
-    // composer once the resumed history is written. The killed turn's request
-    // goes out again at resume, and its activity row makes the footer taller,
-    // so the history is written in one frame while that request waits. The
-    // prompt waits behind a stalled MCP call, as in the restore tests above.
-    // 40 lines fit in the first frame, so no batches run; the notices that
-    // land right after it must not paint over its last rows either.
     const root = mkdtempSync(join(tmpdir(), "fx-resume-drain-restore-"));
     const home = join(root, "home");
     const workspace = join(root, "workspace");
@@ -16983,7 +16309,6 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
         return fakeGatewayToolCall("select_mcp", "toolbox", { open: "mcp_fixture_echo" });
       }
       resumedRequests++;
-      // The killed turn's request goes out again on resume and waits.
       return resumedRequests === 1 ? resumedHold.response : fakeGatewayFinalText(DRAIN_DONE);
     }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 2_000_000, max_tokens: 8192 }] });
     const env = {
@@ -17031,8 +16356,6 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
       terminal = await launch(sessionId, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "scroll,input,session" });
       const trace = () => readFileSync(tracePath, "utf8");
       await waitForCondition(() => resumedRequests === 1, "the killed turn's request, sent again");
-      // The history is written, so the queued prompt is back while the
-      // request sent again still waits.
       await terminal.waitForPane((pane) => composerText(pane) === queuedPrompt, TIMEOUT);
       expect(resumedRequests).toBe(1);
       const frames = drainFrames(trace());
@@ -17048,7 +16371,6 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
       const scrollback = await terminal.captureFullScrollback();
       expect(countOccurrences(scrollback, RESTORE_SINGULAR_NOTICE)).toBe(1);
       expect(drainScrollbackFacts(scrollback, lines)).toMatchObject({ history_rows: lines, repeats: 0, out_of_order: 0, first_missing: [] });
-      // The restored prompt waits in the composer; it was never sent.
       expect(gateway.requests.some((request) => request.body.includes(queuedPrompt))).toBe(false);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       passed = true;
@@ -17074,8 +16396,6 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
   }, TIMEOUT * 4);
 });
 
-/// What `fx` and `fx -c` would call an unfinished turn in `home`'s root
-/// sessions: one still open, or one a crash or a closed window ended.
 function unfinishedRootTurns(home: string): string[] {
   const found: string[] = [];
   if (!existsSync(storeRoot(home))) return found;
@@ -17091,7 +16411,6 @@ function unfinishedRootTurns(home: string): string[] {
   return found;
 }
 
-/// Picks the numbered row of the card on screen that says `label`.
 async function pickCardRow(session: TmuxSession, label: string): Promise<void> {
   const card = await session.waitForPane((pane) => pane.includes(label), TIMEOUT);
   const digit = card.split("\n").find((line) => line.includes(label))?.match(/([1-9])/)?.[1];
@@ -17107,7 +16426,6 @@ const creditsGone = () => new Response(
 const endedTurnCases: Array<{
   name: string;
   fail: () => Response;
-  /// Drives fx from the failure to a turn that has ended, composer empty.
   end: (session: TmuxSession, prompt: string) => Promise<void>;
 }> = [
   {
@@ -17135,7 +16453,6 @@ const endedTurnCases: Array<{
       await pickCardRow(session, "Switch to another model");
       await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), TIMEOUT);
       await session.sendKeys("Escape");
-      // The prompt is back in the composer, as before.
       await session.waitForPane((pane) => pane.includes(`┃ ${prompt}`) && turnSettled(pane), TIMEOUT);
       await session.sendKeys("C-u");
       await session.waitForComposer(TIMEOUT);
@@ -17148,7 +16465,6 @@ const endedTurnCases: Array<{
       { type: "finish", finishReason: { unified: "error" } },
     ]),
     end: async (session, prompt) => {
-      // The prompt goes back to the composer, as before.
       await session.waitForPane((pane) => pane.includes("Request failed") && pane.includes(`┃ ${prompt}`) && turnSettled(pane), TIMEOUT);
       await session.sendKeys("C-u");
       await session.waitForComposer(TIMEOUT);
@@ -17177,13 +16493,10 @@ for (const scenario of endedTurnCases) {
         await first.session.waitForSessionEnd(TIMEOUT);
         expect(readFileSync(first.stderrPath, "utf8")).toBe("");
 
-        // The turn ended on the error, so no launch calls it interrupted.
         expect(unfinishedRootTurns(fixture.home)).toEqual([]);
         cpSync(join(fixture.home, ".fx"), join(copy.home, ".fx"), { recursive: true, force: true });
         failing = false;
 
-        // Plain fx shows no hint: it is written after the first frame,
-        // before fx answers the message typed after it.
         const plain = await launchFx({ ...copy, workspace: fixture.workspace }, gateway, "", "plain");
         sessions.push(plain.session);
         await plain.session.sendText("Say hello");
@@ -17192,8 +16505,6 @@ for (const scenario of endedTurnCases) {
         expect(readFileSync(plain.stderrPath, "utf8")).toBe("");
         await plain.session.kill();
 
-        // fx -c sends nothing on its own: a resend would go out at launch,
-        // before the message typed after it.
         const before = gateway.requests.length;
         const continued = await launchFx(fixture, gateway, "-c", "continued");
         sessions.push(continued.session);
@@ -17233,14 +16544,11 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText(prompt);
       await active.waitForText("Out of credits. What should fx do?", TIMEOUT);
       await endFx(active, "SIGHUP");
-      // The close left the turn open with a clean record, not ended as failed.
       expect(unfinishedRootTurns(fixture.home)).not.toEqual([]);
       failing = false;
 
       const second = await launchFx(fixture, gateway, "-c", "second");
       active = second.session;
-      // The request waited for the user, so the launch waits again before
-      // it sends; Enter resends it.
       await active.waitForPane((pane) => pane.includes("Resuming the interrupted request") && pane.includes("Out of credits"), TIMEOUT);
       await active.sendKeys("Enter");
       await active.waitForText("RESUMED_AFTER_CLOSE", TIMEOUT);
@@ -17284,9 +16592,6 @@ const TINY_PNG = Buffer.from(
   "base64",
 );
 
-/// A Gemini server for a fx run on its own key, which is off AI Gateway.
-/// While `refusing.on`, every request but the model list gets the 401 Google
-/// sends for a key it does not accept. `bodies` keeps each request's body.
 function geminiServer(refusing: { on: boolean }) {
   const bodies: string[] = [];
   const server = Bun.serve({
@@ -17430,8 +16735,6 @@ test.skipIf(!tmuxAvailable())(
       expect(await plain.session.captureFullScrollback()).not.toContain("Interrupted turn");
       expect(readFileSync(plain.stderrPath, "utf8")).toBe("");
 
-      // fx -c sends nothing on its own: a resend would go out at launch,
-      // before the message typed after it.
       const before = gemini.bodies.length;
       const continued = await launchGeminiFx(fixture.root, fixture.home, fixture.workspace, gemini.baseUrl, "-c", "continued");
       sessions.push(continued.session);

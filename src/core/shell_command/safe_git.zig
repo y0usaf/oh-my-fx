@@ -1,13 +1,3 @@
-//! The one way fx runs git itself: the `fx pr` and `fx issue` snapshot, the
-//! agent's auto-run `git status`, `git diff` and `git log`, and the workspace
-//! capture route into an fx-owned store. A repository's own
-//! config can name programs: fsmonitor, hooks, a pager, diff drivers, filter
-//! drivers and a signature verifier. Every invocation turns those off, while
-//! the user's global and system config stay trusted, so a global Git LFS still
-//! works. When fx cannot establish that, `prepare` refuses and git does not run.
-//!
-//! TLA+ model: `tests/tla/shell_command/GitAdmission.tla`.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -17,14 +7,8 @@ const repo_path = @import("../shared/repo_path.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The oldest git these settings were checked against with planted programs
-/// for every route: 2.25.1, 2.34.1 and 2.54.0. `core.fsmonitor` became a
-/// boolean in git 2.36; older git runs the value as a hook command, and the
-/// fixed PATH resolves `false` to the system `false`, which does nothing.
 const minimum_major: u32 = 2;
 const minimum_minor: u32 = 25;
-/// The capture route needs `init --object-format` and `rev-parse
-/// --show-object-format`, both from git 2.29.
 const store_minimum_minor: u32 = 29;
 
 const max_probe_output: usize = 4096;
@@ -34,30 +18,18 @@ pub const Refusal = enum {
     git_version_unknown,
     git_too_old,
     repo_config_unavailable,
-    /// `-c` splits at the first `=`, so such a driver cannot be blanked.
     unsupported_filter_name,
-    /// git would use a different repository than the one whose config fx read.
     repository_mismatch,
-    /// git could not list the hooks that config defines.
     hook_config_unavailable,
-    /// `-c` splits at the first `=`, so such a hook cannot be turned off.
     unsupported_hook_name,
-    /// The caller's deadline passed before git's own checks finished
-    /// (`prepareWithin`).
     timed_out,
-    /// The caller's cancel flag ended git's own checks (`prepareWithin`, `prepareStore`).
     cancelled,
 };
 
 pub const Ready = struct {
-    /// Static path from `trustedExecutable`.
     executable: []const u8,
-    /// Filter drivers defined by repository-scope config.
     filter_names: []const []const u8,
-    /// Hooks that config defines with `hook.<name>.command` (git 2.54), as git reads config in this repository: its own, global and system config and their includes. Each command turns them off.
     hook_names: []const []const u8 = &.{},
-    /// The git directory fx's discovery found for the directory, without
-    /// running git; null when no repository holds it.
     git_dir: ?[]const u8 = null,
 };
 
@@ -68,21 +40,13 @@ pub const Prepared = union(enum) {
 
 pub const Subcommand = enum { status, diff, log, branch, rev_parse };
 
-/// Decides whether git may run in the absolute directory `cwd`: reads the
-/// repository's config as data, checks the trusted git's version once per
-/// process, and confirms git resolves the same repository fx read. All memory
-/// belongs to `arena`.
 pub fn prepare(arena: Allocator, cwd: []const u8) Allocator.Error!Prepared {
     return prepareWith(arena, cwd, unbounded_checks) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        // `runCaptured` has no deadline.
         error.TimeoutExpired => unreachable,
     };
 }
 
-/// `prepare` whose own git runs, the version check and `rev-parse`, stop at
-/// `limits`' deadline and cancel flag, for a caller with one budget for all
-/// its work. A check the deadline ends refuses with `timed_out`.
 pub fn prepareWithin(arena: Allocator, cwd: []const u8, limits: Limits) Allocator.Error!Prepared {
     return prepareWith(arena, cwd, boundedChecks(&limits)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -92,10 +56,6 @@ pub fn prepareWithin(arena: Allocator, cwd: []const u8, limits: Limits) Allocato
 
 pub const CheckError = Allocator.Error || error{TimeoutExpired};
 
-/// Runs one of `prepare`'s own git checks, `argv` in `cwd`, in safe git's
-/// environment. Returns its standard output when it exited 0, or null when
-/// it could not start, failed, or printed more than `output_limit` bytes.
-/// Memory belongs to `arena`.
 pub const CheckRunner = struct {
     context: ?*const anyopaque = null,
     run: *const fn (
@@ -113,8 +73,6 @@ fn runCheckUnbounded(_: ?*const anyopaque, arena: Allocator, argv: []const []con
     return runCaptured(arena, argv, cwd, output_limit);
 }
 
-/// Checks that stop at `limits`' deadline and its cancel flag, both of which
-/// end them with `error.TimeoutExpired`. `limits` must outlive the runner.
 fn boundedChecks(limits: *const Limits) CheckRunner {
     return .{ .context = limits, .run = runCheckBounded };
 }
@@ -133,9 +91,6 @@ fn runCheckBounded(context: ?*const anyopaque, arena: Allocator, argv: []const [
     };
 }
 
-/// `prepare` with `checks` running its git checks, so a caller can give them
-/// a deadline. A check that returns `error.TimeoutExpired` ends it with no
-/// decision, and git does not run; a timed-out version check is not cached.
 pub fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) CheckError!Prepared {
     const filters = indexer.repoFilters(arena, cwd) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -152,8 +107,6 @@ pub fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) Check
     }
     var ready: Ready = .{ .executable = executable, .filter_names = filters.names, .git_dir = filters.git_dir };
     if (!try sameRepository(arena, ready, cwd, filters.git_dir, checks)) return refuse(.repository_mismatch, cwd);
-    // `core.hooksPath=/dev/null` does not reach hooks config defines, so list
-    // them as git reads config here and turn each one off.
     const listing = try checks.run(checks.context, arena, &.{ executable, "--no-pager", "config", "-z", "--name-only", "--list" }, cwd, max_config_output) orelse return refuse(.hook_config_unavailable, cwd);
     ready.hook_names = switch (try parseHookNames(arena, listing)) {
         .names => |names| names,
@@ -167,17 +120,11 @@ fn refuse(reason: Refusal, cwd: []const u8) Prepared {
     return .{ .refused = reason };
 }
 
-/// The refusal for a check that `limits` ended: `cancelled` once its flag is
-/// set, else `timed_out`.
 fn stoppedBy(limits: Limits) Refusal {
     if (limits.cancel) |flag| if (flag.load(.acquire)) return .cancelled;
     return .timed_out;
 }
 
-/// Appends the trusted executable, the global options and `-c` overrides that
-/// turn off repository programs, then `subcommand` with its own safety flags.
-/// Callers append the remaining arguments. Formatted overrides are allocated
-/// with `arena`; the other strings are static or borrowed from `ready`.
 pub fn appendCommand(
     arena: Allocator,
     argv: *std.ArrayList([]const u8),
@@ -215,25 +162,15 @@ fn appendPrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready: Read
     try appendHooksOff(arena, argv, ready.hook_names);
 }
 
-/// `appendPrelude` for fx's own capture reads, which never fetch: a
-/// repository whose config names a promisor remote cannot make them start a
-/// transport. git before 2.45 ignores `GIT_NO_LAZY_FETCH` (`blockLazyFetch`),
-/// and `protocol.allow=never` makes any fetch fail before it starts one.
 fn appendCapturePrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready: Ready) Allocator.Error!void {
     try appendPrelude(arena, argv, ready);
     try argv.appendSlice(arena, &.{ "-c", "protocol.allow=never" });
 }
 
-/// Turns off lazy fetch in `base`, for fx's own capture reads and store
-/// commands.
 fn blockLazyFetch(base: *std.process.Environ.Map) Allocator.Error!void {
     try base.put("GIT_NO_LAZY_FETCH", "1");
 }
 
-/// The child environment for every safe git call: a fixed PATH and locale, no
-/// prompts, pagers or optional locks, and only the variables that locate the
-/// user's own git config. Nothing else from fx's environment, such as
-/// `GIT_DIR` or `GIT_CONFIG_PARAMETERS`, reaches git.
 pub fn environment(alloc: Allocator) Allocator.Error!std.process.Environ.Map {
     var map = std.process.Environ.Map.init(alloc);
     errdefer map.deinit();
@@ -250,8 +187,6 @@ pub fn environment(alloc: Allocator) Allocator.Error!std.process.Environ.Map {
     return map;
 }
 
-/// The first git found at a fixed system location. git from PATH is never
-/// used, because PATH can include directories a repository controls.
 fn trustedExecutable() ?[]const u8 {
     const candidates = switch (builtin.target.os.tag) {
         .windows => &[_][]const u8{
@@ -279,14 +214,10 @@ const VersionCheck = enum { supported, too_old, unknown };
 var version_lock: std.Io.Mutex = .init;
 var cached_version: ?struct { executable: []const u8, output: [64]u8, len: usize } = null;
 
-/// Runs `git --version` once per executable and process. A failed probe is not
-/// cached, so a transient spawn failure does not disable git for the session.
 fn versionCheck(arena: Allocator, executable: []const u8, checks: CheckRunner) CheckError!VersionCheck {
     return versionCheckAtLeast(arena, executable, minimum_minor, checks);
 }
 
-/// `versionCheck` against `min_minor`. The cache keeps git's own output, so
-/// routes with different minimums share one probe.
 fn versionCheckAtLeast(arena: Allocator, executable: []const u8, min_minor: u32, checks: CheckRunner) CheckError!VersionCheck {
     const io = io_mod.getIo();
     version_lock.lockUncancelable(io);
@@ -318,10 +249,6 @@ fn leadingNumber(text: []const u8) ?u32 {
     return std.fmt.parseUnsigned(u32, text[0..end], 10) catch null;
 }
 
-/// Confirms git resolves the repository whose config fx read. git accepts a
-/// git directory used as the workspace, and fx's discovery does not, so
-/// without this check git could run with config fx never read. `rev-parse`
-/// reads config but runs none of the programs above.
 fn sameRepository(arena: Allocator, ready: Ready, cwd: []const u8, expected: ?[]const u8, checks: CheckRunner) CheckError!bool {
     var argv: std.ArrayList([]const u8) = .empty;
     try appendCommand(arena, &argv, ready, .rev_parse);
@@ -340,8 +267,6 @@ fn sameRepository(arena: Allocator, ready: Ready, cwd: []const u8, expected: ?[]
     return std.mem.eql(u8, expected_real, reported_real);
 }
 
-/// Standard output of a successful run, or null when git could not start or
-/// failed. Memory belongs to `arena`.
 fn runCaptured(arena: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) Allocator.Error!?[]const u8 {
     var env = try environment(arena);
     const result = std.process.run(arena, io_mod.getIo(), .{
@@ -360,28 +285,13 @@ fn runCaptured(arena: Allocator, argv: []const []const u8, cwd: []const u8, outp
     };
 }
 
-// Workspace capture route. Captures write objects only into an fx-owned bare
-// store whose config fx created; the user's repository config is never read
-// there. `GIT_DIR`, the capture index and the work tree are set explicitly, so
-// git does not discover the user's `.git`. Every command is typed: there is no
-// pass-through of arbitrary arguments. Global and system config stay trusted,
-// so a worktree `.gitattributes` can still select a filter they define.
-
-/// Bounds for one capture git command. `deadline`, when set, replaces
-/// `timeout_ms`, so a whole capture can share one budget.
 pub const Limits = struct {
     timeout_ms: i64 = 2000,
     deadline: ?std.Io.Clock.Timestamp = null,
     max_stdout: usize = 64 * 1024 * 1024,
-    /// A flag that ends the run as `cancelled` once set: git does not start,
-    /// or a running git's process group is ended within `cancel_poll_ms`.
-    /// It works apart from `std.Io` cancellation, whose request is spent by
-    /// the first cancelation point that sees it, so a helper that swallowed
-    /// it cannot leave git running to its deadline.
     cancel: ?*const std.atomic.Value(bool) = null,
 };
 
-/// How often a running git with a `Limits.cancel` flag looks at it.
 const cancel_poll_ms: i64 = 20;
 
 fn cancelRequested(cancel: ?*const std.atomic.Value(bool)) bool {
@@ -389,9 +299,6 @@ fn cancelRequested(cancel: ?*const std.atomic.Value(bool)) bool {
     return flag.load(.acquire);
 }
 
-/// Re-arms a `std.Io` cancel request that `err` consumed, so the next
-/// cancelation point still sees it. Call once for each `error.Canceled` a
-/// helper swallows instead of returning.
 fn keepCancel(io: std.Io, err: anyerror) void {
     if (err == error.Canceled) io.recancel();
 }
@@ -407,30 +314,18 @@ pub const Failure = enum {
     output_too_large,
     exited_nonzero,
     terminated,
-    /// git exited 0 but dropped a path it would not record.
     path_rejected,
-    /// Config defines a hook for the store that fx cannot turn off, or the store's hooks could not be listed.
     hooks_refused,
 };
 
 pub const Outcome = union(enum) {
-    /// Standard output, owned by the arena.
     ok: []const u8,
     failed: Failure,
 };
 
-/// The trusted git, checked without reading any repository. Distinct from
-/// `Ready` so a store handle cannot reach a route that must blank the
-/// repository's own filters.
 pub const StoreReady = struct {
-    /// Static path from `trustedExecutable`.
     executable: []const u8,
-    /// Names of hooks that global or system config defines with
-    /// `hook.<name>.command`; each store command turns them off.
     hook_names: []const []const u8 = &.{},
-    /// The store whose own hooks `hook_names` already holds (`scopeStore`).
-    /// A command for exactly this store skips listing them again; a command
-    /// for any other store lists its own.
     scope: ?StoreScope = null,
 
     fn scopedTo(self: StoreReady, store: Store) bool {
@@ -441,19 +336,14 @@ pub const StoreReady = struct {
     }
 };
 
-/// The paths that set a store command's config context.
 const StoreScope = struct {
     git_dir: []const u8,
     index_file: []const u8,
     work_tree: []const u8,
 };
 
-/// Most bytes a `git config --name-only --list` reply may have.
 const max_config_output: usize = 1 << 20;
 
-/// Hook names that config defines with `hook.<name>.command`, read from
-/// `git config -z --name-only --list` output, each once; `unsupported` when
-/// a name holds `=`, which `-c` cannot turn off.
 const HookNames = union(enum) { names: []const []const u8, unsupported };
 
 fn parseHookNames(arena: Allocator, listing: []const u8) Allocator.Error!HookNames {
@@ -461,8 +351,6 @@ fn parseHookNames(arena: Allocator, listing: []const u8) Allocator.Error!HookNam
     var keys = std.mem.splitScalar(u8, listing, 0);
     while (keys.next()) |key| {
         if (!std.mem.startsWith(u8, key, "hook.") or !std.mem.endsWith(u8, key, ".command")) continue;
-        // `hook.command` (a `[hook]` section) and `hook..command` (`[hook ""]`)
-        // both define a hook whose name is empty, which git still runs.
         const name = if (key.len < "hook.".len + ".command".len) "" else key["hook.".len .. key.len - ".command".len];
         if (std.mem.findScalar(u8, name, '=') != null) return .unsupported;
         for (names.items) |seen| {
@@ -472,7 +360,6 @@ fn parseHookNames(arena: Allocator, listing: []const u8) Allocator.Error!HookNam
     return .{ .names = names.items };
 }
 
-/// Appends `-c hook.<name>.enabled=false` for each of `names`.
 fn appendHooksOff(arena: Allocator, argv: *std.ArrayList([]const u8), names: []const []const u8) Allocator.Error!void {
     for (names) |name| {
         try argv.append(arena, "-c");
@@ -482,10 +369,6 @@ fn appendHooksOff(arena: Allocator, argv: *std.ArrayList([]const u8), names: []c
 
 const StoreHooks = union(enum) { names: []const []const u8, failed: Failure };
 
-/// The hooks config defines for `store`, listed in the store's own context
-/// (`base` already names its GIT_DIR, index and worktree), so a global
-/// `includeIf "gitdir:"` that applies to the store applies here too; joined
-/// with `ready.hook_names`.
 fn storeHookNames(arena: Allocator, ready: StoreReady, store: Store, base: *std.process.Environ.Map, limits: Limits) Allocator.Error!StoreHooks {
     const argv = [_][]const u8{ ready.executable, "--no-pager", "-c", "core.fsmonitor=false", "config", "-z", "--name-only", "--list" };
     const listing = switch (try runBounded(arena, &argv, store.work_tree, base, null, null, limits)) {
@@ -516,9 +399,6 @@ pub const PreparedStore = union(enum) {
 
 pub const ObjectFormat = enum { sha1, sha256 };
 
-/// Content conversion settings copied from the user's repository, so the
-/// store records the same tree the user's git would. Null leaves global
-/// config in charge.
 pub const Conversions = struct {
     file_mode: ?bool = null,
     symlinks: ?bool = null,
@@ -526,7 +406,6 @@ pub const Conversions = struct {
     eol: ?enum { lf, crlf, native } = null,
 };
 
-/// Absolute paths for one capture. `scratch_dir` must exist and be private.
 pub const Store = struct {
     git_dir: []const u8,
     index_file: []const u8,
@@ -535,7 +414,6 @@ pub const Store = struct {
     conversions: Conversions = .{},
 };
 
-/// The kind of an index entry, as git writes it in octal.
 pub const EntryMode = enum {
     file,
     executable,
@@ -565,7 +443,6 @@ pub const IndexEntry = struct {
     path: []const u8,
 };
 
-/// One entry of `ls-files -z --stage -v`, as the capture reads it.
 pub const StagedEntry = struct {
     path: []const u8,
     mode: EntryMode,
@@ -574,9 +451,6 @@ pub const StagedEntry = struct {
     skip_worktree: bool,
 };
 
-/// Parses `ls-files -z --stage -v`: `<tag> <mode> <oid> <stage>\t<path>`.
-/// Unmerged paths appear once per stage and collapse to one entry. Entries
-/// borrow `listing`; the list belongs to `arena`.
 pub fn parseStageListing(arena: Allocator, listing: []const u8) error{ OutOfMemory, Malformed }![]const StagedEntry {
     var entries: std.ArrayList(StagedEntry) = .empty;
     var records = std.mem.splitScalar(u8, listing, 0);
@@ -604,73 +478,26 @@ pub fn parseStageListing(arena: Allocator, listing: []const u8) error{ OutOfMemo
 }
 
 pub const StoreCommand = union(enum) {
-    /// Loads a tree into the capture index; null empties it.
     read_tree: ?[]const u8,
-    /// Adds, refreshes or removes these worktree paths in the capture index.
-    /// A path still on disk is kept: `--remove` only drops missing files.
     add_remove: []const []const u8,
-    /// Drops these paths from the capture index even when they exist on disk,
-    /// such as an untracked file that became ignored.
     force_remove: []const []const u8,
-    /// Clears one flag in the capture index only. git applies just the first
-    /// of `--no-assume-unchanged` and `--no-skip-worktree` to each path, so
-    /// each flag is its own command.
     clear_flag: struct { flag: enum { assume_unchanged, skip_worktree }, paths: []const []const u8 },
-    /// Sets entries to the given mode and object without reading the worktree.
     index_info: []const IndexEntry,
     write_tree,
     commit_tree: struct { tree: []const u8, parent: ?[]const u8, message: []const u8, unix_seconds: i64 },
-    /// Compare-and-swap; a null `old` requires that the ref does not exist.
     update_ref: struct { ref: []const u8, new: []const u8, old: ?[]const u8 },
-    /// `ls-files -z --stage -v` of the capture index: the same format as
-    /// `Listing.tracked`, so inherited flags show.
     list_index,
-    /// The object a capture ref names, or empty output when it does not exist.
     resolve_ref: []const u8,
-    /// Every object `tree` reaches that no tree of the `except` commits
-    /// reaches, one ID per line, `tree` included.
     list_objects: struct { tree: []const u8, except: []const []const u8 },
-    /// Writes these objects into one new pack in the store, read from the
-    /// store or its alternates, so the store holds each one itself. At least
-    /// one object: git writes an empty pack for none.
     pack_objects: []const []const u8,
-    /// Every capture ref, one `<ref> <object> <unix seconds>` line each; the
-    /// time is the newest capture's.
     list_refs,
-    /// Deletes a capture ref only while it still names `old`, so a capture
-    /// that just moved it keeps it.
     delete_ref: struct { ref: []const u8, old: []const u8 },
-    /// Packs every object the refs reach into one pack, the ones the store
-    /// reads through its alternates included, drops every other pack, and
-    /// prunes every unreachable loose object at once: `repack -a -d` and then
-    /// `prune --expire=now`. Not `git gc`, whose repack always passes `-l`
-    /// and so drops the copies of objects the alternates also hold, which
-    /// captures keep so they never depend on the user's objects. Capture
-    /// commits link only to earlier captures, so no user history comes in.
-    /// Only for a caller that holds every capture lock of the store, so no
-    /// capture has written objects it has not yet named. Prefer `gc_locked`:
-    /// a prune that outlives its caller, such as one a killed fx left, can
-    /// still be running when the next capture writes objects.
     gc,
-    /// `gc`, but the prune keeps every loose object modified at or after
-    /// `locked_unix`, the second the caller took every capture lock of the
-    /// store: `prune --expire=@<locked_unix - 1>`. Objects a capture writes
-    /// after that, even while a prune its killed caller left is still
-    /// running, are never deleted. Unreachable objects from before go at once.
     gc_locked: struct { locked_unix: i64 },
-    /// Packs every object of the store into one new pack, reachable or not,
-    /// with the ones refs reach through the alternates, then drops the old
-    /// packs and the loose objects: `repack -a -d -k` without `-l`. Deletes
-    /// no object the new pack lacks and prunes nothing. Captures keep the
-    /// objects they wrote loose, and with `-l` or `--unpacked` git leaves an
-    /// object some alternate pack also holds out of the store's pack, so
-    /// whether its loose file survived would depend on git's version.
     repack,
 };
 
 pub const Listing = enum {
-    /// `ls-files -z --stage -v`: lowercase tags mark assume-unchanged, `S`
-    /// marks skip-worktree.
     tracked,
     untracked,
 };
@@ -680,16 +507,10 @@ pub const StoreError = Allocator.Error || error{InvalidArgument};
 const capture_ref_prefix = "refs/fx/sessions/";
 const capture_identity_name = "fx capture";
 const capture_identity_email = "capture@fx.invalid";
-/// Whether git runs in its own process group fx can signal. WASI and
-/// freestanding builds, such as the libfx WebAssembly core, have no processes.
 const has_process_groups = switch (builtin.target.os.tag) {
     .windows, .wasi, .freestanding => false,
     else => true,
 };
-/// The capture route's PATH: the system directories plus the fixed places
-/// `trustedExecutable` already trusts for git itself. A filter that global or
-/// system config names by bare command, such as Homebrew's `git-lfs`, then
-/// resolves; the store's own config names none.
 const capture_path = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin:/opt/local/bin:/run/current-system/sw/bin";
 
 var input_counter: std.atomic.Value(u32) = .init(0);
@@ -711,9 +532,6 @@ fn prepareStoreWith(arena: Allocator, limits: Limits, base: *std.process.Environ
         .too_old => return .{ .refused = refuse(.git_too_old, "store").refused },
         .unknown => return .{ .refused = refuse(.git_version_unknown, "store").refused },
     }
-    // git 2.54 lets config define hooks of its own, which
-    // `core.hooksPath=/dev/null` does not turn off, so list them here and turn
-    // each one off in every store command.
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "config", "-z", "--name-only", "--list" });
     const hook_names: []const []const u8 = switch (try runBounded(arena, argv.items, "/", base, null, null, limits)) {
@@ -730,8 +548,6 @@ fn prepareStoreWith(arena: Allocator, limits: Limits, base: *std.process.Environ
     return .{ .ready = .{ .executable = executable, .hook_names = hook_names } };
 }
 
-/// Creates the bare store without templates, so it has no hooks, in the
-/// object format of the repository whose objects it borrows.
 pub fn initStore(arena: Allocator, ready: StoreReady, git_dir: []const u8, format: ObjectFormat, limits: Limits) StoreError!Outcome {
     var base = try environment(arena);
     return initStoreWith(arena, ready, git_dir, format, limits, &base);
@@ -756,8 +572,6 @@ fn initStoreWith(
     return runBounded(arena, argv.items, "/", base, null, null, limits);
 }
 
-/// Runs one typed command against the capture store. Memory belongs to
-/// `arena`.
 pub fn runStore(arena: Allocator, ready: StoreReady, store: Store, command: StoreCommand, limits: Limits) StoreError!Outcome {
     var base = try environment(arena);
     return runStoreWith(arena, ready, store, command, limits, &base, capture_path);
@@ -765,12 +579,6 @@ pub fn runStore(arena: Allocator, ready: StoreReady, store: Store, command: Stor
 
 pub const ScopedStore = union(enum) { ready: StoreReady, failed: Failure };
 
-/// `ready` with the hooks config defines for `store` listed once, in the
-/// store's own context, so a run of commands against that one store, such
-/// as one capture's, need not list them before each command. The listing is
-/// a snapshot: config written after it is not seen until the next one, so a
-/// scoped handle is meant for one short run and is not kept between them.
-/// Memory belongs to `arena`.
 pub fn scopeStore(arena: Allocator, ready: StoreReady, store: Store, limits: Limits) StoreError!ScopedStore {
     var base = try environment(arena);
     return scopeStoreWith(arena, ready, store, limits, &base, capture_path);
@@ -787,8 +595,6 @@ fn scopeStoreWith(arena: Allocator, ready: StoreReady, store: Store, limits: Lim
     return .{ .ready = scoped };
 }
 
-/// Points `base` at `store` the way every store command runs: its git dir,
-/// capture index and worktree, the capture identity, and the fixed PATH.
 fn putStoreEnvironment(base: *std.process.Environ.Map, store: Store, route_path: []const u8) StoreError!void {
     try blockLazyFetch(base);
     for ([_][]const u8{ store.git_dir, store.index_file, store.work_tree, store.scratch_dir }) |dir| {
@@ -868,7 +674,6 @@ fn runStoreWith(
                 try validateOid(parent);
                 try argv.appendSlice(arena, &.{ "-p", parent });
             }
-            // The `@` form: git rejects a bare small number as an ambiguous date.
             const date = try arena.print("@{d} +0000", .{commit.unix_seconds});
             try base.put("GIT_AUTHOR_DATE", date);
             try base.put("GIT_COMMITTER_DATE", date);
@@ -886,16 +691,11 @@ fn runStoreWith(
         .list_index => try argv.appendSlice(arena, &.{ "ls-files", "-z", "--stage", "-v" }),
         .resolve_ref => |ref| {
             try validateRef(ref);
-            // `for-each-ref` prints nothing for a missing ref and still exits 0.
             try argv.appendSlice(arena, &.{ "for-each-ref", "--format=%(objectname)", ref });
         },
         .list_objects => |list| {
             try validateOid(list.tree);
             try argv.appendSlice(arena, &.{ "rev-list", "--objects", "--no-object-names", "--stdin" });
-            // A negative commit is never walked when the positive tip is a
-            // tree, so its tree is named instead. Each one is a `^` line:
-            // `--stdin` takes `--not` only since git 2.42, and the store
-            // route supports git back to 2.29.
             try input.print(arena, "{s}\n", .{list.tree});
             for (list.except) |commit| {
                 try validateOid(commit);
@@ -905,9 +705,6 @@ fn runStoreWith(
         },
         .pack_objects => |objects| {
             if (objects.len == 0) return error.InvalidArgument;
-            // No `--local`, so objects the alternates hold are copied too.
-            // `--window=0` skips the delta search: deltas whose base is in
-            // the pack are still reused, the rest are written whole.
             try argv.appendSlice(arena, &.{ "pack-objects", "-q", "--window=0", try std.Io.Dir.path.join(arena, &.{ store.git_dir, "objects", "pack", "pack" }) });
             for (objects) |oid| {
                 try validateOid(oid);
@@ -921,15 +718,9 @@ fn runStoreWith(
             try validateOid(delete.old);
             try argv.appendSlice(arena, &.{ "update-ref", "--no-deref", "-d", delete.ref, delete.old });
         },
-        // No `-l`; `-n` skips the server info a bare store never serves, and
-        // no bitmap is written. The prune follows below.
         .gc, .gc_locked => try argv.appendSlice(arena, &.{ "repack", "-a", "-d", "-q", "-n", "--no-write-bitmap-index" }),
-        // `-k` packs unreachable objects too, loose ones included.
         .repack => try argv.appendSlice(arena, &.{ "repack", "-a", "-d", "-k", "-q", "-n", "--no-write-bitmap-index" }),
     }
-    // Config can define hooks for this store alone, such as through a global
-    // `includeIf "gitdir:"`, so they are listed in the store's own context,
-    // unless `scopeStore` already listed them there for this store.
     var store_ready = ready;
     if (!ready.scopedTo(store)) store_ready.hook_names = switch (try storeHookNames(arena, ready, store, base, limits)) {
         .names => |names| names,
@@ -939,9 +730,6 @@ fn runStoreWith(
     try appendStorePrelude(arena, &full_argv, store_ready, store.conversions);
     try full_argv.appendSlice(arena, argv.items);
     const outcome = try runBoundedWithStderr(arena, full_argv.items, store.work_tree, base, if (has_input) input.items else null, store.scratch_dir, limits);
-    // `update-index` reports a path it refuses (an HFS or NTFS spelling of
-    // `.git`, for example) and still exits 0. A capture missing an admitted
-    // path must not look complete.
     if (reads_paths and outcome.result == .ok and std.mem.find(u8, outcome.stderr, "Ignoring path") != null) {
         debug_trace.logf("core", "capture git rejected a path command={s} stderr={s}", .{
             @tagName(command),
@@ -949,12 +737,8 @@ fn runStoreWith(
         });
         return .{ .failed = .path_rejected };
     }
-    // `repack -a -d` keeps unreachable loose objects; the prune deletes them,
-    // and the temporary files of a pack a killed git left, up to its expiry.
     const prune_expire: ?[]const u8 = switch (command) {
         .gc => "--expire=now",
-        // git prunes an object whose modification second is at or before
-        // the expiry, so the second before the locks keeps every later one.
         .gc_locked => |gc| try arena.print("--expire=@{d}", .{gc.locked_unix - 1}),
         else => null,
     };
@@ -967,11 +751,6 @@ fn runStoreWith(
     return outcome.result;
 }
 
-/// Lists the whole user's repository containing `cwd` with the same prelude
-/// as the agent's read-only git, as the fallback when the native indexer
-/// refuses a format. Paths are relative to the worktree root. `ready` must
-/// come from `prepare` for this `cwd`. git neither enters nor lists
-/// `skip_folder`, a worktree-relative folder, when one is given.
 pub fn listRepository(arena: Allocator, ready: Ready, cwd: []const u8, listing: Listing, skip_folder: ?[]const u8, limits: Limits) Allocator.Error!Outcome {
     var base = try environment(arena);
     return listRepositoryWith(arena, ready, cwd, listing, skip_folder, limits, &base);
@@ -997,41 +776,26 @@ fn listRepositoryWith(
     return runBounded(arena, argv.items, cwd, base, null, null, limits);
 }
 
-/// What a capture needs to know about the user's repository, read through
-/// the agent's read-only prelude: git reads config as data and runs nothing.
 pub const RepositoryFacts = struct {
-    /// Absolute paths as git resolves them from the directory it ran in.
     work_tree: []const u8,
     git_dir: []const u8,
     common_dir: []const u8,
-    /// HEAD's commit, or null in an unborn repository.
     head: ?[]const u8,
     object_format: ObjectFormat,
     sparse_index: bool,
     split_index: bool,
-    /// The repository's own conversion settings, so the store records the
-    /// same tree; null where the repository leaves the setting unset.
     conversions: Conversions,
-    /// Path comparisons git makes without case, or on precomposed Unicode.
     ignore_case: bool = false,
     precompose_unicode: bool = false,
 };
 
-/// Why `repositoryFacts` could not read the repository.
 pub const FactsFailure = enum {
-    /// git could not start.
     spawn_failed,
-    /// A git run passed its deadline.
     timeout,
-    /// The caller's task was cancelled during a git run.
     cancelled,
-    /// `rev-parse` could not report the repository's paths and format.
     paths_unreadable,
-    /// git answered, but not in the shape fx asked for.
     unexpected_output,
-    /// HEAD names a broken ref or something other than a commit.
     head_unreadable,
-    /// `config --list` failed.
     config_unreadable,
 };
 
@@ -1040,22 +804,13 @@ pub const FactsResult = union(enum) {
     failed: FactsFailure,
 };
 
-/// Reads `RepositoryFacts` for the repository at `cwd`, or why git could not.
-/// `ready` must come from `prepare` for this `cwd`.
 pub fn repositoryFacts(arena: Allocator, ready: Ready, cwd: []const u8, limits: Limits) Allocator.Error!FactsResult {
     var base = try environment(arena);
     return repositoryFactsWith(arena, ready, cwd, limits, &base);
 }
 
-/// The most path bytes one `pathsInTree` run puts on git's command line, well
-/// under every system's argument limit (macOS allows 1 MiB for arguments and
-/// environment together).
 const max_tree_query_bytes: usize = 64 * 1024;
 
-/// Which of `paths` the tree of commit `head` holds, read with `ls-tree`
-/// through the read-only route, in batches that keep each command line under
-/// `max_tree_query_bytes`; null when git could not answer. Paths match
-/// literally, never as patterns. Memory belongs to `arena`.
 pub fn pathsInTree(arena: Allocator, ready: Ready, cwd: []const u8, head: []const u8, paths: []const []const u8, limits: Limits) Allocator.Error!?[]const []const u8 {
     if (paths.len == 0) return &.{};
     var base = try environment(arena);
@@ -1085,8 +840,6 @@ pub fn pathsInTree(arena: Allocator, ready: Ready, cwd: []const u8, head: []cons
     return found.items;
 }
 
-/// The failure kinds every git run shares; `otherwise` names the step that
-/// failed for the rest.
 fn factsFailure(failure: Failure, otherwise: FactsFailure) FactsResult {
     return .{ .failed = switch (failure) {
         .spawn_failed => .spawn_failed,
@@ -1099,8 +852,6 @@ fn factsFailure(failure: Failure, otherwise: FactsFailure) FactsResult {
 fn repositoryFactsWith(arena: Allocator, ready: Ready, cwd: []const u8, limits: Limits, base: *std.process.Environ.Map) Allocator.Error!FactsResult {
     try blockLazyFetch(base);
     const unexpected: FactsResult = .{ .failed = .unexpected_output };
-    // One line per option, in order. `--git-common-dir` may be relative to
-    // `cwd`; the other two are absolute.
     var paths_argv: std.ArrayList([]const u8) = .empty;
     try appendCapturePrelude(arena, &paths_argv, ready);
     try paths_argv.append(arena, "rev-parse");
@@ -1123,9 +874,6 @@ fn repositoryFactsWith(arena: Allocator, ready: Ready, cwd: []const u8, limits: 
     else
         return unexpected;
 
-    // `--verify -q` exits 1 with no output in an unborn repository, but also
-    // when HEAD names a broken ref or an object that is not a commit, so a
-    // failure counts as unborn only after `headIsUnborn` confirms it.
     var head_argv: std.ArrayList([]const u8) = .empty;
     try appendCapturePrelude(arena, &head_argv, ready);
     try head_argv.append(arena, "rev-parse");
@@ -1159,12 +907,10 @@ fn repositoryFactsWith(arena: Allocator, ready: Ready, cwd: []const u8, limits: 
         .split_index = false,
         .conversions = .{},
     };
-    // Later values win, as in git. `--list` reports keys in lowercase.
     var entries = std.mem.splitScalar(u8, config, 0);
     while (entries.next()) |entry| {
         const newline = std.mem.findScalar(u8, entry, '\n');
         const key = if (newline) |at| entry[0..at] else entry;
-        // A key with no `=` has no value line; git reads it as true.
         const value: ?[]const u8 = if (newline) |at| entry[at + 1 ..] else null;
         if (std.mem.eql(u8, key, "index.sparse")) {
             facts.sparse_index = indexer.parseConfigBool(value) orelse facts.sparse_index;
@@ -1192,16 +938,6 @@ fn repositoryFactsWith(arena: Allocator, ready: Ready, cwd: []const u8, limits: 
     return .{ .ok = facts };
 }
 
-/// Whether HEAD is a symbolic ref to a branch that does not exist yet, the
-/// only state a capture records as unborn. A detached HEAD, a HEAD that names
-/// something other than a branch, and a branch that exists but does not
-/// resolve to a commit are all unreadable. `symbolic-ref` itself fails when
-/// the branch file is corrupt, so the `rev-parse` below fails only for a
-/// missing branch.
-///
-/// Only a git run that exits nonzero answers the question. Any other run
-/// failure, such as a timeout or cancellation, is `failed`, so the caller
-/// reports why git could not answer rather than an unreadable HEAD.
 fn headIsUnborn(arena: Allocator, ready: Ready, cwd: []const u8, limits: Limits, base: *std.process.Environ.Map) Allocator.Error!HeadCheck {
     var symbolic_argv: std.ArrayList([]const u8) = .empty;
     try appendCapturePrelude(arena, &symbolic_argv, ready);
@@ -1210,7 +946,6 @@ fn headIsUnborn(arena: Allocator, ready: Ready, cwd: []const u8, limits: Limits,
         .ok => |stdout| std.mem.trimEnd(u8, stdout, "\n"),
         .failed => |failure| return if (failure == .exited_nonzero) .born_or_broken else .{ .failed = failure },
     };
-    // The ref starts with `refs/`, so git cannot read it as an option.
     if (!std.mem.startsWith(u8, ref, "refs/heads/") or ref.len == "refs/heads/".len) return .born_or_broken;
     if (std.mem.findAny(u8, ref, "\n\r\x00") != null) return .born_or_broken;
     var verify_argv: std.ArrayList([]const u8) = .empty;
@@ -1239,9 +974,6 @@ fn appendStorePrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready:
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
-        // Store commands never fetch: git before 2.45 ignores GIT_NO_LAZY_FETCH,
-        // and protocol.allow=never makes any fetch fail before it starts a
-        // transport.
         "-c",
         "protocol.allow=never",
         "-c",
@@ -1276,7 +1008,6 @@ fn appendStorePrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready:
     } });
 }
 
-/// Whether `text` is an object ID of `format`: lowercase hex of its length.
 pub fn isOid(text: []const u8, format: ObjectFormat) bool {
     const len: usize = switch (format) {
         .sha1 => 40,
@@ -1294,9 +1025,6 @@ fn validateOid(oid: []const u8) error{InvalidArgument}!void {
     if (!isOid(oid, .sha1) and !isOid(oid, .sha256)) return error.InvalidArgument;
 }
 
-/// `refs/fx/sessions/<session>/<worktree>`, each segment
-/// `[A-Za-z0-9_-]{1,128}`. Exactly two segments: a one-segment ref would block
-/// every worktree ref of that session, which git stores below it.
 fn validateRef(ref: []const u8) error{InvalidArgument}!void {
     if (!std.mem.startsWith(u8, ref, capture_ref_prefix)) return error.InvalidArgument;
     var segments = std.mem.splitScalar(u8, ref[capture_ref_prefix.len..], '/');
@@ -1330,13 +1058,9 @@ fn runBounded(
 
 const BoundedRun = struct {
     result: Outcome,
-    /// Buffered standard error, owned by the arena; empty on early failure.
     stderr: []const u8 = "",
 };
 
-/// Runs `argv` in its own process group with a deadline, bounded output and
-/// optional input. On every early return the whole group gets SIGTERM, so a
-/// slow filter git started dies with it and git removes its index lock.
 fn runBoundedWithStderr(
     arena: Allocator,
     argv: []const []const u8,
@@ -1347,8 +1071,6 @@ fn runBoundedWithStderr(
     limits: Limits,
 ) Allocator.Error!BoundedRun {
     const io = io_mod.getIo();
-    // A capture that already spent its shared budget, or was cancelled,
-    // starts nothing.
     if (limits.deadline) |at| {
         if (at.compare(.lte, .now(io, at.clock))) return .{ .result = .{ .failed = .timeout } };
     }
@@ -1366,8 +1088,6 @@ fn runBoundedWithStderr(
         writeInput(io, path, bytes) catch |err| return inputFailed(io, err);
         input_path = path;
         input_file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| return inputFailed(io, err);
-        // Once open, the name is no longer needed; drop it so a crash leaves
-        // no file naming the captured paths.
         if (comptime has_process_groups) {
             std.Io.Dir.deleteFileAbsolute(io, path) catch |err| keepCancel(io, err);
             input_path = null;
@@ -1399,7 +1119,6 @@ fn runBoundedWithStderr(
     defer reader.deinit();
     const deadline: std.Io.Clock.Timestamp = limits.deadline orelse
         .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(limits.timeout_ms) });
-    // With a cancel flag, each wait ends by `cancel_poll_ms` to look at it.
     while (true) {
         if (cancelRequested(limits.cancel)) return .{ .result = .{ .failed = .cancelled } };
         const wait_until: std.Io.Clock.Timestamp = if (limits.cancel == null) deadline else blk: {
@@ -1451,7 +1170,6 @@ fn runBoundedWithStderr(
     return .{ .result = .{ .failed = if (term == .exited) .exited_nonzero else .terminated }, .stderr = stderr };
 }
 
-/// `input_failed`, or `cancelled` when a cancel request ended the write.
 fn inputFailed(io: std.Io, err: anyerror) BoundedRun {
     if (err != error.Canceled) return .{ .result = .{ .failed = .input_failed } };
     io.recancel();
@@ -1465,14 +1183,7 @@ fn writeInput(io: std.Io, path: []const u8, bytes: []const u8) !void {
     try file.writeStreamingAll(io, bytes);
 }
 
-/// Sends SIGTERM to the child's process group, which includes any filter git
-/// started, then SIGCONT: the group runs in the background of fx's terminal,
-/// so a member stopped by reading it would otherwise never act on SIGTERM and
-/// `child.kill` would wait for it forever.
 fn terminateGroup(child: *std.process.Child) void {
-    // A block, not an early return: the signal names do not exist on hosts
-    // without process groups, such as WASI, and Zig checks code after a
-    // comptime return.
     if (comptime has_process_groups) {
         const pid = child.id orelse return;
         for ([_]std.posix.SIG{ .TERM, .CONT }) |signal| {
@@ -1498,7 +1209,6 @@ test "git version check requires 2.25 and reads vendor suffixes" {
         .{ .output = "git version x.y\n", .expected = .unknown },
     };
     for (cases) |case| try std.testing.expectEqual(case.expected, classifyVersionAtLeast(case.output, minimum_minor));
-    // The capture route needs 2.29.
     try std.testing.expectEqual(VersionCheck.too_old, classifyVersionAtLeast("git version 2.28.0\n", store_minimum_minor));
     try std.testing.expectEqual(VersionCheck.supported, classifyVersionAtLeast("git version 2.29.0\n", store_minimum_minor));
 }
@@ -1568,16 +1278,9 @@ test "a git check that times out ends safe git's preparation with no decision" {
     TimedOut.calls = 0;
     try std.testing.expectError(error.TimeoutExpired, prepareWith(arena, cwd, .{ .run = TimedOut.run }));
     try std.testing.expectEqual(@as(usize, 1), TimedOut.calls);
-    // The version check that timed out is not remembered as unknown.
     try std.testing.expect(cached_version == null);
 }
 
-/// A real repository with a sentinel program that appends to a log whenever
-/// git runs it. Setup and control runs use plain git; helper runs use the
-/// helper's environment. Both are isolated from the developer's git config.
-/// There is no pager route here: git never pages when its output is not a
-/// terminal, and fx always pipes it, so `--no-pager` and `GIT_PAGER=cat` are
-/// covered by the argv and environment tests above.
 const SentinelRepo = struct {
     arena: Allocator,
     git: []const u8,
@@ -1589,7 +1292,6 @@ const SentinelRepo = struct {
 
     const Mode = union(enum) {
         plain,
-        /// The helper's environment, optionally reading this system config.
         safe: ?[]const u8,
     };
 
@@ -1719,10 +1421,6 @@ const SentinelRepo = struct {
         return argv.items;
     }
 
-    /// Runs `subcommand` through the helper, then `control` through plain
-    /// git. The helper must never run the sentinel; the control must, or the
-    /// fixture does not exercise the route. The helper runs first because it
-    /// never refreshes the index, which would hide the change from the control.
     fn expectBlocked(self: SentinelRepo, cwd: []const u8, subcommand: Subcommand, args: []const []const u8, control: []const []const u8) !void {
         _ = try self.run(cwd, try self.helperArgv(cwd, subcommand, args), .{ .safe = null });
         try std.testing.expectEqual(@as(usize, 0), try self.runs());
@@ -1788,14 +1486,10 @@ test "safe git blocks repository clean, process and smudge filters" {
     try repo.plain(repo.repo, &.{ "config", "--unset", "filter.evil.clean" });
 
     try repo.plain(repo.repo, &.{ "config", "filter.evil.process", repo.sentinel });
-    // Same size as the committed "one\n": with a different size, git status
-    // can report the change from the index stat alone and skip the filter.
     try repo.write("repo/a.txt", "ten\n");
     try repo.expectBlocked(repo.repo, .status, &.{"--short"}, &.{ "status", "--short" });
     try repo.plain(repo.repo, &.{ "config", "--unset", "filter.evil.process" });
 
-    // No read-only command checks files out, so smudge is shown through the
-    // shared prelude on `checkout`, where git would run it.
     try repo.plain(repo.repo, &.{ "config", "filter.evil.smudge", repo.sentinel });
     const file = try repo.path("repo/a.txt");
     var argv: std.ArrayList([]const u8) = .empty;
@@ -1881,8 +1575,6 @@ test "safe git follows git's repository choice and refuses what it cannot blank"
     defer tmp.cleanup();
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
 
-    // git skips an inner `.git` without `refs` and uses the outer repository.
-    // fx makes the same choice, so the outer repository's filter is blanked.
     try repo.write("repo/.git/info/attributes", "a.txt filter=evil\n");
     try repo.plain(repo.repo, &.{ "config", "filter.evil.clean", repo.sentinel });
     try repo.write("repo/inner/.git/HEAD", "ref: refs/heads/main\n");
@@ -1891,17 +1583,12 @@ test "safe git follows git's repository choice and refuses what it cannot blank"
     try repo.write("repo/a.txt", "two\n");
     try repo.expectBlocked(inner, .status, &.{"--short"}, &.{ "status", "--short" });
 
-    // A git directory used as the workspace, with a separate work tree. git
-    // uses it; fx's discovery does not, so safe git refuses.
     const gitdir = try repo.path("gitdir");
     try repo.plain(repo.root, &.{ "init", "-q", "--bare", "--template=", gitdir });
     try repo.plain(gitdir, &.{ "config", "core.bare", "false" });
     try repo.plain(gitdir, &.{ "config", "core.worktree", repo.repo });
     try std.testing.expectEqual(Refusal.repository_mismatch, (try prepare(repo.arena, gitdir)).refused);
 
-    // An inner repository whose `HEAD` is a symlink into `refs/`. git uses
-    // it; fx's discovery rejects it and reads the outer repository, so the two
-    // disagree and safe git refuses instead of running with the wrong config.
     const linked = try repo.path("repo/linked");
     try repo.plain(repo.repo, &.{ "init", "-q", "--template=", linked });
     const linked_head = try repo.path("repo/linked/.git/HEAD");
@@ -1913,9 +1600,7 @@ test "safe git follows git's repository choice and refuses what it cannot blank"
     try std.testing.expectEqual(Refusal.unsupported_filter_name, (try prepare(repo.arena, repo.repo)).refused);
 }
 
-/// A capture store beside a `SentinelRepo`, with alternates into its objects.
 const StoreFixture = struct {
-    /// The capture route's PATH; a test may put a fixture folder first.
     path: []const u8 = capture_path,
     repo: SentinelRepo,
     ready: StoreReady,
@@ -2076,7 +1761,6 @@ test "safe git capture store records the worktree without running repository pro
     try repo.plain(repo.repo, &.{ "config", "filter.evil.process", repo.sentinel });
     try repo.write("repo/.git/info/attributes", "* filter=evil\n");
     try repo.write("repo/.gitattributes", "a.txt filter=evil\n");
-    // Same size as the committed "one\n", so only content can show the change.
     try repo.write("repo/a.txt", "ten\n");
     try repo.write("repo/sp ace", "space\n");
     try repo.write("repo/new\nline", "newline\n");
@@ -2093,18 +1777,15 @@ test "safe git capture store records the worktree without running repository pro
 
     try std.testing.expectEqual(@as(usize, 0), try repo.runs());
     try std.testing.expectEqualSlices(u8, user_index, try readFixtureFile(repo, "repo/.git/index"));
-    // Every input file is gone once its command ends.
     var scratch = try std.Io.Dir.openDirAbsolute(std.testing.io, fixture.store.scratch_dir, .{ .iterate = true });
     defer scratch.close(std.testing.io);
     var scratch_entries = scratch.iterate();
     try std.testing.expect(try scratch_entries.next(std.testing.io) == null);
 
-    // The user's own git, with the planted programs blanked, records the same tree.
     const blank = [_][]const u8{ "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "filter.evil.clean=", "-c", "filter.evil.process=" };
     try repo.plain(repo.repo, &(blank ++ [_][]const u8{ "add", "-A" }));
     try std.testing.expectEqualStrings(try repo.plainOutput(repo.repo, &(blank ++ [_][]const u8{"write-tree"})), tree);
 
-    // Control: plain git in the same repository runs the planted programs.
     try repo.write("repo/a.txt", "six\n");
     _ = try repo.run(repo.repo, try repo.plainArgv(&.{ "status", "--short" }), .plain);
     try std.testing.expect(try repo.runs() > 0);
@@ -2151,8 +1832,6 @@ test "safe git store preparation refuses a config hook it cannot turn off" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
-    // `-c` splits a setting at its first `=`, so this hook name cannot be
-    // turned off in a store command.
     try repo.write("home/.gitconfig", "[hook \"a=b\"]\n\tcommand = /bin/true\n\tevent = post-index-change\n");
     var env = try repo.childEnvironment(.{ .safe = null });
     const prepared = try prepareStoreWith(repo.arena, .{}, &env);
@@ -2173,8 +1852,6 @@ test "safe git turns off a hook config defines with an empty name" {
     try std.testing.expectEqual(expected.len, argv.items.len);
     for (expected, argv.items) |want, have| try std.testing.expectEqualStrings(want, have);
 
-    // The same through the agent route: a `[hook]` section names a hook whose
-    // name is empty, which git runs but `core.hooksPath` never turns off.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
@@ -2238,8 +1915,6 @@ test "safe git agent preparation refuses a hook name it cannot turn off" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
-    // `-c` splits a setting at its first `=`, so this hook name cannot be
-    // turned off in an agent command.
     const existing = try readFixtureFile(repo, "repo/.git/config");
     try repo.write("repo/.git/config", try repo.arena.print("{s}[hook \"a=b\"]\n\tcommand = /bin/true\n", .{existing}));
     var env = try repo.childEnvironment(.{ .safe = null });
@@ -2260,7 +1935,6 @@ test "safe git store commands turn off a hook a global include adds only for the
     try repo.write("hooks.inc", try repo.arena.print("[hook \"inc\"]\n\tcommand = {s}\n\tevent = post-index-change\n\tevent = reference-transaction\n", .{repo.sentinel}));
     try repo.write("home/.gitconfig", try repo.arena.print("[includeIf \"gitdir:{s}\"]\n\tpath = {s}\n", .{ fixture.store.git_dir, try repo.path("hooks.inc") }));
 
-    // Listing at `/` cannot see a hook scoped to the store's git dir.
     var env = try repo.childEnvironment(.{ .safe = null });
     const at_root = switch (try prepareStoreWith(repo.arena, .{}, &env)) {
         .ready => |value| value,
@@ -2268,7 +1942,6 @@ test "safe git store commands turn off a hook a global include adds only for the
     };
     for (at_root.hook_names) |name| try std.testing.expect(!std.mem.eql(u8, name, "inc"));
 
-    // The store's own context sees it.
     var base = try repo.childEnvironment(.{ .safe = null });
     try base.put("GIT_DIR", fixture.store.git_dir);
     try base.put("GIT_INDEX_FILE", fixture.store.index_file);
@@ -2303,8 +1976,6 @@ test "safe git store commands for a scoped store list its hooks once, and anothe
     var fixture = try StoreFixture.init(repo);
     try repo.write("hooks.inc", try repo.arena.print("[hook \"inc\"]\n\tcommand = {s}\n\tevent = post-index-change\n\tevent = reference-transaction\n", .{repo.sentinel}));
     try repo.write("home/.gitconfig", try repo.arena.print("[includeIf \"gitdir:{s}\"]\n\tpath = {s}\n", .{ fixture.store.git_dir, try repo.path("hooks.inc") }));
-    // A wrapper around the trusted git that logs every run, so the test can
-    // count hook listings.
     const calls = try repo.path("git-calls.log");
     const wrapper = try repo.path("git-wrapper.sh");
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
@@ -2328,8 +1999,6 @@ test "safe git store commands for a scoped store list its hooks once, and anothe
         .ready => |value| value,
         .failed => return error.TestUnexpectedFailure,
     };
-    // The one listing ran in the store's own context, so it found the hook
-    // the include adds only for the store.
     var saw_inc = false;
     for (fixture.ready.hook_names) |name| {
         if (std.mem.eql(u8, name, "inc")) saw_inc = true;
@@ -2343,12 +2012,9 @@ test "safe git store commands for a scoped store list its hooks once, and anothe
     const tree = try fixture.ok(.write_tree);
     const commit = try fixture.ok(.{ .commit_tree = .{ .tree = tree, .parent = null, .message = "capture\n", .unix_seconds = 7 } });
     _ = try fixture.ok(.{ .update_ref = .{ .ref = "refs/fx/sessions/s1/w", .new = commit, .old = null } });
-    // The commands listed nothing more, and the hook never ran.
     try std.testing.expectEqual(@as(usize, 1), try listings.count(calls, repo.arena));
     try std.testing.expectEqual(@as(usize, 0), try repo.runs());
 
-    // A command for another store, here another capture index, lists that
-    // store's hooks itself.
     var other = fixture;
     other.store.index_file = try repo.path("other-index");
     _ = try other.ok(.{ .read_tree = head });
@@ -2408,12 +2074,9 @@ test "safe git capture store stops a slow trusted filter at its deadline" {
     const started = io_mod.milliTimestamp();
     try expectFailure(.timeout, try fixture.run(.{ .add_remove = &.{"a.txt"} }, .{ .safe = system }, .{ .timeout_ms = 300 }));
     try std.testing.expect(io_mod.milliTimestamp() - started < 2000);
-    // git removed its lock on SIGTERM, and the filter died with its group: it
-    // never reaches the line after its sleep.
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(std.testing.io, try repo.path("capture-index.lock"), .{}));
     io_mod.sleep(2500 * std.time.ns_per_ms);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(std.testing.io, marker, .{}));
-    // The next capture runs normally once the slow filter is gone.
     try repo.write("repo/.gitattributes", "");
     _ = try fixture.ok(.{ .add_remove = &.{ "a.txt", ".gitattributes" } });
 }
@@ -2438,12 +2101,9 @@ test "safe git capture store ends a running git when its cancel flag is set" {
     try repo.write("repo/a.txt", "ten\n");
     _ = try fixture.ok(.{ .read_tree = head });
 
-    // A flag set before the run starts nothing.
     var cancel: std.atomic.Value(bool) = .init(true);
     try expectFailure(.cancelled, try fixture.run(.{ .add_remove = &.{"a.txt"} }, .{ .safe = system }, .{ .timeout_ms = 10_000, .cancel = &cancel }));
 
-    // A flag set while git waits on the filter ends it long before its
-    // deadline, with no `std.Io` cancel involved.
     cancel.store(false, .release);
     const Setter = struct {
         fn run(flag: *std.atomic.Value(bool)) void {
@@ -2489,8 +2149,6 @@ test "safe git capture store copies the objects a tree borrows from its alternat
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
-    // Staged in the user's repository: the store reaches it only through its
-    // alternates.
     try repo.write("repo/staged.txt", "staged\n");
     try repo.plain(repo.repo, &.{ "add", "staged.txt" });
     const fixture = try StoreFixture.init(repo);
@@ -2508,12 +2166,10 @@ test "safe git capture store copies the objects a tree borrows from its alternat
     }
     try std.testing.expectEqualStrings(tree, objects.items[0]);
     try std.testing.expect(objects.items.len >= 3);
-    // A tree that a commit in `except` already holds lists nothing.
     try std.testing.expectEqualStrings("", try fixture.ok(.{ .list_objects = .{ .tree = tree, .except = &.{commit} } }));
 
     _ = try fixture.ok(.{ .pack_objects = objects.items });
     try std.testing.expectEqual(@as(usize, 0), try repo.runs());
-    // Without its alternates the store still holds every object.
     try std.Io.Dir.deleteFileAbsolute(std.testing.io, try repo.path("store.git/objects/info/alternates"));
     for (objects.items) |oid| _ = try fixture.storeOutput(&.{ "cat-file", "-e", oid });
     try std.testing.expectEqualStrings("staged", try fixture.storeOutput(&.{ "cat-file", "-p", try repo.arena.print("{s}:staged.txt", .{tree}) }));
@@ -2533,8 +2189,6 @@ test "safe git capture store deletes a ref only while it still names the expecte
     const second = try fixture.ok(.{ .commit_tree = .{ .tree = tree, .parent = first, .message = "two\n", .unix_seconds = 2 } });
     const ref = "refs/fx/sessions/s1/w";
     _ = try fixture.ok(.{ .update_ref = .{ .ref = ref, .new = second, .old = null } });
-    // A capture moved the ref past `first`, so deleting at `first` fails and
-    // the ref survives.
     try expectFailure(.exited_nonzero, try fixture.run(.{ .delete_ref = .{ .ref = ref, .old = first } }, .{ .safe = null }, .{}));
     try std.testing.expectEqualStrings(second, try fixture.ok(.{ .resolve_ref = ref }));
     _ = try fixture.ok(.{ .delete_ref = .{ .ref = ref, .old = second } });
@@ -2558,7 +2212,6 @@ test "safe git capture store gc keeps every ref's chain and prunes the rest" {
     const first = try fixture.ok(.{ .commit_tree = .{ .tree = kept_tree, .parent = null, .message = "one\n", .unix_seconds = 1 } });
     const second = try fixture.ok(.{ .commit_tree = .{ .tree = kept_tree, .parent = first, .message = "two\n", .unix_seconds = 2 } });
     _ = try fixture.ok(.{ .update_ref = .{ .ref = "refs/fx/sessions/s1/w", .new = second, .old = null } });
-    // An object no ref reaches: a blob only this commit's tree names.
     try repo.write("repo/c.txt", "orphan\n");
     _ = try fixture.ok(.{ .add_remove = &.{"c.txt"} });
     const orphan_tree = try fixture.ok(.write_tree);
@@ -2567,11 +2220,9 @@ test "safe git capture store gc keeps every ref's chain and prunes the rest" {
 
     _ = try fixture.ok(.gc);
     try std.testing.expectEqual(@as(usize, 0), try repo.runs());
-    // The ref's whole chain survives, down to the first commit's content.
     try std.testing.expectEqualStrings(second, try fixture.storeOutput(&.{ "rev-parse", "refs/fx/sessions/s1/w" }));
     try std.testing.expectEqualStrings(first, try fixture.storeOutput(&.{ "rev-parse", try repo.arena.print("{s}^", .{second}) }));
     try std.testing.expectEqualStrings("b", try fixture.storeOutput(&.{ "cat-file", "-p", try repo.arena.print("{s}:b.txt", .{first}) }));
-    // The unreachable commit is gone at once, not after git's grace period.
     const probe = try repo.run(repo.root, try repo.plainArgv(&.{ "--git-dir", fixture.store.git_dir, "cat-file", "-e", orphan }), .plain);
     try std.testing.expect(probe.term == .exited and probe.term.exited != 0);
 }
@@ -2588,8 +2239,6 @@ test "safe git capture store gc_locked prunes what predates the locks and keeps 
     const tree = try fixture.ok(.write_tree);
     const kept = try fixture.ok(.{ .commit_tree = .{ .tree = tree, .parent = null, .message = "kept\n", .unix_seconds = 1 } });
     _ = try fixture.ok(.{ .update_ref = .{ .ref = "refs/fx/sessions/s1/w", .new = kept, .old = null } });
-    // Two commits no ref names: one written long before the locks, one a
-    // capture wrote after them and has not named yet.
     const locked_unix = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
     const old = try fixture.ok(.{ .commit_tree = .{ .tree = tree, .parent = null, .message = "old\n", .unix_seconds = 2 } });
     const fresh = try fixture.ok(.{ .commit_tree = .{ .tree = tree, .parent = null, .message = "fresh\n", .unix_seconds = 3 } });
@@ -2612,8 +2261,6 @@ test "safe git capture store repack packs what refs reach, keeps every other obj
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
     const head = try repo.plainOutput(repo.repo, &.{ "rev-parse", "HEAD" });
     const fixture = try StoreFixture.init(repo);
-    // Programs a repack could start: hooks, an fsmonitor, auto gc and
-    // maintenance, and a pack-objects hook.
     const hooks = try repo.path("global-hooks");
     try std.Io.Dir.cwd().createDirPath(std.testing.io, hooks);
     for ([_][]const u8{ "pre-auto-gc", "post-index-change", "reference-transaction" }) |hook| {
@@ -2630,7 +2277,6 @@ test "safe git capture store repack packs what refs reach, keeps every other obj
     const first = try fixture.ok(.{ .commit_tree = .{ .tree = kept_tree, .parent = null, .message = "one\n", .unix_seconds = 1 } });
     const second = try fixture.ok(.{ .commit_tree = .{ .tree = kept_tree, .parent = first, .message = "two\n", .unix_seconds = 2 } });
     _ = try fixture.ok(.{ .update_ref = .{ .ref = "refs/fx/sessions/s1/w", .new = second, .old = null } });
-    // A commit no ref reaches, as a capture writes before it moves its ref.
     const orphan = try fixture.ok(.{ .commit_tree = .{ .tree = kept_tree, .parent = second, .message = "orphan\n", .unix_seconds = 3 } });
     const loose = struct {
         fn path(fixture_value: StoreFixture, oid: []const u8) ![]const u8 {
@@ -2642,15 +2288,12 @@ test "safe git capture store repack packs what refs reach, keeps every other obj
 
     _ = try fixture.ok(.repack);
     try std.testing.expectEqual(@as(usize, 0), try repo.runs());
-    // The ref's chain is now in a pack, and its loose copies are gone.
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, try loose(fixture, second), .{}));
     try std.testing.expect(std.mem.find(u8, try fixture.storeOutput(&.{ "count-objects", "-v" }), "in-pack: 0\n") == null);
     try std.testing.expectEqualStrings(second, try fixture.storeOutput(&.{ "rev-parse", "refs/fx/sessions/s1/w" }));
     try std.testing.expectEqualStrings(first, try fixture.storeOutput(&.{ "rev-parse", try repo.arena.print("{s}^", .{second}) }));
     try std.testing.expectEqualStrings("b", try fixture.storeOutput(&.{ "cat-file", "-p", try repo.arena.print("{s}:b.txt", .{first}) }));
-    // Nothing was pruned: the unreachable commit stays, packed with the rest.
     _ = try fixture.storeOutput(&.{ "cat-file", "-e", orphan });
-    // The store holds the ref's chain itself, without its alternates.
     try std.Io.Dir.deleteFileAbsolute(std.testing.io, try repo.path("store.git/objects/info/alternates"));
     _ = try fixture.storeOutput(&.{ "fsck", "--connectivity-only", "--no-dangling", "--no-progress" });
 }
@@ -2664,13 +2307,9 @@ test "safe git capture index clears inherited flags and takes recorded entries" 
     const old_blob = try repo.plainOutput(repo.repo, &.{ "rev-parse", "HEAD:a.txt" });
     try repo.plain(repo.repo, &.{ "update-index", "--assume-unchanged", "a.txt" });
     try repo.write("repo/a.txt", "two\n");
-    // Same size as "one\n": a time far from the index entry's makes git read
-    // the file again even when both writes fall in one second, as the
-    // index copy here does not keep the user's index time.
     const far: std.Io.File.SetTimestamp = .{ .new = .{ .nanoseconds = 1_600_000_000 * std.time.ns_per_s } };
     try std.Io.Dir.cwd().setTimestamps(std.testing.io, try repo.path("repo/a.txt"), .{ .access_timestamp = far, .modify_timestamp = far });
     const fixture = try StoreFixture.init(repo);
-    // The capture starts from a copy of the user's index, flags included.
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = fixture.store.index_file, .data = try readFixtureFile(repo, "repo/.git/index") });
 
     _ = try fixture.ok(.{ .add_remove = &.{"a.txt"} });
@@ -2683,11 +2322,8 @@ test "safe git capture index clears inherited flags and takes recorded entries" 
     const tree = try fixture.ok(.write_tree);
     try std.testing.expectEqualStrings("two", try fixture.storeOutput(&.{ "cat-file", "-p", try repo.arena.print("{s}:a.txt", .{tree}) }));
     try std.testing.expectEqualStrings(old_blob, try fixture.storeOutput(&.{ "rev-parse", try repo.arena.print("{s}:out/sparse.txt", .{tree}) }));
-    // The user's own index still has the flag.
     try std.testing.expect(std.mem.startsWith(u8, try repo.plainOutput(repo.repo, &.{ "ls-files", "-v", "a.txt" }), "h "));
 
-    // skip-worktree needs its own command: git applies only the first of the
-    // two clearing options to each path.
     try repo.plain(repo.repo, &.{ "update-index", "--no-assume-unchanged", "a.txt" });
     try repo.plain(repo.repo, &.{ "update-index", "--skip-worktree", "a.txt" });
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = fixture.store.index_file, .data = try readFixtureFile(repo, "repo/.git/index") });
@@ -2695,7 +2331,6 @@ test "safe git capture index clears inherited flags and takes recorded entries" 
     _ = try fixture.ok(.{ .clear_flag = .{ .flag = .skip_worktree, .paths = &.{"a.txt"} } });
     try std.testing.expect(std.mem.startsWith(u8, try fixture.ok(.list_index), "H "));
 
-    // A path on disk survives `add_remove` but not `force_remove`.
     _ = try fixture.ok(.{ .add_remove = &.{"a.txt"} });
     try std.testing.expect(std.mem.find(u8, try fixture.ok(.list_index), "\ta.txt") != null);
     _ = try fixture.ok(.{ .force_remove = &.{"a.txt"} });
@@ -2736,8 +2371,6 @@ test "safe git lists a repository without running its programs, within an output
     try expectFailure(.output_too_large, try listRepositoryWith(repo.arena, ready, repo.repo, .tracked, null, .{ .max_stdout = 8 }, &env));
     try std.testing.expectEqual(@as(usize, 0), try repo.runs());
 
-    // From a subdirectory the listing still covers the whole worktree, with
-    // paths relative to its root.
     try repo.write("repo/sub/deep.txt", "d\n");
     const sub = try repo.path("repo/sub");
     env = try repo.childEnvironment(.{ .safe = null });
@@ -2746,7 +2379,6 @@ test "safe git lists a repository without running its programs, within an output
     try std.testing.expect(std.mem.find(u8, from_sub, "new file\x00") != null);
     try std.testing.expectEqual(@as(usize, 0), try repo.runs());
 
-    // Control: plain git runs the repository's fsmonitor.
     _ = try repo.run(repo.repo, try repo.plainArgv(&.{ "status", "--short" }), .plain);
     try std.testing.expect(try repo.runs() > 0);
 }
@@ -2759,8 +2391,6 @@ test "safe git capture store fails instead of dropping a path git refuses" {
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
     const head = try repo.plainOutput(repo.repo, &.{ "rev-parse", "HEAD" });
     const fixture = try StoreFixture.init(repo);
-    // `git~1` is the NTFS short name of `.git`; git refuses it on every
-    // platform (core.protectNTFS) but exits 0.
     try repo.write("repo/git~1/a", "x\n");
     try std.testing.expect(repo_path.isValid("git~1/a"));
     _ = try fixture.ok(.{ .read_tree = head });
@@ -2799,13 +2429,11 @@ test "safe git capture store records the user's file mode setting, not git's def
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
     const head = try repo.plainOutput(repo.repo, &.{ "rev-parse", "HEAD" });
     try repo.plain(repo.repo, &.{ "config", "core.fileMode", "false" });
-    // Permissions apply only when a file is created, so recreate it.
     const file = try repo.path("repo/a.txt");
     try std.Io.Dir.deleteFileAbsolute(std.testing.io, file);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = file, .data = "one\n", .flags = .{ .permissions = .fromMode(0o755) } });
     var fixture = try StoreFixture.init(repo);
 
-    // Without the setting the store records the executable bit the user's git ignores.
     _ = try fixture.ok(.{ .read_tree = head });
     _ = try fixture.ok(.{ .add_remove = &.{"a.txt"} });
     const unconverted = try fixture.ok(.write_tree);
@@ -2843,8 +2471,6 @@ test "safe git capture store uses a trusted global LFS filter and fails when a r
     try repo.plain(repo.repo, &.{ "add", "-A" });
     try std.testing.expectEqualStrings(try repo.plainOutput(repo.repo, &.{"write-tree"}), tree);
 
-    // A required filter that resolves nowhere on the capture PATH fails the
-    // capture visibly instead of storing unfiltered content.
     try repo.write("home/.gitconfig", "[filter \"lfs\"]\n\tclean = fx-missing-lfs clean -- %f\n\trequired = true\n");
     try repo.write("repo/big.bin", "more");
     try expectFailure(.exited_nonzero, try fixture.run(.{ .add_remove = &.{"big.bin"} }, .{ .safe = null }, .{}));
@@ -2859,8 +2485,6 @@ test "safe git capture store starts nothing once a shared deadline has passed" {
     const fixture = try StoreFixture.init(repo);
     const io = std.testing.io;
     const past: std.Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(-1) });
-    // An executable that cannot start tells a spawn attempt (`spawn_failed`)
-    // apart from a run that never started (`timeout`).
     var unstartable = fixture;
     unstartable.ready = .{ .executable = try repo.path("no-such-git") };
     try expectFailure(.timeout, try unstartable.run(.{ .add_remove = &.{"a.txt"} }, .{ .safe = null }, .{ .deadline = past }));
@@ -2900,11 +2524,9 @@ test "safe git capture store runs a real git-lfs installed where git is trusted"
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
     const head = try repo.plainOutput(repo.repo, &.{ "rev-parse", "HEAD" });
     const fixture = try StoreFixture.init(repo);
-    // The filter is named by bare command, as `git lfs install` writes it.
     try repo.write("home/.gitconfig", "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n\trequired = true\n");
     try repo.write("repo/.gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
     try repo.write("repo/big.bin", "large content\n");
-    // A cold git-lfs start can pass the default 2 s on a loaded machine.
     _ = try expectOk(try fixture.run(.{ .read_tree = head }, .{ .safe = null }, .{ .timeout_ms = 10_000 }));
     _ = try expectOk(try fixture.run(.{ .add_remove = &.{ ".gitattributes", "big.bin" } }, .{ .safe = null }, .{ .timeout_ms = 10_000 }));
     const tree = try expectOk(try fixture.run(.write_tree, .{ .safe = null }, .{ .timeout_ms = 10_000 }));
@@ -2939,7 +2561,6 @@ test "safe git reads repository facts as data, without running its programs" {
     try std.testing.expect(facts.conversions.eol == null);
     try std.testing.expectEqual(@as(usize, 0), try repo.runs());
 
-    // An unborn repository has no HEAD but still reports its format.
     const unborn = try repo.path("unborn");
     try std.Io.Dir.cwd().createDirPath(std.testing.io, unborn);
     try repo.plain(unborn, &.{ "init", "-q", "--template=", "-b", "main" });
@@ -2954,7 +2575,6 @@ test "safe git lists which paths a commit's tree holds, matching them literally"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
-    // `a*` holds a wildcard, so a pattern match would also find `ab`.
     try repo.write("repo/a*", "star\n");
     try repo.write("repo/ab", "ab\n");
     try repo.write("repo/d/.env", "SECRET=1\n");
@@ -2986,8 +2606,6 @@ test "safe git lists a commit's paths across batches when the names exceed one c
     try repo.commit(repo.repo);
     const head = try repo.plainOutput(repo.repo, &.{ "rev-parse", "HEAD" });
     const ready = try repo.ready(repo.repo);
-    // 3000 missing paths, each 40 'x' characters after `missing/<i>/`,
-    // together exceed one 64 KiB command line, so the listing batches.
     var paths: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < 3000) : (i += 1) {
@@ -3010,8 +2628,6 @@ test "safe git repository facts never start a lazy fetch from a repository's pro
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
-    // A partially cloned repository names its own fetch program. The script
-    // exits 1, so a fetch that starts fails instead of hanging.
     const fetch_program = try repo.path("fetch.sh");
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = fetch_program,
@@ -3023,8 +2639,6 @@ test "safe git repository facts never start a lazy fetch from a repository's pro
     try repo.plain(repo.repo, &.{ "config", "remote.origin.url", try repo.arena.print("file://{s}", .{try repo.path("missing.git")}) });
     try repo.plain(repo.repo, &.{ "config", "remote.origin.promisor", "true" });
     try repo.plain(repo.repo, &.{ "config", "remote.origin.uploadpack", fetch_program });
-    // HEAD names a commit the repository lacks, which is the state a promisor
-    // remote exists to repair.
     try repo.write("repo/.git/refs/heads/main", "1111111111111111111111111111111111111111\n");
     _ = try repo.runs();
     var env = try repo.childEnvironment(.{ .safe = null });
@@ -3032,7 +2646,6 @@ test "safe git repository facts never start a lazy fetch from a repository's pro
     try std.testing.expect(result == .failed);
     try std.testing.expectEqual(@as(usize, 0), try repo.runs());
 
-    // Control: plain git in the same repository does start the fetch.
     _ = try repo.run(repo.repo, try repo.plainArgv(&.{ "rev-parse", "--verify", "-q", "HEAD^{commit}" }), .plain);
     try std.testing.expect(try repo.runs() > 0);
 }
@@ -3054,7 +2667,6 @@ test "safe git repository facts read booleans as git does" {
     defer tmp.cleanup();
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
     const ready = try repo.ready(repo.repo);
-    // git reads any non-zero integer as true.
     const cases = [_]struct { value: []const u8, expected: bool }{
         .{ .value = "10", .expected = true },
         .{ .value = "-1", .expected = true },
@@ -3069,7 +2681,6 @@ test "safe git repository facts read booleans as git does" {
         const facts = try expectFacts(try repositoryFactsWith(repo.arena, ready, repo.repo, .{}, &env));
         try std.testing.expectEqual(case.expected, facts.split_index);
     }
-    // A key with no `=` is true.
     try repo.write("repo/.git/config", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tsplitIndex\n");
     var env = try repo.childEnvironment(.{ .safe = null });
     try std.testing.expect((try expectFacts(try repositoryFactsWith(repo.arena, ready, repo.repo, .{}, &env))).split_index);
@@ -3104,13 +2715,9 @@ test "safe git repository facts fail when HEAD is broken instead of reporting un
 
     const Case = struct { file: []const u8, data: []const u8 };
     const cases = [_]Case{
-        // The branch exists but names an object the repository lacks.
         .{ .file = "repo/.git/refs/heads/main", .data = "1111111111111111111111111111111111111111\n" },
-        // The branch file is corrupt.
         .{ .file = "repo/.git/refs/heads/main", .data = "garbage\n" },
-        // The branch exists but names a tree.
         .{ .file = "repo/.git/refs/heads/main", .data = try repo.arena.print("{s}\n", .{tree}) },
-        // HEAD is detached at a tree, then at a blob.
         .{ .file = "repo/.git/HEAD", .data = try repo.arena.print("{s}\n", .{tree}) },
         .{ .file = "repo/.git/HEAD", .data = try repo.arena.print("{s}\n", .{blob}) },
     };
@@ -3122,8 +2729,6 @@ test "safe git repository facts fail when HEAD is broken instead of reporting un
         try std.testing.expectEqual(FactsFailure.head_unreadable, (try repositoryFactsWith(repo.arena, ready, repo.repo, .{}, &env)).failed);
     }
 
-    // A symbolic HEAD to a branch that does not exist is unborn, even with
-    // other branches present.
     try repo.write("repo/.git/refs/heads/main", try repo.arena.print("{s}\n", .{commit}));
     try repo.write("repo/.git/HEAD", "ref: refs/heads/next\n");
     var env = try repo.childEnvironment(.{ .safe = null });
@@ -3139,11 +2744,7 @@ test "safe git repository facts report a timeout during the unborn check, not an
     defer tmp.cleanup();
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
     const ready = try repo.ready(repo.repo);
-    // HEAD is unborn, so `rev-parse --verify HEAD^{commit}` exits nonzero and
-    // the unborn check runs.
     try repo.write("repo/.git/HEAD", "ref: refs/heads/next\n");
-    // Each stand-in runs the real git, but stalls on one of the unborn
-    // check's two runs: `symbolic-ref`, then the branch's `rev-parse`.
     const stalls = [_][]const u8{ "symbolic-ref", "refs/heads/next" };
     for (stalls, 0..) |stall_on, index| {
         const stalling = try repo.path(try repo.arena.print("stalling-git-{d}.sh", .{index}));
@@ -3191,8 +2792,6 @@ test "safe git capture store finds a filter named by bare command on the route's
     defer tmp.cleanup();
     const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
     const head = try repo.plainOutput(repo.repo, &.{ "rev-parse", "HEAD" });
-    // A stand-in for a git-lfs that a package manager put on the trusted
-    // PATH, named by bare command as `git lfs install` writes it.
     const bin = try repo.path("trusted-bin");
     try std.Io.Dir.cwd().createDirPath(std.testing.io, bin);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
@@ -3222,14 +2821,12 @@ test "safe git preparation within a passed deadline refuses instead of running o
     try std.testing.expect(try prepare(repo.arena, repo.repo) == .ready);
     const past: std.Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(-1) });
     try std.testing.expectEqual(Refusal.timed_out, (try prepareWithin(repo.arena, repo.repo, .{ .deadline = past })).refused);
-    // The version check, too, when its answer is not cached yet.
     {
         version_lock.lockUncancelable(io);
         defer version_lock.unlock(io);
         cached_version = null;
     }
     try std.testing.expectEqual(Refusal.timed_out, (try prepareWithin(repo.arena, repo.repo, .{ .deadline = past })).refused);
-    // A version check cut off at the deadline leaves no answer to reuse.
     try std.testing.expect(cached_version == null);
 }
 
@@ -3278,7 +2875,6 @@ fn fuzzGitOutput(_: void, smith: *std.testing.Smith) anyerror!void {
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     _ = classifyVersionAtLeast(bytes, minimum_minor);
     const entries = parseStageListing(arena, bytes) catch return;
-    // What parses writes back as git would, and parses to the same entries.
     var again: std.ArrayList(u8) = .empty;
     for (entries) |entry| {
         try std.testing.expect(entry.path.len > 0 and std.mem.findScalar(u8, entry.path, 0) == null);

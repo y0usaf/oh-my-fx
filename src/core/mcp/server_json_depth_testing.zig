@@ -1,20 +1,13 @@
-//! Nested JSON for the tests of the depth limit on a server's JSON
-//! (`tests/tla/mcp/WireDepth.tla`): a text with an exact depth, in the shape a test asks for,
-//! and a capture of the trace the limit writes. Only tests import this file: the tests of
-//! `features/tools.zig`, `elicitation.zig` and `server_json_depth.zig`, and the fuzz target.
-
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 
-/// Which containers a nested text is made of.
 pub const Shape = enum(u8) { objects, arrays, mixed };
 
 fn isObject(level: usize, shape: Shape, object_root: bool) bool {
     return shape == .objects or (shape == .mixed and level % 2 == 0) or (object_root and level == 0);
 }
 
-/// Writes `depth` containers inside one another, level 0 outermost, with 1 at the bottom. `{}` has depth 1.
 pub fn write(writer: *std.Io.Writer, depth: usize, shape: Shape, object_root: bool) std.Io.Writer.Error!void {
     for (0..depth) |level| try writer.writeAll(if (isObject(level, shape, object_root)) "{\"a\":" else "[");
     try writer.writeAll("1");
@@ -25,8 +18,6 @@ pub fn write(writer: *std.Io.Writer, depth: usize, shape: Shape, object_root: bo
     }
 }
 
-/// The same nesting as `text`, as a value with 1 at the bottom (an object holds it under `"a"`). A loop builds it, so
-/// it can be deeper than `std.json` parses.
 pub fn value(arena: std.mem.Allocator, depth: usize, shape: Shape) std.mem.Allocator.Error!std.json.Value {
     var inner: std.json.Value = .{ .integer = 1 };
     var level = depth;
@@ -52,7 +43,6 @@ pub fn text(alloc: std.mem.Allocator, depth: usize, shape: Shape, object_root: b
     return out.toOwnedSlice();
 }
 
-/// The places a server's JSON is written again, with the depth of the value the host checks at each.
 pub const Site = enum(u8) {
     structured,
     content_meta,
@@ -69,7 +59,6 @@ pub const Site = enum(u8) {
     }
 };
 
-/// A `tools/call` response whose `result` is `depth` levels deep, nested at `site`. `depth` is at least 4.
 pub fn response(alloc: std.mem.Allocator, site: Site, depth: usize, shape: Shape) std.mem.Allocator.Error![]u8 {
     std.debug.assert(!site.isTool() and depth >= 4);
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -98,7 +87,6 @@ pub fn response(alloc: std.mem.Allocator, site: Site, depth: usize, shape: Shape
     return out.toOwnedSlice();
 }
 
-/// One tool of a `tools/list` result, `depth` levels deep, nested at `site`. `depth` is at least 4.
 pub fn tool(alloc: std.mem.Allocator, site: Site, depth: usize, shape: Shape) std.mem.Allocator.Error![]u8 {
     std.debug.assert(site.isTool() and depth >= 4);
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -127,7 +115,6 @@ pub fn tool(alloc: std.mem.Allocator, site: Site, depth: usize, shape: Shape) st
     return out.toOwnedSlice();
 }
 
-/// An elicitation form's params whose root is `depth` levels deep, through `_meta`. `depth` is at least 4.
 pub fn elicitationMeta(alloc: std.mem.Allocator, depth: usize, shape: Shape) std.mem.Allocator.Error![]u8 {
     std.debug.assert(depth >= 4);
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -139,7 +126,6 @@ pub fn elicitationMeta(alloc: std.mem.Allocator, depth: usize, shape: Shape) std
     return out.toOwnedSlice();
 }
 
-/// An elicitation form's params whose root is `depth` levels deep, through the requested schema.
 pub fn elicitationSchema(alloc: std.mem.Allocator, depth: usize, shape: Shape) std.mem.Allocator.Error![]u8 {
     std.debug.assert(depth >= 4);
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -151,7 +137,6 @@ pub fn elicitationSchema(alloc: std.mem.Allocator, depth: usize, shape: Shape) s
     return out.toOwnedSlice();
 }
 
-/// A protocol error response whose `data` is `depth` levels deep.
 pub fn errorResponse(alloc: std.mem.Allocator, depth: usize, shape: Shape) std.mem.Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -162,7 +147,6 @@ pub fn errorResponse(alloc: std.mem.Allocator, depth: usize, shape: Shape) std.m
     return out.toOwnedSlice();
 }
 
-/// The trace the code under test writes in the `mcp` scope, in a temporary file.
 pub const TraceCapture = struct {
     tmp: std.testing.TmpDir,
     alloc: std.mem.Allocator,
@@ -193,7 +177,6 @@ pub const TraceCapture = struct {
         return io_mod.readFileToEnd(self.alloc, &file, 64 * 1024);
     }
 
-    /// The text after `[mcp] ` of each trace line that holds `needle`.
     pub fn lines(self: *const TraceCapture, needle: []const u8) !std.ArrayList([]u8) {
         const trace = try self.read();
         defer self.alloc.free(trace);

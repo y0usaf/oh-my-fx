@@ -1,22 +1,13 @@
 const std = @import("std");
 
-// Share one stable sort across element types to avoid duplicating generic code.
-// Runs of `run_length` are sorted by insertion, then merged bottom-up through
-// a stack buffer. The insertion loop, merge loops, stack buffer, schedule, and
-// in-place SymMerge fallback (Kim and Kutzner, 2004) are all shared once across
-// types; only a thin type-erased comparator thunk is compiled per call site.
-
-/// Byte order of two strings, as a `sort` comparator.
 pub fn lessThanBytes(_: void, lhs: []const u8, rhs: []const u8) bool {
     return std.mem.lessThan(u8, lhs, rhs);
 }
 
-/// Byte order of two mutable strings, as a `sort` comparator.
 pub fn lessThanOwnedBytes(_: void, lhs: []u8, rhs: []u8) bool {
     return std.mem.lessThan(u8, lhs, rhs);
 }
 
-/// Drop-in replacement for std.mem.sort: stable, in place, same signature.
 pub fn sort(
     comptime T: type,
     items: []T,
@@ -38,8 +29,6 @@ pub fn sort(
             return lessThanFn(userCtx(user_ctx), lhs_elem.*, rhs_elem.*);
         }
     };
-    // Zero-bit contexts have no address to smuggle through anyopaque; the
-    // thunk reconstructs the value instead.
     const view = ErasedView{
         .base = @ptrCast(items.ptr),
         .elem_size = @sizeOf(T),
@@ -195,8 +184,6 @@ fn sortView(len: usize, view: *const ErasedView, buffer_fits_alignment: bool) vo
     if (buffer) |buf| {
         const bytes = len * view.elem_size;
         if (bytes <= buf.len) {
-            // The whole list fits: merge back and forth between the list and
-            // the buffer, moving each element once per level.
             var source = view.base;
             var dest = buf.ptr;
             while (width < len) : (width *= 2) {
@@ -215,8 +202,6 @@ fn sortView(len: usize, view: *const ErasedView, buffer_fits_alignment: bool) vo
     }
 }
 
-/// Merges the sorted ranges [a, m) and [m, b), keeping equal elements in
-/// their original relative order.
 fn merge(view: *const ErasedView, a: usize, m: usize, b: usize, buffer: ?[]u8) void {
     if (!view.lessThan(m, m - 1)) return;
     const size = view.elem_size;
@@ -226,12 +211,9 @@ fn merge(view: *const ErasedView, a: usize, m: usize, b: usize, buffer: ?[]u8) v
     symMerge(view, a, m, b, buffer);
 }
 
-// Merges the sorted ranges [a, m) and [m, b) in place by splitting them
-// around a rotation; smaller merges use the buffer when they fit.
 fn symMerge(view: *const ErasedView, a: usize, m: usize, b: usize, buffer: ?[]u8) void {
     std.debug.assert(a < m and m < b);
     if (m - a == 1) {
-        // Insert the single left element into the right range.
         var lo = m;
         var hi = b;
         while (lo < hi) {
@@ -242,7 +224,6 @@ fn symMerge(view: *const ErasedView, a: usize, m: usize, b: usize, buffer: ?[]u8
         return;
     }
     if (b - m == 1) {
-        // Insert the single right element into the left range.
         var lo = a;
         var hi = m;
         while (lo < hi) {
@@ -274,7 +255,6 @@ fn symMerge(view: *const ErasedView, a: usize, m: usize, b: usize, buffer: ?[]u8
     if (mid < end and end < b) merge(view, mid, end, b, buffer);
 }
 
-// Rotates [a, b) so that the block starting at m becomes the front.
 fn rotate(view: *const ErasedView, a: usize, m: usize, b: usize, buffer: ?[]u8) void {
     if (a == m or m == b) return;
     const size = view.elem_size;
@@ -294,7 +274,6 @@ fn rotate(view: *const ErasedView, a: usize, m: usize, b: usize, buffer: ?[]u8) 
             return;
         }
     }
-    // Block exchange (gcd), for runs larger than the buffer.
     var i = m - a;
     var j = b - m;
     while (i != j) {
@@ -309,8 +288,6 @@ fn rotate(view: *const ErasedView, a: usize, m: usize, b: usize, buffer: ?[]u8) 
     swapRange(view, m - i, m, i, buffer);
 }
 
-/// Swaps the non-overlapping ranges [a, a + n) and [b, b + n), a buffer's
-/// worth at a time when there is one.
 fn swapRange(view: *const ErasedView, a: usize, b: usize, n: usize, buffer: ?[]u8) void {
     const buf = buffer orelse {
         for (0..n) |i| view.swap(a + i, b + i);
@@ -337,8 +314,6 @@ fn testElemKeyLess(_: void, lhs: TestElem, rhs: TestElem) bool {
     return lhs.key < rhs.key;
 }
 
-// A stable sort's output is uniquely determined by its input, so comparing
-// against std.mem.sort element-for-element is an exact oracle.
 fn expectMatchesStd(alloc: std.mem.Allocator, items: []const TestElem) !void {
     const expected = try alloc.dupe(TestElem, items);
     defer alloc.free(expected);
@@ -495,8 +470,6 @@ fn expectWideMatchesStd(alloc: std.mem.Allocator, items: []const WideElem) !void
 }
 
 test "runs larger than the merge buffer match std.mem.sort" {
-    // 2000 elements of 64 bytes make runs far larger than the buffer, so the
-    // top merges take the in-place fallback and its rotations.
     const alloc = testing.allocator;
     const n: usize = 2000;
     const items = try alloc.alloc(WideElem, n);

@@ -46,8 +46,6 @@ def wait_for_socket_eof(conn: socket.socket, deadline_s: float = DEATH_SIGNAL_DE
 
 
 def poll_process_gone(pid: int, deadline_s: float = DEATH_SIGNAL_DEADLINE_S) -> bool:
-    # Socket EOF fires before PID 1 reaps a reparented zombie, and POSIX provides no reap
-    # signal for non-children; bound the post-exit zombie-reap check against `deadline`.
     deadline = time.monotonic() + deadline_s
     while True:
         try:

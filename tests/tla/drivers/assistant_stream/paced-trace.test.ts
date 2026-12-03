@@ -1,10 +1,3 @@
-// Code-to-spec driver for the interactive TUI pacer (src/ui/assistant/pacer.zig)
-// along StreamTail.tla / StreamTailTrace.tla.
-//
-// Runs the built fx in tmux (FX_PERMISSION_MODE=ask, FX_SOUND=0) against a fake
-// gateway across three streaming fixtures, polls the tmux pane every 5 ms on
-// fixture (a) to measure peak newly revealed words per frame, parses
-// FX_TRACE_LOG (FX_TRACE_SCOPES=pacer), and checks each trace with TLC.
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +8,6 @@ import { TLA_ROOT, runTlc, writeJson } from "../lib/tlc";
 const TIMEOUT_MS = 30_000;
 const PANE_POLL_MS = 5;
 const MAX_NEW_WORDS_PER_FRAME_A = 12;
-// pacer.zig: reveal_drain_window_ns = 100 ms, reveal_frame_ns = 16 ms -> ceil(100 / 16) = 7.
 const PACER_WINDOW_FRAMES = Math.ceil(100 / 16);
 
 type PacerEvent =

@@ -1,8 +1,3 @@
-//! The OpenAI Responses protocol for a custom model connection whose
-//! settings say `"protocol": "openai-responses"`
-//! (`src/core/config/configured_provider.zig`): the request body and the
-//! streamed reply. The wire format is `responses_protocol.zig`'s, which the
-//! ChatGPT and Grok adapters share; `configured_transport.zig` sends it.
 const std = @import("std");
 const text_utils = @import("../core/shared/text_utils.zig");
 const responses_protocol = @import("responses_protocol.zig");
@@ -19,19 +14,9 @@ const Allocator = std.mem.Allocator;
 
 pub const Options = struct {
     tool_choice_mode: configured_provider.ToolChoiceMode = .omit,
-    /// The connection's bound identity, borrowed during serialization. Replay
-    /// recorded for another endpoint is left out.
     provider: *const model_provider.ProviderId,
-    /// The model's own request fields, from the connection's settings.
     request_fields: request_fragment.Fragment = .{},
-    /// The fields of the effort level the request carries; null when the
-    /// model does not declare that level, and then a request that names one
-    /// is refused (`tests/tla/configured_provider/ConfiguredRequest.tla`
-    /// EffortOnlyWhenDeclared).
     effort_fields: ?request_fragment.Fragment = null,
-    /// Ask for the reply's reasoning back encrypted. Only for a model whose
-    /// settings declare effort levels: OpenAI refuses the request for a model
-    /// that does not reason, and settings cannot take the field out.
     include_reasoning: bool = false,
 };
 
@@ -53,8 +38,6 @@ const stream_limits = responses_protocol.StreamLimits{
     .provider_state_bytes = max_provider_state_bytes,
 };
 
-/// The request body. Caller owns it. The settings' fields come last, so
-/// every field above them is fx's own and a fragment cannot name one.
 pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, options: Options) ![]u8 {
     try request.validatePrompt();
     configured_provider.validate_model_id(request.model) catch return error.InvalidModel;
@@ -89,10 +72,8 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
     const writer = &out.writer;
     try writer.writeAll("{\"model\":");
     try text_utils.writeJsonCompact(request.model, writer);
-    // fx keeps the conversation itself, so the server stores nothing.
     try writer.writeAll(",\"stream\":true,\"store\":false");
     try writer.writeAll(",\"input\":[");
-    // The system text leads `input`, so its bytes stay the same from turn to turn.
     const has_system = instructions.written().len > 0;
     var system_end: usize = 0;
     if (has_system) {
@@ -103,15 +84,12 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
         try writer.writeByte(',');
     }
     const items_start = out.written().len;
-    // Replay and image scratch must not grow the body's own buffer, as the
-    // ChatGPT and Grok adapters keep it apart.
     try responses_protocol.writeInput(writer, std.heap.c_allocator, projected orelse request.messages, request.verified_images, .{
         .tool_calls = max_tool_calls,
         .tool_identity_bytes = max_tool_identity_bytes,
         .tool_arguments_bytes = max_tool_arguments_bytes,
         .provider_state_bytes = max_provider_state_bytes,
     }, budget);
-    // No message wrote an item, so drop the separator: JSON has no trailing comma.
     if (has_system and out.written().len == items_start) out.shrinkRetainingCapacity(system_end);
     try writer.writeByte(']');
     const tool_count = if (request.tool_choice == .none) 0 else try responses_protocol.writeTools(writer, alloc, tools.selection);
@@ -126,8 +104,6 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
             try text_utils.writeJsonCompact(parallel, writer);
         }
     }
-    // With nothing stored, a reasoning model's reasoning travels back
-    // encrypted, so a later turn can send it again.
     if (options.include_reasoning) try writer.writeAll(",\"include\":[\"reasoning.encrypted_content\"]");
     if (request.response_format) |format| {
         try writer.writeAll(",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":");
@@ -147,11 +123,8 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
     return out.toOwnedSlice();
 }
 
-/// The request's tools, with the image fallback's `vision` tool added when
-/// the request may use it, and alone when it must, as the gateway sends it.
 const SelectedTools = struct {
     selection: stream_provider.ToolSelection,
-    /// Owned when the vision tool was added to the request's own list.
     added: ?[]model_tool_schema.FunctionSchema = null,
 
     fn deinit(self: *SelectedTools, alloc: Allocator) void {
@@ -176,7 +149,6 @@ fn selectTools(alloc: Allocator, request: stream_provider.RequestData) !Selected
     return .{ .selection = selection, .added = functions };
 }
 
-/// Reads a successful streamed reply. The result owns the completion.
 pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: stream_provider.ModelRequest, progress: ?sse.Progress) !stream_provider.Result {
     var events = request.events;
     var reducer = try responses_protocol.Reducer.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages });
@@ -192,7 +164,6 @@ pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: stream_provide
         .on_tool_input = stream_provider.EventSink.onToolInputChunk,
     };
     while (lines.next(alloc, reader, request.cancel_flag) catch |err| return named(err)) |json_text| {
-        // Some servers end with the Chat Completions sentinel as well.
         if (std.mem.eql(u8, json_text, "[DONE]")) break;
         if (reducer.applyJson(alloc, json_text, callbacks, request.cancel_flag, request.content_capture_limit, stream_limits) catch |err| return named(err)) break;
     }
@@ -200,9 +171,6 @@ pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: stream_provide
     return .{ .completed = .{ .completion = completion, .ownership = .owned } };
 }
 
-/// The shared reducer's errors under names that say which protocol failed;
-/// request recovery resends an unreadable reply by these names
-/// (`src/gateway/client.zig` isUnreadableReply).
 fn named(err: anyerror) anyerror {
     return switch (err) {
         error.InvalidEvent => error.InvalidResponsesEvent,
@@ -263,7 +231,6 @@ test "configured responses body has fx's fields, then the model's, with a declar
     const input = fields.get("input").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), input.len);
 
-    // No level chosen: the level's fields stay out, the model's stay in.
     request.provider_options = .{};
     const plain = try build_request(alloc, request, .{ .provider = &provider, .request_fields = metadata.request.?, .effort_fields = metadata.effort("high").?.fields });
     defer alloc.free(plain);
@@ -446,8 +413,6 @@ fn test_consume_in(alloc: Allocator, bytes: []const u8, recorded: *RecordedEvent
 
 test "configured responses reads a real server's text reply with its cached and reasoning counts" {
     const alloc = std.testing.allocator;
-    // Abridged from tests/e2e/fixtures/custom-endpoint-captures/responses-text.sse:
-    // the events and the usage block as Ollama sent them.
     const captured =
         "event: response.created\ndata: {\"response\":{\"id\":\"resp_1\",\"model\":\"qwen2.5:0.5b\",\"object\":\"response\",\"output\":[],\"status\":\"in_progress\"},\"sequence_number\":0,\"type\":\"response.created\"}\n\n" ++
         "event: response.output_item.added\ndata: {\"item\":{\"content\":[],\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"in_progress\",\"type\":\"message\"},\"output_index\":0,\"sequence_number\":1,\"type\":\"response.output_item.added\"}\n\n" ++

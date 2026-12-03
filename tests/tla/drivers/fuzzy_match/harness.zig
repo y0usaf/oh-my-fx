@@ -1,30 +1,3 @@
-//! A JSON-lines shell around the real fuzzy match engine, for the Bun drivers.
-//!
-//! Built from `src/core/shared/fuzzy_match.zig` (or a planted-bug copy of it)
-//! as the `fuzzy_match` module. It reads one request per line and prints one
-//! line per request. Text travels as lowercase hex, so any bytes can.
-//!
-//!   in:  {"case":{"q":"6370","f":[{"h":"2f6d6f64656c","k":"name"}]}}
-//!   out: {"tier":"fuzzy","field":0}         or {"tier":"none","field":null}
-//!
-//!   in:  {"listing":{"items":[[{"h":"...","k":"name"}],...],"q":"...","mode":"ranked"}}
-//!   out: {"shown":[2,0],"at":[2,0],"count":2,"rank_of":[0,1]}
-//!
-//! A listing request builds the listing with the real `Ranking` or `Filter`:
-//! `shown` walks it (the iterator, or `keeps` in base order), `at` reads it
-//! back by index up to `count`, and `rank_of` is `Ranking.rankOf` for each
-//! shown position (empty when filtered). Positions count from 0.
-//!
-//!   in:  {"bench":{"items":[[{"h":"...","k":"name"}],...],"queries":["..."],"passes":5,"legacy":false}}
-//!   out: {"ns":123456,"min_ns":24000,"passes":5,"matches":42}
-//!
-//! A bench request times `passes` runs of every query over every item and
-//! reports the total and the fastest run, which a busy machine disturbs
-//! least. With
-//! `legacy` it times today's substring scan instead: every field against the
-//! whole trimmed query, with `containsIgnoreCase` as
-//! `src/core/shared/text_utils.zig` has it. The harness is a shell and
-//! decides nothing itself.
 const std = @import("std");
 const fuzzy_match = @import("fuzzy_match");
 
@@ -102,9 +75,6 @@ fn fields(alloc: std.mem.Allocator, json: []const FieldJson) ![]fuzzy_match.Fiel
     return out;
 }
 
-/// `containsIgnoreCase` from `src/core/shared/text_utils.zig`, the scan most
-/// menus run today. Copied rather than imported because that file pulls in
-/// fx's I/O layer; it is the benchmark's baseline, not a reference answer.
 fn legacyContains(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (needle.len > haystack.len) return false;
@@ -153,7 +123,6 @@ fn bench(io: std.Io, alloc: std.mem.Allocator, request: BenchJson) !BenchAnswer 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
-    // A bench request carries every item, up to about 10 MiB of JSON.
     const in_buffer = try init.gpa.alloc(u8, 32 << 20);
     defer init.gpa.free(in_buffer);
     var stdin = std.Io.File.stdin().reader(io, in_buffer);

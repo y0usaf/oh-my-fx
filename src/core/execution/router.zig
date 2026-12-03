@@ -13,9 +13,6 @@ pub const RouteKind = local_executor.RouteKind;
 pub const PreparedCommandRoute = local_executor.PreparedCommand;
 pub const RoutedCommandResult = local_executor.CommandResult;
 
-/// Upper bound for raw callback bytes that can still be represented by the
-/// route's ordinary foreground result. Above this bound the route either
-/// rejects output or promotes it to an unordered command artifact.
 pub fn foregroundResultComparisonLimit(
     route: PreparedCommandRoute,
     approved_shell_limit: usize,
@@ -105,16 +102,12 @@ pub fn prepareAuthorizedRoute(
     };
 }
 
-/// A placed command never takes the direct route and never runs its own text
-/// here. The route runs the provider invocation, and the stop grace comes from
-/// the launch. Without a launch there is no provider, so the command is refused.
 fn placedRoute(
     alloc: std.mem.Allocator,
     command_ctx: command_admission.CommandContext,
     source: ?command_admission.ShellAuthorizationSource,
     grant_epoch: ?u64,
 ) !PreparedCommandRoute {
-    // WASM hosts never place a command (A4), so no launch exists there.
     if (comptime host_target.is_wasm) return error.SandboxUnavailable;
     const sandbox = command_ctx.sandbox orelse return error.SandboxUnavailable;
     const run_command = try launch.invocation(

@@ -1,10 +1,3 @@
-//! Personal keyboard shortcuts from the profile's top-level `shortcuts` object.
-//! Each key is a chord, as the chord module parses it. Each value is one action:
-//! a string holding one fx command line, such as "/fast", or an object holding
-//! a saved model preset. Parsing never reads the rest of the profile. One bad
-//! entry rejects the whole map, so a caller that keeps its last good map never
-//! loses shortcuts to a partial edit.
-
 const std = @import("std");
 const key_chord = @import("chord.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -12,29 +5,18 @@ const durable_model = @import("../shared/durable_model.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
-/// The one chord type. Config reads and writes chords only through shortcuts.zig.
 pub const Chord = key_chord.Chord;
 
-/// A key fx keeps for itself, with the reason, from the chord module's table.
 pub const Reserved = key_chord.Reserved;
 
 pub const max_model_bytes: usize = durable_model.max_bytes;
 
-/// Longest chord text a shortcut key may hold, in bytes. This map owns the
-/// limit; the settings store reads it from here.
 pub const max_key_bytes: usize = 64;
 
-/// Most shortcuts one profile may hold. A count bound, not a chord count: an
-/// entry is about 1.2 KiB inline, and a map exists only when the profile sets
-/// shortcuts, so the largest map is a few tens of KiB.
 pub const max_entries: usize = 32;
 
-/// Longest `command` text. It is one line typed by the user, so it shares the
-/// single-line bound that model ids use.
 pub const max_command_bytes: usize = durable_model.max_bytes;
 
-/// What a chord text looks like, for the schema. It follows the chord module's
-/// own grammar; the parser is the rule that counts.
 pub const key_grammar_description = "A key chord: the modifiers ctrl, alt, shift, and super, each at most once and in any order, joined with +, then one key, such as ctrl+f, Alt+Shift+Left, or ctrl+. A plain key with no modifier is typing, not a chord.";
 
 pub const ParseError = error{
@@ -69,19 +51,15 @@ pub const Preset = struct {
     }
 };
 
-/// One fx slash command and its arguments, as one line. The text goes to fx's
-/// command router, never to a shell, so arguments may hold any terminal-safe UTF-8.
 pub const Command = struct {
     len: u16 = 0,
     bytes: [max_command_bytes]u8 = undefined,
 
-    /// The command with its leading "/", borrowed from `self`.
     pub fn text(self: *const Command) []const u8 {
         return self.bytes[0..self.len];
     }
 };
 
-/// What one shortcut runs: a fx command line, or a saved model preset.
 pub const Action = union(enum) {
     command: Command,
     select_model: Preset,
@@ -112,17 +90,10 @@ pub const Map = struct {
     }
 };
 
-/// Longest explanation a rejected chord carries. Callers size their buffers to it.
 pub const max_reason_bytes: usize = 256;
 
-/// Says whether a fx command line may be bound to a key. The caller supplies the
-/// rule: the command router and its registry live outside this folder.
 pub const CommandRule = *const fn (command: []const u8) bool;
 
-/// Where a rejected `shortcuts` value went wrong. Slices borrow from the
-/// parsed JSON, so a caller copies them before that JSON is freed. `reserved`
-/// is set when the chord is a key fx keeps for itself; `command` is set when
-/// the command is one the rule refuses. Each says why.
 pub const Problem = struct {
     chord: []const u8 = "",
     field: []const u8 = "",
@@ -130,8 +101,6 @@ pub const Problem = struct {
     command: ?[]const u8 = null,
 };
 
-/// Why the problem's chord is rejected, written into `buffer`. Null when the
-/// problem names neither a reserved key nor a refused command.
 pub fn problemReason(problem: Problem, buffer: []u8) ?[]const u8 {
     if (problem.reserved) |reserved| return reserved.chord.reservedMessage(buffer) orelse "that key is reserved for fx";
     if (problem.command) |command| {
@@ -142,9 +111,6 @@ pub fn problemReason(problem: Problem, buffer: []u8) ?[]const u8 {
     return null;
 }
 
-/// The reserved table entry a chord text names, in any letter case, or null.
-/// The chord module's canonical names are the only spellings compared, so this
-/// finds every text `Chord.parseChecked` refuses as reserved.
 pub fn reservedEntry(text: []const u8) ?Reserved {
     var buffer: [max_key_bytes]u8 = undefined;
     for (key_chord.reserved) |entry| {
@@ -154,26 +120,20 @@ pub fn reservedEntry(text: []const u8) ?Reserved {
     return null;
 }
 
-/// Validates `value` against the `shortcuts` grammar without materializing a `Map`.
 pub fn validateJsonObject(value: std.json.Value, rule: CommandRule) ParseError!void {
     var ignored: Problem = .{};
     return parseJsonObjectImpl(value, &ignored, rule, null);
 }
 
-/// Like `validateJsonObject`, and records the chord and field that failed.
 pub fn validateJsonObjectChecked(value: std.json.Value, problem: *Problem, rule: CommandRule) ParseError!void {
     return parseJsonObjectImpl(value, problem, rule, null);
 }
 
-/// Parses `value` into `out` in place. On error, `out` is left unchanged.
 pub fn parseJsonObjectInto(value: std.json.Value, rule: CommandRule, out: *Map) ParseError!void {
     var ignored: Problem = .{};
     return parseJsonObjectCheckedInto(value, &ignored, rule, out);
 }
 
-/// Like `parseJsonObjectInto`, and records the chord and field that failed.
-/// Validates the full object before modifying `out` so a failing entry keeps
-/// the caller's previous map intact.
 pub fn parseJsonObjectCheckedInto(value: std.json.Value, problem: *Problem, rule: CommandRule, out: *Map) ParseError!void {
     return parseJsonObjectImpl(value, problem, rule, out);
 }
@@ -215,15 +175,11 @@ fn parseJsonObjectImpl(value: std.json.Value, problem: *Problem, rule: CommandRu
     dst.entries_len = count;
 }
 
-/// Validates one entry's action without returning a 1 KiB `Action` by value.
 pub fn validateAction(value: std.json.Value, rule: CommandRule) ParseError!void {
     var ignored: Problem = .{};
     return fillActionChecked(value, &ignored, rule, null);
 }
 
-/// A string is one command line; an object is a model preset. Any other JSON
-/// type is refused. The failing field is the chord's own entry, so a command
-/// error names `shortcuts.<chord>` and never a field of the value.
 fn fillActionChecked(value: std.json.Value, problem: *Problem, rule: CommandRule, out: ?*Action) ParseError!void {
     switch (value) {
         .string => |text| {
@@ -250,9 +206,6 @@ fn fillActionChecked(value: std.json.Value, problem: *Problem, rule: CommandRule
     }
 }
 
-/// A command is "/name", then optional arguments, all on one line. Its name is
-/// lowercase letters, digits, and hyphens, starting with a letter. The arguments
-/// may hold any terminal-safe UTF-8.
 fn fillCommand(text: []const u8, out: ?*Command) ParseError!void {
     if (text.len < 2 or text.len > max_command_bytes) return error.InvalidCommand;
     if (text[0] != '/' or text[text.len - 1] == ' ' or !text_utils.isTerminalSafe(text)) return error.InvalidCommand;
@@ -268,7 +221,6 @@ fn fillCommand(text: []const u8, out: ?*Command) ParseError!void {
     }
 }
 
-/// Records the field that failed, so the caller can name it, and returns `err`.
 fn fail(problem: *Problem, field: []const u8, err: ParseError) ParseError {
     problem.field = field;
     return err;
@@ -297,7 +249,6 @@ fn fillPreset(object: std.json.ObjectMap, problem: *Problem, out: ?*Preset) Pars
     writePreset(provider, model_value.string, effort, fast_value.bool, out) catch |err| return fail(problem, "model", err);
 }
 
-/// The one rule for a preset's fields.
 fn writePreset(
     provider: model_provider.ProviderId,
     model_text: []const u8,
@@ -593,9 +544,6 @@ test "every saved input of the shortcut_map fuzz target starts with the length o
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").shortcut_map);
 }
 
-/// Whatever bytes the profile holds, the map is refused or keeps its laws:
-/// each chord is canonical and appears once, and each action keeps its own
-/// rules for models and commands.
 fn fuzzShortcutMap(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [4096]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
@@ -609,9 +557,6 @@ fn fuzzShortcutMap(_: void, smith: *std.testing.Smith) anyerror!void {
     try expectRefusalLaws(parsed.value);
 }
 
-/// Under a rule that refuses some commands, the map keeps none of them, and a
-/// refused or reserved chord carries a reason that fits its buffer and is safe
-/// to draw.
 fn expectRefusalLaws(value: std.json.Value) !void {
     var problem: Problem = .{};
     var map: Map = .{};

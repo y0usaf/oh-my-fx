@@ -1,6 +1,3 @@
-//! Semantic execution facts for host-owned instrumentation. No trace schema,
-//! exporter, or durable state lives here. All event payloads are borrowed for
-//! the synchronous callback; a retaining sink must copy them and be thread safe.
 const std = @import("std");
 const types = @import("../../shared/types.zig");
 const provider = @import("../stream_provider.zig");
@@ -9,7 +6,6 @@ pub const ModelPurpose = enum { agent, compaction, vision, title, permission_rev
 pub const TurnOutcome = enum { completed, interrupted, failed, paused, yielded, cancelled, fenced };
 pub const WaitKind = enum { approval, question, mcp_form, mcp_url };
 pub const WaitOutcome = enum { accepted, denied, cancelled, failed, timed_out };
-// The published SDK type still lists `input_required`; fx no longer sends it.
 pub const McpStatus = enum { success, failure, cancelled, input_required, unavailable, unknown };
 pub const WaitRequest = struct {
     kind: WaitKind,
@@ -44,9 +40,7 @@ pub const Event = union(enum) {
         error_name: ?[]const u8 = null,
         usage: ?types.ToolUsage = null,
     },
-    /// Accepted into the engine's conversation, not a durable-write receipt.
     tool_result: struct { call: types.ToolCall, output: []const u8, status: types.PersistedToolStatus },
-    /// The whole permission evaluation, not necessarily a human wait.
     permission_start: types.ToolCall,
     permission_end: struct { call: types.ToolCall, decision: ?types.ToolPermissionDecision = null, error_name: ?[]const u8 = null },
     wait_start: struct { id: usize, request: WaitRequest },
@@ -69,9 +63,7 @@ pub const Sink = struct {
 };
 
 pub const Observer = struct {
-    // One observer per worker execution, including a resumed execution.
     sink: Sink,
-    /// Execution-local ordinals, never debug counters or durable operation IDs.
     step_index: std.atomic.Value(usize) = .init(0),
     next_model: std.atomic.Value(usize) = .init(1),
     next_operation: std.atomic.Value(usize) = .init(1),

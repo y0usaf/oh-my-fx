@@ -1,14 +1,4 @@
 #!/bin/sh
-# Model-check RexRule: the require line and fx.lua in Rex's init.lua, fx's
-# lock, and the rollback, against five safety invariants.
-#
-# design and design-three must pass, with crashes and faults on. Each
-# mutant-* plants one bug and must fail the invariant named in its verdict
-# below. simulate-ideal and simulate-nonideal run random walks; SIM_RUNS sets
-# how many (default 20000).
-#
-# Needs Java 11+ and tla2tools.jar, as ../README.md describes. CI does not
-# run this check.
 set -eu
 
 cd "$(dirname "$0")"

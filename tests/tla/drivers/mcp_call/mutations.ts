@@ -1,14 +1,3 @@
-// Proves no check is vacuous. Each planted bug in mutations.json breaks one
-// guard, in the spec or in the code, and must make its named property fail.
-//
-// A spec bug is checked twice, on its config (MCMcpCall.cfg unless it names
-// MCQueue.cfg or MCDrained.cfg): TLC on the mutated model with only the named
-// property, which must report exactly that property violated, and with the
-// whole config, which must fail. A code bug is planted in a copy of
-// src/core/mcp_host/mcp_call.zig, the harness is rebuilt from the copy, and
-// both directions run: a spec-to-code sweep of the model graphs must find the
-// core leaving the model, and the code-to-spec traces must violate the named
-// property alone and fail the full trace check.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { codeToSpec } from "./code-to-spec.ts";
@@ -18,7 +7,6 @@ import { specToCode } from "./spec-to-code.ts";
 type Mutation = { id: string; breaks: string; find: string; replace: string; expect: string; cfg?: string };
 export const mutations = JSON.parse(readFileSync(join(MODEL_DIR, "mutations.json"), "utf8")) as { spec: Mutation[]; code: Mutation[] };
 
-/// A state graph TLC wrote, and the limits of the config that wrote it.
 export type Graph = { name: string; path: string; limits: Limits };
 
 export type MutationResult = {
@@ -65,7 +53,6 @@ export async function codeMutations(dir: string, graphs: Graph[], seed: number, 
     const source = join(work, "mcp_call.zig");
     writeFileSync(source, plant(core, mutation.find, mutation.replace, mutation.id));
     const bin = buildHarness(work, source);
-    // The graphs in order; the first that finds the core leaving the model ends the sweep.
     let found: string | null = null;
     for (const graph of graphs) {
       const sweep = await specToCode(bin, graph.path, graph.limits);

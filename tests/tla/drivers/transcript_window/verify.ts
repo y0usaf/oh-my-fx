@@ -1,31 +1,3 @@
-// `bun run verify` from tests/tla/transcript_window/: the one gate for the
-// transcript window design. In order, and every step must pass:
-//
-//   1. the pinned TLC and the Java that runs it;
-//   2. TLC on TranscriptWindow.tla with the saved, --no-save, and Ctrl+O
-//      liveness configs;
-//   3. the state graphs of the two sweep configs;
-//   4. pure-core-imports: the core imports only std and touches no clock,
-//      file, process, thread, or global state;
-//   5. the core's inline tests;
-//   6. the harness, built from the real src/ui/transcript/transcript_window.zig;
-//   7. spec to code: every edge of both sweep graphs replayed on the real core;
-//   8. code to spec: scripted and random traces with real crashes and faulty
-//      log replies, saved and --no-save, checked by TLC;
-//   9. every planted bug in the spec caught by the law it names;
-//  10. every planted bug in the core caught by a conformance direction;
-//  11. traceability: DESIGN.md, the configs, the tests, and the bugs agree;
-//  12. binary to spec: the built fx binary through three compaction cycles,
-//      Ctrl+O, and a resume, its traced window steps replayed on the core and
-//      checked by TLC (binary-to-spec.ts). FX_BIN picks the binary.
-//
-// With --ci, CI's TLA+ transcript window job leaves out steps 9, 10, and 12:
-// the planted bugs measure the checks rather than the code, and the binary
-// run needs a built fx and tmux.
-//
-// Settings: FX_TRANSCRIPT_WINDOW_SEED (default 20261030),
-// FX_TRANSCRIPT_WINDOW_TRACES (random traces per session kind, default 200),
-// FX_TLA_OUT (where the report goes).
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT, outDir, writeJson } from "../lib/tlc.ts";
@@ -50,9 +22,7 @@ function stage(name: string, ok: boolean, summary: string) {
   if (!ok) failures.push(name);
 }
 
-/// Everything the core may not do, by the text that would do it. Zig allows
 /// space, a line break, or a line comment between @import and its bracket,
-/// and zig fmt keeps them, so the first pattern skips them too.
 const IMPURE = [/@import(?![A-Za-z0-9_])(?:\s|\/\/[^\n]*(?:\n|$))*\((?:\s|\/\/[^\n]*(?:\n|$))*"(?!std")/, /std\.time/, /std\.Io/, /std\.fs/, /std\.process/, /std\.posix/, /std\.os/, /std\.Thread/, /@cImport/, /std\.crypto\.random/, /^var /m];
 
 function sweepConfig(cfg: string): { config: Config; none: number } {

@@ -15,7 +15,6 @@ pub fn move(
     return moveIntent(.{ .kind = motion }, edit, entities, vertical);
 }
 
-/// Applies one layout-independent motion intent to Core-owned input state.
 pub fn moveIntent(
     intent: input_action.MoveIntent,
     edit: *editor_state.State,

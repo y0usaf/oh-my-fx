@@ -1,8 +1,3 @@
-//! Process-wide runtime for custom model connections with `"auth": {"type": "command"}`.
-//! Holds one token per connection across the process, keeps at most one helper
-//! run in flight per connection, and follows `command_token.zig`
-//! (`tests/tla/configured_provider/ConfiguredAuth.tla`, design "b").
-
 const std = @import("std");
 const command_helper = @import("command_helper.zig");
 const command_token = @import("command_token.zig");
@@ -17,17 +12,13 @@ const wait_poll_ms: i64 = 25;
 
 pub const Connection = struct {
     identity: [32]u8,
-    /// Borrowed for the call.
     argv: []const []const u8,
-    /// Borrowed for the call; null inherits fx's own directory.
     cwd: ?[]const u8 = null,
 };
 
 pub const Lease = struct {
-    /// Owned by the caller's allocator; zeroed on `deinit`.
     token: []u8,
     gen: command_token.Gen,
-    /// Owned by the caller's allocator; header values are zeroed on `deinit`.
     headers: []command_helper.Header,
 
     pub fn deinit(self: *Lease, alloc: std.mem.Allocator) void {
@@ -50,26 +41,19 @@ const Entry = struct {
     occupied: bool = false,
     identity: [32]u8 = @splat(0),
     state: command_token.State = .{},
-    /// Owned; allocated with `std.heap.c_allocator`. Zeroed when replaced or dropped.
     held_token: ?[]u8 = null,
     held_expires_at_s: ?i64 = null,
-    /// Owned; allocated with `std.heap.c_allocator`. Values zeroed when replaced or dropped.
     held_headers: ?[]command_helper.Header = null,
     held_gen: command_token.Gen = 0,
-    /// Owned by the entry (`std.heap.c_allocator`) while a task runs or awaits collection.
     task_argv: ?[][]u8 = null,
-    /// Owned; allocated with `std.heap.c_allocator`.
     task_cwd: ?[]u8 = null,
     task: ?std.Io.Future(void) = null,
-    /// Starts that are awaiting the task an earlier run left. `shutdown` waits
-    /// for them, so none is still in the await when shutdown returns.
     awaiting_old_task: u32 = 0,
     run_cancel: std.atomic.Value(bool) = .init(false),
     changed: std.Io.Condition = .init,
     completions: u64 = 0,
     active_run_id: u64 = 0,
     last_run_succeeded: bool = false,
-    /// Owned; allocated with `std.heap.c_allocator`.
     failure_message: ?[]u8 = null,
 
     fn replaceHeld(
@@ -129,12 +113,8 @@ const Entry = struct {
 
 var mutex: std.Io.Mutex = .init;
 var entries: [configured_provider.max_providers]Entry = @splat(.{});
-/// Set by `shutdown` under `mutex`. No helper starts once it is set, and a
-/// request that waits when it is set fails.
 var closing: bool = false;
 
-/// Returns a lease for `connection`'s current token, running the helper if
-/// needed. Caller owns the returned `Lease` and calls `deinit`.
 pub fn token(
     alloc: std.mem.Allocator,
     connection: Connection,
@@ -147,11 +127,6 @@ pub fn token(
 
     if (closing) return error.HelperFailed;
     const entry = try findOrCreateEntryLocked(connection.identity);
-    // A waiter returns null when the run it woke for printed a token that a
-    // refusal or an expiry dropped before the waiter took it, so the loop asks
-    // again: it joins a run or starts one, as `tests/tla/configured_provider/
-    // ConfiguredAuth.tla` `Collect` models. The waiter's deadline and cancel
-    // flag end the loop when they are set.
     while (true) {
         expireIfNeededLocked(entry, io);
         if (try executePlanLocked(alloc, entry, io, connection, command_token.need(&entry.state), cancel_flag, deadline)) |lease| {
@@ -160,8 +135,6 @@ pub fn token(
     }
 }
 
-/// Drops `identity`'s cached token when it still matches `sent`. Called on
-/// every 401; never waits and never starts a helper.
 pub fn refused(identity: [32]u8, sent: command_token.Gen) void {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
@@ -179,8 +152,6 @@ pub fn refused(identity: [32]u8, sent: command_token.Gen) void {
     });
 }
 
-/// Returns an owned copy of the last terminal-safe helper failure message for
-/// `identity`, or null when none is recorded.
 pub fn lastFailure(alloc: std.mem.Allocator, identity: [32]u8) std.mem.Allocator.Error!?[]u8 {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
@@ -191,10 +162,6 @@ pub fn lastFailure(alloc: std.mem.Allocator, identity: [32]u8) std.mem.Allocator
     return try alloc.dupe(u8, message);
 }
 
-/// Signals every running helper to stop and awaits every stored task so no
-/// helper process outlives fx (`RULES.md` R3.9). It returns only after every
-/// start that was awaiting an earlier task has left that await, and no start
-/// after this one spawns a helper.
 pub fn shutdown() void {
     const io = io_mod.getIo();
     var tasks: [configured_provider.max_providers]?std.Io.Future(void) = @splat(null);
@@ -211,8 +178,6 @@ pub fn shutdown() void {
         }
         for (&entries) |*entry| {
             while (entry.awaiting_old_task > 0) {
-                // The condition is only a poll: each pass rechecks the count
-                // under `mutex`, so a timeout or a cancel just loops again.
                 entry.changed.waitTimeout(io, &mutex, .{
                     .duration = .{ .raw = .fromMilliseconds(wait_poll_ms), .clock = .awake },
                 }) catch |err| switch (err) {
@@ -294,9 +259,6 @@ fn startRunLocked(
     cancel_flag: *const std.atomic.Value(bool),
     deadline: ?std.Io.Clock.Timestamp,
 ) TokenError!void {
-    // Unlock while awaiting the previous task because a cancelled runTask locks
-    // `mutex` before returning. shutdown waits for the await through
-    // `awaiting_old_task`, and a shutdown that began meanwhile ends the start.
     if (entry.task) |*existing| {
         var old_task = existing.*;
         entry.task = null;
@@ -539,8 +501,6 @@ test "dupeArgv frees what it copied when an allocation fails" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
 }
 
-/// Stops every run, clears every entry, and lets helpers start again. Tests
-/// call it instead of `shutdown`, which refuses new runs until the process ends.
 pub fn resetForTest() void {
     shutdown();
     const io = io_mod.getIo();
@@ -658,13 +618,9 @@ test "two concurrent token calls run helper once and both receive t1" {
 
     var w1: Worker = .{ .conn = conn, .cancel = &cancel };
     var w2: Worker = .{ .conn = conn, .cancel = &cancel };
-    // Registered before the threads start, so a failed check below still
-    // frees each lease a worker got.
     defer if (w1.lease) |*lease| lease.deinit(std.testing.allocator);
     defer if (w2.lease) |*lease| lease.deinit(std.testing.allocator);
     {
-        // Both threads are joined when this block ends, on every path, so no
-        // assertion reads a result a thread has not finished writing.
         const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
         defer t1.join();
         const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
@@ -849,15 +805,11 @@ test "cancelling one of two waiters returns Cancelled to it while second receive
     const cancel2 = std.atomic.Value(bool).init(false);
     var w1: Worker = .{ .conn = conn, .cancel = &cancel1 };
     var w2: Worker = .{ .conn = conn, .cancel = &cancel2 };
-    // Registered before the threads start, so a failed check below still
-    // frees each lease a worker got.
     defer if (w1.lease) |*lease| lease.deinit(std.testing.allocator);
     defer if (w2.lease) |*lease| lease.deinit(std.testing.allocator);
     var waiters_seen: u16 = 0;
     var cancel_start: i64 = 0;
     {
-        // Both threads are joined when this block ends, on every path. A failed
-        // step releases t1 first, so its wait cannot outlive the test.
         const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
         defer {
             cancel1.store(true, .release);
@@ -930,8 +882,6 @@ test "shutdown during slow run returns within two seconds" {
     var shutdown_ms: i64 = 0;
     {
         const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
-        // Shutdown ends the run, so the thread finishes on every path. It is
-        // joined when this block ends, before any assertion reads its result.
         defer {
             shutdown();
             thread.join();
@@ -990,8 +940,6 @@ test "a waiter woken after another request's refusal runs the helper again inste
         .cwd = cwd,
     };
 
-    // R1 holds a run that has not printed. The lock is taken and released
-    // below, so the run's delivery and R1's refusal happen in one step.
     {
         const io = io_mod.getIo();
         mutex.lockUncancelable(io);
@@ -1016,14 +964,10 @@ test "a waiter woken after another request's refusal runs the helper again inste
     };
 
     var r2: Worker = .{ .conn = conn };
-    // Registered before the thread starts, so a failed check below still
-    // frees the lease the worker got.
     defer if (r2.lease) |*lease| lease.deinit(std.testing.allocator);
     var waiters_before_wake: u16 = 0;
     {
         const thread = try std.Thread.spawn(.{}, Worker.run, .{&r2});
-        // R2 waits until the wake-up below. A failed step before that releases
-        // R2 through its cancel flag, so the join cannot wait for ever.
         var woke = false;
         defer {
             if (!woke) r2.cancel.store(true, .release);
@@ -1041,8 +985,6 @@ test "a waiter woken after another request's refusal runs the helper again inste
             mutex.lockUncancelable(io);
             defer mutex.unlock(io);
             const entry = findEntryLocked(id) orelse return error.TestEntryMissing;
-            // The run prints t1 and wakes R2. R1 then gets 401 and drops t1 before
-            // R2 takes the lock again.
             _ = command_token.printed(&entry.state);
             entry.replaceHeld(try std.heap.c_allocator.dupe(u8, "t1"), null, &.{}, 1);
             entry.last_run_succeeded = true;
@@ -1152,14 +1094,10 @@ test "a woken waiter re-plans instead of taking a token marked expired" {
     };
 
     var r2: Worker = .{ .conn = conn };
-    // Registered before the thread starts, so a failed check below still
-    // frees the lease the worker got.
     defer if (r2.lease) |*lease| lease.deinit(std.testing.allocator);
     var waiters_before_wake: u16 = 0;
     {
         const thread = try std.Thread.spawn(.{}, Worker.run, .{&r2});
-        // R2 waits until the wake-up below. A failed step before that releases
-        // R2 through its cancel flag, so the join cannot wait for ever.
         var woke = false;
         defer {
             if (!woke) r2.cancel.store(true, .release);
@@ -1177,8 +1115,6 @@ test "a woken waiter re-plans instead of taking a token marked expired" {
             mutex.lockUncancelable(io);
             defer mutex.unlock(io);
             const entry = findEntryLocked(id) orelse return error.TestEntryMissing;
-            // The run prints the token and wakes R2. Before R2 takes the lock, fx
-            // learns that the token has expired.
             _ = command_token.printed(&entry.state);
             entry.replaceHeld(try std.heap.c_allocator.dupe(u8, "expired-t1"), null, &.{}, 1);
             entry.last_run_succeeded = true;
@@ -1211,7 +1147,6 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
         .cwd = cwd,
     };
 
-    // The old task of an earlier run, still winding down until the test releases it.
     const Gate = struct {
         release: std.atomic.Value(bool) = .init(false),
 
@@ -1230,7 +1165,6 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
         const entry = try findOrCreateEntryLocked(id);
         entry.task = try std.Io.concurrent(io, Gate.run, .{&gate});
     }
-    // Runs before resetForTest's shutdown, which awaits the gate's task.
     defer gate.release.store(true, .release);
 
     const Worker = struct {
@@ -1263,9 +1197,6 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
     {
         var worker_thread: ?std.Thread = null;
         var closer_thread: ?std.Thread = null;
-        // Releases the old task, so each thread that waits on it can end, then
-        // joins every thread that started. It runs on every path, before any
-        // assertion reads the results.
         defer {
             gate.release.store(true, .release);
             if (closer_thread) |t| t.join();
@@ -1274,7 +1205,6 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
 
         worker_thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
 
-        // Wait until the request is awaiting the old task: it has taken entry.task and set running.
         const await_start = io_mod.milliTimestamp();
         while (!awaiting and io_mod.milliTimestamp() - await_start < 2_000) {
             const io = io_mod.getIo();
@@ -1290,8 +1220,6 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
 
         closer_thread = try std.Thread.spawn(.{}, Closer.run, .{&closer});
 
-        // Wait until shutdown has begun. If it returns without waiting for the await,
-        // it does so within this window.
         const began_start = io_mod.milliTimestamp();
         while (!began and io_mod.milliTimestamp() - began_start < 2_000) {
             began = closingForTest();

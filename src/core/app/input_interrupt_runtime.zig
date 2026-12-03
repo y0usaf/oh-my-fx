@@ -54,12 +54,9 @@ pub fn InterruptRuntime(comptime App: type) type {
                     if (app.auth.providerPreparationPending()) return true;
                 }
             }
-            // A setting change that waits for its hooks is active work too (R2.4).
-            // A finished check waits only for the tick, so Esc and Ctrl-C keep their normal meaning then.
             if (comptime @hasField(App, "hook_gate")) {
                 if (app.hook_gate.cancelable()) return true;
             }
-            // A `/hook test` counts as active work, so Esc and Ctrl-C reach it. Other `/hook` verbs do not.
             if (comptime @hasField(App, "hook_job")) {
                 if (app.hook_job.cancelable()) return true;
             }
@@ -76,10 +73,6 @@ pub fn InterruptRuntime(comptime App: type) type {
             return true;
         }
 
-        /// Cancels a `/compact` that waits for the next message, as the note
-        /// before it says Esc does. The worker sets that request only while
-        /// it works, and only this thread gives it work, so once it is idle
-        /// the request is this thread's to clear.
         pub fn cancelScheduledCompaction(app: *App, agent: *AppAgent) bool {
             if (comptime !agents.hasAgentField(App, "session")) return false;
             if (comptime !@hasField(@TypeOf(agent.session), "agent")) return false;
@@ -128,8 +121,6 @@ pub fn InterruptRuntime(comptime App: type) type {
                 return;
             }
             if (!agent.stream.active) return;
-            // Pending approval keeps the stream active until resolution.
-            // Avoid duplicate cancellation notices once the worker is cancelled.
             if (turnCancelled(agent)) return;
             const compacting = if (comptime @hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) blk: {
                 const observed = agent.worker.compactionActivitySnapshot();
@@ -206,9 +197,6 @@ pub fn InterruptRuntime(comptime App: type) type {
             return shell_runtime.activeToolActivityCount(&app.shell);
         }
 
-        /// Whether the agent's turn is already cancelled. A steer's
-        /// interrupt of the model is not a cancel, so the user's cancel
-        /// still stops the turn and its workspace captures.
         fn turnCancelled(agent: *AppAgent) bool {
             if (comptime @hasDecl(@TypeOf(agent.worker), "isTurnCancelRequested")) return agent.worker.isTurnCancelRequested();
             return agent.worker.isCancelRequested();
@@ -288,7 +276,6 @@ test "idle compaction feedback dismissal is scoped and never cancels active work
 }
 
 test "a hook check that finished is not active work while it waits for the tick" {
-    // A change whose check is done but not yet taken: it still waits, and Esc can no longer stop it.
     const FinishedGate = struct {
         pub fn isPending(_: *const @This()) bool {
             return true;
@@ -379,8 +366,6 @@ test "a cancel drops the finished turn the pacer held, so a later report is not 
     agent.worker.enableCommitGate();
     agent.stream.active = true;
 
-    // A turn finished and was committed and acknowledged at drain, while the
-    // pacer still shows the answer.
     const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
     try agent.worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
     var taken = agent.worker.takeEvents();
@@ -391,13 +376,10 @@ test "a cancel drops the finished turn the pacer held, so a later report is not 
     try std.testing.expect(app.pacer.deferFinish(@import("../../ui/assistant/pacer.zig").DeferredPresentation.fromFinishedPrompt(.{ .turn = turn })));
     try std.testing.expectEqual(@as(u32, 0), agent.worker.unacknowledged_finishes);
 
-    // The user cancels. Only the pacer's deferred presentation is dropped; the
-    // commit gate stays clear.
     try InterruptRuntime(App).cancelActiveOperation(&app, agent);
     try std.testing.expect(app.pacer.deferred_presentation == null);
     try std.testing.expectEqual(@as(u32, 0), agent.worker.unacknowledged_finishes);
 
-    // A later turn finishes and is committed, and a report missed it.
     agent.worker.worker_processing = true;
     agent.worker.active_turn_id = 9;
     agent.worker.direct_steering_closed = true;

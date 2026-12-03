@@ -5,12 +5,8 @@ const text_utils = @import("../../shared/text_utils.zig");
 
 const minimum_letters: usize = 5;
 const minimum_unexpected_prose_letters: usize = 8;
-/// A non-Latin script needs at least one fifth of the reply's prose letters.
 const unexpected_share_denominator: usize = 5;
-/// A clause shorter than this is too short to say it is not English.
 const minimum_clause_words: usize = 3;
-/// How many bytes of a reply or context message the script probe reads. The
-/// probe cuts on a character boundary with `text_utils.utf8PrefixByBytes`.
 pub const probe_limit_bytes: usize = 4096;
 
 pub const Script = language_script.Script;
@@ -32,10 +28,6 @@ pub const DecisionInput = struct {
     cancelled: bool = false,
 };
 
-/// The script of a reply, or no script when the text is not clearly in one.
-/// A non-Latin script counts only with eight or more of its own prose letters,
-/// at least a fifth of the prose letters, and no English word in the prose. Otherwise Latin counts when
-/// it is the dominant script.
 pub fn evidence(text: []const u8) Evidence {
     if (!std.unicode.utf8ValidateSlice(text)) return .{ .script = null, .letters = 0, .dominant_letters = 0 };
     const profiles = language_script.profile_prose_pair(text);
@@ -73,8 +65,6 @@ fn latin_evidence(letters: usize, dominant_letters: usize) Evidence {
     };
 }
 
-// noinline: this prompt scan runs on every turn, so it keeps its own function
-// and the turn loop can compile for size.
 pub noinline fn infer_expectation(prompt: []const u8) ?Script {
     if (!is_plain_ascii(prompt)) return null;
     if (has_enclosing_mark(prompt) or has_single_quote_edge(prompt)) return null;
@@ -94,7 +84,6 @@ pub fn decide(input: DecisionInput) Decision {
     return if (input.correction_attempted) .fail_without_commit else .retry_once;
 }
 
-/// Whether every byte is printable ASCII, a tab, or a line break.
 fn is_plain_ascii(text: []const u8) bool {
     for (text) |byte| {
         const printable = byte >= 0x20 and byte <= 0x7E;
@@ -103,7 +92,6 @@ fn is_plain_ascii(text: []const u8) bool {
     return true;
 }
 
-/// Whether the text has a quote, a code span, or a bracket.
 fn has_enclosing_mark(text: []const u8) bool {
     for (text) |byte| {
         switch (byte) {
@@ -114,8 +102,6 @@ fn has_enclosing_mark(text: []const u8) bool {
     return false;
 }
 
-/// Whether a token starts with an apostrophe, or ends with one before a
-/// trailing punctuation mark.
 fn has_single_quote_edge(text: []const u8) bool {
     var tokens: Tokens = .{ .text = text };
     while (tokens.next()) |token| {
@@ -184,9 +170,6 @@ fn has_authority_word(text: []const u8) bool {
     return false;
 }
 
-/// Whether every clause of `minimum_clause_words` words or more holds an
-/// English word. A clause ends at a line break, or after a token that ends in
-/// . ! ? ; or :.
 fn every_long_clause_has_english(text: []const u8) bool {
     var clause: EnglishClauseCount = .{};
     var tokens: Tokens = .{ .text = text };
@@ -208,7 +191,6 @@ const EnglishClauseCount = struct {
         if (is_english_word(without_trailing_punctuation(token))) self.has_english = true;
     }
 
-    /// Ends the clause, and reports whether it is too short to judge or holds an English word.
     fn close(self: *EnglishClauseCount) bool {
         const passes = self.words < minimum_clause_words or self.has_english;
         self.* = .{};
@@ -216,11 +198,9 @@ const EnglishClauseCount = struct {
     }
 };
 
-/// The tokens of a text: runs of bytes between space, tab, CR, and LF.
 const Tokens = struct {
     text: []const u8,
     index: usize = 0,
-    /// Whether a line break came just before the token last returned.
     line_break: bool = false,
 
     fn next(self: *Tokens) ?[]const u8 {
@@ -253,7 +233,6 @@ fn is_trailing_punctuation(byte: u8) bool {
     };
 }
 
-/// The token without its trailing run of `.`, `,`, `!`, `?`, `;`, and `:`.
 fn without_trailing_punctuation(token: []const u8) []const u8 {
     var end = token.len;
     while (end > 0 and is_trailing_punctuation(token[end - 1])) end -= 1;
@@ -267,15 +246,11 @@ fn has_ascii_letter(token: []const u8) bool {
     return false;
 }
 
-/// The words of a request that show it is English, one of them required.
 const authority_words = [_][]const u8{
     "the",    "this", "that", "these", "those",  "you",   "your",
     "please", "what", "why",  "how",   "should", "would", "could",
 };
 
-/// The English function words: the authority words and more. Words that another
-/// Latin-script language also uses are left out, so they cannot pass a clause
-/// in that language as English.
 const english_function_words = authority_words ++ [_][]const u8{
     "and",   "were",  "being",   "its",     "with",    "from",  "if",
     "then",  "does",  "did",     "they",    "their",   "there", "here",
@@ -285,8 +260,6 @@ const english_function_words = authority_words ++ [_][]const u8{
     "since", "yes",   "she",     "him",     "out",     "up",
 };
 
-/// Real English contractions, in lowercase, with an ASCII apostrophe. A
-/// contraction counts as English only as one exact word, so "Can'a" does not.
 const english_contractions = [_][]const u8{
     "don't",    "doesn't",  "didn't",   "isn't",     "aren't",    "wasn't",
     "weren't",  "won't",    "wouldn't", "couldn't",  "shouldn't", "haven't",
@@ -301,11 +274,8 @@ const english_contractions = [_][]const u8{
     "must've",  "might've",
 };
 
-/// "I" and its contractions count as English only with a capital I.
 const capital_i_words = [_][]const u8{ "I", "I'm", "I've", "I'll", "I'd" };
 
-/// Whether a word is an English function word, an English contraction, or a
-/// capital I. Words compare exactly, ignoring ASCII case except for "I".
 fn is_english_word(word: []const u8) bool {
     for (capital_i_words) |candidate| {
         if (std.mem.eql(u8, word, candidate)) return true;
@@ -314,7 +284,6 @@ fn is_english_word(word: []const u8) bool {
         contains_ignoring_case(&english_contractions, word);
 }
 
-/// Whether a word is an authority word, or a contraction whose stem is one.
 fn is_authority_word(word: []const u8) bool {
     if (contains_ignoring_case(&authority_words, word)) return true;
     const apostrophe = std.mem.findScalar(u8, word, '\'') orelse return false;
@@ -335,8 +304,6 @@ fn repeat_pair(comptime pair: []const u8, comptime count: usize) []const u8 {
     return text;
 }
 
-/// The prompts for which `infer_expectation` does not give `expected`, one per
-/// line, for a test to compare with an empty string.
 fn unexpected_expectations(prompts: []const []const u8, expected: ?Script) ![]u8 {
     var misses: std.ArrayList(u8) = .empty;
     errdefer misses.deinit(std.testing.allocator);
@@ -396,7 +363,6 @@ test "response language evidence distinguishes clear scripts" {
         Script.han,
         evidence("接下来我将检查项目中的锁文件（如 package-lock.json、Cargo.lock、Pipfile.lock 等）及其对应的清单文件。").script.?,
     );
-    // Han letters with English identifiers: the words are not function words, so it is a drift reply.
     try std.testing.expectEqual(
         Script.han,
         evidence("我将检查 lockfile 和 dependency manifest，查找损坏问题。").script.?,
@@ -446,9 +412,7 @@ test "response language expectation follows the current human unless a switch ma
 
 test "response language expectation abstains for non-English requests that quote English" {
     const requests = [_][]const u8{
-        // Vietnamese asks for a Korean translation (#809).
         "Dịch nội dung sau sang tiếng Hàn. The lockfile is broken again.",
-        // Latin-script languages written in ASCII only.
         "Terjemahkan ke bahasa Korea. The lockfile is broken again.",
         "Tolong terjemahkan teks berikut ke bahasa Korea: The lockfile is broken again and the build " ++
             "fails when you run it, so please check what changed in the last commit and tell me why it broke.",
@@ -460,9 +424,7 @@ test "response language expectation abstains for non-English requests that quote
         "Traduce esto al coreano. The lockfile is broken again.",
         "Traduci questo testo in coreano. The lockfile is broken again.",
         "Vertaal dit naar het Koreaans. The lockfile is broken again.",
-        // "i" is a word in Italian; only the capital "I" counts as English.
         "Traduci i file in coreano. The lockfile is broken again.",
-        // Any Latin letter outside ASCII abstains, even in English.
         "Ask José to review the lockfile.",
     };
     for (requests) |prompt| {
@@ -489,11 +451,8 @@ test "response language expectation keeps plain English" {
 }
 
 test "response language expectation judges clauses of three or more words" {
-    // Two words are too few to say a clause is not English.
     try std.testing.expectEqual(Script.latin, infer_expectation("Tolong terjemahkan. The lockfile is broken again.").?);
     try std.testing.expect(infer_expectation("Tolong terjemahkan ini. The lockfile is broken again.") == null);
-    // "it" and "to" are words of Vietnamese and Polish, so a clause whose only
-    // English words are such words is not judged English either.
     try std.testing.expect(infer_expectation("Make it work now. Please check the result.") == null);
     try std.testing.expectEqual(Script.latin, infer_expectation("Make the parser work now. Please check the result.").?);
 }
@@ -506,51 +465,44 @@ test "response language expectation ends a clause at a line break and skips a tw
 }
 
 test "response language expectation ignores English words that another language uses" {
-    // One request for each word that the English list leaves out because a
-    // Latin-script language uses it as an ordinary word, written without
-    // accents and followed by quoted English.
     const requests = [_][]const u8{
-        "Sprawdz to w pliku konfiguracyjnym. The lockfile is broken again.", // to: Polish
-        "Kunnen we dit vandaag nog oplossen? The lockfile is broken again.", // we: Dutch
-        "Is dit een bug of een feature? The lockfile is broken again.", // of: Dutch
-        "Mohl by to nekdo zkontrolovat? The lockfile is broken again.", // by: Czech
-        "Her gun yeni bir hata cikiyor. The lockfile is broken again.", // her: Turkish
-        "Praat even over de nieuwe build. The lockfile is broken again.", // over: Dutch
-        "Let goed op de volgorde van de tests. The lockfile is broken again.", // let: Dutch
-        "My musimy to jeszcze sprawdzic. The lockfile is broken again.", // my: Polish
-        "Hij had de test nooit gedraaid. The lockfile is broken again.", // had: Dutch
-        "Det er for langsomt i dag. The lockfile is broken again.", // for: Danish
-        "Ich will das Problem verstehen. The lockfile is broken again.", // will: German
-        "Also gut, dann pruefen wir das. The lockfile is broken again.", // also: German
-        "All diese Tests laufen zu langsam. The lockfile is broken again.", // all: German
-        "Tu has cambiado el archivo de configuracion. The lockfile is broken again.", // has: Spanish
-        "Vi skal have den nye version ud. The lockfile is broken again.", // have: Danish
-        "Det kraschar under installationen. The lockfile is broken again.", // under: Swedish
-        "Us enviare el resum de la prova. The lockfile is broken again.", // us: Catalan
-        "Det var just det jag menade. The lockfile is broken again.", // just: Swedish
-        "Ali more koda delovati brez tega? The lockfile is broken again.", // more: Slovene
-        "Same testy nic nie sprawdzaja. The lockfile is broken again.", // same: Polish
-        "Ban can sua loi nay ngay. The lockfile is broken again.", // can: Vietnamese
-        "Can bey bu dosyayi inceledi mi? The lockfile is broken again.", // can: Turkish
-        "Aplicatia are o eroare noua. The lockfile is broken again.", // are: Romanian
-        "Be, ara ho revisem tot junts. The lockfile is broken again.", // be: Catalan
-        "Or, le test echoue toujours. The lockfile is broken again.", // or: French
-        "Ik heb het been gebroken tijdens het testen. The lockfile is broken again.", // been: Dutch
-        "Giao dien than thien voi nguoi dung. The lockfile is broken again.", // than: Vietnamese
-        "Hay them mot dong vao file nay. The lockfile is broken again.", // them: Vietnamese
-        "Chi con it viec de lam. The lockfile is broken again.", // it: Vietnamese
-        "Bu not defterine yazilmali. The lockfile is broken again.", // not: Turkish
-        "Le but est de corriger ce test. The lockfile is broken again.", // but: French
-        "Aquest any no hi ha errors. The lockfile is broken again.", // any: Catalan
-        "Such den Fehler in der Datei. The lockfile is broken again.", // such: German
-        "Bu his cok garip. The lockfile is broken again.", // his: Turkish
-        // "don", "won", and "haven" are words in Spanish and Dutch; they count
-        // as English only before an apostrophe.
+        "Sprawdz to w pliku konfiguracyjnym. The lockfile is broken again.",
+        "Kunnen we dit vandaag nog oplossen? The lockfile is broken again.",
+        "Is dit een bug of een feature? The lockfile is broken again.",
+        "Mohl by to nekdo zkontrolovat? The lockfile is broken again.",
+        "Her gun yeni bir hata cikiyor. The lockfile is broken again.",
+        "Praat even over de nieuwe build. The lockfile is broken again.",
+        "Let goed op de volgorde van de tests. The lockfile is broken again.",
+        "My musimy to jeszcze sprawdzic. The lockfile is broken again.",
+        "Hij had de test nooit gedraaid. The lockfile is broken again.",
+        "Det er for langsomt i dag. The lockfile is broken again.",
+        "Ich will das Problem verstehen. The lockfile is broken again.",
+        "Also gut, dann pruefen wir das. The lockfile is broken again.",
+        "All diese Tests laufen zu langsam. The lockfile is broken again.",
+        "Tu has cambiado el archivo de configuracion. The lockfile is broken again.",
+        "Vi skal have den nye version ud. The lockfile is broken again.",
+        "Det kraschar under installationen. The lockfile is broken again.",
+        "Us enviare el resum de la prova. The lockfile is broken again.",
+        "Det var just det jag menade. The lockfile is broken again.",
+        "Ali more koda delovati brez tega? The lockfile is broken again.",
+        "Same testy nic nie sprawdzaja. The lockfile is broken again.",
+        "Ban can sua loi nay ngay. The lockfile is broken again.",
+        "Can bey bu dosyayi inceledi mi? The lockfile is broken again.",
+        "Aplicatia are o eroare noua. The lockfile is broken again.",
+        "Be, ara ho revisem tot junts. The lockfile is broken again.",
+        "Or, le test echoue toujours. The lockfile is broken again.",
+        "Ik heb het been gebroken tijdens het testen. The lockfile is broken again.",
+        "Giao dien than thien voi nguoi dung. The lockfile is broken again.",
+        "Hay them mot dong vao file nay. The lockfile is broken again.",
+        "Chi con it viec de lam. The lockfile is broken again.",
+        "Bu not defterine yazilmali. The lockfile is broken again.",
+        "Le but est de corriger ce test. The lockfile is broken again.",
+        "Aquest any no hi ha errors. The lockfile is broken again.",
+        "Such den Fehler in der Datei. The lockfile is broken again.",
+        "Bu his cok garip. The lockfile is broken again.",
         "Don Pablo revisa el codigo hoy. The lockfile is broken again.",
         "Ons team won de benchmark. The lockfile is broken again.",
         "Open de haven voor de nieuwe service. The lockfile is broken again.",
-        // The requests that came back as English for "we", "of", "over",
-        // "her", "by", and "my".
         "Kunnen we dit naar het Koreaans vertalen? The lockfile is broken again.",
         "Vertaal dit naar het Koreaans of Japans. The lockfile is broken again.",
         "Kun je dit over zetten naar het Koreaans? The lockfile is broken again.",
@@ -564,8 +516,6 @@ test "response language expectation ignores English words that another language 
 }
 
 test "response language expectation recognizes each English authority word" {
-    // Each request has one authority word, which is also the only English word
-    // of its clause.
     const requests = [_][]const u8{
         "The build fails now.",
         "Fix this bug.",
@@ -597,7 +547,6 @@ test "response language expectation keeps English that uses contractions" {
         "Please fix the flaky test. We can't merge it.",
         "What's the error in this log?",
         "Please don't run it. Why does the parser fail?",
-        // The stem is the only English word of its clause.
         "Doesn't build on Linux. Why does it break?",
         "Didn't finish in time. Why does it break?",
         "Isn't fixed in main. Why does it break?",
@@ -613,7 +562,6 @@ test "response language expectation keeps English that uses contractions" {
     const misses = try unexpected_expectations(&requests, .latin);
     defer std.testing.allocator.free(misses);
     try std.testing.expectEqualStrings("", misses);
-    // Without the apostrophe the same words belong to other languages.
     try std.testing.expect(infer_expectation("Don touch parsing. Why does it break?") == null);
     try std.testing.expect(infer_expectation("Let touch parsing. Why does it break?") == null);
 }
@@ -651,9 +599,6 @@ test "response language words match exact English words and contractions only" {
 }
 
 test "response language evidence reads a backtick inside a quotation as quoted text" {
-    // A Chinese reply that quotes an error with a lone backtick is still a
-    // Chinese reply: the quotation is skipped, and the Chinese after it has no
-    // English word.
     const reply = "\"unexpected ` at line 1.\" 我会先检查锁文件和依赖清单。";
     const candidate = evidence(reply);
     try std.testing.expectEqual(@as(?Script, .han), candidate.script);
@@ -691,7 +636,6 @@ test "response language expectation never reads a request in another script as E
         "请把下面的内容翻译成韩语。" ++ quoted,
         "Переведи на корейский: " ++ quoted,
         "ترجم إلى الكورية: " ++ quoted,
-        // Two letters are a word: 翻译 is "translate".
         "翻译：" ++ quoted,
     };
     const misses = try unexpected_expectations(&requests, null);
@@ -753,8 +697,6 @@ test "response language decision is pure conservative and bounded" {
 
 const fuzz_prompt_capacity = 512;
 
-/// Whether a prompt holds a byte that rule (a) refuses, or a mark that rule (b)
-/// refuses.
 fn holds_refused_byte_or_mark(prompt: []const u8) bool {
     for (prompt) |byte| {
         const printable = byte >= 0x20 and byte <= 0x7E;
@@ -774,14 +716,9 @@ fn fuzzInferExpectation(_: void, smith: *std.testing.Smith) anyerror!void {
     const expectation = infer_expectation(prompt);
     if (holds_refused_byte_or_mark(prompt)) try std.testing.expectEqual(@as(?Script, null), expectation);
     if (expectation) |script| try std.testing.expectEqual(Script.latin, script);
-    // A reply whose prose holds an English word is never in another script.
     if (evidence(prompt).script) |script| {
         if (script != .latin) try std.testing.expect(!language_script.prose_word_matches(prompt, &is_english_word));
     }
-    // A cut 4-byte lead before the text hides none of it: the letter counter and
-    // the word matcher step one byte past invalid UTF-8 (`language_script.zig`
-    // test "language script counts the letters around a bad lead byte"). The
-    // text must not start with a continuation byte, which the lead could take.
     if (prompt.len == 0 or prompt[0] & 0xc0 != 0x80) {
         var led: [fuzz_prompt_capacity + 1]u8 = undefined;
         led[0] = 0xf0;

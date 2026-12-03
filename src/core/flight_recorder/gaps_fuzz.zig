@@ -1,7 +1,3 @@
-//! Fuzz target `flight_recorder_gaps` (`tests/fuzz/targets.json`). Parsing fuzzed bytes as the eviction summary either
-//! refuses them or gives a summary whose rendered bytes, the bytes `write` puts on disk, read back as the same summary.
-//! Counting one more evicted segment for each listed instance keeps every watermark and never overflows.
-
 const std = @import("std");
 const testing = std.testing;
 const gaps = @import("gaps.zig");
@@ -28,8 +24,6 @@ fn fuzzSummary(_: void, smith: *testing.Smith) !void {
     try expectWatermarksHold(testing.allocator, &parsed);
 }
 
-/// A summary that parses must name a format version, and it must be the one this build writes. The check reads the
-/// bytes with `std.json` alone, so it does not repeat the parser's own rules.
 fn expectNamesVersion(gpa: std.mem.Allocator, bytes: []const u8) !void {
     const Named = struct { version: u64 };
     const named = try std.json.parseFromSlice(Named, gpa, bytes, .{ .ignore_unknown_fields = true });
@@ -49,8 +43,6 @@ fn expectSameSummary(a: Summary, b: Summary) !void {
     }
 }
 
-/// For each listed instance, counts one more evicted segment at the largest index any entry names for it, with the
-/// largest counts. The watermark must then skip that index, and nothing may overflow.
 fn expectWatermarksHold(gpa: std.mem.Allocator, summary: *Summary) !void {
     const max = std.math.maxInt(u64);
     const max_counts: gaps.Counts = .{ .events = max, .frames = max, .dropped = max, .missing = max, .torn = max };

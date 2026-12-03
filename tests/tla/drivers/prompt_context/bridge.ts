@@ -1,25 +1,3 @@
-// Connects the requests the real fx binary sent to TLC.
-//
-// 1. Each captured agent request becomes PromptCache blocks: the tools, then
-//    the stable instruction groups (base, the toolbox menu, project), the turn
-//    context, the runtime notes, then one block per user message and per run
-//    of assistant and tool messages; a run whose tool result carries a
-//    delivered <scoped-rules> block is "asstc", PromptCache's message carrier.
-//    A message-level or part-level marker in
-//    the run's family syntax marks the block it ends:
-//    providerOptions.anthropic.cacheControl for Anthropic,
-//    providerOptions.openai.promptCacheBreakpoint for OpenAI. Layout drift, a
-//    marker inside a group, a marker in the other family's syntax, or a
-//    system message after the conversation started is an abstraction error,
-//    never a guess.
-// 2. The blocks become PromptCacheObserved.tla. PromptCacheTrace replays them
-//    through PromptCache's provider cache. A check passes only when TLC stops
-//    on the ReplayIncomplete sentinel: every request replayed, nothing failed.
-// 3. Missing coverage (no request that exercises a property) is INCONCLUSIVE,
-//    not a pass.
-//
-// simulate() mirrors the model in TypeScript only to print a timeline for
-// people. Verdicts come from TLC.
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -27,13 +5,11 @@ import { TLA_ROOT, runTlc, type TlcRun } from "../lib/tlc";
 import type { CapturedRequest } from "./scenarios";
 
 export type Design = "current" | "proposed";
-/** Whose cache rules and marker syntax a run uses: PromptCache's Family. */
 export type Family = "anthropic" | "openai";
 export type Verdict = "ACCEPTED" | "REJECTED" | "INCONCLUSIVE" | "TOOL_ERROR";
 export type PropertyVerdict = "HOLDS" | "VIOLATED" | "TOOL_ERROR";
 
 export const PROPERTIES = ["Budget", "SessionReuse", "CrossRepoReuse", "SameWorktreeReuse", "WorktreeReuse", "ContextChangeKeepsStable"] as const;
-/** Checked by midsession.test.ts on sessions with mid-session context changes. */
 export const MID_PROPERTIES = ["MidSessionKeepsHistory", "PreviousFullyReused"] as const;
 export type Property = (typeof PROPERTIES)[number] | (typeof MID_PROPERTIES)[number];
 
@@ -51,7 +27,6 @@ export interface ObservedRequest {
 export interface Abstraction {
   blocks: Block[];
   manual: number[];
-  /** Prompt message indexes that make up each block, in block order. */
   sources: number[][];
   errors: string[];
 }
@@ -76,23 +51,17 @@ const ORDER = ["base", "menu", "project", "ctx", "rt"] as const;
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const short = (text: string) => sha(text).slice(0, 16);
 
-/** Blocks today's fx inserts ahead of the history mid-session. */
 const INSERTED = ["scoped", "skill"] as const;
 const SKILL_TEXT = "Explicitly invoked skill content for this query:";
-/** Opens the short note an older fx saved in place of a named skill's text (src/core/skills/skill_invocation.zig skill_used_open_tag). */
 const SKILL_USED = "<fx-skill-used>";
 
 type SystemKind = (typeof ORDER)[number] | (typeof INSERTED)[number] | "catalog" | "other";
 
 function systemKind(content: string): SystemKind {
-  // Rules delivered at tool time: scoped rules with the guidance preamble, but no project rules.
   if (content.includes("<scoped-rules") && !content.includes("<project-rules")) return "scoped";
   if (content.startsWith(SKILL_TEXT)) return "skill";
-  // The project rules open with their guidance, checked first because a repository's own AGENTS.md may name the menu's tag.
   if (content.startsWith("<project-instructions-guidance>")) return "project";
-  // The toolbox menu (src/core/tooling/toolbox.zig renderTo), which lists the skills, MCP servers and tools behind toolbox in place of a skill catalog and an MCP catalog. A skipped skill's warning may lead it.
   if (content.includes("<toolbox>\n")) return "menu";
-  // The catalogs the menu replaced: fx sends them only when toolbox is not advertised, which this driver does not model.
   if (content.startsWith("Skills provide task instructions") || content.includes("<available_skills>") || content.startsWith("Configured MCP servers")) return "catalog";
   if (content.includes("<project-rules")) return "project";
   if (content.startsWith("<fx-turn-context>")) return "ctx";
@@ -114,7 +83,6 @@ function hasMarker(message: any, family: Family): boolean {
   return false;
 }
 
-/** A system message inside the conversation, as a note carrier sends it, or null. */
 function noteKind(content: string): "note" | "skilltext" | "skillnote" | null {
   if (content.startsWith("<fx-context-update>") || content.includes("<scoped-rules")) return "note";
   if (content.startsWith(SKILL_TEXT)) return "skilltext";
@@ -122,17 +90,14 @@ function noteKind(content: string): "note" | "skilltext" | "skillnote" | null {
   return null;
 }
 
-/** The note a resumed turn's user message carries when earlier shell handles are gone (src/core/session/session.zig stale_shell_handles_note). */
 export const STALE_SHELL_NOTE = "Runtime context: fx restarted since this session was last active";
 
-/** Opens the note a changed runtime context rides in (src/core/agent/runtime/runtime_context.zig update_open_tag). */
 export const RUNTIME_UPDATE = "<fx-context-update>";
 
 function text(message: any): string {
   return typeof message.content === "string" ? message.content : JSON.stringify(message.content);
 }
 
-/** Turns one captured agent request body into PromptCache blocks. */
 export function abstractRequest(body: string, family: Family): Abstraction {
   const errors: string[] = [];
   let parsed: any;
@@ -142,8 +107,6 @@ export function abstractRequest(body: string, family: Family): Abstraction {
     return { blocks: [], manual: [], sources: [], errors: ["body is not JSON"] };
   }
   const prompt: any[] = Array.isArray(parsed.prompt) ? parsed.prompt : [];
-  // The request's own effort is part of the provider's cache key, so it
-  // joins the first block (PromptCache.tla "effort").
   const blocks: Block[] = [{ k: "tools", v: short(JSON.stringify(parsed.tools ?? []) + "\u0000" + String(parsed.reasoning ?? "")) }];
   const sources: number[][] = [[]];
   const marked: boolean[] = [false];
@@ -155,8 +118,7 @@ export function abstractRequest(body: string, family: Family): Abstraction {
     if (hasMarker(message, other)) errors.push(`message ${n} carries an ${other} marker on an ${family} request`);
   });
 
-  // Stable instruction groups and the overlay.
-  let group = 0; // index into ORDER
+  let group = 0;
   let i = 0;
   const groups: { kind: string; messages: number[] }[] = [{ kind: "base", messages: [] }];
   for (; i < prompt.length && prompt[i].role === "system"; i += 1) {
@@ -174,9 +136,6 @@ export function abstractRequest(body: string, family: Family): Abstraction {
       continue;
     }
     if (kind === "scoped" || kind === "skill") {
-      // Today's fx: rules delivered this turn follow the project rules and
-      // move into them on later turns; a named skill's text comes right
-      // before the turn context.
       const after = groups.at(-1)!.kind;
       const allowed = kind === "scoped" ? ["project"] : ["project", "scoped"];
       if (!allowed.includes(after)) errors.push(`system message ${i} (${kind}) follows ${after}`);
@@ -213,11 +172,9 @@ export function abstractRequest(body: string, family: Family): Abstraction {
     marked.push(hasMarker(prompt[g.messages.at(-1)!], family));
   }
 
-  // The conversation.
   for (; i < prompt.length; i += 1) {
     const role = prompt[i].role;
     if (role === "system") {
-      // An effort update rides right before its turn's message (D106).
       const update = prompt[i]?.providerOptions?.openai?.reasoningEffortUpdate;
       if (typeof update === "string") {
         blocks.push({ k: "eff", v: short(update) });
@@ -236,9 +193,6 @@ export function abstractRequest(body: string, family: Family): Abstraction {
       continue;
     }
     if (role === "user") {
-      // A turn's message carries the stale-shell note, a runtime context
-      // update, a named skill's text or the short note an older fx saved in its place:
-      // PromptCache's message carrier.
       const content = text(prompt[i]);
       const skill = content.includes(SKILL_TEXT);
       const carries = skill || content.includes(SKILL_USED) || content.includes(STALE_SHELL_NOTE) || content.includes(RUNTIME_UPDATE);
@@ -247,9 +201,6 @@ export function abstractRequest(body: string, family: Family): Abstraction {
       marked.push(hasMarker(prompt[i], family));
       continue;
     }
-    // One model response is one block: an assistant message and the tool
-    // results that follow it. Rules fx delivered ride on a tool result; an
-    // escaped tag (&lt;scoped-rules) in tool output is not a block.
     const last = blocks.at(-1)!;
     if ((last.k === "asst" || last.k === "asstc") && role !== "assistant") {
       sources.at(-1)!.push(i);
@@ -263,13 +214,11 @@ export function abstractRequest(body: string, family: Family): Abstraction {
       marked.push(hasMarker(prompt[i], family));
     }
   }
-  // A session's first message can carry a note, such as a named skill's text.
   if (!blocks.some((b) => b.k === "user" || b.k === "userc")) errors.push("no user message");
   const manual = marked.flatMap((m, n) => (m ? [n + 1] : []));
   return { blocks, manual, sources, errors };
 }
 
-/** Abstracts every agent request, in send order. Title requests are a separate prefix and are left out. */
 export function observe(requests: CapturedRequest[], family: Family): { observed: ObservedRequest[]; errors: string[] } {
   const observed: ObservedRequest[] = [];
   const errors: string[] = [];
@@ -305,20 +254,17 @@ export function observedModule(observed: ObservedRequest[]): string {
 
 interface Derived { first: boolean; prev: ObservedRequest | null; changed: boolean; worktreeSeen: boolean; worktreeCtxChanged: boolean; repoSeen: boolean; anySeen: boolean }
 
-/** The same derivations PromptCacheTrace makes, for coverage and the timeline. */
 export function derive(observed: ObservedRequest[]): Derived[] {
   return observed.map((o, n) => {
     const earlier = observed.slice(0, n);
     const sameSession = earlier.filter((e) => e.s === o.s);
     const prev = sameSession.at(-1) ?? null;
     const ctx = (r: ObservedRequest) => r.req.find((b) => b.k === "ctx")?.v;
-    // The messages that carry a change (Carrier "message").
     const carried = (r: ObservedRequest) => r.req.filter((b) => b.k === "asstc" || b.k === "userc" || b.k === "eff").length;
     const sameWorktree = earlier.filter((e) => e.w === o.w);
     return {
       first: prev === null,
       prev,
-      // The context changed: in the turn context, or on a message that carries it.
       changed: prev !== null && (ctx(prev) !== ctx(o) || carried(o) > carried(prev)),
       worktreeSeen: sameWorktree.length > 0,
       worktreeCtxChanged: sameWorktree.length > 0 && ctx(sameWorktree.at(-1)!) !== ctx(o),
@@ -328,14 +274,9 @@ export function derive(observed: ObservedRequest[]): Derived[] {
   });
 }
 
-/** How many requests exercise each property's condition. */
 export function coverage(observed: ObservedRequest[]): Record<Property, number> {
   const d = derive(observed);
-  // The runtime block changed since the previous request of the session, as
-  // when fx put a notice in the instructions mid-session.
   const rt = (r: ObservedRequest) => r.req.find((b) => b.k === "rt")?.v;
-  // The first block holds the request's own effort, which a model that takes
-  // effort changes as messages keeps for the session (D106).
   const tools = (r: ObservedRequest) => r.req[0]?.v;
   const rtChanged = (x: Derived, n: number) => x.prev !== null && (rt(x.prev) !== rt(observed[n]!) || tools(x.prev) !== tools(observed[n]!));
   return {
@@ -343,10 +284,8 @@ export function coverage(observed: ObservedRequest[]): Record<Property, number> 
     SessionReuse: d.filter((x) => !x.first && !x.changed).length,
     CrossRepoReuse: d.filter((x, n) => x.first && x.anySeen && observed.slice(0, n).some((e) => e.w !== observed[n]!.w)).length,
     SameWorktreeReuse: d.filter((x) => x.first && x.worktreeCtxChanged).length,
-    // A new worktree of a repository that already ran.
     WorktreeReuse: d.filter((x) => x.first && !x.worktreeSeen && x.repoSeen).length,
     ContextChangeKeepsStable: d.filter((x) => x.changed).length,
-    // A request at or after a mid-session change: inserted, noted, carried or switched.
     MidSessionKeepsHistory: d.filter((x, n) => !x.first && (x.changed || rtChanged(x, n) ||
       [observed[n]!, x.prev!].some((r) => r.req.some((b) => MID_KINDS.has(b.k))))).length,
     PreviousFullyReused: d.filter((x, n) => !x.first && (x.changed || rtChanged(x, n) ||
@@ -363,7 +302,6 @@ export interface TimelineRow {
   blocks: number; manual: number[]; breakpoints: number[]; read: number;
 }
 
-/** Diagnostic mirror of PromptCache's provider cache. TLC decides; this explains. */
 export function simulate(observed: ObservedRequest[], family: Family): TimelineRow[] {
   const cache = new Set<string>();
   const key = (req: Block[], n: number) => JSON.stringify(req.slice(0, n));
@@ -374,12 +312,10 @@ export function simulate(observed: ObservedRequest[], family: Family): TimelineR
     let bps: number[];
     let read = 0;
     if (family === "anthropic") {
-      // PromptCache Hit: any written prefix up to the furthest breakpoint.
       bps = sorted([...o.manual, o.req.length, lastUser - 1]);
       for (let m = 1; m <= Math.max(...bps); m += 1) if (cache.has(key(o.req, m))) read = m;
       for (const bp of bps) cache.add(key(o.req, bp));
     } else {
-      // PromptCache Lookup: only lookup candidates; the developer block end is written too.
       const instr = o.req.findIndex((b) => b.k === "rt") + 1;
       const eligible = o.req.flatMap((b, j) => (j + 1 > instr && MESSAGE_KINDS.has(b.k) ? [j + 1] : []));
       bps = sorted([...o.manual, Math.max(instr, ...eligible)]);
@@ -419,12 +355,7 @@ async function trace(dir: string, observed: ObservedRequest[], design: Design, f
   return runTlc(dir, "PromptCacheTrace", "PromptCacheTrace.cfg", SPECS, tlaDir, ["-deadlock"]);
 }
 
-/**
- * Checks the observed requests against one design: conformance first, then
- * each property on the same replay. Writes every TLC run under `reports`.
- */
 export interface CheckOptions {
-  /** PromptCache Notes with Carrier "message": mid-session changes ride on the message that caused them. */
   notes?: boolean;
   properties?: readonly Property[];
 }

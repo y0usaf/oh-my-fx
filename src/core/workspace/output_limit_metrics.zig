@@ -1,9 +1,3 @@
-//! Bounded, always-on breadcrumbs of replies cut off at their output limit,
-//! for the user-initiated /trace report. Each one says what fx did next: ran
-//! the complete calls, asked for smaller steps, asked the model to go on from
-//! its text or to take a smaller step, or ended the turn. The provider still answered such a reply with a success,
-//! so the network record alone does not show it as a problem. Callers pass
-//! model slugs, tool names, and counts only, never arguments or text.
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -15,30 +9,22 @@ const max_tool_bytes = 64;
 pub const Action = enum {
     ran_complete_calls,
     asked_smaller_steps,
-    /// The reply was cut before any tool call; the model goes on from its text.
     continued_text,
-    /// The reply was cut before any text or tool call; the model takes a
-    /// smaller step.
     asked_to_act,
     ended_turn,
 };
 
-/// What the caller reports. Strings are copied, and cut on a UTF-8 boundary.
 pub const Record = struct {
     model: []const u8,
     subagent_id: u64 = 0,
     turn_id: u64,
     step_id: u64,
-    /// The limit the request asked for, or null when fx sent none.
     output_limit: ?u32,
-    /// The limit fx raised the rest of the turn to, if it did.
     raised_to: ?u32,
     output_tokens: ?u64,
     complete_calls: usize,
     cut_calls: usize,
-    /// Cut replies in a row, this one included.
     in_a_row: usize,
-    /// The tool the first cut call named.
     cut_tool: ?[]const u8,
     action: Action,
 };
@@ -112,7 +98,6 @@ const Ring = struct {
 };
 
 var mutex: std.Io.Mutex = .init;
-// Zero-initialized storage stays in .bss; unused slots are never read.
 var ring: Ring = std.mem.zeroes(Ring);
 
 fn saturate32(value: usize) u32 {
@@ -153,7 +138,6 @@ pub fn record(input: Record) void {
     ring.append(stop);
 }
 
-/// Copies the newest kept stops into `out`, oldest first.
 pub fn snapshot(out: []Stop) usize {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);

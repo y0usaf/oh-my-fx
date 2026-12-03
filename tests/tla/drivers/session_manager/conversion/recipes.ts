@@ -1,7 +1,3 @@
-// The state D56 says the converter carries besides the conversation, each
-// made by the older build (v1) through the real binary: the kinds
-// carried.test.ts reads back, and the v1 session fixtures' generator makes
-// (tests/fixtures/v1-sessions/generate.ts).
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,16 +10,12 @@ const { readPermissionsPanel } = await targetModule("info-panel.ts");
 
 export type Made = { id: string; read(home: string, v2: boolean): Promise<string | null> };
 
-// Continues `id` in the profile at `home` with one prompt: the requests fx
-// sent the model, or null when it could not continue. Without --auto, the
-// fixture's full access runs every tool call unreviewed.
 async function continued(f: Fixture, id: string, home: string, v2: boolean, prompt: string) {
   const mark = f.gateway.requests.length;
   const run = await f.fx(v2, ["ask", "--json", v2 ? "--resume" : "--resume-id", id, prompt], home);
   return run.code === 0 ? f.gateway.requests.slice(mark).map((r: any) => r.body as string) : null;
 }
 
-// The results of these tool calls, as the first request carrying them all shows the model.
 function toolResults(bodies: string[] | null, ...callIds: string[]): string | null {
   for (const body of bodies ?? []) {
     const results = JSON.parse(body).prompt.filter((m: any) => m.role === "tool").flatMap((m: any) => m.content)
@@ -33,7 +25,6 @@ function toolResults(bodies: string[] | null, ...callIds: string[]): string | nu
   return null;
 }
 
-// Answers with each tool call once the one before it has its result, then with text.
 function calls(...steps: [callId: string, tool: string, input: object][]) {
   return (body: string) => {
     const next = steps.find(([callId]) => !body.includes(callId));
@@ -41,8 +32,6 @@ function calls(...steps: [callId: string, tool: string, input: object][]) {
   };
 }
 
-// Resumes `id` in the app on the profile at `home`, runs `use` once the
-// session is open, and quits; null when the session does not open.
 async function inApp(f: Fixture, home: string, v2: boolean, id: string, use: (app: any) => Promise<string | null>): Promise<string | null> {
   const app = await TmuxSession.create({
     cmd: `${shellQuote(v2 ? binary : v1Writer())} --resume ${shellQuote(id)}`, cwd: f.workspace, env: f.env(v2, home), width: 200, height: 50,
@@ -59,12 +48,9 @@ async function inApp(f: Fixture, home: string, v2: boolean, id: string, use: (ap
   } finally { await app.kill().catch(() => {}); f.apps.delete(app); }
 }
 
-// A saved-session allow rule, made in the v1 app; read back by /permissions.
-// The rule names a path in the workspace, which both copies share.
 async function rules(f: Fixture): Promise<Made> {
   plainReplies(f);
   const id = (await f.v1Ask(["CONV_FIRST"])).session_id;
-  // Relative, so the rule's display text, which fx shortens, keeps its name.
   const command = "touch conv-allowed";
   await inApp(f, f.home, false, id, async app => {
     await app.sendText(`/permissions remember allow shell ${JSON.stringify({ action: "run", timeout_ms: 600_000, command })}`);
@@ -76,8 +62,6 @@ async function rules(f: Fixture): Promise<Made> {
   assert(readFileSync(join(f.v1Root, id, "permissions.json"), "utf8").includes("conv-allowed"), "the v1 app saved no permission rule");
   return {
     id, read: (home, v2) => inApp(f, home, v2, id, async app => {
-      // The older build lists the rules in the transcript; this one in the
-      // /permissions panel. Both read back as the older build listed them.
       if (v2) {
         const panel = await readPermissionsPanel(app, 15_000, (shown: any) => shown.fields["Saved rules"] !== undefined);
         const count = panel.fields["Saved rules"];
@@ -93,10 +77,6 @@ async function rules(f: Fixture): Promise<Made> {
   };
 }
 
-// A client system prompt and a client MCP tool's identity, made over v1 ACP;
-// read back by a load, whose replay of the tool call has only the stored
-// identity to name it (the load connects no MCP server), and the next
-// prompt's client instructions.
 const MINI = [{ type: "acp", name: "mini", serverId: "mini:load" }];
 function mini(params: any): object {
   if (params.method === "server/discover") return { result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } };
@@ -144,8 +124,6 @@ async function acpClient(f: Fixture): Promise<Made> {
   };
 }
 
-// A hosted terminal started by a v1 turn, which ended with that process; read
-// back by the model asking for it after a resume.
 async function terminal(f: Fixture): Promise<Made> {
   f.setRespond(calls(["conv-tty-run", "shell", {
     request: { action: "run", command: "printf 'CONV_TTY_READY\\n'; while IFS= read -r line; do :; done", profile: "clean", tty: true, yield_time_ms: 0 },
@@ -163,12 +141,6 @@ async function terminal(f: Fixture): Promise<Made> {
   };
 }
 
-// An open v1 turn with its unfinished reply in recovery.json. v1 logs a turn
-// only when it ends, except that compacting inside a turn logs the turn so
-// far, so the turn runs a tool after a reply long enough to compact, then its
-// next reply stalls on a stream timeout and fx is killed while it probes the
-// connection. (A checkpoint whose turn is not in the log is dropped by the
-// next prompt.) Read back by what the next turn shows the model.
 async function unfinished(f: Fixture): Promise<Made> {
   plainReplies(f);
   const id = (await f.v1Ask(["CONV_FIRST"])).session_id;
@@ -204,10 +176,6 @@ async function unfinished(f: Fixture): Promise<Made> {
   };
 }
 
-// A v1 turn that compacts between two of its tool steps. The first step's
-// reply overflows the window, so the turn's next request compacts inside the
-// turn; v1 then shows the model the summary, the turn's prompt and only the
-// steps after the cut (D87). Read back by what the next turn shows the model.
 async function midTurn(f: Fixture): Promise<Made> {
   plainReplies(f);
   const id = (await f.v1Ask(["CONV_FIRST"])).session_id;
@@ -240,10 +208,6 @@ async function midTurn(f: Fixture): Promise<Made> {
   };
 }
 
-// A v1 command output past the inline limit: v1 keeps the result the
-// history names by handle in tool-results/ and the full output it names in
-// turn in logs/commands/. Read back by the model paging both old handles
-// after a resume.
 async function sideFile(f: Fixture): Promise<Made> {
   f.setRespond(calls(["conv-long-run", "shell", { request: { action: "run", command: "seq 1 200000", yield_time_ms: 30_000 } }]));
   const id = (await f.v1Ask(["CONV_FIRST"])).session_id;
@@ -262,8 +226,6 @@ async function sideFile(f: Fixture): Promise<Made> {
   };
 }
 
-// Each kind: how it is made, the host whose open is observed, and what its
-// v1 reading must show for the comparison to mean something.
 export const KINDS: Record<string, { name: string; make(f: Fixture): Promise<Made>; via: Via; shows: RegExp }> = {
   rules: { name: "saved-session permission rules", make: rules, via: "app", shows: /saved-session permission rules \(1\):\n\s+1 allow shell\.run touch .*conv-allowed/ },
   acp: { name: "ACP client prompt and tool identities", make: acpClient, via: "acp", shows: /CONV_CLIENT_PROMPT.*Read page/ },

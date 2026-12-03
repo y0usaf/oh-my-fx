@@ -13,13 +13,8 @@ const io_mod = @import("../../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// A rendered toolbox menu, heap-allocated on first use so `Agent`,
-/// `SessionRuntime`, `ChildAgent`, and `App` do not embed 33 KiB inline.
-/// Owned by `ToolboxMenu` and freed with the agent's allocator (`clear` / `Agent.deinit`).
 pub const ToolboxMenu = struct {
     bytes: ?[]u8 = null,
-    /// `toolbox.entriesHash` of what the menu lists, and of what the
-    /// conversation was last told the toolbox holds.
     entries_hash: u64 = 0,
     noted_hash: u64 = 0,
 
@@ -32,9 +27,6 @@ pub const ToolboxMenu = struct {
         return self.bytes;
     }
 
-    /// Keeps `lead` and then `menu`, which `toolbox.renderBounded` keeps
-    /// within the buffer, rendered from entries whose hash is `entries_hash`.
-    /// A lead past `toolbox.max_lead_bytes` is left out.
     pub fn keep(self: *ToolboxMenu, alloc: Allocator, lead: []const u8, menu: []const u8, entries_hash: u64) Allocator.Error!void {
         std.debug.assert(menu.len <= toolbox.max_menu_bytes);
         const kept_lead = if (lead.len <= toolbox.max_lead_bytes) lead else "";
@@ -47,10 +39,6 @@ pub const ToolboxMenu = struct {
         self.noted_hash = entries_hash;
     }
 
-    /// Keeps `text`, a lead and a menu as `get` returned them, listing
-    /// entries whose hash is `entries_hash`. Text larger than any menu fx
-    /// renders, which only a damaged session holds, is left out and the menu
-    /// stays unset.
     fn keepSaved(self: *ToolboxMenu, alloc: Allocator, text: []const u8, entries_hash: u64) Allocator.Error!void {
         if (text.len > toolbox.max_lead_bytes + toolbox.max_menu_bytes) {
             debug_trace.logf("toolbox", "saved menu dropped bytes={d}: larger than any menu; the next request renders one", .{text.len});
@@ -64,19 +52,13 @@ pub const ToolboxMenu = struct {
         self.noted_hash = entries_hash;
     }
 
-    /// Applies what one saved turn recorded, with `compactions` compactions
-    /// in the history before it (D103).
     fn restoreTurn(self: *ToolboxMenu, alloc: Allocator, execution: types.ExecutionMemory, compactions: usize) Allocator.Error!void {
         if (self.bytes == null) if (execution.toolbox_menu) |menu| try self.keepSaved(alloc, menu.text, menu.entries_hash);
         const noted = execution.toolbox_noted orelse return;
-        // A note added before the newest compaction went with its summary.
         if (self.bytes != null and noted.compaction_count >= compactions) self.noted_hash = noted.entries_hash;
     }
 };
 
-/// The compaction count of the newest summary in `history` that stands for
-/// the turns before it, or 0 when there is none. A toolbox change note
-/// records it, so a resume knows a later summary replaced the note (D103).
 pub fn compactionCount(history: []const types.HistoryTurn) usize {
     var count: usize = 0;
     for (history) |turn| switch (turn) {
@@ -88,33 +70,14 @@ pub fn compactionCount(history: []const types.HistoryTurn) usize {
     return count;
 }
 
-/// The provider-neutral state for one conversation. Product session metadata,
-/// persistence, permissions, credentials, and host effects live outside it.
 pub const Agent = struct {
     history: std.ArrayList(types.HistoryTurn) = .empty,
     turn_usage: types.Usage = .{},
     fresh: bool = true,
-    /// Last exact provider input-token usage paired with the measured request
-    /// it came from. Carried across turns so the first request of a new turn
-    /// calibrates from real usage instead of the raw serialization estimate.
-    /// Plain value state: no allocation, no deinit work.
     request_token_calibration: ?RequestTokenCalibrationState = null,
-    /// Estimated tokens of the last request's instructions and tool
-    /// definitions, which compaction cannot shrink. Manual compaction sizes
-    /// its result with it.
     request_fixed_tokens: ?usize = null,
-    /// A request size limit learned from a provider rejection, kept for later
-    /// requests to the same model in this conversation. Plain value state.
     request_byte_limit: ?RequestByteLimitState = null,
-    /// `/compact` asked for a compaction the provider writes: the next
-    /// request compacts first, as if it were due. Plain value state.
     compaction_requested: bool = false,
-    /// The toolbox menu this conversation sent first. Later requests send the
-    /// same bytes until the conversation is cleared, compactions included,
-    /// whatever the skills and MCP servers do meanwhile
-    /// (`tests/tla/toolbox/Toolbox.tla` MenuFixed). Owned by the agent, freed
-    /// with its allocator in `clearHistory`, `restoreHistory`, and `deinit`,
-    /// and kept across `dropHistory`.
     toolbox_menu: ToolboxMenu = .{},
 
     pub fn deinit(self: *Agent, alloc: Allocator) void {
@@ -128,14 +91,10 @@ pub const Agent = struct {
         self.turn_usage = .{};
     }
 
-    /// The history and usage as checkpoint bytes, recording `meta` about the
-    /// agent that saves them. Caller owns the bytes.
     pub fn checkpoint(self: *const Agent, alloc: Allocator, meta: checkpoint_codec.Meta) checkpoint_codec.Error![]u8 {
         return checkpoint_codec.encode(alloc, self.history.items, self.turn_usage, meta);
     }
 
-    /// Like `checkpoint`, but names the images a libfx host's store holds
-    /// instead of holding their bytes.
     pub fn checkpointNamingImages(
         self: *const Agent,
         alloc: Allocator,
@@ -145,9 +104,6 @@ pub const Agent = struct {
         return checkpoint_codec.encodeNamingImages(alloc, self.history.items, self.turn_usage, meta, stored);
     }
 
-    /// Restores `bytes` into this fresh agent. Returns what the checkpoint
-    /// recorded about the agent that saved it, owned by `alloc`
-    /// (`Meta.free`).
     pub fn restoreCheckpoint(
         self: *Agent,
         alloc: Allocator,
@@ -185,7 +141,6 @@ pub const Agent = struct {
         self.fresh = false;
     }
 
-    /// Drops the `/compact` that waits for the next message. True when one waited.
     pub fn cancelRequestedCompaction(self: *Agent) bool {
         if (!self.compaction_requested) return false;
         debug_trace.logf("agent", "dropping the requested compaction: the person cancelled it", .{});
@@ -195,41 +150,20 @@ pub const Agent = struct {
 
     pub fn clearHistory(self: *Agent, alloc: Allocator) void {
         self.dropHistory(alloc);
-        // A new conversation lists what the toolbox holds now.
         self.toolbox_menu.clear(alloc);
         if (self.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: the conversation was cleared", .{});
         self.compaction_requested = false;
-        // The new conversation's instructions and tools can differ, so its
-        // first request measures its own fixed part.
         self.request_fixed_tokens = null;
     }
 
-    /// Frees every saved turn so a compaction can put its checkpoint in their
-    /// place. The conversation goes on, so it keeps its toolbox menu: later
-    /// requests send the bytes the first one did, and the request a turn
-    /// built before compacting still points at them
-    /// (`tests/tla/toolbox/Toolbox.tla` MenuFixed).
     pub fn dropHistory(self: *Agent, alloc: Allocator) void {
         for (self.history.items) |turn| types.freeHistoryTurn(alloc, turn);
         self.history.clearRetainingCapacity();
-        // Cleared history no longer resembles the calibrated request.
         self.request_token_calibration = null;
         self.request_byte_limit = null;
-        // The notes that told the conversation of toolbox changes may have
-        // gone with the turns, so the next request notes any difference
-        // from the menu again (`Toolbox.tla` Informed).
         self.toolbox_menu.noted_hash = self.toolbox_menu.entries_hash;
     }
 
-    /// Restores the toolbox menu `history` saved when this conversation has
-    /// none in memory, as after a resume: oldest to newest, a checkpoint sets
-    /// the menu it kept, or none, and the notes before it went with its
-    /// summary, as `dropHistory` has it; a turn that kept a menu sets it when
-    /// none is set; and a turn's change note sets what the conversation was
-    /// told, unless a compaction came after it (D103,
-    /// `tests/tla/toolbox/Toolbox.tla` Resume). `attempt` is this turn's own
-    /// earlier attempt, when it is being recovered. Checkpoints parse in
-    /// `arena`.
     pub fn restoreToolboxMenu(
         self: *Agent,
         alloc: Allocator,
@@ -241,8 +175,6 @@ pub const Agent = struct {
         var compactions: usize = 0;
         for (history) |turn| switch (turn) {
             .compacted_summary => |entry| {
-                // An older summary that leaves the turns before it in place
-                // changes nothing.
                 if (!compactor.replacesPriorContext(entry.summary)) continue;
                 self.toolbox_menu.clear(alloc);
                 compactions = entry.compaction_count;
@@ -259,9 +191,6 @@ pub const Agent = struct {
         if (self.toolbox_menu.bytes) |buf| debug_trace.logf("toolbox", "menu restored bytes={d} noted_changed={}", .{ buf.len, self.toolbox_menu.noted_hash != self.toolbox_menu.entries_hash });
     }
 
-    /// The menu a compaction of `history` keeps with its summary (D103): this
-    /// conversation's, restored first when this process has sent none. None
-    /// in a build without the toolbox tool. Borrows the agent's bytes.
     pub fn compactionToolboxMenu(self: *Agent, alloc: Allocator, arena: Allocator, history: []const types.HistoryTurn) Allocator.Error!?compactor.ToolboxMenu {
         if (comptime !toolbox.built) return null;
         try self.restoreToolboxMenu(alloc, arena, history, null);
@@ -269,15 +198,12 @@ pub const Agent = struct {
         return .{ .text = text, .entries_hash = self.toolbox_menu.entries_hash };
     }
 
-    /// Returns the learned request size limit for `model`, if any.
     pub fn requestByteLimit(self: *const Agent, model: []const u8) ?usize {
         const state = self.request_byte_limit orelse return null;
         if (!std.mem.eql(u8, state.modelSlice(), model)) return null;
         return state.bytes;
     }
 
-    /// Lowers the learned limit for `model` to `bytes`. A limit learned for
-    /// another model is replaced, and an unmatchable model id is ignored.
     pub fn lowerRequestByteLimit(self: *Agent, model: []const u8, bytes: usize) void {
         if (model.len == 0 or model.len > max_request_calibration_model_bytes) {
             debug_trace.logf("agent", "request size limit not learned: unmatchable model id len={d}", .{model.len});
@@ -289,8 +215,6 @@ pub const Agent = struct {
         self.request_byte_limit = state;
     }
 
-    /// Records the calibration for later turns. An empty or oversized model
-    /// id clears instead of storing a value that could never be matched.
     pub fn storeRequestTokenCalibration(
         self: *Agent,
         model: []const u8,
@@ -307,12 +231,6 @@ pub const Agent = struct {
         self.request_token_calibration = state;
     }
 
-    /// Restores the calibration a resumed conversation saved, when this
-    /// process has none in memory. Walks `history` oldest to newest: a turn
-    /// request for `model` that reported its input tokens sets it, and a
-    /// compaction clears it, as the request loop does when it installs one.
-    /// A request made before that compaction sets nothing, even in a turn
-    /// the compaction kept or in the turn it ran in.
     pub fn restoreRequestTokenCalibration(
         self: *Agent,
         history: []const types.HistoryTurn,
@@ -320,7 +238,6 @@ pub const Agent = struct {
     ) void {
         if (self.request_token_calibration != null) return;
         var compactions: usize = 0;
-        // Turns the newest summary kept from before it, still to pass.
         var kept_left: usize = 0;
         for (history) |turn| switch (turn) {
             .compacted_summary => |entry| if (compactor.replacesPriorContext(entry.summary)) {
@@ -333,11 +250,8 @@ pub const Agent = struct {
         };
     }
 
-    /// Where a saved turn's calls stand against the newest compaction.
     const CallPlace = struct {
         compactions: usize,
-        /// The newest summary kept the turn, so its calls measured the
-        /// conversation the summary replaced.
         kept: bool,
     };
 
@@ -347,11 +261,6 @@ pub const Agent = struct {
         return .{ .compactions = compactions, .kept = kept };
     }
 
-    /// Whether a saved estimate measured the conversation after the newest
-    /// compaction. Its count says so exactly. One an older fx saved has no
-    /// count, so its turn decides: a turn the summary kept was measured
-    /// before it, and a compaction earlier in the same turn clears what came
-    /// before it (`restoreCalibrationFromCalls`).
     fn measuredAfterNewestCompaction(estimate: types.RequestEstimate, place: CallPlace) bool {
         if (estimate.compaction_count) |count| return count == place.compactions;
         return !place.kept;
@@ -375,12 +284,6 @@ pub const Agent = struct {
         }
     }
 
-    /// Whether the live path stores a calibration after this call settled: a
-    /// turn request for `model` that completed with usage. The finish reason
-    /// gives the rest. No reason means the reply was interrupted, and a
-    /// provider error or content filter fails the request; the live path
-    /// stores neither. A reply with tool calls that the provider did not run
-    /// is stored live as well, so the missing tool-call count does not matter.
     fn liveStoresCalibration(call: types.ModelCallRecord, model: []const u8) bool {
         if (call.purpose != .turn or call.outcome != .completed) return false;
         if (!std.mem.eql(u8, call.model, model)) return false;
@@ -428,18 +331,11 @@ pub const Agent = struct {
         self.history = replacement;
         for (previous.items) |turn| types.freeHistoryTurn(alloc, turn);
         previous.deinit(alloc);
-        // Replaced history no longer resembles the calibrated request.
         self.request_token_calibration = null;
         self.request_byte_limit = null;
-        // The replaced conversation's last request measured this; the next
-        // request of `history` measures its own.
         self.request_fixed_tokens = null;
-        // A `/compact` asked for the replaced conversation, not this one.
         if (self.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: the history was replaced turns={d}", .{history.len});
         self.compaction_requested = false;
-        // The menu belonged to the history replaced here; the next request
-        // restores the one `history` saved, or renders one
-        // (`tests/tla/toolbox/Toolbox.tla` Resume).
         self.toolbox_menu.clear(alloc);
         self.fresh = false;
     }
@@ -509,12 +405,9 @@ test "Agent request token calibration survives startTurn and dies with cleared h
     try std.testing.expectEqualStrings("fixture/model", agent.request_token_calibration.?.modelSlice());
     try std.testing.expectEqual(@as(usize, 90), agent.request_token_calibration.?.cost.exact_input_tokens);
 
-    // startTurn must not reset the calibration: the next turn's first request
-    // is exactly what it exists for.
     agent.startTurn();
     try std.testing.expect(agent.request_token_calibration != null);
 
-    // An unmatchable model id clears rather than stores.
     agent.storeRequestTokenCalibration(text_utils.repeat("x", max_request_calibration_model_bytes + 1), cost);
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
 
@@ -522,7 +415,6 @@ test "Agent request token calibration survives startTurn and dies with cleared h
     agent.clearHistory(alloc);
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
 
-    // A replaced history invalidates the calibration too.
     agent.storeRequestTokenCalibration("fixture/model", cost);
     try agent.restoreHistory(alloc, &.{});
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
@@ -543,7 +435,6 @@ test "a resumed Agent takes its calibration from the last saved turn request for
     var calls = [_]types.ModelCallRecord{
         .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = runtime_prompt_context.estimateOf(measured) },
         .{ .at_ms = 2, .provider = "gateway", .model = "other/model", .input_tokens = 700, .request_estimate = runtime_prompt_context.estimateOf(other) },
-        // A record an older fx wrote has no estimate, so it sets nothing.
         .{ .at_ms = 3, .provider = "gateway", .model = "fixture/model", .input_tokens = 45 },
     };
     var history = calibratedHistory(&calls);
@@ -577,7 +468,6 @@ test "a compaction after a saved estimate leaves no calibration, and a calibrate
     compacted.restoreRequestTokenCalibration(&compacted_history, "fixture/model");
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), compacted.request_token_calibration);
 
-    // A compaction the provider failed installed nothing, so the estimate before it still counts.
     var failed_compaction = [_]types.ModelCallRecord{
         .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate },
         .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .purpose = .compaction, .outcome = .failed, .failure = "Timeout" },
@@ -588,7 +478,6 @@ test "a compaction after a saved estimate leaves no calibration, and a calibrate
     failed.restoreRequestTokenCalibration(&failed_history, "fixture/model");
     try std.testing.expectEqual(@as(usize, 90), failed.request_token_calibration.?.cost.exact_input_tokens);
 
-    // A summary that replaces the turns before it clears the calibration too.
     const before = calibratedHistory(&failed_compaction);
     var summarized = [_]types.HistoryTurn{ before[0], checkpointTurn("<context_handoff>summary</context_handoff>", 1) };
     var summary_agent: Agent = .{};
@@ -608,9 +497,6 @@ test "a compaction after a saved estimate leaves no calibration, and a calibrate
 test "a resumed Agent skips a saved call the live path would not store" {
     const alloc = std.testing.allocator;
     const estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
-    // Stored by the live path: a stop, and a length cut. The rest are not:
-    // a content filter and a provider error fail the request, a reply with
-    // no finish reason was interrupted, and a cancelled reply is not stored.
     var calls = [_]types.ModelCallRecord{
         .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate },
         .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .finish = "content_filter", .input_tokens = 500, .request_estimate = estimate },
@@ -647,8 +533,6 @@ test "a resumed Agent skips a saved call the live path would not store" {
 test "a resumed Agent takes no calibration from a turn the compaction kept" {
     const alloc = std.testing.allocator;
     const estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
-    // The kept turn's request went out before the compaction, and the
-    // request after it failed, so the live path holds no calibration.
     var kept_calls = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate }};
     var failed_calls = [_]types.ModelCallRecord{.{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .outcome = .failed, .failure = "BadRequest" }};
     var summary = checkpointTurn("<context_handoff>summary</context_handoff>", 1);
@@ -662,13 +546,8 @@ test "a resumed Agent takes no calibration from a turn the compaction kept" {
 
 test "a resumed Agent takes no calibration from a request its turn sent before compacting" {
     const alloc = std.testing.allocator;
-    // fx saves the compaction count with every estimate.
     var estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
     estimate.compaction_count = 0;
-    // The turn compacted before its second request without asking a model,
-    // so no compaction call follows the first one, and the second failed.
-    // A process that goes on after the compaction holds this shape: its
-    // summary counts only the turns before this one as kept.
     var calls = [_]types.ModelCallRecord{
         .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "tool_calls", .input_tokens = 90, .request_estimate = estimate },
         .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .outcome = .failed, .failure = "BadRequest", .after_tool_step_count = 1 },
@@ -701,8 +580,6 @@ test "a request its turn sent after compacting calibrates a resumed Agent" {
 
 test "a resumed Agent calibrates from a call an older fx saved after the newest compaction" {
     const alloc = std.testing.allocator;
-    // An fx from before the compaction count saved none: the session
-    // compacted, then went on with that fx.
     const estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
     var calls = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate }};
     var history = [_]types.HistoryTurn{ checkpointTurn("<context_handoff>summary</context_handoff>", 6), calibratedHistory(&calls)[0] };
@@ -723,9 +600,7 @@ test "Agent keeps its toolbox menu when compaction drops the history and loses i
     agent.toolbox_menu.noted_hash = 11;
     agent.dropHistory(alloc);
     try std.testing.expectEqualStrings("- review", agent.toolbox_menu.get().?);
-    // The slice a request took before the compaction still reads the menu.
     try std.testing.expectEqualStrings("- review", menu);
-    // What the dropped turns noted is forgotten: only the menu is known.
     try std.testing.expectEqual(@as(u64, 7), agent.toolbox_menu.noted_hash);
 
     agent.clearHistory(alloc);
@@ -757,7 +632,6 @@ test "an Agent that kept one history's menu sends the menu of the history restor
     try std.testing.expectEqual(@as(u64, 9), agent.toolbox_menu.entries_hash);
     try std.testing.expectEqual(@as(u64, 9), agent.toolbox_menu.noted_hash);
 
-    // A history that saved no menu leaves the next request to render one.
     try agent.toolbox_menu.keep(alloc, "", "- menu of A", 7);
     const unsaved = [_]types.HistoryTurn{menuTurn(.{})};
     try agent.restoreHistory(alloc, &unsaved);
@@ -797,12 +671,10 @@ test "a restored history compacts only when it is due and measures its own fixed
     try std.testing.expect(!agent.compaction_requested);
     try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
 
-    // An empty history drops the request too, and says so.
     agent.compaction_requested = true;
     try agent.restoreHistory(alloc, &.{});
     try std.testing.expect(!agent.compaction_requested);
 
-    // With no request pending, nothing is dropped and nothing is traced.
     agent.request_fixed_tokens = 1200;
     try agent.restoreHistory(alloc, &saved);
     try agent.restoreHistory(alloc, &.{});
@@ -822,12 +694,9 @@ test "a cleared conversation measures its own fixed request part, and a compacti
     defer agent.deinit(alloc);
     agent.request_fixed_tokens = 1200;
 
-    // A compaction goes on with the same instructions and tools.
     agent.dropHistory(alloc);
     try std.testing.expectEqual(@as(?usize, 1200), agent.request_fixed_tokens);
 
-    // `/clear`, `/new`, and loading another session start a conversation
-    // whose instructions and tools can differ.
     agent.clearHistory(alloc);
     try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
 }
@@ -850,7 +719,6 @@ test "a resumed conversation sends the menu its history saved, and the newest ch
     try std.testing.expectEqual(@as(u64, 7), agent.toolbox_menu.entries_hash);
     try std.testing.expectEqual(@as(u64, 13), agent.toolbox_menu.noted_hash);
 
-    // Without a note the menu itself is what the conversation was told.
     var unnoted: Agent = .{};
     defer unnoted.deinit(alloc);
     try unnoted.restoreToolboxMenu(alloc, arena, history[0..1], null);
@@ -863,8 +731,6 @@ test "after a compaction the menu it saved is sent, and only the notes added aft
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const saved = "fx-compactor-v1\n{\"toolbox_menu\":{\"text\":\"- review\\n- fixture\",\"entries_hash\":7}}";
-    // The turn the compaction kept noted 11 before the compaction, whose
-    // summary took that note; the turn after it noted 13.
     const history = [_]types.HistoryTurn{
         checkpointTurn(saved, 1),
         menuTurn(.{ .toolbox_noted = .{ .entries_hash = 11, .compaction_count = 0 } }),
@@ -876,8 +742,6 @@ test "after a compaction the menu it saved is sent, and only the notes added aft
     try std.testing.expectEqualStrings("- review\n- fixture", agent.toolbox_menu.get().?);
     try std.testing.expectEqual(@as(u64, 13), agent.toolbox_menu.noted_hash);
 
-    // As one process does after compacting (`dropHistory`): the menu's own
-    // entries are all the conversation is known to have been told.
     var kept_only: Agent = .{};
     defer kept_only.deinit(alloc);
     try kept_only.restoreToolboxMenu(alloc, arena, history[0..2], null);
@@ -897,8 +761,6 @@ test "a checkpoint that saved no menu leaves the next request to render one (D10
     defer debug_trace.resetForTest();
     try debug_trace.configureForTest(alloc, trace_path);
     const before = menuTurn(.{ .toolbox_menu = .{ .text = @constCast("- review"), .entries_hash = 7 } });
-    // An fx from before D103 wrote these: a payload without the field, and
-    // the plain summary of an older compactor.
     for ([_][]const u8{ "fx-compactor-v1\n{\"earlier\":\"e\"}", "<context_handoff>summary</context_handoff>" }) |summary| {
         const history = [_]types.HistoryTurn{ before, checkpointTurn(summary, 1), menuTurn(.{}) };
         var agent: Agent = .{};
@@ -1023,8 +885,6 @@ test "Agent history restore is transactional" {
     );
     try std.testing.expectEqual(@as(usize, 1), agent.history.items.len);
     try std.testing.expectEqualStrings("old", agent.history.items[0].assistant.user.text);
-    // The old conversation goes on, so its pending `/compact` and its
-    // measured fixed part stay.
     try std.testing.expect(agent.compaction_requested);
     try std.testing.expectEqual(@as(?usize, 1200), agent.request_fixed_tokens);
 

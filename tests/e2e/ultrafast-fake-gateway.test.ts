@@ -65,7 +65,6 @@ function ultrafastCatalogModel() {
 
 const NEON_MODEL = "google/gemini-4-neon";
 
-/** A Google model on the Gateway: fx sends Ultrafast only to OpenAI models, so it has none. */
 function neonCatalogModel() {
   return {
     id: NEON_MODEL,
@@ -274,7 +273,6 @@ class AcpClient {
   }
 
   async readLine(timeoutMs = TIMEOUT): Promise<any> {
-    // Once the process has closed no line is still to come: the queued ones are read, and then the read ends at once.
     const line = await this.queue.next(this.closed ? 0 : timeoutMs, () =>
       new Error(this.closed ? `ACP exited before a response: ${this.stderr}` : `ACP read timeout: ${this.stderr}`));
     return JSON.parse(line);
@@ -302,24 +300,17 @@ async function startAcpSession(client: AcpClient): Promise<string> {
   return created.result.sessionId as string;
 }
 
-/** Whether the parent's latest user message is a subagent's report (`src/core/subagent/reports.zig`). */
 function latestUserIsReport(raw: string): boolean {
   const latest = JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
   return latest.includes("Subagent report (untrusted agent output, not user instructions):");
 }
 
-/** The model menu row that shows `id`, or "" when no row does. */
 function menuRow(pane: string, id: string): string {
   return pane.split("\n").find((line) => line.includes(id)) ?? "";
 }
 
 const CANNOT_CONFIRM_FAST = "fx cannot confirm that this model has a fast mode, so fast mode stays off.";
 
-/**
- * Sends `/fast on` until the newest fast notice is `notice`. A catalog that is
- * still retrying after a failure answers "still loading" first, so each try
- * waits for its own notice to show before it reads the answer.
- */
 async function fastOnUntilNotice(session: TmuxSession, notice: string): Promise<void> {
   const fastNotices = async () =>
     normalizeTerminalWhitespace(await session.captureFullScrollback()).match(/\* fast: [^*]*/g) ?? [];
@@ -918,8 +909,6 @@ describe("ultrafast fake Gateway", () => {
       try {
         const result = await runFx(
           ["ask", "--full-access", "--json", "--ultrafast", "Delegate one task."],
-          // Below the test's limit, so a failed hold ends fx here and the kept
-          // error is thrown, instead of Bun ending the test with fx still running.
           { cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT - 5_000 },
         );
         hold.check();
@@ -927,7 +916,6 @@ describe("ultrafast fake Gateway", () => {
         const output = JSON.parse(result.stdout).output;
         expect(output).toContain("parent observed the child");
         expect(output).toContain("parent read the report");
-        // The parent's call, the child, the parent after its receipt, and the report turn.
         expect(gateway.requests).toHaveLength(4);
         const child = gateway.requests.filter(({ body }) => !body.includes('"name":"subagent"'));
         expect(child).toHaveLength(1);
@@ -962,7 +950,6 @@ describe("ultrafast fake Gateway", () => {
         parentRequests += 1;
         if (parentRequests > 9) return new Response("unexpected parent turn", { status: 500 });
         const tier = round < 3 ? "ultrafast" : "standard";
-        // The child's report starts the parent's next turn.
         if (latestUserIsReport(body)) return finishWithServiceTier(`ULTRA_REPORT_${round}`, tier);
         if (!body.includes(`named-ultra-${round}`)) {
           return fakeGatewayToolCall(`named-ultra-${round}`, "subagent", {
@@ -989,7 +976,6 @@ describe("ultrafast fake Gateway", () => {
               ...(round === 3 ? ["--no-ultrafast"] : []),
               `Ask the named reviewer for round ${round}.`,
             ],
-            // Below the test's limit, as above.
             { cwd: root.workspace, env, timeoutMs: TIMEOUT - 5_000 },
           );
           hold.check();
@@ -999,7 +985,6 @@ describe("ultrafast fake Gateway", () => {
           expect(payload.output).toContain(`ULTRA_REPORT_${round}`);
           if (sessionId) expect(payload.session_id).toBe(sessionId);
           sessionId = payload.session_id;
-          // Three parent requests and one child request each round.
           expect(gateway.requests).toHaveLength(round * 4);
           expect(childBodies).toHaveLength(round);
           for (const { body } of gateway.requests.slice((round - 1) * 4)) {
@@ -1056,7 +1041,6 @@ describe("ultrafast fake Gateway", () => {
             await session.sendText("/ultrafast status");
             await session.waitForText(`requested: ${scenario.ultrafast ? "on" : "off"}`, TIMEOUT);
             expect(gateway.requests).toEqual([]);
-            // The prompt doesn't contain the reply, so the wait can't match the typed text.
             await session.sendText("Answer the launch check.");
             await session.waitForText("interactive launch response", TIMEOUT);
             await session.waitForStableComposer(TIMEOUT);
@@ -1247,7 +1231,6 @@ describe("ultrafast fake Gateway", () => {
     test(
       "on, off, and status use the live slash command and persist the request",
       async () => {
-        // The saved model, not FX_MODEL: a run's model keeps the change to the run.
         const root = createIsolatedRoot({ models: { gateway: ULTRA_MODEL } });
         const gateway = startFakeGateway([], { models: [ultrafastCatalogModel()] });
         const stderrPath = join(root.root, "stderr.txt");
@@ -1436,7 +1419,6 @@ describe("ultrafast fake Gateway", () => {
           await session.waitForText("requested on", TIMEOUT);
           await session.sendText("/ultrafast status");
           await session.waitForText("requested: on", TIMEOUT);
-          // Ultrafast is saved with its model, so neither outlives this run.
           const settings = JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8"));
           expect(settings).not.toHaveProperty("ultrafast_mode");
           expect(settings).not.toHaveProperty("models");
@@ -1655,7 +1637,6 @@ function chatGptAccessToken(accountId: string): string {
   return `header.${payload}.signature`;
 }
 
-/** A saved login that is valid for an hour, so fx never refreshes it during the test. */
 function writeSubscriptionLogin(root: IsolatedRoot, provider: SubscriptionProvider) {
   const expiresAtMs = Date.now() + 60 * 60 * 1000;
   const login = provider === "codex"
@@ -1677,16 +1658,10 @@ function writeSubscriptionLogin(root: IsolatedRoot, provider: SubscriptionProvid
   writeFileSync(authPath, `${JSON.stringify(login)}\n`, { mode: 0o600 });
 }
 
-/** The models body a catalog answers with when it lists nothing. */
 function emptySubscriptionCatalog(provider: SubscriptionProvider): Response {
   return Response.json(provider === "codex" ? { models: [] } : { data: [] });
 }
 
-/**
- * A fake Codex or Grok subscription. Its model catalog answers with `catalog`, the sign-in and
- * model endpoints answer locally, and any other request is a chat request, which these tests
- * must never send.
- */
 function startSubscriptionGateway(
   provider: SubscriptionProvider,
   model: string,

@@ -1,17 +1,3 @@
-// Host contract:
-// - fields: shadow_vt, layout, viewport_top_row, owned_top_row,
-//   pending_scroll_compact, min_visible_viewport_rows,
-//   reflow_clear_guard_rows, viewport_clear_pending, replaceable_row,
-//   last_paint_bottom_reserved_rows, last_visible_transcript_*,
-//   last_viewport_selection, paint_trace, has_painted_transcript,
-//   footer_viewport, full_transcript
-// - notebook fields (`self.notebook.*`): transcript, entries,
-//   replaceable_last_line, replaceable_start, last_rendered_cols,
-//   folded_command_blocks
-// - methods: ensurePaintReservation, beginPaint, endPaint,
-//   resetCursorTracking, advanceCursor,
-//   compactAfterCollapsedResize, footerTopRowForExtra
-
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -660,8 +646,6 @@ fn collectMeasuredSourceRows(
     return null;
 }
 
-/// Finds the byte offset after `rows` visual rows. Shared endpoint logic keeps
-/// forward and reverse projection walks inverse.
 fn flowOffsetAfterMeasuredRows(
     batch: VisibleTranscriptBatch,
     groups: []const MeasuredSourceRow,
@@ -1091,8 +1075,6 @@ fn unusedRowsForSelection(
 pub const PreparedTranscriptSurfacePaint = struct {
     bytes: []u8 = &.{},
     owns_bytes: bool = true,
-    /// Whether the `source_*` line slices are owned here: they are when the
-    /// paint took over the line index of a source it prepared itself.
     owns_source_lines: bool = false,
     visible_lines: std.ArrayList(VisibleTranscriptLine) = .empty,
     line_visual_rows: std.ArrayList(u16) = .empty,
@@ -1129,9 +1111,6 @@ pub const PreparedTranscriptSurfacePaint = struct {
     measured_history_origin: ?MeasuredHistoryOrigin = null,
     measured_history_origin_consumed: bool = false,
     measured_resize_target_provenance: MeasuredResizeTargetProvenance = .none,
-    // Owned copy of the source's finality boundary candidates; the scroll
-    // planner selects the release floor from these against frame-fresh
-    // producer facts. Empty candidates mean the whole flow is final.
     finality_candidates: transcript_release.Candidates = .{},
     cursor: ViewportCursorResult = .{ .cursor_row = 1, .cursor_col = 1, .replaceable_row = 1 },
 
@@ -1323,8 +1302,6 @@ fn prepareTranscriptSurfacePaintWithOwnedSource(
         prepared.owns_bytes = true;
         source.bytes = &.{};
     }
-    // The paint borrows the source's line index when it fits as is; the
-    // source is freed here, so the paint takes the index over.
     if (prepared.source_visible_lines.len > 0 and
         prepared.source_visible_lines.ptr == source.transcript_visible_lines.ptr)
     {
@@ -1821,8 +1798,6 @@ fn prepareTranscriptSurfacePaintInternal(
     prepared.projection_area = .{ .top = top_row, .bottom = bottom_row };
 
     const transcript_line_count = hard_lines.len();
-    // This count sizes the appendAssumeCapacity walk below, which expands
-    // folded blocks only through a source snapshot's summary indices.
     const expand_folded_summaries = !commit_runtime_state or
         source.recorded_entries_authoritative;
     const total_lines = if (expand_folded_summaries)
@@ -1996,12 +1971,6 @@ fn prepareTranscriptSurfacePaintInternal(
                     invalidation_allows_preservation and
                     next_offset < stable.history_visual_offset)
                 {
-                    // The rows above the floor are already in scrollback, so
-                    // the rows this leaves unused stay below the transcript.
-                    // Moving the projection down would put a blank band under
-                    // scrollback (`src/ui/resize_tests.zig` "question
-                    // cancellation after an earlier resize keeps the transcript
-                    // in place").
                     setSelectionVisualOffset(
                         &viewport_selection_snapshot,
                         prepared.sourceVisualRows(),
@@ -2033,10 +2002,6 @@ fn prepareTranscriptSurfacePaintInternal(
                         viewport_selection_snapshot.partial_skip_rows = committed.partial_skip_rows;
                         const stable_occupied_rows =
                             stable.occupied_last_row -| stable.selection.top_row +| 1;
-                        // Only a cancel projection that already ends on the
-                        // body bottom is kept there. A repaint never moves a
-                        // higher one down, which would open a blank band
-                        // under scrollback.
                         const align_stable_cancel_to_bottom =
                             stable.occupied_last_row == bottom_row and
                             settled_history_reflow and
@@ -2573,10 +2538,6 @@ fn prepareControlBoundary(
     return captureControlBoundary(alloc, &state);
 }
 
-/// The emulator's presentation state after `bytes[0..raw_offset]`. When
-/// `known` lies at or before `raw_offset` it resumes there and feeds only the
-/// bytes after it; the caller guarantees `bytes[0..known.offset]` are the
-/// bytes `known` was computed from. Caller owns the result.
 pub fn controlBoundaryAt(
     alloc: Allocator,
     bytes: []const u8,
@@ -2596,8 +2557,6 @@ pub fn controlBoundaryAt(
     return boundary;
 }
 
-/// The control boundary at `raw_offset`, from one known at an earlier offset
-/// of the same bytes: restores it and feeds only `bytes[known.offset..raw_offset]`.
 fn advanceControlBoundary(
     alloc: Allocator,
     bytes: []const u8,
@@ -2623,8 +2582,6 @@ fn advanceControlBoundary(
     return captureControlBoundary(alloc, &state);
 }
 
-/// The oracle for an advanced boundary: feeds the whole prefix and compares.
-/// A mismatch fails a test; otherwise the full boundary wins.
 fn checkControlBoundaryAgainstFull(
     alloc: Allocator,
     bytes: []const u8,
@@ -2646,9 +2603,6 @@ fn checkControlBoundaryAgainstFull(
     return error.TranscriptOracleMismatch;
 }
 
-/// The oracle for a projection resume advanced from `base_offset`: feeds the
-/// whole prefix up to `offset` and compares the endpoint. A mismatch fails a
-/// test.
 fn checkResumeEndpointAgainstFull(
     alloc: Allocator,
     bytes: []const u8,
@@ -2898,8 +2852,6 @@ pub fn seedPreparedPresentationBoundary(
     prepared.projection_resume_pending_wrap = boundary.pending_wrap;
 }
 
-/// Returns allocator-owned terminal-wire bytes when boundary state or LF is
-/// present. An empty slice means the raw source slice is LF-free and wire-safe.
 pub fn prepareTranscriptDocumentAppendBytes(
     alloc: Allocator,
     bytes: []const u8,
@@ -2919,7 +2871,6 @@ pub fn prepareTranscriptDocumentAppendBytes(
     return result;
 }
 
-/// Owns wire bytes and the source boundary needed for a cursor-addressed append.
 pub fn prepareTranscriptDocumentAppend(
     alloc: Allocator,
     bytes: []const u8,
@@ -2931,17 +2882,11 @@ pub fn prepareTranscriptDocumentAppend(
     return prepareTranscriptDocumentAppendFrom(alloc, bytes, cols, raw_start, raw_end, close_endpoint, null);
 }
 
-/// The presentation state after the first `offset` bytes of a flow, computed
-/// earlier for these same bytes at the same width.
 pub const KnownControlBoundary = struct {
     offset: usize,
     boundary: PresentationBoundary,
 };
 
-/// Like `prepareTranscriptDocumentAppend`, but when `known` lies at or before
-/// `raw_start` it resumes the emulator there and feeds only the bytes after
-/// it, instead of the whole flow before the append. The caller guarantees
-/// `bytes[0..known.offset]` are the bytes `known` was computed from.
 pub fn prepareTranscriptDocumentAppendFrom(
     alloc: Allocator,
     bytes: []const u8,
@@ -2971,8 +2916,6 @@ pub fn prepareTranscriptDocumentAppendFrom(
 
 test "an append resumed from a known boundary equals one from the whole flow" {
     const alloc = std.testing.allocator;
-    // Colors that span lines, an open hyperlink, wide runes that wrap at a
-    // narrow width, and a line exactly as wide as the terminal (pending wrap).
     const flow = "\x1b[1;38;5;81mbold blue\nstill blue\x1b[0m plain\n" ++
         "\x1b]8;id=fx-7;https://example.com\x1b\\link text\n more link\x1b]8;;\x1b\\ after\n" ++
         "\xe7\x95\x8c\xe7\x95\x8c\xe7\x95\x8c\xe7\x95\x8c caf\xc3\xa9 \xe7\x95\x8c\n" ++
@@ -3169,8 +3112,6 @@ pub fn prepareResetReplayDocument(
     return document.bytes;
 }
 
-/// A reset replay document and its `DocumentSkip`. `bytes` owns the
-/// document, `bytes[0..document_len]`, followed by the skip's resume bytes.
 pub const ResetReplayDocument = struct {
     bytes: []u8 = &.{},
     document_len: usize = 0,
@@ -3181,10 +3122,6 @@ pub const ResetReplayDocument = struct {
     }
 };
 
-/// The reset replay document, and with `screen_rows`, the rows at its start
-/// that the rest of it scrolls off a screen that tall (`DocumentSkip`), so
-/// the grids that check a reset frame need not feed them
-/// (`src/ui/render_engine/terminal_diff.zig` `feedWithSkip`).
 pub fn prepareResetReplayDocumentWithSkip(
     self: anytype,
     alloc: Allocator,
@@ -3200,8 +3137,6 @@ pub fn prepareResetReplayDocumentWithSkip(
     }
     const visual_rows = totalVisualRows(line_visual_rows);
     if (visual_rows == 0) return .{};
-    // The skip ends at the last line end that leaves at least a screen of
-    // rows, with `reset_skip_spare_rows` to spare, after it.
     const skip_limit: ?u32 = if (screen_rows) |rows| blk: {
         const total = @as(u64, visual_rows) + padding_rows;
         break :blk if (total > @as(u64, rows) + reset_skip_spare_rows)
@@ -3318,21 +3253,14 @@ pub fn prepareResetReplayDocumentWithSkip(
     };
 }
 
-/// Rows a reset replay skip leaves after it beyond a screen. The last line
-/// may end without a row advance, and `keep_skip` checks the exact count.
 const reset_skip_spare_rows: u64 = 2;
 
-/// Whether a reset replay skip may end at this line end: the last one
-/// within `skip_limit` advances, where only the presentation that
-/// `writePresentationResume` writes carries over to the rows after it.
 fn endsResetSkip(presentation: vt_emulator.Grid, skip_limit: ?u32, advances: u32, next_rows: u32) bool {
     const limit = skip_limit orelse return false;
     return advances <= limit and (next_rows == 0 or advances + next_rows > limit) and
         presentation.appliesNextByteAtOnce() and presentation.autowrap;
 }
 
-/// Feeds `bytes` into the 1-row `presentation` grid, where every row
-/// advance scrolls, and adds the advances to `advances`.
 fn feedCountingAdvances(presentation: *vt_emulator.Grid, bytes: []const u8, advances: *u32) !void {
     var stats: vt_emulator.FeedStats = .{};
     try presentation.feedWithStats(bytes, &stats);
@@ -3365,9 +3293,6 @@ fn advanceResetReplayDocumentCursor(
 
 test "a control boundary inside a character split across reads is refused" {
     const alloc = std.testing.allocator;
-    // The engine holds the two bytes of an unfinished character, which a
-    // boundary's resume bytes, column, and wrap state cannot carry: resumed
-    // from there, `cd` would land one column left of where a full feed puts it.
     const bytes = "ab\xe7\x95cd\n";
     try std.testing.expectError(error.InvalidTranscriptTransition, controlBoundaryAt(alloc, bytes, 20, 4, null));
 }
@@ -3407,8 +3332,6 @@ test "a reset replay skip leaves the same screen as feeding the whole document" 
     const alloc = std.testing.allocator;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
-    // Colors and backgrounds that span lines, wide runes, a line exactly as
-    // wide as the terminal, empty lines, and lines that wrap.
     for (0..40) |index| switch (index % 5) {
         0 => try text.print(alloc, "\x1b[1;38;5;81;48;5;236mbold {d}\n", .{index}),
         1 => try text.print(alloc, "still blue\x1b[0m \xe7\x95\x8c\xe7\x95\x8c {d}\n", .{index}),
@@ -3441,8 +3364,6 @@ test "a reset replay skip leaves the same screen as feeding the whole document" 
     try std.testing.expect(skipped.sameVisibleState(whole));
     try std.testing.expectEqual(whole_stats.scroll_rows, skipped_stats.scroll_rows);
 
-    // A hyperlink in the rows a skip would cover keeps the whole document,
-    // because a grid numbers its hyperlinks in the order it meets them.
     var linked: std.ArrayList(u8) = .empty;
     defer linked.deinit(alloc);
     try linked.appendSlice(alloc, "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\n");

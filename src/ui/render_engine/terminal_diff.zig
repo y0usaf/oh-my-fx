@@ -26,8 +26,6 @@ pub const FrameSinkWriteResult = union(enum) {
     complete,
     partial: struct {
         accepted_bytes: usize,
-        /// `error.TerminalHungUp` when the sink found the terminal hung up,
-        /// as `transcript/io.zig` writeFrameBytes does.
         err: anyerror,
     },
 };
@@ -113,8 +111,6 @@ pub const TerminalMovementSegment = struct {
     }
 };
 
-/// Wire bytes `start..end`: the first `rows` row advances of a reset replay
-/// document that ends at `document_end` (`frame_scroll_plan.DocumentSkip`).
 pub const WireSkip = struct {
     start: usize,
     end: usize,
@@ -133,15 +129,6 @@ pub const WireSkip = struct {
     }
 };
 
-/// Feeds `bytes[start..end]` into `grid`, a grid with no scrollback, and
-/// leaves it as feeding every byte would. When the range holds the whole
-/// document of `skip`, the skipped rows are not fed: the grid makes their
-/// row advances without writing them (`Grid.skipRowAdvances`) and takes the
-/// presentation after them from `resume_bytes`. Only the cells of the rows
-/// up to the cursor then differ from a full feed, and the document's rows
-/// after the skip scroll all of them off: there are at least a screen of
-/// them (`documentWireSkip`), and a cut-off range never skips. Test builds
-/// also feed every byte into a copy and fail when the two differ.
 fn feedWithSkip(
     grid: *vt_emulator.Grid,
     bytes: []const u8,
@@ -176,10 +163,6 @@ fn feedWithSkip(
     }
 }
 
-/// Whether `grid` stands where a `DocumentSkip` starts: between sequences,
-/// at column 1 with the default presentation, wrapping as the document's
-/// rows were counted, in a scroll region that is the whole screen, so every
-/// row it leaves behind scrolls off.
 fn canSkipDocumentRows(grid: vt_emulator.Grid) bool {
     return grid.appliesNextByteAtOnce() and grid.cursor_col == 1 and !grid.pending_wrap and
         grid.autowrap and grid.current_style.eql(.{}) and
@@ -704,7 +687,6 @@ fn composeWireFrame(
     full_repaint: bool,
     movement: *const PreparedTerminalMovement,
 ) !usize {
-    // RIS and startup modes precede synchronization; document bytes follow it.
     try wire_frame.writer.writeAll(movement.bytes[0..movement.sync_prefix_offset]);
     const prefix_start = wire_frame.written().len;
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026h");
@@ -768,8 +750,6 @@ fn recoverPartialFrame(
                 "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err={s}",
                 .{ wire_frame.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.failed), @errorName(partial.err) },
             );
-            // The window is gone, so nothing can repair the frame: fx closes
-            // as a hang-up does.
             if (partial.err == error.TerminalHungUp) {
                 debug_trace.logf(
                     "frame_commit",
@@ -1085,10 +1065,6 @@ fn feedAttributionRangeSkipping(
     }
 }
 
-/// Whether `shadow` holds none of the state that a frame, or a write cut
-/// inside one, can leave and that the next frame's `cloneAuthoritativeShadow`
-/// does not carry: a parser inside a sequence or a character, an open
-/// synchronized update, a changed autowrap or cursor mode, or a presentation.
 fn authoritativeShadowHasSteadyState(
     shadow: vt_emulator.Grid,
     expected_autowrap: bool,
@@ -1519,8 +1495,6 @@ fn appendDocumentMovement(
     );
     switch (document_append.clear) {
         .remainder => {
-            // Ordinary appends replace everything after the transcript endpoint.
-            // Clear it before append rows can promote footer cells into scrollback.
             try writeDocumentAppendClear(
                 &bytes.writer,
                 document_append.start_row,
@@ -1548,9 +1522,6 @@ fn appendDocumentMovement(
     if (vt_emulator.colors_enabled) {
         try bytes.writer.writeAll(document_append.bytes);
     } else {
-        // A skip ends between rows and between sequences
-        // (`frame_scroll_plan.DocumentSkip`), so the bytes before it lose
-        // their colors apart from the rest.
         const split = @min(wire_skip_len, document_append.bytes.len);
         try vt_emulator.writeWithoutColors(&bytes.writer, document_append.bytes[0..split]);
         wire_skip_len = bytes.written().len - document_start;
@@ -1570,9 +1541,6 @@ fn appendDocumentMovement(
     };
 }
 
-/// The wire bytes of a reset replay's `DocumentSkip`, when the document is
-/// fed where the skip holds: at column 1, at the skip's width, on a screen
-/// that the rows after it fill.
 fn documentWireSkip(
     document_append: frame_scroll_plan.FrameDocumentAppend,
     document_start: usize,
@@ -1756,7 +1724,6 @@ const TestSink = struct {
     fail_after_prefix: ?usize = null,
     fail_after_scroll_rows: ?u16 = null,
     fail_on_call: ?usize = null,
-    /// Every write fails as a hung-up terminal's does.
     hung_up: bool = false,
     invalid_progress: bool = false,
     write_calls: usize = 0,
@@ -1954,8 +1921,6 @@ test "append pending wrap sink boundary controls and accepted prefixes" {
         try physical.feed(sink.bytes.items);
         try std.testing.expectEqualStrings(expected, physical.history.items);
 
-        // Every cut in the append segment is terminal, not a retryable suffix.
-        // After the segment, the receipt must prevent a second publication.
         const prefix_len = "\x1b[?2026h\x1b[?25l".len;
         const range = movement.documentAppendWireRange(prefix_len);
         for (range.start + 1..range.end + 1) |cut| {
@@ -3534,8 +3499,6 @@ test "authoritative shadow steady state rejects mode presentation and cursor dri
 }
 
 test "authoritative shadow steady state rejects a parser left inside a sequence or a character" {
-    // A write cut there leaves the parser mid-way, which the next frame's
-    // clone (`cloneAuthoritativeShadow`) drops; the recovery bytes end it.
     for ([_][]const u8{ "\x1b[2;", "\x1b]8;;https://example.com", "\x1bPq#0", "ab\xe7\x95" }) |cut| {
         var shadow = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
         defer shadow.deinit();
@@ -3899,13 +3862,6 @@ test "reset replay permits an empty document append" {
     }
 }
 
-/// A reset replay document for the 8x4 test screen and its `DocumentSkip`
-/// over the first `skipped_rows` rows. With `open_background`, the last
-/// skipped row turns a background color on, so the skip resumes with it.
-/// The 5 + `extra_rows` row advances after the skip carry background colors
-/// across row ends and wraps, so a row a scroll reveals is erased with a
-/// color. Fewer than 7 of them leave rows on the screen that a full feed
-/// reveals by scrolling and a cursor at the top would reveal by moving down.
 const TestResetReplay = struct {
     bytes: []u8,
     resume_bytes: []u8,
@@ -4031,9 +3987,6 @@ fn expectCutsCommitAsFullFeed(alloc: Allocator) !void {
     });
     try std.testing.expect(complete.is_committed());
 
-    // Every cut, before, inside, and after the skipped rows, gives the same
-    // result, bytes, and shadow as the same frame without a skip, and counts
-    // the rows the cut-off terminal really scrolled.
     var cut: usize = 0;
     while (cut < complete_sink.bytes.items.len) : (cut += 1) {
         var whole_shadow = try cloneAuthoritativeShadow(alloc, &seed, 8, 4);
@@ -4618,7 +4571,6 @@ test "flushFrame closes as a hang-up when the terminal hung up during the write"
         .sink = sink.frameSink(),
         .metrics = &metrics,
     }));
-    // The frame and its cleanup were each written once.
     try std.testing.expectEqual(@as(usize, 2), sink.write_calls);
 }
 

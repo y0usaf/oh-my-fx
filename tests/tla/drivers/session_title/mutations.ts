@@ -1,19 +1,3 @@
-// Proves the session title checks are not vacuous. Each planted bug in
-// mutations.json breaks one guard in the code, and the driver must reject at
-// least one run of the binary built with it.
-//
-// For each mutation the checkout is copied to a scratch folder (without build
-// output), the bug is planted by replacing one exact snippet, the copy is
-// built, and driver.ts runs the mutation's surfaces against that binary
-// (FX_BIN). A mutation is caught when the driver exits 1: some run the design
-// model cannot produce.
-//
-// Usage (from the repository root):
-//   bun tests/tla/drivers/session_title/mutations.ts
-//   bun tests/tla/drivers/session_title/mutations.ts no-reload history-gate
-//
-// Exit codes: 0 every mutation caught, 1 one survived, 2 a mutation did not
-// apply or a build failed.
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT, outDir, writeJson } from "../lib/tlc";

@@ -1,14 +1,3 @@
-//! Git config files read as text, never through git. The parser follows git's
-//! config.c syntax: sections, quoted subsections, value quoting and escapes,
-//! line continuations, comments and implicit booleans. The loader follows
-//! `include.path` and `includeIf` like git, in one of two modes:
-//!
-//! - `values` evaluates `gitdir:`, `gitdir/i:` and `onbranch:` conditions to
-//!   read settings, and treats `hasconfig:` as unmatched with a trace, an
-//!   accepted parity limitation;
-//! - `every_include` counts every `includeIf` as included, for callers that
-//!   must over-approximate, such as finding filter drivers to disable.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -20,24 +9,13 @@ const Allocator = std.mem.Allocator;
 
 const max_config_file_bytes: usize = 1024 * 1024;
 const max_include_depth: usize = 10;
-/// Config files one load reads or looks for, includes and missing files
-/// counted. The depth limit stops one chain of includes, but a file that
-/// includes itself several times would be read about that many times to the
-/// tenth power, so past this the load follows no more includes.
 const max_config_files: usize = 64;
-/// Config bytes one load parses across every file it reads: no more than the
-/// largest one file it accepts, so a large file included many times stays
-/// cheap too. Real configs are a few KiB.
 const max_config_total_bytes: usize = max_config_file_bytes;
 
 pub const Entry = struct {
-    /// Lowercase.
     section: []const u8,
-    /// Exact for `[section "sub"]`; lowercase for legacy `[section.sub]`.
     subsection: ?[]const u8,
-    /// Lowercase.
     name: []const u8,
-    /// Null when the line has no `=`, which git reads as boolean true.
     value: ?[]const u8,
 };
 
@@ -48,7 +26,6 @@ const Reader = struct {
     pos: usize = 0,
     eof: bool = false,
 
-    /// git's get_next_char: folds CRLF to LF and reports EOF as LF.
     fn next(self: *Reader) u8 {
         if (self.pos >= self.text.len) {
             self.eof = true;
@@ -72,8 +49,6 @@ fn isKeyChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '-';
 }
 
-/// Parses config `text`. Memory belongs to `arena`. Malformed input is
-/// `error.InvalidConfig`, as git refuses the whole file.
 pub fn parse(arena: Allocator, text: []const u8) ParseError![]Entry {
     var reader: Reader = .{ .text = text };
     if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) reader.pos = 3;
@@ -128,7 +103,6 @@ pub fn parse(arena: Allocator, text: []const u8) ParseError![]Entry {
 
 const Header = struct { section: []const u8, subsection: ?[]const u8 };
 
-/// git's get_base_var and get_extended_base_var.
 fn parseHeader(arena: Allocator, reader: *Reader) ParseError!Header {
     var base: std.ArrayList(u8) = .empty;
     var quoted: ?[]const u8 = null;
@@ -174,9 +148,6 @@ fn parseHeader(arena: Allocator, reader: *Reader) ParseError!Header {
     return .{ .section = section, .subsection = subsection };
 }
 
-/// git's parse_value: quotes toggle, `\t \b \n \\ \"` escape, a backslash at
-/// line end continues the value, unquoted `#` or `;` starts a comment, and
-/// unquoted trailing whitespace is dropped.
 fn parseValue(arena: Allocator, reader: *Reader) ParseError![]const u8 {
     var value: std.ArrayList(u8) = .empty;
     var quote = false;
@@ -221,7 +192,6 @@ fn parseValue(arena: Allocator, reader: *Reader) ParseError![]const u8 {
     }
 }
 
-/// git's git_config_bool. Null for a value git rejects.
 pub fn parseBool(value: ?[]const u8) ?bool {
     const v = value orelse return true;
     if (v.len == 0) return false;
@@ -246,32 +216,24 @@ pub const LoadedEntry = struct {
 
 pub const Unavailable = struct {
     path: []const u8,
-    /// Static string.
     reason: []const u8,
 };
 
-/// A config file read or looked for. System and user config follow a final
-/// symlink, as git does; repository config never does.
 pub const ReadPath = struct {
     path: []const u8,
     follow_symlinks: bool,
 };
 
 pub const Loaded = struct {
-    /// In file order, with included files spliced in at their directive.
     entries: []const LoadedEntry,
     unavailable: []const Unavailable,
-    /// Every config file read or looked for, missing ones included, so a
-    /// later change to any of them can be detected.
     paths: []const ReadPath = &.{},
 
-    /// The last entry for the key, or null when unset.
     pub fn last(self: Loaded, section: []const u8, subsection: ?[]const u8, name: []const u8) ?*const Entry {
         const loaded = self.lastLoaded(section, subsection, name) orelse return null;
         return &loaded.entry;
     }
 
-    /// Like `last`, with the scope the entry came from.
     pub fn lastLoaded(self: Loaded, section: []const u8, subsection: ?[]const u8, name: []const u8) ?*const LoadedEntry {
         var i = self.entries.len;
         while (i > 0) {
@@ -292,28 +254,18 @@ fn keyMatches(entry: *const Entry, section: []const u8, subsection: ?[]const u8,
     return entry.subsection == null;
 }
 
-/// Every environment variable `Context.fromEnvironment` reads to locate
-/// config, so a saved listing is reused only under the same values.
 pub const environment_names = [_][]const u8{ "HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM" };
 
-/// Where config comes from and what conditions are evaluated against.
 pub const Context = struct {
     home: ?[]const u8 = null,
-    /// Never empty: git treats an empty `XDG_CONFIG_HOME` as unset.
     xdg_config_home: ?[]const u8 = null,
-    /// `GIT_CONFIG_GLOBAL`: replaces the user files when set.
     global_override: ?[]const u8 = null,
-    /// `GIT_CONFIG_SYSTEM`, or the conventional `/etc/gitconfig`. Git's
-    /// compiled-in system path can differ; that is a parity limitation.
     system_path: []const u8 = "/etc/gitconfig",
     no_system: bool = false,
     layout: ?layout_mod.Layout = null,
-    /// `realpath` of `layout.git_dir`, tried first by `gitdir:` like git.
     git_dir_real: ?[]const u8 = null,
     branch: ?[]const u8 = null,
 
-    /// Reads git's environment variables and the repository's HEAD. Memory
-    /// belongs to `arena`.
     pub fn fromEnvironment(arena: Allocator, layout: ?layout_mod.Layout) Allocator.Error!Context {
         var context: Context = .{
             .home = io_mod.homeDir(),
@@ -350,11 +302,7 @@ const Loader = struct {
         if (self.files_seen == max_config_files) return self.stop(path, "include_limit");
         self.files_seen += 1;
         if (depth > max_include_depth) return self.markUnavailable(path, "include_depth");
-        // git reads /dev/null as an empty file; it is commonly used to
-        // disable a config level.
         if (std.mem.eql(u8, path, "/dev/null")) return;
-        // System and user config, and what they include, are the user's own
-        // files, often links from a dotfile manager.
         const follow = scope == .system or scope == .global;
         try self.paths.append(self.arena, .{ .path = path, .follow_symlinks = follow });
         const outcome = if (follow)
@@ -392,15 +340,12 @@ const Loader = struct {
         try self.unavailable.append(self.arena, .{ .path = path, .reason = reason });
     }
 
-    /// Ends the load where it is: `path` and every later file go unread.
     fn stop(self: *Loader, path: []const u8, reason: []const u8) Allocator.Error!void {
         self.stopped = true;
         debug_trace.logf("indexer", "config load stopped reason={s} files={d} bytes={d} path={s}", .{ reason, self.files_seen, self.bytes_parsed, path });
         return self.markUnavailable(path, reason);
     }
 
-    /// git's include path handling: `~/` from HOME, relative to the
-    /// including file's directory otherwise. Null when it cannot expand.
     fn includePath(self: *Loader, raw: []const u8, config_path: []const u8) Allocator.Error!?[]const u8 {
         const expanded = try self.expandHome(raw) orelse return null;
         if (std.Io.Dir.path.isAbsolute(expanded)) return expanded;
@@ -426,7 +371,6 @@ const Loader = struct {
         return false;
     }
 
-    /// git's include_by_gitdir and prepare_include_condition_pattern.
     fn gitdirMatches(self: *Loader, raw: []const u8, fold_case: bool, config_path: []const u8) Allocator.Error!bool {
         const layout = self.context.layout orelse return false;
         var pattern = try self.expandHome(raw) orelse return false;
@@ -460,7 +404,6 @@ const Loader = struct {
         return false;
     }
 
-    /// git's include_by_branch.
     fn branchMatches(self: *Loader, raw: []const u8) Allocator.Error!bool {
         const branch = self.context.branch orelse return false;
         const pattern = if (std.mem.endsWith(u8, raw, "/")) try std.mem.concat(self.arena, u8, &.{ raw, "**" }) else raw;
@@ -476,8 +419,6 @@ const Loader = struct {
     }
 };
 
-/// Loads system, user and repository config in git's precedence order, in
-/// `values` mode. Memory belongs to `arena`.
 pub fn loadAll(arena: Allocator, context: *const Context) Allocator.Error!Loaded {
     var loader: Loader = .{ .arena = arena, .context = context, .mode = .values };
     if (!context.no_system) try loader.readFile(context.system_path, .system, 0);
@@ -506,9 +447,6 @@ pub fn loadAll(arena: Allocator, context: *const Context) Allocator.Error!Loaded
     return loader.result();
 }
 
-/// Loads only the repository's own config (`config`, `config.worktree` and
-/// everything they include) with every `includeIf` counted as included.
-/// Memory belongs to `arena`.
 pub fn loadRepositoryEveryInclude(arena: Allocator, context: *const Context) Allocator.Error!Loaded {
     var loader: Loader = .{ .arena = arena, .context = context, .mode = .every_include };
     if (context.layout) |layout| {
@@ -518,8 +456,6 @@ pub fn loadRepositoryEveryInclude(arena: Allocator, context: *const Context) All
     return loader.result();
 }
 
-/// Distinct filter driver names with a `clean`, `smudge` or `process`
-/// command. Memory belongs to `arena`.
 pub fn filterDriverNames(arena: Allocator, loaded: Loaded) Allocator.Error![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     for (loaded.entries) |loaded_entry| {
@@ -538,19 +474,13 @@ pub fn filterDriverNames(arena: Allocator, loaded: Loaded) Allocator.Error![]con
 pub const ObjectFormat = enum { sha1, sha256 };
 
 pub const IgnoreSettings = struct {
-    /// Absolute path of the excludes file to read, or null for none.
     excludes_file: ?[]const u8,
-    /// Whether system or user config named the excludes file, or it is git's
-    /// default location, so it is the user's own and a symlink is followed.
     excludes_file_follows_symlinks: bool,
     ignore_case: bool,
     object_format: ObjectFormat,
-    /// Settings git would refuse, by key. Static strings.
     invalid: []const []const u8,
 };
 
-/// Settings that shape ignore decisions and index parsing, from config
-/// loaded in `values` mode. Memory belongs to `arena`.
 pub fn ignoreSettings(arena: Allocator, loaded: Loaded, context: *const Context) Allocator.Error!IgnoreSettings {
     var invalid: std.ArrayList([]const u8) = .empty;
     const ignore_case = if (loaded.last("core", null, "ignorecase")) |entry|
@@ -587,7 +517,6 @@ pub fn ignoreSettings(arena: Allocator, loaded: Loaded, context: *const Context)
             break :blk try std.Io.Dir.path.join(arena, &.{ home, raw[2..] });
         }
         if (std.Io.Dir.path.isAbsolute(raw)) break :blk raw;
-        // git resolves a relative path from the worktree root, its cwd.
         const layout = context.layout orelse break :blk null;
         break :blk try std.Io.Dir.path.join(arena, &.{ layout.worktree_root, raw });
     } else if (context.xdg_config_home) |xdg|
@@ -677,8 +606,6 @@ const TestRepo = struct {
     context: Context,
 };
 
-/// Builds `home/` and a repository at `repo_path` inside `tmp`, and a context
-/// that reads only those files.
 fn testRepo(arena: Allocator, tmp: *std.testing.TmpDir, repo_path: []const u8, branch: []const u8) !TestRepo {
     const head = try arena.print("{s}/.git/HEAD", .{repo_path});
     try writeTestFile(tmp.dir, head, try arena.print("ref: refs/heads/{s}\n", .{branch}));
@@ -710,7 +637,6 @@ test "config includes follow relative and home paths, skip missing files and sto
 
     const loaded = try loadAll(arena, &repo.context);
     const settings = try ignoreSettings(arena, loaded, &repo.context);
-    // The last value wins in file order, after spliced-in includes.
     try std.testing.expect(!settings.ignore_case);
     try std.testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ repo.root, "home/from-b" }), settings.excludes_file.?);
     try std.testing.expectEqual(@as(usize, 1), loaded.unavailable.len);
@@ -753,7 +679,6 @@ test "config includeIf evaluates gitdir, gitdir/i and onbranch, and never hascon
     try std.testing.expectEqualStrings("/play-excludes", play.excludes_file.?);
     try std.testing.expect(!play.ignore_case);
 
-    // Outside any repository no condition matches.
     var no_repo = matching.context;
     no_repo.layout = null;
     no_repo.git_dir_real = null;
@@ -783,7 +708,6 @@ test "user config links are followed and repository config links are not" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try testRepo(arena, &tmp, "repo", "main");
-    // A dotfile manager links the user's files into the home folder.
     try writeTestFile(tmp.dir, "dotfiles/gitconfig", "[include]\npath = ~/.gitconfig.local\n[core]\nexcludesfile = ~/.gitignore_global\n");
     try writeTestFile(tmp.dir, "dotfiles/local", "[core]\nignorecase = true\n");
     try writeTestFile(tmp.dir, "dotfiles/ignore", "*.env\n");
@@ -802,8 +726,6 @@ test "user config links are followed and repository config links are not" {
         try std.testing.expectEqual(std.mem.startsWith(u8, read.path, home_prefix), read.follow_symlinks);
     }
 
-    // The repository's own config never follows a link, and an excludes file
-    // it names is not the user's.
     try writeTestFile(tmp.dir, "repo/.git/config", "[include]\npath = linked.inc\n[core]\nexcludesfile = /repo-excludes\n");
     try tmp.dir.symLink(std.testing.io, "../../dotfiles/local", "repo/.git/linked.inc", .{});
     const repo_loaded = try loadAll(arena, &repo.context);
@@ -832,8 +754,6 @@ test "repository filter names come only from repository config and count every i
     try std.testing.expectEqualStrings("Hidden", names[1]);
     try std.testing.expectEqualStrings("wt", names[2]);
 
-    // In values mode the onbranch include does not match and config.worktree
-    // is read only when extensions.worktreeConfig is set.
     const values = try filterDriverNames(arena, try loadAll(arena, &repo.context));
     try std.testing.expectEqual(@as(usize, 2), values.len);
     try std.testing.expectEqualStrings("lfs", values[0]);

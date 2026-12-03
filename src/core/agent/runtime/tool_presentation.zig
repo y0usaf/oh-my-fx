@@ -52,8 +52,6 @@ pub fn streamStartMayHaveExecutedAtProvider(
     return spec.provider_executed;
 }
 
-/// Whether a tool that may run at the provider only reads, as a search does,
-/// so running it again after a failed attempt is safe.
 pub fn providerToolOnlyReads(
     registry: tool_dispatch.Registry,
     tool_name: []const u8,
@@ -63,9 +61,6 @@ pub fn providerToolOnlyReads(
     return spec.provider_executed and spec.activity_kind == .read;
 }
 
-/// `arguments_json` when it is one complete JSON object. A streaming call's
-/// arguments are that only once the provider has sent all of them, since no
-/// valid text can follow a complete object. Null otherwise.
 fn wholeArguments(scratch: Allocator, arguments_json: ?[]const u8) Allocator.Error!?[]const u8 {
     const json = arguments_json orelse return null;
     const start = std.mem.trimStart(u8, json, " \t\r\n");
@@ -77,8 +72,6 @@ fn fallbackToolDisplay(
     registry: tool_dispatch.Registry,
     tool_name: []const u8,
 ) []const u8 {
-    // Provider-executed search backends are never registered locally; their
-    // stream names (exa_search, ...) are internal identifiers, not display copy.
     if (tooling_presentation.isProviderSearchAlias(tool_name)) return "web search";
     const lookup_name = if (std.mem.eql(u8, tool_name, "run_command"))
         "shell"
@@ -92,8 +85,6 @@ pub const ProvisionalToolStatuses = struct {
         id: []u8,
         tool_name: []u8,
         label_value: ?[]u8,
-        /// Whether the call's row was published. A toolbox call's row waits,
-        /// hidden, until its arguments name what it does.
         shown: bool = true,
 
         fn deinit(self: *TrackedStatus, alloc: Allocator) void {
@@ -169,9 +160,6 @@ pub const ProvisionalToolStatuses = struct {
         var buf: [512]u8 = undefined;
         var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
         defer scratch.deinit();
-        // A toolbox call's row, once its arguments arrive, reads as what it
-        // opens, runs, or searches, since the first string in them may be
-        // any of those.
         const is_toolbox = toolbox.isCall(tool_name);
         var observed_label = if (is_toolbox) null else label_value;
         var observed_kind = activity_kind;
@@ -184,9 +172,6 @@ pub const ProvisionalToolStatuses = struct {
                 shown_tool_name = row.tool_name;
                 break :resource row.label;
             }
-            // While the arguments stream in they do not parse yet, but the
-            // action and the whole name after it already say what the call
-            // does, so its row does not read as a bare "Using" until they end.
             const args = tool_args.parseToolArgsObject(scratch.allocator(), json) catch streamed: {
                 const action = tooling_presentation.toolboxStreamedAction(scratch.allocator(), json) catch break :resource null;
                 break :streamed tool_args.parseToolArgsObject(scratch.allocator(), action orelse break :resource null) catch break :resource null;
@@ -201,23 +186,16 @@ pub const ProvisionalToolStatuses = struct {
             observed_kind = presentation.activity_kind;
             break :resource formatted;
         } else null;
-        // A subagent call's row names its subagent once its arguments hold
-        // the name, while they stream in or once complete, and keeps a name
-        // it already shows; the first string in them is its action.
         const is_subagent = std.mem.eql(u8, tool_name, "subagent");
         if (is_subagent) {
             observed_label = tooling_presentation.subagentStreamedAgent(arguments_json orelse "") orelse self.trackedLabel(tool_id);
         }
-        // Any other builtin call's row names its target, such as the file a
-        // read opens, once that value streams in.
         const builtin = hooks.tool_registry.lookup(tool_name);
         const streamed_value = if (builtin) |spec| if (!is_toolbox and !is_subagent and observed_label == null)
             tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments_json orelse "")
         else
             null else null;
         if (streamed_value) |value| observed_label = value;
-        // Every target is cut to fit the row's label, such as the whole query
-        // of a provider's own search, which no builtin spec names.
         const shown_label = if (is_subagent and observed_label != null)
             (try text_utils.encodeTerminalSafe(scratch.allocator(), observed_label.?, 64)).bytes
         else if (observed_label) |value|
@@ -232,10 +210,6 @@ pub const ProvisionalToolStatuses = struct {
             observed_label,
         );
         const index = self.findTracked(tool_id).?;
-        // A toolbox call says nothing about itself until its arguments name
-        // what it opens, runs, or searches, so its row never reads a bare
-        // "Using": it stays hidden until that name streams in, or until the
-        // call itself starts.
         if (is_toolbox and argument_label == null) {
             if (recorded) self.tracked.items[index].shown = false;
             return;
@@ -261,14 +235,6 @@ pub const ProvisionalToolStatuses = struct {
         }) catch {};
     }
 
-    /// Names a streaming call's row as soon as its arguments so far say what
-    /// it is for, while the rest of the call streams in: the subagent a
-    /// `subagent` call is for once its whole name is in, so the row reads
-    /// `Managing reviewer`, and what a `toolbox` call searches or opens
-    /// once that whole value is in, so the row reads `Opening fixture`. A
-    /// toolbox run of a builtin tool waits, hidden, until that tool's own
-    /// target is in too, so the row reads `Matching *.md` as a direct
-    /// glob_files call does. A row already named stays as it is.
     pub fn observeArguments(
         self: *ProvisionalToolStatuses,
         hooks: *const AgentRuntimeDeps,
@@ -357,8 +323,6 @@ pub const ProvisionalToolStatuses = struct {
         }
     }
 
-    /// Settles one admitted call against its tracked final or provisional id.
-    /// The tracked id is consumed only after terminal publication succeeds.
     pub fn settleAdmittedCall(
         self: *ProvisionalToolStatuses,
         hooks: *const AgentRuntimeDeps,
@@ -555,7 +519,6 @@ pub const ProvisionalToolStatuses = struct {
     ) !void {
         while (self.tracked.items.len > 0) {
             const status = &self.tracked.items[self.tracked.items.len - 1];
-            // A hidden call has no row to settle.
             if (self.hasTerminal(status.id) or !status.shown) {
                 self.forget(alloc, status.id);
                 continue;
@@ -582,8 +545,6 @@ pub const ProvisionalToolStatuses = struct {
         }
     }
 
-    /// Settles provisional starts from an interrupted, proven-unexecuted
-    /// stream unless the recovered completion retained their identity.
     pub fn finishUnmatchedRecoveryStarts(
         self: *ProvisionalToolStatuses,
         hooks: *const AgentRuntimeDeps,
@@ -595,8 +556,6 @@ pub const ProvisionalToolStatuses = struct {
         try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, recovered_calls, "Connection interrupted before {s} ran");
     }
 
-    /// Settles the row of each streamed start that none of `calls` finished:
-    /// the reply was cut off at its output limit, so the call never runs.
     pub fn finishCutStarts(
         self: *ProvisionalToolStatuses,
         hooks: *const AgentRuntimeDeps,
@@ -626,7 +585,6 @@ pub const ProvisionalToolStatuses = struct {
                 hooks.tool_registry,
                 status.tool_name,
             )) continue;
-            // A hidden call has no row to settle.
             if (self.hasTerminal(status.id) or !status.shown) {
                 self.forget(alloc, status.id);
                 continue;
@@ -696,8 +654,6 @@ pub const ProvisionalToolStatuses = struct {
         return true;
     }
 
-    /// Whether the call's row was published. A hidden call has no row to
-    /// settle, so the call's own start shows it.
     fn has(self: *const ProvisionalToolStatuses, id: []const u8) bool {
         const index = self.findTracked(id) orelse return false;
         return self.tracked.items[index].shown;
@@ -803,8 +759,6 @@ pub const ToolPresentationGroupObservation = struct {
     has_visible_text: bool,
     saw_tool_start: bool,
     saw_visible_text_after_tool_start: bool,
-    /// The step called `ask_user_question`. Its answered question draws
-    /// below the open group, so calls after the answer start a new group.
     asked_question: bool,
 };
 
@@ -863,9 +817,6 @@ pub fn activityKind(registry: tool_dispatch.Registry, tool_name: []const u8) typ
     return tool_dispatch.toolActivityKind(registry, tool_name);
 }
 
-/// What a call does, as its rows show it. A toolbox run of a built-in tool
-/// does what the call fx runs for it does (`toolbox.shownBuiltinRun`), so a
-/// question asked through toolbox is a question, as a direct one is.
 pub fn activityKindForCall(
     alloc: Allocator,
     registry: tool_dispatch.Registry,
@@ -874,8 +825,6 @@ pub fn activityKindForCall(
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
     const shown = toolbox.shownBuiltinRun(scratch_state.allocator(), registry, call) catch |err| blk: {
-        // Out of memory keeps the toolbox call's own kind, as a call whose
-        // arguments don't parse keeps its tool's static kind.
         debug_trace.logf("tool", "toolbox run kind not resolved call={s} err={s}", .{ call.id, @errorName(err) });
         break :blk null;
     };
@@ -891,7 +840,6 @@ test "a call's kind is read without keeping a parse of its arguments in the turn
     const read: ToolCall = .{ .id = "r", .name = "read_file", .arguments_json = arguments.written() };
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
-    // The agent loop asks this with its turn's arena several times a call.
     try std.testing.expectEqual(types.ToolActivityKind.read, activityKindForCall(turn.allocator(), test_builtin_tools.advertisement_set.registry, read));
     try std.testing.expectEqual(@as(usize, 0), turn.requested_bytes);
 }
@@ -902,8 +850,6 @@ test "a toolbox run of a built-in tool does what that tool does" {
         .{ .arguments = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}", .kind = .ask },
         .{ .arguments = "{\"run\":\"ask_user_question\",\"arguments\":\"{\\\"questions\\\":[]}\"}", .kind = .ask },
         .{ .arguments = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"a\"}}", .kind = .read },
-        // Toolbox's own kinds: a run of an MCP tool, a search, and a run that
-        // also opens, which toolbox refuses.
         .{ .arguments = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .kind = .mcp },
         .{ .arguments = "{\"search\":\"files\"}", .kind = .read },
         .{ .arguments = "{\"run\":\"ask_user_question\",\"open\":\"skill\"}", .kind = .write },
@@ -916,34 +862,19 @@ test "a toolbox run of a built-in tool does what that tool does" {
     try std.testing.expectEqual(types.ToolActivityKind.ask, activityKindForCall(std.testing.allocator, registry, carried));
 }
 
-/// How a streaming toolbox call's row reads when it runs a built-in tool.
 const BuiltinRunRow = struct {
-    /// The tool it runs, which the row is for.
     tool_name: []const u8,
     activity_kind: types.ToolActivityKind,
-    /// The row's text, or null while the row stays hidden.
     label: ?[]const u8,
-    /// What the row names, so it is not named again as more arguments
-    /// arrive. Null while the row waits for the tool's target.
     label_value: ?[]const u8,
 };
 
-/// The row of a streaming toolbox call whose arguments so far, whole or
-/// still streaming in, run a built-in tool (`toolbox.shownBuiltinRun`). It
-/// reads as a direct call of that tool does once that call names its
-/// target: the tool's verb and the target in the run's `arguments`, as in
-/// `Fetching https://example.com/page`. Until both the tool and its target
-/// are in, and for a tool whose direct call shows no row while it streams,
-/// the row stays hidden, so it never reads as a bare verb, and the call's
-/// own start shows it. Null for any other toolbox call. The label is
-/// written into `buf`.
 fn toolboxBuiltinRunRow(
     scratch: Allocator,
     registry: tool_dispatch.Registry,
     arguments_json: []const u8,
     buf: []u8,
 ) !?BuiltinRunRow {
-    // While the arguments stream in, only the run's tool may be whole.
     const whole = if (tool_args.parseToolArgsObject(scratch, arguments_json)) |_| true else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => false,
@@ -958,9 +889,6 @@ fn toolboxBuiltinRunRow(
         .ineligible => return .{ .tool_name = shown.name, .activity_kind = spec.activity_kind, .label = null, .label_value = shown.name },
         .eligible => {},
     }
-    // The target comes from the whole arguments once they parse, as the
-    // call's start names it, and from the run's arguments while they stream
-    // in, as a direct call's row reads its own.
     var action_label = spec.action_label;
     var activity_kind = spec.activity_kind;
     const target: ?[]const u8 = if (whole) parsed: {
@@ -981,9 +909,6 @@ fn toolboxBuiltinRunRow(
     };
 }
 
-/// The most bytes of a call's target that a provisional row's label shows, so
-/// the label always fits the buffer `ProvisionalToolStatuses.publish` prints
-/// it into. A label that did not fit lost the call's arguments too.
 const provisional_target_max_bytes = 240;
 
 fn formatProvisionalProgressLabel(
@@ -1016,7 +941,6 @@ pub fn fileMutationDisplayPath(
     };
 }
 
-/// The handles under which a tool result keeps its full output or images.
 fn savedOutputHandles(
     output_handle: ?[]const u8,
     tool_image_handle: ?[]const u8,
@@ -1032,16 +956,11 @@ fn savedOutputHandles(
     };
 }
 
-/// Finds which call saved an output among a running prompt's messages: the
-/// newest tool result that keeps the handle, and the call that produced it.
 pub const TurnSavedOutputSources = struct {
     registry: tool_dispatch.Registry,
     workspace_root: []const u8,
-    /// Message lists in conversation order, searched newest first.
     turns: []const []const types.ChatMessage,
 
-    /// Returns the terminal-safe name of the call that saved `handle`, or null
-    /// when no message still holds it. The arena owns the returned text.
     pub fn find(self: TurnSavedOutputSources, arena: Allocator, handle: []const u8) !?[]const u8 {
         var turn_index = self.turns.len;
         while (turn_index > 0) {
@@ -1080,9 +999,6 @@ pub const TurnSavedOutputSources = struct {
     }
 };
 
-/// Names of the calls whose saved output later `read_tool_result` calls read,
-/// recorded while a saved conversation replays in order and keyed by output
-/// handle. Owns its keys and names; free them with `deinit`.
 pub const ReplayedSavedOutputSources = struct {
     map: collections.StringArrayMap([]const u8) = .empty,
 
@@ -1095,8 +1011,6 @@ pub const ReplayedSavedOutputSources = struct {
         self.map.deinit(alloc);
     }
 
-    /// Records `call` under each handle that keeps `result`'s output. A later
-    /// call saving the same handle wins.
     pub fn record(
         self: *ReplayedSavedOutputSources,
         alloc: Allocator,
@@ -1126,8 +1040,6 @@ pub const ReplayedSavedOutputSources = struct {
         }
     }
 
-    /// The name of the call that saved `handle`, borrowed from the map, for
-    /// `readToolResultDisplayTarget`.
     pub fn find(self: *const ReplayedSavedOutputSources, _: Allocator, handle: []const u8) error{}!?[]const u8 {
         return self.map.get(handle);
     }
@@ -1140,9 +1052,6 @@ fn holdsHandle(handles: [3]?[]const u8, handle: []const u8) bool {
     return false;
 }
 
-/// Row text for a `read_tool_result` call: what it reads, and the earlier
-/// call whose output that is when `sources.find(arena, handle)` still knows
-/// it. Returns null for other tools. The arena owns the returned text.
 pub fn readToolResultDisplayTarget(
     arena: Allocator,
     registry: tool_dispatch.Registry,
@@ -1190,7 +1099,6 @@ test "read_tool_result rows name the earlier call whose output they read" {
     const cases = [_]struct { arguments_json: []const u8, expected: ?[]const u8 }{
         .{ .arguments_json = "{\"request\":{\"handle\":\"" ++ replay ++ "\",\"start_byte\":9}}", .expected = "more output from zig build test" },
         .{ .arguments_json = "{\"request\":{\"handle\":\"" ++ replay ++ "\",\"query\":\"error:\"}}", .expected = "zig build test output for \"error:\"" },
-        // The model may drop the `.txt` that `validate` restores.
         .{ .arguments_json = "{\"request\":{\"handle\":\"result-read_file-1\"}}", .expected = "more output from src/main.zig" },
         .{ .arguments_json = "{\"request\":{\"handle\":\"fx-command-replay-ffff.bin\"}}", .expected = null },
         .{ .arguments_json = "{\"request\":{\"handle\":\"T5\"}}", .expected = "earlier tool call T5" },
@@ -1208,8 +1116,6 @@ test "read_tool_result rows name the earlier call whose output they read" {
     try std.testing.expect(try readToolResultDisplayTarget(arena, registry, other, sources) == null);
 }
 
-/// The command placement that admission approved for `authority`, or null when
-/// `authority` is not a command authority.
 pub fn commandPlacementFromAuthority(
     authority: ?command_admission.ToolExecutionAuthority,
 ) ?types.CommandPlacement {
@@ -1234,8 +1140,6 @@ pub noinline fn startToolVisibleLifecycle(
 ) !bool {
     const activity_kind = activityKindForCall(arena, hooks.tool_registry, call);
     if (activity_kind == .ask) return false;
-    // Masked by its JSON strings, so a host can still read it: masked as
-    // text, a cut at the `\` of a `\"` closed the string early.
     const redacted_arguments = try execution_memory.redactToolArgumentsJson(arena, call.name, call.arguments_json);
     const activity_line = if (call.argument_integrity == .valid) try hooks.describe_tool_action(
         hooks.ctx,
@@ -1508,9 +1412,6 @@ pub fn finishExecutedToolStatus(
     else
         null;
     const outcome_decision = command_decision orelse terminal_action_decision;
-    // Only the prepared display text is shown: `prepareToolExecutionOutput`
-    // sanitizes it and leaves it out when the result was truncated, so the
-    // row and Ctrl+O stay within `max_tool_result_bytes`.
     const display_result = if (result.status == .failure)
         result_memory.display_output orelse safe_result
     else
@@ -1634,11 +1535,6 @@ pub fn finishExecutedToolStatus(
     });
 }
 
-/// The file a completed read_file call read, as core resolved it with
-/// symlinks followed: the path its result names (`readPathOfResult`), in
-/// the text the session saves, so a resumed row finds the same path. Null
-/// for any other call, and for one that failed, whose path core never
-/// resolved to a file.
 fn readFileResolvedPath(call: ToolCall, succeeded: bool, saved_result: []const u8) ?[]const u8 {
     if (!succeeded or !std.mem.eql(u8, call.name, "read_file")) return null;
     return tool_result_display.readPathOfResult(saved_result);
@@ -1651,12 +1547,10 @@ test "a finished read tells the transcript the file core read" {
     var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
     defer capture.deinit();
     const hooks = capture.hooks();
-    // The call named a symlink; core read the file it points to.
     const call = ToolCall{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" };
     const output = "<path>real/real.md</path>\n<content>\n1\tok\n</content>";
     try finishExecutedToolStatus(&hooks, arena_state.allocator(), 4, call, true, null, .{ .status = .success, .model_output = output }, output, .{}, null, &.{});
     try std.testing.expectEqualStrings("real/real.md", capture.events.items[0].terminal.resolved_path.?);
-    // A failed read, and a call of another tool, resolved no file.
     try finishExecutedToolStatus(&hooks, arena_state.allocator(), 4, call, true, null, .{ .status = .failure, .model_output = output }, output, .{}, null, &.{});
     try std.testing.expect(capture.events.items[1].terminal.resolved_path == null);
     const search = ToolCall{ .id = "search", .name = "grep_files", .arguments_json = "{\"pattern\":\"a\"}" };
@@ -1706,9 +1600,6 @@ test "a started call's masked arguments stay JSON, and its own come along only w
     var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
     defer capture.deinit();
     const hooks = capture.hooks();
-    // A message with escaped quotes after a key name that the mask reads as
-    // a secret's. Masked as text, the arguments closed their string at the
-    // escape and no longer read as JSON, so no host could name the command.
     const message =
         \\{"action":"run","command":"python3 ./rexboard/board.py send 925 \"Reviewer: fix it (for example API_KEY=\\\"...\\\") now\" | tail -1;"}
     ;
@@ -1807,13 +1698,8 @@ pub fn commandOutcomeDecision(
     };
 }
 
-/// The label of a shell `run` whose command was still running when the call
-/// returned, such as when steering moved it to the background or its
-/// `yield_time_ms` ran out. It has no exit status, so it must not read "Ran".
 pub const still_running_label = "Still running";
 
-/// The outcome of a shell `run` call whose result `output` reports
-/// `"state":"running"`, or null for any other call or result.
 pub fn runningCommandDecision(
     call: ToolCall,
     output: []const u8,
@@ -1823,8 +1709,6 @@ pub fn runningCommandDecision(
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
-    // Only text that is not JSON gives no decision; running out of memory is
-    // reported, so the row does not read "Ran" for a command that still runs.
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -1860,11 +1744,6 @@ test "a shell run that returns its command running reads Still running" {
     try std.testing.expect((try runningCommandDecision(run, "not json \"running\"")) == null);
 }
 
-/// Whether a shell check, an `interact` call that sends no input, found its
-/// session's command ended, from the check's result `output`. A check that
-/// found it passed reads `Observed`, as one does while the command runs on,
-/// since the shell gives a check an exit status only when the command failed
-/// (publishSnapshotMetadata in src/tools/shell/shell.zig).
 pub fn checkFoundCommandEnded(call: ToolCall, output: []const u8) !bool {
     if (!std.mem.eql(u8, call.name, "shell")) return false;
     if (std.mem.find(u8, output, "\"completed\"") == null) return false;
@@ -1999,7 +1878,6 @@ test "a check tells the transcript it found its command ended and keeps its own 
         );
         const terminal = capture.events.items[0].terminal;
         try std.testing.expectEqual(case.ended, terminal.check_found_command_ended);
-        // The status line Ctrl+O, ACP, and `fx ask` show is the same either way.
         try std.testing.expectEqual(types.ToolOutcomeKind.completed, terminal.outcome.kind);
         try std.testing.expectEqualStrings("started shell", terminal.outcome.summary);
     }
@@ -2074,8 +1952,6 @@ fn failureStatusDetail(
             const failure_prefix = " failed: ";
             const remainder = safe_result[call.name.len..];
             if (std.mem.startsWith(u8, remainder, failure_prefix)) {
-                // Lines after the first carry detail for the model, such as
-                // the text a failed edit most likely meant.
                 const reason = remainder[failure_prefix.len..];
                 const actionable = reason[0 .. std.mem.findScalar(u8, reason, '\n') orelse reason.len];
                 if (actionable.len > 0 and
@@ -2094,25 +1970,16 @@ fn failureStatusDetail(
         return if (encoded.bytes.len == 0) detail else encoded.bytes;
     }
 
-    // An MCP call shows why it failed, made directly or through toolbox.
     const mcp_call = containsName(advertised_dynamic_tool_names, call.name) or
         if (try toolbox.carriedCall(arena, call.name, call.arguments_json)) |run| types.isMcpToolName(run.name) else false;
     if (!mcp_call) return null;
     return mcpFailureCause(arena, safe_result);
 }
 
-/// Why an MCP call failed, from the result the model got, for its status
-/// line: terminal-safe, and null when the result says nothing. A resume
-/// writes a saved call's line with it too, so the line reads as it did live.
 pub fn mcpFailureCause(arena: Allocator, safe_result: []const u8) !?[]const u8 {
     if (safe_result.len == 0) return null;
-    // A result over the cap is stored, and the model's copy is the head of the text in a preview block.
-    // The cause comes from that head, as it does in the trace.
     const model_text = result_store.storedPreview(safe_result) orelse safe_result;
     const server_text = try mcpFailureEnvelopeText(arena, model_text) orelse model_text;
-    // A refused call's parameters read as which fields and types, not as the
-    // start of a protocol dump; the model still gets the server's own words.
-    // The line shows what the server said, and no error's data, which only the model gets.
     const detail = try mcp_tool_result.invalidParamsCause(arena, server_text) orelse
         try mcp_tool_result.protocolErrorWithoutData(arena, server_text);
     const masked_detail = try text_utils.maskSecrets(arena, detail);
@@ -2207,8 +2074,6 @@ pub fn finishCommittedFileStatus(
     status_started: bool,
     display_target: ?[]const u8,
     preview: diff.FileChangePreview,
-    /// The file the change wrote, resolved: `CommittedFileHandoff`'s
-    /// tracker path.
     resolved_path: []const u8,
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
@@ -2256,7 +2121,6 @@ test "a committed file change tells the transcript the file core resolved" {
     }, "/w/tsec/x.tse", &.{});
     const terminal = capture.events.items[0].terminal;
     try std.testing.expectEqualStrings("/w/tsec/x.tse", terminal.resolved_path.?);
-    // What Ctrl+O, ACP, and `fx ask` show of the call does not change.
     try std.testing.expect(terminal.result == null);
     try std.testing.expect(std.mem.startsWith(u8, terminal.outcome.summary, "started edit_file"));
 }
@@ -2304,7 +2168,6 @@ pub fn formatToolStatusWithStats(
     const accent = "\x1b[38;5;252m";
     const dim = "\x1b[38;5;245m";
     const reset = "\x1b[0m";
-    // Fall back to the neutral accent when no marker color is supplied.
     const add_style = if (markers.added.len != 0) markers.added else accent;
     const rem_style = if (markers.removed.len != 0) markers.removed else accent;
     if (additions > 0 and deletions > 0) {
@@ -2526,8 +2389,6 @@ test "only a provider-run tool that reads is safe to run again" {
     try std.testing.expect(providerToolOnlyReads(provider_registry, "web_search"));
     try std.testing.expect(providerToolOnlyReads(provider_registry, "exa_search"));
     try std.testing.expect(!providerToolOnlyReads(provider_registry, "provider_publish"));
-    // A local tool is not a provider-run tool, and an unknown name is not
-    // known to read.
     try std.testing.expect(!providerToolOnlyReads(provider_registry, "read_file"));
     try std.testing.expect(!providerToolOnlyReads(provider_registry, "unknown_tool"));
 }
@@ -2724,9 +2585,7 @@ test "a provisional row carries its call's arguments once all of them have arriv
     const kind = activityKind(hooks.tool_registry, "read_file");
     const whole = "{\"path\":\"a.md\",\"start_line\":3}";
 
-    // While they stream in, the row has none.
     try statuses.publish(&hooks, alloc, 7, "read_1", "read_file", kind, eligibleActionLabel("read_file"), null, "{\"path\":\"a.md\",\"start_li");
-    // The provider's finished call has them all.
     try statuses.publish(&hooks, alloc, 7, "read_1", "read_file", kind, eligibleActionLabel("read_file"), "a.md", whole);
 
     try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
@@ -2735,44 +2594,32 @@ test "a provisional row carries its call's arguments once all of them have arriv
 }
 
 test "provisional toolbox labels read as what the call opens, runs, or searches" {
-    // The stream's hint is the first string in the arguments, which may name
-    // what a run runs or what a search looks for, so it never labels the row.
-    // The action and its whole value label it as soon as they stream in.
     const Case = struct {
         arguments_json: ?[]const u8,
         label: []const u8,
         value: ?[]const u8 = null,
-        /// The tool the row is for, when it differs from toolbox.
         tool_name: []const u8 = toolbox.tool_name,
-        /// The call shows no row yet.
         hidden: bool = false,
     };
     const cases = [_]Case{
         .{ .arguments_json = null, .label = "Using", .hidden = true },
         .{ .arguments_json = "{\"run\":\"glob", .label = "Using", .hidden = true },
         .{ .arguments_json = "{}", .label = "Using", .hidden = true },
-        // A run of a built-in tool reads as a direct call of it once that
-        // call would name its target, and shows no row before then, so it
-        // never reads as a bare verb.
         .{ .arguments_json = "{\"run\":\"glob_files\",\"argu", .label = "Matching", .hidden = true },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"no", .label = "Reading", .hidden = true },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"a\\\"b\"", .label = "Reading", .hidden = true },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"notes.txt\",\"off", .label = "Reading", .value = "notes.txt", .tool_name = "read_file" },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{}}", .label = "Reading", .hidden = true },
         .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"te", .label = tooling_presentation.mcp_running_label, .value = "mcp_fixture_echo" },
-        // A name fx doesn't hold keeps toolbox's own row, which names it.
         .{ .arguments_json = "{\"run\":\"no_such_tool\",\"argu", .label = "Running", .value = "no_such_tool" },
         .{ .arguments_json = "{\"search\":\"list files\"", .label = "Searching toolbox", .value = "list files" },
         .{ .arguments_json = "{\"open\":\"fixture\",\"res", .label = "Opening", .value = "fixture" },
-        // A streamed skill location reads as the skill's name, never the
-        // opaque location.
         .{ .arguments_json = "{\"open\":\"skill:0123456789abcdef:6/ste-english\",\"res", .label = "Opening", .value = "ste-english" },
         .{ .arguments_json = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}", .label = "Matching", .value = "*.md", .tool_name = "glob_files" },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}", .label = "Reading", .value = "notes.txt", .tool_name = "read_file" },
         .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .label = tooling_presentation.mcp_running_label, .value = "mcp_fixture_echo" },
         .{ .arguments_json = "{\"search\":\"list files\"}", .label = "Searching toolbox", .value = "list files" },
         .{ .arguments_json = "{\"open\":\"fixture\"}", .label = "Opening", .value = "fixture" },
-        // A skill's file reads as that file.
         .{ .arguments_json = "{\"open\":\"skill:opaque/location\",\"resource\":\"references/types.md\"}", .label = "Reading skill resource", .value = "references/types.md" },
     };
     const alloc = std.testing.allocator;
@@ -2784,8 +2631,6 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
         defer statuses.deinit(alloc);
         try statuses.publish(&hooks, alloc, 7, "toolbox_1", toolbox.tool_name, .read, eligibleActionLabel(toolbox.tool_name), "glob_files", case.arguments_json);
         errdefer std.debug.print("arguments: {?s}\n", .{case.arguments_json});
-        // A call that names nothing yet shows no row, so no bare "Using",
-        // and it stays unnamed, so more arguments can name it.
         if (case.hidden) {
             try std.testing.expectEqual(@as(usize, 0), capture.events.items.len);
             try std.testing.expect(!statuses.has("toolbox_1"));
@@ -2807,9 +2652,6 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
 
 test "a streaming toolbox run of a built-in tool shows a row only when a direct call of it would" {
     const alloc = std.testing.allocator;
-    // A direct write, edit, question, or shell call shows no row while its
-    // arguments stream in, so a toolbox run of one shows none either, and
-    // the call's own start shows it.
     for ([_][]const u8{
         "{\"run\":\"write_file\",\"argu",
         "{\"run\":\"edit_file\",\"arguments\":{\"path\":\"a.txt\"}}",
@@ -2826,10 +2668,8 @@ test "a streaming toolbox run of a built-in tool shows a row only when a direct 
         try statuses.publish(&hooks, alloc, 7, "toolbox_1", toolbox.tool_name, kind, action, null, arguments_json);
         try std.testing.expectEqual(@as(usize, 0), capture.events.items.len);
         try std.testing.expect(!statuses.has("toolbox_1"));
-        // More arguments name nothing new, so the row stays hidden.
         try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", arguments_json);
         try std.testing.expectEqual(@as(usize, 0), capture.events.items.len);
-        // A stream that ends early settles no row it never showed.
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
         if (std.mem.find(u8, arguments_json, "write_file") != null) {
@@ -2852,8 +2692,6 @@ test "a streaming builtin call's row names its target once that value arrives, a
     }{
         .{ .tool = "read_file", .partial = "{\"pa", .named = "{\"path\":\"src/main.zig\",\"off", .value = "src/main.zig" },
         .{ .tool = "glob_files", .partial = "{\"pattern\":\"*.m", .named = "{\"pattern\":\"*.md\"", .value = "*.md" },
-        // A value with an escape in it would read wrongly, so the row waits
-        // for the call.
         .{ .tool = "read_file", .partial = "{\"path\":\"a\\\"b", .named = null },
     };
     for (cases) |case| {
@@ -2868,7 +2706,6 @@ test "a streaming builtin call's row names its target once that value arrives, a
         try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
         var bare_buf: [512]u8 = undefined;
         try std.testing.expectEqualStrings(try formatProvisionalProgressLabel(&bare_buf, action, null), capture.events.items[1].progress.text);
-        // Part of the value is not yet a value.
         try statuses.observeArguments(&hooks, alloc, 7, "call_1", case.partial);
         try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
         const named = case.named orelse continue;
@@ -2877,7 +2714,6 @@ test "a streaming builtin call's row names its target once that value arrives, a
         try std.testing.expectEqualStrings("call_1", capture.events.items[2].provisional.id.call_id);
         var named_buf: [512]u8 = undefined;
         try std.testing.expectEqualStrings(try formatProvisionalProgressLabel(&named_buf, action, case.value), capture.events.items[3].progress.text);
-        // The rest of the arguments stream in without another publication.
         const more = try std.mem.concat(alloc, u8, &.{ named, "\"" });
         defer alloc.free(more);
         try statuses.observeArguments(&hooks, alloc, 7, "call_1", more);
@@ -2887,7 +2723,6 @@ test "a streaming builtin call's row names its target once that value arrives, a
 
 test "a provider's search with a long query still gives its row the call's whole arguments" {
     const alloc = std.testing.allocator;
-    // One long word, and words with spaces, as a model writes a query.
     for ([_][]const u8{ "x", "zig " }) |word| {
         var query: std.ArrayList(u8) = .empty;
         defer query.deinit(alloc);
@@ -2900,8 +2735,6 @@ test "a provider's search with a long query still gives its row the call's whole
         var statuses = ProvisionalToolStatuses{};
         defer statuses.deinit(alloc);
         const action = eligibleActionLabel("exa_search");
-        // The stream names the call when its input starts, then sends the
-        // whole call, with its first string as the row's label.
         try statuses.publish(&hooks, alloc, 7, "call_1", "exa_search", .read, action, null, null);
         try statuses.publish(&hooks, alloc, 7, "call_1", "exa_search", .read, action, query.items, arguments);
         var last_arguments: ?[]const u8 = null;
@@ -2924,19 +2757,13 @@ test "a streaming toolbox run's row shows once its tool and that tool's target a
     const kind = activityKind(hooks.tool_registry, toolbox.tool_name);
     const action = eligibleActionLabel(toolbox.tool_name);
     var named_buf: [512]u8 = undefined;
-    // It reads as a direct glob_files call does once that call names its
-    // pattern.
     const named = try formatProvisionalProgressLabel(&named_buf, "Matching", "*.md");
 
-    // The call shows no row until its arguments name the tool it runs and
-    // that tool's target.
     try statuses.publish(&hooks, alloc, 7, "toolbox_1", toolbox.tool_name, kind, action, null, null);
     try std.testing.expectEqual(@as(usize, 0), capture.events.items.len);
     try std.testing.expect(!statuses.has("toolbox_1"));
     for ([_][]const u8{
-        // Part of the name is not yet a name.
         "{\"run\":\"glob",
-        // The tool alone would read as a bare verb.
         "{\"run\":\"glob_files\",",
         "{\"run\":\"glob_files\",\"arguments\":{\"pat",
         "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.m",
@@ -2951,12 +2778,10 @@ test "a streaming toolbox run's row shows once its tool and that tool's target a
     try std.testing.expectEqual(types.ToolActivityKind.list, capture.events.items[0].provisional.activity_kind);
     try std.testing.expectEqualStrings(named, capture.events.items[1].progress.text);
     try std.testing.expect(statuses.has("toolbox_1"));
-    // The rest of the call streams in without another publication.
     try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\",\"pa");
     try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}");
     try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
 
-    // A search with no words yet may list one server's tools, so it waits.
     try statuses.publish(&hooks, alloc, 7, "toolbox_2", toolbox.tool_name, kind, action, null, null);
     const before = capture.events.items.len;
     try statuses.observeArguments(&hooks, alloc, 7, "toolbox_2", "{\"search\":\"\",\"server\":\"sl");
@@ -2983,7 +2808,6 @@ test "a toolbox run streamed byte by byte never reads as a bare verb and names i
         try statuses.publish(&hooks, alloc, 7, "toolbox_1", toolbox.tool_name, metadata.activity_kind, metadata.action_label, null, null);
         var named_buf: [512]u8 = undefined;
         const named = try formatProvisionalProgressLabel(&named_buf, case.label, case.value);
-        // Every prefix the stream may stop at shows no row or the named one.
         for (1..case.call.len + 1) |end| {
             try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", case.call[0..end]);
             for (capture.events.items) |event| switch (event) {
@@ -3012,27 +2836,21 @@ test "a streaming subagent call's row names its subagent once the name arrives, 
     try statuses.publish(&hooks, alloc, 7, "sub_1", "subagent", kind, action, null, null);
     try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
     try std.testing.expectEqualStrings("● Managing\x1b[0m", capture.events.items[1].progress.text);
-    // Part of the name is not yet a name.
     try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"revi");
     try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
     try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\"");
     try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
     try std.testing.expectEqualStrings("sub_1", capture.events.items[2].provisional.id.call_id);
     try std.testing.expectEqualStrings(named, capture.events.items[3].progress.text);
-    // The rest of the call streams in without another publication.
     try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Review");
     try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
-    // The stream's final start keeps the name.
     try statuses.publish(&hooks, alloc, 7, "sub_1", "subagent", kind, action, null, "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Review it\"}}");
     try std.testing.expectEqualStrings(named, capture.events.items[5].progress.text);
 
-    // A call without `request` starts with its action, which the stream's
-    // hint would name; the row names its subagent instead.
     try statuses.publish(&hooks, alloc, 7, "sub_2", "subagent", kind, action, "message", "{\"action\":\"message\",\"agent\":\"tester\",\"message\":\"Run it\"}");
     var tester_buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings(try formatProvisionalProgressLabel(&tester_buf, action, "tester"), capture.events.items[7].progress.text);
 
-    // Other tools and unknown calls are left alone.
     try statuses.publish(&hooks, alloc, 7, "read_1", "read_file", activityKind(hooks.tool_registry, "read_file"), eligibleActionLabel("read_file"), null, null);
     const before = capture.events.items.len;
     try statuses.observeArguments(&hooks, alloc, 7, "read_1", "{\"agent\":\"reviewer\"");
@@ -3079,8 +2897,6 @@ test "provisional toolbox labels wait for the call when an encoded resource exce
             try std.testing.expectEqual(@as(usize, 512), text.len);
             try std.testing.expectEqualStrings(resource, statuses.tracked.items[0].label_value.?);
         } else {
-            // A label too long for the row names nothing, so the call shows
-            // no row until it starts, rather than a bare "Using".
             try std.testing.expectEqual(@as(usize, 0), capture.events.items.len);
             try std.testing.expect(statuses.tracked.items[0].label_value == null);
             try std.testing.expect(!statuses.has("toolbox_1"));
@@ -3641,9 +3457,7 @@ test "a subagent row reads its result without keeping a parse of it in the turn"
         .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"inspect auth\"}",
     };
     const cases = [_]struct { result: ToolExecutionResult, line: []const u8 }{
-        // The status line reads the result.
         .{ .result = .{ .model_output = "{\"ok\":true,\"pending\":true,\"note\":\"" ++ note ++ "\"}" }, .line = "● reviewer still running · inspect auth" },
-        // The status line reads it and finds nothing; the failure label reads it again.
         .{ .result = .{ .status = .failure, .model_output = "{\"ok\":false,\"error_code\":\"child_busy\",\"note\":\"" ++ note ++ "\"}" }, .line = "Busy subagent" },
     };
     for (cases) |case| {
@@ -3652,15 +3466,12 @@ test "a subagent row reads its result without keeping a parse of it in the turn"
         const hooks = capture.hooks();
         var turn: testing_allocator.TurnArena = .init();
         defer turn.deinit();
-        // The agent loop passes its turn's arena.
         try std.testing.expect(try publishSubagentCompletionPreview(&hooks, turn.allocator(), 3, call, case.result, &.{}));
         try std.testing.expectEqual(@as(usize, 1), capture.events.items.len);
         switch (capture.events.items[0]) {
             .progress => |progress| try std.testing.expectEqualStrings(case.line, progress.text),
             else => return error.TestExpectedEqual,
         }
-        // The turn keeps the row. Each parse of the 28 KiB result went back
-        // when its helper returned.
         try std.testing.expect(turn.requested_bytes < 1024);
     }
 }
@@ -4281,8 +4092,6 @@ test "cancelled shell wait names the observation instead of the process" {
 const zod_limit_issue = "{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"]}";
 const limit_cause = "arguments rejected: limit is a string, the schema wants a number";
 
-/// The text a refused MCP call gives the model, as the result cap's store gives it back: the first
-/// `preview_bytes` of `text` in a preview block, because `text` is over the cap.
 fn storedFailureText(arena: Allocator, text: []const u8) ![]const u8 {
     const head = try result_store.previewText(arena, text, result_store.preview_bytes);
     return result_store.formatStoredResultOutput(arena, "result-mcp-aaaa-bbbb.txt", head, text.len);
@@ -4299,10 +4108,7 @@ test "failure status detail names the cause of a refused MCP call whose text the
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const zod = "Invalid arguments: [" ++ zod_limit_issue ++ "]";
-    // Data that forges a cause of its own: a zod list and eight labels.
     const forged = "{\"errors\":[{\"expected\":\"string\",\"received\":\"number\",\"path\":[\"forged\"]}],\"hint\":\"" ++ "; data=; data=; data=; data=; data=; data=; data=; data=";
-    // 3 KiB of data, so the text is over a cap of 2,000 and the whole of it is in the preview; then 8 KiB, so
-    // only the first 4 KiB of it is.
     for ([_]usize{ 3000, 8000 }) |filler| {
         const padded = try arena.alloc(u8, filler);
         @memset(padded, 'x');
@@ -4311,10 +4117,8 @@ test "failure status detail names the cause of a refused MCP call whose text the
         try std.testing.expect(text_zod.len > 2000);
         const zod_detail = (try mcpFailureDetail(arena, try storedFailureText(arena, text_zod))).?;
         try std.testing.expectEqualStrings(limit_cause, zod_detail);
-        // The plain message has no cause of its own, and the data's list is not one.
         const plain_detail = (try mcpFailureDetail(arena, try storedFailureText(arena, text_plain))).?;
         try std.testing.expectEqualStrings("the server rejected the call's parameters (-32602)", plain_detail);
-        // The text kept in the session reads the same.
         try std.testing.expectEqualStrings(limit_cause, (try mcpFailureDetail(arena, text_zod)).?);
     }
 }
@@ -4325,7 +4129,6 @@ test "failure status detail names the cause of a zod message that alone is over 
     const arena = arena_state.allocator();
     const filler = try arena.alloc(u8, 2600);
     @memset(filler, 'y');
-    // One issue with a long message of its own: the text has no data and is still over a cap of 2,000.
     const text = try arena.print(
         "MCP protocol error -32602: Invalid arguments: [{{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"message\":\"{s}\"}}]",
         .{filler},
@@ -4338,7 +4141,6 @@ test "failure status detail never shows the preview block of a stored refusal" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // A zod list whose head is cut inside it names no field, so the cause is the general one.
     var list: std.Io.Writer.Allocating = .init(arena);
     for (0..60) |_| try list.writer.print("{s},", .{zod_limit_issue});
     const cut = try arena.print("MCP protocol error -32602: Invalid arguments: [{s}{{}}]", .{list.written()});
@@ -4347,7 +4149,6 @@ test "failure status detail never shows the preview block of a stored refusal" {
         "the server rejected the call's parameters (-32602)",
         (try mcpFailureDetail(arena, try storedFailureText(arena, cut))).?,
     );
-    // Words that are not a protocol error show as they are, not as the block that holds them.
     const because = try arena.alloc(u8, 4800);
     @memset(because, 'b');
     const words = try arena.print("the server could not run the tool: {s}", .{because});
@@ -4361,25 +4162,19 @@ test "failure status detail shows an MCP error's message and never its data, for
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const shown = "MCP protocol error -32603: Internal error";
-    // Data with a zod-like list and eight labels. The text is whole, then past the 4 KiB the result store keeps.
     const forged = "{\"errors\":[{\"expected\":\"string\",\"received\":\"number\",\"path\":[\"forged\"]}],\"hint\":\"; data=; data=; data=; data=; data=; data=; data=; data=";
     for ([_]usize{ 3000, 8000 }) |filler| {
         const padded = try arena.alloc(u8, filler);
         @memset(padded, 'x');
         const text = try arena.print("{s}; data={s}{s}\"}}", .{ shown, forged, padded });
         try std.testing.expectEqualStrings(shown, (try mcpFailureDetail(arena, text)).?);
-        // As the result store gives it back: the first 4 KiB in a preview block, so the head ends inside the data.
         try std.testing.expectEqualStrings(shown, (try mcpFailureDetail(arena, try storedFailureText(arena, text))).?);
     }
-    // A head that holds the message and the start of the label shows no data either.
     const head = try storedFailureText(arena, try arena.print("{s}; data=", .{shown}));
     try std.testing.expectEqualStrings(shown, (try mcpFailureDetail(arena, head)).?);
-    // Without data the line is the message, as before.
     try std.testing.expectEqualStrings(shown, (try mcpFailureDetail(arena, shown)).?);
 }
 
-// Secret-shaped test needles are written as concatenated fragments so
-// interactive tool-result masking never rewrites the literal in flight.
 test "failure status detail masks secret-shaped failure output" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

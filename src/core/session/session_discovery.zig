@@ -86,8 +86,6 @@ const LegacyCandidateSummary = struct {
     }
 };
 
-/// Classifies a session directory into a read-only candidate, dispatching on
-/// its authority state to the schema-v3 or legacy classifier.
 pub fn classifyReadOnlyCandidate(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -114,8 +112,6 @@ fn classifyReadOnlyCandidateWithCancellation(
     if (cancelled) |stop| {
         if (stop.load(.acquire)) return error.Cancelled;
     }
-    // One read of session.json serves both the conversation check and the
-    // schema-v3 manifest.
     const manifest_bytes = try session_log.readConversationMetadataBytes(alloc, session_dir);
     defer if (manifest_bytes) |bytes| alloc.free(bytes);
     if (manifest_bytes) |bytes| {
@@ -226,9 +222,6 @@ fn classifyConversationCandidate(
     };
 }
 
-/// Builds a read-only candidate from a schema-v3 manifest, validating the
-/// authority marker, manifest identity, and projection freshness.
-/// Fails with `error.InvalidSessionFormat` / `error.UnsupportedSessionSchema` on mismatch.
 fn classifySchemaV3Candidate(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -239,8 +232,6 @@ fn classifySchemaV3Candidate(
     const reread_bytes = if (known_manifest_bytes == null) try readManifestBytes(alloc, session_dir) else null;
     defer if (reread_bytes) |bytes| alloc.free(bytes);
     const manifest_bytes = known_manifest_bytes orelse reread_bytes.?;
-    // The reread refuses a manifest this long, so the bytes reused from the
-    // conversation check must too.
     if (manifest_bytes.len >= session_projection.manifest_max_bytes) return error.InvalidSessionFormat;
     var manifest = session_projection.decodeManifest(
         alloc,
@@ -248,8 +239,6 @@ fn classifySchemaV3Candidate(
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            // Every schema but 3 fails to decode; a known other version is
-            // unsupported rather than invalid.
             if (manifestSchemaVersion(alloc, manifest_bytes)) |schema_version| {
                 if (schema_version != 3) return error.UnsupportedSessionSchema;
             } else |_| {}
@@ -314,12 +303,6 @@ fn readManifestBytes(alloc: Allocator, session_dir: *io_mod.VerifiedDir) ![]u8 {
     return bytes orelse return error.SessionNotFound;
 }
 
-/// Listing's recovery of a schema-v3 session whose manifest is missing or
-/// cannot be read: its committed log is the authority, so the summary is
-/// replayed from it, as latest selection always did. Returns null when the
-/// session is not schema-v3, sits behind an interrupted upgrade (the route
-/// classification refuses it), or its log cannot be replayed either, leaving
-/// the caller to report the classification error.
 pub fn recoverSchemaV3Candidate(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -365,12 +348,6 @@ pub fn recoverSchemaV3Candidate(
     return candidate;
 }
 
-/// Listing's summary of a stale schema-v3 projection: a stale manifest carries
-/// the wrong workspace and recency, so the summary is replaced by one replayed
-/// from the committed log, and the child identity comes from its first event.
-/// If the replay fails the stale summary stays listed: exact opens report the
-/// failure, and latest resume skips the session. Exact opens replay the log
-/// themselves, so only listing calls this.
 pub fn summarizeStaleProjection(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -381,9 +358,6 @@ pub fn summarizeStaleProjection(
     _ = try replayCommittedLog(alloc, session_dir, candidate, cancelled);
 }
 
-/// Replaces the log-derived fields of a schema-v3 candidate with a replay of
-/// its committed log and marks it replayed. Returns false, leaving the
-/// candidate unchanged, when the log cannot be replayed.
 fn replayCommittedLog(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -423,8 +397,6 @@ fn replayCommittedLog(
     return true;
 }
 
-/// Builds a read-only candidate from a legacy `session.json` snapshot via a
-/// streaming summary parse. Rejects directories carrying an authority fence.
 fn classifyLegacyCandidateWithCancellation(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -434,10 +406,6 @@ fn classifyLegacyCandidateWithCancellation(
     return classifyLegacySnapshot(alloc, session_dir, session_id, "session.json", .must_be_absent, cancelled);
 }
 
-/// Summarizes a legacy session whose upgrade was interrupted, from its stable
-/// snapshot, without recovering it. Listing uses this so the session stays
-/// reachable; resuming it runs the canonical recovery or reports the boundary.
-/// Caller owns the candidate.
 pub fn classifyFencedLegacyCandidate(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -465,8 +433,6 @@ fn classifyLegacySnapshot(
     if (try entryExistsRelative(session_dir, "authority.json")) {
         return error.InvalidSessionFormat;
     }
-    // Opening a FIFO or device for reading can block, so the helper checks
-    // the entry and opens it without blocking.
     var file = io_mod.openExistingRegularFile(session_dir.dir, name, .read_only) catch |err| switch (err) {
         error.DurablePathUnsafe => return error.SessionPathUnsafe,
         else => return err,
@@ -561,8 +527,6 @@ test "legacy summary cancellation stops after streaming starts" {
     try std.testing.expectEqual(@as(usize, 1), summary.history_len);
 }
 
-/// Projects a durable session state into the lightweight `SessionSummary`
-/// returned by listing APIs. Allocates owned copies of the id and roots.
 pub fn summaryFromState(
     alloc: Allocator,
     state: session_codec.DurableSessionState,
@@ -599,7 +563,6 @@ fn candidateStorageForLegacy(
     };
 }
 
-/// Maps a legacy schema version to its public `StorageFormat` tag.
 pub fn storageFormatForLegacy(
     schema: session_json.LegacySchemaVersion,
 ) StorageFormat {
@@ -609,7 +572,6 @@ pub fn storageFormatForLegacy(
     };
 }
 
-/// Emits one structured discovery trace line. Pure logging; never fails.
 fn logDiscovery(
     mode: DiscoveryMode,
     session_id: []const u8,
@@ -635,8 +597,6 @@ fn logDiscovery(
     );
 }
 
-/// Logs a discovery exclusion, mapping the error to a `DiscoveryCause` and
-/// to a retained/excluded outcome.
 pub fn logDiscoveryError(
     mode: DiscoveryMode,
     session_id: []const u8,

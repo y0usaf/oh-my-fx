@@ -1,8 +1,3 @@
-//! Where a mod comes from: a local folder, or a git URL with an optional
-//! `@<ref>`. `parse` is pure. `fetch` clones a git source into a temp folder
-//! through an `Ops` table, so the front door supplies the process runner, and
-//! the runner owns the deadline and the cancel flag. Imports only `std`.
-
 const std = @import("std");
 
 pub const clone_deadline_ms: u64 = 60_000;
@@ -16,7 +11,6 @@ const hooks_off_config = "core.hooksPath=/dev/null";
 
 pub const Git = struct {
     url: []const u8,
-    /// Null when no `@<ref>` was given, which means the default branch.
     ref: ?[]const u8,
 };
 
@@ -24,16 +18,10 @@ pub const Problem = enum { empty, too_long, bad_characters, bad_ref };
 
 pub const Parsed = union(enum) {
     git: Git,
-    /// Not a URL: the caller must find a folder at this path.
     local: []const u8,
     invalid: Problem,
 };
 
-/// Classifies the argument of `fx mod add` or `fx mod update`. A URL starts
-/// with `https://`, `ssh://`, `file://` or `git@host:`; any other argument is
-/// a local path. The ref is the text after the last `@` that comes after the
-/// path's start, so `git@host:org/repo` has no ref and `git@host:org/repo@v1`
-/// has `v1`.
 pub fn parse(arg: []const u8) Parsed {
     if (arg.len == 0) return .{ .invalid = .empty };
     if (arg.len > max_source_bytes) return .{ .invalid = .too_long };
@@ -75,8 +63,6 @@ fn splitRef(arg: []const u8) Split {
     return .{ .url = arg[0..at], .ref = arg[at + 1 ..] };
 }
 
-/// Where the path starts: the first `:` of `git@host:path`, or the first `/`
-/// after `scheme://host`. A URL with no path has no ref.
 fn pathStart(arg: []const u8) ?usize {
     if (std.mem.startsWith(u8, arg, "git@")) return std.mem.findScalar(u8, arg, ':');
     const scheme_end = (std.mem.find(u8, arg, "://") orelse return null) + 3;
@@ -103,7 +89,6 @@ fn isCommit(text: []const u8) bool {
     return true;
 }
 
-/// The `.fx-mod-source.json` the store writes into each version folder.
 pub const Record = struct {
     source: []const u8,
     ref: ?[]const u8,
@@ -130,8 +115,6 @@ pub fn encodeRecord(alloc: std.mem.Allocator, record: Record) std.mem.Allocator.
     return out.toOwnedSlice();
 }
 
-/// Every slice of the result lives in `arena`. A record whose fields break
-/// their limits is refused, so a decoded record always obeys them.
 pub fn decodeRecord(arena: std.mem.Allocator, bytes: []const u8) RecordError!Record {
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{
         .duplicate_field_behavior = .@"error",
@@ -185,15 +168,11 @@ pub fn folderRecord(alloc: std.mem.Allocator, folder: []const u8) std.mem.Alloca
 
 pub const Request = struct {
     argv: []const []const u8,
-    /// Time left for this command, in ms. The runner stops the command at it.
     timeout_ms: u64,
-    /// When set and true, the runner stops the command.
     cancel: ?*const std.atomic.Value(bool),
 };
 
 pub const Run = union(enum) {
-    /// `stdout` and `stderr` belong to the caller, who frees them with the
-    /// allocator the runner was given.
     exited: Exited,
     timed_out,
     cancelled,
@@ -219,18 +198,13 @@ pub const Failure = enum { timed_out, cancelled, signaled, too_large, spawn_fail
 
 pub const Failed = struct {
     kind: Failure,
-    /// The first line git printed, when git failed. Plain text: the caller
-    /// makes it terminal-safe before it is drawn.
     detail: []const u8,
 };
 
 pub const Fetched = struct {
-    /// The clone without `.git`: the folder to install from.
     dir: []const u8,
-    /// The temp folder that holds `dir`. Pass it to `discard` when done.
     temp: []const u8,
     commit: []const u8,
-    /// The encoded source record for this clone.
     record: []const u8,
 };
 
@@ -239,10 +213,6 @@ pub const FetchResult = union(enum) {
     failed: Failed,
 };
 
-/// Clones `git` into a fresh temp folder under `scratch_root`, checks out the
-/// ref, and records the commit. The whole fetch shares one deadline of
-/// `clone_deadline_ms`. Every slice of the result lives in `alloc`. A failed
-/// fetch leaves no temp folder behind.
 pub fn fetch(
     alloc: std.mem.Allocator,
     ops: Ops,
@@ -263,10 +233,7 @@ pub fn fetch(
     return result;
 }
 
-/// Deletes a temp folder that `fetch` made. The copy holds only a clone, and
-/// the caller has already reported its result, so a failed delete is ignored.
 pub fn discard(io: std.Io, temp: []const u8) void {
-    // A folder left here sits in `.fetch`, which a later fetch sweeps once it is an hour old.
     std.Io.Dir.cwd().deleteTree(io, temp) catch {};
 }
 
@@ -288,8 +255,6 @@ fn cloneInto(
 
     var clone_args: std.ArrayList([]const u8) = .empty;
     defer clone_args.deinit(alloc);
-    // --quiet keeps git's progress lines off stderr, so the first line of a
-    // failure is git's own reason (`gitFailed`), never a folder fx made.
     try clone_args.appendSlice(alloc, &.{ "clone", "--quiet", "--depth", "1" });
     if (git.ref) |ref| {
         if (commit_ref == null) try clone_args.appendSlice(alloc, &.{ "--branch", ref });
@@ -327,7 +292,6 @@ fn cloneInto(
     return .{ .ok = .{ .dir = dir, .temp = temp, .commit = kept_commit, .record = record } };
 }
 
-/// Runs one git command that needs no output. Returns null on success.
 fn runQuiet(
     alloc: std.mem.Allocator,
     ops: Ops,
@@ -413,8 +377,6 @@ fn removeGitFolder(io: std.Io, dir_path: []const u8) !void {
     try dir.deleteTree(io, ".git");
 }
 
-// ---- tests ----
-
 fn expectGit(arg: []const u8, url: []const u8, ref: ?[]const u8) !void {
     const parsed = parse(arg);
     try std.testing.expect(parsed == .git);
@@ -475,8 +437,6 @@ fn fakeOutput(alloc: std.mem.Allocator, stdout: []const u8) !Run {
     } };
 }
 
-/// Stands in for git: a clone writes a `.git` folder and a `mod.json`, and
-/// rev-parse prints `commit`. The test sees every call, and nothing runs.
 const FakeGit = struct {
     io: std.Io,
     commit: []const u8,
@@ -487,7 +447,6 @@ const FakeGit = struct {
     saw_branch: bool = false,
     saw_fetch: bool = false,
     saw_checkout: bool = false,
-    /// Clone, fetch, and checkout calls that ran without `--quiet`.
     loud: usize = 0,
 
     fn run(ctx: ?*anyopaque, alloc: std.mem.Allocator, request: Request) anyerror!Run {

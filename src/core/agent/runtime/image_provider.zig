@@ -9,8 +9,6 @@ const runtime_gateway_step = @import("gateway_step.zig");
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
 
-/// The model that reads images for the vision tool unless the caller names
-/// another.
 pub const default_model = "google/gemini-2.5-flash";
 
 pub const Request = struct {

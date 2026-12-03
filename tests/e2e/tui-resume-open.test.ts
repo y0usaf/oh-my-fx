@@ -1,11 +1,3 @@
-// Opening a saved session from the session picker (`fx -r`, `/resume`) runs
-// off the UI thread: the selected row shows it opening, a second Enter opens
-// nothing extra, Esc drops the open and keeps the picker, and other keys
-// stay responsive (`tests/tla/session_picker/SessionOpen.tla`). The open
-// is held with FX_TEST_SESSION_OPEN_HELD and FX_TEST_SESSION_OPEN_RELEASE
-// (`src/core/session/session_open_test_controls.zig`), once the session is open
-// and its writer lock is taken, and its finalize with
-// FX_TEST_SESSION_FINALIZE_HELD and FX_TEST_SESSION_FINALIZE_RELEASE.
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -28,12 +20,9 @@ import {
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
-// `tests/fixtures/v1-sessions` "plain": the second is the newer, so it lists
-// first and is selected when the picker opens.
 const NEWER = "CONV_FIRST 2";
 const OLDER = "CONV_FIRST 1";
 const OPENING = "Opening…";
-// fx's loading marker, the `•` of `• Thinking`, blinks before the label.
 const MARKER_ON = "• Opening…";
 
 function stripAnsi(text: string): string {
@@ -63,8 +52,6 @@ async function waitForTrace(tracePath: string, text: string, timeout = TIMEOUT):
   throw new Error(`Timed out waiting for trace text ${text}`);
 }
 
-/// The terminal turns light, as a real one reports it: tmux answers fx's
-/// background query from the pane's style, after the theme notification.
 function turnTerminalLight(session: TmuxSession): void {
   execFileSync("tmux", ["set-option", "-p", "-t", session.name, "window-style", "bg=#ffffff"]);
   const buffer = `${session.name}-theme-light`;
@@ -73,7 +60,6 @@ function turnTerminalLight(session: TmuxSession): void {
 }
 
 function setup() {
-  // macOS temp folders are links (/var to /private/var); fx keys sessions by the resolved workspace.
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-open-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -129,10 +115,7 @@ async function waitForFrameAfter(tracePath: string, seen: number, timeout = TIME
   throw new Error(`no frame after the ${seen} written`);
 }
 
-/// The frames fx writes over one second once nothing on screen changes: none,
-/// since the opening row's marker stopped with its open.
 async function framesWhileIdle(tracePath: string): Promise<number> {
-  // The screen's last change, such as the switch's second frame, lands first.
   const settleBy = Date.now() + TIMEOUT;
   let seen = framesWritten(tracePath);
   let quietSince = Date.now();
@@ -144,7 +127,6 @@ async function framesWhileIdle(tracePath: string): Promise<number> {
       quietSince = Date.now();
     }
   }
-  // An observation window, not a wait for state: no signal marks "no frame".
   await Bun.sleep(1_000);
   return framesWritten(tracePath) - seen;
 }
@@ -165,27 +147,19 @@ test.skipIf(!tmuxAvailable())(
     try {
       active = await openPicker(fixture);
       await active.sendKeys("Enter");
-      // The worker holds the session open; the UI thread is free.
       await waitForFile(`${fixture.held}.1`);
       const opening = await active.waitForPane((pane) => rowOf(pane, NEWER).includes(MARKER_ON), TIMEOUT);
       expect(rowOf(opening, OLDER)).not.toContain("Opening");
       expect(rowOf(opening, OLDER)).toMatch(/\bturns?\b/);
-      // The marker blinks: its off half leaves the label where it was.
       const dark = await active.waitForPane((pane) => {
         const row = rowOf(pane, NEWER);
         return row.includes(OPENING) && !row.includes("•");
       }, TIMEOUT);
       expect(rowOf(dark, NEWER).indexOf(OPENING)).toBe(rowOf(opening, NEWER).indexOf(OPENING));
-      // The blink is frames: they keep coming while the row opens, though
-      // nothing else on screen changes.
       const blinking = framesWritten(fixture.tracePath);
       await waitForFrameAfter(fixture.tracePath, blinking);
 
       await active.sendKeys("Enter");
-      // Keys still reach the picker: the search filters the rows at once,
-      // and the opening row keeps its mark when it shows again.
-      // The search also matches workspace path words, which the temp folder's
-      // random name fills, so it types what only the older title holds.
       const search = "FIRST 1";
       await active.sendLiteral(search);
       await active.waitForPane((pane) => rowOf(pane, OLDER).length > 0 && rowOf(pane, NEWER).length === 0, TIMEOUT);
@@ -195,7 +169,6 @@ test.skipIf(!tmuxAvailable())(
       writeFileSync(fixture.release, "");
       await waitForResumed(active, NEWER);
       expect(await framesWhileIdle(fixture.tracePath)).toBe(0);
-      // The second Enter started no second open.
       expect(existsSync(`${fixture.held}.2`)).toBe(false);
       expect(rootSessionIds(fixture.home)).toHaveLength(1);
 
@@ -235,8 +208,6 @@ test.skipIf(!tmuxAvailable())(
       expect(rowOf(kept, NEWER)).toMatch(/\bturns?\b/);
       expect(await framesWhileIdle(fixture.tracePath)).toBe(0);
 
-      // The dropped open let the session's writer lock go: a new open
-      // takes it and reaches the hold again.
       await active.sendKeys("Enter");
       await waitForFile(`${fixture.held}.2`);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
@@ -266,8 +237,6 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     let passed = false;
     try {
-      // A conversion leaves out a file that is not a file or folder, and
-      // says so (D56, D62).
       for (const id of fixture.v1Ids) {
         const terminal = join(fixture.home, ".fx", "sessions", id, "terminal");
         mkdirSync(terminal, { recursive: true });
@@ -283,7 +252,6 @@ test.skipIf(!tmuxAvailable())(
         const text = stripAnsi(pane);
         return text.includes("enter resume") && !text.includes("Opening");
       }, TIMEOUT);
-      // The worker converted the session; the open one shows nothing of it.
       expect(stripAnsi(await active.captureFullScrollback())).not.toContain(leftOut);
 
       await active.sendKeys("Down");
@@ -318,8 +286,6 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     let passed = false;
     try {
-      // The read runs through; the worker's finalize of the replayed
-      // transcript, which reads the theme, is held.
       writeFileSync(fixture.release, "");
       const finalizeHeld = join(fixture.root, "finalize-held");
       const finalizeRelease = join(fixture.root, "finalize-release");
@@ -387,16 +353,12 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
       await active.sendKeys("Enter");
       await waitForFile(`${finalizeHeld}.1`);
-      // Esc gives the open up while its worker finalizes; a finalize does
-      // not stop midway, so the worker runs on.
       await active.sendKeys("Escape");
       await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=escape stage=finalize");
       await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume") && !stripAnsi(pane).includes(OPENING), TIMEOUT);
       await active.sendKeys("Escape");
       await active.waitForPane((pane) => !stripAnsi(pane).includes("enter resume"), TIMEOUT);
 
-      // Instance 2 shows; the first one, never polled while hidden, keeps
-      // the abandoned open.
       await active.sendHexBytes(["18"]);
       await active.waitForPane((pane) => pane.includes("Agents 2"), TIMEOUT);
       await active.sendKeys("Down");
@@ -406,9 +368,7 @@ test.skipIf(!tmuxAvailable())(
       writeFileSync(finalizeRelease, "");
       turnTerminalLight(active);
       const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
-      // No poll of the hidden instance freed the open first.
       expect(settled).not.toContain("event=picker_open_dropped");
-      // The redraw in the new theme still shows instance 2.
       await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
 
       await active.sendText("/quit");
@@ -457,8 +417,6 @@ test.skipIf(!tmuxAvailable())(
       await waitForFile(`${finalizeHeld}.1`);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
 
-      // No Esc: the agents list opens over the picker, which closes and
-      // drops the open, as two Esc presses do.
       await active.sendHexBytes(["18"]);
       await active.waitForPane((pane) => pane.includes("Agents 2") && !stripAnsi(pane).includes("enter resume"), TIMEOUT);
       await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
@@ -469,7 +427,6 @@ test.skipIf(!tmuxAvailable())(
       writeFileSync(finalizeRelease, "");
       turnTerminalLight(active);
       const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
-      // No poll of the hidden instance freed the open first.
       expect(settled).not.toContain("event=picker_open_dropped");
       await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
 
@@ -489,8 +446,6 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-/// The gateway refuses a request, as it does a team without a gateway tool:
-/// the subagent waits on a card the person answers.
 function refused(): Response {
   return new Response(
     JSON.stringify({
@@ -500,7 +455,6 @@ function refused(): Response {
   );
 }
 
-/// The digit of the card's choice named `label`.
 function cardDigit(pane: string, label: string): string {
   const row = stripAnsi(pane).split("\n").find((line) => line.includes(label));
   const digit = row ? /([1-9])/.exec(row) : null;
@@ -514,11 +468,6 @@ type WaitCardRun = {
   finalizeRelease: string;
 };
 
-/// Main starts subagent "payer", whose first request waits until a row of
-/// `/resume` opens on main and its finalize is held. The answer `childAnswer`
-/// gives makes payer wait for the person: its card is lent to main's screen,
-/// over the picker. `choice` names the card's choice to press, if any, and
-/// `answer` checks what follows.
 async function withWaitCardOverOpeningRow(
   childAnswer: () => Response,
   choice: string | null,
@@ -584,7 +533,6 @@ async function withWaitCardOverOpeningRow(
     }
     await active.sendKeys("Enter");
     await waitForFile(`${finalizeHeld}.1`);
-    // The search box holds the query too, so look for the row itself.
     await active.waitForPane((pane) => stripAnsi(pane).split("\n").some((line) => line.includes(NEWER) && line.includes(OPENING)), TIMEOUT);
 
     releaseChild();
@@ -609,15 +557,12 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     await withWaitCardOverOpeningRow(refused, "Open payer's screen", async ({ active, fixture, finalizeRelease }) => {
       await waitForTrace(fixture.tracePath, "agent_switched");
-      // Leaving main closes its picker and drops the open, as Ctrl+X does,
-      // and the search typed in it never becomes main's draft (R3.8).
       await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
       await waitForTrace(fixture.tracePath, `menu closed and its query cleared reason=agent_switched menu=sessions query_bytes=${NEWER.length}`);
 
       writeFileSync(finalizeRelease, "");
       turnTerminalLight(active);
       const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
-      // No poll of hidden main freed the open first.
       expect(settled).not.toContain("event=picker_open_dropped");
     }, undefined, NEWER);
   },
@@ -629,8 +574,6 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const issuer = startFakeIssuer({ refresh: () => Response.json({ error: "invalid_grant" }, { status: 400 }) });
     try {
-      // The wait opens the sign-in on the instance on screen by itself, as
-      // the card's Sign in does.
       await withWaitCardOverOpeningRow(
         unauthorized,
         null,
@@ -708,7 +651,6 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       await waitForFile(`${fixture.held}.1`);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
-      // The open holds the session's lock; Ctrl+C twice still exits at once.
       await active.sendKeys("C-c");
       await active.waitForPane((pane) => pane.includes("press ctrl+c again to exit"), TIMEOUT);
       const quitAt = Date.now();
@@ -719,7 +661,6 @@ test.skipIf(!tmuxAvailable())(
       active = null;
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
 
-      // Nothing of the dropped open holds the session: the next fx opens it.
       rmSync(`${fixture.held}.1`, { force: true });
       writeFileSync(fixture.release, "");
       active = await openPicker(fixture);

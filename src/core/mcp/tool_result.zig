@@ -23,12 +23,9 @@ pub const ExtractOptions = struct {
     max_tool_result_bytes: usize,
     protocol: tools_feature.Protocol,
     output_schema_json: ?[]const u8 = null,
-    /// The model, unless a caller names `.as_sent` for every content item as the server sent it.
     view: tool_mcp_runtime.ResultView = .model,
 };
 
-/// Parses an MCP response into the bounded, sanitized model result.
-/// The caller owns every allocation in the returned result.
 pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.CallResult {
     var outcome = tools_feature.parseCallOutcome(
         alloc,
@@ -57,7 +54,6 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
                 if (content.* == .array) images = try image_data.parseToolImages(alloc, content.array.items);
                 try tool_content.projectMediaForText(parsed.arena.allocator(), content);
             }
-            // Nothing is dropped from an error result: its text is how the server says what went wrong.
             const envelope = if (options.view == .model and !complete.is_error)
                 try serialize_for_model(alloc, options.server_name, options.tool_name, parsed.value, options.max_tool_result_bytes)
             else
@@ -80,8 +76,6 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
     };
 }
 
-/// Why fx refused a server's answer, as the model and a command read it.
-/// The caller owns `model_output`.
 fn protocolFailure(alloc: Allocator, tool_name: []const u8, err: anyerror, max_tool_result_bytes: usize) !tool_mcp_runtime.CallResult {
     const raw = if (err == error.NestingTooDeep)
         try alloc.print("MCP protocol failure: the server's reply is nested deeper than fx accepts ({d} levels)", .{server_json_depth.max_server_json_depth})
@@ -94,27 +88,15 @@ fn protocolFailure(alloc: Allocator, tool_name: []const u8, err: anyerror, max_t
     };
 }
 
-/// A call's answer, as `commandData` reads it.
 pub const CommandDataOptions = struct {
     server_name: []const u8,
     tool_name: []const u8,
-    /// The answer's `content` array, as the server wrote it.
     content_json: []const u8,
-    /// The answer's `structuredContent`, as the server wrote it.
     structured_json: ?[]const u8,
     is_error: bool,
     max_bytes: usize,
 };
 
-/// What a command gets through `fx mcp call` from a call's answer: the
-/// structured content as JSON, else each text item on its own line, else the
-/// whole result. Each is what the model's envelope holds (sanitized text,
-/// media without its data), with numbers as the server wrote them. An answer
-/// whose envelope is over `max_bytes` gives its text, cut to fit as the
-/// model's is. The answer is parsed once and only the data is written, so a
-/// call costs a small multiple of its answer (`src/core/mcp_host/model.zig`
-/// test "a command's data costs a small multiple of its answer, not a copy
-/// for each step"). The caller owns `model_output`.
 pub fn commandData(alloc: Allocator, options: CommandDataOptions) !tool_mcp_runtime.CallResult {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
@@ -134,8 +116,6 @@ pub fn commandData(alloc: Allocator, options: CommandDataOptions) !tool_mcp_runt
     };
 }
 
-/// The answer as the `result` object the model's envelope holds: its
-/// content, its structured content when it has one, and its error flag.
 fn commandResult(scratch: Allocator, options: CommandDataOptions) error{ OutOfMemory, InvalidEnvelope, NestingTooDeep }!std.json.Value {
     var result: std.json.ObjectMap = .empty;
     try result.put(scratch, "content", try parseAnswerJson(scratch, options.content_json));
@@ -144,11 +124,7 @@ fn commandResult(scratch: Allocator, options: CommandDataOptions) error{ OutOfMe
     return .{ .object = result };
 }
 
-/// Numbers stay as the server wrote them, and a string that needs no
-/// unescaping stays in `json`.
 fn parseAnswerJson(scratch: Allocator, json: []const u8) error{ OutOfMemory, InvalidEnvelope, NestingTooDeep }!std.json.Value {
-    // The result object wraps this value, so one level less keeps the whole result within the server limit
-    // that `checkCallResult` applies after the parse.
     if (json_depth.exceedsDepth(json, server_json_depth.max_server_json_depth - 1)) {
         server_json_depth.traceRefused(.result);
         return error.NestingTooDeep;
@@ -172,7 +148,6 @@ test "fx mcp call's answer content past the server limit is refused before it pa
     try std.testing.expectError(error.OutOfMemory, parseAnswerJson(reached.allocator(), at));
 }
 
-/// The data `commandData` gives, in memory the caller owns.
 fn writeCommandData(alloc: Allocator, scratch: Allocator, options: CommandDataOptions, result: std.json.Value) ![]u8 {
     const envelope_bytes = try envelopeLength(scratch, options.server_name, options.tool_name, result);
     var out: std.Io.Writer.Allocating = try .initCapacity(alloc, @min(envelope_bytes, options.max_bytes));
@@ -186,8 +161,6 @@ fn writeCommandData(alloc: Allocator, scratch: Allocator, options: CommandDataOp
     return out.toOwnedSlice();
 }
 
-/// The structured content as JSON, else each text item on its own line, else
-/// the whole result.
 fn writeChosenData(scratch: Allocator, writer: *std.Io.Writer, result: std.json.Value) !void {
     if (result.object.get("structuredContent")) |structured| {
         if (wrappedResultText(structured)) |text| return writeTextLine(writer, try text_utils.sanitizeModelText(scratch, text));
@@ -209,9 +182,6 @@ fn writeChosenData(scratch: Allocator, writer: *std.Io.Writer, result: std.json.
     try writer.writeByte('\n');
 }
 
-/// The text of a structured result that holds nothing else,
-/// `{"result": "..."}`: how some servers, FastMCP's among them, wrap a tool
-/// that returns text. A command saving it wants the text, not the wrapper.
 fn wrappedResultText(structured: std.json.Value) ?[]const u8 {
     if (structured != .object or structured.object.count() != 1) return null;
     const value = structured.object.get("result") orelse return null;
@@ -223,8 +193,6 @@ fn writeTextLine(writer: *std.Io.Writer, text: []const u8) !void {
     if (!std.mem.endsWith(u8, text, "\n")) try writer.writeByte('\n');
 }
 
-/// The length of the model's envelope of `result` (`write_envelope`),
-/// counted without keeping it.
 fn envelopeLength(scratch: Allocator, server_name: []const u8, tool_name: []const u8, result: std.json.Value) !usize {
     var buffer: [256]u8 = undefined;
     var counter: std.Io.Writer.Discarding = .init(&buffer);
@@ -232,13 +200,6 @@ fn envelopeLength(scratch: Allocator, server_name: []const u8, tool_name: []cons
     return @intCast(counter.fullCount());
 }
 
-/// The model's envelope. A server that sends `structuredContent` should also
-/// repeat it as JSON text, so a text item that holds the same JSON goes when
-/// what is left fits the cap whole: the model still gets the structured copy.
-/// A result over the cap is cut to its text, which leaves `structuredContent`
-/// out (`serialize_cut`), so it keeps every text item, as a command's view does.
-/// Beside `serialize_capped`, this parses the text items once and writes no
-/// byte of the result twice. The caller owns the returned envelope.
 fn serialize_for_model(
     alloc: Allocator,
     server_name: []const u8,
@@ -253,18 +214,12 @@ fn serialize_for_model(
     };
 }
 
-/// The envelope of a result without its text copies of `structuredContent`.
 const EnvelopeWithoutCopies = union(enum) {
-    /// It fits the cap whole. The caller owns it.
     whole: []u8,
-    /// No text item is a copy.
     no_copies,
-    /// It is over the cap: the length of the whole result's envelope, for the cut's marker.
     over_cap: usize,
 };
 
-/// Its scratch memory is freed before it returns, so a caller that falls
-/// back to another envelope does not hold it too.
 fn envelope_without_copies(
     alloc: Allocator,
     server_name: []const u8,
@@ -283,17 +238,12 @@ fn envelope_without_copies(
     return .{ .over_cap = single_output.len + try dropped_items_bytes(arena, without) };
 }
 
-/// A result without the text items of its `content` that hold the same JSON as
-/// its `structuredContent`, and the items it left out.
 const WithoutCopies = struct {
     result: std.json.Value,
     kept_count: usize,
     dropped: []const std.json.Value,
 };
 
-/// `result` without its text copies of `structuredContent`, or null when it has
-/// none. The copy is allocated in `arena` and shares every other value with
-/// `result`; each text is parsed on `alloc` and freed before the next.
 fn without_structured_text_copies(alloc: Allocator, arena: Allocator, result: std.json.Value) !?WithoutCopies {
     const structured = result.object.get("structuredContent") orelse return null;
     if (structured == .null) return null;
@@ -312,10 +262,6 @@ fn without_structured_text_copies(alloc: Allocator, arena: Allocator, result: st
     return .{ .result = .{ .object = single }, .kept_count = kept.items.len, .dropped = dropped.items };
 }
 
-/// How much longer the envelope of the whole result is than that of
-/// `without.result`: each dropped item as `write_envelope` writes it, and a
-/// comma for each, except that `content` has one comma fewer than items, so
-/// when no item is kept the dropped items bring one comma fewer.
 fn dropped_items_bytes(arena: Allocator, without: WithoutCopies) !usize {
     var counter: std.Io.Writer.Discarding = .init(&.{});
     for (without.dropped) |item| try writeJsonProjection(arena, &counter.writer, item, false);
@@ -323,13 +269,8 @@ fn dropped_items_bytes(arena: Allocator, without: WithoutCopies) !usize {
     return @as(usize, @intCast(counter.fullCount())) + commas;
 }
 
-/// Whether `item` is a plain text item whose text is the same JSON as
-/// `structured`, which has `structured_marks`. Its parse is freed before this returns.
 fn is_structured_text_copy(alloc: Allocator, item: std.json.Value, structured: std.json.Value, structured_marks: StructureMarks) !bool {
     const text = plain_text(item) orelse return false;
-    // A parse costs many times the text, so only a text that can be the copy is
-    // parsed: one with the structure marks of `structured`, and no deeper than
-    // the result `server_json_depth.require` let `structured` through in.
     if (!std.meta.eql(text_structure_marks(text), structured_marks)) return false;
     if (json_depth.exceedsDepth(text, server_json_depth.max_server_json_depth)) return false;
     var parse_arena = std.heap.ArenaAllocator.init(alloc);
@@ -341,8 +282,6 @@ fn is_structured_text_copy(alloc: Allocator, item: std.json.Value, structured: s
     return json_values_equal(parsed, structured);
 }
 
-/// The text of an item that holds only `type` and `text`. An item with more,
-/// such as `annotations` or `_meta`, says something `structuredContent` does not.
 fn plain_text(item: std.json.Value) ?[]const u8 {
     const plain_text_fields = 2;
     if (item != .object or item.object.count() != plain_text_fields) return null;
@@ -352,14 +291,6 @@ fn plain_text(item: std.json.Value) ?[]const u8 {
     return if (text == .string) text.string else null;
 }
 
-/// How many `{`, `[`, `,` and `:`, strings, and other values (numbers, `true`,
-/// `false`, and `null`) a JSON text has outside its strings. Every text of one
-/// JSON value has the same counts, whatever its spacing, key order, or escapes.
-/// With all of them equal, a parse of the text holds as many values, items, and
-/// entries as the value's did. Each is counted apart because a parse costs
-/// more for some than for others: one sum lets a text trade the commas of a
-/// flat array for as many nested arrays, and without the values, `[[0],[0]]`
-/// has the marks of `[[],[]]`.
 const StructureMarks = struct {
     objects: usize = 0,
     arrays: usize = 0,
@@ -401,9 +332,6 @@ fn text_structure_marks(text: []const u8) StructureMarks {
     return marks;
 }
 
-/// Whether `byte`, outside a string, is part of a number, `true`, `false`, or
-/// `null`: anything but JSON's whitespace, punctuation, and quote. In valid
-/// JSON, each run of such bytes is one value.
 fn is_scalar_byte(byte: u8) bool {
     return switch (byte) {
         ' ', '\t', '\n', '\r', '{', '}', '[', ']', ',', ':', '"' => false,
@@ -411,16 +339,12 @@ fn is_scalar_byte(byte: u8) bool {
     };
 }
 
-/// `text_structure_marks` of any text of `value`.
 fn value_structure_marks(value: std.json.Value) StructureMarks {
     var marks: StructureMarks = .{};
     add_value_structure_marks(&marks, value);
     return marks;
 }
 
-/// One mark for each array and object, a colon and a string for each entry's
-/// key, a comma between items and between entries, and one for each string or
-/// other value. It recurses as deep as `value`, which `server_json_depth.require` bounds.
 fn add_value_structure_marks(marks: *StructureMarks, value: std.json.Value) void {
     switch (value) {
         .array => |array| {
@@ -441,7 +365,6 @@ fn add_value_structure_marks(marks: *StructureMarks, value: std.json.Value) void
     }
 }
 
-/// Equal as JSON values: object key order and whitespace do not matter.
 fn json_values_equal(a: std.json.Value, b: std.json.Value) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
@@ -495,12 +418,8 @@ fn render_owned_protocol_error(
     );
 }
 
-/// The words every protocol error text starts with, before its code: this file writes them in
-/// `write_protocol_diagnostic`, and reads them in `invalid_params_prefix` and `protocolErrorWithoutData`.
 const protocol_error_words = "MCP protocol error ";
 
-/// The label between a protocol error's message and its data: this file writes it in
-/// `write_protocol_diagnostic`, and reads it in `withoutData` and the tests of the readers.
 const data_label = "; data=";
 
 fn write_protocol_diagnostic(
@@ -524,16 +443,6 @@ const invalid_params_prefix = protocol_error_words ++ "-32602: ";
 const max_cause_fields = 3;
 const max_cause_bytes = 240;
 
-/// Why an MCP server refused a call's parameters, as one short line, read from
-/// the text `write_protocol_diagnostic` wrote for a JSON-RPC -32602 error. It
-/// names each field and type the server's validator reported, in the Go SDK's
-/// words or as the TypeScript SDK's zod issues, and otherwise says the server
-/// refused the parameters, which is also how servers answer an unknown tool.
-/// Null for any other text, so callers keep showing what they showed before.
-/// The line has no control bytes or line breaks and is at most
-/// `max_cause_bytes` long; it is allocated in `arena`.
-/// (`tests/e2e/mcp-stdio.test.ts` "the TUI and the trace name the rejected
-/// arguments when an MCP server refuses a call's parameters")
 pub fn invalidParamsCause(arena: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
     if (!std.mem.startsWith(u8, text, invalid_params_prefix)) return null;
     const message = (try protocolErrorWithoutData(arena, text))[invalid_params_prefix.len..];
@@ -541,17 +450,11 @@ pub fn invalidParamsCause(arena: Allocator, text: []const u8) Allocator.Error!?[
     const named = (writeGoRejections(&line.writer, message) catch return error.OutOfMemory) or
         try writeZodRejections(arena, &line.writer, message);
     if (!named) line.writer.writeAll("the server rejected the call's parameters (-32602)") catch return error.OutOfMemory;
-    // Mask before the length cut, which could leave a token too short to match.
     const masked = text_utils.maskSecrets(arena, line.written()) catch return error.OutOfMemory;
     const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, max_cause_bytes);
     return encoded.bytes;
 }
 
-/// `text` without the data of a protocol error: the words of `write_protocol_diagnostic`, `protocol_error_words`
-/// and `<code>: `, and the server's message, for any code, and none of the `; data=` and the data after it (see
-/// `withoutData`). Text that does not start with those words comes back as it is. A line that shows what the
-/// server said, and not what it sent for the model, reads this.
-/// (`tests/e2e/mcp-stdio.test.ts` "an error's data never reaches a trace, a log line, the trace report or the cause line")
 pub fn protocolErrorWithoutData(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.startsWith(u8, text, protocol_error_words)) return text;
     const code_start = protocol_error_words.len;
@@ -565,15 +468,6 @@ pub fn protocolErrorWithoutData(arena: Allocator, text: []const u8) Allocator.Er
     return text[0 .. message_start + message.len];
 }
 
-/// The message of the text `write_protocol_diagnostic` wrote, without the `; data=` and the data it
-/// adds when the server gave some. The data is JSON to the end of the text, or the start of JSON when
-/// the text was cut, so the first `; data=` whose rest is one JSON value, or a prefix of one, is the
-/// one it wrote. The data can never put a label before the real one: the message comes first. A
-/// message that says `; data=` itself stays whole while no JSON follows it. When the server's own
-/// message has a `; data=` that the start of JSON follows, such as `; data="`, the data can decide
-/// whether fx cuts there, so the cause can lose the fields after it. The cause still never holds a
-/// word of the data, because every cut is inside the message. The marker that ends a text the result
-/// cap cut is not part of the data.
 fn withoutData(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     const body = withoutCutMarker(text);
     var from: usize = 0;
@@ -585,7 +479,6 @@ fn withoutData(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return text;
 }
 
-/// `text` without the one-line marker `truncateText` ends a cut text with.
 fn withoutCutMarker(text: []const u8) []const u8 {
     const start = std.mem.findLast(u8, text, tool_result_cut_marker.cut_marker_start) orelse return text;
     const marker = text[start..];
@@ -594,7 +487,6 @@ fn withoutCutMarker(text: []const u8) []const u8 {
     return text[0..start];
 }
 
-/// Whether `rest` is one JSON value, or the start of one that was cut (it ends inside the value).
 fn isJsonOrPrefix(arena: Allocator, rest: []const u8) Allocator.Error!bool {
     var scanner: std.json.Scanner = .initCompleteInput(arena, rest);
     defer scanner.deinit();
@@ -608,8 +500,6 @@ fn isJsonOrPrefix(arena: Allocator, rest: []const u8) Allocator.Error!bool {
     }
 }
 
-/// The Go SDK's validator names one field a line:
-/// `validating /properties/limit: type: "40" has type "string", want "number"`.
 fn writeGoRejections(writer: *std.Io.Writer, message: []const u8) std.Io.Writer.Error!bool {
     const marker = "validating /properties/";
     var count: usize = 0;
@@ -633,8 +523,6 @@ fn writeGoRejections(writer: *std.Io.Writer, message: []const u8) std.Io.Writer.
     return count > 0;
 }
 
-/// The type after `want `: a quoted name, a bracketed list, or one bare word.
-/// Whatever the server wrote after it stays out of the cause.
 fn wantedType(after_want: []const u8) ?[]const u8 {
     const text = std.mem.trimStart(u8, after_want, " \t");
     if (text.len == 0) return null;
@@ -646,14 +534,11 @@ fn wantedType(after_want: []const u8) ?[]const u8 {
     return if (want.len == 0) null else want;
 }
 
-/// The TypeScript SDK sends zod's issues as a JSON array:
-/// `[{"code":"invalid_type","expected":"number","received":"string","path":["limit"]}]`.
 fn writeZodRejections(arena: Allocator, writer: *std.Io.Writer, message: []const u8) Allocator.Error!bool {
     const open = std.mem.findScalar(u8, message, '[') orelse return false;
     const close = std.mem.findScalarLast(u8, message, ']') orelse return false;
     if (close <= open) return false;
     const issues_json = message[open .. close + 1];
-    // The list is text in the message, which `server_json_depth.require` never saw, and a deep parse costs many times its bytes.
     if (json_depth.exceedsDepth(issues_json, server_json_depth.max_server_json_depth)) return false;
     const issues = std.json.parseFromSliceLeaky(std.json.Value, arena, issues_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -688,7 +573,6 @@ fn quotedAfter(text: []const u8, opening: []const u8) ?[]const u8 {
     return if (len == 0) null else text[start..][0..len];
 }
 
-/// `filter/properties/env` as `filter.env`.
 fn writeFieldPath(writer: *std.Io.Writer, path: []const u8) std.Io.Writer.Error!void {
     var rest = path;
     while (std.mem.find(u8, rest, "/properties/")) |at| {
@@ -746,9 +630,6 @@ fn serialize_capped(
     return serialize_cut(alloc, server_name, tool_name, result, full_output.len, max_tool_result_bytes);
 }
 
-/// The envelope of a result over the cap: the longest start of its text that
-/// fits, then a marker that names `original_bytes`, the length of the whole
-/// envelope. The caller owns the returned envelope.
 fn serialize_cut(
     alloc: Allocator,
     server_name: []const u8,
@@ -766,11 +647,6 @@ fn serialize_cut(
     return try build_truncated_envelope(alloc, server_name, tool_name, inner, original_bytes, max_tool_result_bytes);
 }
 
-/// The longest start of `text`, ending in the cut marker, whose truncated
-/// envelope fits `max_tool_result_bytes`, or the marker alone when none does.
-/// Each try is measured from the slices it would join, so the search builds
-/// and traces only the text it returns (test "the cut of an answer over the
-/// cap writes one trace line, not one per try"). The text lives in `arena`.
 fn fitted_text(
     arena: Allocator,
     server_name: []const u8,
@@ -809,7 +685,6 @@ fn fitted_text(
     });
 }
 
-/// Whether an envelope reaches the model as it is. A longer one is cut to its text.
 fn fits_whole(envelope_bytes: usize, max_tool_result_bytes: usize) bool {
     return envelope_bytes <= max_tool_result_bytes;
 }
@@ -830,9 +705,6 @@ fn write_envelope(
     try writer.writeByte('}');
 }
 
-/// JSON projection for MCP result envelopes. `mask_strings` selects the
-/// display projection (diagnostics); the model envelope uses the
-/// sanitize-only projection.
 fn writeJsonProjection(
     alloc: Allocator,
     writer: *std.Io.Writer,
@@ -930,17 +802,13 @@ fn build_truncated_envelope(
     return try out.toOwnedSlice();
 }
 
-/// The length of `build_truncated_envelope`'s envelope of the text the
-/// pieces join, counted without joining or keeping it.
 fn truncated_envelope_length(server_name: []const u8, tool_name: []const u8, text_pieces: []const []const u8, original_bytes: usize, cap_bytes: usize) usize {
     var buffer: [256]u8 = undefined;
     var counter: std.Io.Writer.Discarding = .init(&buffer);
-    // A discarding writer never fails.
     write_truncated_envelope(&counter.writer, server_name, tool_name, text_pieces, original_bytes, cap_bytes) catch unreachable;
     return @intCast(counter.fullCount());
 }
 
-/// Writes the envelope of the text that `text_pieces` join, as one JSON string.
 fn write_truncated_envelope(
     writer: *std.Io.Writer,
     server_name: []const u8,
@@ -1086,8 +954,6 @@ test "a command's view keeps the text that repeats structured content" {
     );
 }
 
-/// A result whose text repeats its `structuredContent`: over 700 bytes as fx
-/// writes it, and about 400 without the text copy.
 const structured_copy_response =
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{ \\\"blob\\\": \\\"" ++
     text_utils.repeat("q", 300) ++
@@ -1134,9 +1000,6 @@ test "a structured result the cap would cut keeps its text copy, as a command's 
     var for_model = try extract_for_model_capped(alloc, 384, structured_copy_response);
     defer for_model.deinit(alloc);
 
-    // The cut envelope holds only the start of the text, so the model gets the
-    // start of the copy rather than the marker alone. Its marker names the
-    // length of the whole envelope, as the command's view does.
     try std.testing.expect(std.mem.find(u8, for_model.model_output, "\"text\":\"{ \\\"blob\\\": \\\"qqq") != null);
     try std.testing.expect(std.mem.find(u8, for_model.model_output, "\"truncated\":true") != null);
     try std.testing.expectEqualStrings(as_sent.model_output, for_model.model_output);
@@ -1219,7 +1082,6 @@ test "a text copy that carries annotations or _meta stays whole beside structure
 
 test "a text copy of structured content nested as deep as a server may send still goes" {
     const alloc = std.testing.allocator;
-    // `result` is one level, so the deepest `structuredContent` it may hold is one level less.
     const levels = server_json_depth.max_server_json_depth - 1;
     const nested_json = text_utils.repeat("{\"a\":", levels - 1) ++ "{}" ++ text_utils.repeat("}", levels - 1);
     const nested_text = text_utils.repeat("{\\\"a\\\":", levels - 1) ++ "{}" ++ text_utils.repeat("}", levels - 1);
@@ -1233,8 +1095,6 @@ test "a text copy of structured content nested as deep as a server may send stil
     );
 }
 
-/// The most bytes `extract` holds at once for `response` in `view`. Growth always moves on
-/// `no_resize`, so the count is the same on every run.
 fn extract_peak_bytes(response: []const u8, view: tool_mcp_runtime.ResultView, max_tool_result_bytes: usize) !usize {
     var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
     const alloc = live.allocator();
@@ -1257,12 +1117,8 @@ fn expect_peak_at_most(what: []const u8, peak_bytes: usize, limit_bytes: usize) 
     return error.TestPeakOverLimit;
 }
 
-/// A cap small enough that the cut of a result stays small beside the result itself.
 const small_cap_bytes = 1024;
 
-/// A response with one text item `levels` arrays deep, beside structured content
-/// it is not: an array of `levels / 2` empty arrays, which has as many structure
-/// marks, so only the text's depth tells the two apart before a parse.
 fn deep_text_response(alloc: Allocator, levels: usize) ![]u8 {
     std.debug.assert(levels % 2 == 0);
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -1277,8 +1133,6 @@ fn deep_text_response(alloc: Allocator, levels: usize) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// A text that is not the structured copy reaches the model as a command's view
-/// has it, and the model's view holds no more memory to find that out.
 fn expect_kept_at_a_command_views_cost(response: []const u8) !void {
     const alloc = std.testing.allocator;
     const as_sent_peak = try extract_peak_bytes(response, .as_sent, small_cap_bytes);
@@ -1301,14 +1155,11 @@ fn expect_kept_at_a_command_views_cost(response: []const u8) !void {
 
 test "a text nested past a server's depth limit costs the model's view no more memory than a command's" {
     const alloc = std.testing.allocator;
-    // Parsed, each level of this 40 KB text takes hundreds of bytes.
     const response = try deep_text_response(alloc, 20_000);
     defer alloc.free(response);
     try expect_kept_at_a_command_views_cost(response);
 }
 
-/// A response with one text item, an array of `arrays` empty arrays, beside
-/// structured content it is not.
 fn wide_text_response(alloc: Allocator, arrays: usize) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -1321,7 +1172,6 @@ fn wide_text_response(alloc: Allocator, arrays: usize) ![]u8 {
 
 test "a wide text two levels deep costs the model's view no more memory than a command's" {
     const alloc = std.testing.allocator;
-    // A 4 MiB text, well within the depth limit, that takes about 30 times its size parsed.
     const response = try wide_text_response(alloc, 1_398_101);
     defer alloc.free(response);
     try expect_kept_at_a_command_views_cost(response);
@@ -1362,9 +1212,6 @@ test "a JSON text has the structure marks of its value, whatever its spacing, ke
     }
 }
 
-/// A response with `items` text items, each `{"a":[1,...]}` with `numbers` ones,
-/// beside structured content of the same shape with zeros: each text has the
-/// structure marks of a copy, so each is parsed, and none is a copy.
 fn number_arrays_response(alloc: Allocator, items: usize, numbers: usize) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -1382,7 +1229,6 @@ fn number_arrays_response(alloc: Allocator, items: usize, numbers: usize) ![]u8 
     return out.toOwnedSlice();
 }
 
-/// What the model's view holds at most beyond a command's view of `response`.
 fn model_view_extra_bytes(response: []const u8) !usize {
     const model_peak = try extract_peak_bytes(response, .model, small_cap_bytes);
     const as_sent_peak = try extract_peak_bytes(response, .as_sent, small_cap_bytes);
@@ -1396,12 +1242,10 @@ test "the model's view holds one parsed text item at a time" {
     const four = try number_arrays_response(alloc, 4, 4000);
     defer alloc.free(four);
 
-    // The list of kept items grows by three; nothing else may.
     const kept_items_bytes = 3 * @sizeOf(std.json.Value);
     try expect_peak_at_most("four items beyond a command's view", try model_view_extra_bytes(four), try model_view_extra_bytes(one) + kept_items_bytes);
 }
 
-/// A response with `text` as its one text item, beside `structured_json` as its structured content.
 fn text_beside_structured_response(alloc: Allocator, text: []const u8, structured_json: []const u8) ![]u8 {
     return alloc.print(
         "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{f}}}],\"structuredContent\":{s}}}}}",
@@ -1409,9 +1253,6 @@ fn text_beside_structured_response(alloc: Allocator, text: []const u8, structure
     );
 }
 
-/// An array of chains of single-item arrays, each at most `chain_levels` deep, with
-/// `marks` structure marks in all: its own `[`, a comma between chains, and a `[`
-/// for each level of a chain. A chain of no levels is `0`.
 fn nested_arrays_json(alloc: Allocator, marks: usize, chain_levels: usize) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -1433,7 +1274,6 @@ fn nested_arrays_json(alloc: Allocator, marks: usize, chain_levels: usize) ![]u8
     return out.toOwnedSlice();
 }
 
-/// An array of `count` copies of the JSON `item`.
 fn array_of_json(alloc: Allocator, item: []const u8, count: usize) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -1454,15 +1294,12 @@ fn expect_text_kept_at_a_command_views_cost(text: []const u8, structured_json: [
     try expect_kept_at_a_command_views_cost(response);
 }
 
-/// About a million brackets, commas, and colons in all, as the shapes below trade them.
 const traded_marks = 1_000_000;
 
 test "a text of nested arrays with the count of brackets, commas, and colons of a flat structured array costs the model's view no more memory than a command's" {
     const alloc = std.testing.allocator;
-    // With the outer array, the text is as deep as a server may send.
     const text = try nested_arrays_json(alloc, traded_marks, server_json_depth.max_server_json_depth - 1);
     defer alloc.free(text);
-    // As many structure marks as items.
     const structured = try array_of_json(alloc, "0", traded_marks);
     defer alloc.free(structured);
     try expect_text_kept_at_a_command_views_cost(text, structured);
@@ -1472,7 +1309,6 @@ test "a flat text with the count of brackets, commas, and colons of structured n
     const alloc = std.testing.allocator;
     const text = try array_of_json(alloc, "0", traded_marks);
     defer alloc.free(text);
-    // `result` is one level, so the structured content may be one level less deep than the text.
     const structured = try nested_arrays_json(alloc, traded_marks, server_json_depth.max_server_json_depth - 2);
     defer alloc.free(structured);
     try expect_text_kept_at_a_command_views_cost(text, structured);
@@ -1480,7 +1316,6 @@ test "a flat text with the count of brackets, commas, and colons of structured n
 
 test "a text of objects with the count of brackets, commas, and colons of a flat structured array costs the model's view no more memory than a command's" {
     const alloc = std.testing.allocator;
-    // Three structure marks for each object.
     const objects = traded_marks / 3;
     const text = try array_of_json(alloc, "{\"\":0}", objects);
     defer alloc.free(text);
@@ -1549,8 +1384,6 @@ test "modern tool results validate result type and retain typed error data" {
 }
 
 test "a -32042 answer reaches the model as a protocol error, as the host hands it over" {
-    // The host holds the call for the user's answer to the URLs, and gives the model the error without its data
-    // (`tests/tla/mcp_host/ErrorData.tla`, `UrlRetry.tla`).
     const alloc = std.testing.allocator;
     var result = try extract(alloc, .{
         .server_name = "server",
@@ -1679,11 +1512,9 @@ test "a -32602 fx can't read says the server refused the parameters" {
     try expectCause(protocol_error_words ++ "-32602: ", general);
     try expectCause(protocol_error_words ++ "-32602: Invalid arguments: [not json]", general);
     try expectCause(protocol_error_words ++ "-32602: Invalid arguments: [{\"code\":\"custom\",\"path\":[\"x\"]}]", general);
-    // The trace keeps the start of a long result, which can cut a line short.
     try expectCause(protocol_error_words ++ "-32602: validating /properties/limit: type: \"40\" has ty", general);
 }
 
-/// `levels` nested empty arrays.
 fn nested_brackets(arena: Allocator, levels: usize) ![]u8 {
     const text = try arena.alloc(u8, 2 * levels);
     @memset(text[0..levels], '[');
@@ -1702,7 +1533,6 @@ test "a zod list as deep as a server may send names its fields, and one level de
         .{ server_json_depth.max_server_json_depth + 1, general },
     }) |case| {
         const depth, const expected = case;
-        // The list and its issue are two of the levels.
         const extra = try nested_brackets(arena, depth - 2);
         const text = try arena.print(
             invalid_params_prefix ++ "Invalid arguments: [{{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"extra\":{s}}}]",
@@ -1712,7 +1542,6 @@ test "a zod list as deep as a server may send names its fields, and one level de
     }
 }
 
-/// The most bytes `invalidParamsCause` holds at once for `text`, whose cause must be `expected`.
 fn invalid_params_cause_peak_bytes(text: []const u8, expected: []const u8) !usize {
     var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
     var arena_state: std.heap.ArenaAllocator = .init(live.allocator());
@@ -1724,7 +1553,6 @@ fn invalid_params_cause_peak_bytes(text: []const u8, expected: []const u8) !usiz
 
 test "a zod list nested past a server's depth limit costs the cause less memory than the list's own bytes" {
     const alloc = std.testing.allocator;
-    // About as long as a tool's description may be; parsed, each level takes many times its two bytes.
     const levels = 30_000;
     const deep = try alloc.alloc(u8, invalid_params_prefix.len + 2 * levels);
     defer alloc.free(deep);
@@ -1796,7 +1624,6 @@ test "an invalid-params cause reads the server's message only, not the data writ
     const arena = arena_state.allocator();
     const go = protocol_error_words ++ "-32602: validating \"arguments\": validating root: validating /properties/limit: type: \"40\" has type \"string\", want \"number\"";
     const zod = protocol_error_words ++ "-32602: Invalid arguments: [{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"]}]";
-    // The data holds its own list of issues, and text that looks like the Go validator's lines.
     const data = data_label ++ "{\"errors\":[{\"path\":[\"other\"],\"expected\":\"string\"}],\"hint\":\"validating /properties/forged: type: \\\"1\\\" has type \\\"string\\\", want \\\"number\\\"\"}";
     for ([_][]const u8{ go, zod }) |message| {
         const plain = (try invalidParamsCause(arena, message)).?;
@@ -1804,11 +1631,9 @@ test "an invalid-params cause reads the server's message only, not the data writ
         const with_data = (try invalidParamsCause(arena, try arena.print("{s}{s}", .{ message, data }))).?;
         try std.testing.expectEqualStrings(plain, with_data);
     }
-    // Data cut inside its text is data still: the cause is the message's, with nothing of the data in it.
     const plain_go = (try invalidParamsCause(arena, go)).?;
     const cut = (try invalidParamsCause(arena, try arena.print("{s}" ++ data_label ++ "{{\"errors\":[{{\"pa", .{go}))).?;
     try std.testing.expectEqualStrings(plain_go, cut);
-    // A message that says `; data=` itself keeps what follows it, since nothing JSON ends the text.
     const says = (try invalidParamsCause(arena, protocol_error_words ++ "-32602: validating /properties/limit: type: \"1\" has type \"string\", want \"number\"" ++ data_label ++ "none")).?;
     try std.testing.expect(std.mem.find(u8, says, "limit") != null);
 }
@@ -1817,24 +1642,19 @@ test "a protocol error without its data keeps the code and the message, for any 
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Data that has a zod-like list of its own and eight labels.
     const data = "{\"errors\":[{\"expected\":\"string\",\"path\":[\"forged\"]}],\"hint\":\"" ++ text_utils.repeat(data_label, 8) ++ "x\"}";
     for ([_]i32{ -32603, -32000, -32042, -32602, 7 }) |code| {
         const message = try arena.print(protocol_error_words ++ "{d}: Internal error", .{code});
         const text = try arena.print("{s}" ++ data_label ++ "{s}", .{ message, data });
-        // The whole text, and every head of it from the label on (the trace report reads one, and the result cap cuts one).
         const first = message.len + data_label.len;
         for (first..text.len + 1) |end| try std.testing.expectEqualStrings(message, try protocolErrorWithoutData(arena, text[0..end]));
-        // A head that ends inside the label holds no data yet.
         for (message.len..first) |end| {
             const head = try protocolErrorWithoutData(arena, text[0..end]);
             try std.testing.expectEqualStrings(text[0..end], head);
         }
-        // A text the result cap cut, with its marker.
         const cut = try arena.print("{s}{s}mcp_srv_tool: original 3299 bytes; cap is 2000{s}", .{ text[0 .. first + 20], tool_result_cut_marker.cut_marker_start, tool_result_cut_marker.cut_marker_end });
         try std.testing.expectEqualStrings(message, try protocolErrorWithoutData(arena, cut));
     }
-    // Without data, and without the words of a protocol error, the text comes back as it is.
     for ([_][]const u8{
         protocol_error_words ++ "-32603: Internal error",
         protocol_error_words ++ "-32603: ",
@@ -1849,23 +1669,16 @@ test "a protocol error without its data keeps the code and the message, for any 
         try std.testing.expectEqual(text.ptr, same.ptr);
         try std.testing.expectEqual(text.len, same.len);
     }
-    // A message that says `; data=` itself stays whole while no JSON follows it; the data is what follows the one
-    // that does.
     try std.testing.expectEqualStrings(
         protocol_error_words ++ "-32603: tried" ++ data_label ++ "none",
         try protocolErrorWithoutData(arena, protocol_error_words ++ "-32603: tried" ++ data_label ++ "none" ++ data_label ++ "{\"a\":1}"),
     );
 }
 
-/// `message` and then `data` as `write_protocol_diagnostic` writes them for a -32602.
 fn textWithData(arena: Allocator, message: []const u8, data: []const u8) ![]const u8 {
     return try arena.print("{s}{s}" ++ data_label ++ "{s}", .{ invalid_params_prefix, message, data });
 }
 
-/// The cause of `message` and `data` is the cause of `message` alone, for the whole text and for the
-/// heads of it that hold the message and the label: the trace report reads a 4 KiB head, and a text cut
-/// by the result cap ends inside the data. Every head of short data; of long data, the first bytes
-/// after the label, the 4 KiB and 8 KiB heads, and the whole text.
 fn expectCauseOfMessageOnly(arena: Allocator, message: []const u8, data: []const u8) ![]const u8 {
     const alone = (try invalidParamsCause(arena, try arena.print("{s}{s}", .{ invalid_params_prefix, message }))).?;
     const text = try textWithData(arena, message, data);
@@ -1892,12 +1705,10 @@ test "an invalid-params cause ignores data that holds many labels" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const data = forged_issues ++ nine_labels ++ "\"}";
-    // A zod message keeps its own cause, and a plain one gets none from the data's list of issues.
     const zod = try expectCauseOfMessageOnly(arena, zod_message, data);
     try std.testing.expectEqualStrings("arguments rejected: limit is a string, the schema wants a number", zod);
     const plain = try expectCauseOfMessageOnly(arena, "Invalid params", data);
     try std.testing.expectEqualStrings("the server rejected the call's parameters (-32602)", plain);
-    // Seven labels or eight hundred, the same.
     var many: std.Io.Writer.Allocating = .init(arena);
     try many.writer.writeAll(forged_issues);
     for (0..800) |_| try many.writer.writeAll(data_label);
@@ -1921,7 +1732,6 @@ test "an invalid-params cause reads the same from the 4 KiB head the trace repor
         try std.testing.expectEqualStrings(whole, head);
         _ = try expectCauseOfMessageOnly(arena, message, data);
     }
-    // A list in the data, after a zod message, must not be read to the last `]`.
     const zod_head = (try invalidParamsCause(arena, (try textWithData(arena, zod_message, data))[0..4096])).?;
     try std.testing.expectEqualStrings("arguments rejected: limit is a string, the schema wants a number", zod_head);
 }
@@ -1936,7 +1746,6 @@ test "an invalid-params cause reads the same from a text the result cap cut, mar
     for ([_][]const u8{ zod_message, "Invalid params" }) |message| {
         const alone = (try invalidParamsCause(arena, try arena.print("{s}{s}", .{ invalid_params_prefix, message }))).?;
         const text = try textWithData(arena, message, data);
-        // Caps that cut inside the label's neighbourhood and deep in the data.
         for ([_]usize{ 200, 260, 400, 1000 }) |cap| {
             const output = try tool_result_limits.prepareModelOutput(arena, "mcp_srv_tool", text, cap);
             try std.testing.expect(std.mem.find(u8, output, tool_result_cut_marker.cut_marker_start ++ "mcp_srv_tool: original ") != null);
@@ -1958,10 +1767,6 @@ test "an invalid-params cause reports running out of memory" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, invalidParamsCauseAllocationFailures, .{});
 }
 
-/// Fails only its `fail_index`th allocation. `checkAllAllocationFailures`
-/// fails every allocation after the first, so code that swallows a failure
-/// and then allocates again still ends in error.OutOfMemory there; here it
-/// succeeds, and the test sees it. Never resizes, as `no_resize` does.
 const FailOnceAllocator = struct {
     backing: Allocator,
     fail_index: usize,
@@ -2015,12 +1820,10 @@ test "the readers of a protocol error's words follow what write_protocol_diagnos
             var out: std.Io.Writer.Allocating = .init(arena);
             try write_protocol_diagnostic(arena, &out.writer, code, "Invalid params", data);
             const text = out.written();
-            // The message and no data, whatever the code, and whether or not the server gave data.
             try std.testing.expectEqualStrings(
                 try arena.print(protocol_error_words ++ "{d}: Invalid params", .{code}),
                 try protocolErrorWithoutData(arena, text),
             );
-            // A cause for -32602 only.
             try std.testing.expectEqual(code == -32602, (try invalidParamsCause(arena, text)) != null);
         }
     }
@@ -2035,8 +1838,6 @@ fn fuzzInvalidParamsCause(_: void, smith: *std.testing.Smith) !void {
     const prefixed = try arena.print("{s}{s}", .{ invalid_params_prefix, bytes });
     for ([_][]const u8{ bytes, prefixed }) |text| {
         const cause = try invalidParamsCause(arena, text);
-        // A cause exactly for -32602 text, one safe line within its bound,
-        // and the same each time.
         try std.testing.expectEqual(std.mem.startsWith(u8, text, invalid_params_prefix), cause != null);
         const line = cause orelse continue;
         try std.testing.expect(line.len > 0 and line.len <= max_cause_bytes);
@@ -2046,11 +1847,6 @@ fn fuzzInvalidParamsCause(_: void, smith: *std.testing.Smith) !void {
     try fuzzDataLaw(arena, bytes);
 }
 
-/// The data law: for a message `m` with no label in it and any data `d`, the cause of `m ++ "; data=" ++ d`
-/// is the cause of `m`, and so is the cause of every head of it that holds `m` and the label. A message
-/// with a label of its own is left out: there the data can decide the cut, as `withoutData` says. The first
-/// byte of `bytes` picks the data (its labels, its shape, and with the top two bits both set, one longer than 4 KiB) and the rest is
-/// the message, and, escaped, also part of the data.
 fn fuzzDataLaw(arena: Allocator, bytes: []const u8) !void {
     if (bytes.len == 0) return;
     const message = bytes[1..];
@@ -2088,17 +1884,12 @@ test "every saved input of the mcp_invalid_params_cause fuzz target starts with 
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_invalid_params_cause);
 }
 
-/// The fuzz target's smallest cap: room for the envelope and marker of a cut result.
 const fuzz_min_cap_bytes = 1024;
-/// A cap no fuzzed response reaches, for the whole envelope of a result.
 const fuzz_whole_cap_bytes = 1024 * 1024;
 
 const FuzzWhitespace = @FieldType(std.json.Stringify.Options, "whitespace");
 const fuzz_whitespaces = [_]FuzzWhitespace{ .minified, .indent_1, .indent_2, .indent_tab };
 
-/// The first slice is a text. The second picks the cap, from its first two
-/// bytes, and from its third whether the text item carries annotations and how
-/// the value of the text is written out again.
 fn fuzzModelView(_: void, smith: *std.testing.Smith) !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2111,7 +1902,6 @@ fn fuzzModelView(_: void, smith: *std.testing.Smith) !void {
     const annotated = picks[2] & 1 != 0;
     const whitespace = fuzz_whitespaces[(picks[2] >> 1) % fuzz_whitespaces.len];
 
-    // The text as a whole response: the model's view returns, within its cap.
     const whole = try fuzz_extract(arena, text, .model, cap_bytes);
     try std.testing.expect(whole.len <= cap_bytes);
 
@@ -2120,8 +1910,6 @@ fn fuzzModelView(_: void, smith: *std.testing.Smith) !void {
     try expect_model_view_drops_only_copies(arena, text, value, annotated, cap_bytes);
 }
 
-/// The value of `text` when it could be structured content: JSON, parsed as a
-/// text copy is, and shallow enough to fit in a result.
 fn fuzz_structured_value(arena: Allocator, text: []const u8) !?std.json.Value {
     if (json_depth.exceedsDepth(text, server_json_depth.max_server_json_depth - 1)) return null;
     return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{ .parse_numbers = false }) catch |err| switch (err) {
@@ -2130,7 +1918,6 @@ fn fuzz_structured_value(arena: Allocator, text: []const u8) !?std.json.Value {
     };
 }
 
-/// Every text of one value has its structure marks: `text`, and the value written out again.
 fn expect_equal_values_have_equal_marks(arena: Allocator, text: []const u8, value: std.json.Value, whitespace: FuzzWhitespace) !void {
     const marks = value_structure_marks(value);
     try std.testing.expectEqual(marks, text_structure_marks(text));
@@ -2138,9 +1925,6 @@ fn expect_equal_values_have_equal_marks(arena: Allocator, text: []const u8, valu
     try std.testing.expectEqual(marks, text_structure_marks(written));
 }
 
-/// `text` as a text item beside structured content: its own value when it has
-/// one, so a plain item is a copy, and `{"a":1}` otherwise. A copy goes exactly
-/// when what is left fits the cap; any other item stays as a command's view has it.
 fn expect_model_view_drops_only_copies(arena: Allocator, text: []const u8, value: ?std.json.Value, annotated: bool, cap_bytes: usize) !void {
     const structured_json = if (value) |structured| try std.json.Stringify.valueAlloc(arena, structured, .{}) else "{\"a\":1}";
     const annotations = if (annotated) ",\"annotations\":{\"priority\":1}" else "";
@@ -2162,8 +1946,6 @@ fn expect_model_view_drops_only_copies(arena: Allocator, text: []const u8, value
     try std.testing.expectEqualStrings(if (whole_without_text.len <= cap_bytes) whole_without_text else as_sent, model);
 }
 
-/// `extract`'s envelope for `response`, copied into `arena`. The testing
-/// allocator checks that `extract` frees everything else it held.
 fn fuzz_extract(arena: Allocator, response: []const u8, view: tool_mcp_runtime.ResultView, cap_bytes: usize) ![]const u8 {
     const alloc = std.testing.allocator;
     var result = try extract(alloc, .{
@@ -2203,9 +1985,6 @@ test "every saved input of the mcp_model_view fuzz target starts with the length
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_model_view);
 }
 
-/// The first slice is a text. The second picks the cap, from its first two
-/// bytes, and from its third whether the answer has the text as a text item,
-/// what structured content it has, and whether it is an error.
 fn fuzzCommandData(_: void, smith: *std.testing.Smith) !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2219,8 +1998,6 @@ fn fuzzCommandData(_: void, smith: *std.testing.Smith) !void {
         try arena.print("[{{\"type\":\"text\",\"text\":{f}}}]", .{std.json.fmt(text, .{})})
     else
         "[]";
-    // Structured content is one JSON value, as the engine hands it over: the
-    // text as it is when it is one.
     const structured_json: ?[]const u8 = switch ((picks[2] >> 1) % 3) {
         0 => null,
         1 => if (try std.json.validate(arena, text)) text else "{\"a\":1}",
@@ -2239,16 +2016,12 @@ fn fuzzCommandData(_: void, smith: *std.testing.Smith) !void {
     var data = try commandData(alloc, .{ .server_name = "server", .tool_name = "mcp__server__tool", .content_json = content_json, .structured_json = structured_json, .is_error = is_error, .max_bytes = cap_bytes });
     defer data.deinit(alloc);
 
-    // The same answer is refused for the same reason, and otherwise gives the
-    // data of the envelope that holds every content item, within the cap.
     try std.testing.expectEqual(envelope.status, data.status);
     if (data.status == .protocol_failure) return std.testing.expectEqualStrings(envelope.model_output, data.model_output);
     try std.testing.expectEqualStrings(try fuzz_envelope_data(arena, envelope.model_output), data.model_output);
     try std.testing.expect(data.model_output.len <= cap_bytes);
 }
 
-/// The data of an `as_sent` envelope, with numbers as written: what
-/// `commandData` gives for the same answer. A cut envelope gives its text.
 fn fuzz_envelope_data(arena: Allocator, envelope: []const u8) ![]const u8 {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, envelope, .{ .parse_numbers = false });
     const result = parsed.object.get("result").?;

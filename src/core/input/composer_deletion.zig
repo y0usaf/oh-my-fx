@@ -20,8 +20,6 @@ pub const Kind = enum {
     word_right,
 };
 
-/// Borrows the state changed by one layout-independent composer deletion.
-/// The containing runtime retains ownership of every pointer and allocation.
 pub const State = struct {
     replacement: composer_replacement.State,
 

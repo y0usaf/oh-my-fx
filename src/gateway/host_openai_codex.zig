@@ -1,6 +1,3 @@
-//! Codex (ChatGPT subscription) model requests sent through a host transport,
-//! for runtimes such as libfx whose network access belongs to the host. The
-//! request and its parsing are the CLI's own; only the HTTP client differs.
 const std = @import("std");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
@@ -19,7 +16,6 @@ pub const Context = struct {
     transport: host_stream.Transport,
 };
 
-/// The context must outlive every stream started through the provider.
 pub fn provider(context: *Context) stream_provider.Provider {
     return .{
         .context = context,
@@ -31,8 +27,6 @@ pub fn provider(context: *Context) stream_provider.Provider {
     };
 }
 
-/// Loads the account's Codex models. Only host-managed access is supported:
-/// the host adds the account's credentials to the request.
 pub fn modelCatalogProvider(context: *Context) model_catalog.Provider {
     return .{
         .context = context,

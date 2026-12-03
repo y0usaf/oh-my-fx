@@ -1,7 +1,3 @@
-// Reads the parts of a little-endian ELF64 file that the libfx size report and
-// the left-out symbols check use: the section headers, each section's name
-// from the section name table, and the symbols of a symbol table. Each error
-// is a plain sentence about the file, which the caller prefixes with its path.
 
 const ELF_MAGIC = [0x7f, 0x45, 0x4c, 0x46];
 const ELF64_HEADER_BYTES = 64;
@@ -42,13 +38,10 @@ function readSection(bytes, at) {
   };
 }
 
-// The section headers of a file `requireElf64` accepted, in table order.
 export function readSections(bytes) {
   const tableOffset = Number(bytes.readBigUInt64LE(ELF_SECTION_TABLE_OFFSET_AT));
   const entryBytes = bytes.readUInt16LE(ELF_SECTION_ENTRY_BYTES_AT);
   const count = bytes.readUInt16LE(ELF_SECTION_COUNT_AT);
-  // A file with no section table, such as a stripped executable, may set
-  // the entry size to 0 too. It has no sections, which the caller reports.
   if (count > 0 && entryBytes < ELF64_SECTION_HEADER_BYTES) {
     throw new Error("an ELF section header is smaller than 64 bytes");
   }
@@ -68,8 +61,6 @@ export function requireSectionInFile(bytes, section, label) {
   }
 }
 
-// The NUL-terminated string at `nameOffset` in the string table `table`.
-// `what` names the string in the error, such as "a symbol name".
 export function readString(bytes, table, nameOffset, what) {
   const start = table.offset + nameOffset;
   const end = bytes.indexOf(0, start);
@@ -79,10 +70,6 @@ export function readString(bytes, table, nameOffset, what) {
   return bytes.toString("utf8", start, end);
 }
 
-// Each section with its name, read from the section name table that the
-// ELF header names. A linker may store a name as the tail of a longer one,
-// such as ".debug_str" inside ".rela.debug_str", so a name is only ever read
-// at the offset its header gives, never found by searching the table.
 export function readNamedSections(bytes) {
   const sections = readSections(bytes);
   if (sections.length === 0) return [];
@@ -93,8 +80,6 @@ export function readNamedSections(bytes) {
   return sections.map((section) => ({ ...section, name: readString(bytes, names, section.nameOffset, "a section name") }));
 }
 
-// The symbols of the symbol table `symtab`, in table order, without names:
-// read a name with `readString` and the table `symtab.link` names.
 export function* symbols(bytes, symtab) {
   const count = Math.floor(symtab.size / ELF64_SYMBOL_BYTES);
   for (let index = 0; index < count; index++) {

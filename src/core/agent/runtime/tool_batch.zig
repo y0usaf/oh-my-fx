@@ -31,19 +31,11 @@ pub const StepBatchState = struct {
     step_error_count: usize = 0,
     step_total_count: usize = 0,
     step_had_writes: bool = false,
-    /// Whether a write or edit in this step changed a file. Unlike
-    /// `step_had_writes`, a write or edit that failed does not count.
     step_changed_files: bool = false,
     pending_user_suffix: std.ArrayList(ChatMessage) = .empty,
-    /// What the step's tools told the model on their own, held until the step's
-    /// results are in (`appendToolNotice`). Drained after `pending_user_suffix`.
     pending_notices: std.ArrayList(ChatMessage) = .empty,
-    /// Turn-scoped identical-failure tracker owned by the orchestrator step
-    /// loop. Null disables escalation (tests and non-turn callers).
     identical_failure_escalation: ?*runtime_tool_admission.IdenticalFailureEscalationState = null,
-    /// Set when a hook asked to end the turn; the turn ends after this step.
     stop_reason: ?[]const u8 = null,
-    /// The turn's user hooks, which see each executed tool's result; null in tests and outside a turn.
     user_hooks: ?*runtime_user_hooks.TurnHooks = null,
 
     pub fn allToolResultsFailed(self: StepBatchState) bool {
@@ -57,7 +49,6 @@ pub const ToolResultAccounting = struct {
     record_completion: bool = false,
     mark_write: bool = false,
     status: ?types.PersistedToolStatus = null,
-    /// The tool ran, so the user's post-tool hooks see this result.
     post_hook: bool = false,
 };
 
@@ -93,21 +84,16 @@ pub fn appendToolResultContent(
     var result_memory = memory;
     const result_status: types.PersistedToolStatus = accounting.status orelse
         if (accounting.increment_error) .failure else .success;
-    // A post-tool hook sees the tool's own output and may replace it, before escalation.
     if (accounting.post_hook) {
         if (batch.user_hooks) |hooks| {
             const applied = hooks.postToolResult(arena, batch, tool_call, model_output, result_status == .success);
             if (applied.replaced) {
-                // The saved copy of the tool's output is dropped, so resume cannot send the original.
                 debug_trace.logf("hooks", "post-tool hook replaced the output of {s}; its saved memory is dropped", .{tool_call.name});
                 content = applied.output;
                 result_memory = null;
             }
         }
     }
-    // Only well-formed calls escalate: malformed-argument rejections never
-    // execute and already have their own hard-stop path. Escalation adds to the
-    // final output, so a hook's replacement keeps the escalation text.
     if (tool_call.argument_integrity == .valid) {
         if (batch.identical_failure_escalation) |escalation| {
             const failure_count = try escalation.observe(arena, tool_call, accounting.increment_error);
@@ -128,7 +114,6 @@ pub fn appendToolResultContent(
         .tool_result_status = result_status,
         .tool_result_memory = result_memory,
         .tool_result_created_at_ms = io_mod.milliTimestamp(),
-        // `tool_call` is the call that ran, which a toolbox run carries.
         .user_answer = try types.isUserAnswer(arena, tool_call.name, result_status, content),
         .stored_user_answer = types.isStoredUserAnswer(tool_call.name, result_status, result_memory),
     });
@@ -160,16 +145,6 @@ pub fn appendPermissionFeedback(
     }
 }
 
-/// Holds a notice a tool handed the model, such as Vision's when it could not
-/// read an image, until every result of the step is in. It joins the turn as
-/// fx's own message, `recovery_prompt`, so the saved turn keeps it. A saved turn
-/// counts steering only at a step's boundary, after the step's results and
-/// their permission feedback, so the notice waits for that boundary. Appended
-/// right after its own result it would sit between two results, the save would
-/// end the step there and drop the later results, and the next request would
-/// put the notice after both. The notes the step's calls queue join before it
-/// at the next step (`insertBoundaryNotes` in the orchestrator), as they do
-/// before any steering. An empty notice says nothing, so none is held.
 pub fn appendToolNotice(
     arena: Allocator,
     batch: *StepBatchState,
@@ -178,14 +153,11 @@ pub fn appendToolNotice(
     if (notice.len == 0) return;
     try batch.pending_notices.append(arena, .{
         .role = .user,
-        // The tool's own text may be freed with its result before the step ends.
         .content = try arena.dupe(u8, notice),
         .recovery_prompt = true,
     });
 }
 
-/// Adds what the step held to the turn: the permission feedback of its calls,
-/// then its tools' notices, the order a saved turn restores them in.
 pub fn drainPendingUserSuffix(
     arena: Allocator,
     batch: *StepBatchState,
@@ -208,10 +180,6 @@ pub fn reserveCommittedFileBookkeeping(
     return try arena.dupe(u8, tool_name);
 }
 
-/// Prepares one batch result: the model text, the plain display text, and the
-/// retained memory. The caller owns no extra state; every slice lives in `arena`.
-/// A sequential permission denial prepares its output here too, so it is bounded
-/// and sanitized as a parallel one is.
 pub fn prepareParallelResult(
     arena: Allocator,
     config: runtime_config.Config,
@@ -223,20 +191,11 @@ pub fn prepareParallelResult(
         &prepared.memory,
         execution.tool_result_memory,
     );
-    // The parallel run's attempts are deinitialized when this scope exits,
-    // but history keeps prepared.memory. ArenaAllocator.free genuinely
-    // reclaims most-recent and dedicated-chunk allocations, so the
-    // attempt-owned slices must be transferred into the history arena
-    // before that deinit runs.
     prepared.memory = try types.dupeToolResultMemory(arena, prepared.memory);
     try runtime_execution_memory.retainToolImages(arena, config, call, &prepared);
     return prepared;
 }
 
-/// Prepares each precomputed result once, before the batch sends any live
-/// update for it, so the update and the history show the same bounded text.
-/// Entries stay null where the result comes from a run attempt, which
-/// `assembleParallelToolResults` prepares later.
 pub fn prepareParallelPrecomputed(
     arena: Allocator,
     config: runtime_config.Config,
@@ -475,14 +434,11 @@ pub fn processCommittedFileResult(
         execution.status,
         model_output,
     );
-    // A post-tool hook sees the committed file's result and may replace it. The file is
-    // already written, so nothing before the append below may return an error.
     var content = model_output;
     var message_memory: ?types.ToolResultMemory = prepared_memory;
     if (batch.user_hooks) |user_hooks| {
         const applied = user_hooks.postToolResult(history_allocator, batch, tool_call, model_output, result_status == .success);
         if (applied.replaced) {
-            // The saved copy of the tool's output is dropped, so resume cannot send the original.
             debug_trace.logf("hooks", "post-tool hook replaced the output of {s}; its saved memory is dropped", .{tool_call.name});
             content = applied.output;
             message_memory = null;
@@ -641,9 +597,6 @@ pub fn appendOrdinaryExecutedResult(
     );
 }
 
-/// After a step that wrote files, asks the model to look over its changes. It
-/// is fx's own message, `recovery_prompt`, so a save of the turn keeps it where
-/// the request carried it and the next request starts with this one.
 pub fn appendReviewContinuationSuffix(
     review_enabled: bool,
     arena: Allocator,
@@ -693,8 +646,6 @@ test "a tool's notice waits for every result of its step and follows the permiss
     };
     try appendAssistantToolCallStep(arena, &suffix, null, &calls, null);
 
-    // The first call raises the notice and the second gets feedback; neither
-    // reaches the turn until both results are in.
     const freed_with_its_result = try arena.dupe(u8, "notice from the first call");
     try appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, calls[0], "first result", null, .{});
     try appendToolNotice(arena, &batch, freed_with_its_result);
@@ -709,12 +660,10 @@ test "a tool's notice waits for every result of its step and follows the permiss
     try std.testing.expectEqualStrings("second result", suffix.items[2].content.?);
     try std.testing.expect(suffix.items[3].permission_feedback and !suffix.items[3].recovery_prompt);
     try std.testing.expectEqualStrings("feedback for the second call", suffix.items[3].content.?);
-    // fx's own message, whose text the tool no longer owns.
     try std.testing.expectEqual(types.ChatRole.user, suffix.items[4].role);
     try std.testing.expect(suffix.items[4].recovery_prompt and !suffix.items[4].permission_feedback);
     try std.testing.expectEqualStrings("notice from the first call", suffix.items[4].content.?);
 
-    // A step drains once.
     try drainPendingUserSuffix(arena, &batch, &suffix);
     try std.testing.expectEqual(@as(usize, 5), suffix.items.len);
 }
@@ -811,8 +760,6 @@ test "repeated identical failures escalate from the second failure on" {
     }
 
     try std.testing.expectEqual(@as(usize, 3), suffix.items.len);
-    // The first failure is delivered plain; the second and third carry the
-    // running count, and every delivery preserves the original failure text.
     try std.testing.expectEqualStrings(failure_output, suffix.items[0].content.?);
     try std.testing.expect(std.mem.find(u8, suffix.items[1].content.?, "already failed 2 times this turn") != null);
     try std.testing.expect(std.mem.find(u8, suffix.items[2].content.?, "already failed 3 times this turn") != null);

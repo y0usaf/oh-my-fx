@@ -1,17 +1,8 @@
-//! Genome step 1: symbol extraction via tree-sitter.
-//!
-//! Port of empryo's intelligence/repo-map symbol layer, minus the indexing
-//! machinery: parse a file's bytes with the language grammar, run one query,
-//! return named symbols with byte ranges. Queries mirror empryo's QUERIES
-//! table (src/core/intelligence/backends/tree-sitter.ts), recast so each
-//! capture carries its own kind tag (@<kind>_name).
-
 const std = @import("std");
 const c = @cImport({
     @cInclude("tree_sitter/api.h");
 });
 
-// Grammar entry points; not declared in any header, so declare here.
 extern fn tree_sitter_typescript() callconv(.c) *const c.TSLanguage;
 extern fn tree_sitter_tsx() callconv(.c) *const c.TSLanguage;
 extern fn tree_sitter_python() callconv(.c) *const c.TSLanguage;
@@ -34,16 +25,13 @@ pub const SymbolKind = enum {
 };
 
 pub const Symbol = struct {
-    /// Copied into `alloc`; NUL-free UTF-8 slice of the identifier.
     name: []const u8,
     kind: SymbolKind,
     start_byte: u32,
     end_byte: u32,
-    /// 0-based row (line) of the declaration start.
     start_row: u32,
 };
 
-/// Detects language from a path extension. Unknown -> null.
 pub fn detectLanguage(path: []const u8) ?Language {
     const ext = std.fs.path.extension(path);
     const map = std.StaticStringMap(Language).initComptime(.{
@@ -72,8 +60,6 @@ const queries = std.enums.EnumMap(Language, QuerySpec).init(.{
     \\(type_alias_declaration name: (type_identifier) @type_alias_name)
     \\
     },
-    // tsx reuses the typescript grammar shape; tsx-specific node kinds are
-    // additive later. The typescript grammar parses .tsx fine for decls.
     .tsx = .{ .query =
     \\(function_declaration name: (identifier) @function_name)
     \\(method_definition name: (property_identifier) @method_name)
@@ -145,9 +131,6 @@ fn kindFromCapture(capture_name: []const u8) ?SymbolKind {
 }
 
 fn kindPriority(kind: SymbolKind) u8 {
-    // When one node carries several captures (a rust impl method is both
-    // function and method; a nix lambda binding is both binding and
-    // function), the more specific kind wins regardless of match order.
     return switch (kind) {
         .binding => 0,
         .function => 1,
@@ -155,8 +138,6 @@ fn kindPriority(kind: SymbolKind) u8 {
     };
 }
 
-/// Extracts symbols from `source`. Returned slice and all names live in
-/// `alloc`. On query/parse failure returns an error rather than partial data.
 pub fn extract(
     alloc: std.mem.Allocator,
     lang: Language,
@@ -187,7 +168,6 @@ pub fn extract(
     ) orelse return error.QueryInvalid;
     defer c.ts_query_delete(query);
 
-    // Map capture index -> kind once.
     const capture_count = c.ts_query_capture_count(query);
     const capture_kinds = try alloc.alloc(?SymbolKind, capture_count);
     defer alloc.free(capture_kinds);
@@ -218,9 +198,6 @@ pub fn extract(
             const start = c.ts_node_start_byte(node);
             const end = c.ts_node_end_byte(node);
             if (start > end or end > source.len) continue;
-            // A node can be captured by several patterns (a rust impl method
-            // = function + method; a nix lambda binding = binding + function);
-            // retain one entry and prefer the more specific kind.
             var duplicate = false;
             for (out.items) |*existing| {
                 if (existing.start_byte == start and existing.end_byte == end) {

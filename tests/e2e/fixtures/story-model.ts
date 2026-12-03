@@ -1,7 +1,3 @@
-// A scripted model for transcript story tests. Each reply is chosen by how
-// many tool results the request already carries, so the script does not
-// depend on how many requests fx makes between steps. A subagent child's
-// first request is answered from its task instead.
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,11 +6,9 @@ import { fakeGatewaySse, startDynamicFakeGateway } from "../tmux-helpers";
 export type StoryCall = { name: string; input: Record<string, unknown> };
 
 export type StoryStep = {
-  /** The number of tool results the request carries when this step answers. */
   at: number;
   text?: string;
   calls?: StoryCall[];
-  /** A reply of its own, such as a stream that holds partway, in place of text and calls. */
   response?: () => Response;
 };
 
@@ -70,7 +64,6 @@ function requestShape(body: string): RequestShape {
   return { toolResults, childTask };
 }
 
-/** `childReply` may hold the child's reply until a later moment of the story. */
 export function startStoryGateway(steps: StoryStep[], childReply?: (task: string) => string | Promise<string>) {
   return startDynamicFakeGateway((body) => {
     const shape = requestShape(body);
@@ -121,7 +114,6 @@ const WINDOW_TS = [
   "",
 ].join("\n");
 
-// sh build.sh fails while start() still passes three arguments.
 const BUILD_SH = `if grep -q 'createWindow(url, 1280, 800)' desktop/src/main.ts; then
   echo "> desktop@0.9.2 build"
   echo
@@ -136,7 +128,6 @@ echo "> desktop@0.9.2 build"
 echo "built in 1.84s"
 `;
 
-// sh test.sh fails twice, then passes.
 const TEST_SH = `n=$(cat .story-flaky 2>/dev/null || echo 0)
 if [ "$n" -lt 2 ]; then
   echo $((n + 1)) > .story-flaky
@@ -148,22 +139,15 @@ fi
 echo "      Tests  24 passed (24)"
 `;
 
-// sh hostile.sh writes escape sequences, carriage returns, tabs, a long
-// error line, and invalid UTF-8, then fails.
 const HOSTILE_SH = `printf '\\033[31mstarting\\033[0m\\r\\tstep\\n'
 printf 'error: %s \\377\\376 end\\n' "$(printf 'x%.0s' $(seq 1 500))"
 exit 3
 `;
 
-// sh styled-build.sh fails with its message between escapes a real build
-// writes: ones that pick a character set, then the style reset that
-// `tput sgr0` writes, ESC ( B ESC [ m.
 const STYLED_BUILD_SH = `printf '\\033%%G\\033)0\\033#8Build failed\\033(B\\033[m\\n'
 exit 1
 `;
 
-// sh linked-check.sh fails with its message in an OSC 8 link that ends with
-// ST, and sh bel-linked-check.sh with one that ends with BEL.
 const LINKED_CHECK_SH = `printf '\\033]8;;file:///x\\033\\\\Problems found\\033]8;;\\033\\\\\\n'
 exit 1
 `;

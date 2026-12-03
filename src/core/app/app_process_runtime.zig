@@ -11,8 +11,6 @@ const compaction_activity = @import("../output/compaction_activity.zig");
 const compactor = @import("../compactor/compactor.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 
-/// Errors whose notice the turn already showed, so the worker adds no error
-/// line. `CrashLoop` is the crash-loop guard's notice (`recovery.crash_loop_notice`).
 fn isNoticeOnlyError(err: anyerror) bool {
     return err == error.RouteRecoveryStopped or err == error.CrashLoop;
 }
@@ -35,21 +33,14 @@ fn settleCompactionWorkFailure(worker: *worker_runtime.WorkerRuntime, work: work
     }
 }
 
-/// What the transcript says when a turn stopped between steps for an
-/// upgrade's restart. As an `error_text` event it also ends the screen's
-/// turn, which no finished prompt does for a turn that yielded.
 const yielded_notice: types.SemanticNotice = .{
     .topic = "update",
     .tone = .neutral,
     .body = "stopped between steps for the update; this turn goes on after fx restarts",
 };
 
-/// What the transcript says when a turn held for an upgrade's restart could
-/// not save its next request again after the restart was cancelled
-/// (`RequestRecovery.reopenAfterYield`).
 const reopen_failed_text = "The turn stopped because fx could not save its next request after the update restart was cancelled. Send a prompt to go on.";
 
-/// Whether `App` runs its agent on the main loop, without worker threads.
 pub fn cooperativeHost(comptime App: type) bool {
     return @hasDecl(App, "host_profile") and App.host_profile.cooperative_agent;
 }
@@ -62,11 +53,6 @@ pub fn Runtime(comptime App: type) type {
             agent.worker_thread = try std.Thread.spawn(.{}, workerThreadMain, .{app});
         }
 
-        /// The main loop commits each finished turn of a threaded agent
-        /// (`app_session_runtime.zig` appendFinishedPrompt) and says so, so
-        /// the agent's next turn from mail waits for that commit
-        /// (`WorkerRuntime.enableCommitGate`). A cooperative host starts no
-        /// thread here and keeps the old order.
         fn enableCommitGate(agent: anytype) void {
             if (comptime @hasField(@TypeOf(agent.*), "worker") and
                 @hasDecl(@TypeOf(agent.worker), "enableCommitGate"))
@@ -75,17 +61,12 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Starts `agent`'s own worker thread, which runs main's worker loop
-        /// for that agent's conversation. A cooperative host runs no agent
-        /// threads, so it hosts only its first agent.
         pub fn startAgentWorkerThread(app: *App, agent: *agents.Agent) !void {
             if (comptime cooperativeHost(App)) return error.AgentThreadsUnavailable;
             enableCommitGate(agent);
             agent.worker_thread = try std.Thread.spawn(.{}, agentWorkerThreadMain, .{ app, agent });
         }
 
-        /// Starts one queued prompt on a single-threaded host. Prompt admission
-        /// is presented before agent work can suspend on host transport.
         pub fn processNextCooperativePrompt(
             app: *App,
             agent: *AppAgent,
@@ -179,8 +160,6 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        /// The notice for an error, in plain words. The raw error name goes
-        /// only to the trace.
         fn formatErrorBody(alloc: std.mem.Allocator, context: []const u8, err: anyerror) ![]u8 {
             debug_trace.logf("worker", "error notice context={s} err={s}", .{ context, @errorName(err) });
             switch (err) {
@@ -189,7 +168,6 @@ pub fn Runtime(comptime App: type) type {
                 error.ModelImageCapabilityUnavailable => return alloc.dupe(u8, image_attachments.model_image_capability_unavailable_notice),
                 else => {},
             }
-            // Only a host that upgrades itself holds a turn for the restart.
             if (comptime runtime_profile.allows(App, .auto_upgrade)) {
                 if (err == error.RecordNotSaved) return alloc.dupe(u8, reopen_failed_text);
             }
@@ -205,7 +183,6 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn workerThreadMain(app: *App) void {
-            // This thread runs main's turns.
             runWorkerLoop(app, &app.main_agent);
         }
 
@@ -285,7 +262,6 @@ test "compaction activity error routing requires exact operation and turn proven
     } };
     try std.testing.expect(compactionErrorHandled(prompt, provenance, provenance.err));
     try std.testing.expect(!compactionErrorHandled(prompt, stale, provenance.err));
-    // An unrelated error of even the same error set has no call-scoped provenance.
     try std.testing.expect(!compactionErrorHandled(prompt, null, provenance.err));
 }
 
@@ -371,7 +347,6 @@ test "formatErrorBody describes terminal connection setup failures plainly" {
     defer alloc.free(unrelated_timeout);
     try std.testing.expectEqualStrings("request failed: connection timed out", unrelated_timeout);
 
-    // An error with no phrase of its own still reads as words.
     const other = try Rt.formatErrorBody(alloc, "request failed", error.InvalidProviderCompletion);
     defer alloc.free(other);
     try std.testing.expectEqualStrings("request failed: invalid provider completion", other);
@@ -512,7 +487,6 @@ test "worker thread reports queued prompt failures as worker events" {
                 try std.testing.expectEqual(types.NoticeTone.@"error", notice.tone);
                 try std.testing.expect(std.mem.find(u8, notice.body, "Request failed") != null);
                 try std.testing.expect(std.mem.find(u8, notice.body, "invalid JSON syntax") != null);
-                // The raw error name goes only to the trace.
                 try std.testing.expect(std.mem.find(u8, notice.body, "SyntaxError") == null);
             },
             else => {},

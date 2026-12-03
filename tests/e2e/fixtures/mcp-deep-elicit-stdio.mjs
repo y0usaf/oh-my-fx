@@ -1,7 +1,3 @@
-// A stdio MCP server whose `echo` tool first sends one form question, `elicitation/create`, whose
-// requestedSchema nests FX_MCP_DEEP_LEVELS levels deep. It then waits for fx's answer, up to
-// FX_MCP_REPLY_WAIT_MS, and returns its tool result either way. Every message it receives is logged to
-// FX_MCP_WIRE_LOG as one JSON line, so a test can tell whether fx replied, and with what.
 import { appendFileSync } from "node:fs";
 import readline from "node:readline";
 

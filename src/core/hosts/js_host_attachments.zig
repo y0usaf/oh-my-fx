@@ -1,6 +1,3 @@
-//! WebAssembly host attachment store. The JavaScript host keeps inbound
-//! payloads until the core copies them into its own memory, and copies
-//! outbound payloads out of linear memory when the core publishes them.
 const std = @import("std");
 const host_attachments = @import("host_attachments.zig");
 

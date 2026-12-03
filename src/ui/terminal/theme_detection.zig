@@ -19,8 +19,6 @@ pub fn explicitThemeOverride() ?bool {
     return null;
 }
 
-/// FX_THEME values other than light/dark name a user theme under
-/// `~/.fx/themes/<name>.json`.
 pub fn explicitThemeName() ?[]const u8 {
     const override = io_mod.getenv("FX_THEME") orelse return null;
     if (override.len == 0) return null;
@@ -32,7 +30,6 @@ pub fn detectTheme(_: std.mem.Allocator, terminal_state: *const shell_runtime.Te
     if (explicitThemeOverride()) |light| return .{ .light = light, .rgb = null };
     if (comptime builtin.target.os.tag == .wasi) return .{ .light = false, .rgb = null };
 
-    // One probe derives both light/dark and the RGB used for bar shading.
     if (queryTerminalBackground(terminal_state)) |info| {
         return .{ .light = info.light, .rgb = info.rgb };
     }
@@ -45,10 +42,6 @@ pub fn detectTheme(_: std.mem.Allocator, terminal_state: *const shell_runtime.Te
     return .{ .light = false, .rgb = null };
 }
 
-/// Terminals answer queries in order, so the device attributes fence after
-/// the background query arrives last. A terminal that ignores the background
-/// query then costs one round trip instead of the whole timeout, which stays
-/// only for terminals that answer neither.
 fn queryTerminalBackground(terminal_state: *const shell_runtime.TerminalState) ?TerminalBackground {
     var stdout_file = std.Io.File.stdout();
     stdout_file.writeStreamingAll(io_mod.getIo(), terminal_sequences.theme_background_query_with_fence) catch return null;
@@ -56,13 +49,10 @@ fn queryTerminalBackground(terminal_state: *const shell_runtime.TerminalState) ?
 }
 
 fn readBackgroundReplyUntilDeadline(terminal_state: *const shell_runtime.TerminalState, deadline_ms: i64) ?TerminalBackground {
-    // Room for the longest background reply plus a full device attributes list.
     var buf: [192]u8 = undefined;
     var len: usize = 0;
 
     while (len < buf.len) {
-        // Past the deadline, bytes that already wait are still read: a reply
-        // that came in time was only read late. The loop ends when none wait.
         const now_ms = io_mod.milliTimestamp();
         const remaining_ms: i32 = if (now_ms >= deadline_ms) 0 else @intCast(deadline_ms - now_ms);
         const poll = terminal_state.pollInput(remaining_ms) catch return null;
@@ -86,7 +76,6 @@ fn readBackgroundReplyUntilDeadline(terminal_state: *const shell_runtime.Termina
 
 const FencedReply = union(enum) {
     pending,
-    /// The fence arrived; null when no background reply preceded it.
     done: ?TerminalBackground,
 };
 
@@ -101,12 +90,10 @@ test "the device attributes fence ends the background probe" {
     try std.testing.expect(!dark.done.?.light);
     const light = fencedBackgroundReply("\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[?1;2c");
     try std.testing.expect(light.done.?.light);
-    // A terminal without OSC 11 answers only the fence.
     try std.testing.expectEqual(@as(?TerminalBackground, null), fencedBackgroundReply("\x1b[?62;22c").done);
 }
 
 test "the background probe keeps reading until the fence completes" {
-    // Hex digits end in "c" without a fence.
     try std.testing.expect(fencedBackgroundReply("\x1b]11;rgb:cccc/cccc/cc") == .pending);
     try std.testing.expect(fencedBackgroundReply("\x1b]11;rgb:cccc/cccc/cccc\x1b\\") == .pending);
     try std.testing.expect(fencedBackgroundReply("\x1b]11;rgb:cccc/cccc/cccc\x1b\\\x1b[?62;2") == .pending);
@@ -184,7 +171,6 @@ test "queryTerminalBackground keeps waiting across SIGWINCH until reply arrives"
         fn run(pid: std.c.pid_t, write_fd: std.posix.fd_t, wake_fd: std.posix.fd_t, seen: u32) void {
             const winch = shell_runtime.test_winch;
             _ = std.c.kill(pid, std.posix.SIG.WINCH);
-            // The reply goes only after the probe took the wake, so the wake comes first; with no wake the probe reaches its deadline and the test fails.
             if (!winch.awaitHandled(seen, winch.peer_wait_ms)) return;
             if (!winch.awaitWakeDrained(wake_fd, winch.peer_wait_ms)) return;
             const reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
@@ -195,7 +181,6 @@ test "queryTerminalBackground keeps waiting across SIGWINCH until reply arrives"
     var thread = try std.Thread.spawn(.{}, Peer.run, .{ pid, stdin_pipe[1], terminal.resize_wake_pipe[0], shell_runtime.test_winch.count() });
     defer thread.join();
 
-    // The old code fails, because it stopped at the wake.
     const bg = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + shell_runtime.test_winch.poll_timeout_ms) orelse return error.TestUnexpectedResult;
     try std.testing.expect(bg.light);
 }

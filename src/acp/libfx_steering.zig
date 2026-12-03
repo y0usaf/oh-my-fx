@@ -1,6 +1,3 @@
-//! When a libfx steer interrupts, waits, joins, or hands off a turn. TLA+
-//! model: `tests/tla/sdk/DurableSteer.tla`.
-
 const std = @import("std");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
@@ -24,21 +21,15 @@ pub const EnqueueError = Allocator.Error || error{
     SteeringNotActive,
 };
 
-/// A libfx input id that is malformed or already queued.
 const InputError = EnqueueError || error{InvalidInputId};
 
 const Entry = struct {
     text: []u8,
-    /// The ACP `session/prompt` request that carried the text, answered when
-    /// the turn that absorbed it ends. libfx steering carries no request.
     request_id: ?RequestId = null,
-    /// The libfx input id a journaled session records the text under.
     input_id: ?[]u8 = null,
-    /// The v2 session log id recorded when an ACP steer enters the queue.
     v2_input_id: ?u64 = null,
 };
 
-/// Steering drained at one boundary, allocated in the caller's allocator.
 pub const Drained = struct {
     texts: [][]u8,
     request_ids: []?RequestId,
@@ -50,7 +41,6 @@ pub const QueuedRequest = struct {
     v2_input_id: ?u64 = null,
 };
 
-/// A libfx input id: 1 to 128 letters, digits, `.`, `_`, or `-`.
 pub fn validInputId(id: []const u8) bool {
     if (id.len == 0 or id.len > max_input_id_bytes) return false;
     for (id) |byte| {
@@ -59,11 +49,8 @@ pub fn validInputId(id: []const u8) bool {
     return true;
 }
 
-/// Requests to answer when a turn ends. Allocated in the caller's allocator.
 pub const Finished = struct {
-    /// Steering the turn delivered to the model.
     absorbed: []RequestId,
-    /// Steering still queued when the turn stopped taking input.
     dropped: []RequestId,
 
     pub fn deinit(self: Finished, alloc: Allocator) void {
@@ -72,37 +59,19 @@ pub const Finished = struct {
     }
 };
 
-/// What the model is doing in the running turn's current step, as steering
-/// sees it: streaming a reply it can cut short, or working on tool calls,
-/// from the first streamed argument until the next step.
 pub const Phase = enum { reply, tools };
 
-/// Owns bounded steering text shared by the ACP reader and prompt worker.
-///
-/// For libfx it also decides when a steer interrupts the turn, as the fx
-/// CLI does: a steer that arrives while the model streams a reply, with no
-/// tool call in flight, cuts the reply short and the turn continues with it.
-/// The steer sets the turn's cancel flag; the cancel boundary that follows
-/// takes the steering and continues. A user cancel at any point wins. The
-/// mutex orders every change to that flag made here.
 pub const Runtime = struct {
     mutex: std.Io.Mutex = .init,
     messages: std.ArrayList(Entry) = .empty,
     absorbed: std.ArrayList(RequestId) = .empty,
     queued_bytes: usize = 0,
     accepting: bool = false,
-    /// The current step and what it does; null before the first one.
     step: ?u64 = null,
     phase: Phase = .reply,
-    /// Tool calls started and not ended, by call id. Owned by the
-    /// allocator the runtime's callers pass.
     tool_calls: std.ArrayList([]u8) = .empty,
-    /// A steer has set the cancel flag to interrupt the reply.
     interrupt_pending: bool = false,
-    /// The user cancelled the turn: it takes no more steering.
     user_cancelled: bool = false,
-    /// A steer that cannot join the turn, such as one with images, waits to
-    /// run next: the turn ends at its next safe point.
     handoff_pending: bool = false,
 
     pub fn open(self: *Runtime, alloc: Allocator) void {
@@ -118,10 +87,6 @@ pub const Runtime = struct {
         self.handoff_pending = false;
     }
 
-    /// Records what step `step` of the running turn does. Once a step works
-    /// on tool calls it stays that way, as a reply that resumes text after a
-    /// tool call's arguments still ends in that call. Sets `cancel_flag` and
-    /// returns true when a queued steer should now cut the reply short.
     pub fn notePhase(self: *Runtime, step: u64, phase: Phase, cancel_flag: *std.atomic.Value(bool)) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -134,8 +99,6 @@ pub const Runtime = struct {
         return self.claimInterruptLocked(cancel_flag);
     }
 
-    /// Records tool call `call_id` starting. If it cannot be tracked, the
-    /// current step counts as working on tools, so no steer cuts it short.
     pub fn noteToolStarted(self: *Runtime, alloc: Allocator, call_id: []const u8) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -147,8 +110,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// Records that the current step works on a tool call the model has
-    /// announced, before its arguments or its run are known.
     pub fn noteToolsPhase(self: *Runtime) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -160,7 +121,6 @@ pub const Runtime = struct {
         self.phase = .tools;
     }
 
-    /// Records tool call `call_id` ending. A call never started is ignored.
     pub fn noteToolEnded(self: *Runtime, alloc: Allocator, call_id: []const u8) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -176,25 +136,18 @@ pub const Runtime = struct {
         self.tool_calls.clearRetainingCapacity();
     }
 
-    /// Called after a steer is queued: sets `cancel_flag` and returns true
-    /// when the steer should cut the streaming reply short.
     pub fn claimInterrupt(self: *Runtime, cancel_flag: *std.atomic.Value(bool)) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         return self.claimInterruptLocked(cancel_flag);
     }
 
-    /// For a host that keeps the steering queue itself, as the web core's
-    /// does, with `queued` steers in it: sets `cancel_flag` and returns true
-    /// when they should cut the streaming reply short.
     pub fn claimHostInterrupt(self: *Runtime, queued: usize, cancel_flag: *std.atomic.Value(bool)) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         return self.claimInterruptForLocked(queued > 0, cancel_flag);
     }
 
-    /// A boundary of a turn whose host keeps the steering queue: until the
-    /// next step streams, nothing is cut short.
     pub fn noteBoundary(self: *Runtime) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -205,11 +158,6 @@ pub const Runtime = struct {
         return self.claimInterruptForLocked(self.messages.items.len > 0 or self.handoff_pending, cancel_flag);
     }
 
-    /// A steer that cannot join the turn, such as one with images, asks the
-    /// turn to end at its next safe point so it can run next, as the fx CLI
-    /// hands off: at once while the model streams a reply, else at the next
-    /// boundary. Returns true when it interrupts the reply now. A turn that
-    /// takes no more steering is ending anyway, and the request does nothing.
     pub fn requestHandoff(self: *Runtime, cancel_flag: *std.atomic.Value(bool)) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -218,7 +166,6 @@ pub const Runtime = struct {
         return self.claimInterruptLocked(cancel_flag);
     }
 
-    /// Whether the turn should end at this boundary for a handoff.
     pub fn handoffPending(self: *Runtime) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -234,17 +181,11 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// Why steering cancelled the turn.
     pub const Interrupt = enum {
-        /// A steer cut the reply short; the turn continues with it.
         steering,
-        /// A handoff ends the turn.
         handoff,
     };
 
-    /// At a cancel boundary: whether steering, not the user, cancelled the
-    /// turn, and why. A steer's cancel is spent: `cancel_flag` is cleared and
-    /// the turn continues with the steering. A handoff's ends the turn.
     pub fn takeInterrupt(self: *Runtime, cancel_flag: *std.atomic.Value(bool)) ?Interrupt {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -256,9 +197,6 @@ pub const Runtime = struct {
         return .steering;
     }
 
-    /// A steer's interrupt the turn no longer needs, because a boundary
-    /// placed its steer or the turn ended first, is spent: `cancel_flag` is
-    /// cleared. A user cancel stays.
     pub fn releaseInterrupt(self: *Runtime, cancel_flag: *std.atomic.Value(bool)) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -267,9 +205,6 @@ pub const Runtime = struct {
         cancel_flag.store(false, .seq_cst);
     }
 
-    /// The user cancels the turn: it stops taking steering, a steer's
-    /// interrupt is overridden, and `cancel_flag` is set. Queued steering is
-    /// kept, so the turn's end can hand back the libfx inputs among it.
     pub fn cancelForUser(self: *Runtime, cancel_flag: *std.atomic.Value(bool)) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -279,11 +214,6 @@ pub const Runtime = struct {
         cancel_flag.store(true, .seq_cst);
     }
 
-    /// Removes the queued libfx inputs, which the model never saw, and returns
-    /// their ids in order, owned by `result_alloc`. Called as a turn ends, so
-    /// a journaled session records them as withdrawn while they still belong
-    /// to that turn, and its host can run them next. The turn takes no more
-    /// steering from here: a later steer is refused instead of dropped.
     pub fn takeUnplacedInputs(self: *Runtime, backing: Allocator, result_alloc: Allocator) Allocator.Error![][]u8 {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -319,7 +249,6 @@ pub const Runtime = struct {
         return self.enqueueRequest(alloc, text, null);
     }
 
-    /// Queues a libfx input under `input_id`, which no queued entry may share.
     pub fn enqueueInput(self: *Runtime, alloc: Allocator, text: []const u8, input_id: []const u8) InputError!void {
         if (!validInputId(input_id)) return error.InvalidInputId;
         return self.enqueueEntry(alloc, text, null, input_id, null);
@@ -335,8 +264,6 @@ pub const Runtime = struct {
         return false;
     }
 
-    /// Removes the queued input `input_id`. False when it is not queued: the
-    /// turn already took it for a model request, or it never arrived.
     pub fn withdraw(self: *Runtime, alloc: Allocator, input_id: []const u8) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -403,8 +330,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// Queues text for the running turn. A supplied request ID is copied and
-    /// reported by `finishTurn`.
     pub fn enqueueRequest(
         self: *Runtime,
         alloc: Allocator,
@@ -422,7 +347,6 @@ pub const Runtime = struct {
         v2_input_id: ?u64,
     ) EnqueueError!void {
         return self.enqueueEntry(alloc, text, request_id, null, v2_input_id) catch |err| switch (err) {
-            // Only an input id can be invalid, and none is given here.
             error.InvalidInputId => unreachable,
             else => |other| other,
         };
@@ -468,9 +392,6 @@ pub const Runtime = struct {
         self.queued_bytes += owned.len;
     }
 
-    /// Returns result-allocator-owned text and releases the queue-owned copies.
-    /// After a user cancel it takes nothing: the turn is ending, and its end
-    /// reports what was still queued.
     pub fn takeAll(
         self: *Runtime,
         backing: Allocator,
@@ -480,9 +401,6 @@ pub const Runtime = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.user_cancelled) return .{ .texts = &.{}, .request_ids = &.{} };
-        // A boundary comes before the next step's request: until that step
-        // streams, a compaction or the request itself may run, and neither is
-        // a reply a steer cuts short.
         self.step = null;
         if (self.messages.items.len == 0) {
             if (close_if_empty) self.accepting = false;
@@ -518,7 +436,6 @@ pub const Runtime = struct {
             }
             copied += 1;
         }
-        // Capacity for every queued request was reserved at enqueue.
         for (self.messages.items) |entry| {
             backing.free(entry.text);
             if (entry.input_id) |id| backing.free(id);
@@ -529,8 +446,6 @@ pub const Runtime = struct {
         return .{ .texts = texts, .request_ids = request_ids, .input_ids = input_ids, .v2_input_ids = v2_input_ids };
     }
 
-    /// Stops accepting steering for the finished turn and reports which
-    /// requests it absorbed or dropped. Dropped text is released.
     pub fn finishTurn(
         self: *Runtime,
         backing: Allocator,
@@ -729,13 +644,10 @@ test "a libfx steer interrupts a streaming reply and the cancel boundary continu
     var cancel_flag = std.atomic.Value(bool).init(false);
     runtime.open(alloc);
 
-    // No step has started: nothing to interrupt yet.
     try runtime.enqueueInput(alloc, "use tabs", "in_1");
     try std.testing.expect(!runtime.claimInterrupt(&cancel_flag));
-    // The reply starts streaming with the steer queued: it interrupts at once.
     try std.testing.expect(runtime.notePhase(1, .reply, &cancel_flag));
     try std.testing.expect(cancel_flag.load(.seq_cst));
-    // One interrupt at a time.
     try runtime.enqueueInput(alloc, "be brief", "in_2");
     try std.testing.expect(!runtime.claimInterrupt(&cancel_flag));
 
@@ -747,8 +659,6 @@ test "a libfx steer interrupts a streaming reply and the cancel boundary continu
     try std.testing.expectEqual(@as(usize, 2), drained.texts.len);
     try std.testing.expectEqualStrings("in_1", drained.input_ids[0].?);
 
-    // Between the boundary and the next step's reply nothing is cut short;
-    // that reply is.
     try runtime.enqueueInput(alloc, "also this", "in_3");
     try std.testing.expect(!runtime.claimInterrupt(&cancel_flag));
     try std.testing.expect(runtime.notePhase(2, .reply, &cancel_flag));
@@ -764,19 +674,14 @@ test "a libfx steer waits while the step works on tool calls or a tool runs" {
     try std.testing.expect(!runtime.notePhase(1, .tools, &cancel_flag));
     try runtime.enqueueInput(alloc, "use tabs", "in_1");
     try std.testing.expect(!runtime.claimInterrupt(&cancel_flag));
-    // Text after a tool call's arguments in the same step is still that step.
     try std.testing.expect(!runtime.notePhase(1, .reply, &cancel_flag));
     runtime.noteToolStarted(alloc, "call-1");
     runtime.noteToolStarted(alloc, "call-1");
-    // A tool still runs while the next step starts.
     try std.testing.expect(!runtime.notePhase(2, .reply, &cancel_flag));
-    // An end for a call that never started changes nothing.
     runtime.noteToolEnded(alloc, "call-9");
     try std.testing.expect(!runtime.claimInterrupt(&cancel_flag));
     runtime.noteToolEnded(alloc, "call-1");
     try std.testing.expect(!cancel_flag.load(.seq_cst));
-    // The boundary before the next request takes the steer; with it queued
-    // instead, the next streaming reply is cut short.
     try std.testing.expect(runtime.notePhase(3, .reply, &cancel_flag));
     try std.testing.expect(cancel_flag.load(.seq_cst));
 }
@@ -794,7 +699,6 @@ test "a user cancel overrides a libfx steer's interrupt and keeps queued inputs 
     try std.testing.expect(runtime.claimInterrupt(&cancel_flag));
     runtime.cancelForUser(&cancel_flag);
     try std.testing.expect(cancel_flag.load(.seq_cst));
-    // The cancel boundary ends the turn, which takes nothing more.
     try std.testing.expectEqual(@as(?Runtime.Interrupt, null), runtime.takeInterrupt(&cancel_flag));
     try std.testing.expect(cancel_flag.load(.seq_cst));
     const drained = try runtime.takeAll(alloc, alloc, false);
@@ -802,8 +706,6 @@ test "a user cancel overrides a libfx steer's interrupt and keeps queued inputs 
     try std.testing.expectEqual(@as(usize, 0), drained.texts.len);
     try std.testing.expectError(error.SteeringNotActive, runtime.enqueueInput(alloc, "late", "in_2"));
 
-    // As the turn ends, the libfx input is handed back; the rest stays for
-    // the turn's end to report.
     const unplaced = try runtime.takeUnplacedInputs(alloc, alloc);
     defer {
         for (unplaced) |id| alloc.free(id);
@@ -817,7 +719,6 @@ test "a user cancel overrides a libfx steer's interrupt and keeps queued inputs 
     defer finished.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), runtime.messages.items.len);
 
-    // The next turn starts with no cancel and no interrupt.
     runtime.open(alloc);
     try std.testing.expect(!runtime.user_cancelled);
     try runtime.enqueueInput(alloc, "next", "in_3");
@@ -830,15 +731,12 @@ test "a libfx handoff ends a streaming reply at once and a tool step at its boun
     var cancel_flag = std.atomic.Value(bool).init(false);
     runtime.open(alloc);
 
-    // While the model streams a reply, a handoff cuts it short, and the cancel
-    // boundary that follows ends the turn with the cancel still set.
     _ = runtime.notePhase(1, .reply, &cancel_flag);
     try std.testing.expect(runtime.requestHandoff(&cancel_flag));
     try std.testing.expect(cancel_flag.load(.seq_cst));
     try std.testing.expectEqual(Runtime.Interrupt.handoff, runtime.takeInterrupt(&cancel_flag).?);
     try std.testing.expect(cancel_flag.load(.seq_cst));
 
-    // While the step works on a tool call, the handoff waits for the boundary.
     cancel_flag.store(false, .seq_cst);
     runtime.open(alloc);
     try std.testing.expect(!runtime.notePhase(1, .tools, &cancel_flag));
@@ -846,7 +744,6 @@ test "a libfx handoff ends a streaming reply at once and a tool step at its boun
     try std.testing.expect(!cancel_flag.load(.seq_cst));
     try std.testing.expect(runtime.handoffPending());
 
-    // A cancelled turn takes no handoff.
     runtime.open(alloc);
     runtime.cancelForUser(&cancel_flag);
     try std.testing.expect(!runtime.requestHandoff(&cancel_flag));
@@ -860,13 +757,11 @@ test "a libfx steer's interrupt is spent once its steer is placed or its turn en
     var cancel_flag = std.atomic.Value(bool).init(false);
     runtime.open(alloc);
 
-    // A model announcing a tool call ends what a steer may cut short.
     _ = runtime.notePhase(1, .reply, &cancel_flag);
     runtime.noteToolsPhase();
     try runtime.enqueueInput(alloc, "use tabs", "in_1");
     try std.testing.expect(!runtime.claimInterrupt(&cancel_flag));
 
-    // An interrupt a boundary no longer needs is spent; a user cancel is not.
     try std.testing.expect(runtime.notePhase(2, .reply, &cancel_flag));
     runtime.releaseInterrupt(&cancel_flag);
     try std.testing.expect(!cancel_flag.load(.seq_cst));
@@ -875,7 +770,6 @@ test "a libfx steer's interrupt is spent once its steer is placed or its turn en
     runtime.releaseInterrupt(&cancel_flag);
     try std.testing.expect(cancel_flag.load(.seq_cst));
 
-    // After the turn's end hands back its inputs, a late steer is refused.
     runtime.open(alloc);
     try runtime.enqueueInput(alloc, "late enough", "in_2");
     const unplaced = try runtime.takeUnplacedInputs(alloc, alloc);
@@ -924,7 +818,6 @@ test "libfx steering withdraws a queued input until the turn takes it" {
     try std.testing.expectEqualStrings("in_1", drained.input_ids[0].?);
     try std.testing.expectEqualStrings("be brief", drained.texts[1]);
     try std.testing.expectEqualStrings("in_3", drained.input_ids[1].?);
-    // Taken for a model request: too late to withdraw.
     try std.testing.expect(!runtime.withdraw(alloc, "in_1"));
 }
 

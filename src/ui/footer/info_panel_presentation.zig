@@ -1,9 +1,3 @@
-//! A read-only panel in the footer, such as `/status` and `/permissions`
-//! open: a title, then one line per row with its label and value. A list's
-//! entries follow its labeled row as bullets under the value. A value too
-//! long for its column continues on the next lines, under the value, so
-//! nothing is cut off; when the lines do not all fit, ↑↓ scrolls them.
-
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const info_panel = @import("../../core/input/info_panel.zig");
@@ -18,39 +12,27 @@ const Row = info_panel.Row;
 
 const indent: usize = 2;
 const column_gap: usize = 4;
-/// The narrowest value column a terminal gets before the gap shrinks.
 const min_value_width: usize = 24;
-/// The title and the blank row under it.
 const header_rows: u16 = 2;
-/// What starts a list entry, and the indent of its wrapped lines.
 const bullet = "• ";
 const bullet_width: usize = 2;
 
-/// Rows the panel asks for: its header and every line.
 pub fn desiredRowCount(projection: Projection, width: u16) u16 {
     return std.math.cast(u16, header_rows + lineCount(projection.rows, width)) orelse std.math.maxInt(u16);
 }
 
-/// Rows the footer gives the panel in a terminal of `terminal_rows`. Like the
-/// inline pickers, the panel leaves the end of the transcript in view and
-/// scrolls instead. A panel that covered the turn in progress would hide it,
-/// and output written while the panel was open could lose the rows it covered.
 pub fn footerRows(projection: Projection, width: u16, terminal_rows: u16) u16 {
     return picker_presentation.inlinePickerRowBudgetCapped(terminal_rows, 0, 0, desiredRowCount(projection, width));
 }
 
-/// Lines that fit in the `visible_rows` the footer gives the panel.
 pub fn visibleLineCount(visible_rows: u16) usize {
     return visible_rows -| headerRowsFor(visible_rows);
 }
 
-/// Whether the panel's lines do not all fit in its footer rows, so ↑↓
-/// scrolls them.
 pub fn overflows(projection: Projection, width: u16, terminal_rows: u16) bool {
     return lineCount(projection.rows, width) > visibleLineCount(footerRows(projection, width, terminal_rows));
 }
 
-/// The panel's lines at `width`, each row's value wrapped under its column.
 pub fn lineCount(rows: []const Row, width: u16) usize {
     const value_width = valueWidth(rows, width);
     var count: usize = 0;
@@ -128,8 +110,6 @@ fn composeLine(
     try row.appendSlice(alloc, ui_render.reset_style);
 }
 
-/// The title and its blank row while they leave room for a line; just the
-/// title when only a little does; none in a footer of one row.
 fn headerRowsFor(visible_rows: u16) u16 {
     if (visible_rows > header_rows + 1) return header_rows;
     return @intFromBool(visible_rows > 1);
@@ -148,8 +128,6 @@ fn valueWidth(rows: []const Row, width: u16) usize {
     return @max(@as(usize, width) -| valueColumn(rows, width), 1);
 }
 
-/// The columns `row`'s text may take on each of its lines: the value's,
-/// less a list entry's bullet.
 fn textWidth(row: Row, value_width: usize) usize {
     return if (row.item) @max(value_width -| bullet_width, 1) else value_width;
 }
@@ -166,17 +144,10 @@ fn wrappedLineCount(value: []const u8, text_width: usize) usize {
 }
 
 const Break = struct {
-    /// The end of this line.
     end: usize,
-    /// Where the next line starts.
     next: usize,
 };
 
-/// Where the first line of `text` ends when it may take `width` columns: at
-/// the last space that fits, or after the last `/`, so a path breaks between
-/// its folders, or else where the columns run out. A line always takes at
-/// least one character. A line broken at a space never fills its columns,
-/// so a full line is always one broken inside a word.
 fn nextBreak(text: []const u8, width: usize) Break {
     if (display_width.visibleWidth(text) <= width) return .{ .end = text.len, .next = text.len };
     var col: usize = 0;

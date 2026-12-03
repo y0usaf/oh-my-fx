@@ -1,22 +1,3 @@
-// Walks fx's Rex session rename queue (src/core/rex_rename/queue.zig) along
-// its model, tests/tla/rex_rename/RexRename.tla.
-//
-// TLC writes the model's state graph. The driver walks to every edge along a
-// shortest path from the initial state, so every transition of the model is
-// checked at least once, and then follows seeded random paths. Each step that
-// calls the queue in renamer.zig (Request, StartFails, TakeTitle, TakeNone,
-// Stop) becomes one operation for lab.zig, which runs the real module. After
-// every such step the module's State and outputs must match the model's next
-// state. The other steps (StartTask, Apply, End, AwaitStop) do not touch the
-// queue, so they send nothing.
-//
-// Usage (from the repository root):
-//   bun tests/tla/drivers/rex_rename/driver.ts
-//   bun tests/tla/drivers/rex_rename/driver.ts --self-check
-//   bun tests/tla/drivers/rex_rename/driver.ts --walks 1000 --steps 80 --seed 7
-//
-// Exit codes: 0 every walk matched, 1 a mismatch (or a self-check that was
-// not rejected), 2 a toolchain or build failure.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
@@ -37,7 +18,6 @@ type Hop = { from: string; to: string; label: string };
 type Step = Hop & { ops: Op[] };
 type Walk = { steps: Step[] };
 
-// The driver's model: RexRename.tla with three titles.
 const N = 3;
 
 function flag(name: string): boolean {
@@ -64,7 +44,6 @@ function fail(code: number, message: string): never {
   process.exit(code);
 }
 
-// mulberry32: small, seedable, and the same in every runtime.
 function rng(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -125,7 +104,6 @@ async function loadGraph(out: string): Promise<Graph> {
   return { states, next, init };
 }
 
-// The queue call one model step makes in renamer.zig, if any.
 function opsFor(label: string): Op[] {
   switch (label) {
     case "Request": return [{ op: "request" }];
@@ -142,9 +120,6 @@ const stepsFor = (graph: Graph, hops: Hop[]): Step[] => [
   ...hops.map((hop) => ({ ...hop, ops: opsFor(hop.label) })),
 ];
 
-// Each walk picks among the possible next steps in proportion to
-// 1 / (1 + how often their action was taken so far), so rare actions such as
-// a failed start or a stop with a title waiting come up as often as a take.
 function randomWalks(graph: Graph, seed: number): Walk[] {
   const random = rng(seed);
   const walks: Walk[] = [];
@@ -171,8 +146,6 @@ function randomWalks(graph: Graph, seed: number): Walk[] {
   return walks;
 }
 
-// One walk per edge: the shortest path from the initial state to the edge's
-// source, then the edge.
 function edgeWalks(graph: Graph): { walks: Walk[]; edges: number } {
   const parent = new Map<string, { from: string; label: string } | null>([[graph.init, null]]);
   const queue = [graph.init];
@@ -214,10 +187,6 @@ function runLab(bin: string, walks: Walk[], out: string, name: string): Result[]
 
 type Mismatch = { walk: number; step: number; label: string; path: string[]; field: string; model: unknown; real: unknown };
 
-// The refinement mapping: the model's `waiting` holds a title where the
-// module holds a flag, and the outputs follow from the model's next state.
-// `tamper` expects every request to start a task, to prove the checks can
-// fail.
 function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean): { mismatches: Mismatch[]; seen: Map<string, number> } {
   const mismatches: Mismatch[] = [];
   const seen = new Map<string, number>();
@@ -242,7 +211,6 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       expect("running", t.running, real.state.running);
       expect("stopped", t.stopped, real.state.stopped);
       if (step.label === "Request") {
-        // A kept title is the newest one: titles are requested in order.
         expect("keep_title", t.waiting === t.requested, real.keep_title);
         expect("start_task", tamper || t.main === "start", real.start_task);
       }
@@ -285,7 +253,6 @@ for (const action of ["Request", "StartTask", "StartFails", "Stop", "AwaitStop",
 }
 
 if (options.selfCheck) {
-  // Planted defects in the module, each a line of queue.zig changed.
   const source = readFileSync(module, "utf8");
   const mutants = [
     {

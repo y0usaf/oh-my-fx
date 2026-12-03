@@ -341,9 +341,6 @@ if (failures.length > 0) {
   throw new Error(`direct-write audit found ${failures.length} unclassified site(s)`);
 }
 
-// Every rule must classify a site in this repository. A rule left behind by
-// deleted code would otherwise quietly allow a later write in its place.
-// A fixture tree holds only a few files, so this applies to the repository.
 const repositoryRoot = join(import.meta.dir, "..", "..", "..");
 if (realpathSync(root) === realpathSync(repositoryRoot)) {
   const unused = allowlist.filter((entry) => !usedRules.has(entry));

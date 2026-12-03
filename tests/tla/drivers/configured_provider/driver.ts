@@ -1,59 +1,3 @@
-// Runs fx along the custom model connection models in
-// tests/tla/configured_provider/ and has TLC check what it observes.
-//
-//   request    One `fx ask` per session against a local fake server, for every
-//              shape of model metadata the model knows (declared levels and
-//              their order, request fields, effort fields, an output limit,
-//              the field that carries it), every configured effort, and a
-//              script of replies: tool calls, a reply cut off by the output
-//              limit, a final answer. The driver records what each request
-//              carried and how many ignored-effort notices fx printed, and TLC
-//              replays the sessions through ConfiguredRequest's own actions
-//              (ConfiguredRequestTrace.tla).
-//   catalog    One `fx models` per run, on one of two connections, with
-//              fetch_models on or off and a server that lists its models,
-//              refuses, or never answers. TLC replays the runs through
-//              ConfiguredCatalog's actions (ConfiguredCatalogTrace.tla).
-//   resume     A session saved on one connection, then the connection edited in
-//              settings (its protocol, base_url, or auth, a field outside
-//              those, or the whole connection removed), then resumed. The
-//              driver records what fx sent and to which binding, and what it
-//              said; TLC replays the runs through ConfiguredResume's actions
-//              (ConfiguredResumeTrace.tla).
-//   deadlines  Walks src/gateway/request_deadlines.zig along every edge of
-//              ConfiguredDeadlines.tla's state graph, then seeded random
-//              paths, through lab.zig, which owns the clock. After every step
-//              the module's wait and its verdict on the deadline must match
-//              the model's next state.
-//   auth-walk  Walks the pure planner src/core/auth/command_token.zig along every
-//              edge of ConfiguredAuth.tla's state graph, then seeded random paths,
-//              through lab_auth.zig. After every step the planner's state (each
-//              request's phase, reason, token, and refreshes, and each connection's
-//              cache, runs, waiters, and generations) must match the model's next
-//              state.
-//   auth       Runs `fx ask` sessions with a command-auth helper (`fake-helper.ts`)
-//              against a local fake server (fresh, revoked, refused twice, helper
-//              exits non-zero, helper prints garbage, near-expiry, and helper hang
-//              past fx's timeout) and has TLC replay each run's ordered log through
-//              ConfiguredAuth.tla (`ConfiguredAuthTrace.tla`).
-//
-// --self-check also replays the observations through the model of fx before
-// the change (Bug = "today"), which must reject them, expects a tampered
-// expectation to be rejected, and plants bugs in a copy of
-// request_deadlines.zig and command_token.zig, each of which the walks must catch.
-// --stress N adds one session of N tool steps.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/configured_provider/driver.ts
-//   bun tests/tla/drivers/configured_provider/driver.ts --self-check
-//   bun tests/tla/drivers/configured_provider/driver.ts request --random 200 --seed 7 --jobs 8
-//   bun tests/tla/drivers/configured_provider/driver.ts request --random 0 --stress 1000
-//   bun tests/tla/drivers/configured_provider/driver.ts resume --self-check
-//   bun tests/tla/drivers/configured_provider/driver.ts auth-walk --self-check
-//   bun tests/tla/drivers/configured_provider/driver.ts auth --self-check
-//
-// Exit codes: 0 everything accepted (and every self-check rejected), 1 a run
-// the model cannot produce, 2 a toolchain, build, or harness failure.
 import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -84,7 +28,6 @@ const options = {
   steps: option("--steps", 14),
 };
 
-// mulberry32: a small seeded generator, so a failing random run replays.
 function generator(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -112,8 +55,6 @@ async function pool<T>(count: number, jobs: number, run: (index: number) => Prom
   return results;
 }
 
-// Replays `observed` through `trace` with TLC. ACCEPTED is the sentinel
-// NotAllMatched being violated, which needs every observation to match.
 async function runTrace(spec: string, observed: string, constants: string[], parent: string, label: string): Promise<{ verdict: Verdict; dir: string }> {
   const dir = mkdtempSync(join(parent, `trace-${label}-`));
   for (const file of [`${spec}.tla`, `${spec}Trace.tla`]) copyFileSync(join(tlaDir, file), join(dir, file));
@@ -141,7 +82,6 @@ async function runTrace(spec: string, observed: string, constants: string[], par
   return { verdict: "TOOL_ERROR", dir };
 }
 
-// The first observation the model cannot produce: the shortest rejected prefix.
 async function firstMismatch<T>(items: T[], check: (prefix: T[]) => Promise<Verdict>): Promise<T | null> {
   let low = 1;
   let high = items.length;
@@ -154,9 +94,6 @@ async function firstMismatch<T>(items: T[], check: (prefix: T[]) => Promise<Verd
   }
   return items[low - 1] ?? null;
 }
-
-// ---------------------------------------------------------------------------
-// request: sessions of `fx ask`, checked against ConfiguredRequest.tla.
 
 const LEVELS = ["low", "high"];
 const MODEL = "local-model";
@@ -180,8 +117,6 @@ const REQUEST_FRAGMENTS: Fragment[] = [[], ["temperature"], ["temperature", "rea
 const LEVEL_FRAGMENTS: Fragment[] = [["reasoning_effort"], ["reasoning_effort", "temperature"], ["model"]];
 const SCRIPTS: Kind[][] = [[], ["tool"], ["cut"], ["tool", "tool"], ["tool", "cut"], ["cut", "tool"], ["cut", "cut"]];
 
-// The JSON a fragment stands for. Each value names where it came from, so a
-// request body shows which fragment set each field.
 function requestFields(fragment: Fragment): Record<string, unknown> {
   const fields: Record<string, unknown> = {};
   for (const key of fragment) fields[key] = key === "temperature" ? 0.2 : key === "model" ? "other-request" : "request";
@@ -228,7 +163,6 @@ function sse(chunks: unknown[]): Response {
     { headers: { "content-type": "text/event-stream" } });
 }
 
-// A tool call whose reply ran out of output tokens mid-arguments.
 function cutReply(model: string): Response {
   const args = JSON.stringify({ path: "note.txt" });
   return sse([
@@ -376,9 +310,6 @@ async function requestPart(out: string): Promise<number> {
   return 0;
 }
 
-// ---------------------------------------------------------------------------
-// catalog: runs of `fx models`, checked against ConfiguredCatalog.tla.
-
 type Server = "lists" | "refuses" | "silent";
 type CatalogRun = {
   id: string;
@@ -511,12 +442,7 @@ async function catalogPart(out: string): Promise<number> {
   return 0;
 }
 
-// ---------------------------------------------------------------------------
-// resume: a saved session resumed after a settings edit, checked against
-// ConfiguredResume.tla.
-
 type Binding = { protocol: string; url: string; auth: string };
-// `binding` null: the connection was removed from settings.
 type ResumeEdit = { name: string; binding: Binding | null; other: boolean };
 type ResumeRun = {
   id: string;
@@ -528,7 +454,6 @@ type ResumeRun = {
 };
 
 const RESUME_PROTOCOLS = ["openai-chat-completions", "anthropic-messages"];
-// Two base URLs on the same local server, told apart by their path.
 const RESUME_URLS = ["u1", "u2"];
 const RESUME_AUTHS = ["none", "key"];
 
@@ -600,8 +525,6 @@ async function runResume(id: string, saved: Binding, edit: ResumeEdit, scratch: 
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
   const settingsPath = join(home, ".fx", "settings.json");
-  // A removed connection leaves another one selected, so the resume itself,
-  // not the settings, finds it gone.
   const write = (binding: Binding | null, other: boolean) => writeFileSync(settingsPath, JSON.stringify({
     provider: binding ? "local" : "spare", auto_upgrade: false, models: { local: "m", spare: "m" },
     providers: {
@@ -626,8 +549,6 @@ async function runResume(id: string, saved: Binding, edit: ResumeEdit, scratch: 
       : "unreadable";
     return {
       id, saved, edit, outcome,
-      // Whatever reached the server, refused resume or not: the model checks
-      // that a session's history goes only to the binding it was saved with.
       sentTo: after[0] ?? null,
       evidence: { first: first.exit, exit: second.exit, error: second.error, tail: second.tail },
     };
@@ -700,9 +621,6 @@ async function resumePart(out: string): Promise<number> {
   return 0;
 }
 
-// ---------------------------------------------------------------------------
-// deadlines: request_deadlines.zig walked along ConfiguredDeadlines.tla.
-
 type Model = Record<string, any>;
 type Edge = { to: string; label: string };
 type Graph = { states: Map<string, Model>; next: Map<string, Edge[]>; init: string };
@@ -744,7 +662,6 @@ async function loadGraph(out: string): Promise<Graph | null> {
   return graph;
 }
 
-// Reads a graph TLC dumped with `-dump dot,actionlabels`: its states and edges.
 function parseDotGraph(path: string): Graph | null {
   const states = new Map<string, Model>();
   const next = new Map<string, Edge[]>();
@@ -808,7 +725,6 @@ function walksOf(graph: Graph): Hop[][] {
 
 const OPS: Record<string, string> = { Tick: "tick", Connects: "connects", HeadArrives: "head", Bytes: "bytes", Completes: "completes", Expires: "expires" };
 
-// Whether the model lets the current wait run out in state `t`.
 function due(t: Model): boolean {
   const bound = t.phase === "connecting" ? BOUNDS.Connect : t.phase === "awaiting_head" ? BOUNDS.Head : t.phase === "streaming" ? BOUNDS.Stall : null;
   return bound !== null && (t.phase === "streaming" ? t.quiet : t.clock) >= bound;
@@ -836,7 +752,7 @@ function mismatchesOf(walks: Hop[][], graph: Graph, results: LabState[], tamper:
   const found: string[] = [];
   let r = 0;
   walks.forEach((walk, w) => {
-    r += 1; // the walk's reset
+    r += 1;
     let failed = false;
     walk.forEach((hop, i) => {
       const real = results[r++]!;
@@ -908,9 +824,6 @@ async function deadlinesPart(out: string): Promise<number> {
   return 0;
 }
 
-// ---------------------------------------------------------------------------
-// auth-walk: the pure command-auth planner, checked against ConfiguredAuth.tla.
-
 type Token = { conn: string; gen: number };
 type AuthOp = { op: string; r?: string; c?: string };
 type AuthRequestView = { phase: string; reason: string; gen: number; refreshes: number };
@@ -928,8 +841,6 @@ const AUTH_CASES = [
   { requests: ["r1", "r2"], label: "same-connection" },
   { requests: ["r1", "r3"], label: "two-connections" },
 ];
-// Each model action, by its label, and the lab op that replays it. A helper
-// that fails and a helper that times out end a run the same way.
 const AUTH_ACTION_OPS: Record<string, string> = {
   Begin: "need", Replay: "replay", HelperPrints: "printed", Collect: "collect", Shutdown: "shutdown", HelperFails: "run_ended", Deadline: "run_ended",
   Accept: "accept", Reject: "reject", Revoke: "revoke", Expire: "expire", Cancel: "cancel",
@@ -969,7 +880,6 @@ async function loadAuthGraph(out: string, requests: string[], label: string): Pr
   return graph;
 }
 
-// The lab ops for the request rows that changed from `from` to `to`.
 function requestSteps(from: Model, to: Model, requests: string[]): AuthOp[] {
   const steps: AuthOp[] = [];
   for (const r of requests) {
@@ -985,14 +895,10 @@ function requestSteps(from: Model, to: Model, requests: string[]): AuthOp[] {
   return steps;
 }
 
-// A waiter on connection c that failed in this step: only a run ending does that.
 function failedWaiterOn(from: Model, to: Model, requests: string[], c: string): boolean {
   return requests.some((r) => from.phase[r] === "waiting" && to.phase[r] === "failed" && connOf(r) === c);
 }
 
-// The lab ops for the connection rows that changed. HelperPrints and Cancel
-// also lower a run count, so a run ends only when no token was printed and a
-// waiter failed.
 function connSteps(from: Model, to: Model, requests: string[]): AuthOp[] {
   const steps: AuthOp[] = [];
   const fresh: Token[] = to.expired.filter((token: Token) =>
@@ -1008,8 +914,6 @@ function connSteps(from: Model, to: Model, requests: string[]): AuthOp[] {
   return steps;
 }
 
-// The one lab op that takes `from` to `to`, when the states differ by exactly
-// one step and that step is the one the label names. Otherwise null.
 function authOp(from: Model, to: Model, label: string, requests: string[]): AuthOp | null {
   if (label === "Shutdown") return !isClosing(from) && isClosing(to) ? { op: "shutdown" } : null;
   const found = [...requestSteps(from, to, requests), ...connSteps(from, to, requests)];
@@ -1017,7 +921,6 @@ function authOp(from: Model, to: Model, label: string, requests: string[]): Auth
   return found[0]!;
 }
 
-// What the model says the planner must show after reaching state `t`.
 function authExpected(t: Model, requests: string[]): AuthView {
   const requestViews: Record<string, AuthRequestView> = {};
   for (const r of requests) {
@@ -1038,8 +941,6 @@ function authExpected(t: Model, requests: string[]): AuthView {
   return { requests: requestViews, conns: connViews };
 }
 
-// The ops for `walks`, one JSON line each, written in chunks: a walk set this
-// size never sits in memory as strings. Returns a failure message or null.
 function writeAuthOps(walks: Hop[][], graph: Graph, requests: string[], path: string): string | null {
   const fd = openSync(path, "w");
   let chunk = "";
@@ -1063,7 +964,6 @@ function writeAuthOps(walks: Hop[][], graph: Graph, requests: string[], path: st
   }
 }
 
-// The lab's results, one parsed object at a time, read in 1 MiB chunks.
 function* authResultLines(path: string): Generator<AuthResult> {
   const fd = openSync(path, "r");
   const decoder = new StringDecoder("utf8");
@@ -1084,8 +984,6 @@ function* authResultLines(path: string): Generator<AuthResult> {
   }
 }
 
-// Runs the lab on `walks` and checks each result as it is read. `keep` also
-// returns the results, which only self-check needs, for its first case.
 type AuthCheck = { failure: string } | { mismatches: string[]; results: AuthResult[] | null };
 
 function runAuthLab(bin: string, walks: Hop[][], graph: Graph, requests: string[], out: string, name: string, keep: boolean): AuthCheck {
@@ -1109,7 +1007,6 @@ function runAuthLab(bin: string, walks: Hop[][], graph: Graph, requests: string[
   return { mismatches, results: kept };
 }
 
-// Every field the model states, paired with the value the module reported.
 function authPairs(expected: AuthView, real: AuthResult): Array<[string, unknown, unknown]> {
   const pairs: Array<[string, unknown, unknown]> = [];
   for (const [r, view] of Object.entries(expected.requests)) {
@@ -1135,7 +1032,6 @@ function firstAuthMismatch(t: Model, real: AuthResult, requests: string[], tampe
   return null;
 }
 
-// The first mismatch of each walk. The reset result of each walk is skipped.
 function authMismatches(walks: Hop[][], graph: Graph, results: Iterator<AuthResult>, requests: string[], tamper: boolean): string[] {
   const found: string[] = [];
   const next = (): AuthResult => {
@@ -1144,7 +1040,7 @@ function authMismatches(walks: Hop[][], graph: Graph, results: Iterator<AuthResu
     return step.value;
   };
   walks.forEach((walk, w) => {
-    next(); // the walk's own reset
+    next();
     let reported = false;
     walk.forEach((hop, i) => {
       const real = next();
@@ -1199,9 +1095,6 @@ async function authWalkPart(out: string): Promise<number> {
   }
   const lab = buildLab(authLab, "command_token", authModule, out, "configured_auth_lab");
   if (!lab) return 2;
-  // Only self-check reads back anything after a case is checked: the first
-  // case's walks, graph and results, for its tampered and mutant runs. Every
-  // other case is dropped as soon as its mismatches are counted.
   let first: AuthCase | null = null;
   const walked = new Set<string>();
   let mismatching = false;
@@ -1232,10 +1125,6 @@ async function authWalkPart(out: string): Promise<number> {
   if (options.selfCheck) return authSelfCheck(out, first!);
   return 0;
 }
-
-// ---------------------------------------------------------------------------
-// auth: end-to-end runs of `fx ask` with a command-auth helper, checked
-// against ConfiguredAuth.tla through ConfiguredAuthTrace.tla.
 
 type AuthHelperStep =
   | { kind: "token"; expires_at_offset_s?: number }

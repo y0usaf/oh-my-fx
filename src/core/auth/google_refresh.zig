@@ -1,16 +1,7 @@
-//! Pure refresh and token-response rules for Google DPoP-bound plan logins.
-//!
-//! No I/O, no clock, and no allocation (`RULES.md` R1.5). The caller takes the
-//! cross-process lock, reads the saved login inside the lock, asks `decide`,
-//! and runs the plan (`tests/tla/gemini_auth/GeminiDpopRefresh.tla`).
-
 const std = @import("std");
 
-/// Refresh when 300 seconds or fewer remain on the access token.
 pub const refresh_margin_s: i64 = 300;
-/// Cap `use_dpop_nonce` retries at one per refresh (`tests/tla/gemini_auth/GeminiDpopRefresh.tla` NonceRetryAtMostOnce).
 pub const max_nonce_retries: u8 = 1;
-/// Cap `invalid_dpop_proof` clock-sync retries at one per refresh.
 pub const max_clock_retries: u8 = 1;
 
 pub const SavedAccess = struct {
@@ -25,11 +16,8 @@ pub const Decision = union(enum) {
     sign_in_required,
 };
 
-/// Decides inside the refresh lock whether to adopt a live saved access token,
-/// refresh it, or ask the person to sign in again.
 pub fn decide(saved: ?SavedAccess, rejected_access_token: ?[]const u8, now_s: i64) Decision {
     const current = saved orelse return .sign_in_required;
-    // Do not adopt or refresh after the 7-day grant ends (`tests/tla/gemini_auth/GeminiDpopRefresh.tla` NoUseAfterExpiry).
     if (current.refresh_token_expires_at_s <= now_s) return .sign_in_required;
 
     if (current.access_token.len == 0) return .refresh;
@@ -94,10 +82,8 @@ pub const Step = union(enum) {
     };
 };
 
-/// Chooses the next step after one `POST /token` refresh attempt.
 pub fn onTokenResponse(attempt: Attempt, response: TokenResponse) Step {
     return switch (response) {
-        // Never clear saved tokens on offline or timeout (`tests/tla/gemini_auth/GeminiDpopRefresh.tla` ClearOnlyWithCause).
         .offline, .timeout => .keep_and_fail,
         .http => |http| onHttpResponse(attempt, http),
     };
@@ -108,13 +94,11 @@ fn onHttpResponse(attempt: Attempt, http: HttpResponse) Step {
         return .{ .save = .{ .dpop_nonce = nonEmpty(http.dpop_nonce) } };
     }
     if (http.status != 400) {
-        // Keep stored tokens on 429, 5xx, and unexpected HTTP statuses (`tests/tla/gemini_auth/GeminiDpopRefresh.tla` ClearOnlyWithCause).
         return .keep_and_fail;
     }
 
     const code = http.error_code orelse return .keep_and_fail;
     if (std.mem.eql(u8, code, "use_dpop_nonce")) {
-        // Retry at most once per refresh (`tests/tla/gemini_auth/GeminiDpopRefresh.tla` NonceRetryAtMostOnce).
         if (attempt.nonce_retries >= max_nonce_retries) return .keep_and_fail;
         const nonce = nonEmpty(http.dpop_nonce) orelse return .keep_and_fail;
         return .{ .retry_with_nonce = .{ .dpop_nonce = nonce } };
@@ -124,7 +108,6 @@ fn onHttpResponse(attempt: Attempt, http: HttpResponse) Step {
         const server_time_s = http.date_header_s orelse return .keep_and_fail;
         return .{ .retry_with_clock = .{ .server_time_s = server_time_s } };
     }
-    // Clear the saved login only on explicit grant or client revocation (`tests/tla/gemini_auth/GeminiDpopRefresh.tla` ClearOnlyWithCause).
     if (std.mem.eql(u8, code, "invalid_grant") or std.mem.eql(u8, code, "unauthorized_client")) {
         return .clear_login;
     }

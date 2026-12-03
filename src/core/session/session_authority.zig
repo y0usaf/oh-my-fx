@@ -30,9 +30,6 @@ pub const AuthorityMarker = struct {
     }
 };
 
-/// Classifies a session as schema-v3 or legacy. A directory with no marker but
-/// a complete prepared schema-v3 manifest is a creation orphan and reported as
-/// `error.SessionNotFound` (it must not be read as legacy).
 pub fn classifyAuthority(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -43,9 +40,6 @@ pub fn classifyAuthority(
     return .schema_v3;
 }
 
-/// `classifyAuthority` that keeps the schema-v3 marker it read, so the caller
-/// need not read `authority.json` again; null for a legacy session. Caller
-/// owns the returned marker.
 pub fn loadClassifiedAuthorityMarker(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -108,9 +102,6 @@ fn isPreparedCreationOrphan(
     return true;
 }
 
-/// Reads and validates `authority.json` if present. Returns null when absent;
-/// `error.InvalidSessionFormat` on a malformed or wrong-schema marker. Caller
-/// owns the returned marker.
 pub fn loadAuthorityMarkerOptional(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -150,9 +141,6 @@ pub fn loadAuthorityMarkerOptional(
     };
 }
 
-/// Fails with `error.SessionAuthorityBoundaryUnavailable` if an in-flight
-/// `authority.pending.json` transition exists for this session (the "fence"),
-/// so read paths refuse a directory mid-migration.
 pub fn requireAuthorityFenceAbsent(
     _: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -163,8 +151,6 @@ pub fn requireAuthorityFenceAbsent(
     }
 }
 
-/// Reads and exact-parses `authority.pending.json` if present, returning null
-/// when absent. Caller owns the returned transition.
 pub fn exactJsonObject(
     value: std.json.Value,
     expected_keys: []const []const u8,
@@ -203,11 +189,6 @@ pub fn readOptionalSessionFile(
     };
 }
 
-/// Opens an in-session file with symlink/escape protections, rejecting
-/// non-regular or hard-linked targets as `error.SessionPathUnsafe` without
-/// waiting on a special file such as a FIFO. A read-only open accepts a file
-/// that atomic replacement unlinks after the open: the descriptor remains a
-/// safe, immutable snapshot. `name` is a single path component.
 pub fn openSessionFile(
     session_dir: *io_mod.VerifiedDir,
     name: []const u8,
@@ -235,7 +216,6 @@ test "session files open without waiting on a FIFO" {
     if (mkfifo(path, 0o600) != 0) return error.SkipZigTest;
     var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .follow_symlinks = false }) };
     defer dir.close();
-    // A blocking open of a FIFO waits for a writer that never comes.
     for ([_]session_log.OpenMode{ .read_only, .writable }) |mode| {
         try std.testing.expectError(error.SessionPathUnsafe, openSessionFile(&dir, "events.jsonl", mode));
     }
@@ -244,8 +224,6 @@ test "session files open without waiting on a FIFO" {
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
-/// Reports whether `name` exists directly under the session dir, mapping
-/// unsafe link/dir shapes to `error.SessionPathUnsafe`.
 pub fn entryExistsRelative(
     session_dir: *io_mod.VerifiedDir,
     name: []const u8,
@@ -260,9 +238,6 @@ pub fn entryExistsRelative(
     return true;
 }
 
-/// Returns the size of a session's event log, the input to the projection
-/// staleness check. Rejects non-regular or hard-linked files as
-/// `error.SessionPathUnsafe`; a missing log is `error.InvalidSessionFormat`.
 pub fn eventLogSize(
     session_dir: *io_mod.VerifiedDir,
     name: []const u8,
@@ -278,8 +253,6 @@ pub fn eventLogSize(
     return stat.size;
 }
 
-/// Parses the top-level `schema_version` from manifest/snapshot bytes.
-/// Any parse problem is `error.InvalidSessionFormat`.
 pub fn manifestSchemaVersion(alloc: Allocator, bytes: []const u8) !u64 {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{
         .parse_numbers = false,
@@ -311,7 +284,6 @@ pub fn jsonU64(object: std.json.ObjectMap, key: []const u8) error{InvalidSession
     };
 }
 
-/// Parses a 32-hex-char canonical identifier, rejecting non-canonical forms.
 pub fn parseIdentifier(raw: []const u8) error{InvalidSessionFormat}!session_event.Identifier {
     if (raw.len != 32) return error.InvalidSessionFormat;
     var result: session_event.Identifier = undefined;
@@ -321,7 +293,6 @@ pub fn parseIdentifier(raw: []const u8) error{InvalidSessionFormat}!session_even
     return result;
 }
 
-/// Reads exactly `size` bytes (+1 guard) of a legacy file into an owned slice.
 pub fn readExactLegacyFile(
     alloc: Allocator,
     file: *std.Io.File,

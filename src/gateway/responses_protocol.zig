@@ -48,8 +48,6 @@ pub const ReplayLimits = struct {
     provider_state_bytes: usize,
 };
 
-/// Verifies captured image files and releases replay/image scratch before returning.
-/// Scratch must be independent of the writer's request-body arena.
 pub fn writeInput(
     writer: *std.Io.Writer,
     scratch_alloc: std.mem.Allocator,
@@ -142,7 +140,6 @@ pub fn writeInput(
                     }
                 }
                 if (span_end) |end| {
-                    // Capture can end inside the separator before the next message.
                     const tail = content[end..];
                     if (tail.len > 2 or !std.mem.startsWith(u8, "\n\n", tail)) return error.InvalidProviderState;
                 } else if (content.len > 0) try write_assistant_text(writer, &first, content, legacy_phase);
@@ -628,8 +625,6 @@ fn writeComma(writer: *std.Io.Writer, first: *bool) !void {
     first.* = false;
 }
 
-/// Serializes the provider-neutral function tool selection into the Responses
-/// API shape. Provider-executed tools remain owned by their concrete provider.
 pub fn writeTools(
     writer: *std.Io.Writer,
     alloc: std.mem.Allocator,
@@ -701,9 +696,7 @@ pub const StreamCallbacks = struct {
 
 const ToolAccumulator = struct {
     output_index: i64,
-    /// The id the call keeps in fx (`tool_call_ids.ReplyIds`).
     id: []u8,
-    /// The `call_id` the server sent, which its later events must repeat.
     source_id: ?[]u8 = null,
     name: []u8,
     item_id: ?[]u8 = null,
@@ -806,7 +799,6 @@ const TextPart = struct {
     digest: TextDigest = .init(.{}),
     finalized: bool = false,
 
-    // Receipt is independent of capture: capped text cannot validate a final prefix.
     fn final_suffix(self: *const TextPart, text: []const u8) ![]const u8 {
         if (text.len < self.received_bytes or
             (self.finalized and text.len != self.received_bytes)) return error.ResponsesTextConflict;
@@ -873,13 +865,9 @@ pub const Reducer = struct {
     usage: types.Usage = .{},
     generation_id: ?[]u8 = null,
     response_model: ?[]u8 = null,
-    /// The model the request named, borrowed until deinit, which the reply's
-    /// model is compared with (`served_model.fromReply`). Empty when the
-    /// caller does not compare, so any model the reply names is kept.
     requested_model: []const u8 = "",
     provider_failure_detail: ?[]u8 = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
-    /// An error event or a failed response said why the request failed.
     failure_explained: bool = false,
     terminal_seen: bool = false,
     text_parts: std.AutoHashMapUnmanaged(TextKey, TextPart) = .empty,
@@ -889,7 +877,6 @@ pub const Reducer = struct {
     aggregate_bytes: usize = 0,
     call_ids: tool_call_ids.ReplyIds,
 
-    /// Borrows `conversation` until deinit.
     pub fn init(alloc: std.mem.Allocator, conversation: tool_call_ids.Conversation) !Reducer {
         return .{ .call_ids = try tool_call_ids.ReplyIds.init(alloc, conversation) };
     }
@@ -909,8 +896,6 @@ pub const Reducer = struct {
         self.* = undefined;
     }
 
-    /// Reduces one decoded SSE data payload. Returns true after a terminal
-    /// Responses event so the framing reader can stop without consuming more.
     pub fn applyJson(
         self: *Reducer,
         alloc: std.mem.Allocator,
@@ -930,13 +915,9 @@ pub const Reducer = struct {
                 limits.aggregate_bytes,
             );
         }
-        // fx serializes parts of an event, such as a reasoning item or a tool
-        // input, and std.json.Stringify aborts past 256 levels.
         if (json_depth.exceeds(json_text)) return error.InvalidEvent;
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // Valid JSON that fx refuses ends the turn. Text that is not JSON
-            // at all was damaged on the way, so the caller resends it.
             error.DuplicateField => return error.InvalidEvent,
             else => return error.MalformedEvent,
         };
@@ -958,7 +939,6 @@ pub const Reducer = struct {
                 } else null;
                 const name = stringField(item.object, "name") orelse return false;
                 if (findTool(self.tools.items, output_index) == null) {
-                    // An empty or oversized id is no id, and the call gets an fx id.
                     const source_id = if (call_id) |id| if (id.len == 0 or id.len > limits.tool_identity_bytes) null else id else null;
                     const id = try self.call_ids.assign(source_id);
                     try appendTool(alloc, &self.tools, output_index, source_id, id, name, limits);
@@ -1083,8 +1063,6 @@ pub const Reducer = struct {
                 response_value.object,
                 self.tools.items.len > 0,
             );
-            // An incomplete response with no known reason, or a cancelled
-            // one, failed without saying why, and fx resends it.
             if (self.finish_reason == .provider_error and !self.failure_explained) {
                 self.provider_failure_cause = .unexplained_error_finish;
             }
@@ -1193,7 +1171,6 @@ pub const Reducer = struct {
         return &self.message_items.items[low];
     }
 
-    /// The AI Gateway's SSE classifier differs on purpose: `client.zig` `ErrorEventClass`.
     fn accept_failure(self: *Reducer, alloc: std.mem.Allocator, fields: std.json.ObjectMap) !void {
         self.failure_explained = true;
         const code = stringField(fields, "code") orelse "provider_error";
@@ -1244,7 +1221,7 @@ pub const Reducer = struct {
             if (message.length == 0) message.offset = before;
             message.length += self.content.items.len - before;
             part.digest.update(suffix);
-            part.received_bytes += suffix.len; // Bounded by the aggregate total above.
+            part.received_bytes += suffix.len;
             self.text_bytes = total;
             self.last_text_key = update.key;
             if (boundary) callbacks.on_content(callbacks.context, "\n\n");
@@ -1317,10 +1294,6 @@ pub const Reducer = struct {
         }
     }
 
-    /// Gives a call that repeats a call from an earlier reply, the same id,
-    /// tool, and arguments, that id back (`tool_call_ids.ReplyIds.sameCallAgain`).
-    /// Returns the id fx gave it when it was added, which its live start
-    /// named, as its provisional id; the caller owns it.
     fn restore_sent_again(self: *Reducer, tool: *ToolAccumulator, arguments: []const u8) !?[]u8 {
         const source = tool.source_id orelse return null;
         if (std.mem.eql(u8, source, tool.id)) return null;
@@ -1433,7 +1406,6 @@ const ToolRecordTest = struct {
     const terminal = "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}";
 
     fn init(alloc: std.mem.Allocator) ToolRecordTest {
-        // A reply to no conversation takes no ids and allocates nothing.
         return .{ .alloc = alloc, .reducer = Reducer.init(alloc, .{}) catch unreachable };
     }
 
@@ -1757,7 +1729,6 @@ test "Responses message replay releases request scratch on allocation failure" {
     const Probe = struct {
         fn run(alloc: std.mem.Allocator) !void {
             const messages = [_]types.ChatMessage{.{ .role = .assistant, .content = "a\n\nb", .provider_replay = .{ .source = .{ .provider = .codex, .model = "fixture-model" }, .parts_json = "[{\"type\":\"message\",\"offset\":0,\"length\":1},{\"type\":\"message\",\"offset\":3,\"length\":1}]" } }};
-            // Output storage is separate from the scratch allocator under test.
             var wire: std.Io.Writer.Allocating = .init(std.testing.allocator);
             defer wire.deinit();
             try ImageInputTest.write(alloc, &wire.writer, &messages, null);
@@ -1942,8 +1913,6 @@ test "Responses terminal failures retain provider diagnostics as outcomes" {
 test "Responses events nested past the depth limit are invalid" {
     var stream = ToolRecordTest.init(std.testing.allocator);
     defer stream.deinit();
-    // fx serializes a whole completed reasoning item, so one field 300 levels
-    // deep aborted fx.
     const deep = text_utils.repeat("{\"a\":", 300) ++ "0" ++ text_utils.repeat("}", 300);
     try std.testing.expectError(error.InvalidEvent, stream.apply("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_deep\",\"summary\":[],\"encrypted_content\":\"opaque\",\"extra\":" ++ deep ++ "}}"));
 }
@@ -1972,7 +1941,6 @@ test "Responses incomplete and cancelled endings without a reason are unexplaine
         try std.testing.expectEqual(types.ProviderFinishReason.provider_error, completion.finish_reason.?);
         try std.testing.expectEqual(types.ProviderFailureCause.unexplained_error_finish, completion.provider_failure_cause.?);
     }
-    // A failed response explains itself, so it keeps its classified cause.
     var stream = ToolRecordTest.init(std.testing.allocator);
     defer stream.deinit();
     try stream.apply("{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"retry\"}}}");
@@ -2079,7 +2047,6 @@ const TextRecordTest = struct {
     limits: StreamLimits = ToolRecordTest.limits,
 
     fn init(alloc: std.mem.Allocator) TextRecordTest {
-        // A reply to no conversation takes no ids and allocates nothing.
         return .{ .alloc = alloc, .reducer = Reducer.init(alloc, .{}) catch unreachable };
     }
 

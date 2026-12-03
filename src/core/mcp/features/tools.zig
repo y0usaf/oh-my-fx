@@ -23,8 +23,6 @@ pub const Limits = struct {
     max_metadata_bytes: usize = 128 * 1024,
     max_content_items: usize = 256,
     max_content_field_bytes: usize = 1024 * 1024,
-    /// A text item, or a resource's text, may be as large as the whole
-    /// result: fx stores or cuts a big result itself.
     max_content_text_bytes: usize = @import("../../images/image_data.zig").max_result_frame_bytes,
     max_image_bytes: usize = @import("../../images/image_data.zig").max_encoded_image_bytes,
     max_schema_bytes: usize = 256 * 1024,
@@ -112,9 +110,6 @@ pub const CallOutcome = union(enum) {
     }
 };
 
-/// The deepest response `parseCallOutcome` parses. An error's `data` deeper than the server limit is still
-/// dropped, as the tests pin, so this is not that limit: it only stops a response nested past any real
-/// server's depth before the parse costs its memory.
 const max_call_outcome_parse_depth: usize = 4096;
 
 pub fn parseCallOutcome(
@@ -125,7 +120,6 @@ pub fn parseCallOutcome(
     max_result_bytes: usize,
     limits: Limits,
 ) Error!CallOutcome {
-    // The protocol once decided whether an input_required result was read; the engine reads every round now.
     _ = protocol;
     if (json_depth.exceedsDepth(response, max_call_outcome_parse_depth)) return error.InvalidEnvelope;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, response, .{
@@ -142,7 +136,7 @@ pub fn parseCallOutcome(
     }
     const result = parsed.value.object.get("result") orelse return error.InvalidCallResult;
     const is_error = try checkCallResult(alloc, result, limits);
-    _ = output_schema_json; // Tool semantics, including output assertions, belong to the server.
+    _ = output_schema_json;
     const serialization_limit = std.math.add(usize, max_result_bytes, 16 * 1024) catch
         return error.MetadataLimitExceeded;
     const result_json = try stringifyValueAlloc(alloc, result, serialization_limit);
@@ -152,8 +146,6 @@ pub fn parseCallOutcome(
     } };
 }
 
-/// Checks a call's `result` object at the wire boundary: its depth, its
-/// type, its content items, and its `isError` flag, which it returns.
 pub fn checkCallResult(alloc: Allocator, result: std.json.Value, limits: Limits) Error!bool {
     if (result != .object) return error.InvalidCallResult;
     try server_json_depth.require(result, .result);
@@ -176,10 +168,8 @@ pub fn checkCallResult(alloc: Allocator, result: std.json.Value, limits: Limits)
     return false;
 }
 
-/// Check the wire boundary only. The server owns its tool's semantic assertions.
 pub fn validateArguments(alloc: Allocator, arguments_json: []const u8, limits: Limits) Error!void {
     if (arguments_json.len > limits.max_argument_bytes) return error.InstanceLimitExceeded;
-    // A deep parse costs many times its bytes, and `checkValueBounds` refuses past 64 levels anyway.
     if (json_depth.exceedsDepth(arguments_json, server_json_depth.max_server_json_depth)) return error.InstanceLimitExceeded;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{ .parse_numbers = false }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -206,7 +196,6 @@ fn checkValueBounds(value: std.json.Value, depth: usize, remaining: *usize) erro
     }
 }
 
-/// The types an argument written as text can be sent as.
 const RepairType = enum { number, integer, boolean, array, object };
 
 const RepairedField = struct {
@@ -216,24 +205,9 @@ const RepairedField = struct {
 
 const RepairedArguments = struct {
     arguments_json: []const u8,
-    /// The top-level fields sent as their schema's type, in argument order.
     fields: []const RepairedField,
 };
 
-/// Some models write a number, boolean, array, or object argument as JSON
-/// text, such as `"40"` for a `number` field, and an MCP server or SDK host
-/// tool that checks types rejects the call. For each top-level argument whose property schema has a
-/// single `type` other than `string`, a string that is exactly a value of
-/// that type is sent as that value. A schema with such a `type` never accepts
-/// a string there, so no value the schema accepts changes. Every other value
-/// is left as the model wrote it, and numbers keep their text.
-///
-/// Null when nothing changes or either input isn't a JSON object, so the
-/// caller sends the model's own bytes. Otherwise the arguments to send and
-/// the fields that changed, allocated in `arena`.
-/// (`tests/e2e/mcp-stdio.test.ts` "typed MCP arguments the model wrote as
-/// text reach the server as their schema's types", and
-/// `sdk/tests/test-host-tools.mjs` for host tools)
 pub fn repairArgumentTypes(arena: Allocator, input_schema_json: []const u8, arguments_json: []const u8) Allocator.Error!?RepairedArguments {
     const limits: Limits = .{};
     if (arguments_json.len > limits.max_argument_bytes or input_schema_json.len > limits.max_schema_bytes) return null;
@@ -254,7 +228,6 @@ pub fn repairArgumentTypes(arena: Allocator, input_schema_json: []const u8, argu
         try fields.append(arena, .{ .name = entry.key_ptr.*, .json_type = json_type });
     }
     if (fields.items.len == 0) return null;
-    // The arguments sent stay within the bounds the model's had to meet.
     var remaining: usize = 4096;
     checkValueBounds(arguments, 0, &remaining) catch return null;
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -263,9 +236,6 @@ pub fn repairArgumentTypes(arena: Allocator, input_schema_json: []const u8, argu
     return .{ .arguments_json = out.written(), .fields = fields.items };
 }
 
-/// Parses JSON with every number kept as its text. Null for text that isn't
-/// JSON, and for text nested deeper than a server's JSON may be, whose parse
-/// would cost many times its bytes. No arguments that deep pass `checkValueBounds`.
 fn parseRepairInput(arena: Allocator, text: []const u8) Allocator.Error!?std.json.Value {
     if (json_depth.exceedsDepth(text, server_json_depth.max_server_json_depth)) return null;
     return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{
@@ -277,8 +247,6 @@ fn parseRepairInput(arena: Allocator, text: []const u8) Allocator.Error!?std.jso
     };
 }
 
-/// The property's one `type`, when it names a type other than `string`. A
-/// list of types, a missing `type`, and `string` or `null` give null.
 fn singleRepairType(property: std.json.Value) ?RepairType {
     if (property != .object) return null;
     const kind = property.object.get("type") orelse return null;
@@ -286,7 +254,6 @@ fn singleRepairType(property: std.json.Value) ?RepairType {
     return std.meta.stringToEnum(RepairType, kind.string);
 }
 
-/// `text` as a value of `json_type`, or null when it is not exactly one.
 fn decodeAs(arena: Allocator, text: []const u8, json_type: RepairType) Allocator.Error!?std.json.Value {
     switch (json_type) {
         .number, .integer => {
@@ -327,8 +294,6 @@ fn prepareSchema(schema: std.json.Value, object_root: bool) Error!void {
     try checkValueBounds(schema, 0, &remaining);
 }
 
-/// Parses one tool object from a `tools/list` result, with the same checks a
-/// listed page applies. The caller owns the tool.
 pub fn parseToolJson(alloc: Allocator, json: []const u8, limits: Limits) Error!Tool {
     if (json_depth.exceedsDepth(json, server_json_depth.max_server_json_depth)) {
         server_json_depth.traceRefused(.tool);
@@ -676,7 +641,6 @@ test "tool argument boundary leaves semantic validation to the server" {
     try std.testing.expectError(error.InstanceLimitExceeded, validateArguments(std.testing.allocator, "{}", .{ .max_argument_bytes = 1 }));
 }
 
-/// `{"a":` and `levels` nested arrays, closed when `closed`: arguments `levels + 1` deep.
 fn nestedArguments(alloc: Allocator, levels: usize, closed: bool) ![]u8 {
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(alloc);
@@ -692,7 +656,6 @@ fn nestedArguments(alloc: Allocator, levels: usize, closed: bool) ![]u8 {
 test "tool arguments validate as before up to a server's depth limit, and past it are too deep whether or not they parse" {
     const alloc = std.testing.allocator;
     for ([_]struct { usize, bool, ?Error }{
-        // The object is one level and `checkValueBounds` takes 64 more.
         .{ 64, true, null },
         .{ 65, true, error.InstanceLimitExceeded },
         .{ server_json_depth.max_server_json_depth - 1, true, error.InstanceLimitExceeded },
@@ -712,7 +675,6 @@ test "tool arguments validate as before up to a server's depth limit, and past i
 
 test "tool arguments nested past a server's depth limit cost their check less memory than their own bytes" {
     const alloc = std.testing.allocator;
-    // Within the 1 MiB the arguments may take; parsed, each level takes many times its two bytes.
     const arguments = try nestedArguments(alloc, 500_000, true);
     defer alloc.free(arguments);
     var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
@@ -783,7 +745,6 @@ test "tool call outcomes distinguish protocol and tool results, and refuse an in
     defer tool_failure.deinit(alloc);
     try std.testing.expect(tool_failure.complete.is_error);
 
-    // A round is read once, by the engine (`src/mcp/protocol/mrtr.zig`); this reader never takes one.
     try std.testing.expectError(error.UnsupportedResultType, parseCallOutcome(
         alloc,
         \\{"jsonrpc":"2.0","id":3,"result":{"resultType":"input_required","inputRequests":{"confirm":{"method":"elicitation/create","params":{"message":"Continue?","requestedSchema":{"type":"object","properties":{"confirmed":{"type":"boolean"}}}}}},"requestState":"opaque"}}
@@ -828,8 +789,6 @@ const repair_test_schema =
     \\"branches":{"anyOf":[{"type":"number"},{"type":"boolean"}]},"untyped":{},"nothing":{"type":"null"}}}
 ;
 
-/// Repairs `arguments` against `repair_test_schema` and compares the
-/// arguments sent with `expected`; null expects the model's own bytes.
 fn expectRepair(arguments: []const u8, expected: ?[]const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -846,7 +805,6 @@ fn expectRepair(arguments: []const u8, expected: ?[]const u8) !void {
     }
 }
 
-/// `{"<field>":"<text>"}`, with the text escaped as a JSON string.
 fn oneStringArgument(alloc: Allocator, field: []const u8, text: []const u8) ![]u8 {
     return alloc.print("{{\"{s}\":{f}}}", .{ field, std.json.fmt(text, .{}) });
 }
@@ -876,7 +834,6 @@ test "MCP argument repair sends text as the one non-string type its schema names
     try expectRepair("{\"limit\":\"4.5\",\"count\":\"4.0\"}", "{\"limit\":4.5,\"count\":4.0}");
     try expectRepair("{\"limit\":\"-0\",\"count\":\"1e3\"}", "{\"limit\":-0,\"count\":1e3}");
     try expectRepair("{\"verbose\":\"false\"}", "{\"verbose\":false}");
-    // A number keeps every digit the model wrote.
     try expectRepair(
         "{\"count\":\"123456789012345678901234567890\",\"limit\":\"1.000000000000000000001\"}",
         "{\"count\":123456789012345678901234567890,\"limit\":1.000000000000000000001}",
@@ -901,12 +858,9 @@ test "MCP argument repair keeps text that isn't exactly a value of the field's t
 }
 
 test "MCP argument repair keeps every string its schema could accept" {
-    // A string field, a type list, anyOf branches, no type, a null type, and
-    // a field the schema doesn't name.
     try expectRepair(
         \\{"text":"40","either":"40","nullable":"40","branches":"40","untyped":"true","nothing":"null","unknown":"40"}
     , null);
-    // Nested text stays as written, even where it holds a number.
     try expectRepair("{\"queries\":[\"40\",{\"count\":\"7\"}],\"filter\":{\"limit\":\"40\"}}", null);
     try expectRepair("{\"queries\":\"[\\\"40\\\"]\"}", "{\"queries\":[\"40\"]}");
 }
@@ -932,7 +886,6 @@ test "MCP argument repair keeps a decoded value past the argument bounds" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // 64 levels of arrays fit under the top-level object; 65 do not.
     for ([_]struct { usize, bool }{ .{ 64, true }, .{ 65, false } }) |case| {
         const depth, const fits = case;
         var text: std.ArrayList(u8) = .empty;
@@ -941,7 +894,6 @@ test "MCP argument repair keeps a decoded value past the argument bounds" {
         const repaired = try repairArgumentTypes(arena, repair_test_schema, try oneStringArgument(arena, "queries", text.items));
         try std.testing.expectEqual(fits, repaired != null);
     }
-    // 4096 values in all.
     for ([_]struct { usize, bool }{ .{ 4094, true }, .{ 4095, false } }) |case| {
         const items, const fits = case;
         var text: std.ArrayList(u8) = .empty;
@@ -969,7 +921,6 @@ test "MCP argument repair reads text as deep as a server may send, and no deeper
     }
 }
 
-/// The most bytes `repairArgumentTypes` holds at once for `arguments`, which it must send as the model wrote them.
 fn unrepairedPeakBytes(arguments: []const u8) !usize {
     var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
     var arena_state: std.heap.ArenaAllocator = .init(live.allocator());
@@ -982,7 +933,6 @@ test "MCP argument repair holds no more memory for text nested past a server's d
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Within the 1 MiB the arguments may take; parsed, each level takes many times its two bytes.
     const levels = 250_000;
     var deep: std.ArrayList(u8) = .empty;
     try deep.appendNTimes(arena, '[', levels);
@@ -1026,12 +976,9 @@ fn fuzzArgumentRepair(_: void, smith: *std.testing.Smith) !void {
     const arena = arena_state.allocator();
     var raw: [512]u8 = undefined;
     const text = raw[0..smith.slice(&raw)];
-    // The bytes as the arguments, and as a schema.
     try expectRepairLaws(arena, fuzz_repair_schema, text);
     try expectRepairLaws(arena, text, "{\"n\":\"40\",\"a\":\"[]\"}");
 
-    // Each field gets nothing, the bytes or a piece as a string, or a piece as
-    // JSON when it is JSON.
     var arguments: std.Io.Writer.Allocating = .init(arena);
     try arguments.writer.writeByte('{');
     var first = true;
@@ -1056,10 +1003,6 @@ fn jsonStringAlloc(arena: Allocator, text: []const u8) ![]u8 {
     return arena.print("{f}", .{std.json.fmt(text, .{})});
 }
 
-/// What holds for every repair: an object goes out with the same fields in
-/// the same order; only the fields it names change, each from text to a
-/// value of the one non-string type its schema names; the rest are as the
-/// model wrote them; and repairing the result changes nothing more.
 fn expectRepairLaws(arena: Allocator, schema_json: []const u8, arguments_json: []const u8) !void {
     const repaired = try repairArgumentTypes(arena, schema_json, arguments_json) orelse return;
     try std.testing.expect(repaired.fields.len > 0);
@@ -1112,9 +1055,6 @@ test "every saved input of the mcp_argument_repair fuzz target starts with the l
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_argument_repair);
 }
 
-// A server's JSON is written again by `std.json.Stringify`, which holds 256 levels in a safe build, so a
-// result or a listed tool nested past 128 levels is refused (`src/core/mcp/server_json_depth.zig`).
-
 const depth_testing = @import("../server_json_depth_testing.zig");
 
 fn expectResultRefused(response: []const u8) !void {
@@ -1160,7 +1100,6 @@ test "a result nested one level past the limit is refused whatever its site and 
 
 test "a result nested 300 levels deep is refused and does not abort" {
     const alloc = std.testing.allocator;
-    // 257 levels or more abort `std.json.Stringify` in a safe build, so without the check this test aborts there.
     for (result_sites) |site| for ([_]usize{ 257, 300, 2000 }) |depth| {
         const response = try depth_testing.response(alloc, site, depth, .objects);
         defer alloc.free(response);
@@ -1188,7 +1127,6 @@ test "a listed tool nested one level past the limit is refused whatever its site
 
 test "a listed tool nested 300 levels deep is refused and does not abort" {
     const alloc = std.testing.allocator;
-    // 257 levels or more abort `std.json.Stringify` in a safe build, so without the check this test aborts there.
     for (tool_sites) |site| for ([_]usize{ 258, 300, 2000 }) |depth| {
         const json = try depth_testing.tool(alloc, site, depth, .objects);
         defer alloc.free(json);
@@ -1273,7 +1211,6 @@ test "many results at the limit and 1 MiB wide, and many refused ones, in a row 
     const filler = try alloc.alloc(u8, 1024 * 1024);
     defer alloc.free(filler);
     @memset(filler, 'w');
-    // The wide part sits in the text, and the nesting is the structured content: the result is at the limit.
     const nested = try depth_testing.text(alloc, 127, .objects, true);
     defer alloc.free(nested);
     const wide = try alloc.print(
@@ -1284,7 +1221,6 @@ test "many results at the limit and 1 MiB wide, and many refused ones, in a row 
     const refused = try depth_testing.response(alloc, .structured, 2000, .objects);
     defer alloc.free(refused);
     for (0..60) |round| {
-        // Each call frees what it holds when it ends, accepted or refused (the testing allocator checks).
         var outcome = try parseCallOutcome(alloc, wide, .legacy, null, 4 * 1024 * 1024, .{});
         outcome.deinit(alloc);
         if (round % 2 == 0) try expectResultRefused(refused);
@@ -1302,8 +1238,6 @@ const DepthScript = struct {
     }
 };
 
-/// A fuzzed server JSON of a chosen site, shape and depth reaches its entry point. Whatever depth it has, the
-/// entry returns, never aborts, refuses it past 128 levels as nested too deep, and keeps it up to 128.
 fn fuzzJsonDepth(_: void, smith: *std.testing.Smith) !void {
     var buffer: [8]u8 = undefined;
     const len = smith.slice(&buffer);
@@ -1370,7 +1304,6 @@ test "an error's data nested past the limit is left out and the error is kept, w
 
 test "an error's data nested 300 levels deep is left out and does not abort" {
     const alloc = std.testing.allocator;
-    // 257 levels or more abort `std.json.Stringify` in a safe build, so without the check this test aborts there.
     for ([_]usize{ 2000, 300, 257 }) |depth| {
         const response = try depth_testing.errorResponse(alloc, depth, .objects);
         defer alloc.free(response);
@@ -1398,7 +1331,6 @@ test "a refused result, tool and error data each leave one trace line with the c
     const alloc = std.testing.allocator;
     var capture = try depth_testing.TraceCapture.start(alloc);
     defer capture.stop();
-    // Server text in the places a careless line could copy it from.
     const marker = "SERVER_TEXT_MARKER";
     const nested = try depth_testing.text(alloc, 200, .objects, true);
     defer alloc.free(nested);
@@ -1450,7 +1382,6 @@ test "a response at the call parse cap is parsed with its deep data dropped, and
     const alloc = std.testing.allocator;
     const head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"bad\",\"data\":";
     const tail = "}}";
-    // The response object and its error object add two levels to the data's own depth.
     for ([_]struct { data_levels: usize, refused: bool }{
         .{ .data_levels = max_call_outcome_parse_depth - 2, .refused = false },
         .{ .data_levels = max_call_outcome_parse_depth - 1, .refused = true },

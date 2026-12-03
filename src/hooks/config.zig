@@ -1,24 +1,16 @@
-//! Reads one hook file into owned hooks and diagnostics. A bad entry is
-//! skipped with a diagnostic, and the rest of the file still loads.
-
 const std = @import("std");
 const event = @import("event.zig");
 const answer = @import("answer.zig");
 const match = @import("match.zig");
 const limits = @import("limits.zig");
 
-/// Where a hook comes from. Later layers run after earlier ones.
 pub const Layer = enum { profile, workspace, project, claude_user, claude_project };
 
-/// How fx starts a hook process.
 pub const Command = union(enum) {
-    /// Runs through `/bin/sh -c`.
     shell: []u8,
-    /// Runs without a shell; the first item is the program.
     argv: [][]u8,
 };
 
-/// One hook from a file. Owns its memory.
 pub const Hook = struct {
     id: []u8,
     event: event.EventName,
@@ -28,20 +20,15 @@ pub const Hook = struct {
     timeout_ms: u32,
     on_failure: answer.OnFailure,
     layer: Layer,
-    /// SHA-256 of what the hook does; fx stores trust by this hash.
     hash: [std.crypto.hash.sha2.Sha256.digest_length]u8,
-    /// Where the hook is in its file, such as "hooks.PreToolUse[0].hooks[1]".
     where: []u8,
 };
 
-/// One problem fx found in a file. Owns its memory.
 const Diagnostic = struct { where: []u8, message: []u8 };
 
-/// Everything fx read from one file. Owns its memory; free it with deinit.
 pub const File = struct {
     hooks: []Hook = &.{},
     diagnostics: []Diagnostic = &.{},
-    /// The profile file asked fx to read hooks from Claude Code settings files.
     claude_settings: bool = false,
 
     pub fn deinit(self: *File, alloc: std.mem.Allocator) void {
@@ -58,14 +45,10 @@ pub const File = struct {
 
 pub const ParseOptions = struct {
     layer: Layer,
-    /// For the profile file: also read `workspaces["<workspace_root>"].hooks`.
     workspace_root: ?[]const u8 = null,
-    /// Report keys fx does not know. Off for Claude Code settings files, which hold other settings.
     report_unknown_keys: bool = true,
 };
 
-/// Parses `bytes`. The caller owns the result. Only running out of memory is an error;
-/// every problem in the file becomes a diagnostic.
 pub fn parse(alloc: std.mem.Allocator, bytes: []const u8, options: ParseOptions) std.mem.Allocator.Error!File {
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -84,10 +67,8 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8, options: ParseOptions)
     return builder.finish();
 }
 
-/// How many bytes of a hook's hash its default id uses. Each byte takes two hex digits.
 const default_id_hash_bytes = 6;
 
-/// The default id of a hook: the first `default_id_hash_bytes` bytes of its hash, in lowercase hex.
 fn defaultId(hash: [std.crypto.hash.sha2.Sha256.digest_length]u8) [default_id_hash_bytes * 2]u8 {
     const digits = "0123456789abcdef";
     var id: [default_id_hash_bytes * 2]u8 = undefined;
@@ -98,12 +79,10 @@ fn defaultId(hash: [std.crypto.hash.sha2.Sha256.digest_length]u8) [default_id_ha
     return id;
 }
 
-/// Whether the hook has no id of its own: its id is the default one its hash makes.
 pub fn hasDefaultId(hook: *const Hook) bool {
     return std.mem.eql(u8, hook.id, &defaultId(hook.hash));
 }
 
-/// Frees the memory of one hook.
 fn freeHook(alloc: std.mem.Allocator, hook: *Hook) void {
     alloc.free(hook.id);
     alloc.free(hook.matcher_text);
@@ -122,7 +101,6 @@ fn freeCommand(alloc: std.mem.Allocator, command: Command) void {
     }
 }
 
-/// A file holding one diagnostic. On error nothing is left allocated.
 fn singleDiagnostic(alloc: std.mem.Allocator, where: []const u8, message: []const u8) std.mem.Allocator.Error!File {
     const owned_where = try alloc.dupe(u8, where);
     errdefer alloc.free(owned_where);
@@ -133,18 +111,15 @@ fn singleDiagnostic(alloc: std.mem.Allocator, where: []const u8, message: []cons
     return .{ .diagnostics = diagnostics };
 }
 
-/// Keys of a handler that fx ignores without a diagnostic.
 const ignored_handler_keys = [_][]const u8{
     "asyncRewake", "statusMessage", "shell",  "if",              "once",   "allowedEnvVars", "headers",
     "url",         "model",         "prompt", "continueOnBlock", "server", "tool",           "input",
 };
 
-/// Keys of a handler that fx reads.
 const read_handler_keys = [_][]const u8{
     "type", "command", "args", "timeout", "on_failure", "onFailure", "async", "id",
 };
 
-/// The keys a hook group may hold besides its `hooks` list.
 fn isKnownGroupKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "matcher") or std.mem.eql(u8, key, "hooks");
 }
@@ -170,15 +145,12 @@ fn validId(id: []const u8) bool {
     return true;
 }
 
-/// Collects hooks and diagnostics while the file is read, and owns them until finish.
 const Builder = struct {
     alloc: std.mem.Allocator,
     options: ParseOptions,
     hooks: std.ArrayList(Hook) = .empty,
     diagnostics: std.ArrayList(Diagnostic) = .empty,
-    /// Whether the cap diagnostic was already added.
     capped: bool = false,
-    /// Whether the profile file asked for Claude Code settings files.
     claude_settings: bool = false,
 
     fn deinit(self: *Builder) void {
@@ -221,7 +193,6 @@ const Builder = struct {
         try self.reportOwned(where, message);
     }
 
-    /// Reports each key that `isKnown` does not accept, when the file asks for unknown keys to be reported.
     noinline fn reportUnknownKeys(
         self: *Builder,
         where: []const u8,
@@ -383,7 +354,6 @@ const Builder = struct {
         }
     }
 
-    /// Compiles a matcher, or reports why it cannot be compiled. The caller owns a success.
     fn compileMatcher(self: *Builder, where: []const u8, matcher_text: []const u8) std.mem.Allocator.Error!?match.Matcher {
         if (match.compile(self.alloc, matcher_text)) |compiled| {
             return compiled;
@@ -638,7 +608,6 @@ const Builder = struct {
         command = null;
     }
 
-    /// Copies a list of non-empty strings, or returns null when the list is not that.
     fn stringList(self: *Builder, items: []const std.json.Value) std.mem.Allocator.Error!?[][]u8 {
         if (items.len == 0) return null;
         for (items) |item| {
@@ -665,12 +634,8 @@ const Builder = struct {
     }
 };
 
-/// The hash of what a hook does, without its id and layer.
-/// Milliseconds in a second. A hook file gives its timeout in seconds, and the engine counts in
-/// milliseconds. (The name `std.time.ms_per_s` is not used here: the hooks engine may not name std.time.)
 const ms_per_second = 1000;
 
-/// The most decimal digits a u32 can take: 4294967295 has ten.
 const max_u32_digits = 10;
 
 fn hashOf(

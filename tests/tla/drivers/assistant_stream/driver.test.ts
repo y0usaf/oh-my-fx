@@ -1,12 +1,3 @@
-// Runs the built fx along the token sequences of tests/tla/assistant_stream/
-// StreamTail.tla. Each sequence is one `fx ask` reply on a terminal, streamed one
-// token per piece through a held fake gateway. After every piece and after the
-// end, the screen is read back as cells and checked against the model.
-//
-//   FX_TLA_ASSISTANT_STREAM_VARIANT   design_a (default) or current
-//   FX_TLA_ASSISTANT_STREAM_ALL=1     every sequence up to 4 tokens, not the cover
-//   FX_TLA_ASSISTANT_STREAM_SEQUENCES "w nl w|o c", a list of sequences to run instead
-//   FX_WORKTREE, FX_BIN, FX_TLA_OUT   see ../lib/context.ts
 import { beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -28,7 +19,6 @@ import {
 import { PANE_HEIGHT, calibrate, streamReply } from "./run";
 import { observedScreen, type Calibration, type ObsScreen } from "./screen";
 
-// Sources of the model (WellFormed), counted with the model's own rule.
 const SOURCES_UP_TO_4 = 160;
 const SOURCES_UP_TO_5 = 579;
 const WINDOWS_UP_TO_5 = 77;
@@ -94,8 +84,6 @@ describe("checker", () => {
   const seq: Sequence = ["w", "o", "w"];
   const word = (n: number, kind: "plain" | "bold") => ({ k: kind, n, text: `w${n}` });
   const screen = (rows: ObsScreen["rows"]): ObsScreen => ({ rows, history: 0 });
-  // The open line's last word waits for the next piece, and "**w3" waits for its
-  // closer, so w3 shows only at the end, and there as text after a mark.
   const clean: ObsScreen[] = [
     screen([]),
     screen([{ cells: [word(1, "plain")], text: "w1" }]),

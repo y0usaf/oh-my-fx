@@ -1,43 +1,14 @@
-//! The OS error codes behind `error.Unexpected` on the network, for `/trace`.
-//!
-//! Zig 0.17's `std.Io.Threaded` reports a socket or resolver errno that it
-//! has no name for as `error.Unexpected`, and in release builds it does the
-//! same for an errno it treats as a bug, such as `EINVAL` from `recvmsg`. The
-//! errno is lost there, so a model request that fails this way says only
-//! "Unexpected". These calls run inside std, so no call site in fx can read
-//! the errno, and `wrap` checks them in the `std.Io` vtable instead: each
-//! network read, write, receive, send, and DNS lookup that std runs without
-//! a timeout. When one returns `error.Unexpected`, it notes the errno that
-//! the call left in libc's `errno` on the same thread, or no errno for a
-//! lookup. A call with a timeout goes through std's batch path, which `wrap`
-//! does not see; fx makes none. fx's own connect in `net_connect.zig` notes
-//! its errno here itself.
-//!
-//! No open upstream issue asks std to keep this errno. The GitHub issue
-//! "Preserve platform error codes" (https://github.com/ziglang/zig/issues/2389)
-//! was closed in 2020, and Codeberg has no open issue for it.
-//!
-//! The newest `capacity` notes are kept, process-wide and lock-protected.
-//! `diagnostics.resetSession` clears them. Imports only the standard library.
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Every fx build links libc, whose `errno` holds the code after the call.
-/// Elsewhere, such as the wasm builds, nothing is noted, and the functions
-/// below compile to nothing.
 pub const supported = builtin.link_libc and switch (builtin.target.os.tag) {
     .macos, .linux => true,
     else => false,
 };
 
-/// Notes kept, newest last.
 pub const capacity = 16;
 
-/// The call that returned `error.Unexpected`.
 pub const Call = enum {
-    /// A DNS lookup, noted without an errno. getaddrinfo reports its own
-    /// codes and sets errno for only some of them, so the errno left after
-    /// a lookup can be older than the lookup.
     lookup,
     connect,
     read,
@@ -47,20 +18,14 @@ pub const Call = enum {
 };
 
 pub const Note = struct {
-    /// Wall-clock time of the failure, in milliseconds since the epoch.
     at_ms: i64 = 0,
     call: Call = .read,
-    /// The errno, or 0 when the call left none.
     errno: u16 = 0,
 
-    /// The errno's name without its `E`, such as `INVAL`, or null when it
-    /// is 0 or has no name on this OS.
     pub fn errnoName(self: Note) ?[]const u8 {
         if (comptime !supported) return null;
         if (self.errno == 0) return null;
         const err = std.enums.fromInt(std.posix.E, self.errno) orelse return null;
-        // Linux's `E` is non-exhaustive, so `@tagName` would panic on a
-        // code it has no name for.
         return std.enums.tagName(std.posix.E, err);
     }
 };
@@ -69,10 +34,8 @@ var mutex: std.Io.Mutex = .init;
 var notes: [capacity]Note = @splat(.{});
 var head: usize = 0;
 var stored: usize = 0;
-/// Notes this session, including those no longer kept.
 var total: u64 = 0;
 
-/// Keeps a note of `call` failing with `errno`.
 pub fn note(io: std.Io, call: Call, errno: u16) void {
     if (comptime !supported) return;
     const now = std.Io.Timestamp.now(io, .real);
@@ -89,7 +52,6 @@ pub fn note(io: std.Io, call: Call, errno: u16) void {
     total +|= 1;
 }
 
-/// Copies the newest kept notes into `out`, oldest first.
 pub fn snapshot(io: std.Io, out: []Note) usize {
     if (comptime !supported) return 0;
     mutex.lockUncancelable(io);
@@ -99,7 +61,6 @@ pub fn snapshot(io: std.Io, out: []Note) usize {
     return n;
 }
 
-/// Notes this session, including those no longer kept.
 pub fn count(io: std.Io) u64 {
     if (comptime !supported) return 0;
     mutex.lockUncancelable(io);
@@ -116,22 +77,14 @@ pub fn reset(io: std.Io) void {
     total = 0;
 }
 
-/// libc's `errno` on this thread right after std returned `error.Unexpected`,
-/// or 0 when it is not known. With `std.options.unexpected_error_tracing`, as
-/// in Debug builds, std first prints the code and a stack trace, which can
-/// change `errno`, so this is 0 there.
 pub fn errnoAfterUnexpected() u16 {
     if (comptime !supported or std.options.unexpected_error_tracing) return 0;
     return std.math.cast(u16, std.c._errno().*) orelse 0;
 }
 
-// Installed before threads start, like `net_connect.wrap`.
 var wrapped_vtable: std.Io.VTable = undefined;
 var wrapped_inner: ?*const std.Io.VTable = null;
 
-/// `inner` with its `operate` and `netLookup` checked for `error.Unexpected`.
-/// The vtable is process storage, so every call must pass the same `inner`
-/// vtable.
 pub fn wrap(inner: std.Io) std.Io {
     if (comptime !supported) return inner;
     if (wrapped_inner) |vtable| {
@@ -148,7 +101,6 @@ pub fn wrap(inner: std.Io) std.Io {
 fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
     const inner = wrapped_inner.?;
     const result = try inner.operate(userdata, operation);
-    // Read before anything else can set errno again.
     if (unexpectedCall(result)) |call| note(.{ .userdata = userdata, .vtable = inner }, call, errnoAfterUnexpected());
     return result;
 }
@@ -166,7 +118,6 @@ fn netLookup(
     };
 }
 
-/// The network call whose result is `error.Unexpected`, or null.
 fn unexpectedCall(result: std.Io.Operation.Result) ?Call {
     return switch (result) {
         .net_read => |r| if (r) |_| null else |err| if (err == error.Unexpected) .read else null,

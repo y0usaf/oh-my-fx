@@ -35,7 +35,6 @@ import {
 
 const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
-// How the compact view names that tool: its server, then what the tool does.
 const TOOL_ROW = "Fixture to echo";
 
 let cleanupRoot: string | null = null;
@@ -167,13 +166,8 @@ function toolResultText(
   return output.value;
 }
 
-/** The most a tool result gives the model when the workspace sets no `max_tool_result_bytes`. */
 const DEFAULT_RESULT_CAP_BYTES = 64 * 1024;
 
-/**
- * What the model gets for an MCP result over the cap (`src/core/mcp/tool_result.zig`
- * `serialize_capped`): the longest start of the result's text that fits, then the cut marker.
- */
 function cutModelEnvelope(text: string, originalBytes: number): string {
   const marker = `\n... [mcp tool result truncated for fixture/${TOOL_NAME}: original ${originalBytes} bytes; cap is ${DEFAULT_RESULT_CAP_BYTES} bytes]\n`;
   const envelope = (keptBytes: number) =>
@@ -210,8 +204,6 @@ function preserveHttpFailure(
 function assertModernWire(
   activeFixture: ReturnType<typeof startModernMcpHttpFixture>,
 ) {
-  // The listen for list changes is its own request, so it may land before
-  // or after tools/list.
   const methods = activeFixture.requests.map((entry) => entry.message.method);
   expect(methods.filter((method) => method !== "subscriptions/listen")).toEqual([
     "server/discover",
@@ -378,9 +370,6 @@ describe("modern MCP Streamable HTTP", () => {
       },
     );
 
-    // A 400 with a body that isn't JSON-RPC means a 2025 server (VER-04), so
-    // fx tries initialize; that fails too, and the server is left unusable.
-    // With no WWW-Authenticate challenge there is no sign-in to offer.
     expect(result.code).toBe(1);
     expect(result.stdout).toContain("status     retrying");
     expect(result.stdout).toContain("error      it refused or never answered fx's initialize request");
@@ -402,7 +391,6 @@ describe("modern MCP Streamable HTTP", () => {
     const port = (listener.address() as AddressInfo).port;
     const url = `https://127.0.0.1:${port}/mcp`;
     const root = createRoot("bad-ssl-cert-file", { url });
-    // `fx mcp show` waits out the startup time of a server that is retrying.
     writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({
       mcp: { fixture: { type: "http", url, startup_timeout_ms: 1_000 } },
     }));
@@ -444,9 +432,7 @@ describe("modern MCP Streamable HTTP", () => {
     expect(added.code).toBe(0);
     expect(added.stdout).toBe("Added fixture to ~/.fx/mcp.json.\n");
     const methods = (from: number) => fixture!.requests.slice(from).map((entry) => entry.message.method).filter((method) => method !== "subscriptions/listen");
-    // add connects once to see whether the server needs a login; this one doesn't.
     expect(methods(0)).toEqual(["server/discover", "tools/list"]);
-    // --no-login adds without contacting the server.
     const atAdd = fixture.requests.length;
     const quiet = await runFx(
       ["mcp", "add", "--no-login", "quiet", fixture.url],
@@ -511,8 +497,6 @@ describe("modern MCP Streamable HTTP", () => {
         `Fixed-length ${responseType} complete.`,
       );
       expect(contentLengthFixture.failure).toBeUndefined();
-      // The connection stays open, so each answer ends at its Content-Length;
-      // the listen gets the -32601 of a server without subscriptions.
       expect(
         contentLengthFixture.requests.map((entry) => entry.message.method)
           .filter((method) => method !== "subscriptions/listen"),
@@ -520,16 +504,11 @@ describe("modern MCP Streamable HTTP", () => {
     }, 30_000);
   }
 
-  // A load balancer drops a keep-alive connection once it sits idle, by
-  // resetting it or by closing it. fx keeps connections for the next request,
-  // so each later call must find its connection gone and go out on a new one,
-  // once, instead of failing until fx restarts.
   for (const drop of ["reset", "close"] as const satisfies readonly IdleDrop[]) {
     test(`tool calls after the server ${drop === "reset" ? "reset" : "closed"} an idle connection go through, each once`, async () => {
       contentLengthFixture = await startContentLengthMcpHttpFixture("json");
       proxy = await startIdleDropProxy(contentLengthFixture.url, drop);
       const root = createRoot(`idle-${drop}`, proxy);
-      // Each call comes after the proxy dropped every connection fx kept.
       const later = (id: string, text: string) => async () => {
         await Bun.sleep(600);
         return fakeGatewayToolCall(id, "toolbox", { run: TOOL_NAME, arguments: { text } });
@@ -554,7 +533,6 @@ describe("modern MCP Streamable HTTP", () => {
       for (const [id, text] of [["call_one", "one"], ["call_two", "two"], ["call_three", "three"]]) {
         expect(toolResultText(last, id)).toContain(`${MODERN_HTTP_TOOL_RESULT}:${text}`);
       }
-      // None was sent twice.
       expect(
         contentLengthFixture.requests
           .filter((entry) => entry.message.method === "tools/call")
@@ -645,13 +623,10 @@ describe("modern MCP Streamable HTTP", () => {
     const toolsListRequests = fixture.requests.filter((entry) =>
       entry.message.method === "tools/list"
     );
-    // A stale list is listed again on each next need (CAT-05), never more:
-    // two searches, the select and the call are four needs.
     expect(toolsListRequests.length).toBeGreaterThanOrEqual(2);
     expect(toolsListRequests.length).toBeLessThanOrEqual(4);
     expect(new Set(toolsListRequests.map((entry) => entry.message.id)).size)
       .toBe(toolsListRequests.length);
-    // The failed refreshes leave the last good list in use.
     expect(toolResultText(gateway.requests[4]!.body, "call_stale")).toContain(
       `${MODERN_HTTP_TOOL_RESULT}:stale`,
     );
@@ -790,12 +765,8 @@ describe("modern MCP Streamable HTTP", () => {
     const calls = fixture.requests.filter((entry) =>
       entry.message.method === "tools/call"
     );
-    // After list_changed the old tool is gone: fx re-fetches before the
-    // call and refuses it unsent (CAT-05). Waits for N31.
     expect(calls.map((entry) => entry.message.params?.name)).toEqual(["fresh"]);
     expect(fixture.toolsListCalls).toBe(2);
-    // The run's result says the tool is gone in toolbox's words, not the
-    // generic unsupported-tool text a direct call of it gets.
     expect(toolResultText(gateway.requests[2]!.body, "call_old", "error-text")).toBe(
       `${TOOL_NAME} is no longer available. Use toolbox search to find current tools.`,
     );
@@ -816,8 +787,6 @@ describe("modern MCP Streamable HTTP", () => {
       const root = createRoot(cacheCase.mode, fixture);
       gateway = startFakeGateway([
         fakeGatewayToolCall("activate_cache", "toolbox", { search: "echo" }),
-        // Servers start when first needed, so the first search loads the
-        // list; the second shows whether it was kept.
         async () => {
           await Bun.sleep(cacheCase.delayMs);
           return fakeGatewayToolCall("search_cache", "toolbox", { search: "echo" });
@@ -854,8 +823,6 @@ describe("modern MCP Streamable HTTP", () => {
     const root = createRoot("cache-delayed-pagination", fixture);
     gateway = startFakeGateway([
       fakeGatewayToolCall("search_delayed_catalog", "toolbox", { search: "second" }),
-      // Right after the first list: fresh only if its expiry ran from the
-      // last page, not the first (D42).
       fakeGatewayToolCall("search_again", "toolbox", { search: "second" }),
       fakeGatewayFinalText("Delayed pagination expiry observed."),
     ], {
@@ -970,8 +937,6 @@ describe("modern MCP Streamable HTTP", () => {
     expect(gateway.requests[2]?.body).toContain(
       `${MODERN_HTTP_TOOL_RESULT}:hello`,
     );
-    // The server's schema reaches the model as it wrote it, in toolbox's
-    // open result, where its quotes arrive escaped.
     expect(gateway.requests.some((request) =>
       request.body.includes("^(?!blocked$).+$")
     )).toBe(true);
@@ -1027,7 +992,6 @@ describe("modern MCP Streamable HTTP", () => {
     preserveHttpFailure("structured-duplicate-annotated", root, result, fixture, gateway);
     expect(JSON.parse(result.stdout).output).toContain("Structured annotated complete.");
     const sent = structuredDuplicateResult("structured_duplicate_annotated", `${MODERN_HTTP_TOOL_RESULT}:hello`)!;
-    // `structuredContent` holds none of an item's `annotations` or `_meta`, so neither item is a copy.
     expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toBe(
       JSON.stringify({ server: "fixture", tool: TOOL_NAME, result: { ...sent, isError: false } }),
     );
@@ -1051,7 +1015,6 @@ describe("modern MCP Streamable HTTP", () => {
     preserveHttpFailure("structured-duplicate-error", root, result, fixture, gateway);
     expect(JSON.parse(result.stdout).output).toContain("Structured error complete.");
     const sent = structuredDuplicateResult("structured_duplicate_error", `${MODERN_HTTP_TOOL_RESULT}:hello`)!;
-    // Nothing is dropped from an error result: the model gets its content as the server sent it.
     expect(toolResultText(gateway.requests[2]!.body, "call_mcp", "error-text")).toBe(
       JSON.stringify({ server: "fixture", tool: TOOL_NAME, result: sent }),
     );
@@ -1076,8 +1039,6 @@ describe("modern MCP Streamable HTTP", () => {
     expect(JSON.parse(result.stdout).output).toContain("Structured large complete.");
     const sent = structuredDuplicateResult("structured_duplicate_large", `${MODERN_HTTP_TOOL_RESULT}:hello`)!;
     const whole = JSON.stringify({ server: "fixture", tool: TOOL_NAME, result: { ...sent, isError: false } });
-    // A result over the cap keeps only the start of its text, and its structuredContent goes, so the
-    // text copy stays: the model gets the first part of the data, not just the cut marker.
     expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toBe(
       cutModelEnvelope(sent.content[0]!.text, Buffer.byteLength(whole)),
     );
@@ -1223,7 +1184,6 @@ describe("modern MCP Streamable HTTP", () => {
     );
 
     expect(result.code).toBe(0);
-    // Every request carries the headers, the listen for list changes too.
     expect(fixture.requests.map((entry) => entry.message.method).filter((method) => method !== "subscriptions/listen")).toEqual([
       "server/discover",
       "tools/list",
@@ -1284,7 +1244,6 @@ describe("modern MCP Streamable HTTP", () => {
     );
 
     expect(result.code).toBe(0);
-    // Every request carries the headers, the listen for list changes too.
     expect(fixture.requests.map((entry) => entry.message.method).filter((method) => method !== "subscriptions/listen")).toEqual([
       "server/discover",
       "tools/list",
@@ -1367,7 +1326,6 @@ describe("modern MCP Streamable HTTP", () => {
     expect(toolResultText(gateway.requests[2]!.body, "lost_call_1", "error-text")).toContain("the server went away");
     expect(toolResultText(gateway.requests[3]!.body, "lost_call_2", "error-text")).toContain("the server went away");
     expect(toolResultText(gateway.requests[4]!.body, "lost_call_3")).toContain(MODERN_HTTP_TOOL_RESULT);
-    // The second detection comes after the second broken call, and call 3 goes out after it.
     expect(
       fixture.requests
         .map((entry) => entry.message.method)
@@ -1429,8 +1387,6 @@ describe("modern MCP Streamable HTTP", () => {
     const heldOpen = startModernMcpHttpFixture("held_open_final");
     fixture = heldOpen;
     const root = createRoot("held-open-final-v2", heldOpen, 1_000);
-    // While the model answers, fx still runs and holds the tool's result: the
-    // stream the server never ended must be closed by then, not at exit.
     let closedWhileRunning = -1;
     gateway = startFakeGateway([
       fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),

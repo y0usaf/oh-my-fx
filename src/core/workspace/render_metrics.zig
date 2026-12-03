@@ -1,5 +1,3 @@
-//! Bounded, always-on renderer breadcrumbs for the user-initiated /trace report.
-//! Callers supply internal state and counters, never transcript or input payloads.
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 
@@ -54,7 +52,6 @@ const Ring = struct {
 };
 
 var mutex: std.Io.Mutex = .init;
-// Zero-initialized storage stays in .bss; unused slots are never read.
 var ring: Ring = std.mem.zeroes(Ring);
 
 pub fn record(kind: Kind, comptime fmt: []const u8, args: anytype) void {

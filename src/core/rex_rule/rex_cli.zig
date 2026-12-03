@@ -1,7 +1,3 @@
-//! The real Rex for the resume rule: runs the `rex` command. Every call has a
-//! deadline and a cancel flag. Each child leads its own process group, and every
-//! exit path kills that group and reaps the child before the call returns.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -63,8 +59,6 @@ pub const Cli = struct {
             if (self.cancel.load(.acquire)) return false;
             if (remaining == 0) return true;
             const step: u64 = @min(remaining, poll_step_ms);
-            // Rex reads fx's report on its own schedule and sends no event, so fx waits
-            // between asks, in short steps so a cancel at exit stops it at once.
             io_mod.sleep(step * std.time.ns_per_ms);
             remaining -= step;
         }
@@ -75,10 +69,6 @@ pub const Cli = struct {
         return self.capture(argv, &buf) != null;
     }
 
-    /// Runs `argv` with stdout piped, and returns stdout when the exit code is 0
-    /// and stdout fits in `out`. Otherwise returns null. The watcher runs until
-    /// the child has exited, so a rex that closes stdout and then hangs is still
-    /// stopped. Every path kills the child's process group and reaps the child.
     fn capture(self: *Cli, argv: []const []const u8, out: []u8) ?[]const u8 {
         const io = io_mod.getIo();
         var child = std.process.spawn(io, .{
@@ -124,10 +114,6 @@ pub const Cli = struct {
     }
 };
 
-/// Kills the child's process group when the deadline passes or the cancel flag
-/// turns true. It runs as its own task until the caller sets `done`, so it also
-/// stops a child that closed stdout and then hangs. The caller awaits it before
-/// the group is killed again, so no pid is signalled after it was reaped.
 const Watch = struct {
     pid: std.process.Child.Id,
     deadline_at_ms: i64,
@@ -140,16 +126,11 @@ const Watch = struct {
                 killGroup(self.pid);
                 return;
             }
-            // A blocked read has no deadline of its own, so this watcher checks the clock and
-            // the cancel flag every step, like the DeadlineWatch in app_agent_runtime.zig.
             io_mod.sleep(poll_step_ms * std.time.ns_per_ms);
         }
     }
 };
 
-/// Waits until the child has exited, without collecting it, so its pid and its
-/// process group id stay reserved until `capture` reaps it. When the wait fails,
-/// the group is killed instead, so the child cannot outlive the call.
 fn waitForLeader(pid: std.process.Child.Id) void {
     if (process_tree.waitUntilExitedUncollected(pid)) |_| {} else |err| {
         traceFailure("wait for the leader", err);
@@ -157,24 +138,18 @@ fn waitForLeader(pid: std.process.Child.Id) void {
     }
 }
 
-/// Kills every process in the group that the child leads. The child was spawned
-/// with `pgid = 0`, so the group id is the child's pid. ESRCH means the group is gone.
 fn killGroup(pid: std.process.Child.Id) void {
     std.posix.kill(-pid, std.posix.SIG.KILL) catch |err| switch (err) {
-        // macOS returns EPERM for a group whose only member has exited but is not reaped yet.
         error.ProcessNotFound, error.PermissionDenied => {},
         else => traceFailure("kill group", err),
     };
 }
 
-/// Ends the call's process group, then reaps the child. A child that was already
-/// waited for has no id, so the group is not signalled after its pid is free.
 fn reap(io: std.Io, child: *std.process.Child) void {
     if (child.id) |pid| killGroup(pid);
     child.kill(io);
 }
 
-/// Reads at most `out.len` bytes. Null when the answer is longer, or on a read error.
 fn readBounded(io: std.Io, file: std.Io.File, out: []u8) ?[]const u8 {
     var read_buf: [read_buf_bytes]u8 = undefined;
     var reader = file.readerStreaming(io, &read_buf);
@@ -202,7 +177,6 @@ const testing = std.testing;
 const block_answer = "{\"records\":[{\"owner\":{\"pid\":7}}]}";
 const gone_deadline_ms: i64 = 1000;
 
-/// A fake `rex` script in its own tmp folder, with its absolute paths.
 const Fake = struct {
     tmp: testing.TmpDir,
     arena: std.heap.ArenaAllocator,
@@ -238,21 +212,17 @@ const Fake = struct {
         return .{ .rex_path = try self.join("rex"), .block = "fx.block", .cancel = cancel };
     }
 
-    /// Reads a pid that the fake script wrote into `name`.
     fn readPid(self: *Fake, name: []const u8) !std.posix.pid_t {
         const text = try self.tmp.dir.readFileAlloc(io_mod.getIo(), name, self.arena.allocator(), .limited(64));
         return testing_pid.parse(text);
     }
 };
 
-/// A killed process can stay a zombie until its parent reaps it, so poll for
-/// ESRCH up to a deadline.
 fn expectGone(pid: std.posix.pid_t) !void {
     const started = io_mod.awakeMilliTimestamp();
     while (true) {
         if (std.c.errno(std.c.kill(pid, @fromBackingInt(@intCast(0)))) == .SRCH) return;
         if (io_mod.awakeMilliTimestamp() - started > gone_deadline_ms) return error.ProcessStillRunning;
-        // The process is not fx's child, so no wait call reports its exit; the test polls kill(pid, 0).
         io_mod.sleep(poll_step_ms * std.time.ns_per_ms);
     }
 }
@@ -364,7 +334,6 @@ const CancelLater = struct {
     cancel: *std.atomic.Value(bool),
 
     fn run(self: *CancelLater) void {
-        // Paces the cancel so it lands while the call waits; the test asserts the return time, not this delay.
         io_mod.sleep(100 * std.time.ns_per_ms);
         self.cancel.store(true, .release);
     }

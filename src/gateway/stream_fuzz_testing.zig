@@ -1,26 +1,14 @@
-//! Generated provider streams for the stream fuzz tests: text the provider
-//! cuts into events at generated points, written as SSE events, and read back
-//! through a buffer of generated size.
 const std = @import("std");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
 const Allocator = std.mem.Allocator;
 
-/// Whole characters of generated text: JSON escapes and UTF-8 of every
-/// length. Providers cut text only between characters, since each event is
-/// its own JSON document.
 const characters = [_][]const u8{ "a", "Z", "0", " ", "\n", "\t", "\"", "\\", "/", "{", "\u{e9}", "\u{4e2d}", "\u{1f600}" };
 
-/// Text made of generated characters, and the offsets where the provider
-/// starts a new event.
 pub const Text = struct {
     text: std.ArrayList(u8) = .empty,
     cuts: std.ArrayList(usize) = .empty,
 
-    /// Appends `prefix`, generated characters, and `suffix`. With
-    /// `json_escaped`, the characters are written as the inside of a JSON
-    /// string, and cuts may fall inside an escape sequence, as they can in
-    /// streamed tool arguments.
     pub fn generate(self: *Text, alloc: Allocator, smith: *std.testing.Smith, prefix: []const u8, suffix: []const u8, json_escaped: bool) !void {
         try self.text.appendSlice(alloc, prefix);
         for (0..smith.valueRangeAtMost(u8, 0, 24)) |_| {
@@ -51,7 +39,6 @@ pub const Text = struct {
         if (smith.boolWeighted(1, 2)) try self.cuts.append(alloc, len);
     }
 
-    /// The text between consecutive cuts. Never empty unless the text is.
     pub fn pieces(self: Text, alloc: Allocator) ![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         var start: usize = 0;
@@ -64,9 +51,6 @@ pub const Text = struct {
     }
 };
 
-/// Writes one SSE event whose data is `fmt` with `piece` as its only
-/// argument, written as a JSON string. Sometimes writes a heartbeat comment
-/// first, as providers do.
 pub fn appendEvent(wire: *std.Io.Writer, smith: *std.testing.Smith, comptime fmt: []const u8, piece: []const u8) !void {
     if (smith.boolWeighted(1, 7)) try wire.writeAll(": ping\n\n");
     try wire.writeAll("data: ");
@@ -74,19 +58,14 @@ pub fn appendEvent(wire: *std.Io.Writer, smith: *std.testing.Smith, comptime fmt
     try wire.writeAll("\n\n");
 }
 
-/// A read buffer of generated size, so the network delivers the stream in
-/// pieces of any size.
 pub fn readBuffer(alloc: Allocator, smith: *std.testing.Smith) ![]u8 {
     return alloc.alloc(u8, smith.valueRangeAtMost(u8, 1, 64));
 }
 
-/// Collects the content and reasoning a provider streams, through either its
-/// callbacks or an event sink.
 pub const Deltas = struct {
     alloc: Allocator,
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
-    /// Set when a delta could not be kept, which fails the test.
     failed: bool = false,
 
     pub fn onContent(context: *anyopaque, chunk: []const u8) void {
@@ -117,7 +96,6 @@ pub const Deltas = struct {
         };
     }
 
-    /// Checks that the streamed deltas rejoin into exactly the generated text.
     pub fn expectEqual(self: Deltas, content: []const u8, reasoning: []const u8) !void {
         try std.testing.expect(!self.failed);
         try std.testing.expectEqualStrings(content, self.content.items);
@@ -125,8 +103,6 @@ pub const Deltas = struct {
     }
 };
 
-/// Checks that the completion holds exactly the generated `read_file` call,
-/// or no call when none was streamed.
 pub fn expectToolCall(calls: []const types.ToolCall, streamed: bool, id: []const u8, arguments: []const u8) !void {
     if (!streamed) return std.testing.expectEqual(@as(usize, 0), calls.len);
     try std.testing.expectEqual(@as(usize, 1), calls.len);

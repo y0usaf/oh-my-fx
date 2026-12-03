@@ -1,16 +1,12 @@
-//! A fake host transport for tests of the host-backed providers: it serves
-//! canned responses in order and records each request.
 const std = @import("std");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const host_stream = @import("host_stream_provider.zig");
 
-/// Serves canned responses in order and records each request.
 pub const FakeTransport = struct {
     pub const Response = struct { status: u16, body: []const u8, retry_after: i32 = -1 };
     pub const max_calls = 4;
 
     responses: []const Response,
-    /// The model and prepared body of `request()`.
     model: []const u8 = "test-model",
     prepared_body: []const u8 = "{\"model\":\"test-model\"}",
     calls: usize = 0,

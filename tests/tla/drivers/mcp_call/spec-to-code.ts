@@ -1,23 +1,3 @@
-// Spec to code: replays every transition of McpCall's TLC state graph
-// against the real core through the harness, and after every step checks that
-// what the core shows (abstract(state) and the step's effects) equals the
-// model's state.
-//
-// A graph state is the core's variables plus `out` and `act`, the effects and
-// event of the step that reached it. No action reads `out` or `act`, so a
-// state's successors depend only on its core variables, and two graph edges
-// with the same source core and the same event are the same transition. The
-// sweep checks that claim on the graph (every such pair must lead to one
-// target) and then takes each distinct transition once: complete coverage of
-// the model's transition relation, in far fewer steps than its raw edges.
-//
-// The walk starts a fresh harness, takes an untaken transition from where it
-// stands when there is one, and otherwise takes the cheapest route to the
-// nearest core state with an untaken transition. A Crash transition kills the
-// harness process and starts a new one, which costs about as much as 200
-// steps, so routes avoid Crash unless it saves more, and each core state
-// takes its own Crash last. Every transition is
-// taken, so coverage is complete or the run fails.
 import { createReadStream, existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { parseValue } from "../graph.mjs";
@@ -32,9 +12,6 @@ type Plan = {
   transitions: Transition[];
   outgoing: Map<string, Transition[]>;
   conflict: null | { act: Act; first: string; second: string };
-  /// Core states by number, and for each pair the distance and the first
-  /// transition of a shortest path that takes no Crash, from one BFS per
-  /// core state.
   cores: string[];
   coreIndex: Map<string, number>;
   distance: Int32Array;
@@ -59,8 +36,6 @@ function label(act: Act): string {
 
 const plans = new Map<string, Promise<Plan>>();
 
-/// The distinct transitions of the graph at `graphPath`, built once per graph
-/// and shared by every sweep, including the planted-bug ones.
 function planFor(graphPath: string): Promise<Plan> {
   let plan = plans.get(graphPath);
   if (!plan) {
@@ -74,7 +49,6 @@ function planFor(graphPath: string): Promise<Plan> {
       let init: string | null = null;
       let states = 0;
 
-      // Pass 1: read node records without retaining the full edge set in memory.
       for await (const line of createInterface({ input: createReadStream(graphPath, { encoding: "utf8" }), crlfDelay: Infinity })) {
         const node = /^(-?\d+) \[label="((?:[^"\\]|\\.)*)"/.exec(line);
         if (!node) continue;
@@ -94,7 +68,6 @@ function planFor(graphPath: string): Promise<Plan> {
       }
       if (!init) throw new Error("the graph has an initial state");
 
-      // Pass 2: stream edges and deduplicate directly by (fromCore, act).
       const byKey = new Map<string, Transition>();
       const outgoing = new Map<string, Transition[]>();
       let edges = 0;
@@ -120,8 +93,6 @@ function planFor(graphPath: string): Promise<Plan> {
       }
       const zero = coreKey.get(init)!;
       const initShown = shownKey.get(init)!;
-      // A fixed order, with each core state's Crash last, so the harness
-      // restarts once per core state.
       for (const list of outgoing.values()) {
         list.sort((a, b) => Number(a.act.name === "Crash") - Number(b.act.name === "Crash") || (a.key < b.key ? -1 : 1));
       }
@@ -131,8 +102,6 @@ function planFor(graphPath: string): Promise<Plan> {
       const n = cores.length;
       const distance = new Int32Array(n * n).fill(-1);
       const firstHop = new Int32Array(n * n).fill(-1);
-      // Paths that never restart the harness: Crash transitions are left out
-      // here, and a route takes one only through `crashFrom` below.
       for (let source = 0; source < n; source += 1) {
         const row = source * n;
         distance[row + source] = 0;
@@ -168,8 +137,6 @@ function planFor(graphPath: string): Promise<Plan> {
   return plan;
 }
 
-/// Replays the graph at `graphPath` against the core in `bin`, run with the
-/// limits of the config that wrote the graph.
 export async function specToCode(bin: string, graphPath: string, limits: Limits): Promise<SpecToCodeResult> {
   const plan = await planFor(graphPath);
   const taken = new Uint8Array(plan.transitions.length);
@@ -183,12 +150,6 @@ export async function specToCode(bin: string, graphPath: string, limits: Limits)
     return result(0, { path: [`model: ${label(plan.conflict.act)} from one core state reaches two states`], expected: plan.conflict.first, shown: plan.conflict.second });
   }
 
-  // The cheapest route from `from` to the nearest core state with an untaken
-  // transition, or null when every transition is taken. A route either
-  // avoids crashes or starts with one and continues from the zero state; a
-  // harness restart costs about as much as 200 steps. A graph whose config
-  // leaves Crash out (MCQueue.cfg) has no Crash to take, so its route starts
-  // with a plain restart of the harness, which must show the zero state.
   type Route = { restart: boolean; steps: Transition[] };
   const n = plan.cores.length;
   const crashCost = 200;

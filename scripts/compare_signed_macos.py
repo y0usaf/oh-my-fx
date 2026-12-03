@@ -1,4 +1,3 @@
-"""Measure two notarized copies of one macOS arm64 payload."""
 
 from __future__ import annotations
 

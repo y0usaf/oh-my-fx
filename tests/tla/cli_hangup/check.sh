@@ -1,7 +1,4 @@
 #!/bin/sh
-# Model-check CliHangup: CLI read/write hang-up classification vs open-terminal
-# and file errors (`src/core/cli/`, `src/core/auth/`, `src/ui/ask_presentation.zig`,
-# `src/core/app/app_entry_runtime.zig`).
 set -eu
 
 cd "$(dirname "$0")"

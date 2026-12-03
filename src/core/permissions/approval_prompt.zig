@@ -51,8 +51,6 @@ pub const ApprovalPrompt = struct {
     request: ?permission_request.OwnedPermissionRequest = null,
     decision: approval_decision.State = .{},
     review: ?diff_mod.OwnedReview = null,
-    /// The review the owned copy was taken from, only to tell one review from
-    /// another without copying it again on every pass.
     review_source: ?*const diff_mod.FileReview = null,
     review_request_id: u64 = 0,
     rule_management: ?session_permission_state.OwnedConfirmedRuleEvent = null,
@@ -65,8 +63,6 @@ pub const ApprovalPrompt = struct {
         return self.request != null;
     }
 
-    /// Returns a borrowed immutable view of the active prompt. Every slice in
-    /// the projection remains valid only until the next prompt mutation.
     pub fn projection(self: *const ApprovalPrompt) ?Projection {
         const request = self.request orelse return null;
         return .{
@@ -148,8 +144,6 @@ pub const ApprovalPrompt = struct {
         self.decision.setConfirmationOnly(true);
     }
 
-    /// Whether the prompt already holds a copy of `source` as the review for
-    /// `request_id`, so the caller needs no new copy for it.
     pub fn reviewCopyMatches(
         self: *const ApprovalPrompt,
         request_id: u64,
@@ -158,16 +152,6 @@ pub const ApprovalPrompt = struct {
         return self.review_request_id == request_id and self.review_source == source;
     }
 
-    /// Takes `review` as the prompt's own copy of the file review for
-    /// `request_id`, which it frees when it clears; `source` only tells one
-    /// review from another. The caller hands the copy over even when the
-    /// prompt cannot keep it, which happens once the request is gone or names
-    /// no file. Pass no request id and no review to clear what it holds.
-    /// Returns whether the prompt's review changed. The copy comes from the
-    /// worker, made under its lock (`WorkerRuntime.copyPendingReview`),
-    /// because the tool call that built the review frees it as soon as its
-    /// request is answered (`tests/tla/subagent/TuiParentApproval.tla`
-    /// NoStalePrompt).
     pub fn adoptReview(
         self: *ApprovalPrompt,
         alloc: Allocator,
@@ -334,8 +318,6 @@ test "approval prompt keeps full review request-bound" {
     };
     try std.testing.expect(try prompt.syncRequest(alloc, request_a));
     try std.testing.expect(prompt.adoptReview(alloc, request_a.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
-    // The prompt keeps its own copy, so the review can go with the tool call
-    // that built it and the prompt still reads the same rows.
     try std.testing.expect(prompt.currentReview() != &review);
     const kept = prompt.currentReview().?;
     const rows = kept.rowCount();
@@ -370,8 +352,6 @@ test "approval projection borrows immutable active state" {
     }));
     try std.testing.expect(prompt.adoptReview(alloc, 41, &review, try diff_mod.OwnedReview.init(alloc, &review)));
     const kept_rows = prompt.currentReview().?.rowCount();
-    // The projection reads the prompt's own copy, so it outlives the review the
-    // tool call built.
     review.deinit(alloc);
     _ = try prompt.decision.apply(alloc, .tab, true, null);
     _ = try prompt.decision.apply(alloc, .{ .insert_ascii = 'y' }, true, null);

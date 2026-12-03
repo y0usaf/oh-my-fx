@@ -1,13 +1,3 @@
-//! Background workspace file index for the @-mention picker.
-//!
-//! Each generation owns immutable parallel buffers. The loader publishes complete
-//! prefixes with release stores; readers acquire `ready_count` before scanning.
-//! Replacement generations remain private until the main thread adopts them.
-//! Search uses pre-lowercased paths and a per-path ASCII bitmap to reject
-//! impossible subsequence matches before scoring. Each remaining path is
-//! ranked by its best query placement (`alignBest`), and highlights show that
-//! same placement.
-
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
@@ -100,7 +90,6 @@ const LoaderOutcome = union(enum) {
     }
 };
 
-/// Value-only identity of one readable prefix; it grants no borrowed lifetime.
 pub const ReadableRevision = struct {
     scope_epoch: u64 = 0,
     generation: usize = 0,
@@ -111,26 +100,14 @@ pub const ReadableRevision = struct {
 const Generation = struct {
     id: usize,
     scope_epoch: u64 = 0,
-    /// Cache-sourced generations publish fast from the persisted index and
-    /// always trigger one real scan behind them.
     from_cache: bool = false,
     paths_buf: []u8 = &.{},
     lower_buf: []u8 = &.{},
     offsets: []u32 = &.{},
     basename_starts: []u32 = &.{},
     kinds: []CandidateKind = &.{},
-    /// One `u32` per path; bit `n` is set iff the lower-cased path contains
-    /// the letter `'a' + n`. Used as an O(1) reject: a query mask can only
-    /// match if `(path_mask & query_mask) == query_mask`, since every letter
-    /// in the query must appear somewhere in the path for a subsequence match.
     char_masks: []u32 = &.{},
-    /// The loader publishes an immutable prefix with release stores after
-    /// every parallel-buffer entry is complete. Search pairs this with an
-    /// acquire load before reading that prefix.
     ready_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    /// A release store publishes the terminal outcome after all generation
-    /// writes. The main thread performs an acquire load before deciding
-    /// whether joining and adoption are permitted.
     state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(GenerationState.loading)),
 
     fn create(alloc: Allocator, id: usize) !*Generation {
@@ -172,9 +149,6 @@ const Generation = struct {
         return self.lower_buf[start..end];
     }
 
-    /// Allocates this generation's complete storage before publishing any
-    /// entry. Cancellation retains the published prefix until the main thread
-    /// discards the generation after its loader reaches a terminal state.
     fn fillProgressive(
         self: *Generation,
         alloc: Allocator,
@@ -232,9 +206,6 @@ const Generation = struct {
         if (isStopRequested(stop_requested)) return error.Canceled;
     }
 
-    /// Transfers complete parallel-buffer ownership only after every
-    /// allocation succeeds. Later population failure leaves cleanup with the
-    /// generation rather than the allocation errdefers in this scope.
     fn allocateBuffers(self: *Generation, alloc: Allocator, totals: RawTotals) !void {
         const paths_buf = try alloc.alloc(u8, totals.bytes);
         errdefer alloc.free(paths_buf);
@@ -277,23 +248,16 @@ const Generation = struct {
 pub const FileIndex = struct {
     const PendingScope = struct { roots: [][]u8, epoch: u64 };
 
-    /// The main thread is the sole owner allowed to replace or reclaim these
-    /// generation pointers. The loader writes only `loading_generation`.
     active_generation: ?*Generation = null,
     loading_generation: ?*Generation = null,
-    /// Owned roots for the current generation. The primary root is first;
-    /// active additional roots follow in configured order.
     roots: [][]u8 = &.{},
     scope_epoch: u64 = 0,
-    /// Roots and their installed-scope identity transfer together.
     pending_scope: ?PendingScope = null,
 
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     thread: ?std.Thread = null,
     generation: usize = 0,
     initial_failed: bool = false,
-    /// Digest of the roots whose persisted cache this process already consumed.
-    /// A scope switch to different roots may load its own cache.
     cache_attempted_digest: ?[sha256_digest_len]u8 = null,
 
     pub fn requestStop(self: *FileIndex) void {
@@ -341,15 +305,11 @@ pub const FileIndex = struct {
         };
     }
 
-    /// Number of path entries currently searchable. During load this grows
-    /// as the loader thread publishes more entries; once the build finishes
-    /// it holds steady at the final count.
     pub fn count(self: *const FileIndex) usize {
         const generation = self.searchableGeneration() orelse return 0;
         return generation.count();
     }
 
-    /// Kick off one background generation from an immutable access scope.
     pub fn ensureScope(self: *FileIndex, alloc: Allocator, scope: workspace_access.AccessScope) void {
         self.ensureScopeEpoch(alloc, scope, 0);
     }
@@ -369,8 +329,6 @@ pub const FileIndex = struct {
             self.loading_generation != null or
             self.stop_requested.load(.seq_cst)) return false;
 
-        // The persisted cache is consumed at most once per scope: the first
-        // generation paints from disk, then a real scan replaces it.
         const roots_digest = rootsDigest(self.roots);
         const allow_cache = if (self.cache_attempted_digest) |attempted|
             !std.mem.eql(u8, &attempted, &roots_digest)
@@ -405,8 +363,6 @@ pub const FileIndex = struct {
         return true;
     }
 
-    /// Reaps one terminal loader without waiting for incomplete work. Returns
-    /// whether candidate or initial-status facts changed and need rendering.
     pub fn joinThreadIfDone(self: *FileIndex, alloc: Allocator) bool {
         const handle = self.thread orelse return false;
         const loading = self.loading_generation orelse return false;
@@ -450,8 +406,6 @@ pub const FileIndex = struct {
                 _ = self.startLoad(alloc);
             }
         }
-        // A cache-painted generation is a preview only: one real scan follows
-        // it and replaces it, unless a pending scope already started that load.
         if (adopted_from_cache and
             !self.stop_requested.load(.seq_cst) and
             self.thread == null)
@@ -461,8 +415,6 @@ pub const FileIndex = struct {
         return visible_changed;
     }
 
-    /// Requests one replacement generation. A current loader retains its
-    /// immutable scope and coalesces only the latest owned replacement scope.
     pub fn refresh(self: *FileIndex, alloc: Allocator) void {
         const epoch = if (self.pending_scope) |pending| pending.epoch else self.scope_epoch;
         const roots = cloneRoots(alloc, if (self.pending_scope) |pending| pending.roots else self.roots) catch |err| {
@@ -472,8 +424,6 @@ pub const FileIndex = struct {
         self.refreshOwnedRoots(alloc, roots, epoch);
     }
 
-    /// Refreshes from the latest active scope. A loading generation keeps its
-    /// immutable roots and receives one owned, coalesced replacement snapshot.
     pub fn refreshScope(self: *FileIndex, alloc: Allocator, scope: workspace_access.AccessScope) void {
         self.refreshScopeEpoch(alloc, scope, 0);
     }
@@ -541,14 +491,10 @@ pub const FileIndex = struct {
         return candidateKindMatchesStat(expected_kind, stat.kind);
     }
 
-    /// Builds a ready index synchronously from NUL- or newline-delimited paths.
     pub fn buildFromRaw(self: *FileIndex, alloc: Allocator, raw_list: []const u8) !void {
         try self.buildFromSource(alloc, .{ .file_raw = raw_list });
     }
 
-    /// Build synchronously from typed candidates. Candidate paths are
-    /// borrowed for this call and copied into the index. Repeated path-kind
-    /// identities are retained once in their first input position.
     pub fn buildFromCandidates(self: *FileIndex, alloc: Allocator, candidates: []const Candidate) !void {
         const indices = try candidateIndicesAlloc(alloc, candidates);
         defer if (indices.len > 0) alloc.free(indices);
@@ -558,9 +504,6 @@ pub const FileIndex = struct {
         } });
     }
 
-    /// Writes typed, ranked results into caller-owned output. Path bytes
-    /// borrow this index generation; result records and `matched_spans` borrow
-    /// the caller's buffers. Callers must disregard output after an error.
     pub fn searchTyped(
         self: *const FileIndex,
         query: []const u8,
@@ -583,8 +526,6 @@ pub const FileIndex = struct {
         };
     }
 
-    /// Main-thread-only search of the captured prefix. Results retain the same
-    /// borrowing contract as searchTyped; this revision is not a generation lease.
     pub fn searchAtRevision(
         self: *const FileIndex,
         revision: ReadableRevision,
@@ -838,9 +779,6 @@ fn loadGeneration(
     };
     defer refreshed.deinit(alloc);
 
-    // Persist before the fill so even a canceled publish leaves a warm
-    // snapshot. A scope with an unavailable root is not saved, so its next
-    // load scans again.
     if (snapshot_path) |path| {
         if (refreshed.scans.len > 0 and refreshed.trees.len == roots.len) {
             indexer.saveSnapshot(arena, path, refreshed.trees) catch |err| {
@@ -864,10 +802,6 @@ fn loadGeneration(
     return .ready;
 }
 
-/// `<fx folder>/file-index/<sha256>.idx`, where the fx folder is `$FX_HOME`
-/// when set and `<home>/.fx` otherwise, or null without an absolute home
-/// directory. The digest covers the roots and every variable that locates git
-/// config, so a listing built under one config is never reused under another.
 pub fn snapshotPath(alloc: Allocator, roots: []const []const u8) Allocator.Error!?[]const u8 {
     const home = io_mod.homeDir() orelse return null;
     var config_environment: [indexer.config_environment_names.len]?[]const u8 = undefined;
@@ -898,8 +832,6 @@ fn snapshotPathIn(
     return alloc.print("{s}/{s}.idx", .{ dir, &hex });
 }
 
-/// The trees for the available roots of a scope, in root order. Trees reused
-/// from a snapshot borrow its memory; `scans` owns the rest.
 const RefreshedTrees = struct {
     trees: []indexer.Tree,
     scans: []indexer.ScanResult,
@@ -912,9 +844,6 @@ const RefreshedTrees = struct {
     }
 };
 
-/// Reuses each saved tree that is still current and scans every other root.
-/// `previous` is empty or holds one tree per root in order. An unavailable
-/// root is left out; a scope with no available root fails.
 fn refreshTrees(
     alloc: Allocator,
     roots: []const []const u8,
@@ -957,9 +886,6 @@ fn refreshTrees(
     return .{ .trees = owned_trees, .scans = try scans.toOwnedSlice(alloc) };
 }
 
-/// Converts trees into candidates in root order: primary-root paths stay
-/// relative, added-root paths become absolute, overlapping roots appear once,
-/// and at most `max_indexed_files` are kept. Paths may borrow tree memory.
 fn candidatesFromTrees(
     arena: Allocator,
     roots: []const []const u8,
@@ -991,9 +917,6 @@ fn candidatesFromTrees(
     return candidates.toOwnedSlice(arena);
 }
 
-/// The primary root alone: its entries are unique and already relative, so
-/// each one is checked once and kept as is, with no absolute path or
-/// overlap check per entry. This runs on every `@` paint.
 fn primaryTreeCandidates(
     arena: Allocator,
     tree: *const indexer.Tree,
@@ -1019,8 +942,6 @@ fn primaryTreeCandidates(
     return candidates.toOwnedSlice(arena);
 }
 
-/// A relative `/`-separated path that stays inside its root and avoids
-/// `.git`: no empty, `.`, `..` or `.git` component.
 fn isPlainRelativePath(path: []const u8) bool {
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
@@ -1029,9 +950,6 @@ fn isPlainRelativePath(path: []const u8) bool {
     return true;
 }
 
-/// Publishes the loader's terminal outcome only after its caller has released
-/// every worker-owned temporary. The release store is deliberately the final
-/// action so an acquire observer may join without waiting for worker cleanup.
 fn publishLoaderOutcomeAfterCleanup(generation: *Generation, outcome: LoaderOutcome) void {
     switch (outcome) {
         .ready => debug_trace.logf("core", "file index generation ready generation={d} count={d} worker_cleanup=complete", .{ generation.id, generation.count() }),
@@ -1112,11 +1030,7 @@ fn isStopRequested(stop_requested: ?*std.atomic.Value(bool)) bool {
 }
 
 const RawTotals = struct {
-    /// Number of entries in `raw_list` that pass the filters and fit under
-    /// `max_indexed_files`.
     n: u32,
-    /// Sum of byte lengths of every kept path. The loader pre-allocates
-    /// `paths_buf` and `lower_buf` to exactly this size.
     bytes: u32,
 };
 
@@ -1137,7 +1051,6 @@ fn acceptedCandidate(candidate: Candidate) ?Candidate {
     return acceptedSafeCandidate(candidate);
 }
 
-/// `acceptedCandidate` for a path already known to be terminal-safe.
 fn acceptedSafeCandidate(candidate: Candidate) ?Candidate {
     if (candidate.path.len == 0) return null;
     if (candidate.path.len > max_path_len) return null;
@@ -1146,7 +1059,6 @@ fn acceptedSafeCandidate(candidate: Candidate) ?Candidate {
     return candidate;
 }
 
-/// Applies fill-pass filters to size generation buffers before publication.
 fn countAndSize(source: CandidateSource) RawTotals {
     var n: u32 = 0;
     var bytes: u32 = 0;
@@ -1163,7 +1075,6 @@ fn countAndSize(source: CandidateSource) RawTotals {
     return .{ .n = n, .bytes = bytes };
 }
 
-/// Returns an a-z presence bitmap. Non-ASCII input cannot cause false rejection.
 fn alphaMask(bytes: []const u8) u32 {
     var m: u32 = 0;
     for (bytes) |b| {
@@ -1256,18 +1167,11 @@ fn decodeFoldedPath(
 
 const MatchScore = struct {
     exact_fit: bool,
-    /// The scored placement ends in the file or folder name rather than in a
-    /// parent folder.
     name_fit: bool,
-    /// Additive score of the chosen placement, including `name_bonus` when it
-    /// lies inside the name.
     quality: i32,
-    /// Scalar index of the first matched character, relative to the scored range.
     first_position: u32,
 };
 
-/// Owns its prepared query without interior pointers. Names are borrowed only
-/// during each call; scoring and highlighting share the indexed-search rules.
 pub const NameQuery = struct {
     scratch: QueryScratch,
     len: usize,
@@ -1311,7 +1215,6 @@ pub const NameQuery = struct {
         return std.mem.order(u8, left_path, right_path) == .lt;
     }
 
-    /// Writes name-relative byte spans into caller-owned storage.
     pub fn match_spans(self: *const NameQuery, name: []const u8, out: []MatchSpan) SearchError!usize {
         if (self.len == 0) return 0;
         var scratch: FoldedPathScratch = undefined;
@@ -1348,10 +1251,6 @@ fn rankTopN(generation: *const Generation, total: usize, query: PreparedQuery, o
     while (candidate_index < total) : (candidate_index += 1) {
         const path_mask = generation.char_masks[candidate_index];
         const base_start = generation.basename_starts[candidate_index] - generation.offsets[candidate_index];
-        // Once the worst kept result has the best score a non-exact match can
-        // reach, only an exact match or a shorter path can still enter, so
-        // longer paths are not scored. Once every kept result is exact, only
-        // exact matches can enter.
         const length_limit: ?usize = if (filled < top_cap) null else limit: {
             const worst = ranked[worst_slot];
             if (worst.score.exact_fit) break :limit 0;
@@ -1360,14 +1259,10 @@ fn rankTopN(generation: *const Generation, total: usize, query: PreparedQuery, o
             }
             break :limit null;
         };
-        // Skip the placements that can no longer enter the kept results; the
-        // results stay those of scoring every path.
         const needed: Needed = if (filled < top_cap) .{} else needed: {
             const worst = ranked[worst_slot].score;
             break :needed .{
-                // A placement ending in a folder ranks below every name match.
                 .folder = !(worst.exact_fit or worst.name_fit),
-                // A placement starting in a folder scores at most `max_crossing`.
                 .crossing = !(worst.exact_fit or (worst.name_fit and worst.quality > max_crossing)),
             };
         };
@@ -1405,11 +1300,6 @@ fn rankTopN(generation: *const Generation, total: usize, query: PreparedQuery, o
     return filled;
 }
 
-// Best-alignment scoring with fzf's v2 path-scheme score. A placement's score
-// is defined by `scoreAlignment`; `alignBest` returns the placement with the
-// highest score and, among those, the earliest first position. The dynamic
-// program is exact because its state carries the run bonus that fzf's
-// consecutive rule depends on, normalized to one of four values.
 const max_align_cells: usize = 4096;
 const run_slot_count: usize = 4;
 const run_slot_bonus = [run_slot_count]i32{ 4, 7, 8, 9 };
@@ -1425,14 +1315,11 @@ const bonus_boundary_white: i32 = bonus_boundary;
 const bonus_boundary_delimiter: i32 = bonus_boundary + 1;
 const invalid_score: i32 = std.math.minInt(i32);
 
-/// One search's alignment workspace. Callers create it once and reuse it for
-/// every candidate; nothing in it survives between calls.
 const AlignScratch = struct {
     scores: [max_align_cells * run_slot_count]i32,
     starts: [max_align_cells * run_slot_count]u16,
     pred_entries: [max_align_cells * run_slot_count]u16,
     pred_slots: [max_align_cells * run_slot_count]u8,
-    /// Text position of each sparse cell, row by row.
     columns: [max_align_cells]u16,
     row_offsets: [max_path_len + 1]u16,
     forward: [max_path_len]u16,
@@ -1498,7 +1385,6 @@ fn consecutiveBonus(bonus: i32, run_bonus: i32) struct { bonus: i32, run: i32 } 
     return .{ .bonus = @max(bonus, @max(run_bonus, bonus_consecutive)), .run = run_bonus };
 }
 
-/// Pure: the score of one fixed placement. This defines the ranking score.
 fn scoreAlignment(path: []const u8, byte_offsets: ?[]const u16, range_start: usize, positions: []const u16) Alignment {
     var total: i32 = 0;
     var run: i32 = 0;
@@ -1527,11 +1413,6 @@ inline fn betterCandidate(score: i32, start: u16, best_score: i32, best_start: u
     return score > best_score or (score == best_score and start < best_start);
 }
 
-/// Pure: finds the best placement of `query` in `text[range_start..]` whose
-/// last letter lands at or after `end_min`, and writes its text positions to
-/// `scratch.positions[0..query.len]`. When the search would need more than
-/// `max_align_cells` cells, the leftmost greedy such placement is scored
-/// instead.
 fn alignBest(
     comptime T: type,
     text: []const T,
@@ -1547,8 +1428,6 @@ fn alignBest(
     std.debug.assert(end_min >= range_start);
 
     if (m == 1 and text.len - end_min <= max_align_cells) {
-        // The earliest occurrence with the highest bonus, in one scan: the
-        // window fits the cell budget, and no bonus beats the one after `/`.
         var best_position: ?usize = null;
         var best_bonus: i32 = 0;
         var j = end_min;
@@ -1585,20 +1464,16 @@ fn alignBest(
     }
     if (scratch.backward[m - 1] < end_min) return null;
     if (scratch.forward[m - 1] < end_min) {
-        // Still after forward[m - 2], which lies before the old forward[m - 1].
         var last = end_min;
         while (text[last] != query[m - 1]) last += 1;
         scratch.forward[m - 1] = @intCast(last);
     }
 
-    // Both greedy scans agree only when a single placement exists.
     if (std.mem.eql(u16, scratch.forward[0..m], scratch.backward[0..m])) {
         @memcpy(scratch.positions[0..m], scratch.forward[0..m]);
         return scoreAlignment(path, byte_offsets, range_start, scratch.positions[0..m]);
     }
 
-    // Row r may only place query[r] in forward[r]..backward[r]. The cell budget
-    // is defined on those window widths.
     var cells: usize = 0;
     for (scratch.forward[0..m], scratch.backward[0..m]) |first, last| cells += @as(usize, last) - first + 1;
     if (cells > max_align_cells) {
@@ -1606,7 +1481,6 @@ fn alignBest(
         return scoreAlignment(path, byte_offsets, range_start, scratch.positions[0..m]);
     }
 
-    // Sparse rows: one cell per position where query[r] matches inside its window.
     var entries: usize = 0;
     for (0..m) |row| {
         scratch.row_offsets[row] = @intCast(entries);
@@ -1642,7 +1516,6 @@ fn alignBest(
                 scratch.starts[cell + slot] = @intCast(j);
                 continue;
             }
-            // Fold in every predecessor at least two positions back.
             while (next_gap < prev_end and @as(usize, scratch.columns[next_gap]) + 2 <= j) : (next_gap += 1) {
                 const prev_cell = next_gap * run_slot_count;
                 const shift: i32 = scratch.columns[next_gap];
@@ -1722,50 +1595,32 @@ fn alignBest(
     return .{ .quality = best_score, .first_position = @intCast(@as(usize, best_start) - range_start) };
 }
 
-/// Points a placement inside the file or folder name earns over one that
-/// starts in the folder holding the name. A close call favors the name, so
-/// for `abcd`, `src/x/ab-cd.ts` stays above `src/ab/cd.ts`, while a clean
-/// folder-plus-name match such as `vercle` for `vercel-json/clean-urls.mdx`
-/// can still beat letters scattered through a name.
 const name_bonus: i32 = 4;
 
 comptime {
-    // `maxCrossingQuality` assumes no character earns more than this bonus.
     for ([_]i32{ bonus_boundary, bonus_non_word, bonus_camel_123, bonus_consecutive, bonus_boundary_white }) |bonus| {
         std.debug.assert(bonus <= bonus_boundary_delimiter);
     }
 }
 
-/// The highest score of a placement that starts in a parent folder and ends
-/// in the name. Without a `/` in the query such a placement skips the `/`
-/// before the name, which costs at least one gap.
 fn maxCrossingQuality(comptime T: type, query: []const T) i32 {
     const m: i32 = @intCast(query.len);
     const ceiling = score_match * m + bonus_boundary_delimiter * (m + 1);
     return if (std.mem.findScalar(T, query, '/') == null) ceiling + score_gap_start else ceiling;
 }
 
-/// The highest score a non-exact match can reach: the query as a run at the
-/// start of the name, right after its `/`, plus `name_bonus`. Its first
-/// position is 0, because only the first letter of a name follows a `/`.
 fn maxNameQuality(query_len: usize) i32 {
     const m: i32 = @intCast(query_len);
     return score_match * m + bonus_boundary_delimiter * (m + 1) + name_bonus;
 }
 
-/// A query that spells the whole path, the name, or the name up to a dot,
-/// such as `main` for `main.zig`, is an exact match.
 fn exactFit(comptime T: type, whole: []const T, name: []const T, query: []const T) bool {
     return std.mem.eql(T, whole, query) or std.mem.eql(T, name, query) or
         (name.len > query.len and std.mem.startsWith(T, name, query) and name[query.len] == '.');
 }
 
-/// Which placements a candidate may still need. Ranking turns a kind off only
-/// once it can no longer enter the kept results.
 const Needed = struct {
-    /// Placements that end in a parent folder.
     folder: bool = true,
-    /// Placements that start in the folder holding the name and end in the name.
     crossing: bool = true,
 };
 
@@ -1776,13 +1631,6 @@ const Placement = struct {
     end_min: usize,
 };
 
-/// Pure: picks the placement that defines a candidate's score. A placement
-/// ending in the file or folder name ranks above one ending in a parent
-/// folder. Among those, the best placement inside the name, plus
-/// `name_bonus`, competes with the best one that starts in the folder that
-/// holds the name, as in `vercle` for `vercel-json/clean-urls.mdx`. Crossing
-/// placements start no higher than that folder, so their search covers only
-/// the folder and the name.
 fn choosePlacement(
     comptime T: type,
     text: []const T,
@@ -1802,12 +1650,9 @@ fn choosePlacement(
             .end_min = base_start,
         };
     }
-    // Without a placement in the name, a path that does not hold the letters
-    // in order has no other placement either; one scan settles it.
     if (best == null and query.len > 1 and !isSubsequence(T, text, query)) return null;
     const crossing_can_win = if (best) |inside| inside.alignment.quality < maxCrossingQuality(T, query) else true;
     if (needed.crossing and base_start > 0 and query.len > 1 and crossing_can_win) {
-        // text[base_start - 1] is the `/` before the name.
         const folder_start = if (std.mem.findScalarLast(T, text[0 .. base_start - 1], '/')) |slash| slash + 1 else 0;
         if (alignBest(T, text, path, byte_offsets, folder_start, base_start, query, scratch)) |crossing| {
             if (best == null or crossing.quality > best.?.alignment.quality) {
@@ -1861,7 +1706,6 @@ fn scoreAsciiMatchWith(
     if (query.len == 0 or path.len == 0) return null;
     const base_start: usize = basename_start;
     const exact_fit = exactFit(u8, path_lower, path_lower[base_start..], query);
-    // An exact match always enters, so it is always scored in full.
     const placement = choosePlacement(u8, path_lower, path, null, base_start, query, scratch, if (exact_fit) .{} else needed) orelse return null;
     return scoreOf(exact_fit, placement);
 }
@@ -1934,7 +1778,6 @@ fn reconstructMatchSpans(
     const scalars = path_scratch.scalars[0..decoded.scalar_count];
     const byte_offsets = path_scratch.byte_offsets[0 .. decoded.scalar_count + 1];
     const placement = choosePlacement(u21, scalars, path, byte_offsets, decoded.basename_scalar_start, query, align_scratch, .{}) orelse return null;
-    // Rerun the chosen search: a later search in the choice reuses the positions.
     _ = alignBest(u21, scalars, path, byte_offsets, placement.range_start, placement.end_min, query, align_scratch) orelse return null;
     for (align_scratch.positions[0..query.len], matched_offsets[0..query.len]) |position, *offset| {
         offset.* = byte_offsets[position];
@@ -2135,7 +1978,6 @@ test "countAndSize applies the same filters as the fill pass" {
     const long_path = text_utils.repeat("a", max_path_len + 1);
     const raw = "ok.zig\n" ++ long_path ++ "\n\nother.md\n";
     const totals = countAndSize(.{ .file_raw = raw });
-    // "ok.zig" + "" (empty) + long_path (too long) + "other.md" -> 2 kept.
     try std.testing.expectEqual(@as(u32, 2), totals.n);
     try std.testing.expectEqual(@as(u32, "ok.zig".len + "other.md".len), totals.bytes);
 }
@@ -2287,7 +2129,6 @@ test "added-root candidates drop the same paths as primary-root ones" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const primary = [_]indexer.Entry{.{ .path = "main.zig", .kind = .file }};
-    // Only a damaged snapshot holds such paths; a scan never produces them.
     const added = [_]indexer.Entry{
         .{ .path = ".git/config", .kind = .file },
         .{ .path = "a/../../outside", .kind = .file },
@@ -2355,8 +2196,6 @@ test "primary tree candidates keep plain paths and drop git, escaping and unsafe
     try std.testing.expectEqualStrings("src/main.zig", candidates[2].path);
 }
 
-/// Scans `roots` without a snapshot and keeps the trees alive while the
-/// caller inspects candidates that borrow their memory.
 const TestScope = struct {
     refreshed: RefreshedTrees,
     candidates: []const Candidate,
@@ -2578,7 +2417,6 @@ test "a match across the file's folder and its name ranks above letters scattere
 }
 
 test "a name match beats a match of the same shape through the folder" {
-    // Without name_bonus, `ab/cd` scores two points above `ab-cd`.
     try expectFirstSearchPath("src/ab/cd.ts\nsrc/x/ab-cd.ts\n", "abcd", "src/x/ab-cd.ts");
 }
 
@@ -2594,8 +2432,6 @@ test "a match may start in the file's own folder but not further up" {
     var search: TestSearchBuffer(4) = .{};
     const results = try search.run(&index, "abcd");
     try std.testing.expectEqual(@as(usize, 2), results.len);
-    // `ab/x/cd.ts` scores higher, but only by crossing from its grandparent,
-    // so it ranks as a folder match below a scattered name match.
     try std.testing.expectEqualStrings("zz/x-a-b-c-d.ts", results[0].path);
 }
 
@@ -2633,7 +2469,6 @@ test "highlights mark the placement that was scored" {
 
 const BruteForce = struct {
     best: ?Alignment = null,
-    /// Highest score among placements that start before `end_min`.
     crossing_peak: ?i32 = null,
 };
 
@@ -2706,7 +2541,6 @@ test "best alignment equals a brute-force search over a small alphabet" {
                             q /= query_alphabet.len;
                         }
                         const brute = bruteForceAlignment(text[0..text_len], lower[0..text_len], range_start, end_min, query[0..query_len]);
-                        // The pruning bound holds for every placement that crosses into the name.
                         if (brute.crossing_peak) |peak| try std.testing.expect(peak <= maxCrossingQuality(u8, query[0..query_len]));
                         const expected = brute.best;
                         const actual = alignBest(u8, lower[0..text_len], text[0..text_len], null, range_start, end_min, query[0..query_len], scratch);
@@ -2770,7 +2604,6 @@ fn expectPrunedRankingMatchesFullScoring(raw: []const u8, query: []const u8) ![]
     }.less);
     try std.testing.expectEqual(@min(scored.items.len, max_search_results), results.len);
     for (results, scored.items[0..results.len]) |result, expected| try std.testing.expectEqualStrings(expected.path, result.path);
-    // The first result's path lives in `raw`, which the caller owns.
     const first = scored.items[0].path;
     return first;
 }
@@ -2790,9 +2623,6 @@ test "pruned ranking keeps short queries over crowded names" {
     const alloc = std.testing.allocator;
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(alloc);
-    // More than 64 names at the top score for `s` and `st`, at many path
-    // lengths and with equal-length ties, then shorter and exact paths that
-    // arrive after the kept results are full.
     for (0..90) |i| try raw.print(alloc, "pkg/{d}/st{d}.zig\n", .{ i % 7, i });
     for (0..40) |i| try raw.print(alloc, "deep/nested/folder/{d}/stage{d}.md\n", .{ i, i });
     for (0..30) |i| try raw.print(alloc, "a/sx{d}.ts\nb/ts{d}.ts\n", .{ i, i });
@@ -2815,8 +2645,6 @@ test "pruned ranking keeps folder-and-name matches" {
     const alloc = std.testing.allocator;
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(alloc);
-    // Name matches of every strength, matches through the own folder, matches
-    // that only end in a folder, and perfect names that end the crossing search.
     for (0..40) |i| try raw.print(alloc, "pkg/{d}/vercel-error{d}.ts\n", .{ i, i });
     for (0..30) |i| try raw.print(alloc, "docs/{d}/vercel-json/clean{d}.mdx\n", .{ i, i });
     for (0..30) |i| try raw.print(alloc, "vercel/cle/x{d}/z.md\n", .{i});
@@ -2824,7 +2652,6 @@ test "pruned ranking keeps folder-and-name matches" {
     for (0..70) |i| try raw.print(alloc, "lib/{d}/vercle{d}.ts\n", .{ i, i });
     try raw.appendSlice(alloc, "apps/vercle.ts\n");
     try std.testing.expectEqualStrings("apps/vercle.ts", try expectPrunedRankingMatchesFullScoring(raw.items, "vercle"));
-    // Without the perfect names the crossing search is never skipped by rank.
     const cut = std.mem.find(u8, raw.items, "lib/0/").?;
     _ = try expectPrunedRankingMatchesFullScoring(raw.items[0..cut], "vercle");
 }
@@ -3280,8 +3107,6 @@ test "search rejects queries longer than max_path_len" {
 
 test "persisted file index paints a stale preview and the real scan replaces it" {
     const alloc = std.testing.allocator;
-    // The tree must live outside this repository: repo-contained temp dirs
-    // become git-authoritative, and a git failure would replace the walk.
     var random_suffix: [8]u8 = undefined;
     io_mod.getIo().random(&random_suffix);
     const base = try alloc.print("/tmp/fx-fileidx-{s}", .{std.fmt.bytesToHex(random_suffix, .lower)});
@@ -3323,7 +3148,6 @@ test "persisted file index paints a stale preview and the real scan replaces it"
     const scope = workspace_access.AccessScope.primaryOnly(root);
     const roots = [_][]const u8{root};
 
-    // First launch: real scan, no cache yet.
     var first = FileIndex{};
     defer first.deinit(alloc);
     first.ensureScopeEpoch(alloc, scope, 1);
@@ -3343,14 +3167,11 @@ test "persisted file index paints a stale preview and the real scan replaces it"
     defer cached.deinit();
     try std.testing.expect(cached.trees[0].entries.len > 0);
 
-    // The tree changes between launches.
     {
         var file = try work_dir.createFile(zio, "added.zig", .{ .truncate = true });
         file.close(zio);
     }
 
-    // Second launch: the cache paints one preview generation, then the real
-    // scan replaces it with the added file.
     var second = FileIndex{};
     defer second.deinit(alloc);
     second.ensureScopeEpoch(alloc, scope, 2);

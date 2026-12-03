@@ -1,4 +1,3 @@
-// `libfx` in browsers and other non-Node hosts, and `libfx/browser` (browser.js).
 import type {
   FxAgent,
   FxAgentOptions,
@@ -123,26 +122,16 @@ export type {
   PersistenceLoadResult,
 } from "./libfx.cjs";
 
-/** Options for `createFxAgent()` in browsers. */
 export type FxBrowserAgentOptions = FxAgentOptions & FxBrowserBackendOptions;
 
-/** Options for `createFxEngine()` in browsers. */
 export type FxBrowserEngineOptions = FxEngineOptions & FxBrowserBackendOptions;
 
-/** Options for `createFxTerminal()` in browsers. */
 export type FxBrowserTerminalOptions = FxTerminalOptions & FxBrowserBackendOptions;
 
-/**
- * An agent whose sessions live in this page unless `durability` says
- * otherwise. It returns at once and does no I/O until a session runs a turn.
- */
 export declare function createFxAgent(options?: FxBrowserAgentOptions): FxAgent;
 
-/** One fx session on WebAssembly, with no durability of its own. `apiKey` is required. */
 export declare function createFxEngine(options: FxBrowserEngineOptions): Promise<FxEngine>;
 
-/** The interactive terminal harness. Connect it to xterm.js with `xtermAdapter()`. */
 export declare function createFxTerminal(options: FxBrowserTerminalOptions): Promise<FxTerminal>;
 
-/** The version of the libfx agent API. */
 export declare const libfxApiVersion: 3;

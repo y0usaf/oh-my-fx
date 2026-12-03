@@ -1,15 +1,3 @@
-//! Shared version pins for mod readers (`tests/tla/mods/ModUse.tla` design "pin").
-//!
-//! Pin files live under `<root>/.locks/pins/<name>-<token>`. A reader resolves
-//! `<root>/<name>`, takes a shared advisory lock (`flock`) on that version's
-//! pin file, and checks that `<root>/.store/<name>-<token>` still exists as a
-//! directory before reading from it. A reload pins the new version before
-//! releasing the old pin. Cleanup (`store.zig`) takes an exclusive `tryLock` on
-//! the same pin file and keeps any version whose pin is held.
-//!
-//! Imports only `std` and `manifest.zig` so `store.zig` and TLA+ labs stay
-//! standalone (`RULES.md` R1.7, R3.9).
-
 const std = @import("std");
 const manifest = @import("manifest.zig");
 
@@ -31,15 +19,11 @@ pub const Ops = struct {
     lock_deadline_ms: u64 = default_lock_deadline_ms,
     max_resolve_attempts: usize = default_max_resolve_attempts,
     step: *const fn (ctx: ?*anyopaque, step: Step) void = defaultStep,
-    /// Optional hook to open/create `<root>/.locks/pins` with host-specific
-    /// private-directory verification (`mods.zig` uses `io.zig`).
     prepare_pins_dir: ?*const fn (ctx: ?*anyopaque, io: std.Io, root_dir: std.Io.Dir) anyerror!std.Io.Dir = null,
 };
 
 fn defaultStep(_: ?*anyopaque, _: Step) void {}
 
-/// Active shared pin on `<root>/.store/<name>-<token>/`. Caller owns `name`
-/// and `path` (allocated from `alloc`) and `file`, and must call `release`.
 pub const Pin = struct {
     name: []const u8,
     token: [token_hex_bytes]u8,
@@ -90,8 +74,6 @@ pub fn formatVersionFolder(
     return std.mem.print(buf, "{s}-{s}", .{ name, token_hex }) catch unreachable;
 }
 
-/// Checks that `target` has the store link shape `.store/<name>-<16 hex>` and
-/// returns the 16-byte lowercase hex token.
 pub fn parseLinkTarget(target: []const u8, mod_name: []const u8) ?[token_hex_bytes]u8 {
     const prefix = store_dir_name ++ "/";
     if (!std.mem.startsWith(u8, target, prefix)) return null;
@@ -102,8 +84,6 @@ pub fn parseLinkTarget(target: []const u8, mod_name: []const u8) ?[token_hex_byt
     return token;
 }
 
-/// Opens or creates `<root>/.locks/pins` with private `0o700` permissions,
-/// rejecting symlinks. Caller owns the returned directory handle.
 pub fn openOrCreatePrivatePinsDir(root_dir: std.Io.Dir, io: std.Io) !std.Io.Dir {
     root_dir.createDir(io, locks_dir_name, .fromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
@@ -125,8 +105,6 @@ pub fn openOrCreatePrivatePinsDir(root_dir: std.Io.Dir, io: std.Io) !std.Io.Dir 
     });
 }
 
-/// Opens `<root>/.locks/pins` if it exists, or returns `null`. Caller owns the
-/// returned directory handle.
 pub fn openPrivatePinsDirIfPresent(root_dir: std.Io.Dir, io: std.Io) !?std.Io.Dir {
     var locks_dir = root_dir.openDir(io, locks_dir_name, .{
         .iterate = false,
@@ -146,8 +124,6 @@ pub fn openPrivatePinsDirIfPresent(root_dir: std.Io.Dir, io: std.Io) !?std.Io.Di
     };
 }
 
-/// Attempts an immediate non-blocking exclusive `flock` on `pins_dir/<folder_name>`.
-/// When acquired, caller owns the returned file and must unlock and close it.
 pub fn tryAcquireExclusive(
     io: std.Io,
     pins_dir: std.Io.Dir,
@@ -162,10 +138,6 @@ pub fn tryAcquireExclusive(
     return .busy;
 }
 
-/// Resolves the enabled link `<root>/<name>`, takes a shared lock on its
-/// version's pin file, and verifies `<root>/.store/<name>-<token>` still
-/// exists as a directory. Retries up to `ops.max_resolve_attempts` if cleanup
-/// removed the folder between resolve and lock (`ModUse.tla` design "pin").
 pub fn pin(
     alloc: std.mem.Allocator,
     root_path: []const u8,
@@ -216,7 +188,6 @@ pub fn pin(
     return .busy;
 }
 
-/// Takes a shared pin on the exact `(name, token)` version folder under `root_path`.
 pub fn pinVersion(
     alloc: std.mem.Allocator,
     root_path: []const u8,
@@ -270,7 +241,7 @@ fn pinVersionAtDir(
     if (!try versionDirExists(root_dir, io, folder_name)) {
         lock_file.unlock(io);
         lock_file.close(io);
-        keep_lock = true; // already unlocked and closed above
+        keep_lock = true;
         ops.step(ops.ctx, .retry);
         return .not_installed;
     }
@@ -289,9 +260,6 @@ fn pinVersionAtDir(
     } };
 }
 
-/// Pins the current enabled version of `name` first, then releases `old_pin`
-/// (never the reverse order). When `name` is no longer installed or enabled,
-/// releases `old_pin` and returns `.not_installed` (`ModUse.tla` `Check`/`Resolve`).
 pub fn reload(
     alloc: std.mem.Allocator,
     root_path: []const u8,
@@ -337,7 +305,6 @@ fn acquireSharedWithDeadline(
             file.close(io);
             return .busy;
         }
-        // A blocking flock has no deadline, so the wait polls; a sleep cut short only tries again sooner.
         io.sleep(.fromMilliseconds(lock_poll_interval_ms), .awake) catch {};
     }
 }
@@ -399,30 +366,25 @@ test "pin takes shared flock, rejects disabled/missing/bad links, and reload swa
     var root_dir = try std.Io.Dir.cwd().openDir(std.testing.io, root, .{});
     defer root_dir.close(std.testing.io);
 
-    // Missing -> not_installed.
     const missing = try pin(alloc, root, "glm", .{ .io = std.testing.io, .lock_deadline_ms = 20 });
     try std.testing.expect(missing == .not_installed);
 
-    // Disabled `.off` link -> not_installed.
     try root_dir.symLink(std.testing.io, ".store/glm-0000000000000001", "glm.off", .{ .is_directory = true });
     const off = try pin(alloc, root, "glm", .{ .io = std.testing.io, .lock_deadline_ms = 20 });
     try std.testing.expect(off == .not_installed);
     try root_dir.deleteFile(std.testing.io, "glm.off");
 
-    // Bad link target -> bad_link.
     try root_dir.symLink(std.testing.io, "/tmp/escape", "glm", .{ .is_directory = true });
     const bad = try pin(alloc, root, "glm", .{ .io = std.testing.io, .lock_deadline_ms = 20 });
     try std.testing.expect(bad == .bad_link);
     try root_dir.deleteFile(std.testing.io, "glm");
 
-    // Valid link -> pinned with shared lock; exclusive second open is busy; reload moves to v2.
     try root_dir.symLink(std.testing.io, ".store/glm-0000000000000001", "glm", .{ .is_directory = true });
 
     const StepLog = struct {
         steps: std.ArrayList(Step) = .empty,
         fn hook(ctx: ?*anyopaque, s: Step) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            // A lost step fails the test's check of the step list.
             self.steps.append(std.testing.allocator, s) catch {};
         }
     };
@@ -443,7 +405,6 @@ test "pin takes shared flock, rejects disabled/missing/bad links, and reload swa
     try std.testing.expectEqualStrings("0000000000000001", &p1.?.token);
     try std.testing.expect(std.mem.endsWith(u8, p1.?.path, "/.store/glm-0000000000000001"));
 
-    // A second open of the same pin file in this process sees exclusive tryLock busy.
     var pins_dir = try openOrCreatePrivatePinsDir(root_dir, std.testing.io);
     defer pins_dir.close(std.testing.io);
     const dir_stat = try pins_dir.stat(std.testing.io);
@@ -451,7 +412,6 @@ test "pin takes shared flock, rejects disabled/missing/bad links, and reload swa
 
     try std.testing.expectEqual(ExclusiveAttempt.busy, try tryAcquireExclusive(std.testing.io, pins_dir, "glm-0000000000000001"));
 
-    // Exclusive lock held externally causes pin to return busy at deadline.
     var ex = switch (try tryAcquireExclusive(std.testing.io, pins_dir, "glm-0000000000000002")) {
         .acquired => |f| f,
         .busy => return error.TestUnexpectedResult,
@@ -463,7 +423,6 @@ test "pin takes shared flock, rejects disabled/missing/bad links, and reload swa
     try std.testing.expect(busy_res == .busy);
     try std.testing.expect(p1 != null);
 
-    // Release exclusive lock -> reload succeeds, pins v2, and releases v1.
     ex.unlock(std.testing.io);
     ex.close(std.testing.io);
 
@@ -472,7 +431,6 @@ test "pin takes shared flock, rejects disabled/missing/bad links, and reload swa
     p1 = res2.pinned;
     try std.testing.expectEqualStrings("0000000000000002", &p1.?.token);
 
-    // v1's pin is now released so exclusive try-lock succeeds.
     var ex1 = switch (try tryAcquireExclusive(std.testing.io, pins_dir, "glm-0000000000000001")) {
         .acquired => |f| f,
         .busy => return error.TestUnexpectedResult,
@@ -502,9 +460,7 @@ test "pin retries when cleanup removes resolved folder before lock (ModUse no-ch
 
         fn onStep(ctx: ?*anyopaque, s: Step) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            // A lost step fails the test's check of the step list.
             self.steps.append(std.testing.allocator, s) catch {};
-            // Between resolve (of v1) and lock, changer switches to v2 and deletes v1.
             if (s == .resolved and !self.raced) {
                 self.raced = true;
                 self.root_dir.symLink(std.testing.io, ".store/glm-0000000000000002", ".glm.tmp", .{ .is_directory = true }) catch unreachable;

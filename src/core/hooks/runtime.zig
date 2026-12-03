@@ -1242,8 +1242,6 @@ test "a frozen view is safe to copy across concurrent invocations" {
     const view = runtime.freeze();
     var failed = std.atomic.Value(bool).init(false);
 
-    // Both runs join once when this block ends, so a failing assertion below
-    // cannot join one twice.
     {
         const first = try std.Thread.spawn(.{}, ConcurrentRun.run, .{ConcurrentRun{ .view = view, .failed = &failed }});
         defer first.join();

@@ -260,8 +260,6 @@ describe.skipIf(SKIP)("tui: logical-line deletion", () => {
           "gamma",
         );
 
-        // At the start of the now empty line, the next press removes the
-        // line break, so typed text lands at the end of the line above.
         await session.sendHexBytes(route.hex);
         await session.sendLiteralText("X");
         const finalGrid = await waitForLatestFooterState(

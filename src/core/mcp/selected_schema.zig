@@ -10,7 +10,6 @@ const encodeScalarAlloc = model_context_encoding.scalarAlloc;
 
 pub const AlwaysLoadedTools = struct {
     tools: []tool_mcp_runtime.SelectedTool,
-    /// Owned context notice naming tools the schema budget left unloaded.
     notice: ?[]u8 = null,
 
     pub fn deinit(self: *AlwaysLoadedTools, alloc: Allocator) void {
@@ -20,9 +19,6 @@ pub const AlwaysLoadedTools = struct {
     }
 };
 
-/// Always-loaded tools share one `mcp_selected_schema_bytes` budget, in the
-/// order they are added. Once one doesn't fit, it and every later one are
-/// only counted, and stay reachable through toolbox.
 pub const AlwaysLoaded = struct {
     selected: std.ArrayList(tool_mcp_runtime.SelectedTool) = .empty,
     remaining: usize,
@@ -34,7 +30,6 @@ pub const AlwaysLoaded = struct {
 
     pub fn deinit(b: *AlwaysLoaded, alloc: Allocator) void {
         for (b.selected.items) |tool| tool.deinit(alloc);
-        // The list's whole capacity, not just its tools.
         b.selected.deinit(alloc);
         b.* = undefined;
     }
@@ -68,7 +63,6 @@ pub const AlwaysLoaded = struct {
         b.remaining -= payload.model_output.len;
     }
 
-    /// Hands the tools over, with a notice when the budget left any out.
     pub fn finish(b: *AlwaysLoaded, alloc: Allocator) !AlwaysLoadedTools {
         const notice = if (b.omitted > 0) try alloc.print(
             "[context] {d} always-loaded MCP tool{s} exceeded the mcp_selected_schema_bytes budget and stay available through toolbox",
@@ -112,8 +106,6 @@ fn buildToolSchemaJsonWithLimitMarker(
     instruction_observed_bytes: usize,
     limit: context_limits.Resolved,
 ) ![]u8 {
-    // The instructions follow the description after a blank line, so the
-    // description's own trailing whitespace would show as more blank lines.
     const description = if (instructions != null) std.mem.trimEnd(u8, tool.description, &std.ascii.whitespace) else tool.description;
     const encoded_description = try encodeScalarAlloc(alloc, description);
     defer alloc.free(encoded_description);
@@ -159,9 +151,6 @@ fn renderSchemaNotice(
 
 const testing = std.testing;
 
-/// Adds four always-loaded tools and hands them over, as
-/// `snapshotAlwaysLoadedTools` does. With four the list's capacity passes
-/// its length.
 fn loadFour(alloc: Allocator) !void {
     var loaded: AlwaysLoaded = .init(.{});
     errdefer loaded.deinit(alloc);
@@ -170,7 +159,6 @@ fn loadFour(alloc: Allocator) !void {
     var schema = "{\"type\":\"object\"}".*;
     for (&names) |*name| {
         const tool: McpTool = .{ .original_name = name[4..], .prefixed_name = name, .description = &description, .input_schema_json = &schema, .tags = &.{} };
-        // The schema's writer reports a failed allocation as WriteFailed.
         loaded.add(alloc, tool, null, .{ .runtime_generation = 1, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 }, .{}) catch |err| return switch (err) {
             error.WriteFailed => error.OutOfMemory,
             else => err,

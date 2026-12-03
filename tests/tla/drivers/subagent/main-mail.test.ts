@@ -1,17 +1,3 @@
-// Runs the built fx ask along tests/tla/subagent/MainMail.tla. The driver
-// plays main and every subagent: it answers main's requests from a walk and
-// holds each subagent's model request until the walk finishes it. fx writes
-// a worker trace line for every change to main's queue, under the worker's
-// lock, so the trace orders them as the queue saw them; the driver turns
-// those lines into observations, and TLC checks that the run is a behavior
-// of the model and keeps its rules (MainMailTrace.tla).
-//
-//   bun test ./tests/tla/drivers/subagent/main-mail.test.ts
-//   FX_TLA_MAIL_RANDOM=20 FX_TLA_MAIL_SEED=7   adds 20 random walks
-//   FX_TLA_MAIL_STRESS=64                      adds a walk with 64 subagents whose reports join one turn, then
-//                                              a turn that lists them all; it logs the list's size and build time
-//   FX_TLA_REPEAT=3                            runs each walk 3 times
-//   FX_BIN=<binary>                            drives another build
 import { expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -22,10 +8,6 @@ const MAIN_MARK = "MMW_MAIN";
 const TOKEN = /MMW-(s\d+)-(\d+)/g;
 
 type MainOp = { send: string } | { wait: true } | { status: true };
-// main: answer main's next request with these calls. final: answer it with
-// text, which ends the turn unless mail joined it. finish: let a held
-// subagent turn end, as a reply or, with fail, as an HTTP 401. closed: wait
-// until main's running turn has finished, answering main with text meanwhile.
 type Action = { main: MainOp[] } | { final: true } | { finish: string; fail?: boolean } | { closed: true };
 type Walk = { name: string; subs: string[]; actions: Action[] };
 type Obs = { op: string; m: string; joined: boolean; count: number; said: string };
@@ -50,27 +32,18 @@ const finish = (sub: string): Action => ({ finish: sub });
 const fail = (sub: string): Action => ({ finish: sub, fail: true });
 const closed: Action = { closed: true };
 
-// The named edge cases.
 const WALKS: Walk[] = [
-  // A report that arrives while main's step runs joins the turn at its next boundary.
   { name: "join-at-next-step", subs: ["s1"], actions: [main(send("s1")), finish("s1"), main(status()), final] },
-  // A report that arrives while main waits joins right after wait's answer.
   { name: "join-in-wait", subs: ["s1"], actions: [main(send("s1")), main(wait()), finish("s1"), final] },
-  // Two reports that arrive in one step both join it, in order.
   { name: "two-join-one-step", subs: ["s1", "s2"], actions: [main(send("s1"), send("s2")), finish("s1"), finish("s2"), main(status()), final] },
-  // A report that arrives after the turn closed starts the next turn, once.
   { name: "after-close-next-turn", subs: ["s1"], actions: [main(send("s1")), final, closed, finish("s1"), final] },
-  // A report that arrives in the turn another report started joins it.
   {
     name: "join-the-report-turn",
     subs: ["s1", "s2"],
     actions: [main(send("s1"), send("s2")), final, closed, finish("s1"), main(wait()), finish("s2"), final],
   },
-  // A subagent given more work reports again, and that report joins too.
   { name: "second-work", subs: ["s1"], actions: [main(send("s1")), finish("s1"), main(send("s1")), finish("s1"), main(status()), final] },
-  // A failed subagent's report joins the turn like any other.
   { name: "failed-report-joins", subs: ["s1"], actions: [main(send("s1")), fail("s1"), main(status()), final] },
-  // A wait with nothing working returns at once and leaves the queue alone.
   { name: "wait-with-nothing", subs: ["s1"], actions: [main(send("s1")), finish("s1"), main(status()), main(wait()), final] },
 ];
 
@@ -82,9 +55,6 @@ function rng(seed: number): () => number {
   };
 }
 
-// A random walk over three subagents. After a final answer or a wait that
-// can block, the walk lets a subagent finish before main acts again, so fx
-// always has something to bring main.
 function randomWalk(seed: number): Walk {
   const next = rng(seed);
   const subs = ["s1", "s2", "s3"];
@@ -123,8 +93,6 @@ function randomWalk(seed: number): Walk {
   return { name: `random-${seed}`, subs, actions };
 }
 
-// `count` subagents report into one turn; one more reports after it closed,
-// so the next turn starts with every one of them in main's list.
 function stressWalk(count: number): Walk {
   const subs = Array.from({ length: count }, (_, i) => `s${i + 1}`);
   const last = `s${count + 1}`;
@@ -147,15 +115,12 @@ async function poll<T>(probe: () => T | undefined | false, ms: number): Promise<
   }
 }
 
-// The worker lines of fx's trace, as observations.
 function observe(trace: string): Obs[] {
   const observations: Obs[] = [];
   const row = (o: Partial<Obs> & { op: string }): Obs => ({ m: "none", joined: false, count: 0, said: "none", ...o });
   let posts = 0;
   let begun = false;
   let closedTurn = false;
-  // Each subagent's turn runs on a worker of its own; main's is the one
-  // whose turn begins first.
   let mainWorker: string | null = null;
   for (const line of trace.split("\n")) {
     const event = /\[worker\] event=(\w+)(.*)$/.exec(line);
@@ -230,7 +195,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
   let exited = false;
 
   const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
-  // Main's worker lines only: a subagent's turn runs on its own worker.
   const mainCount = (name: string, also = "") => {
     const lines = trace().split("\n");
     const first = lines.find((line) => line.includes("[worker] event=processing_begun"));
@@ -256,7 +220,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
 
   const gateway = helpers.startDynamicFakeGateway(async (body: string) => {
     if (body.includes(MAIN_MARK)) {
-      // The runtime context main had for this request, for the stress walk.
       const list = /Runtime context: your subagents\.[^"]*/.exec(body)?.[0];
       if (list) lists.push(list);
       if (done) return text("MMW_SEEN");
@@ -302,8 +265,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
         if (request === null) throw new Error(`${walk.name}: fx ended before main's answer`);
         request.resolve(text("MMW_TURN_DONE"));
       } else if ("closed" in action) {
-        // A turn ends once every turn that began has finished; main gets
-        // text meanwhile, as mail that joined keeps its turn going.
         const ended = await poll(() => {
           answerAll();
           const begun = mainCount("processing_begun") + mainCount("queued_prompt_taken", "marked=true");
@@ -421,9 +382,6 @@ async function runAndCheck(walk: Walk, repeat: number): Promise<Result> {
   expect(result.error).toBeNull();
   expect(result.exit).toBe(0);
   expect(result.stderr).not.toContain("panic");
-  // No walk fails or cancels a turn, so every turn must close at its final
-  // boundary; one that ends without a close line is fx skipping that take,
-  // which the model would excuse as an early end.
   expect(result.observations.filter((o) => o.op === "abort")).toHaveLength(0);
   expect(verdict).toBe("ACCEPTED");
   return result;
@@ -445,19 +403,15 @@ for (const walk of walks) {
 if (stress > 0) {
   test(`stress-${stress} walk is a behavior of MainMail, and main's list stays within its cap`, async () => {
     const result = await runAndCheck(stressWalk(stress), 1);
-    // The turn the last report started lists them all, the first 20 by name.
     const list = result.lists.find((text) => text.includes("more; status lists every one."));
     expect(list).toBeDefined();
     expect(list).toContain(`- and ${stress + 1 - 20} more; status lists every one.`);
     const built = result.team.filter((line) => /listed=20 /.test(line));
     expect(built.length).toBeGreaterThan(0);
-    // Its size and build time, for the run's record.
     console.log(`team note with ${stress + 1} subagents: ${built.join(" | ")}`);
   }, 600_000);
 }
 
-// The trace check rejects a run that fx would show if the delivery were
-// wrong, so an accepted run means something.
 test("the trace check rejects planted changes to a run", async () => {
   const dir = join(artifacts, "main-mail", "planted");
   const base = (name: string) => {
@@ -467,13 +421,9 @@ test("the trace check rejects planted changes to a run", async () => {
   };
   expect((await checkTrace(base("join-in-wait"), join(dir, "kept"))).verdict).toBe("ACCEPTED");
   const planted: Record<string, Obs[]> = {};
-  // The report waited instead of joining the open turn, as fx ask did before.
   planted.waited = base("join-at-next-step").map((o) => (o.op === "post" ? { ...o, joined: false } : o));
-  // wait said the report starts the next turn, though it joined this one.
   planted["wait-says-next"] = base("join-in-wait").map((o) => (o.op === "wait" ? { ...o, said: "next" } : o));
-  // The turn closed with the joined report unread.
   planted["closed-unread"] = base("join-at-next-step").filter((o) => o.op !== "take");
-  // A report that waited was read twice: in its own turn and again.
   const twice = base("after-close-next-turn");
   const at = twice.findIndex((o) => o.op === "next");
   planted["read-twice"] = [...twice.slice(0, at + 1), { op: "take", m: "none", joined: false, count: 1, said: "none" }, ...twice.slice(at + 1)];

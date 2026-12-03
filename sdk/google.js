@@ -1,7 +1,3 @@
-// Google Gemini credentials for libfx agents: the Gemini API key endpoint
-// and the header that carries the host's key. `subscription.js` adds it at the
-// fetch edge. Only the API key route is supported today; the Google plan route
-// is not supported.
 import { tokenString } from "./subscription.js";
 
 const googleOrigin = "https://generativelanguage.googleapis.com";
@@ -17,16 +13,10 @@ function endpointOf(url) {
   }
 }
 
-/** True only for the Gemini API key endpoint the engine calls. */
 export function isGoogleRequest(url) {
   return endpointOf(url) === interactionsEndpoint;
 }
 
-/**
- * Google Gemini API key spec for `createSubscriptionAuthorizer()`: the host's
- * API key in `x-goog-api-key`, on `/v1beta/interactions` only. A key has no
- * refresh token, so it is never refreshed, and a rejected request returns as it is.
- */
 export function googleApiKeySpec(sessionId) {
   return {
     provider: "google",

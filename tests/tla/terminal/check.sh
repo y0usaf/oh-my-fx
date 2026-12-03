@@ -1,24 +1,4 @@
 #!/bin/sh
-# Model-check the shell snapshot and terminal lifecycle designs with TLC and
-# require each config's expected verdict.
-#
-# ShellSnapshot: the in-memory owner of a captured shell environment
-# (src/core/terminal/shell_snapshot.zig), shared by the root agent and every
-# subagent: single-flight capture, leases, refresh, and approval epochs.
-# TerminalLifecycle: hosted terminal processes across fx exits and crashes, the
-# steps of the exit close (record the tree, hang up, kill, bounded drain) and
-# what holds the PTY meanwhile, and a start whose caller has not indexed the
-# terminal yet, which the other calls of its process must not see.
-# CI runs only the design config TerminalLifecycle.cfg, which has one terminal
-# (about 8,000 states, a few seconds). TerminalLifecycle-full.cfg has two
-# (about 486,000 states, a few minutes) and runs here, with the planted
-# mutants, which keep two terminals and are rejected with one as well.
-#
-# Each design config must pass every invariant and liveness property with
-# deadlock checking on. Each <Model>-<mutation>.cfg enables one broken rule,
-# checks safety only, and must be rejected by the named invariant.
-#
-# Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
 cd "$(dirname "$0")"

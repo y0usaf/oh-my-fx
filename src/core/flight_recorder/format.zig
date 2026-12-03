@@ -1,12 +1,6 @@
-//! Pure layouts of a flight recorder segment: the 64-byte segment header, the
-//! frame header, the commit trailer, and the packed cursor word. No I/O, no
-//! clock, no allocation. Integers are little-endian and every offset is
-//! 8-byte aligned. The tests in this file pin each offset and each value.
-
 const std = @import("std");
 const testing = std.testing;
 
-/// CRC32C. Zig 0.17.1 names it `CRC-32/ISCSI`; the spec's `Crc32Iscsi` does not exist there.
 const crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
 pub const segment_bytes: usize = 4 * 1024 * 1024;
@@ -26,9 +20,7 @@ pub const segment_dropped_at: usize = 56;
 
 pub const frame_header_bytes: usize = 48;
 pub const frame_trailer_bytes: usize = 8;
-/// The bytes "FRM1", read as a little-endian u32.
 pub const frame_magic: u32 = 0x314D_5246;
-/// The bytes "COMT", read as a little-endian u32.
 pub const commit_magic: u32 = 0x544D_4F43;
 pub const max_payload_bytes: usize = 64 * 1024;
 pub const flag_continues: u16 = 1 << 0;
@@ -106,8 +98,6 @@ pub fn encodeSegmentHeader(header: SegmentHeader) [segment_header_bytes]u8 {
     return bytes;
 }
 
-/// Checks only the length and the magic. The version and header size are the
-/// reader's decision, so a newer version can still be told apart.
 pub fn decodeSegmentHeader(bytes: []const u8) SegmentHeaderError!SegmentHeader {
     if (bytes.len < segment_header_bytes) return error.TooShort;
     if (!std.mem.eql(u8, bytes[0..segment_magic.len], segment_magic)) return error.BadMagic;
@@ -189,8 +179,6 @@ pub fn trailerCommits(word: u64, payload: []const u8) bool {
 
 pub const EncodeError = error{ NoSpace, LengthMismatch, PayloadTooLong };
 
-/// Writes one whole frame at the start of `out`: header, payload, zero padding
-/// to 8 bytes, then the trailer last. Returns the frame's size in bytes.
 pub fn encodeFrame(out: []u8, header: FrameHeader, payload: []const u8) EncodeError!usize {
     if (payload.len > max_payload_bytes) return error.PayloadTooLong;
     if (header.payload_len != payload.len) return error.LengthMismatch;
@@ -212,8 +200,6 @@ pub const Piece = struct {
     flags: u16,
 };
 
-/// Yields the payload ranges of a payload split into frames of at most
-/// `max_payload_bytes`. Every piece but the last has `flag_continues`.
 pub const Splitter = struct {
     payload_len: usize,
     start: usize = 0,

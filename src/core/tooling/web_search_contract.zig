@@ -3,7 +3,6 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Opaque provider-owned identity borrowed for the policy and runtime lifetime.
 pub const SearchBackendId = struct {
     value: []const u8,
 
@@ -107,7 +106,6 @@ pub const ResultItem = union(enum) {
     }
 };
 
-/// Provider output whose content and stop reason are owned by the caller.
 pub const ProviderResponse = struct {
     content: []const ResultItem = &.{},
     stop_reason: ?[]const u8 = null,
@@ -126,8 +124,6 @@ pub const ProviderResponse = struct {
     }
 };
 
-/// Search output with a borrowed query and owned result allocations. The
-/// caller must call `deinit` with the allocator that received the output.
 pub const Output = struct {
     query: []const u8,
     results: []const ResultItem,
@@ -141,7 +137,6 @@ pub const Output = struct {
     }
 };
 
-/// Executor output whose result allocations are owned by the caller.
 pub const ExecutionOutput = struct {
     output: Output,
     inner_usage: ?types.ToolUsage = null,

@@ -1,7 +1,3 @@
-//! What `FX_GATEWAY_BASE_URL` means: unset, accepted, or refused with a reason. Every reader of the variable asks
-//! `decide`. The startup warning names the value and the reason through `warningText`. Pure: `decide` allocates
-//! nothing, and `warningText` allocates only the text it returns.
-
 const std = @import("std");
 const text_utils = @import("text_utils.zig");
 const url_authority = @import("url_authority.zig");
@@ -10,7 +6,6 @@ const Allocator = std.mem.Allocator;
 
 pub const env_name = "FX_GATEWAY_BASE_URL";
 
-/// The most bytes of the value the warning shows before `…`.
 pub const max_shown_bytes = 200;
 
 pub const Refusal = enum {
@@ -37,7 +32,6 @@ pub const Decision = union(enum) {
     refused: Refusal,
 };
 
-/// An empty or all-space value is unset. An accepted value is returned exactly as given, never trimmed.
 pub fn decide(value: ?[]const u8) Decision {
     const raw = value orelse return .unset;
     if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return .unset;
@@ -45,10 +39,7 @@ pub fn decide(value: ?[]const u8) Decision {
     return .{ .accepted = raw };
 }
 
-/// The first rule `url` breaks, or null when it is a loopback http URL with a port. The gateway client trusts a
-/// base URL only when this is null, because the base URL carries the bearer token.
 fn refusalOf(url: []const u8) ?Refusal {
-    // std.http writes the path into the request line as it is, so a CR or LF there would start a header.
     if (url_authority.hasSpaceOrControl(url)) return .invalid_url;
     if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return .invalid_url;
     const uri = std.Uri.parse(url) catch return .invalid_url;
@@ -68,8 +59,6 @@ fn isLoopbackHost(host: []const u8) bool {
         std.mem.eql(u8, host, "[::1]");
 }
 
-/// The one-line warning for a refused value. The value is shown with its credentials, query, and fragment
-/// redacted, its control and invalid bytes escaped, and at most `max_shown_bytes` bytes. Caller owns the result.
 pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{OutOfMemory}![]u8 {
     var redacted: std.ArrayList(u8) = .empty;
     defer redacted.deinit(alloc);
@@ -78,7 +67,6 @@ pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{
     const shown = try alloc.print("{f}", .{text_utils.terminalSafeTextLine(redacted.items)});
     defer alloc.free(shown);
 
-    // `shown` is valid UTF-8, because `terminalSafeTextLine` escapes every invalid byte.
     const cut = text_utils.utf8BackwardBoundary(shown, max_shown_bytes);
     const ellipsis: []const u8 = if (cut < shown.len) "…" else "";
     return alloc.print(
@@ -87,12 +75,6 @@ pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{
     );
 }
 
-/// Everything after the scheme separator, up to and including the last `@`, is replaced by `[redacted]@`. That hides a
-/// user name and password even when they hold `/`, `?`, or `#`. The query and fragment of what is left are then
-/// redacted as well. Over-redaction is on purpose: `http://127.0.0.1:8080/a?t=x@y` shows as `http://[redacted]@y`,
-/// which is safe. A value with no `@` shows as it is, with its query and fragment redacted. When the value does not
-/// start with a scheme and `://`, the cut starts at the first byte, so a `://` later in a password or a query
-/// (`user:pw@host?next=https://x`) cannot move the cut past a secret.
 fn appendRedacted(alloc: Allocator, out: *std.ArrayList(u8), value: []const u8) error{OutOfMemory}!void {
     const scheme_end = if (std.mem.find(u8, value, "://")) |at|
         (if (isScheme(value[0..at])) at + "://".len else 0)
@@ -107,7 +89,6 @@ fn appendRedacted(alloc: Allocator, out: *std.ArrayList(u8), value: []const u8) 
     try appendQueryRedacted(alloc, out, value[rest_start..]);
 }
 
-/// RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
 fn isScheme(text: []const u8) bool {
     if (text.len == 0 or !std.ascii.isAlphabetic(text[0])) return false;
     for (text[1..]) |byte| {
@@ -116,7 +97,6 @@ fn isScheme(text: []const u8) bool {
     return true;
 }
 
-/// `rest` with its query, from the first `?` or `#`, redacted: `?[redacted]`, then `#[redacted]` when a fragment follows.
 fn appendQueryRedacted(alloc: Allocator, out: *std.ArrayList(u8), rest: []const u8) error{OutOfMemory}!void {
     const separator = std.mem.findAny(u8, rest, "?#") orelse {
         try out.appendSlice(alloc, rest);
@@ -333,8 +313,6 @@ test "warningText caps a long value at 200 bytes on a character boundary" {
     const start = "FX_GATEWAY_BASE_URL=".len;
     const end = std.mem.find(u8, text, " is ignored:") orelse return error.TestExpectedReason;
     const shown = text[start..end];
-    // "http://" is 7 bytes; the 2-byte characters after it fill 192 bytes of the cap, and the 200th byte is
-    // a continuation byte, so the cut falls back to 199 bytes before the ellipsis.
     try std.testing.expectEqual(@as(usize, 199 + "…".len), shown.len);
     try std.testing.expect(std.mem.endsWith(u8, shown, "…"));
 }
@@ -365,8 +343,6 @@ fn fuzzGatewayBaseUrl(_: void, smith: *std.testing.Smith) anyerror!void {
     const raw = buffer[0..smith.slice(&buffer)];
 
     switch (decide(raw)) {
-        // The gateway client trusts an accepted value with the bearer token, so it is a loopback http URL that
-        // std.http can write into a request line as it is.
         .accepted => |value| {
             try std.testing.expectEqualStrings(raw, value);
             try std.testing.expect(!url_authority.hasSpaceOrControl(value));
@@ -380,8 +356,6 @@ fn fuzzGatewayBaseUrl(_: void, smith: *std.testing.Smith) anyerror!void {
         .unset => {},
     }
 
-    // A secret before the value's last `@` never shows, whatever comes before it: a scheme, no scheme, or a `://` in
-    // a password or a query. The secret holds no `:`, `/`, or `@`, so it cannot form or move either cut.
     if (std.mem.find(u8, raw, fuzz_secret) != null) return;
     const split = smith.index(raw.len + 1);
     const with_secret = try std.mem.concat(alloc, u8, &.{ raw[0..split], fuzz_secret, "@", raw[split..] });

@@ -1,28 +1,8 @@
-// Runs the built fx along tests/tla/sandbox/SandboxProvider.tla, code to spec:
-// each scenario is one `fx ask` whose scripted model makes one shell call that
-// a rule in the private sandbox config places locally, with a third-party
-// provider (spec L2), or isolated. The provider is provider-fixture.sh in this
-// folder: a small shell program that records each step in a JSON log and ends
-// with the spec's notes. The driver adds its own steps to that log (a stop or a
-// crash), reads what fx told the model, and has TLC check that the model has a
-// behavior that gives the whole run (SandboxProviderTrace.tla).
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/sandbox/driver.ts
-//   bun tests/tla/drivers/sandbox/driver.ts --self-check
-//   bun tests/tla/drivers/sandbox/driver.ts --only workspace-stop
-//
-// --self-check also changes one fact of every accepted run so that no
-// behavior of the model gives it, and requires TLC to reject it.
-//
-// Exit codes: 0 every run accepted, 1 a rejected run (or a tampered run that
-// was accepted), 2 a toolchain or harness failure.
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { binary, targetHelpers, testEnvironment, worktree } from "../lib/context";
-// runFx runs FX_BIN, which defaults to the same zig-out/bin/fx as `binary`.
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 
 const helpers = await targetHelpers();
@@ -31,14 +11,11 @@ const evals = await import(pathToFileURL(join(worktree, "tests", "evals", "eval-
 const { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } = evals;
 
 const FIXTURE = join(worktree, "tests", "tla", "drivers", "sandbox", "provider-fixture.sh");
-// The stand-in for a remote sandbox: it runs each command outside fx's process tree.
 const DAEMON = join(worktree, "tests", "tla", "drivers", "sandbox", "sandbox-daemon.sh");
 const SPEC_DIR = join(TLA_ROOT, "sandbox");
 const ALL_PLACEMENTS = ["local", "workspace", "isolated"] as const;
 type Placement = (typeof ALL_PLACEMENTS)[number];
-// The model calls a remote run `workspace`; the config word for it is `remote`.
 const configRunner = (placement: Placement): string => (placement === "workspace" ? "remote" : placement);
-// One model tick is about 250 ms of real time (SandboxProvider.tla).
 const TICK_MS = 250;
 
 function flag(name: string): boolean {
@@ -58,18 +35,14 @@ type Scenario = {
   placement: Placement;
   tty?: boolean;
   ready?: boolean;
-  // What the remote command does after its gate opens; GATE waits for the driver.
   command: string;
   gated?: boolean;
   then?: "stop" | "crash";
   env?: boolean;
-  // The provider refuses to create the sandbox (fixture act create-fails).
   act?: "create-fails";
-  // The provider waits this long before it starts the command.
   holdMs?: number;
   killDelayMs?: number;
   graceMs?: number;
-  // The call's own timeout, which makes fx stop the run.
   timeoutMs?: number;
 };
 
@@ -143,8 +116,6 @@ async function waitForEvent(providerHome: string, ev: string, timeoutMs = 30_000
   throw new Error(`no ${ev} event within ${timeoutMs} ms`);
 }
 
-// The provider is the oldest process whose command line names this run's
-// private state folder; only this run starts such processes.
 function providerPid(stateDir: string): number | null {
   try {
     const out = execFileSync("pgrep", ["-o", "-f", stateDir], { encoding: "utf8" }).trim();
@@ -154,13 +125,10 @@ function providerPid(stateDir: string): number | null {
   }
 }
 
-// The commands this run's provider started, from its log.
 function commandPids(events: Array<Record<string, unknown>>): number[] {
   return events.filter((e) => e.ev === "start" && typeof e.child === "number").map((e) => e.child as number);
 }
 
-// Whether the process runs. A zombie has ended, but kill -0 still finds it, so
-// the process state is read instead.
 function alive(pid: number): boolean {
   try {
     const state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim();
@@ -170,11 +138,6 @@ function alive(pid: number): boolean {
   }
 }
 
-// The provider's log and the driver's steps as model events. The trace hides the
-// steps fx cannot see (a refused create, a stop before the start, a SIGKILL that
-// left no line, the sends and bring-backs), so they are not listed: an observed
-// event the model hides could never match. A timeout is a stop by fx, so a stop
-// comes before the first kill when fx says it timed out.
 function modelEvents(raw: Array<Record<string, unknown>>, timedOut: boolean): string[] {
   const events: string[] = [];
   for (const e of raw) {
@@ -183,7 +146,7 @@ function modelEvents(raw: Array<Record<string, unknown>>, timedOut: boolean): st
       case "start": case "killsent": case "killed": case "stop": case "crash":
         events.push(String(e.ev));
         break;
-      default: break; // provider, createfail, termexit: hidden in the model
+      default: break;
     }
   }
   if (timedOut && !events.includes("stop")) {
@@ -215,8 +178,6 @@ function sessionId(body: string): string {
   return match[1]!;
 }
 
-// fx's own refusals start with "fx did not run this command:"; the provider's
-// notes start with "fx: " and use the spec's wording (N1, N5, N7, N24, N3, N4, N6).
 function classify(text: string, events: string[], ranLocal: boolean): string {
   if (ranLocal) return "local";
   if (/fx did not run this command:/.test(text) && events.length === 0) return "refused";
@@ -241,7 +202,6 @@ async function runScenario(s: Scenario, dir: string): Promise<Run> {
   mkdirSync(providerHome);
   const spool = join(root, "spool");
   mkdirSync(spool);
-  // Started in its own session, outside fx's process tree, before fx runs.
   const daemon = spawn("sh", [DAEMON, spool], { stdio: "ignore", detached: true });
   daemon.unref();
   try {
@@ -272,7 +232,6 @@ async function runScenario(s: Scenario, dir: string): Promise<Run> {
   const responses: unknown[] = [fakeShellRun("run_1", remote, { ...callArgs, ...(s.timeoutMs ? { timeout_ms: s.timeoutMs } : {}) })];
   if (s.then === "stop") {
     responses.push(async (body: string) => {
-      // The stop follows the start, so the before-start case (holdMs) stops first on purpose.
       if (!s.holdMs) await waitForEvent(providerHome, "start");
       appendEvent(providerHome, "stop");
       return fakeGatewayToolCall("stop_1", "shell", { request: { action: "stop", session_id: sessionId(body) } });
@@ -304,7 +263,6 @@ async function runScenario(s: Scenario, dir: string): Promise<Run> {
     L2_KILL_DELAY_S: s.killDelayMs ? String(s.killDelayMs / 1000) : "0",
     SECRET: "s3cret",
   });
-  // runFx passes this process's environment through; no real login reaches fx.
   env.VERCEL_TOKEN = undefined;
   env.VERCEL_OIDC_TOKEN = undefined;
 
@@ -353,15 +311,12 @@ async function runScenario(s: Scenario, dir: string): Promise<Run> {
     return { observation, constants, text };
   } finally {
     gateway.stop();
-    // Stop only the commands this run's provider started: each one leads its own
-    // session, so its process group is the command and its children.
     for (const pid of commandPids(readEvents(providerHome))) {
       if (alive(pid)) {
         try { process.kill(-pid, "SIGKILL"); } catch {}
         try { process.kill(pid, "SIGKILL"); } catch {}
       }
     }
-    // The daemon is the process this run started; stop it by its pid.
     if (daemon.pid !== undefined) {
       try { process.kill(daemon.pid, "SIGKILL"); } catch {}
     }
@@ -402,7 +357,6 @@ async function accepted(run: { observation: Observation; constants: Record<strin
   fail(2, `TLC failed on the trace in ${dir} (exit ${tlc.exitCode}); see ${join(dir, "tlc.log")}`);
 }
 
-// One fact changed so that no behavior of the model gives the run.
 function tampered(o: Observation): Observation | null {
   if (o.result === "refused") return { ...o, events: ["start"] };
   if (o.placement === "isolated") return { ...o, env: ["KEY"] };

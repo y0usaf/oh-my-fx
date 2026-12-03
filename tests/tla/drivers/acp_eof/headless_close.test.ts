@@ -1,22 +1,3 @@
-// Drives the built `fx acp` through HeadlessClose.tla's ends in the middle
-// of a turn.
-//
-// TLC checks the model first: under headless-close-acp.cfg every rule holds,
-// and under the two current configs, fx before the change, the end of input
-// breaks CloseResumes and a kill breaks KillCounts. The real run then holds
-// the prompt's request at the fake gateway and ends `fx acp`:
-//
-// - the end of its input, SIGTERM, SIGHUP, and SIGINT close: the turn stays
-//   open with its record marked clean (NoFalseCrash), and a prompt with
-//   `continueRecovery` sends the request again (CloseResumes);
-// - SIGKILL leaves the record of the send on the wire, so the next launch
-//   counts the death (KillCounts);
-// - an end of input while a SIGTERM close still runs waits, and the closer
-//   ends fx by SIGTERM, with one close (OneEnd).
-//
-//   bun test ./tests/tla/drivers/acp_eof/headless_close.test.ts
-//
-// Needs Java with tla2tools.jar and a built fx (FX_BIN or zig-out/bin/fx).
 import { expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -77,14 +58,10 @@ function startAcp(cwd: string, env: Record<string, string | undefined>): Acp {
 
 type Record = { phase: number; clean: boolean; deaths: number };
 
-// The newest `recovery` piece in the log (`src/core/recovery/recovery.zig`
-// encode): byte 1 is the phase (1 = sending), bit 0 of byte 2 is
-// `clean_exit`, and byte 7 counts abrupt deaths.
 function newestRecord(log: string): Record | null {
   let found: Record | null = null;
   for (const match of log.matchAll(/"record":(null|"([0-9a-f]{64})")/g)) {
     if (match[2] === undefined) {
-      // A cleared record: the response that ends its request was saved.
       found = null;
       continue;
     }
@@ -94,8 +71,6 @@ function newestRecord(log: string): Record | null {
   return found;
 }
 
-// The reason of the turn's `turn_interrupted` line, "completed", or null for
-// a turn left open.
 function turnEnd(log: string): string | null {
   let end: string | null = null;
   for (const line of log.split("\n")) {
@@ -169,8 +144,6 @@ async function startRun(name: string): Promise<Run> {
 
 type How = "eof" | "SIGTERM" | "SIGHUP" | "SIGINT" | "SIGKILL";
 
-// Starts a prompt whose request the gateway holds, ends `fx acp` by `how`,
-// and returns how it ended and the session's log.
 async function promptAndEnd(run: Run, how: How) {
   const saved = await targetModule("saved-sessions.ts");
   const acp = startAcp(run.workspace, run.env);
@@ -192,8 +165,6 @@ async function promptAndEnd(run: Run, how: How) {
   return { end, sessionId, log, stderr: acp.stderr() };
 }
 
-// Resolves once `ready()` is true. The product writes the files this waits
-// for and gives no other sign, so it looks again every 10 ms.
 function waitFor(ready: () => boolean): Promise<void> {
   return new Promise((resolve) => {
     const look = () => (ready() ? resolve() : setTimeout(look, 10));
@@ -205,7 +176,6 @@ function readText(path: string): string {
   return existsSync(path) ? readFileSync(path, "utf8") : "";
 }
 
-// The next launch continues the stopped turn, and its request goes out again.
 async function continueSendsAgain(run: Run, sessionId: string) {
   const acp = startAcp(run.workspace, run.env);
   try {
@@ -236,10 +206,7 @@ for (const how of ["eof", "SIGTERM", "SIGHUP", "SIGINT"] as const) {
       const { end, sessionId, log, stderr } = await promptAndEnd(run, how);
       if (how !== "eof") expect(end.signal).toBe(how);
       expect(stderr).not.toContain("panic");
-      // CloseResumes: the turn stays open for the next launch.
       expect({ rule: "CloseResumes", end: turnEnd(log) }).toEqual({ rule: "CloseResumes", end: null });
-      // CloseEnd under design_a: the record of the send on the wire is saved
-      // and marked clean, so the close is not counted as a death (NoFalseCrash).
       expect({ step: "CloseEnd", record: newestRecord(log) }).toEqual({
         step: "CloseEnd",
         record: { phase: 1, clean: true, deaths: 0 },
@@ -257,7 +224,6 @@ test("a killed fx acp leaves the record of its send, so the next launch counts t
   try {
     const { end, log } = await promptAndEnd(run, "SIGKILL");
     expect(end.signal).toBe("SIGKILL");
-    // KillCounts: the record of the send on the wire, not marked clean.
     expect({ rule: "KillCounts", record: newestRecord(log) }).toEqual({
       rule: "KillCounts",
       record: { phase: 1, clean: false, deaths: 0 },
@@ -270,7 +236,6 @@ test("a killed fx acp leaves the record of its send, so the next launch counts t
 
 test("an end of input while a SIGTERM close still runs waits, and fx ends by SIGTERM with one close", async () => {
   const run = await startRun("term-then-eof");
-  // The closer holds after its save until the release file exists.
   const held = join(run.root, "closer-held");
   const release = join(run.root, "closer-release");
   const trace = join(run.root, "trace.log");
@@ -289,7 +254,6 @@ test("an end of input while a SIGTERM close still runs waits, and fx ends by SIG
     acp.proc.kill("SIGTERM");
     await within(waitFor(() => existsSync(held)), "the closer to hold after its save");
     acp.proc.stdin!.end();
-    // The end of input either waits on the closer's claim or ends fx itself.
     const endedFirst = await within(
       Promise.race([waitFor(() => readText(trace).includes("event=close_claim_held")).then(() => null), acp.exited]),
       "the end of input to wait, or fx to end",

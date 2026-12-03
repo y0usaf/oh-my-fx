@@ -15,9 +15,6 @@ STEP = "Backfill versions to CDN"
 VERSIONS = ("v0.0.1", "v0.0.2", "v0.0.3")
 PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64")
 
-# Both fakes read all of their stdin, as a real CLI may. A command in the
-# backfill loop that shares the loop's input would then take the versions
-# still to come.
 FAKE_GH = r'''#!/usr/bin/env python3
 import os
 import pathlib
@@ -35,9 +32,6 @@ for platform in os.environ["PLATFORMS"].split():
     (folder / f"fx-{platform}.tar.gz.sha256").write_text(args[2])
 '''
 
-# mktemp as GNU coreutils makes it, the one Linux runners have: -d makes a
-# tmp.XXXXXXXXXX folder in $TMPDIR, or in /tmp. macOS mktemp ignores TMPDIR
-# there, so without this the tests that set TMPDIR would pass on a Mac either way.
 FAKE_MKTEMP = r'''#!/usr/bin/env python3
 import os
 import sys
@@ -123,8 +117,6 @@ class BackfillLoopTests(unittest.TestCase):
             self.assert_every_version_uploaded(*self.run_backfill(pathlib.Path(temp)))
 
     def test_every_version_is_uploaded_with_tmpdir_exported(self) -> None:
-        # Runners and many Linux hosts export TMPDIR, and mktemp -d makes each
-        # version's folder inside it, so the step must not replace or remove it.
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             tmp = root / "tmp"
@@ -135,9 +127,6 @@ class BackfillLoopTests(unittest.TestCase):
             self.assertEqual(list(tmp.iterdir()), [], "the step left a version folder behind")
 
     def test_cleanup_removes_only_the_version_folder(self) -> None:
-        # The last version has no assets, so the run ends in the skip branch.
-        # A cleanup that split the folder's path at a space would remove the
-        # sibling "sp" of TMPDIR "sp ace", which the step does not own.
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             tmp = root / "sp ace"
@@ -153,9 +142,6 @@ class BackfillLoopTests(unittest.TestCase):
             self.assertEqual(list(tmp.iterdir()), [], "the step left a version folder behind")
 
     def test_cancel_removes_only_the_version_folder(self) -> None:
-        # A run cancelled in the middle of a version runs the EXIT trap. A trap
-        # that split the folder's path at a space would remove the sibling "sp"
-        # of TMPDIR "sp ace", which the step does not own.
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             tmp = root / "sp ace"

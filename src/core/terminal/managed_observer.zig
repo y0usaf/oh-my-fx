@@ -38,8 +38,6 @@ pub const Observation = struct {
     }
 };
 
-/// Caller owns the copied metadata and screen. Reading this view does not
-/// acknowledge output or acquire a terminal write lease.
 pub const InputReview = struct {
     session_id: []u8,
     launch_command: []u8,
@@ -74,7 +72,6 @@ pub fn inspectInput(ctx: Context, session_id: []const u8) !InputReview {
     switch (value.session.lifecycle) {
         .running => {},
         .starting => return error.TerminalNotReady,
-        // Input can no longer reach a session that has ended.
         .exited, .lost, .closed => return error.TerminalSessionEnded,
     }
     const command = value.command orelse return error.TerminalCommandUnavailable;
@@ -228,16 +225,10 @@ pub fn observe(
 }
 
 pub const SyncOutcome = enum {
-    /// The requested terminal is indexed, or this owner has no such terminal.
     indexed,
-    /// The requested terminal ended with the fx process that started it.
     ended_with_owner,
 };
 
-/// Indexes this owner's terminals that the managed runtime does not know yet,
-/// which happens after resume. Listing reconciles them first, so a terminal
-/// whose owning fx process is gone reads as lost. Such terminals are never
-/// reattached or indexed; `requested_session_id` reports whether it is one.
 pub fn syncOwned(ctx: Context, requested_session_id: []const u8) !SyncOutcome {
     var catalog_authority = try reloadOwnerCatalogAuthority(ctx);
     defer catalog_authority.deinit();
@@ -259,8 +250,6 @@ pub fn syncOwned(ctx: Context, requested_session_id: []const u8) !SyncOutcome {
         {
             continue;
         }
-        // This process starts and indexes its own terminals, so an unknown
-        // lost terminal belonged to an fx process instance that has exited.
         if (facts.lifecycle == .lost) {
             if (std.mem.eql(u8, facts.session_id, requested_session_id)) {
                 outcome = .ended_with_owner;
@@ -481,7 +470,6 @@ fn mapTerminalFailure(failure: contracts.StructuredError) anyerror {
         .session_lost => error.TerminalSessionLost,
         .authority_denied, .authority_retired => error.TerminalAuthorityLost,
         .cancelled => error.Cancelled,
-        // Only a busy refusal can run again later.
         .capacity_exceeded => if (failure.isBusyRefusal())
             error.TerminalCapacityExceeded
         else
@@ -497,12 +485,10 @@ fn isDefinitiveLoss(err: anyerror) bool {
 }
 
 test "only a capacity refusal marked retryable maps to the retryable error" {
-    // The client's admission refusal, which can run again later.
     try std.testing.expectEqual(
         error.TerminalCapacityExceeded,
         mapTerminalFailure(.{ .action = .read, .code = .capacity_exceeded, .retryable = true }),
     );
-    // The host's own store or monitor limit, which a retry does not lift.
     try std.testing.expectEqual(
         error.TerminalObservationFailed,
         mapTerminalFailure(.{ .action = .read, .code = .capacity_exceeded, .retryable = false }),

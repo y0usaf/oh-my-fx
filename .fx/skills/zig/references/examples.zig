@@ -1,10 +1,7 @@
-// Compile-checked Zig 0.17 examples for the zig skill. Run: zig test examples.zig
-// Passes on Zig 0.17.0 and 0.17.1.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
-// `**` replacement for repeated comptime strings.
 inline fn repeat(comptime text: []const u8, comptime count: usize) *const [text.len * count:0]u8 {
     return comptime blk: {
         var bytes: [text.len * count:0]u8 = @splat(0);
@@ -36,8 +33,6 @@ test "SafeAllocator and BufferFirstAllocator" {
     try std.testing.expectEqual(@as(usize, 0), safe.deinit());
 }
 
-// The entry point from SKILL.md. init.gpa is a SafeAllocator in Debug and
-// ReleaseSafe builds; init.io is the process's std.Io.Threaded.
 fn mainExample(init: std.process.Init) !void {
     const greeting = try init.gpa.print("hello, {s}", .{"zig"});
     defer init.gpa.free(greeting);
@@ -48,7 +43,6 @@ fn mainExample(init: std.process.Init) !void {
 }
 
 test "the std.process.Init entry point compiles" {
-    // Taking the address forces semantic analysis of the whole body.
     _ = &mainExample;
 }
 

@@ -27,8 +27,6 @@ pub const Decoder = struct {
         return self.stage != 0;
     }
 
-    /// Decodes one byte the terminal sent. The result carries the chord the
-    /// byte names, next to its unchanged event.
     pub fn feed(
         self: *Decoder,
         byte: u8,
@@ -37,9 +35,6 @@ pub const Decoder = struct {
         return self.feedWith(byte, context, true);
     }
 
-    /// Decodes a byte that core replays after routing a `remapped_byte`. The
-    /// original report already named its chord, so the replay names none, and
-    /// a personal shortcut cannot fire twice for one key press.
     pub fn feedReplay(
         self: *Decoder,
         byte: u8,
@@ -150,7 +145,6 @@ pub const Decoder = struct {
         return ingress;
     }
 
-    /// Whether a sequence has waited past its timeout, so `flush` would act on it.
     pub fn flushDue(self: *const Decoder, now_ms: i64, timeout_ms: i64) bool {
         if (self.stage == 0) return false;
         const effective_timeout_ms = if (escape_parser.isMouseReportPayloadStage(self.stage))

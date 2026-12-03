@@ -1,29 +1,3 @@
-// Runtime driver: drives the real `fx acp` binary against a local fake
-// Gateway and asks TLC whether what a client sees is a behavior of the models
-// in tests/tla/acp/:
-//   - the stop reason of finished, length-limited, step-limited, kept-failure,
-//     dropped-failure, cancelled, and steered turns, and whether the next
-//     prompt's request holds the turn the stop reason ended
-//     (AcpStopReasons.tla, through AcpStopReasonsTrace.tla). A kept failure is
-//     a failed turn fx saves (an empty reply twice, malformed tool arguments,
-//     a repeated terminal validation or shell failure, a failed request after
-//     a tool step); a dropped failure is one it leaves out (HTTP 401 or 400 on
-//     the first request, a stream cut inside a tool call);
-//   - the config options of session/new, session/set_config_option, and
-//     session/load (AcpConfigCategories.tla, through
-//     AcpConfigCategoriesTrace.tla);
-//   - the progress text of shell commands whose output chunks end inside
-//     characters, on stdout and stderr (AcpCommandOutput.tla, through
-//     AcpCommandOutputTrace.tla). Each plan makes the command runner cut
-//     output where the plan says: a line end, 4096 bytes without one, or exit.
-//     The command holds on a named pipe after each write until the driver has
-//     read that write's progress frame, so no run depends on timing.
-//
-//   bun tests/tla/drivers/acp/conformance/driver.ts --label main   # after zig build
-//
-// No live model calls: every fx process gets an environment written out in
-// full, with a fake key and the fake Gateway's URLs, and each run checks the
-// fake Gateway saw its requests.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -52,7 +26,6 @@ type Helpers = {
   fakeGatewaySse: (events: object[]) => Response;
 };
 
-// A model with both speed lanes, so session/new lists fast and ultrafast.
 const LANES_MODEL = "openai/gpt-6-astra";
 const PLAIN_MODEL = "anthropic/test-plain-model";
 const CATALOG = [
@@ -69,8 +42,6 @@ const CATALOG = [
   { id: PLAIN_MODEL, name: "Claude Plain", type: "language", owned_by: "anthropic", tags: ["tool-use"] },
 ];
 
-// ------------------------------------------------------------- processes --
-
 type Run = { root: string; home: string; workspace: string };
 
 function makeRun(prefix: string, settings: object = {}): Run {
@@ -83,8 +54,6 @@ function makeRun(prefix: string, settings: object = {}): Run {
   return { root, home, workspace };
 }
 
-/// The whole environment of an fx process under test, written out: nothing
-/// is inherited, so no real credential or Gateway URL can reach it.
 function fxEnvironment(run: Run, gateway: Gateway, extra: Record<string, string> = {}): Record<string, string> {
   return {
     PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -127,8 +96,6 @@ async function startSession(acp: Acp, run: Run, mode: string): Promise<{ session
   return { sessionId, configOptions: created.result.configOptions };
 }
 
-/// The turn ends a native session's v2 log holds after the process exits:
-/// the interrupted turns' reasons, and how many turns it superseded.
 function savedTurnEnds(run: Run, sessionId: string, readLog: JsonlReader): { ends: string[]; superseded: number } {
   const text = readFileSync(join(run.home, ".fx", "sessions", "v2", sessionId, "log.jsonl"), "utf8");
   const lines = readLog(text);
@@ -150,9 +117,6 @@ function deferred() {
   return { promise, resolve };
 }
 
-// ----------------------------------------------------------- stop reasons --
-
-/// One shell call that runs at once, for a model reply that asks for it.
 const shellCall = (helpers: Helpers, id: string) =>
   helpers.fakeGatewayToolCall(id, "shell", { request: { action: "run", command: "echo one", yield_time_ms: 30_000 } });
 
@@ -167,11 +131,6 @@ async function stopReasons(fxBin: string, helpers: Helpers, readers: { complete:
     headers: { "content-type": "application/json" },
   });
 
-  /// One turn that ends for `cause`. With `probe`, a second prompt follows and
-  /// the first request it makes says whether the next prompt holds the first
-  /// prompt, which is its own probe text, and each text in `keeps` (the first
-  /// tool call's id): the turn is kept when all are there, dropped when none
-  /// is, and a request with some of them fails the run.
   const single = async (
     name: string,
     cause: string,
@@ -203,9 +162,7 @@ async function stopReasons(fxBin: string, helpers: Helpers, readers: { complete:
       }
       observations.push({ cause, response: "prompt", wire: String(answer.result.stopReason), history });
       if (options.checkLog) {
-        // A clean exit writes the session's log, so the refused turn's end is read after it.
         const closed = await acp.close();
-        // A killed fx may have torn its last line, so only a clean exit is read strictly.
         const saved = savedTurnEnds(run, sessionId, closed.killed ? readers.complete : readers.ended);
         if (JSON.stringify(saved.ends) !== JSON.stringify(["failed"]) || saved.superseded !== 1) {
           throw new Error(`${name}: the session log ends the refused turn as ${JSON.stringify(saved.ends)} with ${saved.superseded} superseded; expected [\"failed\"] and 1`);
@@ -218,15 +175,9 @@ async function stopReasons(fxBin: string, helpers: Helpers, readers: { complete:
     }
   };
   await single("finished", "finished", [helpers.fakeGatewayFinalText("Done."), helpers.fakeGatewayFinalText("Next.")], { probe: true });
-  // A cut reply that holds text makes fx ask the model to go on, and the third
-  // cut reply in a row ends the turn length-limited (output_limit.zig decide).
   await single("length", "length_limit", [lengthReply(), lengthReply(), lengthReply()]);
   await single("auth", "dropped_failure", [unauthorized(), helpers.fakeGatewayFinalText("Next.")], { probe: true });
-  // No next prompt: a second prompt in the same process would supersede the
-  // refused turn itself. The turn must end in the session log at the clean exit.
   await single("auth-log", "dropped_failure", [unauthorized()], { checkLog: true });
-  // The step limit of two ends the turn after its second model request, and
-  // the next prompt carries on from where it stopped.
   await single(
     "step-limit",
     "step_limit",
@@ -235,9 +186,6 @@ async function stopReasons(fxBin: string, helpers: Helpers, readers: { complete:
   );
 
 
-  // A failed turn fx keeps. Each ends the turn with a notice that says to
-  // continue, and the saved history holds the prompt and, where the turn ran a
-  // tool call, the call.
   const emptyReply = () => helpers.fakeGatewaySse([
     { type: "finish", finishReason: { unified: "other", raw: "UNEXPECTED_TOOL_CALL" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 8 } } },
   ]);
@@ -304,10 +252,8 @@ async function stopReasons(fxBin: string, helpers: Helpers, readers: { complete:
     { mode: "full-access", probe: true, keeps: ["tool_1"] },
   );
 
-  // A failed turn fx leaves out: HTTP 400 on the first request. There is no broken-stream case: ACP retries a dropped stream without a cap (recovery.zig retry_budget_ms, Recovery.tla BudgetEnds), so it never ends the turn.
   await single("first-400", "dropped_failure", [badRequest(), next()], { probe: true });
 
-  // A cancel while the model is still answering.
   {
     const run = makeRun("fx-acp-conf-cancel-");
     const asked = deferred();
@@ -336,8 +282,6 @@ async function stopReasons(fxBin: string, helpers: Helpers, readers: { complete:
     }
   }
 
-  // A steering prompt the turn absorbs, and the turn then ends: both responses
-  // carry the turn's reason.
   const steered = async (name: string, cause: string, seconds: unknown[], steps?: number) => {
     const run = makeRun(`fx-acp-conf-steer-${name}-`);
     const asked = deferred();
@@ -375,13 +319,9 @@ async function stopReasons(fxBin: string, helpers: Helpers, readers: { complete:
     }
   };
   await steered("length", "length_limit", [lengthReply(), lengthReply(), lengthReply()]);
-  // The steering prompt starts the second model request, which asks for a
-  // command and meets the step limit of two.
   await steered("step-limit", "step_limit", [shellCall(helpers, "steer_limit_step")], 2);
   return observations;
 }
-
-// ---------------------------------------------------------- config options --
 
 const optionsOf = (configOptions: unknown): Array<{ id: string; category: string }> => {
   if (!Array.isArray(configOptions)) throw new Error(`no configOptions: ${JSON.stringify(configOptions)}`);
@@ -401,7 +341,6 @@ async function configOptions(fxBin: string, helpers: Helpers): Promise<OptionsOb
       if (set?.error) throw new Error(`set model ${model}: ${JSON.stringify(set.error)}`);
       observations.push({ op: "set", options: optionsOf(set.result.configOptions) });
     }
-    // The first turn saves the session, so a new process can load it.
     const prompt = await acp.call("session/prompt", { sessionId, prompt: [{ type: "text", text: "Save this chat." }] });
     if (prompt?.error) throw new Error(`prompt: ${JSON.stringify(prompt.error)}`);
     requireGatewayRequests(gateway, 1, "options");
@@ -419,17 +358,11 @@ async function configOptions(fxBin: string, helpers: Helpers): Promise<OptionsOb
   return observations;
 }
 
-// --------------------------------------------------------- command output --
-
-// One chunk the runner delivers: whole lines, or 4096 bytes without a line
-// end, or what is left at exit. `pad` spaces come first, then `bytes`.
 type PlanChunk = { src: "stdout" | "stderr"; pad: number; bytes: number[] };
 type OutputPlan = { name: string; chunks: PlanChunk[] };
 
-const RUNNER_FLUSH_BYTES = 4096; // pending_output_flush_bytes in src/core/execution/command_runner.zig
+const RUNNER_FLUSH_BYTES = 4096;
 const NEWLINE = 0x0a;
-// a, a continuation byte, and lead bytes of 2-, 3- and 4-byte sequences that
-// form valid characters with 0x9f, and FF, which never starts one.
 const ALPHABET = [0x61, 0x9f, 0xd0, 0xe2, 0xf0, 0xff];
 
 const line = (src: PlanChunk["src"], ...bytes: number[]): PlanChunk => ({ src, pad: 0, bytes: [...bytes, NEWLINE] });
@@ -474,21 +407,14 @@ function randomOutputPlans(count: number, seed: number): OutputPlan[] {
       const src = pick(["stdout", "stderr"] as const);
       chunks.push(rand() < 0.5 ? fill(src, ...bytes(1, 3)) : line(src, ...bytes(0, 4)));
     }
-    // What is left at exit comes out stdout first, then stderr.
     if (rand() < 0.7) chunks.push(rest("stdout", ...bytes(1, 3)));
     if (rand() < 0.5) chunks.push(rest("stderr", ...bytes(1, 3)));
     return { name: `r${String(index + 1).padStart(2, "0")}-seed${seed}`, chunks };
   });
 }
 
-/// The runner delivers a chunk at once when it fills 4096 bytes or ends a line,
-/// which sends one output frame. What is left at exit waits for the call to end.
 const sendsFrame = (chunk: PlanChunk) => chunk.pad > 0 || chunk.bytes.at(-1) === NEWLINE;
 
-/// A POSIX shell command that writes each chunk. After each chunk that sends a
-/// frame it reads the named pipe `gates[n]`, which the driver writes once it
-/// has read that frame, so the next chunk reaches the runner as a chunk of its
-/// own whatever the speed of the machine.
 function commandFor(plan: OutputPlan, gates: string[]): string {
   const octal = (bytes: number[]) => bytes.map((byte) => `\\${byte.toString(8).padStart(3, "0")}`).join("");
   let held = 0;
@@ -499,14 +425,10 @@ function commandFor(plan: OutputPlan, gates: string[]): string {
   }).join("; ");
 }
 
-/// An output update has no status or `in_progress`. Only `completed` and
-/// `failed` end the call, and fx's content updates for command output have no
-/// status (`writeToolCallContentUpdate` in src/acp/types.zig).
 function isOutputStatus(status: unknown): boolean {
   return status === undefined || status === "in_progress";
 }
 
-/// The output frames fx has sent so far for `callId`: updates that carry text.
 function progressFrames(acp: Acp, callId: string): number {
   return acp.lines.filter(({ message }) => {
     const update = message?.params?.update;
@@ -577,33 +499,25 @@ async function commandOutput(fxBin: string, helpers: Helpers, plan: OutputPlan):
   }
 }
 
-// ---------------------------------------------------------------- controls --
-
 function controls(stop: StopObservation[], options: OptionsObservation[], output: { events: OutputEvent[]; frames: OutputFrame[] }) {
   const tamperedStop = structuredClone(stop);
   const length = tamperedStop.find((o) => o.cause === "length_limit");
   if (length) length.wire = "max_output_tokens";
-  // The step limit answered with refusal, as fx did before it named itself.
   const refusedLimit = structuredClone(stop);
   const limit = refusedLimit.find((o) => o.cause === "step_limit" && o.history === "kept");
   if (limit) limit.wire = "refusal";
-  // The step limit's turn missing from the next request.
   const droppedLimit = structuredClone(stop);
   const kept = droppedLimit.find((o) => o.cause === "step_limit" && o.history === "kept");
   if (kept) kept.history = "dropped";
-  // A failed request's turn still in the next request.
   const keptFailure = structuredClone(stop);
   const failed = keptFailure.find((o) => o.cause === "dropped_failure" && o.history === "dropped");
   if (failed) failed.history = "kept";
-  // A failed turn fx keeps answered with refusal, as fx did before it.
   const refusedKept = structuredClone(stop);
   const keptAnswer = refusedKept.find((o) => o.cause === "kept_failure");
   if (keptAnswer) keptAnswer.wire = "refusal";
-  // A failed turn fx leaves out answered with end_turn.
   const endedDropped = structuredClone(stop);
   const droppedAnswer = endedDropped.find((o) => o.cause === "dropped_failure");
   if (droppedAnswer) droppedAnswer.wire = "end_turn";
-  // A failed turn answered with end_turn that the next request leaves out.
   const droppedKept = structuredClone(stop);
   const keptHistory = droppedKept.find((o) => o.cause === "kept_failure" && o.history === "kept");
   if (keptHistory) keptHistory.history = "dropped";
@@ -626,8 +540,6 @@ function controls(stop: StopObservation[], options: OptionsObservation[], output
     { name: "stop-empty", model: "stop" as const, trace: [], expect: "TOOL_ERROR" },
   ];
 }
-
-// -------------------------------------------------------------------- main --
 
 function argValue(name: string): string | undefined {
   const index = process.argv.indexOf(name);
@@ -690,7 +602,6 @@ async function main() {
     firstOutput ??= trace;
   }
 
-  // Controls show the bridge tells conforming runs from tampered ones.
   const controlResults = [];
   if (stop && options && firstOutput) {
     for (const control of controls(stop, options, firstOutput)) {

@@ -1,16 +1,11 @@
-//! Places a shell command in a sandbox through a provider program. Outside code imports only this file.
-
 const std = @import("std");
 const policy = @import("policy.zig");
 const launch = @import("launch.zig");
 const runner_main = @import("runner_main.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
-/// The word after the binary name that starts the built-in runner (spec L4).
 pub const subcommand = runner_main.subcommand;
-/// The built-in runner's process entry, called first in `main` (spec L4).
 pub const runBuiltin = runner_main.runBuiltin;
-/// The exit code of a run that did not start (spec L6).
 pub const exit_did_not_run = runner_main.exit_did_not_run;
 
 pub const LastRemote = policy.LastRemote;
@@ -23,8 +18,6 @@ pub const SetupPromptContext = struct {
     last_destination: ?LastRemote = null,
 };
 
-/// Builds the `/sandbox setup` prompt as the user's turn from the current settings,
-/// the last saved destination, and the running fx binary path. Pure (no I/O).
 pub fn setupPrompt(alloc: std.mem.Allocator, ctx: SetupPromptContext) std.mem.Allocator.Error![]u8 {
     const bin = try setup_host.fxCommandWord(alloc, ctx.fx_bin);
     defer alloc.free(bin);
@@ -103,8 +96,6 @@ pub const RemoteResult = setup_host.Result;
 pub const SetupIntent = setup_host.SetupIntent;
 pub const team_setting_key = setup_host.team_setting_key;
 pub const project_setting_key = setup_host.project_setting_key;
-/// The refusal text for a missing login (E5): the same text remote setup gives,
-/// so placement and setup say the same thing.
 pub const login_missing_text = setup_host.e5_text;
 pub const login_expired_text = setup_host.e6_text;
 pub const no_channel_text = setup_host.e7_text;
@@ -142,8 +133,6 @@ test "setupPrompt includes fx path, settings, last destination, and no-guess rul
     try std.testing.expect(std.mem.find(u8, defaults, "/opt/fx/bin/fx config set sandbox_team <slug>") != null);
     try std.testing.expect(std.mem.find(u8, defaults, "/opt/fx/bin/fx config unset sandbox_team") != null);
     try std.testing.expect(std.mem.find(u8, defaults, "do not guess") != null);
-    // One team's projects only, and never a wait on a login prompt (a SAML team's
-    // `vercel project ls` waits for a browser login).
     try std.testing.expect(std.mem.find(u8, defaults, "Then list the projects of that one team with `vercel project ls --scope <team>`") != null);
     try std.testing.expect(std.mem.find(u8, defaults, "If a Vercel command waits for a login, stop it and ask me instead.") != null);
     try std.testing.expect(std.mem.find(u8, defaults, "list my choices") == null);

@@ -1,13 +1,3 @@
-//! The toolbox menu: one short line for each skill, MCP server, custom tool,
-//! and built-in tool that fx keeps out of the tools list, so the model sees
-//! what it can use without fx sending all of it. The `toolbox` tool opens and
-//! runs what the menu lists.
-//!
-//! fx renders the menu once for a session and sends the same bytes on every
-//! request, so a server going down, or a skill installed mid-session, never
-//! changes what an earlier request sent (`tests/tla/toolbox/Toolbox.tla`
-//! MenuFixed and PrefixStable). Changes reach the model as notes at the end
-//! of the conversation instead.
 const std = @import("std");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -20,52 +10,27 @@ const build_options = @import("build_options");
 
 const Allocator = std.mem.Allocator;
 
-/// Whether this build has the toolbox tool. libfx builds have none of fx's
-/// own tools.
 pub const built = build_options.builtin_tools;
 
-/// The name of the tool that opens and runs what the menu lists.
 pub const tool_name = "toolbox";
 
-/// The name a call has when it is the toolbox tool, or null in a build
-/// without it, where a host's own tool may have the name. Code that cannot
-/// import this file, such as the compactor, is handed it; every other reader
-/// of a call's name asks `isCall`.
 pub const call_name: ?[]const u8 = if (built) tool_name else null;
 
-/// Whether a call or tool named `name` is the toolbox tool. Never in a build
-/// without it, where a host's own tool may have the name: there this is false
-/// at compile time, so every toolbox branch after it drops out of the build.
 pub inline fn isCall(name: []const u8) bool {
     if (comptime call_name == null) return false;
     return std.mem.eql(u8, name, call_name.?);
 }
 
-/// Whether a request's advertised tools include toolbox.
 pub inline fn isAdvertised(advertised_names: []const []const u8) bool {
     if (comptime !built) return false;
     for (advertised_names) |name| if (isCall(name)) return true;
     return false;
 }
 
-/// Built-in tools whose work toolbox does: fx doesn't send them.
 pub const replaced = [_][]const u8{ "capability_search", "mcp_select_tool", "skill" };
 
-/// Built-in tools fx lists in the menu and runs through toolbox instead of
-/// sending them, unless settings say otherwise.
 pub const default_behind = [_][]const u8{"install_skill"};
 
-/// What a toolbox open or search stands for, so the permission rules and a
-/// subagent's profile decide it as the tool it replaced: reading a skill is
-/// `skill` with the skill's name, opening an MCP server or tool is
-/// `mcp_select_tool` with its name, and searching is `capability_search`.
-/// Null for a run, which is admitted as the call it carries, for opening a
-/// built-in tool's definition, and for arguments that don't parse. An open
-/// with `kind` is decided as that kind. Without one it is decided in the
-/// order open reads: a skill in `locations` first, whatever other tool or
-/// server shares its name, then a built-in, an MCP tool, and one of the
-/// turn's `servers`. Any other name is taken as a skill's, since open reads
-/// it as a skill installed since the turn began. The result borrows `arena`.
 pub fn lookupOf(
     arena: Allocator,
     call: core_types.ToolCall,
@@ -101,9 +66,6 @@ pub fn lookupOf(
     return .{ .permission = "skill", .target = target };
 }
 
-/// The name of the skill `target` opens, a name or a location, or null when
-/// it names no skill. A location fx can't resolve keeps its own text, so a
-/// rule for every skill still holds.
 fn skillNamed(arena: Allocator, locations: ?*const skill_contract.Locations, target: []const u8) Allocator.Error!?[]const u8 {
     const catalog = if (locations) |value| value.* else skill_contract.Locations{};
     const is_location = std.mem.startsWith(u8, target, "skill:") or std.Io.Dir.path.isAbsolute(target);
@@ -119,9 +81,6 @@ fn skillNamed(arena: Allocator, locations: ?*const skill_contract.Locations, tar
     return target;
 }
 
-/// Whether toolbox runs `tool` for the model. A host's own tool is called
-/// directly instead: a durable session reruns it by its name after a crash,
-/// under the host's rerun policy.
 pub fn runs(tool: tool_dispatch.Tool) bool {
     return tool.executor_kind != .host;
 }
@@ -129,16 +88,9 @@ pub fn runs(tool: tool_dispatch.Tool) bool {
 pub const Carried = struct {
     name: []const u8,
     arguments_json: []const u8,
-    /// The model wrote the arguments as JSON text, which `runArguments` read.
     arguments_from_text: bool = false,
 };
 
-/// A run's `arguments` as the object the tool takes: the object itself, or
-/// the object that JSON text holds, since some models write the arguments as
-/// text. Only one level of text is read. Null for any other value, which the
-/// tool's decode refuses; a decoded object is allocated in `arena`. Decode
-/// and `carriedCall` both read arguments through this, so a call is carried
-/// exactly when decode reads it as a run.
 pub fn runArguments(arena: Allocator, value: std.json.Value) Allocator.Error!?std.json.Value {
     var decoded = value;
     tool_args.normalizeCompositeObjectValue(arena, &decoded) catch |err| switch (err) {
@@ -148,14 +100,8 @@ pub fn runArguments(arena: Allocator, value: std.json.Value) Allocator.Error!?st
     return if (decoded == .object) decoded else null;
 }
 
-/// The keys toolbox reads for open and search. The tool's decode
-/// (`src/tools/capabilities/toolbox.zig`) refuses a run that has any of them.
 const not_run_keys = [_][]const u8{ "open", "search", "resource", "server", "offset", "kind", "limit", "cursor" };
 
-/// The call a `toolbox {run}` call carries: the tool it names and its
-/// arguments as JSON, "{}" when it gives none. Null for any other call and
-/// for arguments the tool's decode doesn't read as a run, such as a run that
-/// also opens or searches, so that call reaches decode and gets its reason.
 pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!?Carried {
     if (!isCall(name)) return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch |err| switch (err) {
@@ -176,9 +122,6 @@ pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u
     return .{ .name = target.string, .arguments_json = arguments.written(), .arguments_from_text = from_text };
 }
 
-/// The alias of the MCP tool a call runs: its own name for a direct call,
-/// and the one a `toolbox {run}` carries. Null for any other call, an open
-/// or a search of an MCP tool included. Borrows `name` or `arena`.
 pub fn mcpToolAlias(arena: Allocator, name: []const u8, arguments_json: ?[]const u8) Allocator.Error!?[]const u8 {
     if (core_types.isMcpToolName(name)) return name;
     const run = (try carriedCall(arena, name, arguments_json orelse return null)) orelse return null;
@@ -205,14 +148,6 @@ test "the MCP tool a call runs is its own name or the one its toolbox run carrie
     }
 }
 
-/// The call a `toolbox {run}` of a built-in tool shows as on its rows: the
-/// call fx runs for it, of that tool with that tool's arguments under the
-/// toolbox call's id, so the rows read as a direct call of the tool from
-/// start to end, live and after a resume. Null for any other call, which
-/// keeps toolbox's own rows: an open or a search, a run of an MCP tool,
-/// whose row already reads as a direct call of it, and a run of a name
-/// `registry` doesn't hold or that toolbox doesn't run. The result borrows
-/// `call` and `arena`.
 pub fn shownBuiltinRun(arena: Allocator, registry: tool_dispatch.Registry, call: core_types.ToolCall) Allocator.Error!?core_types.ToolCall {
     const run = (try carriedCall(arena, call.name, call.arguments_json)) orelse return null;
     if (std.mem.eql(u8, run.name, tool_name) or core_types.isMcpToolName(run.name)) return null;
@@ -248,7 +183,6 @@ test "a run's arguments written as JSON text are carried as their object, and ot
         "\"\"",
         "\"  \"",
         "\"{\\\"a\\\":1} x\"",
-        // Text of text of an object: only one level is read.
         "\"\\\"{\\\\\\\"a\\\\\\\":1}\\\"\"",
         "null",
         "40",
@@ -258,7 +192,6 @@ test "a run's arguments written as JSON text are carried as their object, and ot
         try std.testing.expect(try carriedCall(arena, tool_name, call) == null);
     }
 
-    // Text nested past what Stringify can write back is refused, not carried.
     var deep: std.Io.Writer.Allocating = .init(arena);
     try deep.writer.writeAll("{\"run\":\"mcp_fixture_echo\",\"arguments\":\"");
     for (0..300) |_| try deep.writer.writeAll("{\\\"a\\\":");
@@ -293,9 +226,6 @@ test "an open of a skill named like a tool or server is decided as the skill, un
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const registry = @import("../../builtins/tools.zig").registry;
-    // A skill's name is any text without a slash, so it can be a built-in's,
-    // an MCP tool's, or a server's. Open reads the skill first, so its rules
-    // must decide it.
     const skills = [_]skill_contract.Skill{
         .{ .name = "read_file", .description = "", .path = "/skills/read_file", .source = .global_fx },
         .{ .name = "mcp_notes", .description = "", .path = "/skills/mcp_notes", .source = .global_fx },
@@ -307,13 +237,11 @@ test "an open of a skill named like a tool or server is decided as the skill, un
     const cases = [_]Case{
         .{ .arguments = "{\"open\":\"read_file\"}", .permission = "skill", .target = "read_file" },
         .{ .arguments = "{\"open\":\"mcp_notes\"}", .permission = "skill", .target = "mcp_notes" },
-        // Open names both and opens nothing; the skill's rules still decide it.
         .{ .arguments = "{\"open\":\"linear\"}", .permission = "skill", .target = "linear" },
         .{ .arguments = "{\"open\":\"linear\",\"kind\":\"skill\"}", .permission = "skill", .target = "linear" },
         .{ .arguments = "{\"open\":\"linear\",\"kind\":\"mcp_server\"}", .permission = "mcp_select_tool", .target = "linear" },
         .{ .arguments = "{\"open\":\"mcp_notes\",\"kind\":\"tool\"}", .permission = "mcp_select_tool", .target = "mcp_notes" },
         .{ .arguments = "{\"open\":\"read_file\",\"kind\":\"tool\"}", .permission = null },
-        // A kind open can't place stays with the name the model gave.
         .{ .arguments = "{\"open\":\"elsewhere\",\"kind\":\"skill\"}", .permission = "skill", .target = "elsewhere" },
     };
     for (cases) |case| {
@@ -330,8 +258,6 @@ test "an open or search is decided as the tool it replaced" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const registry = @import("../../builtins/tools.zig").registry;
-    // The skill's folder has another name, so a location resolves to the
-    // skill's own name, which its rules are written for.
     const skills = [_]skill_contract.Skill{.{ .name = "workflow", .description = "", .path = "/skills/other-folder", .source = .global_fx }};
     const locations: skill_contract.Locations = .{ .namespace = 7, .roots = &.{"/skills"}, .skills = &skills };
     const servers = [_][]const u8{"linear"};
@@ -342,12 +268,8 @@ test "an open or search is decided as the tool it replaced" {
         .{ .arguments = "{\"open\":\"skill:0000000000000007:0/other-folder\"}", .permission = "skill", .target = "workflow" },
         .{ .arguments = "{\"open\":\"linear\"}", .permission = "mcp_select_tool", .target = "linear" },
         .{ .arguments = "{\"open\":\"mcp_linear_search\"}", .permission = "mcp_select_tool", .target = "mcp_linear_search" },
-        // Open reads a name it can't place as a skill installed since the
-        // turn began.
         .{ .arguments = "{\"open\":\"installed-later\"}", .permission = "skill", .target = "installed-later" },
         .{ .arguments = "{\"search\":\"issues\",\"server\":\"linear\"}", .permission = "capability_search", .target = "*" },
-        // A built-in tool's definition, a run, and arguments that don't
-        // parse are decided as toolbox itself or as the call a run carries.
         .{ .arguments = "{\"open\":\"install_skill\"}", .permission = null },
         .{ .arguments = "{\"run\":\"read_file\",\"arguments\":{}}", .permission = null },
         .{ .arguments = "not json", .permission = null },
@@ -385,14 +307,11 @@ test "a toolbox run of a built-in tool shows as a direct call of it, and any oth
     try std.testing.expectEqualStrings("web_fetch", shown.name);
     try std.testing.expectEqualStrings("{\"url\":\"https://example.com/page\"}", shown.arguments_json);
     try std.testing.expectEqualStrings(tool_name, shown.carried_by.?);
-    // Arguments written as JSON text show as their object, as fx runs them.
     const text = (try shownBuiltinRun(arena, registry, .{ .id = "t", .name = tool_name, .arguments_json = "{\"run\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}" })).?;
     try std.testing.expectEqualStrings("read_file", text.name);
     try std.testing.expectEqualStrings("{\"path\":\"notes.txt\"}", text.arguments_json);
     const kept = [_][]const u8{
-        // An MCP tool's run already reads as a direct call of it.
         "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}",
-        // A name fx doesn't hold keeps toolbox's own row, which names it.
         "{\"run\":\"no_such_tool\",\"arguments\":{}}",
         "{\"run\":\"toolbox\",\"arguments\":{\"open\":\"x\"}}",
         "{\"open\":\"read_file\"}",
@@ -417,36 +336,21 @@ pub const Kind = enum { skill, mcp_server, tool };
 
 pub const Entry = struct {
     kind: Kind,
-    /// What the model passes to `toolbox {open}` or `toolbox {run}`.
     name: []const u8,
-    /// Free text from the entry's owner; the menu keeps its first sentence.
     description: []const u8 = "",
-    /// For an MCP server: how many tools it has, when fx knows.
     tool_count: ?usize = null,
-    /// What to open it as when `name` alone is ambiguous: the location of a
-    /// skill that shares its name with another.
     open_as: ?[]const u8 = null,
 };
 
-/// The most a rendered menu may take; `renderBounded` lists fewer entries of
-/// each kind until it fits.
 pub const max_menu_bytes = 32 * 1024;
 
-/// Room before the menu for a line that leads it, such as the skill
-/// discovery warning.
 pub const max_lead_bytes = 512;
 
 pub const Bounded = struct {
-    /// Owned by the caller.
     menu: []u8,
-    /// True when the menu had to shorten descriptions or list fewer entries
-    /// to fit.
     shortened: bool,
 };
 
-/// `render` within `limits.max_bytes` and `max_menu_bytes`: shorter
-/// descriptions first, down to names alone, so every listed name stays, and
-/// only then fewer entries of each kind.
 pub fn renderBounded(alloc: Allocator, entries: []const Entry, limits: Limits) Allocator.Error!Bounded {
     const bound = @min(limits.max_bytes, max_menu_bytes);
     var current = limits;
@@ -455,8 +359,6 @@ pub fn renderBounded(alloc: Allocator, entries: []const Entry, limits: Limits) A
         if (menu.len <= bound or current.per_kind == 0) {
             const shortened = current.line_bytes != limits.line_bytes or current.per_kind != limits.per_kind;
             if (menu.len <= bound) return .{ .menu = menu, .shortened = shortened };
-            // Nothing listed and still past the bound, which is then smaller
-            // than the menu's own text: keep the bound, cut on a character.
             defer alloc.free(menu);
             return .{ .menu = try alloc.dupe(u8, text_utils.utf8PrefixByBytes(menu, bound)), .shortened = true };
         }
@@ -468,17 +370,11 @@ pub fn renderBounded(alloc: Allocator, entries: []const Entry, limits: Limits) A
 }
 
 pub const Limits = struct {
-    /// Entries of one kind listed in full; the rest are counted and left to
-    /// `toolbox {search}`.
     per_kind: usize = 60,
-    /// The longest short line, in bytes, before it is cut.
     line_bytes: usize = 100,
-    /// The most the menu may take, such as the skill catalog's budget; never
-    /// more than `max_menu_bytes`.
     max_bytes: usize = max_menu_bytes,
 };
 
-/// The menu's opening, the same in every workspace.
 pub const intro =
     "Skills, MCP servers, and tools you can use through the toolbox tool are listed below; they are not in your tool list.\n" ++
     "Use toolbox with open to read a skill's instructions, see a tool's arguments, or list an MCP server's tools; with search to find skills and tools by what you need, each tool with its arguments; with run to run a tool by its name with its arguments. To use an MCP server, search it with its name as server, then run what you find. To open a name listed under two headings, add kind.\n" ++
@@ -490,9 +386,6 @@ const sections = [_]struct { kind: Kind, title: []const u8, noun: []const u8 }{
     .{ .kind = .tool, .title = "Tools", .noun = "tools" },
 };
 
-/// The menu for `entries`, or "" when there is nothing to list. Entries keep
-/// the order they come in within each kind, so the same entries always give
-/// the same bytes. The caller owns the result.
 pub fn render(alloc: Allocator, entries: []const Entry, limits: Limits) Allocator.Error![]u8 {
     if (entries.len == 0) return alloc.dupe(u8, "");
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -501,10 +394,6 @@ pub fn render(alloc: Allocator, entries: []const Entry, limits: Limits) Allocato
     return out.toOwnedSlice();
 }
 
-/// How to keep a large MCP result out of the conversation, for a menu that
-/// lists MCP servers. Empty where the `fx mcp call` bridge does not exist
-/// (`mcp_call_capability.supported`), so the model is never told to use it
-/// there.
 pub const mcp_call_hint = if (mcp_call_capability.supported)
     "When an MCP tool's result would be large or needs filtering, run it from a shell command instead: fx mcp call TOOL_NAME '<JSON arguments>' > FILE. Only what the command prints returns to you. It works until that command ends. If the shell call returns while the command still runs, its fx mcp call commands wait until you check on it with shell interact.\n"
 else
@@ -552,11 +441,8 @@ fn renderTo(w: *std.Io.Writer, entries: []const Entry, limits: Limits) std.Io.Wr
     try w.writeAll("</toolbox>\n");
 }
 
-/// The longest change note, in bytes; past it, names are counted.
 pub const max_change_note_bytes = 4 * 1024;
 
-/// A hash of what `entries` lists: each entry's kind and name, in order. A
-/// conversation compares it with its menu's to see the toolbox change.
 pub fn entriesHash(entries: []const Entry) u64 {
     var hasher = std.hash.Wyhash.init(0);
     for (entries) |entry| {
@@ -568,10 +454,6 @@ pub fn entriesHash(entries: []const Entry) u64 {
     return hasher.final();
 }
 
-/// The note, at the end of a conversation, for a toolbox that holds
-/// something other than the conversation's menu lists: what it holds now, by
-/// name, within `max_change_note_bytes`. The menu itself stays as it was, so
-/// nothing earlier requests sent changes. The caller owns the result.
 pub fn renderChangeNote(alloc: Allocator, entries: []const Entry) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -579,7 +461,6 @@ pub fn renderChangeNote(alloc: Allocator, entries: []const Entry) Allocator.Erro
     return out.toOwnedSlice();
 }
 
-/// How many of `entries` are of `kind`.
 fn countOf(entries: []const Entry, kind: Kind) usize {
     var total: usize = 0;
     for (entries) |entry| {
@@ -588,7 +469,6 @@ fn countOf(entries: []const Entry, kind: Kind) usize {
     return total;
 }
 
-/// The bytes `model_context_encoding.writeScalar` writes for `value`.
 fn scalarBytes(value: []const u8) std.Io.Writer.Error!usize {
     var counter: std.Io.Writer.Discarding = .init(&.{});
     try model_context_encoding.writeScalar(&counter.writer, value);
@@ -601,7 +481,6 @@ fn renderChangeNoteTo(w: *std.Io.Writer, entries: []const Entry) std.Io.Writer.E
         return;
     }
     try w.writeAll("The toolbox now holds something other than the toolbox menu above lists. This is what it holds now, by name; open any of them with toolbox:\n");
-    // Room for the opening, every section's title, and its count line.
     const budget = max_change_note_bytes - 512;
     var used: usize = 0;
     for (sections) |section| {
@@ -611,7 +490,6 @@ fn renderChangeNoteTo(w: *std.Io.Writer, entries: []const Entry) std.Io.Writer.E
         var listed: usize = 0;
         for (entries) |entry| {
             if (entry.kind != section.kind) continue;
-            // A name that needs escaping takes more room than its bytes.
             const name_bytes = try scalarBytes(entry.name);
             if (used + name_bytes + 2 > budget) break;
             if (listed > 0) try w.writeAll(", ");
@@ -624,8 +502,6 @@ fn renderChangeNoteTo(w: *std.Io.Writer, entries: []const Entry) std.Io.Writer.E
     }
 }
 
-/// Writes `text` with every run of whitespace as one space, encoded for the
-/// model.
 fn writeLine(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     var start: usize = 0;
     var index: usize = 0;
@@ -641,12 +517,9 @@ fn writeLine(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
 
 pub const ShortLine = struct {
     text: []const u8,
-    /// True when the sentence was longer than the limit and ends early.
     cut: bool,
 };
 
-/// The first sentence of `description`, trimmed, and no longer than
-/// `max_bytes`, cut at a UTF-8 boundary and a word where it can be.
 pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
     const trimmed = std.mem.trim(u8, description, &std.ascii.whitespace);
     var end = trimmed.len;
@@ -665,7 +538,6 @@ pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
         if (space > prefix.len / 2) prefix[0..space] else prefix
     else
         prefix;
-    // The cut drops the punctuation and every kind of whitespace that ends it.
     return .{ .text = std.mem.trimEnd(u8, at_word, ",;:" ++ std.ascii.whitespace), .cut = true };
 }
 
@@ -698,7 +570,6 @@ test "a run names the real tool at any size, and nothing else does" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try std.testing.expectEqualStrings("mcp_fixture_echo", (try carriedCall(arena, tool_name, "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}")).?.name);
-    // Arguments past any fixed buffer still name the tool that ran.
     const padding: [64 * 1024]u8 = @splat('x');
     const big = try arena.print("{{\"run\":\"shell\",\"arguments\":{{\"command\":\"{s}\"}}}}", .{&padding});
     const carried = (try carriedCall(arena, tool_name, big)).?;
@@ -801,7 +672,6 @@ test "the same entries always render the same bytes" {
     const second = try render(alloc, &entries, .{});
     defer alloc.free(second);
     try std.testing.expectEqualStrings(first, second);
-    // Skills come first, in the order given, before tools.
     const b = std.mem.find(u8, first, "- b:").?;
     const a = std.mem.find(u8, first, "- a:").?;
     const tools = std.mem.find(u8, first, "Tools\n").?;
@@ -841,7 +711,6 @@ test "a short line keeps the first sentence and cuts long ones at a word" {
     try std.testing.expect(long.cut);
     try std.testing.expect(long.text.len <= 60);
     try std.testing.expect(!std.mem.endsWith(u8, long.text, " "));
-    // A cut never splits a UTF-8 sequence.
     const unicode = shortLine("Ünïcödé ünïcödé ünïcödé ünïcödé", 9);
     try std.testing.expect(std.unicode.utf8ValidateSlice(unicode.text));
 }
@@ -887,8 +756,6 @@ fn fuzzMenu(_: void, smith: *std.testing.Smith) anyerror!void {
     const second = try render(std.testing.allocator, entries[0..count], limits);
     defer std.testing.allocator.free(second);
     try std.testing.expectEqualStrings(first, second);
-    // The bounded menu keeps any limit, even one smaller than its own text,
-    // and the change note keeps its own, however much the names escape.
     const max_bytes = len % 1024;
     const bounded = try renderBounded(std.testing.allocator, entries[0..count], .{ .per_kind = limits.per_kind, .line_bytes = limits.line_bytes, .max_bytes = max_bytes });
     defer std.testing.allocator.free(bounded.menu);
@@ -897,11 +764,8 @@ fn fuzzMenu(_: void, smith: *std.testing.Smith) anyerror!void {
     defer std.testing.allocator.free(note);
     try std.testing.expect(note.len <= max_change_note_bytes);
     if (count == 0) return try std.testing.expectEqual(@as(usize, 0), first.len);
-    // One opening and one closing tag, whatever the entries say.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, "<toolbox>"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, "</toolbox>"));
-    // Escaping at most multiplies each input byte by six. The fixed text is
-    // the intro and, when the menu lists an MCP server, the `fx mcp call` hint.
     try std.testing.expect(first.len <= intro.len + mcp_call_hint.len + 256 + 8 * input.len);
 }
 
@@ -919,8 +783,6 @@ test "the bounded menu keeps a limit smaller than its own text" {
 }
 
 test "the change note keeps its limit when names need escaping" {
-    // Each control byte escapes to six bytes, so the names take six times
-    // the room their own bytes do.
     const name: [60]u8 = @splat(0x01);
     var entries: [40]Entry = undefined;
     for (&entries) |*entry| entry.* = .{ .kind = .skill, .name = &name, .description = "" };

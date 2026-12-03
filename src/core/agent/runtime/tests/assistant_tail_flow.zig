@@ -55,7 +55,6 @@ const TailCapture = struct {
             else => {},
         };
         try self.history.append(self.alloc, try self.alloc.dupe(u8, self.last_text.items));
-        // Freed only on success: on an error the events stay the stream's.
         assistant_presentation.freeEventSlice(alloc, events);
     }
 
@@ -89,8 +88,6 @@ test "the stream sends the open line as a tail and not as committed text" {
 
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "Plain **bo");
 
-    // The open bold waits for its partner, so the tail shows only "Plain" and
-    // never shows "bo" in a style that could still change (FXC-2779).
     try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
     try std.testing.expectEqual(@as(usize, 1), capture_state.calls);
     try std.testing.expectEqualStrings("Plain", capture_state.history.items[0]);
@@ -118,7 +115,6 @@ test "the stream sends a tail only when it changes" {
     try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
     try std.testing.expectEqual(settled, capture_state.calls);
 
-    // "**bo" adds no decided word, so its step sends nothing new.
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "Plain **bo");
     try std.testing.expectEqual(settled + 1, capture_state.calls);
     try std.testing.expectEqualStrings("Plain", capture_state.history.items[settled]);
@@ -241,7 +237,6 @@ test "an unchanged open line is not sent twice" {
     try std.testing.expect(after_open > 0);
     try std.testing.expect(capture_state.last_events > 0);
 
-    // The last word still waits for a blank, so the shown tail stays "Hello".
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "!");
     try std.testing.expectEqual(after_open, capture_state.calls);
     try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
@@ -262,12 +257,10 @@ fn expectTailSentAgainAfterCommit(chunk: []const u8, expected_rules: usize) !voi
     };
     defer stream_ctx.deinit();
 
-    // A blank ends the word, so the open line shows it.
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "REPEAT ");
     const before = capture_state.calls;
     try std.testing.expectEqualStrings("REPEAT", capture_state.last_text.items);
 
-    // The commit clears the consumer's tail, so the same open line must be sent again.
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, chunk);
     try std.testing.expectEqual(expected_rules, capture_state.rules);
     try std.testing.expect(hooks.texts.items.len > 0 or capture_state.rules > 0);

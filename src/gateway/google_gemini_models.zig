@@ -1,9 +1,3 @@
-//! The Google model list. With a Gemini API key, fx reads the live list from
-//! Google's `GET /v1beta/models`, keeps the models that can run a text chat
-//! with tools, and falls back to the fixed table below when Google cannot be
-//! reached in time or answers with something fx cannot read. The plan route
-//! always uses the table. The table also gives the thinking levels and names
-//! of the models fx knows.
 const std = @import("std");
 const collections = @import("../core/shared/collections.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
@@ -30,10 +24,6 @@ const flash_lite_alias = "gemini-flash-lite-latest";
 pub const title_model = flash_lite_id;
 pub const default_model = model_catalog.gemini_lineup[0];
 
-/// The auto mode safety reviewer on each route. On the corpus in
-/// `tests/evals/auto-permission-reliability.test.ts`, gemini-3.5-flash-lite
-/// cleared 9 of 23 actions that must be held, and these two held all 23. The
-/// plan route serves no gemini-3.8-flash, so it reviews with hydrogen.
 pub const api_key_reviewer_model = "gemini-3.8-flash";
 pub const plan_reviewer_model = hydrogen_id;
 
@@ -46,16 +36,10 @@ const max_list_pages: usize = 4;
 const max_listed_models: usize = 512;
 const max_model_id_bytes: usize = durable_model.max_bytes;
 const max_display_name_bytes: usize = 128;
-/// A chat request waits for the first list of its session or `fx ask`, so a
-/// slow list gives way to the fixed table well before the 30 s catalog
-/// deadline. Google answers the list in about 0.3 s.
 const list_deadline_ms: i64 = 5_000;
 const listed_name_prefix = "models/";
 const text_generation_method = "generateContent";
 
-/// Listed models that answer `generateContent` but cannot run fx's text chat
-/// with tools: speech, music, image, embedding, live audio, and agent models.
-/// A listed id that contains one of these is left out.
 const non_chat_markers = [_][]const u8{
     "-tts",
     "-image",
@@ -80,8 +64,6 @@ const Model = struct {
     default_level: ThinkingLevel,
 };
 
-/// Listed in the order fx shows them; `catalogEntries` and the live list put
-/// `model_catalog.gemini_lineup` first either way.
 const models = [_]Model{
     .{
         .id = neon_id,
@@ -116,8 +98,6 @@ pub const model_catalog_provider = model_catalog.Provider{
     .shows_display_names = true,
 };
 
-/// The fixed table only, for hosts such as libfx that own the network and
-/// hold no Google credential. It keeps the live fetch out of their binaries.
 pub const fixed_model_catalog_provider = model_catalog.Provider{
     .fetch_fn = fetchFixedCatalog,
     .provider_id = .google,
@@ -136,9 +116,6 @@ pub const cli_model_catalog_provider = gateway_provider.CliModelCatalogProvider{
     .fetch_fn = fetchCliModelCatalog,
 };
 
-/// Maps fx's effort to the thinking level sent to `model_id`. `auto` asks for
-/// the model's default level. A named effort maps to the level of the same
-/// name, and gives null when the model does not list that level.
 pub fn thinkingLevel(model_id: []const u8, effort: types.ReasoningEffort) ?ThinkingLevel {
     const model = findModel(model_id) orelse return null;
     const level = switch (effort) {
@@ -149,7 +126,6 @@ pub fn thinkingLevel(model_id: []const u8, effort: types.ReasoningEffort) ?Think
     return level;
 }
 
-/// True when the fixed table gives `model_id` its thinking levels.
 pub fn knowsLevels(model_id: []const u8) bool {
     return findModel(model_id) != null;
 }
@@ -225,12 +201,6 @@ const ListAuth = struct {
     api_key: []const u8,
 };
 
-/// Only a Gemini API key reads the live list. Google refuses the list to a
-/// plan sign-in (403 PERMISSION_DENIED), and the plan route
-/// (`interactions:createPerUserQuota`) serves only the models in the table,
-/// refusing every other listed text model with 400 "model unavailable on
-/// this route" (checked Nov 2026), so the plan route uses the table and sends
-/// no list request.
 fn listAuth(access: credentials.CatalogAccess) ?ListAuth {
     const authenticated = switch (access) {
         .authenticated => |value| value,
@@ -241,7 +211,6 @@ fn listAuth(access: credentials.CatalogAccess) ?ListAuth {
     return .{ .api_key = authenticated.credential };
 }
 
-/// Reads every page of the live list. Caller owns the returned entries.
 fn fetchLiveCatalog(
     alloc: Allocator,
     auth: ListAuth,
@@ -294,9 +263,6 @@ const ListPage = struct {
 
 const max_refusal_status_bytes: usize = 64;
 
-/// Google's error status, such as `PERMISSION_DENIED`, from a refusal body;
-/// "unknown" when the body has none fx can trace. Only an upper-case enum
-/// name passes, so no text from the body reaches the trace.
 fn refusalStatus(arena: Allocator, body: []const u8) []const u8 {
     const Refusal = struct { @"error": struct { status: []const u8 = "" } };
     const parsed = json_decode.parseFromSliceLeaky(Refusal, arena, body, .{ .ignore_unknown_fields = true }) catch return "unknown";
@@ -308,7 +274,6 @@ fn refusalStatus(arena: Allocator, body: []const u8) []const u8 {
     return status;
 }
 
-/// Every string in the page is a copy in `arena`.
 fn parsePage(arena: Allocator, body: []const u8) !ListPage {
     return json_decode.parseFromSliceLeaky(ListPage, arena, body, .{
         .ignore_unknown_fields = true,
@@ -319,9 +284,6 @@ fn parsePage(arena: Allocator, body: []const u8) !ListPage {
     };
 }
 
-/// The catalog of the listed models that run a text chat: the Gemini lineup
-/// first, then the rest in Google's order. Fails when none does, so the
-/// caller falls back to the fixed table. Caller owns the returned entries.
 fn catalogFromListed(
     alloc: Allocator,
     listed: []const ListedModel,
@@ -344,8 +306,6 @@ fn catalogFromListed(
     return entries;
 }
 
-/// The model id from a listed `models/<id>` name, or null when it is not a
-/// plain id fx can send back.
 fn listedId(name: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, name, listed_name_prefix)) return null;
     const id = name[listed_name_prefix.len..];
@@ -369,8 +329,6 @@ fn runsTextChat(model: ListedModel, id: []const u8) bool {
     return true;
 }
 
-/// Listed, but refused with 404 "no longer available to new users"
-/// (checked Nov 2026).
 const retired_prefix = "gemini-2.5-";
 
 fn retiredForNewProjects(id: []const u8) bool {
@@ -384,8 +342,6 @@ fn containsId(entries: []const model_catalog.ModelCatalogEntry, id: []const u8) 
     return false;
 }
 
-/// A model fx knows keeps its table name and levels; an alias such as
-/// `gemini-flash-lite-latest` keeps Google's name.
 fn knownEntry(alloc: Allocator, known: Model, id: []const u8, listed: ListedModel) Allocator.Error!model_catalog.ModelCatalogEntry {
     const name = if (std.mem.eql(u8, known.id, id)) known.name else displayName(listed) orelse known.name;
     return catalogEntry(alloc, .{
@@ -399,9 +355,6 @@ fn knownEntry(alloc: Allocator, known: Model, id: []const u8, listed: ListedMode
     });
 }
 
-/// A model only the live list names gets safe defaults: no named thinking
-/// levels, so fx sends none and Google uses the model's own, and no vision,
-/// so fx never sends it an image it may refuse.
 fn listedEntry(alloc: Allocator, id: []const u8, listed: ListedModel) Allocator.Error!model_catalog.ModelCatalogEntry {
     return catalogEntry(alloc, .{
         .id = id,
@@ -414,8 +367,6 @@ fn listedEntry(alloc: Allocator, id: []const u8, listed: ListedModel) Allocator.
     });
 }
 
-/// Google's display name when it is short printable ASCII, so it is safe to
-/// draw; otherwise null.
 fn displayName(listed: ListedModel) ?[]const u8 {
     const name = std.mem.trim(u8, listed.displayName orelse return null, " ");
     if (name.len == 0 or name.len > max_display_name_bytes) return null;
@@ -548,8 +499,6 @@ fn fetchPage(
     return gateway_client.runBoundedHttpOperation(PageResponse, alloc, cancel_flag, deadline, &operation);
 }
 
-// Tests.
-
 test "cli catalog lists Neon, Carbon, Hydrogen, then Flash-Lite" {
     const alloc = std.testing.allocator;
     const result = cli_model_catalog_provider.fetch(alloc, .{ .endpoint = "" });
@@ -647,9 +596,6 @@ test "the Google route's default model is Neon, the first of the Gemini lineup" 
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
 
-/// A trimmed copy of a real `GET /v1beta/models` answer: text chat models,
-/// one alias, a model retired for new projects, and models fx leaves out
-/// (speech, image, music, embedding, live).
 const live_list_fixture =
     \\{"models":[
     \\{"name":"models/gemini-4-hydrogen","displayName":"Gemini 4 Hydrogen","inputTokenLimit":1048576,"outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens","batchGenerateContent"],"thinking":true},
@@ -666,7 +612,6 @@ const live_list_fixture =
     \\]}
 ;
 
-/// The fixed table as every list shows it.
 const fixed_table_ids = [_][]const u8{ neon_id, carbon_id, hydrogen_id, flash_lite_id };
 
 fn expectIds(entries: []const model_catalog.ModelCatalogEntry, want: []const []const u8) !void {
@@ -835,8 +780,6 @@ test "every saved input of the google_model_list fuzz target starts with the len
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_model_list);
 }
 
-/// Serves one raw HTTP answer for each request, in order, and keeps the head
-/// of each request.
 const ListServer = struct {
     io_backend: std.Io.Threaded = .init_single_threaded,
     server: std.Io.net.Server,
@@ -863,7 +806,6 @@ const ListServer = struct {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
-    /// Joins the server thread, so `served` is final; safe to call again.
     fn deinit(self: *ListServer) void {
         if (self.closed) return;
         self.closed = true;
@@ -919,8 +861,6 @@ fn okAnswer(comptime body: []const u8) []const u8 {
     );
 }
 
-/// Points `google_gemini.modelsUrl` at `server` until the returned
-/// environment's `deinit`.
 fn installBaseUrl(server: *ListServer) !*raw_answer_testing.Env {
     var url: [64]u8 = undefined;
     const base_url = try std.mem.print(&url, "http://127.0.0.1:{d}", .{server.server.socket.address.getPort()});
@@ -1002,7 +942,6 @@ test "a refused or unreadable live list falls back to the fixed table" {
     }
 }
 
-/// A 200 answer with `body`. Caller owns it.
 fn okAnswerAlloc(alloc: Allocator, body: []const u8) ![]u8 {
     return alloc.print(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
@@ -1044,7 +983,6 @@ test "a list of max_list_pages pages is read whole" {
     try expectIds(catalog.items, &.{ "gemini-3.8-flash", "gemma-4-31b-it" });
 }
 
-/// A list of `count` text chat models, gemini-test-model-0 and up. Caller owns it.
 fn listOfModels(alloc: Allocator, count: usize) ![]u8 {
     var body: std.Io.Writer.Allocating = .init(alloc);
     errdefer body.deinit();
@@ -1057,7 +995,6 @@ fn listOfModels(alloc: Allocator, count: usize) ![]u8 {
     return body.toOwnedSlice();
 }
 
-/// A list with gemini-3.8-flash, padded to exactly `size` bytes. Caller owns it.
 fn paddedList(alloc: Allocator, size: usize) ![]u8 {
     const prefix = "{\"models\":[{\"name\":\"models/gemini-3.8-flash\",\"supportedGenerationMethods\":[\"generateContent\"]}],\"pad\":\"";
     const suffix = "\"}";
@@ -1110,8 +1047,6 @@ test "a list body of exactly 1 MiB is kept and one byte more falls back to the f
 
 test "a redirected list is not followed and falls back to the fixed table" {
     const alloc = std.testing.allocator;
-    // The redirect points back at this server, which would answer a followed
-    // request with a live list, so following it changes the result.
     var answers: [2][]const u8 = .{
         "",
         okAnswer(
@@ -1125,8 +1060,6 @@ test "a redirected list is not followed and falls back to the fixed table" {
         .{server.server.socket.address.getPort()},
     );
     defer alloc.free(redirect);
-    // The server thread reads `redirect`, so join it before the free above
-    // runs on every exit path. `deinit` is safe to call again.
     defer server.deinit();
     answers[0] = redirect;
     var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));

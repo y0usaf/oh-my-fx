@@ -20,8 +20,6 @@ pub const CursorMove = struct {
     moved: bool,
 };
 
-/// Panel indent shared by every option row; selection is signalled by style
-/// alone, so no marker column exists.
 pub const option_row_indent = "    ";
 
 pub fn optionPrefixWidth(index: usize) usize {

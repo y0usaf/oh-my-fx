@@ -20,8 +20,6 @@ pub fn generateMessageId(storage: *MessageIdBuffer) []const u8 {
 
 pub const protocol_version: u32 = 1;
 
-/// Returns the borrowed value at `_meta.fx.<key>` on an ACP params object.
-/// fx reads and writes its protocol extensions under that one namespace.
 pub fn fxMetaField(object: std.json.ObjectMap, key: []const u8) ?std.json.Value {
     const meta = object.get("_meta") orelse return null;
     if (meta != .object) return null;
@@ -30,13 +28,11 @@ pub fn fxMetaField(object: std.json.ObjectMap, key: []const u8) ?std.json.Value 
     return fx.object.get(key);
 }
 
-/// Returns `_meta.fx.<key>` when it is a JSON boolean.
 pub fn fxMetaBool(object: std.json.ObjectMap, key: []const u8) ?bool {
     const value = fxMetaField(object, key) orelse return null;
     return if (value == .bool) value.bool else null;
 }
 
-/// Returns `_meta.fx.<key>` when it is a JSON integer.
 pub fn fxMetaInteger(object: std.json.ObjectMap, key: []const u8) ?i64 {
     const value = fxMetaField(object, key) orelse return null;
     return if (value == .integer) value.integer else null;
@@ -44,10 +40,6 @@ pub fn fxMetaInteger(object: std.json.ObjectMap, key: []const u8) ?i64 {
 
 const model_recovery_update_prefix = "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{\"fx\":{\"modelResponseRecovery\":";
 
-/// What a session load reports for a request an earlier fx process was
-/// running when it stopped.
-/// `_meta.fx.modelResponseRecovery`: the recovery module's shape, as in
-/// `fx ask --json` (decision 38). Null clears the client's status.
 pub fn writeModelRecoveryInfoUpdate(
     writer: *std.Io.Writer,
     status: ?core_types.RouteRecoveryStatus,
@@ -68,8 +60,6 @@ pub const StopReason = enum {
     max_model_turns,
     refused,
     cancelled,
-    /// The host gave the turn a time to stop at, and it stopped before its
-    /// next model request with the turn kept open for a later resume.
     yielded,
 
     pub fn jsonString(self: StopReason) []const u8 {
@@ -84,9 +74,6 @@ pub const StopReason = enum {
     }
 };
 
-/// Who reads a prompt response. ACP v1 clients get the protocol's stop
-/// reasons; libfx keeps the names its result type documents
-/// (`tests/tla/acp/AcpStopReasons.tla` AcpStopReasonValid, LibfxKeepsNames).
 pub const PromptProtocol = enum {
     acp,
     libfx,
@@ -164,8 +151,6 @@ pub fn writeAgentMessageChunk(w: *std.Io.Writer, message_id: []const u8, text: [
     try w.writeAll("}}");
 }
 
-/// ACP v1 Session Notice: shown to the user, never part of the session's
-/// history. Only for a client that advertised `session.notices`.
 pub fn writeNotice(w: *std.Io.Writer, severity: []const u8, title: []const u8) !void {
     try w.writeAll("{\"sessionUpdate\":\"notice\",\"severity\":");
     try writeJsonStr(severity, w);
@@ -210,12 +195,8 @@ pub fn writeUserImageChunk(
     try w.writeAll("}}");
 }
 
-/// Host-facing identity of a tool call, sent as `_meta.fx.toolCall` so
-/// clients never need to match on tool names.
 pub const ToolCallMeta = struct {
-    /// fx's own discovery or bookkeeping step, which hosts may hide.
     internal: bool = false,
-    /// The MCP server and its own tool name, for MCP tool calls.
     mcp: ?struct { server: []const u8, tool: []const u8 } = null,
 };
 
@@ -291,7 +272,6 @@ pub fn writeToolCallUpdateWithCommandResult(
     try w.writeAll("}");
 }
 
-/// Content only: the client keeps the status it already has for the call.
 pub fn writeToolCallContentUpdate(w: *std.Io.Writer, tool_call_id: []const u8, content_text: []const u8) !void {
     try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
     try writeJsonStr(tool_call_id, w);
@@ -302,15 +282,10 @@ pub fn writeToolCallContentUpdate(w: *std.Io.Writer, tool_call_id: []const u8, c
 
 pub const AgentCapabilities = struct {
     image_prompts: bool,
-    /// Accepts client `mcpServers` on session setup.
     mcp_servers: bool = true,
-    /// Accepts steering prompts through `session/prompt` during a turn.
     steering: bool = false,
-    /// Accepts a client system prompt on `session/new` in append mode.
     system_prompt: bool = false,
-    /// Serves `type: "acp"` MCP servers over this connection.
     mcp_over_acp: bool = false,
-    /// Speaks MCP's HTTP+SSE transport (2024-11-05), which fx's MCP engine doesn't.
     mcp_sse: bool = true,
 };
 
@@ -342,14 +317,11 @@ pub fn writePromptResponse(w: *std.Io.Writer, reason: StopReason, protocol: Prom
     try w.writeAll("}");
 }
 
-/// How a steering `session/prompt` fared in the turn that received it.
 pub const SteeringDelivery = enum {
     absorbed,
     dropped,
 };
 
-/// Answers a steering prompt with its receiving turn's stop reason. Usage is
-/// reported once, on the response to the prompt that started the turn.
 pub fn writeSteeringPromptResponse(
     w: *std.Io.Writer,
     reason: StopReason,
@@ -363,8 +335,6 @@ pub fn writeSteeringPromptResponse(
     try w.writeAll("}}}");
 }
 
-/// Replays delivered steering where the agent inserted it into the turn. A
-/// libfx steer carries the input id its host gave it.
 pub fn writeSteeringUserMessageChunk(
     w: *std.Io.Writer,
     message_id: []const u8,
@@ -733,8 +703,6 @@ test "writeSessionUpdate wraps update with sessionId" {
 }
 
 test "model recovery info update wraps the shared report and is clearable" {
-    // The report's shape is `types.zig` "recovery reports write the shape fx
-    // ask and ACP share"; this pins the ACP envelope around it.
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();

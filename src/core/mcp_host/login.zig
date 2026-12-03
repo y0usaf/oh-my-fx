@@ -1,39 +1,20 @@
-//! The loopback redirect for an MCP sign-in (RFC 8252 §7.3): fx listens on
-//! 127.0.0.1, the browser comes back to `GET /callback`, and the address it
-//! came to goes to the engine's `finishSignIn`. Slack's app allows only a
-//! `localhost` redirect, so for it the redirect and that address say
-//! `localhost`, which browsers reach on 127.0.0.1.
-//!
-//! fx's browser callback reader reads the requests, so a connection that
-//! stays silent, as a browser's spare one does, is dropped and the next one
-//! served. Only a return carrying this sign-in's state ends the wait
-//!: anything else, such as a request for an icon or a return with
-//! another state, gets a 404 and the wait goes on.
-//!
-//! TLA+ model: `tests/tla/mcp_host/SignIn.tla`.
-
 const std = @import("std");
 const browser_callback = @import("../auth/browser_callback.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The reader's own cancellation; a login's wait is cancelled through `io`.
 var never_canceled: std.atomic.Value(bool) = .init(false);
 
 pub const Listener = struct {
     server: std.Io.net.Server,
     port: u16,
-    /// The redirect says `localhost`, as Slack's app needs, not `127.0.0.1`.
     localhost: bool = false,
-    /// The sign-in's state, from its authorization address (`expect`).
-    /// Until it comes, every return is someone else's.
     state: struct {
         mutex: std.Io.Mutex = .init,
         buf: [64]u8 = undefined,
         len: usize = 0,
     } = .{},
 
-    /// Listens on 127.0.0.1 at `port`, or at a free port when null.
     pub fn open(io: std.Io, port: ?u16) !Listener {
         const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port orelse 0);
         var server = try address.listen(io, .{ .reuse_address = port != null });
@@ -44,7 +25,6 @@ pub const Listener = struct {
         l.server.deinit(io);
     }
 
-    /// The redirect URI to sign in with, in `buffer`.
     pub fn redirectUri(l: *const Listener, buffer: *[64]u8) []const u8 {
         const origin = l.prefix();
         const path = "/callback";
@@ -55,13 +35,10 @@ pub const Listener = struct {
         return buffer[0 .. port_end + path.len];
     }
 
-    /// The redirect's origin up to its port; both spellings are as long.
     fn prefix(l: *const Listener) []const u8 {
         return if (l.localhost) "http://localhost:" else "http://127.0.0.1:";
     }
 
-    /// Takes the sign-in's state from `authorize`, its authorization address.
-    /// Safe while `accept` waits on another thread.
     pub fn expect(l: *Listener, io: std.Io, authorize: []const u8) void {
         const query_at = std.mem.findScalar(u8, authorize, '?') orelse return;
         const state = param(authorize[query_at + 1 ..], "state") orelse return;
@@ -72,7 +49,6 @@ pub const Listener = struct {
         l.state.len = state.len;
     }
 
-    /// Whether `fields`, a query or a form, carry the sign-in's state.
     fn isOwn(l: *Listener, io: std.Io, fields: []const u8) bool {
         const state = param(fields, "state") orelse return false;
         l.state.mutex.lockUncancelable(io);
@@ -80,9 +56,6 @@ pub const Listener = struct {
         return l.state.len != 0 and std.mem.eql(u8, state, l.state.buf[0..l.state.len]);
     }
 
-    /// Waits for the browser's return of this sign-in and returns the full
-    /// address it came to, owned by `alloc`. A cancellation point: cancelling
-    /// the task ends the wait with error.Canceled within one poll.
     pub fn accept(l: *Listener, io: std.Io, alloc: Allocator) ![]u8 {
         var waiting: Waiting = .{ .listener = l, .io = io };
         while (true) {
@@ -98,22 +71,17 @@ pub const Listener = struct {
 
 const Waiting = struct { listener: *Listener, io: std.Io };
 
-/// The browser's return: the address for the engine, and whether it refused.
 const Return = struct { url: []u8, refused: bool };
 
-/// `GET /callback` with the sign-in's state; anything else is unrelated.
 fn takeReturn(context: ?*anyopaque, alloc: Allocator, target: []const u8) browser_callback.ParseResult(Return) {
     const w: *Waiting = @ptrCast(@alignCast(context.?));
     const query_at = std.mem.findScalar(u8, target, '?') orelse return .unrelated;
     const query = target[query_at + 1 ..];
     if (!std.mem.eql(u8, target[0..query_at], "/callback") or !w.listener.isOwn(w.io, query)) return .unrelated;
     const url = alloc.print("{s}{d}{s}", .{ w.listener.prefix(), w.listener.port, target }) catch |err| return .{ .failed = err };
-    // A refusal comes back with an `error` (RFC 6749 §4.1.2.1); the engine reads
-    // the rest from the address.
     return .{ .accepted = .{ .url = url, .refused = hasParam(query, "error") } };
 }
 
-/// The raw value of the parameter `name` in `query`, if it has one.
 fn param(query: []const u8, name: []const u8) ?[]const u8 {
     var params = std.mem.splitScalar(u8, query, '&');
     while (params.next()) |p| {
@@ -134,21 +102,16 @@ fn connect(port: u16) !std.Io.net.Stream {
     return address.connect(testing.io, .{ .mode = .stream });
 }
 
-/// The reply, as much of it as fits in `out`. It gives up after 5 s without
-/// a byte: a listener that stopped taking returns fails the test instead of
-/// hanging it.
 fn readReply(stream: std.Io.net.Stream, out: []u8) []const u8 {
     if (out.len == 0) return out[0..0];
     var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
     if ((std.posix.poll(&fds, 5000) catch 0) == 0) return out[0..0];
     var in: [512]u8 = undefined;
     var reader = stream.reader(testing.io, &in);
-    // `readSliceShort` reads until `out` is full or the stream ends, on a socket too.
     const got = reader.interface.readSliceShort(out) catch 0;
     return out[0..got];
 }
 
-/// Sends one GET and returns the reply, as much of it as fits in `out`.
 fn get(port: u16, target: []const u8, out: []u8) ![]const u8 {
     const stream = try connect(port);
     defer stream.close(testing.io);
@@ -159,7 +122,6 @@ fn get(port: u16, target: []const u8, out: []u8) ![]const u8 {
     return readReply(stream, out);
 }
 
-/// The authorization address of a sign-in whose state is `s1`.
 const authorize_s1 = "https://as.example/authorize?response_type=code&client_id=c&state=s1&code_challenge=x";
 
 test "the return of this sign-in is the callback address; other requests and returns get a 404 and the wait goes on" {
@@ -207,7 +169,6 @@ test "a return before the sign-in's state is known is a 404" {
         page_reply: []const u8 = "",
         fn run(b: *@This()) void {
             b.early_reply = get(b.listener.port, "/callback?code=c1&state=s1", &b.early) catch "";
-            // As `.authorize` does on the owner thread while the wait goes on.
             b.listener.expect(testing.io, authorize_s1);
             b.page_reply = get(b.listener.port, "/callback?code=c1&state=s1", &b.page) catch "";
         }
@@ -255,7 +216,6 @@ test "a silent connection, like a browser's spare one, doesn't hold up the retur
     thread.join();
     testing.allocator.free(url);
     try testing.expect(std.mem.startsWith(u8, browser.reply, "HTTP/1.1 200 OK"));
-    // Taken while the spare connection is still open, not after it closes.
     try testing.expect(took_ms < 1000);
 }
 

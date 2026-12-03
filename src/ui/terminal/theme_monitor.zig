@@ -6,12 +6,8 @@ const io_mod = @import("../../core/shared/io.zig");
 const mode_rearm = @import("mode_rearm.zig");
 const theme_protocol = @import("theme_protocol.zig");
 
-// OSC 11 shares Escape's prefix: allow fragmented replies without imposing
-// the cursor probe's full 100 ms delay on a standalone Escape key.
 pub const response_idle_timeout_ms: i64 = 75;
 pub const background_response_timeout_ms: i64 = 200;
-/// The WebAssembly hosts never ask the terminal for the clipboard, so their
-/// monitor does not look for its replies.
 const clipboard_replies = builtin.target.os.tag != .wasi;
 
 const max_candidate_bytes = 64;
@@ -34,10 +30,7 @@ pub const FeedResult = union(enum) {
     pending,
     consumed,
     forward: ForwardBytes,
-    /// A clipboard reply packet starts (`clipboard_protocol`). Its body and
-    /// terminator follow and belong to the clipboard reader.
     clipboard_packet,
-    /// The terminal answered the clipboard protocol's mode query.
     clipboard_mode: clipboard_protocol.ModeSupport,
 };
 
@@ -71,37 +64,20 @@ pub const Monitor = struct {
     theme_dirty: bool = false,
     notification_light: ?bool = null,
     settled_update: ?ThemeUpdate = null,
-    /// The settled update waits, and the trace said so once.
     settled_hold_traced: bool = false,
-    /// When fx next turns theme notifications (DEC mode 2031) on again.
     rearm: mode_rearm.Schedule = .{},
-    /// `poll` dropped the start of a clipboard reply that stalled; the
-    /// clipboard reader must drop its rest (`takeDroppedClipboardStart`).
     dropped_clipboard_start: bool = false,
-    /// A clipboard request is open, so more reply starts are held
-    /// (`clipboard_protocol.holdsReplyStart`). The input loop sets it before
-    /// each byte (`expectClipboardReply`).
     clipboard_reply_expected: bool = false,
-    /// The candidate is a clipboard reply start that `poll` drops, not types,
-    /// when it stalls.
     candidate_holds_clipboard: bool = false,
 
     pub fn start(self: *Monitor) void {
         self.enabled = true;
     }
 
-    /// Makes the next `takeRearmRequest` due at once, such as after a
-    /// job-control resume, whose terminal restore turned mode 2031 off.
     pub fn requestRearm(self: *Monitor) void {
         self.rearm.requestNow();
     }
 
-    /// Returns true when fx should turn theme notifications on again and ask
-    /// for the color scheme. A theme change fx missed while the mode was off
-    /// then settles; when nothing changed, the answer settles to the current
-    /// theme and fx redraws nothing. It waits while a theme query is in flight
-    /// or a notification still waits for its query, because that refresh
-    /// already reads the current theme.
     pub fn takeRearmRequest(self: *Monitor, now_ms: i64) bool {
         if (!self.enabled) return false;
         if (!self.rearm.due(now_ms)) return false;
@@ -143,8 +119,6 @@ pub const Monitor = struct {
         self.candidate[self.candidate_len] = byte;
         self.candidate_len += 1;
         const candidate = self.candidate[0..self.candidate_len];
-        // The rest of a reply comes before any later key, so a held clipboard
-        // reply start waits through a stall instead of being typed.
         self.candidate_holds_clipboard = clipboard_replies and
             clipboard_protocol.holdsReplyStart(candidate, self.clipboard_reply_expected);
         self.candidate_deadline_ms = io_mod.addMillis(now_ms, if (self.candidate_holds_clipboard)
@@ -167,8 +141,6 @@ pub const Monitor = struct {
             return .pending;
         }
 
-        // Clipboard replies share the ESC prefix with every other terminal
-        // reply, so the monitor that sees replies first hands them off.
         if (comptime clipboard_replies) {
             switch (clipboard_protocol.classifyReplyStart(candidate)) {
                 .none => if (clipboard_start) return self.dropBrokenClipboardStart(byte, now_ms),
@@ -197,8 +169,6 @@ pub const Monitor = struct {
             .invalid => {},
         }
 
-        // While enabled, own complete parseable OSC 11 replies. Retain only
-        // samples bracketed by response fences; discard every other reply.
         if (std.mem.startsWith(u8, osc11_prefix, candidate)) return .pending;
         if (std.mem.startsWith(u8, candidate, osc11_prefix)) {
             if (!std.mem.endsWith(u8, candidate, "\x07") and
@@ -224,8 +194,6 @@ pub const Monitor = struct {
         return self.forwardCandidate();
     }
 
-    /// Whether `poll` acts at `now_ms`: a held reply start or a query has
-    /// reached its deadline.
     pub fn due(self: *const Monitor, now_ms: i64) bool {
         if (self.candidate_len > 0 and now_ms >= self.candidate_deadline_ms) return true;
         return switch (self.query_state) {
@@ -248,7 +216,6 @@ pub const Monitor = struct {
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
             } else if (self.candidate_holds_clipboard) {
-                // The clipboard reader drops the rest when it comes.
                 debug_trace.logf(
                     "theme",
                     "theme clipboard reply start dropped bytes={d} reason=idle_timeout",
@@ -298,9 +265,6 @@ pub const Monitor = struct {
         self.settleNotificationFallback();
     }
 
-    /// Whether `poll` dropped the start of a clipboard reply since the last
-    /// call. The caller then calls `clipboard_protocol.Reader.dropReplyStart`
-    /// before it reads more input.
     pub fn takeDroppedClipboardStart(self: *Monitor) bool {
         const dropped = self.dropped_clipboard_start;
         self.dropped_clipboard_start = false;
@@ -314,8 +278,6 @@ pub const Monitor = struct {
         return update;
     }
 
-    /// Leaves a settled update for a later `takeSettledUpdate`, and traces
-    /// the first time it waits.
     pub fn holdSettledUpdate(self: *Monitor, reason: []const u8) void {
         if (self.settled_update == null or self.settled_hold_traced) return;
         self.settled_hold_traced = true;
@@ -376,9 +338,6 @@ pub const Monitor = struct {
         self.settled_update = .{ .light = light };
     }
 
-    /// A clipboard reply start that stops matching is a broken reply, not
-    /// keys: its bytes are dropped, and `byte`, which broke it, is read on
-    /// its own.
     fn dropBrokenClipboardStart(self: *Monitor, byte: u8, now_ms: i64) FeedResult {
         debug_trace.logf(
             "theme",
@@ -572,7 +531,6 @@ test "theme monitor consumes OSC 11 long after query timeout without forwarding"
     monitor.poll(background_response_timeout_ms + 2);
     try std.testing.expect(!monitor.takeSettledUpdate().?.light);
 
-    // Far past any former late-ownership window; still must not forward.
     const late_ms = background_response_timeout_ms * 5;
     for ("\x1b]11;rgb:0000/0000/0000\x07") |byte| {
         try std.testing.expect(switch (monitor.feed(byte, late_ms)) {
@@ -759,8 +717,6 @@ test "theme monitor rearms notifications once per interval after startup" {
     try std.testing.expect(!monitor.takeRearmRequest(0));
 
     monitor.start();
-    // Startup has just turned notifications on, so the first check only
-    // schedules the next rearm.
     try std.testing.expect(!monitor.takeRearmRequest(1_000));
     try std.testing.expect(!monitor.takeRearmRequest(1_000 + mode_rearm.interval_ms - 1));
     try std.testing.expect(monitor.takeRearmRequest(1_000 + mode_rearm.interval_ms));
@@ -799,8 +755,6 @@ test "theme monitor settles a rearm answer for an unchanged theme" {
     monitor.requestRearm();
     try std.testing.expect(monitor.takeRearmRequest(0));
 
-    // The color scheme answer starts the same fenced background sample as a
-    // notification, and settles to the terminal's current colors.
     for (dark_response) |byte| _ = monitor.feed(byte, 1);
     try beginBackgroundSampleForTest(&monitor, 1);
     for ("\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\") |byte| _ = monitor.feed(byte, 4);
@@ -862,8 +816,6 @@ test "theme monitor holds a stalled clipboard reply start, then drops it" {
     var monitor = Monitor{};
     monitor.start();
 
-    // Past the short reply timeout the start is still held, not typed, and
-    // its late rest completes the packet.
     for ("\x1b]55") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
     monitor.poll(response_idle_timeout_ms + 1);
     try std.testing.expect(monitor.hasPendingInput());
@@ -872,7 +824,6 @@ test "theme monitor holds a stalled clipboard reply start, then drops it" {
     try std.testing.expect(monitor.feed(';', 500) == .clipboard_packet);
     try std.testing.expect(!monitor.takeDroppedClipboardStart());
 
-    // A start that stalls for the whole packet timeout is dropped, not typed.
     for ("\x1b[?55") |byte| try std.testing.expect(monitor.feed(byte, 1000) == .pending);
     monitor.poll(1000 + clipboard_protocol.packet_idle_timeout_ms - 1);
     try std.testing.expect(monitor.hasPendingInput());
@@ -920,8 +871,6 @@ test "theme monitor passes an Escape key right before a clipboard reply on once"
     var monitor = Monitor{};
     monitor.start();
     try std.testing.expect(monitor.feed(0x1b, 0) == .pending);
-    // The reply's ESC comes before the key's timeout: one ESC goes on as the
-    // key, and the other starts the reply.
     const forwarded = switch (monitor.feed(0x1b, 10)) {
         .forward => |bytes| bytes,
         .pending, .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
@@ -946,7 +895,6 @@ test "theme monitor holds clipboard reply starts but ESC and ESC [ while a reque
         try std.testing.expect(monitor.takeDroppedClipboardStart());
     }
 
-    // These start the Escape and arrow keys, so they are typed as before.
     const keys = [_][]const u8{ "\x1b", "\x1b[" };
     for (keys) |start| {
         var monitor = Monitor{};

@@ -1,5 +1,3 @@
-// fx doctor through the built binary: each check against a local stand-in
-// that works, fails, or hangs on purpose.
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -30,7 +28,6 @@ function makeRoot(): Root {
   return { root, home, workspace, bin };
 }
 
-/** A gateway that serves the models list, with `answer` deciding each reply. */
 function gateway(answer: (req: Request) => Response | Promise<Response>) {
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -49,12 +46,6 @@ function gateway(answer: (req: Request) => Response | Promise<Response>) {
 const models = (ids: string[]) => Response.json({ data: ids.map((id) => ({ id, type: "language", tags: ["tool-use"] })) });
 const acceptingGateway = () => gateway(() => models([MODEL]));
 
-/**
- * Only the parent's locale and temp folder pass through, so no credential in
- * it, such as GH_TOKEN, GITHUB_TOKEN, or AI_GATEWAY_API_KEY, reaches doctor or
- * its children. PATH is the test's own bin folder alone, so a gh or fx the
- * machine has never runs; fixtures name every other tool by its full path.
- */
 const PASSED_ENV = ["TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
 
 function env(r: Root, extra: Record<string, string | undefined> = {}): Record<string, string> {
@@ -70,17 +61,13 @@ function env(r: Root, extra: Record<string, string | undefined> = {}): Record<st
   return Object.fromEntries(Object.entries(merged).filter(([, v]) => v !== undefined)) as Record<string, string>;
 }
 
-/** doctor's text report: a check line is two spaces, its mark, its name in
- * a column, and its detail; its fix, when it has one, is the next line. */
 const MARK = { ok: "\u2713", warn: "!", fail: "\u2717" } as const;
 const FIX = `${" ".repeat(15)}fix: `;
 
-/** A RegExp source for the start of a check line, up to its detail. */
 function rowStart(status: keyof typeof MARK, name: string): string {
   return `^  ${MARK[status]} ${name} +`;
 }
 
-/** The warn and fail lines in text output that no `fix:` line follows. */
 function problemsWithoutFix(stdout: string): string[] {
   const lines = stdout.split("\n");
   return lines.filter((line, i) => /^  (!|✗) /.test(line) && !(lines[i + 1] ?? "").startsWith(FIX));
@@ -96,7 +83,6 @@ async function doctor(r: Root, environment: Record<string, string>, args: string
     proc.exited,
   ]);
   clearTimeout(killer);
-  // Every problem doctor reports comes with a fix, in text and in JSON.
   if (code === 0 || code === 1) {
     if (args.includes("--json")) {
       const unfixed = JSON.parse(stdout).checks.filter((check: any) => check.status !== "ok" && !check.fix);
@@ -108,12 +94,10 @@ async function doctor(r: Root, environment: Record<string, string>, args: string
   return { stdout, stderr, code, ms: performance.now() - started };
 }
 
-/** Processes whose command line contains `marker`. */
 function running(marker: string): string {
   return spawnSync("/usr/bin/pgrep", ["-f", marker]).stdout.toString().trim();
 }
 
-/** An fx login with no team, which loads only the public model list. */
 function writeTeamlessFxLogin(home: string) {
   writeFileSync(join(home, ".fx", "auth.json"), JSON.stringify({
     version: 1, issuer: "https://vercel.com", client_id: "test-client", access_token: "doctor-teamless-token",
@@ -126,7 +110,6 @@ function writeScript(path: string, body: string) {
   chmodSync(path, 0o755);
 }
 
-/** A git repository at the workspace, with `origin` at `url` when given. */
 function gitRepo(r: Root, url: string | null = "https://github.com/example/repo.git") {
   expect(spawnSync("/usr/bin/git", ["init", "-q", r.workspace]).status).toBe(0);
   if (url) expect(spawnSync("/usr/bin/git", ["-C", r.workspace, "remote", "add", "origin", url]).status).toBe(0);
@@ -166,7 +149,6 @@ describe("fx doctor provider", () => {
       { id: "codex", label: "ChatGPT", model: "gpt-5.4-mini", login: writeChatGptLogin, list: (m: string) => Response.json({ models: [codexModel(m), codexModel("gpt-5.6-luna")] }), urls: (b: string) => ({ FX_TEST_OPENAI_CODEX_MODELS_URL: `${b}/coding-agent/v1/models` }) },
       { id: "grok", label: "Grok", model: "grok-4.20", login: writeGrokLogin, list: (m: string) => Response.json({ data: [grokModel(m)] }), urls: (b: string) => ({ FX_TEST_XAI_GROK_MODELS_URL: `${b}/coding-agent/v1/models`, FX_TEST_XAI_GROK_MODALITIES_URL: `${b}/modalities` }) },
     ];
-    // ChatGPT's list must carry the permission reviewer's model to load.
     for (const p of providers) {
       for (const [answer, code, line] of [
         [() => p.list(p.model), 0, new RegExp(`${rowStart("ok", "model")}${p.model}`, "m")],
@@ -302,7 +284,6 @@ describe("fx doctor exit code and output", () => {
     expect(out).toContain("  Auth         AI_GATEWAY_API_KEY\n");
     expect(out).toMatch(/^  Permissions  \S+$/m);
     expect(out).toMatch(/^  Step limit   \S+$/m);
-    // Groups come in a fixed order, each under its own heading.
     const headings = out.split("\n").filter((line) => /^[A-Z]/.test(line));
     expect(headings).toEqual(["Install", "Config", "Auth and model", "Sessions", "Tools"]);
     const tools = out.slice(out.indexOf("\nTools\n"));
@@ -315,7 +296,6 @@ describe("fx doctor exit code and output", () => {
 
   test.skipIf(!tmuxAvailable())("on a narrow terminal, a long line wraps under its own column and the groups stay whole", async () => {
     const r = makeRoot();
-    // Another fx on PATH gives a long install warning and fix.
     writeScript(join(r.bin, "fx"), "exit 0");
     const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor; echo DOCTOR-ENDED`)}`;
     const session = await TmuxSession.create({ cmd, cwd: r.workspace, env: env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), remainOnExit: true, width: 60 });
@@ -323,8 +303,6 @@ describe("fx doctor exit code and output", () => {
       await session.waitForText("DOCTOR-ENDED", 15_000);
       const screen = await session.captureFullScrollback();
       const report = screen.slice(screen.indexOf("fx doctor"), screen.indexOf("DOCTOR-ENDED")).trimEnd().split("\n").map((line) => line.trimEnd());
-      // Every line is a heading, a blank line, an indented line, or the
-      // totals; none goes on at the left edge.
       const loose = report.filter((line) => line !== "" && !/^ {2}/.test(line) && !/^(fx doctor|[A-Z][a-z]+( [a-z]+)*$|\d+ ok )/.test(line));
       expect(loose).toEqual([]);
       const warning = report.findIndex((line) => line.startsWith("  ! install    another fx at"));
@@ -389,7 +367,6 @@ describe("fx doctor local checks", () => {
     const none = await doctor(missing, env(missing, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
     expect(none.stdout).toContain("  ! gh         GitHub CLI not found on PATH; fx pr --create and fx issue --create need it\n               fix: install gh from https://cli.github.com\n");
 
-    // gh's own exit codes (gh help exit-codes): 4 when the command needs a sign-in.
     const cases: Array<[number, string]> = [
       [0, "  ✓ gh         gh can use this repository\n"],
       [4, "  ! gh         gh is not signed in for this repository\n               fix: gh auth login\n"],
@@ -404,7 +381,6 @@ describe("fx doctor local checks", () => {
       expect(result.code).toBe(0);
     }
 
-    // gh's own child holds nothing doctor waits for, and dies with it.
     const hanging = makeRoot();
     gitRepo(hanging);
     const marker = "sleep 57.6543";
@@ -412,9 +388,6 @@ describe("fx doctor local checks", () => {
     const hungTrace = join(hanging.root, "trace.log");
     const hung = await doctor(hanging, env(hanging, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "1000", FX_TRACE_LOG: hungTrace, FX_TRACE_SCOPES: "doctor" }));
     const ended = Date.now();
-    // Doctor's own time, from its first trace line to its exit, stays near
-    // its 1 s limit. The startup before that line varies with the machine's
-    // load, so only the whole run's loose bound includes it.
     const firstLine = Number(readFileSync(hungTrace, "utf8").split(" ", 1)[0]);
     expect(ended - firstLine).toBeLessThan(2_000);
     expect(hung.ms).toBeLessThan(10_000);
@@ -428,8 +401,6 @@ describe("fx doctor local checks", () => {
       const r = makeRoot();
       gitRepo(r, url);
       const log = join(r.root, "gh.log");
-      // Like gh, it prints the remote it read, here with its token, on both
-      // streams.
       writeScript(join(r.bin, "gh"), [
         `{ echo "args=$*"; echo "cwd=$(/bin/pwd -P)"; echo "prompt=$GH_PROMPT_DISABLED"; echo "notifier=$GH_NO_UPDATE_NOTIFIER"; echo "host=$GH_HOST"; } > '${log}'`,
         `echo '{"url":"${url}"}'`,
@@ -503,7 +474,6 @@ describe("fx doctor MCP", () => {
     const trace = join(r.root, "trace.log");
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "3000", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }));
     expect(result.ms).toBeLessThan(6_000);
-    // Doctor itself starts a check only for an approved server.
     const started = readFileSync(trace, "utf8");
     expect(started).toContain("starting check ready1");
     expect(started).not.toContain("starting check project");
@@ -530,7 +500,6 @@ describe("fx doctor MCP", () => {
     const row = (name: string) => report.mcp.servers.find((s: any) => s.name === name);
     expect([row("ready1").connection, row("ready1").authentication]).toEqual(["ready", "ok"]);
     expect([row("broken").connection, row("broken").authentication]).toEqual(["failed", "not_checked"]);
-    // An unapproved server gets no child, so doctor did not check it.
     expect([row("project").connection, row("project").authentication]).toEqual(["not_checked", "not_checked"]);
     expect(report.checks.find((c: any) => c.name === "mcp" && c.detail.startsWith("ready1")).status).toBe("ok");
     expect(report.checks.find((c: any) => c.name === "mcp" && c.detail.startsWith("broken")).status).toBe("fail");
@@ -547,7 +516,6 @@ describe("fx doctor MCP", () => {
         normal: { command: [process.execPath, MODERN_FIXTURE] },
       },
     }));
-    // A project server waits for approval, which `fx mcp approve -w` cannot give.
     writeFileSync(join(r.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { "-w": { command: "/bin/sh", args: ["-c", "exit 0"] } } }));
     const trace = join(r.root, "trace.log");
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "3000", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }));
@@ -556,7 +524,6 @@ describe("fx doctor MCP", () => {
       expect(readFileSync(trace, "utf8")).not.toContain(`starting check ${name}`);
     }
     expect(result.stdout).toContain('  ! mcp        -s uses a transport fx does not support\n               fix: rename the server in ~/.fx/mcp.json so its name does not start with "-"\n');
-    // Also in a state whose fix would otherwise name the variable to set.
     expect(result.stdout).toContain('  ✗ mcp        -h needs NOPE_TOKEN_1677\n               fix: rename the server in ~/.fx/mcp.json so its name does not start with "-"\n');
     expect(result.stdout).toContain('  ! mcp        -w is waiting for approval\n               fix: rename the server in .mcp.json so its name does not start with "-"\n');
     expect(result.stdout).not.toMatch(/fix: fx mcp \w+ -/);
@@ -574,7 +541,6 @@ describe("fx doctor MCP", () => {
     const result = await doctor(r, env(r));
     const fixes = result.stdout.split("\n").filter((line) => line.startsWith(`${FIX}fx mcp approve `)).map((line) => line.slice(FIX.length));
     expect(fixes).toHaveLength(names.length);
-    // A stand-in fx records the words a shell hands it.
     const fake = join(r.root, "fake-bin");
     mkdirSync(fake);
     const argsLog = join(r.root, "args.log");
@@ -584,7 +550,6 @@ describe("fx doctor MCP", () => {
     const got = readFileSync(argsLog, "utf8").trim().split("\n").sort();
     expect(got).toEqual(names.map((name) => `[mcp][approve][${name}]`).sort());
 
-    // The real fx approves each one from the same line.
     const real = join(r.root, "real-bin");
     mkdirSync(real);
     symlinkSync(FX_BIN, join(real, "fx"));
@@ -598,14 +563,10 @@ describe("fx doctor MCP", () => {
 
   test("SIGINT or SIGTERM while doctor starts its checks leaves no check and no server running", async () => {
     const r = makeRoot();
-    // Names and a server line unique to this run, so no other fx on the
-    // machine matches them.
     const run = `${process.pid}${Date.now() % 100_000}`;
     const check = `mcp show sig${run}_`;
     const server = `sleep 55.${run}`;
     const mcp: Record<string, unknown> = {};
-    // Servers that ignore SIGTERM, so only doctor's kill of each check with
-    // everything it started ends them at once.
     for (let i = 0; i < 50; i++) mcp[`sig${run}_${i}`] = { command: ["/bin/sh", "-c", `trap '' TERM; exec /bin/${server}`] };
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
     cleanups.push(() => {
@@ -633,15 +594,10 @@ describe("fx doctor MCP", () => {
     const hang = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, fetch: () => new Promise<Response>(() => {}) });
     cleanups.push(() => hang.stop(true));
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { slow: { type: "http", url: `http://127.0.0.1:${hang.port}/mcp` } } }));
-    // At 30 columns the notice is longer than a row, so doctor cuts it to
-    // one row, and erasing it leaves no fragment.
     for (const [args, width] of [["", 120], ["", 30], [" --json", 120]] as const) {
-      // The word after doctor ends marks the end of its output, which a
-      // narrow pane can wrap.
       const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor${args}; echo DOCTOR-ENDED`)}`;
       const session = await TmuxSession.create({ cmd, cwd: r.workspace, env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "2000" }), remainOnExit: true, width });
       try {
-        // The slow server holds doctor for its whole 2 s limit.
         if (!args) await session.waitForText(width === 120 ? "checking 1 MCP server (up to 2 s)..." : "checking 1 MCP server (up to", 10_000);
         await session.waitForText("DOCTOR-ENDED", 15_000);
         const screen = await session.captureFullScrollback();
@@ -671,11 +627,6 @@ describe("fx doctor MCP", () => {
 
   test("servers doctor could not start before its deadline each get a line that says so", async () => {
     const r = makeRoot();
-    // More servers than doctor checks at once (16 at most). A check of one
-    // never ends on its own, so no slot frees before the 1 ms deadline, and
-    // the servers past the cap are never started: dropped by the start
-    // cutoff when a slot is free and too little of the limit is left, or at
-    // the limit when every slot is still taken.
     const names = Array.from({ length: 20 }, (_, i) => `late${i}`);
     const mcp: Record<string, unknown> = {};
     for (const name of names) mcp[name] = { command: "/bin/sh", args: ["-c", `: > '${join(r.root, name)}'; /bin/sleep 30`] };
@@ -691,8 +642,6 @@ describe("fx doctor MCP", () => {
     });
     expect(notChecked.length).toBeGreaterThanOrEqual(names.length - 16);
     for (const name of notChecked) expect(existsSync(join(r.root, name))).toBe(false);
-    // The trace names every check doctor dropped without starting it, with
-    // the reason its line gives.
     const traced = readFileSync(trace, "utf8");
     for (const name of notChecked) {
       const why = result.stdout.includes(`  ✗ mcp        ${name} ${cutoff}`) ? "too little of doctor's limit was left to start it" : "doctor's limit came while it waited for a slot";

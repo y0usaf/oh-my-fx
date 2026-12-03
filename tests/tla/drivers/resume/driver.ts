@@ -1,38 +1,3 @@
-// Walks the real fx TUI along tests/tla/recovery/Resume.tla, one fx process at
-// a time.
-//
-// TLC writes Resume.tla's state graph for the proposed design, and the driver
-// keeps the states in which process 2 never runs. Between quiet states, where
-// process 1 is off, idle, asking, or has a request on the wire, fx's own steps
-// (saving and sending, committing, running the tools, retrying) are collapsed.
-// What is left are the driver's steps, each one thing a user or the system
-// does: launch fx (`fx`, then `fx -c`), send a message, let the response
-// finish, answer it with a tool call, cut the stream short, close the window
-// (SIGHUP), kill fx (SIGKILL), quit, press Esc or Enter, or send "continue".
-//
-// The driver covers every step from every observable class of quiet state
-// along a shortest path. It runs each walk against the built binary in tmux,
-// with a fake gateway that holds every response until the walk releases it.
-// After every step, what fx keeps in the session log, whether a request is on
-// the wire, and the guard notice when fx stops a turn must match one of the
-// model states that step can reach. The driver then
-// follows only those. From the log it reads how the newest turn ended, the
-// crash count in its `turn_continued` marker, and its newest `recovery` piece,
-// decoded as `src/core/recovery/recovery.zig` encodes it: the phase, the
-// clean flag, and the question a waiting record asks.
-//
-// Runs on request, from the repository root after `zig build`:
-//   bun tests/tla/drivers/resume/driver.ts
-//   bun tests/tla/drivers/resume/driver.ts --walks 5
-//   bun tests/tla/drivers/resume/driver.ts --walks 5 --self-check
-//   bun tests/tla/drivers/resume/driver.ts --grep "kill launch kill launch"
-//
-// --self-check also reruns a close walk with the expected clean flag inverted
-// and a three-kill walk with the expected guard end altered, both of which the
-// driver must reject.
-//
-// Exit codes: 0 every walk matched, 1 a mismatch, 2 a toolchain or setup
-// failure.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -74,17 +39,13 @@ function option(name: string, fallback: number): number {
 
 const maxWalks = option("--walks", Number.MAX_SAFE_INTEGER);
 const selfCheck = process.argv.includes("--self-check");
-// Only the walks whose steps contain this sequence, such as "kill launch close".
 const grep = process.argv.includes("--grep") ? process.argv[process.argv.indexOf("--grep") + 1] ?? "" : "";
-// --self-check's planted defects in the expectation.
 let tampered = false;
 let tamperGuard = false;
 const timeoutMs = 20_000;
 const out = outDir("resume-driver");
 const resumeNote = "Resuming from unexpected session interruption.";
 const guardNotice = "This turn crashed fx three times, so fx stopped it. Send a message to go on.";
-
-// The model.
 
 async function loadGraph(): Promise<Graph> {
   const dir = join(out, "graph");
@@ -132,11 +93,8 @@ const holds = (s: Model, p: number) => (Array.isArray(s.lock) ? s.lock.includes(
 const onlyFirst = (s: Model) => proc(s, 2).pc === "off" && !holds(s, 2);
 const quiet = (s: Model) => ["off", "idle", "ask", "flight", "need"].includes(proc(s, 1).pc);
 
-// fx's own steps between two quiet states.
 const internal = new Set(["Rerun", "RerunDone", "Save", "Finish", "ToolsDone", "Retry"]);
 
-// The model actions each driver step starts with, and which of its first
-// action's targets the step means.
 const stepActions: Record<Step, { labels: string[]; pick?: (s: Model) => boolean }> = {
   launch: { labels: ["Launch"] },
   prompt: { labels: ["Prompt"] },
@@ -151,7 +109,6 @@ const stepActions: Record<Step, { labels: string[]; pick?: (s: Model) => boolean
   continue: { labels: ["UserContinue"] },
 };
 
-// When the driver takes a step at all, beyond what the model allows.
 function allowed(step: Step, s: Model): boolean {
   const pc = proc(s, 1).pc;
   switch (step) {
@@ -170,7 +127,6 @@ function successors(graph: Graph, id: string, label: string): string[] {
     .map((edge) => edge.to);
 }
 
-// The quiet states fx's own steps reach from `ids`.
 function settle(graph: Graph, ids: Set<string>): Set<string> {
   const reached = new Set<string>();
   const seen = new Set<string>(ids);
@@ -190,7 +146,6 @@ function settle(graph: Graph, ids: Set<string>): Set<string> {
   return reached;
 }
 
-// The quiet states one driver step can reach from quiet state `id`.
 function stepTargets(graph: Graph, id: string, step: Step): Set<string> {
   if (!allowed(step, graph.states.get(id)!)) return new Set();
   const { labels, pick } = stepActions[step];
@@ -208,12 +163,9 @@ function stepTargets(graph: Graph, id: string, step: Step): Set<string> {
   return frontier;
 }
 
-// What fx should show and keep in a quiet state. A record counts only in a
-// turn that a crash or a close left unended.
 function expected(s: Model): Obs {
   const p = proc(s, 1);
   const rawTurn = s.turn.req === 0 ? "none" : s.turn.st;
-  // SIGHUP leaves the turn open in log.jsonl until the next launch repairs it.
   const turn = tamperGuard && rawTurn === "stopped" ? "crash" : (rawTurn === "closed" ? "open" : rawTurn);
   const rec = ["open", "crash", "closed"].includes(rawTurn) ? s.turn.rec : { ph: "none" };
   return {
@@ -228,15 +180,11 @@ function expected(s: Model): Obs {
   };
 }
 
-// A class of quiet states the driver tells apart, plus what decides where
-// they lead: deaths seen, disruptions so far, and the turn's work.
 function stateClass(s: Model): string {
   const p = proc(s, 1);
   return JSON.stringify([expected(s), p.pc, p.md, s.deaths, s.faults, s.turn.work]);
 }
 
-// One walk per (class, step): the shortest step path from the initial state
-// to a state of that class, then the step.
 function planWalks(graph: Graph): Step[][] {
   const start = [...settle(graph, new Set([graph.init]))][0] ?? graph.init;
   const steps = Object.keys(stepActions) as Step[];
@@ -269,14 +217,11 @@ function planWalks(graph: Graph): Step[][] {
       walks.push([...pathTo(id), step]);
     }
   }
-  // A walk that is a prefix of a longer one adds nothing.
   const unique = [...new Set(walks.map((walk) => walk.join(" ")))];
   return unique
     .filter((walk) => !unique.some((other) => other !== walk && other.startsWith(`${walk} `)))
     .map((walk) => walk.split(" ") as Step[]);
 }
-
-// The real fx.
 
 type Hold = {
   state: "open" | "released" | "cancelled";
@@ -311,7 +256,6 @@ class Run {
   }
 
   heldResponse(body: string): Response {
-    // The fake gateway answers title and permission requests itself.
     const encoder = new TextEncoder();
     let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
     let timer: ReturnType<typeof setInterval> | undefined;
@@ -363,8 +307,6 @@ class Run {
     return existsSync(path) ? path : null;
   }
 
-  // The newest turn: how it ended, its continuation crash count, and its
-  // newest `recovery` piece.
   newestTurn(): { turn: string; crashes: number; record: Uint8Array | null } {
     const path = this.logPath();
     if (!path) return { turn: "none", crashes: 0, record: null };
@@ -431,8 +373,6 @@ class Run {
       },
     });
     await this.session.waitForComposer(timeoutMs);
-    // A resumed request goes out at once, so a short wait tells a resend
-    // from the guard stop or from nothing.
     const deadline = Date.now() + 2_500;
     while (this.holdsOpen.length === before && Date.now() < deadline) {
       if (!wasStopped && this.newestTurn().turn === "stopped" && (await this.hasGuardNotice())) break;
@@ -471,7 +411,6 @@ class Run {
     this.released += 1;
     const before = this.holdsOpen.length;
     hold.finish(await this.helpers.fakeShellRun(`resume-driver-${this.released}`, "true").text());
-    // The tool runs and the turn's next request goes out.
     await this.waitFor(() => this.holdsOpen.length > before && this.openHold() !== undefined, "the request after the tool");
   }
 
@@ -480,7 +419,6 @@ class Run {
     if (!hold) throw new Error("no request on the wire to cut short");
     const before = this.holdsOpen.length;
     hold.drop();
-    // The module waits a second, then sends again.
     await this.waitFor(() => this.holdsOpen.length > before && this.openHold() !== undefined, "the retry");
   }
 
@@ -497,7 +435,6 @@ class Run {
     this.session = null;
   }
 
-  // Esc ends a question at once; a request on the wire takes it twice.
   async esc() {
     const presses = this.openHold() ? 2 : 1;
     for (let at = 0; at < presses; at += 1) {
@@ -523,8 +460,6 @@ class Run {
     return {
       running,
       flight: running && this.openHold() !== undefined,
-      // No step of this driver reaches a question: a request that needs the
-      // user (`NeedFail` in Resume.tla) is not one of its steps.
       question: "none",
       turn,
       ph,
@@ -562,7 +497,6 @@ function matches(model: Obs, real: Obs): boolean {
   return (Object.keys(model) as (keyof Obs)[]).every((key) => model[key] === real[key]);
 }
 
-// One walk: every step must reach a model state that matches fx.
 async function walk(graph: Graph, helpers: any, index: number, steps: Step[]): Promise<string | null> {
   const run = new Run(helpers, index);
   let tracked = settle(graph, new Set([graph.init]));

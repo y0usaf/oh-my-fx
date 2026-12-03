@@ -13,37 +13,29 @@ const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 
 const Allocator = std.mem.Allocator;
 
-// Allow freshness snapshots for files larger than read_file can show the model.
 const max_snapshot_file_bytes: usize = 10 * 1024 * 1024;
-// Keep one tool result under common model input limits without a tokenizer.
 const max_model_output_bytes: usize = 256 * 1024;
-// Bound tiny-line files so one read cannot dominate a turn.
 const max_line_count: usize = 2000;
 const line_truncated_suffix = "... (line truncated)";
 
 const whitespace = " \t\r\n";
 
-/// Typed input for the built-in read_file tool.
 pub const Input = struct {
     path: []u8,
     start_line: usize = 1,
     line_count: usize = tool_dispatch.default_max_read_file_lines,
 
-    /// Frees the owned normalized path.
     pub fn deinit(self: *Input, alloc: Allocator) void {
         alloc.free(self.path);
         self.* = .{ .path = &.{} };
     }
 };
 
-/// Decodes read_file JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "read_file" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
     const path = args.requiredString(parsed.value.object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
-    // Check the line fields before allocating the input, so a rejected call
-    // leaves nothing to free.
     const start_line: ?usize = switch (try parseOptionalPositive(ctx.allocator, parsed.value.object, "start_line")) {
         .missing => null,
         .value => |value| value,
@@ -72,8 +64,6 @@ const PositiveParse = union(enum) {
     failure: []u8,
 };
 
-/// Zero counts as absent: models send `line_count: 0` to mean "no count" and
-/// `start_line: 0` to mean "from the top", so those read with the defaults.
 fn parseOptionalPositive(alloc: Allocator, object: std.json.ObjectMap, key: []const u8) tool_dispatch.DispatchError!PositiveParse {
     const value = object.get(key) orelse return .missing;
     if (value == .integer and value.integer == 0) return .missing;
@@ -89,7 +79,6 @@ fn inputDeinit(ptr: *anyopaque, alloc: Allocator) void {
     alloc.destroy(input);
 }
 
-/// Normalizes and validates the owned Input before permission checks.
 pub fn validate(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!?[]u8 {
     const input = erased.as(Input);
     const trimmed = std.mem.trim(u8, input.path, whitespace);
@@ -112,11 +101,9 @@ fn replaceOwnedPath(alloc: Allocator, input: *Input, owned: []u8) void {
     input.path = owned;
 }
 
-/// Reads the validated file and returns an owned tool result body.
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
 
-    // Scratch memory returns when the call ends; only the result uses ctx.allocator.
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -208,19 +195,12 @@ fn readFileFailure(alloc: Allocator, err: anyerror, path: []const u8) tool_dispa
     }) };
 }
 
-/// Fills `buffer` from `reader` and returns the byte count, which is less than
-/// `buffer.len` only when the stream ended. `readSliceShort` keeps reading
-/// until the buffer is full or the stream ends, so one call is enough.
 fn readIntoBuffer(reader: *std.Io.Reader, buffer: []u8) !usize {
     return reader.readSliceShort(buffer);
 }
 
-/// Raw image bytes that fit the encoded tool-image attach limit.
 const max_attach_image_bytes: usize = image_data.max_encoded_image_bytes / 4 * 3;
 
-/// Attaches supported images within the absolute pixel and encoded byte
-/// limits. Oversized or incompletely read images return their source path and
-/// recovery guidance. Non-image content uses the binary-omitted summary.
 fn imageToolResult(
     ctx: tool_dispatch.DispatchContext,
     rel: []const u8,
@@ -454,12 +434,10 @@ fn digitCount(value: usize) usize {
     return count;
 }
 
-/// Reports that read_file only observes filesystem state.
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
 }
 
-/// Reports that read_file has no irreversible side effects.
 pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
     return false;
 }
@@ -599,7 +577,6 @@ test "read_file keeps its per-call read on the scratch allocator" {
         .workspace_root = workspace,
     }, registry, .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"big.txt\"}" });
     try std.testing.expectEqual(.success, result.status);
-    // The 128 KiB file is read in the call's scratch; the turn keeps only the result text.
     try std.testing.expect(turn_state.queryCapacity() - before < 64 * 1024);
 }
 

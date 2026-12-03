@@ -1,6 +1,3 @@
-//! Front door of the Rex session rename: in a Rex tab, fx names the Rex
-//! session after the main chat's title when Rex's rename option is on.
-
 pub const plan = @import("plan.zig");
 pub const answers = @import("answers.zig");
 pub const queue = @import("queue.zig");

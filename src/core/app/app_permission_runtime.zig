@@ -22,10 +22,8 @@ pub const State = struct {
 
 pub const yolo_warning_text = permissions.yolo_warning_text;
 pub const yolo_warning_compact_text = "Full access";
-/// What a permission-mode change did. `pending`: a hook check runs, and the change applies when its answer comes (R2.1).
 pub const ModeChange = enum { applied, refused, pending };
 
-/// Where a mode change came from. A typed `/permissions` prints its notice when the change applies; Shift+Tab prints none.
 pub const ChangeOrigin = enum { typed, shortcut };
 
 const yolo_warning_visible_ms: i64 = 4000;
@@ -80,32 +78,21 @@ const YoloWarning = struct {
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
-        /// Whether this app runs subagents with modes of their own.
         const own_mode_supported = blk: {
             if (!@hasField(App, "main_agent") or !@hasField(App, "screen_owner")) break :blk false;
             const Agent = @FieldType(App, "main_agent");
             break :blk @hasField(Agent, "permission_mode") and @hasField(Agent, "child_run");
         };
 
-        /// Whether this app keeps each instance's permission mode and session
-        /// approvals on the instance. Test apps without instances keep
-        /// them on the engine.
         const per_instance = own_mode_supported and
             agents.hasAgentField(App, "session_grants") and agents.hasAgentField(App, "role");
 
-        /// Whether `agent` is a subagent, whose permission mode is its own.
         fn isSubagent(app: anytype, agent: anytype) bool {
             if (comptime !own_mode_supported) return false;
             if (comptime agents.hasAgentField(App, "role")) return agent.role == .subagent;
             return agent != &app.main_agent;
         }
 
-        /// The instance whose permission mode and session approvals `agent`
-        /// uses: itself, or for a subagent the instance at the top of its
-        /// tree. Tool checks on worker threads ask here, so it reads the
-        /// root the subagent recorded before its first turn rather than
-        /// walking the instances. A subagent not yet bound to a host uses
-        /// the first slot, which stays valid after the first instance closes.
         fn permissionOwner(app: anytype, agent: anytype) @TypeOf(agent) {
             if (isSubagent(app, agent)) {
                 if (comptime @hasField(@TypeOf(agent.*), "root_instance")) if (agent.root_instance) |root| return root;
@@ -114,8 +101,6 @@ pub fn Runtime(comptime App: type) type {
             return agent;
         }
 
-        /// Instance `owner`'s own mode, or the engine's in an app
-        /// without instances.
         fn instanceMode(app: anytype, owner: anytype) types.PermissionMode {
             if (comptime per_instance) return owner.permission_mode orelse .ask;
             return app.permission_engine.mode;
@@ -133,7 +118,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Takes the authority lock only when it is free, and says whether it did.
         fn tryLockAuthority(app: anytype) bool {
             if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
                 return app.permission_state.authority_mutex.tryLock();
@@ -141,19 +125,10 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// The permission mode of the agent on screen, for main-loop screen
-        /// code.
         pub fn currentMode(app: anytype) types.PermissionMode {
             return modeOf(app, agents.screenAgentOf(app));
         }
 
-        /// `agent`'s permission mode: an instance's own, or a subagent's as
-        /// its tool calls resolve it: the one chosen on its screen, else
-        /// its profile's, else its parent's current one. A subagent whose
-        /// run can't resolve it shows the mode the run was admitted with,
-        /// and one with no run its root instance's. Never call it for a
-        /// subagent while holding the authority lock, which resolving a
-        /// subagent's mode takes; an instance's takes no lock.
         pub fn modeOf(app: anytype, agent: anytype) types.PermissionMode {
             if (comptime !@hasField(App, "permission_engine")) return .ask;
             if (comptime own_mode_supported) if (isSubagent(app, agent)) {
@@ -164,8 +139,6 @@ pub fn Runtime(comptime App: type) type {
             return instanceMode(app, permissionOwner(app, agent));
         }
 
-        /// Sets instance `agent`'s mode at startup or launch, before its
-        /// worker runs, so without the lock or a queue sync.
         pub fn initMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) void {
             if (comptime per_instance) {
                 agent.permission_mode = mode;
@@ -174,42 +147,23 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// The list of session approvals `agent`'s tool calls use. A subagent's
-        /// worker adds to it, which can move it, so only a caller that holds the
-        /// authority lock may use what this returns, and only until it lets go.
-        /// Every other reader takes a copy: `copyGrants`, `liveGrants`, or
-        /// `liveGrantCount`.
         pub fn grantsLocked(app: anytype, agent: anytype) []const types.PermissionGrant {
             if (comptime per_instance) return permissionOwner(app, agent).session_grants.items;
             return app.permission_engine.grants.items;
         }
 
-        /// A copy of `agent`'s session approvals in `alloc`, taken under the
-        /// authority lock that every write to the list holds. The caller owns it
-        /// and frees it with `types.freePermissionGrantSlice`, or with `alloc`
-        /// when that is an arena.
         pub fn copyGrants(app: anytype, agent: anytype, alloc: std.mem.Allocator) ![]types.PermissionGrant {
             lockAuthority(app);
             defer unlockAuthority(app);
             return types.dupePermissionGrantSlice(alloc, grantsLocked(app, agent));
         }
 
-        /// As `copyGrants`, but never waits: null while another thread holds the
-        /// authority lock, so a crash report can say so instead of blocking
-        /// (`RULES.md` R2.3).
         pub fn tryCopyGrants(app: anytype, agent: anytype, alloc: std.mem.Allocator) !?[]types.PermissionGrant {
             if (!tryLockAuthority(app)) return null;
             defer unlockAuthority(app);
             return try types.dupePermissionGrantSlice(alloc, grantsLocked(app, agent));
         }
 
-        /// `own`, a turn's list of approvals, followed by a copy of `agent`'s
-        /// instance's taken under the authority lock now. A turn that has no
-        /// run authority of its own checks and executes against this, so it
-        /// reads what the instance holds at that moment and not only what the
-        /// turn was given when it began or answered. `own`'s entries stay the
-        /// caller's. The copy is in `arena`, which frees all of it: one slice
-        /// and two strings for each of the instance's approvals.
         pub fn copyGrantsAfter(app: anytype, agent: anytype, arena: std.mem.Allocator, own: []const types.PermissionGrant) ![]types.PermissionGrant {
             lockAuthority(app);
             defer unlockAuthority(app);
@@ -224,19 +178,12 @@ pub fn Runtime(comptime App: type) type {
             return merged;
         }
 
-        /// How many of `agent`'s session approvals still apply, counted under
-        /// the authority lock.
         pub fn liveGrantCount(app: anytype, agent: anytype) usize {
             lockAuthority(app);
             defer unlockAuthority(app);
             return permissions.liveSessionGrantCount(grantsLocked(app, agent));
         }
 
-        /// The session approvals that still apply, for display, copied in
-        /// `alloc` under the authority lock like `copyGrants`: the slice and
-        /// its strings are the caller's, to free with
-        /// `types.freePermissionGrantSlice`, or with `alloc` when that is an
-        /// arena.
         pub fn liveGrants(app: anytype, agent: anytype, alloc: std.mem.Allocator) ![]types.PermissionGrant {
             lockAuthority(app);
             defer unlockAuthority(app);
@@ -245,8 +192,6 @@ pub fn Runtime(comptime App: type) type {
             return types.dupePermissionGrantSlice(alloc, live);
         }
 
-        /// Records an "always" approval from `agent`'s turn on its
-        /// permission owner.
         pub fn allowForSession(app: *App, agent: *AppAgent, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
             lockAuthority(app);
             defer unlockAuthority(app);
@@ -257,19 +202,11 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Records, at once, an "always" approval `agent`'s turn just gave, on
-        /// its worker's thread. Every agent of the instance reads the instance's
-        /// list at its next check, and a subagent's next call may run before
-        /// the main loop handles the event that carries the same approval. The
-        /// main loop records it again then, and the list keeps one row, since
-        /// `allowToolForSession` skips an approval the list already allows.
         pub fn allowAtOnce(app: *App, agent: *AppAgent, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
             if (comptime !per_instance) return;
             try allowForSession(app, agent, tool_name, target_path, shell_epoch);
         }
 
-        /// Drops `agent`'s session approvals when its session ends: they
-        /// last one session, and only its own end.
         pub fn clearSessionGrants(app: *App, agent: *AppAgent) void {
             lockAuthority(app);
             defer unlockAuthority(app);
@@ -280,34 +217,21 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Frees `agent`'s session approvals when the agent goes. It takes no
-        /// lock: the agent's worker and the worker of every subagent in its
-        /// tree have been joined first, as `closeTree` and `shutdownChildren`
-        /// do before they free the agent, so nothing else reads or writes them.
         pub fn deinitSessionGrants(app: *App, agent: *AppAgent) void {
             if (comptime !per_instance) return;
             permissions.clearAllowedTools(app.alloc, &agent.session_grants);
             agent.session_grants.deinit(app.alloc);
         }
 
-        /// What `agent`'s screen reports of its permissions.
         const View = struct {
-            /// Its permission owner's mode.
             mode: types.PermissionMode,
         };
 
-        /// The permission state `agent`'s screen reports. Its approvals are not
-        /// part of it, because a copy of the list's header would outlive the
-        /// lock; read them with `copyGrants` or `liveGrantCount`.
         pub fn viewOf(app: anytype, agent: anytype) View {
             if (comptime !per_instance) return .{ .mode = app.permission_engine.mode };
             return .{ .mode = instanceMode(app, permissionOwner(app, agent)) };
         }
 
-        /// Session-scoped mode change: applies the mode and syncs queued
-        /// prompts without touching the persisted preference. On a subagent
-        /// it sets that subagent's own mode, which its live checks resolve on
-        /// each tool call.
         pub fn setMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) void {
             if (comptime own_mode_supported) if (isSubagent(app, agent)) {
                 app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
@@ -355,8 +279,6 @@ pub fn Runtime(comptime App: type) type {
             persistYoloAcknowledgment(app);
         }
 
-        /// Snapshots `agent`'s live permission state: its permission owner's
-        /// mode.
         pub fn livePermissionSnapshot(app: *App, agent: anytype) worker_runtime.PermissionSnapshot {
             lockAuthority(app);
             defer unlockAuthority(app);
@@ -369,9 +291,6 @@ pub fn Runtime(comptime App: type) type {
             _ = try trySelectMode(app, agent, mode, .shortcut);
         }
 
-        /// Sets `mode` and saves it, as `selectMode` does. When a ConfigChange hook would run for the change,
-        /// the change waits for its answer: the result is `pending`, and `finishGatedChange` applies or shows it on a
-        /// later tick (R2.1). `refused` means a hook refused it or another change already waits; nothing changed then.
         pub fn trySelectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode, origin: ChangeOrigin) !ModeChange {
             const current = modeOf(app, agent);
             if (mode != current) {
@@ -386,7 +305,6 @@ pub fn Runtime(comptime App: type) type {
             return .applied;
         }
 
-        /// The steps of a mode change that no hook refused: set it, save it, and finish the preference.
         fn applySelectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) !void {
             setMode(app, agent, mode);
             if (comptime @hasDecl(App, "persistAcceptedPermissionMode")) {
@@ -404,14 +322,10 @@ pub fn Runtime(comptime App: type) type {
             });
         }
 
-        /// `/permissions reset` on `agent`'s screen: its permission owner goes
-        /// back to ask with no session approvals.
         pub fn reset(app: *App, agent: *AppAgent) !void {
             _ = try tryReset(app, agent, .shortcut);
         }
 
-        /// Resets as `reset` does. The mode change the reset makes (to ask) waits for a ConfigChange hook as
-        /// `trySelectMode` does. `refused` means nothing changed.
         pub fn tryReset(app: *App, agent: *AppAgent, origin: ChangeOrigin) !ModeChange {
             const current = modeOf(app, agent);
             if (current != .ask) {
@@ -426,9 +340,6 @@ pub fn Runtime(comptime App: type) type {
             return .applied;
         }
 
-        /// Starts the hook check for a mode change. Null when no trusted hook would run for it: the caller applies the change
-        /// now. `.pending` when the check started. `.refused` when another change waits, or the check could not start: the change
-        /// fails closed, with a notice (R4.2).
         fn gateModeChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.PermissionModeChange) !?ModeChange {
             if (comptime !@hasField(App, "hook_gate")) return null;
             const lifecycle = app_agent_runtime.Runtime(App).lifecycleContext(app, agent);
@@ -446,9 +357,6 @@ pub fn Runtime(comptime App: type) type {
             return if (started) .pending else null;
         }
 
-        /// Applies or shows a finished permission-mode check, on the UI thread (R2.1). The change applies to the screen
-        /// agent of the session it was made in (`gatedTarget`). If either changed or the agent closed meanwhile, the
-        /// change is dropped and the person is told why.
         pub fn finishGatedChange(app: *App, taken: *app_hook_gate_runtime.Taken) !void {
             const agent = switch (app_agent_runtime.gatedTarget(app, taken)) {
                 .agent => |agent| agent,
@@ -475,12 +383,10 @@ pub fn Runtime(comptime App: type) type {
                         if (change.typed) try writeModeNotice(app, change.target);
                     }
                 },
-                // The other kinds finish where they apply: settings in app_commands.zig, models in session_commands.zig.
                 .setting, .model, .model_switched => unreachable,
             }
         }
 
-        /// The notice a typed `/permissions <mode>` prints once the mode is set.
         pub fn writeModeNotice(app: *App, mode: types.PermissionMode) !void {
             try app.writeDomainNotice(.{
                 .topic = "permissions",
@@ -493,13 +399,10 @@ pub fn Runtime(comptime App: type) type {
             }, true);
         }
 
-        /// The notice a typed `/permissions reset` prints once the reset is made.
         pub fn writeResetNotice(app: *App) !void {
             try app.writeDomainNotice(.{ .topic = "permissions", .tone = .neutral, .body = "permissions reset to ask, session grants cleared" }, true);
         }
 
-        /// A notice about a gated change (a permission mode or a model) that waits, was refused, or was dropped. A notice
-        /// that cannot be shown is traced.
         pub fn writeChangeNotice(app: *App, body: []const u8) void {
             app.writeDomainNotice(.{ .topic = "settings", .tone = .warning, .body = body }, true) catch |err| {
                 debug_trace.logf("hooks", "dropped a permission mode notice: {s}", .{@errorName(err)});
@@ -533,8 +436,6 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
-        /// Arms the full-access warning when the instance on screen is in
-        /// full access.
         fn updateYoloWarningForMode(app: *App) void {
             const mode = if (comptime per_instance)
                 instanceMode(app, permissionOwner(app, agents.screenAgentOf(app)))

@@ -1,11 +1,3 @@
-//! In-memory record of auto-mode safety reviews, for `/trace`.
-//!
-//! In auto mode a reviewer model decides whether fx runs an action, and fx
-//! wrote that decision only to the debug log, which is off by default. This
-//! keeps the last 64 reviews, and apart from them the last 32 that did not
-//! clear, so a session of cleared commands can't push out the one that was
-//! held. Every agent's worker thread reviews, so one mutex guards both rings.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -16,30 +8,19 @@ pub const max_call_id_len: usize = 96;
 pub const max_tool_name_len: usize = 64;
 pub const max_action_kind_len: usize = 16;
 pub const max_reason_len: usize = 48;
-/// Bytes kept of the reviewed command, file path, or tool arguments.
 pub const max_action_len: usize = 240;
-/// Bytes kept of the reviewer's rationale.
 pub const max_rationale_len: usize = 1024;
 
-/// Sends kept for one review, as the review's own log keeps them
-/// (`auto_classifier.AttemptLog.capacity`): two minutes of tries can send
-/// more, so the last kept send is the newest, and `attempts_omitted` counts
-/// the rest.
 pub const max_attempts: usize = 16;
-/// Bytes kept of a failed send's error name, such as `ConnectionRefused`.
 pub const max_error_name_len: usize = 40;
 
-/// What one send to the reviewer returned.
 pub const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
 
-/// One send to the reviewer: its result, how long it took, and for a failed
-/// send what failed.
 pub const Attempt = struct {
     result: AttemptResult,
     elapsed_ms: u32,
     error_name_buf: [max_error_name_len]u8 = @splat(0),
     error_name_len: u8 = 0,
-    /// The reviewer's HTTP status, or 0 when none came.
     http_status: u16 = 0,
 
     pub fn init(result: AttemptResult, elapsed_ms: u32, error_name: []const u8, http_status: u16) Attempt {
@@ -48,29 +29,21 @@ pub const Attempt = struct {
         return attempt;
     }
 
-    /// The error or condition that failed the send; empty otherwise.
     pub fn errorName(self: *const Attempt) []const u8 {
         return self.error_name_buf[0..self.error_name_len];
     }
 };
 
 pub const Outcome = enum(u8) {
-    /// The reviewer cleared the action, and fx ran it.
     clear,
-    /// The reviewer cautioned, and fx held the action.
     caution,
-    /// No decision: no reviewer, no review context, a spent review budget,
-    /// or a reviewer request that failed. fx held the action.
     unavailable,
-    /// The reviewer couldn't check the evidence, and fx held the action.
     held,
-    /// The review ended with an error, such as a cancel.
     @"error",
 };
 
 pub const Origin = enum(u8) { root, subagent };
 
-/// The reviewer's risk, or `none` when it gave no decision.
 pub const Risk = enum(u8) { none, low, medium, high, critical };
 
 pub const Review = struct {
@@ -79,7 +52,6 @@ pub const Review = struct {
     outcome: Outcome = .clear,
     risk: Risk = .none,
     origin: Origin = .root,
-    /// A hold fx reused from an earlier review in the same turn.
     reused: bool = false,
     call_id_buf: [max_call_id_len]u8 = @splat(0),
     call_id_len: u8 = 0,
@@ -97,7 +69,6 @@ pub const Review = struct {
     rationale_total_bytes: u32 = 0,
     attempts_buf: [max_attempts]Attempt = @splat(.{ .result = .answered, .elapsed_ms = 0 }),
     attempts_len: u8 = 0,
-    /// Sends the review made that `attempts` does not keep.
     attempts_omitted: u16 = 0,
 
     pub fn callId(self: *const Review) []const u8 {
@@ -108,27 +79,22 @@ pub const Review = struct {
         return self.tool_name_buf[0..self.tool_name_len];
     }
 
-    /// `command`, `shell_input`, `file_mutation`, `tool`, or empty.
     pub fn actionKind(self: *const Review) []const u8 {
         return self.action_kind_buf[0..self.action_kind_len];
     }
 
-    /// Why no decision came, or the error's name; empty otherwise.
     pub fn reason(self: *const Review) []const u8 {
         return self.reason_buf[0..self.reason_len];
     }
 
-    /// The first bytes of the reviewed command, file path, or tool arguments.
     pub fn action(self: *const Review) []const u8 {
         return self.action_buf[0..self.action_len];
     }
 
-    /// The first bytes of the reviewer's rationale.
     pub fn rationale(self: *const Review) []const u8 {
         return self.rationale_buf[0..self.rationale_len];
     }
 
-    /// The sends this review made, in order.
     pub fn attempts(self: *const Review) []const Attempt {
         return self.attempts_buf[0..self.attempts_len];
     }
@@ -151,9 +117,6 @@ pub const Record = struct {
     at_ms: i64,
 };
 
-/// Reviews this session, kept or not. `reviews` counts the reviews fx made or
-/// tried; the outcome counts split them. A reused hold counts only in
-/// `reused`.
 pub const Counts = struct {
     reviews: u64 = 0,
     reused: u64 = 0,
@@ -166,7 +129,6 @@ pub const Counts = struct {
 
 fn Ring(comptime capacity: usize) type {
     return struct {
-        // All-zero, so the ring lands in .bss. A record overwrites a whole slot.
         slots: [capacity]Review = std.mem.zeroes([capacity]Review),
         head: usize = 0,
         stored: usize = 0,
@@ -202,10 +164,6 @@ fn copyInto(buf: []u8, value: []const u8) usize {
     return kept.len;
 }
 
-/// `copyInto` for text that can hold a secret: the kept part ends before a
-/// secret the cut would split (`text_utils.secretSafePrefixLen`), since
-/// `/trace` masks it with `text_utils.maskSecrets`, which finds one only
-/// whole.
 fn copySecretSafe(buf: []u8, value: []const u8) usize {
     const n = text_utils.secretSafePrefixLen(value, buf.len);
     @memcpy(buf[0..n], value[0..n]);
@@ -235,8 +193,6 @@ fn fill(slot: *Review, input: Record) void {
     slot.attempts_omitted = input.attempts_omitted +| @as(u16, @intCast(@min(input.attempts.len - kept, std.math.maxInt(u16))));
 }
 
-/// Records one review. A review that did not clear also goes to the held
-/// ring, which cleared reviews never reach.
 pub fn record(input: Record) void {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -257,7 +213,6 @@ pub fn record(input: Record) void {
     }
 }
 
-/// Copies the newest reviews into `out`, oldest first.
 pub fn snapshotRecent(out: []Review) usize {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -265,7 +220,6 @@ pub fn snapshotRecent(out: []Review) usize {
     return recent.copyOut(out);
 }
 
-/// Copies the newest reviews that did not clear into `out`, oldest first.
 pub fn snapshotHeld(out: []Review) usize {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -364,7 +318,6 @@ test "cleared reviews never reach the held ring" {
     while (index <= recent_capacity + 10) : (index += 1) recordForTest(index, .clear);
     const snapshots = try snapshotsForTest();
     defer freeForTest(snapshots);
-    // The unavailable review fell out of the recent ring and stays held.
     try testing.expectEqual(recent_capacity, snapshots.recent.len);
     for (snapshots.recent) |*review| try testing.expectEqual(Outcome.clear, review.outcome);
     try testing.expectEqual(@as(usize, 1), snapshots.held.len);
@@ -405,7 +358,6 @@ test "long values are cut on a UTF-8 boundary and keep their full size" {
     reset();
     defer reset();
 
-    // One ASCII byte first, so each cut falls inside a character.
     const rationale = "a" ++ text_utils.repeat("\xc3\xa9", max_rationale_len);
     const action = "a" ++ text_utils.repeat("\xe2\x9a\xa0", max_action_len);
     record(.{ .outcome = .caution, .call_id = "c", .tool_name = "shell", .action = action, .rationale = rationale, .at_ms = 1 });
@@ -448,8 +400,6 @@ test "a review keeps no part of a secret the action or rationale cut splits" {
     }
 }
 
-/// `value_buf[0..planted_start + planted.len + " done".len]`: `x ` pairs up
-/// to `planted_start`, then `planted`, then ` done`.
 fn fillCutValue(value_buf: []u8, planted: []const u8, planted_start: usize) []const u8 {
     for (value_buf[0..planted_start], 0..) |*byte, index| byte.* = if (index % 2 == 0) 'x' else ' ';
     var len = planted_start;
@@ -604,9 +554,6 @@ test "reviews recorded from many threads stay bounded, whole, and counted" {
     try testing.expectEqual(recent_capacity, snapshotRecent(out));
 }
 
-/// Whether a stress review's fields all belong to one record: its tool names
-/// its thread, its action repeats its call ID, and its outcome matches its
-/// number.
 fn reviewIsWhole(review: *const Review) bool {
     const id = review.callId();
     if (!std.mem.eql(u8, id, review.action())) return false;

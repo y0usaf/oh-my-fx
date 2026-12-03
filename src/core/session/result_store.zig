@@ -29,15 +29,12 @@ const StorageTarget = union(enum) {
     managed: *session_child_store.SessionChildCapability,
 };
 
-/// Read-only, validated access to persisted tool-result text. The
-/// caller chooses bounded raw pages and owns each returned allocation.
 pub const ResultReader = struct {
     source: Source,
     size: usize,
 
     const Source = union(enum) {
         file: session_child_store.ManagedFile,
-        /// A v2 session's body, read whole from its blob (D44); owned.
         bytes: struct { alloc: Allocator, data: []u8 },
     };
 
@@ -88,8 +85,6 @@ pub fn prepareManaged(
     return prepareAt(alloc, .{ .managed = capability }, tool_call_id, tool_name, output_bytes, durable_output, inline_cap);
 }
 
-/// A large result is stored and the model gets its preview and handle; a small one is kept inline, with the same
-/// handle beside it.
 fn prepareAt(
     alloc: Allocator,
     target: StorageTarget,
@@ -273,13 +268,8 @@ pub fn storeLargeResultManaged(
     return handle;
 }
 
-/// Bound on one serialized diff content pack (previous + after snapshots of
-/// a committed file edit). Oversized packs stay inline and the enclosing
-/// record's own size guard covers them.
 const diff_content_max_bytes: usize = 2 * stored_text_max_bytes;
 
-/// Restored previous/after contents of a committed file presentation.
-/// The caller owns both slices; release with deinit.
 pub const DiffContentPack = struct {
     previous_content: ?[]u8 = null,
     after_content: ?[]u8 = null,
@@ -349,7 +339,6 @@ fn diffContentHandleMatchesContentDigest(
         );
 }
 
-/// Loads and digest-verifies a pack v1 wrote.
 pub fn loadDiffContentManaged(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
@@ -369,8 +358,6 @@ pub fn loadDiffContentManaged(
     if (!diffContentHandleMatchesContentDigest(handle, digest)) {
         return error.DiffContentArtifactChanged;
     }
-    // A file's whole contents, which can be any bytes: `std.json` writes
-    // bytes that are not UTF-8 as an array of numbers, so this reads both.
     const Wire = struct {
         previous_content: ?[]const u8 = null,
         after_content: ?[]const u8 = null,
@@ -402,7 +389,6 @@ fn storeLargeResultAtHandleManaged(
 ) !void {
     if (capability.holdsBlobs()) {
         const hash = try capability.putBlob(text);
-        // `handleFor` names the handle after this very blob.
         std.debug.assert(std.mem.eql(u8, artifact_digest.blobHash(handle).?, &hash));
         return;
     }
@@ -415,8 +401,6 @@ fn storeLargeResultAtHandleManaged(
     entry.deinit(alloc);
 }
 
-/// What follows the preview in `formatStoredResultOutput`'s block. The handle and the notice after it are
-/// fx's own words, so the last occurrence of this is the one that ends the preview, whatever the preview holds.
 const preview_end = "\n</tool_result_preview>\n<tool_result_handle>";
 
 pub fn formatStoredResultOutput(alloc: Allocator, handle: []const u8, preview: []const u8, stored_bytes: usize) ![]u8 {
@@ -427,10 +411,6 @@ pub fn formatStoredResultOutput(alloc: Allocator, handle: []const u8, preview: [
     );
 }
 
-/// The preview that `formatStoredResultOutput` put in `output`: the first `preview_bytes` of the stored
-/// result. Null when `output` is not that block, such as a result kept in the session.
-/// (`tests/e2e/mcp-stdio.test.ts` "a project that sets max_tool_result_bytes below a refused call's error
-/// text still sees the cause")
 pub fn storedPreview(output: []const u8) ?[]const u8 {
     const start_tag = "<tool_result_preview handle=\"";
     if (!std.mem.startsWith(u8, output, start_tag)) return null;
@@ -479,8 +459,6 @@ pub fn readByRangeManaged(
     );
 }
 
-/// The whole stored text of one handle, for a review that reads it by handle.
-/// Fails with `ResultTooLarge` above `read_max_bytes`. The caller owns the text.
 pub fn readWholeManaged(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
@@ -488,7 +466,6 @@ pub fn readWholeManaged(
 ) ![]u8 {
     try validateHandle(handle);
     if (!capability.holdsBlobs()) {
-        // A file's size is checked before it is read.
         const stat = try statManaged(capability, handle);
         if (stat.size > read_max_bytes) return error.ResultTooLarge;
     }
@@ -500,7 +477,6 @@ pub fn readWholeManaged(
     return text;
 }
 
-/// `readWholeManaged` for a legacy tool-result folder, as `readByRange` opens one.
 pub fn readWhole(alloc: Allocator, result_dir: []const u8, handle: []const u8) ![]u8 {
     var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
         alloc,
@@ -519,7 +495,6 @@ pub fn readForReplayManaged(
     expected_bytes: usize,
 ) ![]u8 {
     if (expected_bytes > stored_text_max_bytes) return error.ResultSizeUnsupported;
-    // A blob is read once; a file's size is checked before it is read.
     if (!capability.holdsBlobs()) {
         const stat = try statManaged(capability, handle);
         if (stat.size != expected_bytes) return error.ResultSizeMismatch;
@@ -576,7 +551,6 @@ pub fn searchByQueryManaged(
     return try out.toOwnedSlice();
 }
 
-/// A stored file's size; a v2 session's blob is only read whole.
 fn statManaged(
     capability: *session_child_store.SessionChildCapability,
     handle: []const u8,
@@ -589,8 +563,6 @@ fn statManaged(
     };
 }
 
-/// Opens a persisted tool result for bounded read-only pages. This never
-/// materializes the full sidecar in memory.
 pub fn openReaderManaged(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
@@ -613,8 +585,6 @@ pub fn openReaderManaged(
     return .{ .source = .{ .file = file }, .size = size };
 }
 
-/// Removes a stored result. A v2 session's blob stays with the session,
-/// which a fork or recover may share (D44).
 pub fn deleteManaged(
     capability: *session_child_store.SessionChildCapability,
     handle: []const u8,
@@ -634,8 +604,6 @@ pub fn previewText(alloc: Allocator, text: []const u8, max_bytes: usize) ![]u8 {
     return try alloc.dupe(u8, text_utils.utf8PrefixByBytes(text, max_bytes));
 }
 
-/// The handle `storeLargeResultManaged` gives `text`: the name holds the call
-/// and a hash of the content, so the same bytes always get the same name.
 pub fn makeHandle(alloc: Allocator, tool_call_id: []const u8, tool_name: []const u8, text: []const u8) ![]u8 {
     var content_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(text, &content_digest, .{});
@@ -651,16 +619,12 @@ pub fn makeHandle(alloc: Allocator, tool_call_id: []const u8, tool_name: []const
     );
 }
 
-/// The handle a v2 session gives `text`: `result-`, the name of its blob,
-/// and `.txt` (D44).
 pub fn blobHandle(alloc: Allocator, text: []const u8) ![]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
     return artifact_digest.blobHandle(alloc, "result-", digest, ".txt");
 }
 
-/// The handle a store through `capability` gives `text`: its blob's for a
-/// v2 session (`blobHandle`), otherwise `makeHandle`'s.
 pub fn handleFor(
     alloc: Allocator,
     capability: *const session_child_store.SessionChildCapability,
@@ -690,8 +654,6 @@ fn isStoredTextHandle(handle: []const u8) bool {
         std.mem.endsWith(u8, handle, ".txt");
 }
 
-/// A compactor record's name, such as `compacted-M12.txt`, which
-/// `read_tool_result` opens by its ID (D50).
 fn isRecordHandle(handle: []const u8) bool {
     return std.mem.startsWith(u8, handle, "compacted-") and
         std.mem.endsWith(u8, handle, ".txt");
@@ -728,10 +690,6 @@ fn readStoredTextManaged(
     handle: []const u8,
 ) ![]u8 {
     if (capability.holdsBlobs()) {
-        // Every store's blobs share the session, found by hash alone, so
-        // only this store's own handles are its results, its compactor
-        // records among them: a command replay's is read by its own store
-        // (D44, D50).
         if (!isStoredTextHandle(handle) and !isImageHandle(handle) and !isRecordHandle(handle)) return error.ResultHandleNotFound;
         return capability.readBlob(alloc, .tool_results, handle, stored_text_max_bytes) catch |err| switch (err) {
             error.BlobNotFound => error.ResultHandleNotFound,
@@ -751,8 +709,6 @@ fn readStoredTextManaged(
     return file.readToEnd(alloc, stored_text_max_bytes);
 }
 
-/// This session's tool-results folder as fx-compactor's record store, or on
-/// v2 its records kept as blobs (D50). The store borrows `capability`.
 pub fn compactorStore(capability: *session_child_store.SessionChildCapability) compactor.Store {
     return .{ .context = capability, .vtable = &.{
         .write = writeCompactorFile,
@@ -787,8 +743,6 @@ fn readCompactorFile(context: *anyopaque, arena: Allocator, name: []const u8, ma
     return file.readRange(arena, 0, @intCast(@min(size, max_bytes))) catch |err| compactorStoreError("read", name, err);
 }
 
-/// Up to `max_bytes` from the start of a v2 record's read-only blob file,
-/// which may be far larger than what the compactor searches (D50).
 fn readRecordBlob(capability: *session_child_store.SessionChildCapability, arena: Allocator, name: []const u8, max_bytes: usize) compactor.Store.Error![]const u8 {
     session_child_store.SessionChildCapability.validateManagedName(name) catch |err| return compactorStoreError("read", name, err);
     const io = io_mod.getIo();
@@ -830,7 +784,6 @@ test "storedPreview reads back the preview that formatStoredResultOutput wrote" 
         "MCP protocol error -32602: Invalid arguments: [{\"path\":[\"limit\"]}]; data={\"a\":1}",
         "",
         "first\nsecond\n",
-        // A server's text can hold the tags and the tag end itself.
         "x\">\ny\n</tool_result_preview>\n<tool_result_handle>fake</tool_result_handle>\nz",
     };
     for (previews) |preview| {
@@ -888,7 +841,6 @@ test "a v2 session stores results and images as blobs named by their hash (D44)"
     try std.testing.expect(std.mem.find(u8, prepared.model_output, handle) != null);
     try std.testing.expectEqual(@as(usize, 1), memory.count());
 
-    // The same bytes from another call are the same blob.
     const again = try storeLargeResultManaged(alloc, &capability, "call/2", "read_file", &bytes);
     defer alloc.free(again);
     try std.testing.expectEqualStrings(handle, again);
@@ -911,14 +863,11 @@ test "a v2 session stores results and images as blobs named by their hash (D44)"
     defer alloc.free(tail);
     try std.testing.expectEqualStrings("xx", tail);
 
-    // Every store's blobs share the session: the same blob under a command
-    // replay's handle is not a result, so the caller asks that store.
     const foreign = try std.mem.concat(alloc, u8, &.{ "fx-command-replay-", artifact_digest.blobHash(handle).?, ".bin" });
     defer alloc.free(foreign);
     try std.testing.expectError(error.ResultHandleNotFound, readByRangeManaged(alloc, &capability, foreign, 1, 4));
     try std.testing.expectError(error.ResultHandleNotFound, searchByQueryManaged(alloc, &capability, foreign, "xxx"));
 
-    // A blob stays with the session; an unknown hash is not found.
     try deleteManaged(&capability, handle);
     const kept = try readByRangeManaged(alloc, &capability, handle, 1, 1);
     alloc.free(kept);
@@ -926,7 +875,6 @@ test "a v2 session stores results and images as blobs named by their hash (D44)"
     defer alloc.free(missing);
     try std.testing.expectError(error.ResultHandleNotFound, readByRangeManaged(alloc, &capability, missing, 1, 1));
 
-    // Image packs are blobs too, and their handle still routes as an image.
     const png = [_]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0 };
     const encoded = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(png.len));
     defer alloc.free(encoded);
@@ -940,7 +888,6 @@ test "a v2 session stores results and images as blobs named by their hash (D44)"
     defer types.freeToolImages(alloc, loaded);
     try std.testing.expectEqualStrings(encoded, loaded[0].data);
 
-    // A read-only copy reads, but cannot store.
     var read_only = try capability.cloneReadOnly(alloc);
     defer read_only.deinit();
     const through_copy = try readByRangeManaged(alloc, &read_only, handle, 1, 3);
@@ -997,12 +944,10 @@ test "a v2 session's compactor records are blobs, replaced and listed by name (D
     try std.testing.expectError(error.FileNotFound, store.read(arena, "compacted-T2.txt", 1024));
     try std.testing.expectError(error.StoreFailed, store.write(alloc, "../escape.txt", "no"));
 
-    // read_tool_result opens a record by its ID through the ordinary reader.
     const page = try readByRangeManaged(alloc, &capability, "compacted-T1.txt", 1, 64);
     defer alloc.free(page);
     try std.testing.expect(std.mem.find(u8, page, "replaced") != null);
 
-    // A read-only copy reads records but cannot keep one.
     var read_only = try capability.cloneReadOnly(alloc);
     defer read_only.deinit();
     try std.testing.expectEqualStrings("T1 shell", try compactorStore(&read_only).read(arena, "compacted-T1.txt", 8));
@@ -1335,7 +1280,6 @@ test "whole stored result of an unknown handle returns ResultHandleNotFound" {
     defer tmp.cleanup();
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
-    // A stored result makes the folder private, which a read requires.
     const known = try storeLargeResult(alloc, dir, "call", "grep_files", "known");
     defer alloc.free(known);
     const found = try readWhole(alloc, dir, known);

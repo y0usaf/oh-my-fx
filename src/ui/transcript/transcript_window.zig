@@ -1,41 +1,15 @@
-//! The transcript window: which finished blocks the main screen holds, paints,
-//! reprints and drops, and which blocks Ctrl+O shows and reads from the session
-//! log.
-//!
-//! `step` is pure: it maps a state and an event to the next state and at most
-//! one effect, with no I/O, clock, or allocation. The transcript runtime owns
-//! the block text and runs the effects; with `FX_TLA_NEXT_TRANSCRIPT_WINDOW=1`
-//! it drives this core through `transcript_window_shell.zig` and runs its
-//! drops. The main screen's paint and resize and Ctrl+O keep their own paths.
-//!
-//! Blocks are numbered in finish order. The held blocks are
-//! `[heldFirst(), next_seq)`: the entire current session (starting at `0`, or
-//! at the resumed cycle's start after `/resume` / crash recovery). Nothing of
-//! the current session leaves memory until `/new`, `/clear`, or `/resume`
-//! replaces the session.
-//!
-//! `tests/tla/transcript_window/spec/TranscriptWindow.tla` models this file
-//! action for action; `tests/tla/transcript_window/design/DESIGN.md` lists the
-//! laws it keeps.
-
 const std = @import("std");
 
 pub const Seq = u32;
 pub const BlockId = u64;
 pub const Token = u32;
 
-/// Live blocks one state tracks at once. An open beyond this is rejected; the
-/// block still finishes through `block_finished` like a block that arrived final.
 pub const max_live = 256;
 
 pub const Config = struct {
-    /// Blocks Ctrl+O holds at once.
     window: u32,
-    /// Blocks one log read asks for.
     read_step: u32,
-    /// Blocks one reprint slice writes.
     slice: u32,
-    /// False for a `--no-save` session, which has no log to read or resume.
     saved: bool,
 };
 
@@ -48,7 +22,6 @@ pub const CtrlO = struct {
     lo: Seq = 0,
     hi: Seq = 0,
     at_start: bool = false,
-    /// The one read in flight, or 0.
     pending: Token = 0,
     pending_dir: Dir = .older,
 };
@@ -92,14 +65,11 @@ pub const State = struct {
     config: Config,
     cycle: u32 = 0,
     cycle_first: Seq = 0,
-    /// First block held in memory (`0` in a fresh session; `cycle_first` after resume).
     held_first: Seq = 0,
     next_seq: Seq = 0,
-    /// Blocks below this number are in the session log.
     saved_through: Seq = 0,
     live: LiveSet = .{},
     turn_open: bool = false,
-    /// Blocks below this number are painted on the current screen.
     painted_through: Seq = 0,
     reprinting: bool = false,
     ctrlo: CtrlO = .{},
@@ -134,27 +104,20 @@ pub const Event = union(enum) {
     ctrlo_closed,
     log_read_done: struct { token: Token, count: u32 },
     log_read_failed: Token,
-    /// Starts from the log's last cycle after a crash or a cleared session.
     resumed: struct { cycle: u32, cycle_first: Seq, next_seq: Seq },
 };
 
 pub const Effect = union(enum) {
-    /// Paint the block that just finished below the painted ones.
     paint_final: Seq,
-    /// Repaint one live block in place.
     repaint_block: BlockId,
-    /// Clear the screen and scrollback; slices follow.
     reprint_begin,
     reprint_slice: Range,
-    /// The reprint reached the newest block: repaint the live blocks below it.
     repaint_live,
-    /// Free the text of the departing session's blocks on session change.
     drop: Range,
     ctrlo_show: Range,
     read_log: struct { token: Token, dir: Dir, from: Seq, count: u32 },
 };
 
-/// Why `step` left the state unchanged. The shell logs it with what it dropped.
 pub const Rejection = enum {
     turn_already_open,
     no_turn_open,
@@ -337,7 +300,6 @@ fn scrolled(state: State, dir: Dir) Output {
         .newer => {
             if (co.hi >= state.next_seq) return reject(state, .at_edge);
             if (co.hi >= held_first) return show(state, @max(co.lo, (co.hi + 1) -| window), co.hi + 1);
-            // No log: the dropped blocks are gone, so jump to the first held one.
             if (!state.config.saved) return show(state, held_first, @min(held_first + 1, state.next_seq));
             return issueRead(state, .newer, co.hi);
         },
@@ -368,7 +330,6 @@ fn readDone(state: State, token: Token, count: u32) Output {
     }
 }
 
-/// The state as the TLA+ model's variables, for the drivers.
 pub const Abstract = struct {
     cycle: u32,
     cycleFirst: Seq,
@@ -409,9 +370,6 @@ pub fn abstract(state: *const State) Abstract {
     };
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-
 const testing = std.testing;
 const saved_config: Config = .{ .window = 2, .read_step = 1, .slice = 1, .saved = true };
 
@@ -436,7 +394,6 @@ test "block change touches only that block" {
 }
 
 test "a stale read reply changes nothing" {
-    // Cycle 0 [0,1), cycle 1 [1,2) in the log; resumed at cycle 1 [1,2).
     var state = step(State.init(saved_config), .{ .resumed = .{ .cycle = 1, .cycle_first = 1, .next_seq = 2 } }).state;
     state = step(state, .ctrlo_opened).state;
     try testing.expectEqual(@as(Seq, 1), state.ctrlo.lo);
@@ -477,7 +434,6 @@ test "a compaction between turns keeps all history held through later turns" {
     const cleared = step(ended.state, .session_cleared);
     try testing.expectEqual(Effect{ .drop = .{ .from = 0, .to = 2 } }, cleared.effect.?);
     try testing.expectEqual(Range{ .from = 0, .to = 0 }, cleared.state.held());
-    // An empty session emits no drop when cleared.
     try testing.expect(step(cleared.state, .session_cleared).effect == null);
 }
 

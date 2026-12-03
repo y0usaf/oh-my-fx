@@ -9,8 +9,6 @@ import { serializeError } from "./package-report.mjs";
 
 const packageDir = resolve(process.argv[2]);
 const { nodeFileTrace } = createRequire(import.meta.url)(resolve(process.argv[3]));
-// The platform packages to install beside libfx: at least the one for this
-// machine, whose addon must be the only one traced.
 const nativePackageDirs = process.argv.slice(4).map((path) => resolve(path));
 assert.ok(nativePackageDirs.length, "usage: test-node-tracing.mjs <libfx-dir> <nft> <platform-package-dir>...");
 const artifactRoot = process.env.LIBFX_TEST_ARTIFACT_ROOT || tmpdir();
@@ -103,7 +101,6 @@ try {
     const trace = await nodeFileTrace([join(source, entry)], { base: source, processCwd: source });
     result.files = [...trace.fileList].sort();
     result.warnings = [...trace.warnings].map(String);
-    // require("libfx") runs node.js through node.cjs, so the trace follows both.
     if (format === "cjs") {
       for (const file of ["node_modules/libfx/node.cjs", "node_modules/libfx/node.js"]) assert.ok(result.files.includes(file), `CJS trace is missing ${file}`);
     }
@@ -116,7 +113,6 @@ try {
     }
     await rename(source, `${source}-unavailable`);
     result.isolated = await run(entry, isolated, `${format}-isolated`);
-    // One addon, from the platform package node.js resolves for this machine.
     const addons = result.files.filter((file) => file.endsWith(".node"));
     result.wasm = result.files.filter((file) => file.endsWith(".wasm"));
     assert.equal(addons.length, 1, `expected exactly one traced addon: ${addons.join(", ")}`);

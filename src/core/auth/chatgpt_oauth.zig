@@ -38,9 +38,6 @@ pub const RefreshMode = union(enum) {
     if_needed,
     force,
     stored,
-    /// OpenAI rejected this access token: rotate only as
-    /// `oauth.rejectedLoginRotates` decides, so a login another fx already
-    /// refreshed is used as it is.
     replace_rejected: []const u8,
 };
 
@@ -296,8 +293,6 @@ fn completeSignIn(
     const refresh_token = token.refresh_token orelse return error.ChatGptRefreshTokenMissing;
     const account_id = try extractAccountId(alloc, token.access_token);
     errdefer alloc.free(account_id);
-    // The session store refuses to save this ID, so report a sign-in failure
-    // now instead of a storage failure after sign-in succeeds.
     if (!types.validCredentialAccountId(account_id)) return error.InvalidChatGptAccessToken;
     const duration_ms = std.math.mul(i64, token.expires_in, std.time.ms_per_s) catch
         return error.InvalidChatGptOAuthResponse;
@@ -332,7 +327,6 @@ pub fn runLogin(
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
 ) !void {
-    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
     defer runtime.deinit(alloc);
@@ -367,12 +361,10 @@ pub fn runLogin(
 }
 
 const sign_out = subscription_logout.Provider(chatgpt_session, .codex, revokeToken, "Codex");
-/// Deletes the saved Codex login, then revokes its refresh token at OpenAI.
 pub const logout = sign_out.logout;
 pub const logoutLocally = sign_out.logoutLocally;
 pub const retryKeptSignOuts = sign_out.retryKeptSignOuts;
 
-/// Revokes a Codex refresh token at OpenAI, which ends its login there.
 pub fn revokeToken(alloc: Allocator, transport: oauth_transport.Provider, token: []const u8) !void {
     const endpoint_url = try configuredEndpoint(alloc, e2e_revoke_url_env, revoke_url);
     defer alloc.free(endpoint_url);
@@ -442,8 +434,6 @@ fn refreshSession(
     try body.writer.writeAll(",\"grant_type\":\"refresh_token\",\"refresh_token\":");
     try text_utils.writeJsonCompact(session.refresh_token, &body.writer);
     try body.writer.writeByte('}');
-    // The request has its whole budget from a fresh stamp, so another fx
-    // waits for this one however slowly the issuer answers.
     mutation.restamp();
     var token = requestRefreshToken(alloc, transport, body.written()) catch |err| switch (err) {
         error.CredentialRefreshRejected,
@@ -490,8 +480,6 @@ fn refreshReplacement(
     if (!std.mem.eql(u8, account_id, current.account_id)) {
         return error.ChatGptAccountChanged;
     }
-    // Taking the rotated token out of the reply leaves the errdefer below its
-    // only owner, so a failed check frees it once.
     const refresh_token = if (token.refresh_token) |rotated| blk: {
         token.refresh_token = null;
         break :blk rotated;
@@ -900,14 +888,12 @@ test "Codex refresh uses JSON and accepts omitted token rotation and lifetime" {
     defer response.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(oauth_transport.Method.post_json, state.method.?);
-    // A cancel never cuts the token request off (`oauth_transport.Request`).
     try std.testing.expect(state.outlives_cancel);
     try std.testing.expect(std.mem.find(u8, state.payload[0..state.payload_len], "\"grant_type\":\"refresh_token\"") != null);
     try std.testing.expect(response.refresh_token == null);
     try std.testing.expect(response.expires_in == null);
 }
 
-/// The saved login a refresh in these tests starts from, owned by the caller.
 fn savedSession(alloc: Allocator) !chatgpt_session.Session {
     const access_token = try alloc.dupe(u8, "old-access");
     errdefer alloc.free(access_token);
@@ -923,8 +909,6 @@ fn savedSession(alloc: Allocator) !chatgpt_session.Session {
 
 test "Codex refresh frees each token once when the reply's lifetime is unusable" {
     const alloc = std.testing.allocator;
-    // The access token names the same account but carries no `exp`, so a
-    // missing `expires_in` cannot be filled in from it either.
     const payload =
         \\{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_test"}}
     ;
@@ -937,8 +921,6 @@ test "Codex refresh frees each token once when the reply's lifetime is unusable"
     var current = try savedSession(alloc);
     defer current.deinit(alloc);
 
-    // A lifetime whose milliseconds overflow, one that overflows when added
-    // to now, and none at all, with and without a rotated refresh token.
     const lifetimes = [_]?i64{ std.math.maxInt(i64), @divTrunc(std.math.maxInt(i64), std.time.ms_per_s), null };
     for (lifetimes) |expires_in| {
         for ([_]bool{ true, false }) |rotated| {
@@ -947,13 +929,11 @@ test "Codex refresh frees each token once when the reply's lifetime is unusable"
                 .refresh_token = if (rotated) try alloc.dupe(u8, "rotated-refresh") else null,
                 .expires_in = expires_in,
             };
-            // refreshSession releases the reply the same way after a failure.
             defer token.deinit(alloc);
             try std.testing.expectError(error.InvalidChatGptOAuthResponse, refreshReplacement(alloc, &token, current));
         }
     }
 
-    // A usable lifetime moves the rotated token into the new session.
     var token = RefreshTokenResponse{
         .access_token = try alloc.dupe(u8, access_token),
         .refresh_token = try alloc.dupe(u8, "rotated-refresh"),
@@ -971,7 +951,6 @@ fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
     var body: std.Io.Writer.Allocating = .init(alloc);
     defer body.deinit();
     if (smith.valueRangeAtMost(u8, 0, 3) == 0) {
-        // Bytes that need not be a reply at all.
         var raw: [192]u8 = undefined;
         try body.writer.writeAll(raw[0..smith.slice(&raw)]);
     } else {
@@ -979,12 +958,9 @@ fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
         const lifetime: ?i64 = switch (smith.valueRangeAtMost(u8, 0, 3)) {
             0 => null,
             1 => smith.value(i64),
-            // Lifetimes whose sum with now is close to overflowing.
             2 => @divTrunc(std.math.maxInt(i64), std.time.ms_per_s) - smith.valueRangeAtMost(i64, -1000, 1000),
             else => smith.valueRangeAtMost(i64, 1, 1 << 40),
         };
-        // The access token names an account, and may carry an exp claim
-        // that stands in for a missing lifetime.
         var claims: std.Io.Writer.Allocating = .init(alloc);
         defer claims.deinit();
         const account = if (smith.value(bool)) "acct_test" else "acct_other";
@@ -1012,10 +988,7 @@ fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
     const transport: oauth_transport.Provider = .{ .context = &issuer, .execute_fn = Issuer.execute };
 
     var token = requestRefreshToken(alloc, transport, "{\"grant_type\":\"refresh_token\"}") catch return;
-    // refreshSession releases the reply the same way whatever happens next.
     defer token.deinit(alloc);
-    // The refresh token the new session must hold: the rotated one, or a
-    // copy of the saved one.
     const want = try alloc.dupe(u8, token.refresh_token orelse "old-refresh");
     defer alloc.free(want);
     var current = try savedSession(alloc);

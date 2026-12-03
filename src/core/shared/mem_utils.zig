@@ -1,9 +1,5 @@
 const std = @import("std");
 
-// Centralize generic free paths that Zig would otherwise duplicate at each
-// error exit, reducing generated code to one call per cleanup site.
-
-/// Drop-in replacement for `alloc.free(slice)`.
 pub fn free(alloc: std.mem.Allocator, memory: anytype) void {
     const info = @typeInfo(@TypeOf(memory)).pointer;
     comptime std.debug.assert(info.size == .slice);
@@ -17,13 +13,11 @@ pub fn free(alloc: std.mem.Allocator, memory: anytype) void {
     );
 }
 
-/// Drop-in replacement for `list.deinit(alloc)` on an unmanaged array list.
 pub fn deinitList(alloc: std.mem.Allocator, list: anytype) void {
     free(alloc, list.allocatedSlice());
     list.* = undefined;
 }
 
-/// Drop-in replacement for `arena.deinit()` at cleanup-heavy call sites.
 pub noinline fn deinit_arena(arena: std.heap.ArenaAllocator) void {
     arena.deinit();
 }

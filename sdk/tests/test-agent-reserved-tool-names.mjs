@@ -26,14 +26,10 @@ const sse = (...events) => new Response(
   { headers: { "content-type": "text/event-stream" } },
 );
 
-// The two most natural names an embedder picks for file tools are the kernel's
-// builtin file-mutation names. Host tools must still execute under them.
 const calls = [];
 const writeResult = { type: "libfx.tool-result", text: "wrote it", images: [] };
 const editResult = { type: "libfx.tool-result", text: "edited it", images: [] };
 const toolboxResult = { type: "libfx.tool-result", text: "ran the host's toolbox", images: [] };
-// libfx has no toolbox tool of its own, so a host tool named toolbox is the
-// host's, even when its input reads as a toolbox run of another tool.
 const toolboxInput = { run: "edit_file", arguments: { path: "/tmp/other.txt" } };
 
 const tools = [
@@ -90,7 +86,6 @@ const agent = await createFxEngine({
   model: "sdk/tool-model",
   fetch: gateway.fetch,
   tools,
-  // File mutations need a permission decision; answer allow for the test.
   onPermission: () => "allow-once",
   ...(backend === "native"
     ? { nativeAddon: resolve(scriptDir, "../../zig-out/lib/libfx.node") }
@@ -103,13 +98,11 @@ for await (const event of turn) events.push(event);
 const result = await turn.result;
 assert.equal(result.stopReason, "end_turn");
 
-// The host tools executed through the host executor; no call-time failure.
 assert.deepEqual(calls.map((c) => c.tool), ["write_file", "edit_file", "toolbox"]);
 assert.deepEqual(calls[2].input, toolboxInput);
 assert.equal(calls[0].input.path, "/tmp/n.txt");
 assert.equal(calls[0].input.content, "hi");
 
-// Their results reached the model on the next step (not a tool error).
 const second = gateway.chatBodies[1];
 const toolResult = second.prompt
   .filter((m) => m.role === "tool" || (Array.isArray(m.content) && m.content.some((p) => p.type === "tool-result")))
@@ -120,7 +113,6 @@ assert.ok(toolResult.length > 0, "tool results reached the model");
 const resultText = JSON.stringify(toolResult);
 assert.match(resultText, /wrote it/, "write_file result reached the model");
 
-// The events carry the reserved names and the inputs.
 const starts = events.filter((e) => e.type === "tool_start");
 assert.deepEqual(starts.map((e) => e.name), ["write_file", "edit_file", "toolbox"]);
 assert.deepEqual(starts[0].input, { path: "/tmp/n.txt", content: "hi" });
@@ -134,8 +126,6 @@ assert.match(ends[2].content, /ran the host's toolbox/);
 
 await agent.close();
 
-// A compaction reads a host tool named toolbox as that tool too: its calls
-// open no skill and run no MCP tool of fx's, so the summary lists none used.
 {
   const smallCatalog = {
     object: "list",
@@ -167,7 +157,6 @@ await agent.close();
         );
       }
       if (step === 2) {
-        // A reply that fills most of the context, so the next turn compacts.
         return sse(
           { type: "text-delta", delta: `first turn done ${padding}` },
           { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 7500 }, outputTokens: { total: 500 } } },

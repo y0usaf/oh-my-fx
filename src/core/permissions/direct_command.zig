@@ -202,20 +202,11 @@ fn executeDirectReadOnlyWithLimitAndTestControls(
     );
 }
 
-/// What a direct plan wrote to stdout, for a caller that reads the output
-/// itself instead of showing it to the model.
 const DirectCapture = struct {
-    /// With control characters and bytes that are not UTF-8 written as
-    /// visible escapes. Owned by the allocator given to
-    /// `captureDirectReadOnly`.
     stdout: []u8,
     status: command_contract.CommandStatus,
 };
 
-/// Runs `plan` as `executeDirectReadOnly` does: in its own process group,
-/// which `cfg`'s timeout or cancel flag terminates and reaps. Returns
-/// `error.TimeoutExpired` when the timeout passes and
-/// `error.DirectOutputLimitExceeded` past `output_limit` bytes of output.
 pub fn captureDirectReadOnly(
     cfg: command_runner.Config,
     alloc: std.mem.Allocator,
@@ -230,7 +221,6 @@ pub fn captureDirectReadOnly(
     };
 }
 
-/// A direct run that finished. The caller deinits `output`.
 const DirectRun = struct {
     output: DirectOutput,
     term: std.process.Child.Term,
@@ -464,7 +454,6 @@ fn runDirectReadOnly(
             workers.len,
         },
     );
-    // Every worker has joined, so nothing points at `output` any more.
     return .{ .output = output, .term = final_term, .duration_ms = duration_ms };
 }
 
@@ -788,10 +777,6 @@ fn allWorkersDone(workers: []const OutputWorker) bool {
     return true;
 }
 
-/// Before the first stage starts nothing has run, so a cancel is
-/// `CancelledBeforeExecution`, as on the shell route. Once a stage runs, what
-/// a cancel left done is unknown, so it is `Cancelled`. `started_stages`
-/// counts the stages already spawned.
 fn checkControl(cfg: command_runner.Config, started_stages: usize) !void {
     if (cfg.cancel_flag) |flag| {
         if (flag.load(.seq_cst)) {
@@ -1413,7 +1398,6 @@ test "direct executor reaps partial spawn and output-limit process groups" {
 
         fn expectReaped(self: *const @This()) !void {
             const pid = self.pid.?;
-            // Only a group that is still there is stopped: a reaped id may be reused.
             var gone = false;
             defer if (!gone) {
                 std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
@@ -1528,7 +1512,6 @@ test "direct executor cleans up cancellation after the first pipeline spawn" {
     );
 
     const pid = test_control.pid.?;
-    // Only a group that is still there is stopped: a reaped id may be reused.
     var gone = false;
     defer if (!gone) {
         std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
@@ -1888,8 +1871,6 @@ test "a captured direct run returns its stdout and status, and stops at its time
     try std.testing.expectEqualStrings("one\ntwo\n", printed.stdout);
     try std.testing.expectEqual(command_contract.CommandStatus{ .exit_code = 0 }, printed.status);
 
-    // A child that a signal ends reports the signal; nothing reads an exit
-    // code it does not have.
     const killed_argv = [_][]const u8{ "/bin/sh", "-c", "kill -KILL $$" };
     const killed_stages = [_]command_effect.DirectStage{.{ .executable = "/bin/sh", .argv = &killed_argv, .environment_profile = .basic_read_only }};
     const killed = try captureDirectReadOnly(.{ .max_command_output_bytes = 1024 }, std.testing.allocator, injectedPlan("/tmp", &killed_stages), 1024);
@@ -1904,7 +1885,6 @@ test "a captured direct run returns its stdout and status, and stops at its time
         .timeout_ms = 50,
         .timeout_started_ms = started,
     }, std.testing.allocator, injectedPlan("/tmp", &sleep_stages), 1024));
-    // The sleep got SIGTERM at 50 ms and was reaped well before its 10 s.
     try std.testing.expect(io_mod.milliTimestamp() - started < 5_000);
 }
 
@@ -1990,7 +1970,6 @@ test "direct executor notifies process start and exit around child collection on
         }
     };
 
-    // 1. Success path.
     {
         var probe = ProcessObserverProbe{};
         const argv = [_][]const u8{ "/bin/sh", "-c", "printf ok" };
@@ -2013,7 +1992,6 @@ test "direct executor notifies process start and exit around child collection on
         try probe.assertVerified();
     }
 
-    // 2. Non-zero exit path.
     {
         var probe = ProcessObserverProbe{};
         const argv = [_][]const u8{ "/bin/sh", "-c", "exit 7" };
@@ -2036,7 +2014,6 @@ test "direct executor notifies process start and exit around child collection on
         try probe.assertVerified();
     }
 
-    // 3. Stage-2 spawn failure path after stage-0 already started.
     {
         var probe = ProcessObserverProbe{};
         const sleep_argv = [_][]const u8{ "/bin/sleep", "10" };
@@ -2068,7 +2045,6 @@ test "direct executor notifies process start and exit around child collection on
         try probe.assertVerified();
     }
 
-    // 4. Cancellation path (cancel_flag flips deterministically right after stage-0 spawn).
     {
         var cancel = std.atomic.Value(bool).init(false);
         var probe = ProcessObserverProbe{ .cancel_on_spawn = &cancel };
@@ -2094,7 +2070,6 @@ test "direct executor notifies process start and exit around child collection on
         try probe.assertVerified();
     }
 
-    // 5. Timeout path.
     {
         var probe = ProcessObserverProbe{};
         const argv = [_][]const u8{ "/bin/sleep", "10" };

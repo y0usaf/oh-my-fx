@@ -1,9 +1,3 @@
-// Credentials: real `fx mcp list --json`, `fx mcp logout` and `fx mcp login`
-// runs against a scratch HOME (FX_DISABLE_KEYCHAIN=1, so the file backend),
-// each command's effect on ~/.fx/mcp-credentials read back, and the trace
-// checked against Credentials.tla through CredentialsTrace.tla. No server is
-// contacted: list never connects, these logins have no revocation endpoint,
-// and a login on an unreadable store stops before it opens a listener.
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -52,13 +46,11 @@ class Session {
 
 const CREDENTIAL = JSON.stringify({ access: "kept-by-newer-fx", refresh: "r", expires_at_ms: null, token_endpoint: "http://127.0.0.1:9/token", revocation_endpoint: null, resource: URL, client_id: "c", client_secret: null, method: "none" });
 
-/** fx's MCP credential store holding web's login, as `version` (this fx reads 1 and 2, and writes 2). */
 function writeStore(f: Fixture, version = 1) {
   mkdirSync(join(f.home, ".fx", "mcp-credentials"), { recursive: true, mode: 0o700 });
   writeFileSync(storePath(f), JSON.stringify({ version, servers: [{ name: "web", url: URL, credential: CREDENTIAL }] }), { mode: 0o600 });
 }
 
-/** A newer fx's document: version 3, which this fx can't read. */
 function rewriteAsVersion(f: Fixture, version: number) {
   const doc = JSON.parse(readFileSync(storePath(f), "utf8"));
   writeFileSync(storePath(f), JSON.stringify({ ...doc, version }), { mode: 0o600 });
@@ -72,7 +64,6 @@ test("control: v1's login is never taken over, and v1's store is left as it is (
   const list = await s.run("get", ["mcp", "list", "--json"]);
   expect(list.ran.code).toBe(0);
   expect(list.o).toEqual({ kind: "absent", entries: [], v1: ["web"] });
-  // Independent oracle: web has no saved login, and v1's file is byte for byte as written.
   expect(JSON.parse(list.ran.stdout).servers[0].status).not.toBe("saved_login");
   expect(readFileSync(v1Path(s.f), "utf8")).toBe(v1Before);
   const verdict = await s.check(["absent"], []);
@@ -86,7 +77,6 @@ test("A newer fx's store is never written over; sign-in and sign-out say why the
   save(join(s.f.base, "store-before.json"), before);
   expect(s.observe()).toEqual({ kind: "unreadable", entries: ["web"], v1: [] });
 
-  // `fx mcp list` never connects; it reads web's credential to start the host.
   const list = await s.run("get", ["mcp", "list", "--json"]);
   expect(list.ran.code).toBe(0);
   const logout = await s.run("logout", ["mcp", "logout", "web"], "web");
@@ -95,12 +85,10 @@ test("A newer fx's store is never written over; sign-in and sign-out say why the
   const login = await s.run("put", ["mcp", "login", "--no-browser", "web"], "web");
   expect(login.ran.code).toBe(1);
   expect(login.ran.stderr).toBe(`Can't sign in to web: ${UNREADABLE}`);
-  // Independent oracle: the file is byte for byte what the newer fx wrote.
   save(join(s.f.base, "store-after.json"), readFileSync(storePath(s.f), "utf8"));
   expect(readFileSync(storePath(s.f), "utf8")).toBe(before);
   expect(login.o).toEqual({ kind: "unreadable", entries: ["web"], v1: [] });
 
-  // Readable again (version 1), the login is still there and still used.
   rewriteAsVersion(s.f, 1);
   s.fault("repair");
   s.observe();
@@ -124,7 +112,6 @@ test("a logout stays when the store becomes unreadable (trace ACCEPTED)", async 
   expect(s.observe().kind).toBe("unreadable");
   const back = await s.run("get", ["mcp", "list", "--json"]);
   const verdict = await s.check(["ok"], ["web"]);
-  // Independent oracle: nothing was written.
   expect(back.o).toEqual({ kind: "unreadable", entries: [], v1: [] });
   expect(readFileSync(storePath(s.f), "utf8")).toBe(before);
   expect(verdict.verdict).toBe("ACCEPTED");
@@ -141,7 +128,6 @@ test("With fx's MCP credential store deleted after a logout, v1's login still is
   s.observe();
   const back = await s.run("get", ["mcp", "list", "--json"]);
   const verdict = await s.check(["ok"], ["web"]);
-  // Independent oracle: v1's copy stayed out.
   expect(back.o).toEqual({ kind: "absent", entries: [], v1: ["web"] });
   expect(verdict.verdict).toBe("ACCEPTED");
 }, 120_000);

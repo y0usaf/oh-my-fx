@@ -1,19 +1,3 @@
-//! Outbound HTTP proxy for every `std.http.Client` fx makes. It reads the
-//! proxy variables once per process and sends a request straight to a host
-//! that `NO_PROXY` names or that is loopback.
-//!
-//! Plain HTTP goes through std's own proxy support: the client's
-//! `http_proxy` sends each request in absolute form with the
-//! Proxy-Authorization header. HTTPS never does. Zig 0.17.1's
-//! `std.http.Client.connectProxied` sends its CONNECT without
-//! Proxy-Authorization, never starts TLS on the tunnel, and after a refused
-//! CONNECT sends the request in plain text to the proxy. So fx opens the
-//! tunnel itself (`tunnel`), hands its socket to std through
-//! `net_connect.tunnel_host`, and std runs TLS to the real host on it.
-//! Clients never get an `https_proxy`, so a request that skips `open` goes
-//! direct and is never sent in plain text. Zig tracks the std defects in
-//! https://codeberg.org/ziglang/zig/issues/35294.
-
 const std = @import("std");
 const url_authority = @import("url_authority.zig");
 const builtin = @import("builtin");
@@ -29,12 +13,9 @@ const HostName = std.Io.net.HostName;
 const Protocol = std.http.Client.Protocol;
 const Connection = std.http.Client.Connection;
 
-/// The longest proxy URL read. A longer one is ignored and traced.
 pub const max_proxy_url_bytes = 2048;
-/// The longest NO_PROXY value kept. The rest is ignored and traced.
 pub const max_no_proxy_bytes = 4096;
 
-/// One proxy, held in fixed buffers so its slices stay valid for the process.
 pub const Route = struct {
     proxy: std.http.Client.Proxy = undefined,
     host_buf: [HostName.max_len]u8 = undefined,
@@ -52,8 +33,6 @@ pub const Settings = struct {
 
 pub const Lookup = *const fn (name: []const u8) ?[]const u8;
 
-/// The lowercase name wins over the uppercase one, as curl does. A specific
-/// variable wins over `all_proxy`, and an empty value is unset.
 const http_names = [_][]const u8{ "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY" };
 const https_names = [_][]const u8{ "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY" };
 const no_proxy_names = [_][]const u8{ "no_proxy", "NO_PROXY" };
@@ -78,9 +57,6 @@ const Parsed = union(enum) {
     invalid,
 };
 
-/// Fills `route` from a proxy URL. A value with no scheme is http, as curl
-/// reads it. Only the scheme and the host and credentials that std needs are
-/// kept, and no part of the URL is ever traced.
 fn parseInto(route: *Route, value: []const u8) Parsed {
     if (value.len > max_proxy_url_bytes) return .invalid;
     var url_buf: [max_proxy_url_bytes]u8 = undefined;
@@ -88,14 +64,10 @@ fn parseInto(route: *Route, value: []const u8) Parsed {
         value
     else
         std.mem.print(&url_buf, "http://{s}", .{value}) catch return .invalid;
-    // A bracketed host and an explicit port follow one rule, shared with the
-    // rest of fx: a port is digits, and `userinfo@` is not a port.
     if (url_authority.bracketedAuthorityIsBad(url)) return .invalid;
     const uri = std.Uri.parse(url) catch return .invalid;
     const protocol = Protocol.fromUri(uri) orelse return .{ .unsupported_scheme = uri.scheme };
     if (url_authority.authorityPortIsBad(url)) return .invalid;
-    // TLS to the proxy itself would need TLS inside TLS for an HTTPS request,
-    // which std cannot do.
     if (protocol == .tls) return .{ .unsupported_scheme = uri.scheme };
     var host_tmp: [HostName.max_len]u8 = undefined;
     const host = HostName.fromUri(uri, &host_tmp) catch return .invalid;
@@ -109,8 +81,6 @@ fn parseInto(route: *Route, value: []const u8) Parsed {
         .host = .{ .bytes = route.host_buf[0..host.bytes.len] },
         .authorization = authorization,
         .port = uri.port orelse defaultPort(protocol),
-        // std's CONNECT never sends Proxy-Authorization; the absolute-form
-        // request does. HTTPS uses `tunnel`, never this.
         .supports_connect = false,
     };
     return .ok;
@@ -118,15 +88,11 @@ fn parseInto(route: *Route, value: []const u8) Parsed {
 
 const basic = std.http.Client.basic_authorization;
 
-/// The `Basic` value for the URL's user and password, decoded first:
-/// `u%40x:p%3A` sends `u@x:p:`. std's own helper sends them still encoded.
-/// Null when either part is longer than 255 bytes.
 fn basicAuthorization(uri: std.Uri, out: *[basic.max_value_len]u8) ?[]const u8 {
     var user_buf: [basic.max_user_len]u8 = undefined;
     var password_buf: [basic.max_password_len]u8 = undefined;
     const user = (uri.user orelse std.Uri.Component.empty).toRaw(&user_buf) catch return null;
     const password = (uri.password orelse std.Uri.Component.empty).toRaw(&password_buf) catch return null;
-    // `toRaw` returns a part with no `%` as it is, at any length.
     if (user.len > basic.max_user_len or password.len > basic.max_password_len) return null;
     var pair_buf: [basic.max_user_len + 1 + basic.max_password_len]u8 = undefined;
     const pair = std.mem.print(&pair_buf, "{s}:{s}", .{ user, password }) catch return null;
@@ -150,15 +116,11 @@ fn loadRoute(route: *Route, lookup: Lookup, names: []const []const u8) void {
     }
 }
 
-/// How many bytes of the NO_PROXY value `list` fit in `limit` bytes as whole
-/// entries. A cut inside an entry would make a new one: `corp.example.com`
-/// cut to `corp.ex` sends every host under `corp.ex` direct.
 fn wholeEntriesLen(list: []const u8, limit: usize) usize {
     if (list.len <= limit) return list.len;
     return std.mem.findScalarLast(u8, list[0 .. limit + 1], ',') orelse 0;
 }
 
-/// Reads the proxy variables into `settings`. Pure apart from `lookup`.
 pub fn loadFrom(target: *Settings, lookup: Lookup) void {
     loadRoute(&target.http, lookup, &http_names);
     loadRoute(&target.https, lookup, &https_names);
@@ -174,10 +136,6 @@ pub fn loadFrom(target: *Settings, lookup: Lookup) void {
     target.loaded = true;
 }
 
-/// The startup note for a proxy variable fx does not use, such as a socks5 or
-/// https:// proxy or a URL that does not parse, or null when there is none.
-/// It names the variable and scheme, never the URL, which can hold a
-/// password. The caller owns the text.
 pub fn ignoredProxyNote(alloc: std.mem.Allocator, lookup: Lookup) std.mem.Allocator.Error!?[]u8 {
     var first: ?Found = null;
     var scheme: ?[]const u8 = null;
@@ -207,7 +165,6 @@ pub fn ignoredProxyNote(alloc: std.mem.Allocator, lookup: Lookup) std.mem.Alloca
 var settings_lock: std.Io.Mutex = .init;
 var settings: Settings = .{};
 
-/// The process settings, read from the environment on first use.
 pub fn current() *Settings {
     const io = io_mod.getIo();
     settings_lock.lockUncancelable(io);
@@ -216,10 +173,6 @@ pub fn current() *Settings {
     return &settings;
 }
 
-/// A client with the environment's plain-HTTP proxy set. Use it for every
-/// `std.http.Client` fx makes, and send its requests with `open`, which
-/// tunnels HTTPS. `https_proxy` stays null: std's own CONNECT path is unsafe
-/// (see the top of this file).
 pub fn newClient(alloc: std.mem.Allocator) std.http.Client {
     const s = current();
     return .{
@@ -229,8 +182,6 @@ pub fn newClient(alloc: std.mem.Allocator) std.http.Client {
     };
 }
 
-/// The proxy for each scheme, for a client that another module holds.
-/// `https` is always null, for the reason `newClient` gives.
 pub const Proxies = struct {
     http: ?*std.http.Client.Proxy,
     https: ?*std.http.Client.Proxy = null,
@@ -241,8 +192,6 @@ pub fn proxies() Proxies {
     return .{ .http = if (s.http.set) &s.http.proxy else null };
 }
 
-/// Whether `text` is one or more ASCII digits: what `std.fmt.parseInt` takes
-/// beyond the number itself, such as a sign or a separator, is not.
 pub fn allDigits(text: []const u8) bool {
     if (text.len == 0) return false;
     for (text) |byte| if (!std.ascii.isDigit(byte)) return false;
@@ -261,18 +210,12 @@ fn ipv4Loopback(host: []const u8) bool {
     return count == 4;
 }
 
-/// `localhost`, `127.0.0.0/8`, and `::1`. These go direct with or without
-/// `NO_PROXY`.
 pub fn isLoopback(host: []const u8) bool {
     return std.ascii.eqlIgnoreCase(host, "localhost") or
         std.mem.eql(u8, host, "::1") or
         ipv4Loopback(host);
 }
 
-/// Whether a request to `host` goes direct because of `no_proxy` or because
-/// the host is loopback. An entry matches the host exactly or as a domain
-/// suffix, with or without a leading dot. `*` matches every host. Ports and
-/// CIDR ranges are not supported, so such an entry matches nothing.
 pub fn bypasses(no_proxy: ?[]const u8, host_text: []const u8) bool {
     const host = std.mem.trim(u8, host_text, "[]");
     if (isLoopback(host)) return true;
@@ -297,41 +240,28 @@ fn noProxy(s: *const Settings) ?[]const u8 {
     return s.no_proxy_buf[0..s.no_proxy_len];
 }
 
-/// Whether a plain-HTTP request from `client` to `host` must skip the
-/// client's proxy.
 fn plainNeedsDirect(client: *const std.http.Client, host: []const u8) bool {
     return client.http_proxy != null and bypasses(noProxy(current()), host);
 }
 
-/// The proxy an HTTPS request to `host` tunnels through, or null to connect
-/// directly.
 fn tunnelRoute(host: []const u8) ?*const Route {
     const s = current();
     if (!s.https.set or bypasses(noProxy(s), host)) return null;
     return &s.https;
 }
 
-/// A plain-HTTP connection to `host:port` that skips the client's proxy.
 fn connectPlainDirect(client: *std.http.Client, host: HostName, port: u16) std.http.Client.ConnectTcpError!*Connection {
     return client.connectTcp(host, port, .plain);
 }
 
-/// How a proxy answered fx's CONNECT.
 pub const TunnelError = error{
-    /// The proxy wants other credentials (407): those in the proxy URL are
-    /// wrong or missing. Retrying cannot help.
     ProxyAuthenticationRequired,
-    /// The proxy refused the tunnel or broke off: another status, a reply
-    /// that is not HTTP, or a closed connection.
     ProxyConnectFailed,
 };
 
 pub const OpenError = std.http.Client.RequestError || TunnelError;
 pub const ConnectError = std.http.Client.ConnectError || TunnelError;
 
-/// Connects to `host:port`: through a tunnel for HTTPS when a proxy is set,
-/// direct for a host that bypasses the proxy, and otherwise with the
-/// client's own `connect`.
 pub fn connect(client: *std.http.Client, host: HostName, port: u16, protocol: Protocol) ConnectError!*Connection {
     switch (protocol) {
         .plain => if (plainNeedsDirect(client, host.bytes)) return connectPlainDirect(client, host, port),
@@ -340,9 +270,6 @@ pub fn connect(client: *std.http.Client, host: HostName, port: u16, protocol: Pr
     return client.connect(host, port, protocol);
 }
 
-/// Opens a request, as `std.http.Client.request` does, on a connection that
-/// follows the proxy rules of `connect`. A direct request goes through
-/// `ipv6_loopback.request`, so plain http to `[::1]` still opens.
 pub fn open(
     client: *std.http.Client,
     method: std.http.Method,
@@ -366,8 +293,6 @@ pub fn open(
     };
 }
 
-/// The trusted roots std's TLS connection needs before it is made. The
-/// callers load them for the request first; this covers one that did not.
 fn ensureRoots(client: *std.http.Client, host: HostName) std.http.Client.RequestError!void {
     const uri: std.Uri = .{ .scheme = "https", .host = .{ .raw = host.bytes } };
     tls_roots.prepareClient(client, uri) catch |err| return switch (err) {
@@ -376,24 +301,14 @@ fn ensureRoots(client: *std.http.Client, host: HostName) std.http.Client.Request
     };
 }
 
-/// The longest CONNECT reply head read. A proxy that sends more is refused.
 const max_reply_head_bytes = 8192;
 
-/// A TLS connection to `host:port` through the proxy in `route`. A pooled
-/// connection to the same host is reused. Otherwise fx connects to the
-/// proxy, sends CONNECT with the route's Proxy-Authorization, reads the reply
-/// head and not one byte past it, and hands the socket to std, which runs TLS
-/// to `host` on it and checks its certificate as on a direct connection.
 fn tunnel(client: *std.http.Client, route: *const Route, host: HostName, port: u16) ConnectError!*Connection {
     return tunnelWithin(client, route, host, port, connect_reply_timeout);
 }
 
-/// How long fx waits for a proxy to answer its CONNECT. A proxy that takes
-/// the connection and never answers fails the tunnel after this, as a
-/// network error that the caller may retry.
 const connect_reply_timeout: std.Io.Duration = .fromSeconds(30);
 
-/// `tunnel`, waiting at most `reply_timeout` for the CONNECT reply.
 fn tunnelWithin(client: *std.http.Client, route: *const Route, host: HostName, port: u16, reply_timeout: std.Io.Duration) ConnectError!*Connection {
     const io = client.io;
     if (try client.connection_pool.findConnection(io, .{ .host = host, .port = port, .protocol = .tls })) |pooled| return pooled;
@@ -440,7 +355,6 @@ fn tunnelWithin(client: *std.http.Client, route: *const Route, host: HostName, p
         return error.ProxyConnectFailed;
     };
     handed_off = true;
-    // Closes the socket when std found a pooled connection and never took it.
     defer net_connect.dropTunnel(io, token);
     const connection = client.connectTcpOptions(.{
         .host = .{ .bytes = net_connect.tunnel_host },
@@ -456,16 +370,12 @@ fn tunnelWithin(client: *std.http.Client, route: *const Route, host: HostName, p
     return connection;
 }
 
-/// One line per tunnel. It names the proxy and target, never the
-/// credentials.
 fn traceTunnel(proxy: *const std.http.Client.Proxy, host: HostName, port: u16, result: []const u8, status: ?u16) void {
     debug_trace.logf(trace_scope, "event=tunnel result={s} status={?d} proxy={s}:{d} target={s}:{d}", .{
         result, status, proxy.host.bytes, proxy.port, host.bytes, port,
     });
 }
 
-/// Writes the CONNECT request for `host:port`, with `authorization` as its
-/// Proxy-Authorization when the proxy URL has credentials.
 fn writeConnect(w: *std.Io.Writer, host: []const u8, port: u16, authorization: ?[]const u8) std.Io.Writer.Error!void {
     const bracket = std.mem.findScalar(u8, host, ':') != null;
     const open_b: []const u8 = if (bracket) "[" else "";
@@ -478,10 +388,6 @@ fn writeConnect(w: *std.Io.Writer, host: []const u8, port: u16, authorization: ?
 
 const ExchangeError = error{ SendFailed, MalformedReply } || ReadHeadError;
 
-/// Sends CONNECT for `host:port` on `stream` and returns the status of the
-/// proxy's reply. std's socket reads have no deadline, so each read first
-/// waits for a byte in `ByteWait`: the exchange fails `timeout` after it
-/// starts, and ends with `error.Canceled` soon after its task is canceled.
 fn exchangeConnect(
     io: std.Io,
     stream: std.Io.net.Stream,
@@ -491,16 +397,12 @@ fn exchangeConnect(
     timeout: std.Io.Duration,
 ) ExchangeError!u16 {
     const wait: ByteWait = .{ .io = io, .fd = stream.socket.handle, .started = .now(io, .awake), .timeout = timeout };
-    // A new connection's send buffer is empty, and the head is far smaller,
-    // so this write does not wait on the proxy.
     var write_buf: [512]u8 = undefined;
     var writer = stream.writer(io, &write_buf);
     writeConnect(&writer.interface, host, port, authorization) catch {
         if (writer.err) |err| if (err == error.Canceled) return error.Canceled;
         return error.SendFailed;
     };
-    // One byte at a time, so the read stops at the end of the head and every
-    // later byte stays on the socket for TLS.
     var read_buf: [1]u8 = undefined;
     var reader = stream.reader(io, &read_buf);
     var head_buf: [max_reply_head_bytes]u8 = undefined;
@@ -511,8 +413,6 @@ fn exchangeConnect(
     return replyStatus(head) orelse error.MalformedReply;
 }
 
-/// Waits until the proxy's socket has a byte to read, in slices of
-/// `net_connect.cancel_check_ms` with a cancel check after each.
 const ByteWait = struct {
     io: std.Io,
     fd: std.posix.fd_t,
@@ -529,9 +429,6 @@ const ByteWait = struct {
             if (waited_ms >= timeout_ms) return error.ReplyTimedOut;
             const slice_ms = @min(net_connect.cancel_check_ms, timeout_ms - waited_ms);
             var fds = [_]std.posix.pollfd{.{ .fd = w.fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            // A hang-up or error also wakes poll; the read after it fails.
-            // `pollOnce` hands a signal back, so a storm of them cannot hold
-            // this wait past its deadline (RULES.md R2.3).
             switch (poll_once.pollOnce(&fds, slice_ms) catch return error.ReadFailed) {
                 .ready => return,
                 .timed_out, .interrupted => {},
@@ -542,9 +439,6 @@ const ByteWait = struct {
 
 const ReadHeadError = error{ ReplyHeadTooLong, ProxyClosed, ReadFailed } || ByteWait.Error;
 
-/// Reads a reply head into `buf` up to and including its blank line, and
-/// nothing after it. With `wait`, each byte waits there first, so the read
-/// ends by its deadline; a reader that never blocks needs none.
 fn readReplyHead(r: *std.Io.Reader, buf: []u8, wait: ?ByteWait) ReadHeadError![]const u8 {
     var len: usize = 0;
     while (true) {
@@ -559,21 +453,15 @@ fn readReplyHead(r: *std.Io.Reader, buf: []u8, wait: ?ByteWait) ReadHeadError![]
     }
 }
 
-/// The status code of a reply head's status line, such as 200 in
-/// `HTTP/1.1 200 Connection established`, or null when it is not one.
 fn replyStatus(head: []const u8) ?u16 {
     const line_end = std.mem.find(u8, head, "\r\n") orelse return null;
     const line = head[0..line_end];
-    // `HTTP/1.x` then one space then the code, as RFC 9112 writes a status
-    // line: `HTTP/1.junk` and a doubled space are not one.
     if (line.len < 12) return null;
     if (!std.mem.eql(u8, line[0..7], "HTTP/1.")) return null;
     if (!std.ascii.isDigit(line[7])) return null;
     if (line[8] != ' ') return null;
     if (line.len > 12 and line[12] != ' ') return null;
     const code = line[9..12];
-    // Three digits make a status, and a status starts at 100: `099`, `+20`,
-    // and `2_0` are three bytes that are not one.
     if (code.len != 3) return null;
     for (code) |byte| if (!std.ascii.isDigit(byte)) return null;
     const status = std.fmt.parseInt(u16, code, 10) catch return null;
@@ -667,7 +555,6 @@ test "proxy URL: credentials become the Basic authorization and stay out of the 
 test "proxy URL: percent-encoded credentials are decoded before the Basic value" {
     var route: Route = .{};
     try std.testing.expect(parseInto(&route, "http://u%40x:p%3Ass%2F%25@proxy.corp:8080") == .ok);
-    // base64("u@x:p:ss/%")
     try std.testing.expectEqualStrings("Basic dUB4OnA6c3MvJQ==", route.proxy.authorization.?);
     try std.testing.expectEqualStrings("proxy.corp", route.proxy.host.bytes);
 }
@@ -715,8 +602,6 @@ test "NO_PROXY: a value past its limit keeps only whole entries" {
     try std.testing.expectEqual(@as(usize, 2), wholeEntriesLen("ab,cdef", 5));
     try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen("abcdef", 5));
 
-    // The limit falls inside `internal.corp.example.com`. Cut there, the
-    // entry would read `internal.co` and send every host under it direct.
     var value: [max_no_proxy_bytes + 64]u8 = undefined;
     const filler_len = max_no_proxy_bytes - 12;
     @memset(value[0..filler_len], 'a');
@@ -731,13 +616,9 @@ test "NO_PROXY: a value past its limit keeps only whole entries" {
 }
 
 test "NO_PROXY: a cut inside a port or a CIDR range keeps whole entries" {
-    // 8 bytes of `10.0.0.0/8` hold the address but not its range.
     try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen("10.0.0.0/8", 8));
     try std.testing.expect(!bypasses("10.0.0.0/8", "10.1.2.3"));
-    // A cut inside `proxy.test:8080` keeps `proxy.test` as nothing at all: a
-    // port entry matches nothing, and the address alone is a different rule.
     try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen("proxy.test:8080", 10));
-    // A leading comma makes an empty first entry, and the entries after it stay whole.
     try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen(",first", 3));
     try std.testing.expectEqual(@as(usize, 2), wholeEntriesLen(",a,b", 3));
     try std.testing.expect(bypasses(",a", "a"));
@@ -778,8 +659,6 @@ fn fuzzProxyUrl(_: void, smith: *std.testing.Smith) anyerror!void {
     var route: Route = .{};
     switch (parseInto(&route, value)) {
         .ok => {
-            // A URL that parses names a host and a plain proxy, and keeps its
-            // parts inside the route's own buffers.
             try std.testing.expect(value.len <= max_proxy_url_bytes);
             try std.testing.expect(route.proxy.host.bytes.len > 0);
             try std.testing.expectEqual(Protocol.plain, route.proxy.protocol);
@@ -793,7 +672,6 @@ fn fuzzProxyUrl(_: void, smith: *std.testing.Smith) anyerror!void {
                 try std.testing.expect(@intFromPtr(authorization.ptr) + authorization.len <= start + route.authorization_buf.len);
             }
         },
-        // A refused URL is the other allowed outcome.
         .invalid => {},
         .unsupported_scheme => |scheme| try std.testing.expect(scheme.len > 0),
     }
@@ -827,22 +705,15 @@ fn fuzzProxyNoProxy(_: void, smith: *std.testing.Smith) anyerror!void {
     const host = host_buffer[0..host_len];
 
     const kept = wholeEntriesLen(list, max_no_proxy_bytes);
-    // A value that fits is kept whole; one that does not is cut after a comma,
-    // never inside an entry: the comma itself is not kept.
     try std.testing.expect(kept <= @min(list.len, max_no_proxy_bytes));
     try std.testing.expect(kept == list.len or kept == 0 or list[kept] == ',');
-    // Cutting entries can only lose bypass rules, never add one.
     if (bypasses(list[0..kept], host)) try std.testing.expect(bypasses(list, host));
-    // A host bypasses because it is loopback, because an entry names it or a
-    // parent domain of it, or because of `*`.
     if (bypasses(list, host)) {
         const trimmed = std.mem.trim(u8, host, "[]");
         try std.testing.expect(isLoopback(trimmed) or namedBy(list, trimmed));
     }
 }
 
-/// Whether `list` holds an entry that names `host`, as `bypasses` reads one:
-/// `*`, or the host itself or a parent domain of it.
 fn namedBy(list: []const u8, host: []const u8) bool {
     var entries = std.mem.splitScalar(u8, list, ',');
     while (entries.next()) |raw| {
@@ -883,10 +754,8 @@ fn fuzzProxyConnectReply(_: void, smith: *std.testing.Smith) anyerror!void {
     var reader: std.Io.Reader = .fixed(bytes);
     var head_buffer: [256]u8 = undefined;
     const head = readReplyHead(&reader, &head_buffer, null) catch return;
-    // A head that reads ends at its blank line, and nothing after it is read.
     try std.testing.expect(std.mem.endsWith(u8, head, "\r\n\r\n"));
     try std.testing.expectEqual(bytes.len - head.len, reader.bufferedLen());
-    // The status is either a three-digit code or nothing at all.
     if (replyStatus(head)) |status| try std.testing.expect(status >= 100 and status <= 999);
 }
 
@@ -933,15 +802,12 @@ test "proxy URL: one longer than max_proxy_url_bytes is not used" {
     }
 }
 
-/// A route to a proxy on `port` that has no password.
 fn testRoute(port: u16) Route {
     var route: Route = .{ .set = true };
     route.proxy = .{ .protocol = .plain, .host = .{ .bytes = "127.0.0.1" }, .port = port, .authorization = null, .supports_connect = false };
     return route;
 }
 
-/// A client whose trusted roots count as loaded, for tunnels that end
-/// before TLS.
 fn testClient() std.http.Client {
     var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
     client.now = std.Io.Clock.real.now(std.testing.io);
@@ -951,8 +817,6 @@ fn testClient() std.http.Client {
 test "a proxy that takes the connection and never answers CONNECT fails the tunnel by its deadline" {
     if (comptime !net_connect.tunnels_supported) return error.SkipZigTest;
     const io = std.testing.io;
-    // Nothing accepts on this listener, but the kernel still completes each
-    // connection to it: a proxy that says nothing.
     var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var server = try address.listen(io, .{});
     defer server.deinit(io);
@@ -986,7 +850,6 @@ test "a cancel ends a tunnel that waits for the CONNECT reply, as a cancel" {
     errdefer _ = task.cancel(io) catch {};
     const stream = try server.accept(io);
     defer stream.close(io);
-    // Once the whole CONNECT head is here, the tunnel waits for the reply.
     var in: [512]u8 = undefined;
     var r = stream.reader(io, &in);
     while (true) {
@@ -1004,14 +867,10 @@ test "a storm of signals does not hold the CONNECT wait past its deadline" {
     var ends: [2]std.posix.fd_t = undefined;
     if (std.posix.errno(std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &ends)) != .SUCCESS) return error.TestUnexpectedResult;
     defer for (ends) |fd| std.Io.Threaded.closeFd(fd);
-    // The storm signals this thread every 5 ms for 2 s, faster than the 20 ms
-    // slice the wait polls in and longer than its deadline: a wait that
-    // restarted its slice on each signal is held until the storm ends.
     var storm: signal_storm.Storm = .{ .interval = 5, .signals = 400 };
     try storm.start();
     defer storm.stop();
     const timeout_ms: i64 = 300;
-    // One timestamp for the wait and for the test, so neither can be ahead.
     const started = std.Io.Clock.Timestamp.now(io, .awake);
     const wait: ByteWait = .{ .io = io, .fd = ends[0], .started = started, .timeout = .fromMilliseconds(timeout_ms) };
     try std.testing.expectError(error.ReplyTimedOut, wait.wait());
@@ -1020,9 +879,6 @@ test "a storm of signals does not hold the CONNECT wait past its deadline" {
     try std.testing.expect(waited_ms < timeout_ms + 500);
 }
 
-/// Accepts one connection, reads the CONNECT head, and answers it one byte
-/// every `drip_ms`, so a deadline over the whole reply can be told from one
-/// over each byte. It must not move once started.
 const DripProxy = struct {
     server: std.Io.net.Server,
     serving: ?std.Io.Future(@typeInfo(@TypeOf(serveDrip)).@"fn".return_type.?) = null,
@@ -1073,7 +929,6 @@ test "a CONNECT reply that drips in byte by byte ends at the deadline of the who
     try std.testing.expectError(error.ProxyConnectFailed, tunnelWithin(&client, &route, .{ .bytes = "model.test" }, 443, .fromMilliseconds(timeout_ms)));
     const waited_ms = started.untilNow(io).raw.toMilliseconds();
     try std.testing.expect(waited_ms >= timeout_ms);
-    // Each byte under its own deadline would take a whole minute.
     try std.testing.expect(waited_ms < timeout_ms + 1_000);
 }
 
@@ -1109,14 +964,10 @@ test "CONNECT reply: the status code is read from the status line only" {
     try std.testing.expectEqual(@as(?u16, null), replyStatus("SSH-2.0-OpenSSH\r\n\r\n"));
     try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 2000 OK\r\n\r\n"));
     try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 abc\r\n\r\n"));
-    // Three bytes that are not a status code: a leading zero below 100, a sign,
-    // and a separator.
     try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 099 Continue\r\n\r\n"));
     try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 000 Continue\r\n\r\n"));
     try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 +20 OK\r\n\r\n"));
     try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 2_0 OK\r\n\r\n"));
-    // A version that is not `HTTP/1.x`, and a doubled space, are not a status
-    // line either.
     try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.junk 200 OK\r\n\r\n"));
     try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1   200 OK\r\n\r\n"));
     try std.testing.expectEqual(@as(?u16, 200), replyStatus("HTTP/1.1 200\r\n\r\n"));

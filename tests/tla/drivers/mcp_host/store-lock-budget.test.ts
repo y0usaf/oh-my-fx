@@ -1,20 +1,3 @@
-// StoreLockBudget: real fx processes take the MCP credential store's lock on
-// the macOS Keychain backend while the harness slows their Keychain calls,
-// lets one hang past its budget or stop reading its stdin, freezes or kills
-// a holder, holds the lock itself with no stamp as an older fx does, or
-// writes garbage into the lock file. Most processes are `fx mcp list --json`,
-// which reads the store once under the lock and contacts no server; the
-// others are `fx mcp logout web`, which also writes it. Their "MCP store
-// lock" trace lines, a stamp when taken and before each Keychain call, and
-// the harness's steps are checked by TLC against StoreLockBudgetTrace.tla,
-// the rules of StoreLockBudget.tla on the real clock, and each run asserts
-// what it must show.
-//
-// The Keychain is the user's, through a temp HOME that links
-// ~/Library/Keychains and a throwaway USER, so no real account is read or
-// written; the logouts write only that account's item.
-//
-// FX_TLA_REPEAT repeats the turns schedule with fresh seeds.
 import { expect, test } from "bun:test";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { randomUUID } from "node:crypto";
@@ -28,17 +11,11 @@ import { checkTrace, type TraceRecord, type Verdict } from "./trace";
 
 const SERVICE = "FX_MCP_OAUTH_CREDENTIALS_V3";
 const ACCOUNT_PREFIX = "fx-tla-mcp-lock-";
-/** credentials.zig hold_budget_ms and hold_slack_ms. */
 const BUDGET = 10_000;
 const SLACK = 2_000;
-/** Scheduling noise allowed around every deadline. */
 const TOLERANCE = 600;
 const darwin = process.platform === "darwin";
 
-// fx's stamps are on Zig's awake clock, CLOCK_UPTIME_RAW on macOS, which
-// stops while the machine sleeps; Bun's hrtime doesn't. libproc finds each
-// fx's Keychain calls among its children within a millisecond, before a
-// ~100 ms call ends.
 const libSystem = darwin
   ? dlopen("/usr/lib/libSystem.B.dylib", {
     clock_gettime_nsec_np: { args: [FFIType.i32], returns: FFIType.u64 },
@@ -76,7 +53,6 @@ function note(s: Scene, event: string, data: Record<string, string | number>) {
   s.records.push({ event, data: { ...data, at: (data.at as number | undefined) ?? awakeMs() - s.t0 }, at: (data.at as number | undefined) ?? awakeMs() - s.t0 });
 }
 
-/** One `fx mcp list --json` (or `args`) against the scene's store, traced to its own file. */
 function start(s: Scene, label: string, args = ["mcp", "list", "--json"]): Proc {
   const trace = join(s.f.base, `${label}.trace`);
   const env = {
@@ -93,14 +69,6 @@ function start(s: Scene, label: string, args = ["mcp", "list", "--json"]): Proc 
   return proc;
 }
 
-/**
- * Slows each Keychain call the scene's fx processes make, each an
- * `osascript` child, by `pauseFor(n)` ms, n counting calls from 0, until
- * `stop`; with `only`, just the calls of that kind ("load" or "store"), the
- * others let go at once. `fx mcp list` makes one read per hold of the store
- * lock; other children, such as `security`'s Keychain check, go untouched.
- * Resolves `first` with the first slowed call's pid and its fx parent.
- */
 function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "store") {
   const seen = new Set<number>();
   let calls = 0;
@@ -113,12 +81,10 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
         for (const pid of children(p.child.pid)) {
           if (seen.has(pid)) continue;
           const exe = executable(pid);
-          // Forked but not yet exec'd: still fx; look again next time.
           if (exe === null || exe === binary || exe.endsWith("/fx")) continue;
           seen.add(pid);
           if (exe !== "/usr/bin/osascript") continue;
           if (only) {
-            // Stopped before it reads its stdin, then told apart by its argv.
             try { process.kill(pid, "SIGSTOP"); } catch { continue; }
             const argv = spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8" }).stdout;
             if (!argv.includes(` ${only} `)) {
@@ -142,31 +108,17 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
   return { first, stop: () => { stopped = true; } };
 }
 
-/** How long a stop the harness sends may take to land. */
 const STOP_LANDS_MS = 2_000;
 
-/** The process's state letters from `ps`, "" once it is gone. */
 function processState(pid: number): string {
   return spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
 }
 
-/**
- * Pure: whether a stop sent to a process has landed, from its `ps` state. A
- * stopped process shows `T`. A stop never lands on a process that is exiting
- * (`E`), a zombie (`Z`), or gone, and until it lands the process still runs.
- */
 function stopLanded(state: string): "stopped" | "missed" | "pending" {
   if (state === "" || state.startsWith("Z") || state.includes("E")) return "missed";
   return state.startsWith("T") ? "stopped" : "pending";
 }
 
-/**
- * Pure: why a process is not stopped inside its Keychain call, or null when
- * it is. `state` is the `ps` state of the process the harness stopped, fx
- * itself or only the call's child; `listed` is whether fx still lists that
- * child. fx reaps the child before the call returns, and lets the store lock
- * go only after that.
- */
 function notInKeychainCall(state: string, listed: boolean): string | null {
   const landed = stopLanded(state);
   if (landed === "pending") return `the stop never landed (ps state "${state}")`;
@@ -174,7 +126,6 @@ function notInKeychainCall(state: string, listed: boolean): string | null {
   return listed ? null : "the call ended before the stop";
 }
 
-/** Polls `pid`'s state until a stop lands or misses, or STOP_LANDS_MS pass, without letting a timer run. */
 function waitForStop(pid: number): string {
   const until = Date.now() + STOP_LANDS_MS;
   let state = processState(pid);
@@ -185,15 +136,6 @@ function waitForStop(pid: number): string {
   return state;
 }
 
-/**
- * Stops `p` inside its first Keychain call, an `osascript` child: pauses the
- * child for `pauseMs` and, with `freeze`, stops `p` itself. On a busy machine
- * the harness can find the child only after its call is done, and then the
- * stop holds nothing. So in the same step, before a timer can resume the
- * child, it checks that the stop landed while fx still lists the child, and
- * otherwise throws the reason; such a run never reaches TLC. Returns the
- * child's pid.
- */
 async function stopInKeychainCall(s: Scene, p: Proc, opts: { pauseMs: number; freeze?: boolean }): Promise<number> {
   const passed = new Set<number>();
   const deadline = Date.now() + 10_000;
@@ -201,7 +143,6 @@ async function stopInKeychainCall(s: Scene, p: Proc, opts: { pauseMs: number; fr
     for (const pid of children(p.child.pid)) {
       if (passed.has(pid)) continue;
       const exe = executable(pid);
-      // Forked but not yet exec'd: still fx; look again next time.
       if (exe === null || exe === binary || exe.endsWith("/fx")) continue;
       passed.add(pid);
       if (exe !== "/usr/bin/osascript") continue;
@@ -220,21 +161,15 @@ async function stopInKeychainCall(s: Scene, p: Proc, opts: { pauseMs: number; fr
 }
 
 test("a stop counts only when it landed while the Keychain call still ran", () => {
-  // Stopped with the call's child still listed: fx is inside its hold.
   expect(notInKeychainCall("T", true)).toBeNull();
   expect(notInKeychainCall("T+", true)).toBeNull();
-  // fx stopped after it reaped the child, so it may be letting the lock go:
-  // the order behind "VIOLATES broken=NoGiveUpOnLiveHolder" in a frozen run.
   expect(notInKeychainCall("T", false)).toBe("the call ended before the stop");
-  // A stop sent to a child that had already ended its call.
   expect(notInKeychainCall("Z", true)).toBe('the stop missed (ps state "Z")');
   expect(notInKeychainCall("RE", true)).toBe('the stop missed (ps state "RE")');
   expect(notInKeychainCall("", false)).toBe('the stop missed (ps state "")');
-  // Still running when the wait for the stop ran out.
   expect(notInKeychainCall("S", true)).toBe('the stop never landed (ps state "S")');
 });
 
-// The same Security calls fx's osascript helper makes, for the throwaway account.
 const KEYCHAIN_SCRIPT = `
 ObjC.import("Security");
 ObjC.import("Foundation");
@@ -268,7 +203,6 @@ function run(argv) {
   return "";
 }`;
 
-/** Stores, deletes, or loads (returning its text, "" when there is none) the scene's Keychain item. */
 function keychainItem(s: Scene, op: "store" | "delete" | "load", text = ""): string {
   if (!s.account.startsWith(ACCOUNT_PREFIX)) throw new Error("refusing to touch a non-test MCP Keychain account");
   const r = spawnSync("/usr/bin/osascript", ["-l", "JavaScript", "-e", KEYCHAIN_SCRIPT, op, s.account, SERVICE], {
@@ -281,7 +215,6 @@ function keychainItem(s: Scene, op: "store" | "delete" | "load", text = ""): str
   return r.stdout.trim();
 }
 
-/** Saves web's login, and with `big` another server's of about 400 KB, larger than a pipe's buffer. */
 function seedLogin(s: Scene, big = false) {
   const credential = (url: string, access = "a") => JSON.stringify({ access, refresh: "r", expires_at_ms: null, token_endpoint: `${url}/token`, revocation_endpoint: null, resource: `${url}/mcp`, client_id: "c", client_secret: null, method: "none" });
   const servers = [{ name: "web", url: "http://127.0.0.1:9/mcp", credential: credential("http://127.0.0.1:9") }];
@@ -291,7 +224,6 @@ function seedLogin(s: Scene, big = false) {
 }
 const webSaved = (s: Scene) => keychainItem(s, "load").includes('"name":"web"');
 
-/** Holds the lock from another process with no stamp, as an older fx does, for `seconds`. */
 async function holdWithoutStamp(s: Scene, seconds: number) {
   mkdirSync(join(s.f.home, ".fx", "mcp-credentials"), { recursive: true, mode: 0o700 });
   const holder = Bun.spawn(["perl", "-e", 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; $| = 1; print "held\\n"; sleep $ARGV[1];', s.lock, String(seconds)], { stdout: "pipe" });
@@ -302,7 +234,6 @@ async function holdWithoutStamp(s: Scene, seconds: number) {
 
 interface Seen { label: string; takes: { at: number; started: number }[]; stamps: number[]; releases: number[]; giveups: { at: number; started: number }[]; readFailed: boolean }
 
-/** The process's lock trace lines, on the scene's clock. */
 function seen(s: Scene, p: Proc): Seen {
   const text = existsSync(p.trace) ? readFileSync(p.trace, "utf8") : "";
   const out: Seen = { label: p.label, takes: [], stamps: [], releases: [], giveups: [], readFailed: /\[keychain\] load failed/.test(text) };
@@ -319,13 +250,11 @@ function seen(s: Scene, p: Proc): Seen {
   return out;
 }
 
-/** Waits for every process, folds their lines into the trace, and has TLC check it. */
 async function finish(s: Scene): Promise<{ verdict: Verdict; seen: Seen[]; results: Awaited<Proc["done"]>[] }> {
   const results = await Promise.all(s.procs.map((p) => p.done));
   const all = s.procs.map((p) => seen(s, p));
   for (const [k, p] of s.procs.entries()) {
     const v = all[k]!;
-    // The stamps are on the clock this harness reads: each lies inside its process's life.
     for (const t of v.takes) {
       expect(t.at + s.t0).toBeGreaterThanOrEqual(p.started - 5);
       expect(t.at + s.t0).toBeLessThanOrEqual(results[k]!.ended + 5);
@@ -335,7 +264,6 @@ async function finish(s: Scene): Promise<{ verdict: Verdict; seen: Seen[]; resul
     for (const at of v.releases) s.records.push({ event: "release", data: { p: p.label, at }, at });
     for (const g of v.giveups) s.records.push({ event: "giveup", data: { p: p.label, at: g.at, started: g.started }, at: g.at });
   }
-  // Time order; at the same millisecond a release comes before a take.
   const rank: Record<string, number> = { kill: 0, release: 0, foreign_release: 0, thaw: 1, scribble: 1, freeze: 2, giveup: 3, take: 4, foreign: 4, stamp: 5 };
   s.records.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || (rank[a.event] ?? 5) - (rank[b.event] ?? 5));
   const verdict = await checkTrace({
@@ -361,7 +289,6 @@ const totals = (all: Seen[]) => ({
   giveups: all.reduce((n, v) => n + v.giveups.length, 0),
 });
 
-/** Waits until `p` took the store lock `n` times. */
 async function waitForTake(p: Proc, s: Scene, timeoutMs: number, n = 1) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -397,7 +324,6 @@ test.skipIf(!darwin)("a Keychain read that hangs past the budget is cut at it, a
     const { verdict, seen: all } = await finish(s);
     const h = all[0]!;
     expect(h.readFailed).toBe(true);
-    // Cut by its hold's deadline, not its read's own 10 s from a later start.
     expect(h.releases[0]! - h.takes[0]!.at).toBeLessThanOrEqual(BUDGET + TOLERANCE);
     expect(totals(all)).toEqual({ takes: 3, releases: 3, giveups: 0 });
     expect(verdict.verdict).toBe("ACCEPTED");
@@ -408,11 +334,6 @@ for (let rep = 0; rep < Math.max(1, repetitions); rep++) {
   test.skipIf(!darwin)(`holders taking turns outlast a waiter's own 12 s and it still waits (seed ${rep})`, async () => {
     const s = scene(`slb-turns-${rep}`);
     try {
-      // The first read slowed is held 8 s, so the processes after it are all
-      // waiting before it ends. On a busy machine the first reads can finish
-      // before they're seen and slowed, and with five processes and no long
-      // first hold the last waiter then waited only about 9 s. Seeded: each
-      // read after it is slowed 3 to 6 s; six processes queue, about 30 s.
       let seed = 0x5eed + rep;
       const next = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
       const pauses = [8_000, ...Array.from({ length: 5 }, () => 3_000 + Math.floor(next() * 3_000))];
@@ -423,7 +344,6 @@ for (let rep = 0; rep < Math.max(1, repetitions); rep++) {
       slow.stop();
       const t = totals(all);
       expect(t).toEqual({ takes: 6, releases: 6, giveups: 0 });
-      // The last process waited longer than 12 s from its own start.
       const longest = Math.max(...all.map((v) => (v.takes[0]?.at ?? 0) - (v.takes[0]?.started ?? 0)));
       save(join(s.f.base, "longest-wait.json"), { longest });
       expect(longest).toBeGreaterThan(BUDGET + SLACK);
@@ -451,7 +371,6 @@ test.skipIf(!darwin)("eight waiters behind slowed reads all get the lock", async
 test.skipIf(!darwin)("a hundred fx reading the store at once all get the lock", async () => {
   const s = scene("slb-hundred");
   try {
-    // As many windows refreshing their logins together; none is slowed.
     for (let k = 0; k < 100; k++) start(s, `p${k}`);
     const { verdict, seen: all, results } = await finish(s);
     expect(results.every((r) => r.code === 0)).toBe(true);
@@ -466,7 +385,6 @@ test.skipIf(!darwin)("a frozen holder: waiters give up 12 s after they start wai
   const s = scene("slb-frozen");
   try {
     const holder = start(s, "holder");
-    // ctrl+z: the holder itself stops, with the lock, inside its read.
     await stopInKeychainCall(s, holder, { pauseMs: 3_000, freeze: true });
     note(s, "freeze", { p: "holder" });
     await waitForTake(holder, s, 10_000);
@@ -490,13 +408,10 @@ test.skipIf(!darwin)("a holder killed mid-hold: the next waiter takes the lock a
     await waitForTake(holder, s, 10_000);
     for (const k of [1, 2]) start(s, `waiter${k}`);
     await Bun.sleep(2_000);
-    // Its Keychain child stays behind, still paused, as after a crash: the
-    // lock must go with fx itself, not wait for the child.
     holder.child.kill("SIGKILL");
     note(s, "kill", { p: "holder" });
     const killedAt = awakeMs() - s.t0;
     await Promise.all(s.procs.slice(1).map((p) => p.done));
-    // The store is left readable: one more list reads it.
     start(s, "after");
     const { verdict, seen: all, results } = await finish(s);
     const firstTake = Math.min(...all.slice(1, 3).map((v) => v.takes[0]?.at ?? Infinity));
@@ -513,7 +428,6 @@ test.skipIf(!darwin)("a holder killed mid-hold: the next waiter takes the lock a
 test.skipIf(!darwin)("an older fx holds the lock with no stamp: waiters give up 12 s after their own start", async () => {
   const s = scene("slb-older");
   try {
-    // A stamp from earlier, before the waiters start.
     start(s, "earlier");
     await s.procs[0]!.done;
     const holder = await holdWithoutStamp(s, 16);
@@ -532,7 +446,6 @@ test.skipIf(!darwin)("garbage in the lock file counts as no stamp", async () => 
   const s = scene("slb-garbage");
   try {
     mkdirSync(join(s.f.home, ".fx", "mcp-credentials"), { recursive: true, mode: 0o700 });
-    // Read as a stamp, these bytes lie far in the future.
     writeFileSync(s.lock, "garbage!", { mode: 0o600 });
     note(s, "scribble", { p: "harness" });
     const holder = await holdWithoutStamp(s, 16);
@@ -552,9 +465,7 @@ test.skipIf(!darwin)("garbage in the lock file counts as no stamp", async () => 
 test.skipIf(!darwin)("a lone fx whose Keychain read and write take 6 s each signs out", async () => {
   const s = scene("slb-lone");
   try {
-    // web's login is saved, so signing out reads the store and writes it back.
     seedLogin(s);
-    // Each call takes 6 s, inside the 10 s a call has; the hold takes 12.
     const slow = slowReads(s, () => 6_000);
     start(s, "logout", ["mcp", "logout", "web"]);
     const { verdict, seen: all, results } = await finish(s);
@@ -575,8 +486,6 @@ test.skipIf(!darwin)("a hold with two slow Keychain calls saves, and a waiter be
     seedLogin(s);
     const slow = slowReads(s, () => 6_000);
     const logout = start(s, "logout", ["mcp", "logout", "web"]);
-    // Signing out reads the store under the lock three times, then removes
-    // the login: a read and a write in one hold, 12 s together.
     await waitForTake(logout, s, 40_000, 4);
     start(s, "waiter");
     const { verdict, seen: all, results } = await finish(s);
@@ -584,8 +493,6 @@ test.skipIf(!darwin)("a hold with two slow Keychain calls saves, and a waiter be
     expect(results.map((r) => r.code)).toEqual([0, 0]);
     expect(webSaved(s)).toBe(false);
     expect(totals(all).giveups).toBe(0);
-    // The last hold stamped before each of its two calls and lasted longer
-    // than one call's 10 s, and the waiter waited it out.
     const l = all[0]!;
     const taken = l.takes.at(-1)!.at;
     expect(l.stamps.filter((t) => t >= taken).length).toBe(2);
@@ -601,7 +508,6 @@ test.skipIf(!darwin)("a store write to an osascript that doesn't read its stdin 
   const s = scene("slb-stuck-write");
   const stopped: number[] = [];
   try {
-    // A document larger than the pipe's buffer: the write blocks on a reader that's stopped.
     seedLogin(s, true);
     const slow = slowReads(s, () => 25_000, "store");
     const logout = start(s, "logout", ["mcp", "logout", "web"]);
@@ -616,7 +522,6 @@ test.skipIf(!darwin)("a store write to an osascript that doesn't read its stdin 
     const lastStamp = Math.max(...held.takes.map((t) => t.at), ...held.stamps);
     expect(held.releases[0]! - lastStamp).toBeLessThanOrEqual(BUDGET + TOLERANCE);
     expect(readFileSync(logout.trace, "utf8")).toMatch(/\[keychain\] store failed/);
-    // The stopped osascript went with the write.
     expect(stopped.filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } })).toEqual([]);
     expect(verdict.verdict).toBe("ACCEPTED");
   } finally { cleanup(s); }

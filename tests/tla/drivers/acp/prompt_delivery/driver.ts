@@ -1,21 +1,3 @@
-// Runtime driver: runs the real `fx acp` binary through plans of prompts,
-// steers, queued prompts, tool calls and stops while a turn runs, and asks TLC
-// whether each run is a behavior of tests/tla/acp/AcpPromptDelivery.tla.
-//
-//   bun tests/tla/drivers/acp/prompt_delivery/driver.ts                 # after zig build
-//   bun tests/tla/drivers/acp/prompt_delivery/driver.ts --model rules   # the baseline
-//
-// The sh.fx rules have not landed in src/acp/ yet. --model today (the
-// default) checks fx's ACP path now, which sends a steer with
-// `_meta.fx.steer`; every plan must match it. --model rules checks the sh.fx
-// rules against the same build, and the plans that exercise a rule today's
-// path breaks must fail it. --next sends `_meta["sh.fx/delivery"]` instead,
-// for the change that lands the rules, which removes this flag.
-//
-// The fake Gateway holds every model reply after its first text piece until
-// the driver ends it, with a shell tool call that waits for the driver or with
-// final text, so each prompt arrives in a known phase of the turn. No model
-// calls.
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary, worktree } from "../../lib/context";
@@ -23,17 +5,13 @@ import { Fixture, waitFor } from "./harness";
 import { outDir, sha256File, sha256Text, tlcToolchain, writeJson } from "./tlc";
 import { type Answer, type Bounds, NO_ANSWER, type Observation, validate } from "./trace";
 
-// ------------------------------------------------------------------ plans --
-
-/// P and M are plain prompts, S1 and S2 steers, I a steer with an image, and
-/// Q1 and Q2 queued prompts, as in the model.
 type Label = "P" | "M" | "S1" | "S2" | "I" | "Q1" | "Q2";
 type Step =
-  | { op: "send"; msg: Label }   // a prompt while no turn runs starts one; otherwise it arrives mid-turn
-  | { op: "tool" }               // the held reply ends with a tool call, which runs
-  | { op: "tool_end" }           // the tool ends, and the turn's next request arrives
-  | { op: "final" }              // the held reply ends with final text, and the turn ends
-  | { op: "cancel" };            // session/cancel
+  | { op: "send"; msg: Label }
+  | { op: "tool" }
+  | { op: "tool_end" }
+  | { op: "final" }
+  | { op: "cancel" };
 type Plan = { name: string; steps: Step[] };
 
 const send = (msg: Label): Step => ({ op: "send", msg });
@@ -54,7 +32,6 @@ const PLANS: Plan[] = [
 ];
 
 const KIND: Record<Label, "plain" | "steer" | "queue"> = { P: "plain", M: "plain", S1: "steer", S2: "steer", I: "steer", Q1: "queue", Q2: "queue" };
-// The model's NoDelivery: an answer with no sh.fx/delivery result.
 const NO_DELIVERY = "no delivery result";
 const marker = (label: string) => `${label}-mk7`;
 
@@ -66,7 +43,6 @@ function promptParams(sessionId: string, label: Label, next: boolean): Record<st
   const meta = kind === "plain" ? undefined
     : next ? { "sh.fx/delivery": kind }
     : kind === "steer" ? { fx: { steer: true } }
-    // Today fx doesn't know a queued delivery, so this is a prompt during a turn.
     : { "sh.fx/delivery": "queue" };
   return { sessionId, prompt, ...(meta ? { _meta: meta } : {}) };
 }
@@ -78,17 +54,15 @@ function answerOf(response: any, next: boolean): Answer {
   return { kind: "ok", stop: String(response?.result?.stopReason ?? ""), delivery: String(delivery), code: 0 };
 }
 
-// ------------------------------------------------------------------ runs --
-
 async function runPlan(plan: Plan, dir: string, next: boolean) {
   mkdirSync(dir, { recursive: true });
   const fixture = new Fixture(binary);
   const observations: Observation[] = [];
   const answers: Record<string, Answer> = {};
   const outstanding = new Map<string, Promise<void>>();
-  const finished = new Set<string>();   // labels of turns that have ended
+  const finished = new Set<string>();
   let running = false;
-  let holdIndex = 0;                    // the held reply of the running request
+  let holdIndex = 0;
   let error: string | null = null;
 
   const observe = (act: string, msg = "none", check: { answers?: boolean; ctx?: string[] } = {}) => {
@@ -97,7 +71,6 @@ async function runPlan(plan: Plan, dir: string, next: boolean) {
       checkCtx: check.ctx !== undefined, ctx: check.ctx ?? [],
     });
   };
-  /// The prompts the latest model request holds for the running turn.
   const currentCtx = () => {
     const body = fixture.holds[holdIndex - 1]?.body ?? "";
     return (Object.keys(KIND) as Label[]).filter((label) => body.includes(marker(label)) && !finished.has(label));
@@ -106,7 +79,6 @@ async function runPlan(plan: Plan, dir: string, next: boolean) {
     await waitFor(`model request ${count}`, () => fixture.holds.length >= count);
     holdIndex = count;
   };
-  /// Waits for every prompt still open to get its answer.
   const settle = async () => {
     const open = [...outstanding.keys()];
     const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`no answer within 30 s for ${open.filter((label) => answers[label] === undefined).join(", ")}`)), 30_000));
@@ -132,14 +104,10 @@ async function runPlan(plan: Plan, dir: string, next: boolean) {
         });
         outstanding.set(label, pending);
         if (!running) {
-          // No turn runs: the prompt starts one.
           await waitForRequest(fixture.holds.length + 1);
           running = true;
           observe("send", label, { answers: true, ctx: currentCtx() });
         } else {
-          // Mid-turn: fx either answers at once or queues the steer. The turn
-          // holds what its latest model request holds: today a steer joins
-          // only the turn's next request.
           await waitFor(`fx to take ${label}`, () => settled || fixture.queuedSteers() > queuedBefore);
           if (settled) outstanding.delete(label);
           observe("send", label, { answers: true, ctx: currentCtx() });
@@ -155,8 +123,6 @@ async function runPlan(plan: Plan, dir: string, next: boolean) {
         await waitForRequest(fixture.holds.length + 1);
         observe("tool_end", "none", { ctx: currentCtx() });
       } else if (step.op === "final") {
-        // End the held reply with final text. If steers wait, fx goes on with
-        // them in a new request of the same turn, which this step ends too.
         for (let round = 1; ; round += 1) {
           if (round > 5) throw new Error("the turn kept going after 5 final replies");
           const requests = fixture.holds.length;
@@ -209,13 +175,9 @@ function boundsOf(plan: Plan, rules: boolean): Bounds {
   };
 }
 
-// ---------------------------------------------------------------- controls --
-
 const ok = (stop: string, delivery: string): Answer => ({ kind: "ok", stop, delivery, code: 0 });
 const err = (code: number): Answer => ({ kind: "err", stop: "", delivery: "", code });
 
-/// t2 as fx's ACP path runs it today: the steer waiting at the reply's end joins
-/// the turn's next request.
 function syntheticTrace(): Observation[] {
   const step = (act: string, msg: string, answers: Record<string, Answer> | null, ctx: string[] | null): Observation => ({
     act, msg, checkAnswers: answers !== null, answers: answers ?? {}, checkCtx: ctx !== null, ctx: ctx ?? [],
@@ -232,7 +194,6 @@ function syntheticTrace(): Observation[] {
   ];
 }
 
-/// Changes the latest checked answer, so the run stops matching the model.
 function tamper(observations: Observation[]): Observation[] | null {
   const copy: Observation[] = structuredClone(observations);
   for (let index = copy.length - 1; index >= 0; index -= 1) {
@@ -246,8 +207,6 @@ function tamper(observations: Observation[]): Observation[] | null {
   }
   return null;
 }
-
-// -------------------------------------------------------------------- main --
 
 function argValue(name: string): string | undefined {
   const index = process.argv.indexOf(name);
@@ -290,7 +249,6 @@ async function main() {
     console.log(`${plan.name}: ${verdict} (${run.observations.length} steps)${run.error ? ` ${run.error}` : where}`);
   }
 
-  // Controls show the checker separates runs the model allows from runs it doesn't.
   const controls = [];
   if (!rules) {
     const synthetic = syntheticTrace();

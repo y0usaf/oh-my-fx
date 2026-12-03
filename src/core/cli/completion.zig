@@ -1,14 +1,3 @@
-//! `fx completion bash|zsh|fish`: prints a completion script built from the
-//! same command specs help and parsing read, and from the settings list.
-//!
-//! Every script walks the command line the same way. Words that name a
-//! subcommand move down the command tree, flags are skipped along with the
-//! value a flag takes, and any other word is an argument. At the cursor it
-//! offers, in order: a flag's fixed values, the flags of the current command
-//! when the word starts with `-`, setting keys after `fx config get|set|unset`,
-//! and otherwise the command's subcommands. It never runs fx, so Tab works
-//! offline and without touching the session store.
-
 const std = @import("std");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const cli_config = @import("cli_config.zig");
@@ -31,7 +20,6 @@ const Entry = struct {
     description: []const u8,
 };
 
-/// One place in the command tree: `config set` has `path` "config set".
 const Node = struct {
     path: []const u8,
     words: std.ArrayList(Entry) = .empty,
@@ -39,8 +27,6 @@ const Node = struct {
     keys: KeyList = .none,
 };
 
-/// Which setting keys a word's `<key>` takes: every key for `config get`,
-/// only the ones `fx config set` changes for `set` and `unset`.
 const KeyList = enum { none, all, settable };
 
 const ValueList = struct {
@@ -48,12 +34,9 @@ const ValueList = struct {
     values: []const []const u8,
 };
 
-/// What every script needs, read once from the registries.
 const Model = struct {
     nodes: std.ArrayList(Node) = .empty,
-    /// Flags that take a value, so the walk skips the word after them.
     value_flags: std.ArrayList([]const u8) = .empty,
-    /// Fixed values by flag. The first list seen for a flag wins.
     values: std.ArrayList(ValueList) = .empty,
     setting_keys: std.ArrayList([]const u8) = .empty,
     settable_keys: std.ArrayList([]const u8) = .empty,
@@ -95,9 +78,6 @@ fn addEntry(arena: Allocator, list: *std.ArrayList(Entry), entry: Entry) !void {
     try list.append(arena, entry);
 }
 
-/// A flag's fixed values: its `values` list, or the alternatives written in
-/// its placeholder, such as `today`, `7d`, and `month` in `--period <today|7d|month>`.
-/// The caller owns the result when it isn't `doc.values`.
 pub fn fixedValues(arena: Allocator, doc: OptionDoc) ![]const []const u8 {
     if (doc.values.len > 0) return doc.values;
     return placeholderValues(arena, doc.flag);
@@ -133,8 +113,6 @@ fn addOptions(model: *Model, arena: Allocator, target: *Node, options: []const O
 
 const help_flag: Entry = .{ .name = "--help", .description = "Show help for this command" };
 
-/// A word offers only the flags it declares, plus `--help`: a parent's flags
-/// may not apply, as `--api-key` doesn't after `fx login codex`.
 fn addSubcommands(model: *Model, arena: Allocator, parent_path: []const u8, subcommands: []const SubcommandDoc) !void {
     for (subcommands) |sub| {
         const name = sub.name();
@@ -151,11 +129,6 @@ fn addSubcommands(model: *Model, arena: Allocator, parent_path: []const u8, subc
     }
 }
 
-/// The spellings in a top-level flag's usage: `--fast` and `--no-fast` in
-/// `--fast, --no-fast`, and `--resume` in `-r, --resume [last|<id>]`.
-/// The placeholder after the last spelling belongs to every spelling, so `-r`
-/// takes a value too. Only long spellings are offered; a short one is still
-/// read, so the value after it is skipped and completed.
 fn addTopLevelFlag(model: *Model, arena: Allocator, root: *Node, flag: command_specs.TopLevelFlag, values_by_flag: []const ValueList) !void {
     const takes_value = std.mem.findScalarLast(u8, flag.usage, ' ') != null and
         std.mem.findAny(u8, flag.usage, "<[") != null;
@@ -191,8 +164,6 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
         try addSubcommands(&model, arena, spec.token, spec.subcommands);
     }
 
-    // The launch flags' values, such as `--permission-mode`'s, also complete
-    // the same flags written before the command.
     var launch_model: Model = .{};
     var scratch: Node = .{ .path = "" };
     try addOptions(&launch_model, arena, &scratch, launch_options);
@@ -200,8 +171,6 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
     for (registry.flags) |flag| try addTopLevelFlag(&model, arena, root, flag, launch_model.values.items);
 
     for (settings_keys.keys) |key| {
-        // Old names, maps, a key fx refuses, and `$schema`, which is for
-        // editors, are not settings to offer.
         if (key.deprecated() or key.map or key.kind == .refused or key.where == .editor) continue;
         if (key.children().len == 0) {
             try model.addSettingKey(arena, key.name);
@@ -214,7 +183,6 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
     return model;
 }
 
-/// Writes the completion script for `shell`.
 pub fn writeScript(
     alloc: Allocator,
     writer: *Writer,
@@ -231,8 +199,6 @@ pub fn writeScript(
         .fish => try writeFish(writer, &model),
     }
 }
-
-// -- bash ---------------------------------------------------------------------
 
 fn writeBash(w: *Writer, model: *const Model) !void {
     try w.writeAll(
@@ -383,7 +349,6 @@ fn writeWords(w: *Writer, words: []const []const u8) !void {
     }
 }
 
-/// `a|b|c` for a shell `case` pattern, each quoted when `quote` is set.
 fn writeAlternatives(w: *Writer, words: []const []const u8, quote: bool) !void {
     if (words.len == 0) return w.writeAll("''");
     for (words, 0..) |word, i| {
@@ -412,8 +377,6 @@ fn writeKeyPaths(w: *Writer, model: *const Model, quote: bool, list: KeyList) !v
     }
     if (first) try w.writeAll("''");
 }
-
-// -- zsh ----------------------------------------------------------------------
 
 fn writeZsh(w: *Writer, model: *const Model) !void {
     try w.writeAll(
@@ -553,7 +516,6 @@ fn writeZsh(w: *Writer, model: *const Model) !void {
     );
 }
 
-/// `'name:description'` items for `_describe`, quoted for zsh.
 fn writeZshEntries(w: *Writer, entries: []const Entry) !void {
     for (entries, 0..) |entry, i| {
         if (i > 0) try w.writeByte(' ');
@@ -566,8 +528,6 @@ fn writeZshEntries(w: *Writer, entries: []const Entry) !void {
         try w.writeByte('\'');
     }
 }
-
-// -- fish ---------------------------------------------------------------------
 
 fn writeFish(w: *Writer, model: *const Model) !void {
     try w.writeAll(
@@ -721,7 +681,6 @@ fn writeFish(w: *Writer, model: *const Model) !void {
     );
 }
 
-/// ` name 'description'` pairs for `printf '%s\t%s\n'`, quoted for fish.
 fn writeFishEntries(w: *Writer, entries: []const Entry) !void {
     for (entries) |entry| {
         try w.writeAll(" '");
@@ -734,7 +693,6 @@ fn writeFishEntries(w: *Writer, entries: []const Entry) !void {
 
 const Quoting = enum { zsh, zsh_name, fish };
 
-/// Writes `text` for the inside of a single-quoted string.
 fn writeEscaped(w: *Writer, text: []const u8, quoting: Quoting) !void {
     for (text) |byte| switch (quoting) {
         .zsh, .zsh_name => switch (byte) {
@@ -797,7 +755,6 @@ test "the model follows subcommands, keeps parent flags, and marks setting-key p
         if (std.mem.eql(u8, n.path, "config trust reset")) reset = n;
     }
     try std.testing.expectEqual(KeyList.all, get.?.keys);
-    // A word offers its own flags and --help, not its parent's.
     try std.testing.expectEqual(@as(usize, 1), get.?.flags.items.len);
     try std.testing.expectEqualStrings("--help", reset.?.flags.items[0].name);
     try std.testing.expect(contains(model.value_flags.items, "--permission-mode"));

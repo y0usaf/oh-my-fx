@@ -1,43 +1,3 @@
-// Runs real libfx along tests/tla/durable/Resumption.tla and has TLC check
-// every scenario it observes (ResumptionTrace.tla).
-//
-// A scenario is a session of one or more turns. Each turn asks the model for a
-// number of lookups, one tool call per response, then an answer. Each life of
-// a turn is one libfx process (resume_notice_run.mjs, on the built native
-// addon or fx-core.wasm) on a journal kept in a file: the first life starts
-// the turn, and every later one resumes it. A life ends in one of these:
-//
-//   kill@j   SIGKILL while its request j is in flight, once the store is quiet
-//   fence@j  the store refuses every append after request j, as when another
-//            worker took the session over
-//   hang     its first append never lands, then SIGKILL
-//   yield    a deadline long past, so the turn stops at its first chance
-//   tail     the turn ends, and the store loses its end record
-//   drop@j   (with any of the above) request j's connection drops, and the
-//            core asks again
-//
-// or the turn ends. For each request the local fake gateway records what it
-// carried of the open turn, in order: each tool step, and each "Resuming from
-// unexpected session interruption." notice. From what the process did, the
-// driver writes the scenario as Resumption.tla actions, and TLC replays every
-// scenario through the model's own actions. --self-check also replays them
-// through the notice rule fx had before (#1584, Rule = "each") and the one
-// #1615 proposed (Rule = "moved"), which must each reject them. --direct
-// checks the same rules on the requests themselves instead of with TLC, for
-// long fuzz and stress runs.
-//
-// Usage (from the repository root, after zig build libfx-napi -Dnapi-surface=core
-// and, for --backend wasm, zig build fx-core-wasm -Dwasm-surface=core):
-//   bun tests/tla/drivers/durable/resume_notice.ts [--backend native|wasm] [--self-check] [--only <pattern>]
-//   bun tests/tla/drivers/durable/resume_notice.ts --fuzz 60 --seed 7 [--direct]
-//   bun tests/tla/drivers/durable/resume_notice.ts --no-named --stress 100 [--direct]
-//   bun tests/tla/drivers/durable/resume_notice.ts --replay <out>/rejected.json
-//
-// Every process it starts gets a clean environment (FX_SOUND=0,
-// FX_DISABLE_KEYCHAIN=1, a temporary HOME and FX_HOME, a fake key) and reaches
-// only the fake gateway. Exit codes: 0 every scenario accepted (and the
-// self-check rejected), 1 a scenario the model cannot produce, 2 a toolchain,
-// build, or harness failure.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { targetHelpers, testEnvironment } from "../lib/context";
@@ -96,8 +56,6 @@ const hang: Life = { interrupt: { kind: "hang" } };
 const tail: Life = { interrupt: { kind: "tail" } };
 const ends: Life = {};
 
-// The edge cases, by name. Three crashes of one turn end at the guard with
-// `crash_loop`, rerunning nothing and sending no model request.
 const named: Scenario[] = [
   { name: "resumed twice", turns: [{ steps: 0, lives: [kill(1), kill(1), ends] }] },
   { name: "resumed three times with a step between (hits guard)", turns: [{ steps: 2, lives: [kill(1), kill(2), kill(2), ends] }] },
@@ -112,7 +70,6 @@ const named: Scenario[] = [
   { name: "a dropped request asked again, then a crash", turns: [{ steps: 1, lives: [kill(1), { drop: 1, interrupt: { kind: "kill", at: 3 } }, ends] }] },
 ];
 
-// mulberry32: a small seeded generator, so a failing scenario replays.
 function generator(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -152,7 +109,6 @@ function fuzzed(total: number, seed: number): Scenario[] {
   return scenarios;
 }
 
-// One turn resumed `n` times, one more tool step each time.
 function stressed(n: number): Scenario {
   return { name: `stress: ${n} resumes`, turns: [{ steps: n, lives: [...Array.from({ length: n }, () => kill(2)), ends] }] };
 }
@@ -162,7 +118,6 @@ const textOf = (message: any): string => typeof message.content === "string"
   : (message.content ?? []).filter((part: any) => part.type === "text").map((part: any) => part.text).join("");
 const turnStart = (prompt: any[]) => prompt.findLastIndex((m) => m.role === "user" && TURN.test(textOf(m)));
 
-// What a request carried of its open turn, in order.
 function turnContent(prompt: any[]): string[] {
   const out: string[] = [];
   for (const message of prompt.slice(turnStart(prompt) + 1)) {
@@ -172,7 +127,6 @@ function turnContent(prompt: any[]): string[] {
   return out;
 }
 
-// The fake model: a lookup until the turn has the steps it asks for, then an answer.
 function reply(prompt: any[]): { kind: "call" | "answer"; frames: unknown[] } {
   const [, turn, wanted] = TURN.exec(textOf(prompt[turnStart(prompt)]))!;
   const done = prompt.slice(turnStart(prompt) + 1).filter((m) => m.role === "tool").length;
@@ -199,8 +153,6 @@ const storeEvents = (path: string): any[] => (existsSync(path)
   ? readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
   : []);
 
-// Waits until nothing has reached the store for a while: the process is held
-// on its request, so everything it wrote before that request has landed.
 async function quiet(path: string, ms = 200) {
   const started = Date.now();
   let last = storeSize(path);
@@ -274,7 +226,6 @@ async function runScenario(helpers: any, scenario: Scenario, scratch: string): P
     if (state.plan.drop === j) {
       request.response = "dropped";
       state.lastKind = "dropped";
-      // The stream ends before the model's first event.
       return new Response(": dropped by the driver\n\n", { headers: { "content-type": "text/event-stream" } });
     }
     const { kind, frames } = reply(prompt);
@@ -306,7 +257,6 @@ async function runScenario(helpers: any, scenario: Scenario, scratch: string): P
     first = false;
     if (prompt !== null) act("StartTurn");
     const state: LifeState = { plan, requests: [], lastKind: null, child: null, killed: false, killedAt: null, fencedAt: null, storedAtFence: 0 };
-    // A fence stops the worker it was raised against, not the next one.
     rmSync(fencePath, { force: true });
     life = state;
     const child = Bun.spawn([
@@ -330,7 +280,6 @@ async function runScenario(helpers: any, scenario: Scenario, scratch: string): P
           let message: any = null;
           try { message = JSON.parse(line); } catch { continue; }
           if (message.hanging) {
-            // Its first append never lands; the barrier holds the turn there.
             await Bun.sleep(100);
             await stopChild(state);
           }
@@ -386,7 +335,6 @@ async function runScenario(helpers: any, scenario: Scenario, scratch: string): P
     if (done.stop !== "end_turn") throw new HarnessError(`a life ended ${JSON.stringify(done)}: ${(await stderr).slice(-300)}`);
     if (state.requests.length > 0) act("FinishReply");
     if (plan.interrupt?.kind === "tail") {
-      // The process died after the reply was saved, before the turn's end.
       const events = storeEvents(store);
       if (events.at(-1)?.type !== "turn_committed" || events.at(-2)?.type !== "turn_progress") {
         throw new HarnessError(`the turn did not end with its reply's progress and its end: ${events.slice(-2).map((e) => e.type)}`);
@@ -408,7 +356,6 @@ async function runScenario(helpers: any, scenario: Scenario, scratch: string): P
         await runLife(plan, l === 0 ? `turn ${t + 1} needs ${turn.steps} lookups` : null);
         if (ended === "clean" || ended === "crash_loop") break;
       }
-      // A turn whose planned lives all stopped it is ended before the next starts.
       for (let attempt = 0; ended !== "clean" && ended !== "crash_loop"; attempt++) {
         if (attempt === 3) throw new HarnessError(`turn ${t + 1} of "${scenario.name}" did not end after three more resumes`);
         await runLife(ends, null);
@@ -460,11 +407,6 @@ async function check(observations: Observation[], rule: string, parent: string):
   return { verdict: "TOOL_ERROR", dir, states: run.distinctStates };
 }
 
-// --direct checks the rules on the requests themselves, without TLC: within a
-// turn each request extends the one before it, carries one notice at most,
-// and carries one exactly when a resume after an interruption came before it.
-// A resume after a yield, or after a crash that came before anything landed
-// after the yield, is not one. Returns what broke, or null.
 function directCheck(o: Observation): string | null {
   let last: string[] = [];
   let interrupted = false;

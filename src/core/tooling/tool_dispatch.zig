@@ -43,11 +43,6 @@ const result_commit = @import("result_commit.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Backs the scratch of a helper that has no `DispatchContext.scratch_allocator`,
-/// such as a presentation helper's argument parse or the startup-file check
-/// of a finished call. Its callers often hold only the turn's arena, which
-/// frees nothing until the turn ends; this one frees when the helper returns,
-/// and is thread-safe. Tests use the leak-checking allocator.
 pub const presentation_scratch_allocator: Allocator = if (@import("builtin").is_test)
     std.testing.allocator
 else
@@ -132,29 +127,24 @@ pub const VisionProvider = struct {
 
 pub const ContextNoticeSinkFn = *const fn (?*anyopaque, []const u8) error{OutOfMemory}!void;
 
-/// Erased, owned typed input decoded by a concrete tool.
 pub const ToolInput = struct {
     ptr: *anyopaque,
     deinit_fn: *const fn (ptr: *anyopaque, alloc: Allocator) void,
 
-    /// Casts the erased input back to the tool's concrete input type.
     pub fn as(self: ToolInput, comptime T: type) *T {
         return @ptrCast(@alignCast(self.ptr));
     }
 
-    /// Frees the concrete input through the tool-provided destructor.
     pub fn deinit(self: ToolInput, alloc: Allocator) void {
         self.deinit_fn(self.ptr, alloc);
     }
 };
 
-/// Owned success or failure text returned by a tool call.
 pub const ToolResult = union(enum) {
     success: []u8,
     failure: []u8,
     rich: struct { text: []u8, images: []core_types.ToolImage, is_error: bool = false },
 
-    /// Frees the owned result text and media.
     pub fn deinit(self: ToolResult, alloc: Allocator) void {
         switch (self) {
             .success => |body| alloc.free(body),
@@ -177,8 +167,6 @@ pub const ToolResult = union(enum) {
 
 pub const ModelContentKind = enum { ordinary, complete_skill };
 
-/// Arguments: context, allocator, tool name, the model's call id, arguments
-/// JSON, result limit, and cancel flag.
 pub const HostToolProviderFn = *const fn (
     *anyopaque,
     Allocator,
@@ -214,13 +202,11 @@ pub const HostToolProvider = struct {
     }
 };
 
-/// Result of decoding a raw JSON argument buffer into a typed input.
 pub const DecodeResult = union(enum) {
     input: ToolInput,
     failure: []u8,
 };
 
-/// Errors that stop local dispatch before a model-recoverable result is built.
 pub const DispatchError = std.json.ParseError(std.json.Scanner) || error{
     OutOfMemory,
     InvalidToolArguments,
@@ -230,11 +216,9 @@ pub const DispatchError = std.json.ParseError(std.json.Scanner) || error{
     PathOutsideWorkspace,
     WorkspaceUnavailable,
     Cancelled,
-    /// The terminal hung up at an MCP question the call asked (R2.5). The turn ends.
     TerminalHungUp,
 };
 
-/// Core-owned execution backend used by the registered run_command callback.
 pub const RunCommandRequest = struct {
     command: []const u8,
     resolved_cwd: []const u8,
@@ -261,23 +245,18 @@ pub const RunCommandBackend = struct {
     }
 };
 
-/// The tool context's values that remote setup reads for a shell run. The
-/// session key is null unless setup is allowed, and the turn id scopes a decline mark.
 pub const RemoteSetupContext = struct {
     allowed: bool = false,
     session_key: ?[]const u8 = null,
     turn_id: u64 = 0,
 };
 
-/// Context shared by core tool dispatch, validation, and execution.
 pub const DispatchContext = struct {
     allocator: Allocator,
     permission_mode: permission_gate.PermissionMode = .ask,
     permission_decider: ?PermissionDecider = null,
     execution_authority: ?command_admission.ToolExecutionAuthority = null,
-    /// The sandbox policy a shell run is placed with. Null runs every command here.
     sandbox_policy: ?*const sandbox_policy.Policy = null,
-    /// What a remote run needs to set up remote. The default fails closed: no setup, so a run that needs it is refused (E10).
     remote_setup: RemoteSetupContext = .{},
     workspace_root: []const u8 = "",
     access_scope: ?workspace_access.AccessScope = null,
@@ -294,17 +273,12 @@ pub const DispatchContext = struct {
     read_tracker: ?*read_tracker_mod.ReadTracker = null,
     change_tracker: ?*change_tracker.ChangeTracker = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
-    /// Set when steering waits for this turn behind a running tool
-    /// (`WorkerRuntime.tool_yield_requested`). The shell tool then stops
-    /// waiting and returns its command running; it never stops the command.
     tool_yield_flag: ?*const std.atomic.Value(bool) = null,
     output_chunk_lifecycle_id: ?core_types.ToolLifecycleId = null,
     output_chunk_ctx: ?*anyopaque = null,
     on_output_chunk: ?command_runner.CommandOutputCallback = null,
     command_artifact_dir: ?[]const u8 = null,
     managed_executions: ?*managed_execution.Runtime = null,
-    /// The agent's monitors. Set only where monitors run, the terminal UI's
-    /// main agent; a `monitor` call without it says so.
     monitors: ?*monitor.Registry = null,
     tool_result_dir: ?[]const u8 = null,
     session_child_capability: ?*session_child_store.SessionChildCapability = null,
@@ -313,9 +287,6 @@ pub const DispatchContext = struct {
     terminal_owner_session_id: ?[]const u8 = null,
     terminal_transport_role: terminal_contracts.TransportRole = .interactive,
     lifecycle_allocator: Allocator = std.heap.c_allocator,
-    /// Thread-safe allocator whose frees return memory, for work that must not
-    /// outlive one call, such as a workspace scan. `allocator` is often the
-    /// turn's arena, which keeps everything until the turn ends.
     scratch_allocator: Allocator = std.heap.c_allocator,
     command_timeout_ms: ?usize = null,
     captured_command_host: command_environment.Host = .native,
@@ -324,8 +295,6 @@ pub const DispatchContext = struct {
     vision_provider: ?VisionProvider = null,
     host_tool_provider: ?HostToolProvider = null,
     ask_question_ctx: ?*anyopaque = null,
-    /// A subagent's context: `ask_user_question` sends its questions to its
-    /// parent through `subagent_provider`, never to the user.
     questions_go_to_parent: bool = false,
     observer: ?*observation.Observer = null,
     ask_question_batch: ?AskQuestionBatchFn = null,
@@ -336,8 +305,6 @@ pub const DispatchContext = struct {
     web_search_backend: ?WebSearchBackend = null,
     tool_call_id: []const u8 = "",
     tool_call_name: []const u8 = "",
-    /// `ToolCall.carried_by`: the tool the model called when this is the call
-    /// a `toolbox {run}` carries. Null for a direct call.
     tool_call_carried_by: ?[]const u8 = null,
     web_search_progress_ctx: ?*anyopaque = null,
     on_web_search_progress: ?WebSearchProgressFn = null,
@@ -348,20 +315,13 @@ pub const DispatchContext = struct {
     mcp_search_tools: ?tool_mcp_runtime.SearchToolsFn = null,
     mcp_tool_schema: ?tool_mcp_runtime.ToolSchemaFn = null,
     mcp_access: tool_mcp_runtime.Access = .unrestricted,
-    /// Set for a subagent's work: whether `mcp_access` is a view from before the servers changed.
     mcp_access_changed: ?tool_mcp_runtime.AccessChangedFn = null,
     mcp_input_responder: ?tool_mcp_runtime.InputResponder = null,
     mcp_call_options: tool_mcp_runtime.CallOptions = .{},
     mcp_execution_error_sink: ?*?anyerror = null,
-    /// Lent to `fx mcp call` while this tool call runs; see
-    /// `mcp_call_capability.zig`. Only the shell tool uses it.
     mcp_call_capability: ?mcp_call_capability.Capability = null,
-    /// What `toolbox {run}` runs through: the permission check and execution
-    /// a direct call of the named tool gets. Valid while this call runs.
     toolbox_run: ?ToolboxRun = null,
-    /// The MCP servers the toolbox menu lists, by name.
     toolbox_mcp_servers: []const []const u8 = &.{},
-    /// The built-in tools the toolbox menu lists, by name.
     toolbox_behind: []const []const u8 = &.{},
     mcp_permission_rules: core_types.PermissionRuleSet = .{},
     context_notice_ctx: ?*anyopaque = null,
@@ -376,43 +336,32 @@ pub const DispatchContext = struct {
     display_output_sink: ?*?[]u8 = null,
 };
 
-/// Function pointer used by ask_user_question to request live user answers.
 pub const AskQuestionBatchFn = *const fn (
     ?*anyopaque,
     Allocator,
     []const core_types.QuestionBatchEntry,
 ) anyerror!?[][]u8;
 
-/// Function pointer used to override permission decisions in tests and callers.
 pub const PermissionDecider = *const fn (*const Tool, ToolInput, DispatchContext) permission_gate.Decision;
 
-/// Function pointer that decodes JSON arguments into a concrete input.
 pub const DecodeFn = *const fn (DispatchContext, []const u8) DispatchError!DecodeResult;
 
-/// Optional pure validation step run before the permission gate.
 pub const ValidateFn = *const fn (DispatchContext, ToolInput) DispatchError!?[]u8;
 
-/// Function pointer that executes a validated and allowed tool input.
 pub const CallFn = *const fn (DispatchContext, ToolInput) DispatchError!ToolResult;
 
 pub const RunCommandCompatibility = struct {
     matches: *const fn ([]const u8) bool,
-    /// Returns success or failure text owned by `ctx.allocator`.
     execute: *const fn (DispatchContext, []const u8) DispatchError!ToolResult,
 };
 
-/// Consumes a decoded tool input and transfers its owned fields into Core's
-/// canonical file-mutation contract. The caller owns the returned input and
-/// must not deinitialize the consumed ToolInput.
 pub const TakeFileMutationInputFn = *const fn (
     ToolInput,
     Allocator,
 ) file_mutation_contract.FileMutationInput;
 
-/// Function pointer classifying whether an input is read-only.
 pub const ReadsOnlyFn = *const fn (ToolInput) bool;
 
-/// Function pointer classifying whether an input is irreversible.
 pub const IrreversibleFn = *const fn (ToolInput) bool;
 
 pub const ProviderAdvertisementError = std.mem.Allocator.Error || std.Io.Writer.Error || error{
@@ -465,7 +414,6 @@ pub const ExecutorKind = enum {
     vision,
     host,
     toolbox,
-    /// An MCP tool from a server, registered while it is sent or run.
     mcp_tool,
 };
 
@@ -483,54 +431,34 @@ pub const RuntimeProviderKind = enum {
 };
 
 pub const CapturedCommandFn = *const fn (ToolInput) bool;
-/// Names the action a model call without one means, or null when it is not
-/// exactly one. See `Tool.infer_action_fn`.
 pub const InferActionFn = *const fn (std.json.ObjectMap) ?[]const u8;
 pub const ProcessLocalFn = *const fn (ToolInput) bool;
 
 pub const ToolboxDescription = union(enum) {
     definition: Definition,
-    /// Why the tool can't be used now, such as its server being unavailable.
     unavailable: Unavailable,
 
     pub const Unavailable = struct {
-        /// The model's text, with names scalar-encoded.
         model: []const u8,
-        /// The plain text people see, when it differs from `model`.
         display: ?[]const u8 = null,
     };
 
     pub const Definition = struct {
-        /// The tool's name, description, and arguments as JSON.
         json: []const u8,
-        /// What a context limit cut from it, for the user, as selecting the
-        /// tool reported.
         notice: ?[]const u8 = null,
     };
 };
 
-/// Whether this call's MCP view is a subagent's from before the session's
-/// servers changed, so it finds none of them.
 pub fn mcpViewChanged(ctx: DispatchContext) bool {
     const changed = ctx.mcp_access_changed orelse return false;
     const runtime_context = ctx.mcp_ctx orelse return false;
     return changed(runtime_context, ctx.mcp_access);
 }
 
-/// Lent by the tool runtime to each call it dispatches, for `toolbox`. The
-/// agent loop runs what a `toolbox {run}` carries as its own direct call of
-/// it, so a run that reaches the toolbox tool is one that can't run.
 pub const ToolboxRun = struct {
     context: *anyopaque,
-    /// Why `tool` can't run through toolbox: toolbox itself, a host's own
-    /// tool, or nothing toolbox can find, and for an MCP tool its server's
-    /// state. The model text and display text are allocated in `arena`.
     explain_texts_fn: *const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay,
-    /// What `toolbox {open}` gives a tool `run` can run. Null when there is
-    /// no such built-in or MCP tool.
     describe_fn: *const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror!?ToolboxDescription,
-    /// The built-in tools behind toolbox that match `query`, best first, for
-    /// `toolbox {search}`. Allocated in `arena`.
     search_fn: *const fn (context: *anyopaque, arena: Allocator, query: *const lexical_relevance.PreparedQuery) anyerror![]const ToolboxMatch,
 
     pub fn describe(self: ToolboxRun, arena: Allocator, tool: []const u8) anyerror!?ToolboxDescription {
@@ -546,10 +474,8 @@ pub const ToolboxRun = struct {
     }
 };
 
-/// A built-in tool behind toolbox that a search found.
 pub const ToolboxMatch = struct {
     name: []const u8,
-    /// Its short line, as the menu lists it.
     description: []const u8,
 };
 
@@ -561,33 +487,17 @@ pub const CallPresentation = struct {
     label_arg_default: []const u8,
 };
 
-/// Optional call-aware presentation override. Returned strings must outlive the
-/// parsed arguments supplied to the callback.
 pub const PresentationFn = *const fn (std.json.ObjectMap) ?CallPresentation;
 
-/// Descriptor for a core tool's model-facing metadata and runtime callbacks.
 pub const Tool = struct {
     name: []const u8,
     description: []const u8,
     model_schema: model_tool_schema.FunctionSchema,
     model_visible: bool = true,
-    /// fx's own discovery or bookkeeping step rather than work the user asked
-    /// for. Hosts may hide these calls.
     internal: bool = false,
     write_provider_advertisement_fn: ?WriteProviderAdvertisementFn = null,
-    /// Set when the provider runs the tool instead of fx dispatch. Such a tool
-    /// never reaches a call-time permission check, so advertisement is its only
-    /// enforcement point and requires an already-settled allow.
     provider_executed: bool = false,
-    /// A host tool whose calls may run beside neighboring calls of other such
-    /// tools. A host tool that declares `writes`, or that is not idempotent
-    /// and does not declare `writes: false`, leaves it unset and runs alone.
-    /// Concurrency never changes a call's permission review.
     host_concurrent: bool = false,
-    /// A host tool the host declares idempotent: running a call again has
-    /// the effect of running it once. A journaled session starts a call of
-    /// such a tool that is also concurrent without waiting for its intent to
-    /// be stored.
     host_idempotent: bool = false,
     executor_kind: ExecutorKind = .read_file,
     activity_kind: core_types.ToolActivityKind = .read,
@@ -606,9 +516,6 @@ pub const Tool = struct {
     captured_command_host: command_environment.Host = .native,
     captured_command_action: ?[]const u8 = null,
     captured_command_fn: ?CapturedCommandFn = null,
-    /// The orchestrator adds the inferred action to a model call that leaves
-    /// it out before the call is stored or admitted, so admission and decode
-    /// read the same arguments.
     infer_action_fn: ?InferActionFn = null,
     process_local_fn: ?ProcessLocalFn = null,
     cancel_if_requested_after_call: bool = false,
@@ -620,7 +527,6 @@ pub const Tool = struct {
 
 pub const Registry = mod_registry.ToolRegistry(Tool);
 
-/// Returns the registered name of the visible shell tool, if one is present.
 fn registeredShellToolName(registry: Registry) ?[]const u8 {
     for (registry.tools) |tool| {
         if (!tool.model_visible) continue;
@@ -651,9 +557,6 @@ pub fn failureWithScalar(
     return .{ .failure = pair.model };
 }
 
-/// Formats the model-facing and plain display text for an unsupported tool
-/// call. Only a call to `bash` when no `bash` tool is registered and a visible
-/// shell tool exists adds a hint naming that shell tool.
 pub fn unsupportedToolOutputTexts(
     alloc: Allocator,
     registry: Registry,
@@ -683,7 +586,6 @@ pub const ProgressLabelKind = enum {
     completed,
 };
 
-/// Classifies rendered tool progress through the registered presentation labels.
 pub fn classifyProgressLabel(registry: Registry, text: []const u8) ProgressLabelKind {
     for (registry.tools) |tool| {
         if (startsWithProgressLabel(text, tool.action_label)) return .started;
@@ -740,17 +642,11 @@ pub fn toolActivityKind(registry: Registry, tool_name: []const u8) core_types.To
     return if (registry.lookup(tool_name)) |tool| tool.activity_kind else unregisteredActivityKind(tool_name);
 }
 
-/// Whether a cancel that lands while the call runs makes it a cancelled
-/// command, which drops its result. A command fx runs itself is one. A host
-/// tool reads as a command but runs in the client, which can answer as the user
-/// cancels, and that finished answer is kept like an MCP call's.
 pub fn cancelMakesCommandCancelled(registry: Registry, tool_name: []const u8) bool {
     const tool = registry.lookup(tool_name) orelse return unregisteredActivityKind(tool_name) == .command;
     return tool.activity_kind == .command and tool.executor_kind != .host;
 }
 
-/// A name the registry does not hold is an MCP server's tool when it has the
-/// `mcp_` prefix every MCP tool name gets, and is otherwise treated as a command.
 fn unregisteredActivityKind(tool_name: []const u8) core_types.ToolActivityKind {
     return if (core_types.isMcpToolName(tool_name)) .mcp else .command;
 }
@@ -786,9 +682,6 @@ pub fn toolCallPresentation(
     return presentationForArgs(tool.*, args);
 }
 
-/// What a call does, live and when a saved session replays it. A provider
-/// runs its own web search, such as `exa_search`, which fx does not hold,
-/// and the search only reads.
 pub fn toolActivityKindForCall(
     registry: Registry,
     call: core_types.ToolCall,
@@ -828,9 +721,6 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
     };
 }
 
-/// What a `toolbox {open}` row names: the skill's name when the model opened
-/// a skill by its folder, its SKILL.md, or a `skill:` location, as the skill
-/// tool's rows did, and the value itself otherwise.
 fn openLabel(value: []const u8) []const u8 {
     const is_location = std.mem.startsWith(u8, value, "skill:");
     if (!is_location and !std.Io.Dir.path.isAbsolute(value)) return value;
@@ -854,7 +744,6 @@ test "an open row names the skill, not the path it was opened by" {
     for (cases) |case| try std.testing.expectEqualStrings(case.label, openLabel(case.value));
 }
 
-/// Side-effect-free admission result for a registered tool call.
 pub const ValidationResult = union(enum) {
     not_registered,
     valid,
@@ -870,7 +759,6 @@ const ValidatedToolCall = union(enum) {
     },
 };
 
-/// Decodes and validates registered input without resolving permission or executing the tool.
 pub fn validateRegisteredToolCall(ctx: DispatchContext, registry: Registry, call: message.ToolCall) DispatchError!ValidationResult {
     const validated = try decodeAndValidateRegisteredToolCall(ctx, registry, call);
     return switch (validated) {
@@ -909,7 +797,6 @@ fn decodeAndValidateToolCall(
     };
 }
 
-/// A registered call that passed local availability and permission admission.
 pub const AdmittedToolCall = struct {
     tool: *const Tool,
     input: ToolInput,
@@ -923,14 +810,12 @@ pub const AdmittedToolCall = struct {
     }
 };
 
-/// Result of generic tool lookup, validation, availability, and permission admission.
 pub const AdmissionResult = union(enum) {
     not_registered,
     failure: []u8,
     admitted: AdmittedToolCall,
 };
 
-/// Admits one model-requested registered call without executing it.
 pub fn admitToolCall(ctx: DispatchContext, registry: Registry, call: message.ToolCall) DispatchError!AdmissionResult {
     var call_ctx = ctx;
     const validated = try decodeAndValidateRegisteredToolCall(call_ctx, registry, call);
@@ -1010,7 +895,6 @@ pub fn admitToolCall(ctx: DispatchContext, registry: Registry, call: message.Too
     }
 }
 
-/// Owned tool-result message body produced by dispatch.
 pub const DispatchResult = struct {
     model_content_kind: ModelContentKind = .ordinary,
     status: Status,
@@ -1024,13 +908,11 @@ pub const DispatchResult = struct {
     command_result_json: ?[]const u8 = null,
     display_output: ?[]u8 = null,
 
-    /// Tool-result status used only by tests and diagnostics.
     pub const Status = enum {
         success,
         failure,
     };
 
-    /// Frees the owned tool-result body and optional diagnostic detail.
     pub fn deinit(self: DispatchResult, alloc: Allocator) void {
         alloc.free(self.body);
         core_types.freeToolImages(alloc, self.images);
@@ -1046,9 +928,6 @@ pub const DispatchResult = struct {
     }
 };
 
-/// Owned authorized-dispatch result. Runtime metadata is published through
-/// the caller-provided sinks in `DispatchContext` instead of being copied into
-/// this transport result.
 pub const AuthorizedDispatchResult = struct {
     status: DispatchResult.Status,
     body: []u8,
@@ -1062,7 +941,6 @@ pub const AuthorizedDispatchResult = struct {
     }
 };
 
-/// Runs one model-requested tool call through lookup, validation, gate, and call.
 pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.ToolCall) DispatchError!DispatchResult {
     var captured_usage: ?core_types.ToolUsage = null;
     var captured_web_search_completion: ?core_types.WebSearchCompletion = null;
@@ -1127,7 +1005,6 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
     }
 }
 
-/// Runs one already-authorized registered tool call through lookup, validation, and call.
 pub fn dispatchAuthorizedToolCall(
     ctx: DispatchContext,
     registry: Registry,
@@ -1423,7 +1300,6 @@ test "a saved call to a provider's own web search reads as a read, as it does li
         .{ .name = "exa_search", .kind = .read },
         .{ .name = "perplexity_search", .kind = .read },
         .{ .name = "parallel_search", .kind = .read },
-        // Other names fx does not hold keep their kinds.
         .{ .name = "mcp_github_search_code", .kind = .mcp },
         .{ .name = "retired_tool", .kind = .command },
     };

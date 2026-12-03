@@ -86,7 +86,6 @@ fn hostManagesAuth(app: anytype) bool {
 
 const TeamCatalogValidation = union(enum) {
     rejected,
-    /// fx could not connect to load the team's catalog.
     catalog_unreachable,
     accepted: struct {
         model: ?[]u8 = null,
@@ -170,7 +169,6 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn restoreSessionCredential(app: *App, previous_provider: model_provider.ProviderId) !void {
-            // Hydration can run before App.init returns, so it must not start background tasks.
             const provider = provider_runtime.provider(app);
             const provider_changed = !previous_provider.same_authority(provider);
             if (provider_changed) {
@@ -454,8 +452,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Signs out of Codex locally, then revokes its refresh token at
-        /// OpenAI in the background.
         fn logoutCodex(app: *App, agent: *AppAgent) !void {
             const local = chatgpt_oauth.logoutLocally(std.heap.c_allocator) catch {
                 try writeAuthNotice(app, .{
@@ -485,8 +481,6 @@ pub fn Runtime(comptime App: type) type {
             try startRemoteRevocation(app, &revocation, local.kept);
         }
 
-        /// Signs out of Grok locally, then revokes its refresh token at the
-        /// issuer in the background.
         fn logoutGrok(app: *App, agent: *AppAgent) !void {
             const local = grok_oauth.logoutLocally(std.heap.c_allocator) catch {
                 try writeAuthNotice(app, .{
@@ -516,8 +510,6 @@ pub fn Runtime(comptime App: type) type {
             try startRemoteRevocation(app, &revocation, local.kept);
         }
 
-        /// Signs out of fx login locally, then revokes the session at the
-        /// issuer in the background.
         fn logoutFxLogin(app: *App) !void {
             const local = login_flow.logoutLocally(std.heap.c_allocator) catch |err| switch (err) {
                 error.SessionDeleteFailed => {
@@ -535,11 +527,6 @@ pub fn Runtime(comptime App: type) type {
             try startRemoteRevocation(app, &revocation, local.kept);
         }
 
-        /// The local sign-out is already done. Revoking the session at its
-        /// issuer can take seconds, so it runs off the input loop, and a
-        /// failure is reported when `collectRemoteRevocationFacts` sees it.
-        /// Takes `pending`, leaving null so the caller's release skips it.
-        /// `kept` says whether its tokens are kept to revoke later.
         fn startRemoteRevocation(app: *App, pending: *?auth_runtime.RemoteRevocation, kept: bool) !void {
             var revocation = pending.* orelse return;
             pending.* = null;
@@ -553,16 +540,12 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Frees a revocation that /logout prepared but could not start
-        /// because a later step failed.
         fn releaseRemoteRevocation(revocation: auth_runtime.RemoteRevocation) void {
             debug_trace.logf("auth", "remote revocation dropped reason=logout_error source={t}", .{revocation.source()});
             var owned = revocation;
             owned.deinit();
         }
 
-        /// Reports a remote revocation that finished with a failure, or confirms
-        /// Google Account disconnection.
         pub fn collectRemoteRevocationFacts(app: *App) !void {
             while (app.auth.takeRemoteRevocation()) |outcome| {
                 if (outcome.failed) {
@@ -577,8 +560,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// `retry_kept` says whether the tokens are kept, so fx revokes them
-        /// later (`pending_revocation`).
         fn writeRemoteRevocationWarning(app: *App, source: credentials.Source, retry_kept: bool) !void {
             const grok = "The local Grok session was removed, but remote revocation could not be confirmed.";
             const codex = "The local Codex session was removed, but remote revocation could not be confirmed.";
@@ -662,10 +643,7 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Reports blocked provider interaction without changing the composer.
         pub fn reject_provider_picker_if_busy(app: *App, agent: *AppAgent) !bool {
-            // A request waiting for the sign-in fx opened has nothing in
-            // flight; it reads the new credential when it continues.
             const turn_busy = agent.stream.active and !requestWaitsForSignIn(app, agent);
             if (!auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount())) return false;
             try app.writeDomainNotice(.{
@@ -711,8 +689,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Explains a launch credential that could not be loaded, once the
-        /// launch lookup has settled without an active source.
         pub fn writeStartupCredentialFailure(
             app: *App,
             provider: model_provider.ProviderId,
@@ -740,7 +716,6 @@ pub fn Runtime(comptime App: type) type {
             return app.auth.startupCredentialPending();
         }
 
-        /// Probes the launch source inventory once the first frame is on screen.
         pub fn collectDeferredStartupInventory(app: *App) void {
             if (comptime !@hasDecl(@TypeOf(app.auth), "takeDeferredStartupSourceInventory")) return;
             if (app.shell.render_requests.hasReason(.first_frame)) return;
@@ -751,15 +726,10 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// Settles the launch credential that was resolved after the first
-        /// frame, in the order the blocking launch path settles it before
-        /// its first frame: adoption, status, inventory, onboarding, notice.
         pub fn collectStartupCredentialFacts(app: *App) !void {
             if (comptime !@hasDecl(@TypeOf(app.auth), "takeStartupCredentialLoad")) return;
             var outcome = app.auth.takeStartupCredentialLoad() orelse return;
             defer outcome.deinit();
-            // The blocking path aborts launch on these errors; only allocation
-            // failure can reach here for a Keychain-backed Gateway lookup.
             const resolution = switch (outcome) {
                 .failed => |err| return err,
                 .resolved => |*resolution| resolution,
@@ -791,13 +761,11 @@ pub fn Runtime(comptime App: type) type {
             const provider = if (comptime provider_runtime.supported(App)) provider_runtime.provider(app) else .gateway;
             try writeStartupCredentialFailure(app, provider, resolution.failure);
 
-            // Model cache warmup waited for this credential (see startModelCacheWarmup).
             if (adopted) {
                 applyCredentialChange(app, true);
             } else if (comptime @hasDecl(App, "startModelCacheWarmup")) {
                 app.startModelCacheWarmup();
             }
-            // Before the first frame commits, its own hook starts the prewarm.
             if (adopted and !app.shell.render_requests.hasReason(.first_frame)) {
                 startPromptCredentialPrewarm(app);
             }
@@ -851,11 +819,6 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn applyLogoutResult(app: *App, result: login_flow.LogoutResult) !void {
-            // Logging out is an explicit rejection of that credential, so a
-            // remembered pointer to it would silently reactivate on next login.
-            // A remembered source always wins resolution, so an active fx login
-            // is the only way one can be remembered; clearing otherwise is a
-            // no-op against a store that holds nothing.
             if (app.auth.credentialSource() == .fx_login) forgetCredentialSource(app);
             applyCredentialChange(app, try app.auth.reconcileAfterFxLoginLogout(app.alloc));
             try writeAuthNotice(app, if (result.local_durability_failed)
@@ -944,8 +907,6 @@ pub fn Runtime(comptime App: type) type {
                 } else if (app.auth.signInCodeEntryActive()) {
                     switch (byte) {
                         3, 4 => cancelAndPopPickerStage(app, agent),
-                        // Only Enter (0x0d) submits; Ctrl+J (0x0a) is
-                        // a control byte the entry drops.
                         '\r' => {
                             _ = app.auth.submitSignInCode(app.alloc) catch |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
@@ -1012,10 +973,6 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Whether the sign-in or key picker takes `action` as its key. A
-        /// paste marker is never its key: the paste is captured whole for the
-        /// picker's entry (`pasteCaptureTarget`), so no pasted byte acts as a
-        /// key, and a lone end marker is no key at all.
         pub fn routeAuthPickerEscapeAction(app: *App, action: anytype) bool {
             if (!app.auth.signInEntryActive() and !app.auth.apiKeyEntryActive()) return false;
             return switch (action) {
@@ -1024,8 +981,6 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        /// Opens the code entry of a sign-in that takes a code, so a paste
-        /// that starts now fills it.
         pub fn openCodeEntryForPaste(app: *App) void {
             if (!app.auth.signInEntryActive() or app.auth.signInCodeEntryActive()) return;
             if (app.auth.toggleSignInCodeEntry()) app.shell.render_requests.request(.footer);
@@ -1064,9 +1019,6 @@ pub fn Runtime(comptime App: type) type {
                     cancelPromptRetryAfterAuth(app, agent);
                     debug_trace.logf("auth", "login failed source={t} err={s}", .{ sign_in_source, @errorName(err) });
                     _ = app.auth.popPickerStage(app.alloc);
-                    // A request waits for this sign-in, and its saved login
-                    // may still work: it tries that login once now, and the
-                    // notice says how to try again.
                     if (requestWaitsForSignIn(app, agent)) if (expiredWhileWaitingNotice(sign_in_source, err)) |body| {
                         debug_trace.logf("auth", "sign-in code expired; the waiting request tries its saved login source={t}", .{sign_in_source});
                         try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = body });
@@ -1185,8 +1137,6 @@ pub fn Runtime(comptime App: type) type {
             provider: model_provider.ProviderId,
         ) !void {
             try app.auth.refreshSourceInventory(app.alloc);
-            // Renewing the waiting request's own provider switches nothing,
-            // so the new credential is taken up at once.
             switch (auth_transition.signInCompletion(
                 provider,
                 (comptime provider_runtime.supported(App)) and !renewsWaitingRequest(app, agent, provider),
@@ -1243,11 +1193,7 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Polled from the event loop so a save that blocks on a locked key store
-        /// or a slow gateway never stalls rendering.
         pub fn collectApiKeySaveFacts(app: *App, agent: *AppAgent) !void {
-            // Runs every tick: the key column has to retire whenever its entry
-            // ended, whether it was saved, cancelled, or replaced.
             defer provider_picker_runtime.Runtime(App).closeKeyColumn(app);
             const result = app.auth.takeApiKeySaveResult(app.alloc) orelse return;
             try applyApiKeySaveResult(app, agent, result);
@@ -1269,10 +1215,6 @@ pub fn Runtime(comptime App: type) type {
                         .tone = .neutral,
                         .body = body,
                     }, true);
-                    // Only the inline `/provider vercel api-key` path implies
-                    // "use the gateway now": the user named the provider on the
-                    // way in. The staged hub also reaches this save, and there
-                    // adding a key is not a request to switch.
                     if (comptime provider_runtime.supported(App) and provider_picker_runtime.supported(App)) {
                         if (app.input_runtime.picker.provider_picker_stage == .api_key and
                             provider_runtime.providerOf(app, agent) != .gateway)
@@ -1359,8 +1301,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Clearing the remembered choice must also re-resolve, otherwise the
-        /// session would keep running on a source precedence no longer selects.
         fn applyAutomaticCredential(app: *App, agent: *AppAgent) !void {
             forgetCredentialSource(app);
             app.auth.closePicker(app.alloc);
@@ -1389,9 +1329,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Reports whether the credential actually switched, so callers that
-        /// chain further work (the inline picker's provider switch) can stop
-        /// when it did not. Failure is already explained to the user here.
         pub fn applySourceChoice(app: *App, agent: *AppAgent, source: credentials.Source) !bool {
             if (try rejectPendingPreparation(app)) return false;
             const body = try app.alloc.print(
@@ -1420,12 +1357,7 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// An explicit source choice outlives the session. Failing to persist
-        /// leaves the source active for this run rather than refusing a working
-        /// credential the user already selected.
         fn rememberCredentialSource(app: *App, source: credentials.Source) void {
-            // Subscriptions are selected by model route, not as a global Gateway
-            // credential preference. Their saved sessions coexist independently.
             if (source == .chatgpt_subscription or source == .grok_subscription or source == .google_subscription) return;
             if (comptime @hasDecl(App, "persistCredentialSourcePreference")) {
                 app.persistCredentialSourcePreference(source);
@@ -1737,9 +1669,6 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Refuses an action that takes a sign-in's lock on the input loop,
-        /// such as a logout or a team change, while a refresh nothing waits
-        /// for may hold it (`auth_runtime.Runtime.signInRefreshFinishing`).
         fn rejectFinishingSignInRefresh(app: *App) !bool {
             if (comptime !@hasDecl(@TypeOf(app.auth), "signInRefreshFinishing")) return false;
             if (!app.auth.signInRefreshFinishing()) return false;
@@ -1766,8 +1695,6 @@ pub fn Runtime(comptime App: type) type {
         pub fn collectProviderPreparationFacts(app: *App, agent: *AppAgent) !void {
             if (comptime !@hasDecl(@TypeOf(app.auth), "takeProviderPreparation") or host_target.is_wasm) return;
             if (pendingPromptNeedsAdoption(app, agent)) return;
-            // A cancelled preparation ends at once, even one in the middle of
-            // a sign-in refresh, which keeps running until it saves the login.
             if (app.auth.takeCancelledProviderPreparation()) {
                 holdPromptAfterPreparationFailure(app, agent);
                 try app.writeDomainNotice(.{
@@ -1813,10 +1740,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Where a finished provider switch lands: the agent on screen's own
-        /// selection, or a subagent's, so a switch a view started for a
-        /// subagent never moves the provider or model on screen
-        /// (`src/core/app/provider_runtime.zig` `replaceSelectionFor`).
         fn adoptProviderSwitch(
             app: *App,
             agent: *AppAgent,
@@ -1889,7 +1812,6 @@ pub fn Runtime(comptime App: type) type {
                 .catalog => |catalog| catalog,
                 .failure => |failure| {
                     debug_trace.logf("provider", "catalog rejected provider={t} category={t}", .{ target, failure.category });
-                    // A connection fx could not make is named as one.
                     const unreachable_body = if (failure.category == .transport)
                         try app.alloc.print("{s}fx couldn't connect to {s} to load {s}. Check your network connection or firewall. The current provider is unchanged.", .{
                             if (intent == .post_oauth) "Subscription sign-in completed, but " else "",
@@ -1998,23 +1920,13 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// What the inline `/provider` picker should do after the user chooses to
-        /// connect with a Vercel account.
         pub const TeamColumn = enum {
-            /// Teams are loaded and ready to render as the next column.
             ready,
-            /// No session yet, so the account has to be connected first.
             needs_sign_in,
-            /// A session exists but its teams could not be listed. The reason
-            /// has already been reported.
             unavailable,
-            /// Credential preparation failed; no source may be activated.
             blocked,
         };
 
-        /// Decides the team column from local state, or starts listing the
-        /// teams on a worker and returns null; `collectProviderPickerTeams`
-        /// in the provider picker resumes the choice with the result.
         pub fn beginTeamsForProviderPicker(app: *App) !?TeamColumn {
             const view = app.auth.pickerView();
             if (view.unavailable_sources.contains(.fx_login)) {
@@ -2041,9 +1953,6 @@ pub fn Runtime(comptime App: type) type {
         pub fn finishTeamsForProviderPicker(app: *App, loaded: anyerror!login_flow.TeamSelection) !TeamColumn {
             var selection = loaded catch |err| {
                 debug_trace.logf("auth", "provider picker team load failed err={s}", .{@errorName(err)});
-                // A session file that exists but can no longer be refreshed is
-                // not a listing failure: there is nothing to list until the
-                // user signs in again.
                 if (err == error.NoSession or auth_runtime.classifyCredentialFailure(.fx_login, err).requiresSignIn()) {
                     return .needs_sign_in;
                 }
@@ -2082,15 +1991,10 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @import("builtin").single_threaded or !@hasDecl(@TypeOf(app.auth), "beginTeamList")) {
                 return finishTeamPicker(app, login_flow.loadTeamSelection(app.alloc, app.auth.oauthTransport()));
             }
-            // Listing teams can renew the session, and both talk to the
-            // network; `collectTeamListFacts` opens the picker.
             try app.auth.beginTeamList(app.alloc, .change_team);
             app.shell.render_requests.request(.footer);
         }
 
-        /// Hands a finished team list to the screen that asked for it: the
-        /// team picker, if the auth picker is still open, or the `/provider`
-        /// picker.
         pub fn collectTeamListFacts(app: *App) !void {
             if (comptime !@hasDecl(@TypeOf(app.auth), "takeTeamList")) return;
             try provider_picker_runtime.Runtime(App).collectProviderPickerTeams(app);
@@ -2206,7 +2110,6 @@ pub fn Runtime(comptime App: type) type {
             const selection = app.auth.loadedTeamSelection() orelse return false;
             if (index >= selection.teams.items.len) return false;
             const team = selection.teams.items[index];
-            // Read before the choice reloads the credential.
             const body = if (teamInUse(app, team))
                 try app.alloc.print("Using Vercel team {s} ({s}).", .{ team.name, team.slug })
             else
@@ -2319,8 +2222,6 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Whether fx already sends with an fx login on this team, so choosing
-        /// it again changes nothing the user should hear about.
         fn teamInUse(app: *App, team: anytype) bool {
             if (comptime !@hasField(@TypeOf(app.auth), "selected_credential")) return false;
             const credential = app.auth.selected_credential orelse return false;
@@ -2332,9 +2233,6 @@ pub fn Runtime(comptime App: type) type {
             return std.mem.eql(u8, current, team.slug);
         }
 
-        /// Sign-in launched from the inline `/provider` picker. Esc must close
-        /// the sign-in surface entirely; the legacy staged hub is not the
-        /// screen the user came from.
         pub fn beginSignInForProviderPicker(app: *App, agent: *AppAgent) !void {
             try beginSignIn(app, agent, false);
         }
@@ -2416,15 +2314,10 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }) {
                 app.shell.render_requests.request(.footer);
-                // Open the browser as soon as the device code is ready instead of
-                // waiting for Enter; Enter stays as a manual re-open, and
-                // FX_NO_OPEN_BROWSER opts out for headless/SSH sessions.
                 if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
             }
         }
 
-        /// Shows the device code the sign-in worker just prepared and opens
-        /// the browser for it, as beginSignIn does for a code ready at once.
         fn openPreparedSignInBrowser(app: *App) !void {
             if (comptime !@hasDecl(@TypeOf(app.auth), "takeSignInBrowserPending")) return;
             if (!app.auth.takeSignInBrowserPending()) return;
@@ -2451,9 +2344,6 @@ pub fn Runtime(comptime App: type) type {
             applyCredentialRefreshChange(app, change);
         }
 
-        /// Adopts a credential a background task renewed off the input loop.
-        /// A renewal that switched account authority is dropped; the next
-        /// prompt's own check then reports the change.
         pub fn adoptRenewedCredential(app: *App, renewed: *const credentials.Credential) !void {
             if (app.auth.preparedCredentialChange(renewed.*) == .authority) {
                 debug_trace.logf("auth", "renewed credential dropped reason=authority_changed source={t}", .{renewed.source});
@@ -2491,10 +2381,6 @@ pub fn Runtime(comptime App: type) type {
             return preparePromptCredential(app, agent);
         }
 
-        /// Admits a prompt that queues behind active work without waiting on
-        /// the network. A credential past its refresh deadline still admits,
-        /// because the worker refreshes it before the turn's first request.
-        /// Only a failure that needs a new sign-in stops the prompt here.
         pub fn admitQueuedPromptCredential(app: *App, agent: *AppAgent) !bool {
             if (comptime host_target.is_wasm or !oauthAuthEnabled(App)) return admitPromptCredential(app, agent);
             if (!try ensurePromptCredential(app, agent)) return false;
@@ -2582,10 +2468,6 @@ pub fn Runtime(comptime App: type) type {
             if (!try ensurePromptCredential(app, agent)) return .rejected;
             if (comptime @hasDecl(@TypeOf(app.auth), "credentialFailure")) {
                 if (app.auth.credentialFailure()) |failure| {
-                    // Neither case reaches the network: a sign-in failure opens
-                    // the repair, and a source fx cannot refresh only rereads
-                    // what it holds. Every other source refreshes on the
-                    // background task below, which reports its own failure.
                     if (!failure.retryable() and
                         (failure.requiresSignIn() or !credentials.sourceRefreshable(failure.source)))
                     {
@@ -2601,9 +2483,6 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        /// The refresh thread could not start. Refreshing here instead would
-        /// hold the input loop on the network, so the prompt waits for the
-        /// user to retry, as after any temporary refresh failure.
         fn refreshTaskUnavailable(app: *App, agent: *AppAgent) !PendingPromptCredentialReadiness {
             _ = try recoverPromptCredentialRefreshFailure(app, agent, error.CredentialRefreshTaskUnavailable);
             return .rejected;
@@ -2662,7 +2541,6 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn resumePromptAfterAuth(app: *App, agent: *AppAgent) !void {
-            // A request waiting for this sign-in continues with it.
             if (comptime @hasDecl(@TypeOf(app.shell), "worker_status_state") and
                 @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue"))
             {
@@ -2676,27 +2554,17 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Whether `agent`'s own wait is for a sign-in. A view signs in for the
-        /// subagent that waits, which may be hidden, so this reads that
-        /// agent's row and never the screen's.
         fn requestWaitsForSignIn(app: *App, agent: *AppAgent) bool {
             if (comptime @hasDecl(App, "agentWaitsForSignIn")) return app.agentWaitsForSignIn(agent);
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
             return app.shell.worker_status_state().waitsForSignIn();
         }
 
-        /// A request waits for `provider`'s sign-in and `provider` is the
-        /// one in use: signing in again renews the credential the request
-        /// sends with and switches nothing, so the active request does not
-        /// block it.
         fn renewsWaitingRequest(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) bool {
             if (comptime !provider_runtime.supported(App)) return false;
             return requestWaitsForSignIn(app, agent) and provider_runtime.providerOf(app, agent).eql(provider);
         }
 
-        /// A request waits for the user to sign in again: opens the sign-in
-        /// for the selected source. Signing in continues the request
-        /// (`resumePromptAfterAuth`), and Esc ends it.
         pub fn beginRecoverySignIn(app: *App, agent: *AppAgent) !void {
             const source = app.auth.credentialSource() orelse return;
             debug_trace.logf("auth", "request waits for sign-in source={t}", .{source});
@@ -2709,12 +2577,8 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// The request that waits for a sign-in took a login another fx
-        /// process saved: the sign-in fx opened for it here, still waiting
-        /// for its code, is no longer needed.
         pub fn closeRecoverySignInForStoredLogin(app: *App, source: credentials.Source) !void {
             if (!app.auth.signInEntryActive()) return;
-            // A sign-in for another provider, which the user opened, stays.
             if (comptime @hasDecl(@TypeOf(app.auth), "pickerView")) {
                 if (app.auth.pickerView().sign_in_source != source) return;
             }
@@ -2737,9 +2601,6 @@ pub fn Runtime(comptime App: type) type {
             return recoverCredentialFailure(app, agent, source, err);
         }
 
-        /// The screen `agent`'s notices show on: main's, or another agent's
-        /// own view, named by its `screen_id`, which a later agent never
-        /// reuses even when it takes a closed agent's memory.
         fn noticeScreen(app: *App, agent: *AppAgent) auth_runtime.NoticeScreen {
             if (comptime !@hasField(App, "main_agent")) return auth_runtime.main_notice_screen;
             if (agent == &app.main_agent) return auth_runtime.main_notice_screen;
@@ -2750,9 +2611,6 @@ pub fn Runtime(comptime App: type) type {
         fn recoverCredentialFailure(app: *App, agent: *AppAgent, source: credentials.Source, err: anyerror) !bool {
             debug_trace.logf("auth", "prompt credential refresh failed source={t} err={s}", .{ source, @errorName(err) });
             if (config_runtime.sessionConnectionNotice(err)) |notice| {
-                // The session's custom connection changed or was removed in
-                // settings: a retry meets the same settings, so say what to
-                // do instead of recording a credential failure.
                 if (compactionOwnsCredentialFeedback(app, agent)) return false;
                 try app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = notice }, true);
                 app.shell.render_requests.request(.footer);
@@ -2833,8 +2691,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// The notice for a sign-in that expired while a request waited for
-        /// it, or null for any other failure, which keeps its usual notice.
         fn expiredWhileWaitingNotice(source: credentials.Source, err: anyerror) ?[]const u8 {
             return switch (source) {
                 .chatgpt_subscription => switch (err) {
@@ -2970,7 +2826,6 @@ test "a prompt held after a failed preparation says in /trace that it waits for 
     try std.testing.expect(events[0].failed);
     try std.testing.expectEqualStrings("outcome=waits_for_sign_in screen=main turn_id=7", events[0].detail());
 
-    // A prompt that is not held, such as one already queued, records nothing.
     sign_in_trace.reset();
     app.agent().submission.pending.?.phase = .queued;
     Runtime(TestApp).holdPromptAfterPreparationFailure(&app, (&app).agent());
@@ -3070,8 +2925,6 @@ test "post OAuth catalog selection keeps valid current then saved then first" {
     try std.testing.expect(selectCatalogModel(&.{}, "current", "saved") == null);
 }
 
-/// Just what a finished provider switch needs: the app's own selection, the
-/// agent on screen, and a subagent that keeps its own preferences.
 const ProviderSwitchFakeApp = struct {
     alloc: std.mem.Allocator = std.testing.allocator,
     main_agent: agents.Agent = .{},
@@ -3106,15 +2959,12 @@ test "wait card: a provider switch for a subagent leaves the agent on screen's p
         .fast_mode = false,
     };
 
-    // The sign-in the card started for the subagent finished on another
-    // provider: the switch lands in that subagent's session alone.
     try Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&app, &app.child_agent, .codex, "codex-mini");
     try std.testing.expectEqual(model_provider.ProviderId.gateway, app.provider_selection.selection().provider);
     try std.testing.expectEqualStrings("openai/gpt-5", app.provider_selection.selection().model);
     try std.testing.expectEqual(model_provider.ProviderId.codex, app.child_agent.session_persistence.session_preferences.?.provider);
     try std.testing.expectEqualStrings("codex-mini", app.child_agent.session_persistence.session_preferences.?.model);
 
-    // For the agent on screen the switch lands on the app's own selection.
     try Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&app, &app.main_agent, .codex, "codex-mini");
     try std.testing.expectEqual(model_provider.ProviderId.codex, app.provider_selection.selection().provider);
     try std.testing.expectEqualStrings("codex-mini", app.provider_selection.selection().model);
@@ -3289,7 +3139,6 @@ const TestAuth = struct {
     gateway_ready: bool = true,
     catalog_ready: bool = true,
     gateway_ready_after_refresh_count: ?usize = null,
-    /// A credential is selected but past its refresh deadline.
     credential_due: bool = false,
     team_selection: TestTeamSelection = .{},
     sign_in_url: ?[]const u8 = null,
@@ -4032,7 +3881,6 @@ test "interactive sign-in without manual fallback takes no paste start as its ke
     app.auth.sign_in_entry_active = true;
     app.auth.sign_in_code_toggle_succeeds = false;
 
-    // The paste is captured whole for the sign-in, which drops its text.
     try std.testing.expect(!Runtime(TestApp).routeAuthPickerEscapeAction(&app, .paste_start));
     Runtime(TestApp).openCodeEntryForPaste(&app);
 
@@ -4058,7 +3906,6 @@ test "interactive manual code entry never reopens the browser on empty submit" {
 test "sign-in and API key entries submit on Enter only, not on Ctrl+J" {
     const route = Runtime(TestApp).routeAuthPickerByte;
 
-    // The browser prompt opens the browser on Enter.
     var browser: TestApp = .{};
     defer browser.deinit();
     browser.auth.sign_in_entry_active = true;
@@ -4068,7 +3915,6 @@ test "sign-in and API key entries submit on Enter only, not on Ctrl+J" {
     try std.testing.expect(try route(&browser, (&browser).agent(), '\r'));
     try std.testing.expectEqual(@as(usize, 1), browser.test_url_opener.calls);
 
-    // The sign-in code entry submits its code on Enter.
     var code: TestApp = .{};
     defer code.deinit();
     code.auth.sign_in_entry_active = true;
@@ -4078,7 +3924,6 @@ test "sign-in and API key entries submit on Enter only, not on Ctrl+J" {
     try std.testing.expect(try route(&code, (&code).agent(), '\r'));
     try std.testing.expectEqual(@as(usize, 1), code.auth.sign_in_code_submit_count);
 
-    // The API key entry saves its key on Enter.
     var key: TestApp = .{};
     defer key.deinit();
     key.auth.api_key_entry_active = true;
@@ -4724,8 +4569,6 @@ test "retrying a source fx cannot refresh rereads it in place" {
     try std.testing.expectEqual(@as(usize, 0), app.auth.prompt_refresh_start_count);
 }
 
-/// Installs exactly `entries` with the Keychain disabled, so the launch lookup
-/// reads only what a test provides and never the developer's real Keychain.
 const StartupCredentialTestEnv = struct {
     map: std.process.Environ.Map,
 
@@ -4976,10 +4819,7 @@ test "logout google reconciles auth and starts remote revocation when Gemini key
         }
     }.run;
 
-    // 1. --disconnect: removes Google session, reconciles auth, starts remote revoke, reports failure accurately.
     try saveAccount(alloc);
-    // Make deleting gemini-api-key fail even under root by placing a directory at its path
-    // after saveAccount creates .fx with private 0o700 permissions.
     try tmp.dir.createDirPath(std.testing.io, ".fx/gemini-api-key");
     var disconnect_app: TestApp = .{};
     defer disconnect_app.deinit();
@@ -4993,7 +4833,6 @@ test "logout google reconciles auth and starts remote revocation when Gemini key
     try std.testing.expect(std.mem.find(u8, disconnect_app.transcript.items, "Could not durably remove saved Gemini API key.") != null);
     try std.testing.expect(std.mem.find(u8, disconnect_app.transcript.items, "The current source is unchanged.") == null);
 
-    // 2. Local /logout google: removes Google session, reconciles auth, reports failure accurately.
     try saveAccount(alloc);
     var local_app: TestApp = .{};
     defer local_app.deinit();
@@ -5132,8 +4971,6 @@ test "gemini API key save switches to Google and persists preference despite dam
     defer settings.deinit(alloc);
     try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), settings.credential_source);
 
-    // Even when a valid Google plan session is also present on disk, the next
-    // resolve and provider selection keep the remembered `.gemini_api_key` choice.
     const dpop = @import("../auth/dpop.zig");
     const google_session = @import("../auth/google_session.zig");
     const oauth_transport = @import("../auth/oauth_transport.zig");

@@ -1,29 +1,3 @@
-// Runs the mod store (`src/core/mods/store.zig`) along `ModStore.tla`, the
-// pin protocol (`src/core/mods/pins.zig` + `store.zig`) along `ModUse.tla`, and
-// mod MCP servers (`src/core/mcp_host/runtime.zig` + `src/mcp/engine.zig`)
-// along `ModServe.tla`.
-//
-// Parts:
-//   mods-walk   TLC dumps ModStore.tla (`N = 2`, `MaxVersion = 2`, `Design = "b"`,
-//               `Nonideal = TRUE`), walked through `lab_store.zig` with `SIGKILL`.
-//   use-walk    TLC dumps ModUse.tla (`NR = 2`, `MaxVersion = 3`, `Design = "pin"`),
-//               walked through `lab_use.zig` with two readers and `SIGKILL`.
-//   serve-walk  TLC dumps ModServe.tla (`NR = 2`, `MaxVersion = 3`, `MaxRetire = 2`),
-//               walked through `lab_serve.zig` (`mcp_host.Runtime` + `Engine`) and
-//               `fixtures/mod-stdio-server.ts`, plus curated cases for
-//               release_on_reload, release_on_first_exit, mixed v1/v2, crash
-//               cleanup, and detached UnusedVersionsGo.
-//
-// --self-check rejects tampered expectations and planted mutants per walk.
-//
-// Usage (from the repository root):
-//   bun tests/tla/drivers/mods/driver.ts --self-check
-//   bun tests/tla/drivers/mods/driver.ts mods-walk --self-check
-//   bun tests/tla/drivers/mods/driver.ts use-walk --self-check
-//   bun tests/tla/drivers/mods/driver.ts serve-walk --self-check
-//
-// Exit codes: 0 accepted (and all self-checks rejected), 1 mismatch or
-// self-check not rejected, 2 tool or setup failure.
 
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -319,9 +293,6 @@ async function loadModStoreGraph(out: string): Promise<Graph | null> {
   return graph;
 }
 
-// Covers every non-self-loop edge in the state graph using shortest paths from
-// the matching initial state (deepest targets first so shared prefixes are
-// marked covered once), plus explicit Load checks and seeded random walks.
 function walksOf(graph: Graph, includeLoadInit = true): Walk[] {
   const parent = new Map<string, { from: string; label: string } | null>();
   const initOf = new Map<string, string>();
@@ -1018,8 +989,6 @@ async function runOneUseWalk(
       const checkErr = verifyState(to, where);
       if (checkErr) return checkErr;
 
-      // Probe store.collectVersion once per walk when a non-live version is pinned:
-      // cleanup must skip it and keep disk state identical.
       if (!collectProbed) {
         const pinnedV = pinnedOldVersion(to);
         if (pinnedV !== null) {
@@ -1098,8 +1067,6 @@ function reloadCleanupWalks(graph: Graph): Walk[] {
       const vOld: number = u.loaded[r];
       if (vOld <= 0) continue;
 
-      // Forward BFS from `reloadEdge.to` without letting reader `r` exit,
-      // until `Cleanup` removes `vOld`.
       const fwdParent = new Map<string, { from: string; label: string } | null>();
       fwdParent.set(reloadEdge.to, null);
       const fwdQueue: string[] = [reloadEdge.to];
@@ -1258,15 +1225,6 @@ async function waitForServeCondition<T>(
   throw new Error(`timed out waiting for ${what}`);
 }
 
-// Hold timing policy (matching `src/mcp/core/stdio_conn.zig` and `src/mcp/engine.zig`):
-// - `stdio_conn.Config` waits `grace_ms = 1,500` ms after closing stdin before SIGTERM,
-//   then `term_ms = 1,500` ms before SIGKILL; `Engine.sweep` kills a retired slot after
-//   `3,500` ms.
-// - Normal graph walks and curated drain/mixed scenarios take the graceful path:
-//   every fixture hold is capped at `FIXTURE_MAX_HOLD_MS = 900` ms (well under `1,500` ms)
-//   and released explicitly as soon as pin/disk probes finish.
-// - `crash_then_cleanup` and `Crash` hops take the crash path (`SIGKILL` on `lab_serve`),
-//   leaving `src/mcp/io/process.zig`'s helper up to its `2,000` ms TERM->KILL window.
 function createServeSources(dir: string, controlDir: string, logPath: string): [string, string, string] {
   const out: string[] = [];
   for (const v of [1, 2, 3]) {
@@ -1424,8 +1382,6 @@ function buildServeLab(
 async function loadModServeGraph(out: string): Promise<Graph | null> {
   const dir = join(out, "serve-graph");
   mkdirSync(dir, { recursive: true });
-  // `check.sh` checks PROPERTIES ServesCurrent and UnusedVersionsGo; drop
-  // PROPERTIES here so TLC dumps the exact 81,182-state graph in one pass.
   const cfg = readFileSync(join(tlaDir, "mods-serve.cfg"), "utf8")
     .split("\n")
     .filter((line) => !/^PROPERTIES\b/.test(line.trim()))
@@ -1452,10 +1408,6 @@ function retiringTotalForReader(state: Model, readerIdx: number): number {
   return sum;
 }
 
-// Same-name rule: Runtime holds a server-starting request (`tools`/`call`) while
-// any retired slot under that same server name is still stopping (`engine.stopping`,
-// `src/core/mcp_host/runtime.zig:1296`). Skip `StartServer(r)` edges while `r`
-// still has any server in `retiring[r]`.
 function isServeEdgeBlockedBySameName(from: Model, to: Model, label: string): boolean {
   if (label !== "StartServer") return false;
   for (let r = 0; r < from.serving.length; r += 1) {
@@ -1567,7 +1519,6 @@ function boundedServeWalks(graph: Graph): Walk[] {
     }
   }
 
-  // Add seeded random walks for multi-step interleavings across both readers.
   const random = generator(options.seed);
   for (let w = 0; w < options.serveWalks; w += 1) {
     const init = graph.inits[Math.floor(random() * graph.inits.length)]!;
@@ -1946,8 +1897,6 @@ async function runCuratedServeScenarioInner(
     if ((await reader.readLine(10_000)) !== `reloaded ${tokenOf(1)}`) return `${scenario}: initial reload failed`;
 
     if (isTwoServer) {
-      // Graceful drain holds (< 900 ms, under stdio_conn's 1,500 ms SIGTERM grace):
-      // s1 exits at once on reload, while s2 holds its slow call on v1.
       writeFileSync(join(controlDir, "hold-s2-call-v1"), "hold\n");
       writeFileSync(join(controlDir, "hold-s2-v1"), "hold\n");
       reader.sendText("start_server s1\n");
@@ -1963,7 +1912,6 @@ async function runCuratedServeScenarioInner(
       reader.sendText("reload\n");
       if ((await reader.readLine(10_000)) !== `reloaded ${tokenOf(2)}`) return `${scenario}: reload v2 failed`;
 
-      // s1-v1 exits immediately while s2-v1 still drains its slow call on v1.
       const s1Pid = readServeEvents(logPath).find((e) => e.ev === "start" && e.name === "s1-v1")!.pid;
       await waitForServeCondition("s1-v1 exit", () => !pidAlive(s1Pid), 5_000);
       reader.sendText("sweep\n");
@@ -1975,8 +1923,6 @@ async function runCuratedServeScenarioInner(
       if (!inspectDisk(root).present.includes(1)) return `${scenario}: v1 folder deleted while s2 still runs`;
 
       if (scenario === "mixed_v1_v2") {
-        // Start s1 on v2 while s2 on v1 is still stopping/draining: both versions stay pinned
-        // and each server reads its own version.txt.
         reader.sendText("start_server s1\n");
         if (!(await reader.readLine(10_000))?.startsWith("started ")) return `${scenario}: s1 on v2 failed to start while s2-v1 stops`;
         await waitForServeCondition("s1-v2 read_ok", () =>
@@ -2010,8 +1956,6 @@ async function runCuratedServeScenarioInner(
       return null;
     }
 
-    // `release_on_reload`, `crash_then_cleanup`, and `unused_versions_go` hold a slow call on v1 across v2 reload
-    // (graceful path: <= 900 ms hold unless crash_then_cleanup sends SIGKILL immediately).
     writeFileSync(join(controlDir, "hold-call-v1"), "hold\n");
     writeFileSync(join(controlDir, "hold-exit-v1"), "hold\n");
     reader.sendText("start_call srv slow\n");
@@ -2040,9 +1984,6 @@ async function runCuratedServeScenarioInner(
       }
 
       if (scenario === "retire_on_remove") {
-        // Removing the last server swaps out to null without reloading in place:
-        // the server stays open until its active call ends, then retiring shutdown
-        // releases the pin and triggers detached cleanup.
         rmSync(join(controlDir, "hold-call-v1"), { force: true });
         rmSync(join(controlDir, "hold-exit-v1"), { force: true });
         await waitForServeCondition("srv-v1 call_end marker read", () =>
@@ -2072,7 +2013,6 @@ async function runCuratedServeScenarioInner(
     }
 
     if (scenario === "crash_then_cleanup") {
-      // Crash path: SIGKILL drops reader pins in the OS kernel; process.zig helper kills dying server within 2 s.
       await reader.killAndWait();
       if (await probePinBusy(1)) return `${scenario}: pin v1 stayed held after reader SIGKILL`;
       if (await probePinBusy(2)) return `${scenario}: pin v2 stayed held after reader SIGKILL`;

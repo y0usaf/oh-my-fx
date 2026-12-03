@@ -18,9 +18,6 @@ import {
 import { readTapeFrames, type TapeFrame } from "../tests/e2e/render-lab/tape";
 
 const SEED = "0xf17ed1ff20260805";
-// Transcript scaling is covered by approval_review.zig. Keep the assembled
-// real-TTY run focused on the 50k-line file review instead of measuring the
-// inline transcript stream used to prepare the session.
 const HISTORY_LINES = 200;
 const DIFF_LINES = (() => {
   const value = Number(process.env.FX_APPROVAL_PROFILE_DIFF_LINES ?? "50000");
@@ -243,8 +240,6 @@ function tapeLatencyToLastOutput(
   };
 }
 
-// fx writes each tape frame after handing its bytes to the terminal, so a read
-// can catch the final frame half-written. Re-read until the tape parses.
 async function readCompleteTape(path: string): Promise<TapeFrame[]> {
   const started = performance.now();
   while (true) {
@@ -289,7 +284,6 @@ async function waitForTapeLatency(
 function resourceSample(pid: number): ResourceSample {
   const rssRaw = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8" }).trim();
   const rss = Number.parseInt(rssRaw, 10);
-  // `ps -M` lists threads only on macOS; Linux exposes the count in /proc.
   const threads = process.platform === "linux"
     ? Number.parseInt(
       readFileSync(`/proc/${pid}/status`, "utf8").match(/^Threads:\s+(\d+)$/m)?.[1] ?? "",
@@ -769,8 +763,6 @@ try {
     assert(decisions.length === 1, `${callId} decision count was ${decisions.length}, expected 1`);
   }
   assert(readFileSync(stderrPath, "utf8") === "", "fx wrote to stderr");
-  // Escape cancels without a tool-result request. Ctrl-C reports the
-  // interrupted tool result once before returning to the composer.
   const expectedGatewayRequests = 1 + cycles * 2 + 3;
   await waitForGatewayRequests(gateway, expectedGatewayRequests, TIMEOUT_MS);
   assert(

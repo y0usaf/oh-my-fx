@@ -1,11 +1,3 @@
-//! Drives the Rex session rename queue (`src/core/rex_rename/queue.zig`) for
-//! the TLA+ driver in this folder. It reads one JSON operation per line from
-//! the file named by its first argument and writes one JSON result per
-//! operation to the file named by its second.
-//!
-//! The lab plays the renamer's part and knows nothing about the model: it
-//! holds one `State`, calls the queue function each operation names, and
-//! reports the outputs and the state after every operation.
 const std = @import("std");
 const queue = @import("rex_rename_queue");
 
@@ -57,7 +49,6 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    // driver.ts always passes the operations file and the results file.
     if (args.len != 3) return error.ExpectedOpsAndResultsPaths;
     const input = try std.Io.Dir.cwd().readFileAlloc(io, args[1], arena, .limited(1 << 30));
     var file = try std.Io.Dir.cwd().createFile(io, args[2], .{});

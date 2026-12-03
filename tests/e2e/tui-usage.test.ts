@@ -1,5 +1,3 @@
-// /usage in the TUI against loopback fakes for AI Gateway, ChatGPT (Codex),
-// and the Grok CLI proxy. The clock is pinned so day ranges are exact.
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -64,7 +62,6 @@ function composerText(pane: string): string {
   return liveComposerLine(pane).trim().replace(/^(?:┃|❯|>)\s*/, "");
 }
 
-/** Sets a typed draft aside by history browsing: Up recalls `recalled` over it and Ctrl+U clears that. */
 async function browseAwayFromDraft(active: TmuxSession, draft: string, recalled: string) {
   await active.sendLiteralText(draft);
   await active.waitForPane((pane) => liveComposerLine(pane).includes(draft), TIMEOUT);
@@ -75,14 +72,12 @@ async function browseAwayFromDraft(active: TmuxSession, draft: string, recalled:
   await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
 }
 
-/** Presses Down, then types Z, which shows only once fx has handled Down, and returns the composer's text. */
 async function composerAfterDown(active: TmuxSession): Promise<string> {
   await active.sendKeys("Down");
   await active.sendLiteralText("Z");
   return composerText(await active.waitForPane((pane) => liveComposerLine(pane).includes("Z"), TIMEOUT));
 }
 
-/** `chat` answers model requests; without it, a model request fails. */
 function start(prefix: string, options: UsageFakeOptions, chat?: (body: string) => Response | Promise<Response>) {
   const root = mkdtempSync(join(tmpdir(), prefix));
   const home = join(root, "home");
@@ -143,14 +138,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(week).toContain("provider/week");
       expect(week).not.toContain("provider/month");
 
-      // ctrl+r refreshes at once, inside the one-minute floor, and reads only today.
       await session.sendHexBytes(["12"]);
       await session.waitForPane(() => fake.reportRanges().length === 4, TIMEOUT);
       expect(fake.reportRanges()[3]).toBe(`${TODAY}..${TODAY}`);
 
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !pane.includes("tab period"), TIMEOUT);
-      // Reopening inside the floor shows the cache without reading again.
       await session.sendText("/usage");
       await session.waitForText("Usage 2  today  [7d]  month", TIMEOUT);
       expect(fake.reportRanges()).toHaveLength(4);
@@ -166,7 +159,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
       let usage: ReturnType<typeof usageFake> | undefined;
       const { home, fake, env } = start("fx-tui-usage-renewed-", {
-        // The fake records each request before it answers.
         report: (from) => usage?.requests.at(-1)?.authorization === "Bearer launch-token"
           ? Response.json({ error: { message: "token expired" } }, { status: 401 })
           : rows(from),
@@ -182,7 +174,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         env: { ...env, FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl, FX_OAUTH_CLIENT_ID: "test-client", FX_NO_OPEN_BROWSER: "1" },
       });
       await session.waitForComposer(TIMEOUT);
-      // Another fx renews the shared login after this one read it.
       rotateFxLogin(home, "rotated-token");
       await session.sendText("/usage");
       const month = await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
@@ -379,14 +370,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendHexBytes(["12"]);
       await session.waitForPane(() => fake.reportRanges().length > beforeReload, TIMEOUT);
 
-      // Esc 1: leave the detail for the table, which keeps the query.
       await session.sendKeys("Escape");
       const back = await session.waitForPane(
         (pane) => pane.includes("Usage 4  today  7d  [month]") && !pane.includes("model 3 of 4"),
         TIMEOUT,
       );
       expect(back).toContain("┃ op");
-      // Esc 2: close /usage and clear the query.
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !pane.includes("Usage 4") && !pane.includes("┃ op"), TIMEOUT);
     },
@@ -461,7 +450,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendLiteralText(draft);
       await session.waitForText(draft, TIMEOUT);
 
-      // Ctrl+F (0x06) opens /usage with an empty search box instead of filtering on the draft.
       await session.sendHexBytes(["06"]);
       const opened = await session.waitForText("tab period", TIMEOUT);
       expect(opened).toContain("Usage 2  today  7d  [month]");
@@ -471,7 +459,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !pane.includes("tab period") && pane.includes(draft), TIMEOUT);
 
-      // Typed /usage with an empty composer still closes cleanly to an empty composer.
       await session.sendKeys("C-u");
       await session.waitForPane((pane) => !pane.includes(draft), TIMEOUT);
       await session.sendText("/usage");
@@ -555,7 +542,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendHexBytes(["06"]);
       await session.waitForText("tab period", TIMEOUT);
 
-      // The failed prompt closes /usage and finds the composer holding the draft.
       releaseFail();
       await session.waitForPane((pane) => !pane.includes("tab period"), TIMEOUT);
       expect(await composerAfterDown(session)).toBe("keep my browsed draftZ");
@@ -780,8 +766,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendHexBytes(["06"]);
       await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
 
-      // The exit hint used to replace only the hint row while /usage stayed
-      // open, so the menu looked closed and came back when the hint timed out.
       await session.sendHexBytes(["03"]);
       const closed = await session.waitForPane(
         (pane) => !pane.includes("Usage 2  today") && pane.includes("┃ keep draft"),
@@ -792,7 +776,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(trace).toContain("usage menu closed and its query cleared reason=ctrl_c ");
       expect(trace).not.toContain("ctrl_c_exit_hint_armed");
 
-      // Typing goes to the draft, not to a /usage search.
       await session.sendLiteralText("!");
       const typed = await session.waitForText("┃ keep draft!", 5_000);
       expect(typed).not.toContain("Usage 2  today");
@@ -833,7 +816,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       );
       expect(closed).toContain("┃");
       const trace = readFileSync(tracePath, "utf8");
-      // The shortcut's key ends the armed exit before /usage opens.
       expect(trace).toContain("event=ctrl_c_exit_disarmed reason=bound_chord");
       expect(trace).toContain("usage menu closed and its query cleared reason=ctrl_c ");
     },
@@ -864,7 +846,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendHexBytes(["03"]);
       await session.waitForText("press ctrl+c again to exit", 5_000);
       await session.sendHexBytes(["06"]);
-      // The shortcut's key ends the armed exit, so /help shows its own hint.
       await session.waitForPane(
         (pane) => pane.includes("Commands ") && !pane.includes("press ctrl+c again to exit"),
         5_000,
@@ -1140,7 +1121,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/usage");
 
-      // Day 1: uncached in-memory 7d arrives while month fails; switch to [7d] tab so model rows show.
       await session.waitForPane(
         (pane) => monthCalls >= 1 && pane.includes("AI Gateway error") && /7d\s+\$11\.00/.test(pane),
         TIMEOUT,
@@ -1151,7 +1131,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       const day1Pane = await session.waitForText("provider/week-d1", TIMEOUT);
       expect(day1Pane).toContain("[7d]");
 
-      // Advance past UTC midnight to Day 2: uncached Day 1 7d stays visible while Day 2 7d waits.
       phase = "day2";
       writeUsageClock(clock, USAGE_NOW_MS);
       await session.sendHexBytes(["12"]);
@@ -1163,7 +1142,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(day2Waiting).toContain("provider/week-d1");
       expect(day2Waiting).toMatch(/7d\s+\$10\.00/);
 
-      // Release Day 2 7d (month still fails so cache stays uncached in memory).
       releaseDay2Week();
       const day2Ready = await session.waitForPane(
         (pane) => monthCalls >= 2 && pane.includes("provider/week-d2") && pane.includes("AI Gateway error") && !pane.includes("updating"),
@@ -1171,7 +1149,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       );
       expect(day2Ready).toMatch(/7d\s+\$23\.00/);
 
-      // Start a Day 2 fetch, advance past UTC midnight to Day 3 while 7d is in flight, then release 7d.
       phase = "straddle";
       await session.sendHexBytes(["12"]);
       await straddleWeekSeenGate;
@@ -1278,7 +1255,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       const day1Pane = await session.waitForText("provider/week-d1", TIMEOUT);
       expect(day1Pane).toContain("[7d]");
 
-      // Start Day 2 fetch, step clock back to Day 1 while Day 2 7d is in flight, then release Day 2 7d.
       phase = "day2-back";
       writeUsageClock(clock, USAGE_NOW_MS);
       await session.sendHexBytes(["12"]);
@@ -1294,7 +1270,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(afterBackJump).not.toContain("provider/week-d2");
       expect(afterBackJump).not.toContain("$22.50");
 
-      // Step clock forward to Day 2 and refresh: Day 2 7d and month now appear.
       phase = "day2-forward";
       writeUsageClock(clock, USAGE_NOW_MS);
       await session.sendHexBytes(["12"]);
@@ -1357,7 +1332,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-unwritable-"));
       const home = join(root, "home");
       mkdirSync(join(home, ".fx"), { recursive: true });
-      // Block ~/.fx/usage-cache with a regular file so Day 2 lives only in memory.
       writeFileSync(join(home, ".fx", "usage-cache"), "not-a-directory\n");
       const clock = join(root, "clock");
       writeUsageClock(clock, USAGE_NOW_MS);
@@ -1411,7 +1385,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       );
       expect(day2Pane).toMatch(/month\s+\$40\.50/);
 
-      // Step clock back to Day 1 and refresh while Day 1 month fails with 500.
       phase = "day1";
       writeUsageClock(clock, DAY1_MS);
       await session.sendHexBytes(["12"]);
@@ -1488,7 +1461,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendKeys("Escape");
       await session.waitForComposer(TIMEOUT);
 
-      // Another fx process writes Day 2's cache file while its clock is Day 2.
       allowDay2 = true;
       const seedProc = Bun.spawn([FX_BIN, "usage", "--period", "month"], {
         env: fxChildEnv({
@@ -1504,7 +1476,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(seedCode).toBe(0);
       expect(seedOut).toContain("provider/month-d2");
 
-      // Reopen /usage in the Day 1 process while Day 1 gateway still fails: first reopen must not flash Day 2.
       allowDay2 = false;
       await session.sendText("/usage");
       const reopened = await session.waitForPane(
@@ -1534,7 +1505,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-today500-"));
       const home = join(root, "home");
       mkdirSync(join(home, ".fx"), { recursive: true });
-      // Block ~/.fx/usage-cache with a regular file so Day 2 lives only in memory.
       writeFileSync(join(home, ".fx", "usage-cache"), "not-a-directory\n");
       const clock = join(root, "clock");
       writeUsageClock(clock, USAGE_NOW_MS);
@@ -1581,7 +1551,6 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       );
       expect(day2Pane).toMatch(/month\s+\$40\.50/);
 
-      // Step clock back to Day 1 and refresh while Day 1 today fails with 500 (no partial entry).
       phase = "day1";
       writeUsageClock(clock, DAY1_MS);
       await session.sendHexBytes(["12"]);

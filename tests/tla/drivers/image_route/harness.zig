@@ -1,20 +1,3 @@
-//! A JSON-lines shell around the real image route core, for the Bun drivers.
-//!
-//! Built from `src/core/images/image_route.zig` (or a planted-bug copy of it)
-//! as the `image_route` module. On start it prints the core's zero state. Then
-//! it reads one event per line and prints one line per event:
-//!
-//!   in:  {"event":"turn_started","view":{"kind":"listed","vision":true,"file_input":false}}
-//!        {"event":"request_ready","req":{"user_images":false,"earlier_images":true,...}}
-//!        {"event":"capabilities_resolved","view":{"kind":"down","vision":false,"file_input":false}}
-//!   out: {"state":{"support":"unknown","resolved":false,"notified":false,"pending":[]},"out":[...]}
-//!
-//! `state` is `image_route.abstract`, and `out` is the effects `step`
-//! returned, in the spec's record shapes. The harness is a shell: it turns a
-//! catalog view into a support value with the core's own
-//! `supportFromCatalog`, exactly as `model_capabilities.mergeCapabilities`
-//! does, and holds the state between lines. A crash is the driver killing
-//! this process.
 const std = @import("std");
 const image_route = @import("image_route");
 

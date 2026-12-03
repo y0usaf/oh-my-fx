@@ -1,5 +1,3 @@
-//! Reads the answer of a doctor check child, `fx mcp show NAME --json`, as
-//! it arrives on the pipe, in fixed memory.
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 
@@ -9,28 +7,17 @@ const ChildStatus = struct {
     tools: usize = 0,
 };
 
-/// Reads `fx mcp show NAME --json` output as it arrives and keeps only what
-/// doctor reports: the status, the error, and how many tools there are. Its
-/// memory is fixed, so an answer of any size is read whole. Strings longer
-/// than doctor shows are cut at a whole character.
 pub const ChildStatusReader = struct {
-    /// Nesting deeper than fx mcp show writes is unreadable.
     const max_depth = 32;
-    /// Room for the scanner's stack of one bit per level of nesting.
     const nesting_bytes = 256;
-    /// The longest member name doctor looks for, `status`, fits.
     const name_capacity = 8;
     const status_capacity = 64;
     const error_capacity = 1024;
-    /// The scanner's stack height after a token: inside the top-level
-    /// object, inside a member's array or object, and inside one element of
-    /// that array.
     const in_object = 1;
     const in_member = 2;
     const in_element = 3;
 
     const Member = enum { other, status, err, tools };
-    /// Which part of a string a token holds.
     const Part = enum { middle, last };
 
     nesting: [nesting_bytes]u8 = undefined,
@@ -40,7 +27,6 @@ pub const ChildStatusReader = struct {
     ended: bool = false,
     complete: bool = false,
     began: bool = false,
-    /// In the top-level object, the next string is a member name.
     want_name: bool = false,
     member: Member = .other,
     name: Text(name_capacity) = .{},
@@ -51,7 +37,6 @@ pub const ChildStatusReader = struct {
     in_tools: bool = false,
     tools: usize = 0,
 
-    /// Sets the reader up in place. It must not move afterward.
     pub fn init(self: *ChildStatusReader) void {
         self.* = .{};
         self.nesting_alloc = .init(&self.nesting);
@@ -64,7 +49,6 @@ pub const ChildStatusReader = struct {
         self.drain();
     }
 
-    /// Ends the input, at the end of the child's pipe.
     pub fn end(self: *ChildStatusReader) void {
         if (self.ended) return;
         self.ended = true;
@@ -73,8 +57,6 @@ pub const ChildStatusReader = struct {
         self.drain();
     }
 
-    /// What `end` found. Anything but the object fx mcp show writes, with a
-    /// string status, is `error.Unreadable`. Strings borrow the reader.
     pub fn result(self: *const ChildStatusReader) error{Unreadable}!ChildStatus {
         if (self.unreadable or !self.complete or !self.status_is_string) return error.Unreadable;
         return .{
@@ -101,8 +83,6 @@ pub const ChildStatusReader = struct {
         }
     }
 
-    /// Takes one token, with `height` the nesting after it. False when the
-    /// output is not an object.
     fn take(self: *ChildStatusReader, token: std.json.Token, height: usize) bool {
         if (height > max_depth) return false;
         if (!self.began) {
@@ -141,7 +121,6 @@ pub const ChildStatusReader = struct {
         return true;
     }
 
-    /// One part of a string token.
     fn piece(self: *ChildStatusReader, bytes: []const u8, height: usize, part: Part) void {
         if (height == in_object and self.want_name) {
             self.name.append(bytes);
@@ -191,13 +170,8 @@ pub const ChildStatusReader = struct {
     }
 };
 
-/// Up to `capacity` bytes of a string. Past that, the rest is dropped, and a
-/// character the limit cut in two is dropped too.
 fn Text(comptime capacity: usize) type {
     return struct {
-        /// One byte past `capacity`, so the cut can tell whether the byte
-        /// after it continues a character, even when a character spans two
-        /// parts.
         bytes: [capacity + 1]u8 = undefined,
         len: usize = 0,
         full: bool = false,
@@ -218,7 +192,6 @@ fn Text(comptime capacity: usize) type {
     };
 }
 
-/// Reads `bytes` as one whole answer. The result borrows `reader`.
 fn parseChildStatus(reader: *ChildStatusReader, bytes: []const u8) error{Unreadable}!ChildStatus {
     reader.init();
     reader.feed(bytes);
@@ -271,7 +244,6 @@ fn fuzzChildStatus(_: void, smith: *std.testing.Smith) anyerror!void {
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var whole: ChildStatusReader = undefined;
     const expected = parseChildStatus(&whole, bytes);
-    // The same bytes in the pieces a pipe could hand over read the same.
     var pieces: ChildStatusReader = undefined;
     pieces.init();
     var rest = bytes;
@@ -288,7 +260,6 @@ fn fuzzChildStatus(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(want.err == null, have.err == null);
     if (want.err) |text| try std.testing.expectEqualStrings(text, have.err.?);
     try std.testing.expectEqual(want.tools, have.tools);
-    // A status fx reads came from the bytes, so it is no longer than them.
     try std.testing.expect(want.status.len <= bytes.len);
 }
 

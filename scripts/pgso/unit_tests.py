@@ -1,13 +1,3 @@
-"""Linux only: fx's Zig unit tests, run on code that went through the PGSO transforms.
-
-The fx candidate's only behavior check is the E2E corpus. This step builds the
-unit test executable (`zig build install-test`) through the candidate's IR
-passes, outliners, and code generation, without a profile, and runs it.
-Every function is marked `minsize` first, so the size-only paths, the AArch64
-homogeneous prologue and epilogue, and both outliners reach as much code as
-they can. The executable is relinked with Zig's own link of the control test
-executable, the way scripts/pgso/linux.py relinks the fx candidate.
-"""
 from __future__ import annotations
 
 import dataclasses
@@ -38,32 +28,20 @@ from scripts.pgso.toolchain import Toolchain
 
 SELECTOR = "unit_tests"
 TARGETS = (linux.ARM64.TARGET, linux.X86_64.TARGET)
-# One IR outliner run over the whole unit test module needs more memory than
-# a 16 GB Linux runner has. Each of four parts needs under 5 GB.
 OUTLINE_PARTS = 4
 
-# The fx candidate's profile-use passes without the profile, after every
-# function is marked `minsize`.
 OPTIMIZE_FLAGS = (
     "-force-attribute=minsize",
     f"-passes=forceattrs,{PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
 
-# These passes skip a module they cannot rewrite. The tests must run through
-# them, so a skip fails the step.
 REQUIRED_PASSES = ("zero-fill-globals", "compact-error-names")
 
-# This bounds only the run of the prebuilt test binary, which takes about
-# six minutes in CI, so it stays well under CI's limit for compile and run.
 RUN_TIMEOUT_S = 1500
-# The runner prints a line per test, about 1.2 MB in all, past run_checked's
-# default capture, and the retry names failures from the whole log.
 RUN_CAPTURE_CHARS = 16 * 1024 * 1024
 
 _ALL_PASSED = re.compile(r"All (\d+) tests passed\.")
 _COUNTS = re.compile(r"(\d+) passed; (\d+) skipped; (\d+) failed\.")
-# One line per test when stderr is not a terminal: `3/12 name...OK`. A test's
-# own output can come between its name and its result.
 _TEST_LINE = re.compile(r"^\d+/\d+ (.+?)\.\.\.(.*)$")
 
 
@@ -78,12 +56,6 @@ def optimize_argv(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]
 
 
 def object_argv(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
-    """llc as for the fx candidate, with its code generation and platform flags.
-
-    The tests are built position independent (see build.zig's `install-test`).
-    llc ignores the bitcode's PIE level, and on x86_64 the default static
-    model emits absolute relocations that the PIE link rejects.
-    """
     argv = candidate_object_argv(toolchain, dataclasses.replace(paths, selector="fx"))
     return (*argv[:-3], "-relocation-model=pic", *argv[-3:])
 
@@ -160,7 +132,6 @@ def outline_in_parts(
 
 
 def parse_test_summary(output: str) -> dict[str, int]:
-    """The counts in the Zig test runner's last summary line."""
     for line in reversed(output.splitlines()):
         line = line.strip()
         if match := _ALL_PASSED.fullmatch(line):
@@ -171,8 +142,6 @@ def parse_test_summary(output: str) -> dict[str, int]:
 
 
 def failed_tests(output: str) -> list[str]:
-    """The tests that failed, then the one that never finished, such as a
-    test that panicked and ended the run."""
     failed: list[str] = []
     running = None
     for line in output.splitlines():
@@ -194,7 +163,6 @@ def failed_tests(output: str) -> list[str]:
 
 
 def require_pass_applied(paths: PipelinePaths, name: str) -> dict[str, object]:
-    """The summary `ir_size.py` printed for `name`, which must not have skipped."""
     log_path = paths.logs / f"{name}.json"
     try:
         summary = json.loads(json.loads(log_path.read_text(encoding="utf-8"))["stdout"])
@@ -208,10 +176,6 @@ def require_pass_applied(paths: PipelinePaths, name: str) -> dict[str, object]:
 
 
 def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, object]:
-    """Transform `paths.bitcode` and relink it as `paths.candidate_binary`.
-
-    The control build must already have recorded its link.
-    """
     _require_nonempty_file(paths.bitcode, "unit test bitcode")
     run_checked(
         optimize_argv(toolchain, paths),
@@ -258,9 +222,6 @@ def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, o
 
 
 def _run_once(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.Path) -> dict[str, int]:
-    """Run the test executable as `zig build test` does: from the repository
-    root, with an open stdin pipe. The app render tests fail when stdin is
-    /dev/null or at end of file."""
     result = run_checked(
         (str(binary),),
         cwd=repo_root,
@@ -284,10 +245,6 @@ def _logged_stderr(log_path: pathlib.Path) -> str:
 
 
 def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.Path) -> dict[str, object]:
-    """Run the tests, and when they fail or abort, once more into a second
-    log, as CI retries a failed E2E file once. A pass on the retry keeps the
-    first run's failed tests in the summary and prints a warning, so a test
-    that only passes on retry stays visible."""
     try:
         return {**_run_once(binary, repo_root, log_path), "retried": False}
     except PgsoError as error:

@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// /usage in the WebAssembly terminal reads AI Gateway's usage through the
-// host's fetch. While a read waits, the terminal keeps drawing and reading
-// keys, and Ctrl+C or aborting the terminal aborts the read.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -16,9 +13,6 @@ if (!supportsJspi()) process.exit(2);
 const wasm = await readFile(wasmPath);
 const apiKey = "usage-test-key";
 
-// A terminal signed in with an API key, against a fake AI Gateway. Once
-// `hold` is set, from the start or by `holdReads()`, report reads wait for
-// `release()` or their AbortSignal.
 async function startTerminal({ hold = false } = {}) {
   const terminal = new Terminal({ cols: 120, rows: 40, allowProposedApi: true, scrollback: 2000 });
   const reports = [];
@@ -80,7 +74,6 @@ function assertReportRequest(request) {
 
 const activePeriod = (t) => t.grid().match(/Usage \d+[^\n]*\[(today|7d|month)\]/)?.[1];
 
-// The numbers reach the screen, and Ctrl+R reads them again.
 {
   const t = await startTerminal();
   try {
@@ -91,7 +84,6 @@ const activePeriod = (t) => t.grid().match(/Usage \d+[^\n]*\[(today|7d|month)\]/
     assert.doesNotMatch(t.grid(), /nothing fetched today/);
     assert.match(t.grid(), /\$1\.25/);
 
-    // Tab lists another period in the header tab row without reading again.
     assert.match(t.grid(), /API key \(AI_GATEWAY_API_KEY\) · updated/);
     const period = activePeriod(t);
     assert.ok(period, "the header tab row names the active period");
@@ -117,8 +109,6 @@ const activePeriod = (t) => t.grid().match(/Usage \d+[^\n]*\[(today|7d|month)\]/
   }
 }
 
-// While a read waits, the terminal keeps drawing and reading keys, and Ctrl+C
-// closes /usage and aborts the read.
 {
   const t = await startTerminal();
   try {
@@ -148,7 +138,6 @@ const activePeriod = (t) => t.grid().match(/Usage \d+[^\n]*\[(today|7d|month)\]/
   }
 }
 
-// Aborting the terminal while a read waits settles it at once.
 {
   const t = await startTerminal({ hold: true });
   try {

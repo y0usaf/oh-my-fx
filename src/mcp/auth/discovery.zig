@@ -1,38 +1,20 @@
-//! OAuth discovery, pure: the `WWW-Authenticate` challenge, the
-//! server's canonical URI and the resource check, the
-//! metadata URLs in order, which URLs may be fetched or
-//! used, and reading both metadata documents with their
-//! checks.
-
 const std = @import("std");
 const elicitation_url = @import("../protocol/elicitation_url.zig");
 const wire = @import("../protocol/wire.zig");
 
 const Allocator = std.mem.Allocator;
 
-// ---- Challenge ----
-
-/// The longest `error` a challenge keeps.
 pub const max_error_bytes = 64;
-/// The longest `error_description` a challenge keeps. A server chooses these
-/// words, and fx shows them to the person, so they are cut where they are kept.
 pub const max_description_bytes = 240;
 
 pub const Challenge = struct {
     resource_metadata: ?[]const u8 = null,
     scope: ?[]const u8 = null,
-    /// `error="insufficient_scope"`: a step-up.
     insufficient_scope: bool = false,
-    /// The `error` the server names for a refused token, such as
-    /// `invalid_token`, cut at `max_error_bytes`.
     error_code: ?[]const u8 = null,
-    /// Its `error_description`, cut at `max_description_bytes`.
     description: ?[]const u8 = null,
 };
 
-/// Reads the Bearer challenge in a `WWW-Authenticate` value, which may hold
-/// several challenges (RFC 9110 §11.6.1). Quoted values are unescaped into
-/// `a`. Null when no challenge is Bearer.
 pub fn parseChallenge(a: Allocator, value: []const u8) Allocator.Error!?Challenge {
     var c: Challenge = .{};
     var found = false;
@@ -48,7 +30,6 @@ pub fn parseChallenge(a: Allocator, value: []const u8) Allocator.Error!?Challeng
         while (j < value.len and isSpace(value[j])) j += 1;
         if (j < value.len and value[j] == '=' and name.len > 0) {
             j += 1;
-            // token68, such as base64 ending in "=": not a parameter.
             if (j == value.len or value[j] == '=' or value[j] == ',') {
                 while (j < value.len and value[j] == '=') j += 1;
                 i = j;
@@ -83,7 +64,6 @@ pub fn parseChallenge(a: Allocator, value: []const u8) Allocator.Error!?Challeng
                 c.description = cut(param, max_description_bytes);
             }
         } else {
-            // A scheme name starts a challenge; only the first Bearer counts.
             bearer = !found and std.ascii.eqlIgnoreCase(name, "Bearer");
             found = found or bearer;
             if (name.len == 0) i += 1;
@@ -92,8 +72,6 @@ pub fn parseChallenge(a: Allocator, value: []const u8) Allocator.Error!?Challeng
     return if (found) c else null;
 }
 
-/// `text` cut to at most `max` bytes, at the start of a character when it is
-/// UTF-8.
 fn cut(text: []const u8, max: usize) []const u8 {
     if (text.len <= max) return text;
     var end = max;
@@ -105,30 +83,19 @@ fn isSeparator(c: u8) bool {
     return isSpace(c) or c == ',' or c == '=' or c == '"';
 }
 
-/// Folded header lines count as whitespace too.
 fn isSpace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\r' or c == '\n';
 }
 
-// ---- URLs ----
-
 pub const Url = struct {
     scheme: []const u8,
-    /// The host as written, without brackets for IPv6.
     host: []const u8,
-    /// The port, the scheme's default when none is written.
     port: u16,
-    /// Everything up to the path: scheme, "://", and authority.
     origin: []const u8,
-    /// The path as written, "" for none.
     path: []const u8,
-    /// The path and query, without the fragment.
     rest: []const u8,
 };
 
-/// Splits an absolute http or https URL. Null for anything else, and for one
-/// with a space or control character in it, which a server's metadata may
-/// hold and a request line must not.
 pub fn parseUrl(url: []const u8) ?Url {
     if (elicitation_url.hasSpaceOrControl(url)) return null;
     const sep = std.mem.find(u8, url, "://") orelse return null;
@@ -171,14 +138,11 @@ pub fn sameOrigin(x: Url, y: Url) bool {
     return std.ascii.eqlIgnoreCase(x.scheme, y.scheme) and std.ascii.eqlIgnoreCase(x.host, y.host) and x.port == y.port;
 }
 
-/// The server's canonical URI, for `resource`: scheme and
-/// host lowercased, no fragment, no trailing slash on the path.
 pub fn canonicalResource(a: Allocator, url: []const u8) (Allocator.Error || error{InvalidUrl})![]const u8 {
     const u = parseUrl(url) orelse return error.InvalidUrl;
     const out = try a.alloc(u8, u.origin.len + u.rest.len);
     _ = std.ascii.lowerString(out[0..u.origin.len], u.origin);
     var rest = u.rest;
-    // The trailing slash of the path, before any query.
     const q = std.mem.findScalar(u8, rest, '?') orelse rest.len;
     var n = u.origin.len;
     if (q > 0 and rest[q - 1] == '/') {
@@ -190,8 +154,6 @@ pub fn canonicalResource(a: Allocator, url: []const u8) (Allocator.Error || erro
     return out[0 .. n + rest.len];
 }
 
-/// RFC 9728 §3.3: the resource metadata's `resource` names this server:
-/// the same origin, and its path the server's or a whole-segment prefix of it.
 pub fn resourceAllowed(server_url: []const u8, resource: []const u8) bool {
     const s = parseUrl(server_url) orelse return false;
     const r = parseUrl(resource) orelse return false;
@@ -202,10 +164,6 @@ pub fn resourceAllowed(server_url: []const u8, resource: []const u8) bool {
     return sp.len == rp.len or sp[rp.len] == '/';
 }
 
-/// Where to look for the resource metadata, in order: the
-/// challenge's `resource_metadata`, resolved against the server URL and only
-/// on its origin; then the well-known URI with the server's path,
-/// unless it is at the root; then the root one.
 pub fn resourceMetadataUrls(a: Allocator, server_url: []const u8, from_challenge: ?[]const u8) (Allocator.Error || error{InvalidUrl})![]const []const u8 {
     const s = parseUrl(server_url) orelse return error.InvalidUrl;
     var urls: std.ArrayList([]const u8) = .empty;
@@ -220,7 +178,6 @@ pub fn resourceMetadataUrls(a: Allocator, server_url: []const u8, from_challenge
     return urls.items;
 }
 
-/// The authorization server metadata URLs for `issuer`, in order.
 pub fn serverMetadataUrls(a: Allocator, issuer: []const u8) (Allocator.Error || error{InvalidUrl})![]const []const u8 {
     const u = parseUrl(issuer) orelse return error.InvalidUrl;
     const path = std.mem.trimEnd(u8, u.path, "/");
@@ -236,19 +193,13 @@ pub fn serverMetadataUrls(a: Allocator, issuer: []const u8) (Allocator.Error || 
     return urls.items;
 }
 
-/// HTTPS, or HTTP to a loopback host.
 pub fn secureOrLoopback(url: []const u8) bool {
     const u = parseUrl(url) orelse return false;
     return std.ascii.eqlIgnoreCase(u.scheme, "https") or isLoopback(u.host);
 }
 
-/// Why fx won't contact a URL for an MCP server.
 pub const Refusal = enum { insecure, internal };
 
-/// Why `url` may not be contacted for the MCP server at `server_url`, or null
-/// when it may. It must be HTTPS, or HTTP to loopback. A private, loopback,
-/// link-local, or cloud metadata host only when the MCP server itself is on
-/// loopback.
 pub fn refusal(url: []const u8, server_url: []const u8) ?Refusal {
     const u = parseUrl(url) orelse return .insecure;
     if (!secureOrLoopback(url)) return .insecure;
@@ -257,8 +208,6 @@ pub fn refusal(url: []const u8, server_url: []const u8) ?Refusal {
     return if (isLoopback(s.host) and isLoopback(u.host)) null else .internal;
 }
 
-/// An authorization server's metadata may be fetched, and the endpoints fx
-/// itself contacts used, only where `refusal` finds nothing.
 pub fn fetchable(url: []const u8, server_url: []const u8) bool {
     return refusal(url, server_url) == null;
 }
@@ -281,7 +230,6 @@ fn isInternal(host: []const u8) bool {
         (ip[0] == 169 and ip[1] == 254) or (ip[0] == 172 and ip[1] >= 16 and ip[1] <= 31) or
         (ip[0] == 192 and ip[1] == 168) or (ip[0] == 198 and (ip[1] == 18 or ip[1] == 19)) or ip[0] >= 224;
     if (std.mem.findScalar(u8, host, ':') == null) return false;
-    // IPv6: unspecified, unique local (fc00::/7), link-local (fe80::/10).
     if (std.mem.eql(u8, host, "::")) return true;
     if (host.len >= 2 and (std.ascii.toLower(host[0]) == 'f') and (std.ascii.toLower(host[1]) == 'c' or std.ascii.toLower(host[1]) == 'd')) return true;
     return host.len >= 3 and std.ascii.startsWithIgnoreCase(host, "fe") and std.mem.findScalar(u8, "89abAB", host[2]) != null;
@@ -299,19 +247,14 @@ fn ipv4(host: []const u8) ?[4]u8 {
     return if (n == 4) out else null;
 }
 
-// ---- Documents ----
-
 pub const ResourceMetadata = struct {
     resource: []const u8,
-    /// The first authorization server listed.
     issuer: []const u8,
-    /// `scopes_supported`, a raw JSON array, when listed.
     scopes: ?[]const u8,
 };
 
 pub const DocumentError = Allocator.Error || error{ Malformed, NoAuthorizationServer, ResourceMismatch, IssuerMismatch, NoPkce, InsecureEndpoint, InternalEndpoint };
 
-/// Reads protected resource metadata for `server_url`.
 pub fn parseResourceMetadata(a: Allocator, raw: []const u8, server_url: []const u8) DocumentError!ResourceMetadata {
     var found: [3]?[]const u8 = undefined;
     wire.objectFields(raw, &.{ "resource", "authorization_servers", "scopes_supported" }, &found) catch return error.Malformed;
@@ -331,19 +274,12 @@ pub const ServerMetadata = struct {
     token_endpoint: []const u8,
     registration_endpoint: ?[]const u8,
     revocation_endpoint: ?[]const u8,
-    /// `authorization_response_iss_parameter_supported` (RFC 9207 §2.3).
     iss_supported: bool,
-    /// `client_id_metadata_document_supported`.
     cimd_supported: bool,
-    /// `token_endpoint_auth_methods_supported`, a raw JSON array, when listed.
     auth_methods: ?[]const u8,
-    /// `scopes_supported`, a raw JSON array, when listed.
     scopes: ?[]const u8,
 };
 
-/// Reads authorization server metadata fetched for `issuer`: its issuer must
-/// be the same string, it must list S256, and its
-/// endpoints must be HTTPS or loopback.
 pub fn parseServerMetadata(a: Allocator, raw: []const u8, issuer: []const u8, server_url: []const u8) DocumentError!ServerMetadata {
     const names = [_][]const u8{
         "issuer",                                         "authorization_endpoint",                "token_endpoint",
@@ -359,7 +295,6 @@ pub fn parseServerMetadata(a: Allocator, raw: []const u8, issuer: []const u8, se
     if (!(wire.arrayHasString(pkce, "S256") catch return error.Malformed)) return error.NoPkce;
     var m: ServerMetadata = .{
         .issuer = got,
-        // The browser opens it; fx itself never contacts it.
         .authorization_endpoint = try endpoint(a, f[1] orelse return error.Malformed),
         .token_endpoint = try contacted(a, f[2] orelse return error.Malformed, server_url),
         .registration_endpoint = null,
@@ -380,7 +315,6 @@ fn endpoint(a: Allocator, raw: []const u8) DocumentError![]const u8 {
     return url;
 }
 
-/// An endpoint fx itself contacts, where `refusal` must find nothing.
 fn contacted(a: Allocator, raw: []const u8, server_url: []const u8) DocumentError![]const u8 {
     const url = (try wire.decodeString(a, raw)) orelse return error.Malformed;
     return switch (refusal(url, server_url) orelse return url) {
@@ -388,8 +322,6 @@ fn contacted(a: Allocator, raw: []const u8, server_url: []const u8) DocumentErro
         .internal => error.InternalEndpoint,
     };
 }
-
-// ---------------------------------------------------------------------------
 
 const testing = std.testing;
 
@@ -408,7 +340,6 @@ test "reads the Bearer challenge among others, quoted or not" {
     try testing.expectEqual(@as(?Challenge, null), try parseChallenge(a, "Basic realm=\"x\""));
     const bare = (try parseChallenge(a, "Bearer")).?;
     try testing.expectEqual(@as(?[]const u8, null), bare.scope);
-    // Parameters of a later scheme aren't the Bearer challenge's.
     const later = (try parseChallenge(a, "Bearer scope=\"a\", DPoP scope=\"b\"")).?;
     try testing.expectEqualStrings("a", later.scope.?);
 }
@@ -427,20 +358,16 @@ test "a challenge keeps the error and description a server names, cut at their b
     try testing.expectEqualStrings("invalid_token", named.error_code.?);
     try testing.expectEqualStrings("No authorization provided", named.description.?);
     try testing.expect(!named.insufficient_scope);
-    // A step-up still names its error, and is one.
     const step = (try parseChallenge(a, "Bearer error=\"insufficient_scope\", scope=\"a\"")).?;
     try testing.expect(step.insufficient_scope);
     try testing.expectEqualStrings("insufficient_scope", step.error_code.?);
     try testing.expectEqual(@as(?[]const u8, null), step.description);
-    // The error alone, the description alone, neither, and another scheme's.
     try testing.expectEqual(@as(?[]const u8, null), (try parseChallenge(a, "Bearer error=\"invalid_token\"")).?.description);
     try testing.expectEqual(@as(?[]const u8, null), (try parseChallenge(a, "Bearer error_description=\"x\"")).?.error_code);
     try testing.expectEqual(@as(?[]const u8, null), (try parseChallenge(a, "Bearer resource_metadata=\"u\"")).?.error_code);
     try testing.expectEqual(@as(?[]const u8, null), (try parseChallenge(a, "Basic realm=\"x\", Bearer scope=\"a\", DPoP error=\"nope\"")).?.error_code);
-    // The Bearer challenge's, after another scheme's, with escapes unwrapped.
     const later = (try parseChallenge(a, "Basic realm=\"x\", Bearer error=\"invalid_token\", error_description=\"a \\\"b\\\" c\"")).?;
     try testing.expectEqualStrings("a \"b\" c", later.description.?);
-    // Cut at the bounds, never inside a character.
     const long = try a.print("Bearer error=\"{s}\", error_description=\"{s}\"", .{ try repeated(a, "e", 200), try repeated(a, "d", 1000) });
     const cutoff = (try parseChallenge(a, long)).?;
     try testing.expectEqual(@as(usize, max_error_bytes), cutoff.error_code.?.len);
@@ -457,20 +384,14 @@ test "an error written with escapes is read as the word it spells" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // A quoted-pair escape in the name: the same word, so the same step-up (a fuzzer found this, after
-    // a first challenge that was not one).
     const spelled = (try parseChallenge(a, "Bearer error=\"insuffic\\ient_scope\", scope=\"a\"")).?;
     try testing.expect(spelled.insufficient_scope);
     try testing.expectEqualStrings("insufficient_scope", spelled.error_code.?);
     const after_broken = (try parseChallenge(a, "\"alm=\"a\", Bearer error=\"insuffic\\ient_scope\",Q=")).?;
     try testing.expect(after_broken.insufficient_scope);
-    // An escaped quote stays part of the value: it is kept as written, no step-up, and the words fx
-    // shows leave a code like it out (`login_words.isLogSafeCode`).
     const quoted = (try parseChallenge(a, "Bearer error=\"inv\\\"alid\"")).?;
     try testing.expect(!quoted.insufficient_scope);
     try testing.expectEqualStrings("inv\"alid", quoted.error_code.?);
-    // An escaped backslash is a backslash in the value, and outside quotes a backslash is part of it:
-    // neither spells the name.
     const escaped = (try parseChallenge(a, "Bearer error=\"insuffic\\\\ient_scope\"")).?;
     try testing.expect(!escaped.insufficient_scope);
     try testing.expectEqualStrings("insuffic\\ient_scope", escaped.error_code.?);
@@ -504,7 +425,6 @@ test "metadata URLs in the spec's order" {
     try testing.expectEqualStrings("https://x.com/custom/meta.json", prm[0]);
     try testing.expectEqualStrings("https://x.com/.well-known/oauth-protected-resource/public/mcp", prm[1]);
     try testing.expectEqualStrings("https://x.com/.well-known/oauth-protected-resource", prm[2]);
-    // Another origin's metadata URL is ignored; a server at the root has one candidate.
     const root = try resourceMetadataUrls(a, "https://x.com/", "https://evil.example.com/meta");
     try testing.expectEqual(@as(usize, 1), root.len);
     const pathed = try serverMetadataUrls(a, "https://auth.example.com/tenant1");
@@ -549,11 +469,9 @@ test "reads and checks both metadata documents" {
     const m = try parseServerMetadata(a, ok, "https://auth.x.com", "https://mcp.x.com/mcp");
     try testing.expect(m.iss_supported and !m.cimd_supported);
     try testing.expectEqualStrings("https://auth.x.com/register", m.registration_endpoint.?);
-    // The issuer is compared as a string: a trailing slash is another issuer.
     try testing.expectError(error.IssuerMismatch, parseServerMetadata(a, ok, "https://auth.x.com/", "https://mcp.x.com/mcp"));
     try testing.expectError(error.NoPkce, parseServerMetadata(a, "{\"issuer\":\"https://a\",\"authorization_endpoint\":\"https://a/x\",\"token_endpoint\":\"https://a/t\"}", "https://a", "https://mcp.x.com/mcp"));
     try testing.expectError(error.NoPkce, parseServerMetadata(a, "{\"issuer\":\"https://a\",\"authorization_endpoint\":\"https://a/x\",\"token_endpoint\":\"https://a/t\",\"code_challenge_methods_supported\":[\"plain\"]}", "https://a", "https://mcp.x.com/mcp"));
-    // S256 written with escapes is listed; a broken escape is a document that is not valid; a spelling of another method lists nothing.
     const pkce = [_]struct { []const u8, ?anyerror }{
         .{ "[\"S\\u0032\\u0035\\u0036\"]", null },
         .{ "[\"plain\",\"\\u0053256\"]", null },
@@ -588,7 +506,6 @@ test "a URL with a space or control character is no URL, so discovery never fetc
         try testing.expect(!secureOrLoopback(url));
     }
     try testing.expect(parseUrl("https://auth.x.com/token~X-Injected:1") != null);
-    // A token endpoint, an issuer and a challenge's metadata URL, each with a CR LF from the server and no space.
     const doc = "{\"issuer\":\"https://auth.x.com\",\"authorization_endpoint\":\"https://auth.x.com/a\",\"token_endpoint\":\"https://auth.x.com/t\\r\\nX-Injected:1\",\"code_challenge_methods_supported\":[\"S256\"]}";
     try testing.expectError(error.InsecureEndpoint, parseServerMetadata(a, doc, "https://auth.x.com", remote));
     try testing.expectError(error.Malformed, parseResourceMetadata(a, "{\"resource\":\"https://mcp.x.com/mcp\",\"authorization_servers\":[\"https://auth.x.com/\\r\\nX-Injected:1\"]}", remote));
@@ -606,18 +523,14 @@ test "the endpoints fx contacts follow the fetch rule; the browser's needs only 
     const doc = "{{\"issuer\":\"https://auth.x.com\",\"authorization_endpoint\":\"{s}\",\"token_endpoint\":\"{s}\",\"code_challenge_methods_supported\":[\"S256\"]{s}}}";
     const internal = [_][]const u8{ "https://10.0.0.5/t", "https://127.0.0.1/t", "http://localhost:9/t", "https://0.0.0.0:1/t", "https://169.254.169.254/t", "https://metadata.google.internal/t", "https://[::1]/t", "https://[fd00::1]/t" };
     for (internal) |url| {
-        // As the token endpoint, the registration endpoint, or the revocation endpoint.
         try testing.expectError(error.InternalEndpoint, parseServerMetadata(a, try a.print(doc, .{ "https://auth.x.com/a", url, "" }), "https://auth.x.com", remote));
         const registration = try a.print(",\"registration_endpoint\":\"{s}\"", .{url});
         try testing.expectError(error.InternalEndpoint, parseServerMetadata(a, try a.print(doc, .{ "https://auth.x.com/a", "https://auth.x.com/t", registration }), "https://auth.x.com", remote));
         const revocation = try a.print(",\"revocation_endpoint\":\"{s}\"", .{url});
         try testing.expectError(error.InternalEndpoint, parseServerMetadata(a, try a.print(doc, .{ "https://auth.x.com/a", "https://auth.x.com/t", revocation }), "https://auth.x.com", remote));
     }
-    // Plain HTTP to another host is insecure, wherever it is.
     try testing.expectError(error.InsecureEndpoint, parseServerMetadata(a, try a.print(doc, .{ "https://auth.x.com/a", "http://auth.x.com/t", "" }), "https://auth.x.com", remote));
-    // The browser opens the authorization endpoint; fx never contacts it.
     _ = try parseServerMetadata(a, try a.print(doc, .{ "https://10.0.0.5/a", "https://auth.x.com/t", "" }), "https://auth.x.com", remote);
-    // A loopback MCP server may use a loopback authorization server, but no other internal host.
     const loopback = "http://127.0.0.1:8000/mcp";
     _ = try parseServerMetadata(a, try a.print(doc, .{ "http://127.0.0.1:9/a", "http://127.0.0.1:9/t", ",\"registration_endpoint\":\"http://localhost:9/r\"" }), "https://auth.x.com", loopback);
     try testing.expectError(error.InternalEndpoint, parseServerMetadata(a, try a.print(doc, .{ "http://127.0.0.1:9/a", "https://10.0.0.5/t", "" }), "https://auth.x.com", loopback));

@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-"""Check that every spec still catches the bugs it exists to catch.
-
-Each mutant plants one realistic design bug in a temporary copy of a spec
-and runs TLC on it. The run passes only if TLC reports the expected
-invariant as violated. Run after changing any spec:
-
-    ./mutants.py
-
-Needs the same Java runtime and tla2tools.jar as check.sh.
-"""
 import os
 import pathlib
 import shutil
@@ -19,7 +9,6 @@ import tempfile
 HERE = pathlib.Path(__file__).resolve().parent
 JAR = os.environ.get("TLA2TOOLS_JAR", os.path.expanduser("~/.local/share/tla/tla2tools.jar"))
 
-# (spec, bug description, text to replace, replacement, invariant that must fail)
 MUTANTS = [
     ("Wiring", "a fork reuses a session that exists",
      "    /\\ f \\notin {cur, next}\n    /\\ ~made[f]\n",
@@ -190,8 +179,6 @@ MUTANTS = [
      'form |-> [d \\in Digests |-> IF d \\in asked THEN "ref" ELSE "none"],\n'
      '                requested |-> TRUE',
      "RefHasBlob"),
-    # A failed save losing the image, once per place that keeps it, so each
-    # mutant fails only its own invariant.
     ("PromptImages", "a request leaves out an image kept inline",
      'sent |-> {d \\in turn.asked : turn.form[d] \\in Forms}',
      'sent |-> {d \\in turn.asked : turn.form[d] = "ref"}',
@@ -241,7 +228,6 @@ def main():
         print("needs a Java runtime and tla2tools.jar (see check.sh)", file=sys.stderr)
         return 2
     survivors = 0
-    # Spec names on the command line run only their mutants.
     wanted = set(sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="session-manager-mutants-") as tmp:
         for index, (spec, desc, old, new, expected) in enumerate(MUTANTS):
@@ -255,7 +241,6 @@ def main():
                 survivors += 1
                 continue
             (work / f"{spec}.tla").write_text(text.replace(old, new, 1))
-            # A smaller model, when the full one is too large to search per mutant.
             small = HERE / f"{spec}.mutants.cfg"
             shutil.copy(small if small.exists() else HERE / f"{spec}.cfg", work / f"{spec}.cfg")
             run = subprocess.run(
@@ -265,7 +250,6 @@ def main():
                 cwd=work, capture_output=True, text=True, timeout=900,
             )
             output = run.stdout + run.stderr
-            # "temporal": a liveness property must fail; TLC names none.
             if (f"Invariant {expected} is violated" in output
                     or f"Action property {expected} is violated" in output
                     or (expected == "temporal" and "Temporal properties were violated" in output)):

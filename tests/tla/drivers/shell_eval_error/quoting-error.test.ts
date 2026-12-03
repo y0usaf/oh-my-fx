@@ -1,22 +1,3 @@
-// Runs the built fx with each login shell this machine has (zsh, bash 3.2, and a
-// bash 4 or later when one is installed) through the quoting-error scenario of
-// tests/e2e/ask-presentation.test.ts, hands fx's real output to the test's own
-// matcher (tests/e2e/shell-eval-error.ts), and has TLC replay what happened
-// through tests/tla/shell_eval_error/ShellEvalError.tla. No model calls: a local
-// fake gateway serves the tool call.
-//
-// fx takes the login shell from the passwd entry, so login-shell.c is built into
-// a library that DYLD_INSERT_LIBRARIES loads into fx to name the shell (macOS
-// only; a machine without a shell is skipped and says why).
-//
-// 1. The matcher must agree with the model on every real run: it accepts the
-//    quoting error of each shell, with a one-digit and a two-digit line number,
-//    and rejects a run without the error.
-// 2. Controls: planted wrong matchers (the pattern before the fix, one that
-//    accepts any line, one fixed to line 7) and a tampered or empty observation
-//    must be rejected.
-// 3. Lines no shell here prints, such as bash 5's, the shape the PGSO log showed
-//    for bash 3.2, and near misses, go through the matcher on any platform.
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -47,7 +28,6 @@ type Observation = {
 
 const CANDIDATES = ["/bin/zsh", "/usr/bin/zsh", "/bin/bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash", "/usr/bin/bash"];
 
-// A long startup file moves the line number bash reports to two digits.
 const SCENARIOS: Scenario[] = [
   { name: "unclosed quote", kind: "error", command: 'echo "oops', aliases: 0 },
   { name: "unclosed quote after a long startup file", kind: "error", command: 'echo "oops', aliases: 40 },
@@ -80,7 +60,6 @@ function findShells(): Shell[] {
 }
 
 let library: string | null = null;
-// ./login-shell.c, built once per run.
 function loginShellLibrary(): string {
   if (library) return library;
   const out = join(artifacts, "login-shell.dylib");
@@ -98,8 +77,6 @@ function shellToolResult(body: string): { output_delta?: string; retry_guidance?
   return JSON.parse(part.output.value);
 }
 
-// The class of the first line a shell printed, by what the line looks like, and
-// not by the matcher under test.
 function classify(output: string): { line: LineClass; lineNumber: number | null } {
   const first = output.split("\n").find((entry) => entry.trim() !== "") ?? "";
   if (/^\(eval\):1: /.test(first)) return { line: "evalLine1", lineNumber: 1 };
@@ -140,12 +117,10 @@ async function runFx(shell: Shell, scenario: Scenario, index: number): Promise<O
     writeFileSync(join(root, "stderr.txt"), stderr);
     assert.equal(code, 0, `${label}: fx exited ${code}\n${stderr}`);
     assert.ok(!stderr.includes("shell snapshot unavailable"), `${label}: the snapshot fell back\n${stderr}`);
-    // The fake gateway must have counted the tool call and the answer after it.
     assert.equal(gateway.requests.length, 2, `${label}: the gateway saw ${gateway.requests.length} requests\n${stderr}`);
     const body = gateway.requests[1]!.body;
     writeFileSync(join(root, "request.json"), body);
     const result = shellToolResult(body);
-    // fx names the login shell it runs in the turn context of every request.
     assert.ok(body.includes(`shell_path: ${shell.path}\\n`), `${label}: fx did not run ${shell.path} as the login shell`);
     const { line, lineNumber } = classify(result.output_delta ?? "");
     if (scenario.kind === "error") {
@@ -168,7 +143,6 @@ function observedModule(observed: Pick<Observation, "name" | "shell" | "shellPat
   return `---- MODULE ShellEvalErrorObserved ----\nEXTENDS ShellEvalError\nObservedRuns == ${runs}\n====\n`;
 }
 
-/// ACCEPTED when TLC replays every observed run through the model.
 async function replay(observed: Parameters<typeof observedModule>[0], label: string): Promise<"ACCEPTED" | "REJECTED"> {
   const dir = join(artifacts, "tlc", label);
   mkdirSync(dir, { recursive: true });
@@ -212,15 +186,12 @@ function observations(): Promise<Observation[]> {
 
 test.skipIf(!supported)("the test's matcher accepts the quoting error of every login shell here, and TLC accepts the runs", async () => {
   const runs = await observations();
-  // The two-digit line number the long startup file is meant to produce.
   for (const run of runs.filter((r) => r.shell === "bash32" && r.name.includes("long startup"))) {
     assert.ok((run.lineNumber ?? 0) >= 10, `bash 3.2 reported line ${run.lineNumber} after a long startup file`);
   }
   assert.equal(await replay(runs, "real"), "ACCEPTED", `TLC did not accept the runs:\n${table(runs)}`);
 }, TIMEOUT);
 
-// A wrong matcher judges the same real output; TLC must refuse the runs. A
-// matcher is checked only when the machine has the run that tells it apart.
 const MUTANTS: Array<{ name: string; pattern: RegExp; needs: (o: Observation) => boolean }> = [
   { name: "the pattern before the fix", pattern: /\(eval\):1:|\/dev\/fd\/0: eval:/, needs: (o) => o.shell === "bash32" && o.kind === "error" },
   { name: "a pattern that accepts any line", pattern: /(?:)/, needs: (o) => o.kind === "clean" },
@@ -247,10 +218,6 @@ test.skipIf(!supported)("controls: planted wrong matchers and a tampered or empt
   assert.equal(await replay([], "empty"), "REJECTED", "TLC accepted an empty observation");
 }, TIMEOUT);
 
-// Lines that shells print, written out so the matcher meets the ones this
-// machine cannot make: bash 5's, from the tests in src/tools/shell/shell.zig, and
-// the shape the PGSO log showed for bash 3.2, plus near misses that are not the
-// quoting error. The matcher sees the line inside a JSON request body.
 const LINES: Array<[string, string, boolean]> = [
   ["zsh", '(eval):1: unmatched "', true],
   ["bash 5", "/dev/fd/0: eval: line 2: unexpected EOF while looking for matching `\"'", true],

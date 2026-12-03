@@ -1,6 +1,3 @@
-//! A FIFO that a test's hook writes its pid to. The test waits for that write
-//! instead of polling a file. Test-only: no product code reaches it.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const poll_once = @import("../shared/poll_once.zig");
@@ -9,15 +6,9 @@ const testing_pid = @import("../shared/testing_pid.zig");
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
-/// How many times `groupGone` asks the kernel while the answer is EPERM. XNU can
-/// report EPERM for a short time after a group dies, so the answer settles later.
 const settle_max_polls = 600;
-/// The pause between two `groupGone` asks, in milliseconds.
 const settle_poll_ms = 5;
 
-/// Whether a process group has no members left, by the kernel's answer to signal 0.
-/// ProcessNotFound means gone. EPERM is polled again, up to `settle_max_polls`, and
-/// a group that still answers so after that is not gone. Any other answer is not gone.
 pub fn groupGone(group: std.posix.pid_t) bool {
     return groupGoneWith(LibcKill, group);
 }
@@ -33,7 +24,6 @@ const LibcKill = struct {
 };
 
 fn groupGoneWith(comptime Killer: type, group: std.posix.pid_t) bool {
-    // A group of 1 or less names no one group: negated, 1 would ask about every process of the user.
     _ = testing_pid.group(group) catch return false;
     for (0..settle_max_polls) |_| {
         Killer.call(group) catch |err| switch (err) {
@@ -85,8 +75,6 @@ test "FXC-2431: an unexpected kill error is not gone and is not polled again" {
     try std.testing.expectEqual(@as(usize, 1), ScriptedKill.calls);
 }
 
-/// A kill that answers each call with the next step of the script, and repeats the
-/// last step once the script runs out.
 const ScriptedKill = struct {
     const Step = union(enum) {
         alive,
@@ -116,8 +104,6 @@ pub const Signal = struct {
     path: [:0]u8,
     file: std.Io.File,
 
-    /// Makes the FIFO `dir/name` and opens it for reading and writing. That open keeps a writer
-    /// reference, so the reader never sees a hang-up before the hook writes. `deinit` frees it.
     pub fn create(alloc: std.mem.Allocator, dir: []const u8, name: []const u8) !Signal {
         const path = try std.Io.Dir.path.joinZ(alloc, &.{ dir, name });
         errdefer alloc.free(path);
@@ -126,17 +112,13 @@ pub const Signal = struct {
         return .{ .path = path, .file = file };
     }
 
-    /// Closes the FIFO and deletes it.
     pub fn deinit(self: *Signal, alloc: std.mem.Allocator) void {
         const io = io_mod.getIo();
         self.file.close(io);
-        // A failed delete leaves the FIFO in the test's tmp dir, which the test removes.
         std.Io.Dir.deleteFileAbsolute(io, self.path) catch {};
         alloc.free(self.path);
     }
 
-    /// Waits up to `limit_ms` for one line the hook wrote, and returns it without its newline.
-    /// Returns error.Timeout when no line arrives in time.
     pub fn waitLine(self: *Signal, buf: []u8, limit_ms: u32) ![]const u8 {
         const io = io_mod.getIo();
         const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + @as(i64, limit_ms);

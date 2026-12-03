@@ -8,22 +8,9 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const magic = "FXCP";
-/// Version 2 stores inline image bytes raw in a blob section after the JSON.
-/// Its little-endian payload is:
-///   u32 json_len | json | u32 blob_count | (u32 blob_len | blob)*
 const version: u16 = 2;
-/// Version 3 has version 2's layout, and its JSON may name images instead of
-/// holding their bytes: ones the host stored (`inline_ref`), or ones the
-/// session dropped. Only a checkpoint that names one is version 3, so an fx
-/// that reads only version 2 reports a newer checkpoint instead of an
-/// invalid one.
 const naming_version: u16 = 3;
-/// Version 4 has version 3's layout, and its history holds a turn at
-/// execution schema 11 or later (`session_codec.executionUsesNotesSchema`:
-/// D93, D94, D103, D106), so an fx that reads only up to version 3 reports a
-/// newer checkpoint instead of an invalid one.
 const notes_version: u16 = 4;
-/// Version 1 embedded inline image bytes as base64 inside a JSON-only payload.
 const json_only_version: u16 = 1;
 const header_bytes: usize = 4 + 2 + 2 + 4 + Sha256.digest_length;
 const length_bytes: usize = 4;
@@ -37,12 +24,6 @@ pub const Error = Allocator.Error || error{
     UnsupportedCheckpointVersion,
 };
 
-/// What a checkpoint records about the agent that saved it, so a resume can
-/// tell when it continues with another libfx, other tools, or another model.
-/// Each field is the host's opaque text, empty when it gave none: the model
-/// at most `durable_model.max_bytes`, the others at most
-/// `max_meta_field_bytes`. Older checkpoints carry none, and readers that
-/// predate it ignore it.
 pub const Meta = struct {
     libfx_version: []const u8 = "",
     tool_schema_hash: []const u8 = "",
@@ -58,7 +39,6 @@ pub const Meta = struct {
             self.model.len <= durable_model.max_bytes;
     }
 
-    /// A copy owned by `alloc`, for `free`.
     pub fn dupe(self: Meta, alloc: Allocator) Allocator.Error!Meta {
         const libfx_version = try alloc.dupe(u8, self.libfx_version);
         errdefer alloc.free(libfx_version);
@@ -67,14 +47,12 @@ pub const Meta = struct {
         return .{ .libfx_version = libfx_version, .tool_schema_hash = tool_schema_hash, .model = try alloc.dupe(u8, self.model) };
     }
 
-    /// Frees a `Meta` that `dupe` or `decode` returned.
     pub fn free(self: Meta, alloc: Allocator) void {
         alloc.free(self.libfx_version);
         alloc.free(self.tool_schema_hash);
         alloc.free(self.model);
     }
 
-    /// Writes it as the JSON object `fromJson` reads.
     pub fn writeJson(self: Meta, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.writeAll("{\"libfxVersion\":");
         try text_utils.writeJsonCompact(self.libfx_version, writer);
@@ -85,14 +63,11 @@ pub const Meta = struct {
         try writer.writeByte('}');
     }
 };
-/// The longest libfx version or tool schema hash a host may give. A model id
-/// is bounded by `durable_model.max_bytes` instead.
 pub const max_meta_field_bytes: usize = 1024;
 
 pub const Decoded = struct {
     history: []types.HistoryTurn,
     usage: types.Usage,
-    /// Owned by the decoding allocator.
     meta: Meta,
 
     pub fn deinit(self: *Decoded, alloc: Allocator) void {
@@ -102,8 +77,6 @@ pub const Decoded = struct {
     }
 };
 
-/// `meta` is recorded when any of its fields is set; each must fit its bound
-/// (`Meta.fits`). The checkpoint holds every image's bytes.
 pub fn encode(
     alloc: Allocator,
     history: []const types.HistoryTurn,
@@ -113,8 +86,6 @@ pub fn encode(
     return encodeWith(alloc, history, usage, meta, null);
 }
 
-/// Like `encode`, but names the images `stored` holds instead of holding
-/// their bytes.
 pub fn encodeNamingImages(
     alloc: Allocator,
     history: []const types.HistoryTurn,
@@ -173,7 +144,6 @@ fn encodeWith(
     const payload_len = payloadBytes(json.written().len, blob_section_bytes);
     if (payload_len > payload_limit) return error.CheckpointTooLarge;
 
-    // Every length below is bounded by payload_limit, so each fits in a u32.
     const out = try alloc.alloc(u8, header_bytes + payload_len);
     var cursor: usize = header_bytes;
     writeSection(out, &cursor, json.written());
@@ -208,9 +178,6 @@ pub fn decode(alloc: Allocator, bytes: []const u8) Error!Decoded {
     return decodeWithImages(alloc, bytes, null);
 }
 
-/// Like `decode`, but resolves named images through `names`. Without it a
-/// checkpoint that names images is invalid. A name `names` cannot resolve is
-/// recorded there, and the decoded images it names have no bytes.
 pub fn decodeWithImages(alloc: Allocator, bytes: []const u8, names: ?*session_codec.ImageResolver) Error!Decoded {
     if (bytes.len < header_bytes or bytes.len > max_checkpoint_bytes) {
         return error.CorruptCheckpoint;
@@ -238,22 +205,18 @@ pub fn decodeWithImages(alloc: Allocator, bytes: []const u8, names: ?*session_co
     var reader: PayloadReader = .{ .bytes = payload };
     const json = reader.section() orelse return error.CorruptCheckpoint;
     const blob_count = reader.length() orelse return error.CorruptCheckpoint;
-    // Every blob needs at least its length prefix.
     if (blob_count > reader.remaining() / length_bytes) return error.CorruptCheckpoint;
     const blobs = try alloc.alloc([]const u8, blob_count);
     defer alloc.free(blobs);
     for (blobs) |*blob| blob.* = reader.section() orelse return error.CorruptCheckpoint;
     if (reader.remaining() != 0) return error.CorruptCheckpoint;
     var blob_reader: session_codec.ImageBlobReader = .{ .blobs = blobs };
-    // Only a version 3 or 4 checkpoint names images.
     return decodeJson(alloc, json, .{
         .blobs = &blob_reader,
         .names = if (checkpoint_version == naming_version or checkpoint_version == notes_version) names else null,
     });
 }
 
-/// Reads length-prefixed sections from a version 2 payload. Returned slices
-/// borrow from `bytes`.
 const PayloadReader = struct {
     bytes: []const u8,
     offset: usize = 0,
@@ -321,8 +284,6 @@ fn decodeMeta(alloc: Allocator, value: ?std.json.Value) Error!Meta {
     return borrowed.dupe(alloc);
 }
 
-/// Reads the object `Meta.writeJson` writes; fields it does not know are
-/// left alone. The result borrows from `value`.
 pub fn metaFromJson(value: std.json.Value) error{InvalidMeta}!Meta {
     if (value != .object) return error.InvalidMeta;
     var meta: Meta = .{};
@@ -368,7 +329,6 @@ test "kernel checkpoint carries the saving agent's libfx, tools and model" {
     try std.testing.expectEqualStrings("provider/model", decoded.meta.model);
     try std.testing.expectEqualStrings("world", decoded.history[0].assistant.assistant);
 
-    // A checkpoint saved without it, as older ones were, decodes with none.
     const bare = try encode(alloc, &history, .{}, .{});
     defer alloc.free(bare);
     try std.testing.expect(std.mem.find(u8, bare, "\"meta\"") == null);
@@ -397,7 +357,6 @@ test "kernel checkpoint refuses meta that is not short text" {
         "{\"history\":[],\"usage\":{},\"meta\":{\"model\":\"" ++ text_utils.repeat("m", durable_model.max_bytes + 1) ++ "\"}}",
     };
     for (cases) |json| try std.testing.expectError(error.InvalidCheckpoint, decodeJson(alloc, json, .{}));
-    // Fields it does not know are left alone.
     var decoded = try decodeJson(alloc, "{\"history\":[],\"usage\":{},\"meta\":{\"model\":\"m\",\"later\":1}}", .{});
     defer decoded.deinit(alloc);
     try std.testing.expectEqualStrings("m", decoded.meta.model);
@@ -538,7 +497,6 @@ test "kernel checkpoint stores inline image bytes raw beside the JSON" {
     defer alloc.free(bytes);
 
     try std.testing.expectEqual(version, std.mem.readInt(u16, bytes[4..6], .little));
-    // The only blob is the image itself, unencoded, at the end of the payload.
     try std.testing.expect(std.mem.endsWith(u8, bytes, png));
     try std.testing.expect(std.mem.find(u8, bytes, "\"inline_blob\":0") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"inline_data\"") == null);
@@ -663,12 +621,10 @@ test "kernel checkpoint names stored images and keeps the bytes of the rest" {
     const bytes = try encodeNamingImages(alloc, &history, .{}, .{}, &stored);
     defer alloc.free(bytes);
     try std.testing.expectEqual(naming_version, std.mem.readInt(u16, bytes[4..6], .little));
-    // The stored image is named, not held; the other keeps its raw blob.
     try std.testing.expect(std.mem.find(u8, bytes, stored_png) == null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"inline_ref\":\"" ++ stored_image.digest_hex ++ "\"") != null);
     try std.testing.expect(std.mem.endsWith(u8, bytes, kept_png));
 
-    // Without the host's images it cannot be read.
     try std.testing.expectError(error.InvalidCheckpoint, decode(alloc, bytes));
 
     var staged: session_codec.StagedImages = .{};
@@ -696,7 +652,6 @@ test "kernel checkpoint names a stored image with its size" {
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, std.fmt.comptimePrint("\"inline_size\":{d}", .{png.len})) != null);
 
-    // A staged image whose size is not the one recorded is refused.
     const sized = "\"inline_size\":";
     const resized = try alloc.dupe(u8, bytes);
     defer alloc.free(resized);
@@ -718,7 +673,6 @@ test "kernel checkpoint keeps a dropped image's name alone, at the naming versio
     fixture.images[0].inline_data = null;
     try std.testing.expect(fixture.images[0].droppedFromSession());
 
-    // Even where no image is named, a dropped one needs the naming version.
     const bytes = try encode(alloc, &fixture.history, .{}, .{});
     defer alloc.free(bytes);
     try std.testing.expectEqual(naming_version, std.mem.readInt(u16, bytes[4..6], .little));
@@ -732,8 +686,6 @@ test "kernel checkpoint keeps a dropped image's name alone, at the naming versio
     try std.testing.expectEqualStrings(&fixture.digest_hex, image.snapshot_sha256.?);
 }
 
-/// A history of one turn whose one tool call returned one image, held as
-/// base64 and named as the host stored it.
 const TestToolImageHistory = struct {
     digest_hex: [Sha256.digest_length * 2]u8,
     encoded: [64]u8,
@@ -779,12 +731,10 @@ test "kernel checkpoint names a stored tool image and reads it back from the hos
     const bytes = try encodeNamingImages(alloc, &fixture.history, .{}, .{}, &stored);
     defer alloc.free(bytes);
     try std.testing.expectEqual(naming_version, std.mem.readInt(u16, bytes[4..6], .little));
-    // Named and sized, never held.
     try std.testing.expect(std.mem.find(u8, bytes, fixture.images[0].data) == null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"inline_ref\":\"" ++ fixture.digest_hex ++ "\"") != null);
     try std.testing.expect(std.mem.find(u8, bytes, std.fmt.comptimePrint("\"inline_size\":{d}", .{png.len})) != null);
 
-    // Without the host's images it cannot be read.
     try std.testing.expectError(error.InvalidCheckpoint, decode(alloc, bytes));
 
     var staged: session_codec.StagedImages = .{};
@@ -870,7 +820,6 @@ test "kernel checkpoint rejects a name that is not the image's digest" {
     const bytes = try encodeNamingImages(alloc, &fixture.history, .{}, .{}, &stored);
     defer alloc.free(bytes);
 
-    // Point the reference at another staged image.
     const other = "\x89PNG\r\n\x1a\nsomething-else";
     const other_name = session_codec.imageNameOf(other);
     const renamed = try alloc.dupe(u8, bytes);

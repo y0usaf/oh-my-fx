@@ -15,7 +15,6 @@ pub const ProviderId = union(enum) {
         binding: ?[32]u8 = null,
     },
 
-    /// Borrows the inline name; built-in names have static storage.
     pub fn label(self: *const ProviderId) []const u8 {
         return switch (self.*) {
             .gateway => "gateway",
@@ -53,8 +52,6 @@ pub const ProviderId = union(enum) {
         );
     }
 
-    /// A name from a flag or settings that has no definition is unknown; a
-    /// saved session's bound name whose definition is gone was removed.
     pub fn bind(self: ProviderId, registry: configured_provider.Registry) error{ UnknownConfiguredProvider, ConfiguredProviderChanged, ConfiguredProviderRemoved }!ProviderId {
         if (self != .configured) return self;
         const definition = registry.get(self.label()) orelse
@@ -77,8 +74,6 @@ pub const ProviderId = union(enum) {
     }
 };
 
-/// Name-only key for provider-keyed stores whose lookups never inspect
-/// binding identity. Narrower than ProviderId so bounded maps copy less.
 pub const NameKey = struct {
     bytes: [configured_provider.max_id_bytes]u8 = @splat(0),
     len: u8 = 0,

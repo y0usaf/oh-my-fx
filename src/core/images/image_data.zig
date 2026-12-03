@@ -39,7 +39,6 @@ test "tool source references support deferred images without weakening validatio
     try std.testing.expectError(error.InvalidImage, list.appendWithSourceRef("", "image/png", "bad\nref"));
 }
 
-/// Owns validated images until take transfers them to the result owner.
 pub const ImageList = struct {
     alloc: Allocator,
     items: std.ArrayList(types.ToolImage) = .empty,
@@ -154,8 +153,6 @@ fn detectFormat(bytes: []const u8) ?ImageFormat {
     return null;
 }
 
-/// The strictest supported provider permits an image up to 8000 pixels per
-/// side, but limits every image to 2000 when a request carries over 20 images.
 pub const max_image_dimension: u32 = 2000;
 pub const max_single_image_dimension: u32 = 8000;
 pub const strict_image_count: usize = 20;
@@ -179,7 +176,6 @@ pub fn countRequestImages(messages: []const types.ChatMessage) usize {
     return count;
 }
 
-/// Padded base64 length of `raw_bytes`, or null when it overflows `usize`.
 pub fn encodedImageBytes(raw_bytes: usize) ?usize {
     const groups = @divTrunc(std.math.add(usize, raw_bytes, 2) catch return null, 3);
     return std.math.mul(usize, groups, 4) catch null;
@@ -199,30 +195,19 @@ pub const Dimensions = struct {
     }
 };
 
-/// Reads pixel dimensions from a PNG, JPEG, GIF, or WebP header without
-/// decoding pixels. Returns null for unsupported, truncated, or malformed
-/// headers, including a JPEG whose frame header lies beyond `bytes`.
 pub fn imageDimensions(bytes: []const u8) ?Dimensions {
     return dimensionsFrom(.{ .raw = bytes });
 }
 
-/// `imageDimensions` for standard base64 image data. Decodes only the header
-/// bytes it inspects, so it never allocates or decodes the whole image.
 pub fn encodedImageDimensions(encoded: []const u8) ?Dimensions {
     return dimensionsFrom(.{ .base64 = encoded });
 }
 
-/// Reads image bytes on demand from caller-owned storage such as a file.
-/// `read_at` copies bytes starting at `offset` into `buffer` and returns the
-/// copied prefix, which is shorter at the end of the data or on failure.
 pub const PositionalReader = struct {
     context: *const anyopaque,
     read_at: *const fn (context: *const anyopaque, offset: u64, buffer: []u8) []const u8,
 };
 
-/// Like `imageDimensions`, but reads only the header bytes it needs, so a
-/// JPEG frame header behind large metadata segments is found without
-/// loading the whole image.
 pub fn positionalImageDimensions(reader: PositionalReader) ?Dimensions {
     return dimensionsFrom(.{ .positional = reader });
 }
@@ -232,9 +217,6 @@ const ImageBytes = union(enum) {
     base64: []const u8,
     positional: PositionalReader,
 
-    /// Copies decoded bytes starting at `offset` into `buffer` and returns the
-    /// copied prefix. The prefix is shorter than `buffer` at the end of the
-    /// data or where base64 text is malformed.
     fn read(self: ImageBytes, offset: usize, buffer: []u8) []const u8 {
         switch (self) {
             .raw => |bytes| {
@@ -272,10 +254,7 @@ fn readBase64(encoded: []const u8, offset: usize, buffer: []u8) []const u8 {
     return buffer[0..written];
 }
 
-/// Longest fixed-offset header any supported format needs (WebP VP8/VP8X).
 const header_probe_bytes = 30;
-/// Bounds the JPEG marker walk; real files reach their frame header within a
-/// few dozen segments.
 const max_jpeg_segments = 4096;
 
 fn dimensionsFrom(source: ImageBytes) ?Dimensions {
@@ -342,8 +321,6 @@ fn isJpegStartOfFrame(marker: u8) bool {
     };
 }
 
-/// Walks JPEG marker segments to the first frame header. Each step advances
-/// the offset, and the walk stops after `max_jpeg_segments` markers.
 fn jpegDimensions(source: ImageBytes) ?Dimensions {
     var offset: usize = 2;
     for (0..max_jpeg_segments) |_| {
@@ -352,11 +329,8 @@ fn jpegDimensions(source: ImageBytes) ?Dimensions {
         if (segment.len < 2 or segment[0] != 0xff) return null;
         const marker = segment[1];
         switch (marker) {
-            // Fill byte before a marker.
             0xff => offset += 1,
-            // Standalone markers carry no length.
             0x01, 0xd0...0xd8 => offset += 2,
-            // End of image or scan data before any frame header.
             0xd9, 0xda => return null,
             else => {
                 if (segment.len < 4) return null;
@@ -376,8 +350,6 @@ fn jpegDimensions(source: ImageBytes) ?Dimensions {
     return null;
 }
 
-/// Test fixture shared by image tests: a PNG signature and IHDR declaring the
-/// size, enough for type and pixel-size checks but not for decoding.
 pub fn testPngHeader(width: u32, height: u32) [24]u8 {
     var bytes: [24]u8 = undefined;
     @memcpy(bytes[0..16], "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR");
@@ -386,8 +358,6 @@ pub fn testPngHeader(width: u32, height: u32) [24]u8 {
     return bytes;
 }
 
-// SOI, APP0, DHT, one fill byte, then a progressive frame header and EOI, so
-// the marker walk crosses variable-length, standalone, and fill markers.
 const test_jpeg_template = "\xff\xd8" ++
     "\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00" ++
     "\xff\xc4\x00\x04\x00\x00" ++
@@ -396,8 +366,6 @@ const test_jpeg_template = "\xff\xd8" ++
     "\xff\xd9";
 const test_jpeg_frame_offset = 27;
 
-/// Test fixture shared by image tests: a JPEG whose frame header declares the
-/// size, enough for type and pixel-size checks but not for decoding.
 pub fn testJpeg(width: u16, height: u16) [test_jpeg_template.len]u8 {
     var bytes = test_jpeg_template.*;
     std.mem.writeInt(u16, bytes[test_jpeg_frame_offset + 5 ..][0..2], height, .big);
@@ -405,8 +373,6 @@ pub fn testJpeg(width: u16, height: u16) [test_jpeg_template.len]u8 {
     return bytes;
 }
 
-/// Test fixture: a JPEG whose frame header follows six maximum-size APP1
-/// segments, beyond the first 256 KiB of the file. The caller owns the result.
 pub fn testJpegBehindMetadata(alloc: Allocator, width: u16, height: u16) ![]u8 {
     const segment_count = 6;
     const segment_len: usize = 2 + 65535;
@@ -552,11 +518,8 @@ test "image dimension parsing stays bounded on arbitrary bytes" {
             &testGif(1, 1),
             &testWebpExtended(2, 2),
             "\xff\xd8\xff\xff\xff\xff",
-            // JPEG segment length that runs past the input.
             "\xff\xd8\xff\xe0\xff\xff",
-            // PNG IHDR with a zero length and a maximal size.
             "\x89PNG\r\n\x1a\n\x00\x00\x00\x00IHDR\xff\xff\xff\xff\xff\xff\xff\xff",
-            // RIFF header naming WebP with no chunk.
             "RIFF\x00\x00\x00\x00WEBP",
         }) ++ @import("fuzz_corpus").image_dimensions.*),
     });

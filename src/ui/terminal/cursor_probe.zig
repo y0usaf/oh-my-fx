@@ -14,9 +14,6 @@ pub const Protocol = enum {
     ansi_tagged,
 };
 
-// A resize probe emits adjacent reports at columns 1 and 2. A single
-// CPR-shaped input sequence is forwarded; only the matching pair is terminal
-// protocol traffic.
 pub const first_tag_column: u16 = 1;
 pub const confirmation_tag_column: u16 = 2;
 const max_response_bytes = 16;
@@ -150,8 +147,6 @@ pub const Parser = struct {
         return resumed_measurement;
     }
 
-    /// Whether `poll` acts at `now_ms`: a probe or its late window has
-    /// reached its deadline.
     pub fn due(self: *const Parser, now_ms: i64) bool {
         return switch (self.mode) {
             .idle, .waiting_for_paste_end, .discarding_late_for_paste_end => false,

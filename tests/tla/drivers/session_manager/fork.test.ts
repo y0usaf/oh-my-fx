@@ -1,11 +1,3 @@
-// /fork (D58) through the real binary in a terminal, judged by TLC. Each
-// scenario drives fx in tmux, then check_runtime.py has TLC check what it
-// left: every process's wiring trace against
-// tests/tla/session_manager/Wiring.tla (Fork with ForkIsNewSession,
-// ForkLeavesSource and ForkBetweenTurns), each saved log against
-// TurnLifecycle, and each fork's log against trace/ForkLog.tla: the
-// source's first lines byte for byte, ending at a turn boundary. Faults
-// planted into a kept run must be rejected.
 import { expect, test } from "bun:test";
 import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -68,15 +60,12 @@ function fixture(label: string) {
       if (!existsSync(sessionsRoot)) return [];
       return readdirSync(sessionsRoot).filter(id => !id.startsWith(".") && existsSync(join(sessionsRoot, id, "log.jsonl"))).sort();
     },
-    /// Session `id`'s records. Read only after `quit`: fx ended on its own, so a torn last line is a bug.
     log(id: string): any[] {
       return parseEndedJsonlLines(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
     },
     firstLine(id: string): any {
       return firstCompleteJsonlLine(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
     },
-    /// TLC's verdict on the run: `ids` (default every saved session) under
-    /// `models`, against this run's sessions and wiring trace.
     async judge(models: Model[], ids?: string[]) {
       const evidence: RuntimeEvidence = {
         version: 1, sessionsRoot, sessionIds: ids ?? this.sessions(), wiringTrace: trace, processes, requiredModels: models,
@@ -98,8 +87,6 @@ function scenario(name: string, body: (f: Fixture) => Promise<void>) {
   }, TIMEOUT * 8);
 }
 
-/// Answers each request by the scripted prompt that appears last in it, so a
-/// fork's history and a resumed session's are answered by their newest prompt.
 function byLatestPrompt(answers: Record<string, string>): Reply {
   return body => {
     const latest = Object.keys(answers).map(prompt => [prompt, body.lastIndexOf(prompt)] as const)
@@ -116,8 +103,6 @@ async function prompts(app: App, answers: Record<string, string>, which: string[
   await app.session.waitForStableComposer(TIMEOUT);
 }
 
-/// The pane once it has stopped changing; unlike waitForStableComposer, the
-/// composer may hold text, as it does after a fork.
 async function settled(app: App): Promise<string> {
   const deadline = Date.now() + TIMEOUT;
   let previous = "", since = Date.now();
@@ -130,9 +115,6 @@ async function settled(app: App): Promise<string> {
   throw new Error(`pane never settled:\n${previous}`);
 }
 
-/// Opens /fork, moves `up` rows from the newest prompt, and forks there.
-/// When the session had subagents there, fx asks whether the fork takes
-/// copies of them (D97); `bring` answers.
 async function fork(app: App, up: number, bring = false) {
   await app.session.sendText("/fork");
   await app.session.waitForText("enter fork", TIMEOUT);
@@ -151,7 +133,6 @@ const titles = (log: any[]) => log.filter(line => line.kind === "set" && line.ke
 const turnsIn = (log: any[]) => log.filter(line => line.kind === "turn_committed").length;
 
 const ANSWERS = { "Fork prompt one.": "FORK_ONE", "Fork prompt two.": "FORK_TWO", "Fork prompt three.": "FORK_THREE", "A new prompt in the fork.": "FORK_NEW" };
-// The run the planted faults below are made from.
 let kept: { root: string; sessions: string; wiring: string; source: string; fork: string; processes: Process[] } | null = null;
 
 scenario("a fork before the middle prompt holds the turns before it, and the source is unchanged", async f => {
@@ -224,10 +205,6 @@ scenario("/fork while a turn runs waits for it and forks nothing", async f => {
   requireAccepted(await f.judge(["turns", "wiring"]));
 });
 
-// A subagent's work runs past the turn that sent it, so /fork can start
-// while it works: the fork asks about the subagent, and the switch stops
-// its work before closing the source (D97, Wiring.tla SwitchEnds). The
-// source keeps the subagent, its work saved as cancelled.
 scenario("/fork while a subagent works asks about it, stops its work, and passes the models", async f => {
   const child = heldFakeGatewayFinalText();
   let childAsked = false;
@@ -276,8 +253,6 @@ scenario("a crash right after a fork leaves the fork and its source whole", asyn
   requireAccepted(await f.judge(["turns", "wiring", "fork"]));
 });
 
-/// Answers a subagent's request by its newest task, and the parent's by the
-/// call it answers, else by its newest prompt (D97 scenarios).
 function withHelper(child: (task: string) => Response | Promise<Response>, parent: Record<string, Response | (() => Response)>): Reply {
   return raw => {
     const body = JSON.parse(raw);
@@ -296,10 +271,6 @@ function withHelper(child: (task: string) => Response | Promise<Response>, paren
 const sendToHelper = (call: string, task: string) => () =>
   fakeGatewayToolCall(call, "subagent", { request: { action: "message", agent: "helper", message: task } });
 
-// D97: a fork can take copies of the subagents its source had at the fork
-// point. Each copy is the child's log up to that point, which ForkLog checks
-// against the child's own log, and the fork's registration of it is one
-// finished work item, which Subagents checks.
 scenario("a fork that takes a copy of a subagent passes the fork, children and wiring models", async f => {
   f.script(withHelper(() => fakeGatewayFinalText("HELPER_DONE"), {
     "Delegate to the helper.": sendToHelper("first-send", "HELPER_TASK one"),
@@ -315,7 +286,6 @@ scenario("a fork that takes a copy of a subagent passes the fork, children and w
   await app.session.sendText("A plain prompt.");
   await app.session.waitForText("PLAIN_DONE", TIMEOUT);
   await app.session.waitForStableComposer(TIMEOUT);
-  // Before the plain prompt, which goes back into the composer.
   await app.session.sendText("/fork");
   await app.session.waitForText("enter fork", TIMEOUT);
   await app.session.sendKeys("Enter");
@@ -333,9 +303,6 @@ scenario("a fork that takes a copy of a subagent passes the fork, children and w
   requireAccepted(await f.judge(["turns", "children", "wiring", "fork"]));
 });
 
-// D97: a switch stops the session's working subagents before its close
-// joins their threads (Wiring.tla SwitchEnds). The trace shows the child's
-// work done before the close, and the run ends.
 scenario("/new while a subagent works stops it first and passes the wiring model", async f => {
   const child = heldFakeGatewayFinalText();
   let childAsked = false;
@@ -382,9 +349,6 @@ scenario("/fork with no prompt yet says so and saves nothing", async f => {
   requireAccepted(await f.judge(["wiring"], []));
 });
 
-// Planted faults, made from the first scenario's kept run: each copy changes
-// one thing the model forbids, and TLC must reject it.
-
 function crc32c(data: Buffer): number {
   let crc = 0xffffffff;
   for (const byte of data) {
@@ -394,8 +358,6 @@ function crc32c(data: Buffer): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-/// `line` with `from` replaced by `to` and its CRC recomputed, so the change
-/// reaches the model instead of the line check.
 function resealed(line: string, from: string, to: string): string {
   const marker = line.lastIndexOf(',"crc":"');
   assert(marker > 0 && line.slice(0, marker).includes(from), `no ${from} to plant in that line`);

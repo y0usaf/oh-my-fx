@@ -1,19 +1,3 @@
-//! Multi-account saved login store for Google AI Ultra plan OAuth + DPoP.
-//!
-//! Why `subscription_session.Store` is not used directly (`RULES.md` R6.5):
-//! `subscription_session.Store` hardcodes a single-account profile-file JSON
-//! schema and millisecond deadlines, whereas Google plan logins store a
-//! multi-account map keyed by `sub` with DPoP keys and nonces, use second
-//! deadlines, and live in the macOS Keychain (`FX_GOOGLE_SESSION_V1`) when
-//! enabled with a private `google-auth.json` fallback. This module reuses
-//! `leased_lock`, `session_presence`, `io_mod.durableReplaceVerified`, and
-//! `subscription_session.openExistingPrivateFxDir`.
-//!
-//! Concurrency follows Design A (`tests/tla/gemini_auth/GeminiDpopRefresh.tla`):
-//! `beginMutation` takes `google-auth.lock` and reads the saved record inside
-//! the lock; writes write tokens, DPoP key, and nonce in one atomic write; and
-//! `signOutOnDevice` takes the same lock.
-
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
@@ -81,7 +65,6 @@ pub const Account = struct {
     dpop_nonce: ?[]u8 = null,
     granted_scopes: [][]u8,
 
-    /// The caller owns the returned `Account` and frees it with `deinit`.
     pub fn init(alloc: Allocator, input: AccountInput) Allocator.Error!Account {
         const subject = try alloc.dupe(u8, input.subject);
         errdefer alloc.free(subject);
@@ -123,7 +106,6 @@ pub const Account = struct {
         };
     }
 
-    /// The caller owns the returned `Account` and frees it with `deinit`.
     pub fn clone(self: Account, alloc: Allocator) Allocator.Error!Account {
         return init(alloc, self.asInput());
     }
@@ -177,7 +159,6 @@ pub const Record = struct {
         self.* = undefined;
     }
 
-    /// The caller owns the returned `Record` and frees it with `deinit`.
     pub fn clone(self: *const Record, alloc: Allocator) Allocator.Error!Record {
         var copy: Record = .{ .schema_version = self.schema_version };
         errdefer copy.deinit(alloc);
@@ -191,19 +172,16 @@ pub const Record = struct {
         return copy;
     }
 
-    /// Borrowed from `self` until `self` is mutated or deinited.
     pub fn findAccount(self: *const Record, sub: []const u8) ?*const Account {
         const index = self.findIndex(sub) orelse return null;
         return &self.accounts.items[index];
     }
 
-    /// Borrowed from `self` until `self` is mutated or deinited.
     pub fn activeAccount(self: *const Record) ?*const Account {
         const sub = self.active_account_sub orelse return null;
         return self.findAccount(sub);
     }
 
-    /// Moves the active account out of `self`; caller owns it and calls `deinit`.
     pub fn takeActiveAccount(self: *Record, alloc: Allocator) ?Account {
         const sub = self.active_account_sub orelse return null;
         const index = self.findIndex(sub) orelse return null;
@@ -315,8 +293,6 @@ fn selectStorageBackend(os_tag: std.Target.Os.Tag, keychain_disabled: bool) Stor
 }
 
 fn storageBackend() StorageBackend {
-    // A temporary HOME does not isolate the host account's macOS Keychain.
-    // Keychain-specific tests inject their backend explicitly.
     if (comptime host_target.is_wasm) return .profile_file;
     if (comptime builtin.is_test) return .profile_file;
     return selectStorageBackend(builtin.target.os.tag, native_keychain.isDisabled());
@@ -349,7 +325,6 @@ pub const Mutation = struct {
     stamp_ms: i64,
     backend: StorageBackend,
     keychain: KeychainBackend,
-    /// Record loaded inside `google-auth.lock` when the mutation opened, or null if absent.
     record: ?Record = null,
 
     pub fn restamp(self: *Mutation) void {
@@ -364,7 +339,6 @@ pub const Mutation = struct {
         self.* = undefined;
     }
 
-    /// Writes `record` (tokens, DPoP key, and nonce) in one atomic write.
     pub fn save(self: *Mutation, alloc: Allocator, record: Record) !void {
         const text = try stringify(alloc, record);
         defer secret.zeroAndFree(alloc, text);
@@ -419,8 +393,6 @@ pub const Mutation = struct {
     }
 };
 
-/// Loads the saved multi-account record, or null when no login is stored.
-/// Caller owns the returned `Record` and frees it with `deinit`.
 pub fn load(alloc: Allocator) !?Record {
     if (comptime host_target.is_wasm) return null;
     return switch (storageBackend()) {
@@ -452,8 +424,6 @@ fn loadProfileFile(alloc: Allocator) !?Record {
     return loadFromDir(alloc, &fx_dir);
 }
 
-/// Loads only the active account for a request, zeroing and freeing any other
-/// accounts in memory. Caller owns the returned `Account` and frees it with `deinit`.
 pub fn loadActiveAccount(alloc: Allocator) !?Account {
     var record = (try load(alloc)) orelse return null;
     defer record.deinit(alloc);
@@ -480,17 +450,12 @@ fn openPrivateFxDir(create: bool) !?io_mod.VerifiedDir {
     };
 }
 
-/// Acquires `google-auth.lock`, reads the saved record inside the lock
-/// (`tests/tla/gemini_auth/GeminiDpopRefresh.tla`), and returns a `Mutation`
-/// holding both. Caller frees with `deinit`.
 pub fn beginMutation(alloc: Allocator) !Mutation {
     if (comptime host_target.is_wasm) return error.CredentialStorageUnavailable;
     const fx_dir = (try openPrivateFxDir(true)).?;
     return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, storageBackend(), native_keychain_backend);
 }
 
-/// Like `beginMutation`, except on profile-file storage it returns null without
-/// creating `~/.fx` when the profile folder does not exist yet.
 pub fn beginExistingMutation(alloc: Allocator) !?Mutation {
     if (comptime host_target.is_wasm) return null;
     const backend = storageBackend();
@@ -498,8 +463,6 @@ pub fn beginExistingMutation(alloc: Allocator) !?Mutation {
     return try lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, backend, native_keychain_backend);
 }
 
-/// Removes `sub` from the saved Google accounts under `google-auth.lock`,
-/// deleting the entire store item or file when no account remains.
 pub fn signOutOnDevice(alloc: Allocator, sub: []const u8) !bool {
     var mutation = (try beginExistingMutation(alloc)) orelse return false;
     defer mutation.deinit(alloc);
@@ -690,8 +653,6 @@ const JsonRecord = struct {
     accounts: AccountsList,
 };
 
-/// Parses a versioned Google session JSON record (`bytes`). Caller owns the
-/// returned `Record` and frees it with `deinit`.
 pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     if (bytes.len == 0) return error.InvalidGoogleSession;
     if (bytes.len > max_record_bytes) return error.GoogleSessionTooLarge;
@@ -731,8 +692,6 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     return record;
 }
 
-/// Serializes `record` to JSON. Caller owns the returned slice and must zero
-/// and free it with `secret.zeroAndFree`.
 pub fn stringify(alloc: Allocator, record: Record) ParseError![]u8 {
     if (record.schema_version != schema_version) return error.InvalidGoogleSession;
     if (record.accounts.items.len == 0) return error.InvalidGoogleSession;
@@ -1157,7 +1116,6 @@ test "Google session lock is held during reads and writes and serializes handles
             }
             const stamp = leased_lock.readStamp(&dir, lock_file_name) orelse return;
             self.stamps.append(testing.allocator, stamp) catch return;
-            // Advance past `stamp`'s millisecond so the next restamp records a strictly greater value.
             const deadline = std.Io.Clock.Timestamp.fromNow(testing.io, .{
                 .clock = .awake,
                 .raw = .fromMilliseconds(100),
@@ -1167,7 +1125,6 @@ test "Google session lock is held during reads and writes and serializes handles
                 if (std.Io.Clock.Timestamp.now(testing.io, .awake).durationTo(deadline).raw.nanoseconds <= 0) break;
                 std.Thread.yield() catch |err| if (!logged_yield_err) {
                     logged_yield_err = true;
-                    // Yield is advisory while waiting for the awake millisecond tick; keep polling until the deadline.
                     debug_trace.logf("auth", "yield unavailable while advancing test stamp err={s}", .{@errorName(err)});
                 };
             }
@@ -1223,7 +1180,6 @@ test "Google session lock is held during reads and writes and serializes handles
     try kc_mutation.save(alloc, record);
 
     try testing.expect(probe.lock_held_on_calls);
-    // 1 load during beginMutation + 1 store + 1 verify load during save = 3 stamped calls.
     try testing.expectEqual(@as(usize, 3), probe.stamps.items.len);
     try testing.expect(probe.stamps.items[1] > probe.stamps.items[0]);
     try testing.expect(probe.stamps.items[2] > probe.stamps.items[1]);

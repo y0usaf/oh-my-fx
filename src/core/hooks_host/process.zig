@@ -1,6 +1,3 @@
-//! Runs one hook process for the hooks engine: a real process with a bounded
-//! read loop, a deadline, and a kill that reaches everything it started.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const hooks = @import("../../hooks/hooks.zig");
@@ -10,22 +7,13 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const live_groups = @import("live_groups.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 
-/// Why the read loop stopped before both streams ended.
 const Stop = enum { none, cancelled, timed_out, too_much_output };
 
-/// How much input fx writes in the calling task when it cannot start one.
 const inline_stdin_bytes = 16 * 1024;
 
-/// How long the read loop waits for data before it looks at the deadline and the cancel flag.
 const poll_ms = 50;
-/// Room the reader keeps free for each read of hook output, in bytes.
 const read_room_bytes = 256;
 
-/// Runs one hook process to its end: writes `request.stdin`, reads stdout and
-/// stderr up to their limits, and stops the whole process group on timeout,
-/// cancel, or too much output. Buffers in the result are allocated with `alloc`.
-/// `base_env` is the environment the hook starts from; null means fx's own. `owner` is the runtime that starts
-/// the hook, so its group is stopped with that runtime and no other.
 pub fn run(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -40,7 +28,6 @@ pub fn run(
         if (flag.load(.acquire)) return .cancelled;
     }
 
-    // A hook that would be past the registry's size does not start. The check is only a hint: `add` decides below.
     if (!live_groups.hasRoom()) return refuseFull(alloc, request.argv);
 
     var env = if (base_env) |map|
@@ -66,8 +53,6 @@ pub fn run(
         return .{ .spawn_failed = try alloc.print("{s}: {s}", .{ request.argv[0], @errorName(err) }) };
     };
     const pid = child.id.?;
-    // The group is registered at once, so a signal handler can stop it. A group that cannot be
-    // registered is stopped here, because fx does not run a hook it cannot stop.
     const slot = live_groups.add(pid, owner) catch {
         stopGroup(pid, request.argv[0], "refused: too many live groups");
         closeChildPipes(io, &child);
@@ -134,9 +119,6 @@ pub fn run(
         }
     }
 
-    // Both streams ended, or a read failed, but the hook may still run. Watch its
-    // exit under the same limits. The watch reaps the pid itself, so `reap` must
-    // not wait for it again.
     var exit_term: ?std.process.Child.Term = null;
     var reaped = false;
     if (stop == .none) {
@@ -146,10 +128,7 @@ pub fn run(
     if (stop != .none) {
         stopGroup(pid, request.argv[0], @tagName(stop));
     }
-    // The group has ended or is about to be stopped, so the registry lets go before the reap.
     live_groups.remove(slot);
-    // Pending reads point into the reader buffers, so they must stop before the
-    // buffers move and before the pipes close.
     multi_reader.batch.cancel(io);
     const term = if (reaped) finishPolled(io, &child, &tasks, exit_term) else reap(io, &child, &tasks);
 
@@ -186,36 +165,27 @@ pub fn run(
     };
 }
 
-/// Writes every byte a hook asked for, then closes its stdin.
 fn writeInput(io: std.Io, file: std.Io.File, stdin: []const u8) void {
-    // A hook that exits without reading makes this write fail. Its exit status decides the outcome.
     file.writeStreamingAll(io, stdin) catch {};
     file.close(io);
 }
 
-/// Kills the hook's whole process group, or the process alone when the group is gone.
 fn stopGroup(pid: std.posix.pid_t, argv0: []const u8, reason: []const u8) void {
-    // Both kills fail only with ESRCH: the hook and its group have already exited, so there is nothing to stop.
     std.posix.kill(-pid, .KILL) catch std.posix.kill(pid, .KILL) catch {};
     debug_trace.logf("hooks", "stopped hook process {s} pid={d}: {s}", .{ argv0, pid, reason });
 }
 
-/// The result for a hook that does not start because the registry is full. The trace gives the size of
-/// the command, never its text (R3.8).
 fn refuseFull(alloc: std.mem.Allocator, argv: []const []const u8) std.mem.Allocator.Error!hooks.host.ProcessResult {
     debug_trace.logf("hooks", "refused kind=hook process bytes={d} reason=too many live groups", .{argvBytes(argv)});
     return .{ .spawn_failed = try alloc.dupe(u8, "fx could not start the hook: too many hook processes are running") };
 }
 
-/// The bytes in a command's arguments. A trace reports this size, never the text.
 pub fn argvBytes(argv: []const []const u8) usize {
     var total: usize = 0;
     for (argv) |arg| total += arg.len;
     return total;
 }
 
-/// Closes the pipes a child still holds, for a child that never reaches the readers. Each field is set
-/// to null, so the reap that follows does not close it again.
 fn closeChildPipes(io: std.Io, child: *std.process.Child) void {
     if (child.stdin) |file| file.close(io);
     child.stdin = null;
@@ -225,15 +195,12 @@ fn closeChildPipes(io: std.Io, child: *std.process.Child) void {
     child.stderr = null;
 }
 
-/// One non-blocking look at whether the hook has exited.
 const Poll = union(enum) {
     running,
     exited: std.process.Child.Term,
     failed: std.posix.E,
 };
 
-/// Asks the kernel, without blocking, whether `pid` has exited. An exit reaps the
-/// pid, so the caller must not wait for it again.
 fn pollExit(pid: std.posix.pid_t) Poll {
     var status: if (builtin.link_libc) c_int else i32 = undefined;
     while (true) {
@@ -249,7 +216,6 @@ fn pollExit(pid: std.posix.pid_t) Poll {
     }
 }
 
-/// Reads a wait status the way the standard library's `Child.wait` does.
 fn statusToTerm(status: u32) std.process.Child.Term {
     return if (std.posix.W.IFEXITED(status))
         .{ .exited = std.posix.W.EXITSTATUS(status) }
@@ -261,11 +227,6 @@ fn statusToTerm(status: u32) std.process.Child.Term {
         .{ .unknown = status };
 }
 
-/// Watches the hook's exit after its output has ended. It checks the cancel flag
-/// and the deadline every `poll_ms`. Returns `.none` once the hook has exited: the
-/// poll reaped the pid, and `exit_term` holds its exit (null when the poll
-/// failed). Returns `.cancelled` or `.timed_out` while the hook still runs, and
-/// the caller then stops its group.
 fn watchExit(
     io: std.Io,
     pid: std.posix.pid_t,
@@ -286,21 +247,15 @@ fn watchExit(
                 return .none;
             },
             .failed => |err| {
-                // The state of the pid is unknown, so no group signal is sent: after a
-                // reap, the pid could belong to another process.
                 debug_trace.logf("hooks", "could not poll hook process pid={d} err={s}", .{ pid, @tagName(err) });
                 return .none;
             },
         }
         const wait_ms = @min(poll_ms, deadline - now);
-        // Nothing signals this loop: the cancel flag is a plain atomic, and Child.wait has no timeout, so poll.
         io_mod.sleep(@as(u64, @intCast(wait_ms)) * std.time.ns_per_ms);
     }
 }
 
-/// Ends a child that `watchExit` reaped. It closes the pipes that `Child.wait`
-/// would close, clears the child's id, and stops the input task. Stdin is already
-/// with the input task, which closes it.
 fn finishPolled(
     io: std.Io,
     child: *std.process.Child,
@@ -320,9 +275,6 @@ fn finishPolled(
     return exit_term;
 }
 
-/// Waits for the hook without being cancelled, then stops its input task. The
-/// task may be blocked writing to a pipe a background job still holds open, so
-/// it is cancelled rather than awaited. `writeInput` closes the pipe either way.
 fn reap(io: std.Io, child: *std.process.Child, tasks: *std.Io.Group) ?std.process.Child.Term {
     const protection = io.swapCancelProtection(.blocked);
     const term = child.wait(io) catch |err| blk: {
@@ -334,11 +286,8 @@ fn reap(io: std.Io, child: *std.process.Child, tasks: *std.Io.Group) ?std.proces
     return term;
 }
 
-/// The output a finished hook left, each cut to its limit. The caller owns both slices.
 const Outputs = struct { stdout: []u8, stderr: []u8 };
 
-/// Takes the bytes the reader buffered for stdout and stderr, each cut to its limit. A failed
-/// cut frees the bytes it was given, so an error leaves nothing behind.
 fn takeOutputs(
     alloc: std.mem.Allocator,
     multi_reader: *std.Io.File.MultiReader,
@@ -359,7 +308,6 @@ fn takeOutputs(
     return .{ .stdout = stdout, .stderr = stderr };
 }
 
-/// Returns the first `limit` bytes of `bytes`, freeing `bytes` when it must copy.
 fn cutOwned(alloc: std.mem.Allocator, bytes: []u8, limit: usize) std.mem.Allocator.Error![]u8 {
     if (bytes.len <= limit) return bytes;
     const short = alloc.dupe(u8, bytes[0..limit]) catch |err| {
@@ -370,7 +318,6 @@ fn cutOwned(alloc: std.mem.Allocator, bytes: []u8, limit: usize) std.mem.Allocat
     return short;
 }
 
-/// The exit code of a finished hook, or 0 when it did not exit.
 fn exitCodeOf(term: ?std.process.Child.Term) u8 {
     const ended = term orelse return 0;
     return switch (ended) {
@@ -379,7 +326,6 @@ fn exitCodeOf(term: ?std.process.Child.Term) u8 {
     };
 }
 
-/// An environment with only PATH, so tests do not depend on the runner's.
 fn testEnv(alloc: std.mem.Allocator) std.mem.Allocator.Error!std.process.Environ.Map {
     var env = std.process.Environ.Map.init(alloc);
     errdefer env.deinit();
@@ -399,24 +345,17 @@ fn freeResult(alloc: std.mem.Allocator, result: hooks.host.ProcessResult) void {
     }
 }
 
-/// How long a cancel test waits for its hook's pid line before it sets the cancel flag anyway.
 const started_deadline_ms = 5000;
 
-/// What a cancel test's canceller learns from its hook: the flag it sets, the signal it waits on, and the
-/// hook's pid once a valid line arrives (null otherwise).
 const StartWatch = struct {
     flag: *std.atomic.Value(bool),
     signal: *test_signal.Signal,
     pid: ?std.posix.pid_t = null,
 };
 
-/// Sets `watch.flag` once the hook has written its pid to `watch.signal`, which its script does before anything
-/// else, and keeps that pid in `watch.pid`. It waits up to `started_deadline_ms`, so a hook that never starts
-/// cannot hang the test.
 fn cancelWhenSignaled(watch: *StartWatch) void {
     var buf: [64]u8 = undefined;
     const line = watch.signal.waitLine(&buf, started_deadline_ms) catch {
-        // A timeout sets the flag too, so the test ends even when the hook never starts.
         watch.flag.store(true, .release);
         return;
     };
@@ -424,7 +363,6 @@ fn cancelWhenSignaled(watch: *StartWatch) void {
     watch.flag.store(true, .release);
 }
 
-/// The pid on a hook's line, or null when it does not name one process (`testing_pid.parse`).
 fn parsePid(line: []const u8) ?std.posix.pid_t {
     return testing_pid.parse(line) catch null;
 }
@@ -584,8 +522,6 @@ test "a hook is stopped when it is cancelled while running" {
     try std.testing.expect(watch.pid != null);
 }
 
-/// Runs a hook that writes its pid to `pid` in `dir`, closes its output, and then sleeps 5 s.
-/// A pid no process has, for the test that fills the registry. No test signals it.
 const registry_fill_pid: std.posix.pid_t = 0x7ffffff0;
 
 test "a hook that finds the registry full does not start" {
@@ -708,7 +644,6 @@ fn runOutputClosingHook(
     });
 }
 
-/// The pid the hook wrote, which is also its process group id.
 fn hookGroup(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.posix.pid_t {
     var file = try dir.openFile(io, "pid", .{});
     defer file.close(io);
@@ -734,7 +669,6 @@ test "a hook that closes its output is still stopped at its timeout" {
 
     try std.testing.expect(result == .timed_out);
     try std.testing.expect(elapsed < 2000);
-    // The hook is one process, and reap has waited for it, so its group is empty once run returns.
     try std.testing.expect(test_signal.groupGone(try hookGroup(alloc, io, tmp.dir)));
 }
 

@@ -13,7 +13,6 @@ pub fn profileFile(
     return profileFileFromHome(io_mod.homeDir(), file_name, max_bytes);
 }
 
-/// Returns whether the credential file exists after checking both write targets.
 pub fn requireWritableProfileFile(file_name: []const u8, lock_name: []const u8) error{CredentialStorageUnavailable}!bool {
     if (comptime host_target.is_wasm) return false;
     const home = io_mod.homeDir() orelse return error.CredentialStorageUnavailable;
@@ -34,7 +33,6 @@ pub fn requireWritableProfileFile(file_name: []const u8, lock_name: []const u8) 
     return exists;
 }
 
-/// Storage-origin errors must not be interpreted as OAuth AccessDenied.
 pub fn storageError(file_name: []const u8, err: anyerror) error{ OutOfMemory, Cancelled, LockBusy, CredentialStorageUnavailable } {
     debug_trace.logf("auth", "credential storage operation failed file={s} err={s}", .{ file_name, @errorName(err) });
     return switch (err) {
@@ -45,7 +43,6 @@ pub fn storageError(file_name: []const u8, err: anyerror) error{ OutOfMemory, Ca
     };
 }
 
-/// Borrows the verified store directory; checks metadata without changing it.
 pub fn requireWritableInDir(dir: std.Io.Dir, file_name: []const u8) error{CredentialStorageUnavailable}!bool {
     const dir_stat = dir.stat(io_mod.getIo()) catch return error.CredentialStorageUnavailable;
     if (dir_stat.permissions.toMode() & 0o200 == 0) return error.CredentialStorageUnavailable;
@@ -59,7 +56,6 @@ pub fn requireWritableInDir(dir: std.Io.Dir, file_name: []const u8) error{Creden
     return true;
 }
 
-/// A login file as it is at its name now, with its metadata.
 pub const CurrentFile = struct {
     file: std.Io.File,
     stat: std.Io.File.Stat,
@@ -67,17 +63,10 @@ pub const CurrentFile = struct {
 
 const max_opens = 3;
 
-/// Opens login file `name` in `dir` for reading, without following a link or
-/// waiting for a writer when it's a fifo. Null when there's none. Another fx
-/// that saves the login replaces the file, and one that signs out deletes it,
-/// so a file opened just before has no links left; the name then holds the
-/// new file, or none, and is opened again. The caller closes the file.
 pub fn openCurrent(dir: std.Io.Dir, name: []const u8) !?CurrentFile {
     return openCurrentWith(dir, name, null);
 }
 
-/// `openCurrent`, with `between` run after each open and before its check,
-/// as another fx's save or logout can.
 fn openCurrentWith(dir: std.Io.Dir, name: []const u8, between: ?*const fn (std.Io.Dir, []const u8) void) !?CurrentFile {
     for (0..max_opens) |_| {
         var file = io_mod.openExistingReadOnlyRegularFile(dir, name, .no_follow) catch |err| switch (err) {
@@ -136,7 +125,6 @@ test "a login file another fx replaces after this one opened it is opened again"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = .fromMode(0o600) } });
-    // Another fx saves a new login over it, by rename, once.
     const Save = struct {
         var done = false;
         var failed: ?anyerror = null;
@@ -167,7 +155,6 @@ test "a login file another fx deletes after this one opened it is none" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = .fromMode(0o600) } });
-    // Another fx signs out.
     const Logout = struct {
         var failed: ?anyerror = null;
         fn run(dir: std.Io.Dir, name: []const u8) void {
@@ -186,7 +173,6 @@ test "a login file another fx replaces after every open is given up after the la
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = .fromMode(0o600) } });
-    // Another fx saves a new login over it after each open.
     const Saves = struct {
         var count: usize = 0;
         var failed: ?anyerror = null;
@@ -233,7 +219,6 @@ test "a private sign-in file is present, and a fifo in its place is unavailable 
     defer alloc.free(home);
     try std.testing.expectEqual(host.SecretStorePresence.present, profileFileFromHome(home, "auth.json", 1024));
 
-    // Opening a fifo for reading waits for a writer that never comes.
     try tmp.dir.deleteFile(std.testing.io, ".fx/auth.json");
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const fifo = try std.mem.printSentinel(&path_buf, "{s}/.fx/auth.json", .{home}, 0);

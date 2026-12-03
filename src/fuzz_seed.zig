@@ -1,15 +1,5 @@
-//! Inline seeds for fuzz tests, in the form the tests read them.
-//!
-//! A fuzz test reads its input through `std.testing.Smith`, which reads a
-//! `smith.slice` as a little-endian u32 length and then that many bytes. A
-//! seed written as a plain string loses its first four bytes to the length,
-//! so `"one"` replays as an empty slice. `build.zig` makes this file the
-//! `fuzz_seed` module for fx's tests. The session manager imports nothing
-//! from fx, so its targets keep their seeds in `tests/fuzz/corpus/`.
 const std = @import("std");
 
-/// Encodes each of `seeds`, a tuple of byte strings, as the input that makes
-/// a fuzz test's first `smith.slice` return it.
 pub fn slices(comptime seeds: anytype) [seeds.len][]const u8 {
     return comptime encoded: {
         var inputs: [seeds.len][]const u8 = undefined;
@@ -27,9 +17,6 @@ fn slice(comptime bytes: []const u8) []const u8 {
     };
 }
 
-/// Fails when one of `inputs`, the saved inputs of a fuzz test whose first
-/// read is a `smith.slice`, is not in that form, such as a plain file that
-/// would replay without its first four bytes.
 pub fn expectSavedSlices(inputs: []const []const u8) !void {
     for (inputs) |input| {
         if (startsWithLength(input)) continue;
@@ -42,28 +29,18 @@ fn startsWithLength(input: []const u8) bool {
     return input.len >= 4 and std.mem.readInt(u32, input[0..4], .little) <= input.len - 4;
 }
 
-/// The most bytes of a saved input that a failure shows.
 const max_preview_bytes: usize = 80;
 
-/// The first `max_preview_bytes` of `input`, escaped as `Preview` shows it, for a failure message.
 pub fn preview(input: []const u8) Preview {
     return .{ .bytes = input[0..@min(input.len, max_preview_bytes)] };
 }
 
-/// `std.testing.expectEqualStrings` for text that may hold control bytes or
-/// bytes that are not UTF-8: it compares with `std.mem.eql`, and on a mismatch
-/// prints both texts through `preview`, with their lengths, so no byte reaches
-/// the terminal raw (R4.6).
 pub fn expectEqualEscaped(expected: []const u8, actual: []const u8) error{TestExpectedEqual}!void {
     if (std.mem.eql(u8, expected, actual)) return;
     std.debug.print("expected ({d} bytes): \"{f}\"\nfound ({d} bytes): \"{f}\"\n", .{ expected.len, preview(expected), actual.len, preview(actual) });
     return error.TestExpectedEqual;
 }
 
-/// Printable ASCII as it is, `\` and `"` after a backslash, and every other
-/// byte as `\xNN`, so no byte of a saved input reaches the terminal as a
-/// control code. `std.zig.fmtString` would keep a valid UTF-8 C1 control,
-/// such as U+009B, raw.
 const Preview = struct {
     bytes: []const u8,
 

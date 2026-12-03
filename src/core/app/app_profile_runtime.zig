@@ -1,6 +1,3 @@
-//! Puts each instance in its profile: the first in its launch profile, `fx
-//! --profile <name>` or fx's own `main`, and every later one in its own.
-
 const std = @import("std");
 const profiles = @import("../profiles/profiles.zig");
 const tool_set = @import("../tooling/tool_set.zig");
@@ -15,11 +12,9 @@ const ui_render = @import("../../ui/render.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const row_text = @import("../../ui/footer/row_text.zig");
 
-/// Decides tool membership for `tool_set.narrow` from a profile.
 pub const ProfileTools = struct {
     profile: *const profiles.Profile,
     role: profiles.Role,
-    /// The built-in tools the run offers through toolbox.
     behind: []const []const u8,
 
     pub fn allows(self: ProfileTools, name: []const u8) bool {
@@ -27,17 +22,12 @@ pub const ProfileTools = struct {
     }
 };
 
-/// The message for a `--profile` that cannot be used, or null when it loads.
-/// Caller owns the message.
 pub fn launchFailure(alloc: std.mem.Allocator, name: []const u8) !?[]u8 {
     const reason = try failureReason(alloc, name) orelse return null;
     defer alloc.free(reason);
     return try alloc.print("fx: {s}\n", .{reason});
 }
 
-/// Why profile `name` cannot be loaded, such as "no profile named 'x'.
-/// Profiles: agent, main", or null when it loads. Resolves from the same home
-/// and workspace that startup uses. Caller owns the reason.
 pub fn failureReason(alloc: std.mem.Allocator, name: []const u8) !?[]u8 {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -52,26 +42,16 @@ pub fn failureReason(alloc: std.mem.Allocator, name: []const u8) !?[]u8 {
     return null;
 }
 
-/// A bounded snapshot of the profiles `/launch` can start. Loaded once on
-/// opening the selector and released when the composer leaves the command.
 pub const LaunchCompletion = struct {
     entries: []const mod_registry.ArgumentCompletion = &.{},
     arena: ?std.heap.ArenaAllocator = null,
     attempted: bool = false,
 
-    /// What a launched instance starts with besides its profile, as
-    /// `app_instances_runtime` applies them: the overrides win over the
-    /// profile, which wins over the settings later instances start from.
-    /// Borrowed.
     pub const Defaults = struct {
         model: []const u8 = "",
         effort: types.ReasoningEffort = .auto,
-        /// `--model`, `--provider`, or `FX_MODEL`.
         model_override: ?[]const u8 = null,
-        /// `--effort`.
         effort_override: ?types.ReasoningEffort = null,
-        /// The profile a bare `/launch` starts, listed first so Enter on an
-        /// empty `/launch ` starts it too.
         profile_name: []const u8 = profiles.main_name,
     };
 
@@ -80,8 +60,6 @@ pub const LaunchCompletion = struct {
         self.* = .{};
     }
 
-    /// Returns whether the footer needs repainting after loading or releasing
-    /// the snapshot. Changes on disk appear the next time the selector opens.
     pub fn refresh(
         self: *LaunchCompletion,
         alloc: std.mem.Allocator,
@@ -157,21 +135,15 @@ pub const LaunchCompletion = struct {
         return out;
     }
 
-    /// Model, effort, tools, and where it is saved.
     const column_count = 4;
     const Row = [column_count][]const u8;
     const Widths = [column_count]usize;
     const column_gap = 2;
 
-    /// The values the instance would start with, as the agent list names
-    /// them. A profile, the repository's included, may set any model or
-    /// effort, so both show their control bytes as escapes. The text belongs
-    /// to `arena`.
     fn rowOf(arena: std.mem.Allocator, entry: profiles.Entry, defaults: Defaults) !Row {
         var model_buf: [96]u8 = undefined;
         const model_id = defaults.model_override orelse entry.model orelse defaults.model;
         const model = try cellText(arena, ui_render.compactModelLabel(model_id, &model_buf), 32);
-        // A named effort keeps its label inline, so it is copied from here.
         const effort_value = defaults.effort_override orelse entry.effort orelse defaults.effort;
         const effort = try cellText(arena, effort_value.displayLabel(), 16);
         const source_text = switch (entry.source) {
@@ -190,9 +162,6 @@ pub const LaunchCompletion = struct {
         };
     }
 
-    /// `row`'s cells padded to `widths`, two columns apart, leaving out a
-    /// column no profile fills; null when the row has nothing to show. The
-    /// result belongs to `arena`.
     fn alignedRow(arena: std.mem.Allocator, row: Row, widths: Widths) !?[]const u8 {
         var line: std.ArrayList(u8) = .empty;
         for (row, widths) |cell, width| {
@@ -205,17 +174,12 @@ pub const LaunchCompletion = struct {
         return if (text.len == 0) null else text;
     }
 
-    /// Bounds allocation and padding before the rows are aligned, and escapes
-    /// terminal controls from repository-owned values.
     fn cellText(arena: std.mem.Allocator, raw: []const u8, width: usize) ![]const u8 {
         var text: std.ArrayList(u8) = .empty;
         try row_text.appendTerminalSafeSingleLine(arena, &text, raw, width);
         return text.items;
     }
 
-    /// These are tool-set descriptions, not guarantees about side effects.
-    /// In particular, omitting file edits does not make shell, installation,
-    /// delegation, or MCP tools read-only.
     fn toolsText(entry: profiles.Entry) []const u8 {
         const tools = entry.tools orelse return "all tools";
         if (tools.len == 1 and std.mem.eql(u8, tools[0], "*")) return "all tools";
@@ -242,9 +206,7 @@ test "a launch row shows the model and effort the instance would start with" {
     }
 
     try std.testing.expectEqualStrings("opus 4-7  high    custom", (try LaunchCompletion.alignedRow(arena, reviewer_row, widths)).?);
-    // A profile that sets nothing shows fx's model and effort.
     try std.testing.expectEqualStrings("gpt-5     medium  all tools", (try LaunchCompletion.alignedRow(arena, main_row, widths)).?);
-    // An effort fx leaves at its default says so, as `/effort` does.
     const plain = try LaunchCompletion.rowOf(arena, main_entry, .{ .model = "openai/gpt-5" });
     try std.testing.expectEqualStrings("default", plain[1]);
 }
@@ -285,7 +247,6 @@ test "a launch row shows the overrides fx started with, and a profile's control 
     try std.testing.expect(std.mem.findScalar(u8, row[0], 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, row[0], 0x07) == null);
 
-    // `--model` and `--effort` win over the profile, as the launch applies them.
     const overridden = try LaunchCompletion.rowOf(arena, entry, .{ .model = "openai/gpt-5", .model_override = "openai/gpt-5.4-mini", .effort_override = .literal("low") });
     try std.testing.expectEqualStrings("gpt-5.4-mini", overridden[0]);
     try std.testing.expectEqualStrings("low", overridden[1]);
@@ -302,9 +263,7 @@ test "launch completion lists profiles only while the composer holds /launch" {
     try std.testing.expect(!completion.refresh(std.testing.allocator, "/model", null, null, .{}));
     try std.testing.expectEqual(@as(usize, 0), completion.entries.len);
     try std.testing.expect(completion.refresh(std.testing.allocator, "/launch ", null, null, .{}));
-    // Further loop passes reuse the snapshot without reading disk.
     try std.testing.expect(!completion.refresh(std.testing.allocator, "/launch ", null, null, .{}));
-    // The profile a bare `/launch` starts comes first.
     try std.testing.expectEqualStrings("/launch main", completion.entries[0].full);
     try std.testing.expect(completion.refresh(std.testing.allocator, "/launchx", null, null, .{}));
     try std.testing.expect(completion.arena == null);
@@ -313,10 +272,6 @@ test "launch completion lists profiles only while the composer holds /launch" {
     try std.testing.expect(completion.refresh(std.testing.allocator, "/launch ", null, null, .{}));
 }
 
-/// The model the first instance starts with: `--model`, else the launch
-/// profile's, unless `--provider` or `FX_MODEL` chose the process's model, as
-/// `applyProcessModelOverride` decides for `/launch <profile>`. Null leaves the
-/// choice to startup.
 pub fn launchModel(model_flag: ?[]const u8, provider_flag: bool, env_model: ?[]const u8, profile_model: ?[]const u8) ?[]const u8 {
     if (model_flag) |model| return model;
     if (provider_flag or env_model != null) return null;
@@ -334,9 +289,6 @@ test "the launch profile's model gives way to the model the process chose" {
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = agents.Agent;
-        /// Narrows `agent`'s tools to its profile, by the tools its run keeps
-        /// behind toolbox now. The launch profile is applied before settings
-        /// and flags place them, so startup narrows main's again after.
         pub fn narrowProfileTools(app: *App, agent: *AppAgent, base_tools: tool_set.ToolSet) !void {
             const held = &agent.profile;
             agent.profile_tools = try tool_set.narrow(held.arena.?.allocator(), base_tools, ProfileTools{
@@ -346,9 +298,6 @@ pub fn Runtime(comptime App: type) type {
             });
         }
 
-        /// Loads main's profile before startup, so its model and effort reach
-        /// startup. `--model`, `--provider`, `FX_MODEL`, and `--effort` still
-        /// win, as `launchModel` decides. Narrows main's tools to the profile.
         pub fn applyLaunchProfile(
             app: *App,
             name: []const u8,
@@ -358,8 +307,6 @@ pub fn Runtime(comptime App: type) type {
             try applyProfile(app, &app.main_agent, name, base_prompt, base_tools);
         }
 
-        /// Applies profile `name` to `agent`, any instance, as the launch
-        /// profile is applied to the first one.
         pub fn applyProfile(
             app: *App,
             agent: *AppAgent,
@@ -381,18 +328,12 @@ pub fn Runtime(comptime App: type) type {
             try narrowProfileTools(app, agent, base_tools);
         }
 
-        /// After startup has read the user's permission mode, applies the
-        /// profile's own for this session. A profile without one keeps the
-        /// user's. Reports the launch profile here, because startup is what
-        /// turns tracing on.
         pub fn applyLaunchMode(app: *App) !void {
             try reportProfile(app, &app.main_agent, "main");
             const permission = app_permission_runtime.Runtime(App);
             permission.initMode(app, &app.main_agent, profileMode(&app.main_agent, "main", permission.modeOf(app, &app.main_agent)));
         }
 
-        /// The permission mode `agent`'s profile gives it over `parent`, the
-        /// user's: the profile's own, else `parent`.
         pub fn profileMode(agent: *AppAgent, label: []const u8, parent: types.PermissionMode) types.PermissionMode {
             const profile = &agent.profile.profile;
             const mode = profiles.permissionMode(profile, parent);
@@ -405,8 +346,6 @@ pub fn Runtime(comptime App: type) type {
             return mode;
         }
 
-        /// Traces how `agent`'s profile resolved: its ignored keys, prompt,
-        /// and tools.
         pub fn reportProfile(app: *App, agent: *AppAgent, label: []const u8) !void {
             if (!debug_trace.isScopeEnabled("profile")) return;
             const held = &agent.profile;
@@ -417,7 +356,6 @@ pub fn Runtime(comptime App: type) type {
                     @tagName(ignored.reason),
                 });
             }
-            // `tools=*` means every tool fx has; otherwise the names main kept.
             var names: std.ArrayList(u8) = .empty;
             defer names.deinit(app.alloc);
             if (agent.profile_tools) |set| {
@@ -469,7 +407,6 @@ test "a limited launch listing keeps the default profile first" {
     try std.testing.expectEqualStrings("/launch reviewer", completion.entries[0].full);
     try std.testing.expect(std.mem.find(u8, completion.entries[0].description.?, "Not in listing") != null);
     try std.testing.expect(std.mem.find(u8, completion.entries[0].description.?, "list limited") != null);
-    // Builtins remain usable even when no folder entries can be read.
     try std.testing.expectEqual(@as(usize, 3), completion.entries.len);
 }
 

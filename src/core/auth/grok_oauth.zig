@@ -36,9 +36,6 @@ pub const RefreshMode = union(enum) {
     if_needed,
     force,
     stored,
-    /// xAI rejected this access token: rotate only as
-    /// `oauth.rejectedLoginRotates` decides, so a login another fx already
-    /// refreshed is used as it is.
     replace_rejected: []const u8,
 };
 
@@ -354,7 +351,6 @@ pub fn runLogin(
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
 ) !void {
-    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
     defer runtime.deinit(alloc);
@@ -421,7 +417,6 @@ const StdinManualCodeReader = struct {
         {
             return error.TerminalHungUp;
         }
-        // POLLNVAL is what macOS reports for /dev/null, an open device, so read it to see end of file.
         if ((fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.NVAL)) == 0) return null;
 
         var chunk: [512]u8 = undefined;
@@ -458,7 +453,6 @@ const StdinManualCodeReader = struct {
 };
 
 const sign_out = subscription_logout.Provider(grok_session, .grok, revokeToken, "Grok");
-/// Deletes the saved Grok login, then revokes its refresh token at xAI.
 pub const logout = sign_out.logout;
 pub const logoutLocally = sign_out.logoutLocally;
 pub const retryKeptSignOuts = sign_out.retryKeptSignOuts;
@@ -533,8 +527,6 @@ fn refreshSession(
         },
         else => return err,
     };
-    // Each request has its whole budget from a fresh stamp, so another fx
-    // waits for this one however slowly xAI answers.
     mutation.restamp();
     var token = requestRefreshToken(alloc, transport, body.written()) catch |err| switch (err) {
         error.CredentialRefreshRejected,
@@ -548,7 +540,6 @@ fn refreshSession(
     };
     defer token.deinit(alloc);
 
-    // The replacement asks xAI for the account the new token belongs to.
     mutation.restamp();
     var replacement = refreshReplacement(alloc, transport, &token, session.*) catch |err| {
         if (err == error.OutOfMemory) return err;
@@ -584,8 +575,6 @@ fn refreshReplacement(
     if (!std.mem.eql(u8, account_id, current.account_id)) {
         return error.GrokAccountChanged;
     }
-    // Taking the rotated token out of the reply leaves the errdefer below its
-    // only owner, so a failed check frees it once.
     const refresh_token = if (token.refresh_token) |rotated| blk: {
         token.refresh_token = null;
         break :blk rotated;
@@ -722,16 +711,12 @@ fn configuredEndpoint(alloc: Allocator, env_name: []const u8, default_url: []con
     };
 }
 
-/// The account `access_token` belongs to. Caller owns the returned id. Pass
-/// `outlives_cancel` for a refresh, which has already retired the old
-/// refresh token by the time it asks (`oauth_transport.Request`).
 fn fetchAccountId(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     access_token: []const u8,
     outlives_cancel: bool,
 ) ![]u8 {
-    // userinfo has no personal identity for a Team token (#461).
     if (try teamPrincipalId(alloc, access_token)) |team_id| return team_id;
 
     const endpoint_url = try configuredEndpoint(alloc, e2e_userinfo_url_env, userinfo_url);
@@ -759,23 +744,16 @@ fn fetchAccountId(
 
 const team_principal_type = "Team";
 
-/// The Grok Team `access_token` was issued for, from its `principal_type`
-/// and `principal_id` claims, or null for a personal account or a token
-/// without them. A Team token with no usable id is
-/// `error.InvalidGrokAccessToken`. The token comes straight from xAI's token
-/// endpoint over TLS, so its signature is not checked here. Caller owns the
-/// returned id. (`tests/tla/grok_oauth/GrokIdentity.tla` UsableSignInCompletes)
 fn teamPrincipalId(alloc: Allocator, access_token: []const u8) !?[]u8 {
     var parts = std.mem.splitScalar(u8, access_token, '.');
-    _ = parts.next(); // the header
+    _ = parts.next();
     const encoded = parts.next() orelse return null;
-    _ = parts.next() orelse return null; // the signature
+    _ = parts.next() orelse return null;
     if (parts.next() != null) return null;
 
     const payload = try alloc.alloc(u8, base64_decode.calcSizeForSliceUrlSafeNoPad(encoded) catch return null);
     defer secret.zeroAndFree(alloc, payload);
     base64_decode.decodeUrlSafeNoPad(payload, encoded) catch return null;
-    // The parse's arena holds the token's claims, so every block it gives back is wiped.
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), payload, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -795,10 +773,6 @@ fn teamPrincipalId(alloc: Allocator, access_token: []const u8) !?[]u8 {
     return try alloc.dupe(u8, principal_id.string);
 }
 
-/// Names the Team `access_token` was issued for in a refresh form. Without
-/// it xAI refreshes into the person's own account, which fx then rejects as
-/// another account. A personal token adds nothing.
-/// (`tests/tla/grok_oauth/GrokIdentity.tla` RefreshKeepsAccount)
 fn appendTeamPrincipal(
     alloc: Allocator,
     form: *FormBody,
@@ -970,8 +944,6 @@ test "Grok account identity rejects unsafe userinfo bytes" {
     );
 }
 
-/// Writes an access token whose payload is `payload`, between a header and a
-/// signature that fx never checks.
 fn writeTestAccessToken(writer: *std.Io.Writer, payload: []const u8) !void {
     try writer.writeAll("eyJhbGciOiJSUzI1NiJ9.");
     try std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encodeWriter(writer, payload);
@@ -985,8 +957,6 @@ fn testAccessToken(alloc: Allocator, payload: []const u8) ![]u8 {
     return token.toOwnedSlice();
 }
 
-/// A userinfo endpoint that counts its requests. With `refuse_all` it answers
-/// 403, as the reporters of #461 say xAI's does for a Team token.
 const TestUserInfo = struct {
     refuse_all: bool,
     requests: usize = 0,
@@ -1065,7 +1035,6 @@ test "Grok personal and claimless tokens keep the userinfo path" {
         try std.testing.expectEqualStrings("user_from_userinfo", account_id);
         try std.testing.expectEqual(@as(usize, 1), userinfo.requests);
     }
-    // Tokens that are not a three-part JWT, or whose payload is not base64url.
     for ([_][]const u8{ "access-token", "header.payload", "a.b.c.d", "header.!!!.signature", "header..signature" }) |token| {
         var userinfo: TestUserInfo = .{ .refuse_all = false };
         const account_id = try fetchAccountId(alloc, userinfo.transport(), token, false);
@@ -1142,15 +1111,10 @@ fn fuzzTeamPrincipal(_: void, smith: *std.testing.Smith) !void {
     const bytes = raw[0..smith.slice(&raw)];
     var token: std.Io.Writer.Allocating = .init(alloc);
     defer token.deinit();
-    // What a token built from chosen claims must give.
     var want: ?enum { none, team, refused } = null;
     switch (smith.valueRangeAtMost(u8, 0, 2)) {
-        // Arbitrary bytes as the whole token.
         0 => try token.writer.writeAll(bytes),
-        // Arbitrary bytes as the payload of a three-part token.
         1 => try writeTestAccessToken(&token.writer, bytes),
-        // Claims with a chosen principal_type, spelled either way, and an
-        // ASCII principal_id, so it survives JSON unchanged.
         else => {
             for (bytes) |*byte| byte.* &= 0x7f;
             const types = [_][]const u8{ team_principal_type, "User", "team", "" };
@@ -1228,14 +1192,12 @@ test "Grok refresh uses form encoding and accepts omitted token rotation" {
     defer response.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(oauth_transport.Method.post_form, state.method.?);
-    // A cancel never cuts the token request off (`oauth_transport.Request`).
     try std.testing.expect(state.outlives_cancel);
     try std.testing.expect(std.mem.find(u8, state.payload[0..state.payload_len], "grant_type=refresh_token") != null);
     try std.testing.expect(response.refresh_token == null);
     try std.testing.expectEqual(@as(?i64, 3600), response.expires_in);
 }
 
-/// The saved login a refresh in these tests starts from, owned by the caller.
 fn savedSession(alloc: Allocator) !grok_session.Session {
     const access_token = try alloc.dupe(u8, "old-access");
     errdefer alloc.free(access_token);
@@ -1259,8 +1221,6 @@ test "Grok refresh frees each token once when the reply's lifetime is unusable" 
     var current = try savedSession(alloc);
     defer current.deinit(alloc);
 
-    // A missing lifetime, one whose milliseconds overflow, and one that
-    // overflows when added to now, with and without a rotated refresh token.
     const lifetimes = [_]?i64{ null, std.math.maxInt(i64), @divTrunc(std.math.maxInt(i64), std.time.ms_per_s) };
     for (lifetimes) |expires_in| {
         for ([_]bool{ true, false }) |rotated| {
@@ -1269,7 +1229,6 @@ test "Grok refresh frees each token once when the reply's lifetime is unusable" 
                 .refresh_token = if (rotated) try alloc.dupe(u8, "rotated-refresh") else null,
                 .expires_in = expires_in,
             };
-            // refreshSession releases the reply the same way after a failure.
             defer token.deinit(alloc);
             try std.testing.expectError(
                 error.InvalidGrokOAuthResponse,
@@ -1278,7 +1237,6 @@ test "Grok refresh frees each token once when the reply's lifetime is unusable" 
         }
     }
 
-    // A usable lifetime moves the rotated token into the new session.
     var token = RefreshTokenResponse{
         .access_token = try alloc.dupe(u8, "new-access"),
         .refresh_token = try alloc.dupe(u8, "rotated-refresh"),
@@ -1296,7 +1254,6 @@ fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
     var body: std.Io.Writer.Allocating = .init(alloc);
     defer body.deinit();
     if (smith.valueRangeAtMost(u8, 0, 3) == 0) {
-        // Bytes that need not be a reply at all.
         var raw: [192]u8 = undefined;
         try body.writer.writeAll(raw[0..smith.slice(&raw)]);
     } else {
@@ -1305,7 +1262,6 @@ fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
         switch (smith.valueRangeAtMost(u8, 0, 3)) {
             0 => {},
             1 => try body.writer.print(",\"expires_in\":{d}", .{smith.value(i64)}),
-            // Lifetimes whose sum with now is close to overflowing.
             2 => try body.writer.print(",\"expires_in\":{d}", .{@divTrunc(std.math.maxInt(i64), std.time.ms_per_s) - smith.valueRangeAtMost(i64, -1000, 1000)}),
             else => try body.writer.print(",\"expires_in\":{d}", .{smith.valueRangeAtMost(i64, 1, 1 << 40)}),
         }
@@ -1328,10 +1284,7 @@ fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
     const transport: oauth_transport.Provider = .{ .context = &issuer, .execute_fn = Issuer.execute };
 
     var token = requestRefreshToken(alloc, transport, "grant_type=refresh_token") catch return;
-    // refreshSession releases the reply the same way whatever happens next.
     defer token.deinit(alloc);
-    // The refresh token the new session must hold: the rotated one, or a
-    // copy of the saved one.
     const want = try alloc.dupe(u8, token.refresh_token orelse "old-refresh");
     defer alloc.free(want);
     var current = try savedSession(alloc);
@@ -1454,8 +1407,6 @@ test "a Grok refresh's account lookup is never cut off by a cancel" {
     var state = State{};
     var token: RefreshTokenResponse = .{ .access_token = try alloc.dupe(u8, "new-access"), .refresh_token = null, .expires_in = 3600 };
     defer token.deinit(alloc);
-    // A failed lookup here retires the session, whose refresh token the
-    // token request has already used up.
     var replacement = try refreshReplacement(alloc, .{ .context = &state, .execute_fn = State.execute }, &token, .{
         .access_token = @constCast("old-access"),
         .refresh_token = @constCast("refresh"),

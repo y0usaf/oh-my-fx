@@ -42,8 +42,6 @@ pub const failed_turn_notice: core_types.SemanticNotice = .{
     .body = "Failed",
 };
 
-/// A turn fx itself stopped, by crashing or closing, which the next launch
-/// sends again.
 pub const stopped_turn_notice: core_types.SemanticNotice = .{
     .topic = "",
     .tone = .warning,
@@ -64,10 +62,6 @@ pub const interrupted_turn_context =
     "Do not continue this request unless the user explicitly asks to continue.\n" ++
     "</turn_aborted>";
 
-/// What the model reads in place of a user message when the app resumes a
-/// request a previous fx process left unfinished. The turn before it is the
-/// interrupted one, and a tool that was running there is answered as
-/// possibly run.
 pub const resumed_request_prompt =
     "<session_resumed>\n" ++
     "fx stopped before the previous turn finished, because it crashed or its window was closed. " ++
@@ -75,24 +69,16 @@ pub const resumed_request_prompt =
     "and continue the previous request.\n" ++
     "</session_resumed>";
 
-/// What the model reads in place of `resumed_request_prompt` when the turn fx
-/// stopped ran no tool: that turn is projected as the user's own message, so
-/// there is nothing to check and nothing to say no to.
 pub const resumed_request_note_no_tool =
     "<session_resumed>\n" ++
     "fx stopped before it answered the message above, because it crashed or its window was closed. " ++
     "Nothing ran. Answer that message now.\n" ++
     "</session_resumed>";
 
-/// Whether an interrupted turn ran no tool at all. A tool fx stopped in the
-/// middle of is not `tool_call`: the session repairs it into a step of its
-/// own, answered as possibly run.
 fn ranNothing(entry: core_types.InterruptedHistoryTurn) bool {
     return entry.tool_call == null and entry.completed_tool_names.len == 0 and entry.execution.tool_steps.len == 0;
 }
 
-/// Drops trailing interrupted turns that were themselves resumes and ran
-/// nothing, so a request closed twice continues the turn fx stopped first.
 pub fn withoutSupersededResumes(history: []const HistoryTurn) []const HistoryTurn {
     var end = history.len;
     while (end > 0) : (end -= 1) {
@@ -105,13 +91,10 @@ pub fn withoutSupersededResumes(history: []const HistoryTurn) []const HistoryTur
     return history[0..end];
 }
 
-/// Whether a prompt is the text fx sends for a resumed request.
 pub fn isResumePrompt(text: []const u8) bool {
     return std.mem.eql(u8, text, resumed_request_prompt);
 }
 
-/// Whether a turn is a resume fx sent for a request it stopped. Its saved
-/// text is always `resumed_request_prompt`; the projection picks the note.
 fn isResumeTurn(turn: HistoryTurn) bool {
     const text = switch (turn) {
         .assistant => |entry| entry.user.text,
@@ -121,8 +104,6 @@ fn isResumeTurn(turn: HistoryTurn) bool {
     return isResumePrompt(text);
 }
 
-/// A resume that ran nothing before fx resumed the request again: the later
-/// resume dropped it, so every later request drops it too.
 pub fn isSupersededResume(history: []const HistoryTurn, index: usize) bool {
     if (index + 1 >= history.len) return false;
     return switch (history[index]) {
@@ -131,9 +112,6 @@ pub fn isSupersededResume(history: []const HistoryTurn, index: usize) bool {
     };
 }
 
-/// Whether fx later resumed the request this interrupted turn left
-/// unfinished. Such a turn reads as the resume request read it: with no
-/// abort note, since the request went on.
 fn isResumedLater(history: []const HistoryTurn, index: usize) bool {
     if (history[index] != .interrupted) return false;
     var next = index + 1;
@@ -141,9 +119,6 @@ fn isResumedLater(history: []const HistoryTurn, index: usize) bool {
     return next < history.len and isResumeTurn(history[next]);
 }
 
-/// The note a resumed request sends. A stopped turn that ran a tool keeps
-/// the caveat that it may have partly run; one that ran nothing is the
-/// user's message, still to answer.
 pub fn resumedRequestNote(history: []const HistoryTurn) []const u8 {
     if (history.len == 0) return resumed_request_note_no_tool;
     return switch (history[history.len - 1]) {
@@ -152,16 +127,12 @@ pub fn resumedRequestNote(history: []const HistoryTurn) []const u8 {
     };
 }
 
-/// What the transcript shows in place of `resumed_request_prompt`, live and
-/// when the session is replayed.
 pub const resumed_request_notice: core_types.SemanticNotice = .{
     .topic = "session",
     .tone = .neutral,
     .body = "Resuming the interrupted request",
 };
 
-/// What the transcript shows, in place of `resumed_request_notice`, when a
-/// turn that stopped for an upgrade's restart goes on after it.
 pub const continued_turn_notice: core_types.SemanticNotice = .{
     .topic = "update",
     .tone = .neutral,
@@ -176,19 +147,12 @@ pub fn projectSnapshotLocator(buffer: []u8, path: []const u8) ![]const u8 {
 pub const interrupted_before_completion_output = "The previous response ended before completion.";
 pub const aborted_tool_output = "aborted by user";
 
-/// Conversation language tag stored in session records.
 pub const ConversationLanguage = core_types.ConversationLanguage;
-/// Image attachment metadata stored on user turns.
 pub const ImageAttachment = core_types.ImageAttachment;
-/// User-side text and image attachments for a stored history turn.
 pub const UserTurn = core_types.UserTurn;
-/// Gateway tool call metadata stored when an interrupted turn is cancelled during a tool call.
 pub const ToolCall = core_types.ToolCall;
-/// Stored assistant response paired with the user turn that produced it.
 pub const AssistantHistoryTurn = core_types.AssistantHistoryTurn;
-/// Stored background command metadata paired with the user turn that produced it.
 pub const CancelledCommandPresentation = core_types.CancelledCommandPresentation;
-/// Stored interrupted turn marker, optionally paired with the active tool call.
 pub const InterruptedHistoryTurn = core_types.InterruptedHistoryTurn;
 pub const InterruptedTerminalReason = core_types.InterruptedTerminalReason;
 
@@ -221,9 +185,7 @@ fn formatInterruptedToolOutput(
     };
 }
 
-/// Stored compacted context summary produced by core history compaction.
 pub const CompactedSummaryHistoryTurn = core_types.CompactedSummaryHistoryTurn;
-/// One persisted session history record.
 pub const HistoryTurn = core_types.HistoryTurn;
 pub const freeUserTurn = core_types.freeUserTurn;
 pub const dupeUserTurn = core_types.dupeUserTurn;
@@ -257,7 +219,6 @@ pub fn historyTurnWorkId(turn: HistoryTurn) ?[]const u8 {
     };
 }
 
-/// Purely decides how authoritative event provenance relates to one turn.
 pub fn decideWorkIdAssociation(
     turn: HistoryTurn,
     event_work_id: ?[]const u8,
@@ -279,7 +240,6 @@ pub fn decideWorkIdAssociation(
     return .copy_event;
 }
 
-/// Installs a separately owned work ID after pure association succeeds.
 pub fn copyWorkIdToTurn(
     alloc: Allocator,
     turn: *HistoryTurn,
@@ -308,9 +268,6 @@ pub const freeExecutionMemory = core_types.freeExecutionMemory;
 pub const freeToolCallSlice = core_types.freeToolCallSlice;
 pub const freePersistedToolResults = core_types.freePersistedToolResults;
 
-/// Builds a sorted, independently owned attachment catalog from complete
-/// canonical history plus current-turn images. The caller frees the returned
-/// slice with `core_types.freeImageAttachmentSlice` using the same allocator.
 pub fn collect_image_catalog(
     alloc: Allocator,
     canonical_history: []const HistoryTurn,
@@ -359,9 +316,6 @@ pub fn collect_image_catalog(
     return catalog;
 }
 
-/// Returns a new owned catalog containing any image authority introduced by a
-/// completed history turn. Existing IDs must either match exactly or the
-/// queued catalog is rejected as stale.
 pub fn merge_image_catalog_history_turn(
     alloc: Allocator,
     catalog: []const ImageAttachment,
@@ -609,9 +563,6 @@ fn mutable_user_for_history_turn(turn: *HistoryTurn) ?*UserTurn {
     };
 }
 
-/// Repairs image IDs omitted by the legacy session deep-copy path. This is
-/// only for allocator-owned history loaded from durable storage. Rebuilt text
-/// remains owned by its history turn. Returns whether any attachment changed.
 pub fn repair_legacy_zero_image_ids(
     alloc: Allocator,
     history: []HistoryTurn,
@@ -683,7 +634,6 @@ test "a turn fx stopped by crashing or closing reads as stopped, not failed or c
     const stopped: InterruptedHistoryTurn = .{ .user = .{ .text = @constCast("go") }, .terminal_reason = .failed, .stopped_by_exit = true };
     try std.testing.expectEqualStrings("fx stopped before this turn finished", interruptedTurnNotice(stopped).body);
     try std.testing.expectEqual(core_types.NoticeTone.warning, interruptedTurnNotice(stopped).tone);
-    // Esc and a turn that failed keep their own notices.
     const cancelled: InterruptedHistoryTurn = .{ .user = .{ .text = @constCast("go") }, .terminal_reason = .cancelled };
     try std.testing.expectEqualStrings("Cancelled", interruptedTurnNotice(cancelled).body);
     const failed: InterruptedHistoryTurn = .{ .user = .{ .text = @constCast("go") }, .terminal_reason = .failed };
@@ -888,7 +838,6 @@ test "legacy image repair leaves history unchanged when text reconstruction runs
     second_text_owned = false;
     third_text_owned = false;
 
-    // Metadata and the first rebuilt turn succeed; the second rebuild fails.
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 2 });
     try std.testing.expectError(
         error.OutOfMemory,
@@ -1301,7 +1250,6 @@ pub fn repairPersistedToolArguments(
         const result = try persistedResultForMalformedCall(calls, results, call.*);
         const integrity = call.argument_integrity;
         if (integrity == .non_object_json) {
-            // Repair replay input without changing what the stored result says happened.
             if (call.provider_result != null or result.provider_native) {
                 call.provenance = .provider_executed;
                 call.argument_integrity = .valid;
@@ -1400,9 +1348,6 @@ pub const WebFetchArtifactState = union(enum) {
 const shell_id_key_raw = "\"session_id\":\"shell-";
 const shell_id_key_escaped = "\\\"session_id\\\":\\\"shell-";
 
-/// Collect every shell execution id referenced by restored history turns into
-/// `out` (deduplicated; slices borrow from the turns, so history must outlive
-/// the list). Matches both raw and JSON-escaped tool result envelopes.
 fn collectReferencedShellIds(
     alloc: Allocator,
     history: []const HistoryTurn,
@@ -1449,13 +1394,6 @@ fn collectShellIdsFromExecution(
     }
 }
 
-/// True when restored history references shell execution handles that `exec`
-/// does not own. Registry membership, not the resume event, decides staleness:
-/// in-process resumes share the registry with executions started by this
-/// process, so those handles stay valid and stay quiet.
-/// What the first turn after such a resume tells the model, as a context
-/// note at the start of that turn (D93): the instructions stay as they were
-/// cached.
 pub const stale_shell_handles_note =
     "Runtime context: fx restarted since this session was last active, so earlier shell session_id handles no longer exist; stopping or interacting with them fails with ExecutionNotFound. Their processes are normally terminated when fx exits but can survive an unclean exit, so check for a survivor before starting a duplicate. Otherwise start fresh shell sessions instead of reusing earlier handles.";
 
@@ -1485,8 +1423,6 @@ fn collectShellIdsWithKey(alloc: Allocator, text: []const u8, key: []const u8, o
         from = at + key.len;
         const id_start = at + key.len - "shell-".len;
         var id_end = id_start + "shell-".len;
-        // Counter ids are digits; interactive terminal ids are base64url. Both
-        // share the charset checked by validHistoricalSessionId.
         while (id_end < text.len) : (id_end += 1) {
             const byte = text[id_end];
             if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') break;
@@ -1501,9 +1437,6 @@ fn collectShellIdsWithKey(alloc: Allocator, text: []const u8, key: []const u8, o
 
 pub const SessionRuntime = struct {
     agent: kernel_agent.Agent = .{},
-    /// Keeps this conversation's Claude prompt cache warm while it waits;
-    /// created by its first use. Every history rewrite disarms it, since
-    /// the next request no longer starts with the armed one.
     cache_warmer: ?*cache_warmer.Warmer = null,
     context_notice_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     context_notice_lock: std.Io.Mutex = .init,
@@ -1512,23 +1445,14 @@ pub const SessionRuntime = struct {
     conversation_language: ConversationLanguage = ConversationLanguage.default(),
     permission_state_lock: std.Io.Mutex = .init,
     permission_state: session_permission_state.State = .{},
-    /// Count limit for owned model-context snapshots; canonical history is not truncated.
     max_history_turns: usize,
-    /// In-memory boundary for handle-free history loaded without writer
-    /// provenance. It is never persisted; accepted checkpoints move the model
-    /// window beyond it.
     unversioned_history_len: usize = 0,
-    /// True when restored history references shell execution handles that this
-    /// process does not own. Resume seams set it once after restore, before the
-    /// first agent turn of the resumed session, so no lock is required. The
-    /// next prompt takes it with `takeStaleShellHandles`.
     has_stale_shell_handles: bool = false,
 
     pub fn init(max_history_turns: usize) SessionRuntime {
         return .{ .max_history_turns = max_history_turns };
     }
 
-    /// `init` in place, for a runtime too large to build on the stack.
     pub fn initInto(self: *SessionRuntime, max_history_turns: usize) void {
         const session_runtime_info = @typeInfo(SessionRuntime).@"struct";
         inline for (session_runtime_info.field_names, session_runtime_info.field_types, session_runtime_info.field_attrs) |field_name, field_type, field_attrs| {
@@ -1546,24 +1470,16 @@ pub const SessionRuntime = struct {
         self.context_notice_hashes.deinit(alloc);
     }
 
-    /// Whether the prompt being queued should tell the model that earlier shell
-    /// handles are gone. True once per resume: the turn that carries the note
-    /// keeps it in the conversation, so later turns need no copy.
     pub fn takeStaleShellHandles(self: *SessionRuntime) bool {
         defer self.has_stale_shell_handles = false;
         return self.has_stale_shell_handles;
     }
 
-    /// Gives the stale shell handles note back when the prompt that took it
-    /// is dropped before its turn runs: removed from the queue, or refused
-    /// at admission. The next prompt carries it instead.
     pub fn returnStaleShellHandles(self: *SessionRuntime, turn_id: u64) void {
         self.has_stale_shell_handles = true;
         debug_trace.logf("session", "stale shell handles note returned from dropped prompt turn_id={d}", .{turn_id});
     }
 
-    /// The conversation's cache warmer, created on first use. Null on
-    /// WebAssembly, which has no threads, or when it cannot be created.
     pub fn cacheWarmer(self: *SessionRuntime) ?*cache_warmer.Warmer {
         if (comptime host_target.is_wasm) return null;
         if (self.cache_warmer == null) {
@@ -1575,8 +1491,6 @@ pub const SessionRuntime = struct {
         return self.cache_warmer;
     }
 
-    /// Stops the warmer and its pings. The warmer is created again if the
-    /// conversation is used after this.
     pub fn closeCacheWarmer(self: *SessionRuntime) void {
         if (comptime host_target.is_wasm) return;
         const warmer = self.cache_warmer orelse return;
@@ -1617,9 +1531,6 @@ pub const SessionRuntime = struct {
         try self.claimSavedServedModelNotices(alloc, history);
     }
 
-    /// Marks the served-model notices that the restored turns' model calls
-    /// already showed, so a resumed session does not show them again in any
-    /// host (`config/served_model.zig`).
     fn claimSavedServedModelNotices(self: *SessionRuntime, alloc: Allocator, history: []const HistoryTurn) !void {
         for (history) |turn| switch (turn) {
             .assistant => |entry| try self.claimServedModelNotices(alloc, entry.execution, entry.saved_execution),
@@ -1710,8 +1621,6 @@ pub const SessionRuntime = struct {
         self.permission_state.deinit(alloc);
     }
 
-    /// Keeps a v2 session's web-fetch downloads as its blobs (D44, D49), or
-    /// records why they can't be kept.
     pub fn configureWebFetchArtifactBlobs(
         self: *SessionRuntime,
         alloc: Allocator,
@@ -1734,9 +1643,6 @@ pub const SessionRuntime = struct {
         self.web_fetch_artifacts = .none;
     }
 
-    /// Returns true once for each distinct source-limit notice in this live
-    /// session. Size and limit are part of the rendered notice, so either
-    /// changing makes the updated condition visible again.
     pub fn claimContextNotice(self: *SessionRuntime, alloc: Allocator, notice: []const u8) !bool {
         self.context_notice_lock.lockUncancelable(io_mod.getIo());
         defer self.context_notice_lock.unlock(io_mod.getIo());
@@ -1767,8 +1673,6 @@ pub const SessionRuntime = struct {
         };
     }
 
-    /// The newest turn, taken out of the history (`takeNewestTurn`), and
-    /// whether it was loaded without writer provenance.
     pub const TakenTurn = struct {
         turn: HistoryTurn,
         unversioned: bool,
@@ -1780,31 +1684,20 @@ pub const SessionRuntime = struct {
         self.unversioned_history_len = 0;
     }
 
-    /// Takes the newest turn out of the history, for a turn that continues
-    /// it in its place. The caller owns the turn: it frees it with
-    /// `freeHistoryTurn`, or gives it back with `returnNewestTurn`. Null when
-    /// the history is empty.
     pub fn takeNewestTurn(self: *SessionRuntime) ?TakenTurn {
         const turn = self.agent.history.pop() orelse return null;
         const len = self.agent.history.items.len;
         const unversioned = self.unversioned_history_len > len;
-        // The turn that takes its place is this process's own.
         self.unversioned_history_len = @min(self.unversioned_history_len, len);
         self.disarmCacheWarming("history_turn_taken");
         return .{ .turn = turn, .unversioned = unversioned };
     }
 
-    /// Puts back the turn `takeNewestTurn` took, when what was to continue
-    /// it could not start. Only right after the take: nothing may have been
-    /// appended since, so the history still has room for it.
     pub fn returnNewestTurn(self: *SessionRuntime, taken: TakenTurn) void {
         self.agent.history.appendAssumeCapacity(taken.turn);
         if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
     }
 
-    /// Puts back a turn `takeNewestTurn` took, once turns may have been added
-    /// or the history replaced since, as a compaction replaces it: the
-    /// history may need to grow. On failure the caller still owns the turn.
     pub fn restoreTakenTurn(self: *SessionRuntime, alloc: Allocator, taken: TakenTurn) Allocator.Error!void {
         try self.agent.history.append(alloc, taken.turn);
         if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
@@ -1885,11 +1778,7 @@ pub const SessionRuntime = struct {
         core_types.dropSavedExecution(alloc, &turn);
         if (isCurrentCompactionCheckpoint(turn)) {
             self.disarmCacheWarming("history_compacted");
-            // This compaction did what a pending `/compact` asked for, as in
-            // `commitCompactedHistory`, so the next turn does not compact again.
             self.agent.compaction_requested = false;
-            // The conversation goes on after compacting: it keeps its toolbox
-            // menu (`tests/tla/toolbox/Toolbox.tla` MenuFixed).
             self.agent.dropHistory(alloc);
             self.unversioned_history_len = 0;
         }
@@ -1900,12 +1789,9 @@ pub const SessionRuntime = struct {
         }
     }
 
-    /// Takes ownership of a fully prepared replacement only after durable commit.
     pub fn commitCompactedHistory(self: *SessionRuntime, alloc: Allocator, history: []HistoryTurn) void {
         const uncertain = self.unversioned_history_len != 0;
         self.disarmCacheWarming("history_compacted");
-        // This compaction did what a pending `/compact` asked for, so the
-        // next turn does not compact again.
         self.agent.compaction_requested = false;
         self.agent.dropHistory(alloc);
         self.agent.history.deinit(alloc);
@@ -1951,8 +1837,6 @@ pub const SessionRuntime = struct {
         return mutable.conversation_language;
     }
 
-    /// Returns up to `buffer.len` nonempty replies, newest first. The slice uses
-    /// buffer; its text borrows from history until that history changes.
     pub fn copyReplies(self: *const SessionRuntime, buffer: [][]const u8) []const []const u8 {
         var count: usize = 0;
         var i = self.agent.history.items.len;
@@ -2005,7 +1889,6 @@ fn appendHistoryCopies(
     }
 }
 
-/// Builds an independently owned prompt-history snapshot from canonical history.
 pub fn snapshotOwnedContextHistory(
     alloc: Allocator,
     canonical_history: []const HistoryTurn,
@@ -2064,21 +1947,17 @@ test "retained context history replacement is allocation-failure atomic" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Fixture.run, .{});
 }
 
-/// Frees an owned image attachment slice and each attachment field.
 pub fn freeImageAttachmentSlice(alloc: Allocator, attachments: []ImageAttachment) void {
     for (attachments) |attachment| {
         core_types.freeImageAttachment(alloc, attachment);
     }
     if (attachments.len > 0) alloc.free(attachments);
 }
-/// Frees an owned history slice; callers pass slices returned by session helpers.
 pub fn freeHistoryTurnSlice(alloc: Allocator, turns: []HistoryTurn) void {
     for (turns) |turn| freeHistoryTurn(alloc, turn);
     if (turns.len > 0) alloc.free(turns);
 }
-/// Deep-copies an image attachment slice; caller owns the returned slice and frees with freeImageAttachmentSlice.
 pub const dupeImageAttachmentSlice = core_types.dupeImageAttachmentSlice;
-/// Deep-copies one history turn; caller owns the returned turn and frees with freeHistoryTurn.
 pub const dupeHistoryTurn = core_types.dupeHistoryTurn;
 pub fn appendAssistantTurnWithExecution(
     alloc: Allocator,
@@ -2105,8 +1984,6 @@ pub fn appendAssistantTurnWithExecution(
     return next;
 }
 
-/// Appends a finished turn to an owned prompt-context projection and reapplies its turn limit.
-/// Builds one owned assistant history turn; caller frees with freeHistoryTurn.
 pub fn makeAssistantTurn(alloc: Allocator, user_text: []const u8, assistant_text: []const u8) !HistoryTurn {
     const user_copy = try alloc.dupe(u8, user_text);
     errdefer alloc.free(user_copy);
@@ -2179,7 +2056,6 @@ test "appendAssistantTurnWithExecution keeps source memory on allocation failure
     }
 }
 
-/// Projects stored history into request messages while preserving stored turn order.
 pub fn appendHistoryMessages(
     alloc: Allocator,
     messages: *std.ArrayList(message.Message),
@@ -2203,10 +2079,6 @@ fn isCurrentCompactionCheckpoint(turn: HistoryTurn) bool {
     };
 }
 
-/// Projects the active model window from one complete canonical snapshot.
-/// New checkpoints may retain raw turns immediately before the appended
-/// checkpoint; those turns are emitted after the checkpoint without
-/// duplicating them in canonical storage.
 pub fn appendActiveContextHistoryChatMessages(
     alloc: Allocator,
     messages: *std.ArrayList(core_types.ChatMessage),
@@ -2366,8 +2238,6 @@ test "the turns a provider block kept send another model's reasoning as text, th
         .removed_turn_count = 1,
         .compaction_count = 1,
     } };
-    // GPT's block kept two of Claude's turns, the newest one last in the
-    // history, which fx projects on its own.
     const kept = [_]HistoryTurn{
         block,
         .{ .assistant = .{ .user = .{ .text = @constCast("kept one") }, .assistant = @constCast("a"), .provider_replay = claude } },
@@ -2380,8 +2250,6 @@ test "the turns a provider block kept send another model's reasoning as text, th
     try std.testing.expect(messages.items[2].provider_replay == null);
     try std.testing.expect(messages.items[4].provider_replay == null);
 
-    // The block's own model keeps its reasoning in a kept turn, and a turn
-    // written after the block keeps its own.
     const later = [_]HistoryTurn{
         block,
         .{ .assistant = .{ .user = .{ .text = @constCast("kept one") }, .assistant = @constCast("a"), .provider_replay = gpt } },
@@ -2576,9 +2444,6 @@ fn appendExecutionMemoryMessages(
     }
 }
 
-/// The tool a saved result's call ran: the one a toolbox run carries, else
-/// the call's own name, or the result's name when the step has no call with
-/// its id. Borrows `calls`, `result`, or `arena`.
 fn savedRanToolName(arena: Allocator, calls: []const core_types.ToolCall, result: core_types.PersistedToolResult) Allocator.Error![]const u8 {
     for (calls) |call| {
         if (!std.mem.eql(u8, call.id, result.tool_call_id)) continue;
@@ -2629,7 +2494,6 @@ pub fn appendExecutionMemoryChatMessages(
                 .tool_name = result.tool_name,
                 .tool_result_status = result.status,
                 .tool_result_memory = memory,
-                // A turn resumed from its checkpoint keeps each result's time.
                 .tool_result_created_at_ms = if (result.created_at_ms > 0) result.created_at_ms else null,
                 .user_answer = try core_types.isUserAnswer(scratch_state.allocator(), ran_tool, result.status, result.output),
                 .stored_user_answer = core_types.isStoredUserAnswer(ran_tool, result.status, memory),
@@ -2645,9 +2509,6 @@ pub fn appendExecutionMemoryChatMessages(
             }
         }
     }
-    // Notes after the last step follow its results, as the turn sent them.
-    // Nothing the turn never sent joins it here: a model that checks earlier
-    // reasoning rejects a reply whose preceding messages changed.
     try appendContextNoteChatMessages(alloc, messages, execution.context_notes, &note_index, null);
     while (steering_index < execution.steering.len) : (steering_index += 1) {
         const steering = execution.steering[steering_index];
@@ -2663,7 +2524,6 @@ pub fn appendExecutionMemoryChatMessages(
 test "a rebuilt turn marks the user's answers by the call that ran, as the live turn did" {
     const alloc = std.testing.allocator;
     const answers = "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]";
-    // fx's own notes, which the question tool saves as a success.
     const cancelled = "(user cancelled the question)";
     const not_available = "(ask_user_question is only available in the interactive shell; ask the user freeform instead)";
     const invalid = "(ask_user_question: invalid arguments; provide {questions})";
@@ -2693,9 +2553,7 @@ test "a rebuilt turn marks the user's answers by the call that ran, as the live 
         saved("failed", "ask_user_question", .failure, answers),
         saved("search", "toolbox", .success, answers),
         saved("read", "read_file", .success, answers),
-        // A result whose call the step lacks keeps its own name's reading.
         saved("unpaired", "ask_user_question", .success, answers),
-        // A note is never the user's answer, though the tool saves it as a success.
         saved("direct-cancelled", "ask_user_question", .success, cancelled),
         saved("toolbox-cancelled", "toolbox", .success, cancelled),
         saved("direct-not-available", "ask_user_question", .success, not_available),
@@ -2782,8 +2640,6 @@ test "a rebuilt turn marks stored answers by the call that ran, as the live turn
     }
 }
 
-/// Appends, as flagged system messages, the notes saved after `step_index`
-/// steps, or every remaining note when null (D93). Borrows their text.
 fn appendContextNoteChatMessages(
     alloc: Allocator,
     messages: *std.ArrayList(core_types.ChatMessage),
@@ -2798,12 +2654,6 @@ fn appendContextNoteChatMessages(
     }
 }
 
-/// Steering comes from whoever drives this session, so compaction keeps it as
-/// user text rather than a generated notice. A subagent's report or message
-/// a boundary took is not the user's, so it stays ordinary text in its own
-/// frame. fx's own prompt to a stalled turn is steering the user never typed:
-/// it comes back as the plain user text the turn sent, never as the user's
-/// words. Empty entries only mark a checkpoint boundary. Borrows `text`.
 fn restoredSteeringChatMessage(text: []const u8) core_types.ChatMessage {
     if (recovery_prompt.fromSaved(text)) |prompt| {
         return .{ .role = .user, .content = prompt, .recovery_prompt = true };
@@ -2859,9 +2709,6 @@ test "a recovery prompt a turn sent after its last step ends the saved turn as t
     var messages: std.ArrayList(core_types.ChatMessage) = .empty;
     try appendExecutionMemoryChatMessages(arena, &messages, .{ .tool_steps = &steps, .files = &files, .steering = &steering });
 
-    // The turn's last request ended with the prompt and the update, so the
-    // next request ends the turn with both, and nothing the turn never sent
-    // follows them, though the turn read a file.
     try std.testing.expectEqual(@as(usize, 4), messages.items.len);
     try std.testing.expect(messages.items[2].recovery_prompt);
     try std.testing.expectEqualStrings("Summarize what you just did.", messages.items[2].content.?);
@@ -2945,10 +2792,6 @@ fn appendHistoryChatMessagesImpl(
     return appendHistoryRangeChatMessages(alloc, messages, history, 0, history.len, interrupted_projection);
 }
 
-/// Projects `history[start..end]`, reading the turns around it so every
-/// request after a resume sees the conversation as the resume request did:
-/// the stopped turn without its abort note, the resume with the note that
-/// fits what ran, and no resume a later one replaced.
 fn appendHistoryRangeChatMessages(
     alloc: Allocator,
     messages: *std.ArrayList(core_types.ChatMessage),
@@ -2957,7 +2800,6 @@ fn appendHistoryRangeChatMessages(
     end: usize,
     trailing_projection: InterruptedChatProjection,
 ) !void {
-    // A range can start after the block, such as the trailing turn.
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     var kept = try keptBefore(scratch.allocator(), history, start);
@@ -3022,7 +2864,6 @@ fn appendHistoryRangeChatMessages(
         }
     }
 }
-/// Infers a conversation language tag from text using core's script-counting heuristic.
 pub fn inferConversationLanguage(text: []const u8, fallback: ConversationLanguage) ConversationLanguage {
     const script = language_script.profile(text).script orelse return fallback;
     return switch (script) {
@@ -3039,13 +2880,10 @@ pub fn inferConversationLanguage(text: []const u8, fallback: ConversationLanguag
     };
 }
 
-/// The whole turns a provider block kept right after it, and the model that
-/// wrote the block: their reasoning from any other model goes as text.
 const KeptAfterBlock = struct {
     model: []const u8,
     left: usize,
 
-    /// The block's model for the next raw turn while it is a kept one.
     fn next(self: *KeptAfterBlock) ?[]const u8 {
         if (self.left == 0) return null;
         self.left -= 1;
@@ -3053,7 +2891,6 @@ const KeptAfterBlock = struct {
     }
 };
 
-/// What the newest provider block before `start` still keeps from `start` on.
 fn keptBefore(arena: Allocator, history: []const HistoryTurn, start: usize) !?KeptAfterBlock {
     var index = start;
     var raw: usize = 0;
@@ -3072,10 +2909,6 @@ fn keptBefore(arena: Allocator, history: []const HistoryTurn, start: usize) !?Ke
     return null;
 }
 
-/// Sends `projected`'s reasoning from any model but `model` as text: it
-/// followed what a block of `model` replaced, and only `model` reads that
-/// block (ProviderCompaction.tla KeptAfterBlock). The replay is borrowed, so
-/// nothing is freed.
 fn keepOnlyReplayOf(projected: []core_types.ChatMessage, model: []const u8) void {
     for (projected) |*sent| {
         const replay = sent.provider_replay orelse continue;
@@ -3083,11 +2916,6 @@ fn keepOnlyReplayOf(projected: []core_types.ChatMessage, model: []const u8) void
     }
 }
 
-/// Appends a checkpoint as a request sends it. A provider's compaction block
-/// goes to the model that wrote it in place of the compacted turns, and any
-/// other model gets fx's exact text of them instead
-/// (`types.projectProviderReplay`). Otherwise fx's text is a user message.
-/// Returns what a provider block kept.
 fn appendCompactedSummaryChatMessage(alloc: Allocator, messages: *std.ArrayList(core_types.ChatMessage), summary: []const u8) !?KeptAfterBlock {
     const text = try formatCompactedContinuationMessage(alloc, summary);
     errdefer alloc.free(text);
@@ -3433,8 +3261,6 @@ test "resume history keeps context notes between tool episodes and before steeri
         .{ .user, "after second" },
         .{ .assistant, "finished" },
     };
-    // The saved file list adds no message: the turn never sent one, and a
-    // message it never sent would change what came before its reply.
     try std.testing.expectEqual(expected.len, messages.items.len);
     for (expected, messages.items) |want, got| {
         try std.testing.expectEqual(want[0], got.role);
@@ -3481,8 +3307,6 @@ test "resume projection replays assistant tool execution memory before final ans
     defer deinitMessages(alloc, &messages);
     try appendHistoryMessages(alloc, &messages, &history);
 
-    // The final answer directly follows the last tool result, as the turn
-    // sent them; the saved file list adds nothing between.
     try std.testing.expectEqual(@as(usize, 4), messages.items.len);
     try std.testing.expectEqual(.user, messages.items[0].role);
     try std.testing.expectEqual(.assistant, messages.items[1].role);
@@ -3807,8 +3631,6 @@ test "interrupted tool diagnostics remain complete for compaction" {
                 } }};
                 var messages: std.ArrayList(core_types.ChatMessage) = .empty;
                 try appendHistoryChatMessagesImpl(alloc, &messages, &history, projection);
-                // Compaction saves this diagnostic as the tool's output; it must
-                // say the tool did not complete.
                 const result = messages.items[2];
                 try std.testing.expectEqual(.failure, result.tool_result_status.?);
                 try std.testing.expectEqualStrings("cancelled-call", result.tool_call_id.?);
@@ -4181,13 +4003,11 @@ test "SessionRuntime restore and reset clear stale shell handle state" {
     runtime.reset(alloc);
     try std.testing.expect(!runtime.has_stale_shell_handles);
 
-    // The first prompt after a resume takes the flag; later prompts do not.
     runtime.has_stale_shell_handles = true;
     try std.testing.expect(runtime.takeStaleShellHandles());
     try std.testing.expect(!runtime.takeStaleShellHandles());
     try std.testing.expect(!runtime.has_stale_shell_handles);
 
-    // A prompt dropped before its turn ran gives the note to the next one.
     runtime.returnStaleShellHandles(7);
     try std.testing.expect(runtime.takeStaleShellHandles());
     try std.testing.expect(!runtime.has_stale_shell_handles);
@@ -4398,8 +4218,6 @@ test "a committed compaction checkpoint finishes a pending /compact, and another
     } });
     try std.testing.expect(runtime.agent.compaction_requested);
 
-    // The checkpoint does what the pending `/compact` asked for, as
-    // `commitCompactedHistory` does, so the next turn does not compact again.
     try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
         .summary = @constCast("<context_handoff>\n# Objective\nContinue exact work.\n</context_handoff>"),
         .removed_turn_count = 2,
@@ -5431,7 +5249,6 @@ test "a resumed request's note names a tool only when the stopped turn ran one" 
     try std.testing.expectEqualStrings(resumed_request_note_no_tool, resumedRequestNote(&.{}));
     const plain = [_]HistoryTurn{.{ .interrupted = .{ .user = .{ .text = prompt } } }};
     try std.testing.expectEqualStrings(resumed_request_note_no_tool, resumedRequestNote(&plain));
-    // A tool fx stopped in the middle of comes back as a step of its own.
     var repaired = [_]core_types.ToolExecutionStep{.{}};
     const running = [_]HistoryTurn{.{ .interrupted = .{ .user = .{ .text = prompt }, .execution = .{ .tool_steps = &repaired } } }};
     try std.testing.expectEqualStrings(resumed_request_prompt, resumedRequestNote(&running));
@@ -5453,13 +5270,10 @@ test "resume turns that ran nothing are dropped, however many stacked up" {
     try std.testing.expectEqualStrings("List the planets.", kept[0].interrupted.user.text);
     try std.testing.expectEqual(@as(usize, 0), withoutSupersededResumes(history[1..]).len);
 
-    // A resume that ran a tool did something, so it stays, and so does
-    // everything before it.
     var repaired = [_]core_types.ToolExecutionStep{.{}};
     var with_tool = history;
     with_tool[25] = .{ .interrupted = .{ .user = .{ .text = resume_text }, .execution = .{ .tool_steps = &repaired } } };
     try std.testing.expectEqual(@as(usize, 26), withoutSupersededResumes(&with_tool).len);
-    // A stopped turn the user wrote is never dropped.
     try std.testing.expectEqual(@as(usize, 1), withoutSupersededResumes(history[0..1]).len);
 }
 
@@ -5484,7 +5298,6 @@ test "every request after a resume projects the stopped turn as the resume reque
     const texts = try projectedTexts(arena, &history);
     try std.testing.expectEqual(@as(usize, 5), texts.len);
     try std.testing.expectEqualStrings("Name the capital.", texts[0]);
-    // No abort note, and the note that fits a turn that ran nothing.
     try std.testing.expectEqualStrings(resumed_request_note_no_tool, texts[1]);
     try std.testing.expectEqualStrings("Paris", texts[2]);
     for (texts) |text| try std.testing.expect(std.mem.find(u8, text, "<turn_aborted>") == null);
@@ -5508,7 +5321,6 @@ test "a resume closed before it ran anything stays out of every later request" {
         try std.testing.expect(std.mem.find(u8, text, "<turn_aborted>") == null);
     }
     try std.testing.expectEqual(@as(usize, 1), notes);
-    // The stopped turn ran a tool, so the note keeps its caveat.
     var found_caveat = false;
     for (texts) |text| found_caveat = found_caveat or std.mem.eql(u8, text, resumed_request_prompt);
     try std.testing.expect(found_caveat);
@@ -5548,7 +5360,6 @@ test "a taken turn goes back after a compaction replaced the history with no roo
     runtime.unversioned_history_len = 2;
     const taken = runtime.takeNewestTurn().?;
 
-    // A compaction during the continued turn: its history holds exactly the summary.
     const compacted = try alloc.alloc(HistoryTurn, 1);
     compacted[0] = .{ .compacted_summary = .{ .summary = try alloc.dupe(u8, "summary"), .removed_turn_count = 1, .compaction_count = 1 } };
     runtime.commitCompactedHistory(alloc, compacted);

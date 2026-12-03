@@ -1,27 +1,3 @@
-"""Fail CI when fx's user-facing controls drift from the shape rules.
-
-The check reads the real source rather than a model of it:
-
-  env       every FX_* name in src/ is registered with a job and a stability,
-            test hooks and only test hooks start with FX_TEST_, every other
-            env var read by name is listed, nothing is stale, and the
-            overrides fx config list reports are stable
-  flags     flags are kebab-case and carry no value inside their name
-  parsing   CLI code reads flags through cli_flags and the option lists help
-            renders, so no command compares an argument with a flag by hand
-  settings  settings keys are snake_case, and the settings list in
-            src/core/config/settings_keys.zig marks exactly the keys
-            parseProjectSafeFields reads as project-safe
-  warnings  every key the profile parser reads is in the settings list as
-            profile-only, so fx doctor knows it and a project .fx.json that
-            sets it gets a warning
-
-Known exceptions live in scripts/cli_shape_registry.json, each with the reason
-and the finding that removes it. An exception that no longer matches anything
-is reported as stale, so the list only shrinks.
-
-Run from the repository root: python3 -m scripts.check_cli_shape
-"""
 
 from __future__ import annotations
 
@@ -64,31 +40,20 @@ FX_LITERAL = re.compile(r'"(FX_[A-Z0-9_]+)"')
 GETENV_LITERAL = re.compile(r'getenv\("([A-Za-z_][A-Za-z0-9_]*)"\)')
 FLAG_LITERAL = re.compile(r'"(--?[A-Za-z0-9][A-Za-z0-9_<>-]*)=?"')
 KEY_READ = re.compile(r'\.(?:get|getPtr|contains)\("([^"]+)"\)')
-# An ACP config option as sessions.zig writes it: {\"id\":\"model\",\"name\":...
 ACP_CONFIG_ID = re.compile(r'\\"id\\":\\"([a-z_]+)\\",\\"name\\"')
-# fx's version, and the release that drops the old spellings.
 VERSION = re.compile(r'^pub const version = "(\d+)\.(\d+)\.(\d+)";', re.M)
 OLD_SPELLING_REMOVAL = re.compile(r'^pub const old_spelling_removal = "(\d+)\.(\d+)\.(\d+)";', re.M)
-# A config option ID that session/set_config_option accepts.
 ACP_SET_ID = re.compile(r'std\.mem\.eql\(u8, config_id, "([a-z_]+)"\)')
 LIBFX_MODEL_FIELD = re.compile(r"^\s+([a-z][A-Za-z]*)\??:")
-# The libfx types a non-model run option is a field of: each provider config.
 LIBFX_PROVIDER_TYPES = ("FxGatewayProvider", "FxSubscriptionProvider", "FxCustomProvider")
 TOP_LEVEL_KEY_READ = re.compile(r'\broot\.object\.(?:get|getPtr|contains)\("([^"]+)"\)')
 SETTING_ENTRY = re.compile(r'\.name = "([^"]+)", \.where = \.([a-z_]+)')
 TEST_START = re.compile(r"^\s*test\b")
 HAND_FLAG = r'(-{1,2}[A-Za-z][A-Za-z0-9-]*=?)'
-# `eql(u8, arg, "--x")` and `eql(u8, "--x", arg)`.
 HAND_COMPARE = re.compile(r'(?:eql|startsWith)\(u8,\s*[^,"]+,\s*"' + HAND_FLAG + '"')
 HAND_COMPARE_FIRST = re.compile(r'(?:eql|startsWith)\(u8,\s*"' + HAND_FLAG + r'"\s*,')
-# A flag kept in a named constant, such as `const resume_short_flag = "-r";`.
 FLAG_CONSTANT = re.compile(r'\bconst\s+(\w+)\s*=\s*"' + HAND_FLAG + '";')
 CLI_DIR = "src/core/cli"
-# A string, a char literal, a multiline string line, or a line comment, read
-# left to right in one pass so a quote inside one cannot start another. None
-# runs past its line. A string or char literal that is not closed runs to the
-# line's end: a closed-only pattern would retry from each quote in the line,
-# which is quadratic.
 LITERAL_OR_COMMENT = re.compile(
     r'"(?:[^"\\\n]|\\.?)*(?:"|$)|\'(?:[^\'\\\n]|\\.?)*(?:\'|$)|\\\\.*|//.*',
     re.MULTILINE,
@@ -115,12 +80,10 @@ class Problem:
 
 
 class ShapeSourceError(Exception):
-    """The source no longer has the structure the check reads."""
+    pass
 
 
 def code_only(text: str) -> str:
-    """Drop strings, character literals, multiline string lines, and comments
-    so braces can be counted."""
     def blank(match: re.Match[str]) -> str:
         return {'"': '""', "'": "' '"}.get(match.group(0)[0], "")
 
@@ -128,7 +91,6 @@ def code_only(text: str) -> str:
 
 
 def non_test_lines(path: str, text: str) -> list[Line]:
-    """Every line outside `test` blocks, which use odd arguments on purpose."""
     lines: list[Line] = []
     depth = 0
     in_test = False
@@ -148,8 +110,6 @@ def non_test_lines(path: str, text: str) -> list[Line]:
 
 
 def compared_flags(text: str, constants: dict[str, str]) -> list[str]:
-    """The flag literals a line compares with an argument, in either order or
-    through a named constant."""
     flags = [m.group(1) for m in HAND_COMPARE.finditer(text)]
     flags += [m.group(1) for m in HAND_COMPARE_FIRST.finditer(text)]
     for name, flag in constants.items():
@@ -176,7 +136,6 @@ def function_body(lines: list[Line], name: str) -> list[Line]:
 
 
 def help_flags(lines: list[Line]) -> dict[str, Line]:
-    """Flags named by `.flag` and flag-shaped `.usage` entries in a spec region."""
     flags: dict[str, Line] = {}
     entry = re.compile(r'\.(?:flag|usage) = "(-[^"]*)"')
     for line in lines:
@@ -297,9 +256,6 @@ class Checker:
             self.report(None, "env", f"external_env lists {name}, which src/ no longer reads; remove it")
 
     def check_documented_overrides(self) -> None:
-        """fx config list shows the variables env_settings.collect reads as the
-        documented FX_* setting overrides, and every variable fx.sh documents is
-        stable. An unregistered name is check_env's to report."""
         registered = self.registry.get("env", {})
         overrides: dict[str, Line] = {}
         for line in function_body(self.lines(ENV_SETTINGS), "collect"):
@@ -334,11 +290,6 @@ class Checker:
             )
 
     def check_parsing(self) -> None:
-        """Commands read flags through cli_flags, from the lists help renders.
-
-        Comparing an argument with a flag literal by hand is how flags used to
-        slip past help, so each remaining comparison needs a listed reason.
-        """
         allowed = self.registry.get("hand_parsed_flags", {})
         files = self.registry.get("hand_parsed_files", {})
         seen: set[str] = set()
@@ -423,9 +374,6 @@ class Checker:
                 )
 
     def check_run_options(self) -> None:
-        """Each option a run can set has one row naming it on every surface,
-        so an ACP config option or a libfx model option can't drift from the
-        flag, setting, and variable it stands for."""
         rows = {name: row for name, row in self.registry.get("run_options", {}).items() if not name.startswith("_")}
         if not rows:
             self.report(None, "names", "the registry needs a run_options table")
@@ -439,8 +387,6 @@ class Checker:
                 self.report(None, "names", f'run_options "{name}" names flag {row.get("flag")}, which {COMMANDS} doesn\'t list')
             if row.get("setting") not in settings:
                 self.report(None, "names", f'run_options "{name}" names setting {row.get("setting")}, which {SETTINGS_KEYS} doesn\'t list')
-            # check_env reports a malformed entry; this reports only a
-            # variable that is missing or does another job.
             job = env.get(row.get("env"), {}).get("job")
             if job != "setting-override" and (job is None or job in JOBS):
                 self.report(None, "names", f'run_options "{name}" names {row.get("env")}, which the registry doesn\'t list as a setting-override')
@@ -480,9 +426,6 @@ class Checker:
             self.report(None, "names", f'run_options names libfx model option "{field}", which FxModelOptions doesn\'t declare')
 
     def check_removal(self) -> None:
-        """A spelling that warns it stops working at a release is named by
-        old_spelling_removal; once fx reaches that version it must be gone. With
-        no such constant, no spelling is scheduled, so there is nothing to check."""
         command_specs = (self.root / COMMAND_SPECS).read_text()
         if OLD_SPELLING_REMOVAL.search(command_specs) is None:
             return
@@ -508,13 +451,10 @@ def version_tuple(pattern: re.Pattern[str], text: str, path: str) -> tuple[int, 
 
 
 def libfx_model_fields(text: str) -> set[str] | None:
-    """The fields of `FxModelOptions`, or None when the interface is missing."""
     return interface_fields(text, "FxModelOptions")
 
 
 def interface_fields(text: str, name: str) -> set[str] | None:
-    """The top-level fields of TypeScript interface `name`, or None when the
-    interface is missing. A field of another interface doesn't count."""
     match = re.search(rf"^(?:export )?interface {re.escape(name)}\b[^{{\n]*\{{", text, re.M)
     if match is None:
         return None

@@ -25,8 +25,6 @@ const trailing_newline_removed_marker = "(trailing newline removed)";
 pub const DiffEntry = struct {
     id: u32,
     full: ?FullDiff = null,
-    /// Set instead of `full` for resumed history: the full review is built
-    /// from the saved snapshots only when someone asks to see it.
     deferred: ?DeferredFullDiff = null,
 
     pub fn deinit(self: *DiffEntry, alloc: Allocator) void {
@@ -35,15 +33,11 @@ pub const DiffEntry = struct {
     }
 };
 
-/// A saved edit whose full before/after review has not been built yet. The
-/// strings name the session artifact holding both snapshots and the tool call
-/// that artifact is bound to. All strings are owned by the holder.
 pub const DeferredFullDiff = struct {
     call_id: []u8,
     content_handle: []u8,
     lifecycle_id: types.ToolLifecycleId,
 
-    /// Copies every borrowed string. Caller owns the result.
     pub fn clone(
         alloc: Allocator,
         call_id: []const u8,
@@ -277,11 +271,6 @@ pub const BoundedDiffProjection = struct {
     }
 };
 
-/// Immutable, borrowed review source for a prepared file mutation.
-///
-/// Unlike `FileChangePreview`, this never selects a fixed number of changed
-/// rows. It borrows the already-frozen file contents and materializes only the
-/// requested viewport.
 pub const FileReview = struct {
     mode: union(enum) {
         computed: []DiffLine,
@@ -392,16 +381,10 @@ pub const FileReview = struct {
     }
 };
 
-/// A review that owns the text it reads, so a screen can keep it after the tool
-/// call that built it has ended (`approval_prompt.zig` keeps one). `review`'s
-/// own arrays are freed by its `deinit`; `owned` holds the text those arrays
-/// point into.
 pub const OwnedReview = struct {
     review: FileReview,
     owned: union(enum) {
-        /// Every row's text, in row order, which each row points into.
         computed: []u8,
-        /// The two file texts the fallback mode reads its rows from.
         fallback: struct { old: []u8, new: []u8 },
     },
 
@@ -953,8 +936,6 @@ pub const FormatStyles = struct {
     added_fg: []const u8 = "\x1b[38;5;252m",
     removed_fg: []const u8 = "\x1b[38;5;252m",
     context_fg: []const u8 = "\x1b[38;5;245m",
-    // Optional accent for the line number and +/- sign only. Empty means the
-    // marker stays in the line color (fully monochrome, the historical look).
     added_marker_fg: []const u8 = "",
     removed_marker_fg: []const u8 = "",
     reset: []const u8 = "\x1b[0m",
@@ -1121,14 +1102,10 @@ pub fn formatPersistedFileChangePayload(
         full_view,
         styles,
     );
-    // Captured rows and inline snapshots never coexist, so this never
-    // replaces a full diff built above.
     if (payload.full == null) payload.full = capturedFullDiff(alloc, presentation, styles);
     return payload;
 }
 
-/// The full diff a presentation's captured rows restore, or null when it has
-/// none or they cannot be formatted, which leaves the preview.
 fn capturedFullDiff(
     alloc: Allocator,
     presentation: types.CommittedFilePresentation,
@@ -1207,27 +1184,17 @@ fn formatFileChangeReviewLines(
     return out.toOwnedSlice(alloc);
 }
 
-/// Holds the longest elision text, a 20-digit count and its label.
 const ElisionText = [64]u8;
 
 fn reviewElisionText(buffer: *ElisionText, count: usize) []const u8 {
     return std.mem.print(buffer, "{d} unchanged lines ⋯", .{count}) catch unreachable;
 }
 
-/// The rows of a committed edit's full diff, kept so a resumed session shows
-/// the same full diff without the file snapshots it was built from.
 const CapturedReview = struct {
-    /// Owned by the caller. Elision rows carry their rendered text. When rows
-    /// were left out, the last row is a notice that says how many.
     rows: []types.CommittedFilePresentationLine,
-    /// Rows of the full diff left out because the text budget ran out.
     omitted_rows: usize,
 };
 
-/// Captures the rows `formatFileChangeFullDiff` shows for the same contents.
-/// Every row's text, plus one byte per row, counts against `max_text_bytes`;
-/// once the next row would exceed it, the remaining rows are replaced by one
-/// notice row. Borrows both contents only for the duration of the call.
 pub fn captureReviewLines(
     alloc: Allocator,
     previous_content: ?[]const u8,
@@ -1265,9 +1232,6 @@ pub fn captureReviewLines(
     };
 }
 
-/// Review-row visitor that copies rows until their text reaches the budget.
-/// Visitors cannot return errors, so an allocation failure ends the walk
-/// and is reported through `failed`.
 const ReviewCapture = struct {
     alloc: Allocator,
     max_text_bytes: usize,
@@ -1288,8 +1252,6 @@ const ReviewCapture = struct {
             reviewElisionText(&elision_text, line.elision_count)
         else
             line.text;
-        // Saved text must be valid UTF-8, so invalid bytes are kept as the
-        // escapes the renderer shows for them.
         const owned_text = text_utils.dupeValidUtf8(self.alloc, text) catch {
             self.failed = true;
             return;
@@ -1338,7 +1300,6 @@ fn previewOpForPresentationLine(kind: types.CommittedFilePresentationLineKind) P
     };
 }
 
-/// Borrows each line's text. Caller frees only the returned slice.
 fn previewLinesForPresentation(
     alloc: Allocator,
     lines: []const types.CommittedFilePresentationLine,
@@ -1355,8 +1316,6 @@ fn previewLinesForPresentation(
     return preview_lines;
 }
 
-/// Renders captured review rows exactly as `formatFileChangeFullDiff` renders
-/// the review they came from.
 fn formatCapturedFullDiff(
     alloc: Allocator,
     rows: []const types.CommittedFilePresentationLine,
@@ -1428,17 +1387,12 @@ fn appendDiffRenderLine(
 
     try out.appendSlice(alloc, line_style);
     try out.appendSlice(alloc, "  │ ");
-    // The number and sign carry the accent; the text falls back to the line
-    // color so only the marker is colored.
     if (accent) try out.appendSlice(alloc, marker_style);
     try appendDiffLineNumber(alloc, out, line.line_number, line.gutter_width);
     try out.append(alloc, ' ');
     try out.append(alloc, previewLineSign(line.op));
     if (accent) try out.appendSlice(alloc, line_style);
     try out.append(alloc, ' ');
-    // A row's text comes from a file and can hold escape sequences, C1
-    // controls, or invalid UTF-8, which the frame's emulator or the user's
-    // terminal would act on if written raw.
     try text_utils.appendTerminalSafeLine(alloc, out, line.text);
     try out.appendSlice(alloc, styles.reset);
     try out.append(alloc, '\n');
@@ -2324,13 +2278,10 @@ test "formatUnified: marker accent colors only the number and sign" {
     const out = try formatUnified(alloc, diff, styles, null, .edited);
     defer alloc.free(out);
 
-    // The accent wraps the number and sign, then the line color is reasserted
-    // before the text, so the text stays neutral.
     try std.testing.expect(std.mem.find(u8, out, "[G]2 +") != null);
     try std.testing.expect(std.mem.find(u8, out, "[R]2 -") != null);
     try std.testing.expect(std.mem.find(u8, out, "+\x1b[38;5;252m new") != null);
     try std.testing.expect(std.mem.find(u8, out, "-\x1b[38;5;252m old") != null);
-    // The text is never inside the accent run.
     try std.testing.expect(std.mem.find(u8, out, "[G]2 + new") == null);
 }
 
@@ -2525,14 +2476,12 @@ fn numberedLines(alloc: Allocator, count: usize, changed: ?usize) ![]u8 {
 
 test "captured review rows render the same full diff as the live review" {
     const alloc = std.testing.allocator;
-    // Small files use the computed diff; one change leaves elisions on both sides.
     const small_before = try numberedLines(alloc, 40, null);
     defer alloc.free(small_before);
     const small_after = try numberedLines(alloc, 40, 20);
     defer alloc.free(small_after);
     try expectCapturedReviewMatchesLive(small_before, small_after);
 
-    // Past the indexed-line ceiling the review falls back to prefix and suffix.
     const large_before = try numberedLines(alloc, 20_000, null);
     defer alloc.free(large_before);
     const large_after = try numberedLines(alloc, 20_000, 10_000);
@@ -2545,15 +2494,11 @@ test "captured review rows render the same full diff as the live review" {
     try expectCapturedReviewMatchesLive(hostile_before, hostile_after);
 }
 
-/// A file with its own terminal sequences, a C1 control, a tab, CRLF line
-/// endings, and invalid UTF-8 around a one-line edit.
 const hostile_before = "keep\tx\r\n\x1b[2J\x1b[Hclear\r\n\u{9b}31mcsi\n\xff\xfe\x00\xc3(\nold\ntail\n";
 const hostile_after = "keep\tx\r\n\x1b[2J\x1b[Hclear\r\n\u{9b}31mcsi\n\xff\xfe\x00\xc3(\nnew \x1b]0;title\x07\ntail\n";
 
 const plain_styles: FormatStyles = .{ .added_fg = "", .removed_fg = "", .context_fg = "", .reset = "" };
 
-/// Every line of `content` is printable terminal text, apart from tabs,
-/// which only move along the row.
 fn expectTerminalSafeLines(content: []const u8) !void {
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |line| {
@@ -2578,7 +2523,6 @@ test "diff rows show a file's control bytes as text, never as terminal sequences
     try std.testing.expect(std.mem.find(u8, live.content, "\\xff\\xfe\\x00\\xc3(") != null);
     try std.testing.expect(std.mem.find(u8, live.content, "new \\x1b]0;title\\x07") != null);
 
-    // The inline preview draws its rows through the same renderer.
     const preview_lines = [_]PreviewLine{
         .{ .op = .context, .old_line = 2, .new_line = 2, .text = "\x1b[2J\x1b[Hclear" },
         .{ .op = .addition, .new_line = 5, .text = "new \u{9b}31m" },
@@ -2593,7 +2537,6 @@ test "diff rows show a file's control bytes as text, never as terminal sequences
     defer alloc.free(preview);
     try expectTerminalSafeLines(preview);
 
-    // Saved rows are text the session store accepts.
     const captured = try captureReviewLines(alloc, hostile_before, hostile_after, std.math.maxInt(usize));
     defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
     for (captured.rows) |row| try std.testing.expect(std.unicode.utf8ValidateSlice(row.text));
@@ -2614,10 +2557,6 @@ test "every saved input of the diff_rows fuzz target starts with the length of t
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").diff_rows);
 }
 
-/// The input's first half is a file before an edit and its second half the
-/// file after it. Whatever the bytes, the saved rows must be valid UTF-8,
-/// both renderings must be terminal-safe, and the resumed full diff must
-/// match the live one.
 fn fuzzDiffRows(_: void, smith: *std.testing.Smith) !void {
     var buffer: [4096]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -2655,7 +2594,6 @@ test "captured review rows stop at the text budget with one notice row" {
     defer review.deinit(alloc);
     const total_rows = review.rowCount();
 
-    // Each row costs its 5-byte text plus one byte, so 20 bytes keeps 3 rows.
     const captured = try captureReviewLines(alloc, before, after, 20);
     defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
 

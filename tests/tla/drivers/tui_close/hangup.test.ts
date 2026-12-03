@@ -1,19 +1,3 @@
-// Drives the built fx through HangupClose.tla's closed window with an
-// instance's turn running and main idle.
-//
-// TLC checks the model first: under hangup-design-a.cfg every running turn
-// resumes clean (RunningResumes), and under hangup-current.cfg, fx before the
-// change, a hang-up while only another agent runs breaks that rule. The real
-// run then puts fx in that state: main idle, an instance's request held at the
-// fake gateway, and the window closed. fx starts with SIGHUP blocked, so it sees
-// only its terminal hanging up (`App.closeOnHangup`), not the signal's closer.
-// The next launch opens the instance's session, and its request must go out
-// again, as RunningResumes says.
-//
-//   bun test ./tests/tla/drivers/tui_close/hangup.test.ts
-//
-// Needs tmux, python3, Java with tla2tools.jar, and a built fx (FX_BIN or
-// zig-out/bin/fx).
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -109,7 +93,6 @@ test.skipIf(!canRun())("a closed window resumes an instance's turn that ran whil
       height: 32,
     });
     await session.waitForComposer(TIMEOUT);
-    // Another instance takes the screen and starts a turn; main stays idle.
     await session.sendText("/launch");
     await session.waitForComposer(TIMEOUT);
     await session.sendText(INSTANCE_PROMPT);
@@ -142,7 +125,6 @@ test.skipIf(!canRun())("a closed window resumes an instance's turn that ran whil
       height: 32,
     });
     await session.waitForComposer(TIMEOUT);
-    // RunningResumes: the instance's request goes out again on its own.
     await within(resumed, "the instance's request to resume (RunningResumes)");
     await session.waitForText(RESUMED_TEXT, TIMEOUT);
     expect(instanceRequests).toBe(2);

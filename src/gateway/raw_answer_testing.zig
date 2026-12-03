@@ -1,10 +1,7 @@
-//! Loopback fixtures for the model-list tests: a server that sends one raw
-//! HTTP answer, and environment overrides that point a provider at it.
 const std = @import("std");
 const io_mod = @import("../core/shared/io.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 
-/// Sends `answer` to the first connection, then closes it.
 pub const AnswerServer = struct {
     alloc: std.mem.Allocator,
     state: *State,
@@ -28,8 +25,6 @@ pub const AnswerServer = struct {
             try readRequestHead(zio, stream);
             var write_buffer: [4096]u8 = undefined;
             var writer = stream.writer(zio, &write_buffer);
-            // A client that stops reading early closes the connection. That
-            // is expected for an answer over a size cap.
             writer.interface.writeAll(self.answer) catch {};
             writer.interface.flush() catch {};
         }
@@ -41,7 +36,6 @@ pub const AnswerServer = struct {
         return serve(alloc, answer, try std.Io.net.IpAddress.listen(&address, zio, .{ .reuse_address = true }));
     }
 
-    /// `start` on the IPv6 loopback address, or `error.SkipZigTest` on a host without IPv6.
     pub fn startIpv6Loopback(alloc: std.mem.Allocator, answer: []const u8) !AnswerServer {
         return serve(alloc, answer, try testing_listener.listenIpv6Loopback(io_mod.getIo()));
     }
@@ -60,14 +54,10 @@ pub const AnswerServer = struct {
         return .{ .alloc = alloc, .state = state, .thread = thread };
     }
 
-    /// The URL of `path` on this server, its address as a URL writes it,
-    /// such as `127.0.0.1:4321` or `[::1]:4321`. The caller frees it.
     pub fn url(self: AnswerServer, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
         return alloc.print("http://{f}{s}", .{ self.state.server.socket.address, path });
     }
 
-    /// Waits for the answer to be sent and releases the server. Returns the
-    /// server's own failure, if any.
     pub fn finish(self: AnswerServer) !void {
         self.thread.join();
         self.state.server.deinit(io_mod.getIo());
@@ -76,11 +66,9 @@ pub const AnswerServer = struct {
         if (failure) |err| return err;
     }
 
-    /// Releases a server whose client never connected, so its thread does not wait in `accept` forever.
     pub fn abandon(self: AnswerServer) void {
         const zio = io_mod.getIo();
         const wake = std.Io.net.IpAddress.connect(&self.state.server.socket.address, zio, .{ .mode = .stream }) catch {
-            // Nothing can wake `accept` now, so a join would wait forever. Leave the thread and its State alive: the test's leak check then fails.
             self.thread.detach();
             return;
         };
@@ -104,8 +92,6 @@ fn readRequestHead(zio: std.Io, stream: std.Io.net.Stream) !void {
     return error.TestRequestTooLarge;
 }
 
-/// Environment overrides for one test. They replace the process environment
-/// until `deinit`.
 pub const Env = struct {
     alloc: std.mem.Allocator,
     map: std.process.Environ.Map,

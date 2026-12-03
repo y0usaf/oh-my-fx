@@ -1,22 +1,9 @@
-//! Wire format: MCP's JSON-RPC 2.0 messages.
-//!
-//! Decoding scans one message once with `std.json.Scanner` and returns slices
-//! of the input: no allocation, no copies, no tree. Encoding streams through
-//! `std.json.Stringify` into the caller's writer. fx already links both, so
-//! this file adds only its own logic to the fx binary.
-//!
-//! Encoded messages never contain a CR or LF byte, so each is one stdio line.
-
 const std = @import("std");
 
-/// Ids the client allocates: integers from 1, never reused.
 pub const RequestId = u64;
 
-/// The largest id the client sends: 2^53 - 1, so servers that read JSON
-/// numbers as doubles (JavaScript) see every id exactly.
 pub const max_request_id: RequestId = (1 << 53) - 1;
 
-/// Error codes the client handles or sends.
 pub const code = struct {
     pub const parse_error: i64 = -32700;
     pub const invalid_request: i64 = -32600;
@@ -26,22 +13,16 @@ pub const code = struct {
     pub const header_mismatch: i64 = -32020;
     pub const missing_required_client_capability: i64 = -32021;
     pub const unsupported_protocol_version: i64 = -32022;
-    /// Resource not found from 2025-era servers; still accepted.
     pub const legacy_resource_not_found: i64 = -32002;
 };
 
 pub const Message = union(enum) {
     response: Response,
     notification: Notification,
-    /// 2025 only: a request from the server, such as ping or elicitation/create.
     request: ServerRequest,
 };
 
 pub const Response = struct {
-    /// The id when it is one the client could have issued: an integer, or a
-    /// string of plain decimal digits (some servers echo ids as strings). Null
-    /// when the id is null, absent, or anything else, so the response can't
-    /// be matched to a request.
     id: ?RequestId,
     body: union(enum) {
         result: Result,
@@ -52,18 +33,13 @@ pub const Response = struct {
 pub const ResultKind = enum { complete, input_required, unrecognized };
 
 pub const Result = struct {
-    /// The whole result object.
     raw: []const u8,
-    /// A missing `resultType` means complete; an unknown one is unrecognized,
-    /// which the caller treats as invalid.
     kind: ResultKind,
 };
 
 pub const Failure = struct {
     code: i64,
-    /// The message as a JSON string literal, with its quotes and escapes.
     message: []const u8,
-    /// Raw JSON, when present.
     data: ?[]const u8,
 };
 
@@ -73,7 +49,6 @@ pub const Notification = struct {
 };
 
 pub const ServerRequest = struct {
-    /// The raw id, echoed unchanged in the answer.
     id: []const u8,
     method: []const u8,
     params: ?[]const u8,
@@ -86,23 +61,18 @@ pub const DecodeError = error{
     NotAnArray,
     NotJsonRpc2,
     DuplicateField,
-    /// The fields don't describe exactly one kind of message.
     Ambiguous,
     InvalidId,
-    /// Not a string, or written with escapes.
     InvalidMethod,
     InvalidParams,
     InvalidResult,
     InvalidErrorObject,
 };
 
-/// Scanner nesting stack. 512 bytes allow about 2,000 levels of nesting;
-/// deeper input is `TooDeep`.
 const scan_stack_bytes = 512;
 
 const envelope_fields = [_][]const u8{ "jsonrpc", "id", "method", "params", "result", "error" };
 
-/// Decodes one complete message. Returned slices point into `input`.
 pub fn decode(input: []const u8) DecodeError!Message {
     var found: [envelope_fields.len]?[]const u8 = undefined;
     try objectFields(input, &envelope_fields, &found);
@@ -138,20 +108,6 @@ const envelope_index_id = envelopeIndex("id");
 const envelope_index_method = envelopeIndex("method");
 const envelope_index_params = envelopeIndex("params");
 
-/// The id of a line `decode` refused that is shaped like a response: an
-/// object with no `method` and an id the client could have issued. The
-/// request it names fails with it.
-///
-/// The id counts when it is a top-level member read before the line went
-/// wrong, whatever went wrong after it: servers write `jsonrpc`, `id`, then
-/// `result`, so a result that is cut, nested too deep, not UTF-8 or written
-/// twice still has its id. It does not count when
-///   - it comes after the bad part, or is nested in another value;
-///   - the line spells `id` twice, or goes wrong inside its own `id`: two ids
-///     name nothing, as `decode` refuses them;
-///   - the line goes wrong inside its `method` or `params`, which only a
-///     request or notification has. Its id is the server's own, and it may be
-///     the number of a request that fx has in flight.
 pub fn responseId(input: []const u8) ?RequestId {
     var found: [envelope_fields.len]?[]const u8 = undefined;
     var failed_in: ?usize = null;
@@ -163,20 +119,11 @@ pub fn responseId(input: []const u8) ?RequestId {
     return ownId(found[envelope_index_id]) catch null;
 }
 
-/// Finds the fields listed in `names` in the JSON object `object` and stores
-/// each raw value, a slice of `object`, at the same index in `out`. A key is
-/// the name it spells once decoded, as `std.json` reads it: `"is\u0045rror"`
-/// is `isError`. Other fields are skipped. A wanted field that appears twice,
-/// however each is spelled, is an error, so a message can't say two things at
-/// once.
 pub fn objectFields(object: []const u8, names: []const []const u8, out: []?[]const u8) DecodeError!void {
     var failed_in: ?usize = null;
     return scanFields(object, names, out, &failed_in);
 }
 
-/// `objectFields`, which also says where it stopped. After an error `out` still holds every value read before it, and
-/// `failed_in` is the index in `names` of the wanted field whose value it was reading, or whose second copy it found.
-/// It is null when the line went wrong anywhere else.
 fn scanFields(object: []const u8, names: []const []const u8, out: []?[]const u8, failed_in: *?usize) DecodeError!void {
     std.debug.assert(names.len == out.len);
     @memset(out, null);
@@ -192,13 +139,11 @@ fn scanFields(object: []const u8, names: []const []const u8, out: []?[]const u8,
         const before = scanner.cursor;
         var token = try nextToken(&scanner);
         if (token == .object_end) break;
-        // A key with escapes arrives in pieces; the last piece is a string.
         var escaped = false;
         const key = while (true) : (token = try nextToken(&scanner)) switch (token) {
             .string => |piece| break piece,
             else => escaped = true,
         };
-        // The key as written, quotes included: the first quote after the last value and the comma.
         const key_token = if (escaped) object[std.mem.findScalarPos(u8, object, before, '"') orelse return error.InvalidJson .. scanner.cursor] else key;
         const wanted = for (names, 0..) |name, index| {
             if (if (escaped) spells(key_token, name) else std.mem.eql(u8, key, name)) break index;
@@ -216,9 +161,6 @@ fn scanFields(object: []const u8, names: []const []const u8, out: []?[]const u8,
     if ((try nextToken(&scanner)) != .end_of_document) return error.InvalidJson;
 }
 
-/// Walks the elements of a JSON array, each as a raw slice of the input.
-/// Holds its own scanner stack, so it must stay in place between `init` and
-/// the last `next`.
 pub const Elements = struct {
     array: []const u8,
     stack: [scan_stack_bytes]u8,
@@ -232,8 +174,6 @@ pub const Elements = struct {
         if ((try nextToken(&e.scanner)) != .array_begin) return error.NotAnArray;
     }
 
-    /// The next element, or null after the last one once the whole input
-    /// has been checked.
     pub fn next(e: *Elements) DecodeError!?[]const u8 {
         switch (e.scanner.peekNextTokenType() catch return error.InvalidJson) {
             .array_end => {
@@ -241,7 +181,6 @@ pub const Elements = struct {
                 if ((try nextToken(&e.scanner)) != .end_of_document) return error.InvalidJson;
                 return null;
             },
-            // skipValue is unreachable at a closer or the end, so refuse them here.
             .object_end, .end_of_document => return error.InvalidJson,
             else => {},
         }
@@ -251,10 +190,6 @@ pub const Elements = struct {
     }
 };
 
-/// Walks the fields of a JSON object: each key as its raw token, quotes and
-/// escapes included, and its raw value, both slices of the input. Holds its
-/// own scanner stack, so it must stay in place between `init` and the last
-/// `next`.
 pub const Fields = struct {
     object: []const u8,
     stack: [scan_stack_bytes]u8,
@@ -270,8 +205,6 @@ pub const Fields = struct {
         if ((try nextToken(&f.scanner)) != .object_begin) return error.NotAnObject;
     }
 
-    /// The next field, or null after the last one once the whole input has
-    /// been checked.
     pub fn next(f: *Fields) DecodeError!?Field {
         const before = f.scanner.cursor;
         var token = try nextToken(&f.scanner);
@@ -279,7 +212,6 @@ pub const Fields = struct {
             if ((try nextToken(&f.scanner)) != .end_of_document) return error.InvalidJson;
             return null;
         }
-        // A key with escapes arrives in pieces; the last piece is a string.
         while (token != .string) token = try nextToken(&f.scanner);
         const key_end = f.scanner.cursor;
         const quote = std.mem.findScalarPos(u8, f.object, before, '"') orelse return error.InvalidJson;
@@ -290,13 +222,6 @@ pub const Fields = struct {
     }
 };
 
-/// Whether the JSON array `array` holds the string `needle`, which is already
-/// decoded. An element matches by its decoded spelling, as a field's value does
-/// (`spells`): `"S\u0032\u0035\u0036"` holds `S256`. An element that is not a
-/// string, or holds an escape that is not valid or a lone surrogate, matches
-/// nothing. Every element is read, so an array that is not valid JSON is an
-/// error. An element is decoded only as far as it agrees with `needle`, so the
-/// work is bounded by the array's length and nothing is allocated.
 pub fn arrayHasString(array: []const u8, needle: []const u8) DecodeError!bool {
     var elements: Elements = undefined;
     try elements.init(array);
@@ -307,13 +232,6 @@ pub fn arrayHasString(array: []const u8, needle: []const u8) DecodeError!bool {
     return found;
 }
 
-/// Whether two JSON string tokens, quotes included, spell the same string
-/// once decoded: `"caf\u00e9"` and `"café"`, `"a\/b"` and `"a/b"`, and a
-/// surrogate pair and the character in UTF-8 are one string each. This is
-/// JSON's equality, which is `std.json`'s. It decodes both tokens as it goes
-/// and allocates nothing. A token that is not a string, or holds an escape or
-/// UTF-8 that is not valid, matches only a token with the same bytes. Tokens
-/// that reach here have been through the scanner, which refuses invalid ones.
 pub fn sameString(a: []const u8, b: []const u8) bool {
     if (std.mem.eql(u8, a, b)) return true;
     if (!isStringToken(a) or !isStringToken(b)) return false;
@@ -322,10 +240,6 @@ pub fn sameString(a: []const u8, b: []const u8) bool {
     return sameDecoded(&x, &y);
 }
 
-/// How many code points the string token `token`, quotes included, holds once
-/// decoded: an escape is one, and a surrogate pair written as two escapes is
-/// one. Null for a token that is not a string, or that holds an escape or
-/// UTF-8 that is not valid. It uses the decoder of `sameString`.
 pub fn codePointCount(token: []const u8) ?usize {
     if (!isStringToken(token)) return null;
     var d: Decoder = .{ .raw = token[1 .. token.len - 1] };
@@ -334,8 +248,6 @@ pub fn codePointCount(token: []const u8) ?usize {
     return count;
 }
 
-/// Whether the string token `token`, quotes included, spells `name`, which is
-/// already decoded.
 fn spells(token: []const u8, name: []const u8) bool {
     if (!isStringToken(token)) return false;
     var x: Decoder = .{ .raw = token[1 .. token.len - 1] };
@@ -356,8 +268,6 @@ fn sameDecoded(x: *Decoder, y: *Decoder) bool {
     }
 }
 
-/// The code points of the inside of a JSON string token, one at a time. With
-/// `literal` set the bytes are a decoded string, and no byte is an escape.
 const Decoder = struct {
     raw: []const u8,
     at: usize = 0,
@@ -365,8 +275,6 @@ const Decoder = struct {
 
     const Invalid = error{Invalid};
 
-    /// The next code point, or null at the end. A surrogate pair written as
-    /// two escapes is one code point, and a lone surrogate is invalid.
     fn next(d: *Decoder) Invalid!?u21 {
         if (d.at >= d.raw.len) return null;
         const c = d.raw[d.at];
@@ -374,7 +282,6 @@ const Decoder = struct {
             const n = std.unicode.utf8ByteSequenceLength(c) catch return error.Invalid;
             if (d.at + n > d.raw.len) return error.Invalid;
             const bytes = d.raw[d.at..][0..n];
-            // Each decoder refuses an overlong form; the three-byte one also refuses an encoded surrogate half.
             const code_point: u21 = switch (n) {
                 1 => c,
                 2 => std.unicode.utf8Decode2(bytes[0..2].*) catch return error.Invalid,
@@ -403,7 +310,6 @@ const Decoder = struct {
         const unit = try d.hex4();
         if (unit >= 0xdc00 and unit <= 0xdfff) return error.Invalid;
         if (unit < 0xd800 or unit > 0xdbff) return unit;
-        // A high surrogate needs a low one, written as the next escape.
         if (d.at + 1 >= d.raw.len or d.raw[d.at] != '\\' or d.raw[d.at + 1] != 'u') return error.Invalid;
         d.at += 2;
         const low = try d.hex4();
@@ -411,7 +317,6 @@ const Decoder = struct {
         return 0x10000 + ((@as(u21, unit) - 0xd800) << 10) + (low - 0xdc00);
     }
 
-    /// Four hex digits, in either case, and nothing else: no sign.
     fn hex4(d: *Decoder) Invalid!u16 {
         if (d.at + 4 > d.raw.len) return error.Invalid;
         var unit: u16 = 0;
@@ -435,8 +340,6 @@ fn skip(scanner: *std.json.Scanner) DecodeError!void {
     };
 }
 
-/// The contents of a raw JSON string written without escapes, or null for
-/// anything else.
 pub fn plainString(raw: []const u8) ?[]const u8 {
     if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
     const contents = raw[1 .. raw.len - 1];
@@ -444,8 +347,6 @@ pub fn plainString(raw: []const u8) ?[]const u8 {
     return contents;
 }
 
-/// A JSON string token's contents, unescaped: the token's own bytes when it has
-/// no escapes, else a copy in `a`. Null when `raw` isn't a string.
 pub fn decodeString(a: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error!?[]const u8 {
     if (plainString(raw)) |s| return s;
     if (raw.len < 2 or raw[0] != '"') return null;
@@ -461,7 +362,6 @@ pub fn decodeString(a: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Err
     };
 }
 
-/// JSON-RPC ids are strings or integers, never null.
 fn isRequestId(raw: []const u8) bool {
     if (raw[0] == '"') return true;
     if (raw[0] != '-' and !std.ascii.isDigit(raw[0])) return false;
@@ -478,8 +378,6 @@ fn ownId(raw: ?[]const u8) DecodeError!?RequestId {
     };
 }
 
-/// Plain decimal digits without a leading zero, as the client writes its ids.
-/// A raw JSON integer that is non-negative and fits in 64 bits, or null.
 pub fn decimal(digits: []const u8) ?RequestId {
     if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return null;
     var value: RequestId = 0;
@@ -509,7 +407,6 @@ fn failureOf(raw: []const u8) DecodeError!Failure {
     const code_raw = found[0] orelse return error.InvalidErrorObject;
     const message = found[1] orelse return error.InvalidErrorObject;
     if (message[0] != '"') return error.InvalidErrorObject;
-    // Error codes are integers; the scanner has already checked the syntax.
     const value = std.fmt.parseInt(i64, code_raw, 10) catch return error.InvalidErrorObject;
     return .{ .code = value, .message = message, .data = found[2] };
 }
@@ -519,16 +416,12 @@ pub const Implementation = struct {
     version: []const u8,
 };
 
-/// Per-request `_meta`.
 pub const Meta = struct {
-    /// 2026-07-28 fields, required together on every request. Null on 2025 requests.
     modern: ?Modern = null,
-    /// Opts the request into progress notifications. The client uses the request id.
     progress_token: ?RequestId = null,
 
     pub const Modern = struct {
         protocol_version: []const u8,
-        /// A JSON object; `{}` declares no capabilities.
         client_capabilities: []const u8,
         client_info: ?Implementation = null,
     };
@@ -536,13 +429,9 @@ pub const Meta = struct {
 
 pub const EncodeError = std.Io.Writer.Error || error{InvalidRawJson};
 
-/// Streams one message. Start it with `request`, `notification`, or
-/// `result`, add fields with `field` followed by `string`, `int`, or `raw`,
-/// and close it with `end`. Does not write the newline or flush.
 pub const Writer = struct {
     json: std.json.Stringify,
 
-    /// `id` is at most `max_request_id`.
     pub fn request(out: *std.Io.Writer, id: RequestId, method: []const u8, meta: Meta) EncodeError!Writer {
         var w = try envelope(out);
         try w.json.objectField("id");
@@ -551,14 +440,12 @@ pub const Writer = struct {
         return w;
     }
 
-    /// A notification has no id.
     pub fn notification(out: *std.Io.Writer, method: []const u8, meta: Meta) EncodeError!Writer {
         var w = try envelope(out);
         try w.openParams(method, meta);
         return w;
     }
 
-    /// 2025 only: answers a server request, echoing its raw id.
     pub fn result(out: *std.Io.Writer, server_id: []const u8) EncodeError!Writer {
         return reply(out, server_id, "result");
     }
@@ -575,9 +462,6 @@ pub const Writer = struct {
         try w.json.write(value);
     }
 
-    /// Writes one already-encoded JSON value after checking it is exactly one
-    /// valid value. CR and LF can only be whitespace in valid JSON, so they
-    /// become spaces.
     pub fn raw(w: *Writer, value: []const u8) EncodeError!void {
         try validate(value);
         try w.json.beginWriteRaw();
@@ -591,13 +475,11 @@ pub const Writer = struct {
         try w.json.writer.writeAll(rest);
     }
 
-    /// Closes `params` (or `result`) and the message.
     pub fn end(w: *Writer) EncodeError!void {
         try w.json.endObject();
         try w.json.endObject();
     }
 
-    /// Opens an answer to a server request: the envelope, its id, and `member`.
     fn reply(out: *std.Io.Writer, server_id: []const u8, member: []const u8) EncodeError!Writer {
         var w = try envelope(out);
         try w.json.objectField("id");
@@ -641,9 +523,6 @@ pub const Writer = struct {
     }
 };
 
-/// 2025 only: answers a server request with an error. From -32000 to -32099,
-/// only the spec's defined codes (-32020 to -32022) are sent: the legacy
-/// range is not used at all, and the rest is reserved for the spec.
 pub fn writeFailure(out: *std.Io.Writer, server_id: []const u8, failure_code: i64, message: []const u8) EncodeError!void {
     std.debug.assert(failure_code > -32000 or failure_code < -32099 or
         (failure_code >= code.unsupported_protocol_version and failure_code <= code.header_mismatch));
@@ -667,7 +546,6 @@ fn validate(value: []const u8) error{InvalidRawJson}!void {
 
 const testing = std.testing;
 
-/// The raw value found for a name, or a failure that says nothing was found, instead of a crash on `.?`.
 fn expectRaw(want: []const u8, got: ?[]const u8) !void {
     try testing.expectEqualStrings(want, got orelse "(the name was not found)");
 }
@@ -731,12 +609,10 @@ test "a refused line shaped like a response still names its request" {
         if (decode(line)) |_| return error.TestUnexpectedResult else |_| {}
         try testing.expectEqual(@as(?RequestId, 3), responseId(line));
     }
-    // A request, a null or foreign id, and a line that isn't an object name none.
     for ([_][]const u8{ "{\"id\":3,\"method\":\"ping\",\"jsonrpc\":\"1.0\"}", "{\"id\":null}", "{\"id\":-1}", "[3]", "not json" }) |line|
         try testing.expectEqual(@as(?RequestId, null), responseId(line));
 }
 
-/// `prefix`, then `depth` nested arrays and their closers, so a line nested past the scanner's stack.
 fn nestedLine(alloc: std.mem.Allocator, prefix: []const u8, depth: usize) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -752,19 +628,15 @@ test "a line refused after its id still names its request, whatever the bad part
     const deep = try nestedLine(alloc, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":", 5000);
     defer alloc.free(deep);
     const lines = [_][]const u8{
-        // Not JSON after the id, bytes that are not UTF-8, a line cut short, and one nested past the scanner's stack.
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[nope]}}",
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"text\":\"\xff\xfe\"}}",
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"te",
         deep,
-        // A repeated key after the id, plain or written with an escape, and a bad key of no meaning.
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{},\"result\":{}}",
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{},\"r\\u0065sult\":{}}",
         "{\"id\":3,\"_meta\":nope,\"result\":{}}",
-        // An id the server wrote as a string, or with an escape in its name.
         "{\"jsonrpc\":\"2.0\",\"id\":\"3\",\"result\":{\"x\":nope}}",
         "{\"jsonrpc\":\"2.0\",\"i\\u0064\":3,\"result\":nope}",
-        // A whole object with something after it.
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}} trailing",
     };
     for (lines) |line| {
@@ -774,33 +646,24 @@ test "a line refused after its id still names its request, whatever the bad part
 }
 
 test "an id read before the bad part is kept when a method comes after it, because fx cannot know that one will" {
-    // The scan stops at the first thing that goes wrong, so the `method` after the bad `x` is never read. This line looks
-    // like a reply with a broken extra key, and fx cannot tell it from one: it keeps the id. A server's own request that
-    // is broken this way before its `method` can therefore end fx's request of the same number, and that is accepted.
     try testing.expectEqual(@as(?RequestId, 3), responseId("{\"id\":3,\"x\":nope,\"method\":\"ping\"}"));
-    // A `method` read before the bad part shows a request or notification, whose id is the server's own.
     try testing.expectEqual(@as(?RequestId, null), responseId("{\"id\":3,\"method\":\"ping\",\"x\":nope}"));
     try testing.expectEqual(@as(?RequestId, null), responseId("{\"method\":\"ping\",\"id\":3,\"x\":nope}"));
 }
 
 test "guard: a refused line names no request unless its id is the top-level one read before the bad part" {
     for ([_][]const u8{
-        // The id comes after the bad part, or no id was read.
         "{\"jsonrpc\":\"2.0\",\"result\":{\"x\":nope},\"id\":3}",
         "{\"jsonrpc\":\"2.0\",\"result\":nope}",
-        // Only a nested id was read, before the bad part or after a whole value.
         "{\"jsonrpc\":\"2.0\",\"result\":{\"id\":3,\"x\":nope}}",
         "{\"jsonrpc\":\"2.0\",\"result\":{\"id\":3},\"x\":nope}",
         "{\"jsonrpc\":\"2.0\",\"meta\":[{\"id\":3}],\"result\":nope}",
-        // Two ids, however they are written, name nothing, and neither does a second one that is broken.
         "{\"id\":3,\"id\":3,\"result\":nope}",
         "{\"id\":3,\"i\\u0064\":4,\"result\":{}}",
         "{\"id\":3,\"id\":nope}",
-        // A request's or notification's own part: its method was read, or the bad part is its method or params.
         "{\"id\":3,\"method\":\"ping\",\"x\":nope}",
         "{\"id\":3,\"method\":nope}",
         "{\"id\":3,\"params\":{\"a\":nope},\"method\":\"x\"}",
-        // An id the client could not have issued.
         "{\"id\":null,\"result\":nope}",
         "{\"id\":-1,\"result\":nope}",
         "{\"id\":{\"a\":1},\"result\":nope}",
@@ -812,7 +675,6 @@ test "guard: a refused line names no request unless its id is the top-level one 
 }
 
 test "a key whose last escaped piece is a field name does not match it" {
-    // The scanner splits this key into pieces, and the last one is "id".
     const message = try decode("{\"jsonrpc\":\"2.0\",\"x\\u0000id\":5,\"id\":1,\"result\":{}}");
     try testing.expectEqual(@as(?RequestId, 1), message.response.id);
 }
@@ -821,28 +683,23 @@ test "a name written with escapes is read as the name it spells" {
     var mode: [1]?[]const u8 = undefined;
     try objectFields("{\"m\\u006fde\":\"url\"}", &.{"mode"}, &mode);
     try expectRaw("\"url\"", mode[0]);
-    // Every letter escaped, and capital hex digits.
     try objectFields("{\"\\u006D\\u006F\\u0064\\u0065\":\"form\"}", &.{"mode"}, &mode);
     try expectRaw("\"form\"", mode[0]);
-    // Next to a plain name, and in the order the names were asked for.
     var two: [2]?[]const u8 = undefined;
     try objectFields("{\"url\":1,\"m\\u006fde\":2}", &.{ "mode", "url" }, &two);
     try expectRaw("2", two[0]);
     try expectRaw("1", two[1]);
-    // A message the engine reads as an envelope.
     const message = try decode("{\"jsonrpc\":\"2.0\",\"i\\u0064\":7,\"result\":{}}");
     try testing.expectEqual(@as(?RequestId, 7), message.response.id);
 }
 
 test "an asked name that holds a backslash or a quote is matched by the key that spells it" {
-    // The asked name is already decoded: its backslash is a backslash, not the start of an escape.
     var found: [3]?[]const u8 = undefined;
     const names = [_][]const u8{ "a\\b", "q\"x", "a\\n" };
     try objectFields("{\"a\\\\b\":1,\"q\\\"x\":2,\"a\\\\n\":3}", &names, &found);
     try expectRaw("1", found[0]);
     try expectRaw("2", found[1]);
     try expectRaw("3", found[2]);
-    // The same names spelled with escapes of every letter.
     try objectFields("{\"\\u0061\\u005c\\u0062\":4,\"q\\u0022x\":5,\"a\\u005cn\":6}", &names, &found);
     try expectRaw("4", found[0]);
     try expectRaw("5", found[1]);
@@ -855,20 +712,16 @@ test "a name seen twice is a duplicate, however either one is written" {
     try testing.expectError(error.DuplicateField, objectFields("{\"mode\":\"form\",\"m\\u006fde\":\"url\"}", &.{"mode"}, &mode));
     try testing.expectError(error.DuplicateField, objectFields("{\"m\\u006fde\":\"form\",\"mode\":\"url\"}", &.{"mode"}, &mode));
     try testing.expectError(error.DuplicateField, objectFields("{\"m\\u006fde\":\"form\",\"mo\\u0064e\":\"url\"}", &.{"mode"}, &mode));
-    // A name that is not asked for may repeat, plain or written with escapes.
     try objectFields("{\"x\":1,\"x\":2,\"\\u0078\":3,\"mode\":\"form\"}", &.{"mode"}, &mode);
     try expectRaw("\"form\"", mode[0]);
 }
 
 test "keys that spell no asked name are skipped, nested ones too" {
     var mode: [1]?[]const u8 = undefined;
-    // An escaped key that is longer than any name, one with NUL in it, a surrogate pair, one whose last piece is a
-    // name, and an object that holds escaped keys, which is skipped whole.
     const message = "{\"mode\\u0000x\":1,\"\\u0000\":2,\"\\ud83d\\ude00\":3,\"x\\u0000mode\":4," ++
         "\"nested\":{\"m\\u006fde\":\"url\",\"deeper\":{\"mo\\u0064e\":\"url\"}},\"mode\":\"form\"}";
     try objectFields(message, &.{"mode"}, &mode);
     try expectRaw("\"form\"", mode[0]);
-    // Nothing asked for is found.
     try objectFields("{\"mode\\u0000\":1}", &.{"mode"}, &mode);
     try testing.expectEqual(@as(?[]const u8, null), mode[0]);
 }
@@ -892,7 +745,6 @@ test "an input_required result written with an escaped resultType is still input
 test "a server request with an escaped id is a request, not a notification" {
     const message = try decode("{\"jsonrpc\":\"2.0\",\"i\\u0064\":5,\"method\":\"ping\"}");
     try testing.expectEqual(std.meta.Tag(Message).request, std.meta.activeTag(message));
-    // The same request with the key written plainly, and a notification, which has no id.
     const plain = try decode("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}");
     try testing.expectEqual(std.meta.Tag(Message).request, std.meta.activeTag(plain));
     const note = try decode("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}");
@@ -902,14 +754,14 @@ test "a server request with an escaped id is a request, not a notification" {
 test "a lone surrogate or an invalid escape in a name is refused as invalid JSON" {
     var found: [1]?[]const u8 = undefined;
     const bad = [_][]const u8{
-        "{\"\\ud83d\":1}", // a high surrogate alone
-        "{\"\\ude00\":1}", // a low surrogate alone
-        "{\"\\ud83dx\":1}", // a high surrogate then a plain letter
-        "{\"\\ud83d\\u0041\":1}", // a high surrogate then a letter that is not a low surrogate
-        "{\"\\ude00\\ud83d\":1}", // a pair in the wrong order
-        "{\"m\\qde\":1}", // an escape that does not exist
-        "{\"m\\u12\":1}", // cut hex digits
-        "{\"m\\u12zz\":1}", // hex digits that are not
+        "{\"\\ud83d\":1}",
+        "{\"\\ude00\":1}",
+        "{\"\\ud83dx\":1}",
+        "{\"\\ud83d\\u0041\":1}",
+        "{\"\\ude00\\ud83d\":1}",
+        "{\"m\\qde\":1}",
+        "{\"m\\u12\":1}",
+        "{\"m\\u12zz\":1}",
     };
     for (bad) |text| try testing.expectError(error.InvalidJson, objectFields(text, &.{"mode"}, &found));
 }
@@ -920,18 +772,15 @@ test "thousands of members written with escapes are read in one pass" {
     var out: std.Io.Writer.Allocating = .init(arena.allocator());
     const w = &out.writer;
     try w.writeAll("{");
-    // 20,000 members whose names are all written with escapes, some holding nested objects.
     for (0..20_000) |i| {
         try w.print("\"k\\u0030\\u{x:0>4}\":{{\"\\u0061\":[{d}]}},", .{ i % 0xffff, i });
     }
-    // A name of 100,000 escapes, then the one the reader asks for, written with an escape.
     try w.writeAll("\"");
     for (0..100_000) |_| try w.writeAll("\\u0061");
     try w.writeAll("\":1,\"i\\u0073Error\":true}");
     var found: [1]?[]const u8 = undefined;
     try objectFields(out.written(), &.{"isError"}, &found);
     try expectRaw("true", found[0]);
-    // Nested objects with escaped names near the scanner's depth limit are skipped whole.
     var deep: std.Io.Writer.Allocating = .init(arena.allocator());
     try deep.writer.writeAll("{\"x\":");
     for (0..1500) |_| try deep.writer.writeAll("{\"\\u0061\":");
@@ -952,14 +801,14 @@ test "sameString is JSON's equality of two string tokens" {
         .{ "\"\\u00E9\"", "\"\\u00e9\"" },
         .{ "\"\\uD83D\\uDE00\"", "\"😀\"" },
         .{ "\"\\ud83d\\ude00\"", "\"\\uD83D\\uDE00\"" },
-        .{ "\"\\ud800\\udc00\"", "\"\u{10000}\"" }, // the first astral code point
-        .{ "\"\\udbff\\udfff\"", "\"\u{10ffff}\"" }, // the last
-        .{ "\"\\ud7ff\"", "\"\u{d7ff}\"" }, // just below the surrogates
-        .{ "\"\\ue000\"", "\"\u{e000}\"" }, // just above
+        .{ "\"\\ud800\\udc00\"", "\"\u{10000}\"" },
+        .{ "\"\\udbff\\udfff\"", "\"\u{10ffff}\"" },
+        .{ "\"\\ud7ff\"", "\"\u{d7ff}\"" },
+        .{ "\"\\ue000\"", "\"\u{e000}\"" },
         .{ "\"\\uffff\"", "\"\u{ffff}\"" },
-        .{ "\"\\u0080\"", "\"\u{80}\"" }, // the first two-byte code point
-        .{ "\"\\u07ff\"", "\"\u{7ff}\"" }, // the last
-        .{ "\"\\u0800\"", "\"\u{800}\"" }, // the first three-byte one
+        .{ "\"\\u0080\"", "\"\u{80}\"" },
+        .{ "\"\\u07ff\"", "\"\u{7ff}\"" },
+        .{ "\"\\u0800\"", "\"\u{800}\"" },
         .{ "\"\\u20ac\"", "\"€\"" },
         .{ "\"a\\/b\"", "\"a/b\"" },
         .{ "\"\\n\"", "\"\\u000a\"" },
@@ -985,37 +834,31 @@ test "sameString is JSON's equality of two string tokens" {
         .{ "\"\\ud83d\\ude00\"", "\"\\ud83d\\ude01\"" },
         .{ "\"\\ud83d\\ude00\"", "\"😁\"" },
         .{ "\"\\u0041\"", "\"\\u0041\\u0000\"" },
-        // An escape or a surrogate that is not valid matches only the same bytes.
         .{ "\"\\u+041\"", "\"A\"" },
         .{ "\"\\u 041\"", "\"A\"" },
         .{ "\"\\u004\"", "\"A\"" },
         .{ "\"\\u00\"", "\"\\u00\"x" },
         .{ "\"\\q\"", "\"q\"" },
-        .{ "\"\\ud83d\"", "\"\\uD83D\"" }, // a lone high surrogate, spelled two ways
-        .{ "\"\\ude00\"", "\"\\uDE00\"" }, // a lone low one
-        .{ "\"\\ud83d\\u0041\"", "\"\\uD83D\\u0041\"" }, // a high surrogate then another escape
+        .{ "\"\\ud83d\"", "\"\\uD83D\"" },
+        .{ "\"\\ude00\"", "\"\\uDE00\"" },
+        .{ "\"\\ud83d\\u0041\"", "\"\\uD83D\\u0041\"" },
         .{ "\"\\ud83dx\"", "\"\\uD83Dx\"" },
-        .{ "\"\\ude00\\ud83d\"", "\"\\uDE00\\uD83D\"" }, // the pair the wrong way round
-        // UTF-8 that is not valid matches only the same bytes: an overlong form, an encoded surrogate half, a code
-        // point past U+10FFFF, a cut sequence, a stray continuation byte.
+        .{ "\"\\ude00\\ud83d\"", "\"\\uDE00\\uD83D\"" },
         .{ "\"\xc0\xaf\"", "\"/\"" },
         .{ "\"\xe0\x80\xaf\"", "\"/\"" },
         .{ "\"\xf0\x80\x80\xaf\"", "\"/\"" },
         .{ "\"\xed\xa0\x80\"", "\"\\ud800\"" },
         .{ "\"\xed\xb0\x80\"", "\"\\udc00\"" },
-        // The same encoded half on both sides, then the same text spelled two ways: still not valid.
         .{ "\"\xed\xa0\x80\\u0041\"", "\"\xed\xa0\x80A\"" },
         .{ "\"\xed\xb0\x80\\u0041\"", "\"\xed\xb0\x80A\"" },
         .{ "\"\xf4\x90\x80\x80\"", "\"x\"" },
         .{ "\"\xe2\x82\"", "\"\\u20ac\"" },
         .{ "\"\xc3\"", "\"\\u00c3\"" },
         .{ "\"\x80\"", "\"\\u0080\"" },
-        // Not strings.
         .{ "1", "\"1\"" },
         .{ "\"\\u0031\"", "1" },
         .{ "true", "\"true\"" },
         .{ "\"", "\"a\"" },
-        // A token whose inside is empty is not the empty string.
         .{ "12", "\"\"" },
         .{ "{}", "\"\"" },
         .{ "[]", "\"\"" },
@@ -1027,7 +870,6 @@ test "sameString is JSON's equality of two string tokens" {
             return err;
         };
     }
-    // The same bytes are the same string, whatever they hold.
     try testing.expect(sameString("1", "1"));
     try testing.expect(sameString("\"\\ud83d\"", "\"\\ud83d\""));
     try testing.expect(sameString("\"\xed\xa0\x80\"", "\"\xed\xa0\x80\""));
@@ -1040,10 +882,10 @@ test "codePointCount counts a string token's code points as it decodes them" {
         .{ .token = "\"\\u0041bc\"", .count = 3 },
         .{ .token = "\"caf\\u00e9\"", .count = 4 },
         .{ .token = "\"café\"", .count = 4 },
-        .{ .token = "\"\\ud83d\\ude00\"", .count = 1 }, // a surrogate pair is one
+        .{ .token = "\"\\ud83d\\ude00\"", .count = 1 },
         .{ .token = "\"\\uD83D\\uDE00\"", .count = 1 },
         .{ .token = "\"😀\"", .count = 1 },
-        .{ .token = "\"a\\/b\\n\\\\\\\"\"", .count = 6 }, // a / b newline backslash quote
+        .{ .token = "\"a\\/b\\n\\\\\\\"\"", .count = 6 },
         .{ .token = "\"\\u0000\"", .count = 1 },
     };
     for (counts) |c| {
@@ -1052,7 +894,6 @@ test "codePointCount counts a string token's code points as it decodes them" {
             return err;
         };
     }
-    // A token that is not a string, or holds a bad escape or a lone surrogate, has no count.
     for ([_][]const u8{ "12", "\"", "", "true", "\"\\q\"", "\"\\u12\"", "\"\\ud83d\"", "\"\\ude00\"", "\"\\ud83dx\"", "\"\xff\"" }) |token| {
         testing.expectEqual(@as(?usize, null), codePointCount(token)) catch |err| {
             std.debug.print("expected no count for {s}\n", .{token});
@@ -1108,7 +949,6 @@ test "an array entry written with escapes holds the string its escapes spell" {
         .{ "[\"a\\/b\"]", "a/b" },
         .{ "[\"caf\\u00e9\"]", "caf\u{e9}" },
         .{ "[\"\\ud83d\\ude00\"]", "\u{1f600}" },
-        // Another entry, of any kind, may come before it.
         .{ "[7,null,{\"S256\":1},[\"S256\"],\"plain\",\"S\\u0032\\u0035\\u0036\"]", "S256" },
     };
     for (spelled) |case| try testing.expect(try arrayHasString(case[0], case[1]));
@@ -1119,20 +959,14 @@ test "an array entry written with escapes holds the string its escapes spell" {
         .{ "[\"S\\u0032\\u0035\\u0037\"]", "S256" },
         .{ "[\"\\u0053\\u0032\\u0035\\u0036\"]", "s256" },
         .{ "[\"n\\u006fne\"]", "no" },
-        // An escape is not decoded again: `\\u0032` is a backslash and then `u0032`.
         .{ "[\"S\\\\u0032\\u0035\\u0036\"]", "S256" },
-        // A needle's own backslash is a character, not the start of an escape.
         .{ "[\"S\\u0032\\u0035\\u0036\"]", "S\\u0032\\u0035\\u0036" },
-        // A NUL is a character, and does not end the string.
         .{ "[\"S256\\u0000\"]", "S256" },
-        // Not strings.
         .{ "[256,true,null,{\"x\":\"S256\"},[\"S256\"]]", "S256" },
         .{ "[]", "S256" },
     };
     for (not_spelled) |case| try testing.expect(!try arrayHasString(case[0], case[1]));
 
-    // An escape that is not valid, or a lone surrogate, spoils the whole array: an error, never a match, even beside a
-    // plain entry.
     for ([_][]const u8{
         "[\"S\\u00zz56\"]",
         "[\"S\\q56\"]",
@@ -1151,7 +985,6 @@ test "a long array is read once, and an entry of escapes is decoded only as far 
     defer arena.deinit();
     var list: std.Io.Writer.Allocating = .init(arena.allocator());
     try list.writer.writeByte('[');
-    // Many long entries of the escape for `a`, none of which is `S256`, then one that is.
     for (0..200) |_| {
         try list.writer.writeByte('"');
         for (0..100) |_| try list.writer.writeAll("\\u0061");
@@ -1162,7 +995,6 @@ test "a long array is read once, and an entry of escapes is decoded only as far 
     try testing.expect(!try arrayHasString(list.written(), "S257"));
 }
 
-/// The number of elements `array` holds, or the first error `Elements` returns.
 fn countElements(array: []const u8) DecodeError!usize {
     var elements: Elements = undefined;
     try elements.init(array);

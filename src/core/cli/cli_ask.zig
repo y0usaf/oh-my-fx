@@ -138,11 +138,6 @@ const supports_headless_interrupt = switch (std_builtin.target.os.tag) {
 const HeadlessInterruptInstallError = error{HeadlessInterruptBusy};
 const headless_interrupt_exit_code: u8 = 130;
 
-/// SIGINT is the user's Ctrl+C, which cancels the turn as Esc does. SIGTERM
-/// and SIGHUP close fx instead: the closer saves every request in flight
-/// marked clean and leaves the turn open for the next launch, then stops the
-/// hook groups and ends fx by the signal (`closer.zig`,
-/// `tests/tla/recovery/HeadlessClose.tla` CloseResumes, InterruptCancels).
 const headless_interrupt = if (supports_headless_interrupt) struct {
     var coordinator_mutex: std.Io.Mutex = .init;
     var coordinator_active = false;
@@ -153,7 +148,6 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         if (std_builtin.is_test) null else {};
 
     fn handle(_: std.posix.SIG) callconv(.c) void {
-        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9).
         hooks_host.killLiveGroups();
         cancel_requested.store(true, .seq_cst);
     }
@@ -161,7 +155,6 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
     const Scope = struct {
         old_sigint_action: std.posix.Sigaction = undefined,
         old_sigterm_action: std.posix.Sigaction = undefined,
-        /// Null when SIGHUP started ignored and the install left it so.
         old_sighup_action: ?std.posix.Sigaction = null,
         installed: bool = false,
 
@@ -176,8 +169,6 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
                 .mask = std.posix.sigemptyset(),
                 .flags = 0,
             };
-            // Without the closer thread, fx still stops the hook groups and
-            // ends by the signal, but saves nothing marked clean.
             const finish: closer.Finish = hooks_host.exitBySignal;
             const close_action: std.posix.Sigaction = .{
                 .handler = .{ .handler = if (closer.start(finish)) closer.handler else finish },
@@ -191,8 +182,6 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             }
             std.posix.sigaction(std.posix.SIG.INT, &cancel_action, &scope.old_sigint_action);
             std.posix.sigaction(std.posix.SIG.TERM, &close_action, &scope.old_sigterm_action);
-            // A parent that starts fx with SIGHUP ignored, as `nohup` does,
-            // expects fx not to take it.
             var hup: std.posix.Sigaction = undefined;
             std.posix.sigaction(std.posix.SIG.HUP, null, &hup);
             if (hup.handler.handler != std.posix.SIG.IGN) {
@@ -207,11 +196,6 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
 
         fn restore(self: *Scope, redeliver: bool) void {
             if (!self.installed) return;
-            // Before the signals go back, so no close signal lands between.
-            // A run that ends after fx took a close signal, such as one whose
-            // sign-in helper the closer stopped, waits here for the closer to
-            // end fx by the signal (`tests/tla/recovery/HeadlessClose.tla`
-            // OneEnd).
             closer.claimExit();
             coordinator_mutex.lockUncancelable(io_mod.getIo());
             defer coordinator_mutex.unlock(io_mod.getIo());
@@ -223,13 +207,8 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
                 if (test_after_restore) |hook| hook();
             }
             if (redeliver and cancel_requested.load(.seq_cst)) {
-                // A cancelled sign-in helper may still be stopping in its own
-                // process group (`tests/tla/process_group/ProcessGroup.tla`
-                // `OwnerStop`).
                 process_group.stopAll();
                 _ = std.c.raise(std.posix.SIG.INT);
-                // A test's restored handler returns and the test binary goes
-                // on, so later tests must be able to start runs again.
                 if (std_builtin.is_test) process_group.resetStopForTest();
             }
             coordinator_active = false;
@@ -316,10 +295,6 @@ fn runAskChild(
         .{ .runner = ctx.sandbox_policy != null },
     ) catch return error.OutOfMemory;
     defer child_projection.deinit(ctx.alloc);
-    // The child copies the sign-in its run owns, and web search is configured
-    // from that copy, in one section: the parent's next refresh frees the
-    // token `ctx.api_key` points at (`src/core/cli/cli_ask.zig` "an ask
-    // subagent keeps the sign-in a refresh replaces").
     const child_setup = blk: {
         ctx.credential_mutex.lockUncancelable(io_mod.getIo());
         defer ctx.credential_mutex.unlock(io_mod.getIo());
@@ -351,17 +326,12 @@ fn runAskChild(
     }, turn, message, admission, cancel);
 }
 
-/// One notice a run showed on stderr, kept for `fx ask --json`. `topic` and
-/// `tone` are static strings; `text` is owned.
 const JsonNotice = struct {
     topic: []const u8,
     tone: []const u8,
     text: []u8,
 };
 
-/// The notices a run showed, kept for `fx ask --json`. Each text is cut to
-/// `max_text_bytes` on a UTF-8 boundary. Past `max_count`, a notice is only
-/// counted in `dropped`.
 const JsonNoticeLog = struct {
     const max_count = 100;
     const max_text_bytes = 2000;
@@ -401,7 +371,6 @@ fn freeJsonNoticeTexts(alloc: Allocator, notices: []const JsonNotice) void {
     for (notices) |notice| alloc.free(notice.text);
 }
 
-/// Copies notices into a result, which then owns the copies.
 fn dupeJsonNotices(alloc: Allocator, notices: []const JsonNotice) ![]JsonNotice {
     if (notices.len == 0) return @constCast(&.{});
     const out = try alloc.alloc(JsonNotice, notices.len);
@@ -422,40 +391,24 @@ pub const PromptRunResult = struct {
     assistant_output: []u8,
     has_model_output: bool = false,
     final_output: []u8 = &.{},
-    /// Owned raw text of the completed final response as saved to history,
-    /// with its Markdown intact; empty when absent. Unlike `final_output`, it
-    /// never includes display-only text.
     final_source: []u8 = &.{},
     interrupted: bool = false,
-    /// The answer could not be written to stdout, or its reader went away;
-    /// the turn was still saved.
     output_write_failed: bool = false,
     output_reader_gone: bool = false,
-    /// The answer could not be written because the stdout terminal hung up. The run ends with `error.TerminalHungUp`, which exits 129.
     output_terminal_hung_up: bool = false,
-    /// A question found the terminal hung up. The run ends with `error.TerminalHungUp`, which exits 129.
     mcp_terminal_hung_up: bool = false,
     model: []u8 = &.{},
     session_id: []u8 = &.{},
     tool_calls: []ToolCallRecord = &.{},
     step_count: usize = 0,
-    /// Owned slug of the provider that served the last gateway request;
-    /// empty when the provider did not report routing metadata.
     resolved_provider: []u8 = &.{},
-    /// Owned name of the model that answered in place of the requested one;
-    /// empty when the reply named the requested model or none.
     served_model: []u8 = &.{},
     error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
     recovery: ?types.RouteRecoveryStatus = null,
     usage: types.Usage = .{},
-    /// Owned. What each subagent that did work in the run used, in the order
-    /// each first ran; empty when none did. Not part of `usage`, which is
-    /// main's alone.
     subagents: []subagent_usage.Entry = &.{},
-    /// Owned. The notices the run showed, for `fx ask --json`; empty when none.
     notices: []JsonNotice = &.{},
-    /// Notices the run showed but did not keep: past the limit, or a copy failed.
     notices_dropped: usize = 0,
 
     fn isPartial(self: PromptRunResult) bool {
@@ -491,14 +444,11 @@ test "prompt result failure writer preserves exact error type and identity" {
     try std.testing.expectError(error.ImageIdOverflow, failure);
 }
 
-/// Resume selector parsed from fx ask --resume.
 const ResumeTarget = session_store.ResumeTarget;
 
 const AskOptions = struct {
     prompt: []u8,
     resume_target: ?ResumeTarget = null,
-    /// `--model`, `--effort`, the permission mode, and the rest of the
-    /// agent-run flags.
     agent: agent_run_flags.Overrides = .{},
     image_paths: std.ArrayList([]u8) = .empty,
     images: std.ArrayList(ImageAttachment) = .empty,
@@ -510,8 +460,6 @@ const AskOptions = struct {
     quiet: bool = false,
     no_save: bool = false,
     no_color: bool = false,
-    /// `--config key=value` values in order; a later one for a key wins. They
-    /// borrow from the arguments.
     settings_overrides: std.ArrayList(config_runtime.SettingOverride) = .empty,
 
     fn deinit(self: *AskOptions, alloc: Allocator) void {
@@ -553,9 +501,6 @@ const PendingToolProgress = struct {
     }
 };
 
-/// The ask host's report sink (`subagent_tool_host.ReportSink`), called on a
-/// slot thread. The report joins the running turn, or waits in the worker's
-/// queue for the ask's next turn, which carries it as the child's.
 fn postAskReport(
     raw: ?*anyopaque,
     _: *subagent_tool_host.Runtime,
@@ -565,7 +510,6 @@ fn postAskReport(
     const alloc = std.heap.c_allocator;
     const text = switch (delivery) {
         .report => |report| try subagent_reports.message(alloc, report, ctx.max_tool_result_bytes),
-        // Its children share this host, so their parent is the ask's own agent.
         .message => |message| try subagent_reports.messageText(alloc, message.agent, message.child_id, message.text, ctx.max_tool_result_bytes, null, message.user_typed),
     };
     ctx.worker.postMail(alloc, .{
@@ -612,7 +556,6 @@ const PermissionApprovalPromptFn = *const fn (?*anyopaque, ?*anyopaque, WriteFn,
 const IsTtyFn = *const fn (?*anyopaque) bool;
 const StdinHungUpFn = *const fn (?*anyopaque) bool;
 const ReadStdinLineFn = *const fn (?*anyopaque, Allocator) anyerror![]u8;
-/// The final `?[]const u8` is the run's --model, which stands in for a provider without a saved model.
 const LoadStartupStateFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!startup_state.StartupState;
 const LoadStartupStateWithAuthModeFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, credentials.AuthMode, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!startup_state.StartupState;
 const InitializeSessionStoresFn = *const fn (*AskContext) anyerror!void;
@@ -681,7 +624,6 @@ const RunOptions = struct {
     color_enabled: bool = true,
     provider_override: ?model_provider.ProviderId = null,
     model_override: ?[]const u8 = null,
-    /// `--config key=value` values, applied as the top settings layer.
     settings_overrides: []const config_runtime.SettingOverride = &.{},
     effort_override: ?types.ReasoningEffort = null,
     fast_override: ?bool = null,
@@ -715,12 +657,6 @@ const StdinSource = union(enum) {
 
 const stdin_prompt_resource_byte_limit: usize = 8 * 1024 * 1024;
 
-/// The sign-in one ask subagent run owns. A parent refresh replaces the key
-/// `AskContext` points at and frees the one it held, while the child still
-/// runs, so the child copies the three values under `credential_mutex`, which
-/// `adoptRefreshedAskCredential` holds while it replaces and frees them
-/// (`src/core/cli/cli_ask.zig` "an ask subagent keeps the sign-in a refresh
-/// replaces").
 const ChildSignIn = struct {
     api_key: []u8,
     credential_source: ?types.CredentialSource,
@@ -733,9 +669,6 @@ const ChildSignIn = struct {
         return captureLocked(alloc, ctx);
     }
 
-    /// The same copy with `credential_mutex` already held, for `runAskChild`,
-    /// which configures web search from the copy in the same section: a
-    /// refresh would otherwise free the bytes `OwnedText.set` reads.
     fn captureLocked(alloc: Allocator, ctx: *AskContext) !ChildSignIn {
         const api_key = try alloc.dupe(u8, ctx.api_key);
         errdefer secret.zeroAndFree(alloc, api_key);
@@ -750,7 +683,6 @@ const ChildSignIn = struct {
         };
     }
 
-    /// The child's context sends and reports these copies.
     fn apply(self: ChildSignIn, tool_ctx: *tool_runtime.Context) void {
         tool_ctx.api_key = self.api_key;
         tool_ctx.credential_source = self.credential_source;
@@ -771,8 +703,6 @@ const AskContext = struct {
     deps: RunDeps,
     workspace_root: []const u8,
     workspace_access: workspace_access.WorkspaceAccess = .{},
-    /// Guards the fields below against a refresh on the turn's thread while a
-    /// subagent's slot thread copies them (`ChildSignIn.capture`).
     credential_mutex: std.Io.Mutex = .init,
     api_key: []const u8 = "",
     gateway_team: ?[]const u8 = null,
@@ -782,30 +712,19 @@ const AskContext = struct {
     provider: model_provider.ProviderId = .gateway,
     model_catalog_access: credentials.CatalogAccess = .{ .public_only = .no_credential },
     model: []const u8 = "",
-    /// Resolved review-model override borrowed from the startup state for the
-    /// duration of the run. Empty keeps the reviewer's compiled default.
     reviewer_model: []const u8 = "",
     agent_step_limit: usize = 0,
     max_tool_result_bytes: usize = 64 * 1024,
     auto_compact_percent: u8 = compactor.default_percent,
     context_limits: config_runtime.context_limits.Values = .{},
-    /// The built-in tools offered through toolbox, fixed for the run.
     toolbox_behind: config_runtime.tool_placement.Behind = config_runtime.tool_placement.behindToolbox(.{}, &.{}),
     fast_mode: bool = false,
-    /// Profile preference used only when creating a new durable session.
-    /// Process and CLI overrides remain per-run and never rewrite this value.
     persisted_ultrafast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
-    /// Borrowed gateway provider routing for this run; startup state owns the
-    /// backing memory.
     provider_order: []const []const u8 = &.{},
     provider_strict: bool = false,
-    /// Owned slug of the provider that served the latest gateway request this
-    /// run, reported by the gateway's routing metadata.
     resolved_provider: ?[]u8 = null,
-    /// Owned name of the model that answered in place of the requested one,
-    /// from the latest model call that had one.
     served_model: ?[]u8 = null,
     first_call_tool_choice: types.ToolChoice = .auto,
     permission_mode: PermissionMode = .ask,
@@ -822,16 +741,11 @@ const AskContext = struct {
     loaded_skills: skill_loading.LoadedSkills = .{},
     v2_store: ?session_adapter.Store = null,
     v2: ?*session_adapter.Session = null,
-    /// The v2 parent's children (D22), borrowed by `subagent_host`.
     v2_children: ?*subagent_child_state.V2Children = null,
-    /// A resumed v2 session's preferences; `model` borrows from here.
     v2_preferences: ?session_codec.DurableSessionPreferences = null,
     session_write_mutex: std.Io.Mutex = .init,
-    /// `experimental.workspace_capture`, from startup.
     workspace_capture: bool = false,
-    /// The sandbox policy, loaded when `experimental.sandbox_execution` is on.
     sandbox_policy: ?*sandbox_policy.Policy = null,
-    /// This run's turn captures, when `workspace_capture` is on (D98).
     turn_capture: turn_capture.TurnCapture = .{},
     requested_resume: ?ResumeTarget = null,
     seed_model: []const u8 = "",
@@ -840,18 +754,12 @@ const AskContext = struct {
     skills_dir: []u8 = &.{},
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     context_enabled: bool = true,
-    /// The ask's MCP servers; null when none are configured.
     mcp_host: ?*mcp_host.Host = null,
     mcp_elicitation_capabilities: @import("../mcp/elicitation.zig").Capabilities = .{},
     failed: bool = false,
-    /// Set when a write of the answer to stdout failed, or found its reader
-    /// gone, as `head` leaves it. The stream drops the write's error, so the
-    /// turn still finishes and is saved; the run then ends on it.
     output_write_failed: bool = false,
     output_reader_gone: bool = false,
     output_terminal_hung_up: bool = false,
-    /// Set (release) when a question found the terminal hung up. Every later question reads it (acquire),
-    /// so none is asked on the dead terminal, including one that a command asks on the bridge's task.
     mcp_terminal_hung_up: std.atomic.Value(bool) = .init(false),
     typed_error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
@@ -872,34 +780,24 @@ const AskContext = struct {
     assistant_output: std.ArrayList(u8) = .empty,
     final_output: std.ArrayList(u8) = .empty,
     final_source: std.ArrayList(u8) = .empty,
-    /// Copies of the notices the run showed, kept only in `--json` mode.
     notice_log: JsonNoticeLog = .{},
     tool_call_records: std.ArrayList(ToolCallRecord) = .empty,
     tool_call_records_mutex: std.Io.Mutex = .init,
     stream_events_mutex: std.Io.Mutex = .init,
     web_search_progress_mutex: std.Io.Mutex = .init,
     step_count: usize = 0,
-    /// The usage of every main turn that has ended. The agent keeps only the
-    /// running turn's, and each turn starts it over, so the run's total is
-    /// kept here (`takeTurnUsage`).
     usage_total: types.Usage = .{},
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime,
     capability_resolver: gateway_provider.CapabilityResolver = .{},
     lifecycle_runtime: hooks.Runtime,
     lifecycle_view: hooks.RuntimeView,
-    /// The user's hooks runtime for this run, or null when hooks are off.
     user_hooks: ?hooks_host.Runtime = null,
     active_turn_id: u64 = 0,
-    /// The turn of this `fx ask` process, set once at its start. Mail turns that
-    /// follow run under it too (the known U4 gap).
     user_turn_id: u64 = 0,
     image_snapshot_temp_dir: ?[]u8 = null,
     prompt_snapshot_committed: bool = false,
     last_recovery_status: ?types.RouteRecoveryStatus = null,
-    /// The recovery status kind and attempt last printed as a notice. fx
-    /// ask cannot redraw a line, so it prints a module status only when its
-    /// kind or attempt changes, not on every one-second refresh.
     last_recovery_notice_kind: ?types.RouteRecoveryStatus.Kind = null,
     last_recovery_notice_attempt: usize = 0,
     retry_budget_exhausted: bool = false,
@@ -936,12 +834,9 @@ const AskContext = struct {
     }
 
     fn deinit(self: *AskContext) void {
-        // The subagents joined below push tool events to the presenter, so it must still be alive here.
         if (self.presenter) |presenter| {
             if (presenter.freed) debug_trace.logf("ask", "the presentation was freed before the ask's subagents were joined", .{});
         }
-        // Terminals end with this process. Ending them first also releases
-        // any subagent still waiting on one.
         self.terminal_client.closeOwnedTerminals();
         if (self.subagent_host) |subagent_host| subagent_host.deinit();
         self.subagent_host = null;
@@ -954,11 +849,9 @@ const AskContext = struct {
         self.terminal_client.deinit();
         self.workspace_access.deinit(self.alloc);
         self.worker.deinit(std.heap.c_allocator);
-        // The subagents and the worker that could place a command have ended.
         if (self.sandbox_policy) |loaded| loaded.destroy();
         self.sandbox_policy = null;
         self.turn_capture.deinit();
-        // `fx ask` is the whole process: retention's maintenance ends here.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
@@ -977,7 +870,6 @@ const AskContext = struct {
         self.session.deinit(self.alloc);
         if (self.skills_dir.len > 0) self.alloc.free(self.skills_dir);
         self.context_snapshot.deinit(self.alloc);
-        // `fx ask` exits next, so nothing waits for its servers.
         if (self.mcp_host != null) mcp_host.signalServersForExit();
         if (self.image_snapshot_temp_dir) |path| {
             image_attachments.cleanupSnapshotDir(path);
@@ -1027,9 +919,6 @@ const AskContext = struct {
         if (self.cancelFlag().load(.seq_cst)) return error.Cancelled;
     }
 
-    /// Adds the usage the turn that just ended reported to the run's total
-    /// and clears it, so a turn that ends before it starts one adds nothing
-    /// twice. Call it when each main turn ends, however it ends.
     fn takeTurnUsage(self: *AskContext) void {
         self.usage_total.add(self.session.agent.turn_usage);
         self.session.agent.turn_usage = .{};
@@ -1043,9 +932,6 @@ const AskContext = struct {
         return false;
     }
 
-    /// What a workspace capture needs, or null when captures are off or
-    /// the run saves no session. The run's cancel ends a capture early; a
-    /// subagent's report that interrupts the model does not.
     fn workspaceCaptureContext(self: *AskContext) ?turn_capture.Context {
         if (!self.workspace_capture) return null;
         const v2 = self.v2 orelse return null;
@@ -1053,9 +939,6 @@ const AskContext = struct {
         return .{ .session = v2, .home = store.home, .path = self.workspace_root, .alloc = std.heap.c_allocator, .cancel = self.turnCancelFlag() };
     }
 
-    /// The flag set only by a cancel that stops the run's turn, unlike
-    /// `cancelFlag`'s worker flag, which a subagent's report also sets to
-    /// interrupt the model.
     fn turnCancelFlag(self: *AskContext) *std.atomic.Value(bool) {
         if (comptime supports_headless_interrupt) {
             if (self.use_process_interrupt_flag) {
@@ -1065,12 +948,10 @@ const AskContext = struct {
         return &self.worker.turn_cancel_requested;
     }
 
-    /// The saved session's id.
     fn activeSessionId(self: *const AskContext) ?[]const u8 {
         return if (self.v2) |v2| v2.id() else null;
     }
 
-    /// The saved session's side-file capability, if any.
     fn sessionChildCapability(self: *AskContext) ?*session_child_store.SessionChildCapability {
         const v2 = self.v2 orelse return null;
         return v2.childCapability() catch |err| {
@@ -1080,8 +961,6 @@ const AskContext = struct {
     }
 
     fn imageSnapshotStorageDir(self: *AskContext) ![]u8 {
-        // Captured into the process's temporary folder; the turn keeps the
-        // bytes (D44).
         return session_store.imageSnapshotTempDir(self.alloc, &self.image_snapshot_temp_dir);
     }
 
@@ -1109,9 +988,6 @@ const AskContext = struct {
         if (self.v2 != null) try image_attachments.inlineCapturedSnapshots(self.alloc, attachments);
     }
 
-    /// Record whether restored history references shell execution handles this
-    /// process does not own. Registry membership, not the resume itself,
-    /// decides staleness (see session_runtime.detectStaleShellHandles).
     fn updateStaleShellHandles(self: *AskContext, history: []const session_runtime.HistoryTurn) void {
         self.session.has_stale_shell_handles = session_runtime.detectStaleShellHandles(
             self.alloc,
@@ -1148,7 +1024,6 @@ const AskContext = struct {
             .fast_mode = self.fast_mode,
             .ultrafast_mode = self.persisted_ultrafast_mode,
         };
-        // Converting a v1 session can be slow; stderr says why (D61).
         store.notice = .{ .context = self, .emit = conversionNotice };
         const v2 = if (self.requested_resume) |target|
             session_adapter.Session.resumeSession(self.alloc, store, switch (target) {
@@ -1158,7 +1033,6 @@ const AskContext = struct {
                 if (store.conversionProblem()) |problem| {
                     self.writeStderr("fx ask: the session can't be converted: ") catch {};
                     self.writeSafeLine(problem);
-                    // Said in full: the caller adds no second line for it.
                     if (err == error.InvalidSessionFormat) return error.SessionConversionRefused;
                 }
                 return err;
@@ -1196,12 +1070,9 @@ const AskContext = struct {
         }
         self.session.configureWebFetchArtifactBlobs(self.alloc, try v2.childCapability(), v2.id());
         try self.startV2SubagentHost(v2);
-        // Only now: on a failure above, the errdefer closes `v2`.
         self.v2 = v2;
     }
 
-    /// Subagents on v2 keep their state in the parent's log (D22). A host
-    /// that cannot start leaves them off and says why in the trace, as v1.
     fn startV2SubagentHost(self: *AskContext, v2: *session_adapter.Session) !void {
         const children = try self.alloc.create(subagent_child_state.V2Children);
         errdefer self.alloc.destroy(children);
@@ -1219,13 +1090,10 @@ const AskContext = struct {
             self.alloc.destroy(children);
             return;
         };
-        // A child whose profile lists a tool kept behind toolbox keeps toolbox.
         self.subagent_host.?.authority_resolver.toolbox_behind = &self.toolbox_behind;
         self.v2_children = children;
         self.subagent_host.?.report_sink = .{ .context = self, .post_fn = postAskReport };
-        // The result lists what each subagent that works in this run uses.
         self.subagent_host.?.trackUsage();
-        // What a restart left owed runs as this run's next turns.
         self.subagent_host.?.resumeReports(v2);
     }
 
@@ -1377,23 +1245,18 @@ const AskContext = struct {
         try self.deps.write_stderr(self.deps.stderr_ctx, text);
     }
 
-    /// The store's notice that converting a v1 session is slow (D61).
     fn conversionNotice(context: ?*anyopaque, text: []const u8) void {
         const self: *AskContext = @ptrCast(@alignCast(context.?));
         self.writeStderr("fx ask: ") catch return;
         self.writeSafeLine(text);
     }
 
-    /// Writes a line that names files of a v1 session folder, which is
-    /// outside text, as terminal-safe text (R4.6). A failed write drops it:
-    /// stderr is the only place it could go.
     fn writeSafeLine(self: *AskContext, text: []const u8) void {
         const safe = text_utils.dupeTerminalSafeText(self.alloc, text) catch |err| {
             debug_trace.logf("convert", "action=NoticeDropped err={s} bytes={d}", .{ @errorName(err), text.len });
             return;
         };
         defer self.alloc.free(safe);
-        // A failed write to stderr has nowhere else to go.
         self.writeLine(safe) catch {};
     }
 
@@ -1567,9 +1430,6 @@ fn askElicitationCapabilities(
     return .{ .form = true, .url = true };
 }
 
-/// The responder `fx ask` gives its tools when a terminal can show a prompt. The
-/// capabilities come from the terminal alone, so a run with no MCP server has
-/// the same channel as one with a server.
 fn askInputResponder(
     context: *anyopaque,
     capabilities: mcp_elicitation.Capabilities,
@@ -1596,8 +1456,6 @@ fn checkHeadlessCancellation(deps: RunDeps) !void {
     }
 }
 
-/// The flag a Ctrl-C sets in this run, or `never` when the run installs no
-/// interrupt handler, as `checkHeadlessCancellation` reads it.
 fn startupCancelFlag(deps: RunDeps, never: *std.atomic.Value(bool)) *std.atomic.Value(bool) {
     if (comptime supports_headless_interrupt) {
         if (deps.install_headless_interrupt) return &headless_interrupt.cancel_requested;
@@ -1660,7 +1518,6 @@ fn runWithParsedOptions(
         effective_cfg.prompt_policy.system_prompt = sp;
     }
 
-    // NO_COLOR and TERM=dumb turn color off, like --no-color.
     const no_color = options.no_color or terminal_env.colorDisabled();
     const output_mode = selectAskOutputMode(.{
         .quiet = options.quiet,
@@ -1696,7 +1553,6 @@ fn runWithParsedOptions(
         {
             return err;
         }
-        // The reason is on stderr already; JSON keeps the code it always had.
         if (err == error.SessionConversionRefused) {
             if (options.json_output or options.stream_events) {
                 try writeErrorResultOutput(alloc, deps, options.stream_events, @errorName(error.InvalidSessionFormat), 1);
@@ -1714,8 +1570,6 @@ fn runWithParsedOptions(
             return 1;
         }
         if (err == error.UnknownConfiguredProvider) {
-            // Named by --provider, it's a bad argument; from FX_PROVIDER or a
-            // settings file, it's a failure to run.
             const from_flag = options.agent.provider != null;
             const code: u8 = if (from_flag) output_contracts.usage_exit_code else 1;
             const name = if (options.agent.provider) |provider| provider.label() else config_runtime.providerEnvOverride() orelse "";
@@ -1752,7 +1606,6 @@ fn runWithParsedOptions(
     if (result.interrupted or interrupt_scope.requested()) {
         return interruptStreamResultExitCode(options.stream_events);
     }
-    // The answer is in the saved session, but the reader never got it.
     if (result.output_reader_gone) return error.OutputReaderGone;
     if (result.mcp_terminal_hung_up or result.output_terminal_hung_up) return error.TerminalHungUp;
     if (result.output_write_failed) return error.OutputWriteFailed;
@@ -1823,8 +1676,6 @@ pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, agent: agent_run_f
     return runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .json);
 }
 
-/// Runs `prompt` with the run flags a caller parsed, such as `fx pr` or
-/// `fx issue`, so every such caller applies the same set.
 fn runPromptWithRunFlags(
     alloc: Allocator,
     prompt: []const u8,
@@ -1931,9 +1782,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     scope.owned_prompt = owned_prompt;
 
     try checkHeadlessCancellation(options.deps);
-    // A Ctrl-C ends a startup login refresh that has not sent yet. Once the
-    // refresh sends, it runs to its end and saves the new login, and the
-    // check after it exits 130 before the gateway warm-up starts.
     var never_interrupted = std.atomic.Value(bool).init(false);
     var startup_transport: oauth_transport.Cancellable = .{
         .inner = cfg.gateway_provider.oauth_transport,
@@ -1968,8 +1816,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     try checkHeadlessCancellation(options.deps);
     applyAskThemeChoice(startup.theme);
     cfg.provider_set.definitions = startup.configured_providers.definitions;
-    // Bind gateway chat traffic to a per-process connection pool and warm one
-    // connection in the background while the rest of startup continues.
     if (io_mod.getenv("FX_BENCH") == null and startup.provider == .gateway) {
         if (alloc.create(http_pool.HttpPool)) |pool| {
             pool.* = http_pool.HttpPool.init(alloc);
@@ -2031,7 +1877,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference);
     }
 
-    // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
     var presenter: ?ask_presentation.Runtime = null;
     scope.presenter = &presenter;
     var ctx = AskContext.init(alloc, cfg, options.deps, startup.workspace_root);
@@ -2087,8 +1932,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try ctx.checkCancellation();
         try options.deps.initialize_session_stores(&ctx);
         try ctx.checkCancellation();
-        // A --provider flag or FX_PROVIDER pins the provider over a resumed
-        // session's, with the model startup resolved for that provider.
         if (options.provider_override != null or config_runtime.providerEnvOverride() != null) {
             ctx.provider = startup.provider;
             ctx.model = startup.selected_model;
@@ -2099,14 +1942,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             scope.owned_resumed_model = try alloc.dupe(u8, ctx.model);
             ctx.model = scope.owned_resumed_model.?;
         }
-        // Environment precedence survives resume without rewriting the saved
-        // profile preference. CLI flags below remain the final per-run layer.
         if (startup.ultrafast_process_override) |ultrafast| ctx.ultrafast_mode = ultrafast;
         ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     }
 
-    // Ask flags are per-run overrides: they win over startup and resumed
-    // session preferences but are never persisted into session preferences.
     if (options.model_override) |model| {
         ctx.model = model;
     }
@@ -2119,8 +1958,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.fast_mode_source == .compiled_default)
     {
-        // Default fast mode applies to the compiled default model only; an
-        // explicit model override drops it unless --fast restores it.
         ctx.fast_mode = false;
     }
     if (options.ultrafast_override) |ultrafast| {
@@ -2129,7 +1966,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.ultrafast_mode_source == .compiled_default)
     {
-        // Ultrafast mode must never follow an explicit model override by default.
         ctx.ultrafast_mode = false;
     }
     if (options.provider_order_override) |order| {
@@ -2176,8 +2012,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 startup.credential_source_preference
             else
                 null;
-            // The same Ctrl-C rule as the startup refresh above: it ends a
-            // resumed session's refresh that has not sent.
             var routed_transport: oauth_transport.Cancellable = .{
                 .inner = cfg.gateway_provider.oauth_transport,
                 .cancel_flag = startupCancelFlag(options.deps, &never_interrupted),
@@ -2207,14 +2041,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         );
     }
 
-    // A team with Token Pass starts a new session on the Token Pass default
-    // when nothing chose the model. The check refreshes the saved answer
-    // while the turn runs, and waits for it only when fx has none.
     var token_pass_run: ?token_pass_check.Check = null;
     scope.token_pass_run = &token_pass_run;
-    // Unit tests share the real provider bundles, so a test's check would ask
-    // AI Gateway, and a request it walked away from frees into the test
-    // allocator after the test ended.
     const token_pass_source: ?credentials.Source = if (comptime std_builtin.is_test)
         null
     else if (ctx.provider == .gateway and cfg.auth_mode != .host_managed)
@@ -2226,7 +2054,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             token_pass_run = .{
                 .named = named,
                 .home = io_mod.homeDir(),
-                // A run that saves nothing (`--no-save`) leaves the saved answer as it was.
                 .use = if (options.save_session) .read_and_save else .read_only,
             };
             token_pass_run.?.begin(
@@ -2239,8 +2066,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 ctx.requested_resume == null and
                 ctx.session.agent.history.items.len == 0;
             if (nothing_chose_model) token_pass_run.?.awaitAnswer(alloc, null);
-            // Without an answer, the catalog's Token Pass marks can answer for
-            // the team; the turn reuses the catalog this loads.
             if (nothing_chose_model and !token_pass_run.?.has_pass and !token_pass_run.?.answered) {
                 _ = resolveModelCapabilities(&ctx, alloc, ctx.model) catch |err| {
                     debug_trace.logf("token_pass", "catalog not loaded for the start model err={s}", .{@errorName(err)});
@@ -2250,7 +2075,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             if (token_pass_run.?.has_pass and nothing_chose_model) {
                 debug_trace.logf("token_pass", "start model={s}", .{token_pass.default_model});
                 ctx.model = token_pass.default_model;
-                // Token Pass credit pays only for standard speed.
                 if (options.fast_override == null) ctx.fast_mode = false;
                 if (options.ultrafast_override == null) ctx.ultrafast_mode = false;
             }
@@ -2325,8 +2149,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 
     const job: worker_runtime.QueuedPrompt = .{
         .turn_id = ctx.active_turn_id,
-        // The user gave `fx ask` this prompt. A report's turn after it takes
-        // the report's author.
         .author = .user,
         .prompt = owned_prompt,
         .images = current_images,
@@ -2341,8 +2163,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .history = context_history,
         .unversioned_history_count = ctx.session.unversionedHistoryEnd(),
         .grants = &.{},
-        // process_queued_prompt is synchronous here; AskContext keeps the
-        // immutable snapshot allocations alive for the whole call.
         .context_snapshot = ctx.context_snapshot,
         .stale_shell_handles = ctx.session.takeStaleShellHandles(),
     };
@@ -2404,10 +2224,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try ctx.emitStreamEventLine(line);
     }
     if (try runAskTurn(&ctx, alloc, options, &deps, semantic_presentation, turn_config, job, false)) |early| return early;
-    // The ask ends once its whole tree is quiet: mail that waits when a turn
-    // ends runs as the ask's next turn, as one wakes an idle main.
-    // When fx ask's own turn ended because its retry budget ran out, stop
-    // waiting and let `ctx.deinit()` cancel and join any running subagents.
     while (ctx.subagent_host) |tree| {
         try stopTreeOnTerminalHangUp(&ctx, tree, .none);
         if (ctx.retry_budget_exhausted) {
@@ -2417,14 +2233,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         switch (tree.awaitMailOrQuiet(&ctx.worker, ctx.cancelFlag())) {
             .quiet, .stopped => break,
             .mail => {},
-            // fx ask cannot show an approval, and main had its turn: refuse
-            // what it left unanswered, so the subagents resume, report, and
-            // their reports wake main again (`ParentApproval.tla` `Fallback`).
             .approvals_unanswered => {
                 const refused = tree.refuseUnansweredApprovals();
                 if (refused == 0) {
-                    // Nothing could be refused, so the next check would see the
-                    // same state at once: wait one poll first (RULES.md R3.8).
                     debug_trace.eventf("mailbox", "approvals_refusal_empty", .{}, "reason=nothing_refused", .{});
                     if (ctx.cancelFlag().load(.seq_cst)) break;
                     _ = ctx.worker.waitForPostOrNudgeTimeout(subagent_tool_host.Runtime.cancel_poll);
@@ -2432,7 +2243,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 continue;
             },
         }
-        // The take marks the turn, so mail posted from then on joins it.
         const turn_id = debug_trace.nextTurnId();
         const next = ctx.worker.takeQueuedPromptForTurn(std.heap.c_allocator, turn_id) orelse continue;
         defer worker_runtime.freeQueuedPrompt(std.heap.c_allocator, next);
@@ -2441,8 +2251,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try ctx.checkCancellation();
         const history = try ctx.session.snapshotHistory(alloc);
         defer types.freeHistoryTurnSlice(alloc, history);
-        // The images the session holds, as the app's turns get them, so a
-        // message to a subagent names their saved files on this turn too.
         const image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
         defer types.freeImageAttachmentSlice(alloc, image_catalog);
         ctx.active_turn_id = turn_id;
@@ -2457,7 +2265,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
         try stopTreeOnTerminalHangUp(&ctx, tree, .dropped);
         debug_trace.eventf("mailbox", "ask_next_turn", .{ .turn_id = ctx.active_turn_id }, "author={s}", .{@tagName(next.author)});
-        // runAskTurn ends the turn the take marked.
         turn_marked = false;
         if (try runAskTurn(&ctx, alloc, options, &deps, semantic_presentation, turn_config, follow, true)) |early| return early;
     }
@@ -2470,13 +2277,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     return takePromptRunResult(&ctx, alloc);
 }
 
-/// Whether the mail loop had already taken a queued prompt when the terminal
-/// hung up. A taken prompt is dropped: its turn never runs.
 const QueuedPromptAtHangUp = enum { none, dropped };
 
-/// A terminal that hung up at a tool question ends the whole ask, not only the
-/// child that asked (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-/// `tree` is the ask's subagent host, or any value with a `closeTree` method.
 fn stopTreeOnTerminalHangUp(ctx: *AskContext, tree: anytype, queued_prompt: QueuedPromptAtHangUp) error{TerminalHungUp}!void {
     if (!ctx.mcp_terminal_hung_up.load(.acquire)) return;
     tree.closeTree();
@@ -2484,10 +2286,6 @@ fn stopTreeOnTerminalHangUp(ctx: *AskContext, tree: anytype, queued_prompt: Queu
     return error.TerminalHungUp;
 }
 
-/// Runs one of the ask's turns. Returns the ask's result when the turn ends
-/// it early: a permission it cannot ask for, or a failure in JSON output.
-/// `marked` says the worker already marks the turn, as the take of its mail
-/// did; the turn then ends it.
 fn runAskTurn(
     ctx: *AskContext,
     alloc: Allocator,
@@ -2498,15 +2296,10 @@ fn runAskTurn(
     job: worker_runtime.QueuedPrompt,
     marked: bool,
 ) !?PromptRunResult {
-    // Mail that arrives while the turn runs joins it at its next boundary, as
-    // in the app; what the turn leaves waits and runs as the ask's next turn
-    // (`tests/tla/subagent/MainMail.tla` JoinsOpenTurn).
     const processing = marked or (ctx.subagent_host != null and ctx.worker.beginDirectProcessing(job.turn_id));
     defer if (processing) ctx.worker.finishProcessing();
     ctx.retry_budget_exhausted = false;
     const processed = options.deps.process_queued_prompt(&ctx.session.agent, deps, semantic_presentation, ctx.lifecycleContext(), config, job);
-    // The next turn starts the agent's usage over, so this one's is taken
-    // now, whether the turn ended well or not.
     ctx.takeTurnUsage();
     processed catch |err| switch (err) {
         error.NonInteractivePermissionRequired => {
@@ -2539,18 +2332,12 @@ fn runAskTurn(
     return null;
 }
 
-/// Starts background title generation for a fresh saved session. The task runs
-/// concurrently with the first turn and is applied by `completeAskTitleTask`
-/// on every exit path. The locally derived title remains when generation is
-/// skipped or unavailable.
 fn maybeStartAskTitleTask(
     ctx: *AskContext,
     setting_enabled: bool,
     prompt: []const u8,
     fresh_session: bool,
 ) ?*session_title_generation.Task {
-    // Unit tests share the real provider bundles; never spawn network side
-    // calls from a test process. Wiring is covered by e2e mock servers.
     if (comptime @import("builtin").is_test) return null;
     if (comptime @import("builtin").target.os.tag == .wasi) return null;
     if (!setting_enabled or !fresh_session) return null;
@@ -2558,9 +2345,6 @@ fn maybeStartAskTitleTask(
     const session_id = ctx.activeSessionId() orelse return null;
     const bundle = ctx.cfg.provider_set.select(ctx.provider);
     const provider_title_model = bundle.title_model orelse return null;
-    // A Token Pass session of a team with Token Pass titles itself with a
-    // Token Pass model the catalog marks, so the title waits for the catalog
-    // the turn would load anyway.
     const title_model = if (ctx.provider == .gateway) title: {
         _ = resolveModelCapabilities(ctx, ctx.alloc, ctx.model) catch |err| {
             debug_trace.logf("token_pass", "catalog not loaded for the title model err={s}", .{@errorName(err)});
@@ -2569,7 +2353,6 @@ fn maybeStartAskTitleTask(
     } else provider_title_model;
     const agent_stream = bundle.agent_stream orelse return null;
     const excerpt = session_title_generation.promptExcerpt(prompt) orelse return null;
-    // A custom connection may need no key; its adapter checks the one it gets.
     if (ctx.credential_source != .host_managed and ctx.credential_source != .configured and ctx.api_key.len == 0) return null;
     const task = session_title_generation.Task.create(.{
         .session_id = session_id,
@@ -2590,13 +2373,8 @@ fn maybeStartAskTitleTask(
     return task;
 }
 
-/// `fx ask` exits as soon as its turn ends without waiting for title generation.
 const title_exit_grace_ms: u32 = 0;
 
-/// Installs a generated title if the task finished before the turn ended, and
-/// otherwise cancels it immediately with no exit wait. A pending title is
-/// dropped and traced, and the session keeps the title derived from its first
-/// prompt.
 fn completeAskTitleTask(ctx: *AskContext, task: *session_title_generation.Task) void {
     defer task.destroy();
     task.joinOrCancel(ctx.cancelFlag(), title_exit_grace_ms);
@@ -2617,12 +2395,10 @@ fn completeAskTitleTask(ctx: *AskContext, task: *session_title_generation.Task) 
     }
 }
 
-/// Reports a pending shell snapshot fallback once.
 fn writeShellSnapshotNotice(ctx: *AskContext) void {
     var buffer: [shell_snapshot.max_notice_bytes]u8 = undefined;
     const notice = shell_snapshot.processOwner().takeUiNotice(&buffer) orelse return;
     if (ctx.presenter) |presenter| {
-        // A failed draw stays pending in the presentation and is reported at finish.
         presenter.pushNotice(.{ .topic = "startup", .tone = .warning, .body = notice }) catch return;
         return;
     }
@@ -2631,14 +2407,11 @@ fn writeShellSnapshotNotice(ctx: *AskContext) void {
     ctx.writeStderr("\n") catch return;
 }
 
-/// Writes a shell run's notice lines to stderr, each once, when the call ends. Raw and
-/// quiet output show them; `--json` output is unchanged, and a terminal shows them in the row.
 fn writeShellRunNotice(ctx: *AskContext, memory: types.ToolResultMemory) void {
     if (ctx.output_mode != .raw and ctx.output_mode != .quiet) return;
     const notice = memory.notice orelse return;
     var lines = std.mem.splitScalar(u8, notice, '\n');
     while (lines.next()) |line| {
-        // A line that cannot be written leaves nothing else to report, so the rest is dropped.
         const safe_line = ctx.alloc.print("{f}", .{text_utils.terminalSafe(line)}) catch return;
         defer ctx.alloc.free(safe_line);
         ctx.writeStderr(safe_line) catch return;
@@ -2673,7 +2446,6 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
         @constCast(&.{});
     errdefer if (served_name.len > 0) alloc.free(served_name);
     const session_id = if (ctx.v2) |v2|
-        // A session exists once its log is on disk (D90).
         try alloc.dupe(u8, if (v2.saved()) v2.id() else "")
     else
         try alloc.dupe(u8, "");
@@ -2716,10 +2488,6 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
     };
 }
 
-/// What each subagent that did work in this run has used so far, a copy for
-/// the result. On a run that ends early a subagent may still be at work; it
-/// shows the replies it has finished. The caller owns the copy and frees it
-/// with `subagent_usage.freeEntries`, as `PromptRunResult.deinit` does.
 fn takeSubagentUsage(ctx: *AskContext, alloc: Allocator) ![]subagent_usage.Entry {
     const tree = ctx.subagent_host orelse return &.{};
     return tree.usageSnapshot(alloc);
@@ -2829,7 +2597,6 @@ fn refreshGatewayCredential(
         rejected_token,
     )) orelse return null;
     defer refreshed.deinit(ctx.alloc);
-    // A team change is refused above, so the request keeps its team.
     return .{ .token = try adoptRefreshedAskCredential(ctx, alloc, &refreshed) };
 }
 
@@ -2901,9 +2668,6 @@ fn availableModelCapabilities(raw_ctx: *anyopaque, model: []const u8) model_capa
     );
 }
 
-/// Subagent model overrides resolve against the same catalog the capability
-/// path uses. The resolve loads the catalog on first use; only cancellation
-/// or an unavailable catalog falls back to raw passthrough.
 fn resolveModelOverride(raw_ctx: ?*anyopaque, alloc: Allocator, raw_model: []const u8) Allocator.Error!subagent_model_contract.ModelCatalogMatch {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx.?));
     const bundle = ctx.cfg.provider_set.select(ctx.provider);
@@ -2940,9 +2704,6 @@ fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentati
     if (outcome == .completed) discard_restarted_json_preview(ctx);
 }
 
-/// Takes the subagent mail that joined the running turn at a model or final
-/// boundary. An ask has no one to steer it, so a cancel always ends the
-/// turn, as it does with no hook.
 fn takeSteeringBoundary(
     raw_ctx: *anyopaque,
     arena: Allocator,
@@ -2971,12 +2732,8 @@ fn appendStaticContext(raw_ctx: *anyopaque, arena: Allocator, messages: *std.Arr
     try ctx.deps.context_registry.appendDefaultStatic(.{
         .project_context = ctx.modelVisibleProjectContext(),
     }, arena, messages);
-    // The toolbox menu lists the MCP servers (toolboxMcpServerNames), so
-    // there is no MCP block here.
 }
 
-/// The configured MCP servers by name, for the toolbox menu. The names are
-/// allocated in `arena`.
 fn toolboxMcpServerNames(arena: Allocator, ctx: *AskContext) ![]const []const u8 {
     const live_host = ctx.mcp_host orelse return &.{};
     return live_host.catalog.serverNames(arena);
@@ -3183,8 +2940,6 @@ fn writeBlockedActionGuidance(
     reason: []const u8,
     hint: []const u8,
 ) !void {
-    // In terminal mode the guidance goes to the presentation, so it starts on its own row.
-    // Writing it at the presentation's cursor would run it into the tool header above.
     if (ctx.presenter) |presenter| {
         const body = try ctx.alloc.print("{s}\nfx ask: blocked action: {s}\nfx ask: reason={s}\n{s}", .{ headline, label, reason, std.mem.trimEnd(u8, hint, "\n") });
         defer ctx.alloc.free(body);
@@ -3221,8 +2976,6 @@ fn promptCliPermissionApproval(
 ) !PermissionApprovalPromptResult {
     if (cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle)) return error.TerminalHungUp;
     if (!cliContextPermissionPromptAllowed(ctx)) return .unavailable;
-    // The approval prompt writes rows only when it can read an answer, which needs a
-    // terminal on stdin. Only then does the presentation restart around it.
     const outside = ctx.presenter != null and (std.Io.File.stdin().isTty(io_mod.getIo()) catch false);
     if (outside) try ctx.presenter.?.beginOutsidePrompt();
     defer if (outside) ctx.presenter.?.endOutsidePrompt();
@@ -3252,9 +3005,6 @@ fn cliPermissionPromptAllowed(
     };
 }
 
-/// Whether a permission prompt that would be allowed on a terminal stdin finds
-/// stdin hung up. Such a prompt ends the run quietly instead of refusing the
-/// action as noninteractive (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
 fn cliPermissionPromptHungUp(output_mode: OutputMode, prompt_permissions: bool, stdin_fd: std.posix.fd_t) bool {
     return cliPermissionPromptAllowed(output_mode, prompt_permissions, true) and terminal_hangup.terminalHungUp(stdin_fd);
 }
@@ -3373,11 +3123,6 @@ fn executeToolCallAuthorized(
     return result;
 }
 
-/// Breaks the raw and JSON text after a question, direct or through toolbox,
-/// as a tool start does in `pushToolLifecycle`: a question starts no visible
-/// tool (`startToolVisibleLifecycle`), and `fx ask` never shows one, so the
-/// reply after it is a new paragraph. A question never runs in a parallel
-/// batch, so only this thread writes the break; other calls touch no state.
 fn markQuestionBreak(ctx: *AskContext, call_allocator: Allocator, call: ToolCall) !void {
     var scratch_state = std.heap.ArenaAllocator.init(call_allocator);
     defer scratch_state.deinit();
@@ -3521,9 +3266,6 @@ fn appendToolCallRecord(
     var scratch_state = std.heap.ArenaAllocator.init(ctx.alloc);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
-    // A toolbox run reports the tool that ran, with that tool's arguments, so
-    // a script reading the JSON sees mcp_linear_create_issue, or shell and its
-    // command, not toolbox.
     const ran: ToolCall = if (try toolbox.carriedCall(scratch, call.name, call.arguments_json)) |carried| ran: {
         var effective = call;
         effective.name = carried.name;
@@ -3700,8 +3442,6 @@ fn questionTextForAskCall(alloc: Allocator, call: ToolCall) !?[]u8 {
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     var questions_value = parsed.value.object.get("questions") orelse return null;
-    // The tool reads the batch from JSON text too, so the record names the
-    // same question.
     tool_args.normalizeCompositeArrayValue(parsed.arena.allocator(), &questions_value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -3725,7 +3465,6 @@ fn propagateHistoryTurn(raw_ctx: *anyopaque, turn: HistoryTurn) !void {
     var prepared = try ctx.session.prepareHistoryEntry(ctx.alloc, turn);
     var prepared_owned = true;
     defer if (prepared_owned) types.freeHistoryTurn(ctx.alloc, prepared);
-    // The repository as the turn left it, captured before the write lock.
     if (ctx.workspaceCaptureContext()) |context| _ = ctx.turn_capture.end(context, &ctx.session_write_mutex);
     ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.session_write_mutex.unlock(io_mod.getIo());
@@ -3737,7 +3476,6 @@ fn propagateHistoryTurn(raw_ctx: *anyopaque, turn: HistoryTurn) !void {
         else
             v2.commitTurn(prepared, ctx.session.languageSnapshot());
         committed catch |err| {
-            // A failed write may still have reached the log: keep its images.
             if (session_adapter.writeMayHaveLanded(err)) ctx.prompt_snapshot_committed = true;
             return err;
         };
@@ -3747,7 +3485,6 @@ fn propagateHistoryTurn(raw_ctx: *anyopaque, turn: HistoryTurn) !void {
         ctx.prompt_snapshot_committed = true;
         return;
     }
-    // Unsaved (`--no-save`, or no store): the turn stays in memory.
     ctx.session.commitPreparedHistoryEntry(ctx.alloc, prepared);
     prepared_owned = false;
 }
@@ -3770,9 +3507,6 @@ fn commitContextCompaction(
     ctx.session.commitCompactedHistory(ctx.alloc, prepared);
 }
 
-/// Each completed piece is saved before the next request.
-/// A failed stream is traced and left to the commit, which writes every
-/// piece the stream missed or reports the failure itself.
 fn appendTurnPiece(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -3788,12 +3522,9 @@ fn appendTurnPiece(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !v
         debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s} deferred=commit", .{ v2.id(), @errorName(err) });
         return;
     };
-    // The log now refers to this prompt's images.
     ctx.prompt_snapshot_committed = true;
 }
 
-/// `AgentRuntimeDeps.save_recovery_record` on v2: writes or clears the
-/// recovery checkpoint on an open turn so resumed runs keep retry state.
 fn saveRecoveryRecord(raw_ctx: *anyopaque, record: types.RecoveryRecordWrite) !bool {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -3802,8 +3533,6 @@ fn saveRecoveryRecord(raw_ctx: *anyopaque, record: types.RecoveryRecordWrite) !b
     return v2.saveRecovery(record);
 }
 
-/// `AgentRuntimeDeps.record_usage` on v2: each reply's usage reaches the
-/// log as it arrives, so a killed run keeps it (D92).
 fn recordUsage(raw_ctx: *anyopaque, usage: types.Usage) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -3812,8 +3541,6 @@ fn recordUsage(raw_ctx: *anyopaque, usage: types.Usage) !void {
     try v2.recordUsage(usage);
 }
 
-/// `AgentRuntimeDeps.save_route_recovery_status` on v2: a recovery status
-/// reaches the session log as a `model_recovery` item.
 fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -3822,9 +3549,6 @@ fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
     try v2.saveModelRecovery(status);
 }
 
-/// The prompt's images become the session's blobs before its first request
-/// (D89). A failure leaves the rest inline, with no path, as the adapter
-/// does for one image the store refuses.
 fn savePromptImages(raw_ctx: *anyopaque, alloc: std.mem.Allocator, images: []types.ImageAttachment) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -4016,8 +3740,6 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             if (!ctx.output_mode.isTerminal()) {
                 try settlePendingToolProgress(ctx, value.id.call_id, value.outcome);
             }
-            // Report a fallback right after the command it affected; a later
-            // recapture in the same run would otherwise clear it unseen.
             writeShellSnapshotNotice(ctx);
             if (value.result_memory) |memory| writeShellRunNotice(ctx, memory);
         },
@@ -4040,7 +3762,6 @@ fn resolvePathOrParent(alloc: Allocator, path: []const u8) Allocator.Error!?[]u8
         return resolved;
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        // Unresolvable targets stay unchanged at their original path.
         else => {},
     }
     var suffix_parts: std.ArrayList([]const u8) = .empty;
@@ -4066,7 +3787,6 @@ fn resolvePathOrParent(alloc: Allocator, path: []const u8) Allocator.Error!?[]u8
             return joined;
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // Walk up to the nearest existing ancestor; keep original path if none resolves.
             else => cur = dir,
         }
     }
@@ -4399,11 +4119,9 @@ fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text:
         },
         .body = text,
     });
-    // fx's text output has no warning prefix, so both tones print `[notice]`.
     try writeNoticeLine(ctx, text);
 }
 
-/// Keeps a copy of a notice for `fx ask --json`. The notice still prints on stderr either way.
 fn recordNotice(ctx: *AskContext, topic: []const u8, tone: []const u8, text: []const u8) void {
     if (!ctx.output_mode.capturesJson()) return;
     ctx.notice_log.record(ctx.alloc, topic, tone, text);
@@ -4415,10 +4133,6 @@ fn writeNoticeLine(ctx: *AskContext, text: []const u8) !void {
     try ctx.writeStderr("\n");
 }
 
-/// Keeps the model that answered in place of the requested one for
-/// `fx ask --json`. The last model call of the run decides: a call that
-/// matched the requested model clears what an earlier call kept. The
-/// person's notice comes from the agent's session notice path.
 fn noteServedModel(ctx: *AskContext, served: ?[]const u8) !void {
     const kept: ?[]u8 = if (served) |name| try ctx.alloc.dupe(u8, name) else null;
     if (ctx.served_model) |old| ctx.alloc.free(old);
@@ -4447,9 +4161,6 @@ fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     try pushSystemNotice(raw_ctx, text);
 }
 
-/// `--json` reports the last request's recovery, so a new request forgets
-/// the previous one's, such as an earlier step's `recovered`. The turn loop
-/// calls this before the request's ticker starts.
 fn beginRouteRecoveryRequest(raw_ctx: *anyopaque) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     ctx.last_recovery_status = null;
@@ -4467,8 +4178,6 @@ fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
             ctx.last_recovery_notice_attempt = status.attempt;
             break :notice changed and ctx.output_mode != .quiet;
         },
-        // The success or the error itself is the notice; --json reports how
-        // the request ended.
         .recovered, .failed => false,
         .terminal_provider_error => true,
         .unsafe_assistant_output,
@@ -4541,9 +4250,6 @@ fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text:
     };
 }
 
-/// Why a configured server isn't there, one `note:` line each, as `fx mcp
-/// list` says it; then one line naming the project servers still waiting
-/// for approval.
 fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host) !void {
     for (h.notes) |note| {
         try ctx.writeStderr("note: ");
@@ -4554,15 +4260,12 @@ fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host) !void {
     for (h.runtime.servers()) |s| {
         if (s.held != .waiting_for_approval) continue;
         try ctx.writeStderr(if (listed) ", " else "fx ask: skipped unapproved project MCP servers: ");
-        // Printable: `loadHost` skips a server whose name isn't.
         try ctx.writeStderr(s.name);
         listed = true;
     }
     if (listed) try ctx.writeStderr(". Approve with fx mcp approve <name> before retrying.\n");
 }
 
-/// A question fx declined, as a warning in the transcript, where `fx ask` shows its other notices. The responder
-/// exists only for a terminal, and a terminal has a presenter.
 fn tellAskMcpDeclined(raw_ctx: *anyopaque, text: []const u8) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const presenter = ctx.presenter orelse return;
@@ -4607,7 +4310,6 @@ fn askTerminalMcpQuestionAnswers(
     lifecycle_cancel_flag: ?*const std.atomic.Value(bool),
 ) anyerror!?[][]u8 {
     if (!ctx.mcp_elicitation_capabilities.any()) return null;
-    // Checked before the presentation draws, so a terminal that hung up gets none of its rows (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     if (ctx.deps.stdin_hung_up(ctx.deps.stdin_ctx)) {
         ctx.mcp_terminal_hung_up.store(true, .release);
         return error.TerminalHungUp;
@@ -4617,18 +4319,14 @@ fn askTerminalMcpQuestionAnswers(
     var keep = false;
     var drop_reason: []const u8 = "error";
     defer if (!keep) {
-        // Answers the user typed are dropped, so the trace names how many and why, never what (RULES.md R3.8).
         if (answered > 0) debug_trace.logf("cli_ask", "dropped mcp question answers count={d} reason={s}", .{ answered, drop_reason });
         for (answers[0..answered]) |answer| alloc.free(answer);
         alloc.free(answers);
     };
-    // The prompt writes rows the presentation does not track, so the presentation
-    // draws first and restarts below the prompt once the answers are read.
     if (ctx.presenter) |presenter| try presenter.beginOutsidePrompt();
     defer if (ctx.presenter) |presenter| presenter.endOutsidePrompt();
     const complete = readAskMcpAnswers(ctx, alloc, entries, answers, &answered, deadline_ms, lifecycle_cancel_flag) catch |err| {
         drop_reason = if (err == error.TerminalHungUp) "terminal_hung_up" else @errorName(err);
-        // Set before the defer above releases the lock, so a question that waits for the lock sees it.
         if (err == error.TerminalHungUp) ctx.mcp_terminal_hung_up.store(true, .release);
         return err;
     };
@@ -4640,7 +4338,6 @@ fn askTerminalMcpQuestionAnswers(
     return answers;
 }
 
-/// Asks each entry on the terminal and stores its answer in `answers`. Returns false when the input ends with no answer.
 fn readAskMcpAnswers(
     ctx: *AskContext,
     alloc: Allocator,
@@ -4650,10 +4347,8 @@ fn readAskMcpAnswers(
     deadline_ms: i64,
     lifecycle_cancel_flag: ?*const std.atomic.Value(bool),
 ) anyerror!bool {
-    // Another question may have found the terminal gone while this one waited for the prompt.
     if (ctx.mcp_terminal_hung_up.load(.acquire)) return error.TerminalHungUp;
     for (entries) |entry| {
-        // Checked before each prompt, so a terminal that hung up writes no prompt (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
         if (ctx.deps.stdin_hung_up(ctx.deps.stdin_ctx)) return error.TerminalHungUp;
         try ctx.writeStderr("\n");
         try ctx.writeStderr(entry.question);
@@ -4725,9 +4420,6 @@ const AskReadEvent = union(enum) {
     watch: std.Io.Cancelable!select_watch.Outcome,
 };
 
-/// Ends a terminal question's watch when the run is cancelled or the question's
-/// deadline passes. See `select_watch` for why the reader stops it instead of
-/// cancelling it.
 const AskReadCondition = struct {
     ctx: *AskContext,
     deadline_ms: i64,
@@ -4786,7 +4478,6 @@ fn readAskTerminalLine(
             watch.finish(&select);
             break :result try askLineFromResult(line_result);
         },
-        // The stdin read cannot be stopped any other way, so it is cancelled.
         .watch => result: {
             Cleanup.drain(alloc, &select, &watch);
             break :result null;
@@ -4881,7 +4572,6 @@ fn resolveAskSubagentAuthority(
     );
 }
 
-/// What was wrong with an `fx ask` command line, for its error message.
 const AskUsageProblem = union(enum) {
     none,
     flag: cli_flags.Failure,
@@ -4927,9 +4617,6 @@ fn parseOptionsWithStdin(alloc: Allocator, args: []const [:0]const u8, stdin: St
     return parseAskOptions(alloc, args, stdin, &problem);
 }
 
-/// Parses `fx ask` arguments. On `error.InvalidAskArgs`, `problem` says why;
-/// its slices borrow from `args`. When a flag repeats or conflicts with
-/// another, the last one wins.
 fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource, problem: *AskUsageProblem) !AskOptions {
     var opts: AskOptions = .{ .prompt = &.{} };
     errdefer opts.deinit(alloc);
@@ -4987,7 +4674,6 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
                 if (opts.resume_target) |*previous| freeAskResumeTarget(alloc, previous);
                 opts.resume_target = next;
             },
-            // The parser rejects removed spellings before they get here.
             .resume_id => unreachable,
             .config => {
                 var override_problem: cli_config.OverrideProblem = .none;
@@ -5033,8 +4719,6 @@ fn writeAskUsageProblem(alloc: Allocator, deps: RunDeps, problem: AskUsageProble
     try deps.write_stderr(deps.stderr_ctx, out.written());
 }
 
-/// The resume target `fx ask --resume` names. A folder becomes the ID of the
-/// session it holds, and any other value is an ID. The caller owns an ID.
 fn parseAskResumeTarget(alloc: Allocator, problem: *AskUsageProblem, target: []const u8) !ResumeTarget {
     if (std.mem.eql(u8, target, "last")) return .last;
     if (!std.mem.startsWith(u8, target, "/")) return .{ .id = try alloc.dupe(u8, target) };
@@ -5330,9 +5014,6 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     }
     try writer.writeAll("],\"usage\":");
     try writeUsageJson(writer, result.usage);
-    // Present only when a subagent did work, so a run without one prints the
-    // same JSON as before the field existed. `name` is null only for a child
-    // saved with no name (see `usage_ledger.Entry`).
     if (result.subagents.len > 0) {
         try writer.writeAll(",\"subagents\":[");
         for (result.subagents, 0..) |entry, i| {
@@ -5367,7 +5048,6 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     if (result.isPartial()) {
         try writer.writeAll(",\"partial\":true");
     }
-    // `notices` is always present, so a script reads what a person saw on stderr.
     try writer.writeAll(",\"notices\":[");
     for (result.notices, 0..) |notice, i| {
         if (i > 0) try writer.writeByte(',');
@@ -5385,15 +5065,11 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     }
 }
 
-/// The `usage` object of the result and of each of its `subagents`: one shape,
-/// so a count reads the same wherever it sits.
 fn writeUsageJson(writer: *std.Io.Writer, usage: types.Usage) !void {
     try writer.writeAll("{\"input_tokens\":");
     try text_utils.writeJsonCompact(usage.input_tokens, writer);
     try writer.writeAll(",\"output_tokens\":");
     try text_utils.writeJsonCompact(usage.output_tokens, writer);
-    // Present only when the provider reports caching, so a missing count
-    // never reads as zero cached tokens.
     if (usage.cache_read_tokens) |tokens| try writer.print(",\"cache_read_tokens\":{d}", .{tokens});
     if (usage.cache_write_tokens) |tokens| try writer.print(",\"cache_write_tokens\":{d}", .{tokens});
     try writer.writeAll("}");
@@ -5415,10 +5091,6 @@ fn takeCorePermissionRules(_: Allocator, startup: *startup_state.StartupState) !
     return startup.takePermissionRules();
 }
 
-/// Theme selection mirrors the interactive bootstrap: FX_THEME wins over the
-/// settings "theme" key. light/dark pin the builtin variant immediately; a
-/// named theme records its source so the presentation layer can resolve it
-/// once terminal detection picks the variant.
 fn applyAskThemeChoice(settings_theme: ?[]const u8) void {
     var configured: ?[]const u8 = settings_theme;
     if (io_mod.getenv("FX_THEME")) |value| {
@@ -5522,10 +5194,6 @@ fn classifyRealOutputError(fd: std.posix.fd_t, err: anyerror, fallback: anyerror
     return fallback;
 }
 
-/// A failed write to stdout reads "couldn't write the output"
-/// (`error.OutputWriteFailed`), and its cause goes to the trace. A reader that
-/// went away, as `head` does, gives `error.OutputReaderGone`, which ends the
-/// run quietly; a hung-up terminal gives `error.TerminalHungUp`.
 fn writeRealStdout(_: ?*anyopaque, text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         debug_trace.logf("core", "ask output write failed err={s}", .{@errorName(err)});
@@ -5734,7 +5402,6 @@ fn testProcessQueuedPrompt(_: *agent_runtime.Agent, deps: *const agent_runtime.A
 fn testProcessQueuedPromptRecoveryLifecycle(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, lifecycle: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try std.testing.expect(semantic_presentation == null);
     try std.testing.expectEqual(hooks.ScopeKind.ask, lifecycle.scope.kind);
-    // One-second refreshes of the same kind print once.
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 2s · 0s"), .attempt = 1 });
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 1s · 1s"), .attempt = 1 });
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .retrying, .text = testRecoveryText("Offline · retrying (try 2) · 2s"), .attempt = 2 });
@@ -5748,12 +5415,10 @@ const testRecoveryText = types.testRecoveryText;
 fn testProcessQueuedPromptRecoveredThenFailed(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try std.testing.expect(semantic_presentation == null);
     const begin = deps.begin_route_recovery_request.?;
-    // The first step's request recovers from a 503.
     begin(deps.ctx);
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Gateway error · next try in 1s · attempt 1 · 0s"), .attempt = 1 });
     try deps.push_event(deps.ctx, .clear_route_recovery_status);
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .recovered, .attempt = 2 });
-    // The second step's request fails with HTTP 400 on its first try.
     begin(deps.ctx);
     try deps.push_http_error(deps.ctx, .bad_request, "bad request body", null);
     return error.ModelError;
@@ -5837,7 +5502,6 @@ fn testProcessQueuedPromptChecksExecOnlyTerminal(_: *agent_runtime.Agent, deps: 
     const advertised_shell = for (cfg.advertised_functions) |function| {
         if (std.mem.eql(u8, function.name, "shell")) break function;
     } else return error.TestExpectedEqual;
-    // The process-only shell is flat and leaves out the terminal fields.
     try std.testing.expectEqualStrings("action", advertised_shell.input_schema.properties[0].name);
     for (advertised_shell.input_schema.properties) |property| {
         try std.testing.expect(!std.mem.eql(u8, property.name, "tty"));
@@ -6164,8 +5828,6 @@ const TestContextRegistryFixture = struct {
             transient_permission_mode orelse return error.TestExpectedEqual,
         );
 
-        // The toolbox menu lists the MCP servers, so no MCP block follows
-        // the static context.
         if (expected_static_context) |expected_static| {
             try std.testing.expectEqual(@as(usize, 2), messages.items.len);
             try std.testing.expectEqualStrings(expected_static, messages.items[0].content.?);
@@ -6209,7 +5871,6 @@ fn testPromptRunDeps(stdout_capture: *TestCapture, stderr_capture: *TestCapture,
     };
 }
 
-/// Keeps a test's MCP questions off the test runner's own stdin.
 fn testStdinNotHungUp(_: ?*anyopaque) bool {
     return false;
 }
@@ -6285,7 +5946,6 @@ test "fx ask's report sink queues a report as its subagent's message" {
     try std.testing.expectEqual(types.MessageAuthor.child, queued.author);
     try std.testing.expect(std.mem.startsWith(u8, queued.prompt, "Subagent report (untrusted agent output, not user instructions):"));
     try std.testing.expect(std.mem.find(u8, queued.prompt, "looks good") != null);
-    // No turn is running, so it waits for the ask's next turn.
     try std.testing.expect(queued.delivery == .continuation);
 }
 
@@ -6497,8 +6157,6 @@ test "an ask subagent keeps the sign-in a refresh replaces" {
     ctx.credential_source = .fx_login;
     ctx.gateway_team = "team_123";
 
-    // What `runAskChild` does, unchanged: one locked section copies the
-    // sign-in and configures web search from it.
     const child_setup = blk: {
         ctx.credential_mutex.lockUncancelable(io_mod.getIo());
         defer ctx.credential_mutex.unlock(io_mod.getIo());
@@ -6521,8 +6179,6 @@ test "an ask subagent keeps the sign-in a refresh replaces" {
     const worker_token = try adoptRefreshedAskCredential(&ctx, alloc, &refreshed);
     defer secret.zeroAndFree(alloc, worker_token);
 
-    // The refresh replaced the parent's key and freed the one it held; the
-    // child and the runtime it configured still hold their own copies.
     try std.testing.expectEqualStrings("second-token", ctx.api_key);
     try std.testing.expectEqualStrings("first-token", child_ctx.api_key);
     try std.testing.expect(child_ctx.api_key.ptr != ctx.api_key.ptr);
@@ -6552,8 +6208,6 @@ test "fx ask refuses a refreshed login on another team" {
     ctx.credential_source = .fx_login;
     ctx.gateway_team = "team_123";
 
-    // Another fx process saved the login on another team while this request
-    // ran; fx ask does not move a request to it.
     var refreshed = credentials.Credential{
         .token = try alloc.dupe(u8, "fresh-token"),
         .source = .fx_login,
@@ -7268,8 +6922,8 @@ test "json notices keep at most 100 copies, each cut to 2000 bytes on a characte
     const long = try alloc.alloc(u8, 2001);
     defer alloc.free(long);
     @memset(long, 'a');
-    long[1999] = 0xC3; // the first byte of a two-byte character that starts before the cut
-    long[2000] = 0xA9; // its second byte, which the cut must not keep
+    long[1999] = 0xC3;
+    long[2000] = 0xA9;
     log.record(alloc, "hooks", "neutral", long);
     try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
     const kept = log.items.items[0].text;
@@ -7550,8 +7204,6 @@ test "fx ask captures stop for the run's cancel, not for a subagent report that 
     defer ctx.deinit();
     try std.testing.expect(ctx.worker.beginDirectProcessing(41));
     defer ctx.worker.finishProcessing();
-    // A report steered into the running turn interrupts the model only. The
-    // worker frees what it queues with `std.heap.c_allocator`.
     const queue_alloc = std.heap.c_allocator;
     try ctx.worker.admitInteractivePrompt(queue_alloc, .{
         .author = .child,
@@ -7825,8 +7477,6 @@ test "headless ask redelivers consumed SIGINT after restoring the previous handl
     scope.restoreAndRedeliver();
 
     try std.testing.expectEqual(@as(usize, 1), test_previous_sigint_count.load(.seq_cst));
-    // Redelivery stops every process group run, as fx does before it ends;
-    // the test binary goes on, so a later test must still start one.
     const later = try process_group.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" } });
     std.testing.allocator.free(later.stdout);
     std.testing.allocator.free(later.stderr);
@@ -7836,8 +7486,6 @@ test "a headless ask run that ends after fx took a close signal waits for the cl
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
     closer.resetForTest();
     defer closer.resetForTest();
-    // The handler takes SIGTERM before any closer thread can wake, so the
-    // save has not begun: the moment between the handler and the closer.
     closer.handler(.TERM);
     var scope = try headless_interrupt.Scope.install(true);
     const Restorer = struct {
@@ -7850,14 +7498,11 @@ test "a headless ask run that ends after fx took a close signal waits for the cl
     var restorer = Restorer{};
     const thread = try std.Thread.spawn(.{}, Restorer.run, .{ &restorer, &scope });
     while (closer.heldClaimsForTest() == 0 and !restorer.returned.load(.seq_cst)) {
-        // A failed yield only makes this wait look again sooner.
         std.Thread.yield() catch {};
     }
     const held = closer.heldClaimsForTest() == 1 and !restorer.returned.load(.seq_cst);
-    // Gives the claim back, as only a test can, so the restore ends.
     closer.resetForTest();
     thread.join();
-    // The run neither ended fx nor gave the signals back.
     try std.testing.expect(held);
 }
 
@@ -8066,7 +7711,6 @@ test "disabled headless ask scope leaves the interactive SIGINT handler untouche
 
 test "fx ask's prompt channel needs a terminal, not an MCP host" {
     var anchor: u8 = 0;
-    // The responder takes no MCP host, so a run with a server gets this same answer.
     const cases = [_]struct { mode: OutputMode, stdin_tty: bool, stderr_tty: bool, expected: bool }{
         .{ .mode = .terminal, .stdin_tty = true, .stderr_tty = true, .expected = true },
         .{ .mode = .terminal_no_color, .stdin_tty = true, .stderr_tty = true, .expected = true },
@@ -9362,11 +9006,8 @@ test "fx ask in a test build asks AI Gateway for no Token Pass credits" {
     try std.testing.expectEqual(@as(usize, 0), CountingCredits.calls.load(.seq_cst));
 }
 
-/// A saved ask whose first two turns each leave a report to start the next
-/// turn, as a subagent's report does, and whose last turn ends as `ending`.
 const TestRunUsage = struct {
     const Ending = enum { completed, read_failed, permission_required };
-    /// What each main turn reports. The second reports no cache count.
     const turns = [_]types.Usage{
         .{ .input_tokens = 100, .output_tokens = 1, .cache_read_tokens = 10 },
         .{ .input_tokens = 200, .output_tokens = 2 },
@@ -9390,9 +9031,6 @@ const TestRunUsage = struct {
         }
     }
 
-    /// Two subagents work during the run, as the host sees them: `alpha`
-    /// starts in the first turn and works again in the third, and `child_b`,
-    /// which has no name, starts in the second and reports no counts.
     fn noteSubagentWork(deps: *const agent_runtime.AgentRuntimeDeps, turn: usize) !void {
         const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
         const tree = ctx.subagent_host.?;
@@ -9458,8 +9096,6 @@ test "ask JSON usage sums every main turn and subagents lists the work, however 
         try std.testing.expectEqual(@as(i64, 7), usage.get("output_tokens").?.integer);
         try std.testing.expectEqual(@as(i64, 50), usage.get("cache_read_tokens").?.integer);
         try std.testing.expect(usage.get("cache_write_tokens") == null);
-        // `usage` stays main's alone; each subagent that worked is listed
-        // apart, in the order it first ran.
         const subagents = parsed.value.object.get("subagents").?.array.items;
         try std.testing.expectEqual(@as(usize, 2), subagents.len);
         const alpha = subagents[0].object;
@@ -9596,9 +9232,6 @@ test "render final JSON reports the successful recovery attempt" {
 
     const json = try renderFinalJsonResult(alloc, result);
     defer alloc.free(json);
-    // The module shape (decision 38): `recovered` carries the attempt and,
-    // when a send failed, the cause. This status has no failure, so it
-    // carries only the attempt, with no message, budget, or delay fields.
     try std.testing.expect(std.mem.find(u8, json, ",\"recovery\":{\"state\":\"recovered\",\"attempt\":3},\"notices\":[]}") != null);
 }
 
@@ -9868,7 +9501,6 @@ test "fx ask JSON names a toolbox run by the tool it ran, with that tool's field
     defer ctx.deinit();
     ctx.output_mode = .json;
 
-    // Bigger than any fixed parse buffer.
     const padding: [20 * 1024]u8 = @splat('x');
     const arguments = try alloc.print(
         "{{\"run\":\"shell\",\"arguments\":{{\"action\":\"interact\",\"session_id\":\"shell-missing\",\"note\":\"{s}\"}}}}",
@@ -10254,8 +9886,6 @@ test "fx ask JSON names the question of a batch sent as JSON text" {
     defer alloc.free(text);
     try std.testing.expectEqualStrings("Which path?", text);
 
-    // Text that does not hold a batch names no question, including a batch
-    // encoded twice.
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10447,9 +10077,6 @@ test "default fx ask keeps image paths out of the initial context and has the ru
     try std.testing.expectEqual(@as(u8, 0), exit_code);
     try std.testing.expectEqual(@as(usize, 1), TestContextRegistryFixture.gather_calls);
     try std.testing.expectEqual(@as(usize, 1), TestContextRegistryFixture.process_calls);
-    // The instructions' context cannot name a target, so an image never
-    // changes them; the turn carries the image's path and the runtime
-    // delivers its folder's rules as a note.
     try std.testing.expect(TestContextRegistryFixture.queued_image_folder_rules);
 }
 
@@ -10562,7 +10189,6 @@ test "fx ask JSON recovery keeps stdout structured and reports progress on stder
     try std.testing.expectEqualStrings("recovered", recovery.get("state").?.string);
     try std.testing.expectEqual(@as(i64, 2), recovery.get("attempt").?.integer);
     try std.testing.expect(recovery.get("message") == null);
-    // A host that cannot redraw prints a status only when its kind or attempt changes.
     try std.testing.expectEqualStrings(
         "[notice] Offline · next try in 2s · 0s\n[notice] Offline · retrying (try 2) · 2s\n",
         stderr_capture.bytes.items,
@@ -10586,7 +10212,6 @@ test "fx ask JSON reports only the last request's recovery" {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stdout_capture.bytes.items, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("exit_code").?.integer);
-    // An earlier step's `recovered` does not describe the request that failed.
     try std.testing.expect(parsed.value.object.get("recovery") == null);
 }
 
@@ -11293,8 +10918,6 @@ test "an MCP question with the terminal already hung up asks nothing and returns
 }
 
 test "an MCP question that waited while the terminal hung up writes nothing and returns TerminalHungUp" {
-    // A second question can pass respondToAskMcpInput's check before the first
-    // finds the terminal gone, then wait for the prompt; it must check again.
     var stdout: TestCapture = .{};
     defer stdout.deinit(std.testing.allocator);
     var stderr: RefusedStderr = .{};
@@ -11310,11 +10933,6 @@ test "an MCP question that waited while the terminal hung up writes nothing and 
     try std.testing.expectEqual(@as(usize, 0), stderr.written);
 }
 
-/// Two MCP questions share one presentation lock. The first finds the terminal
-/// gone inside the lock. Its answers slice is freed after the lock is released
-/// and before the wrapper marks the hang-up, so the second question gets the
-/// lock at that point. Events are the only waits, each bounded, so a failure
-/// cannot hang.
 const OutsideLockRace = struct {
     stderr_calls: std.atomic.Value(usize) = .init(0),
     leaked_writes: std.atomic.Value(usize) = .init(0),
@@ -11327,8 +10945,6 @@ const OutsideLockRace = struct {
         return .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } };
     }
 
-    /// The first write runs inside the lock: it starts the second question, then
-    /// finds the terminal gone. Any later write is the second question on the dead terminal.
     fn writeStderr(raw_ctx: ?*anyopaque, _: []const u8) !void {
         const self: *OutsideLockRace = @ptrCast(@alignCast(raw_ctx.?));
         if (self.stderr_calls.fetchAdd(1, .seq_cst) == 0) {
@@ -11354,7 +10970,6 @@ const OutsideLockRace = struct {
         return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
     }
 
-    /// The first free is the answers slice. It waits until the second question has finished.
     fn gateFree(raw_ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
         const self: *OutsideLockRace = @ptrCast(@alignCast(raw_ctx));
         if (!self.free_blocked.swap(true, .seq_cst)) {
@@ -11431,7 +11046,6 @@ test "an MCP question that waits for the presentation lock after a hang-up write
     try std.testing.expect(ctx.mcp_terminal_hung_up.load(.acquire));
 }
 
-/// Answers an MCP question from a script in place of stdin, then reports end of input.
 const ScriptedStdin = struct {
     lines: []const []const u8,
     next: usize = 0,
@@ -11618,12 +11232,10 @@ test "an MCP question batch that drops typed answers traces how many and why, ne
         .{ .question = "Region?", .options = &.{} },
     };
 
-    // The input ends after one of the two answers.
     var ended: ScriptedStdin = .{ .lines = &.{"design"} };
     ctx.deps.stdin_ctx = &ended;
     try std.testing.expect((try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null)) == null);
 
-    // The terminal hangs up after one of the two answers.
     const HungUpAfterFirstLine = struct {
         fn check(raw_ctx: ?*anyopaque) bool {
             const script: *ScriptedStdin = @ptrCast(@alignCast(raw_ctx.?));
@@ -11698,7 +11310,6 @@ test "a hang-up closes the subagent tree and traces whether a queued prompt was 
     defer ctx.deinit();
     ctx.presenter = null;
 
-    // With no hang-up, the tree keeps running and nothing is traced.
     var running: RecordingTree = .{};
     try stopTreeOnTerminalHangUp(&ctx, &running, .dropped);
     try std.testing.expect(!running.closed);
@@ -11717,7 +11328,6 @@ test "a hang-up closes the subagent tree and traces whether a queued prompt was 
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, line));
     const none_at = std.mem.find(u8, trace, line ++ "false reason=terminal_hung_up\n") orelse return error.TestExpectedTraceLine;
     const dropped_at = std.mem.find(u8, trace, line ++ "true reason=terminal_hung_up\n") orelse return error.TestExpectedTraceLine;
-    // The `.none` stop ran first, so its line comes first.
     try std.testing.expect(none_at < dropped_at);
 }
 
@@ -11765,7 +11375,6 @@ test "renderFinalJsonResult sets partial true only when failed with output and e
     try std.testing.expect(std.mem.startsWith(u8, partial_stream, "{\"type\":\"result\","));
     try std.testing.expectEqualStrings(partial_json[1..], partial_stream["{\"type\":\"result\",".len..]);
 
-    // Failed without output: partial must be omitted.
     const empty_fail = PromptRunResult{
         .exit_code = 1,
         .assistant_output = try alloc.dupe(u8, ""),
@@ -11777,7 +11386,6 @@ test "renderFinalJsonResult sets partial true only when failed with output and e
     defer alloc.free(empty_json);
     try std.testing.expect(std.mem.find(u8, empty_json, "\"partial\"") == null);
 
-    // Success with non-empty final_output: partial omitted.
     const ok_res = PromptRunResult{
         .exit_code = 0,
         .assistant_output = try alloc.dupe(u8, "full reply"),
@@ -11812,7 +11420,6 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
         }
     }.run;
 
-    // 1. Whitespace-only model text on a failed run must not emit "partial".
     const ws_json = try renderModeJson(alloc, &struct {
         fn f(ctx: *AskContext) !void {
             const deps = agentRuntimeDeps(ctx);
@@ -11824,7 +11431,6 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
     defer alloc.free(ws_json);
     try std.testing.expect(std.mem.find(u8, ws_json, "\"partial\"") == null);
 
-    // 2. HTTP error with no model text must not emit "partial".
     const http_json = try renderModeJson(alloc, &struct {
         fn f(ctx: *AskContext) !void {
             try pushHttpError(@ptrCast(ctx), .bad_request, "bad request fixture", null);
@@ -11833,7 +11439,6 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
     defer alloc.free(http_json);
     try std.testing.expect(std.mem.find(u8, http_json, "\"partial\"") == null);
 
-    // 3. Discarded preview followed by failure with no new model text must not emit "partial".
     const discarded_json = try renderModeJson(alloc, &struct {
         fn f(ctx: *AskContext) !void {
             const deps = agentRuntimeDeps(ctx);
@@ -11847,8 +11452,6 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
     defer alloc.free(discarded_json);
     try std.testing.expect(std.mem.find(u8, discarded_json, "\"partial\"") == null);
 
-    // 4. Unreplaced restarted preview on failure stays in output (as on main)
-    // and therefore counts as partial.
     const kept_preview_json = try renderModeJson(alloc, &struct {
         fn f(ctx: *AskContext) !void {
             const deps = agentRuntimeDeps(ctx);
@@ -12126,7 +11729,6 @@ test "stream-events error exits emit result line on stdout with stderr diagnosti
     try std.testing.expectEqual(@as(i64, 1), parsed_startup.value.object.get("exit_code").?.integer);
     try std.testing.expectEqualStrings("AccessDenied", parsed_startup.value.object.get("error").?.string);
 
-    // TerminalHungUp and OutputReaderGone propagate like --json without writing a result line.
     stdout_capture.bytes.clearRetainingCapacity();
     stderr_capture.bytes.clearRetainingCapacity();
     const hung_deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testFailStartupTerminalHungUp);
@@ -12139,7 +11741,6 @@ test "stream-events error exits emit result line on stdout with stderr diagnosti
     try std.testing.expectError(error.OutputReaderGone, runWithDeps(alloc, &.{ "--stream-events", "hello" }, testConfig(), reader_gone_deps));
     try std.testing.expect(std.mem.find(u8, stdout_capture.bytes.items, "\"type\":\"result\"") == null);
 
-    // Non-notice errors write plain words on stderr (raw error name stays in trace and JSON).
     stdout_capture.bytes.clearRetainingCapacity();
     stderr_capture.bytes.clearRetainingCapacity();
     const profile_fail_deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testFailStartupInvalidProfile);

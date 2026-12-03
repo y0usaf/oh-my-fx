@@ -98,7 +98,6 @@ class ShellCommandOverheadTests(unittest.TestCase):
 
 
 def need_step_script() -> str:
-    """Returns the run script of the Shell command overhead job's `need` step."""
     lines = BENCH_WORKFLOW.read_text(encoding="utf-8").splitlines()
     start = lines.index("        id: need")
     if lines[start + 1] != "        run: |":
@@ -108,8 +107,6 @@ def need_step_script() -> str:
         if line and not line.startswith(" " * 10):
             break
         script.append(line[10:])
-    # The tests run the step in a throwaway repository, so it gets the
-    # script that names the diff base by its path in this checkout.
     text = "\n".join(script) + "\n"
     if "scripts/ci-diff-base.sh" not in text:
         raise AssertionError("the need step no longer calls scripts/ci-diff-base.sh")
@@ -117,20 +114,14 @@ def need_step_script() -> str:
 
 
 def sets_fetch_depth_2(checkout: str) -> bool:
-    """Whether the checkout step's text sets fetch-depth: 2 on a line of its
-    own, maybe with a comment after it."""
     return re.search(r"^          fetch-depth: 2(?:[ \t]+(?:#.*)?)?$", checkout, re.MULTILINE) is not None
 
 def shell_job_problems(workflow: str) -> list[str]:
-    """Lists what is wrong with the Shell command overhead job's checkout
-    depth and step gates; an empty list means the job is right."""
     start = workflow.index("  shell-command-overhead:\n")
     end = workflow.index("\n  libfx-ttft:\n", start)
     steps = workflow[start:end].split("\n      - ")[1:]
     problems = []
     checkout = steps[0]
-    # The step diffs the merge commit against its first parent, which a
-    # depth-1 checkout leaves out.
     if not re.match(r"uses: actions/checkout@v4(?:[ \t]+(?:#.*)?)?$", checkout.splitlines()[0]):
         problems.append("the first step is not the checkout")
     if not sets_fetch_depth_2(checkout):
@@ -149,10 +140,6 @@ def shell_job_problems(workflow: str) -> list[str]:
 
 
 def isolated_env(home: pathlib.Path, **extra: str) -> dict[str, str]:
-    """An environment for git that keeps out the user's and the system's git
-    config and every GIT_* variable, such as a hook's GIT_DIR, as the other
-    git-based tests in this repository do. `home` must be an empty folder the
-    test owns: git still reads $HOME/.config/git/ignore."""
     return {
         "PATH": os.environ["PATH"],
         "HOME": str(home),
@@ -167,7 +154,6 @@ def isolated_env(home: pathlib.Path, **extra: str) -> dict[str, str]:
 
 
 def git(repo: pathlib.Path, *args: str) -> None:
-    """Runs git in `repo` with the empty home its test made next to it."""
     home = repo.parent / "home"
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=isolated_env(home))
 
@@ -185,7 +171,6 @@ class NeedStepScriptTests(unittest.TestCase):
 
 
 class ShellBenchmarkFilterTests(unittest.TestCase):
-    """Runs the workflow's own filter step on a pull request merge commit."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -208,8 +193,6 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def decide(self, change, event: str = "pull_request") -> tuple[int, str, str]:
-        """Makes `change` on a branch, merges it like GitHub's pull request
-        merge commit, and runs the step there."""
         git(self.base, "checkout", "-q", "-B", "change", "main")
         change(self.base)
         git(self.base, "add", "-A")
@@ -301,9 +284,6 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
                 self.assert_decision(self.write(f"src/tools/shell/{name}"), run=True)
 
     def test_a_merge_queue_run_without_its_event_fails_the_step(self) -> None:
-        # A queue run diffs against the queue's base from the event, which
-        # scripts/tests/test_merge_group_base.py checks; without it the step
-        # must fail, not decide from the commit's first parent.
         code, output, _ = self.decide(self.write("src/tools/shell/shell.zig"), event="merge_group")
         self.assertNotEqual(0, code)
         self.assertEqual("", output)
@@ -350,7 +330,6 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
         )
 
     def test_the_step_checks_need_a_space_before_a_comment(self) -> None:
-        # YAML reads "#" glued to a value as part of the value, not a comment.
         self.assertIn(
             "the first step is not the checkout",
             shell_job_problems(self.edited_job("uses: actions/checkout@v4", "uses: actions/checkout@v4#nospace")),
@@ -367,8 +346,6 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
 
     @staticmethod
     def edited_job(old: str, new: str) -> str:
-        """bench.yml with the first `old` in the Shell command overhead job
-        replaced by `new`."""
         workflow = BENCH_WORKFLOW.read_text(encoding="utf-8")
         at = workflow.index(old, workflow.index("  shell-command-overhead:\n"))
         return workflow[:at] + new + workflow[at + len(old) :]
@@ -404,8 +381,6 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
 
 
 class ShellBenchmarkFilterIsolationTests(unittest.TestCase):
-    """The filter tests run git, so the user's git config and a git hook's
-    environment must not reach them."""
 
     def test_filter_tests_ignore_git_config_and_hook_environment(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -419,8 +394,6 @@ class ShellBenchmarkFilterIsolationTests(unittest.TestCase):
             subprocess.run(["git", "init", "-q", str(outer)], check=True, capture_output=True, env=isolated_env(home))
             config = outer / ".git" / "config"
             before = config.read_text(encoding="utf-8")
-            # tempfile puts temporary folders under TMPDIR, and git reads
-            # $HOME/.config/git/ignore even with GIT_CONFIG_GLOBAL set.
             hostile_tmp = root / "tmp"
             (hostile_tmp / ".config" / "git").mkdir(parents=True)
             (hostile_tmp / ".config" / "git" / "ignore").write_text("*.zig\n*.py\n*.yml\n", encoding="utf-8")

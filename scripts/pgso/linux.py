@@ -1,17 +1,3 @@
-"""The Linux PGSO platforms: ld.lld links of the static musl fx, and ELF checks.
-
-Zig links the static musl control with its own ld.lld. A `zig cc` link of the
-same object picks different inputs and flags, so the control build records
-Zig's exact link command (`zig build --verbose-link`), and the instrumented
-and candidate links reuse it with only the Zig object swapped. That keeps the
-candidate's ELF layout identical to the control's, which `inspect_candidate`
-checks.
-
-`ARM64` and `X86_64` are the platforms. Only the host check, the profile
-runtime, and `zig cc` depend on the architecture; every other step is shared.
-The shared pipeline reaches a platform through `Toolchain.platform`; see
-scripts/pgso/platforms.py for the functions every platform provides.
-"""
 from __future__ import annotations
 
 import dataclasses
@@ -38,10 +24,7 @@ from scripts.pgso.runner import CommandResult, run_checked
 from scripts.pgso.toolchain import Toolchain, _capture
 
 LIBLLVM_NAME = "libLLVM.so"
-# Record Zig's own link of the control, which the other links reuse.
 CONTROL_BUILD_FLAGS = ("--verbose-link",)
-# Profile use compiles the cold functions for size, which on Linux slows these
-# short commands past the startup gate, so their cold functions are exempt.
 STARTUP_SCENARIOS = (
     "direct-help",
     "direct-version",
@@ -54,11 +37,8 @@ ZIG_CC_LINK_FLAGS = ("-Wl,--gc-sections",)
 def external_control_strip_argv(
     _toolchain: Toolchain, _binary: pathlib.Path
 ) -> tuple[str, ...]:
-    # The link's `-s` already removes every symbol.
     return ()
 PROFILE_SECTIONS = ("__llvm_prf_cnts", "__llvm_prf_data")
-# The whole fx object's symbol table and the linker's removed-section list
-# exceed the default capture limit.
 LARGE_OUTPUT_CHARS = 256 * 1024 * 1024
 
 _GC_REMOVED = re.compile(r"removing unused section (.+):\((.+)\)")
@@ -88,7 +68,6 @@ class CandidateMetadata:
 
 
 def check_host(host_arch: str) -> str:
-    """The host architecture, after checking the host can build and run the target."""
     if platform.system() != "Linux":
         raise PgsoError("Linux PGSO requires a Linux host")
     found = platform.machine()
@@ -102,7 +81,6 @@ def discover_tools(
     clang: pathlib.Path,
     profile_runtime_triple: str,
 ) -> tuple[Tools, pathlib.Path]:
-    """LLVM's linker and ELF reader from the configured root, and the profile runtime."""
     llvm_root = clang.resolve().parent
     found: dict[str, pathlib.Path] = {}
     for name in ("ld.lld", "llvm-readelf"):
@@ -112,14 +90,10 @@ def discover_tools(
         resolved = candidate.resolve()
         if resolved.parent != llvm_root:
             raise PgsoError(f"LLVM tool escapes configured root: {name}: {resolved}")
-        # Keep the name: `ld.lld` links to `lld`, which picks its linker
-        # flavor from the name it was run as.
         found[name] = candidate
     resource_dir = pathlib.Path(
         _capture((str(clang), "--print-resource-dir"), "clang resource directory")
     ).expanduser().resolve()
-    # LLVM's release build of the runtime targets glibc; it has no libc
-    # dependency the static musl link cannot satisfy.
     profile_runtime = resource_dir / "lib" / profile_runtime_triple / "libclang_rt.profile.a"
     if not profile_runtime.is_file() or profile_runtime.stat().st_size == 0:
         raise PgsoError(f"missing LLVM profile runtime: {profile_runtime}")
@@ -139,8 +113,6 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
     return {"os_release": release, "kernel_release": platform.release()}
 
 
-# The control's link.
-
 
 def _final_link(text: str) -> list[str]:
     links = [
@@ -154,7 +126,6 @@ def _final_link(text: str) -> list[str]:
 
 
 def record_control_build(toolchain: Toolchain, result: CommandResult, paths: PipelinePaths) -> None:
-    """Keep Zig's link of the control, and the hashes of the inputs it reuses."""
     if result.stdout_truncated or result.stderr_truncated:
         raise PgsoError("control build output was truncated before its link command")
     argv = _final_link(result.stdout + "\n" + result.stderr)
@@ -197,7 +168,6 @@ def relink_argv(
     flags: Sequence[str] = (),
     inputs: Sequence[pathlib.Path] = (),
 ) -> list[str]:
-    """The control's link with `obj` and `inputs` in place of its Zig object."""
     argv, zig_object = _control_link(paths)
     argv = [str(toolchain.tools.ld_lld), *argv[1:]]
     at = argv.index(zig_object)
@@ -229,8 +199,6 @@ def _zig_cc_argv(
     )
 
 
-# The control's properties the candidate must match.
-
 
 def _readelf(toolchain: Toolchain, binary: pathlib.Path, log_path: pathlib.Path, *flags: str) -> str:
     return run_checked(
@@ -243,20 +211,15 @@ def _readelf(toolchain: Toolchain, binary: pathlib.Path, log_path: pathlib.Path,
     ).stdout
 
 
-# A row of the `readelf --sections --wide` table: `[Nr] Name Type ...`.
 _SECTION_ROW = re.compile(r"^[ \t]*\[[ \t]*\d+\][ \t]+(\S+)", re.MULTILINE)
 
 
 def _section_names(sections: str) -> set[str]:
-    """The whole section names in a `readelf --sections --wide` table. A row
-    with no name, such as the null section in row 0, gives its type instead,
-    and no type starts with `__llvm_prf_`."""
     return set(_SECTION_ROW.findall(sections))
 
 
 def parse_elf_layout(headers: str, notes: str, sections: str) -> dict[str, object]:
     def field(label: str) -> str | None:
-        # A label and its value stay on one line, as readelf prints them.
         match = re.search(rf"^[ \t]*{label}:[ \t]+(.+)$", headers, re.MULTILINE)
         return match.group(1).strip() if match else None
 
@@ -269,7 +232,6 @@ def parse_elf_layout(headers: str, notes: str, sections: str) -> dict[str, objec
                     "type": fields[0],
                     "vaddr": fields[2],
                     "memsz": fields[5],
-                    # Flags sit between the memory size and the alignment.
                     "flags": " ".join(fields[6:-1]),
                 }
             )
@@ -304,7 +266,6 @@ def read_control_identity(
     binary: pathlib.Path,
     log_path: pathlib.Path,
 ) -> dict[str, object]:
-    """The control's ELF layout, as evidence fields."""
     return {"elf_layout": read_elf_layout(toolchain, binary, log_path)}
 
 
@@ -315,16 +276,12 @@ def control_identity_from_evidence(control: Mapping[str, object]) -> dict[str, o
     return {"elf_layout": layout}
 
 
-# The instrumented link.
-
 
 def link_instrumented(
     toolchain: Toolchain,
     paths: PipelinePaths,
     control: Mapping[str, object],
 ) -> None:
-    # clang adds this reference on Linux; without it the static link drops the
-    # runtime's registration and the instrumented binary writes no profile.
     keep_runtime = ("-u", "__llvm_profile_runtime")
     if paths.selector == "fx":
         argv: Sequence[str] = relink_argv(
@@ -364,11 +321,8 @@ def link_instrumented(
         raise PgsoError(f"instrumented executable lacks profile sections: {missing}")
 
 
-# Profile use and the candidate link.
-
 
 def public_api_flags(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
-    """Every symbol the seed defines stays external: `main` and Zig's weak libc."""
     public = _defined_external_symbols(
         toolchain,
         paths.bitcode,
@@ -380,7 +334,6 @@ def public_api_flags(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, .
 
 
 def prepare_candidate_bitcode(toolchain: Toolchain, paths: PipelinePaths) -> None:
-    """Give each private fx function a symbol, so the symbol order can place it."""
     if paths.selector != "fx":
         return
     named = paths.profile_use_bitcode.with_name(paths.profile_use_bitcode.name + ".named")
@@ -397,16 +350,12 @@ def prepare_candidate_bitcode(toolchain: Toolchain, paths: PipelinePaths) -> Non
 
 
 def candidate_object_flags(paths: PipelinePaths) -> tuple[str, ...]:
-    # lld orders whole sections and folds safe duplicates, so each fx function
-    # and data object gets its own section with an address-significance table.
     return ("-function-sections", "-data-sections", "--addrsig") if paths.selector == "fx" else ()
 
 
 def parse_function_symbols(text: str) -> dict[str, tuple[str, int, int]]:
-    """{name: (section index, value, size)} for the defined functions `readelf --symbols` lists."""
     functions: dict[str, tuple[str, int, int]] = {}
     for line in text.splitlines():
-        # Num: Value Size Type Bind Vis Ndx Name. Zig names can contain spaces.
         fields = line.split(maxsplit=7)
         if len(fields) < 8 or not fields[0].endswith(":") or fields[3] != "FUNC":
             continue
@@ -423,7 +372,6 @@ def order_symbols(
     order_text: str,
     functions: Mapping[str, tuple[str, int, int]],
 ) -> tuple[list[str], dict[str, object], set[tuple[str, int]]]:
-    """The profile order as candidate symbols, one per function body."""
     names = [line.strip() for line in order_text.splitlines() if line.strip() and not line.startswith("#")]
     ordered: list[str] = []
     seen: set[tuple[str, int]] = set()
@@ -445,7 +393,6 @@ def append_outlined_helpers(
     profile_use_ir: pathlib.Path,
     seen: set[tuple[str, int]],
 ) -> tuple[list[str], dict[str, int]]:
-    """Add each IR-outlined helper after the earliest ordered function that calls it."""
     helpers = {name for name in functions if _OUTLINED_IR_HELPER.fullmatch(name)}
     calls: dict[str, list[str]] = {}
     current = None
@@ -483,7 +430,6 @@ def append_outlined_helpers(
 
 
 def removed_sections(linker_stdout: str, obj: pathlib.Path) -> set[str]:
-    """The sections of `obj` that `--print-gc-sections` reports removed."""
     removed: set[str] = set()
     for line in linker_stdout.splitlines():
         match = _GC_REMOVED.fullmatch(line.strip())
@@ -495,11 +441,9 @@ def removed_sections(linker_stdout: str, obj: pathlib.Path) -> set[str]:
 
 
 def map_addresses(link_map: str, names: Sequence[str]) -> dict[str, int]:
-    """The output address of each of `names` that the lld map lists."""
     needed = set(names)
     found: dict[str, int] = {}
     for line in link_map.splitlines():
-        # VMA LMA Size Align Symbol; the symbol may contain spaces.
         fields = line.split(maxsplit=4)
         if len(fields) != 5:
             continue
@@ -513,11 +457,7 @@ def map_addresses(link_map: str, names: Sequence[str]) -> dict[str, int]:
     return found
 
 
-# An lld map line for a function section of `obj` that has no symbol: the
-# assembler names a private function's section `.text..L<name>`, with a
-# `.hot.` or `.unlikely.` prefix when the profile set one.
 def unnamed_function_sections(link_map: str, obj: pathlib.Path) -> list[str]:
-    """The function sections of `obj` in the lld map that have no symbol to order."""
     marker = f"{obj}:("
     unnamed = []
     for line in link_map.splitlines():
@@ -536,7 +476,6 @@ _CRT1_ADDRSIG_WARNING = re.compile(
 
 
 def check_candidate_link_stderr(stderr: str) -> None:
-    """Allow only lld's expected crt1.o SHT_LLVM_ADDRSIG warning under --icf=safe."""
     unexpected = [
         line.strip()
         for line in stderr.splitlines()
@@ -551,7 +490,6 @@ def check_applied_order(
     found: Mapping[str, int],
     removed: set[str],
 ) -> list[str]:
-    """The ordered symbols the linker removed, after checking it applied the order."""
     missing = [name for name in ordered if name not in found]
     unexplained = [
         name for name in missing
@@ -559,9 +497,6 @@ def check_applied_order(
     ]
     if unexplained:
         raise PgsoError(f"ordered symbols absent from the link map and not removed: {unexplained[:5]}")
-    # Safe ICF folds identical functions onto the earliest ordered copy, so a
-    # later ordered name can reuse an address placed earlier. The first
-    # occurrence of each distinct address must still strictly rise.
     locations: list[int] = []
     seen: set[int] = set()
     for name in ordered:
@@ -577,11 +512,6 @@ def check_applied_order(
 
 
 def link_order_text(paths: PipelinePaths, profile_order: pathlib.Path) -> str:
-    """The startup functions in first-use order, then the profile order.
-
-    The startup exemption removed the cold startup functions' records, so the
-    profile order leaves them out.
-    """
     _require_nonempty_file(paths.startup_order, "startup function order")
     return paths.startup_order.read_text(encoding="utf-8") + profile_order.read_text(encoding="utf-8")
 
@@ -623,8 +553,6 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
             f"--symbol-ordering-file={order_file}",
             "--icf=safe",
             f"-Map={link_map}",
-            # lld warns about every ordered symbol it removed; the map check
-            # below accounts for each one instead.
             "--no-warn-symbol-ordering",
             "--print-gc-sections",
         ),
@@ -671,7 +599,6 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
 
 
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:
-    """Link the candidate from `paths.profile_use_object`; both links strip with `-s`."""
     if paths.selector == "fx":
         _link_ordered_candidate(toolchain, paths)
     else:
@@ -691,7 +618,6 @@ def inspect_candidate(
     paths: PipelinePaths,
     control: Mapping[str, object],
 ) -> CandidateMetadata:
-    """The candidate's ELF layout, checked against the control's."""
     layout = read_elf_layout(toolchain, paths.candidate_binary, paths.logs / "candidate-elf.json")
     expected = control["elf_layout"]
     if not isinstance(expected, dict):
@@ -714,15 +640,12 @@ def candidate_evidence(metadata: CandidateMetadata) -> dict[str, object]:
 
 @dataclasses.dataclass(frozen=True)
 class Platform:
-    """One Linux architecture, with the names scripts/pgso/platforms.py lists."""
 
     TARGET: str
     DISPLAY_NAME: str
     HOST_ARCH: str
-    # The architecture of LLVM's release build of the profile runtime.
     PROFILE_RUNTIME_TRIPLE: str
     SIZE_CEILING_MIB: float
-    # `llc` flags for every candidate object on this architecture.
     CODEGEN_FLAGS: tuple[str, ...] = ()
 
     LIBLLVM_NAME: ClassVar[str] = LIBLLVM_NAME
@@ -759,8 +682,6 @@ ARM64 = Platform(
     DISPLAY_NAME="Linux arm64",
     HOST_ARCH="aarch64",
     PROFILE_RUNTIME_TRIPLE="aarch64-unknown-linux-gnu",
-    # Linux arm64 candidates have measured up to 8.553 MiB, so the 0.250 MiB preferred headroom
-    # needs a ceiling of at least 8.803 MiB.
     SIZE_CEILING_MIB=9.000,
 )
 X86_64 = Platform(
@@ -768,12 +689,6 @@ X86_64 = Platform(
     DISPLAY_NAME="Linux x86_64",
     HOST_ARCH="x86_64",
     PROFILE_RUNTIME_TRIPLE="x86_64-unknown-linux-gnu",
-    # x86_64 code is larger: candidates have measured 7.654 to 11.010 MiB. The
-    # 0.250 MiB preferred headroom needs a ceiling of at least 11.260 MiB.
     SIZE_CEILING_MIB=11.500,
-    # LLVM runs the machine outliner by default only on AArch64, where it
-    # outlines the functions compiled for size. On x86_64, outline only code
-    # the profile marks cold: code without profile data counts as hot, and the
-    # startup functions are `nooutline`.
     CODEGEN_FLAGS=("-enable-machine-outliner=conservative-pgo",),
 )

@@ -1,10 +1,3 @@
-// Spec-to-code driver for tests/tla/cli_hangup/CliHangup.tla (design-a.cfg).
-//
-// Runs TLC to dump the reachable state graph of design-a.cfg, drives real
-// CLI commands (`fx ask`, `fx replay`, `fx status`, `fx login`, `fx teams`, `fx slack install`)
-// through non-controlling PTYs (`os.setsid()` without TIOCSCTTY so SIGHUP is
-// not delivered) and fake servers, and checks that every state key in TLC's
-// graph is either observed by a run or explicitly listed in UNREACHED_STATES.
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,8 +23,6 @@ type ModelState = {
 const stateKey = (s: ModelState): string =>
   `${s.termState}|${s.phase}|${s.errKind}|openErr=${s.errOnOpenTerm}|catch=${s.hasCatch}|${s.outcome}|${s.msgPrinted}`;
 
-// States in design-a.cfg that an external black-box fx process cannot trigger
-// or pause inside, each paired with its concrete reason and pinning unit test.
 const UNREACHED_STATES: Record<string, string> = {
   "open|subcmd_catch|eio_tty|openErr=true|catch=true|running|none": "open-tty EIO cannot be forced from outside; pinned by cli_surface.zig/cli_ask.zig unit tests",
   "open|exit_handler|eio_tty|openErr=true|catch=false|running|none": "open-tty EIO cannot be forced from outside; pinned by cli_surface.zig/cli_replay.zig/cli_ask.zig unit tests",
@@ -304,7 +295,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
     const covered = new Set<string>();
     const mark = (s: ModelState) => covered.add(stateKey(s));
 
-    // 1. Open-terminal write_io -> ok_0 (catch=false) + missing file errors (catch=false & catch=true).
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-open-")));
       const home = join(root, "home");
@@ -339,7 +329,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
-    // 2. Open-terminal stdin_prompt -> ok_0 (catch=true) & hung_up stdin_prompt -> quiet_129 (catch=true).
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-teams-")));
       const home = join(root, "home");
@@ -402,7 +391,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
-    // 3. Open -> hung_up stdin_prompt (catch=false) via fx login grok.
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-grok-")));
       const home = join(root, "home");
@@ -438,9 +426,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
-    // 3c. Open -> hung_up stdin_prompt (catch=false) via fx slack install: the
-    // browser wait ends quietly (FXC-2568). Its progress lines reach stderr before
-    // the wait, so this case pins only the exit; slack-install.test.ts pins the lines.
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-slack-")));
       const home = join(root, "home");
@@ -478,10 +463,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
-    // 3d. fx slack install with stdin, stdout and stderr on a terminal that hung up
-    // before it started, in text and --json modes: its first progress write finds the
-    // terminal gone, so it exits 129 quietly (FXC-2595). The config comes from a local
-    // server, as in 3c.
     for (const argv of [["slack", "install"], ["slack", "install", "--json"]]) {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-slack-closed-")));
       const home = join(root, "home");
@@ -516,9 +497,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
-    // 3b. A bare fx login on a terminal that hung up before it started ends
-    // quietly before its provider question, without starting the Vercel sign-in.
-    // Linux reports such a pty as not a terminal, which must not read as a pipe.
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-login-")));
       const home = join(root, "home");
@@ -546,8 +524,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
         expect(closedLogin).toEqual({ status: 129, stderr: "" });
         expect(issuerRequests).toEqual([]);
 
-        // Input from /dev/null with output on the hung-up pty: the hang-up wins
-        // over the input not being a terminal.
         const closedOutLogin = await runPty({
           mode: "immediate_null_in",
           argv: ["login"],
@@ -561,10 +537,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
         expect(closedOutLogin).toEqual({ status: 129, stderr: "" });
         expect(issuerRequests).toEqual([]);
 
-        // Pasting a key needs the terminal too: one that hung up ends the
-        // command quietly instead of saying a terminal is required. The
-        // Gemini paste checks the terminal first; the AI Gateway paste stops
-        // earlier here, because the driver turns off stored keys.
         const closedPaste = await runPty({
           mode: "immediate",
           argv: ["login", "google", "--api-key"],
@@ -579,9 +551,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
-    // 3c. A bare fx ask with no prompt on a terminal that hung up ends quietly.
-    // macOS still calls such a pty a terminal, so the missing-prompt usage error
-    // (exit 2) must give way to the hang-up (exit 129).
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-ask-")));
       const home = join(root, "home");
@@ -594,7 +563,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
-    // 3d. fx mod on a terminal that hung up before it started: its listing (output) and its install question (input) end quietly with 129.
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-mods-")));
       const home = join(root, "home");
@@ -606,11 +574,9 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       writeFileSync(join(installedSource, "mod.json"), JSON.stringify({ name: "glm", version: "1.0.0", description: "Coding plan" }));
       writeFileSync(join(newSource, "mod.json"), JSON.stringify({ name: "plain", version: "1.0.0", description: "Plain" }));
       try {
-        // A listing needs an installed mod, so the output has text to write to the hung-up terminal.
         const installed = Bun.spawnSync([binary, "mod", "add", "--yes", installedSource], { cwd: root, env: testEnvironment({ HOME: home }), stdout: "pipe", stderr: "pipe" });
         expect(installed.exitCode).toBe(0);
         expect(await runPty({ mode: "immediate", argv: ["mod", "list"], cwd: root, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
-        // A listing longer than the 1 KiB output buffer fails mid-write: the failed write must not add an error message on stderr.
         const servers = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`server-${String(i).padStart(2, "0")}`, { command: "/bin/false" }]));
         writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcpServers: servers }));
         expect(await runPty({ mode: "immediate", argv: ["mcp", "list"], cwd: root, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
@@ -618,7 +584,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
 
         const closedAdd = await runPty({ mode: "immediate", argv: ["mod", "add", newSource], cwd: root, env: { HOME: home } });
         expect(closedAdd).toEqual({ status: 129, stderr: "" });
-        // With stderr on the same hung-up terminal, a `--yes` install must end before it installs anything.
         const closedYesAdd = await runPty({ mode: "immediate_hung_err", argv: ["mod", "add", "--yes", newSource], cwd: root, env: { HOME: home } });
         expect(closedYesAdd).toEqual({ status: 129, stderr: "" });
         expect(existsSync(join(home, ".fx", "mods", "plain"))).toBe(false);
@@ -627,7 +592,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
-    // 4. Write-side hang-ups (catch=false: fx status, fx replay, fx ask mid-stream; catch=true: fx login --api-key).
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-write-")));
       const home = join(root, "home");
@@ -662,8 +626,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
           mode: "ask_stream",
           argv: ["ask", "--auto", "Read note.txt and reply."],
           cwd: workspace,
-          // The last word of the first step: fx paints a streamed line in
-          // parts, so the whole line never shows in one write.
           needle: "paragraph.",
           onPtyClosed: () => releaseTurn2(),
           env: {
@@ -693,10 +655,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
   }, 30_000);
 });
 
-// A tool call that needs permission, asked with --json --prompt-permissions.
-// A hung-up pty must end the run quietly (129) with no tool run, as it does
-// on macOS, where the pty still reads as a tty. A closed pipe on stdin has no
-// terminal to hang up, so it keeps the refusal and the exit 1 of the run.
 const PERMISSION_ASK_ARGV = [
   "ask",
   "--no-save",
@@ -749,7 +707,6 @@ describe.skipIf(!PYTHON)("CliHangup permission prompt on a hung-up terminal", ()
 
   test("a permission prompt on a hung-up pty ends quietly with 129 and runs no tool", async () => {
     await withPermissionGateway(async (env, workspace) => {
-      // stdin, stdout and stderr all sit on the pty that hung up, as in a real hang-up.
       const observed = await runPty({ mode: "immediate_hung_err", argv: PERMISSION_ASK_ARGV, cwd: workspace, env });
       expect(observed).toEqual({ status: 129, stderr: "" });
       expect(existsSync(join(workspace, "probe_perm_test"))).toBe(false);
@@ -787,7 +744,6 @@ describe.skipIf(!PYTHON)("CliHangup permission prompt on a hung-up terminal", ()
   }, 30_000);
 });
 
-// A browser launcher on PATH records each call, so a test can tell whether a sign-in opened one.
 function fakeBrowserLauncher(root: string): { dir: string; opened: string } {
   const dir = join(root, "bin");
   const opened = join(root, "opened.log");
@@ -862,8 +818,6 @@ describe.skipIf(!PYTHON)("sign-in on a hung-up stdin", () => {
   }
 });
 
-// A fake OAuth origin that answers every request with its discovery document and counts the requests,
-// so a sign-in that asks it anything before the hang-up check fails the count.
 function countingOAuthOrigin(): { origin: string; requests: () => number; stop: () => void } {
   let count = 0;
   const server = Bun.serve({
@@ -894,8 +848,6 @@ function countingOAuthOrigin(): { origin: string; requests: () => number; stop: 
   return { origin: `http://127.0.0.1:${server.port}`, requests: () => count, stop: () => server.stop(true) };
 }
 
-// Every CLI sign-in, the gateway device flow included, ends before it writes its address to stdout,
-// asks its origin anything, or opens a browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
 const SIGN_INS_ON_HUNG_UP_STDIN: typeof HUNG_UP_STDIN_SIGN_INS = [
   { name: "vercel", argv: ["login", "vercel"], env: (origin) => ({ FX_TEST_OAUTH_ISSUER_URL: origin }) },
   ...HUNG_UP_STDIN_SIGN_INS,
@@ -956,7 +908,6 @@ describe.skipIf(!PYTHON)("fx login vercel wait on a live pty", () => {
   }, 30_000);
 });
 
-// The install config `fx slack install` reads from its origin before its browser step.
 function slackInstallOrigin(): { origin: string; stop: () => void } {
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -975,8 +926,6 @@ function slackInstallOrigin(): { origin: string; stop: () => void } {
   return { origin: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
 }
 
-// An HTTP MCP server that asks for a sign-in, with the OAuth metadata that lets `fx mcp login` build
-// its authorize URL. The URL reaches the PATH launcher, so a test can tell a browser call happened.
 function mcpOAuthServer(): { url: string; stop: () => void } {
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -1007,8 +956,6 @@ function mcpOAuthServer(): { url: string; stop: () => void } {
   return { url: `http://127.0.0.1:${server.port}/mcp`, stop: () => server.stop(true) };
 }
 
-// The server as a configured HTTP MCP server with a client id, so `fx mcp login` needs no registration.
-// A callback port pins the loopback port the sign-in binds.
 function writeMcpConfig(home: string, url: string, callbackPort?: number) {
   const oauth = { client_id: "fx-mcp-hangup-test", scopes: ["tools.read"], ...(callbackPort ? { callback_port: callbackPort } : {}) };
   writeFileSync(
@@ -1017,7 +964,6 @@ function writeMcpConfig(home: string, url: string, callbackPort?: number) {
   );
 }
 
-// The environment of a browser flow: the PATH launcher stands in for the browser.
 function browserFlowEnv(home: string, browserDir: string, extra: Record<string, string>): Record<string, string> {
   return {
     HOME: home,
@@ -1102,7 +1048,6 @@ describe.skipIf(!PYTHON)("browser flows on a hung-up stdin", () => {
     const browser = fakeBrowserLauncher(root);
     const server = mcpOAuthServer();
     writeMcpConfig(home, server.url);
-    // DISPLAY lets fx open a browser on Linux, where a browser needs a display.
     const env = browserFlowEnv(home, browser.dir, { DISPLAY: ":0" });
     try {
       const observed = await runPty({ mode: "immediate_hung_in", argv: ["mcp", "login", "fixture"], cwd: root, env });
@@ -1273,10 +1218,6 @@ describe.skipIf(!PYTHON)("ask answer on a hung-up stdout", () => {
   }, 30_000);
 });
 
-// The terminal hangs up while fx waits for the model, and the answer then
-// streams a line that is not finished yet, here an open bold span. Such a line
-// reaches the screen as a provisional tail, and the hang-up must end the run
-// quietly, not crash it.
 describe.skipIf(!PYTHON)("fx ask answer that streams after a hang-up", () => {
   test("fx ask whose terminal hangs up before an unfinished line streams ends quietly with 129", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ask-tail-hangup-")));

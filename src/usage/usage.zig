@@ -1,9 +1,3 @@
-//! `/usage`: the module's front door. fx hands in a `Host` (HTTP, clock,
-//! home directory) and a `Credential` for the provider in use; the TUI and
-//! CLI call the `Dashboard` and render its `Snapshot`. AI Gateway sign-ins
-//! read usage reports; a ChatGPT plan through Codex reads its limits, and a
-//! Grok plan its allowance and credits. All usage logic lives here.
-
 const std = @import("std");
 const builtin = @import("builtin");
 pub const report = @import("report.zig");
@@ -21,15 +15,10 @@ pub const Period = view.Period;
 pub const View = view.View;
 pub const Scope = report.Scope;
 
-/// Which service a request goes to; fx resolves the origin.
 pub const Service = enum {
-    /// `ai-gateway.vercel.sh` (`/v1/report`).
     gateway,
-    /// `api.vercel.com` (`/ai-gateway/usage-report`).
     vercel_api,
-    /// `chatgpt.com` (`/backend-api/wham/usage`).
     chatgpt,
-    /// The Grok CLI proxy, `cli-chat-proxy.grok.com/v1` (`/billing`).
     grok,
 };
 
@@ -37,10 +26,7 @@ pub const Request = struct {
     service: Service,
     path: []const u8,
     bearer: []const u8,
-    /// Sent as `x-vercel-ai-gateway-team` when set.
     team: ?[]const u8,
-    /// The provider account: `chatgpt-account-id` for ChatGPT, `x-userid`
-    /// for Grok.
     account_id: ?[]const u8 = null,
 };
 
@@ -49,31 +35,18 @@ pub const Response = struct {
     body: []u8,
 };
 
-/// `Unavailable` means no usable answer arrived. `BadResponse` means an answer
-/// arrived but cannot be used.
 pub const FetchError = error{ Cancelled, Unavailable, BadResponse, OutOfMemory };
 
 pub const Host = struct {
     ctx: ?*anyopaque = null,
-    /// Performs one GET. The body is allocated with `alloc`; caller frees it.
     fetch_fn: *const fn (ctx: ?*anyopaque, alloc: Allocator, request: Request, cancel: *std.atomic.Value(bool)) FetchError!Response,
-    /// Milliseconds since the Unix epoch.
     now_fn: *const fn (ctx: ?*anyopaque) i64,
-    /// The I/O implementation for files, locks and the worker.
     io_fn: *const fn (ctx: ?*anyopaque) Io,
-    /// The folder that holds fx's folder: the user's home directory, or the
-    /// parent of `$FX_HOME`. The cache lives in `<home>/<fx_dir_name>`.
     home: []const u8,
-    /// The name of fx's folder inside `home`.
     fx_dir_name: []const u8 = ".fx",
-    /// After the provider refuses a sign-in, a newer token for the same
-    /// sign-in that another fx process saved since, or null. Allocated with
-    /// `alloc`. Runs where the fetch runs, never under the dashboard's lock.
-    /// Null when the host cannot renew sign-ins.
     renew_fn: ?*const fn (ctx: ?*anyopaque, alloc: Allocator, renewal: Renewal) ?[]u8 = null,
 };
 
-/// The sign-in a refused fetch sent, for `Host.renew_fn`. Borrowed.
 pub const Renewal = struct {
     scope: Scope,
     rejected: []const u8,
@@ -81,41 +54,25 @@ pub const Renewal = struct {
     account_id: ?[]const u8,
 };
 
-/// The sign-in `/usage` reads with. The bearer is borrowed only for the call
-/// that receives it; the dashboard keeps its own copy.
 pub const Credential = struct {
     scope: Scope,
     bearer: []const u8,
-    /// Required for `.member`.
     team: ?[]const u8,
-    /// Stable per person: the fx login account, the ChatGPT account, or the
-    /// API key itself.
     subject: []const u8,
-    /// For `.codex` and `.grok`: the provider account the plan belongs to.
     account_id: ?[]const u8 = null,
-    /// Who the numbers belong to, shown in the heading, e.g.
-    /// `acme-design-tools-platform (fx login)`. Never a secret.
     label: []const u8 = "",
 };
 
-/// Why usage cannot be shown at all.
 pub const Unavailable = enum {
-    /// Not signed in to AI Gateway (a subscription provider, or no sign-in).
     no_gateway_sign_in,
-    /// fx login without a team.
     no_team,
-    /// Signed in to a provider whose usage `/usage` cannot show yet.
     unsupported_provider,
-    /// The provider's sign-in has expired; it renews on the next message.
     refresh_needed,
 };
 
-/// Why the last refresh failed. Cached numbers stay on screen.
 pub const Failure = enum {
     network,
-    /// 401/403: the provider refused this sign-in.
     refused,
-    /// 402/404: the team cannot use usage reports.
     not_available,
     rate_limited,
     server,
@@ -130,22 +87,15 @@ pub const Status = union(enum) {
     unavailable: Unavailable,
 };
 
-/// Everything `/usage` shows at one moment: a view per period, the status,
-/// and who the numbers belong to. Caller owns it.
 pub const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
-    /// Indexed by `@intFromEnum(Period)`.
     views: [Period.all.len]View,
     status: Status,
     label: []const u8,
-    /// When the snapshot was taken, for "updated Nm ago".
     now_ms: i64,
-    /// Whose usage this is; null when there is no usable sign-in.
     scope: ?Scope = null,
-    /// For `.codex`: the ChatGPT plan's limits, when fetched.
     codex_usage: ?codex.Usage = null,
     codex_at_ms: ?i64 = null,
-    /// For `.grok`: the Grok plan's allowance and credits, when fetched.
     grok_usage: ?grok.Usage = null,
     grok_at_ms: ?i64 = null,
 
@@ -153,18 +103,15 @@ pub const Snapshot = struct {
         return &self.views[@backingInt(period)];
     }
 
-    /// The member's budget, when AI Gateway reported one.
     pub fn budget(self: *const Snapshot) ?report.Budget {
         return self.views[0].budget;
     }
 
-    /// The UTC day the budget next resets, when known.
     pub fn budgetResetDay(self: *const Snapshot) ?i64 {
         const b = self.budget() orelse return null;
         return report.budgetResetDay(b.period, report.utcDay(self.now_ms));
     }
 
-    /// Codex tokens for `period` from ChatGPT's daily activity, when known.
     pub fn codexTokens(self: *const Snapshot, period: Period) ?u64 {
         const u = self.codex_usage orelse return null;
         const profile = u.profile orelse return null;
@@ -172,29 +119,23 @@ pub const Snapshot = struct {
         return profile.tokensBetween(range[0], range[1]);
     }
 
-    /// Each Codex model and speed's share of `period`, largest first.
     pub fn codexModelShares(self: *const Snapshot, period: Period, out: *[codex.max_shares]codex.Share) []codex.Share {
         const b = self.codexBreakdown() orelse return out[0..0];
         const range = self.days(period);
         return b.modelShares(range[0], range[1], out);
     }
 
-    /// Each surface's share of `period` (cli, desktop app, ...), largest first.
     pub fn codexSurfaceShares(self: *const Snapshot, period: Period, out: *[codex.max_shares]codex.Share) []codex.Share {
         const b = self.codexBreakdown() orelse return out[0..0];
         const range = self.days(period);
         return b.surfaceShares(range[0], range[1], out);
     }
 
-    /// Every Codex model and speed over all the breakdown's days: the names
-    /// the model table makes room for in every period.
     pub fn codexModelsAll(self: *const Snapshot, out: *[codex.max_shares]codex.Share) []codex.Share {
         const b = self.codexBreakdown() orelse return out[0..0];
         return b.modelShares(std.math.minInt(i64), std.math.maxInt(i64), out);
     }
 
-    /// Every surface over all the breakdown's days, largest first: the
-    /// surface table's columns in every period.
     pub fn codexSurfacesAll(self: *const Snapshot, out: *[codex.max_shares]codex.Share) []codex.Share {
         const b = self.codexBreakdown() orelse return out[0..0];
         return b.surfaceShares(std.math.minInt(i64), std.math.maxInt(i64), out);
@@ -205,7 +146,6 @@ pub const Snapshot = struct {
         return u.breakdown;
     }
 
-    /// The first and last UTC day of `period`, ending today.
     fn days(self: *const Snapshot, period: Period) [2]i64 {
         const today = report.utcDay(self.now_ms);
         return .{ switch (period) {
@@ -215,12 +155,10 @@ pub const Snapshot = struct {
         }, today };
     }
 
-    /// When the numbers on screen were fetched, if any are shown.
     pub fn fetchedAtMs(self: *const Snapshot) ?i64 {
         return self.fetchedAtMsFor(.today);
     }
 
-    /// When the numbers shown for `period` were fetched, if today's numbers are included.
     pub fn fetchedAtMsFor(self: *const Snapshot, period: Period) ?i64 {
         if (self.scope == .codex) return self.codex_at_ms;
         if (self.scope == .grok) return self.grok_at_ms;
@@ -257,30 +195,18 @@ pub const Dashboard = struct {
     mutex: Io.Mutex = .init,
     is_open: bool = false,
     fetch_state: policy.State = .{},
-    /// A new sign-in that has not had a fetch of its own finish or start yet,
-    /// because the previous sign-in's fetch was still running when it arrived.
     fetch_owed: bool = false,
     session: ?Session = null,
     unavailable: ?Unavailable = null,
     entry: ?cache.Owned = null,
-    /// In-memory partial result for the fetch in flight (or retained after a
-    /// later request fails); never written to the shared cache file.
     partial: ?Partial = null,
     failure: ?Failure = null,
-    /// Bumps on every change the UI should redraw for. `usize` keeps it
-    /// atomic on wasm32; readers only compare it, so wrapping is harmless.
     generation: std.atomic.Value(usize) = .init(0),
     worker: ?std.Thread = null,
-    /// Runs each fetch inside `tick` and `waitForFetch` instead of on a worker
-    /// thread: always in single-threaded builds (wasm), and in tests of that
-    /// path.
     inline_fetches: bool = builtin.single_threaded,
-    /// A fetch `inline_fetches` started, waiting for `tick` or `waitForFetch`
-    /// to run it outside the lock.
     queued_job: ?Job = null,
     cancel: std.atomic.Value(bool) = .init(false),
 
-    /// Comptime-callable, so an owner can hold a default dashboard.
     pub fn init(gpa: Allocator, host: Host) Dashboard {
         return .{ .gpa = gpa, .host = host };
     }
@@ -289,7 +215,6 @@ pub const Dashboard = struct {
         return self.host.io_fn(self.host.ctx);
     }
 
-    /// Cancels the fetch in flight and frees everything. Safe to call twice.
     pub fn deinit(self: *Dashboard) void {
         self.cancel.store(true, .release);
         self.joinWorker();
@@ -306,8 +231,6 @@ pub const Dashboard = struct {
         self.is_open = false;
     }
 
-    /// Enter on `/usage`: show what is cached for this sign-in at once, and
-    /// fetch when the floor allows. Never waits on the network.
     pub fn open(self: *Dashboard, credential: ?Credential) void {
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
@@ -317,7 +240,6 @@ pub const Dashboard = struct {
         self.bump();
     }
 
-    /// Enter on `/usage` when there is nothing to fetch with: shows why.
     pub fn openUnavailable(self: *Dashboard, reason: Unavailable) void {
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
@@ -332,7 +254,6 @@ pub const Dashboard = struct {
         self.is_open = false;
     }
 
-    /// `Ctrl+R`. Returns whether a fetch started.
     pub fn refresh(self: *Dashboard) bool {
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
@@ -341,11 +262,6 @@ pub const Dashboard = struct {
         return started;
     }
 
-    /// Call from the event loop; starts the 15-minute refresh when due, and a
-    /// new sign-in's first fetch once the previous sign-in's has finished.
-    /// With `inline_fetches`, it also runs the fetch `open`, `refresh` or this
-    /// call started, so call it only where the host's fetch may pulse the
-    /// event loop.
     pub fn tick(self: *Dashboard) void {
         {
             self.mutex.lockUncancelable(self.io());
@@ -355,12 +271,10 @@ pub const Dashboard = struct {
         self.runQueuedFetch();
     }
 
-    /// The host's clock, which snapshots are taken by.
     pub fn nowMs(self: *const Dashboard) i64 {
         return self.host.now_fn(self.host.ctx);
     }
 
-    /// Changes whenever the snapshot may differ; redraw when it moves.
     pub fn generationCount(self: *const Dashboard) u64 {
         return self.generation.load(.acquire);
     }
@@ -441,7 +355,6 @@ pub const Dashboard = struct {
         else
             .ready;
         const codex_entry: ?cache.Codex = if (entry) |e| e.codex else null;
-        // Allocate before the arena is copied into the result.
         const codex_usage: ?codex.Usage = if (codex_entry) |c| try c.value.clone(arena.allocator()) else null;
         const grok_entry: ?cache.Grok = if (entry) |e| e.grok else null;
         const grok_usage: ?grok.Usage = if (grok_entry) |g| try g.value.clone(arena.allocator()) else null;
@@ -459,15 +372,11 @@ pub const Dashboard = struct {
         };
     }
 
-    /// Waits for the fetch in flight, if any. For `fx usage` and tests.
     pub fn waitForFetch(self: *Dashboard) void {
         self.runQueuedFetch();
         self.joinWorker();
     }
 
-    /// Runs a fetch `inline_fetches` queued, without the lock: while a request
-    /// waits, the host's fetch may pulse the event loop, which calls back into
-    /// the dashboard to redraw.
     fn runQueuedFetch(self: *Dashboard) void {
         const job = blk: {
             self.mutex.lockUncancelable(self.io());
@@ -507,7 +416,6 @@ pub const Dashboard = struct {
         const identity = cache.identityOf(c.scope, c.subject, team);
         if (self.session) |*s| {
             if (std.mem.eql(u8, &s.identity, &identity)) {
-                // Same person; take the fresher token.
                 const bearer = self.gpa.dupe(u8, c.bearer) catch return;
                 std.crypto.secureZero(u8, s.bearer);
                 self.gpa.free(s.bearer);
@@ -542,13 +450,9 @@ pub const Dashboard = struct {
         };
         self.unavailable = null;
         self.failure = null;
-        // The floor is per sign-in: another sign-in's fetch says nothing about
-        // how fresh these numbers are. A fetch still running for it finishes
-        // first, so the first fetch for this one may be owed to `tick`.
         self.fetch_state.last_start_ms = null;
         self.fetch_state.failed_at_ms = null;
         self.fetch_owed = true;
-        // Another identity's numbers never stay on screen (ShowsOwnIdentity).
         if (self.partial) |*p| p.owned.deinit();
         self.partial = null;
         if (self.entry) |*e| e.deinit();
@@ -566,18 +470,12 @@ pub const Dashboard = struct {
         self.unavailable = reason;
     }
 
-    /// Re-reads this sign-in's entry from the shared cache, which other fx
-    /// processes may have written since, keeping the newer of each part. The
-    /// file normally holds at least what is in memory, but after it was
-    /// unreadable a store may have started over from less. A missing or
-    /// unreadable file keeps what is in memory.
     fn reloadEntryLocked(self: *Dashboard) void {
         const s = self.session orelse return;
         var fresh = self.readCache(s.identity) orelse return;
         const now = self.host.now_fn(self.host.ctx);
         const base: cache.Entry = if (self.entry) |*e| e.entry else .{};
         const merged = cache.own(self.gpa, s.identity, cache.merge(base, fresh.entry, now)) catch {
-            // Keep the existing in-memory entry (or null) on OOM so an unfiltered future-day cache never enters self.entry.
             fresh.deinit();
             return;
         };
@@ -586,8 +484,6 @@ pub const Dashboard = struct {
         self.entry = merged;
     }
 
-    /// A copy of the entry the dashboard holds, when it is for `identity`.
-    /// Called by the worker; the copy outlives the lock.
     fn ownedEntryFor(self: *Dashboard, identity: cache.Identity) ?cache.Owned {
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
@@ -603,8 +499,6 @@ pub const Dashboard = struct {
         return cache.read(self.gpa, self.io(), fx_dir, identity);
     }
 
-    /// The home directory, if the host gave an absolute one. An empty or
-    /// relative `$HOME` counts as none, as everywhere else in fx.
     fn openHome(self: *Dashboard) ?Io.Dir {
         if (!Io.Dir.path.isAbsolute(self.host.home)) return null;
         return Io.Dir.openDirAbsolute(self.io(), self.host.home, .{}) catch null;
@@ -616,8 +510,6 @@ pub const Dashboard = struct {
         return home.openDir(self.io(), self.host.fx_dir_name, .{}) catch null;
     }
 
-    /// `~/.fx`, created private when missing: `fx usage` with only an API
-    /// key may run before anything else made it.
     fn openOrCreateFxDir(self: *Dashboard) ?Io.Dir {
         var home = self.openHome() orelse return null;
         defer home.close(self.io());
@@ -632,18 +524,13 @@ pub const Dashboard = struct {
         const s = self.session orelse return false;
         const now = self.host.now_fn(self.host.ctx);
         if (!policy.due(trigger, self.is_open, self.fetch_state, now)) return false;
-        // Another process may already hold today's finished days.
         self.reloadEntryLocked();
         const finished_day: ?i64 = if (self.entry) |e| (if (e.entry.finished) |f| f.day else null) else null;
         const job = Job.init(self.gpa, s, policy.plan(s.scope, finished_day, now), now) catch return false;
         if (builtin.single_threaded or self.inline_fetches) {
-            // `open` and `refresh` only queue it, because a key read during
-            // a model turn can call them; `tick` or `waitForFetch` runs it
-            // once the lock is free.
             self.cancel.store(false, .release);
             self.queued_job = job;
         } else {
-            // The previous worker has finished (in_flight is false); reap it.
             if (self.worker) |t| {
                 t.join();
                 self.worker = null;
@@ -671,7 +558,6 @@ pub const Dashboard = struct {
                 self.installOwnedLocked(job, owned);
             },
             .failed => |failure| {
-                // Only this sign-in's own failures hold its floor.
                 const current = if (self.session) |s| std.mem.eql(u8, &s.identity, &job.identity) else false;
                 if (current) {
                     self.fetch_owed = false;
@@ -687,7 +573,6 @@ pub const Dashboard = struct {
     fn installOwnedLocked(self: *Dashboard, job: *const Job, owned: cache.Owned) void {
         const current = if (self.session) |s| std.mem.eql(u8, &s.identity, &job.identity) else false;
         if (current) {
-            // This sign-in has had its fetch.
             self.fetch_owed = false;
             self.failure = null;
             if (self.partial) |*p| p.owned.deinit();
@@ -696,8 +581,6 @@ pub const Dashboard = struct {
             self.entry = owned;
             self.adoptRenewedBearerLocked(job);
         } else {
-            // The sign-in changed mid-fetch: the answer is cached
-            // for its own identity but not shown.
             var o = owned;
             o.deinit();
         }
@@ -739,8 +622,6 @@ pub const Dashboard = struct {
         self.bump();
     }
 
-    /// Later fetches send the token a refused fetch renewed to, unless the
-    /// session took a fresher one from fx while the fetch ran.
     fn adoptRenewedBearerLocked(self: *Dashboard, job: *const Job) void {
         const rejected = job.rejected orelse return;
         const s = if (self.session) |*session| session else return;
@@ -772,7 +653,6 @@ const Job = struct {
     account_id: ?[]u8,
     plan: policy.Plan,
     started_ms: i64,
-    /// The token the provider refused, once `bearer` holds its renewal.
     rejected: ?[]u8 = null,
 
     fn init(gpa: Allocator, s: Session, plan: policy.Plan, now: i64) !Job {
@@ -802,8 +682,6 @@ const Job = struct {
         if (self.account_id) |a| gpa.free(a);
     }
 
-    /// Swaps in a newer token for the refused one: once, when the host has
-    /// one. Returns whether the fetch can run again.
     fn renew(self: *Job, dashboard: *Dashboard) bool {
         if (self.rejected != null) return false;
         const renew_fn = dashboard.host.renew_fn orelse return false;
@@ -824,15 +702,12 @@ fn runJob(dashboard: *Dashboard, job_value: Job) void {
     var job = job_value;
     defer job.deinit(dashboard.gpa);
     var outcome = fetchAll(dashboard, &job);
-    // Another fx process may have renewed the sign-in since fx read it, and
-    // the provider then refuses the old token: one more fetch with the new one.
     if (outcome == .failed and outcome.failed == .refused and job.renew(dashboard)) {
         outcome = fetchAll(dashboard, &job);
     }
     dashboard.finishJob(&job, outcome);
 }
 
-/// The failure that stopped a fetch, carried beside `error.Stop`.
 const Run = struct {
     dashboard: *Dashboard,
     job: *const Job,
@@ -866,15 +741,12 @@ fn fetchAll(dashboard: *Dashboard, job: *const Job) Outcome {
     const fetched = collect(&run) catch return run.stop;
 
     const now = dashboard.host.now_fn(dashboard.host.ctx);
-    // What the dashboard holds now counts too: the plan may have skipped
-    // parts it already had, and the file may hold less after it was unreadable.
     var latest = dashboard.ownedEntryFor(job.identity);
     defer if (latest) |*l| l.deinit();
     const held: ?cache.Entry = if (latest) |l| l.entry else null;
     var fx_dir = dashboard.openOrCreateFxDir() orelse return unsaved(dashboard, job, fetched, now, held);
     defer fx_dir.close(dashboard.io());
     const stored = cache.store(dashboard.gpa, dashboard.io(), fx_dir, job.identity, fetched, now, held) catch |err| switch (err) {
-        // The fetch itself is unfit to keep.
         error.InvalidCache => return .{ .failed = .cache },
         else => return unsaved(dashboard, job, fetched, now, held),
     };
@@ -885,9 +757,6 @@ fn publishProgress(run: *Run, fetched: cache.Entry, available: view.Availability
     run.dashboard.publishPartial(run.job, fetched, available);
 }
 
-/// What a fetch shows when the cache cannot be written (a read-only or
-/// misplaced `~/.fx/usage-cache`): the fetch merged with whatever can still
-/// be read, or else with what the dashboard holds, kept in memory only.
 fn unsaved(dashboard: *Dashboard, job: *const Job, fetched: cache.Entry, now: i64, held: ?cache.Entry) Outcome {
     var on_disk = dashboard.readCache(job.identity);
     defer if (on_disk) |*d| d.deinit();
@@ -926,7 +795,6 @@ fn collect(run: *Run) error{Stop}!cache.Entry {
         }
     }
     if (job.plan.budget) {
-        // The budget line is extra: a failure here keeps the usage numbers.
         if (fetchBudget(run)) |budget| {
             if (budget) |value| fetched.budget = .{ .at_ms = job.started_ms, .value = value };
         } else |_| {}
@@ -954,8 +822,6 @@ fn fetchRows(run: *Run, range: [2]i64) error{Stop}![]const report.ModelRow {
     return rows.models;
 }
 
-/// A ChatGPT plan's limits, then its token activity and its usage by model
-/// and surface. Borrows from `run`.
 fn fetchCodex(run: *Run) error{Stop}!codex.Usage {
     const job = run.job;
     const dashboard = run.dashboard;
@@ -971,8 +837,6 @@ fn fetchCodex(run: *Run) error{Stop}!codex.Usage {
     run.codex_part = owned;
     var value = owned.usage;
     publishProgress(run, .{ .codex = .{ .at_ms = job.started_ms, .value = value } }, .{ .days_7 = false, .month = false });
-    // The activity and breakdown are extra: a failure keeps the limits, and
-    // the cache keeps what it already has.
     if (fetchProfile(run)) |profile| {
         value.profile = profile;
         publishProgress(run, .{ .codex = .{ .at_ms = job.started_ms, .value = value } }, .{ .days_7 = false, .month = false });
@@ -981,8 +845,6 @@ fn fetchCodex(run: *Run) error{Stop}!codex.Usage {
     return value;
 }
 
-/// From the earlier of the month's first day and six days ago, so one
-/// request covers today, 7d and the month.
 fn fetchBreakdown(run: *Run) error{Stop}!codex.Breakdown {
     const job = run.job;
     const gpa = run.dashboard.gpa;
@@ -1018,8 +880,6 @@ fn fetchProfile(run: *Run) error{Stop}!codex.Profile {
     return owned.profile;
 }
 
-/// A Grok plan's billing, then its settings for the plan's name. Borrows
-/// from `run`.
 fn fetchGrok(run: *Run) error{Stop}!grok.Usage {
     const job = run.job;
     const gpa = run.dashboard.gpa;
@@ -1035,8 +895,6 @@ fn fetchGrok(run: *Run) error{Stop}!grok.Usage {
     run.grok_part = owned;
     var value = owned.usage;
     publishProgress(run, .{ .grok = .{ .at_ms = job.started_ms, .value = value } }, .{ .days_7 = false, .month = false });
-    // The plan's name is extra: a failure keeps the billing, and the cache
-    // keeps the name it already has.
     if (fetchGrokSettings(run)) |settings| value.settings = settings else |_| {}
     return value;
 }
@@ -1067,7 +925,6 @@ fn fetchBudget(run: *Run) error{Stop}!?report.Budget {
     return report.parseBudget(run.dashboard.gpa, body) catch run.fail(.{ .failed = .bad_response });
 }
 
-/// One GET; returns the body of a 200, or stops with the failure it maps to.
 fn get(run: *Run, request: Request) error{Stop}![]u8 {
     const dashboard = run.dashboard;
     const response = dashboard.host.fetch_fn(dashboard.host.ctx, dashboard.gpa, request, &dashboard.cancel) catch |err| return run.fail(switch (err) {
@@ -1098,48 +955,32 @@ test {
     _ = grok;
 }
 
-// ---------------------------------------------------------------------------
-// Dashboard tests
-
 const testing = std.testing;
 
 const FakeGateway = struct {
     mutex: Io.Mutex = .init,
     now_ms: i64 = 20737 * std.time.ms_per_day + 3 * std.time.ms_per_hour,
     status: u16 = 200,
-    /// For `wham/profiles/me` only.
     profile_status: u16 = 200,
-    /// For Grok's `/settings` only.
     settings_status: u16 = 200,
     paths: [16][160]u8 = undefined,
     path_lens: [16]usize = undefined,
     teams: [16]bool = undefined,
     accounts: [16]bool = undefined,
     count: usize = 0,
-    /// While set, every request waits, so a test can keep a fetch in flight.
     held: std.atomic.Value(bool) = .init(false),
-    /// While set, requests whose path contains `slow_match` signal `slow_entered`
-    /// and wait until `slow_release` is set.
     slow_match: ?[]const u8 = null,
     slow_entered: std.atomic.Value(bool) = .init(false),
     slow_release: std.atomic.Value(bool) = .init(true),
-    /// Status returned for requests whose path contains `fail_match`.
     fail_match: ?[]const u8 = null,
     fail_status: u16 = 500,
-    /// When set, every request first redraws and ticks this dashboard, as the
-    /// WebAssembly terminal's pulse does while a request waits.
     reenter: ?*Dashboard = null,
     reentries: usize = 0,
-    /// A token the provider refuses with 401, as after another fx process
-    /// renewed the sign-in.
     refused_bearer: ?[]const u8 = null,
     refusals: usize = 0,
-    /// What `renew_fn` offers for the refused token; null offers nothing.
     renewed_bearer: ?[]const u8 = null,
     renewals: usize = 0,
-    /// When set, every request fails with this error, as the host's send does.
     fail_with: ?FetchError = null,
-    /// Optional override for `/v1/report` response bodies in tests.
     gateway_body_fn: ?*const fn ([]const u8) []const u8 = null,
 
     const today_body = "{\"results\":[{\"model\":\"anthropic/claude-opus-5.5\",\"request_count\":10,\"input_tokens\":5,\"total_cost\":2.5}]}";
@@ -1256,7 +1097,6 @@ test "opening shows the cache at once and fills it from AI Gateway in the backgr
 
     dashboard.open(member);
     dashboard.waitForFetch();
-    // First fetch: today, the finished week and month, and the budget.
     try testing.expectEqual(@as(usize, 4), gateway.count);
     try testing.expectEqualStrings("/v1/report?start_date=2026-10-11&end_date=2026-10-11&group_by=model&metered_scope=user", gateway.path(0));
     try testing.expect(gateway.teams[0]);
@@ -1271,10 +1111,8 @@ test "opening shows the cache at once and fills it from AI Gateway in the backgr
     try testing.expectApproxEqAbs(@as(f64, 43), snap.of(.month).totals.total_cost, 1e-9);
     try testing.expectEqual(@as(usize, 2), snap.of(.days_7).models.len);
     try testing.expectApproxEqAbs(@as(f64, 6596.55), snap.budget().?.spent, 1e-9);
-    // 2026-10-11: a monthly budget resets on Nov 1.
     try testing.expectEqual(report.MonthDay{ .year = 2026, .month = 11, .day = 1 }, report.monthDay(snap.budgetResetDay().?));
 
-    // A second process opening later reads the shared cache immediately.
     var other_gateway: FakeGateway = .{ .now_ms = gateway.now_ms + 1000 };
     var other = Dashboard.init(testing.allocator, other_gateway.host(home));
     defer other.deinit();
@@ -1283,7 +1121,6 @@ test "opening shows the cache at once and fills it from AI Gateway in the backgr
     defer instant.deinit();
     try testing.expectApproxEqAbs(@as(f64, 2.5), instant.of(.today).totals.total_cost, 1e-9);
     other.waitForFetch();
-    // It already has today's finished days: only today and the budget.
     try testing.expectEqual(@as(usize, 2), other_gateway.count);
 }
 
@@ -1299,7 +1136,6 @@ test "without a worker thread, tick runs the fetch open started, outside the loc
     gateway.reenter = &dashboard;
 
     dashboard.open(api_key);
-    // Opening only queues the fetch.
     try testing.expectEqual(@as(usize, 0), gateway.count);
     {
         var queued = try dashboard.snapshot(testing.allocator);
@@ -1308,8 +1144,6 @@ test "without a worker thread, tick runs the fetch open started, outside the loc
     }
 
     dashboard.tick();
-    // Today and the finished week and month, each redrawing and ticking the
-    // dashboard while it waited, without starting another fetch.
     try testing.expectEqual(@as(usize, 3), gateway.count);
     try testing.expectEqual(@as(usize, 3), gateway.reentries);
     var snap = try dashboard.snapshot(testing.allocator);
@@ -1317,7 +1151,6 @@ test "without a worker thread, tick runs the fetch open started, outside the loc
     try testing.expect(snap.status == .ready);
     try testing.expectApproxEqAbs(@as(f64, 2.5), snap.of(.today).totals.total_cost, 1e-9);
 
-    // `Ctrl+R` queues the next fetch, and `fx usage` runs one by waiting for it.
     try testing.expect(dashboard.refresh());
     try testing.expectEqual(@as(usize, 3), gateway.count);
     dashboard.waitForFetch();
@@ -1336,7 +1169,6 @@ test "a fetch queued without a worker thread is freed if it never runs" {
     dashboard.open(member);
     dashboard.deinit();
     try testing.expectEqual(@as(usize, 0), gateway.count);
-    // A second deinit finds nothing left to free.
     dashboard.deinit();
 }
 
@@ -1346,7 +1178,6 @@ test "a dashboard reads what another fx process stored since" {
     const home = try testHome(&tmp);
     defer testing.allocator.free(home);
 
-    // The first process fetches on Oct 10, finished days included.
     var first_gateway: FakeGateway = .{ .now_ms = 20736 * std.time.ms_per_day + 23 * std.time.ms_per_hour };
     var first = Dashboard.init(testing.allocator, first_gateway.host(home));
     defer first.deinit();
@@ -1355,7 +1186,6 @@ test "a dashboard reads what another fx process stored since" {
     try testing.expectEqual(@as(usize, 3), first_gateway.count);
     first.close();
 
-    // On Oct 11 a second process stores today and today's finished days.
     var second_gateway: FakeGateway = .{};
     var second = Dashboard.init(testing.allocator, second_gateway.host(home));
     defer second.deinit();
@@ -1363,7 +1193,6 @@ test "a dashboard reads what another fx process stored since" {
     second.waitForFetch();
     try testing.expectEqual(@as(usize, 3), second_gateway.count);
 
-    // The first reopens and its own fetch fails: it shows the second's today.
     first_gateway.now_ms = second_gateway.now_ms + 30 * std.time.ms_per_s;
     first_gateway.status = 500;
     first.open(api_key);
@@ -1375,8 +1204,6 @@ test "a dashboard reads what another fx process stored since" {
         try testing.expectEqual(@as(?i64, second_gateway.now_ms), shown.of(.today).fetched_at_ms);
     }
 
-    // While the first stays open, the second stores Oct 12: the first's
-    // next redraw shows it.
     second_gateway.now_ms += std.time.ms_per_day;
     try testing.expect(second.refresh());
     second.waitForFetch();
@@ -1388,8 +1215,6 @@ test "a dashboard reads what another fx process stored since" {
         try testing.expectEqual(@as(?i64, second_gateway.now_ms), shown.of(.today).fetched_at_ms);
     }
 
-    // On Oct 13 the second stores the finished days first; the first's
-    // refresh then reads only today.
     second_gateway.now_ms += std.time.ms_per_day;
     try testing.expect(second.refresh());
     second.waitForFetch();
@@ -1430,8 +1255,6 @@ test "a Codex sign-in reads its plan's limits from ChatGPT" {
 
     dashboard.open(chatgpt);
     dashboard.waitForFetch();
-    // Limits, activity and the breakdown from the month's first day, all to
-    // ChatGPT with the account and no team.
     try testing.expectEqual(@as(usize, 3), gateway.count);
     try testing.expectEqualStrings("/backend-api/wham/usage", gateway.path(0));
     try testing.expectEqualStrings("/backend-api/wham/profiles/me", gateway.path(1));
@@ -1465,7 +1288,6 @@ test "a Codex sign-in reads its plan's limits from ChatGPT" {
     try testing.expectEqualStrings("cli", surfaces[0].name);
     try testing.expectEqualStrings("desktop app", surfaces[1].name);
 
-    // Another process opens instantly from the shared cache.
     var other_gateway: FakeGateway = .{ .now_ms = gateway.now_ms + 1000 };
     var other = Dashboard.init(testing.allocator, other_gateway.host(home));
     defer other.deinit();
@@ -1475,7 +1297,6 @@ test "a Codex sign-in reads its plan's limits from ChatGPT" {
     try testing.expectEqualStrings("plus", instant.codex_usage.?.plan);
     other.waitForFetch();
 
-    // The AI Gateway sign-in never sees the Codex numbers, and back.
     dashboard.close();
     dashboard.open(member);
     var gateway_snap = try dashboard.snapshot(testing.allocator);
@@ -1505,7 +1326,6 @@ test "a failed Codex activity request keeps the limits and the stored activity" 
 
     var snap = try dashboard.snapshot(testing.allocator);
     defer snap.deinit();
-    // The refresh counts as fresh: the limits came back.
     try testing.expect(snap.status == .ready);
     try testing.expectEqual(@as(?i64, gateway.now_ms), snap.codex_at_ms);
     try testing.expectEqual(@as(?u64, 1000), snap.codex_usage.?.profile.?.lifetime_tokens);
@@ -1523,7 +1343,6 @@ test "a Grok sign-in reads its plan's billing and name from the Grok proxy" {
 
     dashboard.open(xai);
     dashboard.waitForFetch();
-    // Billing, then settings, both with the user and no team.
     try testing.expectEqual(@as(usize, 2), gateway.count);
     try testing.expectEqualStrings("/billing?format=credits", gateway.path(0));
     try testing.expectEqualStrings("/settings", gateway.path(1));
@@ -1544,7 +1363,6 @@ test "a Grok sign-in reads its plan's billing and name from the Grok proxy" {
     try testing.expect(snap.codex_usage == null);
     try testing.expectEqual(@as(usize, 0), snap.of(.month).models.len);
 
-    // A failed settings request keeps the new billing and the stored name.
     gateway.settings_status = 500;
     gateway.now_ms += policy.floor_ms;
     try testing.expect(dashboard.refresh());
@@ -1556,7 +1374,6 @@ test "a Grok sign-in reads its plan's billing and name from the Grok proxy" {
     try testing.expectEqual(@as(?i64, gateway.now_ms), again.grok_at_ms);
     try testing.expectEqualStrings("SuperGrok", again.grok_usage.?.plan().?);
 
-    // A refused sign-in fails the refresh and keeps the numbers on screen.
     gateway.status = 401;
     gateway.now_ms += policy.floor_ms;
     try testing.expect(dashboard.refresh());
@@ -1578,21 +1395,19 @@ test "the floor holds open and the 15-minute timer, never r" {
 
     dashboard.open(api_key);
     dashboard.waitForFetch();
-    try testing.expectEqual(@as(usize, 3), gateway.count); // no budget for an API key
+    try testing.expectEqual(@as(usize, 3), gateway.count);
     try testing.expect(!gateway.teams[0]);
     try testing.expect(std.mem.endsWith(u8, gateway.path(0), "&api_key_id=self"));
 
     gateway.now_ms += 30 * std.time.ms_per_s;
     dashboard.tick();
     try testing.expectEqual(@as(usize, 3), gateway.count);
-    // r fetches at once, inside the floor or not, and again after that.
     try testing.expect(dashboard.refresh());
     dashboard.waitForFetch();
     try testing.expectEqual(@as(usize, 4), gateway.count);
     try testing.expect(dashboard.refresh());
     dashboard.waitForFetch();
     try testing.expectEqual(@as(usize, 5), gateway.count);
-    // Reopening inside the floor shows the cache without fetching.
     dashboard.close();
     dashboard.open(api_key);
     try testing.expectEqual(@as(usize, 5), gateway.count);
@@ -1677,12 +1492,10 @@ test "a sign-in another fx renewed is refused once, then fetched with the new to
     defer first.deinit();
     try testing.expect(first.status == .ready);
     try testing.expectApproxEqAbs(@as(f64, 2.5), first.of(.today).totals.total_cost, 1e-9);
-    // One refused request, then the whole fetch again with the new token.
     try testing.expectEqual(@as(usize, 1), gateway.refusals);
     try testing.expectEqual(@as(usize, 1), gateway.renewals);
     try testing.expectEqual(@as(usize, 5), gateway.count);
 
-    // Later fetches send the new token at once.
     gateway.now_ms += policy.floor_ms;
     try testing.expect(dashboard.refresh());
     dashboard.waitForFetch();
@@ -1755,18 +1568,15 @@ test "a clock corrected backward does not freeze /usage" {
     var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
     defer dashboard.deinit();
 
-    // The clock ran a day ahead when this was fetched and stored.
     gateway.now_ms = real + std.time.ms_per_day;
     dashboard.open(api_key);
     dashboard.waitForFetch();
     dashboard.close();
 
-    // Corrected: reopening fetches at once, and the result is shown and kept.
     gateway.now_ms = real;
     const before = gateway.count;
     dashboard.open(api_key);
     dashboard.waitForFetch();
-    // Today plus the finished days, which were stored for tomorrow.
     try testing.expectEqual(@as(usize, 3), gateway.count - before);
     {
         var shown = try dashboard.snapshot(testing.allocator);
@@ -1777,7 +1587,6 @@ test "a clock corrected backward does not freeze /usage" {
         try testing.expect(shown.of(.days_7).finished_current);
     }
 
-    // The next refresh reads only today again.
     gateway.now_ms = real + 2 * std.time.ms_per_min;
     const again = gateway.count;
     try testing.expect(dashboard.refresh());
@@ -1797,7 +1606,6 @@ test "an unreadable cache file keeps the finished days on screen and in the file
     dashboard.open(api_key);
     dashboard.waitForFetch();
 
-    // Something else (garbage, or another fx version's schema) replaces the file.
     const identity = cache.identityOf(.api_key, api_key.subject, "");
     var name_buf: [128]u8 = undefined;
     const name = try std.mem.print(&name_buf, ".fx/{s}/{s}.json", .{ cache.dir_name, &identity });
@@ -1807,7 +1615,6 @@ test "an unreadable cache file keeps the finished days on screen and in the file
     const before = gateway.count;
     try testing.expect(dashboard.refresh());
     dashboard.waitForFetch();
-    // Only today is read; the finished days come from what the fetch was planned from.
     try testing.expectEqual(@as(usize, 1), gateway.count - before);
     {
         var shown = try dashboard.snapshot(testing.allocator);
@@ -1815,7 +1622,6 @@ test "an unreadable cache file keeps the finished days on screen and in the file
         try testing.expect(shown.of(.days_7).finished_current);
         try testing.expect(shown.of(.days_7).totals.total_cost > 40);
     }
-    // The file has them again for every other fx process.
     var other = Dashboard.init(testing.allocator, gateway.host(home));
     defer other.deinit();
     other.open(api_key);
@@ -1829,7 +1635,6 @@ test "a cache that cannot be written still shows what was fetched" {
     defer tmp.cleanup();
     const home = try testHome(&tmp);
     defer testing.allocator.free(home);
-    // `usage-cache` is a file, so nothing can be stored.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".fx/" ++ cache.dir_name, .data = "not a directory" });
     var gateway: FakeGateway = .{};
     var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
@@ -1855,7 +1660,6 @@ test "a dashboard never shows less than it had when the file goes back" {
     dashboard.open(api_key);
     dashboard.waitForFetch();
 
-    // A store that started over from an unreadable file left an older entry.
     const identity = cache.identityOf(.api_key, api_key.subject, "");
     const older = try cache.encode(testing.allocator, identity, .{
         .today = .{ .day = report.utcDay(gateway.now_ms), .at_ms = gateway.now_ms - std.time.ms_per_hour, .models = &.{} },
@@ -1882,7 +1686,6 @@ test "a provider switch fetches the new sign-in at once, and r works for it" {
     dashboard.open(member);
     dashboard.waitForFetch();
 
-    // Seconds later the provider changes and /usage opens again.
     dashboard.close();
     gateway.now_ms += 5 * std.time.ms_per_s;
     const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9", .label = "codex (ChatGPT)" };
@@ -1894,7 +1697,6 @@ test "a provider switch fetches the new sign-in at once, and r works for it" {
     defer shown.deinit();
     try testing.expectEqual(@as(?i64, gateway.now_ms), shown.codex_at_ms);
 
-    // r fetches for it at once too.
     gateway.now_ms += 5 * std.time.ms_per_s;
     const before_r = gateway.count;
     try testing.expect(dashboard.refresh());
@@ -1922,13 +1724,11 @@ test "a sign-in that arrives during another's fetch gets its fetch when that one
     defer before.deinit();
     try testing.expect(before.codex_at_ms == null);
 
-    // The next event-loop pass starts it, without waiting out any floor.
     dashboard.tick();
     dashboard.waitForFetch();
     var after = try dashboard.snapshot(testing.allocator);
     defer after.deinit();
     try testing.expectEqual(@as(?i64, gateway.now_ms), after.codex_at_ms);
-    // Owed once: later passes wait for the 15-minute timer.
     const fetched = gateway.count;
     dashboard.tick();
     dashboard.waitForFetch();
@@ -2049,7 +1849,6 @@ test "a partial result stays in memory only and is not written to the cache file
     while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
 
     const identity = cache.identityOf(.api_key, api_key.subject, "");
-    // While 7d is pending, today is in memory only: nothing is stored on disk yet.
     if (cache.read(testing.allocator, testing.io, tmp.dir, identity)) |*on_disk| {
         var owned = on_disk.*;
         owned.deinit();
@@ -2065,7 +1864,6 @@ test "a partial result stays in memory only and is not written to the cache file
 
     gateway.slow_release.store(true, .release);
     dashboard.waitForFetch();
-    // Month failed: still no partial cache file written on disk.
     if (cache.read(testing.allocator, testing.io, fx_dir, identity)) |*on_disk| {
         var owned = on_disk.*;
         owned.deinit();
@@ -2285,7 +2083,6 @@ test "1875_U1: uncached in-memory 7d from yesterday stays visible across UTC mid
     const day1_ms = 20736 * day_ms + 3 * std.time.ms_per_hour;
     const day2_ms = day1_ms + day_ms;
 
-    // Day 1 with no disk cache: today and 7d succeed, month fails -> partial in memory only.
     var day1_gw: FakeGateway = .{
         .now_ms = day1_ms,
         .gateway_body_fn = cachedDaysBody,
@@ -2305,7 +2102,6 @@ test "1875_U1: uncached in-memory 7d from yesterday stays visible across UTC mid
         try testing.expect(day1_snap.of(.month).empty());
     }
 
-    // Advance past UTC midnight to Day 2 in the same process; hold 7d after Day 2 today arrives.
     var day2_gw: FakeGateway = .{
         .now_ms = day2_ms,
         .gateway_body_fn = cachedDaysBody,
@@ -2442,7 +2238,6 @@ test "1875_U4: first day of month skips month range request and marks month curr
     defer tmp.cleanup();
     const home = try testHome(&tmp);
     defer testing.allocator.free(home);
-    // 2026-10-01 is UTC day 20727.
     const oct1_ms: i64 = 20727 * std.time.ms_per_day + 3 * std.time.ms_per_hour;
     try testing.expect(policy.plan(.member, null, oct1_ms).monthRange() == null);
 
@@ -2472,7 +2267,6 @@ test "1875_U4: first day of month skips month range request and marks month curr
 
     gateway.slow_release.store(true, .release);
     dashboard.waitForFetch();
-    // Only today, 7d, and budget (no month report call).
     try testing.expectEqual(@as(usize, 3), gateway.count);
 }
 
@@ -2485,8 +2279,6 @@ test "2026_U1: straddling Day 1 7d arriving after UTC midnight keeps days_7 avai
     const day1_ms = 20736 * day_ms + (23 * 60 + 59) * std.time.ms_per_min;
     const day2_ms = 20737 * day_ms + 1_000;
 
-    // Uncached Day 1 fetch starts at 23:59, crosses UTC midnight to Day 2 00:00:01
-    // before 7d returns, and month fails.
     var gateway: FakeGateway = .{
         .now_ms = day1_ms,
         .gateway_body_fn = cachedDaysBody,
@@ -2525,7 +2317,6 @@ test "2026_U2: backward wall-clock jump keeps Day 1 7d when Day 2 7d arrives" {
     const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
     const day2_ms = 20737 * day_ms + 1_000;
 
-    // Day 1 with no disk cache: today + 7d succeed, month fails -> Day 1 7d in memory.
     var day1_gw: FakeGateway = .{
         .now_ms = day1_ms,
         .gateway_body_fn = cachedDaysBody,
@@ -2537,7 +2328,6 @@ test "2026_U2: backward wall-clock jump keeps Day 1 7d when Day 2 7d arrives" {
     dashboard.open(api_key);
     dashboard.waitForFetch();
 
-    // Advance to Day 2, hold Day 2 7d after Day 2 today arrives, then step clock back to Day 1.
     var day2_gw: FakeGateway = .{
         .now_ms = day2_ms,
         .gateway_body_fn = cachedDaysBody,
@@ -2563,7 +2353,6 @@ test "2026_U2: backward wall-clock jump keeps Day 1 7d when Day 2 7d arrives" {
     try testing.expectApproxEqAbs(@as(f64, 10), snap.of(.days_7).totals.total_cost, 1e-9);
     try testing.expectEqualStrings("provider/week-cached", snap.of(.days_7).models[0].model);
 
-    // Future-day partial on a Day 1 partial with month available must also keep Day 1 month.
     var tmp2 = testing.tmpDir(.{});
     defer tmp2.cleanup();
     const home2 = try testHome(&tmp2);
@@ -2615,7 +2404,6 @@ test "2026_U3: straddling Day 1 7d does not overwrite Day 1 month on Day 2" {
     const day1_ms = 20736 * day_ms + (23 * 60 + 59) * std.time.ms_per_min;
     const day2_ms = 20737 * day_ms + 1_000;
 
-    // Seed Day 1 7d + month in memory (self.partial) without disk cache.
     var gateway: FakeGateway = .{
         .now_ms = day1_ms,
         .gateway_body_fn = cachedDaysBody,
@@ -2631,7 +2419,6 @@ test "2026_U3: straddling Day 1 7d does not overwrite Day 1 month on Day 2" {
     dashboard.open(member);
     while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
 
-    // Straddling Day 1 fetch's 7d arrives on Day 2 with month failing.
     gateway.now_ms = day2_ms;
     const session = blk: {
         dashboard.mutex.lockUncancelable(testing.io);
@@ -2666,7 +2453,6 @@ test "2065_U1: resolveSnapshotPartialLocked drops future-day finished month afte
     const home = try testHome(&tmp);
     defer testing.allocator.free(home);
 
-    // Block ~/.fx/usage-cache with a regular file so Day 2 lives only in self.entry.
     const dot_fx = try std.Io.Dir.path.join(testing.allocator, &.{ home, ".fx" });
     defer testing.allocator.free(dot_fx);
     try std.Io.Dir.cwd().createDirPath(testing.io, dot_fx);
@@ -2688,7 +2474,6 @@ test "2065_U1: resolveSnapshotPartialLocked drops future-day finished month afte
     dashboard.open(api_key);
     dashboard.waitForFetch();
 
-    // Clock steps back to Day 1; Day 1 today + 7d succeed while month fails (500).
     var day1_gw: FakeGateway = .{
         .now_ms = day1_ms,
         .gateway_body_fn = cachedDaysBody,
@@ -2782,11 +2567,9 @@ test "2125_U1: reloadEntryLocked filters future-day disk cache when self.entry i
     };
     var dashboard = Dashboard.init(testing.allocator, day1_gw.host(home));
     defer dashboard.deinit();
-    // Open while no cache exists so self.entry starts null.
     dashboard.open(api_key);
     dashboard.waitForFetch();
 
-    // Another fx process writes a Day 2 cache entry while its clock is ahead.
     const dot_fx = try std.Io.Dir.path.join(testing.allocator, &.{ home, ".fx" });
     defer testing.allocator.free(dot_fx);
     try std.Io.Dir.cwd().createDirPath(testing.io, dot_fx);
@@ -2805,7 +2588,6 @@ test "2125_U1: reloadEntryLocked filters future-day disk cache when self.entry i
     }, day2_ms, null);
     stored.deinit();
 
-    // First reopen/snapshot while clock is Day 1 must drop the future Day 2 finished entry.
     var snap = try dashboard.snapshot(testing.allocator);
     defer snap.deinit();
     try testing.expect(snap.of(.days_7).empty());
@@ -2827,7 +2609,6 @@ test "2125_U2: reloadEntryLocked out-of-memory fallback never stores unfiltered 
     const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
     const day2_ms = 20737 * day_ms + 3 * std.time.ms_per_hour;
 
-    // Seed self.entry with Day 1 data (full Day 1 fetch succeeds so self.entry is populated).
     var day1_gw: FakeGateway = .{
         .now_ms = day1_ms,
         .gateway_body_fn = cachedDaysBody,
@@ -2838,7 +2619,6 @@ test "2125_U2: reloadEntryLocked out-of-memory fallback never stores unfiltered 
     dashboard.waitForFetch();
     try testing.expect(dashboard.entry != null);
 
-    // Overwrite the shared cache with a Day 2 entry containing a future month.
     const dot_fx = try std.Io.Dir.path.join(base_alloc, &.{ home, ".fx" });
     defer base_alloc.free(dot_fx);
     var dot_fx_dir = try std.Io.Dir.cwd().openDir(testing.io, dot_fx, .{});
@@ -2856,7 +2636,6 @@ test "2125_U2: reloadEntryLocked out-of-memory fallback never stores unfiltered 
     }, day2_ms, null);
     stored.deinit();
 
-    // Count exact allocations made by readCache so FailingAllocator fails inside cache.own.
     var probe = std.testing.FailingAllocator.init(base_alloc, .{});
     dashboard.gpa = probe.allocator();
     if (dashboard.readCache(identity)) |p| {
@@ -2886,7 +2665,6 @@ test "2125_U2: reloadEntryLocked out-of-memory fallback never stores unfiltered 
         }
     }
 
-    // Null-entry reload under OOM also keeps self.entry null rather than storing unfiltered disk data.
     var null_dash = Dashboard.init(base_alloc, day1_gw.host(home));
     defer null_dash.deinit();
     var null_day1_gw: FakeGateway = .{ .now_ms = day1_ms, .status = 500 };
@@ -2917,7 +2695,6 @@ test "2236_U1: view.buildParts drops future-day finished entry when unwritable c
     const home = try testHome(&tmp);
     defer testing.allocator.free(home);
 
-    // Block ~/.fx/usage-cache with a regular file so Day 2 lives only in self.entry.
     const dot_fx = try std.Io.Dir.path.join(testing.allocator, &.{ home, ".fx" });
     defer testing.allocator.free(dot_fx);
     try std.Io.Dir.cwd().createDirPath(testing.io, dot_fx);
@@ -2939,7 +2716,6 @@ test "2236_U1: view.buildParts drops future-day finished entry when unwritable c
     dashboard.open(api_key);
     dashboard.waitForFetch();
 
-    // Clock moves back to Day 1 and today fails with HTTP 500 so reloadEntryLocked returns early with Day 2 in self.entry.
     var day1_gw: FakeGateway = .{
         .now_ms = day1_ms,
         .gateway_body_fn = cachedDaysBody,

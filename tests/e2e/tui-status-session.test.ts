@@ -1,11 +1,3 @@
-// `/status` opens a panel in the footer that shows the open session's id and
-// whether it is saved (D90 in tests/tla/session_manager/system-design.md),
-// and writes nothing to the transcript. Each scenario drives the real binary
-// in a terminal and reads every panel back from the recorded tape through
-// fx's own virtual terminal (vt_emulator), then checks what the panel claimed
-// against what fx did: the session folders on disk, the exit line, a later
-// resume, and the wiring trace's record of each session opened.
-// tests/tla/drivers/session/ runs the same shell along the ShellSession model.
 import { expect, test } from "bun:test";
 import { runFx } from "../evals/eval-helpers";
 import { Profile } from "./shell-sessions";
@@ -29,14 +21,9 @@ function scenario(name: string, body: (profile: Profile) => Promise<void>) {
   }, TIMEOUT);
 }
 
-/// `report`'s panel names session `id` (null: no session), saved or not, on
-/// its first line, and closing it left the shell as it was before `/status`
-/// was typed, with the composer's footer drawn once: the transcript holds no
-/// row of it.
 function expectReport(report: StatusReport, id: string | null, saved: boolean) {
   expect(panelSession(report)).toEqual({ id, saved });
   expect(report.labels[0]).toBe("Session");
-  // A panel too tall for its terminal shows the rest a ↓ at a time.
   const labels = new Set(report.views.flatMap((view) => view.labels));
   for (const label of ["Model", "Auth", "Permissions", "Workspace", "Turns"]) expect(labels).toContain(label);
   expect(showsStatusPanel(report.closed)).toBe(false);
@@ -56,7 +43,6 @@ scenario("a new session is unsaved until its first prompt, and its id is the one
   expect(profile.disk()).toEqual({});
   expect(await profile.resumable(id)).toBe(false);
 
-  // The first turn saves the session when it starts, before its answer.
   const turn = await shell.begin("Save this conversation.");
   await shell.status();
   expect(profile.disk()).toEqual({ [id]: 1 });
@@ -73,7 +59,6 @@ scenario("a new session is unsaved until its first prompt, and its id is the one
   expect(answered!.fields.Turns).toBe("1");
   expect(answered!.fields.Workspace).toBe(profile.workspace);
 
-  // The id /status showed opens the session again.
   const again = await profile.launch({ args: ["--resume", panelSession(pristine!).id!] });
   await again.session.waitForText("FIRST_ANSWER", TIMEOUT);
   expect(again.current()).toBe(id);
@@ -179,7 +164,6 @@ scenario("a crash keeps every session /status called saved and loses the one it 
   await answered.crash();
   expectReport(answered.reports()[0]!, kept, true);
 
-  // Saved while its first turn still runs.
   const running = await profile.launch();
   const started = running.current()!;
   await running.begin("Crash while this runs.");
@@ -221,7 +205,6 @@ scenario("the panel wraps long values in a narrow terminal and keeps the session
   await shell.status();
   await shell.prompt("Narrow terminal prompt.", "NARROW_ANSWER");
   await shell.status();
-  // The exit line is wider than 40 columns, so its command takes a row of its own.
   expect(await shell.quit()).toBe(id);
   expect(shell.stderrText()).toBe("");
   const [unsaved, saved] = shell.reports();
@@ -229,12 +212,10 @@ scenario("the panel wraps long values in a narrow terminal and keeps the session
   expectReport(saved!, id, true);
   for (const report of [unsaved!, saved!]) {
     expect(report.grid.every((row) => [...row].length <= 40)).toBe(true);
-    // The workspace wraps between its folders and still reads back whole.
     const at = report.rows.findIndex((row) => row.startsWith("  Workspace "));
     expect(report.rows[at]!.trimEnd().endsWith("/")).toBe(true);
     expect(report.rows[at + 1]!).toMatch(/^ {3,}\S/);
     expect(report.fields.Workspace).toBe(profile.workspace);
-    // The id sits whole on the session line, however its state wraps.
     expect(report.rows[0]!).toContain(id);
   }
 });
@@ -252,8 +233,6 @@ scenario("a short terminal shows the panel's first lines, and ↓ scrolls it a l
   expect(first!.labels[0]).toBe("Session");
   expect(first!.labels).not.toContain("Build");
   expect(first!.grid.some((row) => row.trimEnd() === "↑↓ scroll     esc close")).toBe(true);
-  // The panel scrolls rather than cover the transcript, so the transcript's
-  // last row stays in view while it is open.
   const kept = lastTranscriptRow(report!.before);
   for (const view of report!.views) {
     expect(view.grid.map((row) => row.trimEnd())).toContain(kept);
@@ -261,12 +240,10 @@ scenario("a short terminal shows the panel's first lines, and ↓ scrolls it a l
   expect(scrolled.length).toBeGreaterThan(0);
   let previous = first!;
   for (const view of scrolled) {
-    // One line further down, as many lines showing.
     expect(view.rows.slice(0, -1)).toEqual(previous.rows.slice(1));
     expect(view.rows.length).toBe(first!.rows.length);
     previous = view;
   }
-  // The last line is shown, and ↓ past it paints nothing.
   expect(previous.labels.at(-1)).toBe("Build");
   expect(previous.labels).not.toContain("Session");
   expect(scrolled.length).toBeLessThan(24);

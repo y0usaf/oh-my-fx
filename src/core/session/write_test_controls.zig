@@ -1,14 +1,3 @@
-//! A test control for writes of one session that run at the same time. With
-//! `FX_TEST_SESSION_WRITE_HELD` and `FX_TEST_SESSION_WRITE_RELEASE` set, a
-//! write that has compactor records due (D50) writes `<held>.<n>` for the
-//! n-th such write in the process, holding how many records it took, then
-//! waits until `<release>` or
-//! `<release>.<n>` exists, for at most a minute. A test then knows how many
-//! writes took the due records, and when to let them go
-//! (`tests/e2e/gateway-stream-lifecycle.test.ts`, "a compaction commit while
-//! a subagent finishes lists each record once";
-//! `tests/tla/drivers/session/write.test.ts`). Only tests set the
-//! controls, so the libfx artifacts leave them out.
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -19,15 +8,10 @@ const max_hold_ms = 60_000;
 
 var holds = std.atomic.Value(u32).init(0);
 
-/// Test builds only: an inline test sets it to hold a write where it took
-/// its due records, in place of the file controls.
 pub var test_hold: if (builtin.is_test) ?*const fn (count: usize) void else void = if (builtin.is_test) null else {};
 
-/// Test builds only: an inline test sets it to inspect every batch sent by
-/// `Session.write`. `events_ptr` points to `len` `sm.Event` values when `len > 0`.
 pub var test_write_sink: if (builtin.is_test) ?*const fn (events_ptr: ?*const anyopaque, len: usize) void else void = if (builtin.is_test) null else {};
 
-/// Called by `Session.write` with the batch passed to the session manager.
 pub fn recordWriteBatch(events: anytype) void {
     if (comptime build_options.libfx) return;
     if (builtin.is_test) {
@@ -35,7 +19,6 @@ pub fn recordWriteBatch(events: anytype) void {
     }
 }
 
-/// Called by a write that took `count` due records, before it appends them.
 pub fn holdDueRecords(count: usize) void {
     if (comptime build_options.libfx) return;
     if (builtin.is_test) {
@@ -64,8 +47,6 @@ fn pathExists(path: []const u8) bool {
 }
 
 test "a test build holds only through its hook" {
-    // Without a hook a hold returns at once, and the file controls are
-    // never read.
     holdDueRecords(3);
     try std.testing.expectEqual(@as(u32, 0), holds.load(.seq_cst));
 }

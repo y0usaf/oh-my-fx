@@ -1,7 +1,3 @@
-//! Google Gemini Interactions API codec: builds stateless request bodies for
-//! `/v1beta/interactions:createPerUserQuota` and reduces server-sent events.
-//! The transport owns the connection, headers, deadlines, and credentials;
-//! nothing here does I/O beyond the reader it is handed.
 const std = @import("std");
 const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -48,9 +44,7 @@ pub const Error = error{
     ImageUnavailable,
     RequiredToolMissing,
     UnexpectedToolCall,
-    /// Valid JSON that is not an event this protocol sends.
     InvalidEvent,
-    /// Event data that is not JSON at all, as if damaged on the way.
     MalformedInteractionsEvent,
     ConflictingIdentity,
     InvalidFinishReason,
@@ -131,8 +125,6 @@ fn validate_history(alloc: Allocator, messages: []const types.ChatMessage) Error
     if (pending.count() != 0) return error.InvalidToolHistory;
 }
 
-/// Parses one assistant message's replay: the JSON array of `thought` steps
-/// `Reducer.provider_state` wrote, in the reply's order.
 fn parse_replay(alloc: Allocator, raw: []const u8) Error!std.json.Parsed(std.json.Value) {
     if (raw.len > types.ProviderReplay.max_bytes) return error.ReplayTooLarge;
     try check_json_depth(raw);
@@ -170,9 +162,6 @@ fn validate_replay_step(step: std.json.Value) Error!void {
     if (fields.keys().len != expected_keys) return error.InvalidProviderState;
 }
 
-/// Borrows `replay` unchanged after validating it. Never drops a valid replay,
-/// because Google rejects the next turn with HTTP 400 "Invalid thought
-/// signature" if any kept assistant turn loses its thought steps.
 pub fn project_replay(alloc: Allocator, replay: ?types.ProviderReplay, _: []const types.ToolCall, _: bool, _: bool) Error!?types.ProviderReplay {
     const value = replay orelse return null;
     var parsed = try parse_replay(alloc, value.parts_json);
@@ -180,7 +169,6 @@ pub fn project_replay(alloc: Allocator, replay: ?types.ProviderReplay, _: []cons
     return value;
 }
 
-/// Caller owns the returned request body. Model IDs are opaque.
 pub fn build_request(alloc: Allocator, input: stream_provider.RequestData, options: Options) Error![]u8 {
     try validate_request(input, options.thinking_level != null);
     const projected = try types.projectProviderReplay(alloc, input.messages, .{ .provider = options.provider, .model = input.model });
@@ -326,12 +314,6 @@ fn write_user(
     try writer.writeAll("]}");
 }
 
-/// Gemini 3 and newer refuse a function call in history with no signed
-/// thought step before it (HTTP 400 "Function call is missing a
-/// thought_signature"). Calls Gemini did not make, such as another model's
-/// calls shown to the safety reviewer, have no signature, so they carry the
-/// placeholder Google documents for that case
-/// (aistudio.google.com/docs/thought-signatures, FAQ 1).
 const unsigned_calls_thought_step = "{\"type\":\"thought\",\"signature\":\"skip_thought_signature_validator\"}";
 
 fn write_assistant(
@@ -363,7 +345,6 @@ fn write_assistant(
         try write_comma(writer, first);
         try write_json_string(writer, "{\"type\":\"function_call\",\"id\":", projection.resolve(call.id));
         try write_json_string(writer, ",\"name\":", call.name);
-        // validate_history proved the arguments are one JSON object.
         try writer.writeAll(",\"arguments\":");
         try writer.writeAll(call.arguments_json);
         try writer.writeByte('}');
@@ -439,23 +420,17 @@ fn non_empty(text: ?[]const u8) ?[]const u8 {
 }
 
 pub const Limits = struct {
-    /// One event's data, and all wire between two dispatched events.
     event_bytes: usize = 1024 * 1024,
     total_wire_bytes: usize = 32 * 1024 * 1024,
     events: usize = 100_000,
-    /// Steps of every type, known or not.
     steps: usize = 1024,
     tool_calls: usize = 128,
     identity_bytes: usize = 256,
     arguments_bytes: usize = 1024 * 1024,
-    /// The reply's text.
     content_bytes: usize = 8 * 1024 * 1024,
-    /// Thought summaries and signatures kept for replay.
     reasoning_bytes: usize = types.ProviderReplay.max_bytes,
 };
 
-/// What one event adds for presentation. Slices borrow reducer storage until
-/// the next accept, finish, or deinit.
 const Deltas = struct {
     content: ?[]const u8 = null,
     reasoning: ?[]const u8 = null,
@@ -465,19 +440,15 @@ const Deltas = struct {
 
 const Step = struct {
     kind: enum { model_output, thought, function_call, ignored },
-    /// The entry in `tools` or `thoughts` this step fills.
     slot: usize = 0,
     open: bool = true,
 };
 
 const Tool = struct {
-    /// The id the call keeps in fx (`tool_call_ids.ReplyIds`).
     id: ?[]u8 = null,
-    /// The id the server sent, when it sent one fx could read.
     source_id: ?[]u8 = null,
     name: ?[]u8 = null,
     arguments: std.ArrayList(u8) = .empty,
-    /// The step's starting `arguments` as JSON, when it was not empty.
     start_input: ?[]u8 = null,
     argument_integrity: types.ToolArgumentIntegrity = .malformed_json,
 
@@ -495,8 +466,6 @@ const Tool = struct {
         return "{}";
     }
 
-    /// Caller owns the result: the streamed input, else the input the step
-    /// started with, else `{}`.
     fn take_arguments(self: *Tool, alloc: Allocator) Allocator.Error![]u8 {
         if (self.arguments.items.len != 0) return self.arguments.toOwnedSlice(alloc);
         if (self.start_input) |input| {
@@ -519,7 +488,6 @@ const Stop = struct {
 
 const Failure = struct {
     kind: stream_provider.FailureKind,
-    /// Owned: the error event or failed interaction payload as sent.
     detail: []u8,
 };
 
@@ -530,10 +498,6 @@ const Counts = struct {
     reasoning: ?u64 = null,
 };
 
-/// Single-owner, request-local state machine. No I/O, callbacks, tool
-/// execution, or hidden cancellation reads. Any accept or finish failure
-/// poisons the reducer; deinit remains mandatory. A successful finish transfers
-/// independent owned results.
 const Reducer = struct {
     alloc: Allocator,
     limits: Limits,
@@ -644,7 +608,6 @@ const Reducer = struct {
     fn record_identity(self: *Reducer, interaction: std.json.ObjectMap) Error!void {
         const value = non_null(interaction, "id") orelse return;
         const id = try string(value);
-        // An interaction sent with store:false is not kept, so Google sends an empty id.
         if (id.len == 0) return;
         if (id.len > self.limits.identity_bytes) return error.IdentityTooLarge;
         if (self.generation_id) |existing| {
@@ -864,8 +827,6 @@ const Reducer = struct {
         };
     }
 
-    /// Caller owns the replay state: the reply's thought steps in order, as
-    /// `write_assistant` sends them back.
     fn provider_state(self: *const Reducer) Error!?[]u8 {
         if (self.thoughts.items.len == 0) return null;
         var out: std.Io.Writer.Allocating = .init(self.alloc);
@@ -889,9 +850,6 @@ const Reducer = struct {
         try writer.writeByte(']');
     }
 
-    /// Requires `interaction.completed`, or returns the failure an `error`
-    /// event or `status: "failed"` reported. Results use
-    /// `stream_provider.Result.deinit` with this reducer's allocator.
     fn finish(self: *Reducer, cancelled: bool) Error!stream_provider.Result {
         errdefer self.phase = .closed;
         if (cancelled) return error.Cancelled;
@@ -1052,12 +1010,6 @@ fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std
     }
 }
 
-/// Thin stream consumer, not a network transport. The source owns blocking-I/O
-/// cancellation. EventSink receives synchronous presentation-only text. Stops
-/// at `data: [DONE]` (or EOF after `interaction.completed`) or an `error` event /
-/// `status: "failed"`. `event_bytes` bounds each event and all wire between two
-/// dispatched events (including `event:` lines and `: keep-alive` comments);
-/// `total_wire_bytes` bounds the entire consumed stream.
 pub fn consume_stream(
     alloc: Allocator,
     source: *std.Io.Reader,
@@ -1090,15 +1042,12 @@ pub fn consume_stream(
     }
 }
 
-// Tests.
-
 fn sse_wire(comptime events: []const []const u8) []const u8 {
     comptime var wire: []const u8 = "";
     inline for (events) |event| wire = wire ++ "data: " ++ event ++ "\n\n";
     return wire;
 }
 
-/// Caller owns the result.
 fn test_wire(alloc: Allocator, events: []const []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -1327,8 +1276,6 @@ test "gemini interactions adds no thought step to a text-only turn without repla
 test "gemini interactions drops another model's replay and puts the skip signature between its prose and calls" {
     const alloc = std.testing.allocator;
     var request = test_tool_request();
-    // A turn another model wrote before the session switched to Gemini: its
-    // replay cannot go to Google, so its calls have no signature.
     const other_model_state = "[{\"type\":\"thought\",\"signature\":\"sig-from-other-model\"}]";
     request.messages = &.{
         .{ .role = .user, .content = "read a" },
@@ -1566,7 +1513,6 @@ test "gemini interactions consume_stream streams text deltas and maps usage" {
 
 test "gemini interactions consume_stream accepts the empty id of an interaction Google does not store" {
     const alloc = std.testing.allocator;
-    // The first event Google sent for a store:false request on the plan route.
     const wire = sse_wire(&.{
         \\{"interaction":{"id":"","status":"in_progress","object":"interaction","model":"gemini-4-hydrogen"},"event_type":"interaction.created"}
         ,

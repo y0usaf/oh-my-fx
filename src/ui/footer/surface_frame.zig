@@ -389,8 +389,6 @@ fn buildFooterSurfaceProjection(
         .reservation => null,
         .measurement, .frame => if (!viewer_active and !approval_active) ctx.question else null,
     };
-    // The wait card takes the block the question panel takes, and only when
-    // no approval or question has it.
     const wait_card_projection = switch (mode) {
         .reservation => null,
         .measurement, .frame => if (!viewer_active and !approval_active and question_projection == null) ctx.wait_card else null,
@@ -406,8 +404,6 @@ fn buildFooterSurfaceProjection(
     };
     const input_visible = ctx.composer_visible and !modal_active and !viewer_active;
     const composer_top_chrome_rows = footer_paint_plan.composerTopChromeRows();
-    // The provider flow's inline API-key field is rendered in the composer column,
-    // not as the legacy auth panel.
     const inline_api_key = ctx.auth_picker.active and ctx.auth_picker.stage == .api_key and ctx.auth_picker.api_key_inline;
     const show_auth_picker = !viewer_active and !modal_active and
         (!ctx.stream.active or ctx.auth_picker_during_turn) and
@@ -1124,8 +1120,6 @@ pub fn commandApprovalFitsInline(
     layout: types.Layout,
     banner_row_count: usize,
 ) !bool {
-    // A command with no room for even one column cannot fit inline; the review
-    // screen shows it instead.
     const picker_rows = approval_ui.inlineApprovalPanelRowsForCommand(
         alloc,
         label,
@@ -1152,8 +1146,6 @@ fn inlineApprovalPanelRowsForRequest(
     width: u16,
     terminal_rows: u16,
 ) !u16 {
-    // The review screen replaces the inline panel for a command that cannot be
-    // laid out at this width, so the footer reserves no picker rows for it.
     return approval_ui.inlineApprovalPanelRowsForCommand(
         alloc,
         request.label,
@@ -1941,7 +1933,6 @@ test "surface footer measurement reserves capped picker rows for active list pic
     var file_ctx = surfaceTestContext(&file_input);
     file_ctx.file_query_active = true;
     file_ctx.file_completions = &.{.{ .path = "src/main.zig", .kind = .file, .matched_spans = &.{} }};
-    // The file picker grows to ten rows on a 24-row terminal.
     const file_rows: u16 = 10;
     try expectMeasuredPickerRows(alloc, &file_shell, approval.projection(), file_ctx, .file, file_rows);
 
@@ -2093,8 +2084,6 @@ fn expectHiddenCursorOnLastFooterRow(
     );
     defer frame.deinit(alloc);
 
-    // A short terminal can plan the hint row below the screen; the cursor
-    // waits on the footer's last row that is on screen.
     const last_footer_row = @min(frame.paint.footer.hint, rows);
     try std.testing.expect(!frame.composed.cursor_visible);
     try std.testing.expectEqual(last_footer_row, frame.composed.cursor.row);
@@ -2103,8 +2092,6 @@ fn expectHiddenCursorOnLastFooterRow(
     try std.testing.expectEqual(last_footer_row, target.row);
     try std.testing.expect(!target.visible);
 
-    // The live frame checks a hidden cursor's bounds too, which
-    // `PaintPlan.validate` does not.
     const vt_emulator = @import("../../core/terminal/engine.zig");
     var shadow = try vt_emulator.Grid.init(alloc, cols, rows);
     defer shadow.deinit();
@@ -2115,9 +2102,6 @@ fn expectHiddenCursorOnLastFooterRow(
 }
 
 test "surface footer parks the hidden cursor on the hint row under a prompt" {
-    // Phone terminal apps scroll the view only far enough to keep the cursor
-    // above the on-screen keyboard, so a cursor at a tall prompt's top row
-    // leaves its options under the keyboard.
     const question_prompt = @import("../../core/agent/question_prompt.zig");
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
@@ -2163,7 +2147,6 @@ test "surface footer parks the hidden cursor on the hint row under a prompt" {
         .{.{ .question = "Which way?", .options = &short_options, .markdown = true }},
         .{.{ .question = tall_question, .options = &tall_options, .markdown = true }},
     };
-    // fx refuses to start below 5 rows (`error.TerminalTooSmall`).
     const sizes = [_][2]u16{ .{ 24, 80 }, .{ 12, 60 }, .{ 40, 120 }, .{ 7, 80 }, .{ 6, 60 }, .{ 5, 40 } };
 
     for (&batches) |*batch| {
@@ -2175,7 +2158,6 @@ test "surface footer parks the hidden cursor on the hint row under a prompt" {
             ctx.question = prompt.projection();
             try expectHiddenCursorOnLastFooterRow(alloc, size[0], size[1], no_approval.projection(), ctx);
         }
-        // The type-your-own slot draws its own cursor cell.
         prompt.moveChoice(-1);
         ctx.question = prompt.projection();
         try std.testing.expect(prompt.isFreeformSelected());

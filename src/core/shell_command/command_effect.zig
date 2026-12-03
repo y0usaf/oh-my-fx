@@ -10,10 +10,6 @@ const max_line_count = 10_000;
 const max_git_log_count = 1_000;
 pub const max_direct_pipeline_stages = 8;
 
-/// Returns true only for a small parsed set of ordinary development commands
-/// whose effects are expected and recoverable in auto mode. Unknown syntax,
-/// dynamic shell expansion, publication, deletion, and wrappers remain on the
-/// normal review path.
 pub fn knownReversibleAutoCommand(
     alloc: std.mem.Allocator,
     command: []const u8,
@@ -49,9 +45,6 @@ pub fn knownReversibleAutoCommand(
     return true;
 }
 
-/// The `&&` between two stages. Only a bare `&&` separates commands: the
-/// shell passes a quoted or escaped one, such as `'&&'` or `\&\&`, to the
-/// command as an argument, so it is one here too.
 fn isStageSeparator(token: command_lex.ArgvToken) bool {
     return std.mem.eql(u8, token.raw, "&&");
 }
@@ -74,10 +67,6 @@ fn isUnsupportedAutoControlOperator(token: command_lex.ArgvToken) bool {
         std.mem.eql(u8, token.value, "}");
 }
 
-/// `tokens` without a trailing unquoted `2>&1`, the one redirection a
-/// review-free stage may end with. The shell reads `2` as a file descriptor
-/// only when it is written bare and touches `>&`: `\2>&1` and `2 >&1` pass
-/// `2` to the command and redirect standard output instead.
 fn withoutStderrToStdout(tokens: []const command_lex.ArgvToken) []const command_lex.ArgvToken {
     if (tokens.len < 3) return tokens;
     const descriptor = tokens[tokens.len - 3];
@@ -125,10 +114,6 @@ fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
     return false;
 }
 
-// `^` and `#` are globs in zsh with `extendedglob`, which fx replays from the
-// user's startup files: `^x` matches every file not named `x`, and `x#`
-// matches any run of `x`, so a workspace file could supply the word. A word
-// that starts with an unquoted `#` also starts a comment in every shell.
 fn tokenHasDynamicShellSyntax(raw: []const u8) bool {
     for (raw) |byte| switch (byte) {
         '$', '`', '*', '?', '[', '~', '^', '#', '\n', '\r', ';', '(', ')', '{', '}' => return true,
@@ -163,10 +148,6 @@ fn reversibleGit(words: []const command_lex.ArgvToken) bool {
     return false;
 }
 
-/// Options `git fetch` may use without review. git accepts any unambiguous
-/// prefix of a long option, so an option spelled any other way goes to
-/// review. That keeps out `--upload-pack`, which names a command for git to
-/// run, and the prune options, which delete remote-tracking branches.
 const reversible_git_fetch_flags = [_][]const u8{
     "--all",                    "--tags",               "-t",
     "--no-tags",                "-n",                   "--quiet",
@@ -181,8 +162,6 @@ const reversible_git_fetch_flags = [_][]const u8{
     "-6",                       "--recurse-submodules", "--no-recurse-submodules",
 };
 
-/// Options that take a value, accepted only as `--name=value`. `--filter`
-/// is left out: it turns a full clone into a partial clone for good.
 const reversible_git_fetch_value_options = [_][]const u8{
     "--depth=", "--deepen=",             "--shallow-since=", "--shallow-exclude=",
     "--jobs=",  "--recurse-submodules=",
@@ -193,7 +172,6 @@ fn reversibleGitFetch(words: []const command_lex.ArgvToken) bool {
     for (words) |word| {
         const value = word.value;
         if (!options_ended and std.mem.eql(u8, value, "--")) {
-            // Everything after `--` names a repository or a refspec.
             options_ended = true;
             continue;
         }
@@ -206,14 +184,8 @@ fn reversibleGitFetch(words: []const command_lex.ArgvToken) bool {
     return true;
 }
 
-/// Transports git runs itself, case-insensitively. git sends any other
-/// `<scheme>://` URL to a `git-remote-<scheme>` program, and `http` and
-/// `https` to the ones in its own exec path, which it searches before `PATH`.
 const builtin_git_url_schemes = [_][]const u8{ "file", "git", "ssh", "git+ssh", "ssh+git", "http", "https" };
 
-/// Whether git hands this repository to a remote helper it may find on
-/// `PATH`: `<helper>::<address>`, or a URL whose scheme is not a built-in
-/// transport. git reads the helper's name the way `transport_get` does.
 fn namesGitRemoteHelper(value: []const u8) bool {
     var end: usize = 0;
     while (end < value.len) : (end += 1) {
@@ -328,24 +300,16 @@ test "known reversible auto commands exclude destructive and hidden effects" {
         "npm install --prefix=/tmp/global",
         "npm install --location global",
         "git fetch --prune origin",
-        // A quoted or escaped `&&` is an argument, so `--prune` here reaches
-        // `git fetch`.
         "git fetch '&&' git status --prune",
         "git fetch \\&\\& git status --prune",
-        // Every shell drops `#note` as a comment.
         "git status #note",
         "git fetch -p",
-        // `--upload-pack` names a command for git to run, and git accepts
-        // any unambiguous prefix of it.
         "git fetch --upload-pack=x .",
         "git fetch --upload-pack x origin",
         "git fetch --upl=x .",
         "git fetch origin --upload-pack=x",
         "git fetch '--upload-pack=x' .",
-        // A filter turns a full clone into a partial clone.
         "git fetch --filter=blob:none origin",
-        // git runs a `git-remote-<helper>` program, which it may find on
-        // `PATH`, for these repositories, also after `--`.
         "git fetch probe::x",
         "git fetch ext::sh",
         "git fetch 'probe.v2+x::y' main",
@@ -355,16 +319,11 @@ test "known reversible auto commands exclude destructive and hidden effects" {
         "git fetch probe://host/repository",
         "git fetch PROBE://host/repository",
         "git fetch ftp://host/repository",
-        // zsh's `extendedglob` expands these to workspace file names.
         "git fetch ^nomatch .",
         "git fetch --prun#e",
         "npm install react@^18",
-        // Quoting does not help: the check reads the word as written.
         "npm install 'react@^18'",
         "npm test x##",
-        // The shell reads `2` as a file descriptor only when it is bare and
-        // touches `>&`. Each of these passes `2` to git as an argument and
-        // redirects standard output.
         "git status \\2>&1",
         "git status\t\\2>&1",
         "git status 2 >&1",
@@ -406,7 +365,6 @@ pub const ApprovalReason = enum {
     command_owned_input,
     unknown_command,
     planning_failure,
-    /// fx could not apply its git safety settings in this directory.
     unsafe_git,
 };
 
@@ -461,8 +419,6 @@ pub fn plan(
     return planWithGit(alloc, command, resolved_cwd, background, target_os, .prepare);
 }
 
-/// How git stages learn whether safe git can run: prepared in the command's
-/// directory, or fixed by a test.
 const GitSource = union(enum) {
     prepare,
     fixed: safe_git.Prepared,
@@ -473,7 +429,6 @@ const GitResolver = struct {
     cwd: []const u8,
     prepared: ?safe_git.Prepared = null,
 
-    /// Prepares at most once per plan, and only for a supported git stage.
     fn get(self: *GitResolver, arena: std.mem.Allocator) std.mem.Allocator.Error!safe_git.Prepared {
         if (self.prepared) |prepared| return prepared;
         const prepared = switch (self.source) {
@@ -702,13 +657,6 @@ fn printfPolicy(target_os: std.Target.Os.Tag) PrintfPolicy {
     };
 }
 
-/// uutils printf, which is `/usr/bin/printf` on Ubuntu 26.04, reads a data
-/// argument of `--help`, `--version`, `--help=x`, or `--` as its own option,
-/// while the shell's printf prints it. GNU and BSD printf read no option
-/// after the format, and no printf reads a single-dash data argument as one.
-/// Every value read so far is a long option or the end of options, so any
-/// data that starts with `--` runs in the shell instead. Pinned by "planner
-/// refuses printf data that the binary reads as an option".
 fn printfDataReadsAsOption(data: []const u8) bool {
     return std.mem.startsWith(u8, data, "--");
 }
@@ -1183,8 +1131,6 @@ test "planner canonicalizes pwd to a fixed physical path" {
     }
 }
 
-/// Planner tests use a fixed safe-git result, so they do not depend on the
-/// host's git. `safe_git.zig` tests the real preparation.
 const test_git: GitSource = .{ .fixed = .{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } } };
 
 fn expectDirect(command: []const u8, target_os: std.Target.Os.Tag) !Admission {
@@ -1247,9 +1193,6 @@ fn expectArgv(expected: []const []const u8, actual: []const []const u8) !void {
     }
 }
 
-/// Appends `value` as one single-quoted shell word. Single quotes cannot be
-/// escaped inside single quotes, so each one closes the word, adds an escaped
-/// quote, and reopens it.
 fn appendShellSingleQuoted(
     list: *std.ArrayList(u8),
     alloc: std.mem.Allocator,
@@ -1590,7 +1533,6 @@ test "planner blanks repository filters and falls back to review when safe git r
     for ([_][]const u8{ "git status", "git diff --stat", "git log --oneline -n 5", "git status --short | wc -l" }) |command| {
         try expectApprovalWithGit(command, false, .linux, .unsafe_git, refused);
     }
-    // Subcommands that are never auto-run keep their own reason.
     try expectApprovalWithGit("git push origin HEAD", false, .linux, .command_owned_input, refused);
     try expectApprovalWithGit("git status --ignored", false, .linux, .unsupported_argument, test_git);
 }
@@ -1831,8 +1773,6 @@ test "planner preserves accepted printf argv exactly" {
 
 test "planner refuses printf data that the binary reads as an option" {
     const alloc = std.testing.allocator;
-    // uutils printf 0.10.0 reads the first five as options after the format.
-    // The rest share the `--` prefix of every long option.
     const option_like = [_][]const u8{
         "--help",
         "--version",
@@ -2068,15 +2008,11 @@ const parity_programs = [_][]const u8{
     "git",    "node", "which", "npm", "bun", "pnpm", "yarn", "zig",
 };
 
-/// Builtins that a function can replace in every shell here, including bash
-/// in POSIX mode, which is `/bin/sh` on macOS.
 const parity_guarded_builtins = [_][]const u8{
     "kill",    "ulimit", "umask", "cd", "command", "builtin", "hash", "alias",
     "unalias", "wait",   "fg",    "bg", "jobs",    "fc",      "read",
 };
 
-/// Special builtins that bash and zsh, outside POSIX mode, also let a
-/// function replace.
 const parity_guarded_special_builtins = [_][]const u8{
     "enable", "disable", "disown", "suspend", "history", "logout",
     "pushd",  "popd",    "source", "exec",    "eval",    "trap",
@@ -2087,20 +2023,10 @@ const ParityShell = struct {
     paths: []const []const u8,
     flags: []const []const u8,
     guards_special_builtins: bool,
-    /// Runs before anything else in the script. fx turns off zsh's `equals`
-    /// option before every command (`zsh_command_prelude` in
-    /// `src/core/terminal/shell_resolver.zig`), so zsh here does too.
     prelude: []const u8 = "",
-    /// Whether this shell stands in for options a user's startup files can
-    /// turn on. fx runs direct read-only commands without a shell, so only
-    /// the commands it hands to a shell are compared with this one.
     user_options: bool = false,
 };
 
-/// `/bin/sh` is dash on Debian and Ubuntu and bash in POSIX mode on macOS,
-/// so dash is listed on its own as well. fx replays a user's zsh glob
-/// options, and `extendedglob` makes `^` and `#` glob operators, so zsh also
-/// runs with it on.
 const parity_shells = [_]ParityShell{
     .{ .name = "sh", .paths = &.{"/bin/sh"}, .flags = &.{"-c"}, .guards_special_builtins = false },
     .{ .name = "dash", .paths = &.{ "/bin/dash", "/usr/bin/dash" }, .flags = &.{"-c"}, .guards_special_builtins = false },
@@ -2130,38 +2056,28 @@ const parity_shells = [_]ParityShell{
 const parity_recorder = "#!/bin/sh\nprintf '%s\\0' \"$#\" \"$@\" >> \"$FX_PARITY_LOG\"\n";
 
 const ParityOrder = enum {
-    /// `&&` stages run one after another.
     sequence,
-    /// Pipeline stages run at the same time, so their records can interleave.
     any_order,
 };
 
 const ParityExpectation = struct {
-    /// Each stage's words, program first.
     stages: []const []const []const u8,
     order: ParityOrder,
-    /// Whether fx hands the command to a shell, rather than running it
-    /// itself.
     runs_in_shell: bool,
 };
 
 const ParityRun = struct {
     term: std.process.Child.Term,
-    /// One record per program call: its name, then its arguments.
     records: []const []const []const u8,
     stderr: []const u8,
-    /// Files the command left in its empty working directory.
     created: []const []const u8,
 };
 
 const ParityMode = enum { must_run_without_review, if_run_without_review };
 
-/// What fx parsed for each review-free path that accepts `command`. Empty
-/// when both send it to review. Allocates from `arena`.
 fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const ParityExpectation {
     var expectations: std.ArrayList(ParityExpectation) = .empty;
     if (try knownReversibleAutoCommand(arena, command, false)) {
-        // Splits the way `knownReversibleAutoCommand` does.
         const argv = try command_lex.tokenize_argv(arena, std.mem.trim(u8, command, " \t"));
         var stages: std.ArrayList([]const []const u8) = .empty;
         var start: usize = 0;
@@ -2174,7 +2090,6 @@ fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const Pa
     }
     const admission = try planWithGit(arena, command, "/workspace", false, @import("builtin").target.os.tag, test_git);
     if (admission == .direct_read_only) {
-        // Splits the way `planWithGit` does: one stage per pipeline segment.
         const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, " \t\n"));
         var stages: std.ArrayList([]const []const u8) = .empty;
         for (segments) |segment| {
@@ -2200,7 +2115,6 @@ fn checkShellParity(command: []const u8, mode: ParityMode) !void {
     const expectations = try parityExpectations(arena, command);
     if (expectations.len == 0) {
         if (mode == .if_run_without_review) return;
-        // The failure output names the command fx reviews.
         std.testing.expectEqualStrings(
             try arena.print("fx runs without review: {s}", .{command}),
             try arena.print("fx reviews: {s}", .{command}),
@@ -2217,11 +2131,6 @@ fn checkShellParity(command: []const u8, mode: ParityMode) !void {
     }
 }
 
-/// Finds the shell, or returns null to skip it. The Linux unit test job and
-/// the nightly Fuzz workflow install every shell and set
-/// `FX_TEST_SHELL_PARITY_ALL_SHELLS`, so a missing shell there fails instead of
-/// quietly narrowing the check. Tests read the process environment from
-/// `std.testing.environ`, since fx's own environment is never set up in them.
 fn parityShellPath(shell: ParityShell) !?[]const u8 {
     for (shell.paths) |path| {
         std.Io.Dir.accessAbsolute(std.testing.io, path, .{}) catch continue;
@@ -2230,16 +2139,12 @@ fn parityShellPath(shell: ParityShell) !?[]const u8 {
     var environ = try std.process.Environ.createMap(std.testing.environ, std.testing.allocator);
     defer environ.deinit();
     if (missingShellFails(environ.get("FX_TEST_SHELL_PARITY_ALL_SHELLS"))) {
-        // The failure output names the path where the shell was expected.
         std.testing.expectEqualStrings(shell.paths[0], "") catch {};
         return error.TestShellParityShellMissing;
     }
     return null;
 }
 
-/// Whether `raw`, the value of `FX_TEST_SHELL_PARITY_ALL_SHELLS`, makes a
-/// missing shell fail the check instead of skipping it. Only an on value such
-/// as `1` turns it on.
 fn missingShellFails(raw: ?[]const u8) bool {
     return env_settings.testSwitchOn(raw);
 }
@@ -2272,7 +2177,6 @@ fn runParityShell(
     }
 
     var script: std.ArrayList(u8) = .empty;
-    // Before the functions, since one of them replaces `builtin`.
     try script.appendSlice(arena, shell.prelude);
     try appendParityFunctions(&script, arena, recorder, &parity_programs);
     try appendParityFunctions(&script, arena, recorder, &parity_guarded_builtins);
@@ -2332,8 +2236,6 @@ fn appendParityFunctions(
     }
 }
 
-/// Each record is a count, then that many fields: the program's name and
-/// its arguments. Every field ends with a NUL.
 fn parseParityLog(arena: std.mem.Allocator, log: []const u8) ![]const []const []const u8 {
     var records: std.ArrayList([]const []const u8) = .empty;
     if (log.len == 0) return records.items;
@@ -2366,7 +2268,6 @@ fn expectParity(
     };
     if (exited_cleanly and run.created.len == 0 and sameParityRecords(expected, actual)) return;
 
-    // The failure output shows what fx parsed against what the shell ran.
     const term = switch (run.term) {
         .exited => |code| try arena.print("exited {d}", .{code}),
         else => try arena.print("{any}", .{run.term}),
@@ -2378,8 +2279,6 @@ fn expectParity(
     return error.TestShellParityMismatch;
 }
 
-/// One parity run as text: each record on its own line, then how the shell
-/// ended and anything it created.
 fn parityReport(
     arena: std.mem.Allocator,
     shell_name: []const u8,
@@ -2435,8 +2334,6 @@ fn sameParityRecords(expected: []const []const []const u8, actual: []const []con
     return true;
 }
 
-/// Every form of command that fx runs without review. Each must still be
-/// review-free and must run in every shell exactly as fx parsed it.
 const parity_review_free_commands = [_][]const u8{
     "node -v",
     "node --version",
@@ -2503,8 +2400,6 @@ const parity_review_free_commands = [_][]const u8{
     "git log -n 5 | head -n 3",
 };
 
-/// Near misses that fx may or may not run without review. When it does,
-/// they must still run as fx parsed them.
 const parity_probe_commands = [_][]const u8{
     "git fetch '&&' git status",
     "git fetch \\&\\& git status --prune",
@@ -2563,8 +2458,6 @@ test "shell parity: fx runs every review-free command form as sh, dash, bash, an
     try std.testing.expectEqual(@as(usize, 0), failures);
 }
 
-/// Program words that start a generated stage, weighted toward commands fx
-/// runs without review.
 const parity_stage_starts = [_][]const u8{
     "node -v",  "which",   "git status",   "git remote -v", "git worktree list", "git fetch",
     "git diff", "git log", "npm install",  "npm test",      "npm run",           "npm ci",
@@ -2573,8 +2466,6 @@ const parity_stage_starts = [_][]const u8{
     "grep",     "printf",
 };
 
-/// Pieces of generated words. None contains `/` or a builtin's name, so a
-/// stage the shell reads differently cannot reach a real program.
 const parity_fragments = [_][]const u8{
     "a",       "build", "src",    "x.txt", "-n",    "-l",   "--",   "--flag",
     "--o=v",   "-Dx=1", "=x",     "x=",    "#",     "#x",   "a#b",  "'q s'",
@@ -2601,8 +2492,6 @@ fn writeParityCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Wri
                 }
                 var raw: [8]u8 = undefined;
                 for (raw[0..smith.slice(&raw)]) |byte| {
-                    // No letters, so raw bytes cannot spell a program or
-                    // builtin; no `/`, so they cannot name a path to one.
                     const safe = !std.ascii.isAlphabetic(byte) and byte != '/' and byte != 0;
                     try out.writeByte(if (safe) byte else '_');
                 }
@@ -2617,7 +2506,6 @@ fn fuzzShellParity(_: void, smith: *std.testing.Smith) !void {
     var buffer: [512]u8 = undefined;
     var command: std.Io.Writer = .fixed(&buffer);
     writeParityCommand(smith, &command) catch |err| switch (err) {
-        // A full buffer ends the command early, which is still a command.
         error.WriteFailed => {},
     };
     try checkShellParity(command.buffered(), .if_run_without_review);

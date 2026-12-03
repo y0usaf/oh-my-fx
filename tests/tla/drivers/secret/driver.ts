@@ -1,67 +1,3 @@
-// Runs the built fx through every sign-in path that handles a secret, with
-// scan.c in this folder loaded into it, and has TLC check each run against
-// tests/tla/secret/SecretWipe.tla through SecretWipeTrace.tla.
-//
-// scan.c looks at every block fx gives back to libc, by free or by a realloc
-// that moves it, and records each one that still holds one of the run's
-// markers. The fake issuers below hand out device codes, authorization codes,
-// and tokens that carry those markers, and the driver seeds expired sessions
-// that carry them, so a marker reaches every reply parse, request body, saved
-// session, and session load the run goes through:
-//
-//   vercel-login    fx login: the device code, its poll, the token reply, the saved session
-//   vercel-refresh  fx ask with an expired login: the load, the refresh body and reply, the save
-//   vercel-logout   fx logout: the load and the revocation bodies
-//   codex-login     fx login codex: the code exchange body and reply, the saved session
-//   codex-refresh   fx ask with an expired Codex login: the refresh body and reply, the save
-//   grok-login      fx login grok: the code exchange body and reply, the saved session
-//   grok-refresh    fx ask with an expired Grok login: the refresh body and reply, the save
-//   grok-logout     fx logout grok: the load and the revocation body
-//   napi            libfx in Node: the API key copy, on destruction and on a failed construction
-//                   (in the ReleaseSafe addon only the failed construction can show the key:
-//                   destruction frees through a runtime allocator, whose @memset(undefined)
-//                   the optimizer keeps, while it drops the one before c_allocator's free)
-//   keychain-read   the Keychain read of src/core/hosts/native_keychain.zig, which fx makes on macOS
-//                   for the Vercel login and for the read-back after every save: a zig test of
-//                   native_keychain_reply_tests.zig runs both of its reads over libc against a fake
-//                   child that prints the marker
-//                   and a long reply, in place of /usr/bin/security, so the reply buffer grows, moves,
-//                   and shrinks as it does for a saved session
-//
-// and the same paths when an edge fails:
-//
-//   vercel-refresh-rejected  the issuer refuses the refresh: the request body still goes back wiped
-//   codex-refresh-truncated  the refresh reply ends inside its tokens: the failed parse goes back wiped
-//   grok-refresh-truncated   likewise for Grok
-//   vercel-refresh-killed    fx is killed while its refresh waits; the next fx refreshes the saved login
-//
-// Each run must also show that the secret was there to wipe: the fake issuer
-// saw it in a request, or the saved session holds it. The run's counts become
-// SecretWipeObserved, and TLC checks them under Policy "wiping", the design,
-// which accepts only a run that gave no secret back. Each run is also checked
-// under "today", the model of fx before secret.Wiping, which accepts the
-// leaks fx had.
-//
-// Every fx process runs through env -i with FX_SOUND=0, FX_DISABLE_KEYCHAIN=1,
-// FX_NO_OPEN_BROWSER=1, a private FX_HOME, and only local fakes. A stub `open`
-// first on PATH keeps any browser launch local. The napi run needs
-// zig-out/lib/libfx.node (zig build libfx-napi -Dnapi-surface=core) and node;
-// LIBFX_NODE picks another addon. The keychain-read run needs zig on PATH, and
-// never touches the real Keychain: fx runs with FX_DISABLE_KEYCHAIN=1, and the
-// zig test it starts reads from a fake child, not /usr/bin/security.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/secret/driver.ts
-//   bun tests/tla/drivers/secret/driver.ts --only vercel-refresh,codex-refresh
-//   bun tests/tla/drivers/secret/driver.ts --repeat 10 --token-bytes 4096
-//
-// --repeat runs every scenario that many times, and --token-bytes pads each
-// token the fakes hand out or seed by that many bytes, so request bodies and
-// saved sessions outgrow their buffers several times over. The Keychain
-// reply is 4096 bytes plus that padding.
-//
-// Exit codes: 0 every run is a behavior of the design, 1 a run gave a secret
-// back to libc or missed a precondition, 2 a toolchain or build failure.
 import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -109,7 +45,6 @@ function buildScan(): string {
 
 const scanLibrary = buildScan();
 
-// A marker no part of fx or its fakes writes on its own.
 function marker(label: string): string {
   return `SCAN${label}${randomBytes(6).toString("hex").toUpperCase()}`;
 }
@@ -130,7 +65,6 @@ function readScan(recordPath: string, markers: string[]): Scan {
   return scan;
 }
 
-// One run's private folders, its markers, and the scan's record.
 class Run {
   readonly root: string;
   readonly home: string;
@@ -151,7 +85,6 @@ class Run {
     chmodSync(this.fxHome, 0o700);
     this.recordPath = join(this.root, "scan.log");
     this.markersPath = join(this.root, "markers");
-    // Any browser launch stays local: it lands here and opens nothing.
     const openStub = join(this.binDir, "open");
     writeFileSync(openStub, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${join(this.root, "open.log")}'\n`, { mode: 0o700 });
   }
@@ -163,7 +96,6 @@ class Run {
     return value;
   }
 
-  // A token that carries a new marker, padded by --token-bytes.
   token(label: string): string {
     return this.marker(label) + "x".repeat(tokenBytes);
   }
@@ -179,7 +111,6 @@ class Run {
     return existsSync(path) ? readFileSync(path, "utf8") : "";
   }
 
-  // A secret the run carried in a request or a saved session.
   expect(label: string, holds: boolean) {
     if (holds) this.secrets += 1;
     else this.preconditions.push(label);
@@ -204,9 +135,6 @@ class Run {
     };
   }
 
-  // Runs `argv` through env -i with every variable written out, calls
-  // `onStdout` with the output so far as it arrives, and kills the process
-  // with SIGKILL once `killWhen` holds.
   async exec(
     argv: string[],
     env: Record<string, string>,
@@ -285,19 +213,15 @@ function sse(text: string): Response {
   );
 }
 
-// What a fake issuer's token endpoint does instead of answering at once:
-// refuse the grant, answer with a reply cut off inside its tokens, or wait.
 type Faults = { reject?: boolean; truncate?: boolean; hold?: Promise<void> };
 
 function tokenReply(body: Record<string, unknown>, faults: Faults): Response {
   if (faults.reject) return Response.json({ error: "invalid_grant" }, { status: 400 });
   const text = JSON.stringify(body);
   if (!faults.truncate) return new Response(text, { headers: { "content-type": "application/json" } });
-  // Cut inside the refresh token, after the access token.
   return new Response(text.slice(0, text.indexOf("refresh_token") + 30), { headers: { "content-type": "application/json" } });
 }
 
-// The Vercel issuer.
 function vercelIssuer(tokens: { device: string; access: string; refresh: string }, faults: Faults = {}) {
   return serve(async (request, url, base) => {
     if (url.pathname === "/.well-known/openid-configuration") {
@@ -335,7 +259,6 @@ function vercelIssuer(tokens: { device: string; access: string; refresh: string 
   });
 }
 
-// The AI Gateway fake of tests/e2e/, which answers every model request.
 const gatewayHelpers = await import(join(REPO_ROOT, "tests", "e2e", "tmux-helpers.ts"));
 
 function startGateway() {
@@ -366,8 +289,6 @@ function vercelEnv(issuer: string, gateway: { baseUrl: string; chatUrl: string }
   };
 }
 
-// A Codex access token: a JWT whose payload names the account, with the
-// marker as its signature.
 function codexAccess(signature: string): string {
   const payload = Buffer.from(JSON.stringify({
     "https://api.openai.com/auth": { chatgpt_account_id: "acct_scan" },
@@ -456,7 +377,6 @@ function subscriptionSession(access: string, refresh: string, expiresAtMs: numbe
   return { version: 1, access_token: access, refresh_token: refresh, expires_at_ms: expiresAtMs, account_id: "acct_scan" };
 }
 
-// Follows the authorization URL fx prints, as a browser would, once.
 function authorizeOnce(pattern: RegExp) {
   let started = false;
   return async (stdout: string) => {
@@ -468,18 +388,12 @@ function authorizeOnce(pattern: RegExp) {
   };
 }
 
-// `fails` marks a scenario whose last fx must exit with an error.
 type Scenario = {
   name: string;
   fails?: boolean;
   run: (run: Run) => Promise<{ code: number; skipped?: string }>;
 };
 
-// The Keychain read is run as a zig test, in src/core/hosts/native_keychain_reply_tests.zig,
-// compiled here once: a real read would need /usr/bin/security and the user's
-// Keychain, and fx under FX_DISABLE_KEYCHAIN=1 never makes one. The test feeds
-// the read a fake child in place of `security`. A link to src/ in the probe's
-// folder makes that file and the files it imports one zig module.
 let keychainProbe: string | null = null;
 
 function buildKeychainProbe(): string {
@@ -489,8 +403,6 @@ function buildKeychainProbe(): string {
   const link = join(dir, "src");
   if (!existsSync(link)) symlinkSync(join(REPO_ROOT, "src"), link);
   writeFileSync(join(dir, "probe.zig"), 'test {\n    _ = @import("src/core/hosts/native_keychain_reply_tests.zig");\n}\n');
-  // The read's debug trace imports the build_options module that build.zig
-  // makes for fx; the probe gets the one option it reads, as fx sets it.
   writeFileSync(join(dir, "build_options.zig"), "pub const trace_log: bool = true;\n");
   const exe = join(dir, "keychain-probe");
   const built = Bun.spawnSync(
@@ -587,13 +499,11 @@ const scenarios: Scenario[] = [
       try {
         run.seed("auth.json", vercelSession(issuer.base, old.access, old.refresh, expired()));
         const env = vercelEnv(issuer.base, gateway);
-        // The first fx dies while its refresh waits for the issuer.
         const killed = await run.fx(["ask", "--json", "--no-save", "Answer directly."], env, undefined,
           () => issuer.requests.some((r) => r.path === "/oauth/token"));
         release();
         run.expect("the first fx was killed while it refreshed", killed.code !== 0);
         run.expect("the saved login survived the kill", run.saved("auth.json").includes(old.refresh));
-        // The next fx refreshes the same saved login and saves the new one.
         const result = await run.fx(["ask", "--json", "--no-save", "Answer directly."], env);
         const refreshes = issuer.requests.filter((r) => r.path === "/oauth/token" && r.body.includes(old.refresh));
         run.expect("the next fx sent the saved refresh token again", refreshes.length === 2);
@@ -765,12 +675,6 @@ const scenarios: Scenario[] = [
       const keys = [run.marker("APIKEY"), run.marker("APIKEYFAIL")];
       const halves = keys.flatMap((key) => [key.slice(0, 8), key.slice(8)]);
       const script = join(run.root, "napi.cjs");
-      // Node copies its arguments into memory it frees, so each key arrives
-      // in two halves and is joined in JavaScript, whose strings live in V8's
-      // heap: the only whole copy in memory libc manages is libfx's own.
-      // The first runtime is created and destroyed. The second has its key
-      // copied and then fails on a home that is not a string, so its key is
-      // released on the partial-construction path.
       writeFileSync(script, [
         "const addon = require(process.argv[2]);",
         "const [home, a, b, c, d] = process.argv.slice(3);",
@@ -794,9 +698,6 @@ const scenarios: Scenario[] = [
     async run(run) {
       const probe = buildKeychainProbe();
       const reply = run.marker("KEYCHAIN");
-      // The marker reaches the probe in two halves: scan.c reads the whole one
-      // from its markers file, and a copy of the environment, which the spawn
-      // of the fake child makes and frees, must not hold it.
       const half = Math.floor(reply.length / 2);
       const result = await run.exec([probe], run.baseEnv({
         FX_SECRET_SCAN_KEYCHAIN_FIRST: reply.slice(0, half),

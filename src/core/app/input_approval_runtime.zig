@@ -252,8 +252,6 @@ pub fn ApprovalRuntime(comptime App: type) type {
             );
             var response_submitted = false;
             errdefer if (!response_submitted) response.deinit();
-            // A subagent's approval main's screen shows is answered here, on
-            // main's screen, and its answer goes to that subagent's worker.
             const lent = if (comptime @hasDecl(App, "lentApproval")) app.lentApproval() else null;
             const worker = if (comptime @hasDecl(App, "approvalWorker"))
                 app.approvalWorker(agent)
@@ -268,9 +266,6 @@ pub fn ApprovalRuntime(comptime App: type) type {
                         if (asker) |id| debug_trace.eventf("host", "approval_answered", .{}, "agent={s} screen={s}", .{ id, app.screenAgentId() });
                     }
                     clearApprovalPromptAfterSubmission(app, agent);
-                    // A subagent's request answered on its own screen leaves no
-                    // binding behind, so main's later answer says it no longer
-                    // waits instead of answering it a second time.
                     if (comptime @hasDecl(App, "withdrawAnsweredApproval")) {
                         app.withdrawAnsweredApproval(agent);
                     }
@@ -362,8 +357,6 @@ pub fn ApprovalRuntime(comptime App: type) type {
         }
 
         pub fn cancelApprovalOperation(app: *App, agent: *AppAgent) !void {
-            // A subagent's approval main's screen shows is cancelled in that
-            // subagent's context, as its own screen would cancel it.
             if (comptime @hasDecl(App, "answerLentApproval")) {
                 if (try app.answerLentApproval(agent, cancelApprovalOperation)) return;
             }

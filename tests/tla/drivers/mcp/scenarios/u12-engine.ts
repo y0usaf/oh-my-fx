@@ -1,10 +1,3 @@
-// U12 engine, step 6: tests/tla/drivers/mcp/labs/engine_lab.zig drives src/mcp/engine.zig
-// over fake stdio servers (tests/tla/drivers/mcp/fakes/stdio.ts), one per name. Every
-// server's machines trace into one file: the engine gate under the server's
-// name, and its stdio core, request table, era, catalog, subscriptions,
-// rounds, and elicitations under "<name>.". Request ids and logical handles
-// count per server: detection is x1, the tool list listen x2, and calls
-// follow, so a call's rounds are the instance after them.
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -16,11 +9,8 @@ const FAKE = join(import.meta.dir, "../fakes/stdio.ts");
 const FAKE_HTTP = join(import.meta.dir, "../fakes/http.ts");
 const WITH_SERVER = join(import.meta.dir, "../with-server.ts");
 const MODERN = "2026-07-28";
-// The engine's default lost_limit (src/mcp/core/engine.zig), as ObsLostLimit.
 const LOST_LIMIT = 2;
 const LEGACY = "2025-11-25";
-
-// ---- fake servers ----
 
 const discover: Rule = { method: "server/discover", result: { resultType: "complete", supportedVersions: [MODERN], capabilities: { tools: { listChanged: true } } } };
 const listen: Rule = { method: "subscriptions/listen", noReply: true };
@@ -34,8 +24,6 @@ const crash = (name: string): Rule => ({ method: "tools/call", tool: name, noRep
 export const modern = (...extra: Rule[]): Rule[] => [discover, listen, list("echo"), ...extra, ok("fine")];
 export const legacy = (...extra: Rule[]): Rule[] => [initialize, list25("add"), ...extra, ok25("fine")];
 
-// ---- the lab ----
-
 interface Line {
   did?: { action?: string; expect?: string; met?: boolean; error?: string; line?: string; k?: number };
   allow?: { server: string; tool: string; ok: boolean };
@@ -44,41 +32,27 @@ interface Line {
   final?: { ok: boolean; logged: { name: string; lines: number }[] };
 }
 type Log = { dir: string; line: string }[];
-/** One line of the trace every machine writes. */
 type Step = { machine: string; inst: string; event: string; from: string; to: string; data?: { id?: number; progress?: number; outcome?: string; ignored?: boolean } };
 type Machine = "engine" | "stdio" | "request" | "era" | "catalog" | "subscription" | "elicitation" | { mrtr: string };
 
 interface EngineCase {
   name: string;
   description: string;
-  /** Each a fake stdio server with these rules, or `argv` run as it is. `{caseDir}` in a flag is the case's directory. */
   servers: { [name: string]: { rules: Rule[]; flags?: string[]; argv?: string[] } };
-  /** One server on the fake HTTP server, declared first, as "server <name> http {URL}". */
   http?: { name: string; rules: HttpRule[]; flags?: string[] };
-  /** Errors script steps are meant to hit, in order, such as a refused answer. */
   errors?: string[];
   script: string[];
   labFlags?: string[];
-  /** The engine's tries in a row. */
   maxAttempts?: number;
-  /** The machines to check per server; a server left out is checked for none. */
   machines: { [name: string]: Machine[] };
-  /** A planted control: the attempts the engine trace's model is given, and the verdict expected. */
   control?: { server: string; maxAttempts: number };
   check?: (lines: Line[], logs: { [name: string]: Log }, trace: Step[]) => string | null;
   timeoutMs?: number;
-  /**
-   * What the elicitation trace's model is told about a form the records don't show (ElicitationTrace.tla):
-   * ObsEscaped 1 when a name or choice is written with an escape, ObsFits 1 or 2 when the answer matches the form's strings or not,
-   * and ObsRawCompare 1 for a planted control: the engine's trace is then checked against byte-for-byte matching and must be REJECTED.
-   */
   elicitation?: { ObsFits?: number; ObsEscaped?: number; ObsRawCompare?: number };
 }
 
 const BASE: Machine[] = ["engine", "stdio", "request", "era"];
-/** One 64 KiB notification line, for `yes` to repeat (u12-flood). */
 const FLOOD_LINE = JSON.stringify({ jsonrpc: "2.0", method: "notifications/message", params: { level: "info", data: "x".repeat(65536) } });
-/** server/discover's answer for a stdio server written in shell. */
 const STUCK_DISCOVER = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { resultType: "complete", supportedVersions: [MODERN], capabilities: { tools: {} } } });
 
 function engineScenario(c: EngineCase): Scenario {
@@ -126,7 +100,6 @@ function engineScenario(c: EngineCase): Scenario {
       const lab = [ctx.bin.engine_lab, ctx.tracePath, join(ctx.caseDir, "script.txt"), "--probe-ms", "3000", "--max-attempts", String(attempts), ...(c.labFlags ?? [])];
       if (!c.http) return lab;
       const server = [process.execPath, FAKE_HTTP, "--script", join(ctx.caseDir, "http.rules.json"), "--log", join(ctx.caseDir, `${c.http.name}.jsonl`), ...(c.http.flags ?? [])];
-      // Bun takes a leading "--" as its own, so an --env comes first.
       return [process.execPath, WITH_SERVER, "--env", "MCPV2_ENGINE=1", "--", ...server, "--", ...lab, "--define", "URL=http://127.0.0.1:{port}/mcp"];
     },
     expect: {
@@ -158,7 +131,6 @@ const event = (lines: Line[], prefix: string) => lines.find((l) => l.event?.tag.
 const lastStatus = (lines: Line[]) => lines.filter((l) => l.status).at(-1)!.status!;
 const status = (lines: Line[], name: string) => lastStatus(lines).find((s) => s.name === name);
 const received = (log: Log, method: string) => log.filter((l) => l.dir === "in").map((l) => JSON.parse(l.line)).filter((m) => m.method === method);
-/** What the fake HTTP server received, by JSON-RPC method. */
 const posted = (log: Log, method: string) =>
   (log as unknown as { dir: string; body?: string }[]).filter((l) => l.dir === "in" && l.body).map((l) => JSON.parse(l.body!)).filter((m) => m.method === method);
 const replies = (log: Log) => log.filter((l) => l.dir === "in").map((l) => JSON.parse(l.line)).filter((m) => m.method === undefined);
@@ -170,18 +142,9 @@ const form = { mode: "form", message: "Name?", requestedSchema: { type: "object"
 const askName = { k: { method: "elicitation/create", params: form } };
 const FORM = ["--capabilities", JSON.stringify({ elicitation: { form: {} } })];
 
-// ---- a form the server writes with escapes ----
-//
-// The host reads the person's answer with std.json and writes it back, which spells a string without the escapes
-// the server used (café, a/b, A, a surrogate pair as UTF-8). JSON gives both spellings one meaning, so the engine must
-// match the strings, not the bytes (ELIC-05; Elicitation.tla's FitAccepted). The fake servers write the form with
-// `beforeRaw` and `raw`, which keep the escapes that JSON.stringify would drop.
-
 interface Spelling {
   name: string;
-  /** What the server writes between the quotes. */
   written: string;
-  /** What the host writes back for the same string. */
   sent: string;
 }
 const SPELLINGS: Spelling[] = [
@@ -189,7 +152,7 @@ const SPELLINGS: Spelling[] = [
   { name: "slash", written: String.raw`a\/b`, sent: "a/b" },
   { name: "u0041", written: String.raw`\u0041`, sent: "A" },
   { name: "surrogate-pair", written: String.raw`\ud83d\ude00`, sent: "😀" },
-  { name: "plain", written: "plain", sent: "plain" }, // a guard: no escape, so nothing differs
+  { name: "plain", written: "plain", sent: "plain" },
 ];
 type Place = "key" | "enum" | "oneOf" | "multi";
 const PLACES: { place: Place; spellings: string[] }[] = [
@@ -199,7 +162,6 @@ const PLACES: { place: Place; spellings: string[] }[] = [
   { place: "multi", spellings: ["u00e9"] },
 ];
 
-/** The form's JSON text, as the server writes it. */
 function escapedForm(place: Place, written: string): string {
   const properties = {
     key: `{"${written}":{"type":"string"}}`,
@@ -209,7 +171,6 @@ function escapedForm(place: Place, written: string): string {
   }[place];
   return `{"mode":"form","message":"Pick","requestedSchema":{"type":"object","properties":${properties}}}`;
 }
-/** What the host sends back: the content, with the string written the way std.json writes it. */
 function answeredContent(place: Place, sent: string): string {
   const text = JSON.stringify(sent);
   return place === "key" ? `{${text}:"x"}` : place === "multi" ? `{"c":[${text}]}` : `{"c":${text}}`;
@@ -258,8 +219,6 @@ function escapeScenarios(): Scenario[] {
       );
     }
   }
-  // The planted control: the engine's trace of the answer to `café` written as \u00e9, checked against a model that
-  // matches bytes, is rejected. That is the model's finding, shown on the real engine's trace.
   const control = SPELLINGS[0];
   out.push(
     engineScenario({
@@ -272,8 +231,6 @@ function escapeScenarios(): Scenario[] {
       elicitation: { ObsFits: 1, ObsEscaped: 1, ObsRawCompare: 1 },
     }),
   );
-  // Two names that are one name once decoded are a duplicate: the form is unreadable, so the host is never asked and
-  // the server gets the same error as for a repeated name (the one behavior change for such a form).
   const duplicate = (name: string, a: string, b: string): Scenario => {
     const form = `{"mode":"form","message":"Pick","requestedSchema":{"type":"object","properties":{"${a}":{"type":"string"},"${b}":{"type":"string"}}}}`;
     return engineScenario({
@@ -339,8 +296,6 @@ export const scenarios: Scenario[] = [
       const stale = (s: string) => all.filter((t) => t === `${s}.tools_stale`).length;
       const before = (s: string) => all.indexOf(`${s}.tools_stale`) >= 0 && all.indexOf(`${s}.tools_stale`) < all.indexOf(`${s}.tools.ok`);
       return first(
-        // f: its list_changed, then the failed re-list that hands over the
-        // last list, still stale.
         same([stale("b"), stale("t"), stale("z"), stale("f")], [1, 1, 0, 2], "tools_stale events for b, t, z, f"),
         expectThat(!before("b") && !before("t"), "a tools_stale came before the first list"),
       );
@@ -355,7 +310,6 @@ export const scenarios: Scenario[] = [
     script: ["tools f", "expect f.tools.ok", "status", "call f add", "expect f.called.1.result", "expect f.tools_stale", "tools f", "expect f.tools.ok", "status", "tools f", "expect f.tools.ok", "status"],
     machines: { f: [...BASE, "catalog"] },
     check(lines) {
-      // The lab prints one more status when it ends, which repeats the last: the three the script asked for.
       const states = lines.filter((l) => l.status).map((l) => l.status![0]).slice(0, 3);
       return first(
         same(states.map((s) => [s.phase, s.tools, s.list_refusal, s.last_error]), [["ready", 1, null, null], ["ready", 1, '"tools" is not a list', null], ["ready", 2, null, null]], "the status [phase, tools, list_refusal, last_error] after each list"),
@@ -397,7 +351,6 @@ export const scenarios: Scenario[] = [
     script: ["tools f", "expect f.tools.ok", "status", "call f add", "expect f.called.1.result", "expect f.tools_stale", "tools f", "expect f.tools.ok", "status"],
     machines: { f: [...BASE, "catalog"] },
     check(lines) {
-      // The lab prints one more status when it ends, which repeats the last: the two the script asked for.
       const states = lines.filter((l) => l.status).map((l) => l.status![0]).slice(0, 2);
       return first(
         same(states.map((s) => [s.phase, s.tools, s.list_refusal]), [["ready", 1, null], ["ready", 2, null]], "the status [phase, tools, list_refusal] after each list: the second list is published, and nothing is refused"),
@@ -416,7 +369,6 @@ export const scenarios: Scenario[] = [
     name: "u12-idle-restart",
     description: "A server nothing used for its idle limit stops without a failure, and the next call starts a new process and is answered",
     servers: { a: { rules: modern() } },
-    // The runtime lowers a stable limit above the idle one, so both are 300 ms.
     labFlags: ["--no-listen", "--stable-ms", "300", "--idle-ms", "300"],
     script: ["call a echo", "expect a.called.1.result", "drain 1500", "call a echo", "expect a.called.2.result 10000"],
     machines: { a: BASE },
@@ -560,7 +512,6 @@ export const scenarios: Scenario[] = [
     servers: { a: { rules: [], argv: ["/usr/bin/yes", FLOOD_LINE] }, b: { rules: modern() } },
     maxAttempts: 1,
     labFlags: ["--timeout-ms", "1000"],
-    // Before the fix the engine read a's flood without end, so even drain hung.
     script: ["call b echo", "expect b.called.1.result 10000", "tools a", "drain 500", "call b echo", "expect b.called.2.result 700", "expect a.phase.failed 15000"],
     machines: { a: ["engine", "era"], b: [...BASE, "subscription"] },
   }),
@@ -683,7 +634,6 @@ export const scenarios: Scenario[] = [
     script: ["tools h", "expect h.phase.ready 5000", "call h echo", "expect h.called.1.lost 10000", "call h echo", "expect h.called.2.lost 10000", "call h echo", "expect h.called.3.result 10000", "status"],
     machines: { h: ["engine", "request", "era", "catalog"] },
     check: (lines, logs) => {
-      // The link restarts: the second detection goes out after the second call's stream broke, and call 3 goes out on the new link.
       const raw = logs.h as unknown as { t: number; dir: string; body?: string }[];
       const posts = raw.filter((l) => l.dir === "in" && l.body).map((l) => ({ t: l.t, ...JSON.parse(l.body!) }));
       const detections = posts.filter((m) => m.method === "server/discover");
@@ -715,7 +665,6 @@ export const scenarios: Scenario[] = [
     script: ["tools h", "expect h.phase.ready 5000", "call h echo", "expect h.called.1.lost 10000", "call h echo", "expect h.called.2.lost 10000", "expect h.tools.fail 10000", "tools h", "expect h.tools.ok 10000", "call h echo", "expect h.called.3.result 10000", "status"],
     machines: { h: ["engine", "request", "era", "catalog"] },
     check: (lines, logs) => {
-      // The restart: the second detection and the second tool list both go out after the second lost call.
       const raw = logs.h as unknown as { t: number; dir: string; body?: string }[];
       const posts = raw.filter((l) => l.dir === "in" && l.body).map((l) => ({ t: l.t, ...JSON.parse(l.body!) }));
       const detections = posts.filter((m) => m.method === "server/discover");
@@ -776,8 +725,6 @@ export const scenarios: Scenario[] = [
     script: ["call h echo", "expect h.called.1.result 5000", "call h echo", "expect h.called.2.cancelled 5000", "expect h.phase.backoff 5000", "call h echo", "expect h.called.3.result 10000", "status"],
     machines: { h: ["engine", "request", "era", "catalog"] },
     check: (lines, logs) => {
-      // The hung initialize's stream must close before the restart's
-      // initialize, not when the lab exits.
       const raw = logs.h as unknown as { t: number; dir: string; id?: number; body?: string }[];
       const inits = raw.filter((l) => l.dir === "in" && l.body && JSON.parse(l.body).method === "initialize");
       const hung = inits[1] && JSON.parse(inits[1].body!).id;
@@ -859,8 +806,6 @@ export const scenarios: Scenario[] = [
     name: "u12-stopped-reading",
     description: "A stdio server stops reading stdin and gets a call bigger than a pipe holds: only that server's stdin writer waits, so another server's call still answers and the stuck call times out",
     servers: {
-      // Answers server/discover, then never reads stdin again; a Bun fake
-      // keeps reading into its own buffer, so this is a shell.
       a: { rules: [], argv: ["/bin/sh", "-c", `read -r _; printf '%s\\n' '${STUCK_DISCOVER}'; exec sleep 60`] },
       b: { rules: modern() },
     },
@@ -977,14 +922,11 @@ export const scenarios: Scenario[] = [
     description: "Planted control: the engine trace of a server that gives up after 2 tries, checked against a model told 3, is rejected",
     servers: { a: { rules: modern(), flags: ["--exit-at-start", "1"] } },
     maxAttempts: 2,
-    // The call fails with the first start; the give-up comes later.
     script: ["call a echo", "expect a.called.1.transport_failed 15000", "expect a.phase.failed 5000"],
     machines: { a: ["engine"] },
     control: { server: "a", maxAttempts: 3 },
   }),
   ...escapeScenarios(),
-  // ---- a protocol field name written with escapes ----
-  // The reply lines are raw, so a field name carries a JSON escape: `is\u0045rror` is `isError` once decoded.
   engineScenario({
     name: "u12-escaped-iserror",
     description: "A tool result the server marks with an escaped `isError` is reported as an error, as std.json reads it (CAT-08)",
@@ -1041,8 +983,6 @@ export const scenarios: Scenario[] = [
       return same(lists[lists.length - 1]?.event?.names, ["one", "two"], "the tool names after the last list");
     },
   }),
-  // ---- a line the engine refuses that names no request: the grace (tests/tla/mcp/Request.tla) ----
-  // Setup: the lab flag --refused-ms is read and ignored until the engine has the grace.
   engineScenario({
     name: "u12-refused-grace-silent",
     description: "A stdio line the engine refuses and cannot attach to a call, then silence: the call ends as malformed when the grace runs out, long before its idle timer, and the server is told it was cancelled",
@@ -1133,7 +1073,6 @@ export const scenarios: Scenario[] = [
     check: (_lines, _logs, trace) =>
       expectThat(!trace.some((t) => t.machine === "request" && t.event === "grace_expired"), "the grace ended a call that was answered inside it"),
   }),
-  // ---- a line the engine refuses after an id it read: the request it names (tests/tla/mcp/Request.tla RefusedNaming) ----
   engineScenario({
     name: "u12-refused-named-at-once",
     description:
@@ -1217,7 +1156,6 @@ export const scenarios: Scenario[] = [
         expectThat(!trace.some((t) => t.machine === "request" && (t.event === "refused_line" || t.event === "grace_expired")), "a refused line that names its list gave a grace"),
       ),
   }),
-  // ---- a list whose reply names no request: no id could be read, so the grace ends it, and it says so (tests/tla/mcp/Catalog.tla PageUnreadable) ----
   engineScenario({
     name: "u12-list-refused-no-id",
     description:
@@ -1317,7 +1255,6 @@ export const scenarios: Scenario[] = [
         { method: "server/discover", result: { resultType: "complete", supportedVersions: [MODERN], capabilities: { tools: {} } } },
         { method: "tools/list", result: { resultType: "complete", tools: [tool("slow"), tool("liar")] } },
         { method: "tools/call", name: "slow", delayMs: 1500, result: { resultType: "complete", content: [{ type: "text", text: "fine" }] } },
-        // Every id the client could have used, each with a jsonrpc that is not 2.0.
         { method: "tools/call", name: "liar", sse: true, before: Array.from({ length: 12 }, (_, n) => ({ jsonrpc: "1.0", id: n + 1, result: {} })), hang: true },
       ],
     },
@@ -1346,7 +1283,6 @@ export const scenarios: Scenario[] = [
     check: (_lines, logs, trace) => {
       const raw = logs.h as unknown as { dir: string; id?: number }[];
       return first(
-        // Only the call on the noisy stream ends by its grace, and its stream is closed.
         same(trace.filter((t) => t.machine === "request" && t.event === "grace_expired").length, 1, "grace_expired steps in the request trace"),
         expectThat(raw.some((l) => l.dir === "closed"), "the noisy call's stream was not closed"),
       );

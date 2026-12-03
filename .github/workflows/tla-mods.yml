@@ -1,13 +1,5 @@
 name: TLA+ mod store
 
-# Checks the mod store model in tests/tla/mods/ in two jobs that run side by
-# side, each with its own time limit: TLC on every config, planted mutations
-# included, and the driver, which walks src/core/mods/store.zig along every
-# edge of ModStore.tla through its lab, with a real SIGKILL for each crash,
-# and plants bugs that it must catch. Every push to main
-# runs it. A pull request runs it only with the ci:tla-mods label; dispatch
-# this workflow to run it on any branch.
-
 on:
   push:
     branches: [main]
@@ -16,8 +8,6 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # Adding some other label starts a run that skips the check, so it gets its
-  # own group instead of cancelling a check in progress.
   group: tla-mods-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci:tla-mods' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
@@ -62,13 +52,10 @@ jobs:
       VERCEL_OIDC_TOKEN: ""
     steps:
       - uses: actions/checkout@v4
-      # The driver builds a lab around the store module.
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          # The build job saves this cache on main for its ReleaseSafe fx
-          # build, so this job does not start from an empty cache.
           cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2

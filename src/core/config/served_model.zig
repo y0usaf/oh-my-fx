@@ -1,26 +1,11 @@
-//! The model a custom connection's reply names, checked against the model
-//! the request asked for. Many OpenAI-compatible servers answer with the
-//! model they run, so fx tells the person once per session when that is not
-//! the model they asked for. The name comes from the server, so it is bounded
-//! and made terminal-safe before any record, notice, or JSON field keeps it.
-
 const std = @import("std");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The topic that labels the served-model notice where a host shows it.
-/// `model` is the topic of the model-switch notice, and `effort` the effort
-/// one, so the served name gets its own label.
 pub const notice_topic = "served model";
 
-/// The name a reply carries when it is not the requested model (`differs`),
-/// as a copy fx may save and show: terminal-safe and at most
-/// `types.model_call_text_max_bytes` long. A longer name is cut and ends with
-/// `...`. The whole name is compared before the cut, so a long requested ID
-/// that the server echoes is not a different model. Null when the reply
-/// names no model or the requested one. Caller owns the copy.
 pub fn fromReply(alloc: Allocator, requested: []const u8, reply: ?[]const u8) Allocator.Error!?[]u8 {
     const raw = reply orelse return null;
     if (!differs(requested, raw)) return null;
@@ -28,12 +13,6 @@ pub fn fromReply(alloc: Allocator, requested: []const u8, reply: ?[]const u8) Al
     return encoded.bytes;
 }
 
-/// Whether `served` names a different model than `requested`. Not a different
-/// model: an empty name, the same ID (ASCII case-insensitive), and the
-/// requested ID followed by `-` and then digits and `-` with at least one
-/// digit, such as a dated snapshot (`gpt-4o-2024-08-06`,
-/// `claude-sonnet-4-5-20250929`). Any other suffix, such as `gpt-4o-mini` or
-/// `gpt-4o--`, is a different model.
 pub fn differs(requested: []const u8, served: []const u8) bool {
     if (served.len == 0) return false;
     if (std.ascii.eqlIgnoreCase(requested, served)) return false;
@@ -54,9 +33,6 @@ fn isSnapshotSuffix(text: []const u8) bool {
     return digits > 0;
 }
 
-/// The notice that a reply named another model. The requested name comes
-/// from the person's own settings or command line, so it is made
-/// terminal-safe too. Caller owns the text.
 pub fn notice(alloc: Allocator, requested: []const u8, served: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();

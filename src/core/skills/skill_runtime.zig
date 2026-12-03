@@ -14,11 +14,8 @@ const context_limits = @import("../config/context_limits.zig");
 const build_options = @import("build_options");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 
-/// The pins one loader holds (`mods/mod_pins.zig`). Empty in libfx, which has no mods.
 pub const ModPinsSet = if (build_options.libfx) struct {} else mods.ModPins;
-/// One mod's skill folder: a pinned version's `skills/`, named after the mod.
 pub const ModSkillRoot = if (build_options.libfx) struct { mod_name: []const u8, path: []const u8 } else mods.ModRoot;
-/// The mod roots of one pin set, owned by the caller.
 pub const ModSkillRoots = if (build_options.libfx) struct {
     items: []const ModSkillRoot = &.{},
 
@@ -60,7 +57,6 @@ pub const SkillDiagnosticCause = skill_contract.SkillDiagnosticCause;
 pub const SkillDiagnosticScope = skill_contract.SkillDiagnosticScope;
 pub const SkillDiagnostic = skill_contract.SkillDiagnostic;
 
-/// Owns the validated candidate directory and metadata file handles.
 pub const OpenedSkillCandidate = struct {
     dir: std.Io.Dir,
     skill_file: std.Io.File,
@@ -106,10 +102,6 @@ pub const OpenedSkillCandidate = struct {
     }
 };
 
-/// Opens a skill resource without following a link. The helper refuses every
-/// non-regular file before it opens, so a FIFO cannot hang fx. A directory and
-/// a symlink keep their earlier errors (IsDir, SymLinkLoop). Any other
-/// non-regular file is InvalidSkillResource, the error the caller gives it.
 fn openResourceFile(dir: std.Io.Dir, name: []const u8) !std.Io.File {
     return io_mod.openExistingReadOnlyRegularFile(dir, name, .no_follow) catch |err| switch (err) {
         error.DurablePathUnsafe => return unsafeResourceError(dir, name),
@@ -231,7 +223,6 @@ pub fn traceDiagnostics(surface: []const u8, diagnostics: []const SkillDiagnosti
 pub const SkillDiscovery = struct {
     skills: []Skill = &.{},
     diagnostics: []SkillDiagnostic = &.{},
-    /// Pins the skills were read through, when the discovery came from `loadDiscoveryWithMods`.
     mod_pins: ?ModPinsSet = null,
 
     pub fn deinit(self: *SkillDiscovery, alloc: Allocator) void {
@@ -306,7 +297,6 @@ const SkillRoot = struct {
     path: []const u8,
     source: SkillSource,
     read_authority: ?[]const u8,
-    /// Owned "mod <name>" for a mod root, null otherwise.
     mod_label: ?[]const u8 = null,
 };
 
@@ -352,9 +342,6 @@ fn collectSkillEntries(
     return entries;
 }
 
-/// Deduplicates filesystem aliases without collapsing distinct skills that
-/// share metadata names. Ordered discovery makes the first logical root the
-/// stable source and display path for each canonical candidate directory.
 const CanonicalSkillPaths = struct {
     paths: collections.StringArrayMap(void) = .empty,
 
@@ -380,10 +367,6 @@ const CanonicalSkillPaths = struct {
     }
 };
 
-/// Pins every enabled mod beside `skills_dir`'s fx folder. Null in libfx and
-/// when the path has no parent. A mods folder that cannot be read is logged
-/// and skipped, so the other skills still load. The caller frees the set with
-/// `deinitModPins`.
 pub fn loadModPinsBeside(alloc: Allocator, skills_dir: []const u8) Allocator.Error!?ModPinsSet {
     if (comptime build_options.libfx) return null;
     const mods_dir = (try profile_paths.modsDirBesideSkills(alloc, skills_dir)) orelse return null;
@@ -415,8 +398,6 @@ fn modPinsStamp(pins: *const ?ModPinsSet) ?u64 {
     return null;
 }
 
-/// Loads every root and every enabled mod's skill folder. The discovery holds
-/// the pins it was read through, so it must outlive any read of its skill files.
 pub fn loadDiscoveryWithMods(
     alloc: Allocator,
     workspace_root: ?[]const u8,
@@ -444,9 +425,6 @@ pub fn loadVisibleSkills(
     return loadVisibleSkillsWithMods(alloc, workspace_root, home, skills_dir, root_policy, &.{});
 }
 
-/// Like `loadVisibleSkills`, plus one root per mod in `mod_roots`. Mod roots
-/// follow the managed root and come before the compatibility roots. The
-/// borrowed `mod_roots` are read only during the call.
 pub fn loadVisibleSkillsWithMods(
     alloc: Allocator,
     workspace_root: ?[]const u8,
@@ -647,11 +625,6 @@ fn appendWorkspaceRoots(
     home: ?[]const u8,
     root_specs: []const skill_contract.RootSpec,
 ) !void {
-    // The walk ends before HOME, which works only when HOME is above the
-    // workspace. Anywhere else, such as a repository under /srv or a process
-    // given its own HOME, it would climb to `/` and load skills from
-    // unrelated folders, so it ends at the nearest repository root instead,
-    // or at the workspace itself outside a repository.
     const home_above = if (home) |home_root| pathing.pathInside(home_root, workspace_root) else false;
     const last_dir: ?[]const u8 = if (home_above)
         null
@@ -673,10 +646,6 @@ fn appendWorkspaceRoots(
     }
 }
 
-/// The nearest folder at or above `start` that holds a `.git` entry (the
-/// directory, or the file a linked worktree has), as a prefix of `start`, or
-/// null outside a repository. An entry that cannot be inspected counts as
-/// absent, so discovery keeps its out-of-memory-only error set.
 fn repositoryRoot(alloc: Allocator, start: []const u8) Allocator.Error!?[]const u8 {
     var current: ?[]const u8 = start;
     while (current) |dir| : (current = std.Io.Dir.path.dirname(dir)) {
@@ -696,7 +665,6 @@ fn appendDupeRoot(alloc: Allocator, roots: *std.ArrayList(SkillRoot), source: Sk
     try appendOwnedRoot(alloc, roots, try alloc.dupe(u8, path), source, null);
 }
 
-/// A mod's skills folder is strict like the managed root: no linked skill is followed.
 fn appendModRoot(alloc: Allocator, roots: *std.ArrayList(SkillRoot), mod_root: ModSkillRoot) !void {
     if (containsRootPath(roots.items, mod_root.path)) return;
     const path = try alloc.dupe(u8, mod_root.path);
@@ -771,20 +739,9 @@ fn canonicalPathHasReadAuthority(
     return pathInsideReadAuthorities(read_authority, extra_authorities, canonical_path);
 }
 
-/// Process-wide copy of the profile `skill_symlink_authorities` setting. Like
-/// FX_SKILL_SYMLINK_AUTHORITIES, it applies to every skill authority check in
-/// the process, so startup configures it once beside other process-scoped
-/// state instead of threading it through every discovery and refresh caller.
-/// Entries are owned by `std.heap.c_allocator` and guarded by the mutex because
-/// a workspace switch can replace them while background work reads skills.
 var configured_symlink_authorities_mutex: std.Io.Mutex = .init;
 var configured_symlink_authorities: [][]u8 = &.{};
 
-/// Replaces the configured symlink authorities with canonical copies of
-/// `paths`. Relative entries and entries containing `..` components are
-/// skipped, matching FX_SKILL_SYMLINK_AUTHORITIES. Entries that cannot be
-/// canonicalized (for example a directory that does not exist yet) are kept
-/// verbatim so they start matching once the directory appears.
 pub fn setConfiguredSymlinkAuthorities(paths: []const []const u8) error{OutOfMemory}!void {
     const alloc = std.heap.c_allocator;
     var next: std.ArrayList([]u8) = .empty;
@@ -825,11 +782,6 @@ fn pathInsideConfiguredSymlinkAuthorities(canonical_path: []const u8) bool {
     return false;
 }
 
-/// Parses FX_SKILL_SYMLINK_AUTHORITIES (colon-separated absolute paths) into
-/// owned duplicates. Returns an empty slice when the variable is unset or
-/// contains no valid absolute paths. Relative entries and entries containing
-/// `..` components are silently skipped. The caller must free each entry and
-/// the slice itself via `freeExternalAuthorities`.
 fn externalSymlinkAuthorities(alloc: Allocator) ![][]const u8 {
     const raw = io_mod.getenv("FX_SKILL_SYMLINK_AUTHORITIES") orelse return &.{};
     if (raw.len == 0) return &.{};
@@ -1163,8 +1115,6 @@ fn inspectSkillCandidateFile(
     return .{ .valid = .{ .content = content, .metadata = metadata } };
 }
 
-/// Opens and validates the exact advertised candidate without rescanning skill roots.
-/// The caller must deinitialize a `.current` candidate.
 pub fn openValidatedSkillCandidate(alloc: Allocator, skill: Skill) error{OutOfMemory}!SkillCandidateOpenResult {
     const candidate_name = std.Io.Dir.path.basename(skill.path);
     if (candidate_name.len == 0) return .{ .skipped = .unreadable };
@@ -1354,16 +1304,12 @@ pub fn skillSourceShortLabel(source: SkillSource) []const u8 {
     };
 }
 
-/// The short source of one skill: its mod's name for a mod skill ("mod glm"),
-/// else the source's short label.
 pub fn skillShortLabel(skill: Skill) []const u8 {
     return skill.mod_label orelse skillSourceShortLabel(skill.source);
 }
 
 const version_token_bytes: usize = 16;
 
-/// The mod named by a path under `<mods>/.store/<name>-<token>/`, or null.
-/// Diagnostics carry only the path, so doctor reads the name from it.
 pub fn modNameOfVersionPath(path: []const u8) ?[]const u8 {
     const marker = "/.store/";
     const at = std.mem.find(u8, path, marker) orelse return null;
@@ -1477,8 +1423,6 @@ const SkillMenuViewEntry = struct {
     actual_index: usize,
 };
 
-/// Owns one materialized menu query. Rebuilding mutates only this private
-/// buffer; consumers borrow it until the next rebuild or deinit.
 pub const SkillMenuIndex = struct {
     actual_indices: std.ArrayList(u32) = .empty,
 
@@ -1530,8 +1474,6 @@ pub const SkillMenuIndex = struct {
     }
 };
 
-/// How the skills menus match a skill: by name, and by the words of its
-/// description, source, and path.
 fn skillMatch(skill: Skill, query: []const u8) ?fuzzy_match.Match {
     return fuzzy_match.match(query, &.{
         .{ .text = skill.name },
@@ -1541,12 +1483,6 @@ fn skillMatch(skill: Skill, query: []const u8) ?fuzzy_match.Match {
     });
 }
 
-/// Whether a `$` mention menu stays open for `query`. Sending a prompt ends
-/// a mention at the first byte that cannot continue a skill name
-/// (`matchesSigilSkillAt`), so `$fx-commit.` is a finished mention and Enter
-/// must send it. A query holding such a byte keeps the menu open only for a
-/// skill whose name contains the query as typed, as `$my.sk` does for
-/// `my.skill`.
 fn mentionMenuOpen(skills: []const Skill, query: []const u8) bool {
     for (query) |byte| {
         if (!isSkillNameContinuation(byte)) break;
@@ -1558,9 +1494,6 @@ fn mentionMenuOpen(skills: []const Skill, query: []const u8) bool {
     return false;
 }
 
-/// The skills menu's base order is source group, then catalog order, so
-/// base position `group * skills.len + index` holds skill `index` only when
-/// it is in source group `group`.
 const SkillMenuMatches = struct {
     skills: []const Skill,
     filter: SkillMenuSourceFilter,
@@ -1574,8 +1507,6 @@ const SkillMenuMatches = struct {
     }
 };
 
-/// The skills that match, best first (`fuzzy_match.Ranking`), and otherwise
-/// by source group and catalog order.
 const SkillMenuView = struct {
     skills: []const Skill,
     matches: fuzzy_match.Ranking(SkillMenuMatches).Iterator,
@@ -1682,8 +1613,6 @@ pub const SkillMenu = struct {
     fn moveVisibleRowsCount(self: *SkillMenu, item_count: usize, delta: i32, visible_rows: u16) bool {
         if (!self.active or item_count == 0) return false;
         const max_rows: u16 = @max(visible_rows, 1);
-        // Clamp at both ends instead of wrapping: at the top the selection
-        // stays on the first skill, at the bottom on the last.
         const current: i32 = @intCast(self.selected_index % item_count);
         var next = current + delta;
         if (next < 0) next = 0;
@@ -1741,7 +1670,6 @@ pub const SkillMenu = struct {
     }
 };
 
-/// The fingerprint slot for the mod pins. libfx has no mods, so it has none.
 const mod_fingerprint_slots: usize = if (build_options.libfx) 0 else 1;
 
 const RootFingerprint = struct {
@@ -1751,7 +1679,6 @@ const RootFingerprint = struct {
     mtime: std.Io.Timestamp = .zero,
     candidate_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 =
         @splat(0),
-    /// The pin set's directory stamp, on the one entry that stands for the mods.
     stamp: u64 = 0,
 
     fn deinit(self: *RootFingerprint, alloc: Allocator) void {
@@ -1771,8 +1698,6 @@ pub const LoadedCatalog = struct {
     skill_backing: ?[]u8 = null,
     diagnostics: []SkillDiagnostic = &.{},
     root_fingerprints: []RootFingerprint = &.{},
-    /// The pins this catalog's skill paths read through. The generation that
-    /// owns the catalog releases them when no lease reads it (`releaseGeneration`).
     mod_pins: ?ModPinsSet = null,
 
     pub fn deinit(self: *LoadedCatalog, alloc: Allocator) void {
@@ -2106,7 +2031,6 @@ pub const RefreshAction = union(enum) {
     list,
     show: []u8,
     notice: []u8,
-    /// Reports discovery issues once the launch catalog lands.
     startup_notice,
 
     pub fn deinit(self: *RefreshAction, alloc: Allocator) void {
@@ -2153,7 +2077,6 @@ const CatalogRefreshTask = struct {
     catalog: ?LoadedCatalog = null,
     unchanged: bool = false,
     failure: ?anyerror = null,
-    /// The pins this task loaded, until they move into its catalog.
     pins: ?ModPinsSet = null,
 
     fn create(
@@ -2201,9 +2124,6 @@ const CatalogRefreshTask = struct {
         self.done.store(true, .release);
     }
 
-    /// Builds the catalog this refresh produces. The task pins the enabled mods
-    /// itself. The pins move into the catalog it produces; otherwise `run`
-    /// releases them, while the base catalog still pins the same versions.
     fn refresh(self: *CatalogRefreshTask) !void {
         if (self.cancel_requested.load(.acquire)) return;
         self.pins = try loadModPinsBeside(self.alloc, self.skills_dir);
@@ -2357,17 +2277,12 @@ fn skillMenuSourceFilterIndex(filter: SkillMenuSourceFilter) usize {
     return 0;
 }
 
-/// The pins a generation's skill paths read through, or null when it has none.
 fn pinsOf(generation: *const CatalogGeneration) ?*const ModPinsSet {
     if (comptime build_options.libfx) return null;
     if (generation.catalog.mod_pins) |*set| return set;
     return null;
 }
 
-/// Frees a generation that no lease reads, on the owner thread. Its pins are
-/// released here without waiting on any lock. The store cleanup of the versions
-/// that `current` does not pin runs on a detached thread, because it may wait
-/// on another fx's lock. Plain `deinit` covers shutdown, where no cleanup runs.
 fn releaseGeneration(generation: *CatalogGeneration, current: ?*const ModPinsSet) void {
     if (comptime !build_options.libfx) {
         if (generation.catalog.mod_pins) |pins| {
@@ -2379,8 +2294,6 @@ fn releaseGeneration(generation: *CatalogGeneration, current: ?*const ModPinsSet
     generation.release();
 }
 
-/// Releases `set` and starts its store cleanup. A cleanup that cannot start is
-/// dropped; the next change of that mod collects its old versions.
 fn handOffCleanup(alloc: Allocator, set: *ModPinsSet, current: ?*const ModPinsSet) void {
     const root = alloc.dupe(u8, set.resolved_root orelse "") catch {
         set.deinit(alloc);
@@ -2405,11 +2318,6 @@ pub const Runtime = struct {
     menu_index_ready: bool = false,
     catalog_mutex: std.Io.Mutex = .init,
     active_catalog: ?*CatalogGeneration = null,
-    /// Replaced generations that something still leased when they were
-    /// replaced: a running turn, or the refresh task that built their
-    /// replacement. `reapRetiredCatalogs` frees the ones no lease holds any
-    /// more on each poll and each adoption, so between reaps the list holds
-    /// no more generations than there were leases.
     retired_catalogs: std.ArrayList(*CatalogGeneration) = .empty,
     next_refresh_generation: u64 = 0,
     fresh_through_generation: u64 = 0,
@@ -2655,9 +2563,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// Frees each replaced generation that no turn leases any more. A
-    /// replaced generation gains no lease, since `acquireCatalog` leases only
-    /// the active one, so a count of 1, the runtime's own, stays 1.
     fn reapRetiredCatalogs(self: *Runtime) void {
         var index: usize = 0;
         while (index < self.retired_catalogs.items.len) {
@@ -2685,9 +2590,6 @@ pub const Runtime = struct {
         self.diagnostics = &.{};
     }
 
-    /// Transfers `dir`, `skills`, and `diagnostics` only after the menu index
-    /// has reserved enough storage. On failure the caller retains all inputs
-    /// and the current runtime catalog remains unchanged.
     pub fn replaceLoaded(
         self: *Runtime,
         alloc: Allocator,
@@ -2698,9 +2600,6 @@ pub const Runtime = struct {
         try self.replaceLoadedWithMods(alloc, dir, skills, diagnostics, null);
     }
 
-    /// Like `replaceLoaded`, and the catalog takes `mod_pins`, the pins that
-    /// `skills` were read through. On failure the caller keeps every input,
-    /// pins included.
     pub fn replaceLoadedWithMods(
         self: *Runtime,
         alloc: Allocator,
@@ -2720,10 +2619,6 @@ pub const Runtime = struct {
         try self.adoptCatalog(alloc, generation, &catalog);
     }
 
-    /// Makes `catalog` the active generation and takes it, leaving `catalog`
-    /// empty. It never waits for turns that lease older generations: a
-    /// prompt waits for its refresh, and a turn can run for hours. On
-    /// failure `catalog` and the active generation are unchanged.
     fn adoptCatalog(
         self: *Runtime,
         alloc: Allocator,
@@ -2736,8 +2631,6 @@ pub const Runtime = struct {
         );
         self.reapRetiredCatalogs();
         try self.retired_catalogs.ensureUnusedCapacity(alloc, 1);
-        // Registered before the lock, so it runs after the unlock: a cleanup
-        // that walks the store never holds the catalog lock.
         var stale: ?*CatalogGeneration = null;
         var stale_next: ?*CatalogGeneration = null;
         defer if (stale) |gone| releaseGeneration(gone, if (stale_next) |next| pinsOf(next) else null);
@@ -2909,9 +2802,6 @@ pub const Runtime = struct {
     }
 };
 
-/// The line that tells the model skill discovery skipped something, which
-/// leads whatever lists the skills: the skill catalog or the toolbox menu.
-/// Null when nothing was skipped. The caller owns the result.
 pub fn discoveryWarningMarker(alloc: Allocator, diagnostics: []const SkillDiagnostic) Allocator.Error!?[]u8 {
     if (diagnostics.len == 0) return null;
     var candidate_count: usize = 0;
@@ -2963,7 +2853,6 @@ pub fn matchExplicitSkillIndices(alloc: Allocator, prompt: []const u8, skills: [
     return indices.toOwnedSlice(alloc);
 }
 
-/// Returned names borrow the catalog; the caller owns only the selection slice.
 pub fn collectExplicitSkillSelections(alloc: Allocator, prompt: []const u8, skills: []const Skill) ![]ExplicitSelection {
     var selections: std.ArrayList(ExplicitSelection) = .empty;
     defer selections.deinit(alloc);
@@ -3283,9 +3172,6 @@ fn writeStyledSourceLabel(writer: *std.Io.Writer, styles: SkillSummaryStyles, la
     try writer.print("{s}[{s}]{s}", .{ styles.source_label_style, label, styles.reset_style });
 }
 
-/// Whether `listed` holds a copy of `skill`: one with its name and
-/// description. A list for the model shows such a copy once, the first in
-/// discovery order, since it gives the model nothing to choose between.
 pub fn listsSameSkill(listed: []const Skill, skill: Skill) bool {
     for (listed) |other| {
         if (std.mem.eql(u8, other.name, skill.name) and std.mem.eql(u8, other.description, skill.description)) return true;
@@ -3301,10 +3187,6 @@ fn buildSkillsSystemPromptSectionWithLimits(
     return buildSkillPrompt(alloc, all_skills, &.{}, limits, null, null);
 }
 
-/// Borrows skill paths until the returned section is released. With a
-/// `workspace_root`, skill roots inside it are shown relative to it, so
-/// worktrees of one repository render the same catalog; resolution keeps the
-/// absolute roots.
 pub fn buildSkillPrompt(
     alloc: Allocator,
     skills: []const Skill,
@@ -3325,9 +3207,6 @@ pub fn buildSkillPrompt(
             withheld += 1;
             continue;
         }
-        // A copy with the same name and description as one already listed
-        // gives the model nothing to choose between, so only the first copy
-        // in discovery order is listed.
         if (listsSameSkill(visible.items, skill)) {
             debug_trace.logf(
                 "skills",
@@ -3360,9 +3239,6 @@ pub fn buildSkillPrompt(
     };
 }
 
-/// How much the skill list may take, in bytes (characters when the window is
-/// unknown, which counts no more): the skill catalog's budget, which the
-/// toolbox menu honors too.
 pub fn skillListBudget(limits: context_limits.Values, context_window: ?u32) usize {
     return SkillPromptBudget.resolve(limits.skill_catalog_bytes, context_window).limit;
 }
@@ -3405,13 +3281,10 @@ const SkillPromptEntry = struct {
     }
 };
 
-/// The model-visible form of a skill path.
 fn shownPath(workspace_root: ?[]const u8, path: []const u8) []const u8 {
     return if (workspace_root) |root| pathing.workspaceRelative(root, path) else path;
 }
 
-/// Hashes what the catalog shows, so the namespace changes with the skill set
-/// and layout but not between worktrees of one repository.
 fn catalog_namespace(skills: []const Skill, workspace_root: ?[]const u8) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update("fx-skill-locations");
@@ -3637,8 +3510,6 @@ fn renderSkillPrompt(
     };
 }
 
-/// The notice that the toolbox menu, which lists the skills, was shortened to
-/// fit `skill_catalog_bytes`, as the skill catalog reports its own.
 pub fn writeListShortened(w: *std.Io.Writer, limits: context_limits.Values, context_window: ?u32) std.Io.Writer.Error!void {
     const budget = SkillPromptBudget.resolve(limits.skill_catalog_bytes, context_window);
     try w.print("[context] toolbox menu shortened to fit skill_catalog_bytes: effective={d} {s} source={s}\n", .{
@@ -3646,24 +3517,15 @@ pub fn writeListShortened(w: *std.Io.Writer, limits: context_limits.Values, cont
     });
 }
 
-/// The notice that `count` skill descriptions were cut to
-/// `skill_description_bytes`, for the skill catalog and the toolbox menu.
 pub fn writeDescriptionsShortened(w: *std.Io.Writer, count: usize, limits: context_limits.Values) std.Io.Writer.Error!void {
     try w.print("[context] skill descriptions shortened: {d}; source={s}\n", .{ count, limits.skill_description_bytes.source.label() });
 }
 
 pub const LimitedDescription = struct {
-    /// Owned by the caller.
     text: []u8,
-    /// True when the limit cut the description.
     limited: bool,
 };
 
-/// A skill's description for a list that encodes it for the model itself,
-/// such as the toolbox menu: sanitized and cut as the skill catalog cuts it,
-/// by `catalogDescriptionCut` (a whole word and the marker, within the
-/// catalog's default characters) or to `skill_description_bytes` counted in
-/// encoded bytes, so its encoding is the catalog's.
 pub fn limitedSkillDescription(alloc: Allocator, description: []const u8, limits: context_limits.Values) !LimitedDescription {
     const safe = try tool_result_limits.prepareSanitizedOutput(alloc, description);
     defer alloc.free(safe);
@@ -3712,7 +3574,6 @@ test "an unconfigured skill description is cut to the catalog's default characte
     try std.testing.expect(cut.limited);
     try std.testing.expectEqual(@as(usize, context_limits.catalog_skill_description_characters), try std.unicode.utf8CountCodepoints(cut.text));
 
-    // A configured limit replaces the default, and counts bytes.
     var configured: context_limits.Values = .{};
     configured.skill_description_bytes = .{ .value = .{ .bytes = 250 }, .source = .user_global };
     const kept = try limitedSkillDescription(alloc, text_utils.repeat("x", 300), configured);
@@ -3730,29 +3591,19 @@ test "a menu description ends at a whole word and marks the cut, as the catalog'
     try std.testing.expect(std.mem.endsWith(u8, cut.text, "pull requests. Draft..."));
     try std.testing.expect(try std.unicode.utf8CountCodepoints(cut.text) <= context_limits.catalog_skill_description_characters);
 
-    // The catalog shows the same text for the same skill.
     const skills = [_]Skill{.{ .name = "notes", .description = description, .path = "/workspace/.agents/skills/notes", .source = .workspace_agents }};
     var catalog = try buildSkillPrompt(alloc, &skills, &.{}, .{}, null, null);
     defer catalog.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, catalog.text, cut.text) != null);
 }
 
-/// Ends a description the catalog shortened, as `writeBoundedSkillName` ends
-/// a shortened name.
 const description_cut_marker = "...";
 
 const DescriptionCut = struct {
-    /// Byte length of the text to show.
     end: usize,
-    /// The text goes on past `end`, so the marker follows it.
     shortened: bool,
 };
 
-/// The catalog's default cut: at most `max_characters` characters, the marker
-/// included. A longer description ends after the last whole word that fits
-/// before the marker, so the model reads no broken word and can tell that the
-/// description goes on. Text whose only space falls in the first half of the
-/// room, such as a long path, is cut at the character limit instead.
 fn catalogDescriptionCut(text: []const u8, max_characters: usize) DescriptionCut {
     const whole = skillDescriptionPrefix(text, max_characters);
     if (whole == text.len) return .{ .end = whole, .shortened = false };
@@ -4226,9 +4077,6 @@ test "skill refresh publishes one generation and coalesces one latest request" {
 }
 
 test "a skill refresh takes over while turns still hold two older catalogs" {
-    // Each turn leases the catalog it started with until it ends, and long
-    // subagent turns can hold two older generations at once. A prompt waits
-    // for its refresh, so the refresh must not wait for those turns.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4258,7 +4106,6 @@ test "a skill refresh takes over while turns still hold two older catalogs" {
     try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(prompt_generation));
     try std.testing.expectEqual(@as(usize, 3), runtime.items.len);
 
-    // Each turn still reads the catalog it started with.
     try std.testing.expectEqual(@as(usize, 1), first_turn.items.len);
     try std.testing.expectEqual(@as(usize, 2), second_turn.items.len);
 }
@@ -4278,7 +4125,6 @@ test "an empty launch catalog fills from a refresh before its startup notice is 
     defer runtime.deinit(alloc);
     const policy: skill_contract.RootPolicy = .{ .managed_root_source = .global_fx };
 
-    // The launch records only the managed directory, then refreshes into it.
     try runtime.replaceLoaded(alloc, try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" }), &.{}, &.{});
     const generation = try runtime.requestRefresh(alloc, home, home, policy);
     try runtime.queueRefreshAction(alloc, generation, .startup_notice);
@@ -4376,12 +4222,10 @@ test "skill menu opens focuses moves and clamps loaded items" {
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.selected_index);
     try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill().?.name);
 
-    // Up from the top clamps instead of wrapping to the last item.
     try std.testing.expect(runtime.moveMenuSelection(-1));
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.selected_index);
     try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill().?.name);
 
-    // Down past the last item clamps on the last skill.
     try std.testing.expect(runtime.moveMenuSelection(1));
     try std.testing.expect(runtime.moveMenuSelection(1));
     try std.testing.expect(runtime.moveMenuSelection(1));
@@ -4507,13 +4351,8 @@ test "skill menu focus refuses an ambiguous duplicate name" {
     try std.testing.expect(!runtime.menu.active);
 }
 
-/// How long a test waits for a background refresh. A busy machine can leave
-/// the refresh thread unscheduled for a long time, so this is a time limit,
-/// not a count of polls; a refresh that lands returns at once.
 const test_refresh_wait_ms: i64 = 10_000;
 
-/// Polls until the requested refresh finishes and returns how it ended, or
-/// `.none` if it does not finish within `test_refresh_wait_ms`.
 fn waitForRefreshForTest(
     runtime: *Runtime,
     alloc: Allocator,
@@ -4528,8 +4367,6 @@ fn waitForRefreshForTest(
     }
 }
 
-/// Polls until some refresh has been adopted and none is still running, or
-/// `test_refresh_wait_ms` passes. Returns whether a refresh was adopted.
 fn waitForAdoptedRefreshForTest(
     runtime: *Runtime,
     alloc: Allocator,
@@ -4621,10 +4458,6 @@ fn createTempSymlinkOrSkip(tmp: *std.testing.TmpDir, target_path: []const u8, li
     };
 }
 
-/// A temporary folder in the system temp folder for a workspace that no
-/// repository contains. `std.testing.tmpDir` lives inside this checkout, whose
-/// own `.git` would count as the workspace's repository. Skips the test when
-/// the system temp folder is itself inside a repository.
 fn tmpDirOutsideRepositoryOrSkip(alloc: Allocator) !std.testing.TmpDir {
     const base = io_mod.realpathAlloc(alloc, io_mod.getenv("TMPDIR") orelse "/tmp") catch return error.SkipZigTest;
     defer alloc.free(base);
@@ -5110,8 +4943,6 @@ test "buildSkillsSystemPromptSection includes all visible skills without active 
 
 test "skill catalog uses model capacity and preserves explicit byte overrides" {
     const alloc = std.testing.allocator;
-    // Enough skills that both budgets bind with each description at the
-    // catalog's default length.
     var storage: [64][24]u8 = undefined;
     var skills: [64]Skill = undefined;
     for (&skills, 0..) |*skill, index| {
@@ -5137,14 +4968,11 @@ test "skill catalog uses model capacity and preserves explicit byte overrides" {
 
 test "catalog descriptions end at a whole word and mark the cut" {
     const limit = context_limits.catalog_skill_description_characters;
-    // A description that fits is shown whole, with no marker.
     const short = "Review a change.";
     try std.testing.expectEqual(DescriptionCut{ .end = short.len, .shortened = false }, catalogDescriptionCut(short, limit));
     const exact = text_utils.repeat("a", limit);
     try std.testing.expectEqual(DescriptionCut{ .end = limit, .shortened = false }, catalogDescriptionCut(exact, limit));
 
-    // A longer one ends at the end of a whole word that fits before the
-    // marker, with no separator left before the marker.
     const room = limit - description_cut_marker.len;
     const words = text_utils.repeat("Draft release notes, ", 20);
     const cut = catalogDescriptionCut(words, limit);
@@ -5153,16 +4981,12 @@ test "catalog descriptions end at a whole word and mark the cut" {
     try std.testing.expect(words[cut.end] == ' ' or words[cut.end] == ',');
     try std.testing.expect(std.mem.trimEnd(u8, words[0..cut.end], " ,;:").len == cut.end);
 
-    // A word that ends exactly where the room ends is kept, without the comma
-    // after it.
     const fitted = text_utils.repeat("x", room - 7) ++ " notes, and more";
     try std.testing.expectEqual(DescriptionCut{ .end = room - 1, .shortened = true }, catalogDescriptionCut(fitted, limit));
 
-    // One long token, such as a path, is cut at the limit.
     const token = text_utils.repeat("p", 300);
     try std.testing.expectEqual(DescriptionCut{ .end = room, .shortened = true }, catalogDescriptionCut(token, limit));
 
-    // The cut counts characters, so a multibyte word stays whole.
     const accented = text_utils.repeat("café ", 60);
     const accented_cut = catalogDescriptionCut(accented, limit);
     try std.testing.expect(std.unicode.utf8ValidateSlice(accented[0..accented_cut.end]));
@@ -5172,8 +4996,6 @@ test "catalog descriptions end at a whole word and mark the cut" {
 test "catalog descriptions drop a line break and the punctuation before it at a cut" {
     const limit = context_limits.catalog_skill_description_characters;
     const room = limit - description_cut_marker.len;
-    // A block description keeps its line breaks. Each cut below lands right
-    // after the break, so the break and the punctuation before it go too.
     const after_newline = text_utils.repeat("n", room - 1) ++ "\n" ++ text_utils.repeat("m", 300);
     try std.testing.expectEqual(DescriptionCut{ .end = room - 1, .shortened = true }, catalogDescriptionCut(after_newline, limit));
     const after_comma = text_utils.repeat("c", room - 2) ++ ",\n" ++ text_utils.repeat("m", 300);
@@ -5192,7 +5014,6 @@ test "skill catalog marks a description it shortened" {
     };
     var result = try buildSkillPrompt(alloc, &skills, &.{}, .{}, null, null);
     defer result.deinit(alloc);
-    // Four repetitions are 188 characters; the cut ends after the next whole word.
     try std.testing.expect(std.mem.find(u8, result.text, "pull requests. Draft... (location:") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "- review: Review a change. (location:") != null);
 }
@@ -5207,8 +5028,6 @@ test "skill catalog lists one entry for copies with the same name and descriptio
     var result = try buildSkillPrompt(alloc, &skills, &.{}, .{}, null, null);
     defer result.deinit(alloc);
 
-    // The identical copy from the later root is not listed, and its root
-    // gets no index; the copy with its own description stays.
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, result.text, "\n- review: "));
     try std.testing.expect(std.mem.find(u8, result.text, "/home/.fx/skills") == null);
     try std.testing.expect(std.mem.find(u8, result.text, "Review a pull request as an exam.") != null);
@@ -5255,7 +5074,6 @@ test "skill catalogs of two worktrees of one repository render the same text" {
     try std.testing.expect(std.mem.find(u8, a.text, "Root 0: .fx/skills\n") != null);
     try std.testing.expect(std.mem.find(u8, a.text, "Root 1: /home/u/.fx/skills\n") != null);
 
-    // One token resolves to each worktree's own skill.
     const location = try alloc.print("skill:{x:0>16}:0/local", .{a.locations.namespace});
     defer alloc.free(location);
     const in_first = try a.locations.resolve(alloc, location);
@@ -5265,7 +5083,6 @@ test "skill catalogs of two worktrees of one repository render the same text" {
     try std.testing.expectEqualStrings("/src/wt1/.fx/skills/local", in_first);
     try std.testing.expectEqualStrings("/src/wt2/.fx/skills/local", in_second);
 
-    // Without a workspace root the catalog keeps absolute roots.
     var absolute = try buildSkillPrompt(alloc, &first, &.{}, .{}, null, null);
     defer absolute.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, absolute.text, "Root 0: /src/wt1/.fx/skills\n") != null);
@@ -5405,7 +5222,6 @@ test "skill catalog omission notices bound hostile names and list length" {
     const huge_name = text_utils.repeat("n", 4096);
     var descriptions: [20][8]u8 = undefined;
     var skills: [20]Skill = undefined;
-    // Distinct descriptions keep the same-name copies from being listed once.
     for (&skills, 0..) |*skill, index| skill.* = staticSkill(huge_name, try std.mem.print(&descriptions[index], "copy {d}", .{index}), .workspace_shared);
     var limits = context_limits.Values{};
     limits.skill_catalog_bytes = .{ .value = .{ .bytes = 0 }, .source = .command_line };
@@ -5518,8 +5334,6 @@ test "loadVisibleSkills outside HOME stops the ancestor walk at the repository r
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // The temp folder is inside this checkout, so `srv/repo` is a repository
-    // inside another one, and its own `.git` file is the nearest.
     try writeTempFile(&tmp, "srv/.agents/skills/unrelated/SKILL.md", "---\nname: unrelated\ndescription: above the repository\n---\n\nbody\n");
     try writeTempFile(&tmp, "srv/repo/.git", "gitdir: /srv/main/.git/worktrees/repo\n");
     try writeTempFile(&tmp, "srv/repo/.agents/skills/shared/SKILL.md", "---\nname: shared\ndescription: repository root\n---\n\nbody\n");
@@ -5550,7 +5364,6 @@ test "loadVisibleSkills outside HOME and any repository scans only the workspace
     try writeTempFile(&tmp, "top/home2/.agents/skills/local/SKILL.md", "---\nname: local\ndescription: workspace\n---\n\nbody\n");
     try writeTempFile(&tmp, "top/home/.fx/skills/.keep", "");
 
-    // HOME's path is a prefix of the workspace's, but HOME is not above it.
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "top/home2");
     defer alloc.free(workspace_root);
     const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "top/home");
@@ -5586,12 +5399,10 @@ test "loadVisibleSkills inside HOME keeps loading ancestors above the repository
     defer discovery.deinit(alloc);
     try std.testing.expect(findSkillByName(discovery.skills, "team") != null);
 
-    // HOME at the file system root is above every workspace.
     var from_root_home = try loadVisibleSkills(alloc, workspace_root, "/", managed_root, test_root_policy);
     defer from_root_home.deinit(alloc);
     try std.testing.expect(findSkillByName(from_root_home.skills, "team") != null);
 
-    // A workspace at HOME scans no workspace roots, so HOME's skills stay global.
     var at_home = try loadVisibleSkills(alloc, home_root, home_root, managed_root, test_root_policy);
     defer at_home.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), at_home.skills.len);
@@ -5988,8 +5799,6 @@ test "linked metadata outside authority is rejected before descriptor open" {
     try std.testing.expect(!mark.called);
 }
 
-// The FIFO reader stays open until the blocked writer joins, as
-// `tests/tla/session_manager/rollout/pr-1099/PR1099FIFO.tla` models.
 test "linked metadata FIFO is rejected before descriptor open" {
     const MarkOpen = struct {
         called: bool = false,
@@ -6042,9 +5851,6 @@ test "linked metadata FIFO is rejected before descriptor open" {
     var writer = BlockedWriter{ .path = fifo_path_z };
     const writer_thread = try std.Thread.spawn(.{}, BlockedWriter.run, .{&writer});
     defer {
-        // The reader stays open until the join. The blocked writer wakes
-        // only while a reader exists, so a reader closed at once can be
-        // gone before the writer runs, and the join then never returns.
         var reader: ?std.Io.File = null;
         if (!writer.finished.load(.seq_cst)) {
             const reader_fd = std.posix.openatZ(
@@ -6742,8 +6548,6 @@ test "loadVisibleSkills discovers a linked candidate resolved via external symli
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // The skill source lives outside the home/workspace, simulating a Nix
-    // store path. The symlink in the skills directory points to it.
     try writeTempFile(
         &tmp,
         "external-store/linked-skill/SKILL.md",
@@ -6814,7 +6618,6 @@ test "loadVisibleSkills discovers a linked candidate through configured symlink 
     const env = try TestEnviron.install(alloc);
     defer env.deinit();
 
-    // Relative and `..` entries never grant authority, matching the env var.
     try setConfiguredSymlinkAuthorities(&.{ "external-store", dotdot_authority });
     defer setConfiguredSymlinkAuthorities(&.{}) catch {};
     {
@@ -6958,7 +6761,6 @@ test "a mod label survives the compact copy of a known catalog" {
 
 test "a lease on an old catalog keeps its mod version on disk until the lease ends" {
     if (comptime build_options.libfx) return error.SkipZigTest;
-    // page_allocator: the detached cleanup frees with this allocator after pollRefresh returns.
     const alloc = std.heap.page_allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7013,7 +6815,6 @@ fn waitForAbsentForTest(path: []const u8) bool {
     const deadline_ms = io_mod.milliTimestamp() + test_refresh_wait_ms;
     while (dirExistsForTest(path)) {
         if (io_mod.milliTimestamp() >= deadline_ms) return false;
-        // The cleanup thread gives no signal when it is done, so the test polls for the folder to go.
         io_mod.sleep(std.time.ns_per_ms);
     }
     return true;
@@ -7021,7 +6822,6 @@ fn waitForAbsentForTest(path: []const u8) bool {
 
 test "a generation free on the owner thread takes no store lock, and the background cleanup deletes the old version" {
     if (comptime build_options.libfx) return error.SkipZigTest;
-    // page_allocator: the detached cleanup frees with this allocator after the test body returns.
     const alloc = std.heap.page_allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7060,7 +6860,6 @@ test "a generation free on the owner thread takes no store lock, and the backgro
     _ = try runtime.requestRefresh(alloc, home_root, home_root, policy);
     try std.testing.expect(try waitForAdoptedRefreshForTest(&runtime, alloc, home_root, policy));
 
-    // Another fx holds the mod's store lock, so a cleanup that waited for it would stall.
     const ops = mods.realOps();
     var store_lock = switch (try ops.acquire_lock(ops.ctx, ops.io, mods_root, "alpha", ops.lock_deadline_ms)) {
         .acquired => |lock| lock,
@@ -7073,7 +6872,6 @@ test "a generation free on the owner thread takes no store lock, and the backgro
     lease.deinit();
     const started_ms = io_mod.milliTimestamp();
     _ = try runtime.pollRefresh(alloc, home_root, policy);
-    // The store waits up to its lock deadline (2 s) before it gives up, so a free that waited would take longer.
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1000);
     try std.testing.expect(dirExistsForTest(old_path));
 

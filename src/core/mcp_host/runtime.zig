@@ -1,13 +1,3 @@
-//! fx's side of the MCP engine. One thread owns the engine, which is
-//! single-threaded: other threads send it requests through a queue, wake it,
-//! and read copied status snapshots. The owner turns fx's MCP config into the
-//! engine's servers (`config.zig`), keeps sign-in credentials
-//! (`credentials.zig`), and runs logins on a loopback listener (`login.zig`).
-//!
-//! TLA+ models: `tests/tla/mcp_host/HostLifecycle.tla`,
-//! `tests/tla/mcp_host/SignIn.tla`, `tests/tla/mcp_host/SharedLogins.tla`, and
-//! `tests/tla/mcp_host/ElicitationRouting.tla`.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -43,63 +33,36 @@ const share_key = @import("share_key.zig");
 const Allocator = std.mem.Allocator;
 const engine = mcp.engine;
 
-/// A login waits this long for the browser to come back.
 const login_timeout_ms: i64 = 5 * 60 * 1000;
-/// A new login waits this long for the server to answer a request with it,
-/// past the engine's own start timeout: the owner ends the sign-in then.
 const confirm_wait_ms: i64 = 45 * 1000;
-/// How long after a refused new login the saved login that the host takes back is the one from
-/// before it. The next request, status or verb takes it back within moments; a login saved by
-/// another fx after this long is a new login, and fx says so.
 const refusal_pickup_ms: i64 = 30 * 1000;
-/// The longest the owner sleeps; a `wake` ends it sooner.
 const idle_wait_ms: u32 = 1000;
-/// How long a logout waits for its revocation, as the engine's `close` does.
 const revoke_wait_ms: i64 = 2000;
-/// How long a sent refresh waits for its answer, the engine's own timeout,
-/// which `config.zig` keeps for every server: the longest step a refresh
-/// lock's holder takes between its stamps (`credentials.Store.refreshHolderStopped`).
 const refresh_answer_ms: i64 = (@FieldType(mcp.engine.Options, "timeouts"){}).refresh_ms;
-/// How often a refresh waiting for that lock tries it again.
 const refresh_retry_ms: u32 = 20;
 
-/// For a program that exits next: every stdio server it
-/// runs gets SIGTERM and nothing waits, so quitting takes no longer with
-/// servers than without. Hosts, their threads, and their memory are left to
-/// the exiting process, and a logout already waited for its revocation.
 pub fn signalServersForExit() void {
     if (comptime host_target.is_wasm) return;
     mcp.stdio.signalAllForExit(io_mod.getIo());
 }
 
-/// Retired runtimes, in the whole program, from when they were replaced until
-/// their servers are gone and the host that holds them is freed: still in use by
-/// calls that began on them, or stopping on a thread of their own (`Host.stop`).
-/// Until then, no other runtime takes a request that could start a server, so one
-/// never runs twice.
 var retiring: std.atomic.Value(u32) = .init(0);
-/// How often a held runtime looks again.
 const retiring_wait_ms: u32 = 50;
 
 fn retireStarted() void {
     _ = retiring.fetchAdd(1, .acq_rel);
 }
 
-/// A retired runtime's servers are gone and its memory is freed: the others may start theirs.
 pub fn retireEnded() void {
     _ = retiring.fetchSub(1, .acq_rel);
 }
 
-/// How often a wait for the retired runtimes looks again, in milliseconds.
 const retire_poll_ms: u32 = 5;
 
-/// Waits until every retired runtime's servers are gone and its host is freed.
 pub fn waitRetired() void {
     while (retiring.load(.acquire) != 0) io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
 }
 
-/// `waitRetired` for a test that must fail instead of hang: whether every retired runtime's servers are gone and its
-/// host is freed within `limit_ms`. Not in any other build.
 pub fn retiredGoneWithin(limit_ms: u32) bool {
     if (!builtin.is_test) @compileError("retiredGoneWithin is for tests");
     var waited: u32 = 0;
@@ -133,59 +96,28 @@ pub const Status = struct {
     version: ?[]const u8 = null,
     tools: usize = 0,
     last_error: ?[]const u8 = null,
-    /// Why fx refused the last tool list the server answered, in the words of `mcp.tools.Refusal`, which may name
-    /// the HTTP status fx read: set only for a server that is `ready`. It is no failure of the server, so
-    /// `last_error` stays empty. An older accepted list is still served: `tools` counts it. The engine only lends
-    /// the words, so `publish` copies them into the snapshot and `statusesNow` copies them into each caller's
-    /// allocator, like the other strings.
     tools_error: ?[]const u8 = null,
-    /// The HTTP status behind `tools_error` when its words say the server is temporarily unavailable (429, 503), else
-    /// 0: `fx mcp show` and the `/mcp` screen say "unavailable (HTTP n)" for it. A number, so every copy carries it.
     tools_unavailable: u16 = 0,
-    /// A `ready` server's first tool list is on its way: `tools` says 0 only because none came yet. The `/mcp` menu
-    /// shows its row as loading.
     tools_pending: bool = false,
-    /// How many tools of the list fx left out of what the model gets, by reason, for a server that is `ready`: the ones
-    /// the engine skipped (`mcp.tools.Store.addPage`) and the ones the host's reading refuses (`dropped_tools`). Plain
-    /// counts, so every copy of a `Status` carries them as it is.
     dropped: mcp.tools.Dropped = .{},
     needs_login: bool = false,
     signed_in: bool = false,
-    /// A login is under way: from `/mcp login` until it signs in, fails,
-    /// or expires, through the requests before its address comes, and the
-    /// request that checks the new login.
     signing_in: bool = false,
-    /// Why the server needs a login, once it does. Its words come from
-    /// `login_words`; `last_error` holds them for a refused login.
     reason: login_words.Reason = .{},
-    /// The variable a `missing_env` or `invalid_env` server names.
     missing: ?[]const u8 = null,
-    /// What the server told fx to tell the model about it.
     instructions: ?[]const u8 = null,
 };
 
 pub const Tool = struct { name: []const u8, raw: []const u8 };
 
-/// How a logout ended.
 pub const Logout = struct {
-    /// Why the saved login couldn't be removed, if it couldn't: this fx is
-    /// signed out, but every other fx, and the next one, still has it.
     kept: ?anyerror = null,
     revocation: Revocation = .none,
-    /// An `.unconfirmed` revocation is kept, and fx sends it again later
-    /// (`kept_sign_outs.zig`).
     retry_later: bool = false,
 
-    /// What the server did with the login's tokens.
     pub const Revocation = enum {
-        /// No revocation went out, as when its authorization server takes
-        /// none: the tokens stay valid there until they expire.
         none,
-        /// The server answered the revocation with a 2xx, so the tokens no
-        /// longer work there (RFC 7009 section 2.2).
         confirmed,
-        /// It answered otherwise, not within `revoke_wait_ms`, or the
-        /// request couldn't be sent: the tokens may still work there.
         unconfirmed,
     };
 };
@@ -193,205 +125,120 @@ pub const Logout = struct {
 pub const ToolsResult = union(enum) {
     tools: []Tool,
     needs_login,
-    /// The server could not list its tools; the reason.
     failed: []const u8,
     unknown_server,
 };
 
 pub const CallResult = union(enum) {
     result: struct { content: []const u8, structured: ?[]const u8, is_error: bool },
-    /// The server answered with a protocol error; `message` is a JSON string literal.
-    /// `data` is what the server gave to explain it, as JSON text bounded by
-    /// `data_cap`; null when it gave none, gave null, or the error is a -32042.
     failure: struct { code: i64, message: []const u8, data: ?[]const u8 = null },
-    /// The call ended without an answer. `why`: the server's failure, when
-    /// the call ended because its start failed.
     ended: struct { outcome: engine.Outcome, maybe_ran: bool, timed_out: bool, why: ?[]const u8 = null },
     unknown_server,
 };
 
-/// A question an MCP server asks during a call, for fx's question UI.
 pub const Question = struct {
     server: []const u8,
-    /// MCP's `inputRequests` object: each key with its `elicitation/create`
-    /// request. Empty for a 2026 round, which gives `requests`.
     input_requests_json: []const u8,
-    /// A 2026 round's requests as the engine read them, in order: slices of the
-    /// server's own bytes, valid while the question is asked.
     requests: []const core_mrtr.RawRequest = &.{},
-    /// The version the server speaks, which decides how a form's schema reads.
     version: ?[]const u8,
-    /// Set while the user waits for a 2025 server to complete the URLs they
-    /// opened: the owner completes it, and the question closes.
     url_wait: ?*const tool_mcp_runtime.LegacyUrlCompletionSignal = null,
 };
 
-/// Asks a call's questions on the caller's thread. Returns the
-/// `inputResponses` object in `alloc`, or null to decline.
 pub const Asker = struct {
     context: *anyopaque,
     ask: *const fn (context: *anyopaque, alloc: Allocator, question: Question) anyerror!?[]u8,
 };
 
 pub const Notice = union(enum) {
-    /// The URL to sign in at; opened in the browser when the login asked for that.
     authorize: struct { server: []const u8, url: []const u8 },
     signed_in: []const u8,
-    /// The login is new and kept, but the request that checks it didn't show
-    /// whether the server takes the token (no answer, a 5xx, a 403 that isn't a
-    /// step-up): a failure that isn't a refusal.
     signed_in_unchecked: []const u8,
     sign_in_failed: struct { server: []const u8, reason: []const u8 },
     needs_login: []const u8,
-    /// A new login couldn't be saved: it works in this process only.
     not_saved: struct { server: []const u8, reason: []const u8 },
 };
 
-/// Called on the owner thread; the slices in a notice are valid for the call.
 pub const Notify = struct {
     context: *anyopaque,
     notice: *const fn (context: *anyopaque, notice: Notice) void,
 };
 
-// libfx has no mods. Every `struct {}` is its own type, so the stub is named
-// once and every signature that passes a mod pin set or the mods root uses it.
 const LibfxNone = struct {};
 pub const ModPinsArg = if (build_options.libfx) LibfxNone else ?*mods.ModPins;
 pub const ModsRootArg = if (build_options.libfx) LibfxNone else ?[]const u8;
 
 pub const Options = struct {
     client_version: []const u8,
-    /// Where sign-in credentials are kept. `.detect` names the home whose
-    /// store the owner thread picks lazily with `credentials.Store.detect`
-    /// when an HTTP server needs it, so `start` never waits for the Keychain
-    /// and stdio-only configs never touch it.
     credentials: union(enum) { detect: []const u8, store: credentials.Store },
-    /// The workspace whose `.mcp.json` servers keep their own logins.
     workspace_root: []const u8 = "",
     notify: ?Notify = null,
-    /// The questions fx's UI on this surface can ask, declared to servers so
-    /// they only ask those.
     questions: elicitation.Capabilities = .{},
-    /// Where a 2025 server's URL completions go: ACP sends the editor
-    /// `elicitation/complete`.
     url_completions: ?tool_mcp_runtime.LegacyUrlCompletionSink = null,
-    /// The surface takes slash commands, as fx's shell does, so the model
-    /// tells the user to sign in with `/mcp login NAME`, not in a terminal.
     slash_commands: bool = false,
-    /// How long a server may hold nothing before it stops; 0 never.
     idle_ms: u32 = 0,
-    /// Sharing MCP servers with other fx sessions through one owner process.
-    /// Null runs every server here, as before.
     share: ?Share = null,
-    /// Enabled mod pins held by the runtime while loaded or serving (`tests/tla/mods/ModServe.tla` ServersPinned).
     mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
     mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
 };
 
-/// Where this session's shared servers come from.
 pub const Share = struct {
-    /// The profile's folder: `~/.fx`, or `$FX_HOME`.
     fx_home: []const u8,
-    /// Whether this session may start an owner; a test serves one instead.
     spawn_owner: bool = true,
 };
 
-/// The gate's limits for an idle limit: a server quiet for that long has
-/// stayed up, so a limit below `stable_ms` lowers it too, and an idle stop
-/// never waits on it (`tests/tla/mcp/Engine.tla` IdleFire).
 pub const Error = Allocator.Error || error{
     UnknownServer,
-    /// Only HTTP servers sign in.
     NotHttp,
-    /// The server is held back; its status says why.
     Held,
-    /// No login is waiting for the browser.
     NotSigningIn,
-    /// The runtime is stopping.
     Stopped,
-    /// The caller's cancel flag ended the request.
     Cancelled,
-    /// The terminal the question was asked on hung up.
     TerminalHungUp,
-    /// The engine refused the request; the trace says why.
     Failed,
-    /// The server already runs as many calls as its engine takes at once, so
-    /// the call was not sent and can go again once one ends.
     ServerFull,
-    /// The saved sign-ins can't be read, damaged or saved by a newer fx, so a
-    /// sign-in or sign-out changes nothing.
     CredentialStoreUnreadable,
-    /// Another program holds the sign-in's fixed callback port.
     CallbackPortInUse,
 };
 
-/// A logout waiting for its revocation's answer.
 const PendingLogout = struct {
     server: usize,
     request: *Request,
     deadline_ms: i64,
-    /// The kept sign-out whose revocation this waits for, owned by the
-    /// runtime's allocator: forgotten once the server confirms it, else it
-    /// stays kept for a later retry (`kept_sign_outs.zig`).
     kept_token: ?[]u8 = null,
 };
 
 const Request = struct {
     observation: ?observation.McpCall = null,
     kind: Kind,
-    /// Results are allocated with it; the caller doesn't use it while waiting.
     alloc: Allocator,
     done: std.Io.Event = .unset,
     result: Outcome = .none,
-    /// Freed by the owner once handled; set for requests the owner posts itself.
     owned: bool = false,
-    /// The browser's address a login task posted, until a login takes it.
     owned_url: ?[]u8 = null,
-    /// A call's way to ask the user, on the caller's thread.
     asker: ?Asker = null,
-    /// Where the call's progress notes go, on the caller's thread.
     progress: ?mcp_contract.ProgressSink = null,
-    /// The latest note the owner left for the caller; its message is r.gpa's.
     note: ?mcp_contract.Progress = null,
-    /// Guarded by `Runtime.mutex`: a question waiting for the caller to ask.
     question: ?Pending = null,
-    /// Set by the owner before a logout ends: why the saved login stayed.
     logout_kept: ?anyerror = null,
-    /// Set by the owner before a logout ends: what the server did with the
-    /// revocation.
     logout_revocation: Logout.Revocation = .none,
-    /// Set by the owner before a logout ends: its `Logout.retry_later`.
     logout_retry_later: bool = false,
-    /// Owner thread only: fx declined the server's question, so the call's
-    /// cancellation is fx's answer, not the user's.
     declined: bool = false,
-    /// Owner thread only: the URLs a 2025 server's -32042 answer listed,
-    /// held with the call while the user opens them and the server
-    /// completes them (`tests/tla/mcp_host/UrlRetry.tla`).
     urls: std.ArrayList(UrlNeed) = .empty,
     url_phase: enum { none, consent, waiting } = .none,
     url_server: usize = 0,
-    /// The -32042 answer: the call's result unless it is called again.
     url_failure: ?CallResult = null,
-    /// Closes the waiting question: the owner sets it, the caller reads it.
     url_signal: tool_mcp_runtime.LegacyUrlCompletionSignal = .{},
 
     const Kind = union(enum) {
         tools: []const u8,
-        /// Starts a server's tool list without anyone waiting for it. The
-        /// name is one of `servers()`, which outlive the runtime.
         need: []const u8,
         call: struct { server: []const u8, tool: []const u8, arguments: ?[]const u8 },
         cancel: *Request,
         login: struct { server: []const u8, open_browser: bool },
         finish_login: struct { server: []const u8, url: []const u8 },
         logout: []const u8,
-        /// Servers that need a login take one another fx saved since.
         pick_up,
-        /// What the user answered, posted by the caller that asked. `hung_up`:
-        /// the terminal hung up at this question, so the answer is the null one.
         answer: struct { pending: Pending, json: ?[]u8, hung_up: bool = false },
-        /// The config changed: see `reload`.
         reload: struct {
             configs: []const mcp_contract.McpServerConfig,
             inherited: *const std.process.Environ.Map,
@@ -399,7 +246,6 @@ const Request = struct {
             mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
         },
 
-        /// Whether handling it could start a server.
         fn mayStart(k: Kind) bool {
             return switch (k) {
                 .tools, .need, .call, .login, .finish_login, .pick_up => true,
@@ -407,7 +253,6 @@ const Request = struct {
             };
         }
 
-        /// The server it could start, if one.
         fn starts(k: Kind) ?[]const u8 {
             return switch (k) {
                 .tools => |name| name,
@@ -430,27 +275,15 @@ const Request = struct {
     };
 };
 
-/// A question the owner hands a calling thread, with what it takes to
-/// answer it. Owned by the runtime's allocator.
 const Pending = struct {
-    /// The server's name, which outlives the runtime, so the calling thread
-    /// reads it without the owner.
     name: []const u8,
-    /// Which run of that server asked (`Runtime.ids`): an answer to a server
-    /// a reload replaced reaches no one.
     server: u64,
     json: []u8,
     version: ?[]u8,
     reply: union(enum) {
-        /// 2026: the call's input requests, answered in this order. The slices
-        /// point into `bytes`, a copy of what the engine read.
         input: struct { call: engine.Handle, requests: []core_mrtr.RawRequest, bytes: []u8 },
-        /// 2025: the server's elicitation, by slot and number, so an answer
-        /// to one it withdrew never reaches the next in that slot.
         elicit: mcp.core.elicitation.Id,
-        /// 2025: whether the user opens a held call's URLs.
         url_consent: *Request,
-        /// 2025: the user's choice while the server completes them.
         url_wait: *Request,
     },
 
@@ -468,13 +301,10 @@ const Pending = struct {
     }
 };
 
-/// A URL a call's -32042 answer listed. `params` is the runtime allocator's.
 const UrlNeed = struct {
     id: mcp.core.elicitation.Id,
     params: []u8,
     seen: bool = false,
-    /// Its slot went to another question, or the server withdrew it, so no
-    /// completion of it can come.
     dropped: bool = false,
 };
 
@@ -482,37 +312,21 @@ const url_elicitation_required: i64 = -32042;
 
 const Login = struct {
     runtime: *Runtime,
-    /// Its server's index, which a reload moves; owner thread only.
     server: usize,
-    /// Its server's name, which outlives the runtime, for the login task.
     name: []const u8,
     listener: loopback.Listener,
     group: std.Io.Group = .init,
     deadline_ms: i64,
     open_browser: bool,
-    /// The address the browser came back to, kept until the login ends:
-    /// The engine reads the code in it when it redeems it.
     callback: ?[]u8 = null,
-    /// The authorization address, once the engine made it, for a login
-    /// asked for again: it shows the same one.
     url: ?[]u8 = null,
-    /// The token exchange is done and the engine holds the new tokens, unsaved.
-    /// The login waits for the server's answer to a request with them
-    /// (`concludeSignIn`), and `deadline_ms` is that wait's end.
     confirming: bool = false,
 };
 
-/// How a sign-in ends once its tokens are held: the server took them, it
-/// couldn't be asked (a failure that isn't a refusal), or it refused them.
 const SignInEnd = union(enum) { accepted, unchecked, refused: login_words.Reason };
 
-/// What a `reload` did.
 pub const Reloaded = struct {
-    /// Per server in the new `servers()`: it kept running as it was, so what
-    /// it listed still holds.
     kept: []const bool,
-    /// A server that ran before was removed, held back, or replaced by one
-    /// of the same name.
     dropped: bool,
 };
 
@@ -520,77 +334,36 @@ pub const Runtime = struct {
     gpa: Allocator,
     io: std.Io,
     options: Options,
-    /// Lives until `deinit`: every server list a reload makes stays, since
-    /// other threads may still read the one they had. Only the list and its
-    /// changed strings are kept; the rest of a config goes once the engine
-    /// copied it.
     arena: std.heap.ArenaAllocator,
-    /// Replaced by `reload` on the owner thread under `mutex`; other threads
-    /// read it under `mutex` (`servers`).
     resolved: config.Resolved,
     engine: engine.Engine,
-    /// Owner thread only: this session's shared servers and their owner
-    /// connection (`shared_servers.zig`); null runs every server here.
     shared: ?shared_servers.Shared = null,
-    /// Per server in `resolved.servers`; owner thread only. `gpa`'s, as are
-    /// `ids` and `tools_epochs`, each replaced by a reload.
     flags: []Flags,
-    /// Per server in `resolved.servers`: which run of it this is, new for
-    /// each server a reload adds or replaces. Owner thread only.
     ids: []u64,
     next_id: u64 = 1,
-    /// Each server's count of `tools_stale` events, so the catalog can tell
-    /// a list it holds from one the server may have changed since. Apart
-    /// from `flags`, which a sign-in or sign-out resets, so a count never
-    /// comes back to a value the catalog already saw. Replaced with
-    /// `resolved`.
     tools_epochs: []std.atomic.Value(u64),
-    /// Owner thread only: the last `drain` held a request, for a retired runtime's servers or for a server a
-    /// reload dropped, so the owner looks again soon.
     holding: bool = false,
     thread: ?std.Thread = null,
-    /// Set by `retire`; read by the owner thread.
     retired: std.atomic.Value(bool) = .init(false),
 
     mutex: std.Io.Mutex = .init,
-    /// Guarded by `mutex`.
     queue: std.ArrayList(*Request) = .empty,
-    /// Guarded by `mutex`.
     stopping: bool = false,
-    /// Callers inside `submit` or `statuses`; `deinit` waits for none, so a
-    /// call that is still waiting when it starts can return safely.
     active: std.atomic.Value(u32) = .init(0),
-    /// Guarded by `mutex`: the latest statuses, in `snapshot_arena`.
     snapshot: []Status = &.{},
     snapshot_arena: std.heap.ArenaAllocator,
-    /// Set once the owner gave the servers their saved credentials and
-    /// published that, so `statuses` never reports a premature signed_in.
     credentials_restored: std.Io.Event = .unset,
-    /// Owner thread only: why the store of saved logins couldn't be read,
-    /// from a read that gave servers no login (at the start, or for one a
-    /// reload added) until one works. Those servers start without a login,
-    /// and one asked for a login reads the store again first.
     store_unread: ?anyerror = null,
 
-    /// Owner thread only.
     calls: std.AutoHashMapUnmanaged(engine.Handle, *Request) = .empty,
     tool_waiters: std.ArrayList(struct { server: usize, request: *Request }) = .empty,
     logins: std.ArrayList(*Login) = .empty,
-    /// 2025 URL questions the client was shown, by server and slot, with the
-    /// server's elicitation id, until the server completes or withdraws them.
     url_questions: std.ArrayList(struct { server: usize, slot: u8, id: []u8 }) = .empty,
-    /// URLs a -32042 answer listed, until that call's `.called` takes them.
     required: std.ArrayList(struct { server: usize, need: UrlNeed }) = .empty,
-    /// Calls held for their URLs after a -32042 answer.
     held: std.ArrayList(*Request) = .empty,
-    /// Logouts waiting for their revocation's answer.
     logouts: std.ArrayList(PendingLogout) = .empty,
     refreshes: std.ArrayList(Refresh) = .empty,
-    /// Finished requests, woken only once the snapshot that follows them is
-    /// published, so a caller never reads a status older than its result.
     finished: std.ArrayList(*Request) = .empty,
-    /// Owner thread only: pins held per mod version while in the loaded list or
-    /// serving a live/retired slot (`tests/tla/mods/ModServe.tla` ServersPinned).
     pin_tracker: PinTracker = .{},
 
     const PinTracker = if (build_options.libfx) struct {
@@ -724,8 +497,6 @@ pub const Runtime = struct {
             pt.sweepUnused(gpa, true);
         }
 
-        /// Releases a version's pin only when its last slot is destroyed and the
-        /// active list no longer pins it (`tests/tla/mods/ModServe.tla` ServersPinned).
         fn onSlotDestroyed(pt: *@This(), gpa: Allocator, tag: u64) void {
             if (tag == 0) return;
             const idx = for (pt.slot_tags.items, 0..) |st, i| {
@@ -805,42 +576,22 @@ pub const Runtime = struct {
     const Flags = struct {
         needs_login: bool = false,
         signed_in: bool = false,
-        /// The last saved credential this server had or tried, so a stale
-        /// one isn't taken twice.
         tried: ?[32]u8 = null,
-        /// A save failed, and the user heard so.
         not_saved: bool = false,
-        /// Its tools were asked for again with a login read after a 401, so
-        /// the listing that 401 ended answers no waits; the next one does.
         relisting: bool = false,
-        /// Why the server needs a login, while `needs_login`.
         login: login_words.Held = .{},
-        /// When a new login of this server was refused, so the saved login the host takes back
-        /// next is the one it had before, not a sign-in. Only the moments after the refusal count:
-        /// see `refusalRecent`.
         refused_new_ms: ?i64 = null,
-        /// What `dropped_tools` made of the list whose `fingerprint` is `dropped_key`, so a list is read once and
-        /// not at every status snapshot.
         read_here: dropped_tools.Reading = .{},
         dropped_key: ?u64 = null,
     };
 
-    /// A refresh the engine said was due: waiting for its login's refresh lock,
-    /// or holding it until the refresh ends.
     const Refresh = struct {
         server: usize,
         lock: ?credentials.Store.Locked = null,
         sent: bool = false,
-        /// When it began waiting for the refresh lock, on the awake clock.
         started_ms: i64,
     };
 
-    /// Starts the engine with `configs` (from `loadNativeConfigs`) and its
-    /// owner thread. `configs` and `inherited` are read only during the call.
-    /// `gpa` must be thread-safe, and `r` must not move until `deinit`: the
-    /// engine and login tasks point at it. Nothing connects until a server
-    /// is needed, and saved credentials are read on the owner thread, so
-    /// this never waits for the Keychain.
     pub fn start(
         r: *Runtime,
         gpa: Allocator,
@@ -852,8 +603,6 @@ pub const Runtime = struct {
         return r.startOwner(gpa, io, configs, inherited, options, true);
     }
 
-    /// `start`, and with `owner_thread` false the owner thread is left unstarted, so a test can run the
-    /// owner's steps itself, one at a time, and `deinit` ends it.
     fn startOwner(
         r: *Runtime,
         gpa: Allocator,
@@ -891,9 +640,6 @@ pub const Runtime = struct {
         const resolved = try config.resolve(scratch.allocator(), configs, inherited, r.options.workspace_root, io_mod.homeDir());
         const n = resolved.servers.len;
         const routing = r.options.share != null;
-        // With sharing, the runtime keeps every engine config: a shared
-        // server registers it with the owner, and one that cannot share runs
-        // from it here.
         const kept_engine: []mcp.engine.Config = if (routing) try config.keepEngineConfigs(arena, resolved.engine) else try arena.alloc(mcp.engine.Config, 0);
         r.resolved = .{ .servers = try config.keepServers(arena, resolved.servers, &.{}), .shared = try arena.dupe(bool, resolved.shared), .engine = &.{}, .engine_server = &.{} };
         r.flags = try gpa.alloc(Flags, n);
@@ -905,11 +651,7 @@ pub const Runtime = struct {
         r.tools_epochs = try gpa.alloc(std.atomic.Value(u64), n);
         errdefer gpa.free(r.tools_epochs);
         for (r.tools_epochs) |*e| e.* = .init(0);
-        // A shared server registers its config with the owner, which runs it.
-        // No owner at all leaves every server running here, as before.
         if (r.options.share) |share| {
-            // The runtime keeps its copy of the folder: the caller's string
-            // is only read while this returns.
             r.options.share = .{ .fx_home = try arena.dupe(u8, share.fx_home), .spawn_owner = share.spawn_owner };
             r.shared = shared_servers.Shared.init(.{
                 .io = io,
@@ -929,9 +671,6 @@ pub const Runtime = struct {
             if (!resolved.shared[i]) continue;
             try s.add(r.resolved.servers[i].name, c);
         };
-        // The engine copies what it keeps, so the rest of the config goes. A
-        // shared server stays out of it, and its config is kept until a
-        // reload moves it in.
         var local_engine: std.ArrayList(mcp.engine.Config) = .empty;
         defer local_engine.deinit(scratch.allocator());
         var local_servers: std.ArrayList(usize) = .empty;
@@ -963,36 +702,24 @@ pub const Runtime = struct {
         if (owner_thread) r.thread = try std.Thread.spawn(.{}, run, .{r});
     }
 
-    /// Replaced: from now until the end of the retired count (`retireEnded`), no other runtime starts a server.
-    /// This one still takes every request, so calls that began here finish.
     pub fn retire(r: *Runtime) void {
         if (!r.retired.swap(true, .acq_rel)) retireStarted();
     }
 
-    /// Whether requests that could start a server wait: a retired runtime
-    /// elsewhere still has servers.
     fn waitsForRetired(r: *const Runtime) bool {
         return !r.retired.load(.acquire) and retiring.load(.acquire) != 0;
     }
 
-    /// `teardown`, then the end of the retired count, for a runtime that does not live inside something that is
-    /// freed after it.
     pub fn deinit(r: *Runtime) void {
         if (r.teardown()) retireEnded();
     }
 
-    /// Ends every waiting request, stops the servers, and joins the owner. Returns whether the runtime was retired:
-    /// then the caller frees the memory it lives in and calls `retireEnded`, so that nothing counts it as gone while
-    /// that memory is still allocated.
     pub fn teardown(r: *Runtime) bool {
         r.mutex.lockUncancelable(r.io);
         r.stopping = true;
         r.mutex.unlock(r.io);
         r.engine.wake();
-        // The no-thread path is for tests only: one started with `startOwner(…, false)` ends its owner's steps here.
-        // It is compiled only into tests, so other builds, such as the terminal wasm, never reach the owner's loop.
         if (r.thread) |t| t.join() else if (builtin.is_test) r.shutdown();
-        // The owner ended every request; let their callers leave first.
         while (r.active.load(.acquire) != 0) std.Io.sleep(r.io, .fromMilliseconds(1), .awake) catch {};
         r.queue.deinit(r.gpa);
         r.calls.deinit(r.gpa);
@@ -1018,8 +745,6 @@ pub const Runtime = struct {
         return was_retired;
     }
 
-    /// Every configured server's status, copied into `alloc`. Waits for the
-    /// owner to restore saved credentials, so `signed_in` is settled.
     pub fn statuses(r: *Runtime, alloc: Allocator) Allocator.Error![]Status {
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
@@ -1027,9 +752,6 @@ pub const Runtime = struct {
         return r.statusesNow(alloc);
     }
 
-    /// `statuses` without the wait, for the UI thread's periodic refreshes,
-    /// which must not hold up a frame: until the owner restored saved
-    /// credentials, every server reads as not signed in.
     pub fn statusesNow(r: *Runtime, alloc: Allocator) Allocator.Error![]Status {
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
@@ -1050,9 +772,6 @@ pub const Runtime = struct {
         return out;
     }
 
-    /// What server `name` says about a login it refused, copied into `alloc`
-    /// (`login_words.errorText`): null when it isn't waiting for a login, or
-    /// waits for one for another reason.
     pub fn refusedLogin(r: *Runtime, alloc: Allocator, name: []const u8) Allocator.Error!?[]const u8 {
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
@@ -1065,8 +784,6 @@ pub const Runtime = struct {
         return null;
     }
 
-    /// Server `name`'s instructions, copied into `alloc`; null when it gave
-    /// none or there is no such server.
     pub fn instructions(r: *Runtime, alloc: Allocator, name: []const u8) Allocator.Error!?[]const u8 {
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
@@ -1079,9 +796,6 @@ pub const Runtime = struct {
         return null;
     }
 
-    /// Server `name`'s count of the times its tools may have changed; 0 for
-    /// none by that name. Read before asking for a list: a list asked for
-    /// under an older count is out of date.
     pub fn toolsEpoch(r: *Runtime, name: []const u8) u64 {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
@@ -1089,16 +803,12 @@ pub const Runtime = struct {
         return r.tools_epochs[i].load(.acquire);
     }
 
-    /// The resolved servers, in config order. A reload replaces the list,
-    /// but the one returned, and its names, stay valid until `deinit`.
     pub fn servers(r: *Runtime) []const config.Server {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
         return r.resolved.servers;
     }
 
-    /// The server's tools, starting it if needed; blocks until it has them,
-    /// can't get them, or `cancel` is set. Results are owned by `alloc`.
     pub fn tools(r: *Runtime, alloc: Allocator, server: []const u8, cancel: ?*const std.atomic.Value(bool)) Error!ToolsResult {
         var req: Request = .{ .kind = .{ .tools = server }, .alloc = alloc };
         try r.submit(&req, cancel);
@@ -1109,9 +819,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// Starts getting server `name`'s tool list without waiting, so several
-    /// servers start at once; `tools` then waits less. `name` is one of
-    /// `servers()`' names, which outlive the runtime.
     pub fn prepare(r: *Runtime, name: []const u8) Error!void {
         const req = try r.gpa.create(Request);
         req.* = .{ .kind = .{ .need = name }, .alloc = r.gpa, .owned = true };
@@ -1121,12 +828,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// Takes the changed config in place: a server whose config is the same
-    /// keeps running, with its connection, calls, sign-in, and tools. The
-    /// rest go: a removed one stops, its calls ending cancelled, and one
-    /// added or changed starts fresh, once that name's old process is gone.
-    /// `configs` and `inherited` are read only during the call. The host's
-    /// lifecycle is modeled in `tests/tla/mcp_host/HostLifecycle.tla`.
     pub fn reload(r: *Runtime, configs: []const mcp_contract.McpServerConfig, inherited: *const std.process.Environ.Map) Error!Reloaded {
         return r.reloadWithPins(configs, inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
     }
@@ -1147,9 +848,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// Calls `tool` with a JSON object (or null), after fx's permission
-    /// allowed it; blocks until it ends. Setting `cancel` cancels it. The
-    /// server's questions go to `asker`, and are declined without one.
     pub fn call(
         r: *Runtime,
         alloc: Allocator,
@@ -1172,29 +870,22 @@ pub const Runtime = struct {
         };
     }
 
-    /// Starts signing in to an HTTP server: a `.authorize` notice carries the
-    /// URL, and `.signed_in` or `.sign_in_failed` ends it.
     pub fn login(r: *Runtime, server: []const u8, open_browser: bool) Error!void {
         var req: Request = .{ .kind = .{ .login = .{ .server = server, .open_browser = open_browser } }, .alloc = r.gpa };
         try r.submitOk(&req);
     }
 
-    /// Finishes a login with the address the browser came back to, when it
-    /// was pasted instead of reaching the listener.
     pub fn finishLogin(r: *Runtime, server: []const u8, url: []const u8) Error!void {
         var req: Request = .{ .kind = .{ .finish_login = .{ .server = server, .url = url } }, .alloc = r.gpa };
         try r.submitOk(&req);
     }
 
-    /// Signs out: the token is revoked where the server can, and forgotten.
     pub fn logout(r: *Runtime, server: []const u8) Error!Logout {
         var req: Request = .{ .kind = .{ .logout = server }, .alloc = r.gpa };
         try r.submitOk(&req);
         return .{ .kept = req.logout_kept, .revocation = req.logout_revocation, .retry_later = req.logout_retry_later };
     }
 
-    /// Every server that needs a login takes one saved since by another fx,
-    /// if there is one, before a status is shown.
     pub fn pickUpLogins(r: *Runtime) Error!void {
         var req: Request = .{ .kind = .pick_up, .alloc = r.gpa };
         try r.submitOk(&req);
@@ -1209,13 +900,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// Queues `req` and waits for the owner to finish it. A cancel is sent
-    /// once when `cancel` is set, and waited for too, so the owner never
-    /// holds a request that has gone. When the terminal hangs up at a
-    /// question, the question gets its null answer and the cancel goes out
-    /// once, in that order: the owner handles the answer before the cancel.
-    /// After a hang-up nothing asks the terminal again, so the call ends
-    /// without waiting on the server or on the dead terminal.
     fn submit(r: *Runtime, req: *Request, cancel: ?*const std.atomic.Value(bool)) Error!void {
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
@@ -1236,7 +920,6 @@ pub const Runtime = struct {
             const cancelled = if (cancel) |flag| flag.load(.acquire) else false;
             if (!cancel_tried and (hung_up or cancelled)) {
                 cancel_tried = true;
-                // When stopping, the owner ends the request itself.
                 cancel_sent = if (r.post(&cancel_req)) |_| true else |err| blk: {
                     if (err != error.Stopped) debug_trace.logf("mcp", "MCP cancel not sent server={s} reason={s}", .{ req.kind.starts() orelse "none", dropReason(err) });
                     break :blk false;
@@ -1244,13 +927,10 @@ pub const Runtime = struct {
             }
         }
         if (cancel_sent) cancel_req.done.waitUncancelable(io);
-        // A note that came with the end is shown too, and freed.
         if (req.progress) |sink| r.reportProgress(req, sink);
         if (hung_up) return error.TerminalHungUp;
     }
 
-    /// On the caller's thread: passes the latest note the owner left, if
-    /// any, to the call's progress sink.
     fn reportProgress(r: *Runtime, req: *Request, sink: mcp_contract.ProgressSink) void {
         r.mutex.lockUncancelable(r.io);
         const note = req.note orelse {
@@ -1263,14 +943,6 @@ pub const Runtime = struct {
         sink.callback(sink.context, note);
     }
 
-    /// On the caller's thread: asks the question the owner left, if any, and
-    /// posts the answer back. The call may end meanwhile; the answer is then
-    /// dropped.
-    /// A null `asker` means the terminal already hung up: the question gets the
-    /// null answer at once, and nobody is asked. A hang-up still gets the null
-    /// answer the server expects, and then the caller learns of it, so the
-    /// question ends the call instead of declining it. The owner handles that
-    /// answer before the cancel that `submit` posts after it.
     fn askWaiting(r: *Runtime, req: *Request, asker: ?Asker) error{TerminalHungUp}!void {
         r.mutex.lockUncancelable(r.io);
         var pending = req.question orelse {
@@ -1300,7 +972,6 @@ pub const Runtime = struct {
             };
         }
         const reply = r.gpa.create(Request) catch {
-            // The server gets no answer. A hang-up still cancels the call, from `submit`.
             debug_trace.logf("mcp", "MCP answer dropped server={s} reason=out of memory", .{pending.name});
             pending.deinit(r.gpa);
             if (hung_up) return error.TerminalHungUp;
@@ -1326,8 +997,6 @@ pub const Runtime = struct {
         r.engine.wake();
     }
 
-    // ---- the owner thread ----
-
     fn run(r: *Runtime) void {
         r.restoreCredentials();
         while (true) {
@@ -1342,14 +1011,10 @@ pub const Runtime = struct {
             if (event) |e| r.onEvent(e) catch |err| {
                 debug_trace.logf("mcp", "MCP event handling failed server={s} err={s}", .{ e.server, @errorName(err) });
             };
-            // The shared servers' events come from the owner, in the shape
-            // the engine's do, so `onEvent` handles both.
             if (r.shared) |*s| {
                 while (s.take()) |e| {
                     r.onEvent(e) catch |err| debug_trace.logf("mcp", "MCP shared event handling failed server={s} err={s}", .{ e.server, @errorName(err) });
                 }
-                // A key the owner refused runs in this session from now on,
-                // while every other shared key keeps its owner.
                 while (s.nextRefused()) |refused| {
                     defer r.gpa.free(refused);
                     r.runHere(refused) catch |err| {
@@ -1369,14 +1034,12 @@ pub const Runtime = struct {
         r.shutdown();
     }
 
-    /// Publishes the snapshot, then wakes the requests finished before it.
     fn flush(r: *Runtime) void {
         r.publish() catch |err| debug_trace.logf("mcp", "MCP status not published err={s}", .{@errorName(err)});
         for (r.finished.items) |req| req.done.set(r.io);
         r.finished.clearRetainingCapacity();
     }
 
-    /// Takes the queued requests and handles them; true once stopping.
     fn drain(r: *Runtime) bool {
         r.holding = false;
         while (true) {
@@ -1386,8 +1049,6 @@ pub const Runtime = struct {
             r.queue = .empty;
             var after_reload = false;
             if (!stopping) {
-                // A reload ends its batch: what came after it waits for the
-                // next one, so it is held against the servers it dropped.
                 var batch = taken.items.len;
                 for (taken.items, 0..) |req, k| if (req.kind == .reload) {
                     batch = k + 1;
@@ -1396,15 +1057,9 @@ pub const Runtime = struct {
                 const retiring_now = r.waitsForRetired();
                 var kept: usize = 0;
                 for (taken.items[0..batch]) |req| {
-                    // What could start a server waits, in order, while a
-                    // retired runtime's servers stop, or while the process a
-                    // reload dropped under that server's name does, so a
-                    // server never runs twice.
                     const dropped_stopping = if (req.kind.starts()) |name| r.engine.stopping(name) else false;
                     if ((retiring_now and req.kind.mayStart()) or dropped_stopping) held: {
-                        r.queue.append(r.gpa, req) catch break :held; // out of memory: handled now
-                        // The count of retired runtimes can fall to 0 before the owner naps, and nothing wakes it then
-                        // (`tests/tla/mcp_host/OwnerWake.tla` `HeldStartLooksAgainSoon`).
+                        r.queue.append(r.gpa, req) catch break :held;
                         r.holding = true;
                         continue;
                     }
@@ -1416,7 +1071,6 @@ pub const Runtime = struct {
                     if (r.queue.appendSlice(r.gpa, rest)) |_| {
                         after_reload = true;
                     } else |_| {
-                        // Out of memory: handled now, after the reload.
                         @memmove(taken.items[kept..][0..rest.len], rest);
                         kept += rest.len;
                     }
@@ -1448,7 +1102,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// Takes `req` out of the queue; false when it isn't there.
     fn unqueue(r: *Runtime, req: *Request) bool {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
@@ -1468,8 +1121,6 @@ pub const Runtime = struct {
                     if (try r.unreadText(req.alloc, i)) |why| return r.finish(req, .{ .tools = .{ .failed = why } });
                     return r.finish(req, .{ .tools = .needs_login });
                 }
-                // Between tries too, it waits for the next start, and a
-                // failed start ends it with the reason, as a call waits.
                 try r.tool_waiters.ensureUnusedCapacity(r.gpa, 1);
                 try r.needToolsOf(r.resolved.servers[i].name);
                 r.tool_waiters.appendAssumeCapacity(.{ .server = i, .request = req });
@@ -1494,8 +1145,6 @@ pub const Runtime = struct {
                 try r.send(req, i);
             },
             .cancel => |target| {
-                // One still waiting in the queue, held while a retired host's
-                // servers stop, ends here without reaching its server.
                 if (r.unqueue(target)) {
                     r.finish(target, switch (target.kind) {
                         .call => .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } },
@@ -1508,16 +1157,12 @@ pub const Runtime = struct {
                     try r.cancelCall(entry.key_ptr.*);
                     break;
                 };
-                // A call held for its URLs ends here.
                 if (r.isHeld(target)) r.endHeld(target, .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } });
-                // A tools waiter just stops waiting; the list still arrives.
                 for (r.tool_waiters.items, 0..) |w, k| if (w.request == target) {
                     _ = r.tool_waiters.swapRemove(k);
                     r.finish(target, .{ .failed = error.Cancelled });
                     break;
                 };
-                // A logout is done locally; only the wait for the revocation
-                // stops, and its sign-out stays kept.
                 for (r.logouts.items, 0..) |l, k| if (l.request == target) {
                     _ = r.logouts.swapRemove(k);
                     r.endLogout(l, false);
@@ -1543,7 +1188,6 @@ pub const Runtime = struct {
                 r.finish(req, .ok);
             },
             .answer => |a| {
-                // `finish` frees the pending question and the answer.
                 defer r.finish(req, .ok);
                 const name = a.pending.name;
                 var scratch: std.heap.ArenaAllocator = .init(r.gpa);
@@ -1555,18 +1199,12 @@ pub const Runtime = struct {
                             debug_trace.logf("mcp", "MCP answer not sent server={s} err={s}", .{ name, @errorName(err) });
                         } else {
                             if (r.calls.get(input.call)) |asking| asking.declined = true;
-                            // The input request was declined, and this call
-                            // should end now; say when the engine didn't take
-                            // the cancel, since the call then waits its deadline.
                             r.cancelCall(input.call) catch |err| {
                                 debug_trace.logf("mcp", "MCP declined input cancel not sent server={s} err={s}", .{ name, @errorName(err) });
                             };
                         }
                     },
                     .elicit => |id| {
-                        // Elicitation ids are per run of a server: the one a
-                        // reload replaced never hears it, and nor does its
-                        // successor.
                         if (r.serverById(a.pending.server) == null) {
                             debug_trace.logf("mcp", "MCP elicitation answer dropped server={s} reason=the server was reloaded", .{name});
                             return;
@@ -1576,7 +1214,6 @@ pub const Runtime = struct {
                             debug_trace.logf("mcp", "MCP elicitation answer not sent server={s} err={s}", .{ name, @errorName(err) });
                         };
                     },
-                    // The call may have ended meanwhile; it is used only while held.
                     .url_consent => |held| if (r.isHeld(held) and held.url_phase == .consent) {
                         const choice = urlChoice(scratch.allocator(), a.json, held.urls.items.len);
                         const action: @FieldType(mcp.elicitation.Answer, "action") = switch (choice) {
@@ -1584,8 +1221,6 @@ pub const Runtime = struct {
                             .declined => .decline,
                             .cancelled => .cancel,
                         };
-                        // Nothing goes back to the server: accept is consent, and
-                        // the engine waits for each completion.
                         for (held.urls.items) |need| if (!need.dropped) r.answerOn(name, need.id, .{ .action = action }) catch |err| {
                             debug_trace.logf("mcp", "MCP elicitation answer not sent server={s} err={s}", .{ name, @errorName(err) });
                         };
@@ -1598,10 +1233,7 @@ pub const Runtime = struct {
                             r.endHeld(held, null);
                         };
                     },
-                    // Every completion came, or the user chose Retry. The
-                    // signal wins over a choice made as it came, as on screen.
                     .url_wait => |held| if (r.isHeld(held) and held.url_phase == .waiting) {
-                        // The terminal hung up: the call ends even when its URLs completed.
                         if (a.hung_up) return r.endHeld(held, null);
                         const completed = held.url_signal.status.load(.acquire) == .completed;
                         if (!completed and urlChoice(scratch.allocator(), a.json, held.urls.items.len) != .accepted) return r.endHeld(held, null);
@@ -1613,10 +1245,6 @@ pub const Runtime = struct {
                 const i = r.engineServer(name) orelse return r.finish(req, .{ .failed = error.UnknownServer });
                 const s = r.resolved.servers[i];
                 if (s.transport != .http) return r.finish(req, .{ .failed = error.NotHttp });
-                // The saved login is the one every other fx uses, and another fx
-                // may have saved it after this one took its own: it's revoked
-                // too, or it would stay valid at the server
-                // (`tests/tla/mcp_host/SharedLogins.tla` LogoutRevokesSaved).
                 const saved = r.ensureCredentialStore().lookup(r.gpa, s.credentialKey()) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.CredentialStoreUnreadable => return r.finish(req, .{ .failed = error.CredentialStoreUnreadable }),
@@ -1626,19 +1254,13 @@ pub const Runtime = struct {
                     },
                 };
                 defer if (saved) |c| secret.zeroAndFree(r.gpa, c);
-                // Each revocation is kept before the saved login goes, so one
-                // the server never confirms is sent again later
-                // (`kept_sign_outs.zig`).
                 var held_token = try r.keepHeldSignOut(i);
                 defer if (held_token) |t| secret.zeroAndFree(r.gpa, t);
                 const revokes_saved = if (saved) |c| !r.holds(i, c) else false;
                 var saved_token = if (revokes_saved) r.keepSignOut(saved.?, s.url.?) else null;
                 defer if (saved_token) |t| secret.zeroAndFree(r.gpa, t);
-                // The saved login goes first: a store that can't be read leaves
-                // the session signed in rather than half signed out.
                 if (r.ensureCredentialStore().remove(r.gpa, s.credentialKey())) |_| {} else |err| switch (err) {
                     error.CredentialStoreUnreadable => {
-                        // Nothing is revoked, so nothing stays kept.
                         if (held_token) |t| kept_sign_outs.forget(r.gpa, r.ensureCredentialStore(), t);
                         if (saved_token) |t| kept_sign_outs.forget(r.gpa, r.ensureCredentialStore(), t);
                         return r.finish(req, .{ .failed = error.CredentialStoreUnreadable });
@@ -1649,27 +1271,19 @@ pub const Runtime = struct {
                     },
                 }
                 try r.engine.signOut(s.name);
-                // The engine waits for its latest revocation only.
                 var last = &held_token;
                 if (saved) |c| if (revokes_saved and try r.engine.adoptCredential(s.name, c)) {
                     debug_trace.logf("mcp", "MCP logout also revokes server={s} reason=another fx saved a newer login", .{s.name});
                     try r.engine.signOut(s.name);
                     last = &saved_token;
                 };
-                // A new login that waits for its check request goes with the logout: its tokens
-                // are gone, so the answer would have nothing to save, and "Signed in" would follow
-                // a logout (`tests/tla/mcp_host/SignIn.tla` Logout, LoggedOutNeverSaved).
                 if (r.confirmingLogin(i)) {
                     debug_trace.logf("mcp", "MCP login dropped server={s} reason=signed out while it waited for the server", .{s.name});
                     r.endLogin(i);
                     r.signInEnded(.{ .sign_in_failed = .{ .server = s.name, .reason = "signed out before the server answered" } }, .{ .host = .signed_out });
                 }
                 r.flags[i] = .{};
-                // A program that exits next would lose a revocation still on
-                // its way, so the logout ends when it's answered. Until then,
-                // whether it worked isn't known.
                 if (!r.engine.revoking(s.name)) {
-                    // A kept revocation that isn't on its way couldn't be sent.
                     if (last.* != null) {
                         req.logout_revocation = .unconfirmed;
                         req.logout_retry_later = true;
@@ -1686,15 +1300,8 @@ pub const Runtime = struct {
     fn startLogin(r: *Runtime, req: *Request, name: []const u8, open_browser: bool) !void {
         const i = r.engineServer(name) orelse return r.finish(req, .{ .failed = if (r.serverIndex(name) == null) error.UnknownServer else error.Held });
         const s = r.resolved.servers[i];
-        // Only HTTP servers sign in, and a shared server is stdio: the
-        // transport decides first, so this is an answer, never an assert.
         if (s.transport != .http) return r.finish(req, .{ .failed = error.NotHttp });
-        // The sign-in already under way is the one asked for. Ending it would
-        // close the port its browser comes back to while the engine keeps its
-        // flow, so no sign-in could finish
-        // (`tests/tla/mcp_host/SignIn.tla` FlowHasListener).
         if (r.loginFor(i)) |l| {
-            // Its browser is done: the server is being asked about the new login.
             if (l.confirming) return r.finish(req, .ok);
             l.open_browser = l.open_browser or open_browser;
             if (l.url) |url| {
@@ -1703,13 +1310,11 @@ pub const Runtime = struct {
             }
             return r.finish(req, .ok);
         }
-        // A sign-in that couldn't be saved would last only this session.
         r.ensureCredentialStore().check(r.gpa) catch |err| switch (err) {
             error.CredentialStoreUnreadable => return r.finish(req, .{ .failed = error.CredentialStoreUnreadable }),
             else => debug_trace.logf("mcp", "MCP credential store not checked server={s} err={s}", .{ s.name, @errorName(err) }),
         };
         var listener = loopback.Listener.open(r.io, s.callback_port) catch |err| switch (err) {
-            // Only a fixed port can be another app's, and the message names it.
             error.AddressInUse => if (s.callback_port != null) return r.finish(req, .{ .failed = error.CallbackPortInUse }) else return err,
             else => return err,
         };
@@ -1750,7 +1355,6 @@ pub const Runtime = struct {
         return l.confirming;
     }
 
-    /// The reason an `auth_required` event gives.
     fn reasonOf(required: anytype) login_words.Reason {
         if (required.step_up) return .{ .kind = .more_scopes };
         if (required.refused) |refused| return .{ .kind = .refresh_refused, .code = refused.code };
@@ -1758,20 +1362,11 @@ pub const Runtime = struct {
         return .{};
     }
 
-    /// An error the server named, for a log line: only a plain token, never its prose.
     fn logCode(code: ?[]const u8) []const u8 {
         const text = code orelse return "unnamed";
         return if (login_words.isLogSafeCode(text)) text else "unnamed";
     }
 
-    /// The server answered the request that checks server `i`'s new login, or
-    /// couldn't (`SignInEnd`). An accepted login, and one that couldn't be
-    /// checked, is saved, then reported. A refused one is forgotten with
-    /// nothing saved, and the sign-in fails with the server's words, so no
-    /// other fx can take it (`tests/tla/mcp_host/SignIn.tla`
-    /// `SignedInOnlyAfterCheck`, `RefusedNeverSaved`, `NeverTakeRefused`).
-    /// A 401 refuses the login whatever the refresh it started does after
-    /// (`checkFailed`, the answer `refuse_unrenewed`).
     fn concludeSignIn(r: *Runtime, i: usize, how: SignInEnd) !void {
         if (!r.confirmingLogin(i)) return;
         const name = r.resolved.servers[i].name;
@@ -1785,14 +1380,12 @@ pub const Runtime = struct {
             },
             .refused => |reason| {
                 debug_trace.logf("mcp", "MCP new login dropped server={s} reason=server refused the new login status=401 error={s}", .{ name, logCode(reason.code) });
-                // The words first: the reason can borrow the engine's, and forgetting the login ends that.
                 var arena: std.heap.ArenaAllocator = .init(r.gpa);
                 defer arena.deinit();
                 const words = (login_words.refusal(arena.allocator(), name, reason, .new) catch null) orelse "the server refused the new login";
                 var buffer: [login_words.max_failure_bytes]u8 = undefined;
                 const text = std.mem.print(&buffer, "{s}", .{words}) catch words[0..@min(words.len, buffer.len)];
                 r.engine.discardLogin(name) catch |err| debug_trace.logf("mcp", "MCP new login not forgotten server={s} err={s}", .{ name, @errorName(err) });
-                // Nothing was saved, so there is nothing to say beyond the sign-in's failure.
                 r.flags[i] = .{ .needs_login = true, .refused_new_ms = r.nowMs() };
                 r.endLogin(i);
                 r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = text } }, .{ .login = reason.kind });
@@ -1801,13 +1394,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// The request that checks server `i`'s new login failed, and the server didn't say it needs
-    /// a login. A 401 to the new token still refused it when the refresh that 401 started then got
-    /// no usable answer (a 5xx, a 429, none): the engine holds that 401, so the sign-in ends
-    /// refused with the server's words and nothing saved, as if the refresh had never run
-    /// (`tests/tla/mcp_host/SignIn.tla` `RefusedNeverSaved`, answer `refuse_unrenewed`). With no 401
-    /// held, the server was never heard on the token: a 5xx, a drop, a timeout, or a refresh that
-    /// failed before anything was sent. The login is kept, with a note.
     fn checkFailed(r: *Runtime, i: usize) !void {
         const name = r.resolved.servers[i].name;
         const rejected = r.engine.loginRejected(name) orelse return r.concludeSignIn(i, .unchecked);
@@ -1815,7 +1401,6 @@ pub const Runtime = struct {
         try r.concludeSignIn(i, .{ .refused = .{ .kind = .login_refused, .code = rejected.code, .description = rejected.description } });
     }
 
-    /// The login task: waits for the browser, then hands its address to the owner.
     fn awaitBrowser(l: *Login) std.Io.Cancelable!void {
         const r = l.runtime;
         const url = l.listener.accept(r.io, r.gpa) catch |err| switch (err) {
@@ -1843,7 +1428,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// The URL went out in a notice either way.
     fn openBrowser(r: *Runtime, name: []const u8, url: []const u8) void {
         const opened = url_opener.native_opener.open(r.gpa, url) catch false;
         if (!opened) debug_trace.logf("mcp", "browser not opened for MCP login server={s}", .{name});
@@ -1877,13 +1461,6 @@ pub const Runtime = struct {
             }
             const name = r.resolved.servers[l.server].name;
             if (l.confirming) {
-                // The engine's own timeouts should have ended it; the sign-in doesn't wait longer. It
-                // ends as any failed check does: refused when the engine holds a 401 for the token (a
-                // refresh or a retry that 401 started is still pending), else kept with a note. So a
-                // retry the server would accept, still waiting at this deadline, is refused too: the
-                // engine keeps the first 401 until a request carrying the token is answered, and fx
-                // saves no login the server refused and has not accepted since. The person can sign
-                // in again.
                 debug_trace.logf("mcp", "MCP login check ended server={s} reason=no answer in time", .{name});
                 r.checkFailed(l.server) catch |err| {
                     debug_trace.logf("mcp", "MCP login not concluded server={s} err={s}", .{ name, @errorName(err) });
@@ -1897,7 +1474,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// Logouts whose revocation was answered, or waited for long enough.
     fn endLogouts(r: *Runtime) void {
         const now = r.nowMs();
         var k: usize = 0;
@@ -1913,8 +1489,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// Ends a logout that waited for its revocation. A confirmed one forgets
-    /// its kept sign-out; any other leaves it kept to send again later.
     fn endLogout(r: *Runtime, l: PendingLogout, confirmed: bool) void {
         if (confirmed) l.request.logout_revocation = .confirmed;
         if (l.kept_token) |token| {
@@ -1928,20 +1502,12 @@ pub const Runtime = struct {
     fn onEvent(r: *Runtime, event: engine.Event) !void {
         const found = r.serverIndex(event.server);
         const i = found orelse {
-            // A call's end still ends the call when the server it named is
-            // already gone: a reload that dropped the server ran first, and
-            // the shared adapter made this end as it dropped the slot
-            // (`shared_servers.zig` `remove`). Nothing else reaches here.
             if (event.kind == .called) return r.onCalled(event.kind.called, null);
             return;
         };
         switch (event.kind) {
-            // A failed attempt ends the waits for tools with its reason; the
-            // engine keeps trying, so a later request may still get them.
             .phase => |phase| if (explainsFailure(phase)) {
                 r.endToolWaiters(i, .failed);
-                // The request that checks a new login failed to get an answer. Not a refusal,
-                // unless the server's 401 stands (`checkFailed`).
                 try r.checkFailed(i);
             },
             .called => |c| try r.onCalled(c, i),
@@ -1951,19 +1517,12 @@ pub const Runtime = struct {
                 const message = if (p.message) |m| try r.gpa.dupe(u8, m) else null;
                 r.mutex.lockUncancelable(r.io);
                 defer r.mutex.unlock(r.io);
-                // Only the latest waits for the caller.
                 if (req.note) |old| if (old.message) |m| r.gpa.free(m);
                 req.note = .{ .progress = p.progress, .total = p.total, .message = message };
             },
             .input => |q| {
                 const req = r.calls.get(q.call) orelse return r.cancelCall(q.call);
                 if (req.asker == null) {
-                    // Nobody can answer, so the call ends as one fx could not
-                    // give input to: a cancel answer would let the server go on
-                    // with nothing the user chose. A shared server runs in an
-                    // owner that declares every question UI its sessions can
-                    // show, so this is also how a session without a UI answers
-                    // a request it could not have made itself.
                     debug_trace.logf("mcp", "MCP input request declined server={s} reason=no question UI", .{event.server});
                     req.declined = true;
                     return r.cancelCall(q.call);
@@ -1983,9 +1542,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// Ends one call. `i` is its server's index, or null when a reload removed
-    /// the server before this end arrived: the call still ends, without the
-    /// words the server's own state would have added.
     fn onCalled(r: *Runtime, c: anytype, i: ?usize) !void {
         const entry = r.calls.fetchRemove(c.call) orelse {
             if (i) |index| r.releaseRequired(index);
@@ -1998,8 +1554,6 @@ pub const Runtime = struct {
         };
         if (req.declined and result == .ended and result.ended.outcome == .cancelled) result.ended.outcome = .unsupported_input;
         if (i) |index| {
-            // fx dropped the reply, and a stdio server with it: the
-            // server didn't go away by itself.
             if (c.oversized and result == .ended) {
                 const s = r.resolved.servers[index];
                 debug_trace.logf("mcp", "MCP call reply dropped server={s} transport={s} reason=too_large", .{ s.name, @tagName(s.transport) });
@@ -2012,18 +1566,13 @@ pub const Runtime = struct {
                 const down = if (r.enginePhase(index)) |p| explainsFailure(p) else false;
                 if (down) result.ended.why = r.failureText(req.alloc, index) catch null;
             }
-            // The server sent something fx could not read: a 2xx body that is no JSON-RPC message,
-            // or a line that no request named, whose grace ran out. Nothing of it is logged,
-            // only its length.
             if (result == .ended and result.ended.outcome == .malformed and (c.refused_body or c.refused_bytes > 0)) {
                 const s = r.resolved.servers[index];
                 debug_trace.logf("mcp", "MCP call ended server={s} transport={s} code=malformed reason={s} bytes={d}", .{ s.name, @tagName(s.transport), if (c.refused_body) "unreadable_body" else "unreadable_line", c.refused_bytes });
             }
-            // A lost call logs its reason and whether the link restarted; an oversized one logged above.
             if (c.outcome == .lost and !c.oversized) {
                 const s = r.resolved.servers[index];
                 var line_buf: [lost_call_line_max_bytes]u8 = undefined;
-                // Every lost call carries its reason; `unknown` would mean a path forgot to set it.
                 const why = if (c.lost_why) |w| @tagName(w) else "unknown";
                 debug_trace.logf("mcp", "{s}", .{lostCallLine(&line_buf, s.name, @tagName(s.transport), why, c.protocol, c.status, c.restarted)});
             }
@@ -2035,9 +1584,6 @@ pub const Runtime = struct {
     fn onServer(r: *Runtime, i: usize, name: []const u8, event: mcp.server.Event) !void {
         switch (event) {
             .tools => |t| {
-                // The sign-in is announced before the listing gives up for it
-                // (`src/mcp/auth/client.zig`), so this is the listing that
-                // 401 ended.
                 if (r.flags[i].relisting) {
                     r.flags[i].relisting = false;
                     if (!t.ok and t.needs_auth) return;
@@ -2057,28 +1603,18 @@ pub const Runtime = struct {
                     else if (r.lastError(w.request.alloc, i)) |why| .{ .failed = why } else |err| err;
                     r.finish(w.request, if (result) |ok| .{ .tools = ok } else |err| .{ .failed = err });
                 }
-                // The request that checks a new login: what the server says to
-                // the new tokens ends the sign-in. A refusal comes as `auth_required`.
                 if (r.confirmingLogin(i)) {
                     if (t.ok) try r.concludeSignIn(i, .accepted) else if (!t.needs_auth) try r.checkFailed(i);
                 }
             },
             .failed => |why| if (r.confirmingLogin(i)) switch (why) {
-                // The refusal arrives as `auth_required`.
                 .needs_auth => {},
                 else => try r.checkFailed(i),
             },
             .auth_required => |required| {
-                // A new login waits for the answer to its check request: that answer ends the
-                // sign-in, before the branch for an unreadable store below can take it.
                 if (r.confirmingLogin(i)) {
-                    // The server wants more scopes than the new login has: it knew the token.
                     if (required.step_up) try r.concludeSignIn(i, .accepted) else return r.concludeSignIn(i, .{ .refused = reasonOf(required) });
                 }
-                // The store this fx couldn't read at the start may hold the
-                // login: it's read again first. While it still can't be read,
-                // a sign-in couldn't be saved either, so the server is down
-                // for that reason, not waiting for a sign-in.
                 if (!required.step_up and r.store_unread != null) {
                     if (try r.pickUpLogin(i)) {
                         debug_trace.logf("mcp", "MCP saved login read again server={s} reason=the store wasn't read at the start", .{name});
@@ -2088,8 +1624,6 @@ pub const Runtime = struct {
                     if (r.store_unread) |err| {
                         r.flags[i].needs_login = true;
                         r.flags[i].signed_in = false;
-                        // Why the server refused is kept for when the store reads: the status
-                        // says the store can't be read until then.
                         r.flags[i].login.set(reasonOf(required));
                         sign_in_events.record(name, .needs_login, .{ .host = .store_unreadable });
                         debug_trace.logf("mcp", "MCP login not asked for server={s} reason=saved logins not read err={s}", .{ name, @errorName(err) });
@@ -2097,8 +1631,6 @@ pub const Runtime = struct {
                     }
                 }
                 r.flags[i].needs_login = true;
-                // Only a step-up keeps the login working for what it had;
-                // otherwise the saved one, if any, doesn't sign anything in.
                 if (!required.step_up) r.flags[i].signed_in = false;
                 const reason = reasonOf(required);
                 r.flags[i].login.set(reason);
@@ -2110,15 +1642,12 @@ pub const Runtime = struct {
                     debug_trace.logf("mcp", "MCP login needed server={s} reason={s}", .{ name, if (required.step_up) "more scopes" else "sign-in required" });
                 }
                 r.signInEnded(.{ .needs_login = name }, .{ .login = reason.kind });
-                // Nothing comes until someone logs in.
                 r.endToolWaiters(i, .needs_login);
             },
             .authorize => |authorize| {
                 r.notify(.{ .authorize = .{ .server = name, .url = authorize } });
                 for (r.logins.items) |l| if (l.server == i) {
-                    // Only a return carrying this sign-in's state ends its wait.
                     l.listener.expect(r.io, authorize);
-                    // Out of memory, a login asked for again just doesn't show it.
                     if (r.gpa.dupe(u8, authorize)) |url| {
                         if (l.url) |old| r.gpa.free(old);
                         l.url = url;
@@ -2127,8 +1656,6 @@ pub const Runtime = struct {
                 };
             },
             .signed_in => {
-                // The engine holds the new tokens, unsaved. The server hasn't
-                // taken them yet: it is asked, and its answer ends the sign-in.
                 const l = r.loginFor(i) orelse {
                     try r.saveCredential(i);
                     r.flags[i] = .{ .signed_in = true };
@@ -2136,42 +1663,31 @@ pub const Runtime = struct {
                 };
                 l.confirming = true;
                 l.deadline_ms = r.nowMs() + confirm_wait_ms;
-                // A list kept from an earlier login would answer without asking.
                 r.reconnectOf(name) catch |err| {
                     debug_trace.logf("mcp", "MCP login check not sent server={s} err={s}", .{ name, @errorName(err) });
                     try r.concludeSignIn(i, .unchecked);
                 };
             },
             .sign_in_failed => |f| {
-                // The host's own end of a login (the browser's deadline, a logout, a config change) cancels the
-                // engine's flow, which then reports it as cancelled: a login has one end, the host's first.
                 if (r.loginFor(i) == null) return debug_trace.logf("mcp", "MCP late sign-in end dropped server={s} why={s}", .{ name, @tagName(f.why) });
-                // The message can point into the callback address the login
-                // holds, so it is put in words before the login goes.
                 var buffer: [512]u8 = undefined;
                 const reason = signInFailure(&buffer, f.why, f.message);
                 r.endLogin(i);
                 r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .failure = f.why });
             },
             .tools_stale => _ = r.tools_epochs[i].fetchAdd(1, .release),
-            // A new login's tokens are saved once the server has taken them
-            // (`concludeSignIn`); a refresh meanwhile is saved with them.
             .credential => if (!r.confirmingLogin(i)) try r.saveCredential(i),
             .refresh_due => try r.refreshDue(i),
             .refresh_ended => r.endRefresh(i),
             .elicit => |x| {
-                // A question in a slot means a URL that slot held is gone.
                 r.dropUrlSlot(i, x.id.slot);
                 if (x.required) {
-                    // Listed in a call's -32042 answer: that call's `.called`
-                    // comes next and takes it.
                     const params = try r.gpa.dupe(u8, x.params);
                     r.required.append(r.gpa, .{ .server = i, .need = .{ .id = x.id, .params = params } }) catch |err| {
                         r.gpa.free(params);
                         return err;
                     };
                 } else {
-                    // Nobody can answer: dismissed without a choice.
                     const cancel: mcp.elicitation.Answer = .{ .action = .cancel };
                     const req = r.callAsking(name) orelse {
                         debug_trace.logf("mcp", "MCP elicitation answered cancel server={s} reason=no call can ask", .{name});
@@ -2199,8 +1715,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// The server withdrew its 2025 question in `slot`: one no call has shown
-    /// yet is never shown. One on screen stays, and its answer is refused.
     fn dropWithdrawn(r: *Runtime, i: usize, slot: u8) void {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
@@ -2214,7 +1728,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// Keeps a 2025 URL question's id, which its completion names.
     fn holdUrl(r: *Runtime, i: usize, slot: u8, params: []const u8) !void {
         if (r.options.url_completions == null) return;
         var form: mcp.elicitation.Form = .{};
@@ -2227,12 +1740,10 @@ pub const Runtime = struct {
         defer parsed.deinit();
         const id = try r.gpa.dupe(u8, parsed.value);
         errdefer r.gpa.free(id);
-        // A slot used again holds a new question.
         r.endUrl(i, slot, false);
         try r.url_questions.append(r.gpa, .{ .server = i, .slot = slot, .id = id });
     }
 
-    /// The server completed or withdrew the URL question in `slot`.
     fn endUrl(r: *Runtime, i: usize, slot: u8, completed: bool) void {
         for (r.url_questions.items, 0..) |q, k| if (q.server == i and q.slot == slot) {
             _ = r.url_questions.swapRemove(k);
@@ -2248,8 +1759,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// A 2025 server's -32042 answer listed URLs the user must open first: a
-    /// call that can ask is held for them, and asked. False when it ends now.
     fn holdForUrls(r: *Runtime, i: usize, req: *Request, result: CallResult) bool {
         const listed = for (r.required.items) |q| {
             if (q.server == i) break true;
@@ -2287,14 +1796,10 @@ pub const Runtime = struct {
         try r.askUrls(req, .consent);
     }
 
-    /// Offers a held call's URLs to its caller: for consent, or with the
-    /// call's signal while the server completes them.
     fn askUrls(r: *Runtime, req: *Request, phase: @FieldType(Request, "url_phase")) Allocator.Error!void {
         var out: std.Io.Writer.Allocating = .init(r.gpa);
         defer out.deinit();
-        // An allocating writer fails only when allocation does.
         out.writer.writeByte('{') catch return error.OutOfMemory;
-        // A key per URL, "a" on: a call holds at most one per engine slot.
         for (req.urls.items, 0..) |need, n| {
             if (n > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
             const key = [_]u8{ '"', 'a' + @as(u8, @intCast(n)), '"' };
@@ -2312,7 +1817,6 @@ pub const Runtime = struct {
             .reply = if (phase == .consent) .{ .url_consent = req } else .{ .url_wait = req },
         };
         r.mutex.lockUncancelable(r.io);
-        // A question the call left unasked ended with that call.
         var stale = req.question;
         req.question = pending;
         r.mutex.unlock(r.io);
@@ -2324,20 +1828,16 @@ pub const Runtime = struct {
         return std.mem.findScalar(*Request, r.held.items, req) != null;
     }
 
-    /// Ends a held call with its -32042 answer, or with `result`.
     fn endHeld(r: *Runtime, req: *Request, result: ?Request.Outcome) void {
         const failure: Request.Outcome = if (req.url_failure) |f| .{ .call = f } else .{ .failed = error.Cancelled };
         r.unhold(req);
         r.finish(req, result orelse failure);
     }
 
-    /// Takes a call off the held list and lets go of its URLs. A waiting
-    /// question still on screen closes as Cancel.
     fn unhold(r: *Runtime, req: *Request) void {
         if (std.mem.findScalar(*Request, r.held.items, req)) |k| _ = r.held.orderedRemove(k);
         const name = r.resolved.servers[req.url_server].name;
         for (req.urls.items) |need| {
-            // One still shown is dismissed; the engine refuses the rest.
             if (!need.dropped and !need.seen) r.answerOn(name, need.id, .{ .action = .cancel }) catch {};
             r.gpa.free(need.params);
         }
@@ -2349,8 +1849,6 @@ pub const Runtime = struct {
         req.url_phase = .none;
     }
 
-    /// The user opened every URL, and the server completed them or the user
-    /// chose Retry: the call goes again, as a new request.
     fn callAgain(r: *Runtime, req: *Request) void {
         const failure = req.url_failure orelse CallResult{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } };
         req.url_failure = null;
@@ -2361,17 +1859,14 @@ pub const Runtime = struct {
         };
     }
 
-    /// Sends a call to server `i`'s engine and waits for its `.called`.
     fn send(r: *Runtime, req: *Request, i: usize) !void {
         const c = req.kind.call;
-        // Room first: a call the engine took must have its waiter.
         try r.calls.ensureUnusedCapacity(r.gpa, 1);
         const handle_ = try r.callOnServer(r.resolved.servers[i].name, c.tool, c.arguments);
         if (req.observation) |call_| call_.engineRequest(handle_);
         r.calls.putAssumeCapacity(handle_, req);
     }
 
-    /// URLs a -32042 answer listed that no call holds: dismissed.
     fn releaseRequired(r: *Runtime, i: usize) void {
         var k: usize = 0;
         while (k < r.required.items.len) {
@@ -2381,9 +1876,6 @@ pub const Runtime = struct {
                 continue;
             }
             _ = r.required.orderedRemove(k);
-            // A question this session can no longer show is answered with a
-            // cancel; say when that answer didn't go, since the server keeps
-            // the slot until it is.
             r.answerOn(r.resolved.servers[i].name, q.need.id, .{ .action = .cancel }) catch |err| {
                 debug_trace.logf("mcp", "MCP required question cancel not sent server={s} err={s}", .{ r.resolved.servers[i].name, @errorName(err) });
             };
@@ -2391,8 +1883,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// The URL a held call has in `slot` can't complete any more: another
-    /// question took the slot, or the server withdrew it.
     fn dropUrlSlot(r: *Runtime, i: usize, slot: u8) void {
         for (r.held.items) |req| if (req.url_server == i) {
             for (req.urls.items) |*need| if (need.id.slot == slot and !need.seen) {
@@ -2401,8 +1891,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// The server completed the URL in `slot`: a held call counts it, and
-    /// once every URL it waits for has come, its waiting question closes.
     fn urlCompleted(r: *Runtime, i: usize, slot: u8) void {
         for (r.held.items) |req| if (req.url_server == i) {
             var all = true;
@@ -2426,11 +1914,8 @@ pub const Runtime = struct {
             out.deinit();
         }
         if (try r.engine.saveCredential(s.name, &out.writer)) {
-            // A refresh's save is its last step under the refresh lock.
             for (r.refreshes.items) |*f| if (f.server == i) if (f.lock) |*l| l.restamp();
             if (r.ensureCredentialStore().put(r.gpa, s.credentialKey(), out.written())) {
-                // Only a saved login is this process's own; one that wasn't
-                // leaves the store's as it was, for a refusal to remove.
                 r.flags[i].tried = credentials.digest(out.written());
                 r.flags[i].not_saved = false;
             } else |err| {
@@ -2441,12 +1926,8 @@ pub const Runtime = struct {
                 r.signInEnded(.{ .not_saved = .{ .server = s.name, .reason = r.ensureCredentialStore().writeFailure(&buf, err) } }, .{ .host = .store_write_failed });
             }
         } else {
-            // The tokens are gone, so this process is signed out whatever
-            // the store holds.
             r.flags[i].signed_in = false;
             const own = r.flags[i].tried orelse return debug_trace.logf("mcp", "MCP login dropped server={s} saved=none", .{s.name});
-            // Only this process's own login goes: one another fx saved since
-            // stays, for the next request to take.
             const removed = r.ensureCredentialStore().removeIfSame(r.gpa, s.credentialKey(), own) catch |err| {
                 return debug_trace.logf("mcp", "MCP credential not removed server={s} err={s}", .{ s.name, @errorName(err) });
             };
@@ -2454,10 +1935,6 @@ pub const Runtime = struct {
         }
     }
 
-    // ---- reload ----
-
-    /// The owner's side of `reload`. What can fail before a server is touched
-    /// comes first; only the engine's own reload can fail after that.
     fn applyReload(
         r: *Runtime,
         configs: []const mcp_contract.McpServerConfig,
@@ -2471,39 +1948,27 @@ pub const Runtime = struct {
         const next = try config.resolve(s, configs, inherited, r.options.workspace_root, io_mod.homeDir());
         const n = next.servers.len;
         const routing = r.options.share != null and r.shared != null;
-        // What a caller reads after the reload: the servers, and which kept running.
         const arena = r.arena.allocator();
         const kept_servers = try config.keepServers(arena, next.servers, r.resolved.servers);
         const shared = try arena.dupe(bool, next.shared);
-        // With sharing, the runtime keeps the configs the local engine runs,
-        // and each shared server's own config goes to the owner.
         const kept_next_engine: []mcp.engine.Config = if (routing) try config.keepEngineConfigs(arena, next.engine) else &.{};
         const kept = try arena.alloc(bool, n);
         @memset(kept, false);
         const kept_shared = try s.alloc(bool, n);
         @memset(kept_shared, false);
         var dropped = false;
-        // The configs the local engine takes after the reload, and the server
-        // each of its slots runs.
         var local_configs: std.ArrayList(mcp.engine.Config) = .empty;
         defer local_configs.deinit(s);
         var local_servers: std.ArrayList(usize) = .empty;
         defer local_servers.deinit(s);
         if (routing) {
             const sh = &r.shared.?;
-            // A shared server keeps its slot while its name and launch config
-            // are the same.
             for (next.servers, 0..) |server, j| {
                 if (!next.shared[j]) continue;
                 const key = sh.keyOf(server.name) orelse continue;
                 const c = kept_next_engine[std.mem.findScalar(usize, next.engine_server, j) orelse continue];
                 if (std.mem.eql(u8, &key, &share_key.ofMod(c, server.mod_name))) kept_shared[j] = true;
             }
-            // Any other slot goes: its key changed, it was removed, or it is
-            // no longer shared. Its calls end as cancelled through the
-            // adapter, a tool list asked of it is asked again, and the owner
-            // drops this session from the key, so a server no other session
-            // holds stops now.
             var k: usize = sh.slots.items.len;
             while (k > 0) {
                 k -= 1;
@@ -2526,8 +1991,6 @@ pub const Runtime = struct {
                 try local_servers.append(s, j);
             }
             for (kept_next_engine, next.engine_server) |c, j| kept[j] = if (next.shared[j]) kept_shared[j] else r.engine.keeps(c);
-            // A shared server that had no slot, or lost it, registers again
-            // here; registering with the owner waits for its first use.
             for (kept_next_engine, next.engine_server) |c, j| {
                 if (!next.shared[j] or kept_shared[j]) continue;
                 try sh.add(kept_servers[j].name, c);
@@ -2539,8 +2002,6 @@ pub const Runtime = struct {
         }
         const engine_server = try arena.dupe(usize, local_servers.items);
         const engine_configs: []mcp.engine.Config = if (routing) try arena.dupe(mcp.engine.Config, local_configs.items) else &.{};
-        // Each new server's old index, and each old one's new index, for the
-        // servers that keep running as they were.
         const from = try s.alloc(?usize, n);
         for (next.servers, kept, from) |server, k, *f| f.* = if (k) r.serverIndex(server.name) else null;
         const to = try s.alloc(?usize, r.resolved.servers.len);
@@ -2566,7 +2027,6 @@ pub const Runtime = struct {
         };
         try r.pin_tracker.prepare(r.gpa, r.io, mod_pins, mods_root, local_configs.items, local_servers.items, next.servers, &r.engine);
         errdefer r.pin_tracker.rollback(r.gpa);
-        // The engine copies what it keeps; the rest goes with `scratch`.
         try r.engine.reload(local_configs.items);
         r.pin_tracker.commit(r.gpa, mod_pins);
         r.moveServers(to);
@@ -2579,7 +2039,6 @@ pub const Runtime = struct {
         r.ids = ids;
         r.tools_epochs = epochs;
         r.mutex.unlock(r.io);
-        // Other threads read the epochs only under `mutex`.
         r.gpa.free(old_flags);
         r.gpa.free(old_ids);
         r.gpa.free(old_epochs);
@@ -2600,8 +2059,6 @@ pub const Runtime = struct {
         return .{ .kept = kept, .dropped = dropped };
     }
 
-    /// A tool list asked of server `i` is asked again: whatever has its name
-    /// after the reload answers, in the engine or in the owner.
     fn requeueToolWaiters(r: *Runtime, i: usize) void {
         var k: usize = 0;
         while (k < r.tool_waiters.items.len) {
@@ -2618,10 +2075,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// Old server `i` doesn't run on as it was: removed, held back, or
-    /// replaced. Its calls end, as they may have run; a tool list asked of it
-    /// is asked again of whatever has its name now; its sign-in, logout,
-    /// refresh, and URL questions end. `next` is the servers after the reload.
     fn dropServer(r: *Runtime, i: usize, next: []const config.Server) void {
         const name = r.resolved.servers[i].name;
         const successor: ?config.Server = for (next) |s| {
@@ -2662,8 +2115,6 @@ pub const Runtime = struct {
         r.endServerQuestions(i);
     }
 
-    /// Server `i` is gone: a call it held for its 2025 URLs ends, and the URL
-    /// questions it left end with it.
     fn endServerQuestions(r: *Runtime, i: usize) void {
         var k: usize = 0;
         while (k < r.held.items.len) {
@@ -2692,8 +2143,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// Points what waits on a server that kept running at its new index;
-    /// `dropServer` ended the rest.
     fn moveServers(r: *Runtime, to: []const ?usize) void {
         for (r.tool_waiters.items) |*w| w.server = to[w.server].?;
         for (r.logins.items) |l| l.server = to[l.server].?;
@@ -2704,9 +2153,6 @@ pub const Runtime = struct {
         for (r.url_questions.items) |*q| q.server = to[q.server].?;
     }
 
-    /// A server a reload added signs in with the login saved for it, as
-    /// `restoreCredentials` does at the start, and a store that can't be
-    /// read is noted in `store_unread` the same way.
     fn adoptSaved(r: *Runtime, i: usize) void {
         const s = r.resolved.servers[i];
         if (s.url == null) return;
@@ -2724,7 +2170,6 @@ pub const Runtime = struct {
         r.flags[i].tried = credentials.digest(saved);
     }
 
-    /// A call still waiting on server `name`.
     fn callOn(r: *Runtime, name: []const u8) ?struct { handle: engine.Handle, request: *Request } {
         var it = r.calls.iterator();
         while (it.next()) |entry| {
@@ -2744,8 +2189,6 @@ pub const Runtime = struct {
 
     fn shutdown(r: *Runtime) void {
         while (r.logins.items.len > 0) {
-            // Only a config change ends a host while it signs in: the
-            // shell's "Signing in" clears, and it says why.
             const server = r.logins.items[0].server;
             const name = r.resolved.servers[server].name;
             var buf: [320]u8 = undefined;
@@ -2754,8 +2197,6 @@ pub const Runtime = struct {
             r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .host = .config_changed });
             r.endLogin(server);
         }
-        // A shared call still waiting ends as cancelled: the owner is told,
-        // and its request ends as a stopped one, like a local call's.
         if (r.shared) |*s| {
             var waiting = r.calls.iterator();
             while (waiting.next()) |entry| if (s.owns(entry.key_ptr.*)) s.cancel(entry.key_ptr.*);
@@ -2772,20 +2213,13 @@ pub const Runtime = struct {
         r.logouts.clearRetainingCapacity();
         for (r.refreshes.items) |*f| if (f.lock) |*l| l.release();
         r.refreshes.clearRetainingCapacity();
-        // Requests queued after the last drain.
         _ = r.drain();
         r.flush();
-        // Before the engine: the adapter's reader thread wakes it.
         if (r.shared) |*s| s.deinit();
         r.engine.deinit();
-        // A retired host was replaced while fx may stay running (including when
-        // loadHost returns null for zero servers), so collect its dropped mod
-        // versions once its servers stop (`tests/tla/mods/ModServe.tla`
-        // RemovedVersionsGo, `tests/tla/mcp_host/HostSwap.tla` Destroyed).
         r.pin_tracker.releaseAll(r.gpa, r.retired.load(.acquire));
     }
 
-    /// Rebuilds the status snapshot from the engine.
     fn publish(r: *Runtime) Allocator.Error!void {
         var next_arena: std.heap.ArenaAllocator = .init(r.gpa);
         errdefer next_arena.deinit();
@@ -2814,11 +2248,7 @@ pub const Runtime = struct {
             };
             o.version = if (st.version) |v| try a.dupe(u8, v) else null;
             o.tools = st.tools;
-            // The engine keeps its last failure; it explains a server that is
-            // down, not one that is back or stopped to wait for a sign-in.
             o.last_error = if (explainsFailure(st.phase)) try r.failureText(a, i) else null;
-            // A shared server runs in the owner, which keeps no sign-in state
-            // for this session: a login there belongs to no session.
             const on_owner = if (r.shared) |*sh| sh.has(s.name) else false;
             if (!on_owner) {
                 o.needs_login = r.flags[i].needs_login;
@@ -2831,11 +2261,9 @@ pub const Runtime = struct {
                 }
                 if (o.needs_login) {
                     o.reason = try login_words.copy(a, r.flags[i].login.view());
-                    // A refused login is what `last_error` says, for every surface that shows it.
                     if (try login_words.errorText(a, s.name, o.reason)) |text| o.last_error = text;
                 }
             }
-            // The engine lends the words until its next refusal.
             if (o.state == .ready and !o.needs_login) {
                 o.tools_error = if (st.list_refusal) |words| try a.dupe(u8, words) else null;
                 o.tools_unavailable = if (o.tools_error != null) st.list_unavailable else 0;
@@ -2843,7 +2271,6 @@ pub const Runtime = struct {
             if (o.state == .ready) {
                 o.tools_pending = st.tools_pending;
                 o.dropped = st.dropped;
-                // The tools it counts are the ones it lists and the model gets: the host's reading keeps them.
                 if (r.hostReading(i, s.name)) |read| {
                     o.dropped.merge(read.dropped);
                     o.tools = read.kept;
@@ -2874,7 +2301,6 @@ pub const Runtime = struct {
         return std.Io.Clock.awake.now(r.io).toMilliseconds();
     }
 
-    /// Hands `result` to the waiting caller, or frees a request the owner posted.
     fn finish(r: *Runtime, req: *Request, result: Request.Outcome) void {
         if (req.owned) {
             if (req.owned_url) |url| r.gpa.free(url);
@@ -2887,7 +2313,6 @@ pub const Runtime = struct {
             }
             return r.gpa.destroy(req);
         }
-        // A question the caller hadn't taken goes with the call.
         r.mutex.lockUncancelable(r.io);
         var question = req.question;
         req.question = null;
@@ -2897,7 +2322,6 @@ pub const Runtime = struct {
         r.finished.append(r.gpa, req) catch req.done.set(r.io);
     }
 
-    /// Leaves `pending` for the call's thread to ask; false when one waits.
     fn offer(r: *Runtime, req: *Request, pending: Pending) bool {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
@@ -2906,7 +2330,6 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// A call on server `name` that can ask the user and isn't asking yet.
     fn callAsking(r: *Runtime, name: []const u8) ?*Request {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
@@ -2918,7 +2341,6 @@ pub const Runtime = struct {
         return null;
     }
 
-    /// Keeps the round's requests for the question UI and the answer, as copies of the slices the engine read.
     fn inputQuestion(r: *Runtime, i: usize, call_handle: engine.Handle, requests: []const mcp.mrtr.Request) Allocator.Error!Pending {
         const kept = try keepRequests(r.gpa, requests);
         errdefer kept.free(r.gpa);
@@ -2935,8 +2357,6 @@ pub const Runtime = struct {
         if (r.options.notify) |n| n.notice(n.context, notice);
     }
 
-    /// A sign-in's end: kept for `/trace` first (`sign_in_events`), so what the shell then
-    /// says is already in the report.
     fn signInEnded(r: *Runtime, notice: Notice, reason: sign_in_events.Reason) void {
         if (signInEvent(notice)) |event| sign_in_events.record(event.server, event.kind, reason);
         r.notify(notice);
@@ -2947,17 +2367,10 @@ pub const Runtime = struct {
         return null;
     }
 
-    /// A server the engine runs, by name.
     fn engineServer(r: *const Runtime, name: []const u8) ?usize {
         const i = r.serverIndex(name) orelse return null;
         return if (r.resolved.servers[i].held == null) i else null;
     }
-
-    // ---- which side runs a server ----
-    //
-    // A shared server runs in the owner (`shared_servers.zig`), not in this
-    // runtime's engine, so every engine call it can reach goes through one of
-    // these and is sent there instead.
 
     fn needToolsOf(r: *Runtime, name: []const u8) (engine.Error || shared_servers.Error)!void {
         if (r.shared) |*s| if (s.has(name)) {
@@ -2971,9 +2384,6 @@ pub const Runtime = struct {
         return r.engine.needTools(name);
     }
 
-    /// What the host's reading makes of server `name`'s list now, read again only when the list changed: the tools it
-    /// keeps and the ones it leaves out. Null when the list can't be read now, or the count ran out of memory, which
-    /// the next snapshot tries again.
     fn hostReading(r: *Runtime, i: usize, name: []const u8) ?dropped_tools.Reading {
         const list = r.toolListOf(name) catch return null;
         const key = list.fingerprint();
@@ -3025,8 +2435,6 @@ pub const Runtime = struct {
         return r.engine.answerElicitation(name, id, answer);
     }
 
-    /// A server's status, from whichever side runs it; null when this runtime
-    /// runs neither (a server held back before it starts).
     fn statusOf(r: *Runtime, i: usize) ?engine.Status {
         const name = r.resolved.servers[i].name;
         if (r.shared) |*s| if (s.has(name)) return s.status(name);
@@ -3051,10 +2459,6 @@ pub const Runtime = struct {
         return r.engine.reconnect(name);
     }
 
-    /// The owner cannot run server `name` after all: it moves into this
-    /// session's engine with the config it registered, and stays there until
-    /// the next reload. The request that met the failure then runs here, so
-    /// its caller never sees the owner's.
     fn runHere(r: *Runtime, name: []const u8) !void {
         const s = if (r.shared) |*sh| sh else return error.SharingUnavailable;
         const config_ = s.configOf(name) orelse return error.SharingUnavailable;
@@ -3067,8 +2471,6 @@ pub const Runtime = struct {
         defer server_indexes.deinit(r.gpa);
         try server_indexes.appendSlice(r.gpa, r.resolved.engine_server);
         try server_indexes.append(r.gpa, i);
-        // The engine copies what it keeps, so a reload that fails changes
-        // nothing here and the slot stays for the next try.
         try r.engine.reload(configs.items);
         _ = s.remove(name);
         const arena = r.arena.allocator();
@@ -3081,8 +2483,6 @@ pub const Runtime = struct {
         debug_trace.logf("mcp", "MCP server runs in this session server={s} reason=owner unavailable", .{name});
     }
 
-    /// Ends the waits for server `i`'s tools: with the reason it failed, or
-    /// because it needs a login.
     fn endToolWaiters(r: *Runtime, i: usize, how: enum { failed, needs_login }) void {
         var k: usize = 0;
         while (k < r.tool_waiters.items.len) {
@@ -3115,17 +2515,11 @@ pub const Runtime = struct {
         return try alloc.dupe(u8, "the server is unavailable");
     }
 
-    /// Why fx refused server `i`'s last tool list, in `alloc`: the words `Status.tools_error` has, so a screen, a
-    /// status and what the model is told all give one reason. Null when it refused none.
     fn refusalText(r: *Runtime, alloc: Allocator, i: usize) Allocator.Error!?[]u8 {
         const st = r.statusOf(i) orelse return null;
-        // The engine lends the words until its next refusal.
         return if (st.list_refusal) |words| try alloc.dupe(u8, words) else null;
     }
 
-    /// Why server `i` has no login, in `alloc`, when that's because the
-    /// store of saved logins couldn't be read; null otherwise. Such a server
-    /// isn't asked to sign in: it's down until the store reads.
     fn unreadText(r: *const Runtime, alloc: Allocator, i: usize) Allocator.Error!?[]u8 {
         const err = r.store_unread orelse return null;
         if (!r.flags[i].needs_login) return null;
@@ -3137,9 +2531,6 @@ pub const Runtime = struct {
         return try alloc.dupe(u8, store.readFailure(&buffer, err));
     }
 
-    /// Why server `i` is down, in `alloc`, with what its process said when
-    /// it ran over stdio: how it ended, the stdout line it wrote instead of
-    /// MCP, and its last stderr lines. Null with no failure.
     fn failureText(r: *Runtime, alloc: Allocator, i: usize) Allocator.Error!?[]u8 {
         const st = r.statusOf(i) orelse return null;
         const why = st.last_error orelse return null;
@@ -3151,7 +2542,6 @@ pub const Runtime = struct {
         return try out.toOwnedSlice();
     }
 
-    /// Why a held-back server has no tools, in `alloc`; null when the engine runs it.
     fn heldReason(r: *const Runtime, alloc: Allocator, i: usize) ?Allocator.Error![]u8 {
         const s = r.resolved.servers[i];
         const held = s.held orelse return null;
@@ -3168,8 +2558,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// The tools of server `name`'s list that the host keeps (`dropped_tools.read`), each copied into `alloc`. One it
-    /// leaves out is traced here and is in no list.
     fn copyTools(r: *Runtime, alloc: Allocator, name: []const u8) Allocator.Error![]Tool {
         const list = r.toolListOf(name) catch return &.{};
         var out: std.ArrayList(Tool) = .empty;
@@ -3190,19 +2578,10 @@ pub const Runtime = struct {
         return out.items;
     }
 
-    /// A login saved since by another fx, taken in place of asking for one;
-    /// true when server `i` took it. One already had or tried is skipped,
-    /// and so is a server signing in here.
     fn pickUpLogin(r: *Runtime, i: usize) !bool {
         const s = r.resolved.servers[i];
-        // Only HTTP servers sign in, and a shared server is stdio: the
-        // transport decides first, so this is never an assert.
         if (s.transport != .http or s.held != null or r.loginFor(i) != null) return false;
         if (!try r.takeSaved(i)) return false;
-        // A new login was just refused: the saved login back in use is the one from before it.
-        // That is no sign-in, and "Signed in to NAME." after "Couldn't sign in to NAME" would be
-        // false. A login another fx saved within `refusal_pickup_ms` of it is taken the same way,
-        // without the notice; one saved later is a new login, and is announced.
         const after_refusal = refusalRecent(r.flags[i].refused_new_ms, r.nowMs());
         r.flags[i].needs_login = false;
         r.flags[i].login.clear();
@@ -3217,19 +2596,12 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// Server `i`'s refresh is due. One left over, whose end was
-    /// dropped, goes first: a server refreshes once at a time.
     fn refreshDue(r: *Runtime, i: usize) !void {
         r.endRefresh(i);
         try r.refreshes.append(r.gpa, .{ .server = i, .started_ms = r.nowMs() });
         try r.tryRefresh(&r.refreshes.items[r.refreshes.items.len - 1]);
     }
 
-    /// Under the login's refresh lock, one fx refreshes it at a time: this one
-    /// takes the login another fx saved meanwhile, or refreshes its own. It
-    /// waits for as long as the fx holding the lock is still refreshing;
-    /// behind one that stopped (ctrl+z), or without the lock at all, it
-    /// refreshes anyway.
     fn tryRefresh(r: *Runtime, f: *Refresh) !void {
         const s = r.resolved.servers[f.server];
         const store = r.ensureCredentialStore();
@@ -3243,7 +2615,6 @@ pub const Runtime = struct {
         f.sent = true;
         const saved = store.lookup(r.gpa, s.credentialKey()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // Whether it's still saved can't be told, so it's refreshed as before.
             else => {
                 debug_trace.logf("mcp", "MCP saved login not read server={s} err={s}", .{ s.name, @errorName(err) });
                 return r.sendRefresh(f);
@@ -3253,10 +2624,6 @@ pub const Runtime = struct {
             defer secret.zeroAndFree(r.gpa, c);
             if (try r.take(f.server, c)) debug_trace.logf("mcp", "MCP refresh replaced server={s} reason=another fx refreshed", .{s.name});
         } else if (r.flags[f.server].tried != null) {
-            // This fx's login was saved and is gone: another fx logged out of
-            // it, or removed the server. Refreshing would save it back and
-            // undo that, so this fx signs out too
-            // (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays).
             debug_trace.logf("mcp", "MCP login ended server={s} reason=signed out in another fx", .{s.name});
             if (f.lock) |*l| l.release();
             f.lock = null;
@@ -3264,20 +2631,14 @@ pub const Runtime = struct {
             r.flags[f.server] = .{};
             return;
         }
-        // Nothing goes out once a saved login replaced the refresh.
         try r.sendRefresh(f);
     }
 
-    /// Sends `f`'s refresh, stamping its refresh lock first: the answer comes
-    /// within `refresh_answer_ms` of the stamp.
     fn sendRefresh(r: *Runtime, f: *Refresh) !void {
         if (f.lock) |*l| l.restamp();
         try r.engine.refresh(r.resolved.servers[f.server].name);
     }
 
-    /// Keeps the sign-out of the login server `i` holds now, which its next
-    /// `signOut` revokes. Returns the kept token, owned, or null when nothing
-    /// was kept.
     fn keepHeldSignOut(r: *Runtime, i: usize) !?[]u8 {
         const s = r.resolved.servers[i];
         var out: std.Io.Writer.Allocating = .init(r.gpa);
@@ -3289,9 +2650,6 @@ pub const Runtime = struct {
         return r.keepSignOut(out.written(), s.url.?);
     }
 
-    /// Keeps the sign-out of `saved`, a login of the server at `url`, before
-    /// its revocation is sent. Returns the kept token, owned, or null when
-    /// it revokes nothing or wasn't kept; the debug trace says why.
     fn keepSignOut(r: *Runtime, saved: []const u8, url: []const u8) ?[]u8 {
         var arena: std.heap.ArenaAllocator = .init(r.gpa);
         defer arena.deinit();
@@ -3305,13 +2663,11 @@ pub const Runtime = struct {
         };
         if (!kept_sign_outs.keep(r.gpa, r.ensureCredentialStore(), tokens)) return null;
         return r.gpa.dupe(u8, tokens.refresh_token) catch {
-            // It stays kept, and a later retry revokes it.
             debug_trace.logf("mcp", "MCP kept sign-out not tracked reason=out of memory", .{});
             return null;
         };
     }
 
-    /// Whether `saved` is the login server `i` last saved or took.
     fn holds(r: *const Runtime, i: usize, saved: []const u8) bool {
         const tried = r.flags[i].tried orelse return false;
         return std.mem.eql(u8, &tried, &credentials.digest(saved));
@@ -3323,7 +2679,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// Server `i`'s refresh ended, or a sign-in or sign-out replaced it.
     fn endRefresh(r: *Runtime, i: usize) void {
         for (r.refreshes.items, 0..) |*f, k| if (f.server == i) {
             if (f.lock) |*l| l.release();
@@ -3332,9 +2687,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// The login another fx saved under server `i`'s key, given to it; false
-    /// when there is none, it's one `i` had or tried already, or the server
-    /// can't use it.
     fn takeSaved(r: *Runtime, i: usize) !bool {
         const s = r.resolved.servers[i];
         const saved = r.ensureCredentialStore().lookup(r.gpa, s.credentialKey()) catch |err| switch (err) {
@@ -3351,12 +2703,10 @@ pub const Runtime = struct {
         return r.take(i, c);
     }
 
-    /// `saved` given to server `i`, as `takeSaved` does.
     fn take(r: *Runtime, i: usize, saved: []const u8) !bool {
         const s = r.resolved.servers[i];
         if (r.holds(i, saved)) return false;
         r.flags[i].tried = credentials.digest(saved);
-        // One the server can't use isn't a login: the server still needs one.
         if (!try r.engine.useCredential(s.name, saved)) {
             debug_trace.logf("mcp", "MCP saved login not usable, ignored server={s}", .{s.name});
             return false;
@@ -3382,12 +2732,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// Before any request: picks the store when `start` left that to the
-    /// owner, reads it once, and gives each HTTP server the login saved
-    /// under its key, so no server starts without it. Stdio-only configs
-    /// skip detection and snapshotting completely until an HTTP server is
-    /// added via reload (`ensureCredentialStore`). A store that can't be
-    /// read leaves every server signed out, and `store_unread` says why.
     fn restoreCredentials(r: *Runtime) void {
         defer r.credentials_restored.set(r.io);
         if (!r.hasHttpServer()) return;
@@ -3407,15 +2751,11 @@ pub const Runtime = struct {
                 continue;
             };
             r.flags[i].signed_in = true;
-            // The login this process starts with, so a refusal removes only
-            // its own and a login another fx saves since is taken.
             r.flags[i].tried = credentials.digest(credential);
         }
         r.publish() catch |err| debug_trace.logf("mcp", "MCP status not published err={s}", .{@errorName(err)});
     }
 
-    /// Permission is fx's tool admission, before the call reaches the
-    /// runtime, and only the runtime calls the engine.
     fn allow(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) bool {
         return true;
     }
@@ -3430,14 +2770,11 @@ pub const Runtime = struct {
     }
 };
 
-/// Wakes the runtime's owner thread when the owner client has a frame.
 fn wakeEngine(context: *anyopaque) void {
     const r: *Runtime = @ptrCast(@alignCast(context));
     r.engine.wake();
 }
 
-/// The trace's reason for a request that the owner never took: out of memory, the runtime stopping,
-/// or any other error's name.
 fn dropReason(err: anyerror) []const u8 {
     return switch (err) {
         error.OutOfMemory => "out of memory",
@@ -3446,7 +2783,6 @@ fn dropReason(err: anyerror) []const u8 {
     };
 }
 
-/// The client capabilities that declare `questions`.
 fn declaredCapabilities(questions: elicitation.Capabilities) []const u8 {
     if (questions.form and questions.url) return "{\"elicitation\":{\"form\":{},\"url\":{}}}";
     if (questions.form) return "{\"elicitation\":{\"form\":{}}}";
@@ -3454,7 +2790,6 @@ fn declaredCapabilities(questions: elicitation.Capabilities) []const u8 {
     return "{}";
 }
 
-/// The event a notice leaves for `/trace`. The address a login opens at is no end.
 fn signInEvent(notice: Notice) ?struct { server: []const u8, kind: sign_in_events.Kind } {
     return switch (notice) {
         .authorize => null,
@@ -3466,8 +2801,6 @@ fn signInEvent(notice: Notice) ?struct { server: []const u8, kind: sign_in_event
     };
 }
 
-/// Why a sign-in failed, in words, with the authorization server's own when
-/// it gave some.
 fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u8) []const u8 {
     const what = switch (why) {
         .discovery => "fx couldn't find how to sign in to it",
@@ -3481,12 +2814,8 @@ fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u
         .internal_endpoint => "its sign-in server points at an internal address fx won't contact",
         .metadata_not_json => "its sign-in metadata isn't JSON",
     };
-    // Every byte the terminal-safe encoding turns into a space, at either end,
-    // and dots at the end, cut again after the 300-byte cut, so the words
-    // never start with "( " or end in " )".
     const ends = "." ++ std.ascii.whitespace;
     var said = std.mem.trimEnd(u8, std.mem.trimStart(u8, message orelse return what, &std.ascii.whitespace), ends);
-    // At most 300 bytes of it, never inside a character.
     if (said.len > 300) {
         var end: usize = 300;
         while (end > 0 and said[end] & 0xC0 == 0x80) end -= 1;
@@ -3501,7 +2830,6 @@ test "a saved login taken back counts as the one from before a refusal only for 
     try std.testing.expect(refusalRecent(5_000, 5_000));
     try std.testing.expect(refusalRecent(5_000, 5_000 + refusal_pickup_ms));
     try std.testing.expect(!refusalRecent(5_000, 5_000 + refusal_pickup_ms + 1));
-    // Hours later, a login another fx saved is a new login.
     try std.testing.expect(!refusalRecent(5_000, 5_000 + 3 * 60 * 60 * 1000));
 }
 
@@ -3537,7 +2865,6 @@ test "a notice's words never reach the event it leaves" {
     try std.testing.expect(std.mem.find(u8, std.mem.asBytes(&snap.events[0]), "sk-live") == null);
 }
 
-/// Counts what the host tells the shell about sign-ins.
 const SignInNotices = struct {
     failed: usize = 0,
 
@@ -3547,7 +2874,6 @@ const SignInNotices = struct {
     }
 };
 
-/// A login of server 0 that the browser never came back to, past its deadline. The test is the owner thread.
 fn startExpiredLogin(r: *Runtime, f: *Fixture, counts: *SignInNotices, configs: []const mcp_contract.McpServerConfig) !void {
     var options = f.options();
     options.notify = .{ .context = counts, .notice = SignInNotices.notice };
@@ -3575,7 +2901,6 @@ test "a login the host ended at its browser deadline has that one end, whatever 
 
     r.expireLogins();
     try testing.expect(r.loginFor(0) == null);
-    // The engine's flow, cancelled by that end, reports it as cancelled a moment later.
     try r.onServer(0, "fake", .{ .sign_in_failed = .{ .why = .cancelled, .message = null } });
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -3593,16 +2918,13 @@ test "a failed sign-in says why in words, with the server's own" {
     try std.testing.expectEqualStrings("the sign-in was cancelled", signInFailure(&buffer, .cancelled, null));
     try std.testing.expectEqualStrings("it didn't register fx as a client; set oauth.client_id for it in mcp.json", signInFailure(&buffer, .registration, null));
     try std.testing.expectEqualStrings("the sign-in page returned an error", signInFailure(&buffer, .response, " . "));
-    // A vertical tab or form feed shows as a space, so it is cut like one.
     try std.testing.expectEqualStrings("it didn't accept the sign-in (invalid_grant: expired)", signInFailure(&buffer, .redemption, "invalid_grant: expired\x0b."));
     try std.testing.expectEqualStrings("it didn't accept the sign-in (invalid_grant: expired)", signInFailure(&buffer, .redemption, "invalid_grant: expired\x0c."));
     try std.testing.expectEqualStrings("the sign-in page returned an error", signInFailure(&buffer, .response, "\x0b"));
-    // The 300-byte cut can end on a space too.
     const kept = text_utils.repeat("a", 299);
     inline for (.{ " ", "\x0b" }) |space| {
         try std.testing.expectEqualStrings("it didn't accept the sign-in (" ++ kept ++ ")", signInFailure(&buffer, .redemption, kept ++ space ++ "more words"));
     }
-    // So can the start, and the words after it are kept.
     try std.testing.expectEqualStrings("it didn't accept the sign-in (x)", signInFailure(&buffer, .redemption, text_utils.repeat(" ", 300) ++ "x"));
     try std.testing.expectEqualStrings("it didn't accept the sign-in (invalid_grant)", signInFailure(&buffer, .redemption, " invalid_grant"));
     try std.testing.expectEqualStrings("the sign-in page returned an error (access_denied)", signInFailure(&buffer, .response, "\x0baccess_denied"));
@@ -3613,9 +2935,6 @@ test "a failed sign-in says why in words, with the server's own" {
     try std.testing.expect(said.len < 340);
 }
 
-/// Whether the engine's last failure explains a server in `phase`: it is down (retrying or failed), not back and not
-/// stopped to wait for a sign-in. The engine keeps the failure after the server is ready again, so the status and
-/// what the model is told both ask this before they say it.
 fn explainsFailure(phase: engine.Phase) bool {
     return switch (phase) {
         .backoff, .failed => true,
@@ -3623,7 +2942,6 @@ fn explainsFailure(phase: engine.Phase) bool {
     };
 }
 
-/// What says why a server has no tools: its failure while it is down, else the refusal of its list, else nothing.
 const WhySaid = enum { failure, refusal, none };
 
 fn saysWhy(phase: engine.Phase, has_failure: bool, has_refusal: bool) WhySaid {
@@ -3633,7 +2951,6 @@ fn saysWhy(phase: engine.Phase, has_failure: bool, has_refusal: bool) WhySaid {
 
 fn writeFailure(w: *std.Io.Writer, why: []const u8, exit: ?mcp.stdio.Exit, stray: ?[]const u8, tail: ?[]const u8) std.Io.Writer.Error!void {
     try w.writeAll(describeFailure(why));
-    // "its process exited" says how; another failure adds it.
     const own = std.mem.eql(u8, why, "process");
     if (exit) |e| switch (e) {
         .code => |c| try w.print("{s} with code {d}", .{ if (own) "" else "; its process exited", c }),
@@ -3643,15 +2960,11 @@ fn writeFailure(w: *std.Io.Writer, why: []const u8, exit: ?mcp.stdio.Exit, stray
     if (tail) |t| try w.print("; its last stderr lines: \"{s}\"", .{t});
 }
 
-/// Whether a new login that was refused at `refused_ms` was refused a moment ago, so that the saved
-/// login taken back now is the one from before it (`refusal_pickup_ms`). Never, for no refusal.
 fn refusalRecent(refused_ms: ?i64, now_ms: i64) bool {
     const at = refused_ms orelse return false;
     return now_ms - at <= refusal_pickup_ms;
 }
 
-/// The engine names why a server is down; fx says it in words. Anything else,
-/// such as an HTTP failure's own text, is shown as it is.
 fn describeFailure(why: []const u8) []const u8 {
     const known = [_]struct { []const u8, []const u8 }{
         .{ "no_shared_version", "it supports no MCP version fx speaks" },
@@ -3673,16 +2986,12 @@ fn describeFailure(why: []const u8) []const u8 {
     return why;
 }
 
-/// The answers to a call's input requests, in the order of `requests`.
 fn inputValuesOf(a: Allocator, json: []const u8, requests: []const core_mrtr.RawRequest) ?[]const []const u8 {
     const keys = a.alloc([]const u8, requests.len) catch return null;
     for (requests, keys) |request, *key| key.* = request.key;
     return inputValues(a, json, keys);
 }
 
-/// The answers to a call's input requests, in the order of `keys` (JSON string tokens as the server wrote them), as
-/// the slices of `json` that hold them: each is given back as it was written, and the engine writes it under its own
-/// key. A key matches whichever way its name is spelled. Null when one is missing or the answers aren't an object.
 fn inputValues(a: Allocator, json: []const u8, keys: []const []const u8) ?[]const []const u8 {
     const values = a.alloc([]const u8, keys.len) catch return null;
     const found = a.alloc(bool, keys.len) catch return null;
@@ -3701,8 +3010,6 @@ fn inputValues(a: Allocator, json: []const u8, keys: []const []const u8) ?[]cons
     return values;
 }
 
-/// A round's requests copied out of the call's memory, which the engine frees with the call: the engine's bytes, kept
-/// as they are. The slices of `requests` point into `bytes`.
 const KeptRequests = struct {
     requests: []core_mrtr.RawRequest,
     bytes: []u8,
@@ -3745,13 +3052,10 @@ fn copyInto(bytes: []u8, at: *usize, from: []const u8) []const u8 {
     return out;
 }
 
-/// A held call that ended with its -32042 answer because fx failed at `step`.
 fn logUrlCallEnded(server: []const u8, step: []const u8, err: anyerror) void {
     debug_trace.logf("mcp", "MCP URL call ended server={s} step={s} err={s}", .{ server, step, @errorName(err) });
 }
 
-/// The user's choice for a held call's `n` URLs, from fx's `inputResponses`
-/// object: accepted only when every URL was.
 fn urlChoice(a: Allocator, json: ?[]const u8, n: usize) enum { accepted, declined, cancelled } {
     const answers = std.json.parseFromSliceLeaky(std.json.Value, a, json orelse return .cancelled, .{ .parse_numbers = false }) catch return .cancelled;
     if (answers != .object or answers.object.count() != n) return .cancelled;
@@ -3767,7 +3071,6 @@ fn urlChoice(a: Allocator, json: ?[]const u8, n: usize) enum { accepted, decline
     return if (declined) .declined else .accepted;
 }
 
-/// A 2025 elicitation's answer from fx's `inputResponses` object.
 fn elicitAnswer(a: Allocator, json: ?[]const u8) ?mcp.elicitation.Answer {
     const answers = std.json.parseFromSliceLeaky(std.json.Value, a, json orelse return null, .{ .parse_numbers = false }) catch return null;
     if (answers != .object) return null;
@@ -3780,36 +3083,12 @@ fn elicitAnswer(a: Allocator, json: ?[]const u8) ?mcp.elicitation.Answer {
     return .{ .action = action, .content = content };
 }
 
-/// The most bytes of a server's error data the model sees. When the data's
-/// compact JSON text fits, the model sees that text. Otherwise it sees one JSON
-/// string literal: a prefix of the data, then a marker. The literal's quotes
-/// and the prefix as it is written, with escapes, take at most `data_cap`
-/// bytes, so the whole literal is at most `data_cap` plus the marker, and the
-/// marker is at most `data_marker_max` bytes. The cut falls where a character
-/// ends, and keeps as much as fits: one more character would not. Nothing later
-/// in the path changes these lengths: `sanitizeModelText` leaves text with no NUL
-/// byte and valid UTF-8 as it is, and core's JSON round trip leaves both forms as
-/// they are, because the host writes the compact text and the escapes with
-/// `std.json` itself (a round trip of the raw text would grow `1e-300` from 6
-/// bytes to 302). Data the host cannot read safely is left out.
-/// (`tests/tla/mcp_host/ErrorData.tla` `Bounded`, `KeepsMost` and `CutOnBoundary`)
 const data_cap = 8 * 1024;
 const data_marker_max = 64;
-/// Data longer than this is cut without being read; its marker names its length.
 const data_parse_max = 2 * data_cap;
-/// The most bytes of the compact text the host holds at once: the cut needs the first
-/// `data_cap` bytes of it, and this leaves the same again for a character that ends past them.
 const data_hold_max = 2 * data_cap;
-/// Data nested deeper than this is left out: `std.json` keeps the nesting of what it
-/// writes in a stack of 256 levels and core writes the data again, so the 2,000
-/// levels the engine reads would crash fx.
 const data_depth_max = 128;
 
-/// The host's copy of a server's error data, bounded as `data_cap` says and
-/// allocated in `alloc`; null when there is none to keep, or the data is left out:
-/// it is null, nested past `data_depth_max`, or not text. `scratch` holds the parse
-/// of data short enough to read, and is empty again on return. Of the compact text
-/// it never holds more than `data_hold_max` bytes: the rest is counted, not kept.
 fn boundErrorData(scratch: Allocator, alloc: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
     if (std.mem.eql(u8, raw, "null")) return null;
     if (raw.len > data_parse_max) return try cutErrorData(alloc, raw, raw.len);
@@ -3824,14 +3103,8 @@ fn boundErrorData(scratch: Allocator, alloc: Allocator, raw: []const u8) Allocat
     return try cutErrorData(alloc, compact.head, compact.len);
 }
 
-/// The data written as `std.json` writes it with no spaces: its first bytes, as many as fit
-/// `buffer`, and the length of the whole text.
 const CompactText = struct { head: []const u8, len: usize };
 
-/// The compact text of `raw`, or null when it is nested past `data_depth_max` or is not JSON.
-/// The parse is in `a`. The text is written twice into writers that keep nothing of it
-/// beyond `buffer`: once to count its length, once to fill `buffer` until it is full. A compact
-/// text can be 47 times as long as the data (`5e-324` is 6 bytes and writes 47), so it is never held whole.
 fn compactText(a: Allocator, raw: []const u8, buffer: []u8) Allocator.Error!?CompactText {
     if (json_depth.exceedsDepth(raw, data_depth_max)) return null;
     const value = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch |err| switch (err) {
@@ -3842,12 +3115,11 @@ fn compactText(a: Allocator, raw: []const u8, buffer: []u8) Allocator.Error!?Com
     text_utils.writeJsonCompact(value, &counted.writer) catch return error.OutOfMemory;
     var held: std.Io.Writer = .fixed(buffer);
     text_utils.writeJsonCompact(value, &held) catch |err| switch (err) {
-        error.WriteFailed => {}, // `buffer` is full: the rest is only counted
+        error.WriteFailed => {},
     };
     return .{ .head = held.buffered(), .len = @intCast(counted.fullCount()) };
 }
 
-/// The bytes `std.json` writes for one character of a string.
 fn escapedCost(char: []const u8) usize {
     if (char.len > 1) return char.len;
     return switch (char[0]) {
@@ -3857,10 +3129,6 @@ fn escapedCost(char: []const u8) usize {
     };
 }
 
-/// A JSON string literal: the longest prefix of `text` that fits `data_cap`
-/// with its quotes and escapes and ends where a character ends, then the marker,
-/// which names `total` bytes, how long the whole text is. `text` is the whole text,
-/// or its first bytes, at least `data_cap` of them, and the whole text is longer than `data_cap`.
 fn cutErrorData(alloc: Allocator, text: []const u8, total: usize) Allocator.Error!?[]const u8 {
     const budget = data_cap - 2;
     var end: usize = 0;
@@ -3885,13 +3153,10 @@ fn cutErrorData(alloc: Allocator, text: []const u8, total: usize) Allocator.Erro
     return try out.toOwnedSlice();
 }
 
-/// Room for one `MCP call lost` line; a longer one is cut.
 const lost_call_line_max_bytes: usize = 512;
 
-/// The `MCP call lost` line: names, enum tags, numbers, and a flag, never content.
 fn lostCallLine(buf: []u8, server: []const u8, transport: []const u8, why: []const u8, protocol: ?[]const u8, status: u16, restarted: bool) []const u8 {
     var out = std.Io.Writer.fixed(buf);
-    // A name too long for `buf` cuts the line; what fits is still written.
     out.print("MCP call lost server={s} transport={s} why={s} protocol={s} status={d} restarted={}", .{ server, transport, why, protocol orelse "none", status, restarted }) catch {};
     return out.buffered();
 }
@@ -3908,13 +3173,9 @@ fn copyCall(scratch: Allocator, alloc: Allocator, c: anytype) Allocator.Error!Ca
             .failure = .{
                 .code = f.code,
                 .message = try alloc.dupe(u8, f.message),
-                // A -32042 lists URLs for the user to answer, through the questions the engine hands
-                // the host while it holds the call (`tests/tla/mcp_host/UrlRetry.tla`): the model
-                // gets that answer's words as before. A null data says nothing.
                 .data = if (f.code == url_elicitation_required) null else if (f.data) |data| try boundErrorData(scratch, alloc, data) else null,
             },
         },
-        // An answer that isn't a result ended the call: say how the engine ended it.
         .input_required, .invalid => .{ .ended = .{
             .outcome = if (c.outcome == .result) .malformed else c.outcome,
             .maybe_ran = true,
@@ -3935,8 +3196,6 @@ const testing_pid = @import("../shared/testing_pid.zig");
 const Fixture = @import("fake_server.zig").Fixture;
 const owner = @import("owner.zig");
 
-/// A short fx home for a shared server test: the owner's socket path must fit
-/// a Unix address.
 fn sharedHome(tag: []const u8) ![]u8 {
     const path = try testing.allocator.print("/tmp/fx-rt-shared-{s}-{d}", .{ tag, std.c.getpid() });
     removeTestDir(path);
@@ -3944,10 +3203,8 @@ fn sharedHome(tag: []const u8) ![]u8 {
     return path;
 }
 
-/// Removes a test's folder. Cleanup only: a folder that won't go leaves
-/// nothing the test asserts on, and the system clears /tmp.
 fn removeTestDir(path: []const u8) void {
-    std.Io.Dir.cwd().deleteTree(testing.io, path) catch {}; // Cleanup only: nothing the test asserts on depends on the folder.
+    std.Io.Dir.cwd().deleteTree(testing.io, path) catch {};
 }
 
 fn freeSharedHome(home: []u8) void {
@@ -3956,12 +3213,9 @@ fn freeSharedHome(home: []u8) void {
 }
 
 fn serveOwner(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic.Value(bool)) void {
-    // An owner that ends with an error is what a test's stop asks for; the
-    // test fails on the state it checks, not on this thread.
     owner.serve(io, gpa, home, stop, owner.test_client_version) catch {};
 }
 
-/// Waits until an owner answers on `home`'s socket.
 fn waitForOwner(home: []const u8) !void {
     const path = try std.Io.Dir.path.join(testing.allocator, &.{ home, owner.run_dir_name, owner.socket_name });
     defer testing.allocator.free(path);
@@ -3972,7 +3226,6 @@ fn waitForOwner(home: []const u8) !void {
             stream.close(testing.io);
             return;
         } else |_| {
-            // Polls for the socket the test's owner thread is opening.
             try testing.io.sleep(.fromMilliseconds(20), .awake);
         }
     }
@@ -4013,8 +3266,6 @@ test "tools and calls go through the owner thread, from several threads at once"
     try testing.expectEqual(@as(u32, 4), ok.load(.acquire));
 }
 
-/// A 2025 server in sh whose first tool list is good and followed by `list_changed`. Every later list is no list
-/// (`tools` is a number), until the file `<server>.fixed` exists, and then it is good again.
 const refusing_server_script =
     \\#!/bin/sh
     \\n=0
@@ -4036,7 +3287,6 @@ const refusing_server_script =
     \\
 ;
 
-/// A 2025 server in sh whose every tool list is no list (`tools` is a number).
 const always_refusing_server_script =
     \\#!/bin/sh
     \\while IFS= read -r line; do
@@ -4050,23 +3300,17 @@ const always_refusing_server_script =
     \\
 ;
 
-/// Asks for server `fake`'s tools until its status says `want`, for up to thirty seconds: the snapshot follows the engine a moment later,
-/// and a loaded machine can take longer. It stops as soon as the status is right.
 fn statusAfterListing(r: *Runtime, arena: Allocator, want_refused: bool) !Status {
     var status: Status = undefined;
     for (0..600) |_| {
         _ = try r.tools(arena, "fake", null);
         status = (try r.statuses(arena))[0];
         if ((status.tools_error != null) == want_refused) break;
-        // A sleep that ends early only polls sooner, and the loop is bounded.
         std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
     }
     return status;
 }
 
-/// A 2025 server in sh whose first tool list keeps one tool and has two the host leaves out: a second tool named
-/// `echo`, which the engine skips, and one whose `description` is not text, which the host's reading refuses. It then
-/// says its tools changed, and every later list keeps all its tools.
 const leaving_out_server_script =
     \\#!/bin/sh
     \\n=0
@@ -4101,8 +3345,6 @@ test "tools fx leaves out of a list show in the status by reason, and a later li
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The engine skipped the second `echo`, and the host's reading refuses `odd`: two tools are left out, for two reasons,
-    // and the list and the count have the one tool that is kept.
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
     var status = (try r.statuses(a))[0];
     try testing.expectEqual(State.ready, status.state);
@@ -4111,12 +3353,10 @@ test "tools fx leaves out of a list show in the status by reason, and a later li
     try testing.expectEqual(@as(u32, 1), status.dropped.counts[@backingInt(mcp.tools.Drop.repeated_name)]);
     try testing.expectEqual(@as(u32, 1), status.dropped.counts[@backingInt(mcp.tools.Drop.unusable)]);
 
-    // The server says its tools changed: the next list keeps every tool, and the status says nothing is left out.
     for (0..600) |_| {
         _ = try r.tools(a, "fake", null);
         status = (try r.statuses(a))[0];
         if (status.dropped.total() == 0) break;
-        // A sleep that ends early only polls sooner, and the loop is bounded.
         std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
     }
     try testing.expectEqual(@as(u32, 0), status.dropped.total());
@@ -4160,21 +3400,16 @@ test "a refused tool list shows in the status beside the older list still served
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The first list is good.
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
     var status = (try r.statuses(a))[0];
     try testing.expectEqual(State.ready, status.state);
     try testing.expect(status.tools_error == null);
 
-    // The server says its tools changed, and its next list is refused: the older one is still served, and the status says both.
     status = try statusAfterListing(&r, a, true);
     try testing.expectEqualStrings("\"tools\" is not a list", status.tools_error orelse return error.TestExpectedRefusal);
     try testing.expectEqual(State.ready, status.state);
     try testing.expectEqual(@as(usize, 1), status.tools);
-    // The server is not down, so nothing says so.
     try testing.expect(status.last_error == null);
-    // The words are the caller's own copy. The snapshot's words go with its arena at the next publish, so a copy that
-    // pointed into them would read freed memory. Overwriting them here stands in for that, every time.
     {
         const own = try r.statusesNow(a);
         r.mutex.lockUncancelable(r.io);
@@ -4185,7 +3420,6 @@ test "a refused tool list shows in the status beside the older list still served
     }
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
 
-    // The server lists well again: the refused list left the older one stale, so the next need lists again, and the refusal is gone.
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "server.fixed", .data = "" });
     status = try statusAfterListing(&r, a, false);
     try testing.expect(status.tools_error == null);
@@ -4205,8 +3439,6 @@ test "a server whose tool list is refused fails the request for its tools with t
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The `/mcp` screen, the catalog and `toolbox` all read the words of this failure, so they say what the status says
-    // and not that the server is unavailable.
     const why = switch (try r.tools(a, "fake", null)) {
         .failed => |text| text,
         else => return error.TestExpectedFailure,
@@ -4222,17 +3454,13 @@ test "a server's failure is said while it is down, and its list's refusal when i
     const phases = [_]engine.Phase{ .idle, .connecting, .ready, .backoff, .failed };
     for (phases) |phase| {
         const down = phase == .backoff or phase == .failed;
-        // A failure and a refusal: the failure of a server that is down, the refusal of one that is not.
         try testing.expectEqual(if (down) WhySaid.failure else WhySaid.refusal, saysWhy(phase, true, true));
-        // A failure the engine kept, and no refusal: said only while the server is down.
         try testing.expectEqual(if (down) WhySaid.failure else WhySaid.none, saysWhy(phase, true, false));
-        // A refusal alone is said in every phase, and neither says nothing.
         try testing.expectEqual(WhySaid.refusal, saysWhy(phase, false, true));
         try testing.expectEqual(WhySaid.none, saysWhy(phase, false, false));
     }
 }
 
-// The server's first start dies; the next one is ready and refuses its list, as `always_refusing_server_script` does.
 const crashes_once_then_refuses_script =
     \\#!/bin/sh
     \\marker="$0.started"
@@ -4261,7 +3489,6 @@ test "a server that crashed once and is ready again tells the model its list's r
     defer arena.deinit();
     const a = arena.allocator();
 
-    // While the first process is down, the failure is said: that is the server's reason.
     var saw_crash = false;
     var why: []const u8 = "";
     for (0..600) |_| {
@@ -4270,11 +3497,9 @@ test "a server that crashed once and is ready again tells the model its list's r
             else => return error.TestExpectedFailure,
         };
         if (std.mem.find(u8, why, "its process exited") != null) saw_crash = true else break;
-        // A sleep that ends early only polls sooner, and the loop is bounded.
         std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
     }
     try testing.expect(saw_crash);
-    // The second process is ready and refuses its list. The engine still keeps the crash, and the words are the refusal's.
     try testing.expectEqualStrings("\"tools\" is not a list", why);
     const status = (try r.statuses(a))[0];
     try testing.expectEqual(State.ready, status.state);
@@ -4282,7 +3507,6 @@ test "a server that crashed once and is ready again tells the model its list's r
     try testing.expect(status.last_error == null);
 }
 
-// The server's first process refuses its list and dies; every later one dies as it starts.
 const refuses_then_crashes_script =
     \\#!/bin/sh
     \\marker="$0.started"
@@ -4312,7 +3536,6 @@ test "a server that refused its list and then went down tells the model its fail
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The first process refuses the list, and then it dies.
     var why: []const u8 = "";
     for (0..600) |_| {
         why = switch (try r.tools(a, "fake", null)) {
@@ -4320,10 +3543,8 @@ test "a server that refused its list and then went down tells the model its fail
             else => return error.TestExpectedFailure,
         };
         if (std.mem.find(u8, why, "its process exited") != null) break;
-        // A sleep that ends early only polls sooner, and the loop is bounded.
         std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
     }
-    // The engine still holds the refusal while the server is down; what the model is told is the failure.
     const st = r.statusOf(0) orelse return error.TestExpectedStatus;
     try testing.expect(st.list_refusal != null);
     try testing.expect(explainsFailure(st.phase));
@@ -4373,7 +3594,6 @@ test "a cancelled call ends, and stopping ends a call that never answers" {
 }
 
 test "retiredGoneWithin is true when no runtime is counted, and false at its limit while one still is" {
-    // An earlier test's host may still be ending: wait for it, within a limit.
     try testing.expect(retiredGoneWithin(30_000));
     try testing.expect(retiredGoneWithin(0));
 
@@ -4430,7 +3650,6 @@ test "while a retired host's servers stop, nothing starts a server, and a cancel
     defer if (holding) retireEnded();
     var listed: std.atomic.Value(bool) = .init(false);
     const lister = try std.Thread.spawn(.{}, Caller.list, .{ &r, &listed });
-    // A cancel can't start a server, so it isn't held.
     cancel.store(true, .release);
     caller.join();
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
@@ -4442,13 +3661,11 @@ test "while a retired host's servers stop, nothing starts a server, and a cancel
     holding = false;
     const ended_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
     while ((try r.statuses(a))[1].state == .idle) std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
-    // Looked at again within 50 ms, not at the next idle wake a second later.
     try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - ended_ms < 500);
     lister.join();
     try testing.expect(listed.load(.acquire));
 }
 
-/// A runtime without an owner thread and a request on its queue that waits for a retired runtime and starts no server.
 fn startWithHeldRequest(r: *Runtime, f: *Fixture, req: *Request) !void {
     const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
     try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
@@ -4469,10 +3686,8 @@ test "a start held for a retired host looks again within the short nap, though i
     retireStarted();
     var retiring_held = true;
     defer if (retiring_held) retireEnded();
-    // The owner drains while a retired runtime stops its servers: the start waits in the queue.
     _ = r.drain();
     try testing.expectEqual(@as(usize, 1), r.queue.items.len);
-    // Its servers are gone before the owner reads how long to nap.
     retireEnded();
     retiring_held = false;
     try testing.expect(r.waitMs() <= retiring_wait_ms);
@@ -4494,7 +3709,6 @@ test "the owner naps as long as an idle one once the start it held has run" {
     _ = r.drain();
     retireEnded();
     retiring_held = false;
-    // The next drain runs the start, and nothing is held any more.
     _ = r.drain();
     try testing.expectEqual(@as(usize, 0), r.queue.items.len);
     try testing.expectEqual(@as(u32, idle_wait_ms), r.waitMs());
@@ -4528,7 +3742,6 @@ test "a call held while a retired host's servers stop ends when cancelled, and i
     var outcome: ?engine.Outcome = null;
     var done: std.atomic.Value(bool) = .init(false);
     const caller = try std.Thread.spawn(.{}, Caller.call, .{ &r, &cancel, &outcome, &done });
-    // Nothing may start a server yet, so the call waits in the queue.
     std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
     const waited = !done.load(.acquire);
     cancel.store(true, .release);
@@ -4536,7 +3749,6 @@ test "a call held while a retired host's servers stop ends when cancelled, and i
     while (!done.load(.acquire) and std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
         std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
     }
-    // Ended by the cancel, while the retired host's servers still stop.
     const ended_while_held = done.load(.acquire);
     retireEnded();
     holding = false;
@@ -4566,7 +3778,6 @@ test "a replaced runtime still in use serves its calls, and holds the others unt
     const a = arena.allocator();
 
     old.retire();
-    // What began on the old one finishes there, so its last user can let go.
     try testing.expectEqual(@as(usize, 1), (try old.tools(a, "fake", null)).tools.len);
 
     const Lister = struct {
@@ -4589,7 +3800,6 @@ test "a replaced runtime still in use serves its calls, and holds the others unt
     try testing.expect(done.load(.acquire));
 }
 
-/// Server `name`'s process id, as the fake server says it.
 fn pidOf(r: *Runtime, a: Allocator, name: []const u8) ![]const u8 {
     const result = try r.call(a, name, "echo", "{\"text\":\"pid\"}", null, null);
     if (result != .result) return error.TestUnexpectedResult;
@@ -4598,9 +3808,6 @@ fn pidOf(r: *Runtime, a: Allocator, name: []const u8) ![]const u8 {
     return digits[0 .. std.mem.findNone(u8, digits, "0123456789") orelse digits.len];
 }
 
-/// Whether process `pid` still runs; the engine reaps its servers, so an
-/// exited one is gone. A pid that does not name one process fails before the
-/// probe: signal 0 to 0 or -1 would probe a whole group.
 fn running(pid: std.posix.pid_t) !bool {
     std.posix.kill(try testing_pid.check(pid), @fromBackingInt(@intCast(0))) catch |err| switch (err) {
         error.ProcessNotFound => return false,
@@ -4631,21 +3838,16 @@ test "an idle server stops, a tool list comes from the kept list, and the next c
 
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
     const first = try testing_pid.parse(try pidOf(&r, a, "fake"));
-    // Idle for 300 ms, then the stop: stdin closes and the fake exits.
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 5_000;
     while (try running(first)) {
         if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return error.IdleServerStillRunning;
-        // Polls the server process's exit, bounded by the deadline above.
         try testing.io.sleep(.fromMilliseconds(20), .awake);
     }
     try testing.expectEqual(State.idle, (try r.statuses(a))[0].state);
 
-    // A toolbox search asks for every server's tools: the kept list answers,
-    // and nothing starts.
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
     try testing.expectEqual(State.idle, (try r.statuses(a))[0].state);
 
-    // The next call starts a new process and gets its answer.
     const second = try testing_pid.parse(try pidOf(&r, a, "fake"));
     try testing.expect(second != first);
     try testing.expectEqual(State.ready, (try r.statuses(a))[0].state);
@@ -4666,7 +3868,6 @@ test "a call in flight keeps an idle server up" {
     const a = arena.allocator();
     const pid = try testing_pid.parse(try pidOf(&r, a, "fake"));
 
-    // The fake never answers a call that mentions "slow".
     const Caller = struct {
         fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?engine.Outcome) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -4678,9 +3879,6 @@ test "a call in flight keeps an idle server up" {
     var cancel: std.atomic.Value(bool) = .init(false);
     var outcome: ?engine.Outcome = null;
     const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &outcome });
-    // Well past the idle limit, with the call in flight the whole time. A
-    // fixed window is the point: the test proves the server did NOT stop in
-    // it, which no event announces.
     try testing.io.sleep(.fromMilliseconds(1500), .awake);
     try testing.expect(try running(pid));
     try testing.expectEqual(State.ready, (try r.statuses(a))[0].state);
@@ -4699,8 +3897,6 @@ test "a call past the most calls its server's engine takes fails at once as Serv
     try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
     defer r.deinit();
 
-    // The fake never answers a call that mentions "slow", so a call holds its
-    // place until it is cancelled.
     const Full = struct {
         count: std.atomic.Value(u32) = .init(0),
         first: std.Io.Event = .unset,
@@ -4716,7 +3912,6 @@ test "a call past the most calls its server's engine takes fails at once as Serv
             };
         }
     };
-    // One more call than the engine takes for one server.
     const calls = mcp.core.engine.max_calls + 1;
     var cancel: std.atomic.Value(bool) = .init(false);
     var full: Full = .{};
@@ -4728,8 +3923,6 @@ test "a call past the most calls its server's engine takes fails at once as Serv
     }
 
     try full.first.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
-    // Only the one past the limit ends; the others still hold their places.
-    // A fixed window is the point: no event announces a refusal that never comes.
     try testing.io.sleep(.fromMilliseconds(200), .awake);
     try testing.expectEqual(@as(u32, 1), full.count.load(.acquire));
 }
@@ -4758,8 +3951,6 @@ test "a reload keeps a server whose config is the same on its process, and resta
     const env = try pidOf(&r, a, "env");
     _ = try pidOf(&r, a, "gone");
 
-    // The config is read afresh, so each environment is a new map; the same
-    // variables still count as the same server.
     const after = [_]mcp_contract.McpServerConfig{
         .{ .name = "added", .command = f.server },
         .{ .name = "same", .command = f.server, .env = &one },
@@ -4772,7 +3963,6 @@ test "a reload keeps a server whose config is the same on its process, and resta
     const statuses = try r.statuses(a);
     try testing.expectEqualStrings("added", statuses[0].name);
     try testing.expectEqual(State.idle, statuses[0].state);
-    // Still up and listed, before anything asks it again.
     try testing.expectEqualStrings("same", statuses[1].name);
     try testing.expectEqual(State.ready, statuses[1].state);
     try testing.expectEqual(@as(usize, 1), statuses[1].tools);
@@ -4782,7 +3972,6 @@ test "a reload keeps a server whose config is the same on its process, and resta
     _ = try pidOf(&r, a, "added");
     try testing.expectEqual(CallResult.unknown_server, try r.call(a, "gone", "echo", "{}", null, null));
 
-    // Taking only an added server drops nothing.
     var more: [5]mcp_contract.McpServerConfig = undefined;
     @memcpy(more[0..4], &after);
     more[4] = .{ .name = "late", .command = f.server };
@@ -4838,10 +4027,8 @@ test "a reload ends a call on a server it drops, and a call on a server it keeps
     _ = try r.reload(&after, &f.inherited);
     gone_thread.join();
     try testing.expectEqual(engine.Outcome.cancelled, gone.ended.?.outcome);
-    // It reached the server, so it may have run there.
     try testing.expect(gone.ended.?.maybe_ran);
     try testing.expectEqualStrings("the MCP config changed, and fx stopped the server", gone.why[0..gone.why_len]);
-    // The kept server's call is still out; only its cancel ends it.
     std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
     try testing.expect(!kept.done.load(.acquire));
     kept.cancel.store(true, .release);
@@ -4868,7 +4055,6 @@ test "a changed server's new process starts only once the old one is gone" {
     _ = try r.reload(&after, &f.inherited);
     const new = try testing_pid.parse(try pidOf(&r, a, "slow-exit"));
     try testing.expect(new != old);
-    // The old one lingers a second after its stdin ends; the new one waited.
     try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - reloaded_ms >= 900);
     try testing.expectError(error.ProcessNotFound, std.posix.kill(old, @fromBackingInt(@intCast(0))));
 }
@@ -4884,9 +4070,6 @@ test "an answer to a withdrawn 2025 question reaches no one, and the next questi
     try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
     defer r.deinit();
 
-    // The user answers whichever question is on screen, naming it. Q1 is
-    // withdrawn, so its answer is refused if it was shown in time, and it
-    // is never shown if the withdrawal came first.
     const User = struct {
         fn ask(_: *anyopaque, alloc: Allocator, question: Question) anyerror!?[]u8 {
             const which = if (std.mem.find(u8, question.input_requests_json, "\"Q2\"") != null) "Q2" else "Q1";
@@ -4937,7 +4120,6 @@ test "a question no call can show is answered cancel, and the server goes on" {
     defer r.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    // fx can take questions, but this call has no one to ask.
     const result = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"confirm\"}", null, null);
     try testing.expect(result == .result);
     try testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"c1=cancel\"}]", result.result.content);
@@ -4966,7 +4148,6 @@ test "after a terminal hang-up, a question gets the null answer at once and the 
     try testing.expectEqual(@as(u8, 1), asks);
     try testing.expect(req.question == null);
 
-    // A second question after the hang-up is answered null, and nobody is asked.
     req.question = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 2 } } };
     try testing.expectError(error.TerminalHungUp, r.askWaiting(&req, null));
     try testing.expectEqual(@as(u8, 1), asks);
@@ -4985,7 +4166,6 @@ test "a hang-up in a URL wait ends the call even when its URLs completed, and th
     var stopped = false;
     defer if (!stopped) r.deinit();
 
-    // The user accepts the URL, the server completes it, and the terminal then hangs up.
     const Hangup = struct {
         fn ask(context: *anyopaque, alloc: Allocator, question: Question) anyerror!?[]u8 {
             const asks: *u8 = @ptrCast(@alignCast(context));
@@ -5004,7 +4184,6 @@ test "a hang-up in a URL wait ends the call even when its URLs completed, and th
     r.deinit();
     stopped = true;
     try testing.expectEqual(@as(u8, 2), asks);
-    // The server reads its input until the runtime closes it, so every call it got is counted by now.
     try testing.expectEqual(@as(usize, 1), f.urlCalls());
 }
 
@@ -5019,7 +4198,6 @@ test "a hang-up whose answer cannot be queued for lack of memory still reports t
     defer debug_trace.resetForTest();
     try debug_trace.configureForTest(testing.allocator, trace_path);
 
-    // No owner runs here: askWaiting uses only the mutex, the allocator, and, when it posts, the queue.
     var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 0 });
     var r: Runtime = undefined;
     r.gpa = failing.allocator();
@@ -5043,7 +4221,6 @@ test "a hang-up whose answer cannot be queued for lack of memory still reports t
     try testing.expect(std.mem.find(u8, trace, "MCP answer dropped server=fake reason=out of memory") != null);
 }
 
-/// Points the debug trace at `trace.log` in `dir`; the caller frees the path it returns.
 fn startTrace(dir: std.Io.Dir) ![]u8 {
     const root = try io_mod.dirRealpathAlloc(testing.allocator, dir, ".");
     defer testing.allocator.free(root);
@@ -5053,7 +4230,6 @@ fn startTrace(dir: std.Io.Dir) ![]u8 {
     return path;
 }
 
-/// The trace file's text; the caller frees it.
 fn readTrace(path: []const u8) ![]u8 {
     var file = try std.Io.Dir.openFileAbsolute(testing.io, path, .{});
     defer file.close(testing.io);
@@ -5067,8 +4243,6 @@ test "answer text out of memory: the server still gets a decline and the trace n
     defer testing.allocator.free(trace_path);
     defer debug_trace.resetForTest();
 
-    // Allocation 0 is the scratch arena's, 1 the reply, 2 the answer copy. A failing allocator stays failed,
-    // so the queue gets its room before the call and the post allocates nothing.
     var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 2 });
     var r: Runtime = undefined;
     r.gpa = failing.allocator();
@@ -5113,7 +4287,6 @@ test "answer post out of memory: the request finishes and the trace names the dr
     defer testing.allocator.free(trace_path);
     defer debug_trace.resetForTest();
 
-    // Allocation 1 is the reply, 2 the answer copy, 3 the queue's first room: the post fails there.
     var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 3 });
     var r: Runtime = undefined;
     r.gpa = failing.allocator();
@@ -5173,9 +4346,6 @@ test "answer post stopped: the request finishes and the trace names the drop" {
     try testing.expect(std.mem.find(u8, trace, "ANSWER-TEXT-7") == null);
 }
 
-/// Runs `awaitBrowser` on one browser return, with allocation `fail_index` failing and the runtime
-/// stopping when `stopping`. Returns the trace text, which the caller frees. It fails the test when
-/// the trace shows the callback's URL or code, or when the queue took the request.
 fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
     const callback_code = "CB-SECRET-7";
     var tmp = testing.tmpDir(.{});
@@ -5187,7 +4357,6 @@ fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
     var listener = try loopback.Listener.open(testing.io, null);
     defer listener.close(testing.io);
     listener.expect(testing.io, "https://as.example/authorize?response_type=code&client_id=c&state=s1");
-    // The browser's return waits in the listener's backlog until `awaitBrowser` accepts it.
     const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", listener.port);
     const stream = try address.connect(testing.io, .{ .mode = .stream });
     defer stream.close(testing.io);
@@ -5224,8 +4393,6 @@ test "sign-in callback create out of memory: the trace names the drop, and nothi
 }
 
 test "sign-in callback post out of memory: the trace names the drop, and nothing leaks" {
-    // Allocations 0 to 3 are the listener's accept and the URL's growth (`no_resize` counts each growth),
-    // 4 the request, 5 the queue's first room.
     const trace = try awaitDroppedCallback(5, false);
     defer testing.allocator.free(trace);
     try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=fake reason=out of memory") != null);
@@ -5244,7 +4411,6 @@ test "cancel not sent out of memory: the trace names the drop, and the call stil
     defer testing.allocator.free(trace_path);
     defer debug_trace.resetForTest();
 
-    // The queue has room for the call, so the cancel is the first allocation that fails.
     var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 0 });
     var r: Runtime = undefined;
     r.gpa = failing.allocator();
@@ -5264,7 +4430,6 @@ test "cancel not sent out of memory: the trace names the drop, and the call stil
     };
     try r.engine.init(testing.io, testing.allocator, .{ .context = &user, .allow = &Refuse.allow, .log = &Refuse.log }, .{ .client = .{ .info = .{ .name = "fx", .version = "test" } } }, &.{});
     defer r.engine.deinit();
-    // No owner runs here, so the progress callback ends the wait once the cancel has been tried.
     const Finish = struct {
         req: *Request,
         fn note(context: *anyopaque, _: mcp_contract.Progress) void {
@@ -5290,7 +4455,6 @@ test "cancel not sent out of memory: the trace names the drop, and the call stil
     try testing.expect(std.mem.find(u8, trace, "CALL-ARG-11") == null);
 }
 
-/// A runtime that is stopping, with an empty queue, for a test that queues requests and drains them.
 fn stoppingRuntime(r: *Runtime) void {
     r.gpa = testing.allocator;
     r.io = testing.io;
@@ -5358,8 +4522,6 @@ test "stopping drops a queued sign-in callback: the trace names the drop, and th
     try testing.expect(std.mem.find(u8, trace, url) == null);
 }
 
-/// Hands the owner a sign-in callback for `server` with no sign-in running, and returns the trace
-/// text, which the caller frees. It fails the test when the trace shows the callback's URL or code.
 fn finishLoginWithoutSignIn(server: []const u8) ![]u8 {
     const url = "https://as.example/callback?code=CB-SECRET-13&state=s13";
     var tmp = testing.tmpDir(.{});
@@ -5410,12 +4572,10 @@ test "saved credentials load on the owner thread, and statuses wait for them" {
     const store: credentials.Store = .{ .home = f.home, .backend = .file };
     try store.put(testing.allocator, .{ .name = "web", .url = "https://web.example.invalid/mcp" }, "{\"access\":\"w1\"}");
     try store.put(testing.allocator, .{ .name = "moved", .url = "https://old.example.invalid/mcp" }, "{\"access\":\"m1\"}");
-    // A project server takes only the login saved under its workspace.
     try store.put(testing.allocator, .{ .name = "team", .url = "https://team.example.invalid/mcp" }, "{\"access\":\"profile\"}");
     try store.put(testing.allocator, .{ .name = "repo", .url = "https://repo.example.invalid/mcp", .workspace = "/Users/example/repo" }, "{\"access\":\"r1\"}");
     const configs = [_]mcp_contract.McpServerConfig{
         .{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" },
-        // A credential saved for another URL is not this server's.
         .{ .name = "moved", .transport = .http, .url = "https://new.example.invalid/mcp" },
         .{ .name = "none", .transport = .http, .url = "https://none.example.invalid/mcp" },
         .{ .name = "fake", .command = f.server },
@@ -5542,7 +4702,6 @@ test "a held call's URLs are opened only when the user accepted every one" {
     try testing.expect(urlChoice(a, "{\"a\":{\"action\":\"accept\"},\"b\":{\"action\":\"accept\"}}", 2) == .accepted);
     try testing.expect(urlChoice(a, "{\"a\":{\"action\":\"accept\"},\"b\":{\"action\":\"decline\"}}", 2) == .declined);
     try testing.expect(urlChoice(a, "{\"a\":{\"action\":\"cancel\"},\"b\":{\"action\":\"accept\"}}", 2) == .cancelled);
-    // A URL with no answer, or no answer at all, is not consent.
     try testing.expect(urlChoice(a, "{\"a\":{\"action\":\"accept\"}}", 2) == .cancelled);
     try testing.expect(urlChoice(a, null, 1) == .cancelled);
     try testing.expect(urlChoice(a, "not json", 1) == .cancelled);
@@ -5580,10 +4739,7 @@ test "a round's answers are found by each key however its name is spelled, and g
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The round's keys as the server wrote them: an escape, a non-ASCII character with an astral pair, a quote, a
-    // backslash and a slash.
     const keys = [_][]const u8{ "\"\\u0061b\"", "\"caf\\u00e9 \\ud83d\\ude00 é\"", "\"q\\\"u\\\\o\\/te\"" };
-    // The answer spells each name another way, in another order. Its values keep their own bytes, spaces included.
     const json =
         \\{ "q\"u\\o/te" : {"action":"cancel"} , "café 😀 é":{ "action":"accept","content":{"n": 1.50}},"ab":{"action":"decline"}}
     ;
@@ -5592,8 +4748,6 @@ test "a round's answers are found by each key however its name is spelled, and g
     try testing.expectEqualStrings("{ \"action\":\"accept\",\"content\":{\"n\": 1.50}}", values[1]);
     try testing.expectEqualStrings("{\"action\":\"cancel\"}", values[2]);
 
-    // A name that only starts like a key, a key left out, a repeat standing for another key, and text after the
-    // answers are each an answer that can't be read.
     try testing.expect(inputValues(a, "{\"abc\":{},\"x\":{}}", &.{ "\"ab\"", "\"x\"" }) == null);
     try testing.expect(inputValues(a, "{\"ab\":{}}", &.{ "\"ab\"", "\"x\"" }) == null);
     try testing.expect(inputValues(a, "{\"ab\":{},\"a\\u0062\":{}}", &.{ "\"ab\"", "\"x\"" }) == null);
@@ -5601,8 +4755,6 @@ test "a round's answers are found by each key however its name is spelled, and g
     try testing.expect(inputValues(a, "{\"ab\":", &.{"\"ab\""}) == null);
 }
 
-/// What `inputValues` did before it read the answers' slices: every key decoded through std.json and the answers
-/// parsed into a tree and written out again. It is the oracle of the test below.
 fn inputValuesByDecoding(a: Allocator, json: []const u8, keys: []const []const u8) ?[]const []const u8 {
     const answers = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch return null;
     if (answers != .object) return null;
@@ -5653,7 +4805,6 @@ test "a round's answers are the ones std.json finds by each decoded key, on host
         try testing.expectEqual(decoded == null, raw == null);
         const found = raw orelse continue;
         for (found, decoded.?) |slice, canonical| {
-            // The slice is the answer as written; read as JSON it is the value the decoding path wrote out.
             const tree = try std.json.parseFromSliceLeaky(std.json.Value, a, slice, .{ .parse_numbers = false });
             try testing.expectEqualStrings(canonical, try std.json.Stringify.valueAlloc(a, tree, .{}));
         }
@@ -5696,7 +4847,6 @@ fn keepAllocationFailures(gpa: Allocator) !void {
     kept.free(gpa);
 }
 
-/// What the engine gives the host when a call ends with a protocol error.
 fn failedCall(code: i64, message: []const u8, data: ?[]const u8) struct { answer: ?mcp.tools.Call, outcome: engine.Outcome, maybe_ran: bool, timed_out: bool } {
     return .{
         .answer = .{ .failure = .{ .code = code, .message = message, .data = data } },
@@ -5706,13 +4856,10 @@ fn failedCall(code: i64, message: []const u8, data: ?[]const u8) struct { answer
     };
 }
 
-/// The host's copy of a failure; `testing.allocator` is the scratch, so a leak in it fails the test.
 fn keptFailure(a: Allocator, code: i64, data: ?[]const u8) !CallResult {
     return copyCall(testing.allocator, a, failedCall(code, "\"m\"", data));
 }
 
-/// What the host reads of `raw`, as the spec says: the data as `std.json` writes it with no spaces,
-/// or null when the data is nested past the limit or is not JSON. The text is in `a`.
 fn compactOf(a: Allocator, raw: []const u8) ?[]const u8 {
     if (json_depth.exceedsDepth(raw, data_depth_max)) return null;
     const value = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return null;
@@ -5721,18 +4868,11 @@ fn compactOf(a: Allocator, raw: []const u8) ?[]const u8 {
 
 const cut_marker = " ... [data truncated";
 
-/// The bound the model sees, checked on a cut: `held` is one JSON string literal
-/// whose quotes and escaped prefix take at most `data_cap` bytes, then a marker of at most
-/// `data_marker_max` bytes that names the length of the text it was cut from; the prefix is a
-/// prefix of that text that ends where a character ends and is the longest that fits; and that
-/// text did not fit whole. The text is `raw` when it is longer than `data_parse_max`, and
-/// otherwise the data as the host reads it, `std.json`'s compact writing of it.
 fn expectBoundedCut(a: Allocator, raw: []const u8, held: []const u8) !void {
     const source: []const u8 = if (raw.len > data_parse_max) raw else compactOf(a, raw) orelse return error.TestUnexpectedResult;
     try expectCutOf(a, source, held);
 }
 
-/// `expectBoundedCut` for a `source` the caller worked out.
 fn expectCutOf(a: Allocator, source: []const u8, held: []const u8) !void {
     try testing.expect(source.len > data_cap);
     try testing.expect(std.unicode.utf8ValidateSlice(held));
@@ -5742,12 +4882,10 @@ fn expectCutOf(a: Allocator, source: []const u8, held: []const u8) !void {
     const marker = try a.print("{s}", .{decoded[at..]});
     try testing.expect(marker.len <= data_marker_max);
     try testing.expectEqualStrings(try a.print(" ... [data truncated: {d} bytes, cap is {d}]", .{ source.len, data_cap }), marker);
-    // The marker has no escapes, so it is the end of `held` before its closing quote.
     const before = held.len - marker.len;
     try testing.expect(before <= data_cap);
     const prefix = decoded[0..at];
     try testing.expectEqualStrings(source[0..prefix.len], prefix);
-    // The longest prefix that fits: the next character would not.
     if (prefix.len < source.len) {
         const width = @min(std.unicode.utf8ByteSequenceLength(source[prefix.len]) catch 1, source.len - prefix.len);
         try testing.expect(before + escapedCost(source[prefix.len..][0..width]) > data_cap);
@@ -5762,7 +4900,6 @@ test "copyCall keeps a protocol error's data as compact JSON, whatever its code"
     try testing.expectEqualStrings(data, (try keptFailure(a, -32602, data)).failure.data orelse "(dropped)");
     try testing.expectEqualStrings("\"why\"", (try keptFailure(a, -32603, "\"why\"")).failure.data orelse "(dropped)");
     try testing.expectEqualStrings("42", (try keptFailure(a, -32000, "42")).failure.data orelse "(dropped)");
-    // The host writes the text the model sees, so what core reads back is the same text.
     try testing.expectEqualStrings("{\"a\":[1,2]}", (try keptFailure(a, -32602, "{ \"a\" : [ 1 , 2 ] }")).failure.data orelse "(dropped)");
     try testing.expectEqualStrings("{\"errors\":[{\"path\":[\"limit\"]}]}", (try keptFailure(a, -32602, "{  \"errors\" : [   { \"path\" : [ \"limit\" ] }   ]  }")).failure.data orelse "(dropped)");
     try testing.expectEqualStrings("\"\u{e9}/\"", (try keptFailure(a, -32602, "\"\\u00e9\\/\"")).failure.data orelse "(dropped)");
@@ -5799,7 +4936,6 @@ test "copyCall counts escapes against the cap: quotes and backslashes cost two b
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // A JSON string full of escaped quotes: 10,002 bytes, so it is cut from its own text.
     const quotes = try a.alloc(u8, 2 + 2 * 5000);
     quotes[0] = '"';
     quotes[quotes.len - 1] = '"';
@@ -5809,23 +4945,19 @@ test "copyCall counts escapes against the cap: quotes and backslashes cost two b
     }
     const cut = (try keptFailure(a, -32602, quotes)).failure.data orelse return error.TestUnexpectedResult;
     try expectBoundedCut(a, quotes, cut);
-    // Every byte of that prefix costs two: it ends exactly at the cap after escaping.
     const decoded = try json_decode.parseFromSliceLeaky([]const u8, a, cut, .{});
     const at = std.mem.find(u8, decoded, cut_marker).?;
     try testing.expectEqual(@as(usize, data_cap - 2), 2 * at);
-    // A JSON string of control characters is written with `\u0007`: a backslash costs two, the rest one.
     const bell_text = try a.alloc(u8, 2000);
     @memset(bell_text, 0x07);
     const bells = try std.json.Stringify.valueAlloc(a, bell_text, .{});
     try expectBoundedCut(a, bells, (try keptFailure(a, -32602, bells)).failure.data orelse return error.TestUnexpectedResult);
-    // Bytes that no JSON holds are cut without being read when they are long, at the cost of each.
     const raw_bells = try a.alloc(u8, 20000);
     @memset(raw_bells, 0x07);
     try expectBoundedCut(a, raw_bells, (try keptFailure(a, -32602, raw_bells)).failure.data orelse return error.TestUnexpectedResult);
     const mixed = try a.alloc(u8, 20000);
     for (mixed, 0..) |*byte, i| byte.* = "\"\\\x07\n\ta"[i % 6];
     try expectBoundedCut(a, mixed, (try keptFailure(a, -32602, mixed)).failure.data orelse return error.TestUnexpectedResult);
-    // The cost of each ASCII byte is what `std.json` writes for it.
     var written: std.Io.Writer.Allocating = .init(a);
     for (0..0x80) |byte| {
         written.clearRetainingCapacity();
@@ -5838,8 +4970,6 @@ test "copyCall cuts data that compacts to more than the cap even when its own te
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // `1e-300` is 6 bytes and `std.json` writes it as 302: core's round trip would grow this past
-    // its own metadata limit, so the host cuts what the model would see, the compact text.
     const floats = try a.alloc(u8, 7 * 1000);
     for (0..1000) |i| @memcpy(floats[7 * i ..][0..7], "1e-300,");
     floats[floats.len - 1] = ']';
@@ -5848,7 +4978,6 @@ test "copyCall cuts data that compacts to more than the cap even when its own te
     try expectBoundedCut(a, raw, (try keptFailure(a, -32602, raw)).failure.data orelse return error.TestUnexpectedResult);
 }
 
-/// Counts the bytes an allocator holds at once, to see what a call keeps in its scratch.
 const PeakAllocator = struct {
     backing: Allocator,
     live: usize = 0,
@@ -5866,7 +4995,6 @@ const PeakAllocator = struct {
         return out;
     }
 
-    // Never grows or shrinks in place, so the peak does not depend on what the backing allocator can do.
     fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
         return false;
     }
@@ -5882,7 +5010,6 @@ const PeakAllocator = struct {
     }
 };
 
-/// `[5e-324,` and so on to 16,383 bytes: each number is 6 bytes that `std.json` writes as 327.
 fn tinyNumbers(a: Allocator) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.append(a, '[');
@@ -5902,19 +5029,16 @@ test "copyCall gives the model what it gave for the hostile data a review sent" 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // 16 KiB of `5e-324` writes as 765,183 bytes: the model gets the cap and a marker that names that length.
     const tiny = try tinyNumbers(a);
     try testing.expectEqual(@as(usize, 16383), tiny.len);
     const tiny_kept = (try keptFailure(a, -32602, tiny)).failure.data orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(usize, 8240), tiny_kept.len);
     try testing.expect(std.mem.find(u8, tiny_kept, " ... [data truncated: 765183 bytes, cap is 8192]\"") != null);
     try expectBoundedCut(a, tiny, tiny_kept);
-    // 10,000 levels in 20 KB: too long to read, so it is cut as a string of its own text.
     const deep = try nestedArrays(a, 10_000);
     const deep_kept = (try keptFailure(a, -32602, deep)).failure.data orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(usize, 8239), deep_kept.len);
     try expectBoundedCut(a, deep, deep_kept);
-    // 128 levels are kept as they are, and 129 are left out.
     const at_limit = try nestedArrays(a, 128);
     try testing.expectEqualStrings(at_limit, (try keptFailure(a, -32602, at_limit)).failure.data orelse return error.TestUnexpectedResult);
     try testing.expectEqual(@as(?[]const u8, null), (try keptFailure(a, -32602, try nestedArrays(a, 129))).failure.data);
@@ -5924,7 +5048,6 @@ test "copyCall never holds more than the cap of the compact text, even for the m
     var out: std.heap.ArenaAllocator = .init(testing.allocator);
     defer out.deinit();
     const tiny = try tinyNumbers(out.allocator());
-    // What the parse alone takes of scratch.
     var tree: PeakAllocator = .{ .backing = testing.allocator };
     {
         var arena: std.heap.ArenaAllocator = .init(tree.allocator());
@@ -5934,8 +5057,6 @@ test "copyCall never holds more than the cap of the compact text, even for the m
     var scratch: PeakAllocator = .{ .backing = testing.allocator };
     const kept = (try boundErrorData(scratch.allocator(), out.allocator(), tiny)).?;
     try expectBoundedCut(out.allocator(), tiny, kept);
-    // Empty again on return, and at its fullest the parse tree and at most two caps of text: the compact
-    // text is 765,183 bytes, which nothing holds.
     try testing.expectEqual(@as(usize, 0), scratch.live);
     try testing.expect(scratch.peak <= tree.peak + 2 * data_cap);
 }
@@ -5953,7 +5074,6 @@ test "copyCall never holds a huge error data whole, and cuts it where a characte
     const cut = (try keptFailure(a, -32602, huge)).failure.data orelse return error.TestUnexpectedResult;
     try expectBoundedCut(a, huge, cut);
     try testing.expect(arena.queryCapacity() - before < 64 * 1024);
-    // Characters of two, three and four bytes across the cap, at every shift.
     const letters = [_][]const u8{ "\u{e9}", "\u{20ac}", "\u{1f600}" };
     for (letters) |letter| {
         for (0..letter.len) |shift| {
@@ -5981,8 +5101,6 @@ test "copyCall leaves out data it cannot read safely: not UTF-8, not JSON, or ne
     try testing.expectEqual(@as(?[]const u8, null), (try keptFailure(a, -32602, bytes)).failure.data);
     try testing.expectEqual(@as(?[]const u8, null), (try keptFailure(a, -32602, bytes[0..100])).failure.data);
     try testing.expectEqual(@as(?[]const u8, null), (try keptFailure(a, -32602, "{\"a\":")).failure.data);
-    // At the limit the data is kept whole. One level past it, and at the 1,900 the engine reads, it is left
-    // out, since core writing it again would run out of `std.json`'s 256 levels of nesting.
     for ([_]usize{ data_depth_max, data_depth_max + 1, 300, 1900 }) |depth| {
         const nested = try a.alloc(u8, depth * 2);
         @memset(nested[0..depth], '[');
@@ -5994,7 +5112,6 @@ test "copyCall leaves out data it cannot read safely: not UTF-8, not JSON, or ne
             try testing.expectEqual(@as(?[]const u8, null), kept);
         }
     }
-    // Brackets inside a string are not nesting.
     const brackets = try a.alloc(u8, 2 + 400);
     @memset(brackets, '[');
     brackets[0] = '"';
@@ -6008,7 +5125,6 @@ test "copyCall writes numbers as std.json does, as core's own round trip would, 
     const a = arena.allocator();
     try testing.expectEqualStrings("0.1", (try keptFailure(a, -32602, "0.1000000000000000055511151231257827")).failure.data orelse return error.TestUnexpectedResult);
     try testing.expectEqualStrings("12345678901234567000", (try keptFailure(a, -32602, "12345678901234567890.5")).failure.data orelse return error.TestUnexpectedResult);
-    // Valid JSON, but `std.json` refuses a key it already has, so the data cannot be read.
     try testing.expectEqual(@as(?[]const u8, null), (try keptFailure(a, -32602, "{\"a\":1,\"a\":2}")).failure.data);
 }
 
@@ -6060,8 +5176,6 @@ test "a lost call's trace line names the server, transport, reason, protocol, st
 }
 
 test "many failing calls with a huge error data each stay bounded" {
-    // A server that answers every call with 300 KB of data must cost the host the
-    // cap for each call and no more, and every call still gets its data.
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -6076,11 +5190,9 @@ test "many failing calls with a huge error data each stay bounded" {
         const cut = (try keptFailure(a, -32602, huge)).failure.data orelse return error.TestUnexpectedResult;
         try testing.expect(cut.len <= data_cap + data_marker_max);
     }
-    // Each call holds its cut and the allocator's slack, and nothing of the parse.
     try testing.expect(arena.queryCapacity() - before < calls * (2 * data_cap));
 }
 
-/// Reads the fuzzer's bytes one choice at a time; past the end it reads zeros.
 const ErrorDataScript = struct {
     bytes: []const u8,
     at: usize = 0,
@@ -6092,16 +5204,12 @@ const ErrorDataScript = struct {
     }
 };
 
-/// The whitespace JSON allows between tokens, as one byte of the script picks it. The first is none.
 const json_gaps = [_][]const u8{ "", " ", "\t", "\n", "\r", " \r\n\t" };
 
-/// One gap of whitespace, picked by the next byte of the script.
 fn appendGap(a: Allocator, out: *std.ArrayList(u8), script: *ErrorDataScript) !void {
     try out.appendSlice(a, json_gaps[script.next() % json_gaps.len]);
 }
 
-/// What `second` adds after the first value: a gap, `,`, a gap, then, for an object, the member's name `"a"`, a gap,
-/// `:` and a gap, and then the value `0`. The script picks the gaps in that order.
 fn appendSecondValue(a: Allocator, out: *std.ArrayList(u8), script: *ErrorDataScript, object: bool) !void {
     try appendGap(a, out, script);
     try out.append(a, ',');
@@ -6115,10 +5223,6 @@ fn appendSecondValue(a: Allocator, out: *std.ArrayList(u8), script: *ErrorDataSc
     try out.append(a, '0');
 }
 
-/// `string`, a JSON string literal, as the one value of a JSON text of shape 2 (the string alone), 3 (an object) or
-/// 4 (an array), with insignificant whitespace in every place JSON allows it: around the text, after the brackets,
-/// around `:` and `,`. With `second` the object and the array hold one more value, so a `,` is written. The strings keep
-/// their own spaces. The script picks each gap in the order the text is written.
 fn spacedErrorData(a: Allocator, script: *ErrorDataScript, shape: u8, string: []const u8, second: bool) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try appendGap(a, &out, script);
@@ -6164,9 +5268,6 @@ fn fuzzErrorData(_: void, smith: *testing.Smith) !void {
     };
     const shape = script.next() % 6;
     const mode = script.next() % 4;
-    // Shapes 2 to 4 are valid JSON around one string, with whitespace between its tokens (see `spacedErrorData`);
-    // shape 5 is bytes of one class, which no JSON holds.
-    // A valid string is made of letters, or of one class of bytes that it must write with escapes.
     const near_cap: usize = if (shape == 5) data_cap / 2 else data_cap;
     var target: usize = switch (mode) {
         0 => script.next() % 64 + 1,
@@ -6182,7 +5283,6 @@ fn fuzzErrorData(_: void, smith: *testing.Smith) !void {
     const heavy = script.next() % 2 == 1;
     const unit = if (shape == 5 or heavy) class else letter;
     if (heavy and shape != 5 and mode == 1) target = data_cap / 2 - 24 + target % 48;
-    // The text of the data's one string, as many whole units as fit the target.
     var text: std.ArrayList(u8) = .empty;
     var count: usize = 0;
     while (text.items.len + unit.len <= target) : (count += 1) {
@@ -6191,8 +5291,6 @@ fn fuzzErrorData(_: void, smith: *testing.Smith) !void {
         } else try text.appendSlice(a, unit);
     }
     const string = try std.json.Stringify.valueAlloc(a, text.items, .{});
-    // The script's bytes after these are the whitespace; past its end they read as none, so a saved input without them
-    // is the compact JSON it was.
     const second = script.next() % 2 == 1;
     const data: ?[]const u8 = switch (shape) {
         0 => null,
@@ -6203,20 +5301,11 @@ fn fuzzErrorData(_: void, smith: *testing.Smith) !void {
 
     const kept = (try keptFailure(a, code, data)).failure.data;
 
-    // The law: a -32042's data and an absent or null data are left out. Longer than the cap, data
-    // that the host reads is cut as one JSON string literal of the longest prefix of its compact
-    // text whose quotes and escapes fit the cap and that ends where a character ends, then a
-    // marker; data that is too long to read is cut the same way from its own text; and data the
-    // host cannot read safely (not UTF-8, not JSON, nested too deep) is left out. What fits the cap is
-    // held as its compact text. So what the model sees is bounded and is valid JSON.
     if (code == -32042 or shape < 2) {
         try testing.expectEqual(@as(?[]const u8, null), kept);
         return;
     }
     const raw = data.?;
-    // What the host should read, worked out without `compactText`: the data must be JSON, and the model
-    // sees it with no spaces outside its strings, though the server wrote spaces, tabs and line breaks between
-    // the tokens. The only number is 0, which `std.json` writes as it is.
     var source: []const u8 = raw;
     if (raw.len <= data_parse_max) {
         if (!try std.json.validate(a, raw)) {
@@ -6234,14 +5323,12 @@ fn fuzzErrorData(_: void, smith: *testing.Smith) !void {
         }
     }
     const held = kept orelse {
-        // Only data that no text holds is left out of a cut.
         try testing.expect(!std.unicode.utf8ValidateSlice(raw));
         return;
     };
     try expectCutOf(a, source, held);
 }
 
-/// `raw` without the whitespace outside its strings.
 fn withoutSpaces(a: Allocator, raw: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var in_string = false;
@@ -6327,8 +5414,6 @@ test "a session past the owner's key limit runs the extra server itself" {
     }
     try waitForOwner(home);
 
-    // One more server than the owner gives one session, each with its own name
-    // and so its own key.
     const count = owner_core.max_keys_per_client + 1;
     var names: [count][16]u8 = undefined;
     var configs: [count]mcp_contract.McpServerConfig = undefined;
@@ -6347,17 +5432,12 @@ test "a session past the owner's key limit runs the extra server itself" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The owner takes the first 32 and runs them.
     for (configs[0..owner_core.max_keys_per_client]) |server| {
         const listed = try r.tools(a, server.name, null);
         try testing.expectEqual(@as(usize, 1), listed.tools.len);
     }
-    // The 33rd is refused a key, so this session runs it itself and still
-    // lists its tools.
     const extra = try r.tools(a, configs[owner_core.max_keys_per_client].name, null);
     try testing.expectEqual(@as(usize, 1), extra.tools.len);
-    // The refusal cost the connection nothing: a key the owner runs answers
-    // again.
     const again = try r.tools(a, configs[0].name, null);
     try testing.expectEqual(@as(usize, 1), again.tools.len);
 }
@@ -6386,11 +5466,8 @@ test "a login on a shared stdio server is NotHttp, and a saved login passes it b
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The owner runs it, so this session only routes to it: a shared server is
-    // stdio, so a login is an answer (NotHttp), never a failed assert.
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
     try testing.expectError(error.NotHttp, r.login("fake", false));
-    // The saved-login path passes a shared stdio server by the same way.
     try r.pickUpLogins();
 }
 
@@ -6463,8 +5540,6 @@ test "a reload that changes a shared server's env ends this session's call on it
     };
     var first: ?CallResult = null;
     const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &first });
-    // The owner has the call: it went out after the listing. A fixed window is
-    // needed because nothing tells the session its call reached the owner.
     try testing.io.sleep(.fromMilliseconds(300), .awake);
 
     const after = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server, .env = &two }};
@@ -6474,7 +5549,6 @@ test "a reload that changes a shared server's env ends this session's call on it
     try testing.expect(ended == .ended and ended.ended.outcome == .cancelled);
     try testing.expect(!done.kept[0]);
 
-    // The new key starts its own server, and answers.
     const pid = try pidOf(&r, a, "fake");
     try testing.expect(pid.len > 0);
     try testing.expectEqual(State.ready, (try r.statuses(a))[0].state);
@@ -6514,15 +5588,12 @@ test "a reload that removes a shared server ends this session's call on it, and 
     };
     var first: ?CallResult = null;
     const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &first });
-    // The owner has the call: it went out after the listing. A fixed window is
-    // needed because nothing tells the session its call reached the owner.
     try testing.io.sleep(.fromMilliseconds(300), .awake);
 
     const done = try r.reload(&.{}, &f.inherited);
     caller.join();
     const ended = first orelse return error.NoCallResult;
     try testing.expect(ended == .ended and ended.ended.outcome == .cancelled);
-    // A subagent's view from before must stop matching, so the catalog bumps.
     try testing.expect(done.dropped);
     try testing.expectEqual(@as(usize, 0), r.resolved.servers.len);
 }
@@ -6531,7 +5602,6 @@ test "a shared server runs in this session when no owner can start" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    // The owner's socket path must fit a Unix address; this home cannot.
     const home = "/tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/home";
     const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
     var options = f.options();
@@ -6543,7 +5613,6 @@ test "a shared server runs in this session when no owner can start" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The adapter refused this home at start, so every server runs here.
     try testing.expect(r.shared == null);
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
     const pid = try pidOf(&r, a, "fake");
@@ -6569,20 +5638,16 @@ test "a shared server runs in this session when no owner answers" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The first call waits for an owner that never comes, then answers here.
     const pid = try pidOf(&r, a, "fake");
     try testing.expect(pid.len > 0);
     try testing.expectEqual(State.ready, (try r.statuses(a))[0].state);
-    // The adapter is still there; the server's slot moved into this session.
     try testing.expect(r.shared != null and !r.shared.?.has("fake"));
 }
 
-/// Waits until a runtime's only server reads ready, or fails.
 fn waitReady(r: *Runtime, a: Allocator) !void {
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 2_000;
     while (std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
         if ((try r.statuses(a))[0].state == .ready) return;
-        // Polls the status the other session publishes, bounded above.
         try testing.io.sleep(.fromMilliseconds(20), .awake);
     }
     return error.ServerNeverReady;
@@ -6632,13 +5697,9 @@ test "two runtimes share one server through one owner, and one leaving keeps the
     var cancel = std.atomic.Value(bool).init(false);
     var outcome: ?engine.Outcome = null;
     const caller = try std.Thread.spawn(.{}, Caller.run, .{ &second, &cancel, &outcome });
-    // The second session's call must be in flight before the first leaves; a
-    // fixed window is needed because nothing tells the session that it is.
     try testing.io.sleep(.fromMilliseconds(300), .awake);
 
-    // The second session hears where the server already is when it joins.
     try waitReady(&second, a);
-    // The first session leaves; the second still holds the server.
     first.deinit();
     first_up = false;
     try testing.expect(try running(pid));
@@ -6684,11 +5745,8 @@ test "an owner that dies ends a call in flight as lost, and the next call starts
     };
     var in_flight: ?CallResult = null;
     const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &in_flight });
-    // The call must be in flight when the owner dies; a fixed window is needed
-    // because nothing tells the session that the owner took it.
     try testing.io.sleep(.fromMilliseconds(300), .awake);
 
-    // The owner dies under the call: what it was running may have run.
     stop.store(true, .release);
     served.?.join();
     served = null;
@@ -6696,7 +5754,6 @@ test "an owner that dies ends a call in flight as lost, and the next call starts
     const ended = in_flight orelse return error.NoCallResult;
     try testing.expect(ended == .ended and ended.ended.maybe_ran);
 
-    // The next call starts a new owner, with a new server.
     stop.store(false, .release);
     served = try std.Thread.spawn(.{}, serveOwner, .{ testing.io, testing.allocator, home, &stop });
     try waitForOwner(home);
@@ -6743,8 +5800,6 @@ test "deinit while a shared call waits ends it and returns" {
     var err_out: ?Error = null;
     var outcome: ?engine.Outcome = null;
     const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &r, &err_out, &outcome });
-    // The call must be waiting when the runtime is torn down; a fixed window
-    // is needed because nothing tells the session that the owner took it.
     try testing.io.sleep(.fromMilliseconds(300), .awake);
 
     const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
@@ -6766,7 +5821,6 @@ test "mod pin lifetime holds version across reload until retired server exits an
     try f.init();
     defer f.deinit();
 
-    // Server script that sleeps 350ms on slow tool call before replying and exits on stdin EOF.
     try f.tmp.dir.createDirPath(testing.io, "mods");
     try f.tmp.dir.createDirPath(testing.io, "src");
     const mods_root = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "mods");
@@ -6807,12 +5861,9 @@ test "mod pin lifetime holds version across reload until retired server exits an
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Start both servers from v1 so both slots hold active child processes.
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "s1", null)).tools.len);
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "s2", null)).tools.len);
 
-    // Update alpha to v2 so v2 is available on disk while we test per-slot
-    // counting on v1.
     try f.tmp.dir.writeFile(testing.io, .{
         .sub_path = "src/mod.json",
         .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
@@ -6826,15 +5877,12 @@ test "mod pin lifetime holds version across reload until retired server exits an
     const v2_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v2_path, "srv" });
     defer testing.allocator.free(v2_srv);
 
-    // Move only s1 to v2 while keeping s2 on v1 so v1 drops from `in_list`
-    // and its `s1` slot retires, leaving only `s2` on v1 (`slots == 1`).
     const cfgs_mid = [_]mcp_contract.McpServerConfig{
         .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v2_srv, .cwd = v2_path },
         .{ .name = "s2", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
     };
     _ = try r.reloadWithPins(&cfgs_mid, &f.inherited, &pins_v2, mods_root);
 
-    // Even after retired s1(v1) exits, s2(v1) still keeps v1 pinned (slots count > 0 -> release_on_first_exit prevented).
     try testing.io.sleep(.fromMilliseconds(150), .awake);
     var mods_dir = try std.Io.Dir.cwd().openDir(testing.io, mods_root, .{});
     defer mods_dir.close(testing.io);
@@ -6854,7 +5902,6 @@ test "mod pin lifetime holds version across reload until retired server exits an
         }
     }
 
-    // Now drop s2(v1) by reloading to v2 only -> once retired s2(v1) exits, v1 pin releases and v1 folder is collected.
     var pins_v2b = try mods.loadModPins(testing.allocator, mods_root);
     defer pins_v2b.deinit(testing.allocator);
     const cfgs_v2 = [_]mcp_contract.McpServerConfig{
@@ -6872,7 +5919,6 @@ test "mod pin lifetime holds version across reload until retired server exits an
     }
     try testing.expect(cleaned);
 
-    // Normal deinit stops s1(v2) before releasing v2's pin.
     r.deinit();
     up = false;
 }
@@ -6892,7 +5938,6 @@ test "reload keeps old mod pin held while retired server is still exiting (ModSe
 
     const server_body = try f.tmp.dir.readFileAlloc(testing.io, "server", testing.allocator, .limited(64 * 1024));
     defer testing.allocator.free(server_body);
-    // Ignore TERM and sleep 350ms after stdin EOF so the retired process outlives `reloadWithPins`.
     const slow_exit_body = try testing.allocator.print("#!/bin/sh\ntrap '' TERM\n{s}\nsleep 0.35\n", .{server_body});
     defer testing.allocator.free(slow_exit_body);
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/srv", .data = slow_exit_body, .flags = .{ .permissions = .executable_file } });
@@ -6924,7 +5969,6 @@ test "reload keeps old mod pin held while retired server is still exiting (ModSe
     defer arena.deinit();
     try testing.expectEqual(@as(usize, 1), (try r.tools(arena.allocator(), "s1", null)).tools.len);
 
-    // Update to v2 and reload: v1 is completely absent from the new list, yet its retired slot is still running.
     try f.tmp.dir.writeFile(testing.io, .{
         .sub_path = "src/mod.json",
         .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
@@ -6943,7 +5987,6 @@ test "reload keeps old mod pin held while retired server is still exiting (ModSe
 
     _ = try r.reloadWithPins(&cfgs_v2, &f.inherited, &pins_v2, mods_root);
 
-    // Immediately after reloadWithPins returns, v1 MUST still be pinned while its retired server sleeps.
     {
         var mods_dir = try std.Io.Dir.cwd().openDir(testing.io, mods_root, .{});
         defer mods_dir.close(testing.io);
@@ -6962,7 +6005,6 @@ test "reload keeps old mod pin held while retired server is still exiting (ModSe
         }
     }
 
-    // Once the retired server finishes its 350ms sleep and exits, v1 is unpinned and collected.
     var cleaned = false;
     for (0..40) |_| {
         std.Io.Dir.accessAbsolute(testing.io, v1_path, .{}) catch {
@@ -7079,7 +6121,6 @@ test "reload releases old pin and runs store cleanup detached without waiting on
     });
     try testing.expectEqual(mods.Outcome.ok, try mods.update(testing.allocator, mods_root, "alpha", src_dir));
 
-    // Hold alpha's store lock across the reload so synchronous collect would stall for `ops.lock_deadline_ms` (2s).
     const ops = mods.realOps();
     var store_lock = switch (try ops.acquire_lock(ops.ctx, ops.io, mods_root, "alpha", ops.lock_deadline_ms)) {
         .acquired => |lock| lock,
@@ -7101,7 +6142,6 @@ test "reload releases old pin and runs store cleanup detached without waiting on
     const reload_started = io_mod.milliTimestamp();
     _ = try r.reloadWithPins(&cfgs_v2, &f.inherited, &pins_v2, mods_root);
 
-    // Wait until the retired slot is destroyed (v1's pin lock becomes free).
     var mods_dir = try std.Io.Dir.cwd().openDir(testing.io, mods_root, .{});
     defer mods_dir.close(testing.io);
     var pins_dir = (try mods.pins.openPrivatePinsDirIfPresent(mods_dir, testing.io)).?;
@@ -7124,15 +6164,12 @@ test "reload releases old pin and runs store cleanup detached without waiting on
     }
     try testing.expect(pin_free);
 
-    // Runtime answers well under the 2s store lock deadline because cleanup is detached.
     _ = try r.statuses(arena.allocator());
     const elapsed_ms = io_mod.milliTimestamp() - reload_started;
     try testing.expect(elapsed_ms < @as(i64, @intCast(ops.lock_deadline_ms)));
 
-    // While the store lock is held, v1's folder remains on disk.
     try std.Io.Dir.accessAbsolute(testing.io, v1_path, .{});
 
-    // Releasing the store lock before the deadline lets the detached cleanup delete v1.
     store_lock_held = false;
     store_lock.release(ops.io);
     var cleaned = false;

@@ -73,8 +73,6 @@ pub fn writeBlockquoteLine(
     try writeQuotedBlockContent(alloc, content, line_has_lf, out, footnotes, link_id, mode);
 }
 
-/// Renders headings and list items inside a blockquote with their usual
-/// styling; everything else is inline prose.
 fn writeQuotedBlockContent(
     alloc: Allocator,
     content: []const u8,
@@ -92,16 +90,11 @@ fn writeQuotedBlockContent(
     try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(content, line_has_lf), out, false, footnotes, link_id, mode);
 }
 
-/// How `writeListLine` draws ordered list numbers.
 pub const OrderedMarkers = enum {
     as_written,
-    /// Padded by `orderedMarkerPad`. The caller moves the lines nested in
-    /// the item by the same amount.
     right_aligned,
 };
 
-/// Renders an unordered, ordered, or task list line without a trailing
-/// newline. Returns false when `line` is not a list item.
 pub fn writeListLine(
     alloc: Allocator,
     line: []const u8,
@@ -139,12 +132,8 @@ pub fn writeListLine(
     return false;
 }
 
-/// Ordered list numbers are right-aligned in this many columns, so the
-/// markers of items 1 through 999 end in the same column.
 const ordered_number_columns = 3;
 
-/// Returns the spaces that right-align the number of `marker`, such as `1.`
-/// or `12)`. A number wider than `ordered_number_columns` gets none.
 pub fn orderedMarkerPad(marker: []const u8) usize {
     return ordered_number_columns -| (marker.len - 1);
 }
@@ -178,7 +167,6 @@ pub fn writeTaskListMarker(alloc: Allocator, out: *std.ArrayList(u8), task: bp.P
     try out.appendSlice(alloc, ansi.dim_close);
 }
 
-// Width excludes ANSI escape bytes so table dividers stay aligned.
 const RenderedCell = struct {
     bytes: std.ArrayList(u8),
     width: usize,
@@ -187,13 +175,11 @@ const RenderedCell = struct {
 const RenderedRow = std.ArrayList(RenderedCell);
 const RenderedTable = std.ArrayList(RenderedRow);
 
-/// The rows of a held table that are still open: rows from `first` on render with `mode`.
 pub const OpenRows = struct {
     first: ?usize = null,
     mode: inline_render.Mode = .committed,
 };
 
-/// Renders the rows of a held table; `open` marks the rows the stream has not finished.
 pub fn renderTable(
     alloc: Allocator,
     buf: []const u8,
@@ -318,7 +304,6 @@ fn maxRowLen(rows: []const RenderedRow) usize {
     return max;
 }
 
-// ANSI escape bytes do not contribute to table column width.
 fn writeTableRow(
     alloc: Allocator,
     cells: []const RenderedCell,

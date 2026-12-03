@@ -6,9 +6,6 @@ const assistant_pacer = @import("../assistant/pacer.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// A pathological combining-mark run gets a physical row boundary at this
-/// byte count. The source bytes remain exact while every retained row stays
-/// bounded for compact and full-view projection.
 pub const literal_command_zero_width_row_byte_limit: usize = 256;
 
 const WordBreak = struct {
@@ -20,13 +17,10 @@ const WordBreak = struct {
     has_preceding_word: bool,
 };
 
-/// The last two space runs on the current row, kept as reflow points for
-/// overflow wrapping and orphan avoidance.
 const WordBreaks = struct {
     last: ?WordBreak = null,
     previous: ?WordBreak = null,
 
-    /// Extends `last` when adjacent; otherwise demotes it to `previous`.
     fn record(self: *WordBreaks, word_break: WordBreak) void {
         if (self.last) |*last| {
             if (last.end == word_break.start) {
@@ -53,19 +47,10 @@ const AssistantContinuation = union(enum) {
     },
 };
 
-/// Reflow assistant text to fit within `cols` while preserving inline
-/// SGR attributes and OSC 8 links across wrap boundaries. Paragraphs wrap at whitespace
-/// and move a preceding word down when that avoids a single-word tail.
-/// Pre-existing hard newlines in `text` are honoured. The returned slice is
-/// owned by the caller and freed with `alloc`.
 pub fn wrapAssistantText(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
     return wrapAssistantTextWithBaseGutter(alloc, text, cols, 0, false, .prose, null, null, null);
 }
 
-/// How rows are laid out. Prose reflows at word breaks under its markers.
-/// Literal text keeps every byte where it is and breaks only at the row's
-/// width: `railed` draws the main screen's command rail in the gutter,
-/// `plain` leaves the gutter blank, as Ctrl+O does.
 const Literal = enum { prose, railed, plain };
 
 fn wrapAssistantTextWithBaseGutter(
@@ -133,7 +118,6 @@ fn wrapAssistantTextWithBaseGutter(
         if (ch == 0x1b) {
             const end = display_width.ansiSequenceEnd(text, i);
             if (end <= i) {
-                // Preserve an incomplete trailing escape without stalling the loop.
                 try out.appendSlice(alloc, text[i..]);
                 break;
             }
@@ -432,8 +416,6 @@ pub fn wrapTranscriptAssistantTextInterruptible(
     );
 }
 
-/// `bytes` is owned by the caller. `finalized_prefix_bytes` ends after the
-/// last source hard newline and excludes soft wraps from the unfinished line.
 pub const TranscriptAssistantWrap = struct {
     bytes: []u8,
     finalized_prefix_bytes: usize,
@@ -496,8 +478,6 @@ pub const RetentionSourceMap = struct {
     }
 };
 
-/// Caller-owned source coordinates emitted by the actual wrapping decisions.
-/// Generated gutters and presentation controls never split an input display unit.
 pub fn retentionSourceMap(alloc: Allocator, text: []const u8, cols: u16) !RetentionSourceMap {
     var map: RetentionSourceMap = .{};
     errdefer map.deinit(alloc);
@@ -528,10 +508,6 @@ pub fn retentionSourceRows(alloc: Allocator, text: []const u8, cols: u16) ![]usi
     return map.rows.toOwnedSlice(alloc);
 }
 
-/// Reflow canonical command output as literal terminal text. Every physical
-/// row owns its gutter; Markdown continuation markers are deliberately not
-/// interpreted, and tabs advance to the terminal's absolute eight-column
-/// stops. The returned slice is owned by the caller.
 pub fn wrapLiteralCommandOutput(
     alloc: Allocator,
     text: []const u8,
@@ -552,11 +528,8 @@ pub fn wrapLiteralCommandOutput(
     );
 }
 
-/// Columns of blank indent before every row of tool detail in Ctrl+O, past
-/// the two of the tool's own line.
 pub const full_detail_indent: u16 = 4;
 
-/// Reflows literal tool detail for Ctrl+O under a blank four-column indent.
 pub fn wrapLiteralToolOutput(
     alloc: Allocator,
     text: []const u8,
@@ -575,7 +548,6 @@ pub fn wrapLiteralToolOutputInterruptible(
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) ![]u8 {
     if (cols == 0) return alloc.alloc(u8, 0);
-    // A screen too narrow for the indent and some text drops it.
     const gutter: u16 = if (cols > full_detail_indent + 1) full_detail_indent else 0;
     return wrapAssistantTextWithBaseGutter(
         alloc,
@@ -600,9 +572,6 @@ pub const LiteralCommandOutputPrefix = struct {
     }
 };
 
-/// Bounded compact projection. It retains three rows of lookahead so the
-/// assistant wrapper's word/orphan decision for the admitted rows is stable,
-/// but never scans or allocates in proportion to an oversized record.
 pub fn wrapLiteralCommandOutputPrefix(
     alloc: Allocator,
     text: []const u8,
@@ -816,8 +785,6 @@ fn firstVisibleWidth(text: []const u8) ?u16 {
     return null;
 }
 
-/// Returns the end of a row-leading footnote or definition marker that cannot
-/// fit within `cols` together with the next visible rune.
 fn infeasibleMarkerEnd(text: []const u8, start: usize, base_gutter: u16, cols: u16) ?usize {
     const marker: MarkerPrefix = if (footnotePrefix(text, start)) |prefix|
         prefix
@@ -901,8 +868,6 @@ fn continuationWidth(continuation: AssistantContinuation) usize {
     };
 }
 
-/// Recognizes MarkdownProcessor's list, definition, and blockquote prefixes, including
-/// pacer-inserted dim reassertions between visible marker characters.
 fn assistantContinuation(text: []const u8, line_start: usize) ?AssistantContinuation {
     if (listContinuationIndentWidth(text, line_start)) |indent| {
         return .{ .list_indent = indent };
@@ -940,7 +905,6 @@ fn proseIndent(text: []const u8, line_start: usize) ?usize {
                 i += 1;
             },
             0x1b => {
-                // Bound control parsing to this logical line, including incomplete tails.
                 if (line_end == null) {
                     var end = i;
                     while (end < text.len and text[end] != '\r' and text[end] != '\n') : (end += 1) {}
@@ -1063,7 +1027,6 @@ fn blockquoteMarkerEnd(text: []const u8, start: usize) ?usize {
     return i + dim_close.len;
 }
 
-/// Recognizes MarkdownProcessor's list prefix and pacer dim reassertions.
 fn listContinuationIndentWidth(text: []const u8, line_start: usize) ?usize {
     const dim_open = "\x1b[2m";
     const dim_close = "\x1b[22m";
@@ -1130,8 +1093,6 @@ fn dimTaskMarkerWidth(text: []const u8, start: usize) ?usize {
 
 fn taskMarkerWidth(text: []const u8, start: usize) ?usize {
     const dim_open = "\x1b[2m";
-    // Recognize both builtin variants plus whatever the active theme set, so
-    // completed markers keep measuring correctly under custom themes.
     const completed_opens = [_][]const u8{ "\x1b[38;5;252m", "\x1b[38;5;238m", shared_theme.current().task_completed_open };
     const completed_close = "\x1b[39m";
     const completed = "\xe2\x9c\x93";
@@ -1785,8 +1746,6 @@ test "a link opening a guttered row keeps its theme color" {
     defer alloc.free(input);
     const out = try wrapAssistantTextWithBaseGutter(alloc, input, 40, 2, false, .prose, null, null, null);
     defer alloc.free(out);
-    // Pre-content escapes are not copied verbatim into a guttered row; the
-    // row-start restore must re-emit the link color with the underline.
     try std.testing.expect(std.mem.find(u8, out, link_style) != null);
     try std.testing.expect(std.mem.find(u8, out, "\x1b[4m") != null);
     try std.testing.expect(std.mem.find(u8, out, "docs") != null);

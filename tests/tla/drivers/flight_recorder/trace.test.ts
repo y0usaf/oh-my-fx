@@ -1,9 +1,3 @@
-// Scripted trace validation for the flight recorder (`src/core/flight_recorder/`):
-// drives `flight-recorder-lab script` through scripted actions and real SIGKILLs
-// (reserve-heavy burst, concurrent segment switch, fail_prealloc drops, and
-// size-cap eviction), reopens with `flight-recorder-lab read`, and has TLC check
-// every run against `FlightRecorder.tla` via `FlightRecorderTrace.tla`.
-// Pattern follows `tests/tla/drivers/session/write.test.ts` (`SessionWriteTrace.tla`).
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -100,7 +94,7 @@ type TlcVerdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 const SPEC_DIR = join(TLA_ROOT, "flight_recorder");
 const SPECS = ["FlightRecorder.tla", "FlightRecorderTrace.tla"];
 const SEGMENT_BYTES = 4096;
-const PAYLOAD_BYTES = 1300; // frameBytes(1300) = 1360; 2 frames fit in 4096 - 64 = 4032 (SegCap = 2)
+const PAYLOAD_BYTES = 1300;
 const SEG_CAP = 2;
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 
@@ -238,7 +232,6 @@ class LabScriptClient {
     const existing = this.lines.shift();
     if (existing !== undefined) return Promise.resolve(existing);
     return new Promise((resolve, reject) => {
-      // R2.3: a deadline, so a lab that stops answering fails the test instead of hanging it.
       const timer = setTimeout(() => reject(new Error("lab script timed out waiting for stdout")), 15_000);
       this.waiters.push((line) => {
         clearTimeout(timer);
@@ -279,7 +272,6 @@ class LabScriptClient {
       try {
         process.kill(this.proc.pid, "SIGKILL");
       } catch {
-        // Exited concurrently.
       }
     }
     await this.proc.exited;
@@ -627,8 +619,6 @@ test("trace 5: SIGKILL after size-cap eviction conforms to FlightRecorder.tla", 
   const client = new LabScriptClient(segDir);
   try {
     const entries: TraceEntry[] = [];
-    // 13000 bytes allows 2 active 4096-byte segments + 1 preallocated next (12288 bytes),
-    // and triggers eviction on the 3rd active segment + next (16384 > 13000), matching MaxSegs = 2.
     const s1 = await client.send({
       op: "start",
       segment_bytes: SEGMENT_BYTES,

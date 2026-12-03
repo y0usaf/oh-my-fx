@@ -5,7 +5,6 @@ const text_utils = @import("../shared/text_utils.zig");
 pub const max_frontmatter_bytes: usize = 64 * 1024;
 pub const max_name_bytes: usize = 256;
 
-/// Returns the nonempty input unchanged, or the static main-document path.
 pub fn resource_path_or_main(resource: ?[]const u8) []const u8 {
     const path = resource orelse return "SKILL.md";
     return if (path.len == 0) "SKILL.md" else path;
@@ -35,9 +34,7 @@ pub const Skill = struct {
     description: []const u8,
     path: []const u8,
     source: SkillSource,
-    /// Owned with discovered entries. Null keeps managed skills strict.
     read_authority: ?[]const u8 = null,
-    /// Owned with discovered entries: "mod <name>" for a skill a mod ships.
     mod_label: ?[]const u8 = null,
     metadata_inode: std.Io.File.INode = 0,
     metadata_size: u64 = 0,
@@ -72,22 +69,17 @@ pub const ExecuteOutput = struct {
     complete: bool = false,
 };
 
-/// Both variants own their slices in the preparation allocator.
 pub const CallPreparation = union(enum) {
     selected: PreparedSkill,
     failure: ExecuteOutput,
 };
 
-/// Borrows roots from the catalog retained by the active turn.
 pub const Locations = struct {
     namespace: u64 = 0,
     roots: []const []const u8 = &.{},
     skills: []const Skill = &.{},
     diagnostics: []const SkillDiagnostic = &.{},
 
-    /// The location the skill catalog gives the skill at `skill_path`, which
-    /// `resolve` maps back to it. Null when its directory is not one of the
-    /// roots.
     pub fn locationOf(self: Locations, alloc: std.mem.Allocator, skill_path: []const u8) !?[]u8 {
         const parent = std.Io.Dir.path.dirname(skill_path) orelse return null;
         const index = for (self.roots, 0..) |root, index| {
@@ -139,7 +131,6 @@ pub const SkillSource = enum {
     global_claude,
     global_agents,
     global_claw,
-    /// A skill a mod ships. Its `Skill.mod_label` names the mod.
     mod,
 };
 
@@ -177,18 +168,13 @@ test "skill locations decode escaped path characters without permitting traversa
     try std.testing.expectError(error.InvalidSkillLocation, locations.resolve(alloc, "skill:0000000000000001:0/review%2fother"));
 }
 
-/// One default skill root. `path` is relative to a workspace ancestor or the
-/// home directory, depending on which table declares the spec.
 pub const RootSpec = struct {
     source: SkillSource,
     path: []const u8,
 };
 
-/// Borrowed root policy supplied by a product capability owner.
 pub const RootPolicy = struct {
     workspace_roots: []const RootSpec = &.{},
-    /// Source identity for the managed install directory passed to discovery.
-    /// A null source excludes that directory from the policy.
     managed_root_source: ?SkillSource,
     global_roots: []const RootSpec = &.{},
 };
@@ -321,9 +307,6 @@ pub fn parseSkillFile(content: []const u8) ParsedSkillFile {
         line_offset = line.next;
         const trimmed = std.mem.trim(u8, line.bytes, " \t");
         if (trimmed.len == 0 or trimmed[0] == '#') continue;
-        // Recognized keys live only at the top level. An indented line continues
-        // the previous key's value, so a `name` or `description` nested under a
-        // map such as `metadata:` belongs to that map, not to the skill.
         if (line.bytes[0] == ' ' or line.bytes[0] == '\t') {
             if (previous_line_recognized) setFirstInvalidCause(&invalid_cause, .unsupported_multiline);
             previous_line_recognized = false;
@@ -484,8 +467,6 @@ fn parse_block_description(header: []const u8, start: usize, style: BlockDescrip
     };
 }
 
-// Plain scalars fold continuation lines without the trailing newline of a block.
-// Keep the original slice borrowed so discovery and invocation use the same decoder.
 fn parse_plain_description(header: []const u8, first: HeaderLine, initial: []const u8) ?ParsedBlockDescription {
     const key_indent = leading_space_count(first.bytes);
     if (key_indent != 0 or first.bytes[0] == '\t') return null;
@@ -1269,8 +1250,6 @@ test "parseSkillFile ignores recognized keys nested under other keys" {
             .content = "---\nname: workflow\nmetadata:\n  inner:\n    name: deep\n    description: deep\n---\nBody",
             .description = null,
         },
-        // A nested key is not the skill's description, so its continuation
-        // lines are the other key's content, not an unsupported multiline.
         .{
             .content = "---\nname: workflow\nmetadata:\n  description: nested\n    words\n---\nBody",
             .description = null,

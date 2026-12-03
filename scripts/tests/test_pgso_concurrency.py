@@ -25,9 +25,6 @@ def concurrency(workflow: str) -> tuple[str, str]:
 
 
 def top_level_triggers(workflow: str) -> dict[str, str]:
-    """Returns each trigger under `on:` with the text indented below it."""
-    # The block ends at the next top-level key, quoted or not, or at the end
-    # of the file; a comment at column 0 can sit inside it.
     block = re.search(r"^on:\n(.*?)(?=^[\"']?[A-Za-z_]|\Z)", workflow, re.MULTILINE | re.DOTALL)
     if block is None:
         raise AssertionError("the workflow has no on: block")
@@ -44,8 +41,6 @@ def top_level_triggers(workflow: str) -> dict[str, str]:
 
 
 def render(template: str, github: dict[str, str]) -> str:
-    """Fill in ${{ github.<key> }} the way GitHub does. Any other expression
-    fails the test, so it can't hide a group this check doesn't understand."""
 
     def value(match: re.Match[str]) -> str:
         expression = match.group(1).strip()
@@ -64,8 +59,6 @@ class PgsoConcurrencyTests(unittest.TestCase):
             self.assertIn(f"uses: ./.github/workflows/{name}", release)
 
     def test_a_manual_dispatch_on_main_cannot_cancel_the_release_call(self) -> None:
-        # A called workflow evaluates its concurrency with the caller's github
-        # context: github.workflow is the caller's name and github.ref its ref.
         for name in PGSO_WORKFLOWS:
             with self.subTest(name):
                 workflow = (WORKFLOWS / name).read_text(encoding="utf-8")
@@ -78,8 +71,6 @@ class PgsoConcurrencyTests(unittest.TestCase):
                 self.assertNotEqual(from_release, dispatched)
 
     def test_a_newer_run_on_a_branch_cancels_the_older_one(self) -> None:
-        # Nightly runs and dispatches use the branch ref, so a second run on
-        # the same branch replaces the first, and other branches keep their own.
         for name in PGSO_WORKFLOWS:
             with self.subTest(name):
                 workflow = (WORKFLOWS / name).read_text(encoding="utf-8")

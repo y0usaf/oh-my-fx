@@ -1,10 +1,3 @@
-// Exhaustive TLC check of tests/tla/acp/AcpSubagents.tla plus its planted
-// bugs: each mutant must violate the property it names, checked alone, which
-// shows that property catches that mistake. The rules have not landed in
-// src/acp/ yet; the model's Today configs, in tests/tla/acp/check.sh, show fx
-// now.
-//
-//   bun tests/tla/drivers/acp/subagents/check-spec.ts
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SPEC_DIR, outDir, runTlc, sha256File, tlcToolchain, writeJson } from "./tlc";
@@ -266,8 +259,6 @@ const ACTION_PROPERTIES = new Set([
   "ReplayHasHistory",
 ]);
 
-/// Checks a mutant against its target property alone, so a kill shows that
-/// property catches the mistake whichever one TLC would check first.
 function targetCfg(target: string): string {
   return [
     "CONSTANTS",
@@ -287,8 +278,6 @@ function targetCfg(target: string): string {
   ].join("\n");
 }
 
-/// Applies each edit once to the original source. A pattern that matches
-/// other than once would make the planted bug ambiguous, so it is an error.
 function mutate(source: string, mutant: Mutant): string {
   let text = source;
   for (const edit of mutant.edits) {

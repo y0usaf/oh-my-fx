@@ -43,8 +43,6 @@ class TransformedUnitTestsTests(unittest.TestCase):
         return path
 
     def run_tests_capturing_stdout(self, binary: pathlib.Path) -> tuple[dict[str, object], str]:
-        """A retry that passes prints a workflow command. On the job's own stdout the
-        runner would turn it into a real annotation, so the tests that retry read it here."""
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
             summary = unit_tests.run_tests(binary, self.root, self.paths.logs / "unit-tests.json")

@@ -1,12 +1,5 @@
-//! ASCII case-insensitive search. It imports only `std`, so modules that
-//! must stay free of fx's I/O, such as the fuzzy matcher, can share it with
-//! `text_utils.zig`.
-
 const std = @import("std");
 
-/// Whether `haystack` contains `needle`, ignoring ASCII case. Linear on
-/// purpose: `std.ascii.findIgnoreCase` fills a 2 KiB skip table on every
-/// call, which costs more than the short fields menus search take to scan.
 pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (needle.len > haystack.len) return false;
@@ -20,10 +13,6 @@ pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// Whether `text` holds `family`, ignoring case, followed by a version whose
-/// major number is `min_major` or more, such as `openai/gpt-6.1-sol` for
-/// `gpt-` at 5. A model check written this way keeps matching each new major
-/// release. `family` must not be empty.
 pub fn hasMajorVersionAtLeast(text: []const u8, family: []const u8, min_major: u32) bool {
     std.debug.assert(family.len > 0);
     var start: usize = 0;
@@ -38,8 +27,6 @@ pub fn hasMajorVersionAtLeast(text: []const u8, family: []const u8, min_major: u
 }
 
 test "hasMajorVersionAtLeast reads the major version after the family" {
-    // GPT-4000000000 is a test name, not a model: a major with more than one
-    // digit, whose first digit alone is below the minimum.
     for ([_][]const u8{ "openai/gpt-5", "openai/gpt-5.4-mini", "openai/gpt-6.1-sol", "openai/GPT-4000000000" }) |text| {
         try std.testing.expect(hasMajorVersionAtLeast(text, "gpt-", 5));
     }

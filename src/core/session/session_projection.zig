@@ -168,9 +168,6 @@ pub fn decodeManifest(alloc: Allocator, bytes: []const u8) !Manifest {
     return manifest;
 }
 
-/// A projection is stale once the committed log's size differs from the bytes
-/// it summarizes. Copying or restoring a session changes the log's inode and
-/// ctime without adding events, so stat identity is not a staleness signal.
 pub fn isManifestStale(manifest: Manifest, event_log_size: u64) bool {
     return event_log_size != manifest.event_log_bytes;
 }

@@ -26,7 +26,6 @@ import {
 
 const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
-// How the compact view names that tool: its server, then what the tool does.
 const TOOL_ROW = "Fixture to echo";
 const REPO_ROOT = realpathSync(join(import.meta.dirname, "..", ".."));
 const VERSIONS: LegacyStreamableVersion[] = [
@@ -144,7 +143,6 @@ async function runAsk(
   );
 }
 
-// The result the model got for call `callId`, as JSON text.
 function toolResultText(body: string, callId: string): string {
   for (const message of JSON.parse(body).prompt as Array<{ content: unknown }>) {
     if (!Array.isArray(message.content)) continue;
@@ -155,7 +153,6 @@ function toolResultText(body: string, callId: string): string {
   throw new Error(`Missing tool result for ${callId}`);
 }
 
-// GETs that resume a stream; the listener is a GET with no event id.
 function resumes(fixture: ReturnType<typeof startLegacyStreamableHttpFixture>) {
   return fixture.requests.filter((entry) =>
     entry.httpMethod === "GET" && entry.headers["last-event-id"] !== undefined
@@ -243,7 +240,6 @@ describe("version-scoped legacy MCP remote transports", () => {
         await Bun.sleep(25);
       }
       expect(streamable.listenerCancellations).toBe(1);
-      // The session's DELETE is skipped at exit (replace-v1 decision 11).
       expect(streamable.deleteCalls).toBe(0);
     }, 30_000);
   }
@@ -264,7 +260,6 @@ describe("version-scoped legacy MCP remote transports", () => {
       const messages = streamable.requests
         .filter((entry) => entry.message)
         .map((entry) => entry.message!.method);
-      // fx asks for the 2026 discovery first, then initializes the 2025 way.
       expect(messages).toEqual([
         "server/discover",
         "initialize",
@@ -285,12 +280,9 @@ describe("version-scoped legacy MCP remote transports", () => {
         )
       ) {
         expect(entry.headers["mcp-session-id"]).toBe(`session-${version}`);
-        // Every later request names the agreed version, 2025-03-26 too.
         expect(entry.headers["mcp-protocol-version"]).toBe(version);
         expect(entry.headers["x-workspace"]).toBe("legacy");
       }
-      // fx exits without waiting on servers, so the session's DELETE is
-      // skipped at exit (replace-v1 decision 11).
       expect(streamable.deleteCalls).toBe(0);
     }, 30_000);
 
@@ -310,7 +302,6 @@ describe("version-scoped legacy MCP remote transports", () => {
           (entry) => entry.message?.method === "tools/call",
         ),
       ).toHaveLength(1);
-      // The listener is a GET too; the resume is the one naming an event.
       const resumed = streamable.requests.find(
         (entry) => entry.httpMethod === "GET" && entry.headers["last-event-id"] !== undefined,
       )!;
@@ -323,9 +314,6 @@ describe("version-scoped legacy MCP remote transports", () => {
     }, 30_000);
   }
 
-  // fx reads at most 16 MiB of one message. Before, an answer over that was
-  // treated as a broken stream: fx resumed it twice, getting the same answer
-  // each time, then told the model the server went away.
   test("Streamable HTTP ends a call whose answer is over fx's message limit at once, without resuming it", async () => {
     streamable = startLegacyStreamableHttpFixture("2025-06-18", { mode: "oversized_resumable" });
     const root = createRoot("oversized-answer", "http", streamable.url);
@@ -334,7 +322,6 @@ describe("version-scoped legacy MCP remote transports", () => {
     const result = await runAsk(root, gateway, "Call the oversized fixture.");
 
     expect(result.code).toBe(0);
-    // What the model was told: the call's error text.
     const told = /MCP server 'fixture' ended the call[^"\\]*/.exec(gateway.requests[2]?.body ?? "")?.[0] ?? "";
     expect(told).toContain("its reply was larger than fx reads in one message, so fx dropped it");
     expect(told).not.toContain("the server went away");
@@ -416,8 +403,6 @@ describe("version-scoped legacy MCP remote transports", () => {
 
     expect(result.code).toBe(0);
     expect(streamable.toolCallCalls).toBe(1);
-    // The id can't go in a header, so there is no resume, and the call is
-    // lost after the server got it.
     expect(resumes(streamable)).toHaveLength(0);
     expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toContain(
       "MCP server 'fixture' ended the call: the server went away. The tool may have run.",
@@ -434,9 +419,6 @@ describe("version-scoped legacy MCP remote transports", () => {
     const result = await runAsk(root, gateway, "Call the polling fixture.");
 
     expect(result.code).toBe(0);
-    // An empty id leaves nothing to resume from (the SSE standard sends no
-    // Last-Event-ID for it), and the answer may only come on the call's own
-    // stream, so the call is lost and the model hears it may have run.
     expect(resumes(streamable)).toHaveLength(0);
     expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toContain(
       "MCP server 'fixture' ended the call: the server went away. The tool may have run.",
@@ -613,15 +595,12 @@ describe("version-scoped legacy MCP remote transports", () => {
 
     const result = await runAsk(root, gateway, "Call the refused-body fixture.");
 
-    // It used to say "the connection failed", though the connection worked.
     expect(result.code).toBe(0);
     const text = toolResultText(gateway.requests[2]?.body ?? "", "call_mcp");
     expect(text).toContain("the server's answer was malformed");
     expect(text).not.toContain("the connection failed");
     expect(Date.now() - started).toBeLessThan(15_000);
 
-    // The debug trace says that the body could not be read and how long it was, to the byte, and
-    // nothing of what it held.
     const call = streamable.requests.find((entry) => entry.message?.method === "tools/call");
     const encoder = new TextEncoder();
     const bodyBytes =
@@ -643,7 +622,6 @@ describe("version-scoped legacy MCP remote transports", () => {
     gateway = startToolGateway("Refused SSE event with an id complete.");
     const started = Date.now();
 
-    // The stream stays open, so only the event itself can end the call.
     const result = await runAsk(root, gateway, "Call the refused-event fixture.", {}, 40_000);
 
     expect(result.code).toBe(0);
@@ -658,7 +636,6 @@ describe("version-scoped legacy MCP remote transports", () => {
     gateway = startToolGateway("Refused SSE event complete.");
     const started = Date.now();
 
-    // The event's bytes are not UTF-8 and its id comes after them, and the stream stays open.
     const result = await runAsk(root, gateway, "Call the refused-event fixture.", {}, 75_000);
     const seconds = (Date.now() - started) / 1000;
 
@@ -673,9 +650,6 @@ describe("version-scoped legacy MCP remote transports", () => {
     expect(streamable.cancellationNotifications).toBe(1);
   }, 90_000);
 
-  // An event fx can't read, with no readable id, is about the call whose stream carried it. A call on
-  // another stream keeps its own timers, though it has been waiting longer than the grace. Two
-  // `fx mcp call` commands in one shell command put both calls in flight in the one host.
   test("Streamable HTTP gives the grace of an unreadable event with no id to the call on its stream alone", async () => {
     streamable = startLegacyStreamableHttpFixture("2025-06-18", { mode: "refused_sse_other_stream" });
     const root = createRoot("refused-sse-two-streams", "http", streamable.url, 300_000);
@@ -687,7 +661,6 @@ describe("version-scoped legacy MCP remote transports", () => {
     ].join("\n");
     let seen = "";
     gateway = startFakeGateway([
-      // The shell tool hands control back after 30 seconds, and the calls end after 30 and 36.
       fakeGatewayToolCall("run_calls", "shell", { action: "run", command, yield_time_ms: 30_000, timeout_ms: 100_000 }),
       fakeGatewayToolCall("collect_calls", "shell", { action: "interact", session_id: "shell-1", yield_time_ms: 60_000 }),
       (body: string) => {
@@ -707,13 +680,10 @@ describe("version-scoped legacy MCP remote transports", () => {
     const seconds = (Date.now() - started) / 1000;
 
     expect(result.code).toBe(0);
-    // The call on the noisy stream ends when its grace does, as malformed.
     expect(seen).toContain("the server's answer was malformed");
-    // The other call is not touched: it waits for its answer, which comes after 36 seconds.
     expect(seen).toContain("slow exit=0");
     expect(seen).toContain(`${LEGACY_REMOTE_TOOL_RESULT}:slow`);
     expect(seconds).toBeGreaterThan(34);
-    // One cancel, for the noisy call.
     const deadline = Date.now() + 5_000;
     while (streamable.cancellationNotifications === 0 && Date.now() < deadline) await Bun.sleep(25);
     expect(streamable.cancellationNotifications).toBe(1);
@@ -754,7 +724,6 @@ describe("version-scoped legacy MCP remote transports", () => {
     expect(toolResultText(gateway.requests[4]!.body, "lost_call_3")).toContain(
       `${LEGACY_REMOTE_TOOL_RESULT}:after-restart-argument`,
     );
-    // A new initialize, with a new session id, comes after the second broken call; call 3 goes out in that session.
     expect(
       streamable.requests
         .filter((entry) => entry.httpMethod === "POST")
@@ -844,9 +813,6 @@ describe("version-scoped legacy MCP remote transports", () => {
       expired: true,
       recovered: true,
       initializeCalls: 2,
-      // A 404 means the server didn't take the call, so it goes again in the
-      // new session (LHTTP-02); the next call uses that session too, after
-      // the new session's tools are listed again (id 6, CAT-05).
       calls: [
         ["expired", `session-${version}-1`, 4],
         ["expired", `session-${version}-2`, 4],
@@ -867,7 +833,6 @@ describe("version-scoped legacy MCP remote transports", () => {
     }
     expect(result.stdout).not.toContain("legacy-recovery-secret");
     expect(result.stderr).not.toContain("legacy-recovery-secret");
-    // The session's DELETE is skipped at exit (replace-v1 decision 11).
     expect(streamable.deleteCalls).toBe(0);
   }, 30_000);
 
@@ -885,7 +850,6 @@ describe("version-scoped legacy MCP remote transports", () => {
     );
 
     expect(result.code).toBe(0);
-    // Header projection is a 2026 feature: a 2025 server's tools keep it.
     expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toContain(
       `${LEGACY_REMOTE_TOOL_RESULT}:hello`,
     );
@@ -973,7 +937,6 @@ describe("version-scoped legacy MCP remote transports", () => {
         expect(cancellation.headers["mcp-session-id"]).toBe(
           `session-${version}`,
         );
-        // Every later request names the agreed version, 2025-03-26 too.
         expect(cancellation.headers["mcp-protocol-version"]).toBe(version);
         expect(streamable.cancellationNotifications).toBe(1);
         expect(streamable.cancelledCalls).toBe(1);
@@ -982,8 +945,6 @@ describe("version-scoped legacy MCP remote transports", () => {
         await tui.sendText("/quit");
         await tui.waitForSessionEnd(10_000);
         tui = null;
-        // Exit leaves the session for the server to expire rather than
-        // holding the prompt for a DELETE round trip.
         expect(streamable.deleteCalls).toBe(0);
       },
       40_000,
@@ -993,8 +954,6 @@ describe("version-scoped legacy MCP remote transports", () => {
   test.skipIf(!tmuxAvailable())(
     "/mcp remove ends a 2025 session with a DELETE, and fx keeps running",
     async () => {
-      // The removal reloads fx's MCP host, which closes the old host's
-      // servers; a 2025 session waits there for its DELETE.
       const version = "2025-06-18";
       streamable = startLegacyStreamableHttpFixture(version);
       const root = createRoot("remove-http", "http", streamable.url);
@@ -1035,7 +994,6 @@ describe("version-scoped legacy MCP remote transports", () => {
       )!;
       expect(deleted.headers["mcp-session-id"]).toBe(`session-${version}`);
 
-      // fx is still running: the next command answers.
       await tui.waitForComposer(10_000);
       await tui.sendText("/mcp list");
       await tui.waitForText("No MCP servers configured.", 10_000);
@@ -1043,7 +1001,6 @@ describe("version-scoped legacy MCP remote transports", () => {
     40_000,
   );
 
-  // The server's own 5 s startup timeout ends the wait.
   test(
     "a 2025 server that never answers initialize fails after its timeout instead of hanging",
     async () => {
@@ -1081,7 +1038,6 @@ describe("version-scoped legacy MCP remote transports", () => {
       expect(Date.now() - started).toBeLessThan(85_000);
       expect(result.code).toBe(1);
       expect(JSON.parse(result.stdout).error).toBe("it never answered fx's initialized notification");
-      // Everything after initialized waits for its answer.
       expect(fixture.toolsListCalls).toBe(0);
     },
     120_000,

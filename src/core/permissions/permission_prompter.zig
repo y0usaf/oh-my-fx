@@ -6,18 +6,9 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Transport-neutral permission prompt capability. Policy evaluation and
-/// grant construction stay in tool admission; transports present the request,
-/// return the selected response, and may retain grants in session-owned state.
 pub const Prompter = struct {
     observer: ?*observation.Observer = null,
     cancel_flag: ?*const std.atomic.Value(bool) = null,
-    /// A person answers this prompter, as in the terminal or an ACP client.
-    /// False when a model answers, as a parent agent answers the subagent
-    /// it started, or when no one may be watching, as in `fx ask`. Only a
-    /// person may approve an action whose safety review gave no decision,
-    /// so the review's hold stands otherwise
-    /// (`tests/tla/auto_classifier/ReviewWait.tla` OnlyPersonAsked).
     person_answers: bool = false,
     context: *anyopaque,
     request_fn: *const fn (

@@ -14,12 +14,8 @@ const wasmPath = resolve(repoRoot, "zig-out/bin/fx-term.wasm");
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const integrity = (bytes) => `sha256-${createHash("sha256").update(bytes).digest("base64")}`;
 const immutable = [{ key: "Cache-Control", value: "public, max-age=31536000, immutable" }];
-// Static and dynamic imports of a sibling module: `from "./x.js"` and `import("./x.js")`.
 const relativeImport = /(\bfrom\s*|\bimport\s*\(\s*)"\.\/([a-z0-9-]+\.js)"/g;
 
-// Every module the page loads, named by the hash of its content after its own
-// imports name their hashed files, so a module's name changes whenever
-// anything it loads changes. The SDK's modules import no cycle.
 const modules = new Map();
 async function packageModule(name, chain = []) {
   if (chain.includes(name)) throw new Error(`import cycle: ${[...chain, name].join(" -> ")}`);

@@ -19,19 +19,8 @@ pub const raw_state_chunk_bytes: usize = 4 * 1024 * 1024;
 pub const Identifier = [16]u8;
 pub const Digest = [Sha256.digest_length]u8;
 
-// Version 3 adds CommittedFilePresentation.content_handle on tool_result
-// frames: previous/after snapshots may live in a result-store artifact with
-// only the handle inline. Version 1 and 2 frames never carry the field and
-// remain readable.
-//
-// CommittedFilePresentation.review_lines came after the last release that
-// wrote these frames, so no frame of any version carries it. The session
-// store keeps an edit's rows in a file_review item of their own, which older
-// fx versions skip, never inside the tool_result piece they read.
 pub const conversation_schema_version: u8 = 3;
 
-/// Every historical frame version a reader must still accept. Writers always
-/// emit conversation_schema_version.
 fn supportedConversationSchema(version: u8) bool {
     return version >= 1 and version <= conversation_schema_version;
 }
@@ -50,23 +39,15 @@ pub const ConversationText = struct {
     text: []const u8,
 };
 
-/// A context note's item data (D93): its text and the absolute paths of the
-/// instruction files it delivered.
 pub const ConversationContextNote = struct {
     text: []const u8,
     sources: []const types.ContextNoteSource = &.{},
 };
 
-/// A runtime context's item data (D94): the system message texts the turn
-/// captured for the session and sent ahead of the history.
 pub const ConversationRuntimeContext = struct {
     messages: []const []const u8,
 };
 
-/// A turn effort's item data (D106), `{"effort":"low","update":"low"}`: the
-/// reasoning effort the turn asked for, and the update it sent before its
-/// message, left out for none. Saved for a model that takes effort changes as
-/// messages.
 pub const ConversationTurnEffort = struct {
     effort: types.ReasoningEffort,
     update: ?types.ReasoningEffort = null,
@@ -93,17 +74,11 @@ pub const ConversationTurnEffort = struct {
     }
 };
 
-/// A toolbox menu's item data (D103): the bytes the turn kept for the
-/// conversation, and the hash of what they list.
 pub const ConversationToolboxMenu = struct {
     text: []const u8,
     entries_hash: u64,
 };
 
-/// `T` without the fields `omitted` names: every other field, with its type
-/// and default. A type parses a frame or piece as this when some of its
-/// fields live only in memory or in items of their own, so strict parsing
-/// refuses one of them as any unknown field.
 fn WithoutFields(comptime T: type, comptime omitted: []const []const u8) type {
     const info = @typeInfo(T).@"struct";
     const count = info.field_names.len - omitted.len;
@@ -138,12 +113,8 @@ pub const ConversationUser = struct {
     text: []const u8,
     images: []const types.ImageAttachment = &.{},
     work_id: ?[]const u8 = null,
-    /// In-memory only: carried to `Session.writePieces` to emit `input_delivered`
-    /// in the same batch; never written into item JSON.
     input_id: ?u64 = null,
 
-    /// The frame: every field but `input_id`, so a frame that names it is
-    /// refused as any unknown field.
     const Wire = WithoutFields(ConversationUser, &.{"input_id"});
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationUser {
@@ -167,12 +138,8 @@ pub const ConversationUser = struct {
 
 pub const ConversationSteering = struct {
     text: []const u8,
-    /// In-memory only: carried to `Session.writePieces` to emit `input_delivered`
-    /// in the same batch; never written into item JSON.
     input_id: ?u64 = null,
 
-    /// The frame: its text alone, so a frame that names `input_id` is refused
-    /// as any unknown field.
     const Wire = WithoutFields(ConversationSteering, &.{"input_id"});
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationSteering {
@@ -218,31 +185,20 @@ pub const ConversationToolResult = struct {
     command_replay_bytes: ?u64 = null,
     command_process_presentation: ?types.CommandProcessPresentation = null,
     terminal_action_presentation: ?types.TerminalActionPresentation = null,
-    /// Never in the piece, which an older fx reads strictly: a v2 session
-    /// saves it as a `subagent_started` item right after it (D101).
     subagent_started: bool = false,
-    /// Never in the piece either: a v2 session saves it as an
-    /// `opened_record` item right after it (D105).
     opened_record: ?types.OpenedRecord = null,
-    /// Never in the piece either: a v2 session saves it as a
-    /// `tool_display_output` item right after it when it differs from output.
     display_output: ?[]const u8 = null,
 
-    /// The fields only their own items carry. The piece never holds one, and
-    /// a piece that does is refused as any unknown field, so a name in it
-    /// cannot skip its item's checks (`OpenedRecord.validTarget`).
     const item_fields = [_][]const u8{ "subagent_started", "opened_record", "display_output" };
 
     fn isItemField(comptime name: []const u8) bool {
         return isNamed(&item_fields, name);
     }
 
-    /// The piece: every field above but `item_fields`.
     const Piece = WithoutFields(ConversationToolResult, &item_fields);
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationToolResult {
         const piece = try json_decode.text_only.innerParse(Piece, alloc, source, options);
-        // The item fields keep their defaults: only their items set them.
         var result: ConversationToolResult = .{
             .call_id = piece.call_id,
             .tool_name = piece.tool_name,
@@ -280,15 +236,7 @@ pub const ConversationInterruption = struct {
     files: []const types.FileEvidence = &.{},
     turn_summary: ?types.TurnSummary = null,
     cancellation_origin: types.CancellationOrigin = .turn,
-    /// The call of a command the turn cancelled when the piece names none of
-    /// its output, so that only this says the command ran. The piece never
-    /// holds it: a v2 session saves it as a `cancelled_command` item of its
-    /// own right before the piece, which older fx versions skip (D100).
     cancelled_command_call_id: ?[]const u8 = null,
-    /// The `subagent` wait the turn cancelled while it waited, and the
-    /// subagents its row named. The piece never holds them either: a v2
-    /// session saves them as a `cancelled_wait` item right before the piece
-    /// (D102).
     cancelled_wait_call_id: ?[]const u8 = null,
     cancelled_wait_subagents: ?[]const u8 = null,
 
@@ -304,7 +252,6 @@ pub const ConversationInterruption = struct {
             cancellation_origin: std.json.Value = .{ .string = "turn" },
         };
         const wire = try json_decode.text_only.innerParse(Wire, alloc, source, options);
-        // The default enum decoder also accepts numeric tags, not just names.
         if (wire.cancellation_origin != .string) return error.UnexpectedToken;
         const origin = std.meta.stringToEnum(types.CancellationOrigin, wire.cancellation_origin.string) orelse
             return error.InvalidEnumTag;
@@ -320,8 +267,6 @@ pub const ConversationInterruption = struct {
         };
     }
 
-    // Keep ordinary record bytes unchanged. Older strict readers reject the
-    // optional compaction origin; they cannot safely replay those records.
     pub fn jsonStringify(self: ConversationInterruption, writer: *std.json.Stringify) !void {
         try writer.beginObject();
         try writer.objectField("reason");
@@ -365,25 +310,11 @@ pub const ConversationEvent = union(enum) {
     turn_completed: ConversationTurnCompleted,
     interrupted: ConversationInterruption,
     context_checkpoint: ConversationCheckpoint,
-    /// A system note fx added at a step boundary. Only a v2 session saves
-    /// one, as its `context_note` item (D93).
     context_note: ConversationContextNote,
-    /// The runtime context a turn captured for the session, right after its
-    /// user message. Only a v2 session saves one, as its `runtime_context`
-    /// item (D94).
     runtime_context: ConversationRuntimeContext,
-    /// The toolbox menu a turn kept for the conversation, and what its
-    /// change note told it, right after its user message. Only a v2 session
-    /// saves them, as its `toolbox_menu` and `toolbox_noted` items (D103).
     toolbox_menu: ConversationToolboxMenu,
     toolbox_noted: types.ToolboxNoted,
-    /// The effort a turn asked for, right after its user message. Only a v2
-    /// session saves one, as its `turn_effort` item, which an older fx leaves
-    /// out (D17, D106).
     turn_effort: ConversationTurnEffort,
-    /// A settled model call, for Ctrl+O and never for the model. Only a v2
-    /// session saves one, as its `model_call` item, which an older fx leaves
-    /// out (D17).
     model_call: types.ModelCallRecord,
 };
 
@@ -463,8 +394,6 @@ pub fn validateConversationTransition(
             return error.UnresolvedToolCall;
         },
         .user, .assistant, .steering, .interrupted => {},
-        // This checks a v1 log, which never holds a context note or runtime
-        // context; only a v2 session saves them (D93, D94).
         .context_note => return rejectInvalidConversationEvent("context-note-v1"),
         .runtime_context => return rejectInvalidConversationEvent("runtime-context-v1"),
         .toolbox_menu, .toolbox_noted => return rejectInvalidConversationEvent("toolbox-v1"),
@@ -473,19 +402,13 @@ pub fn validateConversationTransition(
     }
 }
 
-/// Validation rejects with the same bare error at every site, which leaves
-/// persistence failures undiagnosable. Name the rule so the trace log (and
-/// /trace reports) identify the exact rejected invariant without content.
 fn rejectInvalidConversationEvent(comptime rule: []const u8) ConversationTransitionError {
     debug_trace.logf("session", "conversation event rejected rule={s}", .{rule});
     return error.InvalidConversationEvent;
 }
 
-/// The most steps a turn's call record may name, far past any real turn.
 const max_model_call_step: usize = 1 << 20;
 
-/// A call record read from a log fx does not control: every string short,
-/// valid UTF-8 and free of control characters, and its numbers in range.
 fn validateModelCallRecord(record: types.ModelCallRecord) ConversationTransitionError!void {
     if (record.at_ms < 0) return rejectInvalidConversationEvent("model-call-time");
     if (record.after_tool_step_count > max_model_call_step or record.after_steering_count > max_model_call_step) {
@@ -498,8 +421,6 @@ fn validateModelCallRecord(record: types.ModelCallRecord) ConversationTransition
     }
 }
 
-/// Whether a session reads `record` back, so a save writes only records it
-/// can read. The save uses the same check as the read.
 pub fn modelCallRecordReadable(record: types.ModelCallRecord) bool {
     validateModelCallRecord(record) catch return false;
     return true;
@@ -543,11 +464,9 @@ pub fn validateConversationEventShape(event: ConversationEvent, schema_version: 
             if (value.messages.len == 0) return rejectInvalidConversationEvent("runtime-context-empty");
             for (value.messages) |text| try validateConversationText(text);
         },
-        // A toolbox that holds nothing keeps an empty menu.
         .toolbox_menu => |value| try validateOptionalConversationText(value.text),
         .toolbox_noted => {},
         .model_call => |value| try validateModelCallRecord(value),
-        // Its decoder accepts only an effort label.
         .turn_effort => {},
         .tool_call => |call| {
             try validateConversationIdentity(call.call_id);
@@ -683,8 +602,6 @@ fn validateConversationIdentityWithin(value: []const u8, max: usize) Conversatio
     }
 }
 
-/// Checks a saved edit's full-diff rows and the identities they belong to,
-/// as a tool result's presentation would carry them.
 pub fn validateCommittedFileReview(
     call_id: []const u8,
     lifecycle_id: types.ToolLifecycleId,
@@ -721,8 +638,6 @@ pub fn decodeConversationFrame(
     return parsed;
 }
 
-/// As `decodeConversationFrame`, in `arena`. With `.alloc_if_needed` the
-/// result also borrows from `bytes`, which must then outlive it.
 pub fn decodeConversationFrameLeaky(
     arena: Allocator,
     bytes: []const u8,
@@ -746,9 +661,6 @@ pub fn decodeConversationFrameLeaky(
     }
     validateConversationEventShape(value.event, value.schema_version) catch
         return error.InvalidConversationFrame;
-    // Every caller reads a v1 log, which never holds a context note, runtime
-    // context, toolbox record or turn effort; only a v2 session saves them
-    // (D93, D94, D103, D106).
     switch (value.event) {
         .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
         else => {},
@@ -756,9 +668,6 @@ pub fn decodeConversationFrameLeaky(
     return value;
 }
 
-/// Appends borrowed conversational events for one canonical history turn.
-/// The caller owns only the destination list storage; event payloads remain
-/// valid for the lifetime of `turn`.
 pub fn appendHistoryTurnConversationEvents(
     alloc: Allocator,
     events: *std.ArrayList(ConversationEvent),
@@ -831,9 +740,6 @@ pub fn appendHistoryTurnConversationEvents(
     }
 }
 
-/// The call of `entry`'s cancelled command when its interruption piece names
-/// neither a command replay nor an artifact, such as a command cancelled
-/// before it printed anything; null otherwise (D100).
 fn cancelledCommandWithoutOutput(entry: types.InterruptedHistoryTurn) ?[]const u8 {
     const presentation = entry.cancelled_command orelse return null;
     const call = entry.tool_call orelse return null;
@@ -841,8 +747,6 @@ fn cancelledCommandWithoutOutput(entry: types.InterruptedHistoryTurn) ?[]const u
     return call.id;
 }
 
-/// The call of `entry`'s cancelled `subagent` wait, or null when it has none
-/// (D102).
 fn cancelledWaitCall(entry: types.InterruptedHistoryTurn) ?[]const u8 {
     if (entry.cancelled_wait == null) return null;
     const call = entry.tool_call orelse return null;
@@ -876,11 +780,6 @@ pub fn appendExecutionConversationEvents(
     events: *std.ArrayList(ConversationEvent),
     execution: types.ExecutionMemory,
 ) !void {
-    // Right after the user message, where every save of the turn has them,
-    // so a streamed turn keeps the same prefix (D94, D103, D106). The effort
-    // comes first: the save before the first request has it, but no runtime
-    // context yet. The toolbox records follow: the turn has them before its
-    // first step captures the runtime context.
     if (execution.turn_effort) |effort| try events.append(alloc, .{ .turn_effort = .{ .effort = effort, .update = execution.effort_update } });
     if (execution.toolbox_menu) |menu| try events.append(alloc, .{ .toolbox_menu = .{ .text = menu.text, .entries_hash = menu.entries_hash } });
     if (execution.toolbox_noted) |noted| try events.append(alloc, .{ .toolbox_noted = noted });
@@ -891,8 +790,6 @@ pub fn appendExecutionConversationEvents(
     var call_index: usize = 0;
     try appendBoundarySteering(alloc, events, execution, &steering_index, &call_index, 0);
     for (execution.tool_steps, 0..) |step, step_index| {
-        // A step's calls come before its pieces: each settles before its
-        // step is saved, so every write only adds to the end.
         try appendModelCallConversationEvents(alloc, events, execution.model_calls, &call_index, step_index, std.math.maxInt(usize));
         const assistant: []const u8 = step.assistant orelse "";
         const follows_standalone = step_index > 0 and execution.tool_steps[step_index - 1].tool_calls.len == 0;
@@ -957,9 +854,6 @@ pub fn appendExecutionConversationEvents(
         try appendContextNoteConversationEvents(alloc, events, execution.context_notes, &note_index, completed_steps);
         try appendBoundarySteering(alloc, events, execution, &steering_index, &call_index, completed_steps);
     }
-    // The calls of the step still running, or of the turn's last answer. A
-    // record only shows in Ctrl+O, so one naming a step past the turn goes
-    // here too rather than fail the save.
     try appendModelCallConversationEvents(alloc, events, execution.model_calls, &call_index, std.math.maxInt(usize), std.math.maxInt(usize));
     if (steering_index != execution.steering.len) {
         return rejectInvalidConversationEvent("steering-boundary");
@@ -969,9 +863,6 @@ pub fn appendExecutionConversationEvents(
     }
 }
 
-/// The steering at the boundary after `completed_steps` steps. A call of
-/// that boundary saved before a message was delivered goes ahead of it, so
-/// a later save, holding the message, only adds to the end (D96).
 fn appendBoundarySteering(
     alloc: Allocator,
     events: *std.ArrayList(ConversationEvent),
@@ -989,9 +880,6 @@ fn appendBoundarySteering(
     }
 }
 
-/// The call records up to step `step` that came before the turn's first
-/// `steering` messages, in the order they settled. Advances `index` past
-/// them.
 fn appendModelCallConversationEvents(
     alloc: Allocator,
     events: *std.ArrayList(ConversationEvent),
@@ -1008,8 +896,6 @@ fn appendModelCallConversationEvents(
     }
 }
 
-/// The notes at the boundary after `completed_steps` steps, which come
-/// before that boundary's steering (D93). Advances `index` past them.
 fn appendContextNoteConversationEvents(
     alloc: Allocator,
     events: *std.ArrayList(ConversationEvent),
@@ -1018,7 +904,6 @@ fn appendContextNoteConversationEvents(
     completed_steps: usize,
 ) !void {
     while (index.* < notes.len and notes[index.*].after_tool_step_count == completed_steps) : (index.* += 1) {
-        // Like empty steering, an empty note is not saved.
         const note = notes[index.*];
         if (note.text.len > 0) try events.append(alloc, .{ .context_note = .{ .text = note.text, .sources = note.sources } });
     }
@@ -1138,9 +1023,6 @@ pub const HistoryTurnCommitted = struct {
     }
 };
 
-/// A usage snapshot that sessions saved before `/usage` read provider
-/// reports. Old logs still hold these; they replay as nothing but the
-/// session's last update, and fx no longer writes them.
 pub const UsageCheckpointed = struct {};
 
 pub const RecoveryCheckpointSet = struct {
@@ -1268,8 +1150,6 @@ pub const Reduction = struct {
     }
 };
 
-/// Test-fixture encoder for the read-only v3 importer. Current runtime code
-/// must never emit the legacy envelope.
 pub fn encodeLegacyFixtureFrame(alloc: Allocator, envelope: Envelope) ![]u8 {
     if (!builtin.is_test) @compileError("legacy session encoding is test-only");
     try validateEnvelope(envelope);
@@ -1352,8 +1232,6 @@ pub fn reduceJsonl(
     return reduceJsonlFrom(alloc, source, initial, .{});
 }
 
-/// Applies one contiguous semantic event frame to caller-owned state.
-/// On failure, `state` remains valid and unchanged.
 pub fn applyEventFrame(
     alloc: Allocator,
     state: *session_codec.DurableSessionState,
@@ -1831,9 +1709,6 @@ fn applyDelta(
                 if (current.last_subagent_work_id) |old| alloc.free(old);
                 current.last_subagent_work_id = id;
             }
-            // A session owns at most one active model turn. Clearing its
-            // checkpoint in the same reduction as the history commit closes
-            // the crash window between durable completion and a later clear.
             if (current.recovery_checkpoint) |*checkpoint| checkpoint.deinit(alloc);
             current.recovery_checkpoint = null;
             current.updated_at_ms = envelope.timestamp_ms;
@@ -2026,7 +1901,6 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
             }
             try writer.writeByte('}');
         },
-        // Only old logs hold these; the snapshot itself is not kept.
         .usage_checkpointed => try writer.writeAll("{\"usage\":null}"),
         .recovery_checkpoint_set => |payload| {
             try writer.writeAll("{\"checkpoint\":");
@@ -2097,7 +1971,6 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
                 var owned = preferences;
                 owned.deinit(alloc);
             }
-            // An old session's `usage` is accepted and not kept.
             const subagent_child = if (object.get("subagent_child")) |raw|
                 if (raw == .bool and raw.bool)
                     true
@@ -3393,7 +3266,6 @@ test "a model call record keeps a model ID up to the model ID bound, edge spaces
         record.model = text_utils.repeat("m", length);
         try validateConversationEventShape(.{ .model_call = record }, conversation_schema_version);
     }
-    // An older fx saved a model with edge spaces, so it must still read back.
     for ([_][]const u8{ " leading", "trailing " }) |model| {
         var record = base;
         record.model = model;
@@ -3564,7 +3436,6 @@ test "a v1 user or steering frame that names input_id is refused as any unknown 
         }
     }
 
-    // A user event that holds an input ID writes none, and reads back without it.
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try std.json.Stringify.value(ConversationEnvelope{ .seq = 1, .timestamp_ms = 1, .event = .{ .user = .{ .text = "look", .input_id = 7 } } }, .{}, &out.writer);
@@ -3592,7 +3463,6 @@ test "a tool result piece refuses the fields a v2 session saves as items of thei
         try std.testing.expectError(error.UnknownField, json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{" ++ fields ++ extra ++ "}", .{}));
     }
 
-    // A result that holds both writes neither, and reads back without them.
     var written = read;
     written.subagent_started = true;
     written.opened_record = .{ .kind = .read, .target = "src/client.rs" };
@@ -3609,8 +3479,6 @@ test "every piece type that reads itself takes its text only from a JSON string"
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Each type's own `jsonParse` refuses an array of numbers where it reads
-    // text, whichever parse reaches it: the drop-in here.
     const result = "\"tool_name\":\"read_tool_result\",\"status\":\"success\",\"artifact_ref\":\"r\",\"stored_bytes\":1,\"completeness\":\"complete\"";
     _ = try json_decode.parseFromSliceLeaky(ConversationTurnEffort, arena, "{\"effort\":\"high\"}", .{});
     try std.testing.expectError(error.UnexpectedToken, json_decode.parseFromSliceLeaky(ConversationTurnEffort, arena, "{\"effort\":[104,105,103,104]}", .{}));
@@ -3622,7 +3490,6 @@ test "every piece type that reads itself takes its text only from a JSON string"
     try std.testing.expectError(error.UnexpectedToken, json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{\"call_id\":[99]," ++ result ++ "}", .{}));
     _ = try json_decode.parseFromSliceLeaky(ConversationInterruption, arena, "{\"reason\":\"cancelled\",\"partial_text\":\"partial\"}", .{});
     try std.testing.expectError(error.UnexpectedToken, json_decode.parseFromSliceLeaky(ConversationInterruption, arena, "{\"reason\":\"cancelled\",\"partial_text\":[27,91,50,74]}", .{}));
-    // A whole v1 frame.
     const frame = "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"user\":{\"text\":";
     _ = try decodeConversationFrameLeaky(arena, frame ++ "\"look\"}}}\n", .alloc_always);
     try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrameLeaky(arena, frame ++ "[108,111,111,107]}}}\n", .alloc_always));
@@ -3706,7 +3573,6 @@ test "conversation frame decoder stays bounded under fuzzed bytes" {
             "{}\n",
             "{\"schema_version\":1}\n",
             "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"assistant\":{\"text\":\"ok\"}}}\n",
-            // An edit's result with full-diff rows, so mutations reach their parsing.
             "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_result\":{\"call_id\":\"call-edit\",\"tool_name\":\"edit_file\"," ++
                 "\"status\":\"success\",\"artifact_ref\":\"result.txt\",\"stored_bytes\":0,\"completeness\":\"complete\"," ++
                 "\"committed_file_presentation\":{\"path\":\"src/a.zig\",\"kind\":\"edited\",\"lines\":[],\"additions\":1,\"deletions\":1," ++

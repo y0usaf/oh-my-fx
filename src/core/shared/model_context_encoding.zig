@@ -1,7 +1,6 @@
 const std = @import("std");
 const text_utils = @import("text_utils.zig");
 
-/// Encodes untrusted dynamic metadata once at its final model-markup boundary; source-owned instruction bodies remain raw within their own limits.
 pub fn writeScalar(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
     var index: usize = 0;
     while (index < value.len) {
@@ -102,9 +101,6 @@ test "writeScalar propagates writer failure" {
     try std.testing.expectError(error.WriteFailed, writeScalar(&writer, "<"));
 }
 
-/// `value` as a `{f}` format argument, written as `writeScalar` writes it,
-/// without allocating. A message that quotes a name the model gave uses it,
-/// so a control character in the name stays visible text in the message.
 pub fn scalar(value: []const u8) Scalar {
     return .{ .value = value };
 }
@@ -117,9 +113,6 @@ pub const Scalar = struct {
     }
 };
 
-/// A failure or notice formatted in two forms from the same arguments: the
-/// scalar-encoded text for the model and, when it differs, the plain text for
-/// human display.
 pub const ModelAndDisplay = struct {
     model: []u8,
     display: ?[]u8 = null,
@@ -130,9 +123,6 @@ pub const ModelAndDisplay = struct {
     }
 };
 
-/// A `Scalar` argument as the person sees it: quotes stay as written, and
-/// control bytes and invalid UTF-8 become visible escapes, as `terminalSafe`
-/// writes them. ACP and the TUI show this text as it is.
 const PlainScalar = struct {
     value: []const u8,
 
@@ -160,12 +150,6 @@ fn plainArgs(args: anytype) PlainArgsType(@TypeOf(args)) {
     return out;
 }
 
-/// Formats `fmt` once with `Scalar` encoding for the model and once with the
-/// `Scalar` values as `terminalSafe` writes them for human display. `display`
-/// is null when both produce identical bytes. Every outside value must be a
-/// `Scalar` argument: a plain `{s}` argument is written as it is to both texts,
-/// so it may only be fixed text or an error name. Caller owns the allocated
-/// slices.
 pub fn formatModelAndDisplay(
     alloc: std.mem.Allocator,
     comptime fmt: []const u8,
@@ -200,11 +184,6 @@ pub fn writeJsonScalar(alloc: std.mem.Allocator, writer: *std.Io.Writer, value: 
     try text_utils.writeJsonCompact(encoded, writer);
 }
 
-/// `value` as it was before `writeScalar` encoded it, for text that leaves
-/// the model's context, such as `fx mcp call list` output. Decodes only the
-/// entities `writeScalar` writes; any other `&` stays as it is. The result can
-/// hold control bytes, so a caller that shows it encodes it for its own
-/// output. Caller owns the result.
 pub fn decodeScalarAlloc(alloc: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -224,9 +203,7 @@ pub fn decodeScalarAlloc(alloc: std.mem.Allocator, value: []const u8) std.mem.Al
 }
 
 const DecodedEntity = struct {
-    /// The decoded text: one byte, or a two- or three-byte UTF-8 sequence.
     text: []const u8,
-    /// How much of the encoded text the entity took.
     len: usize,
 };
 
@@ -257,8 +234,6 @@ fn decodeEntity(text: []const u8) ?DecodedEntity {
     return .{ .text = decoded, .len = end + 1 };
 }
 
-/// The ASCII byte values, so a decoded control byte can be a slice of static
-/// memory.
 const control_bytes: [0x80]u8 = blk: {
     var bytes: [0x80]u8 = undefined;
     for (&bytes, 0..) |*byte, value| byte.* = @intCast(value);
@@ -280,7 +255,6 @@ test "decodeScalarAlloc reverses writeScalar" {
         defer alloc.free(encoded);
         const decoded = try decodeScalarAlloc(alloc, encoded);
         defer alloc.free(decoded);
-        // The inputs hold control bytes, which `expectEqualStrings` would print raw (R4.6).
         try @import("fuzz_seed").expectEqualEscaped(input, decoded);
     }
 }
@@ -293,20 +267,12 @@ test "decodeScalarAlloc leaves other ampersands as they are" {
     try std.testing.expectEqualStrings(text, decoded);
 }
 
-/// The names of the blocks fx adds to the conversation: the folder rules it
-/// delivers and their reminders (`scoped-rules-reminder`, D93), a changed
-/// runtime context (D94), and the short note an older fx saved for a named
-/// skill's turn (D95). Their writers take the names from here, so every
-/// carried block is escaped.
 pub const scoped_rules_tag = "scoped-rules";
 pub const context_update_tag = "fx-context-update";
 pub const skill_used_tag = "fx-skill-used";
 const carried_tags = [_][]const u8{ scoped_rules_tag, context_update_tag, skill_used_tag };
-/// What a carried tag starts with in text fx escaped.
 const escaped_open = "&lt;";
 
-/// Whether `text[at..]` opens or closes a carried block, in any case. A name
-/// only has to start with a carried one, so `<scoped-rules-reminder` counts.
 fn carriedTagAt(text: []const u8, at: usize) bool {
     if (text[at] != '<') return false;
     return carriedNameAt(text, if (at + 1 < text.len and text[at + 1] == '/') at + 2 else at + 1);
@@ -328,10 +294,6 @@ pub fn hasCarriedTag(text: []const u8) bool {
     return false;
 }
 
-/// Writes `text` with every opening or closing carried tag starting `&lt;`
-/// instead of `<`, so only fx opens those blocks. Text that fx did not write
-/// goes through here before it joins the conversation: tool output, the
-/// bodies of instruction files, and a named skill's text.
 pub fn writeCarriedEscaped(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     var copied: usize = 0;
     var from: usize = 0;
@@ -345,8 +307,6 @@ pub fn writeCarriedEscaped(writer: *std.Io.Writer, text: []const u8) std.Io.Writ
     try writer.writeAll(text[copied..]);
 }
 
-/// `text` as `writeCarriedEscaped` writes it, in `arena`, or `text` itself
-/// when it has no carried tag.
 pub fn escapeCarried(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     if (!hasCarriedTag(text)) return text;
     var out: std.Io.Writer.Allocating = try .initCapacity(arena, text.len + 16);
@@ -354,9 +314,6 @@ pub fn escapeCarried(arena: std.mem.Allocator, text: []const u8) std.mem.Allocat
     return out.written();
 }
 
-/// `text` with each escaped carried tag starting `<` again, in `alloc`, or
-/// null when it has none: what a file holds where tool output showed `text`.
-/// Caller owns the result.
 pub fn unescapeCarried(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!?[]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);

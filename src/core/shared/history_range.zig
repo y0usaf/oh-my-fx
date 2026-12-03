@@ -1,13 +1,9 @@
-//! Counting and slicing a conversation's saved turns around a context cut,
-//! shared by the session and context compaction.
-
 const std = @import("std");
 const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 const HistoryTurn = types.HistoryTurn;
 
-/// The saved turns of `history`, leaving out compaction checkpoints.
 pub fn rawHistoryTurnCount(history: []const HistoryTurn) usize {
     var count: usize = 0;
     for (history) |turn| if (turn != .compacted_summary) {
@@ -16,7 +12,6 @@ pub fn rawHistoryTurnCount(history: []const HistoryTurn) usize {
     return count;
 }
 
-/// Borrows payloads. Only descriptors and rebased steering are arena-owned.
 pub fn contextHistoryRange(
     arena: Allocator,
     history: []const HistoryTurn,
@@ -83,11 +78,6 @@ pub fn contextHistoryRange(
     return view.toOwnedSlice(arena);
 }
 
-/// How many of `execution`'s context notes a cut after `tool_steps` steps and
-/// `steering` steering messages covers (D93). A note sits at a step boundary,
-/// before that boundary's steering, so the cut covers every note before its
-/// own boundary, and the notes at that boundary too when it covers a steering
-/// message there.
 pub fn coveredContextNotes(execution: types.ExecutionMemory, tool_steps: usize, steering: usize) usize {
     var steering_before: usize = 0;
     for (execution.steering) |item| {
@@ -104,8 +94,6 @@ pub fn coveredContextNotes(execution: types.ExecutionMemory, tool_steps: usize, 
     return covered;
 }
 
-/// `notes` counted from `first_step`: borrowed when it is 0 or there are no
-/// notes, otherwise an arena copy. Every note must sit at or after it.
 pub fn rebasedContextNotes(
     arena: Allocator,
     notes: []types.PersistedContextNote,
@@ -120,10 +108,6 @@ pub fn rebasedContextNotes(
     return rebased;
 }
 
-/// The call records of the steps from `first_step` to `last_step`, counted
-/// from the first as its steering is (D96): a call of a step out of range is
-/// left out with it. `records` are in step order. Borrowed when nothing
-/// moves, otherwise an arena copy; the strings stay borrowed.
 pub fn rebasedModelCalls(
     arena: Allocator,
     records: []types.ModelCallRecord,
@@ -161,9 +145,7 @@ test "a cut leaves out the calls of the steps it covers and counts the rest from
     try std.testing.expectEqual(@as(usize, 0), kept[0].after_steering_count);
     try std.testing.expectEqual(@as(usize, 1), kept[1].after_tool_step_count);
     try std.testing.expectEqual(@as(usize, 1), kept[1].after_steering_count);
-    // The saved records stay as they were.
     try std.testing.expectEqual(@as(usize, 1), records[1].after_tool_step_count);
-    // With nothing cut the records are borrowed whole.
     try std.testing.expectEqual(records[0..].ptr, (try rebasedModelCalls(arena_state.allocator(), &records, 0, 0, std.math.maxInt(usize))).ptr);
 }
 
@@ -183,8 +165,6 @@ test "a history view inside a turn keeps that turn's calls at its own steps" {
         .assistant = @constCast("done"),
         .execution = .{ .tool_steps = &steps, .steering = &steering, .model_calls = &records },
     } }};
-    // A compaction inside the turn covered its first two steps and the
-    // steering after the first.
     const view = try contextHistoryRange(arena_state.allocator(), &history, .{ .turns = 0, .tool_steps = 2, .steering = 1 }, null);
     const kept = view[0].assistant.execution.model_calls;
     try std.testing.expectEqual(@as(usize, 2), kept.len);
@@ -204,9 +184,7 @@ test "a cut covers the notes before its boundary and keeps the rest" {
     const execution: types.ExecutionMemory = .{ .steering = &steering, .context_notes = &notes };
     try std.testing.expectEqual(@as(usize, 0), coveredContextNotes(execution, 0, 0));
     try std.testing.expectEqual(@as(usize, 1), coveredContextNotes(execution, 1, 0));
-    // A cut at a boundary keeps that boundary's notes and its steering...
     try std.testing.expectEqual(@as(usize, 2), coveredContextNotes(execution, 2, 0));
-    // ...unless it covers that steering, which follows them.
     try std.testing.expectEqual(@as(usize, 3), coveredContextNotes(execution, 2, 1));
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

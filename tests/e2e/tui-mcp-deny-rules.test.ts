@@ -1,8 +1,3 @@
-// The terminal UI builds its tool context apart from fx ask, so the rule of
-// full access (no MCP deny rule hides or blocks an MCP tool) is checked here
-// too, with the mode changing in a running session and with a rule the
-// person saved for the session. The wider matrix of paths and modes is in
-// mcp-stdio.test.ts.
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,7 +34,6 @@ function toolResultText(body: string, callId: string): string {
 
 type Responder = Parameters<typeof startFakeGateway>[0][number];
 
-/** One turn of the scripted model: open the tool, run it, say `final`. What each answered is kept in `got`. */
 function turn(n: number, final: string, got: Record<string, string>): Responder[] {
   return [
     fakeGatewayToolCall(`open_${n}`, "toolbox", { open: SMALL_TOOL }),
@@ -61,7 +55,6 @@ async function launch(mode: "full-access" | "auto", settings: Record<string, unk
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
-  // The TUI can show forms, so it declares elicitation to every server.
   writeFileSync(
     join(home, ".fx", "mcp.json"),
     JSON.stringify({ mcp: { fixture: { type: "local", command: [process.execPath, FIXTURE], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } } }),
@@ -132,9 +125,6 @@ test.skipIf(!tmuxAvailable())("in the TUI a mode change takes effect at the next
   expect(got.run_3).toContain(SMALL_RESULT);
 }, 240_000);
 
-// A rule saved for the session cannot name an MCP tool: /permissions remember
-// refuses it, so no saved rule reaches an MCP path, and full access runs the
-// tool as it does without one.
 test.skipIf(!tmuxAvailable())("in the TUI a deny rule cannot be saved for an MCP tool, and the tool still opens and runs in full access", async () => {
   const got: Record<string, string> = {};
   await launch("full-access", {}, [fakeGatewayFinalText("SESSION_SAVED"), ...turn(1, "SAVED_RULE_DONE", got)]);

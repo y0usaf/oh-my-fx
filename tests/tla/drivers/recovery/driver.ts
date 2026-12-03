@@ -1,26 +1,3 @@
-// Walks fx's request-recovery module (src/core/recovery/recovery.zig) along
-// its model, tests/tla/recovery/Recovery.tla.
-//
-// TLC writes the model's state graph. The driver walks to every edge of the
-// graph along a shortest path, so every model transition is checked at least
-// once, and then follows seeded random paths. Each model step becomes
-// operations on lab.zig, which runs the real module and plays fx's part
-// around it. After every step the module's state, its plan, the status it
-// shows, and the saved record must match the model's next state. Steps that
-// belong to the world (the network, the gateway, a fault only the user can
-// fix) reach the module only through the next answer, so they change nothing
-// the lab holds. The model starts on either kind of host, one that can ask
-// the user and one that cannot, so the graph has an initial state for each.
-// The module treats both alike; only fx's end of a request that needs the
-// user differs (HostEnds).
-//
-// Usage (from the repository root):
-//   bun tests/tla/drivers/recovery/driver.ts
-//   bun tests/tla/drivers/recovery/driver.ts --self-check
-//   bun tests/tla/drivers/recovery/driver.ts --walks 1000 --steps 80 --seed 7
-//
-// Exit codes: 0 every walk matched, 1 a mismatch (or a self-check that was
-// not rejected), 2 a toolchain or build failure.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
@@ -39,10 +16,9 @@ type Result = {
 type Step = { label: string; from: string; to: string; ops: Op[] };
 type Walk = { steps: Step[] };
 
-const MaxAttempt = 3; // Recovery.tla MaxAttempt
-const FilterResends = 3; // Recovery.tla FilterResends
+const MaxAttempt = 3;
+const FilterResends = 3;
 const Active = new Set(["working", "waiting", "need_user"]);
-// Steps after which the model has a send on the wire, when it has one.
 const Sends = new Set(["Init", "TimerFires", "SignInPoll", "UserActs", "Relaunch", "Continue", "Blocked", "Refused"]);
 
 function flag(name: string): boolean {
@@ -70,7 +46,6 @@ function fail(code: number, message: string): never {
   process.exit(code);
 }
 
-// mulberry32: small, seedable, and the same in every runtime.
 function rng(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -132,19 +107,8 @@ async function loadGraph(out: string): Promise<Graph> {
   return { states, next, inits };
 }
 
-// The operations one model step becomes. `Respond` answers as the world
-// stands, in the model's order: no network, then trouble only the user can
-// fix, then a broken gateway, otherwise a complete answer. A broken gateway
-// fails as a 5xx or as a refused login, and a sign-in wait resends at the end
-// of its wait or when the sign-in fx opened closes, by the attempt's parity,
-// so both of each are walked. A block is a content filter's failure, and
-// fx ending a request nobody can answer drops the module's state, since
-// that host keeps no record.
 function opsFor(label: string, s: Model): Op[] {
   switch (label) {
-    // A minute of silence on the wire first, as on a slow link: a resend's
-    // retry status must still show when the first byte comes
-    // (RetryStaysUntilAnswer).
     case "Responding": return [{ op: "silent" }, { op: "event", name: "responding" }];
     case "Respond":
       if (s.net === "down") return [{ op: "failed", kind: "offline" }];
@@ -181,9 +145,6 @@ const initStep = (graph: Graph, init: string): Step => {
   };
 };
 
-// Each walk picks among the possible next steps in proportion to
-// 1 / (1 + how often their action was taken so far), so rare actions such as
-// a close or a crash loop are exercised as often as Esc.
 function randomWalks(graph: Graph, seed: number): Walk[] {
   const random = rng(seed);
   const walks: Walk[] = [];
@@ -211,9 +172,6 @@ function randomWalks(graph: Graph, seed: number): Walk[] {
   return walks;
 }
 
-// One walk per edge of the graph: the shortest path from the initial state to
-// the edge's source, then the edge. Every model transition is checked against
-// the module at least once.
 function edgeWalks(graph: Graph): Walk[] {
   const parent = new Map<string, { from: string; label: string } | null>(graph.inits.map((id) => [id, null]));
   const queue = [...graph.inits];
@@ -257,9 +215,6 @@ function runLab(bin: string, walks: Walk[], out: string, name: string): Result[]
   return results;
 }
 
-// The refinement mapping: what the model's next state says the real module,
-// its plan, the screen, and the saved record must look like. `tamper` reads
-// the module's waiting phase as working, to prove the checks can fail.
 const phaseOf = (phase: string, tamper: boolean) =>
   ({ sending: "working", waiting: tamper ? "working" : "waiting", need_user: "need_user", idle: "idle" })[phase] ?? phase;
 
@@ -284,34 +239,24 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
         failed = true;
         mismatches.push({ walk: w, step: i, label: step.label, path: walk.steps.slice(0, i + 1).map((x) => x.label), field, model, real });
       };
-      // The world changed; the module has not heard of it yet.
       if (own.length === 0) return;
       for (const result of own) if (result.error) expect("lab error", null, result.error);
       const last = own[own.length - 1]!;
 
-      // The saved record, after every step that reaches the lab.
       expect("record says a send is in flight", t.savedInflight, last.disk?.ph === "sending");
       expect("record marks a clean exit", t.savedClean, last.disk?.clean ?? false);
 
-      // A failure never resends at once (NoHotRetry); time, a relaunch, or
-      // the user comes first. Every step that sends in the model sends here.
       const sent = own.some((result) => result.plan?.send);
       expect("send planned", Sends.has(step.label) && t.inflight, sent);
-      // A send leaves out the effort updates once the request dropped them,
-      // and only then (DropsUpdatesOnce).
       const send = own.find((result) => result.plan?.send)?.plan?.send;
       if (send) expect("send without effort updates", t.dropped, send.no_effort_updates);
 
-      // A minute of silence before the first byte never clears a resend's
-      // retry status (RetryStaysUntilAnswer).
       if (step.label === "Responding" && s.status === "retrying") {
         expect("status while the resend is silent", "retrying", own[0]!.plan?.status?.kind ?? "retrying");
       }
 
-      // The status line, which a new process starts without.
       if (step.label === "Init" || step.label === "Relaunch" || step.label === "Continue") shown = "clear";
       for (const result of own) if (result.plan?.status) shown = result.plan.status.kind;
-      // fx's own error replaces the question nobody can answer.
       if (step.label === "HostEnds" || t.phase === "done_failed") shown = "failed";
       if (!t.alive) shown = "none";
       expect("status", t.status, shown);
@@ -319,9 +264,6 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       const real = last.state;
       if (!t.alive) return;
       if (!Active.has(t.phase)) {
-        // fx, not the module, ends a request nobody can answer (HostEnds);
-        // a budgeted host ends inside the module with finish: "failed", and a
-        // start at the crash-loop guard with finish: "crash_loop".
         const finish = t.phase === "done_ok"
           ? "succeeded"
           : t.phase === "done_cancel"
@@ -340,11 +282,8 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       expect("attempt", t.attempt, Math.min(real.attempt, MaxAttempt));
       expect("flowing", t.flowing, real.flowing);
       expect("effort updates dropped", t.dropped, real.no_effort_updates);
-      // The run of blocks is the module's streak while it counts blocks;
-      // the model's saturates one past the resends.
       expect("blocks in a row", t.filterRun,
         real.streak_kind === "content_filter" ? Math.min(real.streak, FilterResends + 1) : 0);
-      // A relaunch or continuation never opens a new question.
       if ((step.label === "Relaunch" || step.label === "Continue") && t.phase === "need_user") {
         expect("already waiting", true, s.phase === "need_user");
       }
@@ -376,7 +315,6 @@ const coverage = [...outcome.seen.entries()].sort((a, b) => b[1] - a[1]).map(([l
 console.log(`steps per action: ${coverage}`);
 
 if (options.selfCheck) {
-  // Planted defects in the module, each a line of recovery.zig changed.
   const source = readFileSync(module, "utf8");
   const mutants = [
     {
@@ -462,7 +400,6 @@ if (options.selfCheck) {
     console.log(`self-check: module that ${mutant.name} ${caught ? "rejected" : "NOT rejected"}`);
     mutantsCaught &&= caught;
   });
-  // A tampered expectation: the mapping reads waiting as working.
   const tamperCaught = check(walks, graph, results, true).mismatches.length > 0;
   console.log(`self-check: tampered expectation ${tamperCaught ? "rejected" : "NOT rejected"}`);
   ok = ok && mutantsCaught && tamperCaught;

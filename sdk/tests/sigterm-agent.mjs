@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// A child process for test-durable-sigterm.mjs: it runs one durable turn
-// whose host tool waits, so the test can send SIGTERM while the turn runs.
-// Usage: node sdk/tests/sigterm-agent.mjs <mode> <dir> <port> <addon>
 import { createInterface } from "node:readline";
 import { createFxAgent } from "../node.js";
 import { local } from "../durable/local.mjs";
@@ -50,8 +47,6 @@ const agent = createFxAgent({
   ...(mode === "off" ? { handOffOnSigterm: false } : {}),
 });
 if (mode === "short") {
-  // Registered after libfx's listener, so it prints once libfx has asked the
-  // turn to yield.
   process.once("SIGTERM", () => console.log("sigterm-seen"));
 }
 const turn = agent.session().prompt("use the tool");
@@ -60,5 +55,4 @@ console.log(`session ${sessionId}`);
 try {
   for await (const _ of turn) {}
 } catch {
-  // The parent stops this process mid-turn, so the turn may end in an error.
 }

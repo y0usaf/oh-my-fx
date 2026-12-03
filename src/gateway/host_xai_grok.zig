@@ -1,7 +1,3 @@
-//! Grok (xAI subscription) model requests sent through a host transport, for
-//! runtimes such as libfx whose network access belongs to the host. The
-//! request and its parsing are the CLI's own; only the HTTP client differs.
-//! The host adds the account's token and id; everything else is sent here.
 const std = @import("std");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
@@ -21,7 +17,6 @@ pub const Context = struct {
     transport: host_stream.Transport,
 };
 
-/// The context must outlive every stream started through the provider.
 pub fn provider(context: *Context) stream_provider.Provider {
     return .{
         .context = context,
@@ -33,8 +28,6 @@ pub fn provider(context: *Context) stream_provider.Provider {
     };
 }
 
-/// Loads the account's Grok models. Only host-managed access is supported:
-/// the host adds the account's credentials to the request.
 pub fn modelCatalogProvider(context: *Context) model_catalog.Provider {
     return .{
         .context = context,
@@ -66,7 +59,6 @@ fn fetchCatalog(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchIn
     };
     defer alloc.free(body);
 
-    // Modalities only enrich the list; without them every model reads as text-only.
     const modalities_url = xai_grok_models.modalitiesUrl(alloc) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = .{ .category = .runtime } };
@@ -95,7 +87,6 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     if (!xai_grok.acceptsCredential(request.credential)) {
         return stream_provider.failResult(error.GrokSubscriptionCredentialRequired);
     }
-    // The model travels in a header too.
     try xai_grok.validateModel(request.model);
     const context: *Context = @ptrCast(@alignCast(raw.?));
     const transport = context.transport;

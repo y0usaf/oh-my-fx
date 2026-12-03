@@ -1,13 +1,3 @@
-//! Program Resume Protocol (OSC 7577) reports for the interactive shell.
-//!
-//! fx tells the terminal which command resumes the current session, or that
-//! the earlier command no longer applies. Each report ends with a SHA-256 tag
-//! over its body and the token. The encoder reads no environment, clock, or
-//! file and allocates nothing: the caller passes the token and the time in.
-//! `takeToken` is the one function that changes process state. It runs once at
-//! startup, removes the token from the environment, and keeps it for `keptToken`.
-//! Specification: https://www.superlogical.com/rex/docs/build/program-resume
-
 const std = @import("std");
 
 pub const token_env_name = "OSC7577_TOKEN";
@@ -23,7 +13,6 @@ const prefix = "\x1b]7577;";
 const terminator = "\x1b\\";
 const mac_field = ":mac=";
 const resume_argument = "--resume";
-/// A u32 or a positive i64 with its sign fits in this many bytes.
 const max_decimal_bytes: usize = 20;
 const last_c0_control: u21 = 0x1f;
 const delete_codepoint: u21 = 0x7f;
@@ -34,12 +23,9 @@ const base64 = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars,
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const token_entry_prefix = token_env_name ++ "=";
 
-/// `takeToken` sets these once at startup, before any thread starts. They are
-/// read-only after that.
 var process_token_buffer: [max_token_bytes]u8 = undefined;
 var process_token_len: usize = 0;
 
-/// `rememberProgramName` sets these once at startup, before any thread starts.
 var program_name_buffer: [max_program_name_bytes]u8 = undefined;
 var program_name_len: usize = 0;
 
@@ -58,8 +44,6 @@ fn isTokenByte(byte: u8) bool {
     };
 }
 
-/// Removes every OSC7577_TOKEN entry from `envp`, in place, and keeps the first
-/// valid value. Entries for other names keep their order.
 pub fn takeToken(envp: [*:null]?[*:0]c_char) void {
     var read: usize = 0;
     var write: usize = 0;
@@ -85,14 +69,11 @@ fn keepFirstValidToken(value: []const u8) void {
     process_token_len = value.len;
 }
 
-/// The token `takeToken` kept, or null when the environment had none.
 pub fn keptToken() ?[]const u8 {
     if (process_token_len == 0) return null;
     return process_token_buffer[0..process_token_len];
 }
 
-/// Keeps `argv0` as the program name when it is a bare command name. A path
-/// keeps nothing, so the terminal looks the name up on its own PATH.
 pub fn rememberProgramName(argv0: [*:0]const c_char) void {
     const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(argv0)), 0);
     if (!isBareProgramName(name)) return;
@@ -106,14 +87,11 @@ fn isBareProgramName(name: []const u8) bool {
     return isSafeText(name);
 }
 
-/// The bare program name that `rememberProgramName` kept, or null.
 pub fn programName() ?[]const u8 {
     if (program_name_len == 0) return null;
     return program_name_buffer[0..program_name_len];
 }
 
-/// Puts the kept token back into `environ` for the relaunch that continues this
-/// session. Returns false, and puts nothing, when no token was kept.
 pub fn putToken(environ: *std.process.Environ.Map) !bool {
     const value = keptToken() orelse return false;
     try environ.put(token_env_name, value);
@@ -137,8 +115,6 @@ pub const Command = struct {
     cwd: ?[]const u8 = null,
 };
 
-/// Returns the full report in `buffer`, or null when the command cannot be
-/// reported. The returned slice borrows `buffer`.
 fn encodeReport(buffer: *[max_sequence_bytes]u8, command: Command, token: []const u8) ?[]const u8 {
     if (!isReportableCommand(command) or !isValidToken(token)) return null;
     var sink = newSequence(buffer);
@@ -149,8 +125,6 @@ fn encodeReport(buffer: *[max_sequence_bytes]u8, command: Command, token: []cons
     return finishSequence(&sink, token);
 }
 
-/// Returns a report that removes the record for this pid. The returned slice
-/// borrows `buffer`.
 fn encodeClear(buffer: *[max_sequence_bytes]u8, pid: u32, time_s: i64, token: []const u8) ?[]const u8 {
     if (!isPidAndTimeValid(pid, time_s) or !isValidToken(token)) return null;
     var sink = newSequence(buffer);
@@ -161,12 +135,8 @@ fn encodeClear(buffer: *[max_sequence_bytes]u8, pid: u32, time_s: i64, token: []
 
 pub const Reporter = struct {
     last_session_id: [max_session_id_bytes]u8 = undefined,
-    /// Null until the first session ID is seen. A longer ID sets the length
-    /// without its bytes, so it never matches a later ID.
     last_session_len: ?usize = null,
     reported: bool = false,
-    /// Holds the bytes that `update` and `clear` return. Those slices stay
-    /// valid until the next call.
     sequence: [max_sequence_bytes]u8 = undefined,
 
     pub const Process = struct {
@@ -189,9 +159,6 @@ pub const Reporter = struct {
         return self.clear(token, process.pid, process.time_s);
     }
 
-    /// True when `update` can report `resume_value` for this process. Ask before
-    /// `update`: `update` records the session ID even when its report does not
-    /// fit, so a caller that falls back to the ID cannot call it again.
     pub fn resumeValueFits(token: []const u8, process: Process, resume_value: []const u8) bool {
         var buffer: [max_sequence_bytes]u8 = undefined;
         return encodeResume(&buffer, process, resume_value, token) != null;
@@ -203,8 +170,6 @@ pub const Reporter = struct {
         return encodeClear(&self.sequence, pid, time_s, token);
     }
 
-    /// True when `update` would act on this session ID, so a caller can skip
-    /// building the process report when nothing changed.
     pub fn changed(self: *const Reporter, session_id: []const u8) bool {
         return !self.isLastSessionId(session_id);
     }
@@ -223,8 +188,6 @@ pub const Reporter = struct {
     }
 };
 
-/// Returns the report that resumes the session named by `resume_value`, which
-/// is the session ID or its folder. The returned slice borrows `buffer`.
 fn encodeResume(buffer: *[max_sequence_bytes]u8, process: Reporter.Process, resume_value: []const u8, token: []const u8) ?[]const u8 {
     const argv = [_][]const u8{ process.executable, resume_argument, resume_value };
     const command = Command{
@@ -255,8 +218,6 @@ fn isValidArgv(argv: []const []const u8) bool {
     return true;
 }
 
-/// The spec allows a first element that is an absolute path or a bare command
-/// name. A relative path such as "./run.sh" is not allowed.
 fn isValidFirstElement(name: []const u8) bool {
     if (isAbsolutePath(name)) return true;
     return name.len > 0 and name[0] != '-' and std.mem.findScalar(u8, name, '/') == null;
@@ -271,7 +232,6 @@ fn isAbsolutePath(path: []const u8) bool {
     return path.len > 0 and path[0] == '/';
 }
 
-/// Rejects text that is not UTF-8 or holds a C0 or C1 control character.
 fn isSafeText(text: []const u8) bool {
     var view = std.unicode.Utf8View.init(text) catch return false;
     var codepoints = view.iterator();
@@ -287,8 +247,6 @@ fn isControlCodepoint(codepoint: u21) bool {
         (codepoint >= first_c1_control and codepoint <= last_c1_control);
 }
 
-/// Writes one sequence into a fixed buffer. Every write fails instead of
-/// running past max_sequence_bytes, so no report can exceed the protocol limit.
 const Sink = struct {
     buffer: *[max_sequence_bytes]u8,
     len: usize,
@@ -345,8 +303,6 @@ fn appendCwd(sink: *Sink, cwd: ?[]const u8) bool {
     return sink.append(":cwd=") and sink.appendBase64(path);
 }
 
-/// The tag covers the body, one ":", and the token. The body is the bytes
-/// written so far, after the prefix.
 fn finishSequence(sink: *Sink, token: []const u8) ?[]const u8 {
     const digest = tagDigest(sink.buffer[prefix.len..sink.len], token);
     const hex = std.fmt.bytesToHex(digest, .lower);
@@ -499,8 +455,6 @@ test "report rejects a pid of 0 and a time that is not positive" {
 }
 
 test "report of exactly max_sequence_bytes is accepted and a longer one is rejected" {
-    // Pid 74877 and time 1795 leave 104 fixed bytes around the argv, so a
-    // base64 blob of 1936 bytes (1452 bytes of input) fills the buffer.
     var buffer: [max_sequence_bytes]u8 = undefined;
     const fits: [1452]u8 = @splat('a');
     const fit_argv = [_][]const u8{ "nvim", &fits };

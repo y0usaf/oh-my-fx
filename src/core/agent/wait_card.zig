@@ -1,9 +1,3 @@
-//! The card a view shows for a subagent's wait that only the person can
-//! continue: a request out of credits, a provider's refusal or an expired
-//! sign-in (kind E). The card owns a copy of what it draws, so the subagent's
-//! status row stays the only source of truth and the view never borrows it
-//! (`tests/tla/subagent/ViewWaits.tla` ShownWhenFree, NoStaleShown).
-
 const std = @import("std");
 const recovery = @import("../recovery/recovery.zig");
 const types = @import("../shared/types.zig");
@@ -11,8 +5,6 @@ const types = @import("../shared/types.zig");
 pub const Kind = enum {
     sign_in,
     quota,
-    /// A provider's daily limit. Waiting for its reset is the only retry, so
-    /// the card offers none.
     daily_limit,
     rejected,
     too_long,
@@ -30,8 +22,6 @@ pub const Kind = enum {
     }
 };
 
-/// What the person can press on the card. `cancel` is Esc: it ends the
-/// subagent's turn, and it is not one of the numbered choices.
 pub const Choice = enum { retry, sign_in, change_model, open_screen, stop, cancel };
 
 const retry_and_sign_in = [_]Choice{ .retry, .sign_in, .change_model, .open_screen, .stop };
@@ -43,25 +33,16 @@ const name_max_bytes = 64;
 const reason_max_bytes = recovery.Text.capacity;
 const detail_max_bytes = recovery.Text.capacity;
 
-/// The status text is `reason · what follows`. The keys live after that
-/// separator on most waits, so the card cuts there and draws them as choices.
 const reason_separator = " \u{b7} ";
 
-/// One subagent's wait, copied into the view that holds it. `asked` is the
-/// wait's place in its tree's order (`ChildAgent.wait_asked`): the view
-/// returns the copy when the subagent raises a newer wait, and keeps it while
-/// the stamp holds (`tests/tla/subagent/ViewWaits.tla` OldestFirst).
 pub const WaitCardPrompt = struct {
     active: bool = false,
     asked: u64 = 0,
     kind: Kind = .rejected,
     name: [name_max_bytes]u8 = undefined,
     name_len: usize = 0,
-    /// The reason alone: the status row before its separator.
     reason: [reason_max_bytes]u8 = undefined,
     reason_len: usize = 0,
-    /// What the wait says besides its reason, such as the sign-in countdown,
-    /// which moves every second and must not freeze in the copy.
     detail: [detail_max_bytes]u8 = undefined,
     detail_len: usize = 0,
     selected: usize = 0,
@@ -111,9 +92,6 @@ pub const WaitCardPrompt = struct {
         self.selected = @intCast(@mod(current + delta, @as(i32, @intCast(count))));
     }
 
-    /// Copies the wait `status` describes, stamped `asked`, under `name`.
-    /// Returns whether what the person reads changed, so a caller repaints
-    /// the countdown as it ticks and nothing else.
     pub fn sync(self: *WaitCardPrompt, asked: u64, status: types.RouteRecoveryStatus, name: []const u8) bool {
         const text = status.text.slice();
         const cut = std.mem.find(u8, text, reason_separator) orelse text.len;
@@ -134,7 +112,6 @@ pub const WaitCardPrompt = struct {
         return changed;
     }
 
-    /// One choice's label, with `buf` backing the name it carries.
     pub fn labelFor(self: *const WaitCardPrompt, choice: Choice, buf: []u8) []const u8 {
         return switch (choice) {
             .retry => "Retry",
@@ -147,9 +124,6 @@ pub const WaitCardPrompt = struct {
     }
 };
 
-/// The Enter that follows a card's answer: the card hid the view's draft,
-/// and that Enter must not submit it. One keystroke is dropped; any other
-/// key disarms the guard, so a later Enter is the person's own.
 pub const EnterGuard = struct {
     armed: bool = false,
 
@@ -157,8 +131,6 @@ pub const EnterGuard = struct {
         self.armed = true;
     }
 
-    /// True when `byte` is the Enter to drop: a carriage return, or the line
-    /// feed some keys and pastes send for it.
     pub fn dropEnter(self: *EnterGuard, byte: u8) bool {
         const drop = self.armed and (byte == '\r' or byte == '\n');
         self.armed = false;
@@ -168,7 +140,6 @@ pub const EnterGuard = struct {
 
 fn copyInto(buf: []u8, text: []const u8) usize {
     var len = @min(text.len, buf.len);
-    // Never end inside a character: a cut can fall in a multi-byte one.
     while (len > 0 and len < text.len and text[len] & 0xc0 == 0x80) len -= 1;
     @memcpy(buf[0..len], text[0..len]);
     return len;
@@ -195,7 +166,6 @@ test "wait card: the reason stops at the separator, so the keys stay out of it" 
     try std.testing.expectEqual(Kind.rejected, card.kind);
     try std.testing.expectEqualStrings("worker", card.nameText());
 
-    // A wait with no separator is its own reason.
     const no_keys = waitStatus(.too_long, "Still too long after compacting");
     try std.testing.expect(card.sync(8, no_keys, "worker"));
     try std.testing.expectEqualStrings("Still too long after compacting", card.reasonText());
@@ -211,7 +181,6 @@ test "wait card: the sign-in countdown is kept beside the reason" {
     try std.testing.expectEqualStrings("waiting 12s \u{b7} next try in 8s", card.detailText());
     try std.testing.expectEqual(Kind.sign_in, card.kind);
 
-    // The same wait one second later is the same item, and the countdown moved.
     const later = waitStatus(.sign_in, "Sign-in expired \u{b7} waiting 13s \u{b7} next try in 7s");
     try std.testing.expect(card.sync(3, later, "signer"));
     try std.testing.expectEqualStrings("waiting 13s \u{b7} next try in 7s", card.detailText());
@@ -238,15 +207,12 @@ test "wait card: the choices follow the kind, and the number a digit picks is th
         try std.testing.expectEqual(case.choices.len, drawn.len);
         for (case.choices, drawn, 0..) |expected, actual, index| {
             try std.testing.expectEqual(expected, actual);
-            // The digit the person reads beside a choice is the one that
-            // picks it.
             try std.testing.expectEqual(expected, card.choiceAt(index).?);
             try std.testing.expect(card.labelFor(actual, &label_buf).len > 0);
         }
         try std.testing.expect(card.choiceAt(case.choices.len) == null);
     }
 
-    // The labels say what the subagent's own screen offers.
     card.kind = .rejected;
     card.name_len = copyInto(&card.name, "worker");
     try std.testing.expectEqualStrings("Retry", card.labelFor(.retry, &label_buf));
@@ -256,7 +222,6 @@ test "wait card: the choices follow the kind, and the number a digit picks is th
     try std.testing.expectEqualStrings("Stop worker", card.labelFor(.stop, &label_buf));
     try std.testing.expectEqualStrings("Cancel this turn", card.labelFor(.cancel, &label_buf));
 
-    // Arrows wrap, and the highlight is always one of the drawn choices.
     card.kind = .content_filter;
     card.selected = 0;
     card.moveChoice(-1);
@@ -272,16 +237,12 @@ test "wait card: the Enter after an answer is dropped once, and any other key di
 
     guard.arm();
     try std.testing.expect(guard.dropEnter('\r'));
-    // Only that one Enter: the next one is the person's own.
     try std.testing.expect(!guard.dropEnter('\r'));
 
-    // Any other key is that keystroke's own, and disarms the guard.
     guard.arm();
     try std.testing.expect(!guard.dropEnter('a'));
     try std.testing.expect(!guard.dropEnter('\r'));
 
-    // A line feed is the Enter some keys and pastes send, so it is dropped
-    // too: the draft it would submit is the same one.
     guard.arm();
     try std.testing.expect(guard.dropEnter('\n'));
     try std.testing.expect(!guard.dropEnter('\n'));
@@ -289,12 +250,9 @@ test "wait card: the Enter after an answer is dropped once, and any other key di
 
 test "wait card: a cut name and reason stay valid text" {
     var card: WaitCardPrompt = .{};
-    // 63 ASCII bytes and a two-byte character: the 64-byte cut falls inside
-    // the character.
     var name_buf: [name_max_bytes + 4]u8 = undefined;
     @memset(name_buf[0..63], 'n');
     @memcpy(name_buf[63..65], "\u{e9}");
-    // A reason that fills its text and ends on a three-byte character.
     var reason_buf: [recovery.Text.capacity]u8 = undefined;
     @memset(reason_buf[0 .. reason_buf.len - 3], 'r');
     @memcpy(reason_buf[reason_buf.len - 3 ..], "\u{20ac}");

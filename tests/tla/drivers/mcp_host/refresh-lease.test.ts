@@ -1,17 +1,3 @@
-// RefreshLease: real fx processes refresh one login through its refresh
-// lock on the file store, against the fake OAuth server
-// (../mcp/fakes/oauth.ts), which answers the first refreshes late. The
-// harness freezes or kills the fx holding the lock, or holds it itself with
-// no stamp as an older fx does. Each process is `fx mcp show web` with the
-// saved login expired, so it refreshes before its first request. Their
-// "MCP refresh lock" and "MCP refresh went ahead" trace lines and the
-// harness's steps are checked by TLC against RefreshLeaseTrace.tla, the
-// rules of RefreshLease.tla on the real clock, and each run asserts what it
-// must show. `fx mcp show` refreshes while it starts the server, which the
-// engine gives 10 s (src/mcp/core/era.zig probe_timeout_ms), so one that
-// waits longer reports the server as retrying whatever the lock does: these
-// runs check the lock, and tests/e2e/mcp-auth.test.ts checks fx processes
-// already connected.
 import { expect, test } from "bun:test";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -20,15 +6,11 @@ import { artifacts, binary } from "../lib/context";
 import { cliLogin, fixture, fxEnv, save, startFake, storePath, waitFor, writeProfile, type Fixture } from "./driver";
 import { checkTrace, type TraceRecord, type Verdict } from "./trace";
 
-/** runtime.zig refresh_answer_ms, credentials.zig call_budget_ms and hold_slack_ms. */
 const REFRESH_MAX = 30_000;
 const BUDGET = 10_000;
 const SLACK = 2_000;
-/** Scheduling noise allowed around every deadline. */
 const TOLERANCE = 600;
 
-// fx times its stamps on Zig's awake clock, CLOCK_UPTIME_RAW on macOS and
-// CLOCK_MONOTONIC on Linux. Bun's hrtime is neither, so both are read from libc.
 const uptime = process.platform === "darwin"
   ? dlopen("/usr/lib/libSystem.B.dylib", { clock_gettime_nsec_np: { args: [FFIType.i32], returns: FFIType.u64 } }).symbols
   : null;
@@ -46,7 +28,6 @@ function awakeMs(): number {
 interface Proc { label: string; child: ReturnType<typeof Bun.spawn>; trace: string; done: Promise<{ code: number; out: string; err: string }> }
 interface Scene { f: Fixture; fake: Awaited<ReturnType<typeof startFake>>; t0: number; records: TraceRecord[]; procs: Proc[]; holders: ReturnType<typeof Bun.spawn>[] }
 
-/** A signed-in login to the fake, saved and then expired, so the next fx refreshes it. */
 async function scene(name: string, server: Record<string, unknown>): Promise<Scene> {
   const f = fixture(artifacts, name);
   const fake = await startFake(f, server);
@@ -60,7 +41,6 @@ async function scene(name: string, server: Record<string, unknown>): Promise<Sce
   return { f, fake, t0: awakeMs(), records: [], procs: [], holders: [] };
 }
 
-/** Sets the saved login's expiry a minute back. */
 function expire(f: Fixture) {
   const doc = JSON.parse(readFileSync(storePath(f), "utf8"));
   for (const s of doc.servers) {
@@ -91,7 +71,6 @@ function start(s: Scene, label: string): Proc {
 
 interface Seen { takes: number[]; stamps: number[]; releases: number[]; goaheads: { at: number; started: number }[]; events: { event: string; at: number; started?: number }[] }
 
-/** The process's refresh lock lines, on the scene's clock, also in the order it wrote them. */
 function seen(s: Scene, p: Proc): Seen {
   const text = existsSync(p.trace) ? readFileSync(p.trace, "utf8") : "";
   const out: Seen = { takes: [], stamps: [], releases: [], goaheads: [], events: [] };
@@ -116,7 +95,6 @@ async function waitForTake(s: Scene, p: Proc) {
   await waitFor(`${p.label} taking the refresh lock`, () => seen(s, p).takes.length > 0, 30_000, 10);
 }
 
-/** Waits for every process, folds their lines into the trace, and has TLC check it. */
 async function finish(s: Scene): Promise<{ verdict: Verdict; seen: Seen[]; results: Awaited<Proc["done"]>[] }> {
   const results = await Promise.all(s.procs.map((p) => p.done));
   const all = s.procs.map((p) => seen(s, p));
@@ -125,8 +103,6 @@ async function finish(s: Scene): Promise<{ verdict: Verdict; seen: Seen[]; resul
       s.records.push({ event: e.event, data: { p: p.label, at: e.at, ...(e.started === undefined ? {} : { started: e.started }) }, at: e.at });
     }
   }
-  // Time order. One process's lines keep the order it wrote them; between
-  // processes, at the same millisecond a release comes before a take.
   const rank: Record<string, number> = { kill: 0, release: 0, foreign_release: 0, thaw: 1, freeze: 2, goahead: 3, take: 4, foreign: 4, stamp: 5 };
   const order = new Map(s.records.map((r, k) => [r, k]));
   const who = (r: TraceRecord) => (r.data as { p?: string } | undefined)?.p;
@@ -155,7 +131,6 @@ test("a refresh answered 15 s late: the next fx waits for it and takes the login
     await waitFor("the first refresh", () => refreshes(s).length === 1, 10_000, 10);
     const second = start(s, "second");
     const { verdict, seen: all } = await finish(s);
-    // One refresh went out: the second waited for the lock and took what the first saved.
     expect(refreshes(s).length).toBe(1);
     expect(all.map((v) => v.goaheads.length)).toEqual([0, 0]);
     expect(all[1]!.takes[0]!).toBeGreaterThanOrEqual(all[0]!.releases[0]!);
@@ -165,13 +140,11 @@ test("a refresh answered 15 s late: the next fx waits for it and takes the login
 }, 120_000);
 
 test("a refresher frozen with its refresh out: the next fx goes ahead 32 s after its stamp, not before", async () => {
-  // rotate false: the token the frozen one sent still works, so the next one's refresh succeeds.
   const s = await scene("rl-frozen", { refreshDelayMs: [60_000], rotate: false });
   try {
     const first = start(s, "first");
     await waitForTake(s, first);
     await waitFor("the first refresh", () => refreshes(s).length === 1, 10_000, 10);
-    // ctrl+z: it stops holding the lock, its refresh still out.
     process.kill(first.child.pid, "SIGSTOP");
     note(s, "freeze", "first");
     const second = start(s, "second");
@@ -179,7 +152,6 @@ test("a refresher frozen with its refresh out: the next fx goes ahead 32 s after
     first.child.kill("SIGKILL");
     note(s, "kill", "first");
     const { verdict, seen: all } = await finish(s);
-    // It went ahead once, 32 s after the frozen one's last stamp, and its refresh went out.
     expect(all[1]!.goaheads.length).toBe(1);
     expect(all[1]!.goaheads[0]!.at - Math.max(...all[0]!.stamps)).toBeGreaterThanOrEqual(REFRESH_MAX + SLACK - TOLERANCE);
     expect(refreshes(s).length).toBe(2);
@@ -190,7 +162,6 @@ test("a refresher frozen with its refresh out: the next fx goes ahead 32 s after
 test("an older fx holds the refresh lock and stamps nothing: the next fx goes ahead 32 s after it starts", async () => {
   const s = await scene("rl-older", { rotate: false });
   try {
-    // One refresh first, so the lock file exists, and the login expired again.
     const once = start(s, "once");
     expect((await once.done).code).toBe(0);
     expire(s.f);

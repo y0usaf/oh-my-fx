@@ -1,7 +1,3 @@
-//! The Vercel side of the built-in remote runner: the login (R2, R3) and the
-//! calls that setup makes (U5, U6, U8, R5). Outside this folder, code imports
-//! only this file.
-
 const credentials = @import("credentials.zig");
 const transport = @import("transport.zig");
 const api = @import("api.zig");

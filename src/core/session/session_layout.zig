@@ -12,9 +12,6 @@ pub fn sessionDirPath(alloc: Allocator, sessions_dir: []const u8, session_id: []
     return std.Io.Dir.path.join(alloc, &.{ sessions_dir, session_id });
 }
 
-/// The sessions v2 root inside the v1 sessions folder. No v1 id can take
-/// this name in any case (macOS folders are case-insensitive by default),
-/// so every scan of the v1 folder skips it and no v1 path reaches it.
 pub const sessions_v2_dir = "v2";
 
 pub fn validateSessionId(session_id: []const u8) !void {
@@ -31,9 +28,6 @@ pub fn validateSessionId(session_id: []const u8) !void {
     }
 }
 
-/// The ID of the session a folder names, for `--resume <folder>`. The folder
-/// must sit directly in `sessions_v2_root`. Both paths are resolved first, so
-/// a symlink or `..` that leaves that folder is refused. The caller owns the ID.
 pub fn sessionIdFromFolder(alloc: Allocator, sessions_v2_root: []const u8, folder: []const u8) error{ NotSessionFolder, OutOfMemory }![]u8 {
     const root = io_mod.realpathAlloc(alloc, sessions_v2_root) catch |err| return mapRealpathError(err);
     defer alloc.free(root);
@@ -50,9 +44,6 @@ fn mapRealpathError(err: anyerror) error{ NotSessionFolder, OutOfMemory } {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.NotSessionFolder;
 }
 
-/// A fresh id: 9 random bytes as base64url. It never starts with `-`, so no
-/// command reads it as a flag, as `fx session` reads an id that starts with
-/// `--`. The caller owns the id.
 pub fn generateSessionId(alloc: Allocator) ![]u8 {
     var random_bytes: [session_id_random_bytes]u8 = undefined;
     const id = try alloc.alloc(u8, session_id_encoded_bytes);
@@ -90,7 +81,6 @@ test "generated session id is a compact url-safe token" {
 }
 
 test "a generated session id never starts with a dash" {
-    // One random id in 64 would start with `-`.
     for (0..4096) |_| {
         const id = try generateSessionId(std.testing.allocator);
         defer std.testing.allocator.free(id);

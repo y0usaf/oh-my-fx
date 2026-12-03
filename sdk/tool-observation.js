@@ -1,5 +1,3 @@
-// Observations of host-owned effects. Helpers call the effect exactly once,
-// preserve its value/error, and never await an instrumentation callback.
 export function toolObservation(scope, callId, hooks, emit, signal) {
   const report = (error) => {
     try {
@@ -52,7 +50,6 @@ export function toolObservation(scope, callId, hooks, emit, signal) {
     if (signal.aborted) abort();
     return finish;
   }
-  // The same observer for a host-created child engine, which keeps the parent tool relationship.
   const childObserve = () => ({
     ...hooks,
     parent: {
@@ -181,7 +178,6 @@ export function toolObservation(scope, callId, hooks, emit, signal) {
       }
     },
     childObserve,
-    /** @deprecated Use `childObserve()`. */
     childHooks: childObserve,
   };
 }

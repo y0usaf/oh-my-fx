@@ -34,8 +34,6 @@ const SKIP_TMUX = !tmuxAvailable();
 const TIMEOUT = 30_000;
 const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 
-/// Whether `chflags` can make a file immutable here, as macOS can and Linux
-/// cannot without root.
 function canMakeImmutable(): boolean {
   const probe = mkdtempSync(join(tmpdir(), "fx-e2e-immutable-probe-"));
   try {
@@ -162,8 +160,6 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
         await session.waitForComposer(10_000);
         await session.sendText("/help");
-        // Typing "/help" opens the command menu, whose one row puts the
-        // description at another column, so wait for the catalog Enter opens.
         const wide = await session.waitForPane(
           (pane) => pane.includes("tab category") && pane.includes("show available slash commands"),
           5_000,
@@ -228,8 +224,6 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
             FX_AUTO_UPGRADE: "0",
             FX_DISABLE_KEYCHAIN: "1",
             FX_TEST_SKIP_ONBOARDING: "1",
-            // The narrow widths below leave room for this model's label, so
-            // the test does not follow the built-in default's name.
             FX_MODEL: "spacexai/grok-4.7",
           },
           stderrPath,
@@ -554,7 +548,6 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         await session.waitForText("SECOND_LAUNCH_REPLY", 10_000);
         await session.waitForPane((pane) => hasEmptyComposer(pane), 10_000);
         expect(gateway.requests).toHaveLength(2);
-        // The second request carries the resumed history before the new prompt.
         const second = gateway.requests[1].body;
         expect(second).toContain("first launch fixture prompt");
         expect(second).toContain("second launch fixture prompt");
@@ -601,7 +594,6 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
           height: 18,
         });
         await session.waitForComposer(10_000);
-        // Three local notices, one after another.
         for (const view of ["effective", "workspace", "global"]) {
           await session.sendText(`/allowlist view ${view}`);
           await session.waitForPane((pane) => pane.includes(`* allowlist: ${view} persistent allow rules`), 5_000);
@@ -740,8 +732,6 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         });
         const pane = await session.waitForComposer(5_000);
         expect(hasEmptyComposer(pane)).toBe(true);
-        // After the first frame the shell starts every server in the
-        // background; this one never answers. Quitting waits for no server.
         const connectDeadline = Date.now() + 5_000;
         while (requests < 1 && Date.now() < connectDeadline) {
           await Bun.sleep(25);
@@ -775,8 +765,6 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         JSON.stringify({ mcp: { remote: { type: "http", url: "http://127.0.0.1:9/mcp", enabled: true } } }),
       );
       const tracePath = join(root, "trace.log");
-      // Another fx holds the store's lock, so reading the saved logins waits
-      // for it, then gives up after 2 s.
       const holder = Bun.spawn(
         ["perl", "-e", 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; $| = 1; print "held\n"; sleep $ARGV[1];', lock, "20"],
         { stdout: "pipe" },
@@ -800,7 +788,6 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         const firstFrame = trace.indexOf("attempt_end outcome=committed");
         expect(gaveUp).toBeGreaterThan(-1);
         expect(firstFrame).toBeGreaterThan(-1);
-        // The first frame is drawn while the saved logins are still being read.
         expect(firstFrame).toBeLessThan(gaveUp);
       } finally {
         holder.kill();
@@ -814,8 +801,6 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
     TIMEOUT,
   );
 
-  // Before, the menu waited for the saved logins on the UI thread, so /mcp
-  // right after launch froze the shell until they were read.
   test(
     "with the MCP sign-in store busy, /mcp opens before the saved logins are read",
     async () => {
@@ -831,7 +816,6 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
       );
       const tracePath = join(root, "trace.log");
       const loaded = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "").includes("MCP credentials not loaded");
-      // Another fx holds the store's lock: reading the saved logins waits 2 s for it.
       const holder = Bun.spawn(
         ["perl", "-e", 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; $| = 1; print "held\n"; sleep $ARGV[1];', lock, "20"],
         { stdout: "pipe" },
@@ -847,9 +831,7 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         expect(loaded()).toBe(false);
         await session.sendText("/mcp");
         await session.waitForText("MCP servers  1", 5_000);
-        // Still being read when the menu shows.
         expect(loaded()).toBe(false);
-        // Once they're read, the menu goes on working.
         const deadline = Date.now() + 10_000;
         while (!loaded() && Date.now() < deadline) await Bun.sleep(50);
         expect(loaded()).toBe(true);
@@ -874,7 +856,6 @@ describe.skipIf(SKIP_TMUX)("tui: standard terminal variables", () => {
   test(
     "NO_COLOR keeps the session and removes its colors",
     async () => {
-      // The same screen with and without NO_COLOR, so the check can't pass vacuously.
       const screens: string[] = [];
       for (const noColor of [undefined, "1"]) {
         const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-no-color-")));
@@ -891,7 +872,6 @@ describe.skipIf(SKIP_TMUX)("tui: standard terminal variables", () => {
         });
         await session.waitForComposer(TIMEOUT);
         await session.sendText("/help");
-        // A row on the menu's first page, which the visible rows always show.
         await session.waitForPane((pane) => pane.includes("/status"), TIMEOUT);
         screens.push(await session.captureFullScrollbackEscapes());
         await session.kill();
@@ -907,14 +887,11 @@ describe.skipIf(SKIP_TMUX)("tui: standard terminal variables", () => {
   test(
     "TERM=dumb refuses the interactive session and points to fx ask",
     async () => {
-      // The session needs cursor movement, which a dumb terminal lacks.
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-dumb-term-")));
       session = await TmuxSession.create({
         env: { HOME: home, FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1", TERM: "dumb" },
         remainOnExit: true,
       });
-      // The pane's wrapper records fx's exit status as fx exits; tmux can mark
-      // the pane dead many seconds later.
       await session.waitForPane(() => session!.recordedExitStatus() !== null, TIMEOUT);
       expect(session.recordedExitStatus()).toBe(1);
       expect(await session.captureFullScrollback()).toContain(
@@ -929,8 +906,6 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
   test(
     "an error that stops startup is shown in plain words, with its name only in the trace",
     async () => {
-      // A file where the session store's folder belongs stops the resume with
-      // an error fx has no message of its own for.
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-startup-error-")));
       const home = join(root, "home");
       const stderrPath = join(root, "stderr.log");
@@ -954,8 +929,6 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
           stderrPath,
           remainOnExit: true,
         });
-        // The pane's wrapper records fx's exit status as fx exits; tmux can
-        // mark the pane dead many seconds later.
         await session.waitForPane(() => session!.recordedExitStatus() !== null, TIMEOUT);
         expect(session.recordedExitStatus()).toBe(1);
         expect(readFileSync(stderrPath, "utf8")).toBe("fx: session path unsafe\n");
@@ -974,13 +947,6 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
   test(
     "a debug recording that cannot start says why",
     async () => {
-      // A file-size limit of zero fails the tape's first write as a full disk
-      // does. The limit also covers a stderr file, so the message is read from
-      // the pane. It also stops an instrumented build's profile writer, so the
-      // script points LLVM_PROFILE_FILE into this test's folder: the empty
-      // profile then stays out of the PGSO training profiles. Unsetting it is
-      // not enough, because the Linux instrumented build falls back to a
-      // profile path inside the training folder.
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-recording-fault-")));
       const home = join(root, "home");
       const limited = join(root, "limited.sh");
@@ -1004,8 +970,6 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
           },
           remainOnExit: true,
         });
-        // The pane's wrapper records fx's exit status as fx exits; tmux can
-        // mark the pane dead many seconds later.
         await session.waitForPane(() => session!.recordedExitStatus() !== null, TIMEOUT);
         expect(session.recordedExitStatus()).toBe(1);
         const shown = await session.captureFullScrollback();
@@ -1047,8 +1011,6 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
           stderrPath,
           remainOnExit: true,
         });
-        // The pane's wrapper records fx's exit status as fx exits; tmux can
-        // mark the pane dead many seconds later.
         await session.waitForPane(() => session!.recordedExitStatus() !== null, TIMEOUT);
         expect(session.recordedExitStatus()).toBe(1);
         expect(readFileSync(stderrPath, "utf8")).toBe("fx: unable to start terminal recording: permission denied.\n");
@@ -1067,8 +1029,6 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
   test.skipIf(!canMakeImmutable())(
     "a debug recording into an immutable file says permission denied",
     async () => {
-      // An immutable file fails the open with EPERM, which Zig reports apart
-      // from the EACCES a read-only folder gives.
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-recording-immutable-")));
       const home = join(root, "home");
       const tape = join(root, "tape.fxtape");
@@ -1092,8 +1052,6 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
           stderrPath,
           remainOnExit: true,
         });
-        // The pane's wrapper records fx's exit status as fx exits; tmux can
-        // mark the pane dead many seconds later.
         await session.waitForPane(() => session!.recordedExitStatus() !== null, TIMEOUT);
         expect(session.recordedExitStatus()).toBe(1);
         expect(readFileSync(stderrPath, "utf8")).toBe("fx: unable to start terminal recording: permission denied.\n");
@@ -1146,8 +1104,6 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
         TIMEOUT,
       );
 
-      // No key exists anywhere in this environment, so the api-key leaf skips
-      // the which-key column and opens the paste field directly.
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
       await session.waitForText("Paste or type a key", TIMEOUT);
@@ -1295,8 +1251,6 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         const pane = await session.waitForComposer(10_000);
         expect(pane).toContain("Run /help for commands");
         const escapes = await session.capturePaneEscapes();
-        // editor.foreground #FF0000 quantizes to xterm-256 color 196 without
-        // truecolor (Apple_Terminal), and themes the hint text at startup.
         expect(escapes).toContain("38;5;196");
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
@@ -1321,11 +1275,9 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
             "e2e-pair-dark.json": { name: "Pair Dark", type: "dark", colors: { hint: "#0000FF" } },
             "e2e-pair-light.json": { name: "Pair Light", type: "light", colors: { hint: "#00FF00" } },
           },
-          { fxTheme: "e2e-pair-dark", colorFgBg: "0;15" }, // light terminal
+          { fxTheme: "e2e-pair-dark", colorFgBg: "0;15" },
         );
         expect(pane).toContain("Run /help for commands");
-        // The light sibling's hint (#00FF00 -> xterm-256 46) applies, not the
-        // pinned dark theme's (#0000FF -> 21).
         expect(escapes).toContain("38;5;46");
         expect(escapes).not.toContain("38;5;21");
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -1350,10 +1302,9 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
           {
             "e2e-pair-dark.json": { name: "Pair Dark", type: "dark", colors: { hint: "#0000FF" } },
           },
-          { fxTheme: "e2e-pair-dark", colorFgBg: "0;15" }, // light terminal, no e2e-pair-light.json on disk
+          { fxTheme: "e2e-pair-dark", colorFgBg: "0;15" },
         );
         expect(pane).toContain("Run /help for commands");
-        // Builtin fx-light hint, not the mismatched dark theme's blue.
         expect(escapes).toContain("38;5;235");
         expect(escapes).not.toContain("38;5;21");
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -1377,10 +1328,9 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
           root,
           {
             "e2e-pair-dark.json": { name: "Pair Dark", type: "dark", colors: { hint: "#0000FF" } },
-            // Misdeclared: named -light but says dark, with a green marker.
             "e2e-pair-light.json": { name: "Pair Light", type: "dark", colors: { hint: "#00FF00" } },
           },
-          { fxTheme: "e2e-pair-dark", colorFgBg: "0;15" }, // light terminal
+          { fxTheme: "e2e-pair-dark", colorFgBg: "0;15" },
         );
         expect(pane).toContain("Run /help for commands");
         expect(escapes).toContain("38;5;235");
@@ -1408,10 +1358,9 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
           {
             "e2e-accent.json": { name: "E2E Accent", type: "dark", colors: { hint: "#FF0000" } },
           },
-          { settingsTheme: "e2e-accent", colorFgBg: "15;0" }, // dark terminal, no FX_THEME
+          { settingsTheme: "e2e-accent", colorFgBg: "15;0" },
         );
         expect(pane).toContain("Run /help for commands");
-        // The configured theme's hint (#FF0000 -> xterm-256 196) applies.
         expect(escapes).toContain("38;5;196");
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
@@ -1438,7 +1387,6 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
           { settingsTheme: "e2e-accent", fxTheme: "dark", colorFgBg: "15;0" },
         );
         expect(pane).toContain("Run /help for commands");
-        // Builtin fx-dark hint (255), not the configured theme's red.
         expect(escapes).toContain("38;5;255");
         expect(escapes).not.toContain("38;5;196");
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -1461,14 +1409,12 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         const { pane, escapes, stderrPath } = await startThemedSession(
           root,
           {},
-          { settingsTheme: "dark", colorFgBg: "15;0" }, // dark terminal, pinned dark
+          { settingsTheme: "dark", colorFgBg: "15;0" },
         );
         expect(pane).toContain("Run /help for commands");
-        expect(escapes).toContain("38;5;255"); // fx-dark hint
-        expect(escapes).not.toContain("38;5;235"); // fx-light hint
+        expect(escapes).toContain("38;5;255");
+        expect(escapes).not.toContain("38;5;235");
 
-        // The terminal reports a light-mode change mid-session (DEC 997);
-        // a pinned variant must not follow it.
         session!.sendKeysImmediate(["-H", "1b", "5b", "3f", "39", "39", "37", "3b", "32", "6e"]);
         await new Promise((resolve) => setTimeout(resolve, 1500));
 
@@ -1532,8 +1478,6 @@ describe.skipIf(SKIP_TMUX)("tui: theme notifications", () => {
         await session.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(stderrPath)}`);
         await session.waitForComposer(10_000);
 
-        // The suspend restore turns theme notifications off, so the terminal
-        // stops reporting light and dark switches until fx turns them on again.
         await session.sendKeys("C-z");
         await session.waitForPane((pane) => /stopped|suspended/i.test(pane), TIMEOUT);
         expect(readFileSync(capturePath, "latin1")).toContain(notificationsOff);

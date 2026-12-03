@@ -1,26 +1,10 @@
-//! Finds the Git worktree that holds a folder by reading names and small
-//! metadata files only. It never runs git and never follows a symlinked
-//! `.git`, so a repository's configuration cannot make it run a program and
-//! a planted link cannot point it elsewhere.
-//!
-//! The nearest folder at or above the start whose `.git` entry exists is the
-//! worktree root. That entry must be a directory or a regular file holding a
-//! `gitdir:` line. Any other entry, such as a symlink, a FIFO, an unreadable
-//! or oversized file, or a file without `gitdir:`, ends the walk with no
-//! repository instead of looking further up.
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 
-/// A `.git` file larger than this is not a gitdir file.
 pub const max_metadata_bytes: usize = 4096;
 
 pub const Found = struct {
-    /// The worktree root: the start folder or one of its ancestors, as a
-    /// slice of the start path.
     root: []const u8,
-    /// The repository's git directory: `<root>/.git`, or the folder a
-    /// `.git` file names, resolved against `root` when relative. Owned by
-    /// the allocator passed to `find`.
     git_dir: []u8,
 };
 
@@ -30,9 +14,6 @@ const Resolution = union(enum) {
     found: []u8,
 };
 
-/// The worktree holding `start`, which need not exist yet: a folder a
-/// mutation is about to create counts as its nearest existing ancestor's.
-/// Null outside a repository or at an invalid `.git` entry.
 pub fn find(alloc: std.mem.Allocator, start: []const u8) error{OutOfMemory}!?Found {
     var candidate = start;
     while (true) {
@@ -105,8 +86,6 @@ fn expectRoot(base: []const u8, sub: []const u8, want: ?[]const u8) !void {
         defer alloc.free(expected);
         try std.testing.expectEqualStrings(expected, found.?.root);
     } else {
-        // The temporary folder may itself sit inside a repository; only a
-        // root inside it would be wrong.
         if (found) |value| try std.testing.expect(!std.mem.startsWith(u8, value.root, base));
     }
 }
@@ -125,7 +104,6 @@ test "the nearest folder with a .git directory or gitdir file is the worktree ro
 
     try expectRoot(base, "repo", "repo");
     try expectRoot(base, "repo/src", "repo");
-    // A folder a mutation is about to create counts as its parent's.
     try expectRoot(base, "repo/src/new/deeper", "repo");
     try expectRoot(base, "repo/nested/x", "repo/nested");
     try expectRoot(base, "plain", null);
@@ -156,7 +134,6 @@ test "a symlinked, malformed, or oversized .git ends the walk with no repository
     const base = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
     defer std.testing.allocator.free(base);
 
-    // Each invalid entry stops the walk rather than reaching `outer`.
     try expectRoot(base, "outer/link/src", null);
     try expectRoot(base, "outer/junk/src", null);
     try expectRoot(base, "outer/huge/src", null);

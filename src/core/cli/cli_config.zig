@@ -1,6 +1,3 @@
-//! `fx config`: show the values set in fx's settings files in git's
-//! `key=value` format, and set or unset the plain preferences in the profile.
-
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
@@ -34,25 +31,17 @@ pub const Action = enum { list, get, set, unset, schema };
 
 pub const Options = struct {
     action: Action = .list,
-    /// The key `get`, `set`, or `unset` names; null for `list`.
     key: ?[]const u8 = null,
-    /// The value `set` writes, as typed.
     value: ?[]const u8 = null,
     scope: settings_entries.Scope = .all,
     show_origin: bool = false,
     format: output_contracts.OutputFormat = .text,
-    /// `schema --project`: describe `.fx.json` instead of `settings.json`.
     project: bool = false,
 };
 
 const ConfigFlag = enum { global, workspace, show_origin, json, project };
 const config_flag_ids = cli_flags.idTable(ConfigFlag, &builtin_commands.config_parse_options);
 
-/// Parses `fx config [list|get <key>|set <key> <value>|unset <key>]` and its
-/// flags. On a key that names no setting, sets `unknown_key` to the part that
-/// isn't known; on other mistakes in the words, sets `problem` to what is
-/// wrong. A value may start with a dash, as `-5` does. Slices borrow from
-/// `args`.
 pub fn parseArgs(
     args: []const [:0]const u8,
     unknown_key: *?settings_keys.UnknownPart,
@@ -96,7 +85,6 @@ pub fn parseArgs(
             "set needs a key and a value, as in fx config set fast_mode true"),
     }
     if (options.action == .list) return options;
-    // The schema is already JSON and describes files, not one scope's values.
     if (options.action == .schema) {
         if (options.scope != .all or options.show_origin or options.format == .json) return wordsProblem(problem, "schema takes only --project");
         return options;
@@ -111,18 +99,12 @@ pub fn parseArgs(
     options.key = key;
     if (options.action == .get) return options;
 
-    // Writes go to the profile's top level only: fx treats preferences in a
-    // workspace override as legacy and removes them when it saves.
     if (options.show_origin) return wordsProblem(problem, "--show-origin goes with list and get");
     if (options.scope == .workspace) return error.WorkspaceConfigWrite;
     if (options.action == .set) options.value = words[2];
     return options;
 }
 
-/// The plain preferences `set` and `unset` change, named by their dotted keys.
-/// Security and account keys aren't here on purpose: an agent can run
-/// `fx config` through its shell tool, so it must not be able to raise its own
-/// permissions or swap the model behind permission reviews.
 const Writable = enum {
     auto_compact_percent,
     auto_upgrade,
@@ -158,23 +140,16 @@ const Writable = enum {
 
 pub const Change = struct {
     patch: settings_store.UserSettingsPatch,
-    /// The value as it will be saved, or null for `unset`. Strings borrow from
-    /// the arguments.
     value: ?std.json.Value,
 };
 
 pub const WriteProblem = union(enum) {
     none,
-    /// The key isn't changed with `fx config`; what to use instead.
     refused: []const u8,
-    /// The value doesn't fit the key; what the key takes.
     invalid_value: []const u8,
-    /// The chord is one fx keeps for itself; the chord module says why.
     reserved: shortcut_rules.Reserved,
 };
 
-/// The profile change `set` or `unset` makes for `options`. Sets `problem` and
-/// fails for a key `fx config` doesn't change or a value the key can't take.
 pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSetting, InvalidConfigValue }!Change {
     const key = options.key.?;
     if (shortcutKeyOf(key)) |chord_key| return shortcutChange(options, chord_key, problem);
@@ -294,7 +269,6 @@ fn wordsProblem(problem: *?[]const u8, text: []const u8) error{InvalidConfigArgs
     return error.InvalidConfigArgs;
 }
 
-/// Whether `fx config set` and `unset` change `key`.
 pub fn settable(key: []const u8) bool {
     return std.meta.stringToEnum(Writable, key) != null or
         config_runtime.tool_placement.toolOfKey(key) != null or
@@ -305,18 +279,12 @@ const shortcut_prefix = "shortcuts.";
 const shortcut_json_buffer_bytes = 16 * 1024;
 const shortcut_value_expected = "an fx command line such as \"/fast\", or a model preset {\"provider\",\"model\",\"effort\",\"fast_mode\"}";
 
-/// The entry key a `shortcuts.<key>` setting names, or null for any other key.
-/// `shortcuts` alone is not an entry, so the whole object can't be replaced.
 fn shortcutKeyOf(key: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, key, shortcut_prefix)) return null;
     const rest = key[shortcut_prefix.len..];
     return if (rest.len == 0) null else rest;
 }
 
-/// A chord travels in the patch as a value, and the store spells it when it
-/// writes, so no slice points at a buffer that this function is about to lose.
-/// A key that is no chord, such as a malformed entry, is removed as written.
-/// The value is either one command line, such as `/fast`, or a preset's JSON.
 fn shortcutChange(options: Options, entry: []const u8, problem: *WriteProblem) error{ RefusedConfigSetting, InvalidConfigValue }!Change {
     if (options.action == .unset) {
         const patch: settings_store.ShortcutPatch = if (unsetChord(entry)) |chord|
@@ -346,9 +314,6 @@ fn shortcutChange(options: Options, entry: []const u8, problem: *WriteProblem) e
     return .{ .patch = .{ .shortcut = patch }, .value = .{ .string = raw } };
 }
 
-/// The chord an unset removes by identity. A reserved chord is found in the
-/// table, so an entry spelled in another case is still removed; a key that is no
-/// chord at all is removed by its raw name.
 fn unsetChord(entry: []const u8) ?shortcut_rules.Chord {
     return shortcut_rules.Chord.parseChecked(entry) catch |err| switch (err) {
         error.Malformed => null,
@@ -356,7 +321,6 @@ fn unsetChord(entry: []const u8) ?shortcut_rules.Chord {
     };
 }
 
-/// Refuses a chord fx keeps for itself, with the reason from the chord module.
 fn refuseReserved(problem: *WriteProblem, entry: []const u8) error{RefusedConfigSetting} {
     problem.* = if (shortcut_rules.reservedEntry(entry)) |reserved|
         WriteProblem{ .reserved = reserved }
@@ -365,7 +329,6 @@ fn refuseReserved(problem: *WriteProblem, entry: []const u8) error{RefusedConfig
     return error.RefusedConfigSetting;
 }
 
-/// Whether a set value is a preset object rather than a command line.
 fn startsPreset(raw: []const u8) bool {
     return std.mem.startsWith(u8, std.mem.trim(u8, raw, " \t\r\n"), "{");
 }
@@ -378,16 +341,11 @@ fn validatePresetText(raw: []const u8, problem: *WriteProblem) error{InvalidConf
     shortcut_rules.validateAction(value, builtin_commands.shortcutMayBind) catch return invalid(problem, shortcut_value_expected);
 }
 
-/// The check the settings store runs on the whole `shortcuts` object after a
-/// write: the same grammar `parseJsonObjectInto` applies at load time.
 fn checkShortcutMap(shortcuts: std.json.Value) bool {
     shortcut_rules.validateJsonObject(shortcuts, builtin_commands.shortcutMayBind) catch return false;
     return true;
 }
 
-/// "set a, b, or c" for every key in `Writable` under `group`, such as
-/// `sound`, so a switch added to `Writable` shows in its group's hint without
-/// a second list.
 fn groupHint(comptime group: []const u8) []const u8 {
     return comptime blk: {
         var names: []const []const u8 = &.{};
@@ -405,7 +363,6 @@ fn groupHint(comptime group: []const u8) []const u8 {
     };
 }
 
-/// What to use instead of `fx config` for a setting it doesn't change.
 fn ownerHint(key: []const u8) []const u8 {
     if (std.mem.eql(u8, key, "experimental")) return groupHint("experimental");
     const head = key[0 .. std.mem.findScalar(u8, key, '.') orelse key.len];
@@ -436,9 +393,6 @@ fn ownerHint(key: []const u8) []const u8 {
     return profile_paths.displayText("edit ~/.fx/settings.json");
 }
 
-/// `can't change permission_mode with fx config; use /permissions ...` or
-/// `invalid value for fast_mode: maybe (use true or false)`, where `via` names
-/// the surface, such as `fx config` or `--config`. Caller owns the result.
 pub fn formatWriteProblem(alloc: Allocator, key: []const u8, value: ?[]const u8, problem: WriteProblem, via: []const u8) ![]u8 {
     return switch (problem) {
         .none => alloc.dupe(u8, key),
@@ -456,7 +410,6 @@ fn formatReserved(alloc: Allocator, key: []const u8, via: []const u8, entry: sho
 
 pub const OverrideProblem = union(enum) {
     none,
-    /// The argument isn't `key=value`.
     malformed,
     unknown: settings_keys.UnknownPart,
     write: struct { key: []const u8, value: []const u8, problem: WriteProblem },
@@ -476,9 +429,6 @@ fn oneRunOverrideRefusal(key: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Parses one `--config key=value` for `fx ask`, with the keys, values, and
-/// checks of `fx config set`. On failure, `problem` says why. Slices borrow
-/// from `text`.
 pub fn parseOverride(text: []const u8, problem: *OverrideProblem) error{InvalidConfigOverride}!config_runtime.SettingOverride {
     const at = std.mem.findScalar(u8, text, '=') orelse return overrideProblem(problem, .malformed);
     const key = text[0..at];
@@ -503,9 +453,6 @@ fn overrideProblem(problem: *OverrideProblem, why: OverrideProblem) error{Invali
     return error.InvalidConfigOverride;
 }
 
-/// The message for a rejected `--config` value, such as `--config needs
-/// key=value` or `unknown setting fast_mdoe (did you mean fast_mode?)`.
-/// Caller owns the result.
 pub fn formatOverrideProblem(alloc: Allocator, problem: OverrideProblem) ![]u8 {
     return switch (problem) {
         .none, .malformed => alloc.dupe(u8, "--config needs key=value, such as --config fast_mode=on"),
@@ -519,7 +466,6 @@ pub const Loaded = struct {
     project: ?std.json.Parsed(std.json.Value) = null,
     entries: settings_entries.Entries,
     unknown: []output_contracts.ConfigUnknownSetting,
-    /// Holds the values of the `FX_*` entries.
     env: std.heap.ArenaAllocator,
 
     pub fn deinit(self: *Loaded, alloc: Allocator) void {
@@ -532,11 +478,6 @@ pub const Loaded = struct {
     }
 };
 
-/// Reads the settings files in `paths` and collects the entries and unknown
-/// keys for `scope`. Without a scope, the `FX_*` setting overrides set in this
-/// process come last, as fx applies them. When a file can't be read or parsed,
-/// sets `failed_file` to its display name and returns the error. Caller deinits
-/// the result.
 pub fn load(
     alloc: Allocator,
     paths: config_runtime.Paths,
@@ -600,18 +541,12 @@ pub fn load(
     };
 }
 
-/// A key's value in a run, as `fx config` reports it.
 pub const Effective = union(enum) {
-    /// fx resolves the key where `fx config` doesn't look, so it reports the
-    /// value the files set.
     unresolved,
-    /// fx uses no value, such as an unset theme.
     none,
     value: std.json.Value,
 };
 
-/// The keys `fx config` reads from the resolved state instead of the files.
-/// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
     "auto_compact_percent",           "auto_upgrade",           "cache_warming",
     "collapse_tool_calls",            "context",                "effort",
@@ -627,8 +562,6 @@ pub const resolved_keys = [_][]const u8{
     "theme",                          "ultrafast_mode",         "update_channel",
 };
 
-/// Keys `fx config` shows as the files set them: objects fx checks with its
-/// own rules, model choices, editor hints, and values fx manages itself.
 const files_only_keys = [_][]const u8{
     "$schema",                    "additional_directories", "codex_model",
     "context_limits",             "credential_source",      "disabledMcpjsonServers",
@@ -639,9 +572,6 @@ const files_only_keys = [_][]const u8{
     "yolo_acknowledged",
 };
 
-/// The value a run uses for `key`, read from a state that
-/// `startup_state.resolveSettings` filled; `provider` is the provider the run
-/// selects. Strings borrow from `state`, and `arena` holds anything built here.
 pub fn effectiveValue(
     arena: Allocator,
     state: *const startup_state.StartupState,
@@ -697,18 +627,12 @@ pub fn effectiveValue(
         return string(@tagName(config_runtime.tool_placement.placementOf(state.tool_placement, tool)));
     }
     if (shortcutKeyOf(key)) |entry| {
-        // The file's lines show only for a chord a run uses; an entry fx ignores
-        // shows nothing, and `fx doctor` names it.
         const split = splitShortcutEntry(entry) orelse return .none;
         return if (state.personal_shortcuts) |map| (if (map.find(split.chord) != null) .unresolved else .none) else .none;
     }
     return .unresolved;
 }
 
-/// A `shortcuts.` entry split into its chord and the field after it. A chord
-/// may end in a dot, so the whole text is tried as a chord first; otherwise the
-/// field starts at the last dot, as in `ctrl+..action`. `suffix` is "" or
-/// ".field", borrowed from the text.
 const ShortcutEntry = struct {
     chord: shortcut_rules.Chord,
     suffix: []const u8,
@@ -721,7 +645,6 @@ fn splitShortcutEntry(entry: []const u8) ?ShortcutEntry {
     return .{ .chord = chord, .suffix = entry[dot..] };
 }
 
-/// The text after `shortcuts.` in `key`, or null when `key` isn't under it.
 fn shortcutRest(key: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, key, shortcut_prefix)) return null;
     return key[shortcut_prefix.len..];
@@ -734,9 +657,6 @@ pub fn sameEntryKey(entry_key: []const u8, requested_key: []const u8) bool {
     return entry.chord.eql(query.chord) and std.mem.eql(u8, entry.suffix, query.suffix);
 }
 
-/// The entries `fx config get <key>` shows. A shortcut key matches by its chord
-/// in any spelling, such as `ALT+ctrl+k`, and by its field; the file's own
-/// keys are shown as written. Any other key uses the plain dotted lookup.
 pub fn lookupEntries(alloc: Allocator, entries: []const settings_entries.Entry, key: []const u8) ![]settings_entries.Entry {
     const rest = shortcutRest(key) orelse return settings_entries.lookup(alloc, entries, key);
     const query = splitShortcutEntry(rest) orelse return settings_entries.lookup(alloc, entries, key);
@@ -779,12 +699,6 @@ fn integer(arena: Allocator, value: usize) Allocator.Error!Effective {
     return .{ .value = .{ .number_string = try arena.print("{d}", .{value}) } };
 }
 
-/// The entries `fx config get` looks a key up in when no scope is chosen.
-/// `set` holds the values the files and `FX_*` variables set, lowest
-/// precedence first. Every resolved key gets the value a run uses, labeled
-/// with the highest layer that sets that value, or `default` when none does,
-/// as when nothing sets it or fx rejects or ignores what a file says. A key
-/// fx doesn't resolve keeps its last entry in `set`. Everything is in `arena`.
 pub fn effectiveEntries(
     arena: Allocator,
     state: *const startup_state.StartupState,
@@ -821,7 +735,6 @@ fn lastEntry(set: []const settings_entries.Entry, key: []const u8) settings_entr
     unreachable;
 }
 
-/// `value` labeled with the highest layer in `set` that sets it.
 fn labeled(set: []const settings_entries.Entry, key: []const u8, value: std.json.Value) settings_entries.Entry {
     var index = set.len;
     while (index > 0) {
@@ -833,9 +746,6 @@ fn labeled(set: []const settings_entries.Entry, key: []const u8, value: std.json
     return .{ .key = key, .value = value, .origin = .default };
 }
 
-/// Whether a file's `raw` value is the resolved `value`. Words are compared
-/// after the runtime's own parse, so an older spelling such as `yolo` matches
-/// `full-access`.
 fn sameValue(key: []const u8, raw: std.json.Value, value: std.json.Value) bool {
     switch (raw) {
         .string => |text| if (value == .string) {
@@ -872,8 +782,6 @@ fn jsonEqual(a: std.json.Value, b: std.json.Value) bool {
     };
 }
 
-/// The provider the settings files choose, which `FX_MODEL` applies to unless
-/// `FX_PROVIDER` picks another.
 fn savedProvider(entries: []const settings_entries.Entry) model_provider.ProviderId {
     var index = entries.len;
     while (index > 0) {
@@ -888,8 +796,6 @@ fn unknownSetting(key: settings_keys.UnknownKey, file: []const u8) output_contra
     return .{ .key = key, .file = file, .suggestion = settings_messages.closest(key.name, key.known) };
 }
 
-/// Why a settings file couldn't be loaded, in words, as in
-/// `~/.fx/settings.json can't be read: permission denied`.
 pub fn loadFailureReason(err: anyerror) []const u8 {
     return switch (err) {
         error.StreamTooLong => "is larger than 64 KiB",
@@ -901,9 +807,6 @@ pub fn loadFailureReason(err: anyerror) []const u8 {
     };
 }
 
-/// Why saving the profile's settings file failed, in words, with what to do
-/// where there is something, as in `failed to save ~/.fx/settings.json:
-/// another fx is saving settings; try again`.
 pub fn saveFailureReason(err: anyerror) []const u8 {
     return switch (err) {
         error.DurablePathUnsafe => unsafe_settings_path,
@@ -947,7 +850,6 @@ test "config args default to list and take scope, origin, and json flags" {
     try std.testing.expect(listed.show_origin);
     try std.testing.expectEqual(output_contracts.OutputFormat.json, listed.format);
 
-    // Keys are the current names.
     const got = try parseForTest(&.{ "get", "status_line.context", "--global" });
     try std.testing.expectEqualStrings("status_line.context", got.key.?);
     try std.testing.expectEqual(settings_entries.Scope.global, got.scope);
@@ -1079,7 +981,6 @@ test "a group's hint names every key fx config sets in it" {
     try std.testing.expectEqualStrings("set status_line.context, status_line.session, or status_line.workspace", ownerHint("status_line"));
     try std.testing.expectEqualStrings("set sound.attention_required, sound.max, or sound.turn_end", ownerHint("sound"));
     try std.testing.expectEqualStrings("set prompt_history.enabled", ownerHint("prompt_history"));
-    // A key under a group that fx config doesn't set keeps the general hint.
     try std.testing.expect(std.mem.find(u8, ownerHint("experimental.workspace_capture"), "edit") != null);
 }
 
@@ -1216,7 +1117,6 @@ test "load ends with the FX_* overrides fx applies, only without a scope" {
     try std.testing.expectEqual(settings_entries.Origin.env, steps[0].origin);
     try std.testing.expectEqualStrings("FX_MAX_AGENT_STEPS", steps[0].variable.?);
     try std.testing.expectEqual(@as(i64, 9), steps[0].value.integer);
-    // The saved provider decides which model FX_MODEL replaces.
     const models = try settings_entries.lookup(alloc, all.entries.items, "models.codex");
     defer alloc.free(models);
     try std.testing.expectEqualStrings("gpt-env", models[0].value.string);
@@ -1254,7 +1154,6 @@ test "fx config set writes each key with the type the settings list gives it" {
         errdefer std.debug.print("key {s}\n", .{path});
         const dot = comptime std.mem.findScalar(u8, path, '.');
         const key = settings_keys.find(path[0 .. dot orelse path.len]).?;
-        // Every child of an object setting is a switch.
         const kind: settings_keys.Kind = if (dot != null) .boolean else key.kind;
         var buffer: [32]u8 = undefined;
         const sample: []const u8 = switch (kind) {
@@ -1377,7 +1276,6 @@ test "fx config names what is wrong with its words" {
         try std.testing.expectError(error.InvalidConfigArgs, parseArgs(case.args, &unknown, &problem));
         try std.testing.expectEqualStrings(case.problem, problem.?);
     }
-    // A value may start with a dash; the value check rejects it later.
     const negative = try parseForTest(&.{ "set", "max_agent_steps", "-5" });
     try std.testing.expectEqualStrings("-5", negative.value.?);
 }
@@ -1418,14 +1316,11 @@ test "effective entries show the value in use and the layer that set it" {
     state.permission_mode = .yolo;
     state.agent_step_limit = 25;
     const set = [_]settings_entries.Entry{
-        // A rejected file value: the run uses the default.
         .{ .key = "max_agent_steps", .value = .{ .integer = -3 }, .origin = .global },
-        // An older spelling of the value in use.
         .{ .key = "permission_mode", .value = .{ .string = "yolo" }, .origin = .global },
         .{ .key = "models.codex", .value = .{ .string = "m" }, .origin = .global },
     };
     const all = try effectiveEntries(arena, &state, .gateway, &set);
-    // The keys something sets come first, in order.
     try std.testing.expectEqualStrings("max_agent_steps", all[0].key);
     try std.testing.expectEqual(@as(i64, 25), all[0].value.integer);
     try std.testing.expectEqual(settings_entries.Origin.default, all[0].origin);
@@ -1489,7 +1384,6 @@ test "a step count past a JSON integer is shown, not cast" {
     try std.testing.expectEqualStrings("18446744073709551615", effective.value.number_string);
 }
 
-/// The entry name a shortcut patch writes, spelled canonically in `buffer`.
 fn keyTextOf(patch: settings_store.ShortcutPatch, buffer: *[shortcut_rules.max_key_bytes]u8) []const u8 {
     if (patch.chord) |chord| return chord.format(buffer).?;
     return patch.key;

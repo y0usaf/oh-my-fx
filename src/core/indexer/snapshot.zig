@@ -1,12 +1,3 @@
-//! Saved trees for one scope (format v4), so `@` can paint at launch and a
-//! refresh can confirm nothing changed without reading folders again. The
-//! caller chooses the file path. A file is used only when it is a private
-//! regular file with one link, at most `max_bytes`, matching digest, exactly
-//! the requested roots and well-formed contents; anything else is ignored
-//! with a trace and a new scan follows. Older formats fail the magic check
-//! and are overwritten by the next save: v3 had no list of the entries
-//! skipped by name, so a listing reused from it would hide them silently.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -22,7 +13,6 @@ const max_path_bytes: usize = 4096;
 
 pub const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
-    /// One per requested root, in the requested order.
     trees: []const Tree,
 
     pub fn deinit(self: *Snapshot) void {
@@ -31,8 +21,6 @@ pub const Snapshot = struct {
     }
 };
 
-/// Loads the snapshot at the absolute `path` for exactly `roots`, or null when
-/// it is missing or not admissible.
 pub fn load(alloc: Allocator, path: []const u8, roots: []const []const u8) Allocator.Error!?Snapshot {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     errdefer arena_state.deinit();
@@ -82,9 +70,6 @@ fn readAdmitted(arena: Allocator, path: []const u8) ![]const u8 {
     return payload;
 }
 
-/// Saves `trees` to the absolute `path`, replacing it atomically. When every
-/// tree is empty the file is deleted instead, so stale entries are never
-/// painted.
 pub fn save(alloc: Allocator, path: []const u8, trees: []const Tree) !void {
     const io = io_mod.getIo();
     var empty = true;
@@ -111,8 +96,6 @@ pub fn save(alloc: Allocator, path: []const u8, trees: []const Tree) !void {
 
     const dir_path = std.Io.Dir.path.dirname(path) orelse return error.InvalidSnapshotPath;
     try io_mod.makeDirRecursive(dir_path);
-    // `.iterate` matters on Linux: without it the descriptor is O_PATH and
-    // the directory fsync inside durableReplaceVerified fails with EBADF.
     var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .follow_symlinks = false, .iterate = true });
     defer dir.close(io);
     var verified: io_mod.VerifiedDir = .{ .dir = dir };
@@ -185,7 +168,6 @@ const Decoder = struct {
         return std.mem.readInt(T, (try self.take(@sizeOf(T)))[0..@sizeOf(T)], .little);
     }
 
-    /// A count of items each at least `min_item_bytes` long, bounded by what is left.
     fn count(self: *Decoder, min_item_bytes: usize) error{InvalidSnapshot}!usize {
         const value = try self.int(u32);
         if (value > (self.bytes.len - self.pos) / min_item_bytes) return error.InvalidSnapshot;
@@ -340,24 +322,18 @@ test "snapshot round trips, rejects tampering, other scopes and v1 files, and an
         try std.testing.expectEqualStrings("b.txt", loaded.trees[1].entries[0].path);
     }
 
-    // A different scope, or the same roots in another order, never reuses it.
     try std.testing.expect((try load(alloc, path, &.{"/w"})) == null);
     try std.testing.expect((try load(alloc, path, &.{ "/extra", "/w" })) == null);
 
-    // Every single-byte change breaks the digest.
     var file = try std.Io.Dir.openFileAbsolute(std.testing.io, path, .{ .mode = .read_write });
     try file.writePositionalAll(std.testing.io, "X", magic.len + Sha256.digest_length + 4);
     file.close(std.testing.io);
     try std.testing.expect((try load(alloc, path, &roots)) == null);
 
-    // Older formats fail the magic check. A v2 file stamped every source
-    // without following symlinks.
     for ([_][]const u8{ "fx-file-index-v1\n{}", "fx-file-index-v2\n" }) |old| {
         try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = old, .flags = .{ .permissions = .fromMode(0o600) } });
         try std.testing.expect((try load(alloc, path, &roots)) == null);
     }
-    // A v3 file kept no skipped entries; its magic alone refuses it, even
-    // with an intact digest.
     {
         var payload: std.Io.Writer.Allocating = .init(alloc);
         defer payload.deinit();
@@ -370,7 +346,6 @@ test "snapshot round trips, rejects tampering, other scopes and v1 files, and an
         try std.testing.expect((try load(alloc, path, &roots)) == null);
     }
 
-    // A file others can read is not trusted.
     try save(alloc, path, &trees);
     try std.Io.Dir.cwd().setFilePermissions(std.testing.io, path, .fromMode(0o644), .{});
     try std.testing.expect((try load(alloc, path, &roots)) == null);

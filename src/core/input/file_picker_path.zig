@@ -33,7 +33,6 @@ fn is_sentence_punctuation(byte: u8) bool {
     };
 }
 
-/// Legacy image token boundaries only, not shell expansion or path decoding.
 pub fn token_end(text: []const u8, start: usize) usize {
     var index = start;
     var quote: ?u8 = null;
@@ -54,8 +53,6 @@ pub fn token_end(text: []const u8, start: usize) usize {
 
 pub const Status = enum { complete, incomplete, invalid };
 
-/// Source offsets borrow the unchanged input. `end` includes any prose suffix;
-/// `path_end` excludes the closing quote, and `quote_end` includes it.
 pub const Token = struct {
     start: usize,
     end: usize,
@@ -77,8 +74,6 @@ pub fn parse_at(text: []const u8, start: usize) ?Token {
         if (end < text.len and text[end] == '\'') {
             end = token_end(text, path_start);
         } else {
-            // A quote embedded in a bare filename is data, including a prose
-            // quote that follows it. It must not swallow later @ occurrences.
             while (end < text.len and !is_separator(text[end])) : (end += 1) {
                 if (text[end] == '\\' and end + 1 < text.len) end += 1;
             }
@@ -138,8 +133,6 @@ pub const Iterator = struct {
 
 const DecodeError = error{ InvalidPath, NoSpaceLeft };
 
-/// Decodes a quoted payload (without delimiters) into caller-owned storage.
-/// Legacy escape-next-byte spelling is retained; no JSON or variable expansion.
 pub fn decode_into(payload: []const u8, out: []u8) DecodeError![]const u8 {
     if (!text_utils.isTerminalSafe(payload)) return error.InvalidPath;
     var index: usize = 0;
@@ -156,7 +149,6 @@ pub fn decode_into(payload: []const u8, out: []u8) DecodeError![]const u8 {
     return out[0..written];
 }
 
-/// Caller owns the decoded payload.
 pub fn decode_alloc(alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
     const out = try alloc.alloc(u8, payload.len);
     errdefer alloc.free(out);
@@ -165,7 +157,6 @@ pub fn decode_alloc(alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
 }
 
 pub const Query = struct {
-    /// Raw payload prefix, not the decoded lookup key.
     query: []const u8,
     at_offset: usize,
     token_start: usize,
@@ -187,7 +178,6 @@ pub fn query_at(text: []const u8, cursor: usize) ?Query {
         const prefix = text[token.path_start..cursor];
         if (!text_utils.isTerminalSafe(prefix)) return null;
         if (!token.quoted) {
-            // Bare completion has always replaced only the prefix at the caret.
             for (prefix) |byte| if (is_separator(byte)) return null;
         }
         return .{
@@ -201,7 +191,6 @@ pub fn query_at(text: []const u8, cursor: usize) ?Query {
     return null;
 }
 
-/// Whether inserting at this cursor edits an existing path payload.
 pub fn contains_position(text: []const u8, cursor: usize) bool {
     var paths: Iterator = .{ .text = text };
     while (paths.next()) |path| {
@@ -218,7 +207,6 @@ const EncodeOptions = struct {
     workspace_relative: bool = false,
 };
 
-/// Returns caller-owned @ text, without a trailing composer separator.
 pub fn encode(alloc: std.mem.Allocator, path: []const u8, options: EncodeOptions) ![]u8 {
     if (!isRepresentable(path)) return error.InvalidPath;
     const quote = options.quoted or needs_quotes(path);

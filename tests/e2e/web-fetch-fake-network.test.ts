@@ -851,7 +851,6 @@ async function waitForMarkerFile(path: string, timeoutMs = 5_000): Promise<void>
 
 describe("the ACP test client's reader", () => {
   test("a read that timed out does not take the next line", async () => {
-    // A stand-in for `fx acp`: no fx runs.
     const proc = Object.assign(new EventEmitter(), {
       stdout: new EventEmitter(),
       stderr: new EventEmitter(),

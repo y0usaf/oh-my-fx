@@ -5,12 +5,9 @@ const Allocator = std.mem.Allocator;
 
 const max_tool_display_title_bytes: usize = 200;
 
-/// Who a tool call went to, as an editor shows it.
 pub const ToolIdentity = struct {
     server: []u8,
-    /// The tool's name on its server, before fx exposes it to the model.
     tool: []u8,
-    /// The server's display title, when it declares one.
     title: ?[]u8 = null,
 
     pub fn deinit(self: ToolIdentity, alloc: Allocator) void {
@@ -20,8 +17,6 @@ pub const ToolIdentity = struct {
     }
 };
 
-/// Returns the displayable part of a server-provided tool title, or null when
-/// it has none.
 pub fn usableDisplayTitle(title: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, title, &std.ascii.whitespace);
     if (trimmed.len == 0 or !std.unicode.utf8ValidateSlice(trimmed)) return null;
@@ -29,7 +24,6 @@ pub fn usableDisplayTitle(title: []const u8) ?[]const u8 {
     return text_utils.utf8PrefixByBytes(trimmed, max_tool_display_title_bytes);
 }
 
-/// A tool's title, else its `annotations.title`; owned by the caller.
 pub fn displayTitle(alloc: Allocator, tool: McpTool) Allocator.Error!?[]u8 {
     if (tool.title) |title| {
         if (usableDisplayTitle(title)) |value| return try alloc.dupe(u8, value);
@@ -80,8 +74,6 @@ pub fn digestTools(tools: []const McpTool) catalog_freshness.Digest {
     return result;
 }
 
-/// What a tool was when the model saw it: its fields and its server's
-/// instructions.
 pub fn definitionDigest(tool: McpTool, instructions: ?[]const u8) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(&digestTools(&.{tool}));

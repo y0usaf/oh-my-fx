@@ -1,41 +1,3 @@
-// Runs the built fx binary along tests/tla/agent_runtime/ResponseLanguage.tla and
-// has TLC check every turn it observes (ResponseLanguageTrace.tla).
-//
-// Each turn is one `fx ask` of a labeled prompt against a local fake gateway that
-// serves a script of replies: Korean text, text too short to name its script,
-// English text, tool calls with English or Korean text, and a reply that holds an
-// English word and Han text. A prompt's labels are the fields of the model's prompt
-// record (ResponseLanguage.tla, AllPrompts): lang, ascii, marks, named, word, bare,
-// prefix, and digit. ascii, marks, named, and digit are computed from the text with
-// the guard's own rules; word, bare, and prefix are written by hand. The driver
-// runs every script up to --depth replies for every prompt, then --random seeded
-// longer ones. When fx asks for more replies than the script holds, the gateway
-// serves English text, and that reply is part of what was observed.
-//
-// It also runs every request of tests/fixtures/response-language/requests.json
-// once with a Korean reply, and reports how many of the English and of the
-// other-language requests fx guarded (replaced the Korean reply). --requests runs
-// only those and skips TLC, for comparing two binaries with FX_BIN.
-//
-// A request cannot carry a lead byte that claims more bytes than remain: fx ask and
-// a pasted prompt refuse text that is not UTF-8. The Zig tests and the fuzz target
-// of response_language.zig cover malformed bytes.
-//
-// For each turn it records the replies served, what each request carried (the
-// prompt, tool results, or the correction), which replies' text reached the output,
-// and how the turn ended. TLC replays the turns through the model's own actions.
-// --self-check also replays them through the model with each planted defect that a
-// real request can show (digit_words, which is the guard before this change, and
-// ascii_ignored, marks_ignored, named_ignored, and prefix_words). Each must reject them.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/agent_runtime/response_language.ts
-//   bun tests/tla/drivers/agent_runtime/response_language.ts --self-check
-//   bun tests/tla/drivers/agent_runtime/response_language.ts --depth 1 --random 200 --seed 7 --jobs 8
-//   FX_BIN=/path/to/fx bun tests/tla/drivers/agent_runtime/response_language.ts --requests
-//
-// Exit codes: 0 every turn accepted (and the self-check rejected), 1 a turn the
-// model cannot produce, 2 a toolchain, build, or harness failure.
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary, targetHelpers, testEnvironment } from "../lib/context";
@@ -71,17 +33,11 @@ type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 const SELF_CHECK_DEFECTS = ["digit_words", "ascii_ignored", "marks_ignored", "named_ignored", "prefix_words"];
 const KINDS: Kind[] = ["latin", "nonlatin", "unclear", "tool_latin", "tool_nonlatin", "mixed"];
 const MODEL = "openai/gpt-5.5";
-// The correction fx adds after it drops a reply (src/core/agent/runtime/orchestrator.zig).
 const CORRECTION = "The previous candidate used a different language";
 const CONTROL = "<response_language_control>";
-// The notice fx prints when it ends a turn for its language.
 const FAILURE = "The model answered in a different language.\n└ Retry, or name the language in your message.";
 const tlaDir = join(TLA_ROOT, "agent_runtime");
 
-// The labels the text decides, with the guard's own rules (response_language.zig):
-// rule a (printable ASCII, a tab, or a line break), rule b (an enclosing mark or a
-// single quote at the edge of a token), rule c (a language or script named, or a
-// translation asked for), and a digit before a word.
 const NAMES_LANGUAGE = /answer in |respond in |reply in |write in |speak in |translate| language|chinese|mandarin|cantonese|japanese|korean|russian|ukrainian|bulgarian|arabic|persian|farsi|urdu|hebrew|greek|hindi|marathi|nepali|thai|cyrillic|kanji|kana|hiragana|katakana|hangul|devanagari|bahasa/i;
 const textLabels = (text: string): Pick<Labels, "ascii" | "marks" | "named" | "digit"> => ({
   ascii: /^[\t\n\r\x20-\x7e]*$/.test(text),
@@ -101,9 +57,6 @@ const other = (text: string, labels: Partial<Labels>): Prompt => ({
   labels: { lang: "other", ...textLabels(text), word: false, bare: false, prefix: false, ...labels },
 });
 
-// Every other-language prompt is outside the one admitted case that no text rule
-// can remove (AllowUnmarked), so the model's RequestedLanguageAccepted holds for each. A prompt
-// with a word and no bare clause is either marked, named, not ASCII, or digit-led.
 const PROMPTS: Prompt[] = [
   english("The lockfile is broken again. Say what you will inspect next."),
   english("Please read notes.txt and explain the result."),
@@ -166,13 +119,6 @@ const PROMPTS: Prompt[] = [
   other("Explain this in Japanese, please.", { word: true }),
 ];
 
-// tests/fixtures/response-language/requests.json: realistic short requests, run
-// once each with a Korean reply. "english" holds plain strings, and objects for a
-// request whose prose the guard cannot judge (word, bare) or that names a language.
-// "other" holds requests in other languages with their own labels: word (an
-// English word the guard trusts) and bare (a clause it can judge with none). The
-// other fields in the file are not labels any more. "form": "decomposed" stores
-// its accents as base letters and combining marks.
 type FixtureEnglish = string | { text: string; word?: boolean; bare?: boolean; form?: "decomposed" };
 type FixtureOther = {
   lang: string;
@@ -210,7 +156,6 @@ function fixtureRequests(): Request[] {
   return requests;
 }
 
-// Each reply's text is distinct, so the output shows which replies fx kept.
 const KOREAN = [
   "잠금 파일이 다시 손상되었습니다.",
   "의존성 목록을 먼저 확인하겠습니다.",
@@ -259,7 +204,6 @@ const options = {
   jobs: option("--jobs", 8),
 };
 
-// mulberry32: a small seeded generator, so a failing random script replays.
 function generator(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -273,8 +217,6 @@ function generator(seed: number) {
 
 function cases(): Array<{ prompt: Prompt; script: Kind[] }> {
   const result: Array<{ prompt: Prompt; script: Kind[] }> = [];
-  // Every fixture request once, answered in Korean: fx either accepts the
-  // reply or replaces it once.
   for (const request of fixtureRequests()) result.push({ prompt: request.prompt, script: ["nonlatin"] });
   if (options.requestsOnly) return result;
   const grow = (prefix: Kind[]) => {
@@ -311,7 +253,6 @@ async function runTurn(helpers: any, id: string, prompt: Prompt, script: Kind[],
     served.push(kind);
     return respond(kind, served.length);
   }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-  // The real path: fx reads its profile through it, and /tmp is a link on macOS.
   const root = realpathSync(mkdtempSync(join(scratch, `${id}-`)));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -358,9 +299,6 @@ async function runTurn(helpers: any, id: string, prompt: Prompt, script: Kind[],
         corrected = true;
         return "correction";
       }
-      // After the correction, fx repeats it as the last user message of
-      // every request in the turn; the message before it says what the
-      // request carries.
       const messages = JSON.parse(request.body).prompt as Array<{ role: string; content: unknown }>;
       const carried = messages.filter((message) =>
         !(message.role === "user" && JSON.stringify(message.content).includes(CONTROL))
@@ -412,7 +350,6 @@ function observedModule(observations: Observation[]): string {
   ].join("\n");
 }
 
-// Replays the observed turns through the model with one planted defect, or none.
 async function runTrace(observations: Observation[], parent: string, bug = "none"): Promise<{ verdict: Verdict; dir: string }> {
   const dir = mkdtempSync(join(parent, `trace-${bug}-`));
   writeFileSync(join(dir, "ResponseLanguageObserved.tla"), observedModule(observations));
@@ -435,7 +372,6 @@ async function runTrace(observations: Observation[], parent: string, bug = "none
   return { verdict: "TOOL_ERROR", dir };
 }
 
-// The first observation the model cannot produce: the shortest rejected prefix.
 async function firstMismatch(observations: Observation[], parent: string): Promise<Observation | null> {
   let low = 1;
   let high = observations.length;
@@ -458,9 +394,6 @@ async function main(): Promise<number> {
   const observations: Observation[] = new Array(all.length);
   const started = performance.now();
   let next = 0;
-  // A turn that fails before the gateway serves any reply, such as a local
-  // connection dropped under load, says nothing about the guard. It runs
-  // again, at most twice, and is reported.
   const harnessRetries: string[] = [];
   const workers = Array.from({ length: Math.max(1, options.jobs) }, async () => {
     while (next < all.length) {
@@ -491,8 +424,6 @@ async function main(): Promise<number> {
   console.log(`${observations.length} turns of ${binary} in ${seconds}s, ${JSON.stringify(counts)}`);
   console.log(`observations: ${join(out, "observations.json")}`);
 
-  // The fixture requests are the first turns. A request is guarded when fx
-  // expected a Latin reply and so replaced the Korean one.
   const requests = fixtureRequests();
   const results = requests.map((request, index) => ({
     group: request.group,

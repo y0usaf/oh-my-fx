@@ -6,13 +6,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FAKE_GATEWAY_MODEL, TmuxSession, startFakeGateway, tmuxAvailable, shellQuote } from "./tmux-helpers";
 
-// The TUI reports a custom connection's wrong settings the way `fx ask` does:
-// the file, the setting's path, and what to do
-// (`tests/e2e/configured-providers.test.ts` covers the other surfaces).
-// tmux's exit line can push fx's message above the visible screen, so this
-// reads the whole scrollback. The exit status comes from the pane's wrapper,
-// which records it as fx exits: tmux can leave a pane whose process exits this
-// early unreaped, and so not dead, for many seconds.
 async function waitForExit(tui: TmuxSession, message: string): Promise<string> {
   const deadline = Date.now() + 15000;
   let screen = "";
@@ -23,8 +16,6 @@ async function waitForExit(tui: TmuxSession, message: string): Promise<string> {
   return screen;
 }
 
-// A refused FX_GATEWAY_BASE_URL is named at startup as a warning note, and the TUI still opens. Every gateway
-// override points at the fake gateway or at a closed port, so no request leaves the machine.
 describe("TUI gateway base URL", () => {
   function tuiEnv(
     home: string,
@@ -133,8 +124,6 @@ describe("TUI custom connection errors", () => {
     }
   }, 40000);
 
-  // Opening a saved session in the TUI checks its connection before the
-  // first frame; a changed or removed one stops fx with what to do.
   test.skipIf(!tmuxAvailable()).each([
     ["changed its protocol", (f: ReturnType<typeof fixture>) => { f.settings.providers.local.protocol = "anthropic-messages"; },
       "fx: This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session."],
@@ -172,7 +161,6 @@ describe("TUI custom connection errors", () => {
       tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 220, height: 30 });
       await tui.waitForComposer(15000);
       await tui.sendText("/resume");
-      // The only saved session is selected, so Enter opens it.
       await tui.sendKeys("Enter");
       await tui.waitForText("This session's custom connection changed in ~/.fx/settings.json after the session was saved", 15000);
       expect(f.requests).toHaveLength(1);
@@ -182,8 +170,6 @@ describe("TUI custom connection errors", () => {
     }
   }, 50000);
 
-  // The TUI keeps retrying a connection that stays silent, so its retry
-  // status, not a final failure, says which setting to raise.
   test.skipIf(!tmuxAvailable())("a first response that never comes names the connection and its setting in the retry status", async () => {
     const f = fixture(() => neverAnswers());
     let tui: TmuxSession | null = null;
@@ -195,7 +181,6 @@ describe("TUI custom connection errors", () => {
       await tui.sendText("hello");
       await tui.sendKeys("Enter");
       await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt \d+/, 20000);
-      // A narrow row wraps the status and keeps all of it.
       await tui.resizeWindow(60, 30);
       await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · next try in \d+s · attempt \d+/, 20000);
       expect(f.requests.length).toBeGreaterThan(0);
@@ -228,10 +213,6 @@ describe("TUI custom connection errors", () => {
   }, 50000);
 });
 
-// A custom connection's reply can name another model. The TUI shows the
-// notice once per session, under its own topic. The notice is a reply's
-// finding, not a settings error, so it is covered here with the other
-// custom-connection TUI checks.
 describe("TUI custom connection served model", () => {
   const notice = `requested model "local-model", but the server answered with "served-model-AAA"`;
 
@@ -260,7 +241,6 @@ describe("TUI custom connection served model", () => {
     }
   }, 60000);
 
-  // The session's saved model calls already showed the notice.
   test.skipIf(!tmuxAvailable())("a resumed session does not show the notice again", async () => {
     let calls = 0;
     const f = fixture(() => completion("served-model-AAA", `reply ${++calls}`));

@@ -19,8 +19,6 @@ const title_rows: u16 = 1;
 pub const max_visible_items: u16 = 20;
 pub const max_inline_rows: u16 = header_rows + roomy_top_gap_rows + max_visible_items;
 const minimum_title_column_width: usize = 12;
-// Each session is a single line now: the workspace, age, and turn count live
-// in the title row's right cluster, so there is no separate path row or gap.
 const path_rows: u16 = 0;
 const item_gap_rows: u16 = 0;
 
@@ -239,7 +237,6 @@ pub fn composeSessionMenuRow(
     const display_index = window_start + visible_offset;
     const summary = projection.itemAt(display_index) orelse return row;
 
-    // item_stride is 1: every session is a single row.
     const columns = matchingColumns(projection);
     if (layout.feedback_inline) {
         return composeCompactFailureTitleRow(
@@ -255,13 +252,10 @@ pub fn composeSessionMenuRow(
     return composeTitleRowOpening(alloc, summary.*, display_index == layout.selected, projection.now_ms, columns, width, opening);
 }
 
-/// A row whose session opens: its right cluster says so, after fx's
-/// loading marker, which blinks while the open runs.
 const OpeningMark = struct {
     marker_phase: i16,
 
     const label = "Opening…";
-    /// `row_text.appendLoadingMarker`'s two columns.
     const marker_width = row_text.loading_marker_width;
 
     fn width() usize {
@@ -322,14 +316,13 @@ fn appendScopeTab(alloc: Allocator, row: *std.ArrayList(u8), scope: session_cata
     try row.appendSlice(alloc, ui_render.reset_style);
 }
 
-// Measure every matching row so navigation never shifts a column.
 const MetadataColumns = struct {
     title: usize = 0,
     workspace: usize = 0,
     age: usize = 0,
     turns: usize = 0,
 
-    const separator_width: usize = 3; // " · "
+    const separator_width: usize = 3;
 };
 
 fn sessionWorkspaceLabel(summary: session_store.SessionSummary) []const u8 {
@@ -387,9 +380,6 @@ fn composeTitleRowOpening(
     const indent_width: usize = if (width <= 4) 0 else 2;
     if (indent_width > 0) try row.appendSlice(alloc, "  ");
 
-    // Right cluster: "<workspace> · <age> · N turns", all dim, laid out in
-    // fixed columns. @max with the row's own widths keeps it self-sizing when
-    // no shared columns are supplied.
     var age_buf: [32]u8 = undefined;
     const age = session_catalog.relativeActivityAgeCompact(&age_buf, summary.updated_at_ms, now_ms);
     const workspace = sessionWorkspaceLabel(summary);
@@ -399,8 +389,6 @@ fn composeTitleRowOpening(
     const age_col = @max(columns.age, display_width.visibleWidth(age));
     const turns_col = @max(columns.turns, display_width.visibleWidth(turns));
     const cluster_width = workspace_col + MetadataColumns.separator_width + age_col + MetadataColumns.separator_width + turns_col;
-    // The opening row keeps the title column where the other rows have it,
-    // and still fits its mark where they drop their cluster.
     const metadata_width = if (opening != null) @max(cluster_width, OpeningMark.width()) else cluster_width;
 
     const prefix_width = display_width.visibleWidthIgnoringAnsi(row.items);
@@ -414,8 +402,6 @@ fn composeTitleRowOpening(
     else
         @as(usize, width) -| prefix_width;
     const metadata_start = prefix_width + title_col + picker_presentation.inline_picker_column_gap_width;
-    // Where the cluster drops, the opening mark still follows the title
-    // when the row has room for it.
     const mark_fits = opening != null and @as(usize, width) >= prefix_width + 1 + OpeningMark.width();
     const title_budget = if (show_metadata)
         title_col
@@ -424,8 +410,6 @@ fn composeTitleRowOpening(
     else
         @as(usize, width) -| prefix_width;
 
-    // Selection is signaled by brightness: bold bright white when selected,
-    // dim gray otherwise, so the two are clearly distinct. No marker glyph.
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
     try row_text.appendSingleLineMiddleEllipsized(alloc, &row, session_catalog.displayTitle(summary), title_budget);
     try row.appendSlice(alloc, ui_render.reset_style);
@@ -441,12 +425,7 @@ fn composeTitleRowOpening(
     }
     if (show_metadata) {
         try row_text.appendSpacesToColumn(alloc, &row, metadata_start);
-        // The metadata cluster tracks the row's selection: bold bright with the
-        // selected title, dim gray otherwise, so the whole selected row stands out.
         try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
-        // Workspace and turn count left-aligned, age right-aligned: each column
-        // keeps its own digits in line. The turn count closes the row, so it
-        // needs no trailing padding.
         try row.appendSlice(alloc, workspace);
         try row.appendNTimes(alloc, ' ', workspace_col - display_width.visibleWidth(workspace));
         try row.appendSlice(alloc, " · ");
@@ -484,7 +463,6 @@ fn composeStateRow(alloc: Allocator, projection: SessionMenuProjection, width: u
     const message = switch (projection.load_state) {
         .loading => "Loading sessions…",
         .failed => "Unable to load sessions.",
-        // The first part has no match yet; the rest may have one.
         .ready => if (projection.rest_loading) "Loading sessions…" else "No sessions found.",
     };
     var row: std.ArrayList(u8) = .empty;
@@ -620,8 +598,6 @@ test "resume menu renders each session on one line with a right metadata cluster
 
     var title = try composeSessionMenuRow(alloc, projection, 2, 120, 4);
     defer title.deinit(alloc);
-    // Single line, no selection marker: title plus the dim right cluster
-    // "<workspace> · <age> · N turns" using the workspace basename.
     try std.testing.expect(std.mem.find(u8, title.items, "Redesign resume menu") != null);
     try std.testing.expect(std.mem.find(u8, title.items, "resume-catalog · 8m · 24 turns") != null);
     try std.testing.expect(std.mem.find(u8, title.items, "●") == null);
@@ -1095,13 +1071,11 @@ test "resume menu shows the opening session's row as opening, in the column the 
     try std.testing.expect(std.mem.find(u8, plain_text, "Opening") == null);
     try std.testing.expect(std.mem.find(u8, opening_text, "Second session") != null);
     try std.testing.expect(std.mem.find(u8, opening_text, "5 turns") == null);
-    // fx's loading marker, the `•` of `• Thinking`, where the cluster starts.
     try std.testing.expectEqual(std.mem.find(u8, plain_text, "app ·").?, std.mem.find(u8, opening_text, "• Opening…").?);
     var opening = try composeSessionMenuRow(alloc, projection, 3, 100, 5);
     defer opening.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, opening.items, ui_render.permission_auto_style) != null);
 
-    // The blink's off phase keeps the label where it was.
     projection.marker_phase = render_request.blink_half_period_frames - render_request.animation_padding;
     const dark_text = try menuRowText(alloc, projection, 3, 100);
     defer alloc.free(dark_text);
@@ -1110,20 +1084,17 @@ test "resume menu shows the opening session's row as opening, in the column the 
     const dark_column = display_width.visibleWidth(dark_text[0..std.mem.find(u8, dark_text, "Opening…").?]);
     try std.testing.expectEqual(lit_column, dark_column);
 
-    // Too narrow for the cluster: the mark still follows the title.
     projection.marker_phase = 0;
     const narrow_text = try menuRowText(alloc, projection, 3, 24);
     defer alloc.free(narrow_text);
     try std.testing.expect(std.mem.find(u8, narrow_text, "• Opening…") != null);
 
-    // Once the row is filtered out, or nothing opens, no row shows it.
     projection.opening_id = "three";
     try std.testing.expect(!projection.showsOpening());
     projection.opening_id = null;
     try std.testing.expect(!projection.showsOpening());
 }
 
-/// Row `row_index` of the session menu as a terminal shows it. Caller owns.
 fn menuRowText(alloc: Allocator, projection: SessionMenuProjection, row_index: u16, width: u16) ![]u8 {
     var row = try composeSessionMenuRow(alloc, projection, row_index, width, 5);
     defer row.deinit(alloc);

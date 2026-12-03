@@ -1,60 +1,9 @@
-// Sessions kept in a World the app supplies: its store, streams and queue,
-// such as Workflow's Postgres World. `local()` and `vercel()` are this with
-// the World libfx bundles for each.
 
 const durabilityTag = Symbol.for("libfx.durability");
-// Set by libfx's own `local()`, and by no app: `ui.write` of sdk/durable.js
-// then gives the World one stream chunk at a time. world-local before 5.2
-// lands the chunks of one `writeMulti` call in any order and its live reader
-// shows any chunk that is on disk, so a chunk that lands late shows after the
-// ones behind it (`tests/tla/sdk/UiStreamOrder.tla` DeliveredInOrder). An app
-// that passes its own world-local older than 5.2 to `world()` keeps that
-// race; a newer one lands a call's chunks in order.
 const writeUiInOrder = Symbol.for("libfx.durability.writeUiInOrder");
 
-// setTimeout and setInterval run a longer delay at once. This module imports
-// nothing from libfx, so it keeps its own copy of the limit.
-// The other copy is maxTimerDelayMs in sdk/durable.js; change both together.
 const maxTimerDelayMs = 2 ** 31 - 1;
 
-/**
- * `source` is the World, or a function that creates it. libfx starts and
- * closes a World it creates. A World passed in stays the app's: the app
- * starts it before the agent's first prompt and closes it after
- * `agent.close()`, and gives it to one agent at a time, since the agent
- * registers the World's handler for libfx's queue.
- *
- * - `livenessKnown`: `alive(lease)` answers whether a lease's holder still
- *   runs, from what `holderInfo()` put in it, so a crashed worker's session
- *   frees at once. Otherwise its worker renews the lease while it runs, and
- *   a session frees `leaseMs` after a dead worker's last renewal.
- * - `queueLeases`: the queue keeps a message from other deliveries while one
- *   handles it, and delivers it again once that delivery's process is gone,
- *   as Vercel Queues does. A worker then holds its session for as long as
- *   its delivery runs, up to its deadline, and renews nothing: the next
- *   delivery of the same message takes the session over. The World must say
- *   which message and which delivery of it each handler call carries. A
- *   worker with no deadline renews its lease all the same.
- * - `runInRequest`: with `queueLeases`, a prompt runs in the request that
- *   took it when no worker holds the session, saving a queue hop. The queue
- *   keeps the prompt as a backstop it delivers only after that request's
- *   deadline, and the request's lease names it, so if the request died the
- *   backstop takes the session over. Default true with `queueLeases`.
- * - `waitUntil(work)`: keeps the request alive until `work`, a turn it runs
- *   after its response, settles, as Vercel's `waitUntil` or Next's `after()`.
- * - `leaseMs`: how long a lease lasts after it was taken or last renewed,
- *   when liveness is unknown. Default 15000.
- * - `queueDurable`: the queue keeps a message until a delivery acknowledges
- *   it, across crashes. `prompt()` stores the prompt first either way.
- * - `pollMs`: how often a waiting worker reads the session again.
- * - `maxDurationMs` and `reserveMs`: each delivery stops `reserveMs` before
- *   `maxDurationMs`, or before the World's `getRuntimeDeadline()`.
- * - `gatewayKey()`: the AI Gateway credential when the app passes none.
- * - `store`: names the store this World keeps sessions in; default its name.
- *   Queue messages name it, so a route delivers each to the agents on its
- *   store, and on one store an agent name belongs to one configuration. Give
- *   each customer of an app a store of its own.
- */
 export function world(source, options = {}) {
   const owned = typeof source === "function";
   if (!owned && !(source && typeof source === "object")) throw new TypeError("world() takes a World or a function that creates one");
@@ -66,7 +15,6 @@ export function world(source, options = {}) {
     if (typeof value !== "boolean") throw new TypeError(`${name}() ${key} must be a boolean`);
   }
   if (pollMs !== undefined && !(Number.isSafeInteger(pollMs) && pollMs > 0)) throw new TypeError(`${name}() pollMs must be a positive integer`);
-  // Renewed every third of it, so a lease shorter than a second renews faster than a write lands.
   if (leaseMs !== undefined && !(Number.isSafeInteger(leaseMs) && leaseMs >= 1000)) throw new TypeError(`${name}() leaseMs must be an integer of at least 1000`);
   for (const [key, value] of Object.entries({ maxDurationMs, reserveMs })) {
     if (value !== undefined && !(Number.isSafeInteger(value) && value >= 0)) throw new TypeError(`${name}() ${key} must be a non-negative integer`);
@@ -80,8 +28,6 @@ export function world(source, options = {}) {
   const inOrder = options[writeUiInOrder];
   if (inOrder !== undefined && typeof inOrder !== "boolean") throw new TypeError(`${name}() writeUiInOrder must be a boolean`);
   if (livenessKnown && !alive) throw new TypeError(`${name}() livenessKnown needs alive()`);
-  // Only the backstop's own message coming back continues a turn a dead
-  // request ran.
   if (runInRequest && !queueLeases) throw new TypeError(`${name}() runInRequest needs queueLeases`);
   return {
     [durabilityTag]: true,

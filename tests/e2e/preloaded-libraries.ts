@@ -4,19 +4,10 @@ const ELF_MAGIC = 0x7f454c46;
 const ELF64_HEADER_BYTES = 64;
 const PT_INTERP = 3;
 
-// Whether `binary` loads the libraries in LD_PRELOAD, for tests that inject a
-// fault that way. A static Linux binary has no ELF interpreter, so nothing acts
-// on LD_PRELOAD: the release builds link fx statically with musl, and there an
-// injected fault never happens. macOS binaries always load through dyld.
 export function loadsPreloadedLibraries(binary: string): boolean {
   return process.platform !== "linux" || elfHasInterpreter(binary);
 }
 
-// Whether the little-endian ELF64 file at `path` names an interpreter. It reads
-// only the header and the program header table. A file it can't read that way
-// counts as having one, so the fault tests still run there and fail loudly
-// instead of hiding. It opens without blocking, so a FIFO is refused at its
-// first read instead of waiting for a writer.
 export function elfHasInterpreter(path: string): boolean {
   let fd: number;
   try {
@@ -39,7 +30,6 @@ export function elfHasInterpreter(path: string): boolean {
     }
     return false;
   } catch {
-    // A directory, a FIFO, or an offset past what a read takes: not an ELF64 file fx can read.
     return true;
   } finally {
     closeSync(fd);

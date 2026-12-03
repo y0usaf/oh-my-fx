@@ -1,13 +1,3 @@
-// Proves no check is vacuous. Each planted bug in mutations.json breaks one
-// guard, in the spec or in the code, and must make its named property fail.
-//
-// A spec bug is checked twice: TLC on the mutated model with only the named
-// property, which must report exactly that property violated, and with all of
-// MCImageRoute.cfg, which must fail. A code bug is planted in a copy of
-// src/core/images/image_route.zig, the harness is rebuilt from the copy, and
-// both directions run: the spec-to-code sweep must find the core leaving the
-// model, and the code-to-spec traces must violate the named property alone and
-// fail the full trace check.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { codeToSpec } from "./code-to-spec.ts";

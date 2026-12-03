@@ -1,15 +1,4 @@
 #!/bin/sh
-# A third-party provider for the sandbox driver (spec L2). fx starts it as
-#   sh provider-fixture.sh run --mode M --root R --cwd C --state S [--env N]... [--profile P]... -- CMD
-# It records what it does as JSON lines in $L2_PROVIDER_LOG. It hands CMD to the
-# sandbox daemon through the spool folder $L2_SPOOL (sandbox-daemon.sh runs
-# CMD outside fx's process tree), waits for the result, and ends with the
-# spec's notes (N1, N24, N5).
-#
-# The driver shapes each run with environment variables:
-#   L2_ACT=create-fails   refuse before the command is sent (exit 125, N1)
-#   L2_HOLD_S=N           wait N seconds before the command starts
-#   L2_KILL_DELAY_S=N     take N seconds for a kill to land after SIGTERM
 set -u
 
 log=${L2_PROVIDER_LOG:?L2_PROVIDER_LOG must name the log file}
@@ -68,8 +57,6 @@ on_term() {
     exit 143
   fi
   emit '{"ev":"killsent"}'
-  # The kill takes kill_delay to land, as the model's KillTicks does. A SIGKILL
-  # from fx during that wait leaves the command running in the sandbox.
   sleep "$kill_delay"
   : > "$job.kill"
   while [ ! -s "$job.status" ]; do sleep 0.05; done

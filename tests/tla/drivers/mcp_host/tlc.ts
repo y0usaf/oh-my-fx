@@ -1,6 +1,3 @@
-// TLC for the MCP host models in tests/tla/mcp_host/: the TLC that ../lib/tlc.ts
-// finds, one run per call in a fresh work folder, and the run's verdict. Nothing
-// here downloads anything or calls a model.
 import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -29,17 +26,14 @@ export interface TlcRun {
   distinct?: number;
   queued?: number;
   violated?: string;
-  /** An action property, which TLC names, unlike the rest of the temporal ones. */
   action?: string;
   temporal: boolean;
   completed: boolean;
 }
 
-/** Runs TLC on `module` with `cfgText` in a fresh folder under `outDir`; `files` replaces model files (planted bugs, TraceObs). */
 export async function runTlc(opts: {
   outDir: string; label: string; module: string; cfgText: string;
   files?: Record<string, string>; extraArgs?: string[]; workers?: number; timeoutMs?: number;
-  /** The folder of the model, when it is not tests/tla/mcp_host/. */
   specDir?: string;
 }): Promise<TlcRun> {
   const { java, jar } = tools();
@@ -75,7 +69,6 @@ export async function runTlc(opts: {
   };
 }
 
-/** Config text keeping the invariants, with PROPERTY limited to `keep` (or none). */
 export function configWith(cfgText: string, change: { onlyProperty?: string; invariants?: string[] }): string {
   const lines = cfgText.split("\n");
   const out: string[] = [];

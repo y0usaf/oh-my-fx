@@ -1,13 +1,3 @@
-//! OAuth for one MCP server: the `core/auth.zig` machines, the tokens and
-//! registrations they name, and the discovery, registration, and token
-//! requests, made with `fetch` on the server's `io/http.zig` client.
-//!
-//! `server.zig` asks before every request and says how each one ended; this
-//! answers with actions: what to post and with which token, which requests
-//! gave up, and what the host should hear. Signing in is the host's to start
-//! (`signIn`) and finish (`finishSignIn` with the URL the browser came back
-//! to); the module never opens a browser.
-
 const std = @import("std");
 const core = @import("../core/auth.zig");
 const discovery = @import("discovery.zig");
@@ -19,58 +9,30 @@ const wire = @import("../protocol/wire.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Options = struct {
-    /// A pre-registered client for this server's authorization server,
-    /// tried before anything else.
     client_id: ?[]const u8 = null,
     client_secret: ?[]const u8 = null,
-    /// The client ID metadata document's URL, used when the
-    /// authorization server supports them. None until fx hosts one.
     client_metadata_url: ?[]const u8 = null,
     client_name: []const u8 = "fx",
     flow: core.FlowConfig = .{},
-    /// A credential `save` wrote before, which the host kept
-    /// securely; its tokens are used again.
     saved: ?[]const u8 = null,
-    /// The resource to ask tokens for, when a bridge already asked the
-    /// authorization server for it spelled another way (fx.sh asks Slack for
-    /// `https://mcp.slack.com/`). Used only when it names the server's own
-    /// resource, give or take a trailing slash.
     resource: ?[]const u8 = null,
-    /// The scopes to ask for, space-separated, in place of those the
-    /// resource metadata lists; a challenge's scopes still win.
     scopes: ?[]const u8 = null,
-    /// The host decides each refresh: `refresh_due` says one is due,
-    /// and the host answers with `refreshNow`, or with `restore` and a newer
-    /// credential another process saved. Off, a refresh goes out at once.
     refresh_via_host: bool = false,
 };
 
-/// Why a sign-in ended without a token. `insecure_endpoint` and
-/// `internal_endpoint` are a discovery that found only an authorization
-/// server fx won't contact: plain HTTP, or an internal address.
 pub const Failure = enum {
     discovery,
     registration,
-    /// The authorization server's answer was an error, or had no code.
     response,
-    /// The answer wasn't for this sign-in: its state or issuer didn't match,
-    /// so nothing in it was used.
     mismatch,
     redemption,
     cancelled,
     refused,
     insecure_endpoint,
     internal_endpoint,
-    /// Its metadata came as something other than JSON; the message names
-    /// what (RFC 8414 §3.2, RFC 9728 §3.2).
     metadata_not_json,
 };
 
-/// Why the server refused a token fx sent: the status, and the `error` and
-/// `error_description` its challenge named, if it named them. Both are the
-/// server's words, cut at `discovery.max_error_bytes` and
-/// `discovery.max_description_bytes`, and borrow the `Auth` that gave them:
-/// copy them before the next call into it.
 pub const Rejected = struct {
     status: u16,
     code: ?[]const u8 = null,
@@ -78,56 +40,29 @@ pub const Rejected = struct {
 };
 
 pub const Action = union(enum) {
-    /// Post request `key`, again if it went out before, with the token of
-    /// generation `token`: its header is `authorization(token)`.
     post: struct { key: u64, token: u32 },
-    /// Request `key` ends without a usable token.
     give_up: struct { key: u64, why: core.GiveUp },
-    /// Requests need a sign-in: a 401 a refresh can't fix, or a 403 asking for
-    /// more scopes (`step_up`). `refused` is the refresh that ended the
-    /// login, when one did. `rejected` is why the server refused the token
-    /// the request carried, when it did and no refresh refusal says more.
     needs_sign_in: struct { step_up: bool, refused: ?oauth.Refusal = null, rejected: ?Rejected = null },
-    /// The host opens this authorization URL; it stays valid until the next
-    /// sign-in starts.
     authorize: []const u8,
-    /// The tokens are held, but not yet saved: the host sends a request with
-    /// them, and saves the credential once the server has answered it.
     signed_in,
-    /// `message` is the authorization server's error, only from a response
-    /// that passed the checks, or the token endpoint's when it
-    /// gave no token.
     sign_in_failed: struct { why: Failure, message: ?[]const u8 = null },
-    /// The credential to keep changed; the host writes it with
-    /// `save`, which says when there is none to keep.
     save,
-    /// A refresh is due (`refresh_via_host`): the host answers with
-    /// `refreshNow`, or with `restore` and a newer credential.
     refresh_due,
-    /// That refresh ended, or a sign-in or sign-out replaced it.
     refresh_ended,
 };
 
-/// How a request ended, as the gate needs it.
 pub const Ending = union(enum) {
-    /// Anything but a rejection.
     answered,
-    /// 401, or 403 with a challenge, and the challenge.
     rejected: struct { status: u16, challenge: []const u8 },
-    /// The client gave up on it.
     forgotten,
 };
 
-/// Keys of this module's own requests: above `server.zig`'s auxiliary keys.
 pub const fetch_base: u64 = 3 << 62;
 
-/// `probe`: the request a sign-in sends first, for the server's challenge.
 const Stage = enum { idle, probe, resource_metadata, server_metadata, registration, token };
 
-/// What a refresh needs, from the sign-in that brought the tokens.
 const Credential = struct {
     token_endpoint: []const u8,
-    /// Where sign-out revokes, when the authorization server says.
     revocation_endpoint: ?[]const u8 = null,
     resource: []const u8,
     client: oauth.Client,
@@ -142,28 +77,21 @@ pub const Auth = struct {
     trace: ?*trace.Writer,
     gate: core.Gate = .{},
     flow: core.Flow,
-    /// Issuers, registrations, and scope names: kept for the session.
     keep: std.heap.ArenaAllocator,
-    /// One sign-in's data: reset when the next starts.
     flow_arena: std.heap.ArenaAllocator,
-    /// The credential's data: replaced at each sign-in.
     cred_arena: std.heap.ArenaAllocator,
     issuers: [core.max_issuers][]const u8 = undefined,
     issuer_count: u8 = 0,
     registrations: [core.max_issuers]?oauth.Registration = @splat(null),
     scopes: oauth.ScopeSet = .{},
-    /// The tokens, zeroed when they go.
     access: ?[]u8 = null,
     refresh_token: ?[]u8 = null,
     bearer: ?[]u8 = null,
     expires_at_ms: ?i64 = null,
-    /// How long before expiry a request refreshes first.
     skew_ms: i64 = 30_000,
     cred: ?Credential = null,
-    /// The latest challenge's resource_metadata.
     challenge_url: ?[]u8 = null,
     announced: bool = false,
-    // The sign-in in progress.
     stage: Stage = .idle,
     redirect_uri: []const u8 = "",
     candidates: []const []const u8 = &.{},
@@ -174,32 +102,20 @@ pub const Auth = struct {
     state: [43]u8 = undefined,
     authorization_url: []const u8 = "",
     response_error: ?[]const u8 = null,
-    /// Why the code wasn't redeemed, in the token endpoint's words.
     token_error: ?[]const u8 = null,
-    /// Why this discovery passed over an authorization server, if it did.
     discovery_refusal: ?enum { insecure, internal, not_json } = null,
-    /// The Content-Type of metadata refused as `not_json`, in the flow arena.
     refused_media: []const u8 = "",
     pending_code: ?[]const u8 = null,
     flow_key: u64 = 0,
     refresh_key: u64 = 0,
-    /// A refresh waits for the host's answer (`refresh_via_host`).
     refresh_due: bool = false,
-    /// The refresh refusal that ended the login, until a sign-in or a
-    /// restored credential brings another.
     refusal: ?oauth.Refusal = null,
-    /// The 401 that refused a token fx sent, until a sign-in, a restored
-    /// credential, a sign-out, or an answer the server accepts. Kept in
-    /// place, so keeping it can't fail: status 0 is none.
     rejection_status: u16 = 0,
     rejection_code: [discovery.max_error_bytes]u8 = undefined,
     rejection_code_len: u8 = 0,
     rejection_text: [discovery.max_description_bytes]u8 = undefined,
     rejection_text_len: u16 = 0,
-    /// The revocation a sign-out sent, until its answer: closing waits for it.
     revoke_key: u64 = 0,
-    /// The status that revocation was answered with, 0 when it couldn't be
-    /// sent or read; null until it's answered.
     revoke_answer: ?u16 = null,
     next_key: u64 = fetch_base,
     actions: std.ArrayList(Action) = .empty,
@@ -228,30 +144,20 @@ pub const Auth = struct {
         a.actions.deinit(a.gpa);
     }
 
-    /// The actions so far, emptied by the next call.
     pub fn drain(a: *Auth) []const Action {
         defer a.actions.clearRetainingCapacity();
         return a.actions.items;
     }
 
-    // ---- Requests (the gate) ----
-
-    /// The `Authorization` value for a post of token generation `token`: none
-    /// for 0, or for a token since replaced.
     pub fn authorization(a: *const Auth, token: u32) ?[]const u8 {
         return if (token != 0 and token == a.gate.gen and a.gate.held) a.bearer else null;
     }
 
-    /// Request `key` is about to go out.
     pub fn beforeSend(a: *Auth, key: u64) Error!void {
-        // The saved skew is any i64, so the sum saturates: a skew at the top of
-        // i64 reaches every expiry, and an expiry at the bottom is always passed.
         const expiring = if (a.expires_at_ms) |at| a.now() +| a.skew_ms >= at else false;
         try a.stepGate(.{ .send = .{ .key = key, .expiring = expiring } });
     }
 
-    /// Request `key` ended. False when a rejection isn't the gate's: a 403
-    /// that asks for nothing the client can sign in for.
     pub fn ended(a: *Auth, key: u64, how: Ending) Error!bool {
         switch (how) {
             .answered => {
@@ -262,27 +168,19 @@ pub const Auth = struct {
             .forgotten => try a.stepGate(.{ .forget = key }),
             .rejected => |r| {
                 const c = try a.takeChallenge(r.challenge);
-                // A refused token is named only when the request carried the newest one: a request
-                // that went out with none is the lack of a login, and one that went out with a token
-                // since replaced says nothing of the new login (the gate sends it again with that).
                 if (r.status == 401) if (a.gate.find(key)) |sent| if (sent.g > 0 and sent.g == a.gate.token()) a.keepRejection(r.status, c);
                 if (r.status == 403) {
                     if (!c.insufficient_scope) {
                         try a.stepGate(.{ .accepted = key });
                         return false;
                     }
-                    // A refresh brings no new scopes; this needs a sign-in.
                     try a.stepFlow(.{ .challenged = try a.challengeScopes(c.scope) });
                     try a.stepGate(.{ .accepted = key });
-                    // Kept with the login, so a sign-in in another process
-                    // asks for these too.
                     try a.actions.append(a.gpa, .save);
                     try a.announce(true);
                     try a.actions.append(a.gpa, .{ .give_up = .{ .key = key, .why = .needs_sign_in } });
                     return true;
                 }
-                // The challenge's scopes, or none, which leaves the
-                // resource metadata's.
                 try a.stepFlow(.{ .challenged = try a.challengeScopes(c.scope) });
                 try a.stepGate(.{ .rejected = key });
             },
@@ -290,7 +188,6 @@ pub const Auth = struct {
         return true;
     }
 
-    /// Reads a challenge, keeping its resource_metadata for discovery.
     fn takeChallenge(a: *Auth, raw: []const u8) Error!discovery.Challenge {
         const c = (try discovery.parseChallenge(a.flow_arena.allocator(), raw)) orelse discovery.Challenge{};
         if (c.resource_metadata) |url| {
@@ -300,8 +197,6 @@ pub const Auth = struct {
         return c;
     }
 
-    /// The scopes a challenge has the next sign-in ask for: its own, which
-    /// the spec makes authoritative, with the configured ones.
     fn challengeScopes(a: *Auth, list: ?[]const u8) Allocator.Error!u32 {
         const configured = a.options.scopes orelse return a.scopeBits(list);
         return try a.scopeBits(configured) | try a.scopeBits(list);
@@ -318,14 +213,11 @@ pub const Auth = struct {
         for (out.effects()) |effect| switch (effect) {
             .post => |p| try a.actions.append(a.gpa, .{ .post = .{ .key = p.key, .token = p.token } }),
             .refresh => try a.startRefresh(),
-            // The sign-in is announced before anything gives up for it, so a
-            // host woken by the give-up already knows.
             .give_up => |g| {
                 if (g.why == .needs_sign_in) try a.announce(false);
                 try a.actions.append(a.gpa, .{ .give_up = .{ .key = g.key, .why = g.why } });
             },
         };
-        // A sign-in or sign-out replaced the refresh the host was deciding.
         if (a.refresh_due and !a.gate.refreshing) {
             a.refresh_due = false;
             try a.actions.append(a.gpa, .refresh_ended);
@@ -339,13 +231,11 @@ pub const Auth = struct {
             .needs_sign_in = .{
                 .step_up = step_up,
                 .refused = if (step_up) null else a.refusal,
-                // A refused refresh says more than the token it would have replaced.
                 .rejected = if (step_up or a.refusal != null) null else a.rejection(),
             },
         });
     }
 
-    /// Keeps what the 401's challenge said about the refused token.
     fn keepRejection(a: *Auth, status: u16, c: discovery.Challenge) void {
         a.rejection_status = status;
         a.rejection_code_len = 0;
@@ -360,9 +250,6 @@ pub const Auth = struct {
         }
     }
 
-    /// Why the server refused the token, if it did since the login came and nothing the server
-    /// accepted has come since. It stays when a refresh that the 401 started gets no usable
-    /// answer. Borrows `a`: copy the words before the next call into it.
     pub fn rejection(a: *const Auth) ?Rejected {
         if (a.rejection_status == 0) return null;
         return .{
@@ -378,8 +265,6 @@ pub const Auth = struct {
         try a.actions.append(a.gpa, .refresh_due);
     }
 
-    /// Sends the refresh `refresh_due` announced; nothing once a sign-in or
-    /// sign-out replaced it.
     pub fn refreshNow(a: *Auth) Error!void {
         if (!a.refresh_due) return;
         a.refresh_due = false;
@@ -407,11 +292,6 @@ pub const Auth = struct {
         if (a.options.refresh_via_host) try a.actions.append(a.gpa, .refresh_ended);
     }
 
-    // ---- Signing in (the flow) ----
-
-    /// Starts a sign-in that will come back to `redirect_uri`, a loopback or
-    /// HTTPS URL. The host hears `authorize` with the URL to open,
-    /// then `signed_in` or `sign_in_failed`.
     pub fn signIn(a: *Auth, redirect_uri: []const u8) Error!void {
         if (!discovery.secureOrLoopback(redirect_uri)) return error.InvalidRedirect;
         if (a.flow.phase == .idle) {
@@ -419,9 +299,6 @@ pub const Auth = struct {
             _ = a.flow_arena.reset(.retain_capacity);
             a.token_error = null;
             a.redirect_uri = try a.flow_arena.allocator().dupe(u8, redirect_uri);
-            // With no challenge seen, one request without a token asks the
-            // server where its metadata is and what scope it wants, so the
-            // sign-in starts knowing both.
             if (a.challenge_url == null) {
                 a.stage = .probe;
                 a.flow_key = a.newKey();
@@ -437,14 +314,12 @@ pub const Auth = struct {
 
     const probe_body = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"server/discover\",\"params\":{}}";
 
-    /// The URL the browser came back to after the authorization request.
     pub fn finishSignIn(a: *Auth, callback: []const u8) Error!void {
         if (a.flow.phase != .authorizing) return;
         const issuer = a.issuers[a.flow.flow_issuer - 1];
         const fa = a.flow_arena.allocator();
         const r = oauth.parseResponse(fa, callback, a.redirect_uri) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // Not the redirect the flow asked for: it fails every check.
             else => oauth.Response{},
         };
         a.response_error = if (r.err_description) |d| oauth.descriptionText(d) orelse r.err else r.err;
@@ -462,10 +337,6 @@ pub const Auth = struct {
         if (a.flow.phase != .idle) try a.stepFlow(.cancel);
     }
 
-    /// Revokes the refresh token, or else the access token, where the
-    /// authorization server takes revocations (RFC 7009), without waiting
-    /// for the answer, and forgets the tokens. Registrations stay. Closing
-    /// waits for the answer.
     pub fn signOut(a: *Auth) Error!void {
         if (a.cred) |cred| if (cred.revocation_endpoint) |endpoint| if (a.refresh_token orelse a.access) |token| {
             var body: std.Io.Writer.Allocating = .init(a.gpa);
@@ -486,9 +357,6 @@ pub const Auth = struct {
         try a.stepGate(.signed_out);
     }
 
-    /// Forgets the tokens a sign-in just brought, which the server refused:
-    /// nothing is revoked and nothing is saved, so the login the store holds
-    /// stays as it was. Registrations stay.
     pub fn discardLogin(a: *Auth) Error!void {
         a.dropTokens();
         a.rejection_status = 0;
@@ -496,15 +364,10 @@ pub const Auth = struct {
         try a.stepGate(.signed_out);
     }
 
-    /// Writes the credential to keep, a JSON object with the
-    /// tokens, their expiry, and what a refresh and a revocation need. False
-    /// when there is none, and the host forgets what it kept.
     pub fn save(a: *const Auth, w: *std.Io.Writer) std.Io.Writer.Error!bool {
         const cred = a.cred orelse return false;
         const access = a.access orelse return false;
         var json: std.json.Stringify = .{ .writer = w };
-        // The scopes the token was asked with, and those a step-up still
-        // owes, for the next sign-in.
         var granted: [oauth.max_scopes][]const u8 = undefined;
         var owed: [oauth.max_scopes][]const u8 = undefined;
         try json.write(.{
@@ -524,17 +387,10 @@ pub const Auth = struct {
         return true;
     }
 
-    /// Takes back a credential `save` wrote: its tokens are held again, so
-    /// requests carry them and a refresh can renew them. One that can't be
-    /// read, whose access token isn't valid, or whose endpoints
-    /// discovery may not reach for this server, is ignored: false, and the
-    /// credential in use stays.
     pub fn restore(a: *Auth, saved: []const u8) Error!bool {
         const names = [_][]const u8{ "access", "refresh", "expires_at_ms", "skew_ms", "token_endpoint", "revocation_endpoint", "resource", "client_id", "client_secret", "method", "scope", "step_up" };
         var raw: [names.len]?[]const u8 = undefined;
         wire.objectFields(saved, &names, &raw) catch return false;
-        // Checked before the credential in use is replaced, so an ignored one
-        // leaves it whole.
         var scratch: std.heap.ArenaAllocator = .init(a.gpa);
         defer scratch.deinit();
         var text: [names.len]?[]const u8 = undefined;
@@ -559,11 +415,8 @@ pub const Auth = struct {
         try a.storeTokens(.{ .access = access, .refresh = text[1], .expires_in = null });
         a.expires_at_ms = if (raw[2]) |v| std.fmt.parseInt(i64, v, 10) catch null else null;
         if (raw[3]) |v| a.skew_ms = std.fmt.parseInt(i64, v, 10) catch a.skew_ms;
-        // Before any sign-in step, as the model's Init.
         a.flow.granted = if (raw[10]) |v| try a.scopes.ofArray(a.keep.allocator(), v) else 0;
         a.flow.challenge = if (raw[11]) |v| try a.scopes.ofArray(a.keep.allocator(), v) else 0;
-        // A new login, as after a sign-in: when it stops working, that is
-        // announced too, with its own reason.
         a.announced = false;
         a.refusal = null;
         a.rejection_status = 0;
@@ -603,8 +456,6 @@ pub const Auth = struct {
             .failed => |f| {
                 a.stage = .idle;
                 const why: Failure = switch (f.stage) {
-                    // The core lets a response's error show exactly when its
-                    // state and issuer were checked and matched.
                     .response => if (f.show_error) .response else .mismatch,
                     inline else => |s| @field(Failure, @tagName(s)),
                 };
@@ -622,12 +473,10 @@ pub const Auth = struct {
         };
     }
 
-    /// Fetches the stage's next candidate URL, or ends discovery without one.
     fn fetchCandidate(a: *Auth, stage: Stage) Error!void {
         while (a.candidate < a.candidates.len) {
             const url = a.candidates[a.candidate];
             a.candidate += 1;
-            // The authorization server's metadata only from hosts discovery may reach.
             if (stage == .server_metadata) if (discovery.refusal(url, a.server_url)) |r| {
                 a.discovery_refusal = switch (r) {
                     .insecure => .insecure,
@@ -644,8 +493,6 @@ pub const Auth = struct {
         try a.stepFlow(.{ .discovered = .{ .issuer = 0, .scopes = 0 } });
     }
 
-    /// A pre-registered client, else a client ID metadata document
-    /// when the server supports them, else Dynamic Client Registration.
     fn register(a: *Auth) Error!void {
         const meta = a.meta.?;
         const issuer = a.flow.flow_issuer;
@@ -674,7 +521,6 @@ pub const Auth = struct {
         a.io.random(&random);
         a.pkce = .init(random[0..32].*);
         a.state = oauth.state(random[32..64].*);
-        // Offline_access when the authorization server lists it.
         const offline = if (meta.scopes) |s| (wire.arrayHasString(s, "offline_access") catch false) else false;
         var url: std.Io.Writer.Allocating = .init(fa);
         try oauth.writeAuthorizationUrl(&url.writer, .{
@@ -690,8 +536,6 @@ pub const Auth = struct {
         try a.actions.append(a.gpa, .{ .authorize = a.authorization_url });
     }
 
-    /// The resource tokens are asked for: the metadata's, or the host's
-    /// spelling of the same one.
     fn tokenResource(a: *const Auth) []const u8 {
         const own = a.prm.?.resource;
         const wanted = a.options.resource orelse return own;
@@ -713,22 +557,14 @@ pub const Auth = struct {
         };
     }
 
-    /// The revocation still on its way, if a sign-out sent one.
     pub fn revoking(a: *const Auth) ?u64 {
         return if (a.revoke_key == 0) null else a.revoke_key;
     }
 
-    /// The status the last sign-out's revocation was answered with, as
-    /// `revoke_answer` holds it.
     pub fn revocationAnswer(a: *const Auth) ?u16 {
         return a.revoke_answer;
     }
 
-    /// The answer to one of this module's requests. False when `key` isn't one.
-    /// `answer` lasts only until the client's next `next`; what is read from it
-    /// is read from a copy kept as long as it's needed. `media` is its
-    /// Content-Type: metadata must be JSON; `challenge` its
-    /// `WWW-Authenticate`, which only a sign-in's probe reads.
     pub fn fetched(a: *Auth, key: u64, status: u16, media: []const u8, challenge: ?[]const u8, answer: []const u8) Error!bool {
         if (key == 0) return false;
         if (key == a.revoke_key) {
@@ -743,10 +579,7 @@ pub const Auth = struct {
         if (key != a.flow_key) return key >= fetch_base;
         a.flow_key = 0;
         const fa = a.flow_arena.allocator();
-        // A registration outlives the sign-in; the rest lasts as long as it.
         const body = try (if (a.stage == .registration) a.keep.allocator() else fa).dupe(u8, answer);
-        // Metadata that came as something else isn't read; the sign-in
-        // names what came if no other candidate has JSON.
         if ((a.stage == .resource_metadata or a.stage == .server_metadata) and status == 200 and !http.isJson(media)) {
             a.discovery_refusal = .not_json;
             a.refused_media = try fa.dupe(u8, media);
@@ -757,13 +590,8 @@ pub const Auth = struct {
             .idle => {},
             .probe => {
                 a.stage = .idle;
-                // A 401, or a 403 asking for scopes, says where the metadata
-                // is and what to ask for; anything else leaves the
-                // well-known places.
                 if (status == 401 or status == 403) if (challenge) |raw| {
                     const c = try a.takeChallenge(raw);
-                    // The probe's challenge is for the probe: a step-up
-                    // still owed is asked for with it.
                     try a.stepFlow(.{ .challenged = try a.challengeScopes(c.scope) | a.flow.challenge });
                 };
                 try a.stepFlow(.sign_in);
@@ -833,14 +661,11 @@ pub const Auth = struct {
             if (a.options.refresh_via_host) try a.actions.append(a.gpa, .refresh_ended);
             return;
         } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-        // An answer naming a refusal refuses the refresh token for good, and
-        // the sign-in it asks for says why.
         const refusal = oauth.refreshRefusal(status, body);
         if (refusal) |r| a.refusal = r;
         try a.refreshEnded(if (refusal != null) .refused else .failed);
     }
 
-    /// What a refresh needs comes from the sign-in that brought the tokens.
     fn keepCredential(a: *Auth, token: oauth.Token) Error!void {
         _ = a.cred_arena.reset(.retain_capacity);
         const ca = a.cred_arena.allocator();
@@ -858,12 +683,8 @@ pub const Auth = struct {
         };
         a.dropTokens();
         try a.storeTokens(token);
-        // Not saved here: the host saves the sign-in's login once the server
-        // has answered a request that carries it (`tests/tla/mcp_host/SignIn.tla`).
     }
 
-    /// A refresh token that comes back replaces the one held; none
-    /// keeps it.
     fn storeTokens(a: *Auth, token: oauth.Token) Allocator.Error!void {
         const access = try a.gpa.dupe(u8, token.access);
         errdefer a.gpa.free(access);
@@ -878,8 +699,6 @@ pub const Auth = struct {
             free(a.gpa, &a.refresh_token);
             a.refresh_token = r;
         }
-        // Refresh in the last 30 s, or the last half of a shorter-lived
-        // token, so a short one isn't refreshed before every request.
         const lifetime_ms: ?i64 = if (token.expires_in) |s| @as(i64, @intCast(@min(s, std.math.maxInt(i32)))) * 1000 else null;
         a.expires_at_ms = if (lifetime_ms) |ms| a.now() +| ms else null;
         a.skew_ms = if (lifetime_ms) |ms| @min(30_000, @divTrunc(ms, 2)) else 30_000;
@@ -900,8 +719,6 @@ pub const Auth = struct {
         return a.issuer_count;
     }
 
-    /// POSTs to the authorization server; `basic` is client_secret_basic's
-    /// header, if that is the method.
     fn post(a: *Auth, key: u64, url: []const u8, body: []const u8, content_type: []const u8, basic: ?[]const u8) http.Error!void {
         var headers: [2]std.http.Header = .{ .{ .name = "accept", .value = "application/json" }, undefined };
         var n: usize = 1;
@@ -946,25 +763,20 @@ test "a saved credential comes back whole: requests carry its token, and it save
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try testing.expect(!try a.save(&out.writer));
-    // Unreadable or incomplete: ignored.
     try std.testing.expect(!try a.restore("not json"));
     try std.testing.expect(!try a.restore("{\"access\":\"at\"}"));
     try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
     const fields = ",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://as/token\",\"revocation_endpoint\":\"https://as/revoke\"," ++
         "\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
-    // Whole, but with a token that would break its header: ignored too.
     try std.testing.expect(!try a.restore("{\"access\":\"at\\r\\n1\",\"refresh\":\"rt\"" ++ fields));
     try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
     try testing.expect(!try a.save(&out.writer));
-    // A JSON escape in the token is read as what it stands for.
     try std.testing.expect(try a.restore("{\"access\":\"at\\/1\",\"refresh\":\"rt\"" ++ fields));
     try testing.expectEqualStrings("Bearer at/1", a.authorization(a.gate.gen).?);
     try testing.expect(a.gate.refreshable);
     try testing.expect(try a.save(&out.writer));
     const none = ",\"scope\":[],\"step_up\":[]}";
     try testing.expectEqualStrings("{\"access\":\"at/1\",\"refresh\":\"rt\"" ++ fields[0 .. fields.len - 1] ++ none, out.written());
-    // The scopes granted and those a step-up owes come back in the flow,
-    // for the next sign-in, and are saved again.
     const scoped = "{\"access\":\"at2\",\"refresh\":\"rt\"" ++ fields[0 .. fields.len - 1] ++ ",\"scope\":[\"a\",\"b\"],\"step_up\":[\"c\"]}";
     try std.testing.expect(try a.restore(scoped));
     try testing.expectEqual(try a.scopeBits("a b"), a.flow.granted);
@@ -989,15 +801,12 @@ test "a refresh the host decides waits for it, and ends however it does: replace
         try std.testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{"at1"})));
         try a.beforeSend(1);
         a.actions.clearRetainingCapacity();
-        // The server rejects the token: the refresh waits, and nothing goes out.
         _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = "" } });
         try testing.expectEqual(@as(usize, 1), actions.len);
         try testing.expect(actions.*[0] == .refresh_due);
         try testing.expectEqual(@as(u64, 0), a.refresh_key);
         a.actions.clearRetainingCapacity();
         switch (case) {
-            // Another process saved a newer one: the request goes again
-            // with it, and the refresh is over.
             .replaced => {
                 try std.testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{"at2"})));
                 try testing.expectEqual(@as(usize, 2), actions.len);
@@ -1010,8 +819,6 @@ test "a refresh the host decides waits for it, and ends however it does: replace
                 try testing.expect(actions.*[actions.len - 1] == .refresh_ended);
                 try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
             },
-            // The host sent it, and the token endpoint answered: saved, the
-            // request goes again, and the refresh is over.
             .answered => {
                 a.refresh_due = false;
                 a.refresh_key = a.newKey();
@@ -1022,7 +829,6 @@ test "a refresh the host decides waits for it, and ends however it does: replace
                 try testing.expect(actions.*[2] == .refresh_ended);
                 try testing.expectEqualStrings("Bearer at3", a.authorization(actions.*[1].post.token).?);
             },
-            // Refused: the tokens go, and the refresh is over all the same.
             .refused => {
                 a.refresh_due = false;
                 a.refresh_key = a.newKey();
@@ -1031,8 +837,6 @@ test "a refresh the host decides waits for it, and ends however it does: replace
                 try testing.expect(actions.*[actions.len - 1] == .refresh_ended);
                 try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
             },
-            // Slack refuses with HTTP 200 and ok:false: refused all the same,
-            // so the dead refresh token is never sent again.
             .refused_200 => {
                 a.refresh_due = false;
                 a.refresh_key = a.newKey();
@@ -1042,8 +846,6 @@ test "a refresh the host decides waits for it, and ends however it does: replace
                 try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
                 try testing.expectEqual(@as(?[]u8, null), a.refresh_token);
             },
-            // Slack's temporary errors come with HTTP 200 too, and may pass
-            // later: the tokens stay, and nothing is saved.
             .failed_200 => {
                 a.refresh_due = false;
                 a.refresh_key = a.newKey();
@@ -1052,7 +854,6 @@ test "a refresh the host decides waits for it, and ends however it does: replace
                 try testing.expect(actions.*[actions.len - 1] == .refresh_ended);
                 try testing.expectEqualStrings("rt", a.refresh_token.?);
             },
-            // A 429 may pass later: the tokens stay, and nothing is saved.
             .failed_429 => {
                 a.refresh_due = false;
                 a.refresh_key = a.newKey();
@@ -1063,7 +864,6 @@ test "a refresh the host decides waits for it, and ends however it does: replace
             },
         }
         if (case != .signed_out) _ = try a.ended(1, .answered);
-        // An answer that comes too late sends nothing.
         a.actions.clearRetainingCapacity();
         try a.refreshNow();
         try testing.expectEqual(@as(u64, 0), a.refresh_key);
@@ -1082,7 +882,6 @@ test "a refused refresh asks for a sign-in naming the refusal, and so does a log
         "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}}";
     var buffer: [512]u8 = undefined;
     const actions = &a.actions.items;
-    // Its own login, then one another process saved, taken in its place.
     for ([_][]const u8{ "at1", "at2" }, [_]u16{ 400, 401 }, [_][]const u8{ "invalid_grant", "invalid_client" }, 0..) |access, status, code, k| {
         try testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{ access, access })));
         try testing.expectEqual(@as(?oauth.Refusal, null), a.refusal);
@@ -1093,7 +892,6 @@ test "a refused refresh asks for a sign-in naming the refusal, and so does a log
         a.refresh_due = false;
         a.refresh_key = a.newKey();
         var answer: [160]u8 = undefined;
-        // The description names a token; only the code and status go on.
         _ = try a.fetched(a.refresh_key, status, "application/json", null, try std.mem.print(&answer, "{{\"error\":\"{s}\",\"error_description\":\"rt-{s} was used\"}}", .{ code, access }));
         var asked: usize = 0;
         for (actions.*) |x| if (x == .needs_sign_in) {
@@ -1108,8 +906,6 @@ test "a refused refresh asks for a sign-in naming the refusal, and so does a log
     }
 }
 
-/// A seed for `fuzzRestore` in the form it reads: the little-endian length of
-/// the saved credential, then its bytes.
 fn restoreSeed(comptime saved: []const u8) []const u8 {
     return comptime encoded: {
         var len: [4]u8 = undefined;
@@ -1119,8 +915,6 @@ fn restoreSeed(comptime saved: []const u8) []const u8 {
     };
 }
 
-/// A saved credential of any shape: `restore` takes it or returns false, and
-/// a false keeps the credential in use.
 fn fuzzRestore(_: void, smith: *std.testing.Smith) !void {
     const testing = std.testing;
     var client: http.Client = undefined;
@@ -1147,8 +941,6 @@ fn fuzzRestore(_: void, smith: *std.testing.Smith) !void {
     if (taken) {
         try testing.expect(oauth.validToken(a.access.?));
         try testing.expect(a.cred != null);
-        // Whatever expiry and skew it saved, the next request asks for a
-        // refresh or goes out: the check never aborts.
         a.actions.clearRetainingCapacity();
         a.beforeSend(1) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -1172,7 +964,6 @@ test "a saved credential of any shape is taken whole or not at all" {
             "{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":\"soon\",\"skew_ms\":-1,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"r\",\"client_id\":\"c\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\",7],\"step_up\":{}}",
             "{\"access\":\"at2\",\"token_endpoint\":\"https://0.0.0.0:1/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
             "{\"access\":\"at2\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"dpop\"}",
-            // The expiry and skew at the edges of i64, which the next request adds to the clock.
             restoreSeed("{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}"),
             restoreSeed("{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":9223372036854775807,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}"),
             restoreSeed("{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":-9223372036854775808,\"skew_ms\":-9223372036854775808,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}"),
@@ -1195,22 +986,15 @@ test "a saved skew or expiry at the edge of i64 saturates the expiry check inste
     const max = std.math.maxInt(i64);
     const min = std.math.minInt(i64);
     const cases = [_]struct { expires_at_ms: i64, skew_ms: i64, due: bool }{
-        // The skew is added to the clock. At the top of i64 the sum saturates,
-        // so every expiry is within it and the login is due.
         .{ .expires_at_ms = now + hour, .skew_ms = max, .due = true },
         .{ .expires_at_ms = now + hour, .skew_ms = max - 1, .due = true },
         .{ .expires_at_ms = max, .skew_ms = max, .due = true },
         .{ .expires_at_ms = 0, .skew_ms = max, .due = true },
-        // An expiry at the bottom of i64 is out of range and reads as expired,
-        // whatever the skew.
         .{ .expires_at_ms = min, .skew_ms = min, .due = true },
         .{ .expires_at_ms = min, .skew_ms = -1, .due = true },
         .{ .expires_at_ms = min, .skew_ms = 0, .due = true },
-        // A negative skew is no window before the expiry: a login that
-        // expires later reads as live.
         .{ .expires_at_ms = now + hour, .skew_ms = min, .due = false },
         .{ .expires_at_ms = now + hour, .skew_ms = -1, .due = false },
-        // An ordinary skew, and an expiry at the top of i64 that it cannot reach.
         .{ .expires_at_ms = now + hour, .skew_ms = 30_000, .due = false },
         .{ .expires_at_ms = now - hour, .skew_ms = 30_000, .due = true },
         .{ .expires_at_ms = max, .skew_ms = 30_000, .due = false },
@@ -1220,7 +1004,6 @@ test "a saved skew or expiry at the edge of i64 saturates the expiry check inste
         try testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{ case.expires_at_ms, case.skew_ms })));
         a.actions.clearRetainingCapacity();
         try a.beforeSend(key);
-        // A login that is due waits for the host's refresh; one that is live goes out.
         try testing.expect(a.actions.items.len > 0);
         try testing.expectEqual(case.due, a.actions.items[0] == .refresh_due);
     }
@@ -1233,7 +1016,6 @@ test "a request a sign-in is needed for gives up only after the sign-in is annou
     defer client.deinit();
     var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{}, null);
     defer a.deinit();
-    // No login: the server's 401 leaves nothing to refresh.
     try a.beforeSend(1);
     a.actions.clearRetainingCapacity();
     _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = "" } });
@@ -1275,7 +1057,6 @@ test "a 401 to a token fx sent is kept with the server's words; one to a request
     try testing.expectEqualStrings("invalid_token", refused.rejected.?.code.?);
     try testing.expectEqualStrings("No authorization provided", refused.rejected.?.description.?);
 
-    // A challenge that names nothing still says the token was refused.
     try testing.expect(try a.restore(unrefreshable_login));
     try a.beforeSend(2);
     a.actions.clearRetainingCapacity();
@@ -1284,7 +1065,6 @@ test "a 401 to a token fx sent is kept with the server's words; one to a request
     try testing.expectEqual(@as(?[]const u8, null), bare.code);
     try testing.expectEqual(@as(?[]const u8, null), bare.description);
 
-    // The server's words are cut at the bounds, never inside a character.
     try testing.expect(try a.restore(unrefreshable_login));
     try a.beforeSend(3);
     a.actions.clearRetainingCapacity();
@@ -1301,7 +1081,6 @@ test "a 401 to a token fx sent is kept with the server's words; one to a request
     try testing.expect(cut.description.?.len <= discovery.max_description_bytes);
     try testing.expect(std.unicode.utf8ValidateSlice(cut.description.?));
 
-    // A request that went out with no token is the lack of a login, not a refusal.
     var none: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{}, null);
     defer none.deinit();
     try none.beforeSend(1);
@@ -1320,13 +1099,11 @@ test "a late 401 for a token a new login replaced is not a refusal of the new lo
     const refused = "Bearer error=\"invalid_token\", error_description=\"No authorization provided\"";
     try testing.expect(try a.restore(unrefreshable_login));
     try a.beforeSend(1);
-    // A new login comes while request 1 is out with the old token.
     try testing.expect(try a.restore(unrefreshable_login));
     a.actions.clearRetainingCapacity();
     _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = refused } });
     try testing.expectEqual(@as(?Rejected, null), a.rejection());
 
-    // A 401 to a request sent with the new token is the server's answer to it.
     try a.beforeSend(2);
     a.actions.clearRetainingCapacity();
     _ = try a.ended(2, .{ .rejected = .{ .status = 401, .challenge = refused } });
@@ -1344,17 +1121,14 @@ test "a refused refresh keeps its own reason, a server's acceptance clears the r
     try testing.expect(try a.restore(refreshable));
     try a.beforeSend(1);
     _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
-    // The host sends the refresh, and the authorization server refuses it for good.
     a.actions.clearRetainingCapacity();
     a.refresh_due = false;
     a.refresh_key = a.newKey();
     _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
     const refresh_refused = neededSignIn(&a).?;
     try testing.expectEqualStrings("invalid_grant", refresh_refused.refused.?.code);
-    // The refusal that ended the login says more than the token it would have replaced.
     try testing.expectEqual(@as(?Rejected, null), refresh_refused.rejected);
 
-    // A server that takes a request clears what an earlier one was refused for.
     try testing.expect(try a.restore(unrefreshable_login));
     try a.beforeSend(2);
     _ = try a.ended(2, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
@@ -1363,7 +1137,6 @@ test "a refused refresh keeps its own reason, a server's acceptance clears the r
     _ = try a.ended(3, .answered);
     try testing.expectEqual(@as(?Rejected, null), a.rejection());
 
-    // Discarding the tokens a sign-in brought saves nothing and revokes nothing: the saved login stays.
     try testing.expect(try a.restore(unrefreshable_login));
     a.actions.clearRetainingCapacity();
     try a.discardLogin();
@@ -1423,7 +1196,6 @@ test "a saved credential whose endpoints discovery may not reach is ignored" {
     }
     try std.testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{ "https://auth.example.com/token", "\"https://auth.example.com/revoke\"" })));
     try testing.expectEqualStrings("Bearer at", a.authorization(a.gate.gen).?);
-    // An ignored one after it leaves it whole, its endpoints included.
     try std.testing.expect(!try a.restore(try std.mem.print(&buffer, saved, .{ "https://0.0.0.0:1/tokenxxxxxx", "null" })));
     try testing.expectEqualStrings("Bearer at", a.authorization(a.gate.gen).?);
     try testing.expectEqualStrings("https://auth.example.com/token", a.cred.?.token_endpoint);

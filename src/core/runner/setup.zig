@@ -1,13 +1,6 @@
-//! The in-chat setup of a remote runner, as a pure step (RULES R1.5): no I/O,
-//! no clock, no allocation. The host reports what happened as an `Event`, and
-//! carries out the `Decision` that `step` returns. A state keeps only what the
-//! next step needs. Slices in states and decisions point into memory the host
-//! owns. The states and rules follow `tests/tla/runner/RunnerSetup.tla`.
-
 const std = @import("std");
 const vercel = @import("vercel/vercel.zig");
 
-/// How long a setup prompt waits for an answer before it counts as no answer (U7, E15).
 pub const question_limit_ms: i64 = 15 * 60 * 1000;
 
 pub const step_copy = "copy";
@@ -16,26 +9,18 @@ const step_write = "write";
 
 pub const Caller = enum { main, sub_agent };
 
-/// Whether the call can show a prompt.
 pub const Channel = enum { form, none };
 
-/// Explicit destination overrides passed from policy configuration.
 pub const Intent = struct {
-    /// Configured team slug override, or null to resolve from CLI config or account default.
     team: ?[]const u8 = null,
-    /// Configured project name override, or null to use `fx-sandbox`.
     project: ?[]const u8 = null,
 };
 
 pub const Login = union(enum) {
     none,
     expired,
-    /// A usable token whose user is not read yet. The step asks for the user
-    /// only when it needs it (`Decision.need_user`).
     present,
-    /// The API answered 401 or 403 for the login (R5).
     rejected,
-    /// The API answered for this user id (GET /v2/user).
     user: []const u8,
 };
 
@@ -49,7 +34,6 @@ pub const RemoteState = struct {
 
 pub const Config = union(enum) {
     absent,
-    /// config.remote state relative to the current user, intent, and repository consent.
     remote: RemoteState,
 };
 
@@ -62,7 +46,6 @@ pub const Arrival = struct {
 
 pub const Mark = enum { none, declined, no_answer };
 
-/// The login user who starts a setup. That user confirms config.remote.
 pub const Owner = struct {
     user_id: []const u8,
 };
@@ -86,40 +69,27 @@ pub const Chosen = struct {
 };
 
 pub const State = union(enum) {
-    /// No setup runs. The mark is this user turn's decline mark (U4).
     idle: Mark,
-    /// Discovery before the copy question: resolving team and project (read-only REST).
     discovering: Owner,
-    /// The copy question is open.
     copy_prompt: CopyPrompt,
-    /// After a yes when fx-sandbox is missing: creating the project on Vercel.
     creating: Creating,
-    /// The locked write runs (U9). A cancel does not interrupt it.
     writing: Chosen,
-    /// The write runs, and a cancel arrived meanwhile. The call ends canceled after it.
     writing_canceled: Chosen,
 };
 
 pub const Answer = union(enum) {
     yes,
     no,
-    /// A dismissed or canceled form (E8).
     dismissed,
     invalid,
 };
 
 pub const WriteResult = union(enum) {
     written,
-    /// The same destination was set meanwhile by another process: keep it (U9).
     kept,
-    /// The keys other than remote changed, or another destination was set (E14).
     config_changed,
-    /// The config file cannot be used (E4). The text says why. The allocator the
-    /// write was given owns it; the caller frees it after the refusal.
     invalid: []const u8,
-    /// The write did not happen (E9). The reason is `write_lock_busy` or `write_failed`.
     failed: Reason,
-    /// The wait for the config lock ended by a cancel. Nothing was written.
     canceled,
 };
 
@@ -147,12 +117,9 @@ pub const Destination = struct {
 
 pub const Reason = union(enum) {
     api: vercel.Failure.Reason,
-    /// The answer does not fit the open prompt.
     bad_answer,
     write_failed,
-    /// The config lock stayed busy for the whole wait (E9 `write: config lock busy`).
     write_lock_busy,
-    /// The copy question could not be shown or answered (E9).
     prompt_failed,
 };
 
@@ -169,7 +136,6 @@ pub const Refusal = union(enum) {
     declined,
     no_answer,
     config_changed,
-    /// The config file cannot be used (E4). The text says why.
     config_invalid: []const u8,
     workspace_unresolved: []const u8,
     no_team: TeamMissing,
@@ -184,55 +150,33 @@ pub const CopyAsk = struct {
 };
 
 pub const Event = union(enum) {
-    /// A call reaches setup, or a waiting call checks again.
     arrival: Arrival,
     discovered: Discovered,
     discover_refused: Refusal,
     project_created: vercel.Project,
-    /// A REST step failed, with the step's name (E9).
     rest_failed: vercel.Failure,
-    /// The API rejected the login (E6).
     rest_rejected,
     answered: Answer,
-    /// The host's clock. The prompt limit is measured from the time it asked.
     tick: i64,
     write_done: WriteResult,
-    /// The user canceled the call that owns the setup.
     owner_canceled,
-    /// The user canceled a call that waits for the setup.
     waiter_canceled,
-    /// The open prompt could not be shown or answered (E9). Nothing is written,
-    /// and no mark is set, as with a failed REST step.
     prompt_failed,
-    /// The terminal hung up while the open prompt waited for its answer. Nothing is written,
-    /// and no mark is set, as the user never answered.
     terminal_hung_up,
     new_turn,
 };
 
 pub const Decision = union(enum) {
-    /// Nothing for the host to do.
     none,
-    /// Another setup runs. Wait, then send the call again (U3).
     wait,
-    /// The destination and repository consent are ready. Run the call.
     ready,
-    /// The step needs the login's user id (R5) before it can go on. The host
-    /// reads it and sends the arrival again. No state changes.
     need_user,
-    /// Resolve the team and project via read-only REST.
     discover: Owner,
-    /// Open the copy confirmation prompt.
     ask_copy: CopyAsk,
-    /// Create `fx-sandbox` on Vercel after a yes.
     create_project: vercel.Team,
-    /// Write config.remote and consent record (U9).
     write: Destination,
-    /// The call is refused. Nothing is written.
     refuse: Refusal,
-    /// The call ends canceled (U7). Nothing is written, and no mark is set.
     canceled,
-    /// The call ends because the terminal hung up at its prompt (R2.5). Nothing is written, and no mark is set.
     hung_up,
 };
 
@@ -243,7 +187,6 @@ pub const Transition = struct {
 
 pub const initial: State = .{ .idle = .none };
 
-/// The next state and decision for one event.
 pub fn step(state: State, event: Event) Transition {
     switch (event) {
         .arrival => |arrival| return arrive(state, arrival),
@@ -261,10 +204,6 @@ pub fn step(state: State, event: Event) Transition {
     };
 }
 
-/// The model's Check: login, readiness with consent, caller and channel, decline
-/// mark, then one setup at a time. The user is read only when a remote exists
-/// (R5) or a setup is about to start, so a sub-agent (E10) and a call with no
-/// channel (E7) are refused with no network call (R4 before R5).
 fn arrive(state: State, arrival: Arrival) Transition {
     const known: ?[]const u8 = switch (arrival.login) {
         .none => return refuse(state, .no_login),
@@ -399,7 +338,6 @@ fn writingCanceled(chosen: Chosen, event: Event) Transition {
     };
 }
 
-/// The 15-minute limit (U7, E15). Time comes in with the event.
 fn promptTimedOut(asked_at_ms: i64, now_ms: i64) bool {
     return now_ms - asked_at_ms >= question_limit_ms;
 }

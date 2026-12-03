@@ -42,7 +42,6 @@ const turn_capture = @import("../workspace/turn_capture.zig");
 
 const Allocator = std.mem.Allocator;
 
-// A parent disable caps resumed children too; durable child opt-ins cannot bypass it.
 fn childUltrafastMode(parent_requested: bool, child_preference: bool) bool {
     return parent_requested and child_preference;
 }
@@ -67,8 +66,6 @@ pub const Config = struct {
     system_prompt: []const u8,
     model_prompt_overlay: ?[]const u8 = null,
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
-    /// The built-in tools the parent offers through toolbox; the child offers
-    /// those of them its profile allows.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
     advertised_tool_names: []const []const u8 = &.{},
     advertised_functions: []const model_tool_schema.FunctionSchema = &.{},
@@ -77,12 +74,8 @@ pub const Config = struct {
     context_enabled: bool,
     project_context: []const u8 = "",
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
-    /// The parent's capture target while `experimental.workspace_capture` is
-    /// on; the child's own session receives its captures (D98).
     workspace_capture: ?turn_capture.Target = null,
-    /// The parent's hooks runtime, or null when hooks run nowhere on this surface.
     user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
-    /// Whether only hooks a person trusted may run here. Always true in production; the default is the safe value.
     hooks_trust_required: bool = true,
 };
 
@@ -120,8 +113,6 @@ const Context = struct {
         result.remote_setup_allowed = false;
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
-        // A child's tool calls are no rows of the parent's, so neither are
-        // the calls its commands make.
         result.nested_tool_lifecycle = null;
         result.web_search_progress_ctx = null;
         result.on_web_search_progress = null;
@@ -162,7 +153,6 @@ pub fn run(
         admission.provider,
         config.tool_context.credential_source,
     )) {
-        // The child's cancel ends its refresh before the refresh sends.
         var transport: oauth_transport.Cancellable = .{
             .inner = config.tool_context.oauth_transport,
             .cancel_flag = cancel,
@@ -223,10 +213,7 @@ pub fn run(
         .cancel = cancel,
         .subagent_id = trace_context.subagent_id,
     };
-    // The parent's runtime outlives this frame, as the one `fx acp` holds does, so a command this run
-    // yielded must not call back into `context` after return.
     defer if (context.refreshed_credential) |*credential| credential.deinit(turn.alloc);
-    // Declared after the deinit above, so it runs first: no field of `context` changes before it is detached.
     defer if (routed_config.tool_context.managed_executions) |runtime| runtime.detachOutputContext(@ptrCast(&context));
     turn.workspace_capture = config.workspace_capture;
     turn.capture_cancel = cancel;
@@ -235,14 +222,10 @@ pub fn run(
         turn.setFailureDiagnostic("turn_open_failed", @errorName(err));
         return error.ProviderFailed;
     };
-    // The child has done work in this run, whatever its replies report: the
-    // run's `subagents` result lists it (`usage_ledger.zig`).
     if (turn.child_id) |child_id| try config.host.noteChildTurnStarted(child_id, turn.child_name);
     const history = try turn.sessionRuntime().snapshotHistory(arena);
     const prompt = worker_runtime.QueuedPrompt{
         .turn_id = trace_context.turn_id,
-        // The parent's message opens the child's turn. The child trusts only
-        // the user's words the parent passes down in the config below.
         .author = .parent,
         .prompt = try arena.dupe(u8, message.content),
         .images = &.{},
@@ -273,9 +256,6 @@ pub fn run(
             .provider_strict = admission.provider == .gateway and config.tool_context.provider_strict,
         },
     };
-    // The profile the child started in, cached when its admission resolved.
-    // The child is shown only the built-in tools it allows, the ones its live
-    // authority lets it call.
     const profile = childProfile(turn.live_authority, turn.child_id);
     const child_tool_names = try childToolNames(
         arena,
@@ -289,16 +269,12 @@ pub fn run(
         config.tool_context.tool_registry,
         .{ .profile = .{ .value = profile, .behind = config.toolbox_behind } },
     );
-    // Its toolbox lists, finds, and opens only the tools behind it that the
-    // profile allows, as it is sent only those it allows directly.
     const child_behind = try childToolNames(
         arena,
         config.toolbox_behind,
         config.tool_context.tool_registry,
         .{ .profile = .{ .value = profile, .behind = config.toolbox_behind } },
     );
-    // This engine never gives a child subagents of its own, so main
-    // started every child it runs.
     const child_system_prompt = try childSystemPrompt(
         arena,
         profile,
@@ -317,7 +293,6 @@ pub fn run(
             turn.active_work_id orelse "unknown",
         },
     );
-    // The child's toolbox menu lists the MCP servers its view may use.
     var toolbox_arena_state = std.heap.ArenaAllocator.init(turn.alloc);
     defer toolbox_arena_state.deinit();
     const arena_for_toolbox = toolbox_arena_state.allocator();
@@ -411,20 +386,14 @@ test "subagent finalization preserves every outcome and fails closed on absence"
     }
 }
 
-/// The profile child `child_id` started in, cached when its admission resolved.
 pub fn childProfile(resolver: ?*authority_mod.Resolver, child_id: ?[]const u8) ?*const profiles.Profile {
     const value = resolver orelse return null;
     const cache = value.profiles orelse return null;
     return cache.find(child_id orelse return null);
 }
 
-/// Who a subagent is, for its system prompt: its own name, and the name of
-/// the agent that started it, `main` unless that is another subagent.
 pub const Role = struct { name: []const u8, parent: []const u8 };
 
-/// A child's system prompt: `base`, or its profile's prompt in its place or
-/// added to it, then what it is and who started it, whatever its profile,
-/// then the run's `<subagent_instructions>` overlay.
 pub fn childSystemPrompt(
     alloc: Allocator,
     profile: ?*const profiles.Profile,
@@ -448,17 +417,8 @@ pub fn childSystemPrompt(
     );
 }
 
-/// Which built-in tools a child is shown. MCP and dynamic tools follow its
-/// integrations instead.
 pub const Shown = union(enum) {
-    /// The old engine's: the ones its profile allows, never `subagent`,
-    /// because it has no host for a child's own subagents. `behind` names
-    /// the built-in tools the run offers through toolbox.
     profile: struct { value: ?*const profiles.Profile, behind: []const []const u8 },
-    /// The interactive app's: the ones its run was admitted with, its
-    /// parent's narrowed by its profile, so it is never shown a tool its
-    /// parent lacks. `subagent` is among them
-    /// only once it has its own host to start subagents on.
     admitted: struct { tools: []const []const u8, starts_subagents: bool },
 };
 
@@ -576,11 +536,6 @@ fn availableModelCapabilities(raw: *anyopaque, model: []const u8) model_capabili
 fn resolveModelCapabilities(raw: *anyopaque, arena: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
     const context: *Context = @ptrCast(@alignCast(raw));
     if (context.cancel.load(.seq_cst)) return error.Cancelled;
-    // Prefer the host's shared resolver: it waits for the provider catalog and
-    // merges the loaded model cache, so gateway-hosted children resolve the
-    // same capabilities as the parent. The provider bundle's synchronous
-    // lookup is empty for providers that only fetch asynchronously (gateway),
-    // which previously left every gateway child at "unknown" support.
     if (context.config.tool_context.model_capability_resolver) |resolver| {
         return resolver.resolve(arena, model);
     }
@@ -670,7 +625,6 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
         .subagent_id = 1,
     };
     const deps = runtimeDeps(&context);
-    // A child's tool context never starts remote setup (spec U2).
     try std.testing.expect(!context.toolContext().remote_setup_allowed);
     const fallback = model_capabilities.capabilitiesForModel("legacy-fast");
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, deps.available_model_capabilities(deps.ctx, "legacy-fast"));
@@ -758,7 +712,6 @@ fn refreshGatewayCredential(
     context.config.tool_context.credential_source = current.source;
     context.config.tool_context.account_id = current.accountId();
     context.config.tool_context.gateway_team = current.gatewayTeam();
-    // A team change is refused above, so the request keeps its team.
     return .{ .token = worker_token };
 }
 
@@ -775,8 +728,6 @@ fn finalizeTurn(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     context.turn_outcome = outcome;
-    // The parent hears why, such as a reply cut off at the output limit, in
-    // place of `agent_turn_failed`; a failure set earlier stays first.
     if (context.turn.failureDiagnostic() == null) {
         if (types.turnFailureFor(.{ .turn_id = turn_id, .outcome = outcome, .disposition = disposition })) |failure| {
             context.turn.failure_diagnostic = failure;
@@ -801,12 +752,8 @@ fn appendStaticContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayLi
     try context.config.context_registry.appendDefaultStatic(.{
         .project_context = context.config.project_context,
     }, arena, messages);
-    // The toolbox menu lists the child's MCP servers (its config's
-    // toolbox_mcp_servers), so there is no MCP block here.
 }
 
-/// The names of the MCP servers in the child's captured view, for its
-/// toolbox menu. `alloc` owns the slice and each name.
 fn viewServerNames(alloc: Allocator, maybe_view: ?*const mcp_access.View) ![]const []const u8 {
     const view = maybe_view orelse return &.{};
     const names = try alloc.alloc([]const u8, view.servers.len);
@@ -840,7 +787,6 @@ test "a subagent's toolbox lists every server in its captured view" {
     const names = try viewServerNames(arena_state.allocator(), &view);
     try std.testing.expectEqual(@as(usize, 2), names.len);
     try std.testing.expectEqualStrings("chrome-devtools", names[0]);
-    // A server whose list hadn't loaded is listed too: it starts on demand.
     try std.testing.expectEqualStrings("later", names[1]);
     try std.testing.expectEqual(@as(usize, 0), (try viewServerNames(arena_state.allocator(), null)).len);
 }
@@ -876,8 +822,6 @@ fn validateToolCallTexts(raw: *anyopaque, arena: Allocator, call: types.ToolCall
     return tool_runtime.validateToolCallTexts(context.toolContext(), arena, call);
 }
 
-/// An MCP tool the child's request didn't send, for a toolbox run that carries
-/// it: the child runs it as its own direct call, under its MCP access.
 fn resolveUnselectedMcpTool(raw: *anyopaque, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_runtime.resolveUnselectedMcpTool(context.toolContext(), arena, name);
@@ -1033,23 +977,15 @@ fn reportUsage(raw: *anyopaque, usage: types.Usage) void {
     }
 }
 
-/// Saves each reply's usage in the child's own log, as the root saves its
-/// own (D92). The parent's total leaves the child's out.
 fn recordUsage(raw: *anyopaque, usage: types.Usage) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    // The reply was billed whether or not it is saved, so the run's result
-    // counts it first (`usage_ledger.zig`).
     if (context.turn.child_id) |child_id| context.config.host.noteChildUsage(child_id, usage);
-    // A hosted run has no session here; its own agent saves its usage.
     const child = context.turn.child orelse return;
     try child.recordUsage(usage);
 }
 
-/// Saves a recovery status in the child's own log, as the root saves its
-/// own (`model_recovery`).
 fn saveRouteRecoveryStatus(raw: *anyopaque, status: types.RouteRecoveryStatus) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    // A hosted run has no session here; its own agent saves its statuses.
     const child = context.turn.child orelse return;
     try child.saveModelRecovery(status);
 }
@@ -1087,9 +1023,6 @@ fn pushLiveToolLifecycle(
     context.turn.appendLiveEvent(.{ .tool_lifecycle = event });
 }
 
-/// Keeps the turn's current call, with the label its own rows use, for the
-/// parent's status, and relays a shell command that crossed the quiet limit
-/// to the parent (`Runtime.noteChildQuiet`).
 fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
     switch (event) {
         .authoritative_started => |started| {
@@ -1221,7 +1154,6 @@ test "a yielded command that prints after its subagent's run returns never reach
         }
         fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
     };
-    // The model's first reply calls shell; once that call yields, its second reply ends the turn.
     const YieldingModel = struct {
         managed: *managed_execution.Runtime,
         call: types.ToolCall,
@@ -1241,7 +1173,6 @@ test "a yielded command that prints after its subagent's run returns never reach
                     },
                 } };
             }
-            // The command has yielded and still waits for the gate file, so it is the run's output target now.
             self.captured = commandOutputTarget(self.managed) orelse return error.TestNoCommandTarget;
             try std.testing.expect(self.managed.commandRunningForOutputContext(self.captured.?, self.call.id));
             return .{ .completed = .{
@@ -1276,7 +1207,6 @@ test "a yielded command that prints after its subagent's run returns never reach
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "w");
     defer alloc.free(dir);
     const gate = try std.Io.Dir.path.join(arena, &.{ dir, "gate" });
-    // The command prints only after the test makes the gate file, which is after run returns.
     const command = try arena.print(
         "PATH=/usr/bin:/bin; until [ -f '{s}' ]; do sleep 0.05; done; printf 'LATE-OUTPUT\\n'",
         .{gate},
@@ -1329,7 +1259,6 @@ test "a yielded command that prints after its subagent's run returns never reach
         .permission_mode = .yolo,
     });
     defer admission.deinit(alloc);
-    // The parent's runtime outlives this run, as the one `fx acp` holds does.
     var managed = managed_execution.Runtime.init(alloc);
     defer managed.deinit();
 
@@ -1387,11 +1316,9 @@ test "a yielded command that prints after its subagent's run returns never reach
     const outcome = try run(config, &turn, message, admission, &cancel);
     try std.testing.expectEqual(execution.RunOutcome.completed, outcome);
     const captured = model.captured orelse return error.TestNoCommandTarget;
-    // The command still runs, because the gate file does not exist yet, but run's detach already unbound it.
     const bound_to_run_context = managed.commandRunningForOutputContext(captured, call.id);
     try std.testing.expect(!bound_to_run_context);
 
-    // Read the execution while the command waits for the gate file: `list` skips an entry that has ended.
     const items = try managed.list(arena);
     try std.testing.expectEqual(@as(usize, 1), items.len);
     var gate_file = try tmp.dir.createFile(io_mod.getIo(), "w/gate", .{});
@@ -1411,7 +1338,6 @@ test "a cancel during a child's expired Codex login refresh ends the run as a ca
         fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
             return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
         }
-        /// The refresh ends as a cancel, as a Ctrl-C does before its send.
         fn execute(_: ?*anyopaque, _: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
             return error.Cancelled;
         }
@@ -1460,7 +1386,6 @@ test "a cancel during a child's expired Codex login refresh ends the run as a ca
             .api_key = "",
             .model = "parent-model",
             .provider = .gateway,
-            // Unauthorized for Codex, so run asks for the Codex login.
             .credential_source = .ai_gateway_api_key,
             .gateway_retry_count = 1,
             .gateway_chat_url = "",

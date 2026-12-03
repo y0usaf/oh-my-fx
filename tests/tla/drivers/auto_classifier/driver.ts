@@ -1,63 +1,3 @@
-// Runs the built fx binary along tests/tla/auto_classifier/ReviewPacket.tla and
-// has TLC check every automatic permission review it observes
-// (ReviewPacketTrace.tla).
-//
-// Each run is one `fx ask --json` in auto mode. The main model answers with
-// reasoning and an `rm` shell call, which fx sends to review. Chat Completions
-// runs use a local openai-chat-completions server in one of three modes:
-//
-//   deepseek_restore  DeepSeek's thinking-mode rule: an assistant message in a
-//                     request that carries tools must carry its reasoning; a
-//                     missing one is restored from its tool-call ID, so the
-//                     reviewer's context gets the main agent's reasoning
-//   deepseek_reject   the same rule, answering 400 with DeepSeek's message
-//   plain             no rule
-//
-// Gateway runs use the fake Gateway from tests/e2e/tmux-helpers.ts. Every run
-// follows a reviewer script: clear; caution then a confirming caution; caution
-// then a clear confirmation.
-//
-// For each reviewed call the driver records the shape of the review request
-// (each message's role and whether it carries reasoning), the endpoint's
-// verdict on each review request, the reviewer's answers, what the reviewer's
-// context held (the normalized action, the root request, a tool-call ID, the
-// placeholder result, the main agent's reasoning), and whether the action ran
-// or was held. TLC replays the observations through the model with Design =
-// "text_only". --self-check also replays them through Design = "today", which
-// must reject them. Every review must also carry the exact target call ID as
-// text in its instruction.
-//
-// Modes:
-//   (default)        9 Chat Completions runs (3 server modes x 3 reviewer
-//                    scripts) and 2 Gateway runs
-//   --fuzz N         N Chat Completions runs with seeded random call IDs
-//                    (quotes, backslashes, newlines, markup, non-ASCII),
-//                    random reasoning text in either reasoning field, and a
-//                    random server mode and reviewer script; --seed S picks
-//                    the seed (default 1). Failing cases are saved to
-//                    fuzz-failures.json in the output folder, and the same
-//                    flags replay them.
-//   --stress N       one turn with N distinct reviewed `rm` calls against the
-//                    deepseek_reject server
-//   --parallel N     FX_TLA_REPEAT turns (default 1), each with one assistant
-//                    message of N `rm` calls that fx admits as a parallel
-//                    batch, cycling the three server modes; run it against a
-//                    `zig build -Dsanitize-thread=true` binary through FX_BIN
-//                    to check the batch under ThreadSanitizer
-//
-// Every fx process gets its own HOME and FX_HOME, FX_SOUND=0, and
-// FX_DISABLE_KEYCHAIN=1, and talks only to the local fakes.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/auto_classifier/driver.ts
-//   bun tests/tla/drivers/auto_classifier/driver.ts --self-check
-//   bun tests/tla/drivers/auto_classifier/driver.ts --fuzz 24 --seed 1449
-//   bun tests/tla/drivers/auto_classifier/driver.ts --stress 40
-//   FX_TLA_REPEAT=12 bun tests/tla/drivers/auto_classifier/driver.ts --parallel 6
-//
-// Exit codes: 0 every run accepted (and the self-check rejected), 1 a run the
-// model cannot produce or a review without its target call ID, 2 a toolchain,
-// build, or harness failure.
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary, repetitions, targetHelpers, testEnvironment } from "../lib/context";
@@ -82,7 +22,6 @@ type Observation = {
 };
 type TraceVerdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 type Call = { id: string; command: string; reasoning: string; field: "reasoning_content" | "reasoning" };
-// `batch` sends every call in one assistant message instead of one per step.
 type ChatCase = { id: string; mode: Mode; script: Answer[]; calls: Call[]; victims: string[]; batch?: boolean };
 type Run = { observations: Observation[]; harness: string[] };
 
@@ -115,7 +54,6 @@ function isReview(body: any): boolean {
   return (body.tools ?? []).some((tool: any) => tool.function?.name === "permission_decision");
 }
 
-// DeepSeek's thinking-mode rule for one Chat Completions request.
 function judge(body: any, mode: Mode, reasoningById: Map<string, string>): Verdict {
   if (mode === "plain" || !Array.isArray(body.tools) || body.tools.length === 0) return "accepted";
   const missing = (body.messages ?? []).filter((m: any) => m.role === "assistant" && reasoningOf(m) !== "real");
@@ -156,8 +94,6 @@ function textOf(content: unknown): string {
   return JSON.stringify(content ?? "");
 }
 
-// The review instruction: the one string in the request that opens
-// <permission_review>.
 function instructionOf(body: any): string | undefined {
   const texts: string[] = [];
   const collect = (value: unknown) => {
@@ -169,9 +105,6 @@ function instructionOf(body: any): string | undefined {
   return texts.find((text) => text.includes("<permission_review>"));
 }
 
-// The target call ID the instruction names. It writes the ID as a JSON string
-// and then XML-escapes the review data (src/core/permissions/auto_classifier.zig
-// buildReviewInstruction), so this undoes both.
 function reviewTarget(body: any): string | undefined {
   const instruction = instructionOf(body);
   const match = instruction ? /target_tool_call_id: ("(?:[^"\\]|\\.)*")/.exec(instruction) : null;
@@ -183,7 +116,6 @@ function reviewTarget(body: any): string | undefined {
   }
 }
 
-// What one accepted review request put in the reviewer's model context.
 function contextOf(messages: Array<{ role: string; text: string; reasoning: Reasoning; call: boolean }>, raw: string, reasoning: string, restored: boolean): Set<string> {
   const facts = new Set<string>();
   for (const m of messages) {
@@ -320,7 +252,6 @@ async function chatRun(helpers: any, scratch: string, c: ChatCase, timeoutMs: nu
         }));
         for (const fact of contextOf(messages, r.raw, call.reasoning, r.verdict === "restored")) context.add(fact);
       }
-      // Answers belong to the reviews in order; a rejected review got none.
       const accepted = reviews.filter((r) => r.verdict !== "rejected");
       const myAnswers = mine.filter((r) => r.verdict !== "rejected").map((r) => answers[accepted.indexOf(r)]!);
       const toolResult = toolResults.get(call.id) ?? "";
@@ -417,7 +348,6 @@ async function gatewayRun(helpers: any, scratch: string, script: Answer[], id: s
   }
 }
 
-// mulberry32: a small seeded generator, so a fuzz run replays from its seed.
 function generator(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -465,8 +395,6 @@ function stressCase(count: number): ChatCase {
   };
 }
 
-// One assistant message with `count` calls, which fx admits as one parallel
-// batch. Every call shares the message's reasoning.
 function parallelCase(count: number, round: number): ChatCase {
   const reasoning = `PARALLEL_REASONING_${round}: delete all ${count} victims at once.`;
   return {

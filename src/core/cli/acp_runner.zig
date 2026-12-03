@@ -39,28 +39,12 @@ pub const Config = struct {
     context_registry: context_contract.Registry,
     mode_registry: mode_registry.Registry,
     model_override: ?[]const u8 = null,
-    /// Raw reasoning-effort override using the kernel's ReasoningEffort.parse
-    /// vocabulary. Borrowed; must outlive the server run.
     effort_override: ?[]const u8 = null,
-    /// Fast-lane override matching --fast/--no-fast. Null leaves the startup
-    /// and session defaults untouched.
     fast_override: ?bool = null,
-    /// Ultrafast-lane override. Null leaves the startup and session defaults
-    /// untouched.
     ultrafast_override: ?bool = null,
-    /// Provider for every session this server runs, like model_override. Null
-    /// keeps the startup provider and each saved session's own provider.
     provider_override: ?model_provider.ProviderId = null,
-    /// The permission mode every new session starts in, as `FX_PERMISSION_MODE`
-    /// sets it, without saving it. A client can still switch modes. Null
-    /// starts in the saved mode.
     permission_override: ?types.PermissionMode = null,
-    /// `.host_managed` sends requests to every provider but Gateway (Codex,
-    /// Grok and a configured provider) without a credential; the host adds one
-    /// at its fetch edge. Gateway keeps `auth_mode`.
     provider_auth_mode: credentials.AuthMode = .local,
-    /// For `minimal_kernel` runs: a settings-style providers object whose
-    /// providers the run may use. Borrowed for the server's lifetime.
     configured_providers_json: ?[]const u8 = null,
     credential_override: ?[]const u8 = null,
     home_override: ?[]const u8 = null,
@@ -70,19 +54,11 @@ pub const Config = struct {
     tool_placement_overrides: []const config_runtime.tool_placement.Override = &.{},
     additional_directories: []const []const u8 = &.{},
     saved_directories_suppressed: bool = false,
-    /// The ACP kernel's switches. Unit tests run both kernels in one
-    /// binary, so they set these per config; every other build takes them
-    /// from `build_options.libfx_kernel`, so a kernel's unused branches are
-    /// not compiled in. Read them through `minimalKernel`, `allowsAcpMcp`
-    /// and `allowsNativeTools`.
     allow_acp_mcp: KernelSwitch = kernelSwitch(true),
     allow_native_tools: KernelSwitch = kernelSwitch(true),
     minimal_kernel: KernelSwitch = kernelSwitch(false),
-    /// Raw prompt image and checkpoint bytes from a libfx host. Null for
-    /// hosts that only speak standard ACP, such as `fx acp`.
     host_attachments: ?host_attachments.Store = null,
 
-    /// libfx's kernel: fx-core.wasm and the Node addon. `fx acp` runs the full one.
     pub inline fn minimalKernel(self: *const Config) bool {
         if (comptime builtin.is_test) return self.minimal_kernel;
         return build_options.libfx_kernel;
@@ -99,8 +75,6 @@ pub const Config = struct {
     }
 };
 
-/// A kernel switch holds a value only in unit tests, so no other build can
-/// set one that disagrees with `build_options.libfx_kernel`.
 const KernelSwitch = if (builtin.is_test) bool else void;
 
 fn kernelSwitch(comptime value: bool) KernelSwitch {

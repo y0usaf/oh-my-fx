@@ -1,8 +1,3 @@
-//! Front door for the mod store and manifest (`RULES.md` R1.1, R1.7).
-//!
-//! Outside code imports only this file. It re-exports `manifest` and `store`
-//! contracts and provides the production `Ops` backed by `src/core/shared/io.zig`.
-
 const std = @import("std");
 const configured_provider = @import("../config/configured_provider.zig");
 const io_mod = @import("../shared/io.zig");
@@ -126,9 +121,7 @@ pub fn list(alloc: std.mem.Allocator, root_path: []const u8) !Listing {
 pub const Installed = struct {
     name: []const u8,
     version: []const u8,
-    /// The URL or the folder the mod came from, as the record keeps it.
     source: []const u8,
-    /// The commit a git source was cloned at; null for a folder.
     commit: ?[]const u8,
 };
 
@@ -140,7 +133,6 @@ pub const InstallResult = union(enum) {
     no_manifest,
     not_regular_manifest,
     bad_manifest: manifest.DecodeError,
-    /// The store said `exists`, `busy`, `missing`, or refused the copy as `invalid`.
     refused: store.Outcome,
 };
 
@@ -170,8 +162,6 @@ pub const PreparedUpdate = struct {
     new_commit: ?[]const u8 = null,
     files_changed: bool = true,
     old_providers: ?configured_provider.Registry = null,
-    /// The servers of the installed version and of the new one, parsed under the
-    /// folders they run from, so an update can tell what it adds or changes.
     old_mcp: std.ArrayList(mcp_config.McpServerConfig) = .empty,
     new_mcp: std.ArrayList(mcp_config.McpServerConfig) = .empty,
     install: PreparedInstall,
@@ -246,11 +236,6 @@ pub const PrepareResult = union(enum) {
     },
 };
 
-/// Prepares `arg` (folder or git URL[@ref]) for installation without writing to
-/// the mod store yet: validates the source, decodes `mod.json`, and parses any
-/// `providers` with `<root_path>/<name>` as base. Caller passes an arena for
-/// error slices and must call `prepared.discard(alloc)` after `commitInstall` or
-/// on cancellation.
 pub fn prepareInstall(
     alloc: std.mem.Allocator,
     root_path: []const u8,
@@ -267,9 +252,6 @@ pub fn prepareInstall(
     };
 }
 
-/// Commits a prepared mod into the store under its lock. Caller still calls
-/// `prepared.discard(alloc)` afterward to remove any git temp clone and free
-/// memory.
 pub fn commitInstall(
     alloc: std.mem.Allocator,
     root_path: []const u8,
@@ -287,8 +269,6 @@ pub fn commitInstall(
     };
 }
 
-/// Every slice of a result lives in `alloc`; pass an arena. `cancel`, when set
-/// and true, stops a running clone.
 pub fn install(
     alloc: std.mem.Allocator,
     root_path: []const u8,
@@ -314,10 +294,6 @@ pub fn install(
     };
 }
 
-/// Prepares an update for installed mod `name` without modifying the store:
-/// reads the currently installed providers (under a short pin when enabled),
-/// fetches the new version, decodes `mod.json`, and parses any new providers.
-/// On `.prepared`, caller must call `prepared.discard(alloc)` afterward.
 pub fn prepareUpdate(
     alloc: std.mem.Allocator,
     root_path: []const u8,
@@ -429,8 +405,6 @@ const InstalledState = struct {
 
 const ServerList = std.ArrayList(mcp_config.McpServerConfig);
 
-/// The servers of a mod's `mcp` map under `dir`. Null when the map is invalid,
-/// which `prepareFrom` already refuses for the same folder.
 fn parseServers(alloc: std.mem.Allocator, raw: ?std.json.Value, name: []const u8, dir: []const u8) !?ServerList {
     const value = raw orelse return ServerList.empty;
     return switch (try mcp_config.parse(alloc, value, .{ .name = name, .dir = dir })) {
@@ -472,7 +446,6 @@ fn readInstalledState(
         .ok => |m| m,
         .missing, .not_regular_file, .bad => return .{ .digest = digest },
     };
-    // A server map that cannot be read leaves no old servers, so every new server asks again.
     var state: InstalledState = .{
         .digest = digest,
         .mcp = (parseServers(alloc, decoded.mcp, name, read_dir) catch null) orelse ServerList.empty,
@@ -489,7 +462,6 @@ fn readInstalledState(
     return state;
 }
 
-/// Commits a prepared update into the store under its lock.
 pub fn commitUpdate(
     alloc: std.mem.Allocator,
     root_path: []const u8,
@@ -505,9 +477,6 @@ pub fn commitUpdate(
     };
 }
 
-/// A pinned mod is left alone. A git mod fetches its default branch: the same
-/// commit is up to date, and a new one replaces the mod. A folder mod copies
-/// the folder again when it still exists.
 pub fn refresh(
     alloc: std.mem.Allocator,
     root_path: []const u8,
@@ -539,8 +508,6 @@ pub fn refresh(
 
 const scratch_dir_name = ".fetch";
 
-/// A fetch is at most one clone deadline long, so an entry older than an hour
-/// was left by an install that was killed.
 const stale_fetch_age_ns: i96 = std.time.ns_per_hour;
 
 fn sweepStaleFetches(io: std.Io, root_path: []const u8) !void {
@@ -680,7 +647,6 @@ fn prepareFrom(
     } };
 }
 
-/// The real path of `path` when it is a folder, null when it is not one.
 fn resolveFolder(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !?[]u8 {
     var dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return null,
@@ -776,10 +742,6 @@ pub const ModProviders = struct {
     }
 };
 
-/// Returns the parsed providers of every enabled mod under `root_path`, in mod
-/// name order, each with its mod name and link path (`<root>/<name>`).
-/// Disabled, unreadable, and invalid mods contribute nothing; broken enabled
-/// mods append a plain problem sentence naming the mod.
 pub fn loadModProviders(alloc: std.mem.Allocator, root_path: []const u8) !ModProviders {
     const arena = try alloc.create(std.heap.ArenaAllocator);
     arena.* = .init(alloc);
@@ -797,9 +759,6 @@ pub fn loadModProviders(alloc: std.mem.Allocator, root_path: []const u8) !ModPro
     return loaded;
 }
 
-/// Same as `loadModProviders`, allocating returned entries, problems, and
-/// provider definitions in the caller-owned `target_arena` (`ModProviders.arena`
-/// is left null so `ModProviders.deinit` does not free `target_arena`).
 pub fn loadModProvidersInto(
     alloc: std.mem.Allocator,
     root_path: []const u8,
@@ -927,9 +886,6 @@ fn manifestProblemMessage(problem: store.ManifestProblem) []const u8 {
 const max_git_stdout_bytes: usize = 64 * 1024;
 const max_git_stderr_bytes: usize = 8 * 1024;
 
-/// Runs one command for `source.fetch` with the full environment plus
-/// `GIT_TERMINAL_PROMPT=0`, so git never waits for a prompt. The command stops
-/// at `request.timeout_ms` and when `request.cancel` is set.
 fn runGit(_: ?*anyopaque, alloc: std.mem.Allocator, request: source.Request) anyerror!source.Run {
     var env = try io_mod.cloneEnvironMap(alloc);
     defer env.deinit();
@@ -1040,7 +996,6 @@ fn writeManifestText(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, sub: []
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = path, .data = text });
 }
 
-/// A git repository under `sub` with one commit of `mod.json` at `version`.
 fn makeRepo(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, sub: []const u8, version: []const u8) ![]const u8 {
     try tmp.dir.createDirPath(io_mod.getIo(), sub);
     const repo = try tmp.dir.realPathFileAlloc(io_mod.getIo(), sub, alloc);
@@ -1324,13 +1279,11 @@ test "mods front door runs real store lifecycle and enforces verified private lo
     try std.testing.expectEqual(@as(usize, 1), listing.mods.len);
     try std.testing.expectEqualStrings("glm", listing.mods[0].name);
 
-    // Verify `.locks` was created as 0700 private dir.
     var locks_dir = try tmp.dir.openDir(io_mod.getIo(), "mods/.locks", .{ .follow_symlinks = false });
     defer locks_dir.close(io_mod.getIo());
     const locks_stat = try locks_dir.stat(io_mod.getIo());
     try std.testing.expectEqual(@as(u32, 0o700), locks_stat.permissions.toMode() & 0o777);
 
-    // Contention while lock file is held returns `.busy` at deadline.
     {
         var lock_file = try locks_dir.openFile(io_mod.getIo(), "glm", .{ .mode = .read_write });
         defer lock_file.close(io_mod.getIo());
@@ -1342,7 +1295,6 @@ test "mods front door runs real store lifecycle and enforces verified private lo
         try std.testing.expectEqual(Outcome.busy, try store.setOn(alloc, .{ .root_path = root, .ops = short_ops }, "glm", false));
     }
 
-    // Real pin, reloadPin, and collect wrappers through the mods front door.
     var pinned: ?Pin = switch (try pin(alloc, root, "glm")) {
         .pinned => |p| p,
         else => return error.TestUnexpectedResult,
@@ -1358,7 +1310,6 @@ test "mods front door runs real store lifecycle and enforces verified private lo
         pinned = null;
     }
 
-    // Real ModPins verifies `.locks` with io.zig's private-dir check.
     var set = try loadModPins(alloc, root);
     defer set.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), set.pins.len);
@@ -1390,7 +1341,6 @@ test "loadModProviders returns sorted enabled providers, ignores disabled mods, 
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "mods");
     defer alloc.free(root);
 
-    // Enabled mods `zeta` and `alpha` (to verify alphabetical mod order).
     try tmp.dir.createDirPath(io_mod.getIo(), "src_alpha");
     const src_alpha = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src_alpha");
     defer alloc.free(src_alpha);
@@ -1407,7 +1357,6 @@ test "loadModProviders returns sorted enabled providers, ignores disabled mods, 
         .data = "{\"name\":\"zeta\",\"version\":\"1\",\"providers\":{\"p-z\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}}",
     });
 
-    // Disabled mod `offmod` should contribute nothing and no problem.
     try tmp.dir.createDirPath(io_mod.getIo(), "src_off");
     const src_off = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src_off");
     defer alloc.free(src_off);
@@ -1421,7 +1370,6 @@ test "loadModProviders returns sorted enabled providers, ignores disabled mods, 
     try std.testing.expectEqual(Outcome.ok, try add(alloc, root, "offmod", src_off));
     try std.testing.expectEqual(Outcome.ok, try setOn(alloc, root, "offmod", false));
 
-    // Broken mod (dangling link) and mod with `..` in provider command.
     var root_dir = try tmp.dir.openDir(io_mod.getIo(), "mods", .{});
     defer root_dir.close(io_mod.getIo());
     try root_dir.symLink(io_mod.getIo(), ".store/dangling-0000000000000001", "broken", .{ .is_directory = true });
@@ -1464,7 +1412,6 @@ test "prepareInstall parses providers before prompt and cleans up on discard" {
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "mods");
     defer alloc.free(root);
 
-    // Invalid provider (`..` escape) fails during prepareInstall before any install.
     try tmp.dir.createDirPath(io_mod.getIo(), "bad_src");
     const bad_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "bad_src");
     defer alloc.free(bad_src);
@@ -1479,7 +1426,6 @@ test "prepareInstall parses providers before prompt and cleans up on discard" {
     try std.testing.expect(res_bad == .bad_providers);
     try std.testing.expectEqual(error.InvalidAuth, res_bad.bad_providers.err);
 
-    // Valid provider resolves relative command in prepared preview, commits cleanly, and discards cleanly.
     try tmp.dir.createDirPath(io_mod.getIo(), "good_src");
     const good_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "good_src");
     defer alloc.free(good_src);
@@ -1498,7 +1444,6 @@ test "prepareInstall parses providers before prompt and cleans up on discard" {
     try std.testing.expect(std.mem.endsWith(u8, def.auth.command[0], "/mods/glm/bin/glm-auth"));
     try std.testing.expectEqualStrings("--token", def.auth.command[1]);
 
-    // Before commitInstall, mod is not in the store yet.
     var before_load = try load(alloc, root, "glm");
     defer before_load.deinit(alloc);
     try std.testing.expect(before_load == .none);
@@ -1574,7 +1519,6 @@ test "install and prepareInstall refuse a mod.json link or named pipe without ha
     defer alloc.free(mkfifo1.stderr);
     try std.testing.expect(mkfifo1.term == .exited and mkfifo1.term.exited == 0);
 
-    // 1. mod.json links to a regular file outside the source folder.
     try tmp.dir.createDirPath(io, "src_sym_file");
     var sym_file_dir = try tmp.dir.openDir(io, "src_sym_file", .{});
     defer sym_file_dir.close(io);
@@ -1582,7 +1526,6 @@ test "install and prepareInstall refuse a mod.json link or named pipe without ha
     const src_sym_file = try tmp.dir.realPathFileAlloc(io, "src_sym_file", alloc);
     defer alloc.free(src_sym_file);
 
-    // 2. mod.json links to a named pipe.
     try tmp.dir.createDirPath(io, "src_sym_fifo");
     var sym_fifo_dir = try tmp.dir.openDir(io, "src_sym_fifo", .{});
     defer sym_fifo_dir.close(io);
@@ -1590,7 +1533,6 @@ test "install and prepareInstall refuse a mod.json link or named pipe without ha
     const src_sym_fifo = try tmp.dir.realPathFileAlloc(io, "src_sym_fifo", alloc);
     defer alloc.free(src_sym_fifo);
 
-    // 3. mod.json itself is a named pipe inside the source folder.
     try tmp.dir.createDirPath(io, "src_real_fifo");
     const src_real_fifo = try tmp.dir.realPathFileAlloc(io, "src_real_fifo", alloc);
     defer alloc.free(src_real_fifo);
@@ -1635,7 +1577,6 @@ test "prepareInstall and prepareUpdate strictly refuse invalid mod mcp servers" 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Authorization header is refused on add.
     try tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = "src/mod.json",
         .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"web\":{\"type\":\"http\",\"url\":\"https://example.com/mcp\",\"headers\":{\"Authorization\":\"Bearer x\"}}}}",
@@ -1645,7 +1586,6 @@ test "prepareInstall and prepareUpdate strictly refuse invalid mod mcp servers" 
     try std.testing.expectEqualStrings("web", bad_add.bad_mcp.server);
     try std.testing.expect(std.mem.find(u8, bad_add.bad_mcp.reason, "Authorization header") != null);
 
-    // Valid mod installs, then an update with `..` in stdio command is refused.
     try tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = "src/mod.json",
         .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"fs\":{\"command\":\"bin/fs\"}}}",
@@ -1702,7 +1642,6 @@ test "loadModMcpServersFromPins resolves against pinned version path, enforces c
     var loaded = try loadModMcpServersFromPins(alloc, &pinned, &profile);
     defer loaded.deinit(alloc);
 
-    // `a` and `b` load in mod name order; `prof` is shadowed by profile (no clash); `shared` clashes and loads from neither.
     try std.testing.expectEqual(@as(usize, 2), loaded.configs.items.len);
     try std.testing.expectEqualStrings("a", loaded.configs.items[0].name);
     try std.testing.expectEqualStrings("alpha", loaded.configs.items[0].mod_name.?);

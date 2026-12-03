@@ -18,7 +18,6 @@ pub const PreparedModelOutput = struct {
     truncated: bool,
 };
 
-/// Returns an owned sanitized copy before any model cap.
 pub fn prepareSanitizedOutput(
     alloc: Allocator,
     raw: []const u8,
@@ -54,8 +53,6 @@ pub fn prepareModelOutputWithTruncation(
     const scratch = scratch_impl.allocator();
 
     const sanitized = try text_utils.sanitizeModelText(scratch, raw);
-    // `alloc` is often the turn's arena, which keeps the scratch arena's
-    // blocks until the turn ends, so text that fits builds no cut marker.
     if (sanitized.len <= max_bytes) return .{
         .model_output = try alloc.dupe(u8, sanitized),
         .truncated = false,
@@ -91,7 +88,6 @@ test "a result that fits leaves only its copy in the caller's arena" {
     const prepared = try prepareModelOutputWithTruncation(turn.allocator(), "read_file", raw, default_max_tool_result_bytes);
     try std.testing.expectEqualStrings(raw, prepared.model_output);
     try std.testing.expect(!prepared.truncated);
-    // A cut marker built in a nested arena would stay in the turn's arena too.
     try std.testing.expectEqual(raw.len, turn.requested_bytes);
 }
 
@@ -142,9 +138,6 @@ pub const TruncateOptions = struct {
     trace_label: []const u8 = "result",
 };
 
-/// What `truncateText` keeps of a text: all of it, or, when it is longer
-/// than `max_bytes`, a start that ends on a UTF-8 boundary and leaves room
-/// for the marker. Borrows `text`.
 pub const TruncatedParts = struct {
     kept: []const u8,
     cut: bool,
@@ -213,7 +206,6 @@ test "prepareModelOutput caps chatty output with explicit marker" {
 
     try std.testing.expect(output.len <= 128);
     try std.testing.expect(std.mem.find(u8, output, "... [tool result truncated for grep_files: original 256 bytes; cap is 128 bytes]") != null);
-    // The text ends with the marker, written from the words `tool_result_cut_marker` shares with the reader.
     const marker = tool_result_cut_marker.cut_marker_start ++ "grep_files: original 256 bytes; cap is 128" ++ tool_result_cut_marker.cut_marker_end;
     try std.testing.expect(std.mem.endsWith(u8, output, marker));
 }

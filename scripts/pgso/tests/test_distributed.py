@@ -164,8 +164,6 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertIn("          overwrite: true\n", upload)
 
     def test_linux_artifacts_never_meet_another_platforms_artifacts(self) -> None:
-        # The release runs every PGSO workflow in one run, where artifact
-        # names and download patterns are shared.
         for name, prefix in (
             ("pgso-linux-arm64.yml", "pgso-linux-arm64-"),
             ("pgso-linux-x86_64.yml", "pgso-linux-x86_64-"),
@@ -193,7 +191,6 @@ class WorkflowContractTests(unittest.TestCase):
                     "fx-pgso-training-${{ matrix.id }}/profiles/startup\n",
                     _job(workflow, "train"),
                 )
-                # The recorded link names the seed's files by absolute path.
                 for job in ("seed", "candidate"):
                     self.assertIn("$RUNNER_TEMP/fx-pgso-seed", _job(workflow, job))
                 self.assertIn(
@@ -226,7 +223,6 @@ class WorkflowContractTests(unittest.TestCase):
             dest = pathlib.Path(tmp) / "out" / "crash-reports"
             env = {**os.environ, "HOME": str(home)}
 
-            # No report folder at all: nothing to copy, and no empty folder.
             result = subprocess.run([str(script), str(dest)], env=env, capture_output=True, text=True)
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertEqual("fx crash reports: 0\n", result.stdout)
@@ -290,15 +286,11 @@ class WorkflowContractTests(unittest.TestCase):
             ("llvm-linux", "X86", None, None),
             ("hyperfine-linux", "ARM", None, None),
         ):
-            # A space in every path catches a missing quote in the steps and in these stubs.
             with self.subTest(step=step_id, arch=arch), tempfile.TemporaryDirectory(prefix="pgso setup ") as tmp:
                 root = pathlib.Path(tmp)
                 stubs = root / "bin"
                 stubs.mkdir()
                 calls = root / "calls.txt"
-                # Each download fails on purpose, so the step stops before it
-                # would unpack or link anything. LLVM checks its digest with
-                # sha256sum; Hyperfine goes through scripts/download-verified.sh.
                 workspace = root / "workspace"
                 (workspace / "scripts").mkdir(parents=True)
                 log = shlex.quote(str(calls))
@@ -306,7 +298,6 @@ class WorkflowContractTests(unittest.TestCase):
                     (stubs / "sudo", "exit 0"),
                     (stubs / "curl", f'echo "curl $*" >> {log}'),
                     (stubs / "sha256sum", f'echo "sha256sum $(cat)" >> {log}; exit 1'),
-                    # One line for each argument, so a split or joined argument shows.
                     (workspace / "scripts" / "download-verified.sh",
                      f'printf "%s\\n" download-verified.sh "$@" >> {log}; exit 1'),
                 ):

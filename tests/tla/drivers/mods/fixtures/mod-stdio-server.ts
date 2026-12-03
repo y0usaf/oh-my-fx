@@ -1,19 +1,3 @@
-// Fixture stdio MCP server for `tests/tla/drivers/mods/driver.ts` (`serve-walk`).
-//
-// Logs JSONL events to `FIXTURE_LOG` (appended synchronously):
-//   start, listed, call_start, call_end, read_ok, read_err, stdin_end, eof, sigterm
-// Each event carries `{ t, name, pid, ppid, cwd, ev, ... }`.
-//
-// Env:
-//   FIXTURE_NAME             Server name in logs (default: "fixture")
-//   FIXTURE_LOG              Path to JSONL event log
-//   FIXTURE_CONTROL          Directory holding optional hold files
-//   FIXTURE_MARKER           Relative marker file in cwd (default: "version.txt")
-//   FIXTURE_HOLD_CALL_FILE   Control filename inside FIXTURE_CONTROL; `slow` waits while it exists
-//   FIXTURE_HOLD_EXIT_FILE   Control filename inside FIXTURE_CONTROL; stdin EOF waits while it exists
-//   FIXTURE_EXIT_DELAY_MS    Fixed delay after stdin EOF before exiting (default: 0)
-//   FIXTURE_MAX_HOLD_MS      Cap for hold-file waits (default: 900 ms, well under stdio_conn's 1500 ms SIGTERM grace)
-//   FIXTURE_KILL_PATH        If "1", disables max-hold cap and ignores SIGTERM so Engine's 3500 ms kill path fires
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 

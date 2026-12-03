@@ -1,6 +1,3 @@
-// Crash-recovery test for the flight recorder: spawns `flight-recorder-lab emit`
-// across 20 rounds, sends SIGKILL mid-flight, reads the MAP_SHARED progress
-// file and `flight-recorder-lab read` output, and checks no silent loss.
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -41,10 +38,8 @@ const labBinary =
   process.env.FX_FLIGHT_RECORDER_LAB ?? join(worktree, "zig-out", "bin", "flight-recorder-lab");
 
 const READY_LINE = '{"ready":true}';
-// R2.3: a deadline, so a lab that never reports ready fails the test instead of hanging it.
 const READY_DEADLINE_MS = 5_000;
 
-// Resolves when the lab prints its ready line, which it does once the progress file is mapped.
 async function awaitReady(proc: ReturnType<typeof Bun.spawn>): Promise<void> {
   const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
   const decoder = new TextDecoder();
@@ -132,11 +127,8 @@ test("SIGKILL during emit loses no completed events beyond missing + dropped + t
         },
       );
 
-      // Start the kill timer only once the lab is ready, so macOS binary startup
-      // never gets killed before emit begins.
       await awaitReady(proc);
 
-      // The random delay chooses when SIGKILL lands. It does not wait for state.
       const delayMs =
         MIN_KILL_DELAY_MS + Math.floor(Math.random() * (MAX_KILL_DELAY_MS - MIN_KILL_DELAY_MS + 1));
       await Bun.sleep(delayMs);
@@ -145,7 +137,6 @@ test("SIGKILL during emit loses no completed events beyond missing + dropped + t
         try {
           process.kill(proc.pid, "SIGKILL");
         } catch {
-          // Process exited concurrently between exitCode check and kill.
         }
       }
 
@@ -253,7 +244,6 @@ test("SIGKILL during paced 4 MiB emit finds every progressed event, zero drops, 
 
       await awaitReady(proc);
 
-      // The random delay chooses when SIGKILL lands. It does not wait for state.
       const delayMs =
         MIN_KILL_DELAY_MS + Math.floor(Math.random() * (MAX_KILL_DELAY_MS - MIN_KILL_DELAY_MS + 1));
       await Bun.sleep(delayMs);
@@ -262,7 +252,6 @@ test("SIGKILL during paced 4 MiB emit finds every progressed event, zero drops, 
         try {
           process.kill(proc.pid, "SIGKILL");
         } catch {
-          // Process exited concurrently between exitCode check and kill.
         }
       }
 

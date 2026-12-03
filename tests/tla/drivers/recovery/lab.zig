@@ -1,25 +1,10 @@
-//! Drives the request-recovery module (`src/core/recovery/`) for the TLA+
-//! driver in this folder. It reads one JSON operation per line from the file
-//! named by its first argument and writes one JSON result per operation to
-//! the file named by its second.
-//!
-//! The lab plays fx's part around the module and knows nothing about the
-//! model: it keeps the saved record and the clock, and it carries out each
-//! plan. A save is durable as soon as the plan asks for it, as the model
-//! assumes. The lab decodes saved records from the byte layout
-//! `recovery.zig` documents, so the format is checked as well.
 const std = @import("std");
 const recovery = @import("recovery");
 
 const start_ms: u64 = 1_000_000;
 const tick_ms: u64 = 1_000;
-/// A wait never passes 30 s, so a deadline is always within this many ticks.
 const max_wait_ticks: u32 = 120;
-/// How long a send stays silent on the wire before its next model step: a
-/// minute, as on a slow link, well past fx's old two-second hand-off.
 const silent_send_ticks: u32 = 60;
-/// A wait for a sign-in resends after three minutes, so its resend is always
-/// within this many ticks.
 const max_poll_ticks: u32 = 400;
 
 const Op = struct {
@@ -33,8 +18,6 @@ const Op = struct {
     updates_refused: bool = false,
 };
 
-/// Budget for budgeted hosts in the lab: one wait (<= 1 s) fits, the second
-/// failure passes it (`Recovery.tla` Budget == 2).
 const lab_budget_ms: u64 = 1_500;
 
 const SendOut = struct { compact: bool, no_fast: bool, no_effort_updates: bool };
@@ -74,7 +57,6 @@ const Result = struct {
 
 const Lab = struct {
     state: recovery.State = .{},
-    /// The saved record, or null when there is none.
     disk: ?recovery.Record = null,
     now_ms: u64 = start_ms,
 
@@ -85,12 +67,10 @@ const Lab = struct {
         return plan;
     }
 
-    /// Ticks once a second until the module sends.
     fn wait(lab: *Lab) recovery.Plan {
         return lab.tickUntilSend(max_wait_ticks);
     }
 
-    /// Ticks once a second until a wait for a sign-in resends by itself.
     fn poll(lab: *Lab) recovery.Plan {
         return lab.tickUntilSend(max_poll_ticks);
     }
@@ -110,8 +90,6 @@ const Lab = struct {
         return merged;
     }
 
-    /// Ticks once a second while a send is silent on the wire, keeping the
-    /// last status the module shows.
     fn silent(lab: *Lab) recovery.Plan {
         var merged: recovery.Plan = .{};
         for (0..silent_send_ticks) |_| {
@@ -138,10 +116,6 @@ fn stateOut(state: *const recovery.State) StateOut {
     };
 }
 
-/// The record as `recovery.zig` documents its layout: byte 0 version 1,
-/// byte 1 phase, byte 2 flags (bit 0 clean exit), byte 3 need, byte 7
-/// abrupt deaths, bytes 28 to 31 a CRC-32 of bytes 0 to 27. Anything else
-/// reads as torn, which the module never writes.
 fn diskOut(record: recovery.Record) DiskOut {
     const torn: DiskOut = .{ .ph = "torn" };
     const crc = std.mem.readInt(u32, record[28..32], .little);
@@ -219,12 +193,9 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
     } else if (is(op.op, "silent")) {
         result.plan = planOut(lab.silent());
     } else if (is(op.op, "abandon")) {
-        // fx ends a request nobody can answer on its own error. That host
-        // keeps no record, so nothing is left to resume.
         lab.state = .{};
         lab.disk = null;
     } else if (is(op.op, "exit")) {
-        // The process ends, by a crash or after `closing`; the record stays.
         lab.state = .{};
     } else {
         result.@"error" = "unknown op";

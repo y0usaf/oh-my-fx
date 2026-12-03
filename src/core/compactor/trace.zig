@@ -1,12 +1,3 @@
-//! Bounded, always-on context-compaction breadcrumbs for the user-initiated
-//! /trace report. Records the same events that the `context_compaction`
-//! debug-trace scope emits so compaction decisions and failure reasons stay
-//! visible even when FX_TRACE is off. Callers supply internal counters, stage
-//! and enum names only, never user prompts or tool payloads; the one bounded
-//! provider error detail is secret-masked and control-byte neutralized at the
-//! capture site before it reaches the ring. A second ring keeps only the
-//! failed events, so a failure stays in the report however many events come
-//! after it.
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -14,38 +5,27 @@ const text_utils = @import("../shared/text_utils.zig");
 
 const trace_scope = "context_compaction";
 
-/// Records an informational compaction decision in the always-on ring and
-/// forwards the same event to the opt-in debug-trace log unchanged.
 pub fn info(ctx: debug_trace.TraceContext, comptime kind: Kind, comptime fmt: []const u8, args: anytype) void {
     record(kind, ctx.turn_id, ctx.step_id, ctx.subagent_id, false, fmt, args);
     debug_trace.eventf(trace_scope, @tagName(kind), ctx, fmt, args);
 }
 
-/// Same as `info` but marks the event as a failure so the trace report can
-/// surface it under Problems.
 pub fn failure(ctx: debug_trace.TraceContext, comptime kind: Kind, comptime fmt: []const u8, args: anytype) void {
     record(kind, ctx.turn_id, ctx.step_id, ctx.subagent_id, true, fmt, args);
     debug_trace.eventf(trace_scope, @tagName(kind), ctx, fmt, args);
 }
 
-/// Records a high-cadence compaction evaluation only when it changed the
-/// outcome; routine no-op evaluations still reach the debug-trace log but do
-/// not evict rarer events from the bounded ring.
 pub fn infoIf(recorded: bool, ctx: debug_trace.TraceContext, comptime kind: Kind, comptime fmt: []const u8, args: anytype) void {
     if (recorded) record(kind, ctx.turn_id, ctx.step_id, ctx.subagent_id, false, fmt, args);
     debug_trace.eventf(trace_scope, @tagName(kind), ctx, fmt, args);
 }
 
-/// Records a free-form compaction note (no turn context available at the
-/// call site) and forwards it to the debug-trace log unchanged.
 pub fn log(failed: bool, comptime fmt: []const u8, args: anytype) void {
     record(.log, 0, 0, 0, failed, fmt, args);
     debug_trace.logf(trace_scope, fmt, args);
 }
 
 pub const ring_capacity = 64;
-/// Failed events kept apart from the window, so later events never push them
-/// out.
 pub const failure_ring_capacity = 32;
 const max_detail_bytes = 512;
 
@@ -83,8 +63,6 @@ pub const Event = struct {
     kind: Kind = .log,
     detail_len: u16 = 0,
     truncated: bool = false,
-    /// One byte longer than the kept detail, so a cut can see whether the
-    /// next byte continues a UTF-8 sequence.
     detail_buf: [max_detail_bytes + 1]u8 = @splat(0),
 
     pub fn name(self: *const Event) []const u8 {
@@ -105,15 +83,12 @@ fn Ring(comptime capacity: usize) type {
         stored: usize = 0,
         total: u64 = 0,
 
-        /// Stores `event` as the newest, numbered by this ring's count, and
-        /// returns the stored copy.
         fn append(self: *Self, event: *const Event) *const Event {
             const slot = self.keep(event);
             slot.sequence = self.total;
             return slot;
         }
 
-        /// Stores `event` as the newest with the sequence number it carries.
         fn keep(self: *Self, event: *const Event) *Event {
             self.total +|= 1;
             const slot = &self.events[self.head];
@@ -140,12 +115,9 @@ fn Ring(comptime capacity: usize) type {
 }
 
 var mutex: std.Io.Mutex = .init;
-// Zero-initialized storage stays in .bss; unused slots are never read.
 var ring: Ring(ring_capacity) = std.mem.zeroes(Ring(ring_capacity));
 var failures: Ring(failure_ring_capacity) = std.mem.zeroes(Ring(failure_ring_capacity));
 
-// Keep format specialization at the caller while sharing ring mutation without
-// adding another Event-sized stack copy.
 inline fn record(kind: Kind, turn_id: u64, step_id: u64, subagent_id: u64, failed: bool, comptime fmt: []const u8, args: anytype) void {
     var recorded: Event = .{
         .timestamp_ms = io_mod.milliTimestamp(),
@@ -164,8 +136,6 @@ inline fn record(kind: Kind, turn_id: u64, step_id: u64, subagent_id: u64, faile
 }
 
 noinline fn append_recorded_event(event: *Event) void {
-    // The detail may hold the look-ahead byte; cut it back on a UTF-8
-    // boundary before it is stored.
     const kept = text_utils.utf8PrefixByBytes(event.detail(), max_detail_bytes);
     if (kept.len < event.detail_len) event.truncated = true;
     event.detail_len = @intCast(kept.len);
@@ -173,8 +143,6 @@ noinline fn append_recorded_event(event: *Event) void {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     const newest = ring.append(event);
-    // Under the same lock, and with the window's sequence number, so a kept
-    // failure and its line in the window carry the same number.
     if (event.failed) _ = failures.keep(newest);
 }
 
@@ -185,8 +153,6 @@ pub fn snapshot(out: []Event) usize {
     return ring.snapshot(out);
 }
 
-/// Copies the newest kept failed events into `out`, oldest first. Later
-/// events never remove them; only newer failures and `reset` do.
 pub fn snapshotFailures(out: []Event) usize {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
@@ -194,8 +160,6 @@ pub fn snapshotFailures(out: []Event) usize {
     return failures.snapshot(out);
 }
 
-/// Failed events recorded this session, including any the failure ring no
-/// longer holds.
 pub fn failureCount() u64 {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
@@ -254,7 +218,6 @@ test "compaction diagnostics stay bounded and reset without file tracing" {
 test "a cut compaction detail ends on a UTF-8 boundary" {
     reset();
     defer reset();
-    // "é" is two bytes, and the cut falls between them.
     const head: [max_detail_bytes - 1]u8 = @splat('a');
     record(.summary_transport_failed, 2, 0, 0, true, "{s}\xc3\xa9", .{head});
     var events: [1]Event = undefined;
@@ -278,7 +241,6 @@ test "a failed compaction event stays kept after later events move it out of the
     try std.testing.expectEqualStrings("summary_transport_failed", kept[0].name());
     try std.testing.expectEqualStrings("err=ConnectionResetByPeer", kept[0].detail());
     try std.testing.expectEqual(@as(u64, 3), kept[0].turn_id);
-    // It keeps the window's sequence number.
     try std.testing.expectEqual(@as(u64, 1), kept[0].sequence);
     try std.testing.expectEqual(@as(u64, 1), failureCount());
 }
@@ -286,7 +248,6 @@ test "a failed compaction event stays kept after later events move it out of the
 test "an event recorded as information is not kept as a failure" {
     reset();
     defer reset();
-    // A cancelled compaction records transaction_failed through `info`.
     info(.{ .turn_id = 2 }, .transaction_failed, "stage={s} err={s}", .{ "preparation", "Cancelled" });
     log(false, "room after compaction after_tokens={d}", .{10});
     log(true, "unsettled operation at worker finish turn_id={d}", .{2});
@@ -342,7 +303,6 @@ test "the compaction rings match a reference list on seeded random sequences" {
                 continue;
             }
             const is_failure = roll < 30;
-            // `step_id` names the event.
             record(.decision, 1, step, 0, is_failure, "step={d}", .{step});
             try all.append(std.testing.allocator, step);
             if (is_failure) try failed.append(std.testing.allocator, step);
@@ -396,8 +356,6 @@ test "a compaction detail of bytes that are not UTF-8 is cut inside its buffer" 
     record(.summary_incomplete, 1, 0, 0, true, "ab{s}", .{garbage});
     var events: [1]Event = undefined;
     _ = snapshot(&events);
-    // The cut moves back over every byte that continues a sequence, and
-    // over the byte they follow.
     try std.testing.expectEqualStrings("a", events[0].detail());
     try std.testing.expect(events[0].truncated);
 }

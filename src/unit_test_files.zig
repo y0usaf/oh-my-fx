@@ -1,7 +1,3 @@
-//! Written by `python3 -m scripts.unit_test_shards imports`; do not edit.
-//! Imports every file with named unit tests, so a test build that
-//! filters by name still compiles each file's tests (scripts/unit_test_shards.py).
-
 test {
     _ = @import("acp/client_instructions.zig");
     _ = @import("acp/jsonrpc.zig");

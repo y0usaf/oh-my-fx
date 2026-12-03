@@ -1,6 +1,3 @@
-// TLC trace validation: turns one observed run into the generated
-// AcpPromptDeliveryObs module and asks TLC whether it is a behavior of
-// tests/tla/acp/AcpPromptDelivery.tla, through AcpPromptDeliveryTrace.tla.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runTlc, sha256Text, writeJson } from "./tlc";
@@ -8,7 +5,6 @@ import { runTlc, sha256Text, writeJson } from "./tlc";
 export type Answer = { kind: "none" | "ok" | "err"; stop: string; delivery: string; code: number };
 export const NO_ANSWER: Answer = { kind: "none", stop: "", delivery: "", code: 0 };
 
-/// One action of the model, with what the driver observed after it.
 export type Observation = {
   act: string;
   msg: string;
@@ -77,7 +73,6 @@ export async function validate(observations: Observation[], dir: string, bounds:
     matched = observations.length;
   } else if (run.exitCode === 0 && /No error has been found/.test(run.output)) {
     verdict = "REJECTED";
-    // States are i = 0..k, so a search of depth d matched d - 1 steps.
     matched = Math.max(0, (run.depth ?? 1) - 1);
   } else {
     verdict = "TOOL_ERROR";

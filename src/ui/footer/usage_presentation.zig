@@ -1,9 +1,3 @@
-//! Draws the `/usage` dashboard from a `usage.Snapshot`, one row at a time:
-//! catalog header (`Usage <count>` with period tabs), unfiltered summary
-//! tables, searchable model/product lists (`fuzzy_match.Filter`), theme
-//! selection highlighting (`selected_completion_style` vs `dim_style`), and
-//! content-sized columns that drop on narrow terminals before clipping names.
-
 const std = @import("std");
 const usage = @import("../../usage/usage.zig");
 const usage_menu = @import("../../core/session/usage_menu.zig");
@@ -20,7 +14,6 @@ const Allocator = std.mem.Allocator;
 const ModelRow = usage.report.ModelRow;
 const Period = usage.Period;
 
-/// Most model rows on screen at once; the window scrolls over the rest.
 pub const max_model_rows: usize = 10;
 
 pub const Projection = struct {
@@ -28,7 +21,6 @@ pub const Projection = struct {
     period: Period = .month,
     selected_model: usize = 0,
     model_window_start: usize = 0,
-    /// The selected model's detail screen instead of the tables.
     detail: bool = false,
     query: []const u8 = "",
     snapshot: ?*const usage.Snapshot = null,
@@ -37,7 +29,6 @@ pub const Projection = struct {
 const Line = union(enum) {
     heading,
     blank,
-    /// One line of guidance when there is nothing to tabulate.
     message,
     period_header,
     period_row: Period,
@@ -45,7 +36,6 @@ const Line = union(enum) {
     budget_row,
     model_header,
     model_row: usize,
-    /// The models below the window, summed; carries the first one's index.
     more_row: usize,
     no_models,
     detail_period_header,
@@ -57,13 +47,10 @@ const Line = union(enum) {
     codex_plan_header,
     codex_plan_row,
     codex_limit_header,
-    /// One window of one limit, in `codexWindows` order.
     codex_limit_row: usize,
     codex_tokens_header,
     codex_tokens_row: CodexSpan,
     codex_model_header,
-    /// One of the model list's reserved rows: a model, the "N more" row, the
-    /// empty message, or padding that keeps the tables below in place.
     codex_model_line: usize,
     codex_where_header,
     codex_where_row,
@@ -71,7 +58,6 @@ const Line = union(enum) {
     codex_record_row,
     codex_habits_header,
     codex_habits_row,
-    /// A team's usage page, or no billing data, in the limit table's place.
     grok_note,
     grok_limit_header,
     grok_limit_row,
@@ -83,8 +69,6 @@ const Line = union(enum) {
 };
 
 const max_lines = 40;
-
-// ---------------------------------------------------------------- layout
 
 fn rawModels(p: Projection) []const ModelRow {
     const s = p.snapshot orelse return &.{};
@@ -108,7 +92,6 @@ fn hasBudget(p: Projection) bool {
     return s.budget() != null;
 }
 
-/// Nothing to tabulate: not signed in, or nothing cached yet.
 fn messageOnly(p: Projection) bool {
     const s = p.snapshot orelse return true;
     if (s.status == .unavailable) return true;
@@ -118,40 +101,31 @@ fn messageOnly(p: Projection) bool {
     return s.status != .ready;
 }
 
-/// A ChatGPT plan through Codex: limits instead of spend.
 pub fn isCodex(p: Projection) bool {
     const s = p.snapshot orelse return false;
     return s.scope == .codex;
 }
 
-/// A Grok plan: its allowance and credits instead of spend.
 pub fn isGrok(p: Projection) bool {
     const s = p.snapshot orelse return false;
     return s.scope == .grok;
 }
 
-/// A provider's plan (Codex, Grok) rather than AI Gateway spend: nothing to
-/// select or open.
 pub fn isPlan(p: Projection) bool {
     return isCodex(p) or isGrok(p);
 }
 
-/// The service the numbers come from, for messages.
 fn serviceName(p: Projection) []const u8 {
     if (isCodex(p)) return "ChatGPT";
     if (isGrok(p)) return "Grok";
     return "AI Gateway";
 }
 
-/// Whether there are tables to move around in; otherwise only Esc applies.
 pub fn showsTables(p: Projection) bool {
     return !messageOnly(p);
 }
 
-/// Rows of the main view above the model rows.
 fn tableRows(p: Projection) usize {
-    // heading, blank, period header + 3 rows, blank, [budget header + row,
-    // blank], model header.
     return 2 + 4 + 1 + (if (hasBudget(p)) @as(usize, 3) else 0) + 1;
 }
 
@@ -167,8 +141,6 @@ pub fn desiredRowCount(p: Projection) usize {
     return tableRows(p) + @min(models, max_model_rows) + @intFromBool(models > max_model_rows);
 }
 
-/// How many model rows fit when the dashboard gets `visible_rows`, keeping
-/// one row for the "N more" line when not every model fits.
 pub fn visibleModelItems(p: Projection, visible_rows: u16) usize {
     if (isCodex(p)) return codexModelWindow(p, visible_rows).items;
     const models = listedModelCount(p);
@@ -347,8 +319,6 @@ pub fn composeRow(alloc: Allocator, p: Projection, row_index: u16, visible_rows:
     };
 }
 
-// ----------------------------------------------------------------- cells
-
 const Cell = struct {
     text: []const u8,
     width: usize,
@@ -356,17 +326,11 @@ const Cell = struct {
 };
 
 const Kind = enum {
-    /// A table's header row: the first cell (the table name) bold, the
-    /// column labels dim.
     header,
-    /// More column labels on the same header row: all dim.
     header_labels,
     data,
 };
 
-/// Appends `cells` padded to their widths, stopping before a cell that would
-/// pass `limit` columns. Headers style the first cell bold and the rest dim;
-/// data rows use `row_style` throughout.
 fn composeCells(alloc: Allocator, cells: []const Cell, kind: Kind, row_style: []const u8, limit: usize) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
@@ -396,10 +360,6 @@ fn appendCells(alloc: Allocator, row: *std.ArrayList(u8), cells: []const Cell, k
     return used;
 }
 
-/// Model names and labels come from the network and the credential: keep
-/// them on one line, and show `?` for anything fx would escape on a terminal
-/// (control bytes, C1 controls, bidi and zero-width characters, invalid
-/// UTF-8). Cuts only between characters, so `buf` always holds whole ones.
 fn safeText(buf: []u8, text: []const u8) []const u8 {
     var in: usize = 0;
     var out: usize = 0;
@@ -416,8 +376,6 @@ fn safeText(buf: []u8, text: []const u8) []const u8 {
     }
     return buf[0..out];
 }
-
-// ---------------------------------------------------------------- heading
 
 fn headingShowsCatalogTabs(p: Projection) bool {
     if (messageOnly(p) or p.detail) return false;
@@ -512,9 +470,6 @@ fn headingLeftWidth(title: []const u8, show_tabs: bool, active_period: Period, c
     return width;
 }
 
-/// `Usage <count>` with period tabs on the left and `<account> · <status>`
-/// right-aligned, matching `/model` and `/resume` headers. Unavailable, detail,
-/// and non-list plan views keep `Usage: <who>`.
 fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
@@ -605,7 +560,6 @@ fn headingSourceText(buf: []u8, p: Projection) []const u8 {
     return safeText(buf, s.label);
 }
 
-/// Whose numbers these are, or on a detail screen which model.
 fn headingLeft(buf: []u8, p: Projection) []const u8 {
     const s = p.snapshot orelse return "AI Gateway";
     if (s.status == .unavailable) return switch (s.status.unavailable) {
@@ -647,7 +601,6 @@ fn headingStatus(buf: []u8, p: Projection) []const u8 {
     };
 }
 
-/// `just now`, `2m ago`, `3h ago`, `2d ago`.
 fn agoText(buf: []u8, elapsed_ms: i64) []const u8 {
     const minutes = @divFloor(@max(elapsed_ms, 0), std.time.ms_per_min);
     if (minutes < 1) return "just now";
@@ -718,8 +671,6 @@ fn noModelsText(period: Period) []const u8 {
     };
 }
 
-// ---------------------------------------------------------------- period
-
 const period_header = [_]Cell{
     .{ .text = "period", .width = 8, .left = true },
     .{ .text = "spent", .width = 11 },
@@ -741,8 +692,6 @@ fn composePeriodRow(alloc: Allocator, p: Projection, period: Period, limit: usiz
     };
     return composeCells(alloc, &cells, .data, "", limit);
 }
-
-// ---------------------------------------------------------------- budget
 
 const BudgetColumns = enum { full, no_resets, small };
 
@@ -802,14 +751,11 @@ fn composeBudgetRow(alloc: Allocator, p: Projection, limit: usize) !std.ArrayLis
     };
 }
 
-/// `nov 1`.
 fn shortDay(buf: []u8, day: i64) []const u8 {
     const months = [_][]const u8{ "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec" };
     const md = usage.report.monthDay(day);
     return std.mem.print(buf, "{s} {d}", .{ months[md.month - 1], md.day }) catch "";
 }
-
-// ----------------------------------------------------------------- models
 
 const ModelColumns = enum { full, no_share, small };
 
@@ -828,13 +774,9 @@ fn modelColumnsWidth(columns: ModelColumns) usize {
     };
 }
 
-/// The name column is as wide as the longest name in the period (or "model"),
-/// so the table never stretches or jumps as you filter; share, then tokens,
-/// give way first.
 fn modelLayout(p: Projection, limit: usize) ModelLayout {
     var name_width = display_width.visibleWidth("model");
     var safe_buf: [256]u8 = undefined;
-    // Measure what is drawn: control bytes are shown as `?`.
     for (rawModels(p)) |model| name_width = @max(name_width, display_width.visibleWidth(safeText(&safe_buf, model.model)));
     const room = limit -| gutter;
     for ([_]ModelColumns{ .full, .no_share, .small }) |columns| {
@@ -954,8 +896,6 @@ fn composeMoreRow(alloc: Allocator, p: Projection, first: usize, limit: usize) !
     return row;
 }
 
-// ----------------------------------------------------------------- detail
-
 fn selectedName(p: Projection) ?[]const u8 {
     const models = rawModels(p);
     const filter = modelFilter(p);
@@ -964,7 +904,6 @@ fn selectedName(p: Projection) ?[]const u8 {
     return models[raw_index].model;
 }
 
-/// The selected model's row for `period`, or null when it had no usage then.
 fn detailRow(p: Projection, period: Period) ?ModelRow {
     const name = selectedName(p) orelse return null;
     for (p.snapshot.?.of(period).models) |model| {
@@ -1056,7 +995,6 @@ const perf_header_wide = [_]Cell{
     .{ .text = "errors", .width = 8 },
 };
 
-/// 38 columns, so every perf column shows down to 40-column terminals.
 const perf_header_narrow = [_]Cell{
     .{ .text = "perf", .width = 5, .left = true },
     .{ .text = "cache hit", .width = 10 },
@@ -1086,8 +1024,6 @@ fn composePerfRow(alloc: Allocator, p: Projection, period: Period, limit: usize)
     return composeCells(alloc, &cells, .data, "", limit);
 }
 
-// ------------------------------------------------------------------ codex
-
 const CodexWindow = struct {
     limit: *const usage.codex.Limit,
     window: usage.codex.Window,
@@ -1105,7 +1041,6 @@ fn codexWindowCount(p: Projection) usize {
     return n;
 }
 
-/// The `index`-th window: each limit's primary, then its secondary.
 fn codexWindowAt(p: Projection, index: usize) ?CodexWindow {
     const u = codexUsage(p) orelse return null;
     var n: usize = 0;
@@ -1151,7 +1086,6 @@ fn composeCodexPlanRow(alloc: Allocator, p: Projection, limit: usize) !std.Array
     return composeCells(alloc, &cells, .data, "", limit);
 }
 
-/// As wide as the longest limit name, plus room between columns.
 fn codexNameWidth(p: Projection) usize {
     var width: usize = "limit".len;
     if (codexUsage(p)) |u| for (u.limits) |l| {
@@ -1190,8 +1124,6 @@ fn composeCodexLimitRow(alloc: Allocator, p: Projection, index: usize, limit: us
     return composeCells(alloc, &cells, .data, "", limit);
 }
 
-// ------------------------------------------------------------------- grok
-
 fn grokUsage(p: Projection) ?usage.grok.Usage {
     const s = p.snapshot orelse return null;
     return s.grok_usage;
@@ -1205,7 +1137,7 @@ const GrokSections = struct {
 };
 
 fn grokRows(sections: GrokSections) usize {
-    var rows: usize = 2 + 2; // heading, blank; plan header and row
+    var rows: usize = 2 + 2;
     if (sections.note) rows += 2;
     if (sections.limit) rows += 3;
     if (sections.products > 0) rows += 2 + sections.products;
@@ -1213,8 +1145,6 @@ fn grokRows(sections: GrokSections) usize {
     return rows;
 }
 
-/// A team's usage page or missing billing replaces the limit and product
-/// tables. A short terminal drops the products; the plan stays.
 fn grokSections(p: Projection, visible_rows: usize) GrokSections {
     const u = grokUsage(p) orelse return .{};
     if (grokTeamUrl(u) != null or !u.hasBilling()) return .{ .note = true };
@@ -1247,7 +1177,6 @@ fn composeGrokNote(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList
     return row_text.composeTextRow(alloc, text, @intCast(@min(limit, std.math.maxInt(u16))), ui_render.dim_style, 2);
 }
 
-/// The Codex limit table's columns, so both plans read alike.
 const grok_limit_header = [_]Cell{
     .{ .text = "limit", .width = 7, .left = true },
     .{ .text = "window", .width = 6 },
@@ -1266,7 +1195,6 @@ fn composeGrokLimitRow(alloc: Allocator, p: Projection, limit: usize) !std.Array
             .weekly => "7d",
             .monthly => "month",
         } else "-", .width = 6 },
-        // Floored, as Grok truncates it.
         .{ .text = std.mem.print(&used_buf, "{d:.0}%", .{@floor(u.used_percent orelse 0)}) catch "-", .width = 7 },
         .{ .text = "", .width = 2 },
         .{ .text = if (u.resets_at_ms) |at| resetsIn(&resets_buf, at - p.snapshot.?.now_ms) else "-", .width = 10, .left = true },
@@ -1308,15 +1236,12 @@ fn grokPlanWidth(u: usage.grok.Usage) usize {
     return std.math.clamp(display_width.visibleWidth(plan) + 2, 10, 24);
 }
 
-/// `$1,250.00` for an amount in US cents.
 fn centsText(buf: []u8, cents: i64) []const u8 {
     const magnitude: u64 = @intCast(@max(cents, 0));
     var whole: [24]u8 = undefined;
     return std.mem.print(buf, "${s}.{d:0>2}", .{ grouped(&whole, magnitude / 100), magnitude % 100 }) catch "-";
 }
 
-/// `$3.00 of $100.00` when pay-as-you-go has a cap, else `off`. Settings
-/// that turn it off win over a leftover cap.
 fn grokPayg(buf: *[64]u8, u: usage.grok.Usage) []const u8 {
     const cap = u.on_demand_cap_cents orelse 0;
     const turned_off = if (u.settings) |s| (if (s.on_demand_enabled) |on| !on else false) else false;
@@ -1326,7 +1251,6 @@ fn grokPayg(buf: *[64]u8, u: usage.grok.Usage) []const u8 {
     return std.mem.print(buf, "{s} of {s}", .{ centsText(&used_buf, u.on_demand_used_cents orelse 0), centsText(&cap_buf, cap) }) catch "-";
 }
 
-/// Header and value share one width, so a narrow terminal drops both.
 fn grokPaygWidth(u: usage.grok.Usage) usize {
     var buf: [64]u8 = undefined;
     return @max(display_width.visibleWidth(grokPayg(&buf, u)), "pay as you go".len);
@@ -1361,9 +1285,6 @@ fn composeGrokPlanRow(alloc: Allocator, p: Projection, limit: usize) !std.ArrayL
     return composeCells(alloc, &cells, .data, "", limit);
 }
 
-// Codex activity: tokens by period, usage by model and by surface, and the
-// account's records and habits.
-
 const CodexSpan = enum {
     today,
     days_7,
@@ -1390,7 +1311,6 @@ fn codexProfile(p: Projection) ?usage.codex.Profile {
     return u.profile;
 }
 
-/// Whether Tab has periods to switch: the model and surface tables.
 pub fn codexHasPeriods(p: Projection) bool {
     const s = p.snapshot orelse return false;
     return isCodex(p) and s.codexBreakdown() != null;
@@ -1421,17 +1341,13 @@ fn hasHabits(profile: usage.codex.Profile) bool {
 }
 
 const CodexSections = struct {
-    /// The model table, shown whenever ChatGPT sent a breakdown.
     model_table: bool = false,
-    /// Rows reserved for the model list. The same in every period, so Tab
-    /// never moves the tables below it.
     model_rows: usize = 0,
     where: bool = false,
     record: bool = false,
     habits: bool = false,
 };
 
-/// The most models any period lists, and at least the empty message's row.
 fn codexMostModels(p: Projection) usize {
     const s = p.snapshot orelse return 1;
     var buf: [max_shares]Share = undefined;
@@ -1440,9 +1356,8 @@ fn codexMostModels(p: Projection) usize {
     return most;
 }
 
-/// Rows the Codex view takes with `sections`.
 fn codexRows(p: Projection, sections: CodexSections) usize {
-    var rows: usize = 2 + 2; // heading, blank; plan header and row
+    var rows: usize = 2 + 2;
     if (codexProfile(p) != null) rows += 1 + CodexSpan.all.len + 1;
     if (sections.model_table) rows += 1 + sections.model_rows + 1;
     if (sections.where) rows += 3;
@@ -1453,9 +1368,6 @@ fn codexRows(p: Projection, sections: CodexSections) usize {
     return rows;
 }
 
-/// What fits in `visible_rows`, the same in every period. A short terminal
-/// loses habits first, then records, then the surface table, then model
-/// rows, which then scroll; the plan and its limits stay on screen.
 fn codexSections(p: Projection, visible_rows: usize) CodexSections {
     var sections: CodexSections = .{};
     if (p.snapshot) |s| if (s.codexBreakdown() != null) {
@@ -1482,8 +1394,6 @@ fn codexSections(p: Projection, visible_rows: usize) CodexSections {
     return sections;
 }
 
-/// The models on screen: all of them when they fit, else a scroll window
-/// and one "N more" row in the last reserved row.
 const ModelWindow = struct {
     start: usize = 0,
     items: usize = 0,
@@ -1520,11 +1430,8 @@ fn composeCodexTokensRow(alloc: Allocator, p: Projection, span: CodexSpan, limit
     return composeCells(alloc, &cells, .data, "", limit);
 }
 
-/// A gap, the speed (`standard`, `fast`) and the share.
 const model_tail_width: usize = 2 + 8 + 7;
 
-/// As wide as the longest name in any period and "model", so Tab and search
-/// never move the columns.
 fn codexModelNameWidth(p: Projection, limit: usize) usize {
     var width: usize = "model".len;
     if (p.snapshot) |s| {
@@ -1579,8 +1486,6 @@ fn composeCodexModelRow(alloc: Allocator, p: Projection, share: Share, limit: us
     return row;
 }
 
-/// The models outside the window, summed. The arrow points to where more
-/// rows are: down until the window reaches the end, then up.
 fn composeCodexModelMore(alloc: Allocator, p: Projection, shares: []const Share, window: ModelWindow, limit: usize) !std.ArrayList(u8) {
     var rest: f64 = 0;
     for (shares, 0..) |s, i| {
@@ -1599,20 +1504,14 @@ fn composeCodexModelMore(alloc: Allocator, p: Projection, shares: []const Share,
 
 fn codexEmptyText(period: Period) []const u8 {
     return switch (period) {
-        // ChatGPT reports days late, so an empty period may still fill in.
         .today => "no Codex usage reported today",
         .days_7 => "no Codex usage reported in the last 7 days",
         .month => "no Codex usage reported this month",
     };
 }
 
-/// Wide enough for `where (month)`, so Tab never shifts the columns.
 const where_label_width: usize = 16;
 
-/// The surface table on one header row and one data row. The columns are
-/// every surface over the breakdown, largest first, in every period; a
-/// period without a surface reads `-`. A narrow terminal drops the
-/// smallest surfaces.
 fn composeCodexWhere(alloc: Allocator, p: Projection, kind: Kind, limit: usize) !std.ArrayList(u8) {
     const s = p.snapshot.?;
     var column_buf: [max_shares]Share = undefined;
@@ -1641,7 +1540,6 @@ fn composeCodexWhere(alloc: Allocator, p: Projection, kind: Kind, limit: usize) 
     return composeCells(alloc, cells[0 .. columns.len + 1], kind, "", limit);
 }
 
-/// A column that gives way on narrow terminals: lower ranks stay longer.
 const Column = struct {
     header: []const u8,
     width: usize,
@@ -1666,8 +1564,6 @@ const habits_columns = [_]Column{
 
 const max_columns = 8;
 
-/// Which columns fit in `limit`, by rank, keeping their order. Header and
-/// data rows share the answer, so their columns always line up.
 fn fitColumns(columns: []const Column, limit: usize, keep: []bool) void {
     @memset(keep, false);
     var used: usize = 0;
@@ -1682,7 +1578,6 @@ fn fitColumns(columns: []const Column, limit: usize, keep: []bool) void {
     }
 }
 
-/// The header row when `values` is null, else a data row.
 fn composeColumns(alloc: Allocator, columns: []const Column, values: ?[]const []const u8, limit: usize) !std.ArrayList(u8) {
     var keep: [max_columns]bool = undefined;
     fitColumns(columns, limit, keep[0..columns.len]);
@@ -1731,7 +1626,6 @@ fn composeCodexHabitsRow(alloc: Allocator, p: Projection, limit: usize) !std.Arr
     return composeColumns(alloc, &habits_columns, &values, limit);
 }
 
-/// `950`, `39.9M`, `401.5M`, `315.7B`: one decimal, as Codex shows tokens.
 fn tenths(buf: *[16]u8, value: u64) []const u8 {
     const units = [_]struct { div: u64, suffix: []const u8 }{
         .{ .div = 1_000_000_000_000, .suffix = "T" },
@@ -1748,7 +1642,6 @@ fn tenths(buf: *[16]u8, value: u64) []const u8 {
     return std.mem.print(buf, "{d}", .{value}) catch "";
 }
 
-/// `41m`, `30h 41m`.
 fn turnLength(buf: []u8, seconds: ?u64) []const u8 {
     const s = seconds orelse return "-";
     const minutes = s / 60;
@@ -1756,19 +1649,16 @@ fn turnLength(buf: []u8, seconds: ?u64) []const u8 {
     return std.mem.print(buf, "{d}h {d}m", .{ minutes / 60, minutes % 60 }) catch "-";
 }
 
-/// `132d`.
 fn dayCount(buf: []u8, days: ?u64) []const u8 {
     const d = days orelse return "-";
     return std.mem.print(buf, "{d}d", .{d}) catch "-";
 }
 
-/// `67%`.
 fn wholePercent(buf: []u8, value: ?f64) []const u8 {
     const v = value orelse return "-";
     return std.mem.print(buf, "{d:.0}%", .{v}) catch "-";
 }
 
-/// `5h`, `7d`, `90m`.
 fn windowLength(buf: []u8, seconds: i64) []const u8 {
     const day = 24 * 60 * 60;
     if (seconds >= day and @mod(seconds, day) == 0) return std.mem.print(buf, "{d}d", .{@divFloor(seconds, day)}) catch "-";
@@ -1776,7 +1666,6 @@ fn windowLength(buf: []u8, seconds: i64) []const u8 {
     return std.mem.print(buf, "{d}m", .{@divFloor(seconds + 59, 60)}) catch "-";
 }
 
-/// `in 12m`, `in 2h 13m`, `in 3d 4h`, `now`.
 fn resetsIn(buf: []u8, ms: i64) []const u8 {
     const minutes = @divFloor(ms + std.time.ms_per_min - 1, std.time.ms_per_min);
     if (minutes <= 0) return "now";
@@ -1785,8 +1674,6 @@ fn resetsIn(buf: []u8, ms: i64) []const u8 {
     if (m < 24 * 60) return std.mem.print(buf, "in {d}h {d}m", .{ m / 60, m % 60 }) catch "-";
     return std.mem.print(buf, "in {d}d {d}h", .{ m / (24 * 60), (m % (24 * 60)) / 60 }) catch "-";
 }
-
-// ----------------------------------------------------------------- format
 
 fn shareOf(part: f64, whole: f64) ?f64 {
     if (whole <= 0) return null;
@@ -1802,14 +1689,12 @@ fn optionalPercent(buf: []u8, value: ?f64) []const u8 {
     return std.mem.print(buf, "{d:.1}%", .{v}) catch "-";
 }
 
-/// `850ms`, `2.1s`.
 fn duration(buf: []u8, ms: ?f64) []const u8 {
     const v = ms orelse return "-";
     if (v < 1000) return std.mem.print(buf, "{d:.0}ms", .{v}) catch "-";
     return std.mem.print(buf, "{d:.1}s", .{v / 1000}) catch "-";
 }
 
-/// `$1,234.56`, or four decimals below one dollar.
 fn money(buf: *[32]u8, value: f64) []const u8 {
     if (value < 1) return std.mem.print(buf, "${d:.4}", .{value}) catch "";
     const cents: u64 = @intFromFloat(@round(value * 100));
@@ -1818,7 +1703,6 @@ fn money(buf: *[32]u8, value: f64) []const u8 {
     return std.mem.print(buf, "${s}.{d:0>2}", .{ dollars, cents % 100 }) catch "";
 }
 
-/// `3,665`.
 fn grouped(buf: []u8, value: u64) []const u8 {
     var digits: [24]u8 = undefined;
     const raw = std.mem.print(&digits, "{d}", .{value}) catch return "";
@@ -1834,7 +1718,6 @@ fn grouped(buf: []u8, value: u64) []const u8 {
     return buf[0..len];
 }
 
-/// `950`, `12K`, `6.9M`, `1.2B`.
 fn compact(buf: *[16]u8, value: u64) []const u8 {
     const units = [_]struct { div: u64, suffix: []const u8 }{
         .{ .div = 1_000_000_000_000, .suffix = "T" },
@@ -1853,10 +1736,6 @@ fn compact(buf: *[16]u8, value: u64) []const u8 {
     }
     return std.mem.print(buf, "{d}", .{value}) catch "";
 }
-
-// ---------------------------------------------------------------------------
-// Tests: every layout is drawn through the VT emulator at terminal widths
-// from 40 to 240 columns and read back from the grid.
 
 const testing = std.testing;
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -1887,7 +1766,6 @@ const month_models = [_]ModelRow{
     testRow("anthropic/claude-opus-5.5", 6551.12, 43312, 14_500_000_000),
     testRow("openai/gpt-5.6-luna", 14.10, 5396, 41_000_000),
     testRow("openai/gpt-6.1-sol", 11.02, 640, 29_000_000),
-    // A test name, as long as a real long id, for the width checks.
     testRow("google/test-model-with-a-long-id-for-width", 9.80, 212, 3_900_000),
     testRow("anthropic/claude-haiku-4.5", 6.12, 363, 9_100_000),
 };
@@ -1901,7 +1779,6 @@ fn sumOf(rows: []const ModelRow) usage.report.Totals {
 fn testView(period: Period, rows: []const ModelRow, budget: bool) !usage.View {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     errdefer arena.deinit();
-    // Allocate before the arena is copied into the result.
     const models = try arena.allocator().dupe(ModelRow, rows);
     return .{
         .arena = arena,
@@ -1929,8 +1806,6 @@ fn testSnapshot(status: usage.Status, budget: bool, month: []const ModelRow) !us
     };
 }
 
-/// Draws the whole dashboard into a VT grid of `width` columns and returns
-/// every row's trimmed text, one string per row.
 const Screen = struct {
     lines: [max_lines][]u8 = undefined,
     count: usize = 0,
@@ -1970,7 +1845,6 @@ fn draw(p: Projection, width: u16, visible_rows: u16) !Screen {
     while (index < rows) : (index += 1) {
         var r = try composeRow(alloc, p, index, rows, width);
         defer r.deinit(alloc);
-        // A row never passes the terminal width, or the VT would wrap it.
         try testing.expect(display_width.visibleWidthIgnoringAnsi(r.items) <= width);
         var cursor_buf: [32]u8 = undefined;
         try grid.feed(try std.mem.print(&cursor_buf, "\x1b[{d};1H", .{index + 1}));
@@ -1990,7 +1864,6 @@ fn draw(p: Projection, width: u16, visible_rows: u16) !Screen {
     return screen;
 }
 
-/// The column where `needle` ends in `line`, for right-edge alignment.
 fn endColumn(line: []const u8, needle: []const u8) ?usize {
     const at = std.mem.find(u8, line, needle) orelse return null;
     return display_width.visibleWidth(line[0 .. at + needle.len]);
@@ -2003,7 +1876,6 @@ test "the df view lines its numbers up under the headers at every width" {
     for (test_widths) |width| {
         var screen = try draw(p, width, 40);
         defer screen.deinit();
-        // Catalog header on the left, the freshness in the right corner.
         if (width >= 43) {
             try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 5  today  7d  [month]"));
         } else {
@@ -2012,7 +1884,6 @@ test "the df view lines its numbers up under the headers at every width" {
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
         try testing.expectEqual(@as(usize, width), display_width.visibleWidth(screen.row(0)));
 
-        // Period table: numbers end where their headers end.
         try testing.expectEqualStrings("period        spent  requests  tokens", screen.row(2));
         const spent_end = endColumn(screen.row(2), "spent").?;
         try testing.expectEqual(spent_end, endColumn(screen.row(3), "$6,576.24").?);
@@ -2020,17 +1891,14 @@ test "the df view lines its numbers up under the headers at every width" {
         try testing.expectEqual(endColumn(screen.row(2), "requests").?, endColumn(screen.row(5), "49,923").?);
         try testing.expect(std.mem.startsWith(u8, screen.row(4), "7d "));
 
-        // Budget table, with fewer columns as the terminal narrows.
         const budget = screen.find("budget").?;
         try testing.expectEqual(endColumn(screen.row(budget), "use%").?, endColumn(screen.row(budget + 1), "21%").?);
         try testing.expectEqual(width >= 55, std.mem.find(u8, screen.row(budget + 1), "nov 1") != null);
         try testing.expectEqual(width >= 47, std.mem.find(u8, screen.row(budget), "size") != null);
 
-        // Model table: 2-space indent without cursor glyph.
         const header = screen.find("  model").?;
         try testing.expect(std.mem.startsWith(u8, screen.row(header + 1), "  anthropi"));
         try testing.expect(std.mem.startsWith(u8, screen.row(header + 2), "  openai/g"));
-        // Names stay whole once the longest fits beside spent and requests.
         try testing.expectEqual(width >= gutter + 42 + modelColumnsWidth(.small), screen.find("google/test-model-with-a-long-id-for-width") != null);
         const model_spent = endColumn(screen.row(header), "spent").?;
         try testing.expectEqual(model_spent, endColumn(screen.row(header + 1), "$6,551.12").?);
@@ -2043,21 +1911,17 @@ test "the df view stays content-sized on wide terminals and drops columns on nar
     defer snapshot.deinit();
     const p: Projection = .{ .active = true, .snapshot = &snapshot };
 
-    // The longest name (42 columns) plus the four number columns.
     const content_width = gutter + 42 + modelColumnsWidth(.full);
     var at_100 = try draw(p, 100, 40);
     defer at_100.deinit();
     var at_240 = try draw(p, 240, 40);
     defer at_240.deinit();
-    // Only the heading spans the terminal, to put the status in the corner.
     try testing.expectEqual(content_width, at_100.widestFrom(1));
     try testing.expectEqual(content_width, at_240.widestFrom(1));
     for (1..at_100.count) |i| try testing.expectEqualStrings(at_100.row(i), at_240.row(i));
     try testing.expect(std.mem.endsWith(u8, at_240.row(0), "updated 2m ago"));
     try testing.expectEqual(@as(usize, 240), display_width.visibleWidth(at_240.row(0)));
 
-    // 80 columns: no room for share beside a 42-column name. 72: tokens go
-    // too. The names stay whole in both.
     var at_80 = try draw(p, 80, 40);
     defer at_80.deinit();
     const h80 = at_80.row(at_80.find("  model").?);
@@ -2068,7 +1932,6 @@ test "the df view stays content-sized on wide terminals and drops columns on nar
     const h72 = at_72.row(at_72.find("  model").?);
     try testing.expect(std.mem.find(u8, h72, "tokens") == null and std.mem.find(u8, h72, "requests") != null);
     try testing.expect(at_72.find("google/test-model-with-a-long-id-for-width") != null);
-    // 40 columns: the long name is clipped in the middle, never wrapped.
     var at_40 = try draw(p, 40, 40);
     defer at_40.deinit();
     try testing.expect(at_40.find("google/test-model-with-a-long-id-for-width") == null);
@@ -2079,7 +1942,6 @@ test "the df view stays content-sized on wide terminals and drops columns on nar
 test "the detail screen shows one model across today, 7d and month" {
     var snapshot = try testSnapshot(.ready, true, &month_models);
     defer snapshot.deinit();
-    // gpt-6.1-sol is listed today; gemini only in 7d and month.
     const p: Projection = .{ .active = true, .snapshot = &snapshot, .detail = true, .selected_model = 3 };
     for (test_widths) |width| {
         var screen = try draw(p, width, 40);
@@ -2092,7 +1954,6 @@ test "the detail screen shows one model across today, 7d and month" {
         } else {
             try testing.expect(std.mem.startsWith(u8, screen.row(2), "period        spent   share  requests"));
         }
-        // Not used today: dashes, aligned under the headers.
         try testing.expect(std.mem.startsWith(u8, screen.row(3), "today"));
         try testing.expectEqual(endColumn(screen.row(2), "spent").?, endColumn(screen.row(3), "-").?);
         try testing.expectEqual(endColumn(screen.row(2), "spent").?, endColumn(screen.row(5), "$9.80").?);
@@ -2100,7 +1961,6 @@ test "the detail screen shows one model across today, 7d and month" {
         const tokens = screen.find("tokens ").?;
         const wide = width >= 62;
         try testing.expectEqual(wide, std.mem.find(u8, screen.row(tokens), "cache write") != null);
-        // The narrow token table needs 48 columns for its last column.
         try testing.expectEqual(!wide and width >= cellsWidth(&tokens_header_narrow), std.mem.find(u8, screen.row(tokens), "cache wr") != null and std.mem.find(u8, screen.row(tokens), "cache write") == null);
         const perf = screen.find("perf").?;
         try testing.expectEqual(endColumn(screen.row(perf), "cache hit").?, endColumn(screen.row(perf + 3), "95.4%").?);
@@ -2124,11 +1984,9 @@ test "the model list scrolls and sums what is below the window" {
     defer screen.deinit();
     try testing.expect(screen.find("provider/m09") != null);
     try testing.expect(screen.find("provider/m10") == null);
-    // m10 through m24: 15 models, $90 down to $76.
     const more = screen.row(screen.find("15 more").?);
     try testing.expect(std.mem.find(u8, more, "$1,245.00") != null);
 
-    // Fewer rows than wanted: the window shrinks, the "more" line stays.
     var short = try draw(p, 80, @intCast(tableRows(p) + 4));
     defer short.deinit();
     try testing.expect(short.find("provider/m02") != null and short.find("provider/m03") == null);
@@ -2162,7 +2020,6 @@ test "states without numbers say so in one line" {
     try testing.expect(std.mem.endsWith(u8, first.row(0), "fetching…"));
     try testing.expectEqual(@as(usize, 80), display_width.visibleWidth(first.row(0)));
 
-    // Signed in, numbers fetched, nothing used today.
     var empty_today = try testSnapshot(.ready, false, &month_models);
     defer empty_today.deinit();
     empty_today.views[0].deinit();
@@ -2356,8 +2213,6 @@ const test_profile: usage.codex.Profile = .{
     },
 };
 
-/// Yesterday: nine model and speed pairs, so the month lists six and sums
-/// three; today: two models and a sliver.
 const test_breakdown: usage.codex.Breakdown = .{ .days = &.{
     .{
         .day = 20736,
@@ -2390,13 +2245,11 @@ const test_business: usage.codex.Usage = .{
     .breakdown = test_breakdown,
 };
 
-/// The visible column where `needle` starts.
 fn startColumn(line: []const u8, needle: []const u8) ?usize {
     const at = std.mem.find(u8, line, needle) orelse return null;
     return display_width.visibleWidth(line[0..at]);
 }
 
-/// Like `endColumn`, for the last occurrence.
 fn lastEndColumn(line: []const u8, needle: []const u8) ?usize {
     const at = std.mem.findLast(u8, line, needle) orelse return null;
     return display_width.visibleWidth(line[0 .. at + needle.len]);
@@ -2411,7 +2264,6 @@ test "the Codex view lines up under its headers at every width" {
         var screen = try draw(p, width, 40);
         defer screen.deinit();
         try testing.expectEqual(@as(usize, 30), screen.count);
-        // The catalog header shows model count and period tabs; narrow drops inactive tabs before status.
         if (width >= 43) {
             try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 9  today  7d  [month]"));
         } else {
@@ -2422,7 +2274,6 @@ test "the Codex view lines up under its headers at every width" {
         try testing.expectEqualStrings("today          39.9M", screen.row(3));
         try testing.expectEqualStrings("lifetime      315.7B", screen.row(6));
 
-        // Models: every one listed, largest first, ties by name.
         const models = screen.row(8);
         try testing.expect(std.mem.startsWith(u8, models, "model        "));
         const expected = [_]struct { []const u8, []const u8, []const u8 }{
@@ -2444,7 +2295,6 @@ test "the Codex view lines up under its headers at every width" {
         }
         try testing.expect(screen.find("more") == null);
 
-        // Surfaces: one row, under their names.
         const where = screen.row(19);
         try testing.expect(std.mem.startsWith(u8, where, "where (month)"));
         try testing.expectEqual(endColumn(where, "cli").?, endColumn(screen.row(20), "76.7%").?);
@@ -2483,7 +2333,6 @@ test "Tab changes the Codex model and surface numbers without moving any row or 
         var screen = try draw(.{ .active = true, .period = period, .snapshot = &snapshot }, 80, 40);
         defer screen.deinit();
         try testing.expectEqual(month.count, screen.count);
-        // Every table starts on the same row, and the columns stay put.
         for ([_][]const u8{ "where (", "record", "habits", "plan" }) |table| {
             try testing.expectEqual(month.find(table).?, screen.find(table).?);
         }
@@ -2501,9 +2350,7 @@ test "Tab changes the Codex model and surface numbers without moving any row or 
     try testing.expectEqual(endColumn(models, "share").?, endColumn(today.row(10), "41.2%").?);
     try testing.expect(std.mem.startsWith(u8, today.row(11), "gpt-6-luna"));
     try testing.expectEqual(endColumn(models, "share").?, endColumn(today.row(11), "<0.1%").?);
-    // The rest of the reserved rows stay blank.
     for (12..18) |i| try testing.expectEqualStrings("", today.row(i));
-    // The surface columns keep the month's order; today's numbers fill them.
     const where = today.row(19);
     try testing.expect(std.mem.startsWith(u8, where, "where (today)"));
     try testing.expect(startColumn(where, "cli").? < startColumn(where, "desktop app").?);
@@ -2549,13 +2396,11 @@ test "a short Codex terminal drops habits, records, surfaces, then scrolls the m
     try testing.expect(no_record.find("record") == null and no_record.find("where (") != null);
     try testing.expectEqualStrings(plan_row, no_record.row(23));
 
-    // Every model still fits once the surfaces go.
     var no_where = try draw(p, 80, 21);
     defer no_where.deinit();
     try testing.expect(no_where.find("where (") == null and no_where.find("more") == null);
     try testing.expectEqualStrings(plan_row, no_where.row(20));
 
-    // Three rows left: two models and a row pointing down to the rest.
     var scrolls = try draw(p, 80, 15);
     defer scrolls.deinit();
     try testing.expectEqual(@as(usize, 2), visibleModelItems(p, 15));
@@ -2564,15 +2409,12 @@ test "a short Codex terminal drops habits, records, surfaces, then scrolls the m
     try testing.expect(std.mem.startsWith(u8, scrolls.row(11), "↓ 7 more"));
     try testing.expectEqualStrings(plan_row, scrolls.row(14));
 
-    // Scrolled to the end, the row points back up; a window past the end is
-    // pulled back.
     var bottom = try draw(.{ .active = true, .model_window_start = 40, .snapshot = &snapshot }, 80, 15);
     defer bottom.deinit();
     try testing.expect(std.mem.startsWith(u8, bottom.row(9), "gpt-6-sol"));
     try testing.expect(std.mem.startsWith(u8, bottom.row(10), "gpt-6-luna"));
     try testing.expect(std.mem.startsWith(u8, bottom.row(11), "↑ 7 more"));
 
-    // Today's three models fit the same three rows: nothing moves.
     var today = try draw(.{ .active = true, .period = .today, .snapshot = &snapshot }, 80, 15);
     defer today.deinit();
     try testing.expect(today.find("more") == null);
@@ -2611,7 +2453,6 @@ test "a Grok plan shows its period's use, products, credits and pay-as-you-go" {
         try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 2"));
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
 
-        // The limit: the week, floored as Grok reports it, and its reset.
         const limit = screen.row(2);
         try testing.expect(std.mem.startsWith(u8, limit, "limit"));
         const row = screen.row(3);
@@ -2630,8 +2471,6 @@ test "a Grok plan shows its period's use, products, credits and pay-as-you-go" {
         try testing.expect(std.mem.startsWith(u8, plan, "plan"));
         try testing.expect(std.mem.startsWith(u8, screen.row(10), "SuperGrok Heavy"));
         try testing.expectEqual(endColumn(plan, "credits").?, endColumn(screen.row(10), "$12.50").?);
-        // Pay-as-you-go needs 47 columns here; narrower drops header and
-        // value together.
         if (width >= 47) {
             try testing.expectEqual(startColumn(plan, "pay as you go").?, startColumn(screen.row(10), "$3.00 of $100.00").?);
         } else {
@@ -2661,7 +2500,6 @@ test "a Grok plan without billing data or managed by a team says so instead" {
     try testing.expectEqualStrings("  usage is managed by your team: https://console.x.ai/team/usage", managed_screen.row(2));
     try testing.expect(managed_screen.find("limit") == null and managed_screen.find("product") == null);
 
-    // Settings that turn pay-as-you-go off win over a leftover cap.
     var off_value = test_grok;
     off_value.settings = .{ .plan = "SuperGrok", .on_demand_enabled = false };
     var off = try grokSnapshot(.ready, off_value);
@@ -2787,7 +2625,6 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     try testing.expect(std.mem.startsWith(u8, selected_raw.items, try std.mem.print(&span_buf, "  {s}", .{ui_render.selected_completion_style})));
     try testing.expect(std.mem.find(u8, selected_raw.items, "❯") == null);
 
-    // Filtered layout ("op") at 80 and 50 columns keeps period unfiltered and shows only matching rows.
     const filtered_proj: Projection = .{ .active = true, .selected_model = 0, .query = "op", .snapshot = &snapshot };
     var filtered_80 = try draw(filtered_proj, 80, 40);
     defer filtered_80.deinit();
@@ -2815,7 +2652,6 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     try testing.expectEqualStrings("  anthropic/claude-sonnet-4-5      $1.94        22", filtered_50.row(10));
     try testing.expectEqualStrings("  openai/gpt-5-pro                 $1.48         4", filtered_50.row(11));
 
-    // Empty filter shows "No matching models".
     var empty_match = try draw(.{ .active = true, .query = "zzz", .snapshot = &snapshot }, 80, 40);
     defer empty_match.deinit();
     try testing.expectEqualStrings(
@@ -2824,7 +2660,6 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     );
     try testing.expectEqualStrings("  No matching models", empty_match.row(8));
 
-    // Footer hint spans at 80 and 50 columns.
     var hint_80 = try input_presentation.composeUsageMenuHintRow(alloc, 80, false, p);
     defer hint_80.deinit(alloc);
     try testing.expect(std.mem.startsWith(u8, hint_80.items, ui_render.dim_style));
@@ -2835,7 +2670,6 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     try testing.expect(std.mem.startsWith(u8, hint_50.items, ui_render.dim_style));
     try testing.expect(std.mem.find(u8, hint_50.items, "↑↓ move  tab period  enter detail  ctrl+r  esc") != null);
 
-    // Codex and Grok filterable lists also filter and show "No matching models" when empty.
     var codex_snap = try codexSnapshot(.ready, test_business);
     defer codex_snap.deinit();
     var codex_filtered = try draw(.{ .active = true, .query = "luna", .snapshot = &codex_snap }, 80, 40);
@@ -2861,7 +2695,6 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
 test "header shows account before freshness at 80 cols, ellipsizes or drops it before collapsing tabs, at 80, 50, and 30 columns" {
     const alloc = testing.allocator;
 
-    // 1. AI Gateway (API key)
     var gw_models: [14]ModelRow = undefined;
     var gw_names: [14][16]u8 = undefined;
     for (&gw_models, 0..) |*row, i| {
@@ -2901,7 +2734,6 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     defer gw_30.deinit();
     try testing.expectEqualStrings("Usage 14  [month]", gw_30.row(0));
 
-    // 2. Codex ("codex (ChatGPT), samdoe")
     var cx = try codexSnapshot(.ready, test_business);
     defer cx.deinit();
     cx.codex_at_ms = test_now;
@@ -2928,7 +2760,6 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     defer cx_30.deinit();
     try testing.expectEqualStrings("Usage 9  [month]", cx_30.row(0));
 
-    // 3. Grok ("grok (xAI)")
     var gk = try grokSnapshot(.ready, test_grok);
     defer gk.deinit();
     gk.grok_at_ms = test_now;
@@ -2952,7 +2783,6 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     defer gk_30.deinit();
     try testing.expectEqualStrings("Usage 2       updated just now", gk_30.row(0));
 
-    // Long Codex profile name cuts at the end so the start stays readable and freshness stays whole.
     var long_codex_usage = test_business;
     var long_profile = test_profile;
     long_profile.name = "Alexandria Quintessa Vandermeer-Okonkwo";
@@ -2967,7 +2797,6 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
         long_cx_80.row(0),
     );
 
-    // Non-list Codex view (no breakdown) also cuts long account names at the end.
     const plan_only_usage: usage.codex.Usage = .{ .plan = "pro", .profile = long_profile };
     var plan_only = try codexSnapshot(.ready, plan_only_usage);
     defer plan_only.deinit();

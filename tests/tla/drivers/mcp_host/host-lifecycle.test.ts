@@ -1,8 +1,3 @@
-// HostLifecycle: the real fx shell in tmux with fixture stdio servers. The
-// trace is the fixtures' own log (start, listed, eof, sigterm: one process
-// each, by pid) merged in time order with what the harness did (`/mcp`
-// verbs, Ctrl+C) and the status line once it stopped changing. Checked
-// against HostLifecycle.tla through HostLifecycleTrace.tla.
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { artifacts, binary } from "../lib/context";
@@ -44,7 +39,6 @@ test("first frame starts the profile servers, the project server waits unspawned
     const { verdict, events } = await finish(shell, { ObsServers: ["a", "b", "p"], ObsProject: ["p"], ObsReachable: ["a", "b", "p"], ObsNeedsAuth: [], ObsMaxReloads: 0, ObsMaxLeases: 1 });
     expect(started(shell.f, "p")).toEqual([]);
     expect(events.filter((e) => e.ev === "sigterm").map((e) => e.name).sort()).toEqual(["a", "b"]);
-    // A graceful stop would wait 1.5 s on the closed stdin before SIGTERM.
     expect(quitMs).toBeLessThan(1_000);
     expect(verdict.verdict).toBe("ACCEPTED");
   } finally { await shell.stop(); }
@@ -60,7 +54,6 @@ test("approve reloads in place: the project server starts and the unchanged serv
     await shell.tui.waitForText("Approved p", 10_000);
     await waitFor("p listed", () => listed(shell.f, "p").length, 20_000);
     expect(await shell.status({ k: "none" })).toEqual({ k: "none", who: "", why: "", r: 0, e: 0 });
-    // By the servers' own log: one process each of a and b, never stopped.
     expect(started(shell.f, "a").length).toBe(1);
     expect(started(shell.f, "b").length).toBe(1);
     expect(stopped(shell.f, "a")).toEqual([]);
@@ -101,13 +94,11 @@ test("a reload while `/mcp show` waits on a server keeps that server's process, 
   try {
     await shell.start();
     const [first] = await waitFor("s started", () => { const s = started(shell.f, "s"); return s.length === 1 ? s : null; }, 20_000);
-    // `/mcp show s` waits for s, which takes 6 s to answer, holding the host it leased.
     await shell.type("/mcp show s", { event: "lease" });
     await Bun.sleep(500);
     await shell.type("/mcp approve p", { event: "reload", data: { server: "p", change: "approved" } });
     await shell.tui.waitForText("Approved p", 10_000);
     const [p] = await waitFor("p started", () => { const x = started(shell.f, "p"); return x.length ? x : null; }, 10_000);
-    // The show prints once s answers, from the process it was waiting on.
     await shell.tui.waitForText("status     ready", 20_000);
     shell.records.push({ event: "release", at: Date.now() });
     const [answered] = await waitFor("s listed", () => { const x = listed(shell.f, "s"); return x.length ? x : null; }, 10_000);
@@ -116,7 +107,6 @@ test("a reload while `/mcp show` waits on a server keeps that server's process, 
     await shell.quit();
     await Bun.sleep(500);
     const { verdict } = await finish(shell, { ObsServers: ["s", "p"], ObsProject: ["p"], ObsReachable: ["s", "p"], ObsNeedsAuth: [], ObsMaxReloads: 1, ObsMaxLeases: 1 });
-    // One s, never stopped by the reload; p started before s answered.
     expect(started(shell.f, "s").map((e) => e.pid)).toEqual([first!.pid]);
     expect(p!.t).toBeLessThan(answered!.t);
     expect(verdict.verdict).toBe("ACCEPTED");
@@ -131,7 +121,6 @@ test("a removed server added back runs one process at a time: the new one starts
     await waitFor("a and s listed", () => listed(shell.f, "a").length && listed(shell.f, "s").length, 20_000);
     await shell.type("/mcp remove s", { event: "reload", data: { server: "s", change: "removed" } });
     await shell.tui.waitForText("Removed s", 10_000);
-    // Added back while the first s still lingers after its stdin ended.
     const env = Object.entries({ FIXTURE_NAME: "s", FIXTURE_LOG: shell.f.serverLog, FIXTURE_CONTROL: shell.f.control, ...slowStop }).map(([k, v]) => `--env ${k}=${v}`).join(" ");
     await shell.type(`/mcp add ${env} s -- ${BUN} ${FIXTURE}`, { event: "reload", data: { server: "s", change: "ok" } });
     await shell.tui.waitForText("Added s", 10_000);
@@ -142,7 +131,6 @@ test("a removed server added back runs one process at a time: the new one starts
     await shell.quit();
     await Bun.sleep(500);
     const { verdict } = await finish(shell, { ObsServers: ["a", "s"], ObsProject: [], ObsReachable: ["a", "s"], ObsNeedsAuth: [], ObsMaxReloads: 2, ObsMaxLeases: 1 });
-    // By the servers' own log: the second s started after the first exited, and a never restarted.
     expect(firstExit).toBeDefined();
     expect(runs[1]!.t).toBeGreaterThanOrEqual(firstExit!.t);
     expect(started(shell.f, "a").length).toBe(1);
@@ -153,18 +141,15 @@ test("a removed server added back runs one process at a time: the new one starts
 test("a change fx mcp makes outside the session waits for the next check: a removed server runs until /mcp, and added back starts there (trace ACCEPTED)", async () => {
   const shell = new Shell(setup("hl-outside", ["a", "s"], []));
   const outside = async (change: string, args: string[]) => {
-    // Recorded first: the file changes before anything the fixture logs.
     shell.records.push({ event: "edit", data: { server: "s", change }, at: Date.now() });
     expect((await runFx(binary, shell.f, ["mcp", ...args], fxEnv(shell.f))).code).toBe(0);
   };
   try {
     await shell.start();
     await waitFor("a and s listed", () => listed(shell.f, "a").length && listed(shell.f, "s").length, 20_000);
-    // Only the file changes: nothing watches it, so s keeps running.
     await outside("removed", ["remove", "s"]);
     await Bun.sleep(1_500);
     expect(stopped(shell.f, "s")).toEqual([]);
-    // A `/mcp` command is a check: the host loads the change, and s stops.
     await shell.type("/mcp list");
     await waitFor("s stopped", () => stopped(shell.f, "s").length, 10_000);
     const env = { FIXTURE_NAME: "s", FIXTURE_LOG: shell.f.serverLog, FIXTURE_CONTROL: shell.f.control };

@@ -1,5 +1,3 @@
-"""Checks that the SDK durable model check's parts cover every libfx driver
-once, that CI runs every part, and that Build & Test still requires them."""
 
 from __future__ import annotations
 
@@ -58,8 +56,6 @@ class SdkModelCheckTests(unittest.TestCase):
         self.assertIn('scripts/sdk-model-check.sh "$PART"', job)
 
     def test_every_step_of_a_part_waits_for_the_libfx_need(self) -> None:
-        # The job itself runs on every change, so it reports success when the
-        # change does not need the check, and Build & Test can require it.
         job = workflow_job(self.workflow, "sdk-model")
         self.assertNotRegex(job, r"(?m)^    if: .*libfx")
         for step in steps(job):
@@ -72,8 +68,6 @@ class SdkModelCheckTests(unittest.TestCase):
         self.assertNotIn("tests/tla/drivers/drive", job)
 
     def test_a_job_that_waits_for_ci_need_reads_it(self) -> None:
-        # Waiting for ci-need only makes sense for a job that reads its
-        # outputs; sdk-bun kept the wait after its model step moved out.
         for name in ("sdk-bun", "sdk-model"):
             with self.subTest(name):
                 job = workflow_job(self.workflow, name)

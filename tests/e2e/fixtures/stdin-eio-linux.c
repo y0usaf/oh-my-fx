@@ -1,15 +1,3 @@
-// Answers stdin the way a revoked terminal does on macOS 15, so a Linux run can
-// reach the same failed read. Loaded with LD_PRELOAD on Linux.
-//
-// While the file named by FX_STDIN_EIO_ARM exists:
-//   poll on stdin   reports POLLIN only, never POLLHUP or POLLNVAL
-//   read on stdin   fails with EIO
-//   isatty on stdin answers 0, unless FX_STDIN_KEEP_ISATTY is set, so a test
-//   can pass a terminal check that runs before the revoke
-// With FX_STDIN_HANGUP_EOF also set, read on stdin ends the input (0 bytes)
-// instead, and poll reports POLLHUP, as a hung-up terminal does.
-// Each rewritten answer appends a line to FX_STDIN_EIO_RECORD. Before the file
-// exists, and for every other descriptor, each call passes through to libc.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -60,8 +48,6 @@ ssize_t read(int fd, void *buf, size_t count) {
     return real_read(fd, buf, count);
 }
 
-// Zig's file reader asks for a positional read first; a terminal refuses it
-// with ESPIPE, and the reader then reads with readv.
 ssize_t preadv64(int fd, const struct iovec *iov, int count, off64_t offset) {
     static ssize_t (*real_preadv64)(int, const struct iovec *, int, off64_t);
     if (real_preadv64 == NULL) real_preadv64 = (ssize_t (*)(int, const struct iovec *, int, off64_t))dlsym(RTLD_NEXT, "preadv64");

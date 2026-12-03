@@ -1,53 +1,8 @@
-// A fake Vercel REST API for fx's built-in remote runner and its in-chat
-// setup (src/core/runner/): the account, team and
-// project reads and the project create that setup makes, persistent and
-// isolated sandboxes, and the session calls of one run. Routes and bodies
-// follow the shell runner contracts that tests/tla/runner/RemoteRun.tla and
-// RunnerSetup.tla model.
-//
-// Every remote path lives under the fake's private root: the sandbox path P
-// is the folder <privateRoot>/fs/P, so a remote write never lands at the
-// real path on this machine. Commands run on this machine with a clean
-// environment, the mapped working directory, and every Mac root the test
-// names rewritten to its mapped folder in their arguments. A command body
-// without `logs: true` is refused. Every request is logged in arrival order,
-// without its authorization header.
-//
-// Bodies, sizes and the errors whose text is quoted follow the real API as
-// measured on 2026-11-21: create answers `{routes, sandbox, session}` with no
-// `expiresAt`; a GET or list answers `sandbox.expiresAt` (session start plus
-// timeout); `resources.vcpus` is 1 or even and memory is always vcpus * 2048
-// MB; PATCH resizes the sandbox, and the next session takes the new size.
-//
-// Fault knobs (`api.faults`, each used once unless noted):
-//   createStatus        POST /v3/sandboxes answers this status
-//   takenNameAs400      every create of a taken name answers 400 with the real
-//                       API's body, not 409 (not once)
-//   dropAfterExecBody   the next exec: the body is read, then the connection
-//                       drops before any line; "ran" starts the command first
-//   delayCommandLineMs  the next exec stream holds its first line, the one
-//                       with the command's id, this long
-//   idleCloseAfterBytes the next exec stream ends cleanly after this many
-//                       output bytes, without the exit line; the command
-//                       keeps running and its logs stay readable
-//   cutBringBackAfterBytes the next bring-back stream ends after this many
-//                       output bytes, without the exit line
-//   goneOnce            the next session call answers 410 and stops the session
-//   goneWrites          the next N fs/write calls each answer 410 and stop the session
-//   goneExtends         the next N extend-timeout calls each answer 410 and stop the session
-//   sandboxGone         the next sandbox GET answers 404 and deletes it
-//   slowKillMs          every kill waits this long before it acts (not once)
-//   hostileBringBack    the next bring-back exec streams, base64, a tar of
-//                       HOSTILE_BRING_BACK_ENTRIES instead of running
-//
-// Self-test: bun tests/e2e/fixtures/fake-vercel-api.ts --self-test
 import { constants as osConstants, tmpdir } from "node:os";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 
-// The sandbox's scripts need GNU find, xargs, dirname and realpath, and bash 4 or later, as the Linux sandbox has them.
-// On a Mac the fake puts Homebrew's copies first, for its own commands only, when Homebrew has them.
 const homebrewSandboxTools = [
   "/opt/homebrew/opt/findutils/libexec/gnubin",
   "/opt/homebrew/opt/coreutils/libexec/gnubin",
@@ -60,7 +15,6 @@ function sandboxPath(): string {
 
 const sandboxToolsMessage =
   "the fake sandbox needs GNU findutils, GNU coreutils and bash 4.4 or later on this host: brew install bash coreutils findutils";
-// The calls the sandbox scripts make, with the flags they use.
 const sandboxToolsProbe =
   "find . -maxdepth 0 -printf '' >/dev/null && find -files0-from /dev/null -maxdepth 0 >/dev/null && " +
   "dirname -z -- / >/dev/null && realpath -m -z --relative-to=/ / >/dev/null && " +
@@ -71,12 +25,10 @@ function sandboxToolsReady(): boolean {
   try {
     return Bun.spawnSync(["bash", "-c", sandboxToolsProbe], { env: { PATH: sandboxPath() }, stdin: "ignore" }).exitCode === 0;
   } catch {
-    // bash itself is missing from the sandbox PATH, so the tools are missing too.
     return false;
   }
 }
 
-// On a host that is not Linux, stop at once when the sandbox scripts' tools are missing, not later in a bring-back.
 function requireSandboxTools(): void {
   if (process.platform === "linux" || sandboxToolsChecked) return;
   if (!sandboxToolsReady()) throw new Error(sandboxToolsMessage);
@@ -92,27 +44,22 @@ export type FakeVercelRoute =
   | "createSandbox" | "getSandbox" | "updateSandbox" | "listSandboxes" | "deleteSandbox"
   | "cmd" | "cmdGet" | "cmdLogs" | "kill" | "write" | "extendTimeout" | "stopSession";
 
-/// How the fake tells the runner's command requests apart: the first-use
-/// setup runs with sudo, the stamp and the bring-back name the run's stamp
-/// file, and the bring-back also packs a tar.
 export type FakeVercelCommandKind = "setup" | "stamp" | "exec" | "bring_back";
 
 export type FakeVercelLogEntry = {
   seq: number;
-  at: number; // ms since the fake started
+  at: number;
   method: string;
   path: string;
   query: Record<string, string>;
   route: FakeVercelRoute | "unknown";
-  status: number | null; // null while the handler runs, or after a dropped connection
-  kind?: FakeVercelCommandKind; // cmd only
-  commandId?: string; // cmd, cmdGet, cmdLogs, kill
-  body?: unknown; // parsed JSON body
-  bytes?: number; // fs/write body size
-  notes: string[]; // faults applied and stream ends, in order
-  /// What the Authorization header held: nothing, the test override's token, or any other token (AC-30).
+  status: number | null;
+  kind?: FakeVercelCommandKind;
+  commandId?: string;
+  body?: unknown;
+  bytes?: number;
+  notes: string[];
   auth: "none" | "test" | "other";
-  /// ms since the fake started, when the answer body ended or the client closed it (AC-23).
   endAt?: number;
 };
 
@@ -121,7 +68,6 @@ function authClass(header: string | null, testToken: string | undefined): "none"
   return testToken !== undefined && header === `Bearer ${testToken}` ? "test" : "other";
 }
 
-/// Passes an answer's body through, and calls `onEnd` when the body is read to its end or the client closes it.
 function endTracked(answer: Response, onEnd: () => void): Response {
   if (!answer.body) {
     onEnd();
@@ -148,33 +94,23 @@ function endTracked(answer: Response, onEnd: () => void): Response {
 
 export type FakeVercelFaults = {
   createStatus?: number;
-  // Every create of a taken name answers 400 `bad_request` with the real API's body, not 409.
   takenNameAs400?: boolean;
-  // The next create answers 200 with this raw body, once: a body fx cannot read.
   createBody?: string;
-  // The next command whose arguments contain `contains` answers `status` with an error body, once, before any command line.
   commandStatus?: { contains: string; status: number };
   dropAfterExecBody?: "ran" | "not_run";
   delayCommandLineMs?: number;
   idleCloseAfterBytes?: number;
-  // The next bring-back stream ends after this many output bytes, without the exit line, once.
   cutBringBackAfterBytes?: number;
   goneOnce?: boolean;
-  // The next command whose arguments contain this text answers 410 and stops the session, once.
   goneCommand?: string;
-  // How many commands in a row answer 410 for `goneCommand`, each stopping the session. Default 1.
   goneCommandTimes?: number;
   goneWrites?: number;
   goneExtends?: number;
   sandboxGone?: boolean;
   slowKillMs?: number;
   hostileBringBack?: boolean;
-  // The next sandbox list answers 500, once (AC-31).
   listFails?: boolean;
-  // The session time of the next created sandbox, in ms, instead of the one the create asks for, once.
-  /** The next session that is created or resumed lasts this long, once. */
   nextSessionMs?: number;
-  // The size a sandbox reports after a size PATCH, when it differs from the request (N18).
   reportedVcpus?: number;
 };
 
@@ -184,7 +120,7 @@ export type FakeVercelCommandView = {
   sandbox: string;
   session: string;
   args: string[];
-  cwd: string; // the remote path
+  cwd: string;
   status: "running" | "exited" | "killed";
   exitCode: number | null;
   signals: number[];
@@ -192,47 +128,34 @@ export type FakeVercelCommandView = {
   endedAt: number | null;
 };
 
-/// Test-only: a copy of a team or project entry with `bytes` of extra text, so a list reply is as
-/// large as the real API's (U5). Without padding the entry is returned as it is.
 function padded<T extends object>(entry: T, bytes: number | undefined): T & { description?: string } {
   return bytes ? { ...entry, description: "x".repeat(bytes) } : entry;
 }
 
 export type FakeVercelOptions = {
-  /// Bearer token -> the user it signs in. Any other token gets 403.
   users: Record<string, FakeVercelUser>;
   teams: FakeVercelTeam[];
   projects?: Record<string, Array<{ id: string; name: string }>>;
-  /// Every remote path lives under here. Must not overlap a Mac root.
   privateRoot: string;
-  /// Mac paths, such as the repository root, rewritten in command arguments.
   macRoots?: string[];
-  /// Extra bytes on each team and project entry of a list reply (the real sizes, U5).
   padding?: { team: number; project: number };
-  /// The token the test override sends in place of the login. Its requests are logged as "test".
   testToken?: string;
-  /// Called once a request has its status, before its body streams.
   afterRequest?: (entry: FakeVercelLogEntry) => void | Promise<void>;
 };
 
 export type FakeVercelApi = {
   url: string;
-  startedAt: number; // Date.now() when the fake started; log `at` counts from here
+  startedAt: number;
   log: FakeVercelLogEntry[];
   faults: FakeVercelFaults;
   remotePath(path: string): string;
   commands(): FakeVercelCommandView[];
   sandboxes(): Array<{ id: string; name: string; persistent: boolean; status: string; session: string }>;
-  // A sandbox that exists before the run, created at `createdAt` (ms since the epoch), so a test can
-  // age one past the sweep limit (AC-31). It is an ordinary sandbox of the first team's project prj_1.
   seedSandbox(options: { name: string; createdAt: number; teamId?: string; projectId?: string; status?: "running" | "stopped" }): void;
-  // Makes the user check answer with `user` for this token from now on, as when the login changed to another account.
   signInAs(token: string, user: FakeVercelUser): void;
   stop(): void;
 };
 
-/// The entries of the hostile bring-back tar. `sub/y` is hostile only where
-/// the test made `sub` a symlink on the Mac.
 export const HOSTILE_BRING_BACK_ENTRIES = [
   "../x",
   "/abs",
@@ -316,12 +239,10 @@ function errorAnswer(status: number, code: string, message: string): Response {
   return Response.json({ error: { code, message: `fake: ${message}` } }, { status });
 }
 
-/// An error whose body is the real API's, word for word.
 function measuredError(status: number, message: string, extra: Record<string, unknown> = {}): Response {
   return Response.json({ error: { code: "bad_request", message, ...extra } }, { status });
 }
 
-/// The real API's check of `resources.vcpus`, or null when the value is good.
 function vcpusError(vcpus: unknown): Response | null {
   if (typeof vcpus !== "number" || !Number.isInteger(vcpus) || vcpus < 1) {
     return errorAnswer(400, "bad_request", "resources.vcpus must be a positive integer");
@@ -345,7 +266,6 @@ function inside(child: string, parent: string): boolean {
 
 function pageOf<T>(items: T[], url: URL): { page: T[]; next: number | null } {
   const limit = Math.min(MAX_PAGE, Math.max(1, Number(url.searchParams.get("limit") ?? DEFAULT_PAGE) || DEFAULT_PAGE));
-  // `until` is the cursor a previous page returned as `pagination.next`.
   const from = Math.max(0, Number(url.searchParams.get("until") ?? 0) || 0);
   const page = items.slice(from, from + limit);
   return { page, next: from + limit < items.length ? from + limit : null };
@@ -381,11 +301,6 @@ function tarEntry(name: string, type: "0" | "2", body: Uint8Array, linkname = ""
   return out;
 }
 
-/// A tar.gz of the AC-14 entries that bring back must refuse: a parent escape,
-/// an absolute path, a symlink, a file under a folder that is a symlink on the
-/// Mac, files under .git in three spellings (the last one has U+200C inside
-/// the name, which HFS+ ignores), and a file under a .git folder that does not
-/// exist on the Mac.
 export function hostileBringBackTar(): Uint8Array {
   const parts = [
     tarEntry("../x", "0", encoder.encode("escaped\n")),
@@ -407,7 +322,6 @@ export function hostileBringBackTar(): Uint8Array {
   return gzipSync(tar);
 }
 
-/// Entry names and types of a tar.gz, read without extracting it.
 export function tarEntries(gz: Uint8Array): Array<{ name: string; type: string }> {
   const tar = gunzipSync(gz);
   const decoder = new TextDecoder();
@@ -429,12 +343,9 @@ export function tarEntries(gz: Uint8Array): Array<{ name: string; type: string }
 function classify(body: CommandBody, args: string[]): FakeVercelCommandKind {
   if (body.sudo === true) return "setup";
   const text = args.join(" ");
-  // The built-in runner's exec: `bash -c W fx STAMP C cmd`, where W deletes from `.git/fx-delete-*`.
   if (args[0] === "-c" && args[1]?.includes("fx-delete-")) return "exec";
   if (text.includes("fx-stamp-") && /\btar\b/.test(text)) return "bring_back";
   if (text.includes("fx-stamp-")) return "stamp";
-  // The runner's generation write (V4) is setup, so an exec-only fault never lands on it. Any other
-  // shell command is an exec (the fake's own tests run bash); a probe such as `id -un` is setup.
   if (text.includes("fx-generation")) return "setup";
   return body.command === "bash" ? "exec" : "setup";
 }
@@ -461,7 +372,7 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
   for (const team of options.teams) {
     projects.set(team.id, (options.projects?.[team.id] ?? []).map((project, index) => ({
       ...project,
-      createdAt: started - (index + 1) * 1000, // listed order is newest first
+      createdAt: started - (index + 1) * 1000,
     })));
   }
   const byName = new Map<string, Sandbox>();
@@ -473,21 +384,15 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
   let commandCount = 0;
 
   const remotePath = (path: string) => join(fsRoot, resolve("/", path));
-  // One pass, longest root first, and a root must end where a path name ends:
-  // `/work/repo` must not match inside `/work/repo-b`, and a mapped path must
-  // not be mapped again.
   const rootPattern = macRoots.length === 0
     ? null
     : new RegExp(`(?:${macRoots.map((root) => root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![^/\\s"'\`:;,=)\\]}])`, "g");
   const rewrite = (arg: string) => rootPattern === null ? arg : arg.replace(rootPattern, (root) => remotePath(root));
 
-  /// A session takes the sandbox's size when it starts; a later resize waits
-  /// for the next session.
   function newSession(vcpus: number, memory: number, timeout: number): Session {
     return { id: `sess_${++sessionCount}`, status: "running", startedAt: Date.now(), timeout, vcpus, memory };
   }
 
-  /// Create answers no `expiresAt`; a GET, PATCH or list does.
   function sandboxView(sandbox: Sandbox, withExpiresAt: boolean) {
     const view: Record<string, unknown> = {
       name: sandbox.name,
@@ -549,7 +454,6 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
       try {
         state.process.kill(9);
       } catch {
-        // The command already exited.
       }
     }
   }
@@ -604,7 +508,6 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
       end(0);
       return state;
     }
-    // bsdtar on macOS adds AppleDouble ._ entries for files with extended attributes; the Linux sandbox has none.
     const env: Record<string, string> = { PATH: sandboxPath(), HOME: home, LANG: "C.UTF-8", COPYFILE_DISABLE: "1" };
     if (body.env && typeof body.env === "object") {
       for (const [name, value] of Object.entries(body.env as Record<string, unknown>)) {
@@ -642,8 +545,6 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
     return state;
   }
 
-  /// ND-JSON: for an exec, the command first, then each output chunk as it
-  /// comes, then the command with its exit code; for logs, the chunks only.
   function streamOf(state: CommandState, entry: FakeVercelLogEntry, withCommand: boolean, closeAfterBytes?: number, delayMs = 0) {
     let index = 0;
     let sent = 0;
@@ -852,7 +753,6 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
         break;
     }
 
-    // Session routes.
     const sandbox = bySession.get(params[0]!);
     if (!sandbox) return errorAnswer(404, "not_found", "session not found");
     if (faults.goneOnce) {
@@ -883,9 +783,6 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
       case "cmd": {
         const cmd = body as CommandBody;
         if (typeof cmd?.command !== "string") return errorAnswer(400, "bad_request", "command required");
-        // Stricter than the real API on purpose: without `logs: true` it
-        // answers 200 and streams no output lines, which a runner would read
-        // as a silent command. Refusing it makes that bug fail fast in tests.
         if (cmd.logs !== true) return errorAnswer(400, "bad_request", "logs: true is required");
         const args = Array.isArray(cmd.args) ? cmd.args.map(String) : [];
         if (faults.commandStatus && args.join(" ").includes(faults.commandStatus.contains)) {
@@ -917,8 +814,6 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
           faults.dropAfterExecBody = undefined;
           if (drop === "ran") entry.commandId = startCommand(sandbox, kind, cmd, args).view.id;
           entry.notes.push(`fault: dropped after the exec body (${drop})`);
-          // The socket closes once its 1 s idle timeout passes; the answer
-          // below never reaches the client.
           server.timeout(request, 1);
           return await new Promise<Response>((done) => pendingDrops.push(done));
         }
@@ -961,7 +856,6 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
           try {
             state.process.kill(signal);
           } catch {
-            // The command exited meanwhile.
           }
         }
         return Response.json({ command: { ...state.view } });
@@ -972,13 +866,10 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
         const bytes = new Uint8Array(await request.arrayBuffer());
         entry.bytes = bytes.byteLength;
         const target = remotePath(cwd);
-        // The real API extracts into x-cwd and never makes it, except the
-        // sandbox's own folder, which always exists.
         if (cwd === DEFAULT_REMOTE_CWD) mkdirSync(target, { recursive: true });
         if (!existsSync(target)) {
           return tarballError(`tar: ${cwd}: Cannot open: No such file or directory\ntar: Error is not recoverable: exiting now\n`);
         }
-        // GNU tar refuses members with `..` and strips a leading `/`.
         const tar = Bun.spawn(["tar", "-xzf", "-", "-C", target, "--no-same-owner"], {
           stdin: bytes,
           stdout: "ignore",
@@ -991,8 +882,6 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
       case "extendTimeout": {
         if (typeof body?.duration !== "number" || body.duration <= 0) return errorAnswer(400, "bad_request", "duration required");
         sandbox.session.timeout += body.duration;
-        // The real extend answer's session also carries sourceSnapshotId (18 keys). The captured create answer has none,
-        // so only this answer adds it.
         return Response.json({ session: { ...sessionView(sandbox), sourceSnapshotId: null } });
       }
       case "stopSession": {
@@ -1116,9 +1005,6 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Self-test.
-
 type Check = { name: string; ok: boolean; detail: string };
 
 async function readLines(response: Response): Promise<any[]> {
@@ -1129,7 +1015,7 @@ async function readLines(response: Response): Promise<any[]> {
 async function selfTest(): Promise<number> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-fake-vercel-")));
   const mac = join(root, "mac", "repo");
-  const macB = `${mac}-b`; // a second Mac root whose name starts with the first one's
+  const macB = `${mac}-b`;
   mkdirSync(mac, { recursive: true });
   mkdirSync(macB, { recursive: true });
   writeFileSync(join(mac, "keep.txt"), "mac\n");
@@ -1163,7 +1049,6 @@ async function selfTest(): Promise<number> {
   const keys = (value: unknown) => JSON.stringify(Object.keys(value ?? {}).sort());
 
   try {
-    // Account, teams and projects.
     check("no authorization is 401", (await call("/v2/user", { token: null })).status === 401);
     check("an unknown token is 403", (await call("/v2/user", { token: "other" })).status === 403);
     const meA = await (await call("/v2/user")).json() as any;
@@ -1187,7 +1072,6 @@ async function selfTest(): Promise<number> {
     const listed = await (await call("/v10/projects?teamId=team_1&limit=50")).json() as any;
     check("projects list newest first", listed.projects[0].name === "fx-sandbox" && listed.projects[1].name === "web", listed);
 
-    // Sandbox create, with the create fault.
     const sandboxBody = { name: "fx-0123456789abcdef", projectId: "prj_1", persistent: true, timeout: 2_700_000 };
     api.faults.createStatus = 500;
     check("create fault answers 500", (await post("/v3/sandboxes?teamId=team_1", sandboxBody)).status === 500);
@@ -1218,7 +1102,6 @@ async function selfTest(): Promise<number> {
     const one = await (await post("/v3/sandboxes?teamId=team_1", { name: "fx-one", projectId: "prj_1", resources: { vcpus: 1 } })).json() as any;
     check("1 vcpu is allowed, with 2048 MB", one.sandbox?.vcpus === 1 && one.sandbox?.memory === 2048 && one.session?.memory === 2048, one);
 
-    // Get and resize.
     const getSandbox = async () => await (await call(`/v2/sandboxes/${sandboxBody.name}?projectId=prj_1&teamId=team_1`)).json() as any;
     const got = await getSandbox();
     check("get answers sandbox, session and routes, without resumed", keys(got) === JSON.stringify(["routes", "sandbox", "session"]), got);
@@ -1238,7 +1121,6 @@ async function selfTest(): Promise<number> {
     const regot = await getSandbox();
     check("get reflects the latest size", regot.sandbox.vcpus === 4 && regot.sandbox.memory === 8192, regot);
 
-    // First use: the setup command makes the Mac path inside the private root only.
     const setup = await readLines(await post(`/v2/sandboxes/sessions/${session}/cmd`, {
       command: "bash",
       args: ["-c", `mkdir -p ${mac} && cd ${mac} && git init -q`],
@@ -1250,7 +1132,6 @@ async function selfTest(): Promise<number> {
     check("setup made the repository under the private root", existsSync(join(api.remotePath(mac), ".git")));
     check("setup left the Mac path alone", !existsSync(join(mac, ".git")));
 
-    // Push: fs/write extracts under the private root.
     const staging = join(root, "staging");
     mkdirSync(staging, { recursive: true });
     writeFileSync(join(staging, "hello.txt"), "hello\n");
@@ -1274,7 +1155,6 @@ async function selfTest(): Promise<number> {
       String(missingBody.error?.stderr).includes("Cannot open: No such file or directory") &&
       !existsSync(api.remotePath(join(mac, "missing"))), missingBody);
 
-    // Exec rules and the stream.
     check("exec without logs is 400", (await exec(session, "true", { logs: undefined })).status === 400);
     check("exec with logs false is 400", (await exec(session, "true", { logs: false })).status === 400);
     const lines = await readLines(await exec(session, "echo hi; echo err >&2; touch made.txt; exit 7"));
@@ -1286,7 +1166,6 @@ async function selfTest(): Promise<number> {
     check("each Mac root maps once, and a root that only starts the same is its own",
       output(mapped, "stdout") === `${api.remotePath(mac)}/f|${api.remotePath(macB)}/f|${mac}x/f`, output(mapped, "stdout"));
 
-    // A cmd without wait, then a wait on it.
     const detached = await exec(session, "sleep 0.2; exit 3", { wait: undefined });
     const detachedBody = await detached.json() as any;
     check("a cmd without wait answers the command and its id", detached.status === 200 && keys(detachedBody) === JSON.stringify(["command"]) &&
@@ -1295,7 +1174,6 @@ async function selfTest(): Promise<number> {
     check("a wait on the cmd answers exitCode and durationMs", detachedDone.command?.exitCode === 3 &&
       typeof detachedDone.command.durationMs === "number" && detachedDone.command.durationMs >= 150, detachedDone);
 
-    // Idle close, then logs and wait.
     api.faults.idleCloseAfterBytes = 1;
     const closed = await readLines(await exec(session, "printf a; sleep 0.4; printf b; exit 0"));
     const closedId = closed[0]?.command?.id as string;
@@ -1305,17 +1183,15 @@ async function selfTest(): Promise<number> {
     const waited = await (await call(`/v2/sandboxes/sessions/${session}/cmd/${closedId}?wait=true`)).json() as any;
     check("wait answers the exit code", waited.command.exitCode === 0 && waited.command.status === "exited", waited);
 
-    // The command line held back: no line before the delay.
     api.faults.delayCommandLineMs = 400;
     const heldAt = Date.now();
     const held = await exec(session, "exit 0");
     const heldReader = held.body!.getReader();
     const heldFirst = await heldReader.read();
     const heldMs = Date.now() - heldAt;
-    while (!(await heldReader.read()).done) { /* drain */ }
+    while (!(await heldReader.read()).done) {  }
     check("a held command line arrives after the delay", heldMs >= 400 && new TextDecoder().decode(heldFirst.value).includes("\"command\""), `${heldMs} ms`);
 
-    // Drop after the exec body: the command ran, or it did not.
     for (const mode of ["ran", "not_run"] as const) {
       const before = api.commands().length;
       api.faults.dropAfterExecBody = mode;
@@ -1333,7 +1209,6 @@ async function selfTest(): Promise<number> {
         existsSync(join(api.remotePath(mac), `dropped-${mode}.txt`)) === (mode === "ran"));
     }
 
-    // Kill, slow kill.
     for (const slow of [0, 300]) {
       api.faults.slowKillMs = slow || undefined;
       const response = await exec(session, "sleep 30");
@@ -1360,7 +1235,6 @@ async function selfTest(): Promise<number> {
     const sleeperDone = await (await call(`/v2/sandboxes/sessions/${session}/cmd/${sleeper.command.id}?wait=true`)).json() as any;
     check("a wait on a killed cmd answers exit code 143", sleeperDone.command?.exitCode === 143 && sleeperDone.command.status === "killed", sleeperDone);
 
-    // Session gone once, then resume.
     api.faults.goneOnce = true;
     check("a stopped session answers 410", (await exec(session, "true")).status === 410);
     const resumed = await (await call(`/v2/sandboxes/${sandboxBody.name}?projectId=prj_1&resume=true&teamId=team_1`)).json() as any;
@@ -1372,8 +1246,6 @@ async function selfTest(): Promise<number> {
     session = resumed.session.id;
     check("the new session runs commands", (await readLines(await exec(session, "exit 0"))).at(-1)?.command?.exitCode === 0);
 
-    // Bring back: real, then hostile.
-    // touch -t is the form BSD and GNU touch both accept; touch -d is GNU only.
     const bringBack = "touch -t 200001010000 .git/fx-stamp-r1 && touch back.txt && " +
       "find . -newer .git/fx-stamp-r1 ! -path './.git/*' -type f -print0 | tar -cz --null -T - | base64 -w0";
     const real = await readLines(await exec(session, bringBack));
@@ -1388,7 +1260,6 @@ async function selfTest(): Promise<number> {
     check("hostile bring back ran nothing", api.commands().at(-1)?.args.length === 2 && api.commands().length === before + 1 &&
       !existsSync(join(root, "x")) && !existsSync("/abs"));
 
-    // Extend the session.
     const extended = await (await post(`/v2/sandboxes/sessions/${session}/extend-timeout`, { duration: 1_800_000 })).json() as any;
     check("extend-timeout answers the session with the longer timeout",
       keys(extended) === JSON.stringify(["session"]) && extended.session.timeout === 2_700_000 + 1_800_000, extended);
@@ -1397,13 +1268,11 @@ async function selfTest(): Promise<number> {
         "requestedAt", "runtime", "sourceSandboxName", "sourceSnapshotId", "startedAt", "status", "timeout", "updatedAt", "vcpus", "workloadType"]),
       extended.session);
 
-    // Stop the session.
     const stopped = await post(`/v2/sandboxes/sessions/${session}/stop`, {});
     check("stop answers 200", stopped.status === 200, await stopped.text());
     check("a session call after stop is 410", (await exec(session, "true")).status === 410 &&
       (await post(`/v2/sandboxes/sessions/${session}/extend-timeout`, { duration: 1000 })).status === 410);
 
-    // Isolated sandboxes: list by prefix, delete.
     const iso = { name: "fx-iso-abcd1234-0123456789ab", projectId: "prj_1", persistent: false, networkPolicy: { mode: "deny-all" } };
     check("isolated create", (await post("/v3/sandboxes?teamId=team_1", iso)).status === 200);
     const unsorted = await call("/v2/sandboxes?project=prj_1&namePrefix=fx-iso-abcd1234-&teamId=team_1");
@@ -1417,7 +1286,6 @@ async function selfTest(): Promise<number> {
       prefixed.sandboxes.every((item: any) => typeof item.expiresAt === "number"), prefixed);
     check("delete", (await call(`/v2/sandboxes/${iso.name}?teamId=team_1`, { method: "DELETE" })).status === 200);
     check("a deleted sandbox is 404", (await call(`/v2/sandboxes/${iso.name}?projectId=prj_1&teamId=team_1`)).status === 404);
-    // Test-only hooks (AC-31, N18): a seeded old sandbox, a one-shot list failure, a reported size.
     api.seedSandbox({ name: "fx-iso-seed-old", createdAt: Date.now() - 7_200_000 });
     const seededList = "/v2/sandboxes?project=prj_1&namePrefix=fx-iso-seed-&sortBy=name&teamId=team_1";
     const seeded = await (await call(seededList)).json() as any;
@@ -1438,12 +1306,10 @@ async function selfTest(): Promise<number> {
     await call("/v2/sandboxes/fx-iso-seed-old?teamId=team_1", { method: "DELETE" });
     await call("/v2/sandboxes/fx-iso-seed-size?teamId=team_1", { method: "DELETE" });
 
-    // Sandbox gone: the resume GET is 404, and the sandbox can be made again.
     api.faults.sandboxGone = true;
     check("sandbox gone answers 404", (await call(`/v2/sandboxes/${sandboxBody.name}?projectId=prj_1&resume=true&teamId=team_1`)).status === 404);
     check("a gone sandbox can be made again", (await post("/v3/sandboxes?teamId=team_1", sandboxBody)).status === 200);
 
-    // The log.
     check("the log is in arrival order", api.log.every((entry, index) => entry.seq === index + 1 && (index === 0 || entry.at >= api.log[index - 1]!.at)));
     check("the log starts with the requests in the order sent",
       JSON.stringify(api.log.slice(0, 4).map((entry) => entry.route)) === JSON.stringify(["user", "user", "user", "user"]));

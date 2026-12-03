@@ -1,17 +1,9 @@
-//! The process's remote state: the destination that launch uses (U10), the one
-//! setup in flight (U3), and the decline mark for each session and turn (U4).
-//! One owner holds it behind one `std.Io.Mutex`. The mutex covers only reads and
-//! changes of this state. A REST call, a prompt and the locked write run between
-//! `begin` and `end`, outside the mutex, so no slot call waits on them.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const setup = @import("setup.zig");
 
-/// How often a waiter checks its cancel flag while another setup runs (R2.4).
 pub const wait_poll_ms: i64 = 50;
 
-/// The remote destination that launch uses.
 pub const Destination = struct {
     team_id: []const u8,
     team_slug: []const u8,
@@ -20,11 +12,8 @@ pub const Destination = struct {
     user_id: []const u8,
 };
 
-/// The SHA-256 of a login token, the runner's `--token-sha256`. The token itself is never kept.
 pub const TokenHash = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 
-/// The login that the user check (R5) passed: its token's hash and the user it signs in (R145).
-/// Placement passes this hash to the runner (V1), so a login that changes later is refused there.
 const CheckedLogin = struct {
     token_hash: TokenHash,
     user_id: []u8,
@@ -50,15 +39,11 @@ const MarkEntry = struct {
 pub const Slot = struct {
     alloc: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
-    /// Signalled when the running setup ends.
     flight_ended: std.Io.Condition = .init,
     flight_running: bool = false,
-    /// Owns the strings of `destination`. Replaced by each `setDestination`.
     destination_arena: ?std.heap.ArenaAllocator = null,
     destination: ?Destination = null,
-    /// The login that passed the user check. Its user id is owned by `alloc`.
     checked_login: ?CheckedLogin = null,
-    /// Keys are owned by `alloc`.
     marks: std.ArrayList(MarkEntry) = .empty,
 
     pub fn create(alloc: std.mem.Allocator) std.mem.Allocator.Error!*Slot {
@@ -79,8 +64,6 @@ pub const Slot = struct {
         alloc.destroy(self);
     }
 
-    /// Copies `destination` into the slot (U10). The copy is made before the
-    /// mutex is taken, and the strings it replaces are freed under the mutex.
     pub fn setDestination(self: *Slot, destination: Destination) std.mem.Allocator.Error!void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         errdefer arena.deinit();
@@ -93,8 +76,6 @@ pub const Slot = struct {
         self.destination = copy;
     }
 
-    /// A copy of the destination in `arena`, or null when none is set (U10).
-    /// The copy stays valid after a later `setDestination`.
     pub fn currentDestination(self: *Slot, arena: std.mem.Allocator) std.mem.Allocator.Error!?Destination {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -102,8 +83,6 @@ pub const Slot = struct {
         return try copyInto(arena, current);
     }
 
-    /// Keeps the login that passed the user check (R5): its token's hash and its user id. The copy is
-    /// made before the mutex is taken, and the copy it replaces is freed under the mutex.
     pub fn storeChecked(self: *Slot, token_hash: TokenHash, user_id: []const u8) std.mem.Allocator.Error!void {
         return self.storeCheckedUser(token_hash, user_id, null);
     }
@@ -135,7 +114,6 @@ pub const Slot = struct {
         return try arena.dupe(u8, team);
     }
 
-    /// The checked user id, in `arena`, when `token_hash` is the checked login's token.
     pub fn checkedUser(self: *Slot, token_hash: TokenHash, arena: std.mem.Allocator) std.mem.Allocator.Error!?[]const u8 {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -144,8 +122,6 @@ pub const Slot = struct {
         return try arena.dupe(u8, checked.user_id);
     }
 
-    /// The hash of the checked login, when that login belongs to `user_id`. Placement passes it to
-    /// the runner, so the placement never reads the login again (V1).
     pub fn checkedHashFor(self: *Slot, user_id: []const u8) ?TokenHash {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -154,8 +130,6 @@ pub const Slot = struct {
         return checked.token_hash;
     }
 
-    /// The first call gets `owner` and runs the setup. Every other call gets
-    /// `wait` (U3). The owner calls `end` on every path.
     pub fn begin(self: *Slot) Begin {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -164,9 +138,6 @@ pub const Slot = struct {
         return .owner;
     }
 
-    /// Ends the setup that `begin` gave the owner, on success or failure, and
-    /// wakes every waiter. A woken waiter calls `begin` again and may become the
-    /// owner.
     pub fn end(self: *Slot) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -174,8 +145,6 @@ pub const Slot = struct {
         self.flight_ended.broadcast(io_mod.getIo());
     }
 
-    /// Waits until the running setup ends (`finished`) or `cancel` is set
-    /// (`canceled`). The cancel flag is checked at least every `wait_poll_ms`.
     pub fn wait(self: *Slot, cancel: *const std.atomic.Value(bool)) WaitResult {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -191,11 +160,6 @@ pub const Slot = struct {
         return .finished;
     }
 
-    /// The mark `session_key` holds for `turn_id` (U4). A null key is a call that
-    /// has no session key, such as a sub-agent call (U2): it reads no mark. Turn 0
-    /// means no active turn: it reads the mark and never clears it. A mark from
-    /// another turn of the session is cleared and reads as none, so the new turn
-    /// asks again.
     pub fn markFor(self: *Slot, session_key: ?[]const u8, turn_id: u64) setup.Mark {
         const session = session_key orelse return .none;
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -207,9 +171,6 @@ pub const Slot = struct {
         return .none;
     }
 
-    /// Records the mark that a declined or unanswered setup leaves for
-    /// `session_key` in `turn_id`. `none` clears it. A null key is a no-op (U2).
-    /// A mark belongs to a turn, so turn 0 is refused.
     pub fn recordMark(self: *Slot, session_key: ?[]const u8, turn_id: u64, mark: setup.Mark) RecordError!void {
         const session = session_key orelse return;
         if (turn_id == 0) return error.NoActiveTurn;
@@ -225,8 +186,6 @@ pub const Slot = struct {
         try self.marks.append(self.alloc, .{ .key = key, .entry = .{ .turn_id = turn_id, .mark = mark } });
     }
 
-    /// Removes the mark that `session_key` holds, when that session ends, so the marks of ended
-    /// sessions do not build up in a long process. A null key is a no-op (U2).
     pub fn forgetSession(self: *Slot, session_key: ?[]const u8) void {
         const session = session_key orelse return;
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -252,7 +211,6 @@ pub const Slot = struct {
     }
 };
 
-/// Copies every string of `destination` into `alloc`, which must be an arena.
 fn copyInto(alloc: std.mem.Allocator, destination: Destination) std.mem.Allocator.Error!Destination {
     return .{
         .team_id = try alloc.dupe(u8, destination.team_id),
@@ -343,9 +301,6 @@ test "U3: two threads give one owner and one waiter, and the waiter sees the des
     defer slot.destroy();
     var flight: Flight = .{ .slot = slot, .dest = first_destination };
 
-    // Both threads join once when this block ends, so a failing step below
-    // cannot join one twice. A failed waiter spawn releases the owner first, so
-    // its join cannot hang.
     {
         const owner_thread = try std.Thread.spawn(.{}, Flight.owner, .{&flight});
         defer owner_thread.join();
@@ -486,8 +441,6 @@ const OwnerWork = struct {
     working: std.Io.Event = .unset,
     release: std.Io.Event = .unset,
 
-    /// The setup's own work (a REST call, a prompt or the write) runs between the
-    /// `working` signal and `end`, outside the mutex.
     fn run(self: *OwnerWork) void {
         const io = io_mod.getIo();
         _ = self.slot.begin();
@@ -517,9 +470,6 @@ test "R1.5: the mutex is free while a setup's own work runs" {
     try slot.recordMark("session-a", 5, .declined);
 
     var owner: OwnerWork = .{ .slot = slot };
-    // Both threads join once when this block ends, so a failing step below
-    // cannot join one twice. A failed reader spawn releases the owner first, so
-    // its join cannot hang.
     var reader_wait: anyerror!void = {};
     var reader: Reader = .{ .slot = slot };
     {

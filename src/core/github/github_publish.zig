@@ -33,8 +33,6 @@ const CompletedProcess = struct {
     stderr: []u8,
 };
 
-/// Splits a drafted PR or issue into its title line and Markdown body. The
-/// draft prompts always ask for both, so text without a body is not a draft.
 pub fn parseDraft(alloc: Allocator, text: []const u8) !Draft {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     const first_break = std.mem.findScalar(u8, trimmed, '\n') orelse return error.InvalidGithubDraft;
@@ -52,8 +50,6 @@ pub fn parseDraft(alloc: Allocator, text: []const u8) !Draft {
     };
 }
 
-/// Returns the title line without the Markdown that GitHub shows literally in
-/// a title: a leading heading marker and bold wrapping the whole line.
 fn plainTitle(line: []const u8) []const u8 {
     var title = std.mem.trim(u8, line, " \t\r\n");
 
@@ -157,7 +153,6 @@ test "parse draft rejects whitespace-only input" {
 }
 
 test "parse draft rejects text without a body" {
-    // "Done." is what fx records when the model's final reply is empty.
     for ([_][]const u8{ "Title only", "Done.", "Title only \r\n\t " }) |text| {
         try std.testing.expectError(error.InvalidGithubDraft, parseDraft(std.testing.allocator, text));
     }

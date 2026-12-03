@@ -1,14 +1,3 @@
-//! Drives the quiet notice (`src/core/execution/quiet_notice.zig`) for the
-//! TLA+ walk in this folder. It reads one JSON operation per line from the
-//! file named by its first argument and writes one JSON result per operation
-//! to the file named by its second.
-//!
-//! The lab plays `Runtime.waitOrYield`'s part and knows nothing about the
-//! model: it keeps one command's start, last output, exit, hold, and steering
-//! flag, opens and polls one wait at the times the driver names, and reports
-//! what the module decided. Like `Runtime.waitOrYield`, it checks a finished
-//! command first, then steering when not held, then `quiet_notice.poll`
-//! (keeping its new arm and ignoring its ceiling end while held).
 const std = @import("std");
 const quiet_notice = @import("quiet_notice");
 
@@ -113,7 +102,6 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    // walk.ts always passes the operations file and the results file.
     if (args.len != 3) return error.ExpectedOpsAndResultsPaths;
     const input = try std.Io.Dir.cwd().readFileAlloc(io, args[1], arena, .limited(1 << 30));
     var file = try std.Io.Dir.cwd().createFile(io, args[2], .{});

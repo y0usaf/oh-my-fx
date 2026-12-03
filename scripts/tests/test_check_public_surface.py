@@ -1,4 +1,3 @@
-"""Tests for scripts/check-public-surface.sh on small git repositories."""
 
 from __future__ import annotations
 
@@ -16,16 +15,13 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check-public-surface.sh"
 CAPTURE = "tests/e2e/fixtures/fx-render-bug-20260510-075848.tar.gz"
 
-# Built at run time, so this file holds no path or team id that the script itself would reject.
 PERSONAL_PATH = "/Users/" + "someone/"
 REAL_TEAM_ID = "team_" + "AbCdEfGhIjKlMnOpQrStUvWx"
 ZERO_TEAM_ID = "team_" + "0" * 24
-# Allowed only inside the render fixture archive, so it is built at run time too.
 ARCHIVE_GUEST_PATH = "/Users/" + "guest/"
 
 
 def utf8_locale() -> str:
-    """A UTF-8 locale this machine has: CI runs with C.UTF-8, and macOS has en_US.UTF-8."""
     names = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.split()
     for name in ("C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8"):
         if name in names:
@@ -57,7 +53,6 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         target.write_bytes(content)
 
     def archive(self, files: dict[str, bytes]) -> None:
-        """Writes the render fixture archive with root owners, as the real one has."""
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
             for name, content in files.items():
@@ -147,8 +142,6 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         self.assertIn("\nfx-render-bug-20260510-075848/frames/one.txt:1:" + PERSONAL_PATH, output)
 
     def test_an_extract_folder_with_a_space_and_glob_characters_is_cut_as_text(self) -> None:
-        # macOS `mktemp -d` ignores TMPDIR, so a stand-in on PATH names the folder on every system. It lives
-        # outside the repository, so the audit never scans it, and its folder is quoted for any TMPDIR.
         tools = tempfile.TemporaryDirectory()
         self.addCleanup(tools.cleanup)
         if os.pathsep in tools.name:
@@ -173,7 +166,6 @@ class CheckPublicSurfaceTests(unittest.TestCase):
             )
 
     def test_archive_paths_are_the_same_with_the_system_bash(self) -> None:
-        # macOS ships Bash 3.2 as /bin/bash, and a developer may run the audit with it.
         self.archive({
             "final-grid.txt": b"sanitized-v1\n",
             "a/one.txt": ("a " + PERSONAL_PATH + "\n").encode(),

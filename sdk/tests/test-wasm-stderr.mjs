@@ -33,23 +33,18 @@ const vector = (items) => [...uleb(items.length), ...items.flat()];
 const i32 = (value) => [0x41, ...sleb(value)];
 const storeI32 = (address, value) => [...i32(address), ...i32(value), 0x36, 0x02, 0x00];
 
-// fd_write(2, the one iovec at 0..7, nwritten at 8), then drops its errno.
 const writeToStderr = [...i32(2), ...i32(0), ...i32(1), ...i32(8), 0x10, 0x00, 0x1a];
 
-// Calls proc_exit(exitCode), which names the failed check, unless the i32 at `address` is `value`.
 const expectI32 = (address, value, exitCode) => [
   ...i32(address), 0x28, 0x02, 0x00, ...i32(value), 0x47, 0x04, 0x40, ...i32(exitCode), 0x10, 0x01, 0x0b,
 ];
 
-// How `_start` ends after its writes: it returns, calls proc_exit(0), or waits
-// on an empty stdin (fd_read), so the host can abort it while it runs.
 const endings = {
   return: [],
   proc_exit: [...i32(0), 0x10, 0x01],
   hold: [...i32(0), ...i32(0), ...i32(0), ...i32(8), 0x10, 0x02, 0x1a],
 };
 
-// A module that writes each chunk to fd 2 in order, as fx's WASI host receives them.
 function stderrModule(chunks, ending = "return") {
   const data = [];
   const code = [];
@@ -83,9 +78,6 @@ function stderrModule(chunks, ending = "return") {
   ]);
 }
 
-// Runs `run`, which may call console.warn, and returns its value with the text
-// warned. `throws` makes console.warn throw on every call, as a host's may, and
-// `onText` runs on each text, as a host's may call back into the runtime.
 async function warnings(run, { throws = false, onText = () => {} } = {}) {
   const warned = [];
   const warn = console.warn;
@@ -137,8 +129,6 @@ const abortedCut = await abortModule([[0x61], [0xe2, 0x82]]);
 assert.equal(abortedCut.value, 130, "abort() settles exited with 130");
 assert.equal(abortedCut.text, "a\ufffd", "a character cut when abort() ends the module is flushed once");
 
-// Two runtimes at once: the first holds a cut character while the second writes
-// its own text, which must not take the first's bytes; each flushes its own tail once.
 const pair = await warnings(async () => {
   const first = await instantiate({ wasm: stderrModule([[0x61], [0xe2, 0x82]], "hold"), env: {} });
   const second = await instantiate({ wasm: stderrModule([[0x62, 0x0a], [0xf0, 0x9f, 0x98]]), env: {} });
@@ -149,7 +139,6 @@ const pair = await warnings(async () => {
 assert.deepEqual([pair.value.secondCode, pair.value.firstCode], [0, 130], "each runtime settles with its own code");
 assert.equal(pair.text, "ab\n\ufffd\ufffd", "two runtimes flush their own cut characters, each once, without mixing");
 
-// A console.warn that throws while the tail is flushed must not keep `exited` from settling.
 const thrownAtEnd = await runModule([[0xe2, 0x82]], "return", { throws: true });
 assert.equal(thrownAtEnd.value, 0, "a console.warn that throws at a normal end still settles exited with 0");
 assert.equal(thrownAtEnd.text, "\ufffd", "the tail was attempted once");
@@ -161,14 +150,10 @@ const thrownAtAbort = await warnings(async () => {
 }, { throws: true });
 assert.equal(thrownAtAbort.value, 130, "a console.warn that throws at abort() still settles exited with 130");
 
-// The module reads nwritten back after each fd_write, and the iovec at 0..7;
-// a mismatch exits 101 (nwritten) or 102 (the iovec).
 const readBack = await runModule([[0x61], [0xc3, 0xa9], [0xf0, 0x9f, 0x98, 0x80]]);
 assert.equal(readBack.value, 0, "after each fd_write, nwritten holds the bytes written and the iovec at 0..7 is unchanged (101 nwritten, 102 iovec)");
 assert.equal(readBack.text, "a\u00e9\u{1f600}", "every chunk is written once");
 
-// A console.warn that calls markExited(0) while abort() flushes the tail: the
-// first exit settles `exited`, and exitCode agrees with it.
 {
   let runtime;
   const reentered = await warnings(async () => {

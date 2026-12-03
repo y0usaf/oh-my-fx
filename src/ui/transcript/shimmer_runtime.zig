@@ -1,5 +1,3 @@
-// Activity rendering is surface-owned.
-
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -18,14 +16,11 @@ pub const ActivityPaintInput = struct {
     tool_label: ?[]const u8 = null,
     shimmer_pos: i16,
     style: ActivityPaintStyle = .thinking,
-    /// Wall-clock blink state synced to the elapsed counter; null falls back
-    /// to the frame-phase blink.
     thinking_blink: ?bool = null,
 };
 
 pub const ActivityPaintStyle = enum {
     thinking,
-    /// `thinking`'s bullet and color with the bullet always shown.
     live,
     tool_marker,
     neutral,
@@ -266,8 +261,6 @@ fn writeThinkingBlinkText(out: []u8, label: []const u8, marker_visible: bool) []
         w.writeAll(" ") catch return label;
     }
     const rest = label[marker.len..];
-    // The token suffix recedes into the muted gray; the verb and elapsed
-    // counter keep the brighter label gray.
     if (std.mem.find(u8, rest, " (↑")) |token_suffix| {
         w.print("{s}{s}{s}{s}{s}", .{
             ui_render.permission_auto_style,
@@ -791,8 +784,6 @@ test "activity surface painter blinks the live bullet with the thinking row" {
     defer visible.surface.deinit();
     defer visible.shadow.deinit();
 
-    // A retry status blinks its bullet in step with the thinking row, and
-    // its text holds still.
     _ = try paintActivityIntoSurface(&hidden.surface, .{
         .label = "• Gateway error · retrying (try 2)",
         .style = .live,

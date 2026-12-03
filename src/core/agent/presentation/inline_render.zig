@@ -11,8 +11,6 @@ const sort_utils = @import("../../shared/sort_utils.zig");
 const build_options = @import("build_options");
 const host_target = @import("../../hosts/target.zig");
 
-/// Renders heading content: emphasis is resolved normally, but bold tags are
-/// suppressed because the heading style already owns bold.
 pub fn writeInlineNoBold(
     alloc: Allocator,
     text: []const u8,
@@ -44,13 +42,10 @@ pub fn writeInline(
     }, footnotes, link_id);
 }
 
-/// The headless wasm core has no screen, so it never builds a provisional preview, and its open-end code compiles out.
 pub const builds_previews = !(host_target.is_wasm and build_options.wasm_surface == .core);
 
-/// open_end shows an unfinished line as if the stream ended now, so no raw mark shows.
 pub const Mode = union(enum) {
     committed,
-    /// Set to true when an open-end rule changes the text.
     open_end: *bool,
 
     pub fn isOpenEnd(self: Mode) bool {
@@ -75,17 +70,6 @@ const InlineOptions = struct {
     mode: Mode = .committed,
 };
 
-/// Inline rendering runs in three passes over one line:
-///
-/// 1. Tokenize. Escapes, entities, code spans, links, images, autolinks,
-///    footnotes, and bare URLs become atomic tokens; runs of `*`, `_`, and
-///    `~~` become delimiter tokens whose ability to open or close is decided
-///    once from the bytes around them.
-/// 2. Match delimiters with the CommonMark delimiter stack, so every span is
-///    a real pair and unmatched runs fall out as literal text without any
-///    lookahead or state dependent rescanning.
-/// 3. Emit ANSI, tracking nesting depth so closing an inner span re-opens an
-///    outer span of the same style.
 fn renderInline(
     alloc: Allocator,
     text: []const u8,
@@ -118,18 +102,12 @@ const Delimiter = struct {
     remaining: usize,
     can_open: bool,
     can_close: bool,
-    /// Matches this run opens, newest first, so emission in list order puts
-    /// the outermost span first.
     open_head: ?u32 = null,
-    /// Matches this run closes, oldest first, so the innermost span closes
-    /// first.
     close_head: ?u32 = null,
     close_tail: ?u32 = null,
 };
 
 const Token = union(enum) {
-    /// Literal bytes copied from the source line, including the character
-    /// produced by a backslash escape.
     text: []const u8,
     entity: DecodedEntity,
     code: []const u8,
@@ -145,32 +123,22 @@ const Match = struct {
 };
 
 const Scan = struct {
-    /// Index just past the last byte the tokens cover.
     end: usize,
-    /// True when an open-end rule changed the tokens.
     rule_fired: bool,
-    /// Committed mode: the first backtick run, bracket, angle bracket, or
-    /// final backslash that later bytes can still turn into markup.
     first_unfinished: ?usize = null,
 };
 
 const Matched = struct {
     matches: []const Match,
-    /// Open-end matches that close at the end of the text, innermost first.
     end_closes: []const u32,
     end: usize,
 };
 
 const StackEntry = struct { token: u32, seq: u32 };
 
-/// Bytes `tokenize` has read, in test builds, so a test can check that a
-/// caller reads a line a fixed number of times and not once per word.
 var tokenized_bytes_for_test: usize = 0;
 
-/// The bytes where links stay text: a malformed link, or an escaped `<` or
-/// `[`, claims them up to its end.
 const LinkGate = struct {
-    /// Start of the claim that reaches `until`.
     start: usize = 0,
     until: usize = 0,
 
@@ -185,7 +153,6 @@ const LinkGate = struct {
     }
 };
 
-/// Adds the current claim of `gate` to `turned_off`, or widens the last one when it is the same claim.
 fn noteTurnedOff(alloc: Allocator, turned_off: ?*std.ArrayList(PairSpan), gate: LinkGate) !void {
     const spans = turned_off orelse return;
     if (spans.items.len > 0 and spans.items[spans.items.len - 1].start == gate.start) {
@@ -195,7 +162,6 @@ fn noteTurnedOff(alloc: Allocator, turned_off: ?*std.ArrayList(PairSpan), gate: 
     }
 }
 
-/// True when a link, an image, an autolink, or a bare URL parses at `i`.
 fn linkStartsAt(text: []const u8, i: usize, after_opening_delimiter: bool) bool {
     return switch (text[i]) {
         '[' => parseInlineLink(text, i) != null,
@@ -205,9 +171,6 @@ fn linkStartsAt(text: []const u8, i: usize, after_opening_delimiter: bool) bool 
     };
 }
 
-/// `turned_off`, when given, gets each claim of a `LinkGate` that keeps a link
-/// as text, in order. A cut inside one would drop the claim's end, and the
-/// link would show.
 fn tokenize(
     alloc: Allocator,
     text: []const u8,
@@ -223,16 +186,8 @@ fn tokenize(
     var limit = text.len;
     var rule_fired = false;
     var first_unfinished: ?usize = null;
-    // Every bracket construct starting at `i` ends at the first `]` at or
-    // after `i`, so that position is found once and shared: a `[` whose `]`
-    // is not followed by `(` cannot be a link or image, and a footnote label
-    // ends there too. Without this every `[` in a long run rescans to the
-    // same `]`.
     const last_close_bracket = std.mem.findScalarLast(u8, text, ']');
     var next_close_bracket: ?usize = null;
-    // End of the most recent delimiter run that can open emphasis. A bare URL
-    // may follow such a run directly, and the tokenizer owns that decision
-    // rather than a second flanking rule inside the URL parser.
     var opening_delimiter_end: usize = 0;
 
     while (i < limit) {
@@ -254,7 +209,6 @@ fn tokenize(
             }
             const run = backtickRunLength(text, i);
             if (mode.isOpenEnd()) {
-                // An unpartnered run opens a code span that runs to the end of the text.
                 try flushLiteral(alloc, text, tokens, literal_start, i);
                 try tokens.append(alloc, .{ .code = text[i + run .. limit] });
                 literal_start = limit;
@@ -262,7 +216,6 @@ fn tokenize(
                 rule_fired = true;
                 continue;
             }
-            // A backtick run without a partner is literal text, until a partner arrives.
             if (first_unfinished == null) first_unfinished = i;
             i += run;
             continue;
@@ -280,7 +233,6 @@ fn tokenize(
 
         if (c == '\\' and i + 1 == text.len and first_unfinished == null) first_unfinished = i;
         if (c == '\\' and i + 1 == limit and mode.isOpenEnd()) {
-            // A lone backslash at the end would escape the next byte, so it shows nothing yet.
             try flushLiteral(alloc, text, tokens, literal_start, i);
             literal_start = limit;
             i = limit;
@@ -289,8 +241,6 @@ fn tokenize(
         }
 
         if (c == '\\' and i + 1 < text.len and tu.isEscapedPunctuationAt(text, i + 1)) {
-            // An escaped `[` is no link, but a `](` after it still turns off
-            // the links up to the next `)`, so it waits for its `]` and the byte after it.
             if (first_unfinished == null and !mode.isOpenEnd() and text[i + 1] == '[' and escapedBracketStillOpen(text, i + 1, next_close_bracket)) {
                 first_unfinished = i;
             }
@@ -302,8 +252,6 @@ fn tokenize(
                 if (malformedInlineLinkCandidateEnd(text, i + 2)) |candidate_end| {
                     try tokens.append(alloc, .{ .text = text[i + 1 .. candidate_end] });
                     link_gate.extend(i, candidate_end);
-                    // The scan skips these bytes, so a link in them is not
-                    // seen; the whole claim counts as one that keeps links as text.
                     try noteTurnedOff(alloc, turned_off, link_gate);
                     i = candidate_end;
                     literal_start = i;
@@ -406,7 +354,6 @@ fn tokenize(
                 literal_start = run_end;
                 if (delimiter.can_open) opening_delimiter_end = run_end;
             } else if (mode.isOpenEnd() and run_end == limit) {
-                // A final run that cannot be classified yet shows nothing.
                 try flushLiteral(alloc, text, tokens, literal_start, i);
                 literal_start = run_end;
                 rule_fired = true;
@@ -421,13 +368,6 @@ fn tokenize(
     return .{ .end = limit, .rule_fired = rule_fired, .first_unfinished = first_unfinished };
 }
 
-/// How much of an open line, the line a stream has not finished, already
-/// shows in its final form: the whole words before the first mark that has no
-/// partner yet. An unpaired backtick run, `**`, `_`, `~~`, `[`, or `<` may
-/// still pair with later bytes, so it and everything after it wait. The last
-/// word waits too, since later bytes can still join it, and so does a wide
-/// character at the very end, which a skin tone or a combining mark can still
-/// join (FXC-2779).
 pub fn decidedOpenLength(alloc: Allocator, text: []const u8) !usize {
     var tokens: std.ArrayList(Token) = .empty;
     defer tokens.deinit(alloc);
@@ -435,8 +375,6 @@ pub fn decidedOpenLength(alloc: Allocator, text: []const u8) !usize {
     defer matches.deinit(alloc);
     var end_closes: std.ArrayList(u32) = .empty;
     defer end_closes.deinit(alloc);
-    // The committed render turns every footnote reference into one marker, so
-    // the label shows as one unit here too, whatever marks it holds.
     var no_note: u8 = 0;
     const any_note = anyNoteSink(&no_note);
     var turned_off: std.ArrayList(PairSpan) = .empty;
@@ -452,7 +390,6 @@ pub fn decidedOpenLength(alloc: Allocator, text: []const u8) !usize {
     return wholeWordsEnd(text, cut, tokens.items, spans);
 }
 
-/// `a` and `b` in one slice, in order of start, when each is. The caller owns the returned slice.
 fn mergeSpans(alloc: Allocator, a: []const PairSpan, b: []const PairSpan) ![]PairSpan {
     const merged = try alloc.alloc(PairSpan, a.len + b.len);
     var ia: usize = 0;
@@ -470,7 +407,6 @@ fn mergeSpans(alloc: Allocator, a: []const PairSpan, b: []const PairSpan) ![]Pai
     return merged;
 }
 
-/// A footnote sink that takes every reference and numbers none.
 fn anyNoteSink(ctx: *u8) payload.FootnoteSink {
     return .{ .ctx = ctx, .register = registerAnyNote };
 }
@@ -479,8 +415,6 @@ fn registerAnyNote(_: *anyopaque, _: Allocator, _: []const u8) anyerror!usize {
     return 0;
 }
 
-/// Start of the first emphasis run that can open and still holds marks after
-/// matching, so later bytes may still close it.
 fn firstUnpairedOpener(tokens: []const Token) ?usize {
     for (tokens) |token| switch (token) {
         .delimiter => |delimiter| if (delimiter.can_open and delimiter.remaining > 0) return delimiter.start,
@@ -489,11 +423,8 @@ fn firstUnpairedOpener(tokens: []const Token) ?usize {
     return null;
 }
 
-/// The bytes from the opening run of an emphasis pair to the end of its closing run.
 const PairSpan = struct { start: usize, end: usize };
 
-/// Every matched emphasis pair, in the order of its opening run. The caller
-/// owns the returned slice.
 fn pairSpans(alloc: Allocator, tokens: []const Token, matches: []const Match) ![]PairSpan {
     const close_end = try alloc.alloc(usize, matches.len);
     defer alloc.free(close_end);
@@ -520,14 +451,6 @@ fn pairSpans(alloc: Allocator, tokens: []const Token, matches: []const Match) ![
     return spans;
 }
 
-/// End of the whole words in `text[0..cut]`, with no trailing blanks. A cut
-/// before the end of a line keeps every token before it as it is: later bytes
-/// only add closers after the cut, so only a pair that spans the cut changes,
-/// and its opener would show as text. So a word end inside a pair's `spans`
-/// is no end, nor is one inside a link or a code span, which shows as one. A
-/// last word with nothing after it is not whole, since later bytes can join
-/// it, nor is a word end that the next code point joins, such as a ZWJ, a
-/// skin tone, or a combining mark (FXC-2779).
 fn wholeWordsEnd(text: []const u8, cut: usize, tokens: []const Token, spans: []const PairSpan) usize {
     var atomic = AtomicTokens{ .text = text, .tokens = tokens };
     var next_span: usize = 0;
@@ -551,10 +474,6 @@ fn wholeWordsEnd(text: []const u8, cut: usize, tokens: []const Token, spans: []c
     return shown;
 }
 
-/// Finds the tokens that show as one unit: a link, a code span, an entity, a
-/// footnote, or an escape. The tokens cover the text in order, so those are
-/// the bytes no text or delimiter token holds. Positions are asked in rising
-/// order, so one walk over the tokens answers them all.
 const AtomicTokens = struct {
     text: []const u8,
     tokens: []const Token,
@@ -582,9 +501,6 @@ const AtomicTokens = struct {
     }
 };
 
-/// True when the `[` or `![` at `i` can still become a link, an image, or a
-/// footnote reference: its `]` has not come, its `(` may come next, or its
-/// destination is still open. `close` is the first `]` at or after `i`.
 fn bracketStillOpen(text: []const u8, i: usize, close: ?usize) bool {
     const bracket = if (text[i] == '!') i + 1 else i;
     if (bracket >= text.len or text[bracket] != '[') return false;
@@ -593,14 +509,11 @@ fn bracketStillOpen(text: []const u8, i: usize, close: ?usize) bool {
     return text[close_at + 1] == '(' and destinationStillOpen(text, close_at + 1);
 }
 
-/// True when later bytes can still decide whether a `(` follows the `]` of the
-/// escaped `[` at `bracket`. `close` is the first `]` at or after it.
 fn escapedBracketStillOpen(text: []const u8, bracket: usize, close: ?usize) bool {
     const close_at = close orelse return true;
     return close_at < bracket or close_at + 1 == text.len;
 }
 
-/// True when the `<` at `i` can still become an autolink: no `>` and no blank after it yet.
 fn angleBracketStillOpen(text: []const u8, i: usize) bool {
     return std.mem.findAnyPos(u8, text, i + 1, "> \t") == null;
 }
@@ -610,14 +523,10 @@ fn flushLiteral(alloc: Allocator, text: []const u8, tokens: *std.ArrayList(Token
 }
 
 const OpenEndOpener = struct {
-    /// Index just past the `[` (or `![`) that is dropped.
     end: usize,
-    /// Set when the destination is unfinished: the text stops at its `]`.
     limit: ?usize = null,
 };
 
-/// Open-end mode: a `[` or `![` whose link is still unfinished shows only its
-/// text. `close` is the first `]` at or after `i`.
 fn openEndLinkOpener(text: []const u8, i: usize, close: ?usize) ?OpenEndOpener {
     const bracket = if (text[i] == '!') i + 1 else i;
     if (bracket >= text.len or text[bracket] != '[') return null;
@@ -629,11 +538,6 @@ fn openEndLinkOpener(text: []const u8, i: usize, close: ?usize) ?OpenEndOpener {
     return .{ .end = end, .limit = close_at };
 }
 
-/// True when later bytes can still make the destination after the `(` at
-/// `open_paren` parse: `parseLinkDestination` neither found its `)` nor failed
-/// before the text ran out. A `)` inside a quoted title or a `<...>`
-/// destination does not end it. Once the parse fails, the link stays text,
-/// and the committed rules decide.
 fn destinationStillOpen(text: []const u8, open_paren: usize) bool {
     var k = skipInlineSpaces(text, open_paren + 1);
     if (k >= text.len) return true;
@@ -675,8 +579,6 @@ fn destinationStillOpen(text: []const u8, open_paren: usize) bool {
     return false;
 }
 
-/// Like `linkTitleEnd`, but returns `text.len` when the title is still open
-/// at the end of the text, and null when no title starts at `start`.
 fn titleEndOrOpen(text: []const u8, start: usize) ?usize {
     switch (text[start]) {
         '"', '\'', '(' => {},
@@ -685,7 +587,6 @@ fn titleEndOrOpen(text: []const u8, start: usize) ?usize {
     return linkTitleEnd(text, start) orelse text.len;
 }
 
-/// End of the run of `text[i]` bytes starting at `i`.
 fn markerRunEnd(text: []const u8, i: usize) usize {
     const marker = text[i];
     var end = i;
@@ -693,9 +594,6 @@ fn markerRunEnd(text: []const u8, i: usize) usize {
     return end;
 }
 
-/// Classifies the marker run `text[start..end]` with the CommonMark flanking
-/// rules. Returns null for a run that can neither open nor close, or for a
-/// tilde run that is not exactly two long, so it stays literal text.
 fn delimiterAt(text: []const u8, start: usize, end: usize) ?Delimiter {
     const marker = text[start];
     const len = end - start;
@@ -714,7 +612,6 @@ fn delimiterAt(text: []const u8, start: usize, end: usize) ?Delimiter {
     var can_open = left_flanking;
     var can_close = right_flanking;
     if (marker == '_') {
-        // Intraword underscores never delimit, so snake_case stays literal.
         can_open = left_flanking and (!right_flanking or before_punct);
         can_close = right_flanking and (!left_flanking or after_punct);
     }
@@ -729,7 +626,6 @@ fn delimiterAt(text: []const u8, start: usize, end: usize) ?Delimiter {
     };
 }
 
-/// Code point ending just before `index`, or a space at the line start.
 fn codepointBefore(text: []const u8, index: usize) u21 {
     if (index == 0) return ' ';
     var start = index - 1;
@@ -738,7 +634,6 @@ fn codepointBefore(text: []const u8, index: usize) u21 {
     return display_width.decodeUtf8Sequence(text[start..index]) catch text[index - 1];
 }
 
-/// Code point starting at `index`, or a space at the line end.
 fn codepointAt(text: []const u8, index: usize) u21 {
     if (index >= text.len) return ' ';
     const len = std.unicode.utf8ByteSequenceLength(text[index]) catch return text[index];
@@ -754,13 +649,6 @@ fn isFlankingPunctuation(cp: u21) bool {
     return unicode_classes.isPunctuationOrSymbol(cp);
 }
 
-/// CommonMark "process emphasis" over an explicit stack of open delimiters.
-/// A closer searches the stack from the top for a compatible opener; the pair
-/// is recorded and every entry above the opener is popped, since a run
-/// between a matched pair can no longer open anything. Each entry is pushed
-/// and popped at most once, and `openers_bottom` records, per closer kind,
-/// how deep a failed search reached so the same entries are never rescanned
-/// for that kind, which keeps the pass linear.
 fn matchDelimiters(
     alloc: Allocator,
     tokens: []Token,
@@ -770,12 +658,9 @@ fn matchDelimiters(
 ) !void {
     var stack: std.ArrayList(StackEntry) = .empty;
     defer stack.deinit(alloc);
-    // Open-end mode only: openers a closer pops while they still hold marks.
     var unspent: std.ArrayList(u32) = .empty;
     defer unspent.deinit(alloc);
     var next_seq: u32 = 1;
-    // Sequence number of the top entry when a search for this closer kind
-    // last failed; entries at or below it stay unusable for that kind.
     var openers_bottom: [3][2][3]u32 = @splat(@splat(@splat(0)));
 
     for (tokens, 0..) |*token, token_index| {
@@ -786,9 +671,6 @@ fn matchDelimiters(
 
         if (closer.can_close) {
             const bottom = &openers_bottom[markerSlot(closer.marker)][@intFromBool(closer.can_open)][closer.orig_len % 3];
-            // Each part of the closer runs its own search: once a match pops
-            // the stack, the remainder searches again from the new top, and a
-            // failed remainder is cached like any other failed search.
             var matched_in_search = false;
             var depth = stack.items.len;
             while (closer.remaining > 0 and depth > 0) {
@@ -813,7 +695,6 @@ fn matchDelimiters(
                 opener.remaining -= use_len;
                 closer.remaining -= use_len;
 
-                // Everything above the opener sat between the pair.
                 const keep = if (opener.remaining == 0) depth else depth + 1;
                 if (mode.isOpenEnd()) try keepUnspent(alloc, tokens, stack.items[keep..], &unspent);
                 stack.shrinkRetainingCapacity(keep);
@@ -833,15 +714,12 @@ fn matchDelimiters(
     }
 }
 
-/// Open-end mode: records the popped openers that still hold marks, so they close at the end too.
 fn keepUnspent(alloc: Allocator, tokens: []const Token, popped: []const StackEntry, unspent: *std.ArrayList(u32)) !void {
     for (popped) |entry| {
         if (tokens[entry.token].delimiter.remaining > 0) try unspent.append(alloc, entry.token);
     }
 }
 
-/// Open-end mode: every opener left open at the end of the text closes there,
-/// innermost first, and the marks it still holds become part of that span.
 fn closeLeftOpeners(
     alloc: Allocator,
     tokens: []Token,
@@ -872,7 +750,6 @@ fn laterTokenFirst(_: void, a: u32, b: u32) bool {
     return a > b;
 }
 
-/// Marks one span takes from its opener: two when both sides still have two.
 fn spanLength(marker: u8, opener_remaining: usize, closer_remaining: usize) usize {
     return if (marker == '~' or (opener_remaining >= 2 and closer_remaining >= 2)) 2 else 1;
 }
@@ -892,8 +769,6 @@ fn markerSlot(marker: u8) usize {
     };
 }
 
-/// A run that can both open and close only pairs with another run when their
-/// combined length is not a multiple of three, unless both lengths are.
 fn violatesRuleOfThree(opener: Delimiter, closer: Delimiter) bool {
     if (!opener.can_close and !closer.can_open) return false;
     const sum = opener.orig_len + closer.orig_len;
@@ -953,8 +828,6 @@ fn emitTokens(
     }
 }
 
-/// True when the final run of the line keeps marks that open-end hides.
-/// An open line's final run may still become a mark, so it shows nothing.
 fn hidesFinalRun(delimiter: Delimiter, end: usize, mode: Mode) bool {
     return mode.isOpenEnd() and delimiter.start + delimiter.orig_len == end;
 }
@@ -980,8 +853,6 @@ fn emitStyle(alloc: Allocator, out: *std.ArrayList(u8), style: Style, opening: b
     depth[slot] -= 1;
     if (!visible) return;
     try out.appendSlice(alloc, close_seq);
-    // Closing an inner span must not switch off an enclosing span of the
-    // same style.
     if (depth[slot] > 0) try out.appendSlice(alloc, open_seq);
 }
 
@@ -990,7 +861,6 @@ const ParsedFootnoteReference = struct {
     end: usize,
 };
 
-/// `close` is the first `]` at or after `start`, found by the tokenizer.
 fn parseFootnoteReference(text: []const u8, start: usize, close: usize) ?ParsedFootnoteReference {
     if (start + 4 > text.len or text[start] != '[' or text[start + 1] != '^') return null;
     if (close <= start + 2 or close >= text.len or text[close] != ']') return null;
@@ -1028,7 +898,6 @@ fn emitInlineLink(
     try out.appendSlice(alloc, link.destination_prefix);
     try out.appendSlice(alloc, link.url);
     try out.appendSlice(alloc, "\x1b\\");
-    // Link text carries the theme's link color in addition to the underline.
     const link_style = shared_theme.current().link_style;
     try out.appendSlice(alloc, link_style);
     try out.appendSlice(alloc, ansi.underline_open);
@@ -1044,7 +913,6 @@ fn emitInlineLink(
     if (restore_underline_after_link) try out.appendSlice(alloc, ansi.underline_open);
 }
 
-/// Rejects control bytes so a URL cannot terminate its OSC 8 wrapper.
 fn parseInlineLink(text: []const u8, start: usize) ?InlineLink {
     return parseInlineBracketDestination(text, start, false);
 }
@@ -1073,13 +941,9 @@ fn parseInlineBracketDestination(text: []const u8, start: usize, allow_empty_tex
 
 const LinkDestination = struct {
     url: []const u8,
-    /// Index just past the closing `)`.
     end: usize,
 };
 
-/// Parses `(destination "optional title")` starting just after the `(`.
-/// The destination is either `<...>` or a run without spaces whose
-/// parentheses balance; the title is validated and dropped.
 fn parseLinkDestination(text: []const u8, start: usize) ?LinkDestination {
     var k = skipInlineSpaces(text, start);
     if (k >= text.len) return null;
@@ -1127,7 +991,6 @@ fn skipInlineSpaces(text: []const u8, start: usize) usize {
     return k;
 }
 
-/// Returns the index just past a `"..."`, `'...'`, or `(...)` link title.
 fn linkTitleEnd(text: []const u8, start: usize) ?usize {
     if (start >= text.len) return null;
     const closer: u8 = switch (text[start]) {
@@ -1151,7 +1014,6 @@ fn linkTitleEnd(text: []const u8, start: usize) ?usize {
 const CodeSpan = struct {
     content_start: usize,
     content_end: usize,
-    /// Index just past the closing backtick run.
     end: usize,
 };
 
@@ -1161,10 +1023,6 @@ fn backtickRunLength(text: []const u8, start: usize) usize {
     return end - start;
 }
 
-/// Finds the code span opened by the backtick run at `start`: the content
-/// ends at the next run of exactly the same length. One leading and one
-/// trailing space are stripped when both are present and the content is
-/// not all spaces.
 fn codeSpanAt(text: []const u8, start: usize) ?CodeSpan {
     const run = backtickRunLength(text, start);
     if (run == 0) return null;
@@ -1195,19 +1053,13 @@ fn codeSpanAt(text: []const u8, start: usize) ?CodeSpan {
 const DecodedEntity = struct {
     utf8: [4]u8,
     len: usize,
-    /// Index just past the terminating `;`.
     end: usize,
 };
 
-/// Longest reference body accepted between `&` and `;`: the numeric form
-/// `#x10FFFF` is eight characters and every named entity in the table is
-/// shorter, so the terminator search never needs to look further.
 const max_entity_name_len = 8;
 
-/// Decodes the HTML entities models commonly emit plus numeric references.
 fn decodeEntity(text: []const u8, start: usize) ?DecodedEntity {
     if (start >= text.len or text[start] != '&') return null;
-    // Bound the terminator search so a line full of ampersands stays linear.
     const window_end = @min(text.len, start + 1 + max_entity_name_len + 1);
     const semicolon = std.mem.findScalarPos(u8, text[0..window_end], start + 1, ';') orelse return null;
     const name = text[start + 1 .. semicolon];
@@ -1219,8 +1071,6 @@ fn decodeEntity(text: []const u8, start: usize) ?DecodedEntity {
         const digits = if (hex) name[2..] else name[1..];
         if (digits.len == 0) return null;
         const value = std.fmt.parseInt(u21, digits, if (hex) 16 else 10) catch return null;
-        // Control characters would reach the terminal as real control bytes,
-        // so the reference stays literal instead of decoding.
         if (value != 0 and (value < 0x20 or (value >= 0x7F and value <= 0x9F))) return null;
         codepoint = if (value == 0 or (value >= 0xD800 and value <= 0xDFFF)) 0xFFFD else value;
     } else {
@@ -1348,8 +1198,6 @@ fn codeSpanUrlEnd(content: []const u8) ?usize {
     else
         return null;
 
-    // Only a sentence-final period is excluded; other suffixes can be URI bytes
-    // in literal code, including _, *, ~, !, ?, ;, :, and ,.
     const end = if (content.len > scheme_len and content[content.len - 1] == '.')
         content.len - 1
     else
@@ -1359,17 +1207,11 @@ fn codeSpanUrlEnd(content: []const u8) ?usize {
     return end;
 }
 
-/// End of the bare http(s) URL that starts at `start`, or null, by the rules assistant text links bare URLs with.
 pub fn bareUrlEnd(text: []const u8, start: usize) ?usize {
     const link = parseBareUrl(text, start, false) orelse return null;
     return link.end;
 }
 
-/// Bare URL starting at `start`, or null. The extent does not depend on any
-/// emphasis state: it ends at whitespace or a closing bracket, and trailing
-/// punctuation, including `*`, `_`, and `~`, is left outside the link the
-/// way GFM autolinks do, so a delimiter that follows a URL can still close
-/// the span that contains it.
 fn parseBareUrl(text: []const u8, start: usize, after_opening_delimiter: bool) ?InlineLink {
     if (!isBareUrlBoundary(text, start, after_opening_delimiter)) return null;
     const scheme_len: usize = if (std.mem.startsWith(u8, text[start..], "https://"))
@@ -1418,8 +1260,6 @@ fn isValidLinkUrlWithPrefix(prefix: []const u8, url: []const u8) bool {
     return isValidLinkUrl(url);
 }
 
-/// A bare URL may start at the line start, directly after a delimiter run
-/// that can open emphasis, or after a non word byte other than `<`.
 fn isBareUrlBoundary(text: []const u8, start: usize, after_opening_delimiter: bool) bool {
     if (start == 0 or after_opening_delimiter) return true;
     const previous = text[start - 1];
@@ -1439,8 +1279,6 @@ test "emphasis after a truncated UTF-8 sequence renders instead of panicking" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
     var link_id: u32 = 0;
-    // The delimiter follows a three-byte lead with only one continuation
-    // byte, so the code point before the run has a mismatched length.
     try writeInline(alloc, "\xe4\x80*bold*", &out, false, null, &link_id, .committed);
     try std.testing.expect(std.mem.find(u8, out.items, "bold") != null);
 }
@@ -1459,8 +1297,6 @@ test "the decided length of an open line reads the line once, however many spans
     const alloc = std.testing.allocator;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
-    // Each span holds a blank, and the spans touch, so every word end is
-    // inside a span: a cut there splits a pair and exposes the opener before it.
     for (0..600) |index| try text.appendSlice(alloc, if (index % 2 == 0) "*a b*" else "~~c d~~");
     try text.appendSlice(alloc, "~~open");
     tokenized_bytes_for_test = 0;
@@ -1588,10 +1424,6 @@ fn fuzzInlineOpenEnd(_: void, smith: *std.testing.Smith) !void {
     try expectOpenEndProperties(std.testing.allocator, input[0..len]);
 }
 
-/// Checks the open-end promises for one line. (i) Rendering in both modes must
-/// not panic. (ii) When the committed matcher leaves no opener open and no
-/// open-end rule fires, both modes render the same bytes. (iii) After open-end
-/// matching, no opener keeps marks that would show as text.
 fn expectOpenEndProperties(alloc: Allocator, text: []const u8) !void {
     var committed_tokens: std.ArrayList(Token) = .empty;
     defer committed_tokens.deinit(alloc);
@@ -1638,15 +1470,11 @@ fn fuzzDecidedOpenLength(_: void, smith: *std.testing.Smith) !void {
     try expectDecidedIsShownPrefix(std.testing.allocator, input[0..len]);
 }
 
-/// The decided part of an open line shows the same text as the whole line
-/// does if it ends now, which is one way the stream can go on, and finding
-/// it reads the line at most twice.
 fn expectDecidedIsShownPrefix(alloc: Allocator, text: []const u8) !void {
     tokenized_bytes_for_test = 0;
     const decided = try decidedOpenLength(alloc, text);
     if (decided > text.len) return error.DecidedPastEnd;
     if (tokenized_bytes_for_test > 2 * text.len) return error.DecidedReadsTooMuch;
-    // Every committed line renders with a footnote sink, so these do too.
     const shown = try renderWithNotes(alloc, text[0..decided]);
     defer alloc.free(shown);
     const final = try renderWithNotes(alloc, text);
@@ -1682,7 +1510,6 @@ fn appendWithoutEscapes(alloc: Allocator, out: *std.ArrayList(u8), display: []co
     }
 }
 
-/// Runs the delimiter matcher on `tokens` and reports whether an opener keeps unspent marks.
 fn matchesLeaveOpener(alloc: Allocator, tokens: []Token, mode: Mode) !bool {
     var matches: std.ArrayList(Match) = .empty;
     defer matches.deinit(alloc);

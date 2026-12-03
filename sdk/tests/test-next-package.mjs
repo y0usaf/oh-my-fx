@@ -17,8 +17,6 @@ const tarball = resolve(process.argv[2]);
 const next15 = process.argv.includes("--next15");
 const webpack = next15 || process.argv.includes("--webpack");
 const bundlerArgs = webpack && !next15 ? ["--webpack"] : [];
-// A directory of platform package tarballs, such as the four a release
-// publishes. The app installs each one pnpm would install on this machine.
 const nativeDir = nativeDirArgument();
 assert.ok(nativeDir, "usage: test-next-package.mjs <libfx.tgz> --native-dir <dir> [--webpack|--next15]");
 let nativeAddonHash;
@@ -29,8 +27,6 @@ const root = await mkdtemp(resolve(artifactRoot, "libfx-next-"));
 const app = resolve(root, "app");
 const fixture = fileURLToPath(new URL("./next/", import.meta.url));
 const preload = fileURLToPath(new URL("./next-preload.mjs", import.meta.url));
-// Only wasm-runtime.js says this, so a server file that holds it holds the
-// WebAssembly host.
 const fallbackMarker = "fx WebAssembly requires JSPI";
 const token = randomUUID();
 const env = { ...process.env, NODE_OPTIONS: "", NODE_PATH: "", NEXT_TELEMETRY_DISABLED: "1", AI_GATEWAY_API_KEY: "",
@@ -59,7 +55,6 @@ async function start(cwd, args, name) {
   await new Promise((resolveClose) => reservation.close(resolveClose));
   const log = createWriteStream(resolve(root, `${name}.log`));
   const loadLog = resolve(root, `${name}.loads`);
-  // Next 16 dev forwards flags through NODE_OPTIONS, which rejects the JSPI flag.
   const jspiArgs = name === "start" || (name === "dev" && next15) ? ["--experimental-wasm-jspi"] : [];
   const child = spawn(process.execPath, [...jspiArgs, "--no-experimental-require-module", ...args, ...(name === "standalone" ? [] : ["--hostname", "127.0.0.1", "--port", String(port)])], {
     cwd, env: { ...env, HOSTNAME: "127.0.0.1", PORT: String(port), LIBFX_LOAD_LOG: loadLog, NODE_OPTIONS: `--import ${preload}` },
@@ -83,8 +78,6 @@ async function start(cwd, args, name) {
   throw new Error(`${name} did not become ready; see ${root}/${name}.log`);
 }
 
-// The files a server loaded after line `from` of its load log that hold the
-// WebAssembly host, and the log's length now.
 async function hostLoads(server, from) {
   const lines = (await readFile(server.loadLog, "utf8").catch(() => "")).split("\n").filter(Boolean);
   const files = [];
@@ -102,9 +95,6 @@ async function stop(server) {
 }
 
 async function exercise(server, stage) {
-  // Next loads every page's server bundle as it starts, and the browser agent
-  // page's carries libfx/browser and its WebAssembly host. Only what the turns
-  // below load counts.
   const booted = stage === "dev" ? null : await hostLoads(server, 0);
   const unauthorized = await fetch(`${server.url}/api/fx`);
   assert.equal(unauthorized.status, 401);
@@ -124,13 +114,11 @@ async function exercise(server, stage) {
       console.log(`${stage}/${backend}/${scenario} passed`);
     }
   }
-  // Native turns load none of the WebAssembly fallback.
   const native = booted && await hostLoads(server, booted.end);
   if (native) {
     assert.deepEqual(native.files, [], `${stage}: native turns loaded the WebAssembly fallback`);
     console.log(`${stage}/native turns loaded no WebAssembly fallback`);
   }
-  // Next's standalone tracer excludes .wasm assets; native selection above must not rely on that fallback.
   if (stage === "start" || (stage === "dev" && next15)) {
     const response = await fetch(`${server.url}/api/fx?backend=wasm&scenario=startup`, {
       headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000),
@@ -142,8 +130,6 @@ async function exercise(server, stage) {
     assert.ok(result.checkpointBytes > 48);
     results.push({ stage, backend: "wasm", status: response.status, ...result });
     console.log(`${stage}/wasm/default asset startup passed`);
-    // The first WebAssembly turn loads the fallback then, so the bundler kept
-    // it out of the code the route starts with.
     if (native) {
       const fallback = await hostLoads(server, native.end);
       assert.ok(fallback.files.length, `${stage}: the WebAssembly turn loaded no fallback chunk of its own`);
@@ -161,8 +147,6 @@ async function exercise(server, stage) {
   assert.ok(concurrent.every((result) => result.toolCalls === 1 && result.ok));
   console.log(`${stage}/eight concurrent tool turns passed`);
 
-  // A durable session through the package's default durability: two turns
-  // in one session, then the whole session replayed from its start.
   const authorization = { authorization: `Bearer ${token}` };
   const first = await fetch(`${server.url}/api/durable`, { method: "POST", headers: authorization, body: "hello", signal: AbortSignal.timeout(60_000) });
   assert.equal(first.status, 200, await first.clone().text());
@@ -182,10 +166,6 @@ async function exercise(server, stage) {
   results.push({ stage, scenario: "durable", sessionId, events: replayed.length });
   console.log(`${stage}/durable session passed`);
 
-  // The page whose client component creates a browser agent renders on the
-  // server. It runs last: a server that loads a page's bundle on its first
-  // request would otherwise load the page's WebAssembly host during the
-  // fallback checks above.
   const page = await fetch(`${server.url}/agent`, { signal: AbortSignal.timeout(60_000) });
   const html = await page.text();
   assert.equal(page.status, 200, html.slice(0, 500));
@@ -194,8 +174,6 @@ async function exercise(server, stage) {
   console.log(`${stage}/browser agent page passed`);
 }
 
-// NDJSON lines from `response` until `done(line)`; a session stream stays
-// open, so the reader stops there.
 async function ndjsonUntil(response, done) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -220,8 +198,6 @@ async function ndjsonUntil(response, done) {
 
 const sha256 = async (path) => createHash("sha256").update(await readFile(path)).digest("hex");
 
-// The agent page's client build emits the package's fx-core.wasm, and no
-// fx-term.wasm, which only a terminal loads.
 async function assertBrowserAssets(buildDir) {
   const wasm = (await readdir(resolve(buildDir, "static"), { recursive: true })).filter((path) => path.endsWith(".wasm"));
   assert.equal(wasm.length, 1, `the client build must emit exactly one .wasm: ${wasm.join(", ")}`);
@@ -230,15 +206,12 @@ async function assertBrowserAssets(buildDir) {
 }
 
 async function assertBundledNativeAssets(buildDir) {
-  // The route traces one addon: the platform package's, whichever bundler
-  // copied it.
   const routeDir = resolve(buildDir, "server/app/api/fx");
   const trace = JSON.parse(await readFile(resolve(routeDir, "route.js.nft.json"), "utf8"));
   const addons = trace.files.filter((path) => path.endsWith(".node") && !/[\\/](@next|@img|sharp)[\\/]/.test(path));
   assert.equal(addons.length, 1, `the fx route must trace exactly one libfx addon: ${addons.join(", ")}`);
   assert.equal(await sha256(resolve(routeDir, addons[0])), nativeAddonHash, `${addons[0]} is not ${localNativePackage}'s addon`);
   if (!webpack) return;
-  // A deployment carries the durability modules libfx loads on first use.
   const durableDir = resolve(buildDir, "server/app/api/durable");
   const durableTrace = JSON.parse(await readFile(resolve(durableDir, "route.js.nft.json"), "utf8"));
   for (const name of ["local", "vercel"]) {
@@ -253,9 +226,6 @@ try {
   await cp(tarball, resolve(app, "libfx.tgz"));
   const manifest = JSON.parse(await readFile(resolve(app, "package.json"), "utf8"));
   manifest.dependencies.libfx = "file:./libfx.tgz";
-  // libfx's optional dependencies point at the local platform tarballs;
-  // pnpm skips each one whose os, cpu, and libc do not match. pnpm 11 reads
-  // overrides only from pnpm-workspace.yaml.
   const tarballs = nativeTarballs(nativeDir);
   assert.ok(tarballs[localNativePackage], `${nativeDir} has no ${localNativePackage} tarball`);
   const overrides = [];
@@ -268,7 +238,6 @@ try {
   await writeFile(resolve(app, "package.json"), JSON.stringify(manifest, null, 2));
   await run(process.env.PNPM_BIN || "pnpm", ["install", "--no-frozen-lockfile", "--ignore-scripts"], app, "install");
   const require = createRequire(resolve(app, "package.json"));
-  // The installed platform package, resolved from libfx as node.js does.
   const nativePackageDir = dirname(createRequire(require.resolve("libfx")).resolve(`${localNativePackage}/package.json`));
   nativeAddonHash = await sha256(resolve(nativePackageDir, "libfx.node"));
   coreWasmHash = await sha256(resolve(dirname(require.resolve("libfx")), "fx-core.wasm"));

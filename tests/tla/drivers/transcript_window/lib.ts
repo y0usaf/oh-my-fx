@@ -1,7 +1,3 @@
-// Shared pieces of the transcript window drivers: where the model and the
-// core live, building and running the JSON-lines harness around the real
-// core, the mapping between the model's actions and the core's events, a
-// seeded random source, TLA+ value printing, and TLC runs on the pinned jar.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT, TLA_ROOT, runTlc, tlcToolchain, type TlcRun } from "../lib/tlc.ts";
@@ -11,8 +7,6 @@ export const MODEL_DIR = join(TLA_ROOT, "transcript_window");
 export const CORE_SOURCE = join(REPO_ROOT, "src", "ui", "transcript", "transcript_window.zig");
 export const HARNESS_SOURCE = join(import.meta.dirname, "harness.zig");
 
-// TLC 1.7.4 (TLC2 2.19 of 08 August 2024, rev 5a47802), from
-// https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
 export const PINNED_JAR_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 export const PINNED_TLC_VERSION = "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)";
 
@@ -34,7 +28,6 @@ export type Shown = { state: Abstract; live: number[]; out: Effect[]; rejected?:
 export type Act = { name: string; id?: number; through?: number; token?: number; count?: number };
 export type Event = Record<string, unknown> & { event: string };
 
-/// The pinned toolchain, or a reason it is not the pinned one.
 export function pinnedToolchain() {
   const toolchain = tlcToolchain();
   if (toolchain.jarSha256 !== PINNED_JAR_SHA256) {
@@ -47,7 +40,6 @@ export function pinnedToolchain() {
   return toolchain;
 }
 
-/// A canonical JSON form with sorted keys, so equal values print equally.
 export function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (value && typeof value === "object") {
@@ -58,8 +50,6 @@ export function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
-/// A JSON value as TLA+. Objects are records and arrays sequences, except the
-/// fields in `sets`, which print as sets.
 export function toTla(value: unknown, sets: Set<string> = new Set(), key = ""): string {
   if (Array.isArray(value)) {
     const items = value.map((item) => toTla(item, sets));
@@ -75,7 +65,6 @@ export function toTla(value: unknown, sets: Set<string> = new Set(), key = ""): 
   throw new Error(`cannot print ${String(value)} as TLA+`);
 }
 
-/// Mulberry32: a small seeded generator, so a failing run can be replayed.
 export function seededRandom(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -87,9 +76,6 @@ export function seededRandom(seed: number): () => number {
   };
 }
 
-/// Builds the harness around `core` (the real core, or a planted-bug copy)
-/// into `dir`. ReleaseSafe keeps every safety check and makes the edge sweep's
-/// millions of steps fast. Throws with the compiler's output on failure.
 export function buildHarness(dir: string, core = CORE_SOURCE): string {
   mkdirSync(dir, { recursive: true });
   const bin = join(dir, "transcript-window-harness");
@@ -104,11 +90,6 @@ export function buildHarness(dir: string, core = CORE_SOURCE): string {
   return bin;
 }
 
-/// One running harness process. `crash()` kills it and starts a new one,
-/// which begins from the core's zero state: the only way the harness loses
-/// state is the way a real process does. `reset()` sends a config line, which
-/// replaces the core's state with the zero state; the harness keeps no other
-/// state, so the edge sweep uses it in place of a crash.
 export class Harness {
   private proc!: ReturnType<typeof Bun.spawn>;
   private lines: string[] = [];
@@ -159,7 +140,6 @@ export class Harness {
     });
   }
 
-  /// Writes every line at once and returns one parsed answer per line.
   private async sendLines(lines: string[]): Promise<Shown[]> {
     const stdin = this.proc.stdin as import("bun").FileSink;
     stdin.write(`${lines.join("\n")}\n`);
@@ -174,7 +154,6 @@ export class Harness {
     return (await this.sendLines([JSON.stringify(event)]))[0]!;
   }
 
-  /// One answer per event; a `reset` event is a config line.
   async sendMany(events: Event[]): Promise<Shown[]> {
     return this.sendLines(events.map((event) => (event.event === "reset" ? JSON.stringify({ config: this.config }) : JSON.stringify(event))));
   }
@@ -195,9 +174,6 @@ export class Harness {
   }
 }
 
-/// The event that performs `act` on the core. `target` is the model's state
-/// after the step, which `Resumed` reads its arguments from. `Crash` is
-/// returned as a `reset` event; drivers that kill the process handle it first.
 export function eventFor(act: Act, target: Record<string, unknown>): Event {
   switch (act.name) {
     case "TurnStarted": return { event: "turn_started" };
@@ -227,8 +203,6 @@ const CORE_FIELDS = [
   "coOpen", "coLo", "coHi", "coAtStart", "pending", "pendingDir", "nextToken",
 ] as const;
 
-/// What the code shows of a model state: the core's variables and the step's
-/// effects.
 export function modelView(state: Record<string, unknown>, _none: number): string {
   const view: Record<string, unknown> = {};
   for (const field of CORE_FIELDS) view[field] = state[field];
@@ -253,9 +227,6 @@ export type CheckedTlc = TlcRun & {
   distinct: number | null;
 };
 
-/// Runs TLC and names the property it reports violated, including a
-/// temporal property, which TLC reports without a name. Totals come from the
-/// final "states generated" line; earlier lines are progress reports.
 export async function checkTlc(
   dir: string,
   module: string,
@@ -287,14 +258,12 @@ export async function checkTlc(
   };
 }
 
-/// The spec files with `TranscriptWindow.tla` replaced by `spec`.
 export function specFiles(spec = readFileSync(join(SPEC_DIR, "TranscriptWindow.tla"), "utf8")): Record<string, string> {
   const files: Record<string, string> = {};
   for (const name of SPEC_FILES) files[name] = name === "TranscriptWindow.tla" ? spec : readFileSync(join(SPEC_DIR, name), "utf8");
   return files;
 }
 
-/// The names a config lists, by section.
 export function configNames(cfgText: string): Record<string, string[]> {
   const sections: Record<string, string[]> = {};
   let current = "";
@@ -313,7 +282,6 @@ export function configNames(cfgText: string): Record<string, string[]> {
   return sections;
 }
 
-/// The constants a config assigns, as text, by name.
 export function configConstants(cfgText: string): Record<string, string> {
   const constants: Record<string, string> = {};
   for (const match of cfgText.matchAll(/^\s+(\w+) = (.+)$/gm)) constants[match[1]!] = match[2]!.trim();

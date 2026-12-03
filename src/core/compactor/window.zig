@@ -1,9 +1,3 @@
-//! Which part of the conversation fx-compactor compacts. The newest turns
-//! stay unchanged within a share of the room the request aims for right
-//! after compaction; everything older is compacted. The compacted part keeps
-//! every user message and final reply, so a long session may need more than
-//! that room.
-
 const std = @import("std");
 const settings = @import("settings.zig");
 const history_range = @import("../shared/history_range.zig");
@@ -18,47 +12,26 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 const HistoryTurn = types.HistoryTurn;
 
-/// Right after compaction the whole request aims for at most this share of
-/// the usable input, and at most half of the compaction point.
 const after_percent: usize = 20;
-/// Of the room the compacted conversation gets, the newest turns kept
-/// unchanged may use this share.
 const kept_percent: usize = 40;
 const max_kept_turns: usize = 4;
 
-/// How large the conversation is and may be, in estimated tokens.
 pub const Size = struct {
-    /// Where automatic compaction starts, when the model's size is known.
     compact_at_tokens: ?usize,
-    /// The model's usable input, when known.
     usable_tokens: ?usize,
-    /// The request that needs the room, when there is one.
     request_tokens: ?usize = null,
-    /// What compaction cannot shrink: the request's instructions and tool
-    /// definitions, measured like the request. When unknown, half of the
-    /// room after compaction is set aside for it.
     fixed_tokens: ?usize = null,
-    /// How far fx's token estimate ran from the provider's count on a recent
-    /// request. The compactor measures text with that estimate, so its room
-    /// is scaled by the same ratio.
     correction: ?Correction = null,
-    /// The provider rejected that request as too large, so the estimate was
-    /// wrong and the room after compaction is bounded by the request instead.
     overflow: bool = false,
 
-    /// The provider counted `measured` tokens for a request estimated at
-    /// `estimated`.
     pub const Correction = struct { estimated: usize, measured: usize };
 
-    /// `tokens` as the provider counts them, in fx's estimate.
     fn estimate(self: Size, tokens: usize) usize {
         const correction = self.correction orelse return tokens;
         if (correction.estimated == 0 or correction.measured == 0 or tokens == std.math.maxInt(usize)) return tokens;
         return std.math.cast(usize, @as(u128, tokens) * correction.estimated / correction.measured) orelse std.math.maxInt(usize);
     }
 
-    /// The sizes for a model, compacting automatically at `percent` of its
-    /// usable input.
     pub fn of(capabilities: model_capabilities.Capabilities, percent: u8) Size {
         return .{
             .compact_at_tokens = compactAtTokens(capabilities, percent),
@@ -66,9 +39,6 @@ pub const Size = struct {
         };
     }
 
-    /// Estimated tokens one summary request may use: the model's usable
-    /// input. After the provider rejected a request as too large, estimates
-    /// ran low, so a summary request stays well below the rejected one.
     pub fn summaryRequestTokens(self: Size) usize {
         var room = self.usable_tokens orelse std.math.maxInt(usize);
         if (self.overflow) if (self.request_tokens) |rejected| {
@@ -77,10 +47,6 @@ pub const Size = struct {
         return self.estimate(room);
     }
 
-    /// Estimated tokens a notes request may use when sent right after the
-    /// conversation of `request_tokens`. Null when either size is unknown,
-    /// nothing is left, or the provider rejected that conversation as too
-    /// large.
     pub fn roomAfterConversation(self: Size) ?usize {
         const usable = self.usable_tokens orelse return null;
         const conversation = self.request_tokens orelse return null;
@@ -88,7 +54,6 @@ pub const Size = struct {
         return self.estimate(usable - conversation);
     }
 
-    /// Estimated tokens the whole request may use right after compaction.
     pub fn afterTokens(self: Size) usize {
         const point = self.compact_at_tokens orelse self.request_tokens orelse return std.math.maxInt(usize);
         var after = point / 2;
@@ -99,10 +64,6 @@ pub const Size = struct {
         return after;
     }
 
-    /// Estimated tokens the compacted conversation may use: the room after
-    /// compaction less the fixed part. Never below a quarter of that room,
-    /// so compaction still keeps something when the fixed part alone fills
-    /// it.
     fn conversationTokens(self: Size) usize {
         const after = self.afterTokens();
         if (after == std.math.maxInt(usize)) return after;
@@ -110,10 +71,6 @@ pub const Size = struct {
         return self.estimate(@max(after -| fixed, after / 4));
     }
 
-    /// Estimated tokens the compacted text may use so compaction still frees
-    /// at least half the room: half the compaction point less the fixed part
-    /// and `kept_used`, the turns kept unchanged. Past it, the conversation
-    /// would compact again right away and soon not fit at all.
     pub fn compactedTokens(self: Size, kept_used: usize) usize {
         const point = self.compact_at_tokens orelse self.request_tokens orelse return std.math.maxInt(usize);
         var most = point / 2;
@@ -124,22 +81,18 @@ pub const Size = struct {
         return self.estimate(@max(most -| fixed, most / 4)) -| kept_used;
     }
 
-    /// The request has reached the automatic compaction point.
     pub fn due(self: Size) bool {
         const at = self.compact_at_tokens orelse return false;
         const request = self.request_tokens orelse return false;
         return request >= at;
     }
 
-    /// Compaction must free room: without it the request cannot be sent.
     fn required(self: Size) bool {
         const request = self.request_tokens orelse return self.overflow;
         return self.overflow or request > (self.usable_tokens orelse std.math.maxInt(usize));
     }
 };
 
-/// Request size, in tokens, at which automatic compaction starts: `percent`
-/// of the model's usable input.
 fn compactAtTokens(capabilities: model_capabilities.Capabilities, percent: u8) ?usize {
     const usable = usableInputTokens(capabilities) orelse return null;
     return percentOf(usable, @min(settings.max_percent, @max(settings.min_percent, percent)));
@@ -149,24 +102,17 @@ fn percentOf(tokens: usize, percent: usize) usize {
     return tokens / 100 * percent + tokens % 100 * percent / 100;
 }
 
-/// The model's input room: its context window less the room it keeps for
-/// output.
 fn usableInputTokens(capabilities: model_capabilities.Capabilities) ?usize {
     const context_window = capabilities.context_window orelse return null;
     const context_tokens: usize = @intCast(context_window);
-    // Reserve exactly what the request asks for; that limit is always below the window.
     const output_tokens: usize = model_capabilities.requestOutputTokens(capabilities) orelse return context_tokens;
     return context_tokens - output_tokens;
 }
 
 const textTokens = token_estimate.textTokens;
 
-/// Where the kept part starts, and its estimated tokens.
 const Recent = struct { cut: types.ContextHistoryCut, tokens: usize = 0 };
 
-/// Where the kept part starts: the newest complete execution steps within
-/// `target` tokens and `max_turns` turns. A newest step larger than `target`
-/// is not kept. Payloads are measured, never shortened.
 fn selectRecentContext(
     history: []const HistoryTurn,
     target: usize,
@@ -236,7 +182,6 @@ fn selectRecentContext(
                 cost +|= textTokens(execution.steering[next_steering].text);
                 if (execution.steering[next_steering].assistant_prefix) |prefix| cost +|= textTokens(prefix);
             }
-            // A cut here keeps the notes at and after this boundary (D93).
             while (note_index > 0 and execution.context_notes[note_index - 1].after_tool_step_count >= step_index) {
                 note_index -= 1;
                 cost +|= textTokens(execution.context_notes[note_index].text);
@@ -277,31 +222,19 @@ fn executionStepTokens(step: types.ToolExecutionStep, provider: ?model_provider.
 }
 
 pub const Window = struct {
-    /// The newest checkpoint before `older`.
     earlier: ?[]const u8,
-    /// Raw turns to compact, oldest first.
     older: []HistoryTurn,
-    /// The raw part that stays after the checkpoint.
     retained_history: []HistoryTurn,
-    /// What stays in the conversation after the cut: `retained_history` and
-    /// the rest of the turn in progress, which lives outside the history.
     kept: []HistoryTurn,
     cut: types.ContextHistoryCut,
-    /// Token budget of the part kept unchanged.
     kept_tokens: usize,
-    /// Estimated tokens of the part kept unchanged.
     kept_used: usize = 0,
 
-    /// True when the cut falls inside a turn: that turn's user message stays
-    /// with the part kept after the checkpoint.
     pub fn splitsLastTurn(self: Window) bool {
         return self.older.len > 0 and (self.cut.tool_steps > 0 or self.cut.steering > 0);
     }
 };
 
-/// Chooses what to compact. Null when nothing needs compacting. When the
-/// request cannot be sent otherwise, compacts everything before giving up
-/// with `ContextCapacityExceeded`. Slices are arena-owned.
 pub fn choose(
     arena: Allocator,
     history: []const HistoryTurn,
@@ -324,8 +257,6 @@ pub fn choose(
     }
 }
 
-/// Compacts everything: no turn stays unchanged after the checkpoint, only
-/// the first user message of a turn in progress. Null when nothing is older.
 pub fn chooseEverything(
     arena: Allocator,
     history: []const HistoryTurn,
@@ -337,9 +268,6 @@ pub fn chooseEverything(
     return if (window.older.len > 0) window else null;
 }
 
-/// Splits the context: the newest turns stay unchanged, at most
-/// `max_kept_turns` of them within `kept_tokens`; everything older is
-/// compacted. `kept_tokens == 0` keeps nothing.
 fn split(
     arena: Allocator,
     history: []const HistoryTurn,
@@ -357,8 +285,6 @@ fn split(
         selectRecentContext(combined.items, kept_tokens, input_capacity, route, max_kept_turns);
     var cut = recent.cut;
     if (active) |turn| {
-        // The unfinished turn lives outside `history`; compacting all of it
-        // means cutting after its last completed exchange.
         const active_index = history_range.rawHistoryTurnCount(history);
         if (cut.turns > active_index) cut = .{
             .turns = active_index,
@@ -369,14 +295,6 @@ fn split(
     return fromCut(arena, history, combined.items, cut, kept_tokens, recent.tokens);
 }
 
-/// `chosen` with its cut moved to where a turn starts, for a compaction the
-/// provider writes. The provider reads the older part as the conversation up
-/// to the cut, so what stays after its block starts with a user message, or
-/// is only the first message of the turn in progress: a step kept after the
-/// block would follow a block that covers it too
-/// (`tests/tla/compaction/ProviderCompaction.tla` KeepCompaction and
-/// WholeCompaction). A cut inside a finished turn compacts that whole turn;
-/// one inside the turn in progress compacts all of its finished steps.
 pub fn atTurnStart(
     arena: Allocator,
     history: []const HistoryTurn,
@@ -396,7 +314,6 @@ pub fn atTurnStart(
     return fromCut(arena, history, combined.items, cut, chosen.kept_tokens, chosen.kept_used);
 }
 
-/// The window that keeps everything from `cut` on.
 fn fromCut(
     arena: Allocator,
     history: []const HistoryTurn,
@@ -441,11 +358,8 @@ test "retained context budgets provider replay on completed exchanges" {
         .assistant = @constCast(""),
         .execution = .{ .tool_steps = &steps },
     } }};
-    // Counted for the model that wrote it, the replay makes the newest step
-    // larger than the kept budget, so all of it is compacted.
     const same_model: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "fixture/model" };
     try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 5_990, 119_808, same_model, max_kept_turns).cut);
-    // Another model never receives it, so the steps are small and two stay.
     const other_model: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "fixture/other" };
     const kept = selectRecentContext(&history, 5_990, 119_808, other_model, max_kept_turns);
     try testing.expectEqual(@as(usize, 1), kept.cut.tool_steps);
@@ -481,11 +395,7 @@ test "retained context keeps or compacts a parallel tool exchange whole without 
         .{ .assistant = .{ .user = .{ .text = @constCast("old request") }, .assistant = @constCast("old answer") } },
         .{ .assistant = .{ .user = .{ .text = @constCast("current request") }, .assistant = @constCast(""), .execution = .{ .tool_steps = @constCast(&steps) } } },
     };
-    // Room for both results keeps the current turn; the oldest turn is
-    // always compacted.
     try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 100_000, null, selection, max_kept_turns).cut);
-    // Too little room for both compacts the exchange whole, never one result
-    // of it, and so does a model that could not take it.
     try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 5000, null, selection, max_kept_turns));
     try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 100_000, 10_000, selection, max_kept_turns));
     try testing.expectEqualStrings(body, results[0].output);
@@ -495,7 +405,6 @@ test "retained context keeps or compacts a parallel tool exchange whole without 
 test "retained context keeps at most the requested number of turns" {
     var history: [6]HistoryTurn = undefined;
     for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
-    // The oldest turn is always compacted.
     try testing.expectEqual(@as(usize, 1), selectRecentContext(&history, 100_000, null, selection, 6).cut.turns);
     try testing.expectEqual(@as(usize, 2), selectRecentContext(&history, 100_000, null, selection, 4).cut.turns);
 }
@@ -512,7 +421,6 @@ test "automatic compaction starts at the configured share of usable input" {
 test "the compacted text may use half the compaction point, less the fixed part and the kept turns" {
     const size: Size = .{ .compact_at_tokens = 100_000, .usable_tokens = 125_000, .fixed_tokens = 10_000 };
     try testing.expectEqual(@as(usize, 35_000), size.compactedTokens(5_000));
-    // A fixed part that fills the half leaves a quarter of it.
     const crowded: Size = .{ .compact_at_tokens = 100_000, .usable_tokens = 125_000, .fixed_tokens = 60_000 };
     try testing.expectEqual(@as(usize, 12_500), crowded.compactedTokens(0));
     const unknown: Size = .{ .compact_at_tokens = null, .usable_tokens = null };
@@ -520,21 +428,13 @@ test "the compacted text may use half the compaction point, less the fixed part 
 }
 
 test "the kept turns get a share of a fifth of the usable input, less the fixed part" {
-    // 1,000,000 usable, compacting at 80%: the whole request may then use
-    // 200,000, of which 12,000 is fixed.
     const large = Size{ .compact_at_tokens = 800_000, .usable_tokens = 1_000_000, .fixed_tokens = 12_000 };
     try testing.expectEqual(@as(usize, 200_000), large.afterTokens());
     try testing.expectEqual(@as(usize, 188_000), large.conversationTokens());
-    // A low compaction point keeps the room at half of it, so compaction
-    // always frees room.
     try testing.expectEqual(@as(usize, 50_000), (Size{ .compact_at_tokens = 100_000, .usable_tokens = 1_000_000 }).afterTokens());
-    // An unmeasured fixed part is taken as half the room, and a fixed part
-    // that fills the room still leaves a quarter of it.
     try testing.expectEqual(@as(usize, 100_000), (Size{ .compact_at_tokens = 800_000, .usable_tokens = 1_000_000 }).conversationTokens());
     try testing.expectEqual(@as(usize, 50_000), (Size{ .compact_at_tokens = 800_000, .usable_tokens = 1_000_000, .fixed_tokens = 190_000 }).conversationTokens());
     try testing.expectEqual(std.math.maxInt(usize), (Size{ .compact_at_tokens = null, .usable_tokens = null }).conversationTokens());
-    // When the provider counts a third more tokens than fx estimates, the
-    // compactor's estimated room shrinks to match.
     var counted_more = large;
     counted_more.correction = .{ .estimated = 30_000, .measured = 40_000 };
     try testing.expectEqual(@as(usize, 141_000), counted_more.conversationTokens());
@@ -614,8 +514,6 @@ test "what stays after the cut includes the rest of an unfinished turn" {
     };
     const window = try split(arena_state.allocator(), &.{}, turn, 800, 4_000, selection);
     try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 1 }, window.cut);
-    // The unfinished turn is not in the history, so nothing of it is retained
-    // there, but its newest call stays in the conversation.
     try testing.expectEqual(@as(usize, 0), window.retained_history.len);
     try testing.expectEqual(@as(usize, 1), window.kept.len);
     const kept_steps = window.kept[0].assistant.execution.tool_steps;
@@ -628,26 +526,21 @@ test "nothing is compacted unless it is due or required" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const history = [_]HistoryTurn{.{ .assistant = .{ .user = .{ .text = @constCast("hi") }, .assistant = @constCast("hello") } }};
-    // One small turn fits the kept budget: nothing to compact.
     try testing.expect(try choose(arena, &history, null, .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 }, selection, .{}) == null);
-    // A request the model cannot take forces everything into the summary.
     const forced = (try choose(arena, &history, null, .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000, .request_tokens = 130_000 }, selection, .{})).?;
     try testing.expectEqual(@as(usize, 0), forced.kept_tokens);
     try testing.expectEqual(@as(usize, 1), forced.older.len);
-    // With nothing left to compact, the request cannot be sent.
     try testing.expectError(error.ContextCapacityExceeded, choose(arena, &.{}, null, .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000, .overflow = true, .request_tokens = 130_000 }, selection, .{}));
 }
 
 test "a summary request may use the usable input, less after an overflow" {
     try testing.expectEqual(std.math.maxInt(usize), (Size{ .compact_at_tokens = null, .usable_tokens = null }).summaryRequestTokens());
     try testing.expectEqual(@as(usize, 120_000), (Size{ .compact_at_tokens = 96_000, .usable_tokens = 120_000, .request_tokens = 110_000 }).summaryRequestTokens());
-    // The provider rejected an estimated 100,000 tokens.
     try testing.expectEqual(@as(usize, 75_000), (Size{ .compact_at_tokens = 96_000, .usable_tokens = 120_000, .request_tokens = 100_000, .overflow = true }).summaryRequestTokens());
 }
 
 test "a request after the conversation gets what the conversation leaves" {
     try testing.expectEqual(@as(?usize, 10_000), (Size{ .compact_at_tokens = 96_000, .usable_tokens = 120_000, .request_tokens = 110_000 }).roomAfterConversation());
-    // In fx's estimate when the provider counts a third more.
     try testing.expectEqual(@as(?usize, 7_500), (Size{ .compact_at_tokens = 96_000, .usable_tokens = 120_000, .request_tokens = 110_000, .correction = .{ .estimated = 30_000, .measured = 40_000 } }).roomAfterConversation());
     try testing.expectEqual(@as(?usize, null), (Size{ .compact_at_tokens = 96_000, .usable_tokens = 120_000 }).roomAfterConversation());
     try testing.expectEqual(@as(?usize, null), (Size{ .compact_at_tokens = 96_000, .usable_tokens = 120_000, .request_tokens = 120_000 }).roomAfterConversation());

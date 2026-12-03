@@ -1,16 +1,3 @@
-// Stress: the agent list far past the 10 rows it shows. Starts the built fx
-// with `--instances` instances, opens the list, and sends `--moves` seeded
-// Up and Down presses in bursts, never Up on the first row, which would close
-// the list. After each burst exactly one row is drawn highlighted, it is the
-// instance the presses lead to (clamped at the last row, scrolled into the
-// window), the trace log's last `agents_menu_previewed` names that row, and
-// its last `agent_switched` shows that agent: every move shows the agent it
-// lands on. Enter then keeps it without another switch, and from the list
-// opened on it, Up back to the first row and one more Up close the list on
-// fx 1.
-//
-// Usage:
-//   bun tests/tla/drivers/agents_menu/stress.ts [--instances 100] [--moves 1000] [--seed 1]
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,7 +59,6 @@ try {
     const down = random() < 0.55;
     const count = Math.min(moves - sent, 1 + Math.floor(random() * 5));
     for (let i = 0; i < count; i += 1) {
-      // Up on the first row closes the list, so the burst goes down there.
       const key = down || expected === 0 ? "Down" : "Up";
       await session.sendKeys(key);
       expected = Math.max(0, Math.min(instances - 1, expected + (key === "Down" ? 1 : -1)));
@@ -93,7 +79,6 @@ try {
       }
       await Bun.sleep(15);
     }
-    // The row the highlight is on is the agent shown.
     const previewed = /position=(\d+) agent=(\S+)/.exec(events("agents_menu_previewed").at(-1) ?? "");
     const shown = /agent=(\S+)/.exec(switches().at(-1) ?? "")?.[1];
     if (expected > 0 || previewed) {
@@ -110,7 +95,6 @@ try {
   await session.waitForPane((pane: string) => !pane.includes(LIST_HINT) && pane.includes(target), 15_000);
   if (switches().length !== switched) throw new Error(`Enter switched ${switches().length - switched} times, but the preview already showed ${target}`);
   console.log(`Enter kept ${target} with no switch, in ${Math.round(performance.now() - started)} ms`);
-  // Back up to the first row, and one more Up closes the list on fx 1.
   await session.sendKeys("C-x");
   await session.waitForText(LIST_HINT, 15_000);
   for (let row = expected; row > 0; row -= 1) await session.sendKeys("Up");

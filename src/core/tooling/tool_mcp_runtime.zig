@@ -12,13 +12,9 @@ const access_policy = @import("../mcp/access_policy.zig");
 const Allocator = std.mem.Allocator;
 
 pub const HasToolFn = *const fn (*anyopaque, []const u8, Access) bool;
-/// Whether `access` is a subagent's view of servers that have changed since it was given, which allows nothing now.
 pub const AccessChangedFn = *const fn (*anyopaque, Access) bool;
-/// What a search of MCP says when there is no MCP to search.
 pub const unavailable_search_output = "{\"tools\":[],\"count\":0,\"state\":\"unavailable\"}";
 
-/// Why a subagent's lookup of an MCP tool, server or search finds nothing after
-/// the session's servers changed under it, in the words every such answer ends with.
 pub const servers_changed_reason = "the session's MCP servers changed after it began. Work that starts later sees the current servers.";
 pub const ValidateToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, Access) anyerror!ValidationResult;
 pub const CallToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, usize, CallOptions) anyerror!?CallResult;
@@ -29,7 +25,6 @@ pub const ToolSchemaFn = *const fn (*anyopaque, Allocator, []const u8, types.Per
 pub const Progress = mcp_contract.Progress;
 pub const ProgressSink = mcp_contract.ProgressSink;
 
-/// The MCP servers an agent may use, by name: an instance's profile.
 pub const ServerFilter = struct {
     context: *const anyopaque,
     allows_fn: *const fn (*const anyopaque, []const u8) bool,
@@ -42,10 +37,7 @@ pub const ServerFilter = struct {
 pub const Access = union(enum) {
     unrestricted,
     disabled,
-    /// Every tool of a server the filter allows. The host, which knows each
-    /// tool's server, decides.
     servers: ServerFilter,
-    /// A subagent's view of the servers: the tools and servers its parent had when it was made.
     scoped: struct {
         captured: *const access_policy.View,
     },
@@ -61,14 +53,8 @@ pub const SnapshotToolFn = *const fn (*anyopaque, Allocator, []const u8, Binding
 
 pub const Binding = types.McpToolBinding;
 
-/// Who reads a call's result.
 pub const ResultView = enum {
-    /// A command, through `fx mcp call`: not an envelope but the data itself,
-    /// from every content item the server sent (`src/core/mcp/tool_result.zig`
-    /// `commandData`).
     as_sent,
-    /// The model: a text item that only repeats `structuredContent` goes when the
-    /// structured copy reaches the model whole (`src/core/mcp/tool_result.zig`).
     model,
 };
 
@@ -83,15 +69,11 @@ pub const CallOptions = struct {
     input_responder: ?InputResponder = null,
     continuation: ?Continuation = null,
     access: Access = .unrestricted,
-    /// The model, unless the caller is `fx mcp call`'s bridge, which names `.as_sent`.
     view: ResultView = .model,
 };
 
 pub const InputRequired = struct {
-    /// A 2026 round as the engine read it: the question's requests, in order, as slices of the server's own bytes
-    /// that stay valid while the question is asked. Empty for a 2025 question and a test, which give the text form.
     requests: []const mrtr.RawRequest = &.{},
-    /// `{key: request, ...}` as text, read when `requests` is empty.
     input_requests_json: []const u8,
     request_state_json: ?[]const u8 = null,
     legacy_retry_without_responses: bool = false,
@@ -110,17 +92,11 @@ pub const LegacyUrlCompletionStatus = enum(u8) {
     cancelled,
 };
 
-/// Borrowed wake state for one legacy URL-required interaction. The runtime
-/// owns its lifetime; product adapters may observe it only during a responder
-/// callback and must not retain either pointer.
 pub const LegacyUrlCompletionSignal = struct {
     wake: std.atomic.Value(bool) = .init(false),
     status: std.atomic.Value(LegacyUrlCompletionStatus) = .init(.pending),
 };
 
-/// Who asked. An MCP server asks through its tool call, and its prompts name it.
-/// The host (fx itself) asks for its own setup and names no server. Only fx code
-/// that builds an origin sets the kind; a server's request data never does.
 pub const OriginKind = enum { mcp_server, host };
 
 pub const InputOrigin = struct {
@@ -152,11 +128,7 @@ pub const InputResponder = struct {
     legacy_url_manual_completion: bool = false,
     callback: *const fn (*anyopaque, Allocator, InputOrigin, InputRequired) anyerror![]const u8,
     continuation_terminal: ?*const fn (*anyopaque, Allocator, InputOrigin, ContinuationTerminal) void = null,
-    /// Tells the user, where this surface shows MCP warnings, that fx declined a question it could not take.
-    /// The text is fx's reason (`elicitation_interaction.declinedText`), safe for a terminal, and valid for the call.
     declined_notice: ?*const fn (*anyopaque, text: []const u8) void = null,
-    /// Set (release) once the terminal behind this responder has hung up. A reader on another task checks it
-    /// with an acquire load, so a question is not asked again on a dead terminal.
     hung_up: ?*const std.atomic.Value(bool) = null,
 
     pub fn finish(self: InputResponder, alloc: Allocator, origin: InputOrigin, outcome: ContinuationTerminal) void {
@@ -190,14 +162,10 @@ pub const LegacyUrlCompletion = struct {
 
 pub const LegacyUrlCompletionSink = struct {
     context: *anyopaque,
-    /// Accepts the unique outbound ACP elicitation id. The legacy wire id is
-    /// not unique across recovered connections and cannot own cleanup.
     accept: *const fn (*anyopaque, InputOrigin, []const u8) LegacyUrlAcceptTransition,
     consume: *const fn (*anyopaque, LegacyUrlCompletion) LegacyUrlConsumeTransition,
     publish: *const fn (*anyopaque, []u8) void,
 
-    /// Publishes a completion that came before the client's consent, and says
-    /// what is left; null when the sink no longer knows the elicitation.
     pub fn settleAccept(sink: LegacyUrlCompletionSink, accepted: LegacyUrlAcceptTransition) ?LegacyUrlAcceptStatus {
         return switch (accepted) {
             .missing => null,
@@ -209,7 +177,6 @@ pub const LegacyUrlCompletionSink = struct {
         };
     }
 
-    /// A server's completion, published once the client has consented.
     pub fn complete(sink: LegacyUrlCompletionSink, completion: LegacyUrlCompletion) void {
         switch (sink.consume(sink.context, completion)) {
             .missing => {},
@@ -294,7 +261,6 @@ pub const ValidationResult = union(enum) {
     not_available,
 };
 
-/// Owned by a search result, or borrowed from a tool execution arena.
 pub const SelectedTool = struct {
     name: []const u8,
     schema_json: []const u8,
@@ -389,8 +355,6 @@ pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) bool {
     return has_tool(context, name, input.runtime.access);
 }
 
-/// The result of a direct call of an MCP tool the request didn't send. The
-/// name is the model's, so it is written as visible text.
 pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8) !model_context_encoding.ModelAndDisplay {
     const shown = model_context_encoding.scalar(name);
     return model_context_encoding.formatModelAndDisplay(

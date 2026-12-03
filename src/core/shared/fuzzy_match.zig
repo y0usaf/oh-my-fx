@@ -1,42 +1,19 @@
-//! The one matcher for every menu and picker that filters a list as the user
-//! types. `match` says whether an item matches a query and how well;
-//! `Ranking` lists matches best first and `Filter` keeps a caller's own
-//! order. Each caller keeps its own base order, grouping, and windowing.
-//!
-//! The rules R1 to R10 are in `tests/tla/fuzzy_match/design/GOAL.md`, and
-//! `tests/tla/fuzzy_match/spec/FuzzyMatch.tla` defines them step by step as
-//! this file runs them. `tests/tla/fuzzy_match/check.sh` checks this file
-//! against that model.
-//!
-//! Nothing here allocates or keeps state.
-
 const std = @import("std");
 const display_width = @import("display_width.zig");
 const ascii_case = @import("ascii_case.zig");
 
-/// How well an item matches, worst first (R1).
 pub const Tier = enum {
-    /// Every query word matched, at least one only by its letters in order (R5).
     fuzzy,
-    /// Every query word matched as typed, ignoring punctuation in names (R4).
     words,
-    /// A field contains the whole query (R3).
     substring,
-    /// A name field starts with the whole query (R3).
     prefix,
-    /// A name field is the whole query (R3).
     exact,
 
-    /// Whether this tier holds the whole query as typed (R3), the matches
-    /// a filtered listing prefers (R11).
     pub fn isAsTyped(tier: Tier) bool {
         return @backingInt(tier) >= @backingInt(Tier.substring);
     }
 };
 
-/// R12: the most characters a query can have and still match by words or by
-/// letters in order. A longer query matches only as typed, so a pasted
-/// paragraph costs each item its fields and no more.
 const max_fuzzy_chars = 64;
 
 pub const Field = struct {
@@ -44,26 +21,18 @@ pub const Field = struct {
     kind: Kind = .name,
 
     pub const Kind = enum {
-        /// Short text people type from memory: ids, names, commands, titles.
         name,
-        /// Prose and paths: descriptions, previews, workspaces. Matched only
-        /// as typed, never by letters in order (R5).
         text,
     };
 };
 
 pub const Match = struct {
     tier: Tier,
-    /// The index into the fields passed to `match` (R3, R7).
     field: usize,
 };
 
 const whitespace = " \t\r\n";
 
-/// Matches `query` against one item's `fields`. Returns null when it does
-/// not match. An empty query matches every item as `exact` on field 0 (R2),
-/// and a query of only punctuation matches only where a field holds it as
-/// typed (R6). `fields` must not be empty.
 pub fn match(query: []const u8, fields: []const Field) ?Match {
     std.debug.assert(fields.len > 0);
     const text = std.mem.trim(u8, query, whitespace);
@@ -78,8 +47,6 @@ pub fn match(query: []const u8, fields: []const Field) ?Match {
     return wordsMatch(text, fields, &sets);
 }
 
-/// Whether `text` has more than `max_fuzzy_chars` characters (R8, R12). It
-/// stops counting one character past the limit, so any paste costs the same.
 fn overFuzzyLimit(text: []const u8) bool {
     if (text.len <= max_fuzzy_chars) return false;
     var count: usize = 0;
@@ -91,10 +58,6 @@ fn overFuzzyLimit(text: []const u8) bool {
     return false;
 }
 
-/// R3: the best tier any field gives the whole query, lowest index on ties.
-/// A field shorter than the query cannot hold it, and the query is read only
-/// once a field is long enough, so a long query costs no more than the
-/// fields it fits in.
 fn wholeQueryMatch(text: []const u8, fields: []const Field, sets: *const [cached_field_sets]CharSet) ?Match {
     var query: ?struct { needed: CharSet, ascii: bool } = null;
     var best: ?Match = null;
@@ -117,8 +80,6 @@ fn wholeQueryTier(field: Field, text: []const u8, ascii: bool) ?Tier {
     return null;
 }
 
-/// R4 to R7: every word must match some field. The item takes its worst
-/// word's tier and the lowest field that gave a word its best match.
 fn wordsMatch(text: []const u8, fields: []const Field, sets: *const [cached_field_sets]CharSet) ?Match {
     var tier: Tier = .words;
     var field_index: usize = std.math.maxInt(usize);
@@ -131,15 +92,10 @@ fn wordsMatch(text: []const u8, fields: []const Field, sets: *const [cached_fiel
         if (found.tier == .fuzzy) tier = .fuzzy;
         field_index = @min(field_index, found.field);
     }
-    // R6: only punctuation, and no field holds it as typed.
     if (!saw_word) return null;
     return .{ .tier = tier, .field = field_index };
 }
 
-/// The lowest field that gives `word` its best tier: `words` from any field
-/// beats `fuzzy` from a name, so the fuzzy scan runs only when no field has
-/// the word as typed. When the word is the whole query, the whole-query pass
-/// already found it in no text field.
 fn bestWordMatch(word: []const u8, is_whole_query: bool, fields: []const Field, sets: *const [cached_field_sets]CharSet) ?Match {
     const needed: CharSet = .ofWordChars(word);
     const ascii = !hasNonAscii(word);
@@ -157,11 +113,6 @@ fn bestWordMatch(word: []const u8, is_whole_query: bool, fields: []const Field, 
     }
     return null;
 }
-
-// Characters (R8). An ASCII byte is one character: letters and digits are
-// word characters and letters fold case; every other ASCII byte separates
-// words. A valid UTF-8 sequence, or one byte that does not start one, is one
-// word character compared exactly.
 
 fn charLen(text: []const u8, index: usize) usize {
     if (text[index] < 0x80) return 1;
@@ -186,15 +137,12 @@ fn sameChar(a: []const u8, a_index: usize, a_len: usize, b: []const u8, b_index:
     return std.mem.eql(u8, a[a_index..][0..a_len], b[b_index..][0..b_len]);
 }
 
-/// Separators are single ASCII bytes, so this never lands inside a sequence.
 fn skipSeparators(text: []const u8, index: usize) usize {
     var position = index;
     while (position < text.len and !isWordChar(text, position)) position += 1;
     return position;
 }
 
-/// R9: a field word starts at the first character, after a separator, and
-/// where digits meet non-digits, so `gpt-4o` has the words `gpt`, `4`, and `o`.
 fn isWordStart(text: []const u8, previous: ?usize, index: usize) bool {
     if (!isWordChar(text, index)) return false;
     const before = previous orelse return true;
@@ -202,7 +150,6 @@ fn isWordStart(text: []const u8, previous: ?usize, index: usize) bool {
     return std.ascii.isDigit(text[before]) != std.ascii.isDigit(text[index]);
 }
 
-/// The end of `needle` matched character by character from `start`, or null.
 fn matchAt(haystack: []const u8, start: usize, needle: []const u8) ?usize {
     var h = start;
     var n: usize = 0;
@@ -217,9 +164,6 @@ fn matchAt(haystack: []const u8, start: usize, needle: []const u8) ?usize {
     return h;
 }
 
-/// Whether `haystack` contains `needle` starting on a character boundary.
-/// An ASCII needle can only match ASCII bytes, which are always boundaries,
-/// so it takes the byte search.
 fn contains(haystack: []const u8, needle: []const u8, needle_is_ascii: bool) bool {
     if (needle_is_ascii) return ascii_case.containsIgnoreCase(haystack, needle);
     if (needle.len > haystack.len) return false;
@@ -230,12 +174,9 @@ fn contains(haystack: []const u8, needle: []const u8, needle_is_ascii: bool) boo
     return false;
 }
 
-/// R4 for names: `word`'s word characters appear consecutively among
-/// `field`'s word characters, skipping separators on both sides.
 fn containsRun(field: []const u8, word: []const u8, word_is_ascii: bool) bool {
     const first = skipSeparators(word, 0);
     const first_lower = std.ascii.toLower(word[first]);
-    // A run needs at least the word's word-character bytes after its start.
     var needed: usize = 0;
     for (word) |byte| needed += @intFromBool(byte >= 0x80 or std.ascii.isAlphanumeric(byte));
     if (needed > field.len) return false;
@@ -243,21 +184,14 @@ fn containsRun(field: []const u8, word: []const u8, word_is_ascii: bool) bool {
 
     var start: usize = 0;
     while (start <= last_start) {
-        // A run starts with the word's first character, whose first byte
-        // must match.
         if (std.ascii.toLower(field[start]) == first_lower) {
             if (if (word_is_ascii) runAtAscii(field, start, word[first..]) else runAt(field, start, word)) return true;
         }
-        // An ASCII first character only matches an ASCII byte, which is
-        // always a boundary, so the ASCII path steps by byte.
         start += if (word_is_ascii) 1 else charLen(field, start);
     }
     return false;
 }
 
-/// `runAt` for an ASCII word, byte by byte. A byte from 0x80 up is a word
-/// character in the field that no ASCII word character equals, so it ends
-/// the run exactly as the character comparison would.
 fn runAtAscii(field: []const u8, start: usize, word: []const u8) bool {
     var f = start;
     var w: usize = 0;
@@ -287,9 +221,6 @@ fn runAt(field: []const u8, start: usize, word: []const u8) bool {
     return true;
 }
 
-/// R5: `word`'s word characters appear in order in `field`, the first at a
-/// field word start. Taking the first such start and then each next
-/// character greedily finds a match whenever one exists (L7).
 fn containsWordStartSubsequence(field: []const u8, word: []const u8) bool {
     const first = skipSeparators(word, 0);
     const first_len = charLen(word, first);
@@ -319,11 +250,6 @@ fn containsWordStartSubsequence(field: []const u8, word: []const u8) bool {
     return true;
 }
 
-/// The bytes a text holds, for rejecting a field that cannot match before
-/// scanning it. Each letter, in either case, and each digit has its own bit;
-/// every byte from 0x80 up shares one, and the remaining ASCII bytes share
-/// the rest. A field that lacks one of the query's bits cannot hold the
-/// query's characters, so the filter never rejects a real match.
 const CharSet = struct {
     bits: u64 = 0,
 
@@ -365,22 +291,12 @@ const CharSet = struct {
     };
 };
 
-/// Fields past this many are scanned without the character filter.
 const cached_field_sets = 8;
 
 fn fieldSet(sets: *const [cached_field_sets]CharSet, index: usize) CharSet {
     return if (index < cached_field_sets) sets[index] else .all;
 }
 
-/// A ranked listing (R10) over a caller's base positions, computed on demand
-/// without allocating. Matches list best tier first, then lowest field, and
-/// otherwise in base order.
-///
-/// `context.matchAt(position)` returns the match for the item at a base
-/// position in `0..len`, or null when it does not match or does not belong
-/// in the listing. It must return the same answer every time. A caller whose
-/// base order is not its item order maps positions to items, as the skills
-/// menu does with its source groups.
 pub fn Ranking(comptime Context: type) type {
     return struct {
         context: Context,
@@ -396,7 +312,6 @@ pub fn Ranking(comptime Context: type) type {
             return total;
         }
 
-        /// The base position listed at `rank`, or null past the end.
         pub fn at(self: Self, rank: usize) ?usize {
             var counts: [rank_bucket_count]usize = @splat(0);
             for (0..self.len) |position| {
@@ -419,8 +334,6 @@ pub fn Ranking(comptime Context: type) type {
             return null;
         }
 
-        /// The rank of the item at base `position`, or null when it does
-        /// not match. The inverse of `at`.
         pub fn rankOf(self: Self, position: usize) ?usize {
             const target = rankBucket(self.context.matchAt(position) orelse return null);
             var rank: usize = 0;
@@ -432,8 +345,6 @@ pub fn Ranking(comptime Context: type) type {
             return rank;
         }
 
-        /// Walks the listing in rank order, one pass per tier and field
-        /// present, plus one to find which are.
         pub fn iterator(self: Self) Iterator {
             var present: u64 = 0;
             for (0..self.len) |position| {
@@ -465,16 +376,10 @@ pub fn Ranking(comptime Context: type) type {
     };
 }
 
-/// A filtered listing (R11) over a caller's base positions, in base order:
-/// the items that match as typed, `substring` or better, when any does, and
-/// otherwise every item that matches. A list without a ranking cannot push
-/// near-misses below exact hits, so it shows them only when nothing matches
-/// as typed. `context.matchAt` is as for `Ranking`.
 pub fn Filter(comptime Context: type) type {
     return struct {
         context: Context,
         len: usize,
-        /// The worst tier the listing keeps.
         floor: Tier,
 
         const Self = @This();
@@ -498,7 +403,6 @@ pub fn Filter(comptime Context: type) type {
             return total;
         }
 
-        /// The base position listed at `index`, or null past the end.
         pub fn at(self: Self, index: usize) ?usize {
             var remaining = index;
             for (0..self.len) |position| {
@@ -511,7 +415,6 @@ pub fn Filter(comptime Context: type) type {
     };
 }
 
-/// One name field per label, for pickers that list plain labels.
 pub const LabelMatches = struct {
     labels: []const []const u8,
     query: []const u8,
@@ -521,9 +424,6 @@ pub const LabelMatches = struct {
     }
 };
 
-/// The most fields a ranked listing orders by (R10): a ranked match's `field`
-/// must be below it, which `rankBucket` asserts. A caller that builds its
-/// fields in a fixed buffer sizes the buffer with this.
 pub const ranked_field_limit = 8;
 const rank_bucket_count = @typeInfo(Tier).@"enum".field_names.len * ranked_field_limit;
 
@@ -531,7 +431,6 @@ comptime {
     std.debug.assert(rank_bucket_count <= 64);
 }
 
-/// Higher is listed first: tier, then the lower field.
 fn rankBucket(found: Match) usize {
     std.debug.assert(found.field < ranked_field_limit);
     return @as(usize, @backingInt(found.tier)) * ranked_field_limit + (ranked_field_limit - 1 - found.field);
@@ -556,9 +455,7 @@ test "whole queries rank exact, then prefix, then substring" {
     try expectMatch(.{ .tier = .substring, .field = 0 }, "claude-sonnet", &id);
     try expectMatch(.{ .tier = .exact, .field = 0 }, " \t", &id);
 
-    // Text fields give only substring (R3, L5).
     try expectMatch(.{ .tier = .substring, .field = 0 }, "fix renderer", &.{textField("fix renderer")});
-    // The best tier wins, and ties go to the lower field.
     try expectMatch(.{ .tier = .prefix, .field = 1 }, "rel", &.{ textField("release"), nameField("release-notes") });
     try expectMatch(.{ .tier = .substring, .field = 0 }, "notes", &.{ textField("notes"), nameField("release-notes") });
 }
@@ -570,11 +467,9 @@ test "words match across punctuation in names and as typed in text" {
     try expectMatch(.{ .tier = .words, .field = 0 }, "fxcommit", &.{nameField("fx-commit")});
     try expectMatch(.{ .tier = .words, .field = 0 }, "z.ai glm", &.{nameField("zai/glm-4.7")});
 
-    // A text word must appear as typed, punctuation included.
     try expectMatch(null, "fxcommit", &.{textField("fx-commit")});
     try expectMatch(.{ .tier = .words, .field = 0 }, "renderer fix", &.{textField("Fix the renderer")});
 
-    // Each word picks its best field; the item reports the lowest of those.
     try expectMatch(.{ .tier = .words, .field = 0 }, "commit land", &.{ nameField("fx-commit"), textField("land a change") });
     try expectMatch(null, "commit nowhere", &.{ nameField("fx-commit"), textField("land a change") });
 }
@@ -584,16 +479,12 @@ test "fuzzy letters start at a field word and never match text" {
     try expectMatch(.{ .tier = .fuzzy, .field = 0 }, "sonet 4.6", &.{nameField("anthropic/claude-sonnet-4.6")});
     try expectMatch(.{ .tier = .fuzzy, .field = 0 }, "zbp", &.{nameField("zig-best-practices")});
     try expectMatch(.{ .tier = .fuzzy, .field = 0 }, "/mdl", &.{nameField("/model")});
-    // Only the first letter must start a word: `g` in `gpt-4o` does, `p` does not.
     try expectMatch(.{ .tier = .fuzzy, .field = 0 }, "go", &.{nameField("gpt-4o")});
     try expectMatch(null, "pg", &.{nameField("gpt-4o")});
-    // Digits next to letters start a word, so `omni` after `4` does.
     try expectMatch(.{ .tier = .fuzzy, .field = 0 }, "omi", &.{nameField("acme/gpt4omni")});
     try expectMatch(null, "mi", &.{nameField("acme/gpt4omni")});
-    // A run of word characters needs no word start.
     try expectMatch(.{ .tier = .words, .field = 0 }, "pt4", &.{nameField("gpt-4o")});
     try expectMatch(null, "zbp", &.{textField("zig-best-practices")});
-    // One fuzzy word makes the whole item fuzzy (R5).
     try expectMatch(.{ .tier = .fuzzy, .field = 0 }, "zig bp", &.{nameField("zig-best-practices")});
 }
 
@@ -601,10 +492,8 @@ test "a query of only punctuation matches only as typed" {
     try expectMatch(.{ .tier = .prefix, .field = 0 }, "/", &.{nameField("/model")});
     try expectMatch(null, "-", &.{nameField("model")});
     try expectMatch(null, "- /", &.{ textField("x"), nameField("y") });
-    // `//` sends a literal slash, so it must not open every command.
     try expectMatch(null, "//", &.{nameField("/help")});
     try expectMatch(.{ .tier = .substring, .field = 1 }, "--", &.{ nameField("x"), textField("use -- to stop") });
-    // A word of only punctuation is ignored beside a word with letters.
     try expectMatch(.{ .tier = .words, .field = 0 }, "a -", &.{nameField("a")});
 }
 
@@ -613,21 +502,16 @@ test "non-ASCII characters are word characters compared whole" {
     try expectMatch(.{ .tier = .words, .field = 0 }, "cafe2", &.{nameField("Cafe-2")});
     try expectMatch(null, "CAFÉ", &.{nameField("café")});
     try expectMatch(.{ .tier = .substring, .field = 0 }, "AFÉ", &.{nameField("cAfÉ")});
-    // A non-ASCII letter joins its neighbors into one word, so `f` starts a
-    // word after a hyphen but not after `É`.
     try expectMatch(.{ .tier = .fuzzy, .field = 0 }, "fz", &.{nameField("c-faz")});
     try expectMatch(null, "fz", &.{nameField("cÉfaz")});
-    // No match splits a sequence: the lone lead byte is not the start of `é`.
     try expectMatch(null, "\xc3", &.{nameField("caf\xc3\xa9")});
     try expectMatch(.{ .tier = .substring, .field = 0 }, "\xc3", &.{nameField("caf\xc3x")});
 }
 
 test "the character filter keeps every field that can match" {
-    // Digits, punctuation, and bytes from 0x80 up all reach the filter.
     try expectMatch(.{ .tier = .substring, .field = 0 }, "4.5", &.{nameField("sonnet-4.5")});
     try expectMatch(.{ .tier = .substring, .field = 0 }, "\xff", &.{textField("a \xff b")});
     try expectMatch(.{ .tier = .words, .field = 0 }, "\xff b", &.{textField("b x \xff")});
-    // Fields past the cached ones are still matched.
     var many: [12]Field = @splat(nameField("zzz"));
     many[11] = nameField("needle-here");
     try expectMatch(.{ .tier = .prefix, .field = 11 }, "needle", &many);
@@ -741,8 +625,6 @@ test "filters keep as-typed matches when any exist and otherwise fall back" {
         &.{ nameField("Save the workspace B transcript."), textField("/tmp/x/workspace-b") },
         &.{ nameField("Unrelated"), textField("/tmp/y") },
     };
-    // `workspace B` matches A only by words, through the `b` in its path,
-    // and B as typed, so only B is kept.
     const exact: Filter(TestItems) = .init(.{ .items = &items, .query = "workspace B" }, items.len);
     try std.testing.expectEqual(Tier.substring, exact.floor);
     try std.testing.expectEqual(@as(usize, 1), exact.count());
@@ -750,8 +632,6 @@ test "filters keep as-typed matches when any exist and otherwise fall back" {
     try std.testing.expectEqual(@as(?usize, null), exact.at(1));
     try std.testing.expect(!exact.keeps(0));
 
-    // Nothing holds `wrkspc trnscrpt` as typed, so every match is kept, in
-    // base order.
     const fallback: Filter(TestItems) = .init(.{ .items = &items, .query = "wrkspc trnscrpt" }, items.len);
     try std.testing.expectEqual(Tier.fuzzy, fallback.floor);
     try std.testing.expectEqual(@as(usize, 2), fallback.count());
@@ -766,19 +646,11 @@ test "filters keep as-typed matches when any exist and otherwise fall back" {
     try std.testing.expectEqual(@as(?usize, 2), picked.at(0));
 }
 
-/// The model's laws on arbitrary bytes: the answer is well formed and
-/// repeatable, case never matters, typing more never shows more once the
-/// query has a word character, a query of only ASCII punctuation matches
-/// exactly where a field holds it, a query over the R12 limit matches only as
-/// typed, a field equal to the query gives the best tier its kind allows, and
-/// adding a field never lowers the tier.
 fn fuzzMatchLaws(_: void, smith: *std.testing.Smith) !void {
     var buffer: [512]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
 
-    // The input splits at zero bytes into the query and up to five fields; a
-    // field that starts with 0x01 is text.
     var fields: [6]Field = undefined;
     var parts = std.mem.splitScalar(u8, input, 0);
     const query = parts.first();

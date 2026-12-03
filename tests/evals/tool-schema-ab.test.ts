@@ -33,7 +33,6 @@ describe("tool schema A/B helpers", () => {
     expect(callFailure(call("shell", true, '{"error":{"code":"invalid_shell_request","executed":false}}'))).toBe("rejected");
     expect(callFailure(call("subagent", true, '{"ok":false,"result":"message needs agent and message."}'))).toBe("rejected");
     expect(callFailure(call("shell", false, '{"state":"completed","exit_code":0}'))).toBe(null);
-    // A command that started counts as run even when it timed out or lost its process.
     expect(callFailure(call("shell", true, '{"state":"stopped","timed_out":true,"duration_ms":120000}'))).toBe("exited");
     expect(callFailure(call("shell", true, '{"state":"lost","duration_ms":5}'))).toBe("exited");
     expect(callFailure(call("shell", true, "shell run cwd is invalid: FileNotFound"))).toBe("rejected");
@@ -267,10 +266,8 @@ describe("tool schema A/B helpers", () => {
       try {
         streamController?.close();
       } catch {
-        // Stream may already be closed when stop() aborts the upstream request.
       }
       await reader?.cancel().catch(() => {
-        // Client reader may already be closed during cleanup.
       });
       await proxy.stop();
       upstream.stop(true);

@@ -15,11 +15,6 @@ if (backend === "wasm" && !supportsJspi()) {
   process.exit(2);
 }
 
-// Claude signs its reasoning for the exact messages it was written after. When
-// fx writes its own summary, the summary replaces those messages, so no turn
-// that holds Claude's signed reasoning may stay after it unchanged.
-// Claude 4.6 and later binds its reasoning. fx gives this one a context window
-// of 200,000 tokens, so a few large replies fill it.
 const model = "anthropic/claude-opus-5.5";
 const catalog = { object: "list", data: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 200_000, max_tokens: 8192 }] };
 const encoded = new TextEncoder();
@@ -35,8 +30,6 @@ function sse(events) {
   }), { status: 200, headers: { "content-type": "text/event-stream" } });
 }
 
-// A message as the provider compares it, without the cache markers that move
-// from one request to the next.
 function withoutOptions(value) {
   if (Array.isArray(value)) return value.map(withoutOptions);
   if (value === null || typeof value !== "object") return value;
@@ -53,7 +46,6 @@ function mockGateway() {
     const text = new TextDecoder().decode(init.body);
     const body = JSON.parse(text);
     const summary = text.includes("You write compaction notes");
-    // Each request records the replies Claude had signed when it was sent.
     requests.push({ summary, compacted: !summary && text.includes("<compacted_conversation>"), signedBefore: turn, body });
     const usage = { inputTokens: { total: Math.ceil(text.length / 4) }, outputTokens: { total: 5 } };
     if (summary) {
@@ -62,8 +54,6 @@ function mockGateway() {
         { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage },
       ]);
     }
-    // Claude refuses a signed block sent after other messages than the ones
-    // it was written after.
     for (const [index, message] of body.prompt.entries()) {
       for (const name of JSON.stringify(message).match(signature) ?? []) {
         const prefix = JSON.stringify(withoutOptions(body.prompt.slice(0, index)));
@@ -111,7 +101,6 @@ try {
     for await (const _ of prompt) {}
     results.push((await prompt.result).stopReason);
   }
-  // The next Claude turn after fx's summary.
   const prompt = agent.session(sessionId).prompt("TURN AFTER Continue.");
   for await (const _ of prompt) {}
   results.push((await prompt.result).stopReason);

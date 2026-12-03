@@ -12,24 +12,14 @@ pub const RouteKind = enum {
     approved_shell,
 };
 
-/// An admitted foreground command prepared for local execution.
-///
-/// The direct plan and a placed command's `run_command` own their allocations.
-/// The caller must call `deinit`.
 pub const PreparedCommand = union(enum) {
     direct_read_only: command_effect.DirectReadOnlyPlan,
     approved_shell: struct {
         command_ctx: command_admission.CommandContext,
         reason: command_effect.ApprovalReason,
-        /// The shell grant that admitted the command. Null for a direct-only
-        /// grant, which has no shell authority.
         source: ?command_admission.ShellAuthorizationSource = null,
         grant_epoch: ?u64 = null,
-        /// The text the runner executes instead of the user's command, such as
-        /// a sandbox provider invocation. The result still names the user's
-        /// command. Null runs the user's command.
         run_command: ?[]const u8 = null,
-        /// How long a stop waits after SIGTERM. Null keeps the runner's grace.
         termination_grace_ms: ?i64 = null,
     },
 
@@ -47,9 +37,6 @@ pub const CommandResult = struct {
     result: command_runner.CommandExecutionResult,
 };
 
-/// Upper bound for raw callback bytes that can still be represented by the
-/// command's ordinary foreground result. Above this bound execution either
-/// rejects output or promotes it to an unordered command artifact.
 pub fn foregroundResultComparisonLimit(
     command: PreparedCommand,
     approved_shell_limit: usize,
@@ -71,7 +58,6 @@ fn shellConfig(
     return bound;
 }
 
-/// Executes a prepared foreground command without taking ownership of it.
 pub fn executePreparedCommand(
     cfg: command_runner.Config,
     alloc: std.mem.Allocator,
@@ -84,7 +70,6 @@ pub fn executePreparedCommand(
         },
         .approved_shell => |shell| blk: {
             var result = if (shell.run_command) |launch_text|
-                // A placed command starts its runner as a local command (spec L3).
                 try command_runner.executeRunnerLaunch(
                     shellConfig(cfg, shell.grant_epoch, shell.termination_grace_ms),
                     alloc,
@@ -99,8 +84,6 @@ pub fn executePreparedCommand(
                     shell.command_ctx.resolved_cwd,
                     shell.command_ctx.environment,
                 );
-            // The runner records the text it executed. A placed command reports
-            // the command the user asked for, not its launch text.
             if (shell.run_command != null) {
                 if (result.command_result) |*foreground| foreground.command = shell.command_ctx.command;
             }
@@ -171,7 +154,6 @@ test "local executor runs a placed command through its provider and names the us
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // The provider is /bin/echo, so the "provider" prints the argv it was given.
     const provider = [_][]const u8{"/bin/echo"};
     const sandbox: launch.Launch = .{
         .provider = &provider,
@@ -180,7 +162,6 @@ test "local executor runs a placed command through its provider and names the us
         .grace_ms = 1500,
     };
     const user_command = "printf local-executor";
-    // The test allocator fails the test if the invocation leaks.
     const run_command = try launch.invocation(std.testing.allocator, &sandbox, user_command, "/tmp", .remote, null, null);
     defer std.testing.allocator.free(run_command);
     const command = PreparedCommand{ .approved_shell = .{

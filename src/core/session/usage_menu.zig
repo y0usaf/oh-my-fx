@@ -1,7 +1,3 @@
-//! Navigation state of the `/usage` dashboard. The numbers come from
-//! `usage.Dashboard`; this only remembers which period the model table
-//! lists, the selected model, and whether its detail screen is open.
-
 const std = @import("std");
 const usage = @import("../../usage/usage.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
@@ -92,17 +88,13 @@ pub fn filteredCodexShares(
 
 pub const State = struct {
     active: bool = false,
-    /// The period the model table lists. Kept across opens.
     period: usage.Period = .month,
     selected_model: usize = 0,
     model_window_start: usize = 0,
-    /// Whether the selected model's detail screen is open.
     detail: bool = false,
     snapshot: ?usage.Snapshot = null,
-    /// The dashboard generation `snapshot` was built from.
     generation: u64 = 0,
 
-    /// Takes ownership of `snapshot`.
     pub fn open(self: *State, snapshot: usage.Snapshot, generation: u64) void {
         if (self.snapshot) |*old| old.deinit();
         self.* = .{
@@ -113,8 +105,6 @@ pub const State = struct {
         };
     }
 
-    /// Replaces the snapshot, keeping the selected model by name when it is
-    /// still listed under `query`. Takes ownership of `snapshot`.
     pub fn replace(self: *State, snapshot: usage.Snapshot, generation: u64, query: []const u8) void {
         const old_selected = self.selectedModelName(query);
         const models = snapshot.of(self.period).models;
@@ -122,15 +112,12 @@ pub const State = struct {
         const count = filterCount(filter);
         const found = findFilteredModel(models, filter, old_selected);
         const selected = found orelse @min(self.selected_model, count -| 1);
-        // Codex has no selection; its list keeps its scroll position.
         const keeps_scroll = snapshot.scope == .codex;
-        // Look the name up before the old snapshot is freed.
         if (self.snapshot) |*old| old.deinit();
         self.snapshot = snapshot;
         self.generation = generation;
         self.selected_model = selected;
         if (!keeps_scroll) self.model_window_start = @min(self.model_window_start, selected);
-        // A detail screen whose model left the list goes back to the table.
         if (found == null) self.detail = false;
     }
 
@@ -139,8 +126,6 @@ pub const State = struct {
         self.* = .{ .period = self.period };
     }
 
-    /// Lists `period` in the model table. Each period lists other models,
-    /// so the selection starts over. Returns whether anything changed.
     pub fn setPeriod(self: *State, period: usage.Period) bool {
         if (!self.active or self.detail or period == self.period) return false;
         self.period = period;
@@ -156,8 +141,6 @@ pub const State = struct {
         self.model_window_start = 0;
     }
 
-    /// Restores the selection in the unfiltered list when Ctrl+C clears the query,
-    /// so an open detail screen stays on the same model.
     pub fn preserveSelectionAfterQueryClear(self: *State, prev_name: ?[]const u8) void {
         if (!self.active) return;
         const models = self.listedModels();
@@ -166,8 +149,6 @@ pub const State = struct {
         self.model_window_start = @min(self.model_window_start, selected);
     }
 
-    /// ↑↓ in the table or on a detail screen (the next model's details).
-    /// The Codex list has no selection, so ↑↓ scrolls it.
     pub fn moveModel(self: *State, delta: i32, visible_model_rows: usize, query: []const u8) bool {
         if (!self.active or delta == 0) return false;
         if (self.snapshot) |*s| if (s.scope == .codex) return self.scrollCodex(s, delta, visible_model_rows, query);
@@ -184,7 +165,6 @@ pub const State = struct {
         return true;
     }
 
-    /// Enter: the selected model's detail screen.
     pub fn openDetail(self: *State, query: []const u8) bool {
         if (!self.active or self.detail) return false;
         const count = self.filteredModelCount(query);
@@ -194,7 +174,6 @@ pub const State = struct {
         return true;
     }
 
-    /// Esc on a detail screen: back to the table.
     pub fn closeDetail(self: *State) bool {
         if (!self.detail) return false;
         self.detail = false;
@@ -259,7 +238,6 @@ fn findFilteredModel(
     return null;
 }
 
-/// A snapshot whose every period lists `names`, highest cost first.
 fn testSnapshot(names: []const []const u8) !usage.Snapshot {
     const alloc = std.testing.allocator;
     var views: [usage.Period.all.len]usage.View = undefined;
@@ -299,12 +277,10 @@ test "a refresh keeps the selected model by name" {
     state.replace(try testSnapshot(&.{ "c", "b" }), 2, "");
     try std.testing.expectEqual(@as(usize, 1), state.selected_model);
     try std.testing.expect(state.detail);
-    // The detail screen's model left the list: back to the table.
     state.replace(try testSnapshot(&.{"z"}), 3, "");
     try std.testing.expectEqual(@as(usize, 0), state.selected_model);
     try std.testing.expect(!state.detail);
 
-    // Filtered refresh keeps the selected model by name under query "op" and drops detail when it leaves.
     state.open(try testSnapshot(&.{ "anthropic/claude-opus-4-6", "openai/gpt-5", "anthropic/claude-sonnet-4-5" }), 4);
     try std.testing.expect(state.moveModel(1, 5, "op"));
     try std.testing.expect(state.openDetail("op"));
@@ -329,12 +305,10 @@ test "Tab changes the listed period only from the table" {
     try std.testing.expect(state.closeDetail());
     try std.testing.expect(!state.closeDetail());
     state.close();
-    // The period survives closing and reopening.
     state.open(try testSnapshot(&.{"a"}), 2);
     try std.testing.expectEqual(usage.Period.today, state.period);
 }
 
-/// A Codex snapshot whose month lists five models, largest first.
 fn codexTestSnapshot() !usage.Snapshot {
     var snapshot = try testSnapshot(&.{});
     snapshot.scope = .codex;
@@ -352,19 +326,16 @@ test "the Codex model list scrolls with ↑↓ and keeps its place on refresh" {
     var state: State = .{};
     defer state.close();
     state.open(try codexTestSnapshot(), 1);
-    // Three of five rows fit: the window moves down twice, then stops.
     try std.testing.expect(state.moveModel(1, 3, ""));
     try std.testing.expect(state.moveModel(1, 3, ""));
     try std.testing.expect(!state.moveModel(1, 3, ""));
     try std.testing.expectEqual(@as(usize, 2), state.model_window_start);
     try std.testing.expectEqual(@as(usize, 0), state.selected_model);
-    // A refresh keeps the scroll position.
     state.replace(try codexTestSnapshot(), 2, "");
     try std.testing.expectEqual(@as(usize, 2), state.model_window_start);
     try std.testing.expect(state.moveModel(-1, 3, ""));
     try std.testing.expect(state.moveModel(-1, 3, ""));
     try std.testing.expect(!state.moveModel(-1, 3, ""));
-    // A list that fits does not scroll, and Enter opens nothing.
     try std.testing.expect(!state.moveModel(1, 5, ""));
     try std.testing.expect(!state.openDetail(""));
 }
@@ -396,21 +367,18 @@ test "fuzzy filter covers AI Gateway models, Codex models, and Grok products and
     try std.testing.expectEqualStrings("anthropic/claude-sonnet-4-5", state.selectedModelName("op").?);
     try std.testing.expect(state.openDetail("op"));
 
-    // Clearing the query preserves the selected model in detail view.
     const prev_name = state.selectedModelName("op");
     state.preserveSelectionAfterQueryClear(prev_name);
     try std.testing.expect(state.detail);
     try std.testing.expectEqual(@as(usize, 2), state.selected_model);
     try std.testing.expectEqualStrings("anthropic/claude-sonnet-4-5", state.selectedModelName("").?);
 
-    // Empty filter blocks openDetail and clamps moveModel.
     try std.testing.expect(state.closeDetail());
     state.resetForQuery();
     try std.testing.expectEqual(@as(usize, 0), state.filteredModelCount("zzz"));
     try std.testing.expect(!state.moveModel(1, 5, "zzz"));
     try std.testing.expect(!state.openDetail("zzz"));
 
-    // Codex filtering.
     var codex_state: State = .{};
     defer codex_state.close();
     var codex = try testSnapshot(&.{});
@@ -426,7 +394,6 @@ test "fuzzy filter covers AI Gateway models, Codex models, and Grok products and
     try std.testing.expectEqual(@as(usize, 1), filtered_shares.len);
     try std.testing.expectEqualStrings("gpt-6.1-sol", filtered_shares[0].name);
 
-    // Grok product filtering.
     const grok_products = [_]usage.grok.Product{
         .{ .name = "grok build", .used_percent = 61.2 },
         .{ .name = "chat", .used_percent = 3.0 },

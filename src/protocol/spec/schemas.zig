@@ -1,10 +1,3 @@
-//! Tests for the files of the `sh.fx` specification in this folder. The copy of ACP's version 1
-//! schema in `acp/v1/` must match agent-client-protocol commit `7ec5185c18ca` byte for byte, and
-//! every schema file must parse as a JSON object. `sh-fx.schema.json` must use the JSON Schema
-//! draft of ACP's schema and state the naming rules of `sh-fx.md`, and the names and JSON
-//! examples in `sh-fx.md` must follow those rules and parse. `README.md` in this folder says how
-//! to move the ACP copy to a newer commit.
-
 const std = @import("std");
 
 const SpecFile = struct {
@@ -26,7 +19,6 @@ const fx_spec = specFile("sh-fx.md");
 
 const PinnedFile = struct {
     file: SpecFile,
-    /// The lowercase hex SHA-256 of the file at the pinned ACP commit.
     sha256: *const [64]u8,
 };
 
@@ -55,14 +47,11 @@ const pinned_files = [_]PinnedFile{
 
 const json_files = [_]SpecFile{ acp_meta, acp_meta_unstable, acp_schema, acp_schema_unstable, fx_schema };
 
-/// Returns the field `name` of `value`, or null when `value` is not an object or has no such field.
 fn field(value: std.json.Value, name: []const u8) ?std.json.Value {
     if (value != .object) return null;
     return value.object.get(name);
 }
 
-/// Returns the field `field_name` of `value`, which is parsed from `file_name`. A missing field
-/// prints both names before the test fails, so the failure says what to fix.
 fn requireField(value: std.json.Value, file_name: []const u8, field_name: []const u8) !std.json.Value {
     return field(value, field_name) orelse {
         std.debug.print("{s} is missing field {s}\n", .{ file_name, field_name });
@@ -70,7 +59,6 @@ fn requireField(value: std.json.Value, file_name: []const u8, field_name: []cons
     };
 }
 
-/// Like `requireField`, and also fails when the field is not a string.
 fn requireStringField(value: std.json.Value, file_name: []const u8, field_name: []const u8) ![]const u8 {
     const found = try requireField(value, file_name, field_name);
     if (found != .string) {
@@ -91,8 +79,6 @@ test "requireField and requireStringField fail on a missing field, a non-object,
     try std.testing.expectError(error.TestUnexpectedResult, requireStringField(parsed.value, "test.json", "missing"));
 }
 
-/// Reports whether `values` is an object with `want` among its string values. ACP's `meta.json`
-/// lists methods this way, keyed by a Rust identifier, such as `"session_prompt": "session/prompt"`.
 fn hasStringValue(values: std.json.Value, want: []const u8) bool {
     if (values != .object) return false;
     for (values.object.values()) |value| {
@@ -101,12 +87,9 @@ fn hasStringValue(values: std.json.Value, want: []const u8) bool {
     return false;
 }
 
-/// The regular expressions that `sh-fx.schema.json` gives for sh.fx names. Zig has no regular
-/// expression engine, so `isMethodName` and `isKeyName` check the same forms by hand.
 const method_name_pattern = "^_sh\\.fx/[a-z][a-z0-9_]*/[a-z][a-z0-9_]*$";
 const key_name_pattern = "^sh\\.fx/[a-z][A-Za-z0-9]*$";
 
-/// Reports whether `name` is `_sh.fx/` followed by an `<area>/<action>` pair of snake_case segments.
 fn isMethodName(name: []const u8) bool {
     const rest = std.mem.cutPrefix(u8, name, "_sh.fx/") orelse return false;
     var segments = std.mem.splitScalar(u8, rest, '/');
@@ -120,8 +103,6 @@ fn isMethodName(name: []const u8) bool {
     return count == 2;
 }
 
-/// Reports whether `name` is `sh.fx/` followed by one camelCase segment, the form of capability
-/// names and `_meta` keys.
 fn isKeyName(name: []const u8) bool {
     const rest = std.mem.cutPrefix(u8, name, "sh.fx/") orelse return false;
     if (rest.len == 0 or !std.ascii.isLower(rest[0])) return false;
@@ -281,20 +262,16 @@ test "the name patterns in sh-fx.schema.json equal this file's pattern constants
     }
 }
 
-/// Returns the type in `defs` that a local reference such as `#/$defs/Capability` names, or null.
 fn localDef(defs: std.json.Value, ref: []const u8) ?std.json.Value {
     const name = std.mem.cutPrefix(u8, ref, "#/$defs/") orelse return null;
     return field(defs, name);
 }
 
-/// Checks one entry of a capability map: a `$ref` to the `Capability` type.
 fn expectCapabilityValue(value: std.json.Value) !void {
     try std.testing.expect(value == .object);
     try std.testing.expectEqualStrings("#/$defs/Capability", try requireStringField(value, fx_schema.path, "$ref"));
 }
 
-/// Reports whether a schema object closes its keys to every name it does not list: `additionalProperties`
-/// is `false`. An absent value, `true`, or a schema object leaves the other keys open.
 fn closesOtherKeys(schema: std.json.Value) bool {
     const additional = field(schema, "additionalProperties") orelse return false;
     return additional == .bool and !additional.bool;
@@ -360,8 +337,6 @@ test "closesOtherKeys is true only when additionalProperties is false" {
     }
 }
 
-/// Checks that each `$ref` under `value` names a type of sh-fx.schema.json or of ACP's schema, and
-/// counts the references in `refs`.
 fn checkRefs(
     value: std.json.Value,
     fx_defs: std.json.Value,
@@ -402,7 +377,6 @@ test "every $ref in sh-fx.schema.json names a type that exists" {
     try std.testing.expect(refs > 0);
 }
 
-/// Fails on the first key of a `_meta` object under `value` that is not an sh.fx key name.
 fn expectMetaKeyNames(value: std.json.Value) !void {
     switch (value) {
         .object => |object| {
@@ -452,7 +426,6 @@ test "every JSON example in sh-fx.md parses as a JSON object with sh.fx _meta ke
     try std.testing.expect(examples > 0);
 }
 
-/// Returns the text of the `## ` section of `doc` titled `title`, up to the next `## ` heading.
 fn section(doc: []const u8, comptime title: []const u8) ?[]const u8 {
     const heading = "\n## " ++ title ++ "\n";
     const start = (std.mem.find(u8, doc, heading) orelse return null) + heading.len;
@@ -460,9 +433,6 @@ fn section(doc: []const u8, comptime title: []const u8) ?[]const u8 {
     return doc[start..end];
 }
 
-/// Returns the text inside one pair of backticks that wraps all of `cell`, or null. A span that is
-/// blank, or that starts or ends with a space or a tab, is null: Markdown would show it trimmed, so
-/// the name it shows would not be the name the table checks.
 fn codeCell(cell: []const u8) ?[]const u8 {
     if (cell.len < 3 or cell[0] != '`' or cell[cell.len - 1] != '`') return null;
     const inner = cell[1 .. cell.len - 1];
@@ -471,19 +441,14 @@ fn codeCell(cell: []const u8) ?[]const u8 {
     return if (std.mem.findScalar(u8, inner, '`') == null) inner else null;
 }
 
-/// The most rows the names table in sh-fx.md may have. The test keeps them in fixed arrays.
 const max_names_table_rows: usize = 64;
 
-/// The cells in each row of the names table, not counting the empty text outside its bars.
 const names_table_cells: usize = 4;
 
-/// The most rows the keys table in sh-fx.md may have. The test keeps them in fixed arrays.
 const max_keys_table_rows: usize = 64;
 
-/// The cells in each row of the keys table, not counting the empty text outside its bars.
 const keys_table_cells: usize = 5;
 
-/// One row of a table in sh-fx.md: its whole line, for an error message, and its trimmed cells.
 fn TableRow(comptime cells_per_row: usize) type {
     return struct {
         line: []const u8,
@@ -491,8 +456,6 @@ fn TableRow(comptime cells_per_row: usize) type {
     };
 }
 
-/// Returns the cells of one table row, trimmed of spaces and tabs, or null unless the line has an opening bar, a closing
-/// bar, exactly `cells_per_row` cells between them, and no empty cell.
 fn tableRowCells(comptime cells_per_row: usize, line: []const u8) ?[cells_per_row][]const u8 {
     var parts = std.mem.splitScalar(u8, line, '|');
     const opening = parts.next() orelse return null;
@@ -510,16 +473,10 @@ fn tableRowCells(comptime cells_per_row: usize, line: []const u8) ?[cells_per_ro
     return cells;
 }
 
-/// What a table check got wrong. For every row error, `line` is the row that failed, so the test that
-/// calls the check can show it. The checks print nothing themselves.
 const TableFailure = struct {
     line: []const u8 = "",
 };
 
-/// Splits the rows of a table in sh-fx.md into cells and returns how many rows it has. A line with a bar
-/// is checked as a row, except the header and the separator line. A line with no bar is text and is
-/// skipped, unless it directly follows a table line: GitHub Markdown reads it as a row, so it fails.
-/// An empty line ends the table.
 fn splitTable(
     comptime cells_per_row: usize,
     table: []const u8,
@@ -553,7 +510,6 @@ fn splitTable(
     return count;
 }
 
-/// Checks every row of the names table and returns how many rows it has.
 fn checkNamesTable(
     table: []const u8,
     agent_methods: std.json.Value,
@@ -581,7 +537,6 @@ fn checkNamesTable(
     return count;
 }
 
-/// Checks a names table against the method lists in ACP's `meta.json` and returns its row count.
 fn checkNamesTableAgainstAcp(table: []const u8, failure: *TableFailure) !usize {
     const meta = try parseSpecFile(acp_meta);
     defer meta.deinit();
@@ -590,14 +545,11 @@ fn checkNamesTableAgainstAcp(table: []const u8, failure: *TableFailure) !usize {
     return checkNamesTable(table, agent_methods, client_methods, failure);
 }
 
-/// Expects `checkNamesTableAgainstAcp` to fail with `expected` on `table`.
 fn expectNamesTableError(expected: anyerror, table: []const u8) !void {
     var failure: TableFailure = .{};
     try std.testing.expectError(expected, checkNamesTableAgainstAcp(table, &failure));
 }
 
-/// Prints why a table check failed. The test that calls the check prints it, because the checks print
-/// nothing themselves. `max_rows` is the row cap of the table, held by the constant `max_rows_name`.
 fn printTableFailure(name: []const u8, max_rows_name: []const u8, max_rows: usize, err: anyerror, failure: TableFailure) void {
     switch (err) {
         error.MalformedTableRow => std.debug.print("sh-fx.md has a malformed row in its {s}: {s}\n", .{ name, failure.line }),
@@ -615,7 +567,6 @@ fn printTableFailure(name: []const u8, max_rows_name: []const u8, max_rows: usiz
     }
 }
 
-/// Returns a names table of `count` rows, each with its own names, for the row cap.
 fn namesTableWithRows(comptime count: usize) []const u8 {
     @setEvalBranchQuota(100_000);
     var table: []const u8 = "";
@@ -746,10 +697,6 @@ test "a names table of exactly the row cap passes and one more row fails" {
     try expectNamesTableError(error.TableTooLong, comptime namesTableWithRows(max_names_table_rows + 1));
 }
 
-/// Checks one row of the names table: a known direction, an old name that is not already an sh.fx name,
-/// a new name that is an sh.fx method or a standard ACP method sent the same way, a standard method that
-/// is not renamed to itself, and names that no earlier row used. It returns the
-/// error for the first cause it finds and prints nothing: `printTableFailure` says why.
 fn checkNameRow(
     old: []const u8,
     new: []const u8,
@@ -790,7 +737,6 @@ fn keyKind(cell: []const u8) ?KeyKind {
     return null;
 }
 
-/// Checks every row of the keys table and returns how many rows it has.
 fn checkKeysTable(table: []const u8, failure: *TableFailure) !usize {
     var rows: [max_keys_table_rows]TableRow(keys_table_cells) = undefined;
     const count = try splitTable(keys_table_cells, table, &rows, failure);
@@ -835,13 +781,11 @@ fn checkKeysTable(table: []const u8, failure: *TableFailure) !usize {
     return count;
 }
 
-/// Expects `checkKeysTable` to fail with `expected` on `table`.
 fn expectKeysTableError(expected: anyerror, table: []const u8) !void {
     var failure: TableFailure = .{};
     try std.testing.expectError(expected, checkKeysTable(table, &failure));
 }
 
-/// Returns a keys table of `count` rows, each with its own names, for the row cap.
 fn keysTableWithRows(comptime count: usize) []const u8 {
     @setEvalBranchQuota(100_000);
     var table: []const u8 = "";
@@ -974,11 +918,8 @@ test "a keys table with no rows fails" {
     try expectKeysTableError(error.TableHasNoRows, "| Today | Where | New | Kind | What it carries |\n| --- | --- | --- | --- | --- |\n");
 }
 
-/// What a backticked span of sh-fx.md is, before its name is checked.
 const SpecSpanKind = enum { skip, method, key, other };
 
-/// Sorts a backticked span of sh-fx.md. The bare prefixes and the `<placeholder>` forms are skipped.
-/// Any other span that starts with `_sh.fx/` or `sh.fx/` is a name to check, even when it ends in `/`.
 fn specSpanKind(span: []const u8) SpecSpanKind {
     if (std.mem.eql(u8, span, "sh.fx/") or std.mem.eql(u8, span, "_sh.fx/")) return .skip;
     if (std.mem.findScalar(u8, span, '<') != null) return .skip;
@@ -987,9 +928,6 @@ fn specSpanKind(span: []const u8) SpecSpanKind {
     return .other;
 }
 
-/// Returns the lines of `doc` outside its fenced code blocks, each followed by a newline. A line that
-/// starts with ``` opens or closes a block, and a block still open at the end is an error, since the
-/// lines after its opening would go unchecked. The caller frees the result.
 fn proseOutsideFences(allocator: std.mem.Allocator, doc: []const u8) ![]u8 {
     var prose: std.ArrayList(u8) = .empty;
     errdefer prose.deinit(allocator);
@@ -1008,7 +946,6 @@ fn proseOutsideFences(allocator: std.mem.Allocator, doc: []const u8) ![]u8 {
     return prose.toOwnedSlice(allocator);
 }
 
-/// Checks each sh.fx name in backticks outside the fenced code blocks of `doc`. Returns how many it checked.
 fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
     const prose = proseOutsideFences(allocator, doc) catch |err| switch (err) {
         error.UnclosedFence => {
@@ -1018,8 +955,6 @@ fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
         else => return err,
     };
     defer allocator.free(prose);
-    // An unmatched backtick would flip which spans count as code for the rest of the file and skip
-    // names without a word, so it fails the scan instead.
     if (std.mem.count(u8, prose, "`") % 2 != 0) {
         std.debug.print("sh-fx.md has an unmatched backtick outside its fenced blocks\n", .{});
         return error.TestUnexpectedResult;
@@ -1029,7 +964,6 @@ fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
     var inside = false;
     while (spans.next()) |raw_span| : (inside = !inside) {
         if (!inside) continue;
-        // Markdown drops the space at each end of a code span, so the name is checked as it shows.
         const span = std.mem.trim(u8, raw_span, " \t");
         const ok = switch (specSpanKind(span)) {
             .skip, .other => continue,
@@ -1111,7 +1045,6 @@ test "the backticked name scan checks names after a fenced block that holds one 
 }
 
 test "the backticked name scan checks a padded span as Markdown shows it, without its spaces" {
-    // Markdown drops the space at each end of a code span, so ` sh.fx/BadName ` shows sh.fx/BadName.
     try std.testing.expectError(
         error.TestUnexpectedResult,
         checkBacktickedNames(std.testing.allocator, "Then ` sh.fx/BadName ` breaks the rules.\n"),
@@ -1175,16 +1108,14 @@ test "the Schema section lists each type of sh-fx.schema.json once" {
     }
 }
 
-/// Returns the quoted values in the first column of the table in `doc` whose header row starts
-/// with `header`, without their backticks and quotes.
 fn tableValues(doc: []const u8, comptime header: []const u8, out: [][]const u8) ![]const []const u8 {
     const start = std.mem.find(u8, doc, "\n" ++ header) orelse {
         std.debug.print("sh-fx.md has no table that starts with {s}\n", .{header});
         return error.TestUnexpectedResult;
     };
     var lines = std.mem.splitScalar(u8, doc[start + 1 ..], '\n');
-    _ = lines.next(); // The header row.
-    _ = lines.next(); // The `| --- |` row.
+    _ = lines.next();
+    _ = lines.next();
     var count: usize = 0;
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "|")) break;

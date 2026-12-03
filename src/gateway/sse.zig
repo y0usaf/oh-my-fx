@@ -31,15 +31,11 @@ fn line_end(bytes: []const u8) usize {
     return bytes.len;
 }
 
-/// Told about each delivered data event, so a connection watch can measure
-/// how long a response body has been silent.
 pub const Progress = struct {
     context: *anyopaque,
     mark_fn: *const fn (*anyopaque) void,
 };
 
-/// Request-local SSE framing. The caller owns the source and all allocations.
-/// Returned data is borrowed until the next next() call or deinit().
 pub const Reader = struct {
     max_event_bytes: usize,
     max_total_bytes: ?usize = null,
@@ -56,8 +52,6 @@ pub const Reader = struct {
         self.* = undefined;
     }
 
-    /// Reads through one blank-line delimiter without waiting for the next event.
-    /// Cancellation is checked before reads; blocked I/O remains source-owned.
     pub fn next(self: *Reader, alloc: std.mem.Allocator, source: *std.Io.Reader, cancelled: *const std.atomic.Value(bool)) Error!?[]const u8 {
         self.data.clearRetainingCapacity();
         var saw_data = false;
@@ -77,7 +71,6 @@ pub const Reader = struct {
                     }
                     if (value.len > self.max_event_bytes - self.data.items.len) return error.EventTooLarge;
                     if (!saw_data and self.line.items.len > 0) {
-                        // Reuse owned split-line storage instead of retaining a second large payload.
                         @memmove(self.line.items[0..value.len], value);
                         self.line.items.len = value.len;
                         std.mem.swap(std.ArrayList(u8), &self.line, &self.data);
@@ -86,7 +79,6 @@ pub const Reader = struct {
                 },
             }
         }
-        // EOF is not an event delimiter; consumers still require terminal proof.
         return null;
     }
 

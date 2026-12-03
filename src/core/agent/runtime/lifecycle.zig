@@ -20,14 +20,9 @@ pub const UserHooksRuntime = if (host_target.is_wasm) opaque {} else hooks_host.
 pub const LifecycleContext = struct {
     view: hooks.RuntimeView,
     scope: hooks.Scope,
-    /// Must be the same allocator that frees the `Agent` (owns the kept toolbox menu), never a per-turn arena.
     outcome_allocator: Allocator,
-    /// The user's hooks runtime, or null when this surface runs none.
     user_hooks: ?*UserHooksRuntime = null,
-    /// Whether only hooks a person trusted may run. Every surface keeps it on: a waiting hook never
-    /// runs, and the default is the safe value.
     trust_required: bool = true,
-    /// The turn runs inside the libfx SDK (reported as surface "libfx").
     libfx: bool = false,
 };
 
@@ -304,7 +299,6 @@ fn prepareToolCallFromCheckpoint(
     if (integrity != .valid) {
         var rejected = call;
         rejected.argument_integrity = integrity;
-        // Raw arguments reach this point only when the provider did not classify them.
         if (integrity == .malformed_json and call.argument_integrity == .valid) {
             rejected.argument_diagnostic = try types.ToolArgumentDiagnostic.diagnose(result_allocator, call.arguments_json);
         }
@@ -387,7 +381,6 @@ pub fn dispatchAttentionRequiredCheckpoint(
         },
         .kind = checkpoint.kind,
     });
-    // The person's Notification hooks run in the background; the view above is unchanged.
     switch (checkpoint.kind) {
         .permission => runtime_user_hooks.notification(lifecycle, "permission_prompt", "fx needs your permission to continue"),
         .question => runtime_user_hooks.notification(lifecycle, "question", "fx has a question for you"),
@@ -453,7 +446,6 @@ fn preparedCallFromPreToolUseOutcome(
     };
 }
 
-/// Returns an owned copy for an already-blocked call, never for execution.
 pub fn dupeBlockedToolCall(alloc: Allocator, call: ToolCall) !ToolCall {
     var replay = call;
     if (call.provenance != .provider_executed) {
@@ -466,7 +458,6 @@ pub fn dupeBlockedToolCall(alloc: Allocator, call: ToolCall) !ToolCall {
     return types.dupeToolCall(alloc, replay);
 }
 
-/// Blocks one call with the model-facing output `kind` names.
 pub fn makePreparedBlocked(
     alloc: Allocator,
     call: ToolCall,

@@ -13,16 +13,8 @@ import {
 } from "./tmux-helpers";
 import { expectRemoteLoginNeverSent, fakeUser, type RemoteSetupFixture, seedConsent, startRemoteSetupFixture } from "./remote-setup-fixture";
 
-// fx runs the built binary against a fake model gateway. A rule in the private sandbox
-// config places a shell call, and fx starts the built-in runner (`fx __fx_runner__`),
-// which talks to the fake Vercel API this file starts. A third-party provider gets the
-// L2 argv instead, and only its own script runs. tests/tla/drivers/sandbox/driver.ts
-// walks the provider path along tests/tla/sandbox/SandboxProviderTrace.tla.
 const TIMEOUT = 120_000;
 
-// The built-in runner's login and setup go to one fake Vercel API for this file.
-// Every test root lives under one base folder, which the fake maps to its own folder
-// (macRoots), so a command's mkdir and the push agree on one path.
 const macBase = realpathSync(mkdtempSync(join(tmpdir(), "fx-sandbox-provider-")));
 let remoteSetup: RemoteSetupFixture;
 beforeAll(() => {
@@ -89,14 +81,10 @@ async function withFixture(
   }
 }
 
-// The fake Vercel API's requests made since this fixture started. The API is shared by
-// the file, so a fixture reads only its own entries.
 function apiSince(fixture: Fixture) {
   return remoteSetup.api.log.slice(fixture.logStart);
 }
 
-// This fixture's exec commands, as the fake saw them: a start for each, and an exit
-// once it ended.
 function events(fixture: Fixture): Array<Record<string, unknown>> {
   const ids = new Set(apiSince(fixture).filter((entry) => entry.route === "cmd" && entry.kind === "exec").map((entry) => entry.commandId));
   const out: Array<Record<string, unknown>> = [];
@@ -108,8 +96,6 @@ function events(fixture: Fixture): Array<Record<string, unknown>> {
   return out;
 }
 
-// The requests that mean a command reached the sandbox or ran in it: a sandbox create,
-// or an exec command.
 function execRequests(fixture: Fixture) {
   return apiSince(fixture).filter((entry) => entry.route === "createSandbox" || (entry.route === "cmd" && entry.kind === "exec"));
 }
@@ -140,7 +126,6 @@ async function ask(fixture: Fixture, options: { save?: boolean; env?: Record<str
   return result;
 }
 
-// Every tool result text fx sent back, in order.
 function toolTexts(gateway: Gateway): string {
   const texts: string[] = [];
   for (const request of gateway.requests.slice(1)) {
@@ -213,7 +198,6 @@ describe("sandbox provider end to end", () => {
           await ask(fixture);
           const text = toolTexts(fixture.gateway);
           expect(text).toContain("secret=[]");
-          // N14: an isolated run's note names the runs folder, not the repository.
           expect(text).toContain("fx: ran isolated on vercel:fx-test-team/fx-test-project; ");
           expect(text).toMatch(/ files? saved in \S+\/runs\/\S+/);
           const created = apiSince(fixture).find((entry) => entry.route === "createSandbox")!;
@@ -286,8 +270,6 @@ describe("sandbox provider end to end", () => {
     TIMEOUT,
   );
 
-  /// Polls the fake sandbox until a command runs there. The fake has no start signal to wait on, so this
-/// checks the state the stop depends on, with a deadline.
 async function waitForRunningCommand(timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!remoteSetup.api.commands().some((command) => command.status === "running")) {
@@ -305,7 +287,6 @@ test(
           responses: [
             fakeShellRun("run_1", "sleep 30", { yield_time_ms: 500 }),
             async (body) => {
-              // The stop follows the start: it is sent once the sandbox runs the command, not after a fixed yield.
               await waitForRunningCommand();
               return fakeGatewayToolCall("stop_1", "shell", { request: { action: "stop", session_id: sessionId(body) } });
             },
@@ -318,11 +299,9 @@ test(
           expect(apiSince(fixture).some((entry) => entry.route === "kill")).toBe(true);
           const ids = new Set(apiSince(fixture).filter((entry) => entry.route === "cmd" && entry.kind === "exec").map((entry) => entry.commandId));
           expect(remoteSetup.api.commands().filter((command) => ids.has(command.id)).map((command) => command.status)).toContain("killed");
-          // A 30 second command that was stopped ends well inside this bound.
           expect(Date.now() - started).toBeLessThan(20_000);
         },
       );
-      // Once per file: the fake saw only the test token, never the login.
       expectRemoteLoginNeverSent(remoteSetup.api);
     },
     TIMEOUT,

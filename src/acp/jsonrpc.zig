@@ -30,10 +30,6 @@ pub fn writeJsonStr(s: []const u8, w: *std.Io.Writer) !void {
     try w.writeByte('"');
 }
 
-/// Writes JSON a caller built into a frame. Frames are newline-delimited, and
-/// valid JSON holds a raw CR or LF only as whitespace between tokens, so each
-/// one is written as a space. A host tool call's input, for example, is the
-/// model's own text and may be pretty-printed.
 fn writeOneLine(w: *std.Io.Writer, json: []const u8) !void {
     if (std.mem.findScalar(u8, json, '\n') == null and std.mem.findScalar(u8, json, '\r') == null) {
         return w.writeAll(json);
@@ -53,7 +49,6 @@ pub const ErrorCode = struct {
     pub const invalid_request: i64 = -32600;
     pub const method_not_found: i64 = -32601;
     pub const invalid_params: i64 = -32602;
-    /// A turn stopped at the crash-loop guard (`recovery.crash_loop_notice`).
     pub const crash_loop: i64 = -32001;
     pub const internal_error: i64 = -32603;
 };
@@ -80,7 +75,6 @@ pub const Message = struct {
 pub const RpcError = struct {
     code: i64,
     message: []const u8,
-    /// `code` names the error; `model` and `capability` are written only when set.
     data: ?struct {
         code: []const u8,
         model: ?[]const u8 = null,
@@ -88,17 +82,11 @@ pub const RpcError = struct {
     } = null,
 };
 
-/// What parseFrame makes of one line: a message to dispatch, or a frame that the
-/// nesting limit refused, with what its answer needs.
 pub const Frame = union(enum) {
     message: Message,
     too_deep: TooDeep,
 };
 
-/// A frame refused for nesting past max_value_depth. A notification gets no
-/// answer. Any other frame gets an invalid request answer with this id, or with
-/// a null id. A notification's method and a string id are allocated; free them
-/// with freeTooDeep.
 pub const TooDeep = union(enum) {
     notification: []u8,
     answer: ?RequestId,
@@ -121,8 +109,6 @@ pub fn parseMessage(alloc: Allocator, line: []const u8) !Message {
     };
 }
 
-/// Parses one line once. A frame that nests too deep is classified from the
-/// object it already parsed, so its answer needs no second parse.
 pub fn parseFrame(alloc: Allocator, line: []const u8) !Frame {
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch
         return error.ParseError;
@@ -175,10 +161,6 @@ fn buildMessage(alloc: Allocator, root: std.json.Value) !Message {
     return msg;
 }
 
-/// Classifies a frame that buildMessage refused for nesting. It is a
-/// notification only when it names a method, has no id, and has neither a
-/// result nor an error: a frame that carries a result is never dropped as a
-/// notification. Any other frame keeps its id only when it names a method.
 fn classifyTooDeep(alloc: Allocator, object: std.json.ObjectMap) !TooDeep {
     const method = object.get("method") orelse return .{ .answer = null };
     if (method != .string or method.string.len == 0) return .{ .answer = null };
@@ -194,18 +176,12 @@ fn classifyTooDeep(alloc: Allocator, object: std.json.ObjectMap) !TooDeep {
     return .{ .answer = answer_id };
 }
 
-/// The most arrays and objects one value may nest. std.json.Stringify aborts
-/// past this depth, so every value that came from outside is checked with
-/// `exceedsValueDepth` before it is stringified.
 pub const max_value_depth: usize = json_depth.stringify_max_depth;
 
-/// Whether `value` nests more than `max_value_depth` arrays or objects. The walk
-/// stops at the limit, so a deeper value is never followed past it.
 pub fn exceedsValueDepth(value: std.json.Value) bool {
     return nestsBeyond(value, max_value_depth);
 }
 
-/// Whether `value` nests more than `levels` further arrays or objects.
 fn nestsBeyond(value: std.json.Value, levels: usize) bool {
     switch (value) {
         .array => |array| {
@@ -437,9 +413,6 @@ pub const Reader = struct {
         return initCallback(context, read_fn);
     }
 
-    // Native ACP uses raw read(2) because Linux may pass socket-based stdin to
-    // child processes. WASI has no std.posix surface, so use the injected std.Io
-    // backend and let the host's fd_read import suspend through JSPI.
     fn readStdin(_: ?*anyopaque, destination: []u8) usize {
         if (comptime host_target.is_wasm) {
             return std.Io.File.stdin().readStreaming(
@@ -1022,8 +995,6 @@ test "Writer keeps each frame on one line when caller JSON has line breaks" {
             try self.bytes.appendSlice(std.testing.allocator, frame);
         }
     };
-    // A model's tool input as some models send it: pretty-printed with LF and
-    // CRLF line breaks, holding an escaped newline that must survive.
     const input = "{\n  \"items\": [\r\n\t{\"text\": \"a\\nb\"}\n  ]\n}";
     var capture: Capture = .{};
     defer capture.bytes.deinit(alloc);
@@ -1078,8 +1049,6 @@ fn appendFuzzText(smith: *std.testing.Smith, w: *std.Io.Writer) !void {
     for (0..smith.valueRangeAtMost(u8, 0, 12)) |_| try w.writeAll(fuzz_text_pieces[smith.index(fuzz_text_pieces.len)]);
 }
 
-/// Writes a JSON value, sometimes pretty-printed across lines as a model's
-/// tool input can be.
 fn appendFuzzJson(alloc: Allocator, smith: *std.testing.Smith, w: *std.Io.Writer, depth: u8) !void {
     const spaces = [_][]const u8{ "", " ", "\n", "\r\n", "\t" };
     try w.writeAll(spaces[smith.index(spaces.len)]);
@@ -1148,7 +1117,6 @@ fn expectFuzzFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
         else => try writer.writeError(alloc, id, .{ .code = ErrorCode.invalid_params, .message = text.written() }),
     }
 
-    // One frame is one line of JSON.
     const frame = sink.out.items;
     try std.testing.expect(frame.len > 0 and frame[frame.len - 1] == '\n');
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frame, "\n"));
@@ -1157,7 +1125,6 @@ fn expectFuzzFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
     const object = parsed.value.object;
     try std.testing.expectEqualStrings("2.0", object.get("jsonrpc").?.string);
 
-    // It carries what the caller wrote.
     if (kind != 1) try expectFuzzId(id, object.get("id").?);
     if (kind <= 1) try std.testing.expectEqualStrings(text.written(), object.get("method").?.string);
     if (kind == 3) try std.testing.expectEqualStrings(text.written(), object.get("error").?.object.get("message").?.string);
@@ -1172,7 +1139,6 @@ fn expectFuzzFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
         try std.testing.expectEqualStrings(expected_text, actual_text);
     }
 
-    // The server's own parser reads it back, and parseFrame reads the same frame.
     if (kind >= 2 or text.written().len > 0) {
         var message = try parseMessage(alloc, frame[0 .. frame.len - 1]);
         defer freeMessage(alloc, &message);
@@ -1190,11 +1156,6 @@ fn expectFuzzFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
     }
 }
 
-/// A frame too deep to stringify, built from fuzzed bytes: its params, or its
-/// result, sit inside more arrays than max_value_depth allows. parseFrame must
-/// refuse it. A notification needs a method, no id, and no result or error;
-/// any other refused frame is answered with its integer or string id when it
-/// has a method, and with a null id when it has none.
 fn expectFuzzTooDeepFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
     var text: std.Io.Writer.Allocating = .init(alloc);
     defer text.deinit();
@@ -1211,8 +1172,6 @@ fn expectFuzzTooDeepFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
         else => .null,
     };
     const with_id = smith.value(bool);
-    // 0: a method with params, a request or a notification by its id.
-    // 1: a response, with no method. 2: a method with a result, a mixed frame.
     const kind = smith.valueRangeAtMost(u8, 0, 2);
 
     var line: std.Io.Writer.Allocating = .init(alloc);
@@ -1277,9 +1236,6 @@ fn expectFuzzLines(alloc: Allocator, smith: *std.testing.Smith) !void {
     }
     const limit: usize = smith.valueRangeAtMost(u16, 1, 48);
 
-    // A line ends at a newline. An empty line is skipped, a line over the
-    // limit is reported once as an overflow, and a final line without a
-    // newline is dropped unless it is over the limit.
     var expected: std.ArrayList(?[]const u8) = .empty;
     defer expected.deinit(alloc);
     var rest: []const u8 = stream.items;

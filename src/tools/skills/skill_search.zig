@@ -72,8 +72,6 @@ fn reportDiagnostics(
     }
 }
 
-/// The caller owns the result, allocated in `alloc`. The identity checks run
-/// in `scratch_alloc` and are freed on return.
 fn renderProjectedSearch(
     alloc: Allocator,
     scratch_alloc: Allocator,
@@ -98,9 +96,6 @@ fn renderProjectedSearch(
         {
             continue;
         }
-        // A copy of a skill already found gives the model nothing to choose
-        // between, so only the first in discovery order is, as the skill
-        // catalog and the toolbox menu list it.
         if (skill_runtime.listsSameSkill(listed.items, skill.*)) continue;
         try listed.append(alloc, skill.*);
         documents[document_count] = .{
@@ -244,8 +239,6 @@ test "skill search checks each identity in the scratch allocator, not in the tur
     );
     try std.testing.expect(std.mem.find(u8, result.model_output, "\"name\":\"review\"") != null);
     try std.testing.expectEqual(@as(usize, 1), result.count);
-    // The check of the name that is not text builds a notice; it is built
-    // in the scratch allocator, which frees it when the search returns.
     try std.testing.expect(scratch.requested_bytes > 0);
 }
 

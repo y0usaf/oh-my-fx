@@ -1,10 +1,3 @@
-// McpRules: the real `fx ask`, in full access, auto and ask, with a deny rule
-// on MCP tools, against a small stdio server and a large HTTP server
-// (tests/e2e/mcp-rules-paths.ts scripts the model's calls through a fake
-// gateway). Each path's answer for each tool is recorded as a trace, and
-// TLC checks it against McpRules.tla: in full access no path hides a tool
-// the access allows, in ask and auto every path hides a denied one, and all
-// paths agree. A test named "control:" holds on the code before the fix.
 import { expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -20,7 +13,6 @@ const MODEL: Record<string, Value> = { ObsTools: ["a", "b", "c"], ObsOwnRules: [
 type Mode = "full" | "auto" | "ask";
 const MODE_NAME: Record<Mode, string> = { full: "full", auto: "auto", ask: "ask" };
 
-/** `childMode` is the mode a subagent runs in: its profile's, else `mode`. */
 interface Run { mode: Mode; childMode?: Mode; agent: "main" | "child"; rules: Record<string, unknown>; denied: string[]; view: string[]; childServers?: string[]; readOnly?: boolean }
 
 async function trace(label: string, runs: Run[]): Promise<TraceRecord[]> {
@@ -32,7 +24,6 @@ async function trace(label: string, runs: Run[]): Promise<TraceRecord[]> {
     expect([run.mode, run.agent, result.code, result.stderr.slice(-200)]).toEqual([run.mode, run.agent, 0, result.stderr.slice(-200)]);
     if (previous === null) records.push({ event: "init", data: { mode: MODE_NAME[run.mode], childMode: MODE_NAME[run.childMode ?? run.mode], denied: run.denied, view: run.view } });
     else if (previous !== run.mode) records.push({ event: "mode", data: { mode: MODE_NAME[run.mode] } });
-    // A new subagent in another mode than the last one.
     const childMode = run.childMode ?? run.mode;
     if (run.agent === "child" && previousChild !== null && previousChild !== childMode) records.push({ event: "child", data: { mode: MODE_NAME[childMode] } });
     previous = run.mode;
@@ -83,7 +74,6 @@ test("a subagent limited to the large server, in full access: its access holds a
 }, 900_000);
 
 test("a subagent whose profile sets its own mode: the host's list follows the mode the child runs in (trace ACCEPTED with the fix)", async () => {
-  // The host in auto and the child in full access, then the host in full access and the child in auto.
   const records = await trace("mixed", [
     { mode: "auto", childMode: "full", agent: "child", rules: DENY_AB, denied: ["a", "b"], view: ALL },
   ]);

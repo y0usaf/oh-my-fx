@@ -1,13 +1,9 @@
-// TLC trace validation: turns one observed run into the generated
-// AcpSessionStateObs module and asks TLC whether it is a behavior of
-// tests/tla/acp/AcpSessionState.tla, through AcpSessionStateTrace.tla.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runTlc, sha256Text, writeJson } from "./tlc";
 
 export type StatusAnswer = { kind: "ok" | "unknown" | "no_method" | "busy" | "none"; status: string; state: string };
 
-/// One step of the run, with what the driver observed.
 export type Observation = {
   act: "open" | "close" | "prompt" | "end" | "list" | "peer" | "status" | "sync";
   s: string;
@@ -64,7 +60,6 @@ const TRACE_CFG = [
 
 export type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 
-/// Runs TLC on one observed run, and says whether the model accepts it.
 async function check(observations: Observation[], dir: string, bounds: Bounds) {
   mkdirSync(dir, { recursive: true });
   const obs = obsModule(observations, bounds);
@@ -85,8 +80,6 @@ export async function validate(observations: Observation[], dir: string, bounds:
   const { verdict, run, finalIndex, obs } = await check(observations, dir, bounds);
   let matched = verdict === "ACCEPTED" ? observations.length : 0;
   if (verdict === "REJECTED") {
-    // Client reads don't advance i, so TLC's depth doesn't give the first
-    // step that fails. Find the longest prefix the model accepts instead.
     let low = 0;
     let high = observations.length - 1;
     while (low < high) {

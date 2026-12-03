@@ -41,8 +41,6 @@ const max_server_id_bytes: usize = 256;
 
 pub const OwnedServerConfigs = struct {
     items: std.ArrayList(mcp_contract.McpServerConfig) = .empty,
-    /// What fx skipped from the profile and the project, as a host holds it: the notes `/mcp list` shows. Owned, in
-    /// `alloc`; `prepare` and `reloadHost` give a host its own copy.
     notes: []const []const u8 = &.{},
     mod_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null,
     mods_root: if (build_options.libfx) struct {} else ?[]u8 = if (build_options.libfx) .{} else null,
@@ -59,7 +57,6 @@ pub const OwnedServerConfigs = struct {
         self.* = undefined;
     }
 
-    /// Keeps `notes`, which the caller made in `alloc`, replacing any earlier ones.
     pub fn setNotes(self: *OwnedServerConfigs, alloc: Allocator, notes: []const []const u8) void {
         for (self.notes) |note| alloc.free(note);
         alloc.free(self.notes);
@@ -82,7 +79,6 @@ fn copyNotes(alloc: Allocator, notes: []const []const u8) Allocator.Error![]cons
 }
 
 pub const Preparation = union(enum) {
-    /// The session supplied no servers.
     none,
     host: *mcp_host.Host,
     failed: []u8,
@@ -108,9 +104,6 @@ pub const Preparation = union(enum) {
     }
 };
 
-/// Parses the authoritative ACP `mcpServers` list into owned core configs.
-/// An omitted list is authoritative empty. The returned configs must be
-/// deinitialized or moved into `prepare`.
 pub fn parse(alloc: Allocator, params_raw: ?[]const u8) ParseError!OwnedServerConfigs {
     const params = params_raw orelse return error.MissingParams;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
@@ -134,14 +127,10 @@ pub fn parse(alloc: Allocator, params_raw: ?[]const u8) ParseError!OwnedServerCo
     return configs;
 }
 
-/// Parses the authoritative ACP `session/resume` MCP server list.
 pub fn parseResume(alloc: Allocator, params_raw: ?[]const u8) ParseError!OwnedServerConfigs {
     return parse(alloc, params_raw);
 }
 
-/// The invalid-params message when two of the session's servers share a
-/// name, whose tools would share one exposed name; null when every name is
-/// unique. Caller owns the message.
 pub fn duplicateNameMessage(alloc: Allocator, configs: *const OwnedServerConfigs) Allocator.Error!?[]u8 {
     const items = configs.items.items;
     for (items, 0..) |config, i| {
@@ -153,27 +142,20 @@ pub fn duplicateNameMessage(alloc: Allocator, configs: *const OwnedServerConfigs
     return null;
 }
 
-/// Starts a host for the session's servers; each server starts when the
-/// model first needs it. A failed result owns its rendered diagnostic.
 pub fn prepare(
     alloc: Allocator,
     configs: *const OwnedServerConfigs,
-    /// The session's workspace, whose `.mcp.json` servers keep their own logins.
     workspace_root: []const u8,
     questions: elicitation.Capabilities,
     url_completions: ?tool_mcp_runtime.LegacyUrlCompletionSink,
 ) Allocator.Error!Preparation {
-    // A host with no servers still carries the notes saying why, as the terminal app's does.
     if (configs.items.items.len == 0 and configs.notes.len == 0) return .none;
     const home = io_mod.homeDir() orelse return .{ .failed = try alloc.dupe(u8, "MCP servers: " ++ io_mod.no_home_dir_reason ++ ".") };
-    // Read only while the host starts.
     var inherited = io_mod.cloneEnvironMap(alloc) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failed = try alloc.print("MCP servers could not read the environment: {s}", .{@errorName(err)}) },
     };
     defer inherited.deinit();
-    // Servers shared with other fx sessions live under the profile's folder;
-    // when it can't be named, each server stays in this process.
     const fx_home: ?[]u8 = profile_paths.rootDir(alloc, home) catch |err| blk: {
         debug_trace.logf("mcp", "MCP servers run in this session reason=no fx home err={s}", .{@errorName(err)});
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -213,13 +195,7 @@ pub fn prepare(
     return .{ .host = h };
 }
 
-/// Applies `configs` to a running host where it stands, as the terminal app's
-/// reload does (`Host.reload`). A server whose config is the same keeps
-/// running with its connection and calls. A removed or changed one stops, and
-/// its calls end cancelled. An added one starts when the model first needs it.
-/// Threads that use the host meanwhile are safe.
 pub fn reloadHost(alloc: Allocator, host: *mcp_host.Host, configs: *const OwnedServerConfigs) !void {
-    // Read only while the host reloads.
     var inherited = try io_mod.cloneEnvironMap(alloc);
     defer inherited.deinit();
     var cloned_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
@@ -233,7 +209,6 @@ pub fn reloadHost(alloc: Allocator, host: *mcp_host.Host, configs: *const OwnedS
             },
         };
     }
-    // The host owns these from here, also when the reload fails.
     try host.reloadWithPins(
         configs.items.items,
         &inherited,
@@ -269,8 +244,6 @@ pub fn parseErrorMessage(err: ParseError) []const u8 {
     };
 }
 
-// Keep fallible config construction behind caller-owned storage so error
-// returns do not materialize the complete config payload.
 noinline fn parseServerInto(
     out: *mcp_contract.McpServerConfig,
     alloc: Allocator,
@@ -337,22 +310,14 @@ noinline fn parseServerInto(
     };
 }
 
-/// A server the client supplies for a session is relevant to that session, so
-/// its tools stay advertised on every turn unless the client sets
-/// `_meta.fx.alwaysLoaded` to false.
 fn alwaysLoadedPreference(object: std.json.ObjectMap) bool {
     return acp_types.fxMetaBool(object, "alwaysLoaded") orelse true;
 }
 
-/// The client's server is shared with other sessions whose launch config
-/// matches, unless it sets `_meta.fx.shared` to false because it keeps state
-/// per client.
 fn sharedPreference(object: std.json.ObjectMap) bool {
     return acp_types.fxMetaBool(object, "shared") orelse true;
 }
 
-/// MCP over ACP, a draft ACP proposal fx doesn't speak: the server is kept,
-/// so the model's server catalog says why it is unavailable.
 fn parseAcpServerInto(
     out: *mcp_contract.McpServerConfig,
     alloc: Allocator,
@@ -551,7 +516,6 @@ test "ACP MCP parser shares a supplied server unless meta opts out" {
     try std.testing.expectEqual(@as(usize, 3), configs.items.items.len);
     try std.testing.expect(configs.items.items[0].shared);
     try std.testing.expect(!configs.items.items[1].shared);
-    // A value that isn't a bool is not an opt-out.
     try std.testing.expect(configs.items.items[2].shared);
 }
 
@@ -711,7 +675,6 @@ test "ACP MCP parser takes the same addresses as before: every one the endpoint 
 
 test "reloadHost gives a running host its new servers where it stands" {
     const alloc = std.testing.allocator;
-    // The host starts a server only when the model first needs it, so none starts here.
     var before = try parse(alloc,
         \\{"mcpServers":[{"name":"one","command":"/bin/one","args":[],"env":[]}]}
     );
@@ -776,7 +739,6 @@ test "reloadHost gives the host the notes for the servers fx skipped, and a relo
     try std.testing.expectEqual(@as(usize, 2), host.notes.len);
     try std.testing.expectEqualStrings(after.notes[0], host.notes[0]);
     try std.testing.expectEqualStrings(after.notes[1], host.notes[1]);
-    // The host keeps its own copy: the configs still own theirs.
     try std.testing.expect(host.notes[0].ptr != after.notes[0].ptr);
 
     after.setNotes(alloc, &.{});

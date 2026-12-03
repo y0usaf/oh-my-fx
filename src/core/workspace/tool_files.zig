@@ -1,12 +1,3 @@
-//! Files under a search root for `glob_files` and `grep_files`, listed by the
-//! native indexer and current at the time of the call. A search of the
-//! workspace or of an ordinary folder in it reuses the saved `@`-completion
-//! snapshot when the folders and rule files it depended on are unchanged; a
-//! folder search never reuses a snapshot cut at the candidate cap. Any other
-//! search scans its root.
-//! Nothing here saves a snapshot, so searches outside the workspace leave no
-//! trace under `file-index/` under the fx profile folder.
-
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const file_index = @import("file_index.zig");
@@ -22,39 +13,27 @@ pub const default_skipped_names: []const []const u8 = &indexer.default_skipped_n
 
 pub const Options = struct {
     candidate_cap: usize = default_candidate_cap,
-    /// Folder and file names skipped outside repositories and below an
-    /// ignored root. Never applied inside a repository.
     skipped_names: []const []const u8 = default_skipped_names,
     include_hidden: bool = false,
-    /// Keep hidden folders inside a repository, where git's rules alone
-    /// decide, as `git grep` did. Outside one, `include_hidden` decides.
     include_hidden_in_repository: bool = false,
 };
 
 pub const Listing = struct {
-    /// Relative to the search root, sorted bytewise. Owned by the arena.
     files: []const []const u8,
     candidate_cap: usize,
-    /// The cap or an unreadable folder or rule file left files out.
     incomplete: bool,
-    /// The candidate cap stopped the listing.
     cap_reached: bool,
     skipped_overlong: usize,
     skipped_by_name: SkippedByName,
 };
 
-/// The entries a listing left out because of their name, which happens
-/// outside a git repository and below an ignored root.
 pub const SkippedByName = struct {
     count: usize = 0,
-    /// Their distinct names, sorted bytewise. Owned by the listing's arena.
     names: []const []const u8 = &.{},
 };
 
 pub const Error = Allocator.Error || error{FileNotFound};
 
-/// Lists the files under `absolute_root`. `alloc` must be thread-safe; the
-/// result is owned by `arena`.
 pub fn list(alloc: Allocator, arena: Allocator, workspace_root: []const u8, absolute_root: []const u8, options: Options) Error!Listing {
     if (relativeInside(workspace_root, absolute_root)) |subtree| {
         if (try listFromSnapshot(alloc, arena, workspace_root, subtree, options)) |listing| return listing;
@@ -73,17 +52,11 @@ pub fn list(alloc: Allocator, arena: Allocator, workspace_root: []const u8, abso
     return collect(arena, &result.tree, "", options);
 }
 
-/// `absolute_root` relative to `workspace_root`, "" for the root itself, or
-/// null when it lies outside.
 fn relativeInside(workspace_root: []const u8, absolute_root: []const u8) ?[]const u8 {
     if (workspace_root.len == 0 or !pathing.pathInside(workspace_root, absolute_root)) return null;
     return std.mem.trimStart(u8, absolute_root[workspace_root.len..], "/");
 }
 
-/// Whether the workspace tree's entries below `subtree` are exactly what a
-/// scan of that folder would list: the walk entered it as an ordinary folder
-/// of the workspace, not as a nested repository's boundary and not below an
-/// ignored folder, where a direct scan applies the plain rules instead.
 fn subtreeFromSnapshot(tree: *const indexer.Tree, subtree: []const u8) bool {
     if (subtree.len == 0) return true;
     for (tree.folders) |folder| {
@@ -92,10 +65,6 @@ fn subtreeFromSnapshot(tree: *const indexer.Tree, subtree: []const u8) bool {
     return false;
 }
 
-/// Whether the cap lets `tree` answer a search of `subtree`. A tree cut at
-/// the cap holds only the sorted prefix with its first files: a folder past
-/// the cut lost its files, and another cap would cut elsewhere. Only a search
-/// of the whole workspace with the same cap gets that list from a new scan.
 fn capAllowsReuse(tree: *const indexer.Tree, subtree: []const u8, candidate_cap: usize) bool {
     var files: usize = 0;
     for (tree.entries) |entry| files += @intFromBool(entry.kind == .file);
@@ -116,26 +85,17 @@ fn listFromSnapshot(alloc: Allocator, arena: Allocator, workspace_root: []const 
     return try collect(arena, tree, subtree, options);
 }
 
-/// The path of a file entry relative to `subtree`, or null when the entry is
-/// not a file or is outside the subtree.
 fn subtreePath(entry: indexer.Entry, subtree: []const u8) ?[]const u8 {
     if (entry.kind != .file) return null;
     return belowSubtree(entry.path, subtree);
 }
 
-/// `path` relative to `subtree`, or null when it is not below it.
 fn belowSubtree(path: []const u8, subtree: []const u8) ?[]const u8 {
     if (subtree.len == 0) return path;
     if (path.len <= subtree.len + 1 or !std.mem.startsWith(u8, path, subtree) or path[subtree.len] != '/') return null;
     return path[subtree.len + 1 ..];
 }
 
-/// The entries `tree` skipped by name below `subtree` whose files the listing
-/// would otherwise have shown. Unless hidden folders are kept, that leaves out
-/// a skip below a hidden folder and a hidden name such as `.next`, whose files
-/// the hidden filter drops anyway (`tests/tla/indexer/SkipNote.tla`
-/// NoteHonest). Only names in `skipped_names` count, so a snapshot can never
-/// put other text in the note.
 fn skippedByName(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, skipped_names: []const []const u8, keep_hidden: bool) Allocator.Error!SkippedByName {
     var count: usize = 0;
     var names: std.ArrayList([]const u8) = .empty;
@@ -166,8 +126,6 @@ fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
 
 fn collect(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, options: Options) Allocator.Error!Listing {
     const keep_hidden = options.include_hidden or (options.include_hidden_in_repository and tree.repository);
-    // Reserve once for every file in the subtree, so the list never grows.
-    // Only the cheap checks run here; hidden paths are left out while filling.
     var upper: usize = 0;
     for (tree.entries) |entry| upper += @intFromBool(subtreePath(entry, subtree) != null);
     const files = try arena.alloc([]const u8, upper);
@@ -179,7 +137,6 @@ fn collect(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, opt
         count += 1;
     }
     return .{
-        // The unused tail belongs to the arena like the rest of the listing.
         .files = files[0..count],
         .candidate_cap = options.candidate_cap,
         .incomplete = tree.incomplete or tree.cap_reached,
@@ -189,11 +146,8 @@ fn collect(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, opt
     };
 }
 
-/// What a candidate list may have left out, for the notes a file tool appends.
 pub const Completeness = struct {
-    /// The cap or an unreadable folder or git file left files out.
     incomplete: bool = false,
-    /// The candidate cap stopped the listing.
     cap_reached: bool = false,
     candidate_cap: usize = default_candidate_cap,
     skipped_overlong: usize = 0,
@@ -209,8 +163,6 @@ pub const Completeness = struct {
         };
     }
 
-    /// Names the reason files may be missing: the cap, folders and git files
-    /// fx could not read, overlong paths, or entries skipped by name.
     pub fn writeNotes(self: Completeness, writer: *std.Io.Writer) error{OutOfMemory}!void {
         if (self.cap_reached) {
             writer.print("... candidate list may be incomplete; candidate cap {d} reached before all files were discovered\n", .{self.candidate_cap}) catch return error.OutOfMemory;
@@ -231,7 +183,6 @@ pub const Completeness = struct {
     }
 };
 
-/// Whether a folder in `path` (not its last component) is hidden.
 pub fn pathContainsHiddenDirectoryComponent(path: []const u8) bool {
     var rest = path;
     while (std.mem.findScalar(u8, rest, '/')) |slash| {
@@ -263,8 +214,6 @@ test "listing sees a file created a moment earlier and honors hidden and custom 
     }
     const root = try @import("../shared/io.zig").dirRealpathAlloc(arena, tmp.dir, "root");
 
-    // The temporary folder sits below an ignored path, so the skipped names
-    // apply; `build` is skipped by default.
     const first = try list(std.testing.allocator, arena, root, root, .{});
     try std.testing.expectEqual(@as(usize, 3), first.files.len);
     try std.testing.expectEqualStrings("a.txt", first.files[0]);
@@ -297,17 +246,12 @@ test "a listing outside a repository notes the entries it skipped by name" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = std.testing.io;
-    // `tools/build` is a file: the names skip files too.
     for ([_][]const u8{ "root/src/app.py", "root/build/config.py", "root/build/dist/deep.py", "root/dist/old.py", "root/app/build/gen.py", "root/tools/build", "root/.next/cache.js", "root/.cache/coverage/c.js" }) |sub_path| {
         try tmp.dir.createDirPath(io, std.Io.Dir.path.dirname(sub_path).?);
         try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "x" });
     }
     const root = try @import("../shared/io.zig").dirRealpathAlloc(arena, tmp.dir, "root");
 
-    // The temporary folder sits below an ignored path, so the skipped names
-    // apply as they do outside a repository. `build/dist` is inside a skipped
-    // folder and was never read. `.next` and `.cache/coverage` are left out
-    // with the hidden folders.
     const whole = try list(std.testing.allocator, arena, root, root, .{});
     try std.testing.expectEqualStrings("... skipped 4 entries named build, dist outside a git repository; pass path to search one\n", try testNotes(arena, whole));
 
@@ -318,7 +262,6 @@ test "a listing outside a repository notes the entries it skipped by name" {
     try std.testing.expectEqual(@as(usize, 0), app.files.len);
     try std.testing.expectEqualStrings("... skipped 1 entry named build outside a git repository; pass path to search one\n", try testNotes(arena, app));
 
-    // Passing the skipped folder as the path searches it.
     const build = try list(std.testing.allocator, arena, root, try std.Io.Dir.path.join(arena, &.{ root, "build" }), .{});
     try std.testing.expectEqual(@as(usize, 1), build.files.len);
     try std.testing.expectEqualStrings("config.py", build.files[0]);
@@ -341,8 +284,6 @@ test "a reused tree reports only the skipped entries below the searched folder" 
         .{ .path = "src", .kind = .directory },
         .{ .path = "src/a.py", .kind = .file },
     };
-    // As a snapshot holds them: sorted, and one name no option skips, which
-    // must never reach the note.
     const skipped = [_][]const u8{ ".cache/dist", "app/.next", "app/build", "build", "odd\nname", "web/node_modules" };
     const names = [_][]const u8{ ".next", "build", "dist", "node_modules" };
     const tree: indexer.Tree = .{ .root = "/w", .root_inode = 1, .scan_started_ns = 0, .repository = false, .incomplete = false, .cap_reached = false, .skipped_overlong = 0, .skipped_names = &names, .skipped = &skipped, .entries = &entries, .folders = &.{}, .sources = &.{} };
@@ -379,10 +320,6 @@ test "every saved input of the file_index_snapshot fuzz target starts with the l
 
 const SnapshotFuzz = struct { dir: []const u8 };
 
-/// Saves a tree whose skipped entries come from the input and loads it back,
-/// then writes more input over the saved payload under a digest that matches
-/// it and loads again. Whatever loads must collect without failing, and its
-/// note may name only the skipped names the listing was given.
 fn fuzzSnapshot(context: SnapshotFuzz, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
     const io_mod = @import("../shared/io.zig");
@@ -407,8 +344,6 @@ fn fuzzSnapshot(context: SnapshotFuzz, smith: *std.testing.Smith) anyerror!void 
         try expectConfiguredNote(arena, &loaded.trees[0]);
     }
 
-    // The file is the format's first line, a SHA-256 of the payload, and the
-    // payload (src/core/indexer/snapshot.zig).
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
     const saved = io_mod.readFileToEnd(arena, &file, 1024 * 1024) catch |err| {
         file.close(io_mod.getIo());
@@ -470,7 +405,6 @@ test "a tree cut at the cap answers only a whole-workspace search with the same 
         .{ .path = "tools", .kind = .directory },
     };
     var tree: indexer.Tree = .{ .root = "/w", .root_inode = 1, .scan_started_ns = 0, .repository = true, .incomplete = false, .cap_reached = false, .skipped_overlong = 0, .skipped_names = &.{}, .entries = &entries, .folders = &.{}, .sources = &.{} };
-    // Folder rows do not count: two files fit a cap of two.
     try std.testing.expect(capAllowsReuse(&tree, "", 2));
     try std.testing.expect(capAllowsReuse(&tree, "src", 2));
     try std.testing.expect(!capAllowsReuse(&tree, "", 1));

@@ -1,13 +1,3 @@
-//! Optional automatic permission review backed by TypeSafe's System One API.
-//!
-//! Selected with the review_model setting (or FX_REVIEW_MODEL) set to
-//! typesafeai/jev. The review request carries the same composed policy,
-//! context, and exact pending action as the default reviewer; the typed answer
-//! is mapped into one `permission_decision` tool call so parsing and every
-//! downstream consumer behave unchanged. Jev probabilities and confidence are
-//! recorded in the rationale and trace, never gated on. Requires
-//! TYPESAFE_API_KEY; TYPESAFE_BASE_URL overrides the endpoint for tests.
-
 const std = @import("std");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
@@ -22,7 +12,6 @@ const Allocator = std.mem.Allocator;
 
 const default_endpoint = "https://api.typesafe.ai/v1/systemone";
 const jev_model = "jev-latest";
-/// Gateway catalog id and evaluation-endpoint model slug.
 const gateway_model_id = "typesafe-ai/jev";
 const gateway_eval_suffix = "/v4/ai/evaluation-model";
 const gateway_chat_suffix = "/v4/ai/language-model";
@@ -45,10 +34,7 @@ const Config = struct {
     api_key: []const u8,
     endpoint: []const u8,
     cancel_flag: ?*std.atomic.Value(bool) = null,
-    /// True when the request goes to the gateway evaluation-model endpoint
-    /// with gateway credentials and protocol headers instead of TypeSafe direct.
     via_gateway: bool = false,
-    /// Gateway team selector forwarded on gateway-routed requests.
     gateway_team: ?[]const u8 = null,
 };
 
@@ -59,9 +45,6 @@ const Route = struct {
     model: []const u8,
 };
 
-/// Writes the evaluation-model sibling of a gateway chat URL into out and
-/// returns it. Returns null when the URL lacks the language-model suffix or
-/// out is too small.
 fn gatewayEvalEndpoint(chat_url: []const u8, out: []u8) ?[]const u8 {
     if (!std.mem.endsWith(u8, chat_url, gateway_chat_suffix)) return null;
     const prefix_len = chat_url.len - gateway_chat_suffix.len;
@@ -72,9 +55,6 @@ fn gatewayEvalEndpoint(chat_url: []const u8, out: []u8) ?[]const u8 {
     return out[0..total];
 }
 
-/// Picks the Jev transport: TypeSafe direct when TYPESAFE_API_KEY is set,
-/// otherwise the gateway evaluation-model endpoint with the gateway
-/// credential. eval_endpoint is scratch storage for the derived URL.
 fn resolveRoute(direct_api_key: ?[]const u8, direct_base_url: ?[]const u8, gateway_credential: []const u8, gateway_chat_url: []const u8, eval_endpoint: []u8) ?Route {
     if (direct_api_key) |key| {
         if (std.mem.trim(u8, key, " \t\r\n").len > 0) return .{
@@ -94,20 +74,12 @@ fn resolveRoute(direct_api_key: ?[]const u8, direct_base_url: ?[]const u8, gatew
     };
 }
 
-/// Whether a resolved review-model id selects the TypeSafe Jev reviewer.
-/// Accepts the gateway catalog spelling as an alias.
 pub fn isJevModelId(model: []const u8) bool {
     const trimmed = std.mem.trim(u8, model, " \t\r\n");
     return std.mem.eql(u8, trimmed, review_model_id) or
         std.mem.eql(u8, trimmed, "typesafe-ai/jev");
 }
 
-/// Provider-compatible entry point. Called from the builtin gateway reviewer
-/// when isJevModelId() matches the resolved review model. TypeSafe direct when
-/// TYPESAFE_API_KEY is set; otherwise the gateway evaluation-model endpoint
-/// with the session's gateway credential. Missing credentials degrade to an
-/// unconfigured transport outcome, which holds the action like any
-/// unavailable review.
 pub fn review(
     _: ?*anyopaque,
     alloc: Allocator,
@@ -138,13 +110,10 @@ pub fn review(
         .build_fn = buildReviewBody,
         .send_fn = sendReview,
     }, input.cancel_flag, permission_auto_classifier.Reviewer.default_timeout_ms, route.model);
-    // Jev answers with a bare decision, so there is no quote to check.
     reviewer.require_caution_proof = false;
     return reviewer.review(alloc, request);
 }
 
-/// Composes the System One request body from the reviewer's already-composed
-/// policy instruction, context message, and exact pending tool call.
 fn requestBodyJson(
     alloc: Allocator,
     model: []const u8,
@@ -215,12 +184,10 @@ fn buildReviewBody(
     _: std.Io.Clock.Timestamp,
     _: *std.atomic.Value(bool),
 ) anyerror![]u8 {
-    // This reviewer does not read stored answers, so it never gets read turns.
     if (follow_up.len > 0) return error.ReadTurnsUnsupported;
     return requestBodyJson(alloc, model, instructions, messages, target_call_id);
 }
 
-/// One parsed System One decision answer.
 const JevDecision = struct {
     decision: []const u8,
     p_clear: ?f64 = null,
@@ -249,8 +216,6 @@ fn parseJevDecision(alloc: Allocator, body: []const u8) error{ Malformed, OutOfM
         return error.Malformed;
     var result = JevDecision{ .decision = if (choice.len == 5) "clear" else "caution" };
     if (decision_answer.object.get("confidence")) |confidence| result.confidence = numberValue(confidence);
-    // The gateway envelope carries per-question confidence under
-    // providerMetadata instead of inside the answer.
     if (result.confidence == null) {
         if (root.object.get("providerMetadata")) |metadata| {
             if (metadata == .object) {
@@ -274,8 +239,6 @@ fn parseJevDecision(alloc: Allocator, body: []const u8) error{ Malformed, OutOfM
     }
     if (root.object.get("usage")) |usage| {
         if (usage == .object) {
-            // TypeSafe direct uses snake_case; the gateway envelope uses
-            // camelCase.
             if (usage.object.get("input_tokens") orelse usage.object.get("inputTokens")) |value| {
                 if (value == .integer) result.input_tokens = @intCast(value.integer);
             }
@@ -295,9 +258,6 @@ fn numberValue(value: std.json.Value) ?f64 {
     };
 }
 
-/// Synthesizes the permission_decision tool-call arguments JSON. The decision
-/// is the only authoritative field per the reviewer schema; the rationale
-/// carries the calibration evidence.
 fn decisionArgumentsJson(alloc: Allocator, jev: JevDecision) Allocator.Error![]u8 {
     const Args = struct {
         decision: []const u8,
@@ -336,10 +296,6 @@ fn deinitOwnedDecision(raw: *anyopaque, alloc: Allocator) void {
     alloc.destroy(owned);
 }
 
-/// How a review whose request failed with `err` ends. A network failure is
-/// sent again (`TransportFailure.ofError`). A proxy that rejects its
-/// credentials (407) is no network failure and rejects them again, so that
-/// review is not.
 fn fetchErrorOutcome(err: anyerror, cancelled: bool) permission_auto_classifier.TransportOutcome {
     return permission_auto_classifier.TransportOutcome.ofSendError(err, cancelled, gateway_client.networkFailureCause(err));
 }
@@ -561,8 +517,6 @@ test "a request that fails on a proxy's 407 is not sent again; network failures 
     try std.testing.expectEqual(Kind.dropped, fetchErrorOutcome(error.ProxyConnectFailed, false).failed.kind);
     try std.testing.expectEqual(Kind.offline, fetchErrorOutcome(error.ConnectionRefused, false).failed.kind);
     try std.testing.expect(fetchErrorOutcome(error.ProxyAuthenticationRequired, true) == .cancelled);
-    // The transport hands a cancel on from the proxy tunnel as `Canceled`,
-    // while its own paths spell it `Cancelled`. Both are a cancel.
     try std.testing.expect(fetchErrorOutcome(error.Canceled, false) == .cancelled);
     try std.testing.expect(fetchErrorOutcome(error.Cancelled, false) == .cancelled);
 }
@@ -571,7 +525,6 @@ test "the fake jev server stops when no client connects" {
     var server = try FakeJevServer.init(.ok);
     defer server.deinit();
     try server.start();
-    // Stop it once its thread is waiting for the client that never comes.
     io_mod.sleep(50 * std.time.ns_per_ms);
     try server.stop(5_000);
     try std.testing.expectEqual(@as(usize, 0), server.captured_len);
@@ -646,7 +599,6 @@ const FakeJevServer = struct {
         var stream = (try self.serving.accept(&self.server, zio)) orelse return;
         defer self.serving.close(zio, stream);
         if (self.serving.stopping.load(.seq_cst)) return;
-        // Read the request head (captured for assertions) and discard the body.
         var socket_buffer: [4096]u8 = undefined;
         var reader = stream.reader(zio, &socket_buffer);
         var head_bytes: usize = 0;

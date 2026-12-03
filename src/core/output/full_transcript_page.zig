@@ -5,9 +5,6 @@ pub const max_source_entries: usize = 256;
 pub const Anchor = union(enum) {
     tail,
     entry_index: usize,
-    /// A page of an older compaction cycle the transcript reads from the
-    /// session log: `back` cycles before the held entries (1 is the newest),
-    /// around one of that cycle's entries. `maxInt` is its last entry.
     archive: Archive,
 };
 

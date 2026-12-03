@@ -11,16 +11,11 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check-provider-versions.sh"
-# How the script must call curl: fail on an HTTP error (-f), print no
-# progress but print errors (-sS), and give up after 20 s.
 REQUIRED_CURL_ARGS = ("-fsS", "--max-time", "20")
 CODEX_URL = "https://registry.npmjs.org/@openai/codex/latest"
 GROK_URL = "https://x.ai/cli/stable"
 URLS = (CODEX_URL, GROK_URL)
 
-# curl keeps the last of a repeated option and has --no-<name> and short
-# forms, so only the exact call counts. Each URL's answer comes from
-# $FAKE_CURL_ANSWERS; "fail" fails like curl -f on an HTTP error.
 FAKE_CURL = r'''#!/usr/bin/env python3
 import json
 import os

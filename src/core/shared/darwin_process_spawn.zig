@@ -26,8 +26,6 @@ fn process_spawn(
     return process_spawn_inheriting_fd(userdata, options, null);
 }
 
-/// Spawns through the Darwin adapter while duplicating one borrowed descriptor
-/// to a reserved high child descriptor. The caller retains parent ownership.
 pub fn spawn_inheriting_fd(
     io: std.Io,
     options: std.process.SpawnOptions,
@@ -300,8 +298,6 @@ fn map_spawn_error(
     return map_errno(err);
 }
 
-/// The errno for a libc result code, or null when the code does not fit the
-/// errno type. A libc code is an errno, so only a bad value gets here.
 fn errno_from_code(code: c_int) ?std.posix.E {
     const Backing = @typeInfo(std.posix.E).@"enum".tag_type;
     const backing = std.math.cast(Backing, code) orelse return null;
@@ -789,8 +785,6 @@ test "parallel Darwin spawns isolate descriptors and each output reaches EOF" {
     };
     var threads: [workers.len]std.Thread = undefined;
     {
-        // The started threads go together once every spawn is done, and each
-        // is joined once, on every way out of this block.
         var started: usize = 0;
         defer {
             for (0..started) |_| start.post(io);

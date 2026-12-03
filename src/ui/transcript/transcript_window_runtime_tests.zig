@@ -1,7 +1,3 @@
-//! The transcript window driving a real transcript runtime
-//! (`transcript_window_shell.zig`): what a compaction leaves in memory, and
-//! what stays while it is still on screen.
-
 const std = @import("std");
 const runtime_mod = @import("runtime.zig");
 const transcript_store = @import("store.zig");
@@ -57,7 +53,6 @@ fn holds(runtime: *const TranscriptRuntime, needle: []const u8) bool {
     return false;
 }
 
-/// The runtime's prepared source equals a full render of what it holds.
 fn expectPreparedMatchesFull(alloc: Allocator, runtime: *TranscriptRuntime) !void {
     var resumed = try source_preparation.prepareTranscriptSource(runtime, alloc, null);
     defer resumed.deinit(alloc);
@@ -71,7 +66,6 @@ fn expectPreparedMatchesFull(alloc: Allocator, runtime: *TranscriptRuntime) !voi
     try std.testing.expectEqualDeep(full, resumed);
 }
 
-/// The window and the runtime agree on what is held.
 fn expectWindowMatchesEntries(runtime: *const TranscriptRuntime) !void {
     const window = &runtime.transcript_window.?;
     try std.testing.expectEqual(runtime.notebook.entries.items.len, window.finished.items.len + window.pending_drops.items.len);
@@ -83,8 +77,6 @@ fn expectWindowMatchesEntries(runtime: *const TranscriptRuntime) !void {
     }
 }
 
-/// Commits the runtime's current transcript as a stable frame with no row
-/// released into terminal history yet.
 fn commitStableFrame(alloc: Allocator, runtime: *TranscriptRuntime) !void {
     std.debug.assert(runtime.transcript_commit_state == .invalid);
     var metrics: types.Metrics = .{};
@@ -113,7 +105,6 @@ fn commitStableFrame(alloc: Allocator, runtime: *TranscriptRuntime) !void {
     } };
 }
 
-/// A frame the terminal accepted without scrolling.
 fn committedFrameResult() render_engine.terminal_diff.FrameCommitResult {
     return .{
         .bytes_written = 1,
@@ -128,11 +119,8 @@ fn committedFrameResult() render_engine.terminal_diff.FrameCommitResult {
     };
 }
 
-/// How many of a frame's rows the terminal history holds after it.
 const ReleasedRows = enum { none, all };
 
-/// A frame that paints the runtime's entries. It paints `resume_flow`, the
-/// pending resume source it borrows, or with null the entries' own flow.
 fn transcriptFrame(
     alloc: Allocator,
     runtime: *TranscriptRuntime,
@@ -181,8 +169,6 @@ fn transcriptFrame(
     return transition;
 }
 
-/// Gives the turn one `read_file` row per name, with the tool detail the
-/// recap counts.
 fn readFiles(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metrics, names: []const []const u8) !void {
     for (names) |name| {
         const label = try alloc.print("Read {s}", .{name});
@@ -219,8 +205,6 @@ test "the transcript window keeps all turns across compactions and turn ends" {
     try expectPreparedMatchesFull(alloc, &runtime);
     try expectWindowMatchesEntries(&runtime);
 
-    // Between turns, a compaction keeps every turn in the current session held
-    // across later turns and resizes.
     try runtime.transcriptWindowCompacted(alloc);
     try std.testing.expect(!runtime.transcriptWindowHoldsPreviousCycle());
     try std.testing.expect(holds(&runtime, "FIRST_PROMPT") and holds(&runtime, "SECOND_ANSWER"));
@@ -276,8 +260,6 @@ test "a turn summary keeps its stored recap across compactions and scrolling int
     var metrics: types.Metrics = .{};
     try runtime.enableTranscriptWindow(alloc, true);
 
-    // Turn 1 reads three files. Each read's status row carries the tool
-    // detail the recap counts, attached the way the app attaches it.
     const prompt = try alloc.dupe(u8, "READS_PROMPT");
     defer alloc.free(prompt);
     _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
@@ -311,8 +293,6 @@ test "a turn summary keeps its stored recap across compactions and scrolling int
         try std.testing.expect(std.mem.find(u8, before.bytes, "Explored 3 files") != null);
     }
 
-    // The summary's first row is the history edge of the committed frame.
-    // Rows above it go to terminal history; the summary's row stays on screen.
     try commitStableFrame(alloc, &runtime);
     var flow = try source_preparation.prepareRetentionSource(&runtime, alloc);
     defer flow.deinit(alloc);
@@ -326,8 +306,6 @@ test "a turn summary keeps its stored recap across compactions and scrolling int
     const anchor = &runtime.transcript_commit_state.stable;
     anchor.history_visual_offset = summary_first_row.?;
 
-    // A compaction, then a turn that ends. Both the turn's entries and the
-    // summary stay held, and the summary's stored recap keeps all three reads.
     try runtime.transcriptWindowCompacted(alloc);
     try runTurn(alloc, &runtime, &metrics, "NEXT_PROMPT", "NEXT_ANSWER\n");
     try std.testing.expect(holds(&runtime, "READS_PROMPT") and holds(&runtime, "Read a.txt"));
@@ -551,9 +529,6 @@ fn findLineContaining(bytes: []const u8, needle: []const u8) ?[]const u8 {
     return null;
 }
 
-/// The window holds every entry it has reported (`seen_through`), once each,
-/// in `finished` or `pending_drops`. Entries after `seen_through` are not
-/// reported yet, so they are not counted.
 fn expectReportedEntriesHeld(runtime: *const TranscriptRuntime) !void {
     const window = &runtime.transcript_window.?;
     var reported: usize = 0;
@@ -564,9 +539,6 @@ fn expectReportedEntriesHeld(runtime: *const TranscriptRuntime) !void {
 }
 
 test "a failed allocation when a turn summary is added frees its bytes once" {
-    // A failed allocation at any point of appendTurnSummaryEntry must free the
-    // summary's bytes once. std.testing's allocator panics on a double free and
-    // reports leaks, so the sweep fails if either happens.
     const backing = testing_allocator.no_resize;
     var induced_failures: usize = 0;
     var fail_after: usize = 0;
@@ -578,8 +550,6 @@ test "a failed allocation when a turn summary is added frees its bytes once" {
         var metrics: types.Metrics = .{};
         try runtime.enableTranscriptWindow(alloc, true);
 
-        // A turn that is split by a compaction and ends before any frame
-        // commits, so the commit state is invalid when its summary is appended.
         const prompt = try alloc.dupe(u8, "OOM_PROMPT");
         defer alloc.free(prompt);
         _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
@@ -588,7 +558,6 @@ test "a failed allocation when a turn summary is added frees its bytes once" {
         try readFiles(alloc, &runtime, &metrics, &.{ "d.txt", "e.txt" });
         _ = try runtime.appendAssistantTurnEntry(alloc);
         _ = try runtime.streamAssistantChunk(alloc, &metrics, "OOM_ANSWER\n");
-        // The window reports the turn's entries before the summary is appended.
         try runtime.syncTranscriptWindow(alloc);
         try expectReportedEntriesHeld(&runtime);
         try std.testing.expect(runtime.transcript_commit_state == .invalid);
@@ -613,8 +582,6 @@ test "a failed allocation when a turn summary is added frees its bytes once" {
 }
 
 test "a failed allocation when a turn summary is added keeps the window in step with the transcript" {
-    // A summary whose sync fails partway leaves the window in step with the
-    // entries, so the next sync brings both to the same state.
     const backing = testing_allocator.no_resize;
     var induced_failures: usize = 0;
     var fail_after: usize = 0;
@@ -626,8 +593,6 @@ test "a failed allocation when a turn summary is added keeps the window in step 
         var metrics: types.Metrics = .{};
         try runtime.enableTranscriptWindow(alloc, true);
 
-        // A turn that is split by a compaction and ends before any frame
-        // commits, so the commit state is invalid when its summary is appended.
         const prompt = try alloc.dupe(u8, "OOM_PROMPT");
         defer alloc.free(prompt);
         _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
@@ -636,7 +601,6 @@ test "a failed allocation when a turn summary is added keeps the window in step 
         try readFiles(alloc, &runtime, &metrics, &.{ "d.txt", "e.txt" });
         _ = try runtime.appendAssistantTurnEntry(alloc);
         _ = try runtime.streamAssistantChunk(alloc, &metrics, "OOM_ANSWER\n");
-        // The window reports the turn's entries before the summary is appended.
         try runtime.syncTranscriptWindow(alloc);
         try expectReportedEntriesHeld(&runtime);
         try std.testing.expect(runtime.transcript_commit_state == .invalid);
@@ -651,7 +615,6 @@ test "a failed allocation when a turn summary is added keeps the window in step 
             break;
         }
         induced_failures += 1;
-        // The caller's error is not checked here: the window must match the entries after it either way.
         _ = result catch {};
         try expectReportedEntriesHeld(&runtime);
         try runtime.syncTranscriptWindow(alloc);
@@ -661,8 +624,6 @@ test "a failed allocation when a turn summary is added keeps the window in step 
 }
 
 test "a failed allocation when the screen clears keeps every held drop" {
-    // A screen clear that fails keeps each held drop either in the window's
-    // pending list or out of the entries, so none is lost.
     const backing = testing_allocator.no_resize;
     var induced_failures: usize = 0;
     var fail_after: usize = 0;
@@ -698,7 +659,6 @@ test "a failed allocation when the screen clears keeps every held drop" {
             break;
         }
         induced_failures += 1;
-        // The caller's error is not checked here: every held drop must still be accounted for either way.
         _ = result catch {};
         try expectWindowMatchesEntries(&runtime);
         for (pending_before) |id| {
@@ -806,15 +766,12 @@ test "transcript window: Ctrl+O shows the cycle before the compaction with the n
     try rawEntries(alloc, &runtime, &.{ "held one\n", "held two\n" });
     runtime.transcript_archive_available = true;
     try std.testing.expect(runtime.ctrlOJoinsPreviousCycle());
-    // Ctrl+O is opening, so the cycles it reads stay whole.
     _ = runtime.requestFullTranscriptOpen();
 
-    // The newest pages need the cycle before the compaction from the log.
     try std.testing.expectError(error.TranscriptArchiveNotLoaded, runtime.snapshotFullTranscriptPage(.{ .anchor = .tail, .content_revision = 0, .cols = 80 }, null, null));
     runtime.moveToFullTranscriptPage(.{ .entry_index = 0 }, .first);
     try std.testing.expectEqual(@as(?u32, 1), runtime.transcript_archive_request);
 
-    // Once it is installed the newest page shows both cycles, older first.
     try runtime.installTranscriptArchive(alloc, 1, true, try archivedCycle(alloc, 1, &.{ "older one\n", "older two\n", "older three\n" }), false);
     try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
     try std.testing.expectEqual(@as(usize, 0), runtime.full_transcript_page_anchor.entry_index);
@@ -823,8 +780,6 @@ test "transcript window: Ctrl+O shows the cycle before the compaction with the n
     try std.testing.expectEqualStrings("older one\nolder two\nolder three\nheld one\nheld two\n", joined);
     const joined_range: full_transcript_page.SourceRange = .{ .start = 0, .end = 5 };
 
-    // Above it, the cycles before come one at a time; the oldest has nothing
-    // above; below each is the next newer one and then the joined view.
     const further = runtime.olderPageAnchor(.{ .entry_index = 0 }, joined_range).?;
     try std.testing.expectEqual(@as(u32, 2), further.archive.back);
     runtime.moveToFullTranscriptPage(further, .last);
@@ -839,32 +794,25 @@ test "transcript window: Ctrl+O shows the cycle before the compaction with the n
     const back_down = runtime.newerPageAnchor(runtime.full_transcript_page_anchor, oldest_range).?;
     try std.testing.expectEqual(@as(usize, 0), back_down.entry_index);
 
-    // Back down, the joined view loads its cycle again and lands on its top.
     runtime.moveToFullTranscriptPage(back_down, .first);
     try std.testing.expectEqual(@as(?u32, 1), runtime.transcript_archive_request);
     try runtime.installTranscriptArchive(alloc, 1, true, try archivedCycle(alloc, 1, &.{ "older one\n", "older two\n", "older three\n" }), false);
     try std.testing.expectEqual(@as(usize, 0), runtime.full_transcript_page_anchor.entry_index);
     try std.testing.expectEqual(@as(?u32, runtime_mod.archiveEntryIdBase(1)), runtime.full_transcript.bookmark_entry_id);
 
-    // A failed load returns Ctrl+O to the held entries; closing frees the cycle.
     runtime.moveToFullTranscriptPage(further, .last);
     runtime.failTranscriptArchive();
     try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
     try std.testing.expectEqual(@as(usize, 0), runtime.full_transcript_page_anchor.entry_index);
     try std.testing.expect(runtime.transcript_archive_failed);
-    // The next cycle that loads takes the notice away, and so does closing.
     runtime.moveToFullTranscriptPage(back_down, .first);
     try runtime.installTranscriptArchive(alloc, 1, true, try archivedCycle(alloc, 1, &.{ "older one\n", "older two\n", "older three\n" }), false);
     try std.testing.expect(!runtime.transcript_archive_failed);
-    // A cycle read across a damaged log line says so from then on, even
-    // after an undamaged cycle loads.
     try runtime.installTranscriptArchive(alloc, 1, true, try archivedCycle(alloc, 1, &.{ "older one\n", "older two\n", "older three\n" }), true);
     try std.testing.expect(runtime.transcript_archive_damaged);
     try std.testing.expect(!runtime.transcript_archive_failed);
     try runtime.installTranscriptArchive(alloc, 1, true, try archivedCycle(alloc, 1, &.{ "older one\n", "older two\n", "older three\n" }), false);
     try std.testing.expect(runtime.transcript_archive_damaged);
-    // Damage that hides the requested cycle ends the request, as a failed
-    // load does, but without the retry.
     runtime.moveToFullTranscriptPage(further, .last);
     try std.testing.expectEqual(@as(?u32, 2), runtime.transcript_archive_request);
     runtime.damageTranscriptArchive();
@@ -872,15 +820,11 @@ test "transcript window: Ctrl+O shows the cycle before the compaction with the n
     try std.testing.expectEqual(@as(usize, 0), runtime.full_transcript_page_anchor.entry_index);
     try std.testing.expect(runtime.transcript_archive_damaged);
     try std.testing.expect(!runtime.transcript_archive_failed);
-    // Closing takes the failed-load notice away, but the damaged line is
-    // still in the log, so the damage notice stays until the transcript is
-    // cleared.
     runtime.moveToFullTranscriptPage(further, .last);
     runtime.failTranscriptArchive();
     runtime.closeFullTranscriptState();
     try std.testing.expect(!runtime.transcript_archive_failed);
     try std.testing.expect(runtime.transcript_archive_damaged);
-    // The cycle the newest pages join stays for the next open.
     try std.testing.expectEqual(@as(u32, 1), runtime.transcript_archive.?.back);
     try std.testing.expect(runtime.full_transcript_page_anchor == .tail);
     runtime.clearFullTranscriptDetails(alloc);
@@ -934,7 +878,6 @@ test "transcript window: each command's output is bounded on its own" {
     var sink = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     const alloc = std.testing.allocator;
-    // Room for six short lines per command.
     const cap = 6 * command_output_runtime.commandOutputLineRetainedBytes("line-00".len);
     var runtime = TranscriptRuntime{
         .stdout_file = sink,
@@ -962,8 +905,6 @@ test "transcript window: each command's output is bounded on its own" {
     try std.testing.expect(first.retention_overflow);
     try std.testing.expect(first.lines.items.len < first.total_lines);
 
-    // The next command keeps all of its output though the transcript holds
-    // more than the cap.
     for (0..3) |index| {
         try runtime.writeCommandOutputChunk(alloc, &metrics, styles, .stdout, try std.mem.print(&line, "next-{d}\n", .{index}), true);
     }
@@ -975,7 +916,6 @@ test "transcript window: each command's output is bounded on its own" {
     try std.testing.expect(transcript_store.retainedStructuredBytes(&runtime) > cap);
 }
 
-/// An older cycle of `count` entries, `older 0` first.
 fn numberedCycle(alloc: Allocator, count: usize) !TranscriptRuntime {
     var archived = testRuntime(alloc);
     errdefer archived.deinit(alloc);
@@ -995,18 +935,13 @@ test "transcript window: between turns the newest Ctrl+O page reads the cycle it
     try rawEntries(alloc, &runtime, &.{"held\n"});
     runtime.transcript_archive_available = true;
 
-    // During a turn, a closed Ctrl+O reads nothing from the log.
     runtime.transcript_window.?.state.turn_open = true;
     try runtime.prewarmFullTranscriptPage(null, null);
     try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
-    // Between turns it asks for the cycle the newest page joins, so the
-    // next Ctrl+O opens without reading the log.
     runtime.transcript_window.?.state.turn_open = false;
     try runtime.prewarmFullTranscriptPage(null, null);
     try std.testing.expectEqual(@as(?u32, 1), runtime.transcript_archive_request);
 
-    // Read while closed, the cycle keeps only what the newest page shows:
-    // a page of 256 entries, which the held one ends.
     try runtime.installTranscriptArchive(alloc, 1, true, try numberedCycle(alloc, 300), false);
     try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
     try std.testing.expectEqual(@as(usize, 255), runtime.transcript_archive.?.runtime.notebook.entries.items.len);
@@ -1016,8 +951,6 @@ test "transcript window: between turns the newest Ctrl+O page reads the cycle it
     try std.testing.expect(std.mem.startsWith(u8, newest, "older 45\nolder 46\n"));
     try std.testing.expect(std.mem.endsWith(u8, newest, "older 299\nheld\n"));
 
-    // A page that reaches into what was let go reads the whole cycle again,
-    // whose indexes are the same, and lands on the entry it asked for.
     _ = runtime.requestFullTranscriptOpen();
     try std.testing.expectError(error.TranscriptArchiveNotLoaded, runtime.snapshotFullTranscriptPage(.{ .anchor = .{ .entry_index = 44 }, .content_revision = 0, .cols = 80 }, null, null));
     runtime.moveToFullTranscriptPage(.{ .entry_index = 44 }, .last);
@@ -1029,12 +962,9 @@ test "transcript window: between turns the newest Ctrl+O page reads the cycle it
     defer alloc.free(above);
     try std.testing.expect(std.mem.startsWith(u8, above, "older 0\n"));
 
-    // Closing trims it again.
     runtime.closeFullTranscriptState();
     try std.testing.expectEqual(@as(usize, 45), runtime.transcript_archive.?.trimmed);
 
-    // A compaction makes that cycle two back: it goes, and a read started
-    // before it is stale.
     const generation = runtime.transcript_archive_generation;
     try runtime.transcriptWindowCompacted(alloc);
     try std.testing.expect(runtime.transcript_archive == null);
@@ -1058,7 +988,6 @@ test "transcript window: when the held entries fill the newest page, the joined 
     defer alloc.free(newest);
     try std.testing.expect(std.mem.startsWith(u8, newest, "held 0\n"));
     try std.testing.expect(std.mem.endsWith(u8, newest, "held 255\n"));
-    // The page above reaches the cycle, which then loads whole.
     _ = runtime.requestFullTranscriptOpen();
     runtime.moveToFullTranscriptPage(.{ .entry_index = 2 }, .last);
     try std.testing.expectEqual(@as(?u32, 1), runtime.transcript_archive_request);
@@ -1071,20 +1000,16 @@ test "transcript window: a joined cycle that cannot keep a clean newest page goe
     try runtime.enableTranscriptWindow(alloc, true);
     try rawEntries(alloc, &runtime, &.{"held\n"});
     runtime.transcript_archive_available = true;
-    // A pinned entry stays through a drop, so trimming would leave a gap.
     var archived = try numberedCycle(alloc, 300);
     archived.notebook.entries.items[0].raw_bytes.lifecycle_pinned = true;
     try runtime.installTranscriptArchive(alloc, 1, true, archived, false);
     try std.testing.expect(runtime.transcript_archive == null);
-    // Reading it again would trim it the same way: the newest page waits
-    // for Ctrl+O to open.
     try runtime.prewarmFullTranscriptPage(null, null);
     try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
     _ = runtime.requestFullTranscriptOpen();
     try runtime.prewarmFullTranscriptPage(null, null);
     try std.testing.expectEqual(@as(?u32, 1), runtime.transcript_archive_request);
     runtime.closeFullTranscriptState();
-    // In a resumed session, a new cycle in memory still allows joining the archive.
     try runtime.transcriptWindowResumed(alloc, false);
     try runtime.prewarmFullTranscriptPage(null, null);
     try std.testing.expectEqual(@as(?u32, 1), runtime.transcript_archive_request);
@@ -1099,12 +1024,8 @@ test "transcript window: a cycle read for a Ctrl+O that closed since stays only 
     try runtime.transcriptWindowResumed(alloc, false);
     runtime.transcript_archive_available = true;
     try runtime.installTranscriptArchive(alloc, 1, true, try archivedCycle(alloc, 1, &.{"joined\n"}), false);
-    // An older page's cycle that finished reading after the close goes, and
-    // the joined one stays.
     try runtime.installTranscriptArchive(alloc, 2, false, try archivedCycle(alloc, 2, &.{"oldest\n"}), false);
     try std.testing.expectEqual(@as(u32, 1), runtime.transcript_archive.?.back);
-    // A failed read for a closed Ctrl+O says nothing, and the newest page
-    // stops asking until the cycle changes.
     runtime.discardTranscriptArchive();
     runtime.failTranscriptArchive();
     try std.testing.expect(!runtime.transcript_archive_failed);
@@ -1143,7 +1064,6 @@ test "a transcript window drop that runs out of memory leaves the transcript as 
         const dropped_count = runtime.notebook.entries.items.len;
         try runTurn(alloc, &runtime, &metrics, "KEPT_PROMPT", "KEPT_ANSWER\n");
         try commitStableFrame(alloc, &runtime);
-        // The drop takes the atomic path: a copy, then one commit.
         const identity = runtime.committedRetentionIdentity() orelse return error.TestExpectedCommittedSource;
         try std.testing.expect(identity.lines.len > 0 and runtime.retentionSourceCols() != null);
 
@@ -1164,8 +1084,6 @@ test "a transcript window drop that runs out of memory leaves the transcript as 
             try std.testing.expectEqual(ids.items.len - dropped_count, runtime.notebook.entries.items.len);
             break;
         } else |err| {
-            // A writer over a growing buffer reports a failed allocation as
-            // WriteFailed.
             try std.testing.expect(induced);
             try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
             try std.testing.expectEqualStrings(transcript_before, runtime.notebook.transcript.items);
@@ -1173,13 +1091,10 @@ test "a transcript window drop that runs out of memory leaves the transcript as 
             for (ids.items, runtime.notebook.entries.items) |id, entry| try std.testing.expectEqual(id, entry.id());
         }
     }
-    // The drop allocates, so some of the runs above failed inside it.
     try std.testing.expect(fail_after > 0);
 }
 
 test "a transcript window drop that runs out of memory before a frame commits leaves the transcript as it was" {
-    // No frame has committed, so there is no committed source to rebase onto, and a
-    // failed allocation must still leave the transcript and its entries as they were.
     const backing = testing_allocator.no_resize;
     var induced_failures: usize = 0;
     var fail_after: usize = 0;
@@ -1502,7 +1417,6 @@ test "freed command output lines beyond compact head keep resize reprint byte-id
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
-    // Best-effort artifact cleanup; `tmp.cleanup()` removes the directory.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
 
     var runtime = testRuntime(alloc);
@@ -1629,7 +1543,6 @@ test "freed tool_details.result with result_handle keeps resize reprint and rare
         "\nFULL_RESULT_TAIL\n";
     const handle = try result_store.storeLargeResultManaged(alloc, &capability, "read-stored", "read_file", full_body);
     defer alloc.free(handle);
-    // Best-effort result cleanup; `tmp.cleanup()` removes the directory.
     defer result_store.deleteManaged(&capability, handle) catch {};
 
     var saved_rt = testRuntime(alloc);
@@ -1921,7 +1834,6 @@ test "full transcript page stays bounded over many trimmed command blocks" {
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
-    // Best-effort artifact cleanup; `tmp.cleanup()` removes the directory.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
 
     for (0..40) |step| {
@@ -2030,7 +1942,6 @@ test "trimmed command block preserves tail_trimmed across atomic flush and Ctrl+
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
-    // Best-effort artifact cleanup; `tmp.cleanup()` removes the directory.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
 
     var runtime = testRuntime(alloc);
@@ -2183,7 +2094,6 @@ test "unsaved runtime retains hidden command output entries and full Ctrl+O outp
     try std.testing.expect(!block.tail_trimmed);
     try std.testing.expectEqual(@as(usize, 200), block.lines.items.len);
 
-    // Full page: all entries stay in source.entries and Ctrl+O shows all 200 lines.
     var full_source = try runtime.snapshotFullTranscriptPage(.{
         .content_revision = runtime.notebook.full_transcript_content_revision,
         .cols = 100,
@@ -2218,7 +2128,6 @@ test "unsaved runtime retains hidden command output entries and full Ctrl+O outp
     try std.testing.expect(std.mem.find(u8, full_rendered, "NOSAVE_L199") != null);
     try std.testing.expect(std.mem.find(u8, full_rendered, "full output unavailable") == null);
 
-    // Split page: detail is on the page while the deferred command anchor entry is past range.end.
     var split_entries = [_]transcript_blocks.TranscriptEntry{full_source.entries.items[0]};
     var split_proj = try full_transcript_screen.buildProjection(
         std.heap.c_allocator,

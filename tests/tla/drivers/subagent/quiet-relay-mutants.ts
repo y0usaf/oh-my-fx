@@ -1,18 +1,3 @@
-// Plants each bug below in the quiet relay's code, one at a time, rebuilds
-// fx, and runs the relay's focused tests: the unit tests of the changed
-// files, the fx ask E2E tests, and the agent list's tmux test. A bug the
-// tests miss fails the run. The clean code must pass every command first,
-// and every file is restored after each bug, whatever happens.
-//
-// The unit tests run through a test step this script adds to build.zig for
-// the run and removes after it: `zig build test` also runs the session
-// manager's tests, whose file mode checks fail when the tests run as root,
-// so it could not tell a caught bug from a sandbox.
-//
-//   bun tests/tla/drivers/subagent/quiet-relay-mutants.ts
-//   bun tests/tla/drivers/subagent/quiet-relay-mutants.ts closed-not-checked   runs one bug
-//   bun tests/tla/drivers/subagent/quiet-relay-mutants.ts --clean              runs the tests on the clean code only
-//   bun tests/tla/drivers/subagent/quiet-relay-mutants.ts --plant <name>       runs the tests with one bug in place: exits 1 when they catch it
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT } from "../lib/tlc";
@@ -124,7 +109,6 @@ async function run(argv: string[], cwd: string): Promise<{ code: number; tail: s
   return { code, tail: `${stdout}\n${stderr}`.split("\n").slice(-12).join("\n") };
 }
 
-/** Builds fx and runs every command, stopping at the first that fails. */
 async function suite(): Promise<{ built: boolean; failed: string | null; tail: string }> {
   const build = await run(["zig", "build"], REPO_ROOT);
   if (build.code !== 0) return { built: false, failed: null, tail: build.tail };
@@ -171,9 +155,7 @@ try {
 } finally {
   writeFileSync(buildFile, originalBuild);
 }
-// Exits only after the finally above has put build.zig back.
 if (cleanFails) process.exit(2);
 console.log(`${selected.length - survived} of ${selected.length} planted bugs caught`);
-// With --plant, the tests failing on the planted bug is the expected result.
 if (plant !== undefined) process.exit(survived === 0 ? 1 : 0);
 process.exit(survived === 0 ? 0 : 1);

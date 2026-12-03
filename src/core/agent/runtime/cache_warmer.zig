@@ -1,14 +1,3 @@
-//! Keeps one conversation's Claude prompt cache entry alive: holds a copy of
-//! the last real request, wakes when the planner in `cache_warming.zig` says
-//! to, and sends each ping, the same request with a one-token reply, from its
-//! own `std.Io` task. The conversation's `SessionRuntime` owns it; the agent loop
-//! arms it after each completed request and disarms it before each send.
-//!
-//! Pings are best effort. A ping that fails or writes the entry instead of
-//! reading it stops warming until the next real request. Their usage is held
-//! here until the agent loop records it with the next request, and is traced
-//! when the conversation closes first.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const cache_warming = @import("cache_warming.zig");
@@ -21,23 +10,18 @@ const debug_trace = @import("../../shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The request to keep warm. Borrowed for the call; `arm` copies it.
 pub const ArmInput = struct {
     provider: agent_stream_provider.Provider,
     model: []const u8,
     session_id: ?[]const u8,
-    /// The exact body the request sent.
     body: []const u8,
     api_key: []const u8,
     credential_source: ?types.CredentialSource,
     account_id: ?[]const u8,
     gateway_team: ?[]const u8,
-    /// When the request started; the provider keeps the entry for its
-    /// lifetime from then.
     started_ms: i64,
 };
 
-/// One armed request, owned by the warmer.
 const Snapshot = struct {
     provider: agent_stream_provider.Provider,
     model: []u8,
@@ -90,16 +74,8 @@ const Snapshot = struct {
     }
 };
 
-/// Pings run on the warmer's own concurrent task, so a build without threads,
-/// such as libfx's WebAssembly core, keeps nothing warm.
 const threads = !builtin.single_threaded;
 
-/// The longest a ping may take before it counts as failed, which stops
-/// warming. A ping reads a cached prefix and writes one token, but on a
-/// conversation of several hundred thousand tokens the provider can take
-/// 10 to 15 seconds or more to answer it. The deadline stays far below the
-/// 270-second interval, so a slow ping still answers before the next is due
-/// (`tests/tla/cache_warming/CacheWarming.tla` NoDeadlineOnLivePing).
 const max_ping_ms: i64 = 60_000;
 
 pub const Warmer = struct {
@@ -110,23 +86,17 @@ pub const Warmer = struct {
     timing: cache_warming.Timing,
     state: cache_warming.State = .{},
     plan: cache_warming.Plan = .idle,
-    /// The request the planner holds.
     armed: ?*Snapshot = null,
-    /// The request the ping on the wire was built from; it stays alive
-    /// until the ping returns even if a newer arm replaced it.
     sending: ?*Snapshot = null,
-    /// Ping usage the agent loop has not recorded yet.
     usage: ?types.Usage = null,
     cancel: std.atomic.Value(bool) = .init(false),
 
-    /// Uses c_allocator: the warmer and its task outlive any caller scope.
     pub fn create() !*Warmer {
         const warmer = try std.heap.c_allocator.create(Warmer);
         warmer.* = .{ .timing = timingFromEnvironment() };
         return warmer;
     }
 
-    /// Cancels the ping on the wire, awaits the task, and frees everything.
     pub fn destroy(self: *Warmer) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -145,8 +115,6 @@ pub const Warmer = struct {
         alloc.destroy(self);
     }
 
-    /// Keeps the entry `input` touched warm. Copies `input`; a request the
-    /// warmer cannot copy or ping exactly is traced and not kept warm.
     pub fn arm(self: *Warmer, input: ArmInput) void {
         if (comptime !threads) return;
         const alloc = std.heap.c_allocator;
@@ -178,8 +146,6 @@ pub const Warmer = struct {
         self.changed.signal(io);
     }
 
-    /// The armed request no longer matches the next one: stop warming it.
-    /// Never waits for a ping on the wire.
     pub fn disarm(self: *Warmer, why: []const u8) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -190,7 +156,6 @@ pub const Warmer = struct {
         self.changed.signal(io);
     }
 
-    /// Ping usage not yet recorded, which the caller now owns.
     pub fn takeUsage(self: *Warmer) ?types.Usage {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -199,7 +164,6 @@ pub const Warmer = struct {
         return self.usage;
     }
 
-    /// Steps the planner; holds the mutex.
     fn apply(self: *Warmer, event: cache_warming.Event) void {
         self.plan = cache_warming.step(&self.state, self.timing, event);
         switch (self.plan) {
@@ -211,7 +175,6 @@ pub const Warmer = struct {
         if (!self.state.armed) self.replaceArmed(null);
     }
 
-    /// Holds the mutex. Frees the replaced request unless a ping still uses it.
     fn replaceArmed(self: *Warmer, snapshot: ?*Snapshot) void {
         const old = self.armed;
         self.armed = snapshot;
@@ -244,8 +207,6 @@ pub const Warmer = struct {
         }
     }
 
-    /// Sends one ping without holding the mutex and steps the planner with
-    /// its answer.
     fn ping(self: *Warmer, generation: u64) void {
         const io = io_mod.getIo();
         const snapshot = self.armed orelse {
@@ -276,16 +237,6 @@ pub const Warmer = struct {
         self.apply(.{ .answered = .{ .now_ms = now_ms, .generation = generation, .outcome = answer.outcome } });
     }
 
-    /// Sends a ping without the mutex, and when the gateway refuses its
-    /// credential, sends it once more with the login another fx stored after
-    /// renewing it. The ping only reads the store, as a session title does,
-    /// and never calls the issuer: only the main turn renews the login every
-    /// fx shares, so a login that expired with no fx to renew it stops
-    /// warming. The stored token replaces the snapshot's, so later pings send
-    /// it. The planner allows the resend only for the request it still holds
-    /// and before the late cutoff (`cache_warming.resend`); the session can
-    /// move on while the store is read, so the check runs again just before
-    /// the resend. Only the ping task reads or writes the snapshot on the wire.
     fn sendPingWithStoredCredential(self: *Warmer, snapshot: *Snapshot, generation: u64) Answer {
         const first = sendPing(snapshot, &self.cancel);
         if (!first.unauthorized or !self.mayResend(generation, .check)) return first;
@@ -294,9 +245,6 @@ pub const Warmer = struct {
         return sendPing(snapshot, &self.cancel);
     }
 
-    /// Whether the refused ping of `generation` may go out again now. A
-    /// commit also records the resend's start, the ping's touch from then on.
-    /// Takes the mutex.
     fn mayResend(self: *Warmer, generation: u64, mode: enum { check, commit }) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -320,7 +268,6 @@ const Answer = struct {
     outcome: cache_warming.Outcome,
     usage: ?types.Usage = null,
     err: []const u8 = "",
-    /// The gateway refused the ping's credential.
     unauthorized: bool = false,
 };
 
@@ -345,7 +292,6 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
         } },
         .session_id = snapshot.session_id,
         .model = snapshot.model,
-        // One attempt: a ping that fails is not worth a second.
         .retry_count = 1,
         .messages = &.{},
         .tool_choice = .none,
@@ -367,9 +313,6 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
     };
 }
 
-/// Replaces the snapshot's token with the stored one of the same sign-in:
-/// the same source, account, and team. False when the store holds none, the
-/// refused token, or another team's sign-in.
 fn adoptStoredCredential(snapshot: *Snapshot) bool {
     const alloc = std.heap.c_allocator;
     const sign_in = auth_runtime.SharedSignIn.forSource(snapshot.credential_source, snapshot.account_id, snapshot.gateway_team) orelse {
@@ -395,20 +338,12 @@ fn adoptStoredCredential(snapshot: *Snapshot) bool {
     return true;
 }
 
-/// A ping read the entry when the provider served most of it from the
-/// cache; a ping that wrote more than it read rebuilt the entry, which only
-/// happens when the provider lost it or the ping no longer matches.
 fn outcomeOf(usage: types.Usage) cache_warming.Outcome {
     const read = usage.cache_read_tokens orelse 0;
     const write = usage.cache_write_tokens orelse 0;
     return if (read > 0 and write <= read) .read else .missed;
 }
 
-/// `body` with its top-level `maxOutputTokens` set to 1, or added when the
-/// body has none, and every other byte unchanged: the reply limit is not
-/// part of the provider's cache key, so the ping matches the cached prefix
-/// exactly. Null when the body is not one JSON object with at most one
-/// numeric top-level `maxOutputTokens`. Caller owns the result.
 pub fn pingBody(alloc: Allocator, body: []const u8) !?[]u8 {
     var scanner = std.json.Scanner.initCompleteInput(alloc, body);
     defer scanner.deinit();
@@ -429,9 +364,7 @@ pub fn pingBody(alloc: Allocator, body: []const u8) !?[]u8 {
 }
 
 const ReplyLimit = union(enum) {
-    /// The value's bytes, borrowed from the body.
     value: []const u8,
-    /// The body has no reply limit: where its top-level object closes.
     absent: struct { close: usize, members: bool },
 };
 
@@ -467,8 +400,6 @@ fn findReplyLimit(alloc: Allocator, scanner: *std.json.Scanner) !?ReplyLimit {
     return .{ .absent = .{ .close = close, .members = members } };
 }
 
-/// Claude's timing, or a shorter one the end-to-end tests set with
-/// `FX_TEST_CACHE_WARMING_TTL_MS`: the cap stays six lifetimes.
 fn timingFromEnvironment() cache_warming.Timing {
     const value = io_mod.getenv("FX_TEST_CACHE_WARMING_TTL_MS") orelse return .claude;
     const ttl_ms = std.fmt.parseInt(i64, value, 10) catch return .claude;
@@ -548,8 +479,6 @@ test "a ping that wrote more than it read missed the entry" {
     try testing.expectEqual(cache_warming.Outcome.missed, outcomeOf(.{}));
 }
 
-/// A provider that records each ping and answers as told. `block` holds a
-/// ping on the wire until the warmer cancels it.
 const FakeProvider = struct {
     mutex: std.Io.Mutex = .init,
     bodies: std.ArrayList([]u8) = .empty,
@@ -557,8 +486,6 @@ const FakeProvider = struct {
     session_ids: std.ArrayList(?[]u8) = .empty,
     max_output_tokens: ?u32 = null,
     retry_count: usize = 0,
-    /// How long the last ping had left before its deadline when it arrived,
-    /// and the clock that deadline runs on.
     deadline_left_ms: ?i64 = null,
     deadline_clock: ?std.Io.Clock = null,
     usage: types.Usage = .{ .cache_read_tokens = 9_530, .cache_write_tokens = 0, .output_tokens = 1 },
@@ -616,7 +543,6 @@ const test_body =
     \\{"prompt":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"maxOutputTokens":128000,"providerOptions":{"gateway":{"caching":"auto"}}}
 ;
 
-/// A warmer with a two-second lifetime whose first ping is due at once.
 fn armedForTest(fake: *FakeProvider) !*Warmer {
     const warmer = try Warmer.create();
     warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
@@ -670,20 +596,14 @@ test "a due ping resends the exact request with a one-token reply and keeps its 
     try testing.expectEqualStrings("s1", fake.session_ids.items[0].?);
     try testing.expectEqual(@as(?u32, 1), fake.max_output_tokens);
     try testing.expectEqual(@as(usize, 1), fake.retry_count);
-    // A ping on a conversation of several hundred thousand tokens can take
-    // 10 to 15 seconds or more, so it gets 60 on the awake clock
-    // (`tests/e2e/tui-gateway-stream-lifecycle.test.ts` "a ping slower than
-    // 15 seconds that reads the entry keeps warming").
     const deadline_left_ms = fake.deadline_left_ms.?;
     try testing.expect(deadline_left_ms > 55_000 and deadline_left_ms <= 60_000);
     try testing.expectEqual(std.Io.Clock.awake, fake.deadline_clock.?);
-    // The ping read the entry, so the next one waits a full interval.
     try testing.expect(warmer.state.armed);
     try testing.expectEqual(@as(usize, 1), fake.pings());
     const usage = warmer.takeUsage().?;
     try testing.expectEqual(@as(?u64, 9_530), usage.cache_read_tokens);
     try testing.expectEqual(@as(?types.Usage, null), warmer.takeUsage());
-    // A real request disarms it; no ping follows.
     warmer.disarm("request");
     try testing.expect(!warmer.state.armed);
     try testing.expectEqual(@as(?*Snapshot, null), warmer.armed);
@@ -715,7 +635,6 @@ test "a ping that wrote the entry stops warming" {
         io_mod.sleep(std.time.ns_per_ms);
     }
     try testing.expectEqual(@as(?cache_warming.Stop, .missed), warmer.state.stopped);
-    // The write is still paid for, so it is still recorded.
     try testing.expectEqual(@as(?u64, 9_530), warmer.takeUsage().?.cache_write_tokens);
 }
 

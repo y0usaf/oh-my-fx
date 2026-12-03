@@ -6,8 +6,6 @@ const repo_root = @import("repo_root.zig");
 const max_branch_bytes: usize = 255;
 const max_metadata_bytes = repo_root.max_metadata_bytes;
 
-/// Returns an allocator-owned branch name when `cwd` is inside a Git worktree.
-/// Missing, detached, malformed, or unreadable metadata is absent.
 pub fn read(
     alloc: std.mem.Allocator,
     cwd: []const u8,
@@ -53,8 +51,6 @@ fn parseHead(head: []const u8) ?[]const u8 {
     return branch;
 }
 
-/// The git directory of the worktree holding `cwd`, which must open as a
-/// directory without following a symlink (`repo_root.zig`).
 fn resolveGitDir(
     alloc: std.mem.Allocator,
     cwd: []const u8,

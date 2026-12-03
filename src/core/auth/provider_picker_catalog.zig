@@ -1,36 +1,20 @@
-//! Column contents for the `/provider` picker.
-//!
-//! List columns hold whitespace-free tokens that are also the labels shown to
-//! the user, so what the picker writes into the composer is exactly what the
-//! row displays. The one exception is the API key column, whose single row is
-//! a masked entry field and never reaches the composer.
-
 const std = @import("std");
 const host_target = @import("../hosts/target.zig");
 const model_provider = @import("../config/model_provider.zig");
 const provider_catalog = @import("provider_catalog.zig");
 const types = @import("../shared/types.zig");
 
-/// How a provider is authenticated. Subscription providers expose no methods;
-/// choosing one acts directly instead of opening the method column.
 pub const Method = enum {
-    /// Browser sign-in that yields an fx login session.
     oauth,
-    /// Browser sign-in for Google AI Ultra plan.
     plan,
-    /// A pasted AI Gateway or Gemini API key held in the keychain or profile.
     api_key,
 };
 
 pub const max_provider_options = provider_catalog.entries.len;
 const max_method_options = 2;
-/// The team column lists at most this many teams; accounts beyond it see the
-/// first 128 and can still change teams through the sign-in flow.
 pub const max_team_options = 128;
 pub const max_column_options = @max(max_team_options, @max(max_provider_options, max_method_options));
 
-/// The API key column shows a cursor bar and one bullet per typed byte, or a
-/// placeholder while the field is empty.
 pub const key_field_prefix = "\u{2503} ";
 pub const key_field_placeholder = "Paste or type a key";
 const key_field_bullet = "\u{2022}";
@@ -52,15 +36,9 @@ pub fn writeKeyField(out: *[max_key_field_bytes]u8, mask_count: usize) []const u
     return out[0..end];
 }
 
-/// The key-source column: detected keys to switch to, or `new` to paste one.
-/// The distinction is who supplies the key, not where the secret sleeps: an
-/// `env` key may well live in a password manager the user's shell reads.
 pub const KeySource = enum {
-    /// AI_GATEWAY_API_KEY handed to fx through the environment.
     env,
-    /// The key fx saved itself when one was pasted.
     saved,
-    /// Paste a key fx does not have yet.
     new,
 };
 
@@ -72,8 +50,6 @@ pub fn keySourceSlug(source: KeySource) []const u8 {
     };
 }
 
-/// Row annotation: where the key comes from, with `current` appended when it
-/// is the active credential.
 pub fn keySourceAnnotation(source: KeySource, current: bool) []const u8 {
     return switch (source) {
         .env => if (current) "AI_GATEWAY_API_KEY · current" else "AI_GATEWAY_API_KEY",
@@ -113,15 +89,11 @@ pub fn parseMethod(value: []const u8) ?Method {
     return null;
 }
 
-/// The WASM runtime cannot sign in to Grok or Google, so its lists leave them out.
 fn providerVisible(id: model_provider.ProviderId) bool {
     if (comptime host_target.is_wasm) return id != .grok and id != .google;
     return true;
 }
 
-/// The providers a person can choose on this host, in catalog order. Every
-/// provider list reads it: `/provider`, `/login`, the `fx login` question,
-/// the setup picker, and ACP.
 pub const visible_providers: []const model_provider.ProviderId = blk: {
     var ids: []const model_provider.ProviderId = &.{};
     for (provider_catalog.entries) |entry| {
@@ -130,7 +102,6 @@ pub const visible_providers: []const model_provider.ProviderId = blk: {
     break :blk ids;
 };
 
-/// Writes the visible provider slugs into `out` and returns how many landed.
 pub fn providerOptions(out: *[max_provider_options][]const u8) usize {
     for (visible_providers, 0..) |id, index| out[index] = provider_catalog.find(id).slug;
     return visible_providers.len;
@@ -144,8 +115,6 @@ pub fn providerMethods(id: model_provider.ProviderId) []const Method {
     };
 }
 
-/// True when `source` is one of the ways `method` can be satisfied. The API key
-/// method covers every key origin, not just the environment variable.
 pub fn methodMatchesSource(method: Method, source: types.CredentialSource) bool {
     return switch (method) {
         .oauth => source == .fx_login or source == .vercel_oidc_token,
@@ -215,7 +184,6 @@ test "key field shows a placeholder when empty and one bullet per byte" {
     const typed = writeKeyField(&buf, 3);
     try std.testing.expectEqualStrings(key_field_prefix ++ "\u{2022}\u{2022}\u{2022}", typed);
 
-    // A long key must not run past the buffer the column renders from.
     const clamped = writeKeyField(&buf, max_key_mask_glyphs * 4);
     try std.testing.expect(clamped.len <= max_key_field_bytes);
 }

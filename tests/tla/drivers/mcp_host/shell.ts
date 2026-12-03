@@ -1,5 +1,3 @@
-// The real fx shell in tmux for the mcp-v2-model scenarios: start it with a
-// fake gateway, read its status line once it settles, type `/mcp` verbs, quit.
 import { join } from "node:path";
 import { binary, shellQuote, targetHelpers } from "../lib/context";
 import { fxEnv, save, type Fixture, type ServerEvent } from "./driver";
@@ -7,7 +5,6 @@ import type { TraceRecord } from "./trace";
 
 export type Line = { k: string; who: string; why: string; r: number; e: number };
 
-/** The status line's MCP text, from the last lines of the pane (menu.zig statusLine). */
 export function parseStatus(pane: string): Line | null {
   const tail = pane.split("\n").filter((l) => l.trim()).slice(-4).join("\n");
   let m: RegExpExecArray | null;
@@ -24,10 +21,8 @@ export class Shell {
   panes: { at: number; label: string; pane: string }[] = [];
   gateway: { stop(): void; baseUrl: string; chatUrl: string } | null = null;
   tui: any = null;
-  /** `script` is what the fake gateway answers the model's requests with, in order: tool calls and a final text. */
   constructor(readonly f: Fixture, readonly script: unknown[] = []) {}
 
-  /** `width` wide enough keeps a printed sign-in address on one line. */
   async start(extra: Record<string, string> = {}, width = 160) {
     const { TmuxSession, startFakeGateway } = await targetHelpers();
     this.gateway = startFakeGateway(this.script as never, { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
@@ -45,12 +40,10 @@ export class Shell {
     return pane;
   }
 
-  /** Waits until the status line has read `want` (or anything, without one) for `stableMs`, and records it. */
   async status(want: Partial<Line> | null, timeoutMs = 20_000, stableMs = 800): Promise<Line | null> {
     const deadline = Date.now() + timeoutMs;
     let last: string | null = null, since = Date.now(), line: Line | null = null;
     while (Date.now() < deadline) {
-      // With nothing that needs attention the line says nothing about MCP.
       line = parseStatus(await this.tui.capturePane()) ?? (want?.k === "none" ? { k: "none", who: "", why: "", r: 0, e: 0 } : null);
       const key = JSON.stringify(line);
       if (key !== last) { last = key; since = Date.now(); }
@@ -88,7 +81,6 @@ export class Shell {
   }
 }
 
-/** Fixture log lines as model records: exits after quit are its SIGTERM's. */
 export function serverRecords(events: ServerEvent[], quitAt: number | null): TraceRecord[] {
   const out: TraceRecord[] = [];
   for (const e of events) {

@@ -1,8 +1,3 @@
-//! Client-provided system prompt for ACP sessions, following the ACP
-//! client system prompt RFD in append mode. The prompt is validated before a
-//! session exists, persisted with the session, restored on load and resume,
-//! and delivered in the system slot after fx's own instructions.
-
 const std = @import("std");
 const acp_types = @import("types.zig");
 const io_mod = @import("../core/shared/io.zig");
@@ -11,7 +6,6 @@ const session_child_store = @import("../core/session/session_child_store.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_bytes: usize = 64 * 1024;
-/// The side file a v1 session keeps the prompt in.
 pub const file_name = "system-prompt.txt";
 const block_separator = "\n\n";
 
@@ -28,9 +22,6 @@ pub const ParseError = Allocator.Error || error{
     UnsupportedSystemPromptMode,
 };
 
-/// Returns the owned prompt from `session/new` params, or null when absent.
-/// `systemPrompt` is the RFD field. `_meta.fx.systemPrompt` carries the same
-/// content for clients whose SDK drops unknown request fields.
 pub fn parse(alloc: Allocator, params_raw: ?[]const u8) ParseError!?[]u8 {
     const raw = params_raw orelse return null;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
@@ -83,7 +74,6 @@ fn joinTextBlocks(alloc: Allocator, blocks: std.json.Value) ParseError![]u8 {
         if (kind != .string or !std.mem.eql(u8, kind.string, "text") or value != .string) {
             return error.UnsupportedSystemPromptBlock;
         }
-        // `text` never exceeds `max_bytes`, so the subtraction cannot wrap.
         const separator_len: usize = if (index == 0) 0 else block_separator.len;
         const added = value.string.len + separator_len;
         if (added > max_bytes - text.items.len) return error.SystemPromptTooLarge;
@@ -99,7 +89,6 @@ fn validText(text: []const u8) bool {
     return std.unicode.utf8ValidateSlice(text) and std.mem.findScalar(u8, text, 0) == null;
 }
 
-/// Stores the prompt with its session so load and resume restore it.
 pub fn persist(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
@@ -109,7 +98,6 @@ pub fn persist(
     entry.deinit(alloc);
 }
 
-/// Returns the owned persisted prompt, or null when the session has none.
 pub fn load(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
@@ -119,16 +107,12 @@ pub fn load(
         else => return err,
     };
     defer file.deinit();
-    // The reader rejects a file that reaches its limit, so allow one byte
-    // more to accept a prompt of exactly `max_bytes`.
     const text = try file.readToEnd(alloc, max_bytes + 1);
     errdefer alloc.free(text);
     if (text.len == 0 or !validText(text)) return error.InvalidSystemPromptText;
     return text;
 }
 
-/// Joins host instructions with the client prompt for the system slot, after
-/// fx's built-in instructions. Caller owns the result.
 pub fn compose(alloc: Allocator, host_instructions: []const u8, client_prompt: []const u8) ![]u8 {
     if (client_prompt.len == 0) return alloc.dupe(u8, host_instructions);
     const separator = if (host_instructions.len > 0) "\n\n" else "";
@@ -201,7 +185,6 @@ test "client system prompt of exactly the size limit survives a restore" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // Session directories must be private for the child store to open them.
     try tmp.dir.createDir(std.testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
     var session_dir = try tmp.dir.openDir(std.testing.io, "session", .{ .iterate = true, .follow_symlinks = false });
     defer session_dir.close(std.testing.io);

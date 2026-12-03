@@ -1,23 +1,13 @@
 name: Dev Release
 
-# Every 30 minutes, take main's newest commit, run the jobs of CI a dev build
-# waits for (the dev gate), and publish the commit to the dev channel when
-# they pass. The rest of CI, such as the durable-session model check and the
-# TLA+ models, still runs on every push to main, but a dev build does not wait
-# for it. A manual dispatch runs the gate and the builds on its own branch and
-# never publishes.
 on:
   schedule:
-    # GitHub can start a scheduled run some minutes late, and late more often
-    # at the top of the hour.
     - cron: "7,37 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Runs for different commits overlap, so a slow gate does not hold back the
-# next commit. A second run for the same commit waits for the first.
 concurrency:
   group: dev-release-${{ github.event_name }}-${{ github.sha }}
   cancel-in-progress: false
@@ -55,9 +45,6 @@ jobs:
     name: Dev gate
     needs: plan
     if: needs.plan.outputs.needed == 'true'
-    # A called workflow's job cannot ask for more than its caller gives, even
-    # a job the dev gate skips, and ci.yml's SDK package guards job asks for
-    # these.
     permissions:
       contents: read
       actions: read
@@ -87,7 +74,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # The build number counts main's history (build.zig readBuildNumber).
           fetch-depth: 0
 
       - name: Setup Zig
@@ -167,15 +153,10 @@ jobs:
     if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Gates for different commits can end in any order, so publishes go one at
-    # a time and each reads the channel the one before it wrote. queue: max
-    # keeps every waiting publish, so an older commit's publish cannot replace
-    # a newer one's.
     concurrency:
       group: dev-release-publish
       cancel-in-progress: false
       queue: max
-    # The channel step reads this workflow's runs.
     permissions:
       actions: read
       contents: read
@@ -186,12 +167,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # The forward-only rule compares this commit with the one the
-          # channel names, so it needs main's history.
           fetch-depth: 0
 
-      # The gate's CI jobs upload artifacts to this run too, such as a
-      # differently built fx-term.wasm, so take only this workflow's own.
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -254,13 +231,6 @@ jobs:
             fi
           done
 
-      # releases.fx.sh has served dev.json more than 5 minutes past its
-      # 60-second cache age, so the commit the channel names comes from this
-      # workflow's own runs: the newest publish, in any attempt, that pointed
-      # the channel at its commit. A scheduled run builds its own github.sha.
-      # When GitHub cannot answer, the channel is left empty, so only main's
-      # newest commit may replace it. dev.json is read only when the runs show
-      # no such publish.
       - name: Find the commit the dev channel names
         id: channel
         env:

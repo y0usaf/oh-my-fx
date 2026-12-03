@@ -1,22 +1,3 @@
-//! Runs web_fetch hops through the real `fetch` in
-//! `src/tools/web/http_fetch.zig` for the TLA+ driver in this folder. It
-//! reads one JSON case per line from the file named by its first argument and
-//! writes one JSON result per case to the file named by its second.
-//!
-//! A case is the answers a DNS lookup of fx.sh returns:
-//!
-//!     {"answers": ["64.239.123.65", "64:ff9b::40ef:7b41"]}
-//!
-//! The lab stands in only for the network edge: its resolver returns the
-//! case's answers, and its connector records the addresses fetch pins and
-//! answers 200 without dialing. fetch and isPublicAddress decide the rest.
-//! A result names the outcome, the error fetch returned, if any, and the
-//! index of each answer fetch handed to the connector:
-//!
-//!     {"outcome":"admitted","error":null,"pinned":[0,1],"resolver_calls":1,"connector_calls":1}
-//!
-//! driver.ts builds it against a copy of src/, through the module `fx_web`,
-//! whose root file it writes into that copy.
 const std = @import("std");
 const fx_web = @import("fx_web");
 
@@ -108,7 +89,6 @@ pub fn main(init: std.process.Init) !void {
     fx_web.io_mod.setIo(io);
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    // driver.ts always passes the cases file and the results file.
     if (args.len != 3) return error.ExpectedCasesAndResultsPaths;
     const input = try std.Io.Dir.cwd().readFileAlloc(io, args[1], arena, .limited(1 << 30));
     var file = try std.Io.Dir.cwd().createFile(io, args[2], .{});

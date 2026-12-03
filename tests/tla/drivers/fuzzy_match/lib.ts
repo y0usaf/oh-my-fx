@@ -1,6 +1,3 @@
-// Shared pieces of the fuzzy match drivers: where the model and the engine
-// live, turning bytes into the model's character atoms, printing TLA+ values,
-// a seeded random source, and TLC runs on the pinned jar.
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT, TLA_ROOT, runTlc, tlcToolchain, type TlcRun } from "../lib/tlc.ts";
@@ -10,9 +7,6 @@ export const SPEC_DIR = join(MODEL_DIR, "spec");
 export const ENGINE_SOURCE = join(REPO_ROOT, "src", "core", "shared", "fuzzy_match.zig");
 export const HARNESS_SOURCE = join(import.meta.dirname, "harness.zig");
 
-// TLC 1.7.4 (TLC2 2.19 of 08 August 2024, rev 5a47802), the release the
-// image route drivers pin, from
-// https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
 export const PINNED_JAR_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 export const PINNED_TLC_VERSION = "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)";
 
@@ -21,14 +15,11 @@ export type Tier = "none" | "fuzzy" | "words" | "substring" | "prefix" | "exact"
 export const TIERS: Tier[] = ["none", "fuzzy", "words", "substring", "prefix", "exact"];
 export const TIER_RANK: Record<Tier, number> = { none: 0, fuzzy: 1, words: 2, substring: 3, prefix: 4, exact: 5 };
 
-/// A field as the engine takes it: raw bytes and a kind.
 export type Field = { bytes: Uint8Array; kind: Kind };
-/// A match as the model states it: `field` counts from 1, and 0 means none.
 export type Match = { tier: Tier; field: number };
 
 export type AtomField = { text: string[]; kind: Kind };
 
-/// The pinned toolchain, or a reason it is not the pinned one.
 export function pinnedToolchain() {
   const toolchain = tlcToolchain();
   if (toolchain.jarSha256 !== PINNED_JAR_SHA256) {
@@ -45,11 +36,6 @@ const encoder = new TextEncoder();
 export const utf8 = (text: string) => encoder.encode(text);
 const hex2 = (byte: number) => byte.toString(16).padStart(2, "0");
 
-/// The length of the valid UTF-8 sequence at `index`, or 0 when the byte
-/// there starts none. The same rules as `std.unicode.utf8ByteSequenceLength`
-/// with `utf8Decode2`, `utf8Decode3`, and `utf8Decode4`, which
-/// `display_width.decodeNextRune` uses: no overlong forms, no surrogates,
-/// nothing above U+10FFFF, and a truncated sequence is invalid.
 export function utf8SequenceLength(bytes: Uint8Array, index: number): number {
   const lead = bytes[index]!;
   const len = lead < 0x80 ? 1 : lead >= 0xc0 && lead <= 0xdf ? 2 : lead >= 0xe0 && lead <= 0xef ? 3 : lead >= 0xf0 && lead <= 0xf7 ? 4 : 0;
@@ -73,7 +59,6 @@ function codePointAt(bytes: Uint8Array, index: number, len: number): number {
 const isAsciiAlnum = (byte: number) =>
   (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a);
 
-/// R8: the model's character atoms for `bytes`.
 export function atoms(bytes: Uint8Array): string[] {
   const out: string[] = [];
   let index = 0;
@@ -100,7 +85,6 @@ export function atomFields(fields: Field[]): AtomField[] {
   return fields.map((field) => ({ text: atoms(field.bytes), kind: field.kind }));
 }
 
-/// A JSON value as TLA+: objects are records, arrays are sequences.
 export function toTla(value: unknown): string {
   if (Array.isArray(value)) return `<<${value.map(toTla).join(", ")}>>`;
   if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
@@ -116,7 +100,6 @@ export function toTla(value: unknown): string {
   throw new Error(`cannot print ${String(value)} as TLA+`);
 }
 
-/// Mulberry32: a small seeded generator, so a failing run can be replayed.
 export function seededRandom(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -130,7 +113,6 @@ export function seededRandom(seed: number): () => number {
 
 export type CheckedTlc = TlcRun & { verdict: "pass" | "violated" | "error"; property: string | null; tlcVersion: string | null };
 
-/// Runs TLC on `module` with `cfg` in `dir`, after writing `files` there.
 export async function checkTlc(
   dir: string,
   module: string,
@@ -149,8 +131,6 @@ export async function checkTlc(
   return { ...run, verdict, property, tlcVersion };
 }
 
-/// Every file in spec/, keyed by name, with `FuzzyMatch.tla` optionally
-/// replaced by a planted-bug copy.
 export function specFiles(fuzzyMatch?: string): Record<string, string> {
   const files: Record<string, string> = {};
   for (const name of readdirSync(SPEC_DIR)) {
@@ -160,7 +140,6 @@ export function specFiles(fuzzyMatch?: string): Record<string, string> {
   return files;
 }
 
-/// The module and invariants a config in spec/ checks.
 export function configInfo(cfg: string, text = readFileSync(join(SPEC_DIR, cfg), "utf8")) {
   const module = cfg.startsWith("MCListing") ? "MCListing" : "MCFuzzyMatch";
   const invariants: string[] = [];
@@ -177,13 +156,11 @@ export function configInfo(cfg: string, text = readFileSync(join(SPEC_DIR, cfg),
   return { module, invariants };
 }
 
-/// `cfg` with its INVARIANT section cut to `property` alone.
 export function onlyInvariant(cfgText: string, property: string): string {
   const head = cfgText.split(/^INVARIANT\s*$/m)[0]!;
   return `${head}INVARIANT\n    ${property}\n`;
 }
 
-/// Applies a planted bug: `find` must occur exactly once in `text`.
 export function plant(text: string, find: string, replace: string, id: string): string {
   const first = text.indexOf(find);
   if (first < 0 || text.indexOf(find, first + 1) >= 0) {

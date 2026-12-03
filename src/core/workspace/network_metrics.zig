@@ -1,11 +1,3 @@
-// In-memory ring buffer of recent gateway HTTP calls. Used by /trace
-// to surface latency / error patterns without forcing a persistent trace
-// log. Process-wide and lock-protected: callers do not need to plumb the
-// buffer through their context.
-//
-// A second ring keeps only the calls that failed, so a failure stays in the
-// report however many calls succeed after it.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -16,20 +8,12 @@ pub const max_error_len: usize = 48;
 pub const max_stop_reason_len: usize = 48;
 pub const max_gateway_schema_diagnostic_len: usize = 160;
 pub const max_gateway_request_shape_len: usize = 512;
-/// The gateway's own words for a failed call, so a trace says why it failed.
 pub const max_gateway_error_message_len: usize = 200;
-/// The gateway's generation ID and the provider that served the call, cut to
-/// the same limit a model call record uses.
 pub const max_generation_id_len: usize = types.model_call_text_max_bytes;
 pub const max_served_by_len: usize = types.model_call_text_max_bytes;
-/// The reasoning effort the request sent, cut to the name limit.
 pub const max_effort_len: usize = types.ReasoningEffort.max_name_bytes;
-/// Fits a custom connection's id (`configured_provider.max_id_bytes`, checked
-/// where the agent runtime records a call).
 pub const max_provider_len: usize = 64;
 pub const ring_capacity: usize = 32;
-/// Failed calls kept apart from the window, so later successful calls never
-/// push them out.
 pub const failure_ring_capacity: usize = 32;
 
 pub const NetworkCallKind = enum {
@@ -46,12 +30,8 @@ pub const NetworkCall = struct {
     response_bytes: u32 = 0,
     input_tokens: u32 = 0,
     output_tokens: u32 = 0,
-    /// Input tokens the provider read from its prompt cache and wrote to it;
-    /// null when the reply reported none.
     cache_read_tokens: ?u32 = null,
     cache_write_tokens: ?u32 = null,
-    /// Milliseconds from the call's start to its first streamed output; null
-    /// when none arrived.
     first_output_ms: ?u32 = null,
     is_web_search: bool = false,
     web_search_requests: u32 = 0,
@@ -64,8 +44,6 @@ pub const NetworkCall = struct {
     error_len: u8 = 0,
     stop_reason_buf: [max_stop_reason_len]u8 = @splat(0),
     stop_reason_len: u8 = 0,
-    /// The provider's own reason behind the unified stop reason, such as
-    /// Gemini's UNEXPECTED_TOOL_CALL behind `other`.
     provider_stop_reason_buf: [max_stop_reason_len]u8 = @splat(0),
     provider_stop_reason_len: u8 = 0,
     gateway_schema_diagnostic_buf: [max_gateway_schema_diagnostic_len]u8 = @splat(0),
@@ -80,8 +58,6 @@ pub const NetworkCall = struct {
     served_by_len: u16 = 0,
     effort_buf: [max_effort_len]u8 = @splat(0),
     effort_len: u8 = 0,
-    /// The provider a model call went to, such as `google`. Web search and
-    /// fetch calls have none.
     provider_buf: [max_provider_len]u8 = @splat(0),
     provider_len: u8 = 0,
 
@@ -169,11 +145,6 @@ pub const NetworkCall = struct {
         self.provider_len = @intCast(keepPrefix(&self.provider_buf, name));
     }
 
-    /// Keeps `message` as one line the trace can quote: control bytes and
-    /// double quotes become spaces and single quotes, and a cut never splits
-    /// a UTF-8 sequence. Bytes that are not UTF-8 become `?`. The cut also
-    /// keeps no part of a secret it splits, since `/trace` masks the kept
-    /// text only when it finds a secret whole.
     pub fn setGatewayErrorMessage(self: *NetworkCall, message: []const u8) void {
         const kept = message[0..text_utils.secretSafePrefixLen(message, max_gateway_error_message_len)];
         var out: usize = 0;
@@ -206,15 +177,11 @@ pub const NetworkCall = struct {
         self.gateway_error_message_len = @intCast(out);
     }
 
-    /// Failure predicate shared by the /trace renderer and the lifetime
-    /// counters so the window and the session totals never disagree.
     pub fn isError(self: *const NetworkCall) bool {
         return self.error_len > 0 or (self.status != 0 and self.status >= 400);
     }
 };
 
-/// Copies the longest prefix of `value` that fits `buf` and does not end
-/// inside a UTF-8 sequence, and returns its length.
 fn keepPrefix(buf: []u8, value: []const u8) usize {
     const kept = text_utils.utf8PrefixByBytes(value, buf.len);
     @memcpy(buf[0..kept.len], kept);
@@ -225,27 +192,18 @@ var mutex: std.Io.Mutex = .init;
 var ring: [ring_capacity]NetworkCall = @splat(.{});
 var head: usize = 0;
 var stored: usize = 0;
-// All-zero so it lands in .bss; snapshots read only `failures_stored` slots.
 var failures: [failure_ring_capacity]NetworkCall = std.mem.zeroes([failure_ring_capacity]NetworkCall);
 var failures_head: usize = 0;
 var failures_stored: usize = 0;
 
-/// Session-wide totals, reset on session transitions via
-/// `diagnostics.resetSession()`. Unlike the ring, these never evict: the
-/// /trace report must answer "did anything fail all session" even after the
-/// window slides.
 pub const LifetimeStats = struct {
     total_calls: u64 = 0,
     ok_calls: u64 = 0,
     error_calls: u64 = 0,
     total_duration_ms: u64 = 0,
-    /// Turn buckets dropped to make room for newer ones. Zero means the
-    /// rendered turns list covers every tagged turn in the session.
     evicted_turns: u64 = 0,
 };
 
-/// Bounded per-turn accounting for model calls. Turn ids increase
-/// monotonically within a process, so a full table evicts the coldest turn.
 pub const turn_rollup_capacity: usize = 16;
 
 pub const TurnRollup = struct {
@@ -268,8 +226,6 @@ pub fn record(call: NetworkCall) void {
     ring[head] = call;
     head = (head + 1) % ring_capacity;
     if (stored < ring_capacity) stored += 1;
-    // Under the same lock, so a snapshot never sees a failure in the window
-    // that the failure ring does not hold yet.
     if (call.isError()) {
         failures[failures_head] = call;
         failures_head = (failures_head + 1) % failure_ring_capacity;
@@ -319,7 +275,6 @@ pub fn lifetimeStats() LifetimeStats {
     return lifetime;
 }
 
-/// Copies up to `out.len` most recent turn rollups, ascending by turn id.
 pub fn snapshotTurnRollups(out: []TurnRollup) usize {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -353,8 +308,6 @@ pub fn snapshot(out: []NetworkCall) usize {
     return n;
 }
 
-/// Copies the newest kept failed calls into `out`, oldest first. Later
-/// successful calls never remove them; only newer failures and `reset` do.
 pub fn snapshotFailures(out: []NetworkCall) usize {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -433,14 +386,12 @@ test "turn rollups aggregate per turn and evict the coldest turn" {
     resetForTest();
     defer resetForTest();
 
-    // Three calls on turn 2 (one error, one subagent) and one on turn 9.
     record(.{ .duration_ms = 10, .started_at_ms = 1000, .turn_id = 2 });
     var failed: NetworkCall = .{ .duration_ms = 20, .started_at_ms = 2000, .turn_id = 2, .subagent_id = 7 };
     failed.setError("Timeout");
     record(failed);
     record(.{ .duration_ms = 30, .started_at_ms = 3000, .turn_id = 2 });
     record(.{ .duration_ms = 40, .started_at_ms = 4000, .turn_id = 9 });
-    // Untagged calls count toward lifetime only.
     record(.{ .duration_ms = 50, .started_at_ms = 5000 });
 
     var out: [turn_rollup_capacity]TurnRollup = undefined;
@@ -456,7 +407,6 @@ test "turn rollups aggregate per turn and evict the coldest turn" {
     try std.testing.expectEqual(@as(u32, 1), out[1].calls);
     try std.testing.expectEqual(@as(u64, 0), lifetimeStats().evicted_turns);
 
-    // Overflow the table: turn 2 and turn 9 must be evicted as the coldest.
     var t: u64 = 100;
     while (t < 100 + turn_rollup_capacity) : (t += 1) {
         record(.{ .duration_ms = 1, .started_at_ms = 6000, .turn_id = t });
@@ -556,7 +506,6 @@ const TextField = struct {
     limit: usize,
 };
 
-/// The fields whose setters cut with `keepPrefix`.
 const text_fields = [_]TextField{
     .{ .set = NetworkCall.setModel, .get = NetworkCall.model, .limit = max_model_len },
     .{ .set = NetworkCall.setError, .get = NetworkCall.errorName, .limit = max_error_len },
@@ -576,14 +525,12 @@ test "network call text cuts end on a UTF-8 boundary" {
     const sequences = [_][]const u8{ "\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x91\x8d" };
     for (text_fields) |field| {
         for (sequences) |sequence| {
-            // The cut falls after the first byte of `sequence`.
             @memset(value[0 .. field.limit - 1], 'a');
             @memcpy(value[field.limit - 1 ..][0..sequence.len], sequence);
             field.set(&call, value[0 .. field.limit - 1 + sequence.len]);
             try std.testing.expectEqual(field.limit - 1, field.get(&call).len);
             try std.testing.expect(std.unicode.utf8ValidateSlice(field.get(&call)));
         }
-        // A value that fits stays whole, and one byte more is cut there.
         @memset(value[0 .. field.limit + 1], 'b');
         field.set(&call, value[0..field.limit]);
         try std.testing.expectEqual(field.limit, field.get(&call).len);
@@ -606,7 +553,6 @@ fn fuzzNetworkCallText(_: void, smith: *std.testing.Smith) !void {
         if (value.len <= field.limit) try std.testing.expectEqual(value.len, kept.len);
         if (valid) {
             try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
-            // A cut on valid text gives up at most the three bytes before it.
             try std.testing.expect(kept.len + 3 >= @min(value.len, field.limit));
         }
     }
@@ -639,7 +585,6 @@ test "every saved input of the network_call_text fuzz target starts with the len
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").network_call_text);
 }
 
-/// Records one call whose `subagent_id` and `step_id` name it in tests.
 fn recordTestCall(status: u16, error_name: []const u8, subagent_id: u64, step_id: u64) void {
     var call: NetworkCall = .{ .status = status, .subagent_id = subagent_id, .step_id = step_id, .duration_ms = 1 };
     if (error_name.len > 0) call.setError(error_name);
@@ -654,7 +599,6 @@ test "a failed call stays kept after later calls move it out of the window" {
     var step: u64 = 2;
     while (step <= ring_capacity) : (step += 1) recordTestCall(200, "", 0, step);
     var window: [ring_capacity]NetworkCall = undefined;
-    // 31 later calls: the failure is still the window's oldest call.
     try std.testing.expectEqual(ring_capacity, snapshot(&window));
     try std.testing.expectEqual(@as(u64, 1), window[0].step_id);
 
@@ -764,7 +708,6 @@ test "records from many threads keep both network rings bounded and in order" {
         fn run(thread_index: usize) void {
             var seq: u64 = 0;
             while (seq < per_thread) : (seq += 1) {
-                // A third fail; `subagent_id` names the thread and `step_id` its order.
                 recordTestCall(if (seq % 3 == 0) 500 else 200, "", thread_index + 1, seq);
             }
         }
@@ -788,9 +731,6 @@ test "records from many threads keep both network rings bounded and in order" {
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);
     var threads: [thread_count]std.Thread = undefined;
-    // Every thread joins once when this block ends, so a failing assertion
-    // below cannot join one twice. The reader's defer runs after the workers'
-    // because it is registered first, and it sets `done` before it joins.
     {
         const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors });
         defer {
@@ -813,7 +753,6 @@ test "records from many threads keep both network rings bounded and in order" {
     try std.testing.expectEqual(failure_ring_capacity, snapshotFailures(&kept));
 }
 
-/// Whether each thread's calls appear in the order it made them.
 fn stepsAscendPerThread(calls: []const NetworkCall) bool {
     var last: [9]?u64 = @splat(null);
     for (calls) |call| {
@@ -830,7 +769,6 @@ test "a gateway error message keeps its words on one line and cuts at a characte
     try std.testing.expectEqualStrings("HTTP 401: 'token' expired", call.gatewayErrorMessage());
     var long: [max_gateway_error_message_len + 8]u8 = undefined;
     @memset(&long, 'a');
-    // An e with an acute accent across the limit is dropped whole.
     @memcpy(long[max_gateway_error_message_len - 1 ..][0..2], "\xc3\xa9");
     call.setGatewayErrorMessage(&long);
     try std.testing.expectEqual(max_gateway_error_message_len - 1, call.gatewayErrorMessage().len);

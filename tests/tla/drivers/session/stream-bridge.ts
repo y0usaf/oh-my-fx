@@ -1,10 +1,3 @@
-// Connects agent turns of the real fx binary to TLC. One turn's
-// observations become TurnStreamObserved.tla, and
-// tests/tla/session/TurnStreamTrace.tla replays them through TurnStream's
-// own actions. ACCEPTED needs TLC's exit 12 on the NotAllMatched sentinel
-// with every observation matched. A finished search is REJECTED; then the
-// longest prefix the model can produce names the first observation it
-// cannot. Strict verdicts: missing or unreadable evidence is never accepted.
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runTlc, sha256File, sha256Text, TLA_ROOT, writeJson } from "../lib/tlc";
@@ -12,24 +5,14 @@ import { targetModule } from "../lib/context";
 
 const { parseCompleteJsonlLines, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 
-/// One `sessions_v2_stream` decision, or the session log fx left ("disk").
-/// Fields a phase does not use are false, 0 or empty.
 export interface Observation {
   phase: "stream" | "commit" | "disk";
-  /// Whether every piece the open turn held still stood.
   stood: boolean;
-  /// The tool results the rebuild had.
   results: number;
-  /// Streamed pieces samePiece had to parse.
   reparsed: number;
-  /// The fewest and most tool results that can have arrived by this
-  /// decision: the calls the driver issued before the request this decision
-  /// followed, and before fx's next request.
   least: number;
   arrived: number;
-  /// The live turn's tool results on disk, by call id, in order.
   calls: string[];
-  /// Superseded markers on disk.
   superseded: number;
 }
 
@@ -49,7 +32,6 @@ const SPECS = ["TurnStream.tla", "TurnStreamTrace.tla"];
 
 const DECISION = /event=sessions_v2_stream session=\S+ phase=(stream|commit) held=(\d+) kept=(\d+) results=(\d+) reparsed=(\d+)/;
 
-/// Each stream and commit decision in fx's session trace, in order.
 export function decisions(trace: string): Observation[] {
   return trace.split("\n").flatMap((line) => {
     const match = DECISION.exec(line);
@@ -68,7 +50,6 @@ export function decisions(trace: string): Observation[] {
   });
 }
 
-/// The only session a profile saved: its folder under ~/.fx/sessions/v2.
 export function sessionFolder(home: string): string {
   const store = join(home, ".fx", "sessions", "v2");
   const ids = existsSync(store) ? readdirSync(store).filter((id) => !id.startsWith(".") && existsSync(join(store, id, "log.jsonl"))) : [];
@@ -76,7 +57,6 @@ export function sessionFolder(home: string): string {
   return join(store, ids[0]!);
 }
 
-/// A piece's JSON, from its line or from the blob a large one went to.
 function pieceData(folder: string, data: any): any {
   if (data && typeof data === "object" && typeof data.$blob === "string") {
     return JSON.parse(readFileSync(join(folder, "blobs", data.$blob), "utf8"));
@@ -84,8 +64,6 @@ function pieceData(folder: string, data: any): any {
   return data;
 }
 
-/// What the session log holds: the live turn's tool results (call id, stamp,
-/// and when fx wrote the line, in order) and the superseded markers.
 export function diskTurn(folder: string, killed: boolean): { calls: string[]; stamps: number[]; written: number[]; superseded: number; ended: boolean } {
   let calls: string[] = [];
   let stamps: number[] = [];
@@ -125,8 +103,6 @@ function observationValue(o: Observation): string {
     `superseded |-> ${o.superseded}]`;
 }
 
-/// `order` is the tool calls the driver issued, which the hidden RunTool
-/// steps follow; a prefix of the run keeps the whole run's order.
 export function observedModule(observations: Observation[], order: string[]): string {
   const builds = observations.filter((o) => o.phase !== "disk").length;
   return [
@@ -171,12 +147,6 @@ async function replay(observations: Observation[], order: string[], dir: string)
   return "TOOL_ERROR";
 }
 
-/// Replays `observations` through the model. `order` is the tool calls the
-/// driver issued, in order, which the hidden RunTool steps follow, so the
-/// disk record is checked against what was asked for, not against itself.
-/// `dir` receives every TLC run. The disk record must come last. While the
-/// first mismatch is searched for, a prefix of the decisions is checked
-/// against the decisions alone.
 export async function checkTrace(observations: Observation[], order: string[], dir: string): Promise<TraceResult> {
   const hashes = {
     ...Object.fromEntries(SPECS.map((name) => [name, sha256File(join(SPEC_DIR, name))])),
@@ -194,8 +164,6 @@ export async function checkTrace(observations: Observation[], order: string[], d
     if (whole !== "REJECTED") {
       return { verdict: whole, length, matched: whole === "ACCEPTED" ? length : 0, detail: `TLC work in ${dir}`, hashes };
     }
-    // A prefix of a behavior is a behavior, so the longest one accepted is
-    // found by bisection.
     let good = 0, bad = length;
     while (bad - good > 1) {
       const mid = Math.floor((good + bad) / 2);

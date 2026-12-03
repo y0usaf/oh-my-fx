@@ -10,8 +10,6 @@ const vertical_navigation = @import("vertical_navigation.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Borrows the Core state changed by composer selection transitions.
-/// The containing runtime retains ownership of every pointer and allocation.
 pub const State = struct {
     insertion: composer_insertion.State,
 

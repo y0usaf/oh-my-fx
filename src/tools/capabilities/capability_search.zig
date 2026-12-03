@@ -9,9 +9,6 @@ const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
 const skill_search = @import("../skills/skill_search.zig");
 
 const Allocator = std.mem.Allocator;
-/// Searches skills and MCP tools for `request`, as toolbox search answers.
-/// A request that loads schemas reports the MCP tools it loaded as selected
-/// for the next step.
 pub fn search(
     ctx: tool_dispatch.DispatchContext,
     request: capability_retrieval.Request,
@@ -121,8 +118,6 @@ fn combineProjected(
         mcp_parsed.value.object.get("error"),
         mcp_parsed.value.object.get("context_limit"),
         mcp_parsed.value.object.get("unavailable"),
-        // Skills and MCP tools page apart, so only a search of MCP alone
-        // offers its next page.
         if (skill_result == null) mcp_parsed.value.object.get("next_cursor") else null,
     ) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
@@ -144,9 +139,7 @@ fn renderCombined(
     mcp_state: ?std.json.Value,
     mcp_error: ?std.json.Value,
     mcp_context_limit: ?std.json.Value,
-    /// Servers a search that matched no tool couldn't look in, and why.
     mcp_unavailable: ?std.json.Value,
-    /// The MCP page's next_cursor, for a search of MCP alone.
     mcp_next_cursor: ?std.json.Value,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);

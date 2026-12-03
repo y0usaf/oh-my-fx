@@ -1,8 +1,4 @@
 #!/usr/bin/env node
-// A Google Gemini agent: the engine's requests reach Google's Interactions
-// endpoint through the host fetch with the host's Gemini API key in
-// `x-goog-api-key`, never touch AI Gateway, and fail closed on the unsupported
-// plan route. No network: every request is answered here.
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -48,7 +44,6 @@ const toolCallReply = sse(
   ["done", "[DONE]"],
 );
 
-/** A host fetch that plays Google's Interactions API. */
 function googleWorld({ answer = () => textReply("libfx on google") } = {}) {
   const log = [];
   let replies = 0;
@@ -88,8 +83,6 @@ const assertNoSecrets = (value, secrets) => {
   for (const secret of secrets) assert.equal(text.includes(secret), false, "libfx diagnostics must not expose Gemini API keys");
 };
 
-// 1. A Google turn on the host's Gemini API key reaches /v1beta/interactions
-// with x-goog-api-key and no AI Gateway or plan request.
 {
   const world = googleWorld({});
   const asked = [];
@@ -117,7 +110,6 @@ const assertNoSecrets = (value, secrets) => {
   assertNoSecrets(events, ["gm-first"]);
 }
 
-// 2. A 429 daily-limit body maps to the same failure the CLI path gives.
 {
   const dailyBody = JSON.stringify({
     error: {
@@ -146,7 +138,6 @@ const assertNoSecrets = (value, secrets) => {
   assert.equal(replyRequests(world.log).length, 1, "quota_exhausted is not retried");
 }
 
-// 3. A tool call round-trips through Gemini Interactions, preserving thought replay.
 {
   const world = googleWorld({ answer: (index) => index === 0 ? toolCallReply : textReply("alpha is beta") });
   const lookup = {
@@ -167,8 +158,6 @@ const assertNoSecrets = (value, secrets) => {
   assert.equal(second.headers.get("x-goog-api-key"), "gm-tools");
 }
 
-// 4. A server that quotes the Gemini API key back in an error never leaks it
-// into the turn, events, or saved session, even escaped.
 {
   const key = "gm-quoted-secret";
   const escaped = [...key].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
@@ -209,7 +198,6 @@ const assertNoSecrets = (value, secrets) => {
   }
 }
 
-// 5. The API key goes only to /v1beta/interactions; the plan route fails closed.
 {
   const auth = createSubscriptionAuthorizer([googleApiKeySpec(() => undefined)], { credentials: () => ({ apiKey: "gm-only-api" }) });
   assert.equal(isGoogleRequest(interactionsUrl), true);
@@ -230,7 +218,6 @@ const assertNoSecrets = (value, secrets) => {
     /Google plan credentials are not supported/,
   );
 
-  // Plan-style credentials ({ accessToken }) fail closed without sending.
   const world = googleWorld({});
   const outcome = await runTurn({
     fetch: world.fetch,
@@ -240,8 +227,6 @@ const assertNoSecrets = (value, secrets) => {
   assert.equal(world.log.length, 0, "nothing is sent when the host supplies plan credentials");
 }
 
-// 6. A durable Google agent asks for its own session's credentials and checks
-// session-level model selection.
 {
   const world = googleWorld({});
   const asked = [];
@@ -269,7 +254,6 @@ const assertNoSecrets = (value, secrets) => {
   }
 }
 
-// 7. Options are checked before anything starts.
 await assert.rejects(createFxEngine({ ...backendOptions, provider: "google", model: "gemini-4-hydrogen" }), /provider "google" needs a credentials\(\) function/);
 await assert.rejects(
   createFxEngine({ ...backendOptions, provider: "google", model: "gemini-4-hydrogen", credentials: () => ({ apiKey: "gm-k" }), onCredentials: () => {} }),

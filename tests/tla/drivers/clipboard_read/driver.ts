@@ -1,29 +1,3 @@
-// Drives the built fx along tests/tla/clipboard_read/ClipboardRead.tla.
-//
-// Each scenario starts zig-out/bin/fx (or FX_BIN) in tmux with a stub
-// osascript and a stub pbpaste first on PATH, an isolated HOME and FX_HOME,
-// and a local fake gateway. The osascript stub logs its pid, then waits for
-// the driver to release it and writes a PNG or exits 1 as osascript does for
-// an empty clipboard. The pbpaste stub prints CLIPBOARD_TEXT, which Ctrl+V
-// pastes when the read finds no image. Neither reads the real clipboard.
-// The driver presses keys, watches the pane and the stub's log, and records
-// what fx did as steps of the design: the key it sent, the notice a paste
-// showed, how osascript ended, and what reached the screen when the read was
-// collected. A key fx does not read within WAIT_MS while osascript runs is
-// recorded as Stalled.
-//
-// TLC then checks each run with TraceClipboardRead.tla: a run that is not a
-// behavior of the design ends in a deadlock. fx before the clipboard read
-// moved off the input loop fails every scenario: its input loop waits on
-// osascript, so a key typed or a command sent during a read is not read, and
-// /paste shows nothing until osascript exits. Ctrl+V starts its read
-// silently, so the stub's start is the only sign of it.
-//
-//   bun tests/tla/drivers/clipboard_read/driver.ts [scenario...]
-//
-// Scenarios: image, no-image (Ctrl+V pastes the text), paste-no-image
-// (/paste shows the notice), timeout, quit. macOS only: fx reads clipboard
-// images only there. Output goes to FX_TLA_OUT or a new temp folder.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT, TLA_ROOT, fxBin, outDir, runTlc, writeJson } from "../lib/tlc";
@@ -107,8 +81,6 @@ class Run {
   readonly dir: string;
   readonly stubDir: string;
   readonly binDir: string;
-  // Set once the run shows a step the design forbids; the scenario stops
-  // there, and TLC rejects the trace.
   broken = false;
   beforePaste = "";
   session: any = null;
@@ -176,7 +148,6 @@ class Run {
     return await this.session.captureFullScrollback();
   }
 
-  // Ctrl+V by default; "paste" types /paste.
   async paste(key: "ctrlv" | "paste" = "ctrlv") {
     if (this.broken) return;
     const before = await this.screen();
@@ -192,12 +163,9 @@ class Run {
       const busy = count(now, "already reading clipboard");
       if (busy > busyBefore) return "busy";
       if (key === "paste" && count(now, "reading clipboard") - busy > readingBefore) return "reading";
-      // Ctrl+V shows nothing when its read starts.
       if (key === "ctrlv" && this.starts().length > startsBefore) return "none";
       return null;
     }, WAIT_MS);
-    // A silent paste is recorded and the scenario goes on, so the run also
-    // shows whether keys typed next are read.
     this.steps.push({ name: "Paste", seen: seen ?? "none" });
   }
 
@@ -243,8 +211,6 @@ class Run {
 
   async collected(expect: "inserted" | "text" | "no_image" | "timed_out", imageNumber = 1) {
     if (this.broken) return;
-    // Compared with the screen before the paste that started this read: the
-    // notice or the text can land before this call takes a look.
     const before = this.beforePaste;
     const needle = { text: CLIPBOARD_TEXT, no_image: "no image found on clipboard", timed_out: "clipboard read timed out" } as const;
     const seen = await until(async () => {
@@ -260,7 +226,6 @@ class Run {
     if (this.broken) return;
     await this.session.sendText("/quit");
     this.steps.push({ name: "Press", key: "quit" });
-    // waitForSessionEnd throws when the session is still running.
     const ended = await this.session.waitForSessionEnd(WAIT_MS).catch(() => false);
     if (!ended) {
       this.steps.push({ name: "Stalled" });
@@ -278,7 +243,6 @@ class Run {
     if (this.session) await this.session.kill();
     this.session = null;
     this.gateway?.stop();
-    // A stub left waiting gives up on its own; release it now.
     writeFileSync(join(this.stubDir, "release"), "");
   }
 }
@@ -376,7 +340,6 @@ for (const name of chosen) {
   const chatRequests = run.gateway?.requests?.length ?? -1;
   const tlc = await check(run);
   const accepted = tlc.exitCode === 0;
-  // No scenario submits a prompt, so the fake gateway must see no chat request.
   const ok = accepted && chatRequests === 0;
   if (!ok) failed += 1;
   const entry = {

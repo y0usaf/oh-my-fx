@@ -1,12 +1,3 @@
-"""Checks the mirror fallback of the `Install E2E system dependencies` step in ci.yml.
-
-The step's run script is cut out of the workflow text and run with bash. Fake
-sudo, timeout, apt-get, sleep, tmux, zsh and fish stand on PATH, and the mirror
-list is a temporary file. Each case checks the exit code, the apt-get calls in
-order with whether the Azure mirror was in the list during each call, and the
-final list. The step uses GNU sed, so the cases run only where bash and GNU sed
-exist.
-"""
 
 from __future__ import annotations
 
@@ -47,10 +38,6 @@ def gnu_sed() -> bool:
 
 RUNNABLE = BASH is not None and gnu_sed()
 
-# A fake apt-get. It logs "<subcmd> <direct|azure>" for each call, where azure
-# means the Azure mirror is in the list. Its exit code for the call comes from
-# @CASES@, keyed by "<subcmd>-<state>": a list of codes used in order, with the
-# last one repeated. Every other call succeeds.
 APT_GET = r"""subcmd=""
 for arg in "$@"; do
   case "$arg" in
@@ -79,7 +66,6 @@ if [ "$idx" -gt "$last" ]; then idx=$last; fi
 exit "${codes_list[$idx]}"
 """
 
-# GNU timeout's options before the duration are dropped, then the command runs.
 TIMEOUT = r"""while [ $# -gt 0 ]; do
   case "$1" in
     --kill-after=*) shift ;;
@@ -99,7 +85,6 @@ class Run(NamedTuple):
 
 
 def step_script(workflow: str) -> str:
-    """The run script of the step, with its 10-space indent removed."""
     if workflow.count(STEP) != 1:
         raise AssertionError("ci.yml must have exactly one Install E2E system dependencies step")
     lines = workflow_step(workflow, STEP).splitlines()
@@ -146,9 +131,7 @@ def run_step(
         script = step_script(CI.read_text(encoding="utf-8"))
         if script.count(MIRRORS) != 1 or script.count(FISH_CHECK) != 1:
             raise AssertionError("the step's script changed shape; update the test's replacements")
-        # Every path goes into shell text quoted, since the temp folder can have a space.
         script = script.replace(MIRRORS, shlex.quote(str(mirror_file)))
-        # Make fish always missing, so the install always runs.
         script = script.replace(FISH_CHECK, "false")
         script_path = root / "step.sh"
         script_path.write_text(script, encoding="utf-8")
@@ -309,8 +292,6 @@ class E2eAptInstallTests(unittest.TestCase):
         )
 
     def test_h_a_temp_folder_with_a_space_works(self) -> None:
-        # The mirror list, the apt-get log and the call counts all live under
-        # the temp folder, as under a TMPDIR that has a space in it.
         with tempfile.TemporaryDirectory(prefix="tmp with spaces ") as base:
             run = run_step(mirrors=FULL, failing={"install-direct": "1"}, base_dir=base)
         self.assert_run(

@@ -1,7 +1,3 @@
-// Fake sign-in helper for tests/tla/drivers/configured_provider/driver.ts (`auth`).
-// Reads scenario.json in <run-dir>, increments count, reports start and then
-// printed/failed over HTTP to the driver's server so every event sits in one
-// ordered log, then acts as the scenario says.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 

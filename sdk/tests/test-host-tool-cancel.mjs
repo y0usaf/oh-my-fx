@@ -143,11 +143,6 @@ async function exerciseCancellation(settlement, closeBeforeSettle) {
   }
 }
 
-/**
- * The client answers the host tool and cancels the turn in the same breath. A gate around the native core holds
- * both frames, then writes them in one buffer in the order a trial asks for, so the core reads them back to back.
- * An answer read before the cancel is a finished result and stays in the history; one read after it is dropped.
- */
 async function exerciseAnswerWithCancel(order) {
   modelRequests = 0;
   requestBodies = [];

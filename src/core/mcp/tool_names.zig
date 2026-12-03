@@ -5,8 +5,6 @@ const collections = @import("../shared/collections.zig");
 const core_types = @import("../shared/types.zig");
 const max_mcp_tool_tags: usize = 16;
 
-/// One alias authority for a session. Retired names remain reserved so a later
-/// catalog cannot silently assign an advertised name to a different tool.
 pub const Registry = struct {
     const max_aliases: usize = 64 * 1024;
     alloc: Allocator,
@@ -28,7 +26,6 @@ pub const Registry = struct {
         self.aliases.deinit(self.alloc);
     }
 
-    /// Borrows the server identity until the registry is destroyed.
     pub fn serverName(self: *Registry, alias: []const u8) ?[]const u8 {
         const io = @import("../shared/io.zig").getIo();
         self.mutex.lockUncancelable(io);
@@ -36,8 +33,6 @@ pub const Registry = struct {
         return self.aliases.get(alias);
     }
 
-    /// Returns an owned alias. Concurrent startup, refresh, and recovery share
-    /// this assignment; published catalogs never own the reservation storage.
     pub fn name(self: *Registry, alloc: Allocator, builtins: tool_dispatch.Registry, server: []const u8, tool: []const u8) (Allocator.Error || error{McpToolNameLimitExceeded})![]u8 {
         const io = @import("../shared/io.zig").getIo();
         self.mutex.lockUncancelable(io);
@@ -71,7 +66,6 @@ pub const Registry = struct {
     }
 };
 
-/// Match the configured namespace without allocating or interpreting tool arguments.
 pub fn matchesServer(name: []const u8, server_name: []const u8) bool {
     if (!core_types.isMcpToolName(name)) return false;
     const source = if (server_name.len == 0) "server" else server_name;

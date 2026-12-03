@@ -22,9 +22,6 @@ THIS_RUN = "900"
 BUILD_SHA = "1111111111111111111111111111111111111111"
 OLD_SHA = "2222222222222222222222222222222222222222"
 
-# The jobs a dev build waits for. The rest of CI (the durable-session model
-# check, the TLA+ models, the package guards, Shellcheck, and the aggregate
-# checks) still runs on every push to main, but a dev build does not wait.
 DEV_GATE_JOBS = {
     "zig_mode",
     "checks",
@@ -40,14 +37,9 @@ DEV_GATE_JOBS = {
     "e2e",
 }
 
-# How the steps that read dev.json must call curl: fail on an HTTP error
-# (-f), print no progress but print errors (-sS), and give up after 30 s.
 REQUIRED_CURL_ARGS = ("-fsS", "--max-time", "30")
 DEV_JSON_URL = "https://releases.fx.sh/dev.json"
 
-# A fake curl for the steps that read dev.json. It answers each call with the
-# next line of $FAKE_DEV_JSON_ANSWERS and repeats the last line after that.
-# "fail" makes the call fail like a network error.
 FAKE_CURL = r'''#!/usr/bin/env python3
 import json
 import os
@@ -71,12 +63,6 @@ if answer == "fail":
 print(json.dumps({"version": "0.0.0", "commit": answer}))
 '''
 
-# A fake gh for `gh api [--paginate] <path> --jq <filter>`: it answers each
-# path from $FAKE_GH_DIR/answers.json through the real jq, page by page, or
-# fails when $FAKE_GH_FAIL is set. An answer {"pages": [...]} has more than one
-# page, and only --paginate reads past the first. A jobs call must paginate.
-# Like a real CLI may, it reads all of its stdin, so a call inside a
-# `while read` loop must not take the loop's input.
 FAKE_GH = r'''#!/usr/bin/env python3
 import json
 import os
@@ -210,8 +196,6 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertEqual(top_level_block(workflow, "concurrency"), "  group: g\n\n")
 
     def test_a_commented_out_top_level_cancel_is_caught(self) -> None:
-        # The publish job has its own copy of this line, which must not stand
-        # in for the top-level one.
         broken = comment_out(self.workflow, "cancel-in-progress: false")
         self.assertNotEqual(broken, self.workflow)
         self.assertIn("\n  # cancel-in-progress: false", top_level_block(broken, "concurrency"))
@@ -236,8 +220,6 @@ class DevReleaseScheduleTests(unittest.TestCase):
         concurrency = job_key(publish, "concurrency")
         self.assertTrue(has_line(concurrency, "group: dev-release-publish"))
         self.assertTrue(has_line(concurrency, "cancel-in-progress: false"))
-        # Gates can end out of order, so a newer commit's waiting publish must
-        # not be replaced by an older one's.
         self.assertTrue(has_line(concurrency, "queue: max"))
         self.assertNotIn("github.sha", concurrency)
 
@@ -248,8 +230,6 @@ class DevReleaseScheduleTests(unittest.TestCase):
             self.assertNotRegex(self.jobs[name], r"ref: \$\{\{ (?!github\.sha)", name)
 
     def test_publish_reads_the_channel_from_this_workflows_history(self) -> None:
-        # releases.fx.sh served dev.json 335 s past its 60 s cache age, so the
-        # forward-only rule must not take the channel's commit from the CDN.
         publish = self.jobs["publish"]
         permissions = job_key(publish, "permissions")
         self.assertTrue(has_line(permissions, "actions: read"))
@@ -264,7 +244,6 @@ class DevReleaseScheduleTests(unittest.TestCase):
         publish = jobs(DEV_RELEASE_PATH.read_text(encoding="utf-8"))["publish"]
         for scope in ("actions: read", "contents: read"):
             with self.subTest(scope):
-                # Comment out the publish job's own line, not an earlier one.
                 broken = comment_out(publish, scope)
                 self.assertFalse(has_line(job_key(broken, "permissions"), scope))
 
@@ -310,9 +289,6 @@ class CiDevGateTests(unittest.TestCase):
             self.assertIn(required, names)
 
     def test_dev_gate_gets_its_own_concurrency_group(self) -> None:
-        # A called workflow's concurrency uses the caller's github context, so
-        # without its own group a scheduled gate would join the queue of the
-        # push runs on main and replace the one that waits.
         concurrency = top_level_block(self.workflow, "concurrency")
         group = re.search(r"group: (.*)", concurrency).group(1)
         self.assertRegex(group, r"inputs\.dev_gate && format\('ci-dev-gate-\{0\}', github\.run_id\)")
@@ -392,8 +368,6 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertEqual(self.calls("curl"), 0)
 
     def runs_answer(self, runs: dict[str, tuple[str, list[tuple[str | None, str]] | str]]) -> None:
-        """runs: id -> (head sha, the channel step of each attempt's publish
-        as (completed_at, conclusion), or "fail" for a jobs call that fails)."""
         answers: dict[str, object] = {
             RUNS_PATH: {"workflow_runs": [{"id": int(run_id), "head_sha": sha} for run_id, (sha, _) in runs.items()]},
         }
@@ -415,8 +389,6 @@ class DevReleaseStepTests(unittest.TestCase):
         return self.run_step("publish", CHANNEL_STEP, dev_json, REPO="vercel-labs/fx", **env)
 
     def test_channel_is_the_newest_publish_that_pointed_it(self) -> None:
-        # GitHub lists the newest run first. Run 803 started later but pointed
-        # the channel earlier than run 802, and run 799 pointed it before both.
         self.runs_answer({
             THIS_RUN: (BUILD_SHA, []),
             "803": ("3" * 40, [("2026-11-28T12:00:00Z", "success")]),
@@ -431,7 +403,6 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertEqual(self.calls("curl"), 0)
 
     def test_channel_counts_an_earlier_attempt_of_a_rerun(self) -> None:
-        # Attempt 1 of run 802 pointed the channel; its rerun failed before that step.
         self.runs_answer({
             "803": ("3" * 40, [("2026-11-28T12:00:00Z", "success")]),
             "802": (OLD_SHA, [("2026-11-28T12:05:00Z", "success"), ("2026-11-28T12:30:00Z", "skipped")]),
@@ -441,9 +412,6 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertIn(f"sha={OLD_SHA}", self.outputs())
 
     def test_channel_is_empty_when_one_runs_jobs_cannot_be_read(self) -> None:
-        # The run whose jobs fail may be the newest publish, so any older one
-        # could move the channel backward; an empty channel lets only main's
-        # newest commit replace it.
         self.runs_answer({
             "803": ("3" * 40, "fail"),
             "802": (OLD_SHA, [("2026-11-28T12:05:00Z", "success")]),
@@ -477,8 +445,6 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertIn(f"sha={OLD_SHA}", self.outputs())
 
     def test_channel_skips_a_queued_publish_and_a_missing_time(self) -> None:
-        # A publish job that has not started has no steps, and a step with no
-        # completed_at would print "null", which sorts after every timestamp.
         jobs_path = "repos/vercel-labs/fx/actions/runs/{}/jobs?filter=all&per_page=100"
         point = "Point dev channel at this commit"
         self.write_answers({
@@ -520,8 +486,6 @@ class DevReleaseStepTests(unittest.TestCase):
                         EVENT_NAME="schedule", BUILD_SHA=BUILD_SHA, REPO="vercel-labs/fx",
                     )
                     self.assertIn("fake curl refuses", result.stderr, result.stdout + result.stderr)
-                    # The step catches curl's failure, so it goes on, but with
-                    # no commit read: the refused call never answered.
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(self.calls("curl"), 0)
                     self.assertIn("no readable commit", result.stdout)
@@ -541,7 +505,6 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertIn("::warning::", result.stdout)
 
     def test_channel_is_empty_when_the_runs_cannot_be_listed(self) -> None:
-        # dev.json can be minutes stale, so it is not read when GitHub fails.
         result = self.channel([OLD_SHA], FAKE_GH_FAIL="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("sha=\n", self.outputs())

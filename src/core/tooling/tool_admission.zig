@@ -73,15 +73,11 @@ const SessionPermissionStateProvider = struct {
     }
 };
 
-/// The stores a review reads a question's stored answers from: the session's
-/// managed result store first, the legacy tool-result folder second. Both are
-/// borrowed for the admission call.
 const ReviewResultStore = struct {
     capability: ?*session_child_store.SessionChildCapability = null,
     result_dir: ?[]const u8 = null,
 };
 
-/// The classifier's `read_fn` context: reads one stored answer text whole.
 const ReviewResultReader = struct {
     store: ReviewResultStore,
 
@@ -93,8 +89,6 @@ const ReviewResultReader = struct {
     }
 };
 
-/// The stored-answers reader for one review, or null when no store exists.
-/// The reader lives in `arena`, which lasts as long as the review request.
 fn storedResultsFor(input: Input, arena: Allocator) !?permission_auto_classifier.StoredResults {
     const store = input.review_result_store orelse return null;
     if (store.capability == null and store.result_dir == null) return null;
@@ -103,8 +97,6 @@ fn storedResultsFor(input: Input, arena: Allocator) !?permission_auto_classifier
     return .{ .context = reader, .read_fn = ReviewResultReader.readWhole };
 }
 
-/// Borrowed capabilities required for permission admission. The leaf never
-/// owns, persists, or extends any referenced runtime state.
 pub const Input = struct {
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
@@ -122,12 +114,8 @@ pub const Input = struct {
     context_limits: context_limits.Values = .{},
     auto_classifier: permission_auto_classifier.Classifier = .disabled(),
     terminal_review_context: ?terminal_managed_observer.Context = null,
-    /// Where a review reads a question's stored answers by handle. Null when
-    /// the session has no result store.
     review_result_store: ?ReviewResultStore = null,
     host_sandbox_default: HostSandboxDefault = .none,
-    /// The sandbox policy for shell commands. Null when sandbox execution is
-    /// off, and then every command runs here, as before.
     sandbox_policy: ?*const sandbox_policy.Policy = null,
 };
 
@@ -210,8 +198,6 @@ pub fn permissionNameForTool(
     target_kind: permissions.PermissionTargetKind,
 ) []const u8 {
     if (target_kind == .command_cwd) return "run_command";
-    // The monitor tool's list and stop are the shell tool's kind of action on
-    // the agent's own commands, so the terminal rules cover them too.
     return if (std.mem.eql(u8, tool_name, "shell") or std.mem.eql(u8, tool_name, "monitor")) "terminal" else tool_name;
 }
 
@@ -220,7 +206,6 @@ fn permissionNameForCallWithRegistry(
     arena: Allocator,
     call: ToolCall,
 ) ![]const u8 {
-    // A toolbox open or search meets the rules of the tool it replaced.
     if (call.toolbox_lookup) |lookup| return lookup.permission;
     const command_call = try callUsesCommandAuthority(tool_registry, arena, call);
     return permissionNameForTool(call.name, if (command_call) .command_cwd else .none);
@@ -295,9 +280,7 @@ const FileMutationPreflightRequest = struct {
     can_prompt: bool,
     session_permission_state: ?*const session_permission_state.State = null,
     prepare_permission_identity: bool = false,
-    /// A user's PreToolUse hook asked for a person: the change prompts even when rules, grants, or the mode would approve it.
     hook_asks: bool = false,
-    /// A user's PreToolUse hook approved the call: the change is prepared even when no prompter is present, so the approval can bind to it.
     hook_allows: bool = false,
 };
 
@@ -361,9 +344,6 @@ pub const PreparedFileMutationCall = struct {
     }
 };
 
-/// Canonical, provider-call-ID-independent identity for one external file
-/// mutation request. The fixed-size value is safe to retain for one agent turn
-/// without retaining decoded tool inputs or filesystem proof allocations.
 pub const FileMutationActionIdentity = struct {
     kind: file_mutation_contract.Kind,
     target_hash: types.ContentHash,
@@ -412,10 +392,6 @@ fn hashIdentityField(value: []const u8) types.ContentHash {
 const FileMutationPreparation = union(enum) {
     prepared: PreparedFileMutationCall,
     tool_failure: []const u8,
-    /// The name matches the file-mutation contract but the registered tool is
-    /// a host-supplied executor (e.g. an embedder's own `write_file`), so the
-    /// builtin mutation contract does not apply and the caller must fall back
-    /// to ordinary dispatch.
     not_file_mutation,
 };
 
@@ -429,8 +405,6 @@ pub const FileMutationExecutionPreparation = union(enum) {
 const FileMutationDecodeResult = union(enum) {
     input: file_mutation_contract.FileMutationInput,
     failure: []const u8,
-    /// Registered, but executed by the host rather than the builtin file
-    /// mutation implementation.
     not_file_mutation,
 };
 
@@ -451,8 +425,6 @@ fn decodeFileMutationInput(
     const kind: file_mutation_contract.Kind = switch (tool.executor_kind) {
         .write_file => .write,
         .edit_file => .edit,
-        // A host tool may reuse the reserved names; it is not the builtin
-        // mutation, so the contract steps aside instead of failing the call.
         .host => return .not_file_mutation,
         else => return .{ .failure = try arena.dupe(
             u8,
@@ -493,8 +465,6 @@ fn decodeFileMutationInput(
     };
 }
 
-/// The reason a file tool gives when its target cannot be admitted. The trust file has its own reason, which
-/// names the one command that changes it.
 fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTargetResolutionFailure) ![]const u8 {
     return switch (failure) {
         .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
@@ -614,7 +584,6 @@ fn preflightPreparedFileMutation(
     var policy_targets_owned = true;
     defer if (policy_targets_owned) policy_targets.deinitOwned(arena);
 
-    // A hook's ask makes the change need a prompt, even when the policy and grants would approve it.
     const edit_prompt_required = policy_targets.prompt_required or request.hook_asks;
     const read_requires_prompt =
         request.permission_mode != .yolo and
@@ -630,8 +599,6 @@ fn preflightPreparedFileMutation(
         .input = input,
         .policy_targets = policy_targets,
         .read_disclosure_required = equality_prompt_required,
-        // A failed edit here returns before any prompt or review, so it may
-        // quote the file only when reading it needs neither.
         .edit_failure_detail = if (read_requires_prompt) .plain else .file_lines,
     };
     const state_may_decide = if (request.session_permission_state) |state|
@@ -647,7 +614,6 @@ fn preflightPreparedFileMutation(
         policy_targets_owned = false;
         return .{ .allowed = authorization };
     }
-    // A hook's answer still prepares the change before fx reports that no prompter is present.
     if (!request.can_prompt and edit_prompt_required and equality_prompt_required and !request.hook_asks and !request.hook_allows) {
         input_owned = false;
         policy_targets_owned = false;
@@ -672,7 +638,6 @@ fn preflightPreparedFileMutation(
         if (key) |resolved_key| switch (session_permission_state.decide(state.*, resolved_key)) {
             .deny => return .policy_denied,
             .allow => {
-                // A hook that asks for a person does not accept a saved approval.
                 if (!request.hook_asks) {
                     input_owned = false;
                     policy_targets_owned = false;
@@ -682,7 +647,6 @@ fn preflightPreparedFileMutation(
             .unresolved => {},
         };
     }
-    // A hook's ask makes the change need a prompt, including a no-op change that would need only disclosure.
     const prompt_required = request.hook_asks or if (file_mutation_contract.preparedMutationIsNoop(
         authorization.prepared.?,
     ))
@@ -731,8 +695,6 @@ pub fn preflightFileMutation(
         .workspace_root = request.workspace_root,
     })) {
         .tool_failure => |reason| return .{ .tool_failure = reason },
-        // The preflight contract only exists for the builtin file mutations;
-        // a host tool that reused the name cannot be preflighted through it.
         .not_file_mutation => return .{ .tool_failure = "file mutation preflight is unavailable for host tools" },
         .prepared => |value| value,
     };
@@ -771,8 +733,6 @@ const FileMutationAdmission = union(enum) {
     resolved: command_admission.PermissionOutcome,
     prompt: struct {
         authorization: file_mutation_contract.FileExecutionAuthorization,
-        /// Set when the prompt asks the person about an action whose safety
-        /// review gave no decision: the hold that stands when no answer comes.
         unavailable_review: ?command_admission.PermissionOutcome = null,
     },
 };
@@ -954,14 +914,10 @@ fn shellInputReceiver(
     const snapshot = terminal_managed_observer.inspectInput(context, session_id) catch |err| {
         if (err == error.OutOfMemory or err == error.Cancelled) return err;
         debug_trace.logf("permission", "event=shell_input_review_receiver_unavailable call_id={s} session_id={s} reason={s}", .{ call.id, session_id, @errorName(err) });
-        // A session that has exited, closed, or gone missing can no longer
-        // take input. Closing it revokes its authority, so that error means
-        // the same. Any other failure keeps the review hold.
         if (err == error.TerminalSessionEnded or err == error.TerminalSessionNotFound or
             err == error.TerminalSessionLost or err == error.AuthorityRevoked) return error.ShellInputSessionEnded;
         return null;
     };
-    // The request borrows these owned slices for the admission arena's lifetime.
     return .{
         .session_id = snapshot.session_id,
         .launch_command = snapshot.launch_command,
@@ -970,8 +926,6 @@ fn shellInputReceiver(
     };
 }
 
-/// Tells the agent that its input went nowhere because the target session has
-/// ended, and what to do instead.
 fn shellInputSessionEndedText(arena: Allocator, call: ToolCall) ![]const u8 {
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const session_id = try tool_args.requiredStringArg(args, "session_id");
@@ -1016,8 +970,6 @@ fn directGitPushBranch(
         return null;
     }
     for (argv.tokens) |token| {
-        // A word that starts with an unquoted `#` starts a comment, so the
-        // words after it are not the branch that git pushes.
         if (token.raw.len > 0 and token.raw[0] == '#') return null;
         if (!token.quoted and (command_lex.redirection_kind(token.value) != null or
             std.mem.eql(u8, token.value, "|") or
@@ -1084,11 +1036,9 @@ test "a monitor start is judged as a command run, and its list and stop as termi
     const list: ToolCall = .{ .id = "l", .name = "monitor", .arguments_json = "{\"action\":\"list\"}" };
     const stop: ToolCall = .{ .id = "x", .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"id\":\"shell-1\"}" };
     const shell_stop: ToolCall = .{ .id = "y", .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\"}" };
-    // The same rules and grants as a shell run of that command.
     try std.testing.expectEqualStrings("run_command", try permissionNameForCall(input, arena, start));
     const command = try runCommandContext(input, arena, start);
     try std.testing.expectEqualStrings("gh pr checks 1 --watch", command.command);
-    // The same kind as the shell tool's own list-like and stop actions.
     try std.testing.expectEqualStrings("terminal", try permissionNameForCall(input, arena, list));
     try std.testing.expectEqualStrings("terminal", try permissionNameForCall(input, arena, stop));
     try std.testing.expectEqualStrings("terminal", try permissionNameForCall(input, arena, shell_stop));
@@ -1123,26 +1073,21 @@ test "direct git push branch proof accepts only explicit literal operands" {
         "git push origin $(current-branch)",
         "git push origin feature/*",
         "git push origin feature/media-ui && printf done",
-        // The `#` starts a comment, so the last word is not the pushed branch.
         "git push origin feature/media-ui # other-branch",
         "git push origin #feature/media-ui",
         "git push origin other # feature/media-ui",
     }) |command| {
         try std.testing.expect(try directGitPushBranch(arena, command) == null);
     }
-    // The shell pushes `feature/media-ui\r`, so the proof keeps the `\r` and
-    // no longer matches the current branch.
     try std.testing.expectEqualStrings(
         "feature/media-ui\r",
         (try directGitPushBranch(arena, "git push origin feature/media-ui\r")).?,
     );
 }
 
-/// What `/trace` keeps of one review's result.
 const ReviewTrace = struct {
     outcome: diagnostics.AutoReviewOutcome,
     risk: diagnostics.AutoReviewRisk = .none,
-    /// Why no decision came, or the error's name.
     reason: []const u8 = "",
     rationale: []const u8 = "",
     attempts: []const diagnostics.AutoReviewAttempt = &.{},
@@ -1181,7 +1126,6 @@ fn traceOrigin(review_turn: ?permission_auto_classifier.ReviewTurnContext) diagn
     };
 }
 
-/// The command, shell input, file path, or tool arguments a review judged.
 fn reviewedActionText(action: permission_auto_classifier.Action) []const u8 {
     return switch (action) {
         .command => |command| command.command,
@@ -1191,8 +1135,6 @@ fn reviewedActionText(action: permission_auto_classifier.Action) []const u8 {
     };
 }
 
-/// Records a review for `/trace`. With no reviewed action, as when no review
-/// could start, the call's own arguments stand in for it.
 fn recordAutoReview(
     call: ToolCall,
     review_turn: ?permission_auto_classifier.ReviewTurnContext,
@@ -1218,8 +1160,6 @@ fn recordAutoReview(
     });
 }
 
-/// Records, for `/trace`, a hold the turn's review cache returned for `call`
-/// with no new review. Its arguments stand in for the reviewed action.
 pub fn recordReusedReviewHold(
     call: ToolCall,
     hold: command_admission.PermissionOutcome,
@@ -1241,8 +1181,6 @@ pub fn recordReusedReviewHold(
     });
 }
 
-/// An unavailable or invalid automatic review never executes anything. It is
-/// returned to the primary model as neutral advisory unavailability.
 fn traceReviewerUnavailable(
     call: ToolCall,
     failure: permission_auto_classifier.InvalidReason,
@@ -1271,9 +1209,6 @@ fn reviewerUnavailableOutcome(
     };
 }
 
-/// Why a safety review gave no decision, for the person a prompt asks, from
-/// its reason and the last send in `log`. Bounded, terminal-safe text that
-/// `arena` owns.
 fn unavailableReviewExplanation(
     arena: Allocator,
     failure: permission_auto_classifier.InvalidReason,
@@ -1310,18 +1245,12 @@ fn unavailableReviewExplanation(
     };
 }
 
-/// Whether a person answers the prompt for an action whose review gave no
-/// decision. Only the terminal's and an ACP client's prompters reach one;
-/// elsewhere the hold stands
-/// (`tests/tla/auto_classifier/ReviewWait.tla` OnlyPersonAsked, AsksPerson).
 fn unavailableReviewAsksPerson(input: Input, outcome: command_admission.PermissionOutcome) bool {
     if (outcome.denial_reason != .review_unavailable) return false;
     const prompter = input.permission_prompter orelse return false;
     return prompter.person_answers;
 }
 
-/// Asks the person about `hold`, an action whose safety review gave no
-/// decision, and says why. A prompt that cannot open keeps the hold.
 fn promptUnavailableReview(
     input: Input,
     arena: Allocator,
@@ -1339,7 +1268,6 @@ fn promptUnavailableReview(
     return asked;
 }
 
-/// Reduces advisory review into exact execution or a model-visible hold.
 fn nonAllowAutoReviewOutcome(
     arena: Allocator,
     review: permission_auto_classifier.ParseOutcome,
@@ -1403,8 +1331,6 @@ fn automaticReviewOutcome(
         is_dynamic_tool,
         file_authorization,
     ) catch |err| {
-        // Input cannot reach a session that has ended, so nothing would run
-        // and there is nothing to review. Only fx's own shell input tool ends that way.
         if (builtin_tools_built and err == error.ShellInputSessionEnded) return .{ .tool_failure = try shellInputSessionEndedText(arena, call) };
         return err;
     };
@@ -1426,7 +1352,6 @@ fn automaticReviewOutcome(
     return outcome;
 }
 
-/// The sends `request`'s review made, for `/trace`. The arena owns the slice.
 fn traceAttempts(arena: Allocator, request: permission_auto_classifier.ReviewRequest) []const diagnostics.AutoReviewAttempt {
     const log = request.attempt_log orelse return &.{};
     const out = arena.alloc(diagnostics.AutoReviewAttempt, log.slice().len) catch return &.{};
@@ -1447,7 +1372,6 @@ fn traceAttempts(arena: Allocator, request: permission_auto_classifier.ReviewReq
     return out;
 }
 
-/// Sends `request`'s review made that its log does not keep.
 fn traceAttemptsOmitted(request: permission_auto_classifier.ReviewRequest) u16 {
     const log = request.attempt_log orelse return 0;
     return log.omitted;
@@ -1536,9 +1460,6 @@ fn resolveOrdinaryPermissionOutcome(
     if (permission_mode == .auto) {
         if (command_call) {
             const command = try runCommandContext(input, arena, call);
-            // A user-profile alias or function can redefine a routine name,
-            // so those commands go to review instead, as does every command
-            // while a failed capture hides which names are redefined.
             if (command.execution_mode == .captured and
                 !(command.environment == .user and
                     (shell_snapshot.processOwner().definesAnyWord(command.command) or
@@ -1646,12 +1567,9 @@ fn resolveFileMutationPreflightAdmission(
             .execution_authority = .{ .file_mutation = authorization },
         } },
         .permission_required, .prompt => |authorization| blk: {
-            // A hook that asks for a person takes the prompt, not the automatic bypass or review.
             if (hookPermissionOf(input) == .ask) break :blk .{ .prompt = .{
                 .authorization = authorization,
             } };
-            // A hook approval replaces the review and the prompt, but not a configured ask rule.
-            // Execution refuses an unprepared change that needs a prompt, so that case keeps the normal path.
             if (hookPermissionOf(input) == .allow and
                 authorization.prepared != null and
                 !fileMutationTargetsContainConfiguredAsk(authorization.policy_targets))
@@ -1685,10 +1603,6 @@ fn resolveFileMutationPreflightAdmission(
                     } };
                     break :blk .{ .resolved = reviewed };
                 }
-                // Model ask carries auto_review_result. Without a prompter, keep
-                // that reviewed outcome instead of dropping the rationale on the
-                // prompt unavailable path. Bare reviewer-unavailable still falls
-                // through so site requirement tags are preserved.
                 if (input.permission_prompter == null and reviewed.auto_review_result != null) {
                     break :blk .{ .resolved = reviewed };
                 }
@@ -1732,13 +1646,11 @@ pub fn requestPermissionOutcome(
     );
 }
 
-/// The PreToolUse hook's answer for this call; `none` when no hook answered.
 fn hookPermissionOf(input: Input) permission_auto_classifier.HookPermission {
     if (comptime host_target.is_wasm) return .none;
     return if (input.permission_review_turn) |turn| turn.hook_permission else .none;
 }
 
-/// The user's PermissionRequest hooks' answer for this prompt, or null to ask the person.
 fn permissionRequestVerdictOf(
     input: Input,
     arena: Allocator,
@@ -1759,14 +1671,9 @@ fn requestPermissionOutcomeResolved(
     local_grants: []const PermissionGrant,
 ) !command_admission.PermissionOutcome {
     if (file_mutation_contract.isToolName(call.name) and
-        // A host tool that reuses a reserved name executes through the host
-        // executor, not the builtin file mutation, so it follows the ordinary
-        // registered-tool permission path. A missing registry entry keeps the
-        // contract's own failure handling.
         (input.tool_registry.lookup(call.name) == null or
             input.tool_registry.lookup(call.name).?.executor_kind != .host))
     {
-        // libfx builds leave fx's file edits out, so the call fails as an unregistered one does.
         if (!builtin_tools_built) return .{ .tool_failure = "file mutation tool is not registered" };
         return requestFileMutationPermissionOutcome(
             input,
@@ -1778,16 +1685,11 @@ fn requestPermissionOutcomeResolved(
     }
     const is_mcp_tool = isAvailableDynamicTool(input, call.name);
     const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
-    // A refusal comes before any permission step, so nothing is asked and nothing runs.
     if (command_call) {
         if (try commandCallRefusal(input, arena, call)) |refusal| {
             return .{ .tool_failure = refusal.model, .display_output = refusal.display };
         }
     }
-    // A rule that takes the tool away from the tools fx sends refuses its
-    // call too, by name or through toolbox: a shell or monitor call is
-    // otherwise judged only as `bash` or `terminal`, which a rule keyed
-    // `shell` never names (FXC-2496).
     if (permission_mode != .yolo and permissions.rulesHideTool(input.permission_rules, call.name)) {
         return .{ .decision = .policy_denied };
     }
@@ -1824,9 +1726,7 @@ fn requestPermissionOutcomeResolved(
         try formatVisionPathPermissionLabel(arena, authority)
     else
         null;
-    // A PreToolUse hook's answer for this call; `none` when no hook answered.
     const hook_permission = hookPermissionOf(input);
-    // Full access approves without asking, unless a hook asks for a person.
     if (permission_mode == .yolo and hook_permission != .ask) {
         return bindVisionPathExecutionAuthority(try permissionOutcomeForDecision(
             input,
@@ -1836,12 +1736,8 @@ fn requestPermissionOutcomeResolved(
             .yolo,
         ), vision_path_authority);
     }
-    // Detect startup-file edits before matching remembered shell approvals,
-    // so a refresh asks again instead of reusing an approval from before it.
     const shell_grant_call = builtin_tools_built and std.mem.eql(u8, permissions.permissionNameForTool(permission_name), "bash");
     if (shell_grant_call) shell_snapshot.processOwner().checkStartupFiles();
-    // A reload changes what the command means, so earlier approvals do not
-    // cover it.
     const grants_apply = !(shell_grant_call and shellCallRequestsReload(arena, call));
     var configured_ask = false;
     var all_targets_authorized_by_rule = true;
@@ -1873,7 +1769,6 @@ fn requestPermissionOutcomeResolved(
                 .denial_reason = .policy_denied,
             },
             .allow => {
-                // A hook that asks for a person overrides a saved approval.
                 if (hook_permission != .ask) return bindVisionPathExecutionAuthority(
                     try permissionOutcomeForDecision(
                         input,
@@ -1889,7 +1784,6 @@ fn requestPermissionOutcomeResolved(
         };
     }
 
-    // A hook that asks for a person prompts the way a configured ask does.
     if (hook_permission == .ask) configured_ask = true;
 
     if (configured_ask) {
@@ -1943,7 +1837,6 @@ fn requestPermissionOutcomeResolved(
             .js_host,
         );
     }
-    // A hook approval replaces the reviewer and the prompt; rules and grants above keep their own label.
     if (hook_permission == .allow and !configured_ask) {
         return bindVisionPathExecutionAuthority(
             try permissionOutcomeForDecision(input, arena, call, .once, .hook),
@@ -2071,8 +1964,6 @@ fn exactFileMutationGrants(
     return grants.toOwnedSlice(arena);
 }
 
-/// Records the exact targets of a `.once` file mutation, as a person's Allow once does,
-/// so the executor never falls back to the folder grant_offer.
 fn exactOnceFileMutationOutcome(
     arena: Allocator,
     tool_name: []const u8,
@@ -2166,10 +2057,6 @@ fn exactApprovalLocalGrants(
     }
 }
 
-/// Re-applies the complete current permission policy to the exact child
-/// action. A prior exact approval satisfies new Ask decisions for this action,
-/// but never bypasses a current Deny decision. Always remains durable through
-/// the refreshed shared grant; this local proof covers only the current call.
 pub fn revalidateLiveActionPermissionOutcome(
     input: Input,
     arena: Allocator,
@@ -2259,10 +2146,6 @@ pub fn revalidateLiveActionPermissionOutcome(
         const still_noop = try fileMutationStillNoop(arena, call, &outcome);
 
         if (!still_noop) {
-            // A "Reveal once" disclosure grant covers only the unchanged no-op
-            // it showed. When disk changes turn it into a mutation, drop
-            // approved_once_grants so read_disclosure_required stays true and
-            // auto-review or prompting runs.
             const strict_outcome = try requestPermissionOutcome(
                 input,
                 arena,
@@ -2303,16 +2186,10 @@ pub fn revalidateLiveActionPermissionOutcome(
             .{ call.id, call.name, @tagName(authority), reason, @tagName(outcome.decision) },
         );
     }
-    // Carry the earlier human answer and its exact grants forward only when the
-    // recheck did not ask again. A fresh reprompt answer keeps its own
-    // decision, shell_epoch, and grants.
     carryApprovedAuthority(&outcome, authority, human_approval);
     return outcome;
 }
 
-// A "Reveal once" grant covers only the unchanged no-op it showed. Prepare the
-// file mutation from the current disk when the recheck has not, and report
-// whether it is still a no-op.
 fn fileMutationStillNoop(
     arena: Allocator,
     call: ToolCall,
@@ -2362,10 +2239,6 @@ fn carryApprovedAuthority(
     const exec_auth = &(outcome.execution_authority orelse return);
     switch (exec_auth.*) {
         .file_mutation => |*new_auth| {
-            // Carry the fixed grants and grant_offer recorded at initial
-            // approval without keeping a newer authority's unapproved
-            // preflight offer, so an interim auto clear can never
-            // transfer .always or .once offer grants to a retargeted path.
             new_auth.grant_offer = authority.file_mutation.grant_offer;
             if (human_approval.kind == .once) {
                 new_auth.approved_once_grants = authority.file_mutation.approved_once_grants;
@@ -2523,11 +2396,9 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
             const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
             const read_disclosure_only = authorization.read_disclosure_required and
                 authorization.approval_intent == .equality_disclosure;
-            // A user's PermissionRequest hook answers in place of a person when it can.
             if (permissionRequestVerdictOf(input, arena, call, request_view.label)) |verdict| {
                 const hooked: command_admission.PermissionOutcome = switch (verdict) {
                     .allow => allow: {
-                        // Like a person's Allow once, the hook's allow records only the exact targets.
                         authorization.approved_once_grants = try exactFileMutationGrants(
                             arena,
                             call.name,
@@ -2552,7 +2423,6 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                         .denial_reason = .user_denied,
                         .feedback = try arena.print("Request stopped: {s}", .{reason}),
                     },
-                    // A person's cancelled prompt answers deny with no feedback, so the outcome is the same.
                     .cancelled => .{
                         .decision = .deny,
                         .denial_reason = .user_denied,
@@ -2713,9 +2583,6 @@ fn permissionOutcomeForDecision(
     return shellPermissionOutcome(command_ctx, decision, source);
 }
 
-/// Reports whether a shell call asks to reload the user's startup files.
-/// Admission sees the top-level arguments the orchestrator stores, and also
-/// reads an exact `request` wrapper so the check never depends on intake.
 fn shellCallRequestsReload(arena: Allocator, call: ToolCall) bool {
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, .{}) catch return false;
     if (value != .object) return false;
@@ -2734,7 +2601,6 @@ test "shell reload detection reads top-level and wrapped arguments" {
         .{ .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"reload\":false}", .reload = false },
         .{ .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}", .reload = false },
         .{ .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"reload\":\"true\"}", .reload = false },
-        // Intake runs a wrapper written as JSON text, so its reload counts too.
         .{ .arguments_json = "{\"request\":\"{\\\"reload\\\":true}\"}", .reload = true },
         .{ .arguments_json = "{\"request\":\"{\\\"reload\\\":false}\"}", .reload = false },
         .{ .arguments_json = "{\"request\":\"[{\\\"reload\\\":true}]\"}", .reload = false },
@@ -2750,7 +2616,6 @@ test "shell reload detection reads top-level and wrapped arguments" {
     }
 }
 
-/// Binds the remembered grant's shell snapshot epoch to a shell admission.
 fn withShellGrantEpoch(
     outcome: command_admission.PermissionOutcome,
     grant_epoch: ?u64,
@@ -2816,8 +2681,6 @@ fn humanApprovalProvenance(
     };
 }
 
-/// Blocks on the configured interactive permission prompter and converts the
-/// response into an outcome.
 fn promptPermissionOutcome(
     input: Input,
     arena: Allocator,
@@ -2825,7 +2688,6 @@ fn promptPermissionOutcome(
     auto_review_result: ?permission_auto_classifier.Result,
     label_override: ?[]const u8,
     unavailable_requirement: command_admission.PermissionRequirement,
-    /// Why fx asks, shown with the prompt; null for the usual reason.
     explanation: ?[]const u8,
 ) !command_admission.PermissionOutcome {
     var request = try interactivePermissionRequest(input, arena, call, label_override);
@@ -2837,20 +2699,15 @@ fn promptPermissionOutcome(
         .auto_review_result = auto_review_result,
     };
     const prompter = input.permission_prompter orelse return unavailable;
-    // The question's epoch is read once, before the question is shown. The offer
-    // and the answer's provenance both keep it, so a refresh while the question
-    // is open makes the next call ask again.
     const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
     const grant_offer = if (builtin_tools_built and try isRunCommandCall(input, arena, call))
         try exactApprovalLocalGrants(input, arena, call, &.{}, .ordinary, .{ .kind = .none, .shell_epoch = shell_epoch })
     else
         null;
-    // A user's PermissionRequest hook answers in place of a person when it can.
     if (permissionRequestVerdictOf(input, arena, call, request.label)) |verdict| {
         var hooked = switch (verdict) {
             .allow => blk: {
                 var outcome = try permissionOutcomeForDecision(input, arena, call, .once, .hook);
-                // A hook approval covers this call once, like a person's once, with the question's epoch.
                 if (outcome.decision == .once) outcome.human_approval = humanApprovalProvenance(.once, shell_epoch);
                 break :blk outcome;
             },
@@ -2870,13 +2727,11 @@ fn promptPermissionOutcome(
                 );
                 break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
             },
-            // A person's cancelled prompt answers deny with no feedback, so the outcome is the same.
             .cancelled => blk: {
                 const cancelled_response = permission_request.OwnedPermissionResponse.init(arena, .deny, null);
                 break :blk try permissionOutcomeForResponse(input, arena, call, &cancelled_response, .interactive_once, shell_epoch);
             },
         };
-        // A reload call starts its own startup files, so no earlier epoch binds it.
         if (!shellCallRequestsReload(arena, call)) hooked = withShellGrantEpoch(hooked, shell_epoch);
         hooked.auto_review_result = auto_review_result;
         return hooked;
@@ -2900,7 +2755,6 @@ fn promptPermissionOutcome(
         if (response.decision == .always) .interactive_always else .interactive_once,
         shell_epoch,
     );
-    // A reload call starts its own startup files, so no earlier epoch binds it.
     if (!shellCallRequestsReload(arena, call)) {
         outcome = withShellGrantEpoch(outcome, shell_epoch);
     }
@@ -2955,9 +2809,6 @@ fn defaultRunCommandPermissionOutcome(
             .decision = .once,
             .execution_authority = .{ .run_command = .{ .direct_only = fingerprint } },
         },
-        // Review cannot see a repository's git config, and the routine-command
-        // rule would run plain git, so an automatic git command that fx could
-        // not make safe does not run at all.
         .approval_required => |reason| if (reason == .unsafe_git and permission_mode == .auto)
             .{ .tool_failure = unsafe_git_hold_output }
         else
@@ -2970,8 +2821,6 @@ const unsafe_git_hold_output =
     "names turned off, and plain git could start them. Inspect files with read_file, glob_files or grep_files, " ++
     "or ask the user to run git themselves.";
 
-/// Where a shell run is placed before execution, or null when the call is not
-/// a shell run or cannot be placed now.
 pub fn runCommandPlacement(
     input: Input,
     arena: Allocator,
@@ -3033,21 +2882,16 @@ pub fn runCommandContext(
 
 pub const PlaceError = sandbox_policy.PlaceError;
 
-/// Every refusal fx gives a shell run before it starts begins with this text.
 pub const refusal_prefix = "fx did not run this command: ";
-/// E18: a built-in placement with no launch. It never runs locally.
 const runner_not_prepared_text = refusal_prefix ++
     "remote setup did not prepare the built-in runner for this run. Run it again.";
 
-/// The refusal for a placed run whose approved placement changed before it started.
 pub const placement_changed_refusal = refusal_prefix ++
     "its sandbox placement changed after it was approved. Request it again.";
 
 const tty_sandbox_reason = "a tty=true command cannot run in a sandbox. Run it without tty, or change the rule in ~/.fx/sandbox/config.json.";
 const invalid_config_suffix = " Fix ~/.fx/sandbox/config.json, or turn off experimental.sandbox_execution.";
 
-/// Where a shell command runs. Without a policy, and for a host that runs its
-/// own commands (`native` false), the command runs here.
 pub fn placeShellCommand(
     sandbox: ?*const sandbox_policy.Policy,
     arena: Allocator,
@@ -3057,10 +2901,8 @@ pub fn placeShellCommand(
     runner: ?sandbox_policy.Request,
     refusal: *sandbox_policy.Refusal,
 ) sandbox_policy.PlaceError!sandbox_policy.Placed {
-    // WASM hosts never load the policy (A4), so every command stays local. The early return keeps the placement code out of the WASM builds.
     if (comptime host_target.is_wasm) return .{ .placement = .local };
     if (!native) {
-        // E11: a host without native tools never sends a command away, so a remote request is refused.
         const remote = if (runner) |request| request == .remote else false;
         if (remote and sandbox != null) return error.RemoteRunnerUnavailable;
         return .{ .placement = .local };
@@ -3069,8 +2911,6 @@ pub fn placeShellCommand(
     return active.place(arena, workspace_root, command, runner, refusal);
 }
 
-/// The fields of a shell run that decide whether it may start away from this
-/// machine. `runner` is the request the call names, if any.
 const RunFields = struct {
     tty: bool = false,
     shell: bool = false,
@@ -3088,10 +2928,6 @@ fn cwdInsideRoot(arena: Allocator, workspace_root: []const u8, cwd_arg: ?[]const
     return pathing.pathInside(workspace_root, resolved);
 }
 
-/// The refusal texts for a shell run that fx must not start, or null when it may
-/// start. `native` is whether this host runs the command itself. A run placed
-/// away from this machine is refused for a field that applies only here (E3),
-/// then for a terminal (E12), then for a cwd outside the workspace (E13).
 pub fn shellRunRefusalTexts(
     arena: Allocator,
     sandbox: ?*const sandbox_policy.Policy,
@@ -3121,10 +2957,6 @@ pub fn shellRunRefusalTexts(
     return null;
 }
 
-/// The refusal for a placement error from `sandbox`: `.model` for the model,
-/// `.display` for the person when the outside values hold characters that
-/// the model text encodes. A terminal cannot run in a sandbox, so a tty command
-/// that cannot be placed gets that reason.
 pub fn placeErrorText(
     arena: Allocator,
     sandbox: *const sandbox_policy.Policy,
@@ -3164,21 +2996,15 @@ pub fn placeErrorText(
     }
 }
 
-/// A placement the policy gives now, with the reason the request did not decide it.
 pub const ApprovedPlacement = struct {
     ctx: command_admission.CommandContext,
     reason: ?sandbox_policy.Reason,
 };
 
-/// Whether a placed run is remote with no launch. Nothing can start it: a
-/// built-in remote run gets its launch only after remote setup (spec R1, U10).
 pub fn launchlessRemote(command_ctx: command_admission.CommandContext) bool {
     return command_ctx.placement == .remote and command_ctx.sandbox == null;
 }
 
-/// The command as admission approved it, with the placement and launch that
-/// the policy gives it now. Null when they differ from the approved fingerprint,
-/// so the caller must refuse the run instead of starting it.
 pub fn placementAsApprovedWithReason(
     sandbox: ?*const sandbox_policy.Policy,
     arena: Allocator,
@@ -3212,15 +3038,10 @@ pub fn placementAsApproved(
     return placed.ctx;
 }
 
-/// LOG-01: one trace line for a refusal that stops a shell run before it starts. It names the site and
-/// the refusal text fx gives the model. The command itself is never traced.
 pub fn traceRefusal(site: []const u8, text: []const u8) void {
     debug_trace.logf("permission", "event=shell_refused site={s} reason={f}", .{ site, text_utils.terminalSafe(text) });
 }
 
-/// Refuses a shell run that fx must not start, before any prompt: a run the
-/// fields make impossible away from this machine, or any run while the sandbox
-/// config is invalid or its provider cannot run.
 fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_context_encoding.ModelAndDisplay {
     if (comptime host_target.is_wasm) return null;
     const active = input.sandbox_policy orelse return null;
@@ -3240,7 +3061,6 @@ fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_co
     return refusal;
 }
 
-/// The request a run's `runner` names. Decode has already refused any other value.
 fn runnerRequest(args: std.json.ObjectMap) ?sandbox_policy.Request {
     const word = tool_args.optionalStringArg(args, "runner") orelse return null;
     if (std.mem.eql(u8, word, "local")) return .local;
@@ -3289,9 +3109,6 @@ fn explicitTtyShell(
     } };
 }
 
-/// The command identity in a session permission key. A local command keeps
-/// the key it had before placements existed, so saved session rules still
-/// match it. The placement is the outermost prefix.
 fn commandStateIdentity(
     arena: Allocator,
     command: command_admission.CommandContext,
@@ -3314,10 +3131,6 @@ fn commandStateIdentity(
     );
 }
 
-/// The project a placed command's grant names (spec A1). A built-in launch names
-/// its project. No launch yet means remote setup has not run, so the grant names
-/// `setup`. A third-party provider has a launch with no built-in section, so it
-/// names `provider`.
 fn placementDestination(command: command_admission.CommandContext) command_environment.Destination {
     const placed_launch = command.sandbox orelse return .setup;
     const built_in = placed_launch.builtin orelse return .provider;
@@ -3378,8 +3191,6 @@ fn commandPermissionIdentityForContext(
             command.command,
         ),
     };
-    // The placement is the outermost prefix, so
-    // `commandFromPermissionIdentity` strips it first.
     if (command.placement == .local) return identity;
     return command_environment.placementPermissionCommandIdentity(
         arena,
@@ -3414,8 +3225,6 @@ pub fn preparePermissionStateAction(
         .access_scope = input.access_scope,
     })) {
         .prepared => |prepared| prepared,
-        // A host tool that reuses a reserved name never reaches this site
-        // through the file-mutation contract; treat it as unpreparable.
         .not_file_mutation => return error.PermissionStatePreparationFailed,
         .tool_failure => return error.PermissionStatePreparationFailed,
     };
@@ -3688,11 +3497,6 @@ fn shellPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
     };
 }
 
-/// Best-effort extraction of the path the caller asked for, so the failure
-/// names the exact argument the model can correct. Falls back to no path when
-/// the arguments do not carry one; the base message still applies. File tools
-/// resolve their `path` argument, command tools resolve `cwd`; each prefers
-/// its own key so a stray extra key cannot misname the argument that failed.
 fn targetPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
     const raw = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -3741,8 +3545,6 @@ fn permissionTargetsForCall(input: Input, arena: Allocator, call: ToolCall) !per
         };
         return .{ .items = items };
     }
-    // A host tool that reuses a reserved file-mutation name has no typed
-    // mutation target; its permission target is its own name.
     if (tool.executor_kind == .host) {
         const items = try arena.alloc(permissions.PermissionCallTarget, 1);
         errdefer arena.free(items);
@@ -3777,8 +3579,6 @@ fn commandPermissionTarget(
     );
 }
 
-/// The shell epoch of the first target's grant, when every target has one;
-/// null when any target has none. Non-shell grants carry no epoch.
 fn sessionGrantsAllowAll(grants: []const PermissionGrant, tool_name: []const u8, targets: []const permissions.PermissionCallTarget) ?u64 {
     var first_epoch: u64 = 0;
     for (targets, 0..) |target, index| {
@@ -3795,8 +3595,6 @@ pub fn permissionTargetForCall(input: Input, arena: Allocator, call: ToolCall) !
     if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
         return commandPermissionTarget(input, arena, call);
     }
-    // A host tool that reuses a reserved file-mutation name has no typed
-    // mutation target; its permission target is its own name.
     if (tool.executor_kind == .host) return arena.dupe(u8, call.name);
     return permissions.permissionTargetForCallInScope(
         arena,
@@ -3806,9 +3604,6 @@ pub fn permissionTargetForCall(input: Input, arena: Allocator, call: ToolCall) !
     );
 }
 
-/// Resolves the target used only for inherited live-authority checks. A
-/// missing existing-path target still needs an authority decision before the
-/// tool itself can return its ordinary structured failure.
 pub fn permissionTargetForLiveAuthority(
     input: Input,
     arena: Allocator,
@@ -5023,8 +4818,6 @@ test "a failed edit quotes its file only when reading the file needs no approval
         .action = .allow,
     };
 
-    // An edit that needs no prompt is prepared at execution, with the detail
-    // admission chose.
     var allow_rules = [_]types.PermissionRule{edit_allowed};
     var allowed_request = request;
     allowed_request.permission_rules = .{ .rules = &allow_rules };
@@ -5039,7 +4832,6 @@ test "a failed edit quotes its file only when reading the file needs no approval
         },
     }
 
-    // One that needs a prompt is prepared here, and fails before it.
     const open = switch (try preflightFileMutation(arena, call, request)) {
         .tool_failure => |value| value,
         else => |outcome| {
@@ -5049,7 +4841,6 @@ test "a failed edit quotes its file only when reading the file needs no approval
     };
     try std.testing.expect(std.mem.find(u8, open, "aws_secret_access_key = stored-value") != null);
 
-    // A read rule that denies the file, or asks first, keeps its text out.
     for ([_]types.PermissionAction{ .deny, .ask }) |action| {
         var rules = [_]types.PermissionRule{ edit_allowed, .{
             .permission = @constCast("read_file"),
@@ -5186,8 +4977,6 @@ test "file mutation decode steps aside for a host tool reusing a reserved name" 
         }
     };
 
-    // A host tool registered under the reserved name must not enter the
-    // builtin mutation contract at all.
     const host_tool = tool_dispatch.Tool{
         .name = "write_file",
         .description = "",
@@ -5345,8 +5134,6 @@ test "a toolbox open is decided by its skill's name and keeps ordinary execution
         .action = .deny,
     }};
     input.permission_rules = .{ .rules = &rules };
-    // However the open names it, by location, path, or a folder with another
-    // name, the rule for the skill's own name decides it.
     const lookup: types.ToolboxLookup = .{ .permission = "skill", .target = "restricted-name" };
     const calls = [_]ToolCall{
         .{ .id = "alias", .name = "toolbox", .arguments_json = "{\"open\":\"skill:0000000000000001:0/different-directory-name\"}", .toolbox_lookup = lookup },
@@ -5508,9 +5295,6 @@ test "a one-time non-shell approval answered before a refresh stays allowed when
     try std.testing.expect(!after_refresh.decision.isDenied());
 }
 
-/// The first question is answered with `decision`, and the shell approval epoch
-/// is refreshed while it is still open, before the answer returns. Any later
-/// question is answered with `later`.
 const RefreshWhileAsked = struct {
     decision: ToolPermissionDecision,
     later: ToolPermissionDecision = .deny,
@@ -5732,7 +5516,6 @@ const RecordingPrompter = struct {
         return .{ .context = @ptrCast(self), .request_fn = request };
     }
 
-    /// The prompter of a terminal or ACP client, which a person answers.
     fn personPrompter(self: *@This()) permission_prompter.Prompter {
         var value = self.prompter();
         value.person_answers = true;
@@ -5758,8 +5541,6 @@ test "an unavailable review asks a person who can answer, and says why" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch created.txt\"}",
     };
 
-    // A prompter that a model answers, as a parent answers its subagent,
-    // never sees the action: the hold stands.
     input.permission_prompter = recording.prompter();
     const held = try requestPermissionOutcome(input, arena, call, .auto, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.deny, held.decision);
@@ -5768,7 +5549,6 @@ test "an unavailable review asks a person who can answer, and says why" {
     try std.testing.expectEqual(@as(usize, 0), recording.calls);
     try std.testing.expect(std.mem.startsWith(u8, held.review_explanation.?, "Safety review unavailable: the reviewer refused the request"));
 
-    // A person sees why and allows it.
     input.permission_prompter = recording.personPrompter();
     const allowed = try requestPermissionOutcome(input, arena, call, .auto, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
@@ -5777,14 +5557,12 @@ test "an unavailable review asks a person who can answer, and says why" {
     try std.testing.expectEqualStrings(held.review_explanation.?, recording.last_explanation.?);
     try std.testing.expect(std.mem.endsWith(u8, recording.last_explanation.?, "Allow or reject this action yourself."));
 
-    // A person who rejects it keeps it from running.
     recording.decision = .deny;
     const rejected = try requestPermissionOutcome(input, arena, call, .auto, &.{});
     try std.testing.expect(rejected.decision.isDenied());
     try std.testing.expect(rejected.execution_authority == null);
     try std.testing.expectEqual(@as(usize, 2), recording.calls);
 
-    // A caution still holds without a prompt.
     fake.invalid_reason = null;
     fake.decision = .caution;
     recording.decision = .once;
@@ -5797,7 +5575,6 @@ test "an unavailable review of a file change asks a person who can answer, and s
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // A repository's git config always goes to review in auto mode.
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.git");
     var editable = try tmp.dir.createFile(io_mod.getIo(), "workspace/.git/config", .{ .truncate = true });
     defer editable.close(io_mod.getIo());
@@ -7293,7 +7070,6 @@ test "every automatic review and every review that could not start is recorded f
     try std.testing.expectEqualStrings("transport_timed_out", held[1].reason());
     try std.testing.expectEqualStrings("touch slow.txt", held[1].action());
 
-    // No review started, so the call's arguments stand in for the action.
     try std.testing.expectEqualStrings("trace-unconfigured", held[2].callId());
     try std.testing.expectEqualStrings("reviewer_unconfigured", held[2].reason());
     try std.testing.expectEqualStrings("", held[2].actionKind());
@@ -7753,7 +7529,6 @@ test "routine commands go to review while the snapshot has fallen back" {
 }
 
 test "known reversible auto commands bypass the reviewer" {
-    // An earlier test's snapshot could redefine a routine name.
     shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -7819,8 +7594,6 @@ test "automatic git that safe git refuses is held instead of running plain git" 
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // The repository config includes a file through a symlink, which fx's
-    // config reader refuses, so safe git cannot prepare and no git starts.
     try tmp.dir.createDirPath(std.testing.io, "workspace/.git/objects");
     try tmp.dir.createDirPath(std.testing.io, "workspace/.git/refs");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/HEAD", .data = "ref: refs/heads/main\n" });
@@ -7851,7 +7624,6 @@ test "automatic git that safe git refuses is held instead of running plain git" 
         try std.testing.expect(held.execution_authority == null);
         try std.testing.expectEqualStrings(unsafe_git_hold_output, held.tool_failure.?);
 
-        // Ask mode keeps the normal approval prompt for the exact command.
         const asked = try requestPermissionOutcome(input, arena, call, .ask, &.{});
         try std.testing.expect(asked.tool_failure == null);
         try std.testing.expectEqual(ToolPermissionDecision.permission_required, asked.decision);
@@ -8124,7 +7896,6 @@ test "hook ask prompts over a saved-session allow" {
     defer state.deinit(alloc);
     input.session_permission_state = &state;
 
-    // Without a hook, the saved allow approves with no prompt.
     const saved = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 0), recording.calls);
     try std.testing.expectEqual(
@@ -8132,7 +7903,6 @@ test "hook ask prompts over a saved-session allow" {
         saved.execution_authority.?.run_command.shell_allowed.source,
     );
 
-    // A hook that asks still prompts despite the saved allow.
     input.permission_review_turn.?.hook_permission = .ask;
     const asked = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 1), recording.calls);
@@ -8199,23 +7969,16 @@ test "a session approval merged into a turn's list lets its command run with no 
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch other.txt\"}",
     };
     const target = try permissionTargetForCall(input, arena, call);
-    // What a subagent's answer adds to the instance's list, as it reaches the
-    // list a turn of main checks against.
     const grants = try permissions.suggestedSessionGrants(arena, input.workspace_root, "run_command", target, .command_cwd, shell_snapshot.processOwner().approvalEpoch());
 
-    // Without it the command asks.
     _ = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 1), recording.calls);
-    // With it the same command runs with no prompt, and another one asks.
     const allowed = try requestPermissionOutcome(input, arena, call, .ask, grants);
     try std.testing.expect(!allowed.decision.isDenied());
     try std.testing.expectEqual(@as(usize, 1), recording.calls);
     _ = try requestPermissionOutcome(input, arena, other, .ask, grants);
     try std.testing.expectEqual(@as(usize, 2), recording.calls);
 
-    // In `auto` mode the approval skips the automatic safety check too. The
-    // classifier here cannot run, so without the approval the command is not
-    // allowed silently, and with it the command is allowed and nothing asks.
     const before_auto = recording.calls;
     const auto_without = try requestPermissionOutcome(input, arena, call, .auto, &.{});
     try std.testing.expect(auto_without.decision.isDenied() or recording.calls > before_auto);
@@ -8224,13 +7987,10 @@ test "a session approval merged into a turn's list lets its command run with no 
     try std.testing.expect(!auto_with.decision.isDenied());
     try std.testing.expectEqual(before_auto_granted, recording.calls);
 
-    // The approval of a file change covers the tree it was given in, and no
-    // other root.
     const tree = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", "/tmp/workspace/app/page.tsx", .path_create_parent, shell_snapshot.processOwner().approvalEpoch());
     try std.testing.expect(permissions.sessionGrantAllowed(tree, "write_file", "/tmp/workspace/other/file.txt"));
     try std.testing.expect(!permissions.sessionGrantAllowed(tree, "write_file", "/tmp/elsewhere/file.txt"));
 
-    // A rule that denies the command wins over the approval, with no prompt.
     var rules = [_]types.PermissionRule{.{
         .permission = @constCast("bash"),
         .pattern = @constCast("touch *"),
@@ -8893,12 +8653,10 @@ test "hook ask prompts over a saved-session allow for a file change" {
     defer state.deinit(alloc);
     input.session_permission_state = &state;
 
-    // Control: with no hook, the saved allow approves the write without a prompt.
     const saved = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 0), recording.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, saved.decision);
 
-    // With a hook that asks, the saved allow no longer decides the write.
     input.permission_review_turn.?.hook_permission = .ask;
     const asked = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 1), recording.calls);
@@ -9039,7 +8797,6 @@ test "hook allow skips auto review for a file change" {
     input.workspace_root = workspace;
     input.permission_prompter = recording.prompter();
     input.permission_review_turn.?.hook_permission = .allow;
-    // A write into .git/hooks is a sensitive target: without a hook it goes to the reviewer.
     const target_path = try std.Io.Dir.path.join(arena, &.{ workspace, ".git/hooks/pre-commit" });
     const arguments_json = try arena.print(
         "{{\"path\":\"{s}\",\"content\":\"test\\n\"}}",
@@ -9094,7 +8851,6 @@ test "hook allow approves a file change with no prompter" {
         "{{\"path\":\"{s}\",\"old_string\":\"before\",\"new_string\":\"after\"}}",
         .{edit_target},
     );
-    // A read rule that asks makes the edit need an equality disclosure, which reaches the early return.
     var read_rules = [_]types.PermissionRule{.{
         .permission = @constCast("read"),
         .pattern = @constCast("**"),
@@ -9107,7 +8863,6 @@ test "hook allow approves a file change with no prompter" {
         .arguments_json = arguments_json,
     };
 
-    // Control: without a hook and without a prompter, the change is permission required.
     const control = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.permission_required, control.decision);
     try std.testing.expect(control.execution_authority == null);
@@ -9175,7 +8930,6 @@ test "hook allow never overrides a configured deny for a file change" {
     try std.testing.expectEqual(@as(usize, 0), recording.calls);
 }
 
-/// Counts calls to a fake PermissionRequest hook and answers with a fixed verdict.
 const FakePermissionRequestHook = struct {
     calls: usize = 0,
     verdict: ?permission_auto_classifier.PermissionRequestVerdict = null,
@@ -9225,7 +8979,6 @@ test "a permission request hook approves a shell prompt" {
         command_admission.ShellAuthorizationSource.hook,
         outcome.execution_authority.?.run_command.shell_allowed.source,
     );
-    // Like a person's answer, the hook's approval runs only under the epoch it was asked in.
     try std.testing.expectEqual(
         @as(?u64, shell_snapshot.processOwner().approvalEpoch()),
         outcome.execution_authority.?.run_command.shell_allowed.grant_epoch,
@@ -9513,7 +9266,6 @@ test "FXC-2336_U1: a PermissionRequest hook allow on a file mutation records onl
     try std.testing.expect(permissions.sessionGrantAllowed(authorization.approved_once_grants, "write_file", edit_target));
     try std.testing.expect(!permissions.sessionGrantAllowed(authorization.approved_once_grants, "write_file", sibling_path));
     for (authorization.approved_once_grants) |grant| {
-        // Each grant names the file or its own directory, the exact targets a person's Allow once records.
         var names_exact_target = false;
         for (authorization.policy_targets.items) |item| {
             if (std.mem.eql(u8, grant.target_path, authorization.policy_targets.permissionPath(item))) {
@@ -9527,8 +9279,6 @@ test "FXC-2336_U1: a PermissionRequest hook allow on a file mutation records onl
     }
 }
 
-/// Asserts that a `.once` file mutation records only exact grants: the file
-/// itself and its existing folder, never a folder glob such as the offer.
 fn expectOnlyExactOnceGrants(
     authorization: file_mutation_contract.FileExecutionAuthorization,
     exact_path: []const u8,
@@ -9673,7 +9423,6 @@ test "FXC-2441: an automatic review clear of a file write records only the exact
     );
     input.workspace_root = workspace;
     input.permission_prompter = recording.prompter();
-    // A write into .git/hooks is sensitive, so with no hook it goes to the reviewer, which clears it.
     const target_path = try std.Io.Dir.path.join(arena, &.{ workspace, ".git/hooks/pre-commit" });
     const sibling_path = try std.Io.Dir.path.join(arena, &.{ workspace, ".git/hooks/post-commit" });
     const arguments_json = try arena.print(
@@ -10168,8 +9917,6 @@ test "session command keys keep local keys and bind sandbox placements" {
     try std.testing.expectEqualStrings("@fx-placement:isolated/media:setup:zig build test", try commandStateIdentity(arena, isolated_captured));
 }
 
-/// Creates the test fx home under `dir` and returns its absolute path. With
-/// `provider_ready`, the home holds an executable provider named `fake-cli`.
 fn sandboxTestHome(arena: Allocator, dir: std.Io.Dir, provider_ready: bool) ![]const u8 {
     try dir.createDirPath(io_mod.getIo(), "fxhome/sandbox");
     if (provider_ready) {
@@ -10182,7 +9929,6 @@ fn sandboxTestHome(arena: Allocator, dir: std.Io.Dir, provider_ready: bool) ![]c
     return io_mod.dirRealpathAlloc(arena, dir, "fxhome");
 }
 
-/// Writes `config_text` as the test home's sandbox config and loads its policy.
 fn loadSandboxTestPolicy(
     alloc: Allocator,
     dir: std.Io.Dir,
@@ -10200,7 +9946,6 @@ test "every placement error gives a refusal text that names its reason" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fx_home = try sandboxTestHome(arena, tmp.dir, false);
-    // placeErrorText has no else branch, so a new placement error needs its text there.
     const unavailable = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{\"provider\":[\"/no/such/fx-provider\"]}");
     defer unavailable.destroy();
     const cases = [_]struct { err: sandbox_policy.PlaceError, refusal: sandbox_policy.Refusal = .{}, must_contain: []const u8 }{
@@ -10352,8 +10097,6 @@ test "FXC-2113: placeErrorText encodes SandboxStateUnavailable path" {
 
 const builtin_remote_config = "{\"grace_ms\":2000,\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"acme\",\"project_id\":\"prj_1\",\"project_name\":\"repo\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"}}";
 
-/// A policy with its built-in remote destination set, as remote setup leaves
-/// it, so a remote run reaches the workspace and state folder checks (E16, E17).
 fn builtinRemotePolicy(alloc: Allocator, dir: std.Io.Dir, config_sub_path: []const u8, fx_home: []const u8) !*sandbox_policy.Policy {
     try dir.writeFile(io_mod.getIo(), .{ .sub_path = config_sub_path, .data = builtin_remote_config });
     const policy = try sandbox_policy.load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
@@ -10369,12 +10112,6 @@ fn builtinRemotePolicy(alloc: Allocator, dir: std.Io.Dir, config_sub_path: []con
     return policy;
 }
 
-/// Checks a refusal with an outside value: the model text holds no raw control
-/// byte or quote, and the display text holds `plain` as the person wrote it.
-/// The model text is encoded, and the display text shows `plain` with its quotes
-/// as written and its control bytes as visible escapes. ACP sends the display
-/// text as it is (`src/acp/prompt.zig` `recordToolCallFailed`), so it must be
-/// safe on a terminal.
 fn expectPlainDisplay(texts: model_context_encoding.ModelAndDisplay, plain: []const u8) !void {
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, texts.model, 0x1b));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, texts.model, 0x07));
@@ -10463,7 +10200,6 @@ test "FXC-2113: SandboxStateUnavailable refusal keeps the plain state folder for
     try tmp.dir.createDirPath(io_mod.getIo(), "repo");
     const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
     const key = try sandbox_policy.repoKey(arena, "usr_1", root);
-    // A regular file where the keyed folder must go makes its creation fail.
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = try arena.print("{s}/sandbox/state/{s}", .{ home_rel, key }), .data = "not a folder" });
     const state_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "state", key });
 
@@ -10546,7 +10282,6 @@ test "a built-in remote run with no config is admitted, and gets no provider ref
     defer worker.deinit(std.testing.allocator);
     var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
     input.sandbox_policy = policy;
-    // The cwd check resolves the workspace, so it must exist.
     input.workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
 
     try expectRunRefusal(input, arena, ",\"runner\":\"remote\"", null);
@@ -10850,7 +10585,6 @@ test "a shell run keeps its approved placement only while the policy still gives
     try std.testing.expectEqual(command_environment.Placement.remote, same.placement);
     try std.testing.expect(same.sandbox != null);
 
-    // Sandbox execution turned off after approval: the run is refused, not run here.
     try std.testing.expect((try placementAsApproved(null, arena, input.workspace_root, fingerprint, unplaced, true, null)) == null);
 }
 
@@ -10858,8 +10592,6 @@ test "a run keeps its approved placement when its cwd resolves to another path" 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // On macOS /tmp resolves to /private/tmp, so the run's cwd can differ
-    // from the one admission saw; the router checks the rest of the context.
     const approved: command_admission.CommandContext = .{
         .command = "sleep 2; printf done",
         .resolved_cwd = "/tmp",
@@ -10956,7 +10688,6 @@ test "a once approval of a/ never covers b/ after a looser-policy recheck (yolo 
     try std.testing.expect(!first.decision.isDenied());
     const second = try revalidateLiveActionPermissionOutcome(input, arena, call, .ask, &.{}, first.execution_authority.?, first.human_approval);
     _ = second;
-    // The person approved only workspace/a/note.txt; b/note.txt in ask mode must ask again.
     try std.testing.expectEqual(@as(usize, 2), recording.calls);
 }
 
@@ -11008,9 +10739,6 @@ test "no-op write under a read ask rule keeps once approval across one recheck" 
 }
 
 test "the review request carries the environment a shell command runs in" {
-    // serializeEvidence can describe only the environment this request hands
-    // it, so the wiring is pinned here: each profile reaches the reviewer as
-    // the same environment, with the same shell, that the command runs in.
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11736,7 +11464,6 @@ test "1998_U1: reveal-once on external no-op write keeps no edit grant and repro
         try std.testing.expectEqualStrings(fx.secret_path, grant.target_path);
     }
 
-    // Disk content changes before revalidation: now write_file would overwrite, so it must ask again.
     try fx.overwriteSecret("different\n");
     const recheck = try revalidateLiveActionPermissionOutcome(
         input,
@@ -11803,7 +11530,6 @@ test "1998_U2: always on external no-op write survives two rechecks without read
     try std.testing.expectEqualStrings("read", always_read[0].tool_name);
     try std.testing.expectEqualStrings(fx.secret_path, always_read[0].target_path);
 
-    // Retarget directory symlink to another external directory: must prompt again.
     try fx.retargetToB();
     const r3 = try revalidateLiveActionPermissionOutcome(
         input,
@@ -11952,7 +11678,6 @@ test "2090_U1: workspace reveal-once in auto mode fails closed and reviews or pr
         initial.execution_authority.?.file_mutation.approval_intent,
     );
 
-    // Disk changes before recheck: write becomes a real mutation and must NOT run unreviewed/unprompted.
     {
         var f = try tmp.dir.createFile(std.testing.io, "workspace/secret.txt", .{ .truncate = true });
         defer f.close(std.testing.io);
@@ -12051,7 +11776,6 @@ test "FXC-2158_U1: second non-reprompting reveal-once recheck after disk change 
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, initial.decision);
 
-    // First recheck while disk is unchanged: keeps .once AND keeps disclosure flags.
     const first_recheck = try revalidateLiveActionPermissionOutcome(
         input,
         arena,
@@ -12069,7 +11793,6 @@ test "FXC-2158_U1: second non-reprompting reveal-once recheck after disk change 
         first_recheck.execution_authority.?.file_mutation.approval_intent,
     );
 
-    // Disk changes before second recheck: must reach auto-review (or prompt) and never run silently.
     {
         var f = try tmp.dir.createFile(std.testing.io, "workspace/secret.txt", .{ .truncate = true });
         defer f.close(std.testing.io);
@@ -12087,7 +11810,6 @@ test "FXC-2158_U1: second non-reprompting reveal-once recheck after disk change 
     try std.testing.expect(fake_classifier.calls >= 1 or seq.calls >= 2);
     try std.testing.expect(second_recheck.decision != .once);
 
-    // Also verify .ask mode: a second recheck after disk change reprompts instead of reusing once.
     {
         var f = try tmp.dir.createFile(std.testing.io, "workspace/secret.txt", .{ .truncate = true });
         defer f.close(std.testing.io);

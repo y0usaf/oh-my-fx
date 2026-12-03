@@ -1,8 +1,3 @@
-"""The two scripts share one rename table, and the checker must report every
-old name that migrate.py rewrites, and none of the new names.
-
-Run: python3 -m unittest discover -s scripts
-"""
 import os
 import sys
 import unittest

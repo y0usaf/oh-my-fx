@@ -69,9 +69,7 @@ const Binding = struct {
     root_id: []u8,
     work_id: []u8,
     request: permission_request.OwnedPermissionRequest,
-    /// The exact call the subagent's approval is for, owned like the request.
     call: types.ToolCall,
-    /// Whether the request's note to its parent was posted (`markNoted`).
     noted: bool = false,
     worker: WorkerRoute,
     worker_request_id: u64,
@@ -91,7 +89,6 @@ pub const PendingRequest = struct {
     request_id: []u8,
     child_id: []u8,
     request: permission_request.OwnedPermissionRequest,
-    /// The exact call the request waits on, owned by the caller with it.
     call: types.ToolCall,
 
     pub fn deinit(self: *PendingRequest, alloc: Allocator) void {
@@ -103,8 +100,6 @@ pub const PendingRequest = struct {
     }
 };
 
-/// The exact call, with its three strings owned by `alloc` and the fields
-/// that borrow from the turn cleared: only the call itself outlives it.
 fn dupeCall(alloc: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCall {
     const id = try alloc.dupe(u8, call.id);
     errdefer alloc.free(id);
@@ -158,9 +153,6 @@ pub const Registry = struct {
         return null;
     }
 
-    /// Snapshots the request ids of every currently noted request waiting on
-    /// `root_id`, so a caller can ask only approvals left unanswered by the
-    /// ended turn without stealing newly posted requests (`AskClient`).
     pub fn notedRequestIds(
         self: *Registry,
         alloc: Allocator,
@@ -182,8 +174,6 @@ pub const Registry = struct {
         return try ids.toOwnedSlice(alloc);
     }
 
-    /// Returns a copy of the noted request `request_id` if it is still waiting
-    /// on `root_id`. The caller frees it.
     pub fn pendingNotedById(
         self: *Registry,
         alloc: Allocator,
@@ -199,8 +189,6 @@ pub const Registry = struct {
         return try dupePendingRequestLocked(alloc, binding);
     }
 
-    /// The first request waiting on `child_id`, as `firstPendingRequest`
-    /// takes a caller's first by `root_id`. The caller frees it.
     pub fn firstPendingForChild(
         self: *Registry,
         alloc: Allocator,
@@ -340,9 +328,6 @@ pub const Registry = struct {
         return self.resolveIndexLocked(index, decision, owned_feedback, &feedback_owned);
     }
 
-    /// Removes binding `index` and submits `decision` to its worker. The
-    /// registry mutex is held on entry and released here, before the worker is
-    /// called, so an answer never waits on a worker holding this lock.
     fn resolveIndexLocked(
         self: *Registry,
         index: usize,
@@ -390,10 +375,6 @@ pub const Registry = struct {
         return .accepted;
     }
 
-    /// Marks the request's note as posted: only a noted request may be
-    /// refused by fx ask's fallback (`tests/tla/subagent/ParentApproval.tla`
-    /// `Note`). A missing id does nothing, since a note can outlive its
-    /// request.
     pub fn markNoted(self: *Registry, request_id: []const u8) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -401,9 +382,6 @@ pub const Registry = struct {
         self.bindings.items[index].noted = true;
     }
 
-    /// Drops the request without answering its worker. The caller is the
-    /// request's own observer, whose error path clears the worker's pending
-    /// request before it waits, so nothing there is left waiting.
     pub fn withdraw(self: *Registry, request_id: []const u8) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         const index = self.find(request_id) orelse {
@@ -416,9 +394,6 @@ pub const Registry = struct {
         removed.deinit(self.alloc);
     }
 
-    /// Whether this root has at least one request waiting and every one of
-    /// its requests has had its note posted. False for a request still being
-    /// noted, so the fallback never counts one main was not told of.
     pub fn allPendingNoted(self: *Registry, root_id: []const u8) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -431,14 +406,8 @@ pub const Registry = struct {
         return found;
     }
 
-    /// What `refuseNoted` dropped: the requests whose worker took the refusal,
-    /// and those whose worker was already gone (RULES.md R3.8: the trace must
-    /// not undercount what was dropped).
     pub const RefusedCounts = struct { accepted: usize = 0, gone: usize = 0 };
 
-    /// Refuses every noted request of `root_id`, as `resolve` refuses one.
-    /// Only noted requests are touched: one whose note never went out is not
-    /// main's to refuse.
     pub fn refuseNoted(self: *Registry, root_id: []const u8, feedback: []const u8) RefusedCounts {
         var counts: RefusedCounts = .{};
         while (true) {
@@ -454,13 +423,11 @@ pub const Registry = struct {
             const remaining = self.bindings.items.len;
             const owned_feedback = self.alloc.dupe(u8, feedback) catch |err| {
                 self.mutex.unlock(io_mod.getIo());
-                // R3.8: say what was left unrefused and why, never the request's text.
                 debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} left={d} err={s}", .{ root_id, counts.accepted, counts.gone, remaining, @errorName(err) });
                 break;
             };
             var feedback_owned = true;
             const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned) catch |err| {
-                // R3.8: the refusal stopped after `counts`; name the rest.
                 debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} err={s}", .{ root_id, counts.accepted, counts.gone, @errorName(err) });
                 break;
             };
@@ -472,15 +439,6 @@ pub const Registry = struct {
         return counts;
     }
 
-    /// Refuses every pending request of `child_id` with `feedback`: what a stop
-    /// or a close of that subagent does before it ends the turn, so the
-    /// subagent's call is refused with the reason and nothing runs
-    /// (`tests/tla/subagent/ParentApproval.tla` Stop, which drops the request).
-    /// Takes only the registry's mutex, and releases it before answering a
-    /// worker (`resolveIndexLocked`), so a caller that holds no other lock
-    /// cannot deadlock with the note path (worker mutex, then registry) or with
-    /// a stopper (admission, then owner, then worker). Logs the ids and counts,
-    /// never the content (RULES.md R3.8).
     pub fn refuseChild(self: *Registry, child_id: []const u8, feedback: []const u8) RefusedCounts {
         var counts: RefusedCounts = .{};
         var ids: [192]u8 = undefined;
@@ -541,12 +499,6 @@ pub const Registry = struct {
         return null;
     }
 
-    /// Drops every binding of `child_id` without answering its worker: the
-    /// person already answered it on the child's own screen, so the worker has
-    /// its decision and the binding must not outlive it. Main's later answer
-    /// then finds nothing and says the request is no longer waiting. Takes the
-    /// registry's mutex and no other lock, so a listener's worker never waits
-    /// behind it.
     pub fn withdrawChild(self: *Registry, child_id: []const u8) usize {
         self.mutex.lockUncancelable(io_mod.getIo());
         var removed: usize = 0;
@@ -571,10 +523,6 @@ pub const Registry = struct {
         self: *Registry,
         child_id: []const u8,
     ) Error!usize {
-        // The workers are cancelled after the mutex is released: `cancel` takes
-        // the owner's mutex, and a stop holds that while it waits for a child's
-        // worker, so cancelling under this mutex would close the same cycle the
-        // lock-free `pin` opens (worker -> registry -> owner -> worker).
         var cancelled: [max_pending]WorkerRoute = undefined;
         var cancelled_len: usize = 0;
         var changed: usize = 0;
@@ -594,11 +542,8 @@ pub const Registry = struct {
             if (changed > 0) self.pending_revision +|= 1;
         }
         if (changed > 0) {
-            // R3.8: the requests this call dropped, never their content.
             debug_trace.logf("subagent", "approval requests dropped child={s} count={d} reason=child_invalidated", .{ child_id, changed });
         }
-        // Outside the registry's mutex: `cancel` takes the owner's, and a stop
-        // holds that while it waits for the child's worker.
         for (cancelled[0..cancelled_len]) |route| route.cancel();
         return changed;
     }
@@ -714,7 +659,6 @@ test "firstPendingForChild finds only that child's waiting request" {
     try std.testing.expectEqualStrings("request-b", pending.request_id);
     try std.testing.expectEqualStrings("child-b", pending.child_id);
     try std.testing.expectEqualStrings("run b", pending.request.view().label);
-    // The parent's answer checks the exact call that was registered.
     try std.testing.expectEqualStrings("call-b", pending.call.id);
     try std.testing.expectEqualStrings("shell", pending.call.name);
     try std.testing.expectEqualStrings("{\"command\":\"ls b\"}", pending.call.arguments_json);
@@ -776,17 +720,12 @@ test "a request counts as noted only after its note, and the fallback refuses on
     try registry.registerTool("request-a", "child-a", "root", "work", .{ .id = 1, .label = "run a" }, .{ .id = "call-a", .name = "shell", .arguments_json = "{}" }, &.{}, first.route(), 1);
     try registry.registerTool("request-b", "child-b", "root", "work", .{ .id = 2, .label = "run b" }, .{ .id = "call-b", .name = "shell", .arguments_json = "{}" }, &.{}, second.route(), 2);
 
-    // A registered request whose note has not gone out is not the fallback's
-    // (the model's `early_stall`): main was never told of it.
     try std.testing.expect(!registry.allPendingNoted("root"));
     registry.markNoted("request-a");
     try std.testing.expect(!registry.allPendingNoted("root"));
-    // Another root's requests never count.
     try std.testing.expect(!registry.allPendingNoted("other"));
-    // A missing id does nothing.
     registry.markNoted("request-missing");
 
-    // Only noted requests are refused.
     const first_refused = registry.refuseNoted("root", "main did not answer");
     try std.testing.expectEqual(@as(usize, 1), first_refused.accepted);
     try std.testing.expectEqual(@as(usize, 0), first_refused.gone);
@@ -796,7 +735,6 @@ test "a request counts as noted only after its note, and the fallback refuses on
     var pending = (try registry.firstPendingForChild(alloc, "child-b")) orelse return error.TestUnexpectedResult;
     pending.deinit(alloc);
 
-    // Once its note goes out, the second request is the fallback's too.
     registry.markNoted("request-b");
     try std.testing.expect(registry.allPendingNoted("root"));
     const second_refused = registry.refuseNoted("root", "again");

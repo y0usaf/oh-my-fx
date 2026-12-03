@@ -153,8 +153,6 @@ pub const VisionResult = struct {
     }
 };
 
-/// Builds the provider-enforced JSON shape for one verified Vision batch.
-/// The caller owns the returned bytes.
 pub fn build_provider_response_schema(
     alloc: Allocator,
     image_count: usize,
@@ -283,9 +281,6 @@ pub fn parse_vision_request(
     };
 }
 
-/// Models that fill every schema field send the unused source as null or [].
-/// Next to a real source it names nothing, so this reads it as absent and
-/// returns how many fields it dropped: 1 when it dropped one, otherwise 0.
 fn dropUnusedSource(image_ids: *?std.json.Value, paths: *?std.json.Value) usize {
     const ids_value = image_ids.* orelse return 0;
     const paths_value = paths.* orelse return 0;
@@ -308,7 +303,6 @@ fn isUnusedSource(value: std.json.Value) bool {
     };
 }
 
-/// Parses provider JSON up to the caller-supplied effective capture bound.
 pub fn parse_vision_provider_result(
     alloc: Allocator,
     json: []const u8,
@@ -358,7 +352,6 @@ fn single_json_fence_payload(bytes: []const u8) ?[]const u8 {
     return std.mem.trim(u8, body, " \t\r\n");
 }
 
-/// Returns a deep-owned result in the exact order of `requested_ids`.
 pub fn merge_vision_results(
     alloc: Allocator,
     requested_ids: []const usize,
@@ -391,7 +384,6 @@ pub fn merge_vision_results(
     return .{ .images = images };
 }
 
-/// Serializes a validated path-free Vision result. The caller owns the bytes.
 pub fn stringify_vision_result(
     alloc: Allocator,
     result: VisionResult,
@@ -469,7 +461,6 @@ fn write_failure_diagnostic(
     try writer.writeByte('}');
 }
 
-/// Projects only stable attachment IDs. The caller owns the returned bytes.
 pub fn project_image_references(
     alloc: Allocator,
     catalog: []const types.ImageAttachment,
@@ -502,8 +493,6 @@ fn write_image_references(
     try writer.writeAll("</available_images>");
 }
 
-/// Whether `message` is the user's own message that starts a turn, as a saved
-/// turn restores it, and not steering, feedback, or a message fx sent.
 fn isTurnUserMessage(message: types.ChatMessage) bool {
     return message.role == .user and message.context_origin == .user_turn and
         !message.restored_steering and !message.permission_feedback and !message.recovery_prompt;
@@ -513,8 +502,6 @@ fn imageIdLessThan(_: void, lhs: types.ImageAttachment, rhs: types.ImageAttachme
     return lhs.id < rhs.id;
 }
 
-/// Appends to `out` the catalog's entries for `images`, leaving out an image the
-/// catalog does not authorize. `catalog` must be sorted by ID.
 fn appendCatalogEntries(
     alloc: Allocator,
     out: *std.ArrayList(types.ImageAttachment),
@@ -527,9 +514,6 @@ fn appendCatalogEntries(
     }
 }
 
-/// `content` followed by the reference list of `entries`, in ID order with each
-/// ID once, or null when `entries` is empty. Sorts `entries` in place. Returned
-/// storage belongs to `alloc`.
 fn withSortedReferences(
     alloc: Allocator,
     content: []const u8,
@@ -549,15 +533,6 @@ fn withSortedReferences(
     return try alloc.print("{s}\n\n{s}", .{ content, references });
 }
 
-/// Projects an eligible text-only request without carrying filesystem-backed
-/// image parts. Each image is listed once, as a compact reference list on the
-/// user message of the turn that attached it, so a later request repeats the
-/// message as the request of its own turn sent it: the provider's prompt cache
-/// still covers it, and the request grows by one line per image, not by every
-/// image on every turn. Every authorized stable ID is named: an authorized image
-/// that no earlier turn's message carries, such as one a session keeps access to
-/// after its turn left the request, is listed on the current message beside the
-/// current turn's own images. Returned storage belongs to `alloc`.
 pub noinline fn project_text_only_messages(
     alloc: Allocator,
     messages: []const types.ChatMessage,
@@ -579,7 +554,6 @@ pub noinline fn project_text_only_messages(
 
     var entries: std.ArrayList(types.ImageAttachment) = .empty;
     defer entries.deinit(alloc);
-    // The IDs a message of the request lists, so the current message does not.
     var listed: std.AutoHashMapUnmanaged(usize, void) = .empty;
     defer listed.deinit(alloc);
     for (messages[0..current_user_message_index], 0..) |message, index| {
@@ -602,10 +576,6 @@ pub noinline fn project_text_only_messages(
     return projected;
 }
 
-/// Produces arena-scoped native-route messages with raw images. Retains only
-/// root-turn Vision calls followed by contiguous structured route rejections.
-/// Canonical history is unchanged.
-/// Borrows source data; projected messages, call slices, and replay live in the request arena.
 pub noinline fn project_native_messages(
     alloc: Allocator,
     messages: []const types.ChatMessage,
@@ -1239,7 +1209,6 @@ test "Vision request parsing reads an empty unused source as absent" {
     const ids = try parse_vision_request(std.testing.allocator, "{\"image_ids\":[2],\"paths\":[],\"focus\":\"inspect\"}");
     defer ids.deinit(std.testing.allocator);
     try std.testing.expectEqualSlices(usize, &.{2}, ids.image_ids().?);
-    // With no real source, the empty one still reports itself.
     try std.testing.expectError(
         error.EmptyPaths,
         parse_vision_request(std.testing.allocator, "{\"image_ids\":[],\"paths\":[],\"focus\":\"inspect\"}"),
@@ -1668,8 +1637,6 @@ test "text-only projection lists each image once, on the message of the turn tha
     const messages = history ++ [_]types.ChatMessage{current};
 
     const projected = try project_text_only_messages(arena, &messages, 7, &catalog);
-    // A turn with no image of its own lists none, and steering is the user's
-    // own words. The earlier images stay named on the messages that came with them.
     try std.testing.expectEqualStrings("zero", projected[0].content.?);
     try std.testing.expectEqualStrings("first\n\n<available_images>\n[Image #1]\n</available_images>", projected[2].content.?);
     try std.testing.expectEqualStrings(
@@ -1681,7 +1648,6 @@ test "text-only projection lists each image once, on the message of the turn tha
     for (projected) |chat_message| try std.testing.expectEqual(@as(usize, 0), chat_message.images.len);
     try std.testing.expectEqualStrings("first", messages[2].content.?);
 
-    // Every authorized ID is named in the request, once.
     var listed: usize = 0;
     for (projected) |chat_message| listed += std.mem.count(u8, chat_message.content orelse "", "[Image #");
     try std.testing.expectEqual(catalog.len, listed);
@@ -1691,8 +1657,6 @@ test "text-only projection lists each image once, on the message of the turn tha
         try std.testing.expectEqual(@as(usize, 1), found);
     }
 
-    // The request each earlier turn sent, built when that turn was the current
-    // one over the images it knew, carries the message as a later request does.
     const then_first = try project_text_only_messages(arena, messages[0..3], 2, catalog[0..1]);
     try std.testing.expectEqualStrings(then_first[2].content.?, projected[2].content.?);
     const then_second = try project_text_only_messages(arena, messages[0..5], 4, &catalog);
@@ -1719,7 +1683,6 @@ test "text-only projection grows by the lines of the images, not by the turns af
 
     const projected = try project_text_only_messages(arena, messages.items, messages.items.len - 1, &catalog);
     const references = try project_image_references(arena, &catalog);
-    // One list on the first message, and nothing on the hundred turns after it.
     var added: usize = 0;
     var lists: usize = 0;
     for (projected, messages.items) |after, before| {
@@ -1731,7 +1694,6 @@ test "text-only projection grows by the lines of the images, not by the turns af
     try std.testing.expectEqual("\n\n".len + references.len, added);
     try std.testing.expectEqual(@as(usize, 1), lists);
 
-    // A turn that follows adds only its own message to the request.
     const shorter = try project_text_only_messages(arena, messages.items[0 .. messages.items.len - 2], messages.items.len - 3, &catalog);
     var shorter_bytes: usize = 0;
     var longer_bytes: usize = 0;
@@ -1755,21 +1717,16 @@ test "text-only projection lists an authorized image no message carries on the c
         .{ .id = 7, .path = @constCast("/tmp/seven.png"), .media_type = @constCast("image/png") },
         .{ .id = 9, .path = @constCast("/tmp/nine.png"), .media_type = @constCast("image/png") },
     };
-    // No message carries image 7, as when a session keeps access to an image
-    // after the turn that attached it has left the request.
     const history = [_]types.ChatMessage{
         .{ .role = .user, .content = "first", .images = catalog[0..1], .context_origin = .user_turn },
         .{ .role = .assistant, .content = "a1" },
     };
 
-    // A current message with no image of its own names the image no message
-    // carries, and not image 1, which the earlier message already lists.
     const bare = history ++ [_]types.ChatMessage{.{ .role = .user, .content = "again" }};
     const bare_projected = try project_text_only_messages(arena, &bare, 2, catalog[0..2]);
     try std.testing.expectEqualStrings("first\n\n<available_images>\n[Image #1]\n</available_images>", bare_projected[0].content.?);
     try std.testing.expectEqualStrings("again\n\n<available_images>\n[Image #7]\n</available_images>", bare_projected[2].content.?);
 
-    // With an image of its own, the current message lists both, once each, in ID order.
     const own = history ++ [_]types.ChatMessage{.{ .role = .user, .content = "and this", .images = catalog[2..3] }};
     const own_projected = try project_text_only_messages(arena, &own, 2, &catalog);
     try std.testing.expectEqualStrings("and this\n\n<available_images>\n[Image #7]\n[Image #9]\n</available_images>", own_projected[2].content.?);
@@ -1779,7 +1736,6 @@ test "text-only projection lists an authorized image no message carries on the c
         try std.testing.expectEqual(@as(usize, 1), found);
     }
 
-    // With no catalog nothing is listed and the messages stay as they were.
     const none = try project_text_only_messages(arena, &bare, 2, &.{});
     try std.testing.expectEqualStrings("again", none[2].content.?);
     try std.testing.expectEqualStrings("first", none[0].content.?);

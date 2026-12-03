@@ -4,7 +4,6 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_manifest_bytes: usize = 4096;
-/// The most bytes fx reads from a stable `latest.txt`.
 pub const max_latest_version_bytes: usize = 128;
 pub const max_version_bytes: usize = 32;
 pub const max_revision_bytes: usize = 64;
@@ -31,8 +30,6 @@ pub const CurrentBuild = struct {
     channel: Channel,
     version: []const u8,
     revision: []const u8,
-    /// The build's number on main (`build.zig` `readBuildNumber`), or 0 when
-    /// unknown, such as a build from a shallow checkout.
     build: u32 = 0,
 
     pub fn writeVersionLabel(self: CurrentBuild, out: []u8) ![]const u8 {
@@ -57,7 +54,6 @@ pub const Target = union(Channel) {
         version: []u8,
         revision: []u8,
         artifact_ref: []u8,
-        /// The manifest's `build`, or 0 when it has none.
         build: u32 = 0,
     };
 
@@ -150,8 +146,6 @@ pub const Target = union(Channel) {
         };
     }
 
-    /// The dev build's number, or 0 for a stable release or a manifest
-    /// without one.
     pub fn build(self: Target) u32 {
         return switch (self) {
             .stable => 0,
@@ -159,9 +153,6 @@ pub const Target = union(Channel) {
         };
     }
 
-    /// A dev build installs only when it is newer: by build number when both
-    /// builds carry one, so a stale manifest never downgrades fx, and
-    /// otherwise when its commit differs.
     pub fn shouldInstall(self: Target, current: CurrentBuild) bool {
         if (self.channel() != current.channel) return true;
         return switch (self) {
@@ -214,7 +205,6 @@ pub fn isValidRevision(raw: []const u8) bool {
     return true;
 }
 
-/// A manifest's `build` as a positive whole number that fits a `u32`, or 0.
 fn manifestBuildNumber(value: ?std.json.Value) u32 {
     const raw = value orelse return 0;
     if (raw != .integer) return 0;
@@ -371,8 +361,6 @@ test "a dev manifest installs only a higher build number when both builds carry 
     var same = try Target.parseDevManifest(alloc, "{\"version\":\"0.0.18\",\"commit\":\"3333333333333333333333333333333333333333\",\"build\":100}");
     defer same.deinit(alloc);
 
-    // An older or equal build never replaces the running one, even with a
-    // different commit: a stale manifest cannot downgrade fx.
     try std.testing.expect(!older.shouldInstall(current));
     try std.testing.expect(!same.shouldInstall(current));
     try std.testing.expect(newer.shouldInstall(current));
@@ -427,7 +415,6 @@ fn fuzzDevManifest(_: void, smith: *std.testing.Smith) anyerror!void {
         else => return err,
     };
     defer target.deinit(alloc);
-    // What parses is a dev target whose parts a download path can use as is.
     try std.testing.expect(bytes.len <= max_manifest_bytes);
     const dev = target.dev;
     try std.testing.expect(isValidVersion(dev.version));
@@ -445,11 +432,7 @@ fn fuzzStableTarget(_: void, smith: *std.testing.Smith) anyerror!void {
         else => return err,
     };
     defer target.deinit(alloc);
-    // What parses is a stable target whose artifact path is the trimmed text,
-    // made only of digits and dots after an optional leading `v`.
     const stable = target.stable;
-    // Checked apart from isValidVersion, so a broken range check still fails
-    // here: three parts, each a whole number that fits a u32.
     var parts = std.mem.splitScalar(u8, stable.version, '.');
     var count: usize = 0;
     while (parts.next()) |part| : (count += 1) {

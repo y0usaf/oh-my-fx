@@ -1,9 +1,5 @@
 name: macOS label trigger
 
-# Dispatches the macOS workflow when ci:macos is added to a pull request, so
-# other label events (including gh pr create --label) never create a skipped
-# macOS run that blocks merge checks.
-
 on:
   pull_request:
     types: [labeled]

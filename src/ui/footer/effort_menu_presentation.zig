@@ -1,9 +1,3 @@
-//! The `/effort` menu in the footer, laid out like the `/model` menu: an
-//! `Effort` title naming the model, then one row per reasoning effort level
-//! with the one in use marked `current`. The composer text filters the
-//! levels, and one row says so when none matches. When the levels do not all
-//! fit, the list scrolls with the highlight.
-
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const effort_menu = @import("../../core/input/effort_menu.zig");
@@ -26,10 +20,7 @@ const Layout = struct {
     first_item_row: u16 = 0,
     visible_items: u16 = 0,
 
-    /// The title and the gap under it come first; a short footer drops the
-    /// gap, then the title, before it drops a level.
     fn build(projection: Projection, row_budget: u16) Layout {
-        // A query with no match keeps one row to say so.
         const count = @max(projection.levels.len, 1);
         if (row_budget == 0) return .{};
         if (row_budget == 1) return .{ .visible_items = 1 };
@@ -54,8 +45,6 @@ pub fn visibleItems(projection: Projection, row_budget: u16) u16 {
     return Layout.build(projection, row_budget).visible_items;
 }
 
-/// The first level shown: `projection.window_start`, moved only as far as
-/// it takes to show the highlighted level.
 pub fn windowStart(projection: Projection, row_budget: u16) usize {
     const visible = visibleItems(projection, row_budget);
     return list_window.updateEdgeStart(projection.window_start, projection.levels.len, projection.selected, @max(visible, 1));

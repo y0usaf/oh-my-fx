@@ -1,28 +1,4 @@
 #!/usr/bin/env bun
-// Drives real libfx along paths of the TLC state graph of ImageStore.tla,
-// and checks after every step that the code is in a state the model allows.
-//
-//   bun tests/tla/drivers/drive-images.mjs [--walks N] [--seed S] [--backend native|wasm]
-//
-// Each walk keeps one session in a memory persistence with an image store,
-// first written by an engine without one, so its first image is saved
-// inline as an older libfx saved it. Then the walk opens an engine on it and
-// makes the prompts it chooses, each with image a or b; a turn's tool may
-// return image a or b as well, which the engine stores before the core gets
-// the result. Every image write
-// waits until the driver lets it land or fail; every model request waits
-// until the driver ends its turn. A crash leaves the engine behind at once:
-// its writes in flight never land, and nothing it does later reaches the
-// store. The driver reopens the session, resuming a turn the crash left
-// open, and may delete an image from the store. After each step the driver
-// waits until the code is quiet and moves to the model states that show the
-// same prompts, store, open state and held request. On every step, nothing
-// saved may name an image the store does not hold (until one is deleted),
-// only the old image, or a tool's image the store refused, may be saved
-// inline, and a model request must carry
-// exactly the history the model holds.
-//
-// `tests/tla/sdk/check.sh` writes graphs/images.dot from ImageStore-drive.cfg.
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -45,7 +21,6 @@ const addon = resolve(here, "../../../zig-out/lib/libfx.node");
 const wasm = backend === "wasm" ? await readFile(resolve(here, "../../../zig-out/bin/fx-core.wasm")) : undefined;
 const quietMs = 150;
 const stepTimeoutMs = 10_000;
-// The model's window, which every engine the walk opens keeps too.
 const windowImages = Number(/^\s*Window = (\d+)$/m.exec(await readFile(resolve(here, "../sdk/ImageStore-drive.cfg"), "utf8"))[1]);
 const imageWindow = Symbol.for("libfx.imageWindow");
 const decoder = new TextDecoder();
@@ -62,7 +37,6 @@ const random = () => {
   return seed / 2147483648;
 };
 
-// The model's images, as PNG bytes the kernel accepts, each its own.
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII=", "base64");
 const labels = ["o", "a", "b"];
 const bytesOf = Object.fromEntries(labels.map((label) => [label, new Uint8Array(Buffer.concat([png, Buffer.from(`image-${label}-`.repeat(400))]))]));
@@ -72,8 +46,6 @@ const labelOfName = Object.fromEntries(labels.map((label) => [nameOf[label], lab
 const labelOfBase64 = Object.fromEntries(labels.map((label) => [base64Of[label], label]));
 const labelOfBytes = (bytes) => labelOfBase64[Buffer.from(bytes).toString("base64")] ?? "?";
 
-// What a session saved, decoded: the names its records and checkpoint give,
-// and the images they hold inline.
 function durableBytes(value) {
   if (typeof value === "string") return Buffer.from(value, "utf8");
   if (value?.encoding === "base64") return Buffer.from(value.data, "base64");
@@ -88,19 +60,14 @@ function savedImages(store) {
       return;
     }
     if (!value || typeof value !== "object") return;
-    // One the session dropped keeps its name alone, which needs no bytes: an
-    // image held inline takes the name of its bytes when it leaves.
     if (typeof value.inline_ref === "string" && value.dropped !== true) named.add(value.inline_ref);
     if (value.inline_data !== undefined) inline.push(durableBytes(value.inline_data));
-    // A tool's image held inline: its base64 data.
     if (value.type === "image" && typeof value.data === "string" && typeof value.mimeType === "string") inline.push(Buffer.from(value.data, "base64"));
     if (Number.isInteger(value.inline_blob)) inline.push(blobs[value.inline_blob]);
     for (const item of Object.values(value)) visit(item, blobs);
   };
   for (const record of store.records) visit(JSON.parse(decoder.decode(record.data)), []);
   if (store.checkpoint) {
-    // FXSN: magic, version, seq, turn, id length and id, an open turn from
-    // version 2 on, then the FXCP checkpoint.
     const bytes = Buffer.from(store.checkpoint.data);
     const version = bytes[4];
     let at = 4 + 1 + 8 + 8;
@@ -134,13 +101,11 @@ function savedImages(store) {
 
 const vision = "images/vision";
 const usage = { inputTokens: { total: 1 }, outputTokens: { total: 1 } };
-// The model calls the turn's tool for image `label`.
 const callShot = (p, label) => new Response(
   [{ type: "tool-call", toolCallId: `call-${p}`, toolName: "shot", input: { label } }, { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage }, "[DONE]"]
     .map((frame) => `data: ${typeof frame === "string" ? frame : JSON.stringify(frame)}\n\n`).join(""),
   { headers: { "content-type": "text/event-stream" } },
 );
-// The tool returns the image it is asked for.
 const shot = {
   name: "shot",
   description: "Returns an image",
@@ -153,20 +118,15 @@ const answer = () => new Response(
   { headers: { "content-type": "text/event-stream" } },
 );
 
-// libfx's own key for a persistence's image store, which durable sessions
-// give the engines they run.
 const persistenceImages = Symbol.for("libfx.persistenceImages");
 
 async function harness(n) {
   const store = createMemoryPersistence();
-  // The image store: each image once, by name.
   const storedImages = new Map();
   const problems = [];
-  // Held image writes by name, and the model request held now.
   const imageGates = new Map();
   let held = null;
   let answerNow = false;
-  // Each engine's own fetch: a crashed engine reaches the model no more.
   const fetchFor = (current) => async (input, init) => {
     if (current && !current.alive) throw new Error("crashed");
     const request = input instanceof Request ? input : new Request(input, init);
@@ -185,7 +145,6 @@ async function harness(n) {
     return response.promise;
   };
 
-  // Each engine's view of the store, until it crashes.
   let life = null;
   const persistenceFor = (current) => ({
     load: () => (current.alive ? store.load() : Promise.reject(new Error("crashed"))),
@@ -199,7 +158,6 @@ async function harness(n) {
           imageGates.delete(name);
           const lands = await gate.promise;
           if (!lands) throw new Error("injected image write failure");
-          // A write the crash caught in flight never lands.
           if (!current.alive) return new Promise(() => {});
         }
         if (!storedImages.has(name)) storedImages.set(name, bytes.slice());
@@ -223,8 +181,6 @@ async function harness(n) {
     [imageWindow]: { images: windowImages },
   });
 
-  // The session an older libfx saved: its image inline, in a record and in a
-  // checkpoint.
   {
     answerNow = true;
     const old = await createFxEngine(engineOptions({ load: () => store.load(), append: (input) => store.append(input), saveCheckpoint: (input) => store.saveCheckpoint(input) }));
@@ -241,8 +197,6 @@ async function harness(n) {
   let made = 0;
   const ph = Array(n).fill("unmade");
   const gates = {};
-  // Each turn's tool image write, held until the driver lets it land or fail,
-  // and the images the store refused, which the session holds inline.
   const toolGates = {};
   const refused = new Set();
   const watch = (p, turn) => {
@@ -291,7 +245,6 @@ async function harness(n) {
       }
       case "Crash": {
         life.alive = false;
-        // The crash ends the engine's held request and image writes with it.
         if (held) {
           held.response.reject(new Error("crashed"));
           held = null;
@@ -315,7 +268,6 @@ async function harness(n) {
           return;
         }
         up = "open";
-        // A turn the crash left open continues.
         const resumed = engine.resume();
         if (resumed) {
           const open = ph.findIndex((phase) => phase === "started") + 1;
@@ -335,7 +287,6 @@ async function harness(n) {
   }
 
   function observe() {
-    // A prompt whose model request is held has started.
     if (held && held.life === life && ph[held.p - 1] !== "ended") ph[held.p - 1] = "started";
     const { named, inline } = savedImages(store);
     if (!lost) for (const name of named) if (!storedImages.has(name)) problems.push(`a record or checkpoint names ${labelOfName[name] ?? name}, which the store does not hold`);
@@ -375,20 +326,15 @@ async function harness(n) {
   return { perform, settle, close, problems };
 }
 
-// ---------------------------------------------------------------------------
-// Walks.
-
 const graph = await loadGraph(resolve(here, "../sdk/graphs", "images.dot"));
 const n = graph.states.get(graph.init).ph.length;
 const autoActs = new Set(["Send", "TurnStart", "ToolResult", "Checkpoint", "Stage", "OpenMissing", "OpenOk"]);
-// While a turn's tool stores its image or hands it on, no request is held.
 const toolRunning = (state) => state.tph.some((phase) => ["called", "put", "refused"].includes(phase));
 const view = (state) => JSON.stringify({
   made: state.made,
   ph: state.ph,
   up: state.up,
   store: [...state.store].sort(),
-  // A model request carries the images the core keeps; a dropped one is a note.
   held: state.up === "open" && state.ph.includes("started") && !toolRunning(state) ? state.mem.filter((entry) => !entry.dropped).map((entry) => entry.i) : null,
 });
 const { steps, covered, totalEdges } = await walkGraph({

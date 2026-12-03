@@ -1,6 +1,3 @@
-// A 2025-06-18 MCP server. Its `ask_twice` tool asks two form questions in turn: the second
-// comes once the first is answered. The call then runs for FX_MCP_ELICIT_SLOW_MS unless the
-// client cancels it. What it receives and sends is logged to FX_MCP_ELICIT_LOG.
 import { appendFileSync } from "node:fs";
 import readline from "node:readline";
 

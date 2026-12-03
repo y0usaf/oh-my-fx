@@ -52,8 +52,6 @@ try {
         { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
       );
       if (requests === 3) {
-        // The bridge carries at most 8 MiB, so this request left out the
-        // older image instead of failing, with a note, and kept the newer.
         assert.ok(init.body.length <= 8 * 1024 * 1024 - 144 * 1024);
         const body = Buffer.from(init.body).toString("utf8");
         assert.equal(body.split(data).length - 1, 1, "only the newer image stays");
@@ -88,11 +86,8 @@ try {
   assert.equal(toolCalls, 1);
   assert.equal(requests, 2);
 
-  // The retained images plus this prompt exceed what the bridge carries: the
-  // oldest images leave the request, which reaches host fetch within it.
   assert.equal((await agent.prompt("x".repeat(2 * 1024 * 1024)).result).stopReason, "end_turn");
   assert.equal(requests, 3);
-  // A request past the bridge even without its images stays bounded.
   await assert.rejects(agent.prompt("z".repeat(6.5 * 1024 * 1024)).result, /HostStreamBackpressure/);
   assert.equal(requests, 3, "an oversized request must not reach host fetch");
   console.log("native image framing passed: accepted images survive base64 framing; requests past the bridge leave out their oldest images");

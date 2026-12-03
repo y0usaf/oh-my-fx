@@ -1,6 +1,3 @@
-//! Runs `/mods` commands off the UI thread and queues output notices for the
-//! transcript (`RULES.md` R2.1, R3.9). Native builds only (`build_options.libfx`).
-
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -89,15 +86,10 @@ pub const State = struct {
 
     const exit_wait_loops = 200;
 
-    /// Asks every job to stop, waits up to `max_wait_loops` times 10 ms, and
-    /// frees the queued notices. `closing` stays set, so a job that still
-    /// runs stops its git child instead of finishing the fetch.
     fn stop(self: *State, max_wait_loops: usize) void {
         self.closing.store(true, .release);
         var wait_loops: usize = 0;
         while (self.active_jobs.load(.acquire) > 0 and wait_loops < max_wait_loops) : (wait_loops += 1) {
-            // A job only lowers the count when it ends, so exit polls it, at most
-            // `max_wait_loops` times; a sleep cut short only checks again sooner.
             io_mod.getIo().sleep(.fromMilliseconds(10), .awake) catch {};
         }
         const remaining = self.takeNotices();
@@ -205,7 +197,6 @@ test "app_mods_runtime records skills refresh only on a successful mod change" {
     defer std.testing.allocator.free(add_cmd);
     try state.runVerbs(home, add_cmd);
     while (state.active_jobs.load(.acquire) > 0) {
-        // The job lowers the count only when it ends; a sleep cut short only checks sooner.
         io_mod.getIo().sleep(.fromMilliseconds(5), .awake) catch {};
     }
     try std.testing.expect(state.takeSkillsRefresh());
@@ -213,10 +204,8 @@ test "app_mods_runtime records skills refresh only on a successful mod change" {
     try std.testing.expect(state.takeMcpReload());
     try std.testing.expect(!state.takeMcpReload());
 
-    // A non-mutating command (`list`) does not request a skill or MCP reload.
     try state.runVerbs(home, "list");
     while (state.active_jobs.load(.acquire) > 0) {
-        // The job lowers the count only when it ends; a sleep cut short only checks sooner.
         io_mod.getIo().sleep(.fromMilliseconds(5), .awake) catch {};
     }
     try std.testing.expect(!state.takeSkillsRefresh());

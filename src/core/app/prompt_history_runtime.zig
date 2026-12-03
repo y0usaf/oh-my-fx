@@ -114,8 +114,6 @@ pub const PromptHistoryRuntime = struct {
     ) RecordOutcome {
         if (!self.enabled) return .skipped_disabled;
         if ((self.provider == null and self.store == null) or !self.writes_available) {
-            // A failure that stopped writes still owes its warning until it
-            // is shown.
             if (self.last_append_error != null and !self.append_warning_active) return .warning;
             return .skipped_unavailable;
         }
@@ -162,9 +160,6 @@ pub const PromptHistoryRuntime = struct {
         };
     }
 
-    /// Call after the `.warning` notice is shown, so later failures in the
-    /// same interval stay quiet. A notice that was not shown keeps the next
-    /// failure a `.warning`.
     pub fn noteAppendWarningShown(self: *PromptHistoryRuntime) void {
         self.append_warning_active = true;
     }

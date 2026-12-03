@@ -34,17 +34,11 @@ import {
   writeCliLoginAndTeam,
 } from "./remote-setup-fixture";
 
-// The `runner` field of `shell`. With the sandbox policy on, the shell schema
-// advertises it, and a run that names it goes to its placement. The sandbox
-// cases use the fake Vercel API, so a refused run shows no exec request in its log.
 const TIMEOUT = 60_000;
 const HAS_TMUX = tmuxAvailable();
 
-// Every test folder lives under one base folder, which the fake maps to its own folder
-// (macRoots), so a command's mkdir and the push agree on one path.
 const testBase = realpathSync(mkdtempSync(join(tmpdir(), "fx-runner-e2e-")));
 
-// The built-in runner's login and setup go to one fake Vercel API for this file.
 let remoteSetup: RemoteSetupFixture;
 beforeAll(() => {
   remoteSetup = startRemoteSetupFixture({ macRoots: [testBase] });
@@ -54,9 +48,6 @@ afterAll(() => {
   rmSync(testBase, { recursive: true, force: true });
 });
 
-// The `shell` schema a surface advertises, as property names in order.
-// `fx ask --no-save` gets the process-only form; the TUI and ACP get the full form.
-// The runner field comes last in both when it is on.
 const ASK_KEYS = ["action", "command", "cwd", "profile", "yield_time_ms", "timeout_ms", "session_id", "force"];
 const FULL_KEYS = [
   "action",
@@ -78,13 +69,9 @@ const RUNNER_PROPERTY = {
   description: "For run: local (this machine, default) or remote (the user's sandbox).",
 };
 
-// The result of `foo` on a run with the runner field off, recorded on the
-// binary before the runner field existed. `runner` must give the same result
-// with only the name changed.
 const FOO_RESULT =
   '{"error":{"code":"invalid_shell_request","executed":false,"problems":["foo is not accepted for run."]}}';
 
-// The refusals of the runner field, with the spec's message for each.
 const REFUSAL_PREFIX = "fx did not run this command: ";
 const E1 = 'runner must be "local" or "remote"';
 const E2_STOP = "runner is not accepted for stop.";
@@ -107,7 +94,6 @@ const children: ChildProcess[] = [];
 afterEach(async () => {
   for (const session of sessions.splice(0)) await session.kill();
   for (const gateway of gateways.splice(0)) gateway.stop();
-  // Only processes this file started: the fake sandbox daemon and the ACP server.
   for (const child of children.splice(0)) child.kill("SIGKILL");
   for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
 });
@@ -172,7 +158,6 @@ function expectShellSchema(schema: ShellSchema, keys: string[], runnerOn: boolea
   expect(schema.properties.runner).toEqual(RUNNER_PROPERTY);
 }
 
-// The tool result texts in one request body, in order.
 function toolResultsIn(body: string): string[] {
   const texts: string[] = [];
   const parsed = JSON.parse(body) as { prompt?: Array<{ content: unknown }> };
@@ -187,8 +172,6 @@ function toolResultsIn(body: string): string[] {
   return texts;
 }
 
-// Every distinct tool result text fx sent back to the model, in order. Each
-// request carries the whole history, so a result is listed once.
 function toolResults(gateway: Gateway): string[] {
   const results: string[] = [];
   for (const request of gateway.requests.slice(1)) {
@@ -199,8 +182,6 @@ function toolResults(gateway: Gateway): string[] {
   return results;
 }
 
-// The number of tool calls whose result the model received with this text.
-// `toolResults` drops a repeated text, so two refused calls count once there.
 function callsWithResult(gateway: Gateway, text: string): number {
   const byCall = new Map<string, string>();
   for (const request of gateway.requests.slice(1)) {
@@ -217,12 +198,10 @@ function callsWithResult(gateway: Gateway, text: string): number {
   return [...byCall.values()].filter((value) => value === text).length;
 }
 
-// Every tool result text fx sent back to the model, in order.
 function toolTexts(gateway: Gateway): string {
   return toolResults(gateway).join("\n");
 }
 
-// The session ID of the first shell result in a request body, to poll that run.
 function runSessionId(body: string): string {
   for (const text of toolResultsIn(body)) {
     if (!text.startsWith("{")) continue;
@@ -264,7 +243,6 @@ async function tuiShellSchema(runnerOn: boolean): Promise<ShellSchema> {
   return firstShellSchema(gateway);
 }
 
-// The text fx sent back for one shell call, with the runner field off or on.
 async function askShellResult(sandboxOn: boolean, input: object): Promise<string> {
   const { home, workspace } = createProfile(sandboxOn);
   const gateway = startFakeGateway([fakeGatewayToolCall("call-1", "shell", input), fakeGatewayFinalText("done\n")]);
@@ -277,8 +255,6 @@ async function askShellResult(sandboxOn: boolean, input: object): Promise<string
   expect(result.code).toBe(0);
   return toolTexts(gateway);
 }
-
-// ---- the sandbox fixture, as sandbox-provider.test.ts builds it ----
 
 function git(cwd: string, args: string[]) {
   execFileSync("git", ["-c", "commit.gpgsign=false", ...args], {
@@ -294,9 +270,6 @@ function git(cwd: string, args: string[]) {
   });
 }
 
-// A repository with one commit, a sandbox config whose provider is the fake
-// CLI, and the sandbox on. The model's responses are `responses`.
-// `config` adds to the sandbox config, given the repo path: rules and folder defaults.
 async function withSandboxFixture(
   responses: GatewayResponse[] | Parameters<typeof startDynamicFakeGateway>[0],
   body: (fixture: Fixture) => Promise<void>,
@@ -310,11 +283,8 @@ async function withSandboxFixture(
   const root = createDir();
   const home = join(root, homeName);
   const repo = join(root, repoName);
-  // The fake maps this root's Mac paths to its own folder, so a command's mkdir and the
-  // push agree on one path. A test that brings its own setup keeps it.
   const ownSetup = setup ? undefined : startRemoteSetupFixture({ macRoots: [realpathSync(root)] });
   const active = setup ?? ownSetup!;
-  // HOME is a symlink to the real folder, as macOS reaches $TMPDIR through /var.
   if (homeViaLink) {
     mkdirSync(join(root, "real-home"));
     symlinkSync(join(root, "real-home"), home);
@@ -347,20 +317,14 @@ async function withSandboxFixture(
   }
 }
 
-// Once per fake: a fake that signed in saw only the test token, never the login. A fake
-// that never signed in has no login to check.
 function checkLoginWhenSignedIn(api: RemoteSetupFixture["api"]) {
   if (api.log.some((entry) => entry.route === "user")) expectRemoteLoginNeverSent(api);
 }
 
-// The fake Vercel API's requests made since this fixture started. The API is shared by
-// the file, so a fixture reads only its own entries.
 function apiSince(fixture: Fixture) {
   return fixture.setup.api.log.slice(fixture.logStart);
 }
 
-// This fixture's exec commands, as the fake saw them: a start for each, and an exit
-// once it ended.
 function events(fixture: Fixture): Array<Record<string, unknown>> {
   const ids = new Set(apiSince(fixture).filter((entry) => entry.route === "cmd" && entry.kind === "exec").map((entry) => entry.commandId));
   const out: Array<Record<string, unknown>> = [];
@@ -372,13 +336,10 @@ function events(fixture: Fixture): Array<Record<string, unknown>> {
   return out;
 }
 
-// The requests that mean a command reached the sandbox or ran in it: a sandbox create,
-// or an exec command.
 function execEvents(fixture: Fixture): Array<Record<string, unknown>> {
   return apiSince(fixture).filter((entry) => entry.route === "createSandbox" || (entry.route === "cmd" && entry.kind === "exec"));
 }
 
-// One fx ask in the sandbox fixture. The model's responses already carry the call.
 async function askSandbox(fixture: Fixture): Promise<string> {
   const result = await runFx(["ask", "--json", "--permission-mode", "full-access", "Run it."], {
     cwd: fixture.workspace,
@@ -389,9 +350,6 @@ async function askSandbox(fixture: Fixture): Promise<string> {
   return toolTexts(fixture.gateway);
 }
 
-// A tool call whose arguments are the raw JSON text given, as a provider sends
-// them: a string. An object input would be re-encoded by the gateway parser,
-// which rejects a duplicate key before the tool sees it.
 function fakeGatewayRawToolCall(id: string, name: string, rawInput: string): Response {
   const call = JSON.stringify({ type: "tool-call", toolCallId: id, toolName: name, input: rawInput });
   const finish = JSON.stringify({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
@@ -400,8 +358,6 @@ function fakeGatewayRawToolCall(id: string, name: string, rawInput: string): Res
   });
 }
 
-// A shell call whose input is built when the model asks, so it can name the
-// fixture's workspace, which exists only once the fixture has started.
 function shellCallAt(input: () => object): GatewayResponse[] {
   return [(_body: string) => fakeGatewayToolCall("call-1", "shell", input()), fakeGatewayFinalText("done\n")];
 }
@@ -413,8 +369,6 @@ function cwdRefusal(workspace: string): string {
 function shellCall(input: object): GatewayResponse[] {
   return [fakeGatewayToolCall("call-1", "shell", input), fakeGatewayFinalText("done\n")];
 }
-
-// ---- ACP over stdio, one JSON-RPC request at a time ----
 
 function acpClient(proc: ChildProcess) {
   const pending = new Map<number, (message: any) => void>();
@@ -447,8 +401,6 @@ function acpClient(proc: ChildProcess) {
     },
   };
 }
-
-// ---- the cases ----
 
 describe("fx ask advertises the shell runner field only with sandbox execution on", () => {
   test("setting off: the process-only shell schema has no runner field", async () => {
@@ -498,8 +450,6 @@ describe("with the runner field off, runner is an unknown field, as foo is", () 
     );
   }, TIMEOUT * 2);
 });
-
-// ---- Phase 2 attacks: each case names what it expects and checks what happened ----
 
 describe("phase 2 attacks on the runner field", () => {
   test("attack 1: runner values that are not local or remote are refused, and nothing runs", async () => {
@@ -575,8 +525,6 @@ describe("phase 2 attacks on the runner field", () => {
       async (fixture) => {
         mkdirSync(join(fixture.workspace, "..", "outside"), { recursive: true });
         symlinkSync(join(fixture.workspace, "..", "outside"), join(fixture.workspace, "link"));
-        // Recorded: resolveCwd refuses the link before placement, with its own
-        // message, so the E13 text is not used here. Nothing runs.
         expect(await askSandbox(fixture)).toBe("shell run cwd is invalid: PathOutsideWorkspace");
         expect(execEvents(fixture)).toEqual([]);
       },
@@ -656,8 +604,6 @@ describe("phase 2 attacks on the runner field", () => {
     expect(childBodies.length).toBeGreaterThan(0);
     const schema = shellSchemaFrom(childBodies[0]);
     expect(schema?.properties.runner).toEqual(RUNNER_PROPERTY);
-    // A child gets the full shell schema, as it did before the runner work: its
-    // projection never used the process-only variant. Only `runner` is new.
     expect(Object.keys(schema?.properties ?? {})).toEqual([
       "action",
       "command",
@@ -776,7 +722,6 @@ describe("a run that goes somewhere other than the request says why (D2, D3, D7)
   }, TIMEOUT * 2);
 
   test("AC-4: a rule for local sets local outside an isolated folder; inside it the floor wins, and a cwd outside is E13", async () => {
-    // Elsewhere: the rule alone picks local. The command is echo, not make, so no real build runs here.
     await withSandboxFixture(
       shellCall({ command: "echo deploy-docs", runner: "remote" }),
       async (fixture) => {
@@ -787,7 +732,6 @@ describe("a run that goes somewhere other than the request says why (D2, D3, D7)
       },
       () => ({ rules: [{ command: "echo deploy*", runner: "local" }] }),
     );
-    // In the isolated folder the floor is a boundary: a local request runs isolated, and a cwd outside is refused.
     const outside = createDir();
     await withSandboxFixture(
       [
@@ -835,9 +779,6 @@ describe("a run that goes somewhere other than the request says why (D2, D3, D7)
   }, TIMEOUT * 2);
 });
 
-// ---- remote setup: the prompts, the refusals and the first run (spec AC-5 to AC-7, AC-18, AC-20, AC-25, AC-30) ----
-
-// The setup refusals, word for word from src/core/runner/setup_host.zig.
 const E5_NO_LOGIN = "fx did not run this command: no Vercel login. Ask the person to run `vercel login` or set VERCEL_TOKEN.";
 const E6_LOGIN_REJECTED =
   "fx did not run this command: the Vercel login has expired or was rejected. Ask the person to run `vercel whoami` to refresh it, or run `vercel login`.";
@@ -849,10 +790,6 @@ const E10_SUB_AGENT =
   "fx did not run this command: this repository is not set up for remote commands. Set it up from the main conversation first.";
 const INTERIM_TEXT = "the sandbox provider cannot be used: ";
 const NO_REMOTE = (): object => ({ remote: undefined });
-// The setup lists, which no model request may carry (AC-5, spec line 370): the ids of
-// every team and project the fake sets up, and the names of the team and project that
-// the test did not use. The team and project a run used are named in its note (N14),
-// so their names are not in this list.
 const SETUP_NAMES = [
   "team_fx_test", "prj_fx_test", "team_fx_second", "prj_fx_second",
   "fx-second-team", "fx second team", "fx-second-project",
@@ -920,21 +857,16 @@ function expectNoSetupNames(gateway: Gateway) {
 type AcpElicitation = { turn: number; message: string; params: Record<string, any> };
 type AcpAnswer = (params: Record<string, any>) => { action: "accept" | "decline" | "cancel"; content?: Record<string, unknown> };
 
-/// Answers the copy question (`Yes` or `No`).
 function answerCopy(choice: "Yes" | "No" = "Yes"): AcpAnswer {
   return () => ({ action: "accept", content: { copy: choice } });
 }
 
-/// One `fx acp` process with one session. Each prompt is one turn, and the
-/// client answers every `elicitation/create` with `answer` and allows every
-/// permission. The fake setup API and the login come from `fixture.setup`.
 async function acpRun(
   fixture: Fixture,
   prompts: string[],
   answer: AcpAnswer,
   options: {
     permissionMode?: string;
-    // The option id to choose for each permission request, given its params. Default: allow once.
     permissionOption?: (params: Record<string, any>) => string;
     env?: Record<string, string | undefined>;
   } = {},
@@ -1030,26 +962,20 @@ describe("a command grant names its placement and project (A1, AC-13)", () => {
           permissionMode: "ask",
           permissionOption: (params) => (rawInputOf(params).includes('"runner"') ? "allow_once" : "allow_always"),
         });
-        // The local command asked once, and its always grant did not admit the remote run: that run asked too.
         expect(run.permissions).toHaveLength(2);
         expect(rawInputOf(run.permissions[0]!)).not.toContain('"runner"');
         expect(rawInputOf(run.permissions[1]!)).toContain('"runner":"remote"');
         expect(execEvents(fixture).length).toBeGreaterThan(0);
-        // Both runs printed the command's output, so the remote run got past its own request.
         expect((toolTexts(fixture.gateway).match(/same-command/g) ?? []).length).toBeGreaterThanOrEqual(2);
       },
     );
   }, TIMEOUT * 3);
 });
 
-// ---- FXC-2596: a hostile refusal reaches the model encoded and the person plain ----
-
-// The text as it sits inside a JSON string, without the quotes.
 function jsonText(text: string): string {
   return JSON.stringify(text).slice(1, -1);
 }
 
-// The lines of every saved session log under the fixture's home.
 function savedLogLines(home: string): string[] {
   const logs = (readdirSync(join(home, ".fx"), { recursive: true }) as string[]).filter((name) => basename(name) === "log.jsonl");
   return logs.flatMap((name) =>
@@ -1059,7 +985,6 @@ function savedLogLines(home: string): string[] {
   );
 }
 
-// `session/load` in a new `fx acp` process: the session/update notifications it replays.
 async function acpLoadUpdates(fixture: Fixture, sessionId: string): Promise<Array<Record<string, any>>> {
   const merged = {
     ...gatewayEnv(fixture.home, fixture.gateway),
@@ -1104,8 +1029,6 @@ async function acpLoadUpdates(fixture: Fixture, sessionId: string): Promise<Arra
   return received.filter((message) => message.method === "session/update");
 }
 
-// One refused shell run, in the sandbox fixture. `fx ask --json` gets the encoded model text
-// and saves the plain text; ACP shows the plain text live and after session/load.
 async function expectHostileRefusal(options: {
   call: string;
   input: object;
@@ -1173,9 +1096,6 @@ describe("FXC-2596: a hostile sandbox config or provider refusal shows plain tex
     await expectHostileRefusal({
       call: "call_hostile_provider",
       input: { command: "echo hostile-provider", runner: "remote" },
-      // A short fixed path, as the unit tests use: ACP shows only the first 200
-      // bytes of a failure, and a long temp folder (as on macOS) would push the
-      // hostile name past them.
       config: () => ({ provider: ['/no/such/bad\x1b[31m\x07\n"prov'] }),
       encoded: "bad&#x1b;[31m&#x07;&#x0a;&quot;prov is not an executable file",
       plain: 'bad\\x1b[31m\\x07\\x0a"prov is not an executable file',
@@ -1246,7 +1166,6 @@ describe("an isolated folder with nothing set up, and a missing login (A1, E5)",
   }, TIMEOUT);
 });
 
-// The sizes of a real account (U5, U6): padded team and project replies.
 describe("remote setup with the sizes of a real account (U5, U6)", () => {
   const bigTeam: SetupTeam = {
     ...fakeTeam,
@@ -1432,7 +1351,6 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
   }, TIMEOUT * 3);
 
   test("team resolution: CLI currentTeam, user defaultTeamId, and sandbox_team setting override", async () => {
-    // 1. CLI currentTeam when user has no defaultTeamId.
     await withSetup(
       {
         teams: [teamWithSandbox(fakeTeam), teamWithSandbox(fakeSecondTeam)],
@@ -1457,7 +1375,6 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
       },
     );
 
-    // 2. user.defaultTeamId when no CLI config.json exists.
     await withSetup(
       {
         teams: [teamWithSandbox(fakeTeam), teamWithSandbox(fakeSecondTeam)],
@@ -1479,7 +1396,6 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
       },
     );
 
-    // 3. sandbox_team setting overrides both CLI currentTeam and defaultTeamId.
     await withSetup(
       { teams: [teamWithSandbox(fakeTeam), teamWithSandbox(fakeSecondTeam)] },
       async (setup) => {
@@ -1571,7 +1487,6 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
           const runA = await acpRun(fixture, ["Run in A."], answerCopy("Yes"));
           expect(runA.elicitations).toHaveLength(1);
 
-          // Second repository with the same fx_home must ask again.
           const repoB = join(createDir(), "repo-b");
           mkdirSync(repoB);
           writeFileSync(join(repoB, "b.txt"), "b\n");
@@ -1591,7 +1506,6 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
           expect(runB.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeTeam.name, "fx-sandbox")]);
           expect(toolTexts(gatewayB)).toContain("repo-b");
 
-          // Destination change in repo A asks again.
           writeFileSync(
             join(fixture.home, ".fx", "settings.json"),
             JSON.stringify({ experimental: { sandbox_execution: true }, sandbox_team: fakeSecondTeam.slug }),
@@ -1968,7 +1882,6 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
           expect(first.elicitations).toEqual([]);
           expect(setup.api.log.filter((entry) => entry.route === "cmd" && entry.kind === "exec")).toHaveLength(1);
 
-          // The login is now another account's: a new token, which the fake signs in as that user.
           fixture.setup.env.VERCEL_TOKEN = "fx-test-login-other";
           setup.api.signInAs(fakeApiToken, fakeOtherUser);
           const mark = setup.api.log.length;
@@ -2012,7 +1925,6 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
         async (fixture) => {
           const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
           expect(run.elicitations.length).toBeGreaterThan(0);
-          // The run's own destination is named in its N14 line (the model may see it, R270), so only the lists are checked.
           const listed = [fakeSecondTeam.id, fakeSecondTeam.slug, fakeSecondTeam.name, fakeSecondTeam.projects[0]!.id, fakeSecondTeam.projects[0]!.name, fakeTeam.id, fakeTeam.name, fakeTeam.projects[0]!.id];
           expect(fixture.gateway.requests.length).toBeGreaterThan(0);
           for (const request of fixture.gateway.requests) {
@@ -2039,7 +1951,6 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
           await askSandbox(fixture);
           const results = toolResults(fixture.gateway);
           expect(results[0]).toContain("has-env");
-          // N17 (spec row 427): the missing include path is named once, in the remote run's result.
           expect(results[0]).toContain("fx: include path missing.txt was not found");
         },
         (repo) => ({ include: { [repo]: [".env", "missing.txt"] } }),
@@ -2049,7 +1960,6 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
     });
   }, TIMEOUT * 2);
 
-  // The fake keeps one file tree for every sandbox, so this runs alone: a run before it would leave its .env behind.
   test("AC-34: an isolated run leaves include out, so a .env the include names is not sent", async () => {
     await withSetup({}, async (setup) => {
       await withSandboxFixture(
@@ -2122,7 +2032,6 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
           await session.sendText("Run it.");
           expect(await session.waitForText("Copy this repository to Vercel team", TIMEOUT)).toContain("fx-sandbox");
           expect(await session.captureFullScrollback()).not.toContain("Submit, Edit, Decline, or Cancel");
-          // A digit answers the compact host form at once, with no Enter or review step.
           await session.sendLiteral("1");
           await session.waitForText("First done.", TIMEOUT);
           await session.waitForStableComposer(TIMEOUT);
@@ -2361,7 +2270,6 @@ describe("remote setup in a terminal (AC-25)", () => {
           await session.waitForText("Choose an option to submit.", TIMEOUT);
           await session.sendLiteral("2");
           await session.sendKeys("Enter");
-          // A second form would wait for input, the gateway would get no reply, and this wait would time out.
           expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
           expect(callsWithResult(fixture.gateway, E8_DECLINED)).toBe(2);
           expect(execEvents(fixture)).toEqual([]);
@@ -2426,7 +2334,6 @@ describe("the built-in runner process: command line, contract and login (block 5
     return { code: result.exitCode, stderr: new TextDecoder().decode(result.stderr) };
   }
 
-  // Async, not spawnSync: the fake API runs in this process, so a blocking spawn would starve it.
   function runRunnerAsync(env: Record<string, string>, args: string[]): Promise<{ code: number | null; stderr: string }> {
     const home = createDir();
     return new Promise((resolve, reject) => {
@@ -2560,23 +2467,17 @@ describe("with the runner field on, a run that names runner is refused before an
     await withSandboxFixture(shellCall({ action: "stop", session_id: "s1", runner: "remote" }), async (fixture) => {
       expect(await askSandbox(fixture)).toContain(E2_STOP);
       expect(execEvents(fixture)).toEqual([]);
-      // A refused call reaches no request at all.
       expect(fixture.setup.api.log).toEqual([]);
     });
   }, TIMEOUT * 2);
 });
 
-// The built-in remote runner as a process (spec V5, V6): the real `fx __fx_runner__`
-// pushes a repository and runs one command in the fake sandbox. The fake runs the wrapper
-// and the command with bash under its private root, and maps the runner's Mac paths there.
-// The fake needs a Linux host: it runs the sandbox's scripts with this host's tools (GNU find, stat and head).
 type RunnerResult = { code: number | null; stdout: string; stderr: string };
 
 describe("the built-in remote runner runs a command through the fake sandbox", () => {
   let runRoot: string;
   let runner: RemoteSetupFixture;
   beforeAll(() => {
-    // macOS keeps $TMPDIR under the /var symlink, and the runner refuses a state path with a symlink in it.
     runRoot = realpathSync(mkdtempSync(join(tmpdir(), "fx-runner-e2e-")));
     runner = startRemoteSetupFixture({ macRoots: [runRoot] });
   });
@@ -2591,14 +2492,10 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     return repo;
   }
 
-  // The repo key is sixteen lowercase hex digits (L5), so each repo gets a name of that shape.
   const keyOf = (repo: string) => createHash("sha256").update(basename(repo)).digest("hex").slice(0, 16);
   const homeOf = (repo: string) => join(runRoot, "homes", basename(repo));
   const stateOf = (repo: string) => join(homeOf(repo), "sandbox", "state", keyOf(repo));
 
-  // Removes a repository, its copy in the fake sandbox, and its home on this Mac. The tests that write thousands of
-  // files call it in `finally`, under their own timeout: left to the describe's afterAll, those trees took 9.5 s
-  // on a loaded host, past Bun's 5 s hook timeout.
   function discardRepo(repo: string): void {
     rmSync(runner.api.remotePath(repo), { recursive: true, force: true });
     rmSync(homeOf(repo), { recursive: true, force: true });
@@ -2670,7 +2567,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     return spawnRemote(repo, command).result;
   }
 
-  // The session of the repo's sandbox ends between two runs, as when Vercel stops it (V3).
   async function stopSandboxSession(repo: string): Promise<void> {
     const sandbox = runner.api.sandboxes().find((item) => item.name === `fx-${keyOf(repo)}`);
     expect(sandbox).toBeDefined();
@@ -2682,17 +2578,14 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(answer.status).toBe(200);
   }
 
-  // The status of each command request whose text names `text`, in the order the runner sent them.
   const commandStatuses = (entries: FakeVercelLogEntry[], text: string) =>
     entries
       .filter((entry) => entry.route === "cmd" && JSON.stringify(entry.body ?? "").includes(text))
       .map((entry) => entry.status);
 
-  // The N14 line after a bring-back that finished, with `n` files back (V9).
   const ranLine = (n: number) =>
     `fx: ran on remote vercel:${fakeTeam.slug}/${fakeTeam.projects[0]!.name}; ${n} ${n === 1 ? "file" : "files"} back\n`;
 
-  // The N14 line of an isolated run names its runs folder, which has a new id for each run.
   const expectIsolatedRan = (stderr: string, n: number) =>
     expect(stderr).toMatch(
       new RegExp(
@@ -2700,7 +2593,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       ),
     );
 
-  // Waits until the condition holds, polling the fake's state, and fails after the test timeout.
   async function waitFor(condition: () => boolean): Promise<void> {
     const deadline = Date.now() + TIMEOUT;
     while (!condition()) {
@@ -2730,8 +2622,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(write!.seq).toBeLessThan(exec!.seq);
     expect(exec!.seq).toBeLessThan(back!.seq);
     expect(exec!.body).toMatchObject({ wait: true, logs: true });
-    // A write sets the change time, which a restored modification time cannot change. The file's change
-    // time is therefore at or after the bring-back request began.
     expect(statSync(join(repo, "made.txt")).ctimeMs).toBeGreaterThanOrEqual(runner.api.startedAt + back!.at);
   }, TIMEOUT * 2);
 
@@ -3047,10 +2937,8 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
   test("a file the command deletes in the sandbox comes back on the next run's push (V5, V9)", async () => {
     const repo = makeRepo("sandbox-delete");
     writeFileSync(join(repo, "a.txt"), "kept\n");
-    // Run 1 pushes a.txt, then the command deletes it in the sandbox. This machine keeps its copy.
     expect((await runRemote(repo, "rm a.txt")).code).toBe(0);
     expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("kept\n");
-    // Run 2 sees the file: run 1's bring-back noticed it was gone, so the push sends it again.
     const next = await runRemote(repo, "cat a.txt");
     expect(next.code).toBe(0);
     expect(next.stdout).toContain("kept");
@@ -3081,8 +2969,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     const app = join(runner.api.remotePath(repo), "zig-out", "bin", "fx");
     const next = await spawnRemote(repo, "true", [], ["zig-out/bin"]).result;
     expect(next.code).toBe(0);
-    // A delete list that named the file would have removed it from the sandbox. The list's text is inside
-    // the push's tar, which the fake does not log, so its effect is what is checked.
     expect(existsSync(app)).toBe(true);
     expect(readFileSync(join(repo, "zig-out", "bin", "fx"), "utf8")).toBe("app\n");
     expect(next.stderr).toBe(ranLine(0));
@@ -3105,7 +2991,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(second.code).toBe(0);
     expect(readFileSync(join(repo, "zig-out", "bin", "fx"), "utf8")).toBe("B\n");
     expect(second.stderr).toBe(ranLine(1));
-    // A writes after B has brought its file back, so the sandbox holds A's version when A finishes.
     writeFileSync(join(sandboxRoot, ".git", "go"), "");
     await waitFor(() => readFileSync(join(sandboxRoot, "zig-out", "bin", "fx"), "utf8") === "A\n");
     writeFileSync(join(sandboxRoot, ".git", "stop"), "");
@@ -3158,8 +3043,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     const before = runner.api.log.length;
     const run = spawnRemote(repo, "mkdir -p zig-out/bin && echo app > zig-out/bin/fx && sleep 2", [], ["zig-out/bin"]);
     await waitFor(() => execsSince(before) >= 1);
-    // Another process holds the state folder's lock (flock(2), the lock the product takes) while the command ends.
-    // The bring-back waits 60 s, then gives up. The holder prints once it holds the lock, and the test waits for that.
     const lockPath = join(stateOf(repo), "lock");
     writeFileSync(lockPath, "", { mode: 0o600 });
     const holder = spawn("perl", ["-MFcntl=:flock", "-e", '$| = 1; open my $fh, ">>", $ARGV[0] or die; flock($fh, LOCK_EX) or die; print "locked\\n"; sleep 75;', lockPath], { stdio: ["ignore", "pipe", "ignore"] });
@@ -3172,7 +3055,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     const timedOut = await run.result;
     expect(timedOut.stderr).not.toContain(ranLine(1));
     expect(existsSync(join(repo, "zig-out", "bin", "fx"))).toBe(false);
-    // The bring-back has given up, so the holder lets go of the lock now instead of sleeping on to 75 s.
     holder.kill("SIGKILL");
     await holderExit;
     const next = await spawnRemote(repo, "true", [], ["zig-out/bin"]).result;
@@ -3209,8 +3091,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     await waitFor(() => execsSince(before) >= 1);
     const second = spawnRemote(repo, ": > .git/started2; while [ ! -e a.txt ]; do sleep 0.05; done; echo b > b.txt");
     await waitFor(() => execsSince(before) >= 2);
-    // V9: a run's stamp is taken when its command starts. Run 2's command writes .git/started2 first, so its stamp is
-    // in place before run 1 writes a.txt, and that file belongs to run 2.
     await waitFor(() => existsSync(join(sandboxRoot, ".git", "started2")));
     writeFileSync(join(sandboxRoot, ".git", "go"), "");
     const secondResult = await second.result;
@@ -3224,7 +3104,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(firstResult.code).toBe(0);
     expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("a2\n");
     expect(firstResult.stderr).toBe(ranLine(1));
-    // AC-23: no push (a fs/write) and no bring-back ran at the same time in the fake log.
     const runLog = runner.api.log.slice(before);
     const pushes = runLog.filter((entry) => entry.route === "write" && entry.endAt !== undefined);
     const brings = runLog.filter((entry) => entry.kind === "bring_back" && entry.endAt !== undefined);
@@ -3310,7 +3189,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(readFileSync(join(repo, "seen.txt"), "utf8")).toBe("one\n");
   }, TIMEOUT * 4);
 
-  // The names a bring-back command streamed back: its base64 stdout, decoded as a tar.gz (V9).
   async function streamedBackNames(runner: RemoteSetupFixture, entries: Array<Record<string, unknown>>): Promise<string[]> {
     const names: string[] = [];
     for (const entry of entries) {
@@ -3352,7 +3230,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     for (const name of names) expect(readFileSync(join(repo, name), "utf8")).toBe("v2, changed\n");
   }, TIMEOUT * 4);
 
-  // The host key the runner derives for the test user on this machine (I1).
   const hostPrefix = () => `fx-iso-${createHash("sha256").update(`usr_fake\n${hostname()}`).digest("hex").slice(0, 8)}-`;
 
   test("AC-15: an isolated run creates a non-persistent deny-all sandbox, sends no env, deletes it, and keeps new.txt in runs (I2 to I4)", async () => {
@@ -3595,7 +3472,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     const later = runner.api.log.slice(before);
     expect(later.filter((entry) => entry.notes.some((note) => note.startsWith("resumed as")))).toHaveLength(1);
     expect(later.filter((entry) => entry.route === "extendTimeout")).toHaveLength(1);
-    // The marker read is also a `cmd` request, so the start request is found by its command text.
     expect(later.some((entry) => JSON.stringify(entry.body ?? "").includes("ran.txt"))).toBe(false);
     expect(existsSync(join(repo, "ran.txt"))).toBe(false);
   }, TIMEOUT * 2);
@@ -3750,8 +3626,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       expect(readdirSync(join(repo, "big", folder, folder))).toHaveLength(4000);
       expect(second.stderr).toBe(`fx: 8000 files not brought back: past this run's limit of 2,000 files or 64 MiB; the next run brings them back\n${ranLine(2000)}`);
     } finally {
-      // The 16,000 files of this test are removed inside the test, under its own timeout. Left to the
-      // describe's afterAll, their removal took 5.7 s on CI, past Bun's 5 s hook timeout.
       discardRepo(repo);
     }
   }, TIMEOUT * 8);
@@ -3767,7 +3641,6 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
         "rm -rf d && mkdir -p /tmp/fx-link-target && for i in $(seq 1 2100); do echo leak > /tmp/fx-link-target/f$i; done && ln -s /tmp/fx-link-target d",
       );
       expect(second.code).toBe(0);
-      // The link `d` is itself a walked entry that is not a regular file, so it counts once more.
       expect(second.stderr).toContain(`fx: ${manifest.pending_back.length + 1} files not brought back: not regular files`);
       const after = JSON.parse(readFileSync(join(stateOf(repo), "manifest.json"), "utf8")) as { pending_back: string[] };
       expect(after.pending_back.filter((name) => manifest.pending_back.includes(name))).toEqual([]);
@@ -3791,12 +3664,8 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
   }, TIMEOUT);
 });
 
-// The host's text for a placed run (spec L6, N7): the runner's `fx:` lines and the exit
-// code reach the model unchanged, and the host adds only its own timeout line.
 describe("a placed run's result through the host: the runner's lines pass through (L6, N7)", () => {
   test("a runner refusal reaches the model with its exact line and exit 125, and the host adds no notice", async () => {
-    // The first call makes the sandbox; the fake then answers the second call's exec with 410 twice, so the
-    // one resume does not cover it and the run is refused (V3, V6).
     let fixtureRef: Fixture | undefined;
     const responses: GatewayResponse[] = [
       fakeGatewayToolCall("call-1", "shell", { command: "true", runner: "remote" }),
@@ -3827,18 +3696,14 @@ describe("a placed run's result through the host: the runner's lines pass throug
   }, TIMEOUT * 2);
 
   test("a host timeout on a placed run gives N7 once, and the runner's N5 line says the remote command was killed", async () => {
-    // The budget covers the push and setup as well as the command, so it is 5 s. The command sleeps for 30 s, far
-    // longer, so the timeout fires while it runs. The check below still needs exactly one N7 line.
     await withSandboxFixture(shellCall({ command: "sleep 30", runner: "remote", timeout_ms: 5000 }), async (fixture) => {
       const texts = await askSandbox(fixture);
       expect(texts.split("fx: timed out after 5000 ms").length - 1).toBe(1);
       expect(texts).toContain("fx: stopped; the remote command was killed");
-      // AC-24: the timeout reaches the remote command as a graceful kill (signal 15) before the runner exits.
       expect(apiSince(fixture).some((entry) => entry.route === "kill" && (entry.body as { signal?: number } | null)?.signal === 15)).toBe(true);
     });
   }, TIMEOUT * 3);
 
-  // The id of the last session a request names: the session the most recent shell result began.
   const lastSessionId = (body: string): string => {
     const matches = [...body.matchAll(/\\?"session_id\\?"\s*:\s*\\?"([^"\\]+)/g)];
     const last = matches.at(-1);
@@ -3857,10 +3722,8 @@ describe("a placed run's result through the host: the runner's lines pass throug
         fakeGatewayFinalText("done\n"),
       ],
       async (fixture) => {
-        // The budget covers the push and setup as well as the command, so it is 5 s. The command sleeps for 30 s.
         const texts = await askSandbox(fixture);
         expect(texts).toContain("TimeoutExpired");
-        // The later interact reports the same ended command again, and its notice carries no second line.
         expect(texts.split("fx: timed out after 5000 ms").length - 1).toBe(1);
         expect(texts).toContain("fx: stopped; the remote command was killed");
         expect(apiSince(fixture).some((entry) => entry.route === "kill" && (entry.body as { signal?: number } | null)?.signal === 15)).toBe(true);
@@ -3907,7 +3770,6 @@ describe("a placed run's result through the host: the runner's lines pass throug
   }, TIMEOUT * 3);
 
   test("a session that ends during the first use resumes once, the first use finishes, and the run succeeds (V3, V4)", async () => {
-    // The fake ends the session on the first session call, which is the first use's own `id -un`.
     await withSandboxFixture(shellCall({ command: "echo first-use", runner: "remote" }), async (fixture) => {
       fixture.setup.api.faults.goneOnce = true;
       const texts = await askSandbox(fixture);
@@ -3919,8 +3781,6 @@ describe("a placed run's result through the host: the runner's lines pass throug
   }, TIMEOUT * 2);
 });
 
-// `fx ask` as a person runs it in a terminal: its exit code is printed on a line of its
-// own, and the pane stays after fx exits, so the scrollback can be read at the end.
 function askInTerminal(): string {
   const script = `${shellQuote(FX_BIN)} ask --permission-mode full-access ${shellQuote("Run it.")}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
   return `/bin/sh -c ${shellQuote(script)}`;
@@ -4090,7 +3950,6 @@ describe("shell rows and group headers name non-local runners (D8)", () => {
       await withSandboxFixture(
         [
           fakeGatewayToolCall("call-1", "shell", { command: "sleep 2; echo done" }),
-          // The text before the second call ends the first call's group, so each row is its own group.
           fakeGatewaySerializedToolCall("call-2", "shell", JSON.stringify({ command: "echo local-ok" }), "Remote done.\n"),
           fakeGatewayFinalText("Local done.\n"),
         ],
@@ -4106,7 +3965,6 @@ describe("shell rows and group headers name non-local runners (D8)", () => {
           await session.waitForText("__FX_EXIT_0__", TIMEOUT);
           const scrollback = await session.captureFullScrollback();
           expect(scrollback).toContain("Local done.");
-          // The row names the command's programs, as the TUI's does.
           expect(scrollback).toContain("● Running on remote sleep, echo");
           expect(scrollback).toContain("● Running echo local-ok");
           expect(scrollback).not.toContain("on remote echo local-ok");

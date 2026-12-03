@@ -1,7 +1,3 @@
-//! Decodes a mod's `mod.json` from bytes. This module does no I/O: the caller
-//! reads the file. Every slice and the providers tree live in the arena the
-//! caller passes in.
-
 const std = @import("std");
 
 pub const max_bytes: usize = 64 * 1024;
@@ -15,13 +11,8 @@ const known_fields = [_][]const u8{ "name", "version", "description", "providers
 pub const Manifest = struct {
     name: []const u8,
     version: []const u8,
-    /// Empty when the file has no description.
     description: []const u8,
-    /// The `providers` object, or null when the file has none. Its connections
-    /// are decoded later by the configured provider registry.
     providers: ?std.json.Value,
-    /// The `mcp` object, or null when the file has none. Its servers are
-    /// decoded later by the mod MCP parser.
     mcp: ?std.json.Value,
 };
 
@@ -39,7 +30,6 @@ pub const DecodeError = error{
     BadMcp,
 } || std.mem.Allocator.Error;
 
-/// Decodes one `mod.json`. Every slice and the providers tree live in `arena`.
 pub fn decode(arena: std.mem.Allocator, bytes: []const u8) DecodeError!Manifest {
     if (bytes.len > max_bytes) return error.TooLarge;
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{
@@ -60,10 +50,6 @@ pub fn decode(arena: std.mem.Allocator, bytes: []const u8) DecodeError!Manifest 
     };
 }
 
-/// The rule for a mod's name, its link name and its store folder prefix: 1 to
-/// `max_name_bytes` bytes of `a-z`, `0-9` and `-`, not starting with `-`. The
-/// name never holds a `.`, so it can never end in `.off`, the suffix a
-/// disabled mod's folder uses.
 pub fn validName(name: []const u8) bool {
     if (name.len == 0 or name.len > max_name_bytes) return false;
     if (name[0] == '-') return false;
@@ -73,7 +59,6 @@ pub fn validName(name: []const u8) bool {
     return true;
 }
 
-/// One plain sentence for the person, for each refusal.
 pub fn message(err: DecodeError) []const u8 {
     return switch (err) {
         error.TooLarge => std.fmt.comptimePrint("mod.json is larger than {d} KiB.", .{max_bytes / 1024}),
@@ -116,8 +101,6 @@ fn isVersionByte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '.' or byte == '+' or byte == '-';
 }
 
-/// Plain text: valid UTF-8 with no C0 or DEL control, no C1 control, and no
-/// bidirectional formatting character. The text is refused, not escaped.
 fn validDescription(text: []const u8) bool {
     if (text.len > max_description_bytes) return false;
     if (!std.unicode.utf8ValidateSlice(text)) return false;

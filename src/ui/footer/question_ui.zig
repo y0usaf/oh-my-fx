@@ -15,16 +15,10 @@ const nextWrappedTextLine = question_resolution.nextWrappedTextLine;
 
 const Allocator = std.mem.Allocator;
 
-/// Rows the footer spends around the question panel: the gap above it, both
-/// dividers, and the hint row. One more row stays with the transcript.
 const panel_chrome_rows: u16 = 5;
 
-/// Fewest panel rows a short terminal still gets: one question row, a gap,
-/// and the selected option between two scroll markers.
 const min_panel_rows: u16 = 5;
 
-/// Most rows the question panel may take in a terminal of `terminal_rows`, so
-/// its dividers and hint row stay on screen.
 pub fn questionPanelRowBudget(terminal_rows: u16, banner_rows: u16) u16 {
     return @max(terminal_rows -| panel_chrome_rows -| banner_rows, min_panel_rows);
 }
@@ -43,16 +37,12 @@ pub fn questionPanelRowsForLayout(
     return @min(questionPanelRowCount(rowCount(question), options.total), @max(max_rows, 1));
 }
 
-/// Rows of the whole panel: the question, a blank row, the options, and a
-/// blank row.
 fn questionPanelRowCount(question_rows: usize, option_rows: usize) u16 {
     return @intCast(@min(2 +| question_rows +| option_rows, std.math.maxInt(u16)));
 }
 
-/// Every option's rows as they are drawn, each ended by a line break.
 const OptionRows = struct {
     text: []u8,
-    /// The first row of each option.
     starts: []usize,
     total: usize,
 
@@ -88,9 +78,6 @@ pub fn nextPanelLine(text: []const u8, start: *usize) []const u8 {
     return line;
 }
 
-/// Composes the panel as newline-terminated rows. A panel taller than
-/// `max_rows` shows a window of its options that follows the selection.
-/// The caller owns the returned slice.
 pub fn composeQuestionPanelText(
     alloc: Allocator,
     projection: question_prompt.Projection,
@@ -118,7 +105,6 @@ pub fn composeQuestionPanelText(
         return out.toOwnedSlice();
     }
 
-    // The question is its own header; batch progress lives in the hint row.
     try writeQuestionRows(&out.writer, question, question_rows, row_budget);
     try out.writer.writeByte('\n');
     try out.writer.writeAll(options.text);
@@ -127,17 +113,10 @@ pub fn composeQuestionPanelText(
     return out.toOwnedSlice();
 }
 
-/// Rows in text that `composeQuestionRows` returned.
 fn rowCount(rows: []const u8) usize {
     return std.mem.countScalar(u8, rows, '\n') + 1;
 }
 
-/// The question as finished rows no wider than `cols`, joined by line
-/// breaks; there is always one row. Plain text, and a Markdown question of
-/// one line, is the panel's heading: bold, wrapped under a two-column indent.
-/// A Markdown question of several lines shows as the transcript shows a
-/// reply, so its lists, code, and tables keep their shape. The caller owns
-/// the returned slice.
 fn composeQuestionRows(
     alloc: Allocator,
     entry: question_prompt.EntryProjection,
@@ -148,8 +127,6 @@ fn composeQuestionRows(
         if (rendered.len > 0 and std.mem.findScalar(u8, entry.question, '\n') != null) return rendered;
         defer alloc.free(rendered);
         if (rendered.len > 0) return composeHeadingRows(alloc, rendered);
-        // Markdown that draws nothing, such as a footnote nothing refers
-        // to, shows as it was written.
     }
     return composePlainQuestionRows(alloc, entry.question, cols);
 }
@@ -177,7 +154,6 @@ fn composePlainQuestionRows(alloc: Allocator, question: []const u8, cols: u16) !
     return out.toOwnedSlice();
 }
 
-/// Makes rendered Markdown rows bold from end to end.
 fn composeHeadingRows(alloc: Allocator, rendered: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -191,7 +167,6 @@ fn composeHeadingRows(alloc: Allocator, rendered: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// What a base style sets, and so which sequences take it away.
 const BaseStyle = enum {
     bold,
     foreground,
@@ -204,9 +179,6 @@ const BaseStyle = enum {
     }
 };
 
-/// Writes a rendered Markdown row on top of `base`, then resets. The
-/// Markdown's own styles stay, and `base` comes back after each sequence
-/// that ends it, so plain text between styled words keeps the base style.
 fn writeRowOnBaseStyle(
     writer: *std.Io.Writer,
     row: []const u8,
@@ -230,16 +202,12 @@ fn writeRowOnBaseStyle(
     try writer.writeAll(ui_render.reset_style);
 }
 
-/// True when the escape sequence is an SGR that turns off what `kind` sets:
-/// a reset, or the parameter that ends it.
 fn sgrEnds(sequence: []const u8, kind: BaseStyle) bool {
     return shared_theme.sgrHasParam(sequence, "") or
         shared_theme.sgrHasParam(sequence, "0") or
         shared_theme.sgrHasParam(sequence, kind.endParameter());
 }
 
-/// Writes the first `shown` rows of `question`, each ended by a line break.
-/// When rows are left out, the last row written ends with an ellipsis.
 fn writeQuestionRows(
     writer: *std.Io.Writer,
     question: []const u8,
@@ -263,8 +231,6 @@ fn writeQuestionRows(
 const hyperlink_open = "\x1b]8;";
 const hyperlink_close = "\x1b]8;;\x1b\\";
 
-/// Writes `row` cut to leave one column for an ellipsis, in the style the
-/// row has at the cut. Spaces before the cut are dropped.
 fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usize) !void {
     const width = row_budget -| 1;
     var visible: usize = 0;
@@ -283,12 +249,10 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
     }
 
     if (text_end == 0) {
-        // On a blank row the ellipsis stands at the question's indent.
         try writer.writeAll("  ");
     } else {
         try writer.writeAll(row[0..text_end]);
     }
-    // The sequences up to the cut still apply; the spaces between them go.
     var index = text_end;
     while (index < cut) {
         if (row[index] == 0x1b) {
@@ -304,21 +268,13 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
     if (std.mem.find(u8, row, hyperlink_open) != null) try writer.writeAll(hyperlink_close);
 }
 
-/// Draws the cursor cell of a typed answer. The windowed panel finds the
-/// cursor row by it.
 const reverse_style = "\x1b[7m";
 
 const OptionWindow = struct {
-    /// First visible option row.
     top: usize,
-    /// Option rows shown, not counting the scroll markers.
     len: usize,
 };
 
-/// Picks the option rows to show when `total` rows must fit in `rows`. The
-/// window stays at the top while the focused rows `focus_start..focus_end` fit
-/// there; otherwise the focus sits at its bottom. `option_starts` holds each
-/// option's first row, so the window opens on a whole option when it can.
 fn solveOptionWindow(
     total: usize,
     rows: usize,
@@ -327,7 +283,6 @@ fn solveOptionWindow(
     option_starts: []const usize,
 ) OptionWindow {
     std.debug.assert(total > rows and rows >= 3);
-    // One row goes to each scroll marker the window needs.
     if (focus_end <= rows - 1) return .{ .top = 0, .len = rows - 1 };
 
     var top = focus_end - (rows - 2);
@@ -361,9 +316,6 @@ fn writeWindowedQuestionPanel(
         lines.appendAssumeCapacity(nextPanelLine(options.text, &line_start));
     }
 
-    // The options keep at least three rows, the selected one between two
-    // scroll markers; the question takes what is left, and the gap under it
-    // stays only when a row is spare.
     const question_lines = rowCount(question);
     const min_body: usize = @min(total, 3);
     const question_shown = @min(question_lines, @max(max_rows -| (min_body + 1), 1));
@@ -385,7 +337,6 @@ fn writeWindowedQuestionPanel(
     var focus_start = option_starts[selected];
     var focus_end = if (selected + 1 < option_starts.len) option_starts[selected + 1] else total;
     if (entry.options[selected].is_freeform_slot) {
-        // A long draft keeps its cursor row in view.
         for (lines.items[focus_start..focus_end], focus_start..) |line, row| {
             if (std.mem.find(u8, line, reverse_style) == null) continue;
             focus_start = row;
@@ -396,8 +347,6 @@ fn writeWindowedQuestionPanel(
 
     const window = solveOptionWindow(total, body_rows, focus_start, focus_end, option_starts);
     const window_end = window.top + window.len;
-    // Each marker counts the options whose first row, the one with the
-    // label, is outside the window.
     var above: usize = 0;
     var below: usize = 0;
     for (option_starts) |start| {
@@ -412,8 +361,6 @@ fn writeWindowedQuestionPanel(
     if (window_end < total) try writeScrollMarker(writer, "↓", below);
 }
 
-/// A dim row that stands for the option rows scrolled out of the window.
-/// `count` is 0 when only the rest of a visible option is hidden.
 fn writeScrollMarker(writer: *std.Io.Writer, arrow: []const u8, count: usize) !void {
     try writer.writeAll(ui_render.dim_style);
     try writer.writeAll(question_freeform_layout.option_row_indent);
@@ -439,7 +386,6 @@ fn writeQuestionPanelOptionLine(
     row_budget: usize,
 ) !void {
     const selected = index == entry.choice_index;
-    // No caret: selection reads purely from the white-vs-gray contrast.
     const option_style = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
 
     var ordinal_buf: [16]u8 = undefined;
@@ -457,8 +403,6 @@ fn writeQuestionPanelOptionLine(
     const description_col = if (has_description) questionDescriptionColumn(row_budget) else 0;
     const widths = questionOptionLabelWidths(index, row_budget, has_description);
 
-    // The description sits in its own column beside the label, or under the
-    // label when the terminal is too narrow for two columns.
     const description_width = @max(row_budget -| (if (description_col > 0) description_col else prefix_width), 1);
     const description_rows = if (has_description)
         try composeDescriptionRows(alloc, description, entry.question_markdown, description_width)
@@ -541,11 +485,6 @@ fn writeQuestionPanelOptionLine(
     }
 }
 
-/// A description as finished rows no wider than `width`, joined by line
-/// breaks, in the dim style; there is always one row. Markdown shows as the
-/// transcript shows it, without blank rows, so an option's rows stay
-/// together; plain text wraps at word boundaries. The caller owns the
-/// returned slice.
 fn composeDescriptionRows(
     alloc: Allocator,
     description: []const u8,
@@ -555,8 +494,6 @@ fn composeDescriptionRows(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
-    // Rendered rows start after the transcript's gutter, which the
-    // description's own indent takes the place of.
     const gutter: usize = 2;
     const render_cols = std.math.cast(u16, width + gutter);
     if (markdown and render_cols != null and markdown_document.gutterWidth(render_cols.?) == gutter) {
@@ -570,7 +507,6 @@ fn composeDescriptionRows(
             try writeRowOnBaseStyle(&out.writer, text, ui_render.dim_style, .foreground);
         }
         if (out.written().len > 0) return out.toOwnedSlice();
-        // Markdown that draws nothing shows as it was written.
     }
 
     var start: usize = 0;
@@ -709,9 +645,6 @@ fn questionDescriptionColumn(row_budget: usize) usize {
     return 0;
 }
 
-/// Terminal block rendered after an entire question batch resolves.
-/// All answered → each entry's question wraps under its batch ordinal with
-/// the muted answer hanging beneath. Cancelled → single `▪ Cancelled\n`.
 pub fn composeQuestionResolutions(
     alloc: Allocator,
     prompt: *const question_prompt.QuestionPrompt,
@@ -730,8 +663,6 @@ pub fn composeQuestionResolutions(
     return composeResolvedQuestionAnswers(alloc, answers, cols);
 }
 
-/// Each question of `prompt` with its answer. The strings are borrowed from
-/// `prompt`; the caller owns and frees the slice.
 pub fn resolvedAnswers(
     alloc: Allocator,
     prompt: *const question_prompt.QuestionPrompt,
@@ -743,7 +674,6 @@ pub fn resolvedAnswers(
     return answers;
 }
 
-/// Terminal block rendered after a completed question batch resolves.
 pub const composeResolvedQuestionAnswers = question_resolution.compose;
 
 fn writeCancelledResolution(writer: *std.Io.Writer) !void {
@@ -864,7 +794,6 @@ test "compose question panel renders only the current paginated entry" {
     try std.testing.expect(std.mem.find(u8, text, "Q0?") == null);
     try std.testing.expect(std.mem.find(u8, text, "Q1?") != null);
     try std.testing.expect(std.mem.find(u8, text, "Q2?") == null);
-    // No caret: the selected option is the one carrying the white style.
     try std.testing.expect(std.mem.find(u8, text, "❯") == null);
     try std.testing.expect(std.mem.find(u8, text, "[✓]") == null);
     var sel_buf: [64]u8 = undefined;
@@ -919,7 +848,6 @@ test "tall question panel fits its row budget and follows the selection" {
                 try expectPanelRows(text, width, max_rows);
                 try std.testing.expect(std.mem.find(u8, text, "Who should relay events?") != null);
                 try std.testing.expect(std.mem.find(u8, text, label) != null);
-                // A marker stands in for every option the window leaves out.
                 const has_above = std.mem.find(u8, text, "↑ ") != null;
                 const has_below = std.mem.find(u8, text, "↓ ") != null;
                 try std.testing.expect(has_above or std.mem.find(u8, text, labels[0]) != null);
@@ -1040,7 +968,6 @@ test "markdown question of several lines shows as the transcript shows a reply" 
             try questionPanelRowsForLayout(std.testing.allocator, prompt.projection().?, width, unbounded_rows),
         );
 
-        // The first line is body text, not a bold heading, and its emphasis shows.
         try std.testing.expect(std.mem.startsWith(u8, text, "  The migration can run"));
         try std.testing.expect(std.mem.find(u8, text, "\x1b[1mtwo\x1b[22m") != null);
         inline for (.{ "• ", "online", "offline", "fx", "migrate", "─ sh ─" }) |shown| {
@@ -1050,7 +977,6 @@ test "markdown question of several lines shows as the transcript shows a reply" 
             try std.testing.expect(std.mem.find(u8, text, syntax) == null);
         }
 
-        // The options follow the question after one blank row.
         const question_end = std.mem.find(u8, text, "want?").?;
         const first_option = std.mem.find(u8, text, "1) Online").?;
         try std.testing.expect(question_end < first_option);
@@ -1085,7 +1011,6 @@ test "markdown question of one line stays the bold heading with its inline style
     try std.testing.expect(std.mem.find(u8, text, "pnpm") != null);
     try std.testing.expect(std.mem.find(u8, text, "`") == null);
     try std.testing.expect(std.mem.find(u8, text, "**") == null);
-    // Bold comes back after the emphasis closes it.
     try std.testing.expect(std.mem.find(u8, text, "npm\x1b[22m" ++ ui_render.bold_style) != null);
 }
 
@@ -1210,7 +1135,6 @@ test "markdown descriptions render in their column on the dim base style" {
     defer prompt.deinit(std.testing.allocator);
     try syncMarkdownDescriptionQuestion(&prompt, true);
 
-    // Two columns at 96 and 60, the description under the label at 40.
     for ([_]u16{ 96, 60, 40 }) |width| {
         const text = try composeQuestionPanelText(std.testing.allocator, prompt.projection().?, width, unbounded_rows);
         defer std.testing.allocator.free(text);
@@ -1231,7 +1155,6 @@ test "markdown descriptions render in their column on the dim base style" {
             try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= width);
         }
 
-        // Emphasis shows, and the grey base returns after each styled word.
         const bold_then_dim = try std.testing.allocator.print("\x1b[1mFastest\x1b[22m in CI", .{});
         defer std.testing.allocator.free(bold_then_dim);
         try std.testing.expect(std.mem.find(u8, text, bold_then_dim) != null);
@@ -1243,7 +1166,6 @@ test "markdown descriptions render in their column on the dim base style" {
         try std.testing.expect(std.mem.find(u8, text, dim_start) != null);
     }
 
-    // In two columns, each description row starts in the description column.
     const text = try composeQuestionPanelText(std.testing.allocator, prompt.projection().?, 96, unbounded_rows);
     defer std.testing.allocator.free(text);
     const column = questionDescriptionColumn(96) - 1;
@@ -1299,7 +1221,6 @@ test "resolved markdown question keeps its shape under the ordinal" {
         inline for (.{ "     \x1b[2m• \x1b[22m", "─ sh ─", "migrate", "\x1b[1mpass\x1b[22m" }) |shown| {
             try std.testing.expect(std.mem.find(u8, text, shown) != null);
         }
-        // Each answer hangs under the last row of its question.
         const first_answer = try std.testing.allocator.print("want?\n{s}     Online", .{ui_render.statusline_style});
         defer std.testing.allocator.free(first_answer);
         try std.testing.expect(std.mem.find(u8, text, first_answer) != null);
@@ -1475,12 +1396,10 @@ test "resolved long question and answer wrap into hanging continuation rows" {
     const text = try composeResolvedQuestionAnswers(std.testing.allocator, &answers, width);
     defer std.testing.allocator.free(text);
 
-    // Nothing trails off: every word survives and no ellipsis is emitted.
     try std.testing.expect(std.mem.find(u8, text, "…") == null);
     try std.testing.expect(std.mem.find(u8, text, "results?") != null);
     try std.testing.expect(std.mem.find(u8, text, "context visible") != null);
 
-    // Continuation rows hang under the question text ("  1) " is 5 wide).
     try std.testing.expect(std.mem.startsWith(u8, text, "  1) Should the background summary"));
 
     var rows: usize = 0;
@@ -1730,8 +1649,6 @@ test "freeform cursor moves to a continuation row at an exact wrap boundary" {
     try prompt.syncFrom(std.testing.allocator, &entries);
     prompt.moveChoice(-1);
 
-    // Exactly the freeform content width at 24 cols (24 - 7 prefix), so the
-    // cursor lands on a synthetic continuation row.
     const answer = "abcdefghijklmnopq";
     for (answer) |byte| _ = try prompt.apply(std.testing.allocator, .{ .insert_ascii = byte });
 

@@ -30,9 +30,6 @@ const ParsedHead = union(enum) {
     detached: []const u8,
 };
 
-/// Owns the filesystem-derived state used by the footer. The UI only receives
-/// terminal-safe strings, and repeated renders stat HEAD without rereading it
-/// unless its metadata changes.
 pub const Runtime = struct {
     enabled: bool = false,
     workspace_root: []u8 = &.{},
@@ -186,7 +183,6 @@ fn encodeWorkspacePath(
     return encoded.bytes;
 }
 
-/// The HEAD file of the worktree holding `workspace_root` (`repo_root.zig`).
 fn resolveHeadPath(
     alloc: std.mem.Allocator,
     workspace_root: []const u8,

@@ -1,27 +1,7 @@
-//! U01 lab: decodes each line of an input file with the real wire decoder and
-//! prints what it found, one JSON line per input line, for the u01 Bun
-//! scenarios. Empty lines are skipped. Dev only; never moves into fx.
-//!
-//! Output per line, by message kind:
-//!   {"kind":"response","id":7,"result":"complete"}    or "code":-32602 for errors
-//!   {"kind":"notification","method":"notifications/progress"}
-//!   {"kind":"request","id":"\"srv-1\"","method":"ping"} (id is the raw JSON text)
-//!   {"error":"InvalidJson"}
-//!
-//! Usage: wire_lab <input-file>. Exit codes: 0 done, 2 usage.
-//!
-//! `wire_lab fields <input-file> <trace-path>` reads one object field by name
-//! with the real `objectFields`, for the FieldRead model. Each input line is
-//!   {"object":"{...}","name":"isError","plain":1,"escaped":0,"other":0,"flag":true}
-//! where `plain`, `escaped` and `other` count the members the scenario wrote
-//! (see FieldRead.tla) and `flag` is the field's boolean value. It prints
-//!   {"found":"<raw value>"}   {"found":null}   {"error":"DuplicateField"}
-//! and writes one FieldRead trace record per line the engine read.
 
 const std = @import("std");
 const mcp = @import("mcp");
 
-/// Trace code is compiled in.
 pub const mcpv2_trace = true;
 
 pub fn main(init: std.process.Init) !void {

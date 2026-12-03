@@ -1,5 +1,3 @@
-//! Saves each auto-mode safety review request and the reviewer's answer on this machine when FX_DEBUG_REVIEW_RECORD=1, so real reviews can be replayed. WebAssembly builds never record, so this code is compiled out there. fx never reads or uploads these files. They hold the exact request, which can include the action's full text and the tool results the reviewer saw.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -10,27 +8,17 @@ const profile_paths = @import("../shared/profile_paths.zig");
 
 const testing = std.testing;
 
-/// One review send and its outcome, as `append` saves it.
 pub const Send = struct {
-    /// The tool call whose action this review judged.
     target_call_id: []const u8,
-    /// Which send this is for the review, starting at 1.
     attempt: usize,
-    /// "first" for the review itself, "confirm" for the fresh second review that checks a caution.
     review: []const u8,
-    /// The reviewer model the request was sent to.
     model: []const u8,
-    /// The exact request body fx sent.
     payload: []const u8,
-    /// The send's outcome name, such as `answered` or `timed_out`.
     result: []const u8,
-    /// The reviewer's decision arguments when it answered, empty otherwise.
     answer: []const u8,
-    /// Milliseconds from the send to its outcome.
     elapsed_ms: u32,
 };
 
-/// The JSON object one saved line holds. Its fields are written in this order.
 const Line = struct {
     v: u8,
     at_ms: i64,
@@ -48,7 +36,6 @@ const format_version: u8 = 1;
 
 var write_mutex: std.Io.Mutex = .init;
 
-/// Whether `FX_DEBUG_REVIEW_RECORD` turns recording on. Only the exact value `1` does.
 pub fn enabled() bool {
     if (comptime host_target.is_wasm) return false;
     return isOn(io_mod.getenv("FX_DEBUG_REVIEW_RECORD"));
@@ -59,9 +46,6 @@ fn isOn(value: ?[]const u8) bool {
     return std.mem.eql(u8, text, "1");
 }
 
-/// Saves `send` as one line of today's UTC record file in the profile's review
-/// records folder. Does nothing unless recording is on. Never fails: a record
-/// that cannot be saved is dropped, and a trace line names what was dropped and why.
 pub fn append(send: Send) void {
     if (comptime host_target.is_wasm) return;
     if (!enabled()) return;
@@ -105,15 +89,12 @@ fn logDropped(send: Send, step: []const u8, err_name: []const u8) void {
     );
 }
 
-/// The profile's home folder with surrounding whitespace removed, or null when there is none.
 fn homeFolder() ?[]const u8 {
     const value = io_mod.homeDir() orelse return null;
     const trimmed = std.mem.trim(u8, value, " \t\r\n");
     return if (trimmed.len > 0) trimmed else null;
 }
 
-/// Creates the review records folder when it is missing, private to the user.
-/// Its parent folders are created as usual.
 fn ensureReviewRecordsDir(io: std.Io, path: []const u8) !void {
     if (std.Io.Dir.path.dirname(path)) |parent| try io_mod.makeDirRecursive(parent);
     std.Io.Dir.createDirAbsolute(io, path, .fromMode(0o700)) catch |err| switch (err) {
@@ -122,8 +103,6 @@ fn ensureReviewRecordsDir(io: std.Io, path: []const u8) !void {
     };
 }
 
-/// The record file for `at_ms`'s UTC day and process `pid`: `YYYY-MM-DD-<pid>.jsonl`.
-/// The caller frees the result.
 fn fileNameFor(alloc: std.mem.Allocator, at_ms: i64, pid: i64) ![]u8 {
     if (at_ms > local_time.max_timestamp_ms) return error.TimestampOutOfRange;
     const secs: u64 = @intCast(@max(@divFloor(at_ms, 1000), 0));
@@ -143,9 +122,6 @@ fn currentProcessId() i64 {
     return std.c.getpid();
 }
 
-/// Appends `send` to `file_name` in `dir` as one JSON line, creating the file
-/// with owner-only permissions. Appends in this process are serialized. The
-/// line buffer lives in an arena that this function frees before it returns.
 fn appendIn(io: std.Io, dir: std.Io.Dir, file_name: []const u8, send: Send, at_ms: i64) !void {
     write_mutex.lockUncancelable(io);
     defer write_mutex.unlock(io);

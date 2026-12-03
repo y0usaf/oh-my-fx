@@ -123,9 +123,6 @@ test {
     _ = tool_presentation;
 }
 
-/// Shows tool rows: a host's push of tool lifecycle events, and where it
-/// keeps the row of a call made through `fx mcp call`, so a resume shows it
-/// again. Null keeps none.
 pub const ToolLifecyclePublisher = struct {
     context: *anyopaque,
     push_fn: *const fn (*anyopaque, types.ToolLifecycleEvent) anyerror!void,
@@ -152,7 +149,6 @@ pub const Context = struct {
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
     max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
-    /// Passed to subagent turns. See `Config.auto_compact_percent`.
     auto_compact_percent: u8 = compactor.default_percent,
     api_key: []const u8,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
@@ -167,8 +163,6 @@ pub const Context = struct {
     oauth_transport: oauth_transport.Provider = oauth_transport.unavailable_provider,
     secret_store: host_mod.SecretStore = host_mod.unavailable_secret_store,
     model: []const u8,
-    /// Resolved review-model override for automatic permission review. Empty
-    /// keeps the reviewer provider's compiled default.
     reviewer_model: []const u8 = "",
     permission_review_turn: ?permission_auto_classifier.ReviewTurnContext = null,
     root_user_intent_context: []const u8 = "",
@@ -182,9 +176,6 @@ pub const Context = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
-    /// Borrowed gateway provider routing inherited by subagent turns. Never
-    /// applied to tool-internal provider requests (vision, web search), which
-    /// keep gateway-default routing.
     provider_order: []const []const u8 = &.{},
     provider_strict: bool = false,
     first_call_tool_choice: types.ToolChoice = .auto,
@@ -192,9 +183,6 @@ pub const Context = struct {
     host_tool_provider: ?tool_dispatch.HostToolProvider = null,
     subagent_host: ?*subagent_tool_host.Runtime = null,
     subagent_caller_id: ?[]const u8 = null,
-    /// The user turn this context serves: the turn id a surface creates at its
-    /// user-turn boundary. Zero when a surface has none, and the decline mark then
-    /// uses the worker's active turn (spec U4).
     user_turn_id: u64 = 0,
     permission_mode: PermissionMode,
     permission_grants: []const PermissionGrant,
@@ -202,9 +190,6 @@ pub const Context = struct {
     permission_rules: types.PermissionRuleSet,
     permission_state_override: ?*const session_permission_state.State = null,
     worker: *WorkerRuntime,
-    /// Sole prompt capability admission consults. When null, admission never
-    /// prompts: it resolves by rule, automatic review, or fail-closed denial
-    /// (e.g. ACP hosts prompt over JSON-RPC by setting this).
     permission_prompter: ?permission_prompter.Prompter = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     session: *SessionRuntime,
@@ -215,7 +200,6 @@ pub const Context = struct {
     context_registry: context_contract.Registry,
     context_enabled: bool = true,
     output_chunk_lifecycle_id: ?types.ToolLifecycleId = null,
-    /// The row group of the call `output_chunk_lifecycle_id` names.
     output_chunk_presentation_group_id: ?types.ToolPresentationGroupId = null,
     output_chunk_ctx: *anyopaque,
     on_output_chunk: command_contract.CommandOutputCallback,
@@ -248,14 +232,10 @@ pub const Context = struct {
     on_mcp_progress: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
     tool_progress_ctx: ?*anyopaque = null,
     on_tool_progress: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
-    /// Where a tool call shows rows for tool calls it makes itself: the MCP
-    /// calls of an `fx mcp call` its command runs. Null shows none.
     nested_tool_lifecycle: ?ToolLifecyclePublisher = null,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
     advertised_dynamic_tool_names: []const []const u8 = &.{},
-    /// The built-in tools this agent offers through toolbox.
     toolbox_behind: []const []const u8 = &.{},
-    /// The MCP servers the toolbox menu lists.
     toolbox_mcp_servers: []const []const u8 = &.{},
     permission_reviewer_provider: ?permission_auto_classifier.Provider = null,
     auto_classifier: permission_auto_classifier.Classifier =
@@ -271,19 +251,11 @@ pub const Context = struct {
     on_web_fetch_progress: ?tool_dispatch.WebFetchProgressFn = null,
     workspace_executor: ?js_host_workspace.Executor = null,
     host_sandbox_default: tool_admission.HostSandboxDefault = .none,
-    /// The sandbox policy for shell commands. Null when sandbox execution is off.
     sandbox_policy: ?*const sandbox_policy.Policy = null,
     model_capability_resolver: ?model_capabilities.Resolver = null,
     model_override_resolver: ?subagent_tool_host.ModelOverrideResolver = null,
-    /// False when running outside an interactive TUI (e.g. ACP). Tools
-    /// that require a live user (like `ask_user_question`) short-circuit
-    /// in that case.
     interactive: bool = true,
-    /// False for a sub-agent's tool context, so its calls never start remote
-    /// setup (spec U2). Main conversations keep the default.
     remote_setup_allowed: bool = true,
-    /// A subagent's context: its questions go to its parent as its own
-    /// message, never to the user (`tests/tla/subagent/QuestionRoute.tla`).
     questions_go_to_parent: bool = false,
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
     lifecycle_scope: hooks.Scope = .{
@@ -291,7 +263,6 @@ pub const Context = struct {
         .workspace_root = "",
     },
 
-    /// Projects only the borrowed capabilities consumed by admission.
     pub fn admissionInput(self: Context) tool_admission.Input {
         const observer = self.observer orelse if (self.permission_review_turn) |review| review.observer else null;
         var input: tool_admission.Input = .{
@@ -417,9 +388,7 @@ pub fn validateToolCallTexts(ctx: Context, arena: Allocator, call: ToolCall) !to
         } };
     };
     switch (spec.executor_kind) {
-        // An MCP tool's server checks its arguments when it runs.
         .mcp_tool => return .{ .result = .{ .valid = .{} } },
-        // File mutation arguments are decoded once by shared permission preflight.
         .write_file, .edit_file => return .{ .result = .{ .valid = .{} } },
         else => {},
     }
@@ -540,9 +509,6 @@ pub fn executeToolCallAuthorized(
             .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
             .call_id = request.call.id,
             .dir = call_dir,
-            // The tool returned no result, so nothing shows that a command
-            // ran: a run cancelled or out of time before it started ends here,
-            // as does a shell that could not start.
             .reads_startup_files = false,
         });
         return if (err == error.CancelledBeforeExecution) error.Cancelled else err;
@@ -557,9 +523,6 @@ pub fn executeToolCallAuthorized(
         .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
         .call_id = request.call.id,
         .dir = call_dir,
-        // Only a command that ran leaves a command result, which makes the call
-        // `command_failed`; a call refused before its command started, and one
-        // that succeeded, are not resolved again.
         .reads_startup_files = builtin_tools_built and outcome == .command_failed and
             callReadsStartupFiles(execution_ctx, tool_dispatch.presentation_scratch_allocator, request.call),
     });
@@ -569,13 +532,6 @@ pub fn executeToolCallAuthorized(
     return result;
 }
 
-/// Whether `call` is a run whose command reads the startup files the shell
-/// snapshot holds: one that admission's `runCommandContext` resolves to the
-/// `user` environment, as its routine-command rule does, in the login shell
-/// the snapshot captures. `interact` and `stop` calls, a `clean` profile, a
-/// clean start, a tty run in another shell, and a call that does not resolve
-/// read none of them. Its scratch goes back to `scratch_alloc` when it
-/// returns, so the caller passes one that frees, not the turn's arena.
 fn callReadsStartupFiles(ctx: Context, scratch_alloc: Allocator, call: ToolCall) bool {
     var arena_state = std.heap.ArenaAllocator.init(scratch_alloc);
     defer arena_state.deinit();
@@ -594,9 +550,6 @@ fn callReadsStartupFiles(ctx: Context, scratch_alloc: Allocator, call: ToolCall)
     return sameShellPath(arena, shell, login);
 }
 
-/// Whether two shell paths name one file, as `/bin/bash` and `/usr/bin/bash`
-/// do where `/bin` links to `/usr/bin`. A path that does not resolve matches
-/// only itself.
 fn sameShellPath(arena: Allocator, a: []const u8, b: []const u8) bool {
     if (std.mem.eql(u8, a, b)) return true;
     const real_a = io_mod.realpathAlloc(arena, a) catch return false;
@@ -617,10 +570,6 @@ fn classifyReturnedToolCallOutcome(
 ) diagnostics.ToolCallOutcome {
     if (result.status == .success) return .succeeded;
     if (result.command_result_json != null) return .command_failed;
-    // Only an explicit denial records a rejection. An authorized execution
-    // that failed — with or without a declared kind — is a tool failure, so
-    // a producer that forgets to declare a kind cannot silently masquerade
-    // as a rejection in diagnostics.
     return switch (result.failure_kind) {
         .denied => .rejected,
         .none, .preflight, .apply => .tool_failed,
@@ -704,8 +653,6 @@ test "executed file mutation failures classify as tool failures, not rejections"
         diagnostics.ToolCallOutcome.rejected,
         classifyReturnedToolCallOutcome(denied_failure),
     );
-    // A producer that does not declare a kind is still a tool failure; only
-    // explicit denials record rejections.
     try std.testing.expectEqual(
         diagnostics.ToolCallOutcome.tool_failed,
         classifyReturnedToolCallOutcome(undeclared_failure),
@@ -1042,8 +989,6 @@ fn executeRegisteredTool(
     return execution;
 }
 
-/// Lends this tool call's permission check and MCP call to the `fx mcp call`
-/// bridge while the call runs (`mcp_call_capability.zig`).
 const McpCallBridgeState = struct {
     runtime: Context,
 
@@ -1058,20 +1003,11 @@ const McpCallBridgeState = struct {
     }
 };
 
-/// The agent a bridge capability names: empty for the main agent, else the
-/// subagent's child session id, which stays the same on each of its turns,
-/// while `subagent_id` is new each turn. A subagent's scope always names its
-/// child (`agent_adapter.zig`, `app_agent_runtime.zig` `lifecycleContext`);
-/// one that does not is still never the main agent.
 fn bridgeAgent(scope: hooks.Scope) []const u8 {
     if (scope.kind != .subagent) return "";
     return scope.session_id orelse "subagent";
 }
 
-/// Checks a bridge call as the agent's own call of an MCP tool it never
-/// selected: the tool must resolve for this agent, and the call then meets
-/// the configured and saved rules, the prompt, and automatic review, which
-/// sees exactly this call.
 fn authorizeBridgeCall(
     raw: *anyopaque,
     arena: Allocator,
@@ -1095,21 +1031,15 @@ fn authorizeBridgeCall(
     };
 }
 
-/// What `fx mcp call` and `fx mcp call help` hear for an MCP tool: the tool, or why the agent may not use it.
 const BridgeTool = union(enum) {
     found: tool_mcp_runtime.SelectedTool,
-    /// Terminal-safe words for the command's output.
     refused: []const u8,
 };
 
-/// Resolves the tool a command names, as `toolbox {open}` does, so the reason a tool that exists can't be used
-/// now, such as its server needing a login or being down, reaches the command in the same words. A tool fx has
-/// none of for this agent, one outside its view or denied in its mode included, is the same answer on every path.
 fn resolveBridgeTool(ctx: Context, arena: Allocator, tool: []const u8) !BridgeTool {
     return switch (try lookupToolboxMcpTool(ctx, arena, tool)) {
         .found => |found| .{ .found = found.tool },
         .rejected => |why| .{ .refused = try arena.print("{f}", .{text_utils.terminalSafe(why)}) },
-        // As `toolbox {open}` says it: a subagent whose view the servers changed under hears why, not that the tool is gone.
         .missing => .{ .refused = if (types.isMcpToolName(tool) and mcpAccessChanged(ctx))
             try arena.print("{f}", .{text_utils.terminalSafe((try staleViewRefusalTexts(arena, tool)).model)})
         else
@@ -1117,25 +1047,15 @@ fn resolveBridgeTool(ctx: Context, arena: Allocator, tool: []const u8) !BridgeTo
     };
 }
 
-/// What a command hears when fx has no MCP tool by that name for this agent; `fx mcp call` and `fx mcp call
-/// help` both say it, and the way on is the command's own search, which a command can run.
 fn noMcpToolText(arena: Allocator, tool: []const u8) Allocator.Error![]const u8 {
     return arena.print("No MCP tool named {f} is available to this agent. Find tool names with fx mcp call search.", .{text_utils.terminalSafe(tool)});
 }
 
 const NestedCheck = union(enum) {
-    /// The context the call runs in.
     allow: Context,
-    /// Why not, for the model.
     deny: []const u8,
 };
 
-/// The permission check of a call the agent makes through another tool, a
-/// shell command's `fx mcp call` or `toolbox {run}`: it is checked as the
-/// agent's own direct call of `call.name`, and the configured and saved
-/// rules, the prompt, and automatic review see exactly this call. An MCP
-/// tool the agent never selected, `mcp`, joins the names the check knows,
-/// with its definition for the review.
 fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mcp_runtime.SelectedTool) !NestedCheck {
     var check = ctx;
     if (mcp) |resolved| {
@@ -1163,9 +1083,6 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         return .{ .allow = check };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
-    // Say why, as a direct call would: a held review's reason and advice tell
-    // the calling command what to change, such as an action too large to
-    // review in full.
     const reason = outcome.denial_reason orelse outcome.decision.denialReason() orelse .user_denied;
     return .{ .deny = try tool_result_errors.permissionDenialText(
         arena,
@@ -1226,8 +1143,6 @@ fn retainSuggestedNestedGrants(
     }
 }
 
-/// Lends this tool call's permission check and execution to `toolbox {run}`
-/// while the call runs (`tool_dispatch.ToolboxRun`).
 const ToolboxRunState = struct {
     runtime: Context,
 
@@ -1241,9 +1156,6 @@ const ToolboxRunState = struct {
     }
 };
 
-/// The definition `toolbox {open}` gives a tool: a built-in's own, or for an
-/// MCP tool the one its selection would have sent, with its full input
-/// schema and its server's instructions.
 fn describeToolboxTool(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerror!?tool_dispatch.ToolboxDescription {
     const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
     if (toolbox.isCall(tool)) return null;
@@ -1256,14 +1168,10 @@ fn describeToolboxTool(raw: *anyopaque, arena: Allocator, tool: []const u8) anye
         } else null,
     };
     if (!spec.model_visible) return null;
-    // Toolbox opens only the built-ins its menu lists: the ones this agent
-    // is offered behind toolbox.
     if (!containsName(state.runtime.toolbox_behind, tool)) return null;
     return .{ .definition = .{ .json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(arena, spec.model_schema) } };
 }
 
-/// The built-in tools behind toolbox that match `query`, best first, by
-/// name and description, as the menu lists them.
 fn searchToolboxBuiltins(raw: *anyopaque, arena: Allocator, query: *const lexical_relevance.PreparedQuery) anyerror![]const tool_dispatch.ToolboxMatch {
     const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
     const Scored = struct {
@@ -1290,9 +1198,6 @@ fn searchToolboxBuiltins(raw: *anyopaque, arena: Allocator, query: *const lexica
     return matches;
 }
 
-/// Why `toolbox {run}` didn't run `tool`. The agent loop runs every tool a
-/// run can carry as its own direct call of it, so what reaches here is
-/// toolbox itself, a host's own tool, or one fx can't find or can't use now.
 fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
     const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
@@ -1314,22 +1219,16 @@ fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) a
     };
 }
 
-/// What a subagent hears for an MCP tool its view of the session's servers no
-/// longer holds: the cause, not that the tool is missing.
 fn staleViewRefusalTexts(arena: Allocator, tool: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
     return model_context_encoding.formatModelAndDisplay(arena, "{f} is not available to this work: {s}", .{ model_context_encoding.scalar(tool), tool_mcp_runtime.servers_changed_reason });
 }
 
-/// Whether this run's MCP view is one the session's servers have changed
-/// under since it was given.
 fn mcpAccessChanged(ctx: Context) bool {
     const changed = ctx.mcp_access_changed orelse return false;
     const runtime_context = ctx.mcp_ctx orelse return false;
     return changed(runtime_context, ctx.mcp_access);
 }
 
-/// The review schema a selected MCP tool would carry: its name,
-/// description, and input schema.
 fn bridgeReviewSchema(arena: Allocator, resolved: tool_mcp_runtime.SelectedTool) ![]const u8 {
     const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena, resolved.schema_json, .{});
     if (schema != .object) return error.InvalidToolSchema;
@@ -1363,19 +1262,12 @@ fn runBridgeCall(
     return outcome;
 }
 
-/// The row a bridge call shows in its shell call's group: the row a direct
-/// call of the same MCP tool shows, `Running MCP` and then `Ran MCP`. Only a
-/// host that set `nested_tool_lifecycle` shows it, and keeps its tool name
-/// and outcome for a resume when the call ends. A row it could not show or
-/// keep is logged, never a reason to fail the call.
 const BridgeCallRow = struct {
     publisher: ToolLifecyclePublisher,
     id: types.ToolLifecycleId,
-    /// The shell call whose command made the call.
     shell_call_id: []const u8,
     tool: []const u8,
 
-    /// Arguments larger than this stay out of the row's details.
     const max_argument_bytes = 16 * 1024;
 
     fn start(ctx: Context, arena: Allocator, request_id: []const u8, tool: []const u8, arguments_json: []const u8) ?BridgeCallRow {
@@ -1414,7 +1306,6 @@ const BridgeCallRow = struct {
         const summary = tool_presentation.bridgeCallRowSummary(arena, self.tool, outcome) catch
             tool_presentation.bridgeCallRowLabel(outcome);
         self.publisher.push(.{ .terminal = .{ .id = self.id, .outcome = .{ .kind = kind, .summary = summary } } }) catch |err| {
-            // The worker's turn end closes a row whose end was lost.
             debug_trace.logf("mcp-call", "request={s} row end not shown err={s}", .{ self.id.call_id, @errorName(err) });
         };
         self.publisher.saveBridgeCall(.{
@@ -1428,8 +1319,6 @@ const BridgeCallRow = struct {
     }
 };
 
-/// The first pause before a call whose MCP server had no room goes again.
-/// Each pause doubles, up to `max_server_room_pause_ms`.
 const server_room_pause_ms: u32 = 250;
 const max_server_room_pause_ms: u32 = 2000;
 
@@ -1445,11 +1334,6 @@ fn callBridgeTool(
     return callBridgeToolWithin(ctx, arena, request_id, tool, arguments_json, allowed, cancel, mcp_call_capability.roomWaitMs());
 }
 
-/// A bridge call that waits up to `wait_ms` for room on its MCP server. A
-/// server that already runs as many calls as its engine takes at once
-/// refuses a call before it is sent, so the call goes again after a pause,
-/// until it is sent, its cancel is set, or the wait runs out: then it ends
-/// `busy`, having run nothing.
 fn callBridgeToolWithin(
     ctx: Context,
     arena: Allocator,
@@ -1495,7 +1379,6 @@ fn callBridgeToolWithin(
         };
     };
     const result = answer orelse return .{ .status = .failed, .bytes = try arena.print("No MCP tool named {f} is available.", .{text_utils.terminalSafe(tool)}) };
-    // The `as_sent` view's output is the command's data, not an envelope.
     return switch (result.status) {
         .success => .{ .status = .ok, .bytes = result.model_output },
         .tool_failure => .{ .status = .tool_error, .bytes = result.model_output },
@@ -1503,9 +1386,6 @@ fn callBridgeToolWithin(
     };
 }
 
-/// Sleeps `ms`, in short steps so that a cancel ends it soon. Returns false
-/// when `cancel` is set. The MCP runtime announces no room on a full server,
-/// so a call that waits for it pauses.
 fn pauseUnlessCancelled(ms: u64, cancel: *std.atomic.Value(bool)) bool {
     var left = ms;
     while (left > 0) {
@@ -1517,15 +1397,9 @@ fn pauseUnlessCancelled(ms: u64, cancel: *std.atomic.Value(bool)) bool {
     return !cancel.load(.acquire);
 }
 
-/// The most search pages one `list` reads: 2,000 tools.
 const max_bridge_list_pages = 100;
-/// A search page for a command goes to its stdout, not to the model, so it
-/// may hold a whole page of tools.
 const bridge_search_page_bytes = 256 * 1024;
 
-/// Answers `fx mcp call list`, `search`, and `help` with the tools this agent
-/// may use: the same search and schemas as its own `toolbox` search, with
-/// the same access and permission rules.
 fn lookupBridge(
     raw: *anyopaque,
     arena: Allocator,
@@ -1579,7 +1453,6 @@ fn lookupBridge(
                 if (page.problem) |problem| if (out.written().len == 0) return .{ .status = .failed, .bytes = problem };
                 if (question == .search) break;
                 const next = page.next_cursor orelse break;
-                // A page that holds no tool would only repeat itself.
                 if (page.tools == 0) break;
                 cursor = next;
             } else debug_trace.logf("mcp-call", "list server={s} stopped after {d} pages", .{ text, max_bridge_list_pages });
@@ -1608,7 +1481,6 @@ test "a bridge call its MCP server has no room for goes again once there is room
     const arena = arena_state.allocator();
     var cancel: std.atomic.Value(bool) = .init(false);
 
-    // Full twice, then room: the third send runs, and nothing else.
     var full_twice: McpFixture.FullContext = .{ .full_sends = 2 };
     var runtime = TestRuntime{ .mcp_ctx = @ptrCast(&full_twice), .mcp_call_tool = McpFixture.callWhenRoom };
     defer runtime.deinit(std.testing.allocator);
@@ -1616,7 +1488,6 @@ test "a bridge call its MCP server has no room for goes again once there is room
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, ran.status);
     try std.testing.expectEqual(@as(usize, 3), full_twice.sends);
 
-    // Full for the whole wait: busy, with the wait it met, and nothing ran.
     var always: McpFixture.FullContext = .{ .full_sends = std.math.maxInt(usize) };
     var full_runtime = TestRuntime{ .mcp_ctx = @ptrCast(&always), .mcp_call_tool = McpFixture.callWhenRoom };
     defer full_runtime.deinit(std.testing.allocator);
@@ -1625,7 +1496,6 @@ test "a bridge call its MCP server has no room for goes again once there is room
     try std.testing.expect(std.mem.find(u8, busy.bytes, "waited 600 ms for room. Nothing ran") != null);
     try std.testing.expect(always.sends >= 2 and always.sends <= 4);
 
-    // A cancel ends the wait at once.
     cancel.store(true, .release);
     const cancelled = try callBridgeToolWithin(full_runtime.context(), arena, "fx-mcp-call-3", "mcp_fs_read", "{}", .{}, &cancel, 60_000);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, cancelled.status);
@@ -1648,14 +1518,11 @@ test "a subagent's bridge capability names the same agent on each of its turns, 
     try std.testing.expect(!std.mem.eql(u8, first_turn.capability().agent, other.capability().agent));
     try std.testing.expect(!std.mem.eql(u8, first_turn.capability().agent, parent.capability().agent));
     try std.testing.expectEqualStrings("", parent.capability().agent);
-    // A subagent scope without its child id is still not the main agent.
     var unnamed = first_turn;
     unnamed.runtime.lifecycle_scope.session_id = null;
     try std.testing.expect(!std.mem.eql(u8, unnamed.capability().agent, parent.capability().agent));
 }
 
-/// The bridge's messages carry the tool name a command typed. They go to the
-/// command's output, so a control byte in the name must show as an escape.
 fn expectBridgeNameQuoted(message: []const u8) !void {
     try std.testing.expect(std.mem.find(u8, message, "mcp_s_\\x1b]0;x\\x07\\x00t") != null);
     for (message) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
@@ -1665,7 +1532,6 @@ test "bridge messages name a requested tool as visible escapes, not raw bytes" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // The name is a word from a command line, so it can hold any byte.
     const name = "mcp_s_\x1b]0;x\x07\x00t";
     var marker: u8 = 0;
     var missing = TestRuntime{ .mcp_ctx = @ptrCast(&marker), .mcp_call_tool = McpFixture.callNull };
@@ -1747,14 +1613,12 @@ test "a bridge call's row ends, then keeps its shell call, tool, and outcome for
         try std.testing.expectEqual(outcome, record.outcome);
     }
 
-    // A record the session can't take is logged; the call still returns.
     rows.refuse_saves = true;
     const unsaved = try runBridgeCall(@ptrCast(&ok_state), arena, "fx-mcp-call-9", "mcp_fs_read", secret_arguments, .{}, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, unsaved.status);
     try std.testing.expectEqual(@as(usize, 2), rows.saved.items.len);
     try std.testing.expectEqual(@as(usize, 3), rows.terminal.items.len);
 
-    // A host that shows no rows keeps none.
     rows.refuse_saves = false;
     var rowless_state = McpCallBridgeState{ .runtime = ok_runtime.context() };
     _ = try runBridgeCall(@ptrCast(&rowless_state), arena, "fx-mcp-call-10", "mcp_fs_read", secret_arguments, .{}, &cancel);
@@ -1784,8 +1648,6 @@ test "a bridge call's row gets its arguments masked by their JSON strings, so a 
     defer runtime.deinit(std.testing.allocator);
     const publisher: ToolLifecyclePublisher = .{ .context = @ptrCast(&rows), .push_fn = Rows.push, .save_bridge_call_fn = Rows.save };
     var cancel: std.atomic.Value(bool) = .init(false);
-    // A quoted secret after a key name, which a text mask cut at the `\` of
-    // its `\"`, closing the JSON string early, and a credential's own key.
     const arguments =
         \\{"query":"echo ok\nAPI_KEY=\"FAKEVALUE11111\" ./deploy.sh","token":"FAKEVALUE22222"}
     ;
@@ -1895,9 +1757,6 @@ fn toolExecutionResultFromDispatch(
     };
 }
 
-/// The permission rules an MCP path uses in this context: none in full access
-/// (`permissions.mcpRules`), so one function decides it for search, open, run,
-/// `fx mcp call`, the per-step refresh, and the dispatch context's field.
 fn mcpRulesOf(ctx: Context) types.PermissionRuleSet {
     return permissions.mcpRules(ctx.permission_mode, ctx.permission_rules);
 }
@@ -1908,9 +1767,6 @@ pub fn snapshotMcpDefinition(ctx: Context, arena: Allocator, name: []const u8, k
     return snapshot(runtime, arena, name, known, mcpRulesOf(ctx), ctx.context_limits, ctx.mcp_access);
 }
 
-/// Resolves the exact exposed name of a live MCP tool the model called
-/// without selecting it. Returns null for unknown, denied, inaccessible, or
-/// oversized definitions. The result is allocated in `arena`.
 pub fn resolveUnselectedMcpTool(ctx: Context, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
     const runtime_context = ctx.mcp_ctx orelse return null;
     const schema_fn = ctx.mcp_tool_schema orelse return null;
@@ -1939,16 +1795,12 @@ pub fn resolveUnselectedMcpTool(ctx: Context, arena: Allocator, name: []const u8
 const ToolboxMcpLookup = union(enum) {
     found: struct {
         tool: tool_mcp_runtime.SelectedTool,
-        /// What a context limit cut from its schema.
         notice: ?[]const u8,
     },
-    /// Why the tool can't be used now, such as its server being unavailable.
     rejected: []const u8,
     missing,
 };
 
-/// An MCP tool for toolbox, with the reason when it exists but can't be used
-/// now, which `resolveUnselectedMcpTool` leaves out.
 fn lookupToolboxMcpTool(ctx: Context, arena: Allocator, name: []const u8) !ToolboxMcpLookup {
     const runtime_context = ctx.mcp_ctx orelse return .missing;
     const schema_fn = ctx.mcp_tool_schema orelse return .missing;
@@ -1970,11 +1822,6 @@ fn lookupToolboxMcpTool(ctx: Context, arena: Allocator, name: []const u8) !Toolb
     };
 }
 
-/// The result of an MCP call refused because the tool's definition changed
-/// between admission and execution. A sent tool gets its current schema in
-/// the next request; a toolbox run's (`call.carried_by`) schema never joins
-/// the tools, so its result says how to see the current arguments instead. The
-/// name is the model's, so a run's result writes it as visible text.
 fn refreshChangedMcpTool(ctx: Context, arena: Allocator, call: ToolCall) !ToolExecutionResult {
     const name = call.name;
     const toolbox_run = call.carried_by != null;
@@ -2049,14 +1896,12 @@ test "a toolbox run whose MCP definition changed before it ran says to open it a
     var rt = TestRuntime{ .mcp_ctx = &host, .mcp_tool_schema = changedMcpSchema };
     defer rt.deinit(std.testing.allocator);
 
-    // A run's schema never joins the tools, so its result can't say it is loaded.
     const run = try refreshChangedMcpTool(rt.context(), arena, .{ .id = "1", .name = "mcp_fixture\x07echo", .arguments_json = "{}", .carried_by = "toolbox" });
     try std.testing.expect(run.status == .failure);
     try std.testing.expectEqualStrings(
         "mcp_fixture&#x07;echo's definition changed before it ran, so it didn't run. Open it with toolbox to see its current arguments, then call toolbox with run: \"mcp_fixture&#x07;echo\" and those arguments.",
         run.model_output,
     );
-    // A sent tool's call keeps its message: the next request sends the current schema.
     const sent = try refreshChangedMcpTool(rt.context(), arena, .{ .id = "2", .name = "mcp_fixture_echo", .arguments_json = "{}" });
     try std.testing.expectEqualStrings("MCP tool definition changed before execution. Its current schema is loaded; review it before issuing a new call.", sent.model_output);
     try std.testing.expectEqual(@as(usize, 1), sent.selected_dynamic_tools.len);
@@ -2090,23 +1935,19 @@ test "a command's fx mcp call and help hear why a tool can't be used, as toolbox
     var state: McpCallBridgeState = .{ .runtime = rt.context() };
     var cancel = std.atomic.Value(bool).init(false);
 
-    // The tool exists but its server needs a login: the reason, not "no such tool", from both.
     const denied = try authorizeBridgeCall(&state, arena, "1", "mcp_fixture_echo", "{}");
     try std.testing.expectEqualStrings(login_reason, denied.deny);
     const help = try lookupBridge(&state, arena, .{ .help = "mcp_fixture_echo" }, &cancel);
     try std.testing.expect(help.status == .failed);
     try std.testing.expectEqualStrings(login_reason, help.bytes);
-    // It is the very text `toolbox {open}` gives.
     const opened = try executeToolCall(rt.context(), arena, .{ .id = "2", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
     try std.testing.expectEqualStrings(login_reason, opened.model_output);
 
-    // A server's words never reach the terminal as control bytes.
     rt.mcp_tool_schema = escapeReasonSchema;
     state.runtime = rt.context();
     const escaped = try authorizeBridgeCall(&state, arena, "3", "mcp_fixture_echo", "{}");
     try std.testing.expectEqualStrings("MCP server 'fixture' is unavailable: it said \\x1b[31mno", escaped.deny);
 
-    // A tool fx has none of says one sentence from both, and the command can run the search it names.
     rt.mcp_tool_schema = goneMcpSchema;
     state.runtime = rt.context();
     const none = "No MCP tool named mcp_fixture_echo is available to this agent. Find tool names with fx mcp call search.";
@@ -2115,7 +1956,6 @@ test "a command's fx mcp call and help hear why a tool can't be used, as toolbox
     const gone_help = try lookupBridge(&state, arena, .{ .help = "mcp_fixture_echo" }, &cancel);
     try std.testing.expectEqualStrings(none, gone_help.bytes);
 
-    // A subagent whose view the servers changed under hears why, as toolbox open says it.
     rt.mcp_access_changed = accessAlwaysChanged;
     state.runtime = rt.context();
     const stale = "mcp_fixture_echo is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason;
@@ -2134,14 +1974,11 @@ test "a subagent whose MCP view the servers changed under hears why for toolbox 
     defer rt.deinit(std.testing.allocator);
 
     const refusal = "mcp_fixture_echo is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason;
-    // `toolbox {open}` of an MCP tool says the servers changed, not that the toolbox has no such tool.
     const opened = try executeToolCall(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, opened.status);
     try std.testing.expectEqualStrings(refusal, opened.model_output);
-    // A name that is no MCP tool of any view keeps its answer.
     const typo = try executeToolCall(rt.context(), arena, .{ .id = "3", .name = "toolbox", .arguments_json = "{\"open\":\"nothing_here\",\"kind\":\"tool\"}" });
     try expectContains(typo.model_output, "No tool named nothing_here is in the toolbox menu.");
-    // And a view the servers did not change under keeps it for an MCP tool too.
     rt.mcp_access_changed = null;
     const same = try executeToolCall(rt.context(), arena, .{ .id = "4", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
     try expectContains(same.model_output, "No tool named mcp_fixture_echo is in the toolbox menu.");
@@ -2157,11 +1994,9 @@ test "FXC-2576: toolbox open of a tool on a changed MCP server gives people the 
 
     const opened = try executeToolCall(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture\\\"echo\",\"kind\":\"tool\"}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, opened.status);
-    // The model keeps the scalar-encoded name; people read it plain.
     try std.testing.expectEqualStrings("mcp_fixture&quot;echo is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason, opened.model_output);
     try std.testing.expectEqualStrings("mcp_fixture\"echo is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason, opened.display_output.?);
 
-    // A name with nothing to encode has no second text.
     const same = try executeToolCall(rt.context(), arena, .{ .id = "2", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
     try std.testing.expectEqual(@as(?[]const u8, null), same.display_output);
 }
@@ -2202,14 +2037,8 @@ fn recordContextNoticeForDispatch(raw_ctx: ?*anyopaque, notice: []const u8) erro
     try state.notices.append(state.allocator, duplicate);
 }
 
-/// The decline key of a main call with no saved session, such as `fx ask
-/// --no-save`: one key for the process, so a decline holds for its turn (U4).
 const process_setup_key = "fx-process-setup";
 
-/// The remote setup values of one tool call. The turn id is the surface's user
-/// turn, and the worker's active turn when the surface has none. The session key
-/// is the main session's id, or the process key when there is none. It is null
-/// when setup is not allowed (spec U2), so such a call reads no decline mark (U4).
 fn remoteSetupContext(ctx: Context) tool_dispatch.RemoteSetupContext {
     return .{
         .allowed = ctx.remote_setup_allowed,
@@ -2298,10 +2127,6 @@ fn terminal_lease_cleanup_dispatch_context(
     return dispatch;
 }
 
-/// Stops the shell commands that steering moved to the background during
-/// turn `turn_id`, after the user cancelled that turn. The stop ignores the
-/// turn's cancel flag, which is set by then. It returns once the stops
-/// start; they keep their own copy of what they need from the context.
 pub fn stop_steering_detached_commands(ctx: Context, turn_id: u64) !void {
     var arena_state = std.heap.ArenaAllocator.init(ctx.session_allocator);
     defer arena_state.deinit();
@@ -2423,9 +2248,6 @@ fn executeVisionRequest(
         .cancel_flag = state.runtime.cancel_flag,
         .trace_ctx = .{},
         .output_limit = state.runtime.context_limits.image_adapter_output_bytes,
-        // A Token Pass session of a team with Token Pass reads images with a
-        // Token Pass model. A custom connection reads images with its own
-        // vision_model.
         .model = if (state.runtime.provider == .gateway)
             token_pass_team.modelForSideCall(.vision, state.runtime.model, image_provider.default_model)
         else
@@ -2645,8 +2467,6 @@ fn toolRunCommand(
 ) !ToolExecutionResult {
     const command = request.command;
     const cwd = request.resolved_cwd;
-    // The run keeps the placement its authority approved. A changed placement
-    // refuses the run, and a placed run gets its launch from the policy.
     const command_ctx = (try tool_admission.placementAsApproved(
         ctx.sandbox_policy,
         arena,
@@ -3150,8 +2970,6 @@ const SubagentProviderState = struct {
     runtime: Context,
     call: ToolCall,
     completion_sink: *?types.SubagentStatus,
-    /// The images the caller's session holds, which its messages to its
-    /// subagents name by their saved files.
     authorized_image_catalog: []const types.ImageAttachment = &.{},
 };
 
@@ -3264,41 +3082,23 @@ fn subagentProviderRefusal(
     return .{ .status = .failure, .body = try why.body(alloc) };
 }
 
-/// Checks a subagent's waiting call as main's own, for `answerApproval`
-/// (`Runtime.ApprovalCheck`). It borrows the caller's tool context, which
-/// this provider call keeps alive while `executeManaged` runs.
 const SubagentApprovalCheck = struct {
     runtime: Context,
-    /// The subagent whose request this check answers, for the card ACP shows
-    /// in main's session. Empty when the answer is not for a named subagent.
     agent: []const u8 = "",
 
     fn check(raw: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?[]const u8 {
         const self: *SubagentApprovalCheck = @ptrCast(@alignCast(raw));
         const ctx = self.runtime;
-        // A name this context cannot resolve is refused, not allowed:
-        // `requestPermissionOutcome` allows a name it has no contract for as
-        // its not-registered default, and the child's own admission runs the
-        // action, so allowing it would grant what main never saw (RULES.md
-        // R4.3). An MCP tool main does not advertise is such a name, since
-        // the child's profile may select servers main never did.
         if (ctx.tool_registry.lookup(call.name) == null and
             !containsName(ctx.advertised_dynamic_tool_names, call.name))
         {
             return try arena.dupe(u8, "your parent's permissions cannot check this action");
         }
-        // The check answers another agent's call, not one of main's, so its
-        // card gets an id of its own: main's session must not reuse a card of
-        // its own with the child's id, and ACP names the agent on the card
-        // from this prefix (`subagentCardAgent`).
         const check_call = types.ToolCall{
             .id = try arena.print("subagent:{s}:{s}", .{ self.agent, call.id }),
             .name = call.name,
             .arguments_json = call.arguments_json,
         };
-        // No selected MCP view is passed: a dynamic tool is checked as an
-        // advertised name of main's, and one it does not advertise is refused
-        // above, so nothing is checked through a view this path cannot supply.
         return switch (try checkNestedCall(ctx, arena, check_call, null)) {
             .allow => null,
             .deny => |message| message,
@@ -3306,9 +3106,6 @@ const SubagentApprovalCheck = struct {
     }
 };
 
-/// Checks a subagent's waiting call under `ctx` as if the parent called it.
-/// Used by `askUnansweredApprovals` in ACP when main's turn ends without
-/// answering (`tests/tla/subagent/ParentApproval.tla` `AskClient`).
 pub fn checkSubagentApprovalCall(
     ctx: Context,
     arena: Allocator,
@@ -3322,11 +3119,6 @@ pub fn checkSubagentApprovalCall(
     return SubagentApprovalCheck.check(&approval_check, arena, call);
 }
 
-/// A message to a subagent with each `[Image #N]` of the caller's images
-/// named by its saved file, since the subagent cannot see the caller's
-/// images. A message to "parent" goes up, where the images are already its
-/// parent's own, and one the names would make too long keeps its text. The
-/// copy borrows `request` and `arena`; the host keeps nothing of it.
 fn withSavedImagesNamed(
     arena: Allocator,
     request: subagent_model_contract.Request,
@@ -3359,8 +3151,6 @@ test "a message the image names would make too long keeps its text" {
         .media_type = @constCast("image/png"),
         .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/b1"),
     }};
-    // Within the limit as written, and past it once each placeholder grows
-    // into its note.
     const placeholder = "[Image #1]";
     const count = subagent_model_contract.max_message_bytes / placeholder.len;
     const text = try arena.alloc(u8, count * placeholder.len);
@@ -3403,8 +3193,6 @@ fn executeSubagentProvider(
         return subagentProviderRefusal(arena, .{ .caller_unavailable = .unidentified });
     const identity_epoch = host.issueOperationIdentity(invocation_id);
     var progress_bridge = SubagentProgressBridge.init(arena, ctx, state.call);
-    // The parent's answer checks the subagent's waiting call as main's own,
-    // with the permission context this call runs under.
     var approval_check = SubagentApprovalCheck{
         .runtime = ctx,
         .agent = switch (request.*) {
@@ -4374,8 +4162,6 @@ test "a call of a tool fx does not know names it as visible text in the result t
     };
     for (cases) |case| {
         const call: ToolCall = .{ .id = "odd-tool", .name = case.name, .arguments_json = "{}" };
-        // The same text through the way a native call is run and the way a
-        // wasi host runs a workspace call.
         const executed = try executeToolCall(rt.context(), arena, call);
         try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, executed.status);
         try std.testing.expectEqualStrings(case.shown, executed.model_output);
@@ -4392,8 +4178,6 @@ test "a workspace call of a tool that is not the one shell tool answers as an un
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // `read_file` is registered, but a workspace call runs only a registry
-    // of the shell tool alone.
     const result = try executeWorkspaceToolCallInner(rt.context(), arena, .{
         .id = "other-tool",
         .name = "read_file",
@@ -4681,7 +4465,6 @@ test "ask_user_question carries a full batch from model arguments through the wo
 
     const tools = [_]tool_dispatch.Tool{test_builtin_tools.ask_user_question};
     var rt = TestRuntime{ .tool_registry = .{ .tools = tools[0..] } };
-    // The worker side of the question bridge allocates with `c_allocator`.
     defer {
         rt.worker.deinit(std.heap.c_allocator);
         rt.session.deinit(alloc);
@@ -4699,7 +4482,6 @@ test "ask_user_question carries a full batch from model arguments through the wo
         thread.join();
     };
 
-    // The interactive side receives the whole batch as one prompt.
     var snapshot = try waitForQuestionBridgeSnapshot(&rt.worker);
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, batch_len), snapshot.entries.len);
@@ -4707,7 +4489,6 @@ test "ask_user_question carries a full batch from model arguments through the wo
     defer prompt.deinit(alloc);
     try prompt.syncFrom(alloc, snapshot.entries);
 
-    // Even pages keep their first option and odd pages take the second.
     for (0..batch_len) |page| {
         const projection = prompt.projection().?;
         try std.testing.expectEqual(page, projection.current_index);
@@ -5217,17 +4998,12 @@ test "a call reads the startup files only when admission resolves it to a user-p
         .{ .arguments_json = "{\"action\":\"run\",\"command\":\"ls -d missing .\"}", .reads = true },
         .{ .arguments_json = "{\"action\":\"run\",\"command\":\"ls -d missing .\",\"profile\":\"user\"}", .reads = true },
         .{ .arguments_json = "{\"action\":\"run\",\"command\":\"ls -d missing .\",\"profile\":\"clean\"}", .reads = false },
-        // A clean start skips the startup files of any shell.
         .{
             .arguments_json = "{\"action\":\"run\",\"tty\":true,\"command\":\"ls\",\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/sh\",\"clean_start\":true}}",
             .reads = false,
         },
-        // `interact` types into a session, here one that does not exist, and
-        // `stop` ends one; neither starts a command.
         .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"missing\",\"chars\":\"ls -d /missing; exit 3\\n\"}", .reads = false },
         .{ .arguments_json = "{\"action\":\"stop\",\"session_id\":\"missing\",\"force\":true}", .reads = false },
-        // The orchestrator adds the action a call leaves out before the call
-        // is stored, so a stored call without one never ran.
         .{ .arguments_json = "{\"command\":\"ls\"}", .reads = false },
         .{ .arguments_json = "not json", .reads = false },
     };
@@ -5241,8 +5017,6 @@ test "a call reads the startup files only when admission resolves it to a user-p
     const read: ToolCall = .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"missing.txt\"}" };
     try std.testing.expect(!callReadsStartupFiles(rt.context(), std.testing.allocator, read));
 
-    // A tty run reads the snapshot's startup files only in the login shell
-    // the snapshot captured; another shell reads its own.
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5269,8 +5043,6 @@ test "a call reads the startup files only when admission resolves it to a user-p
             return err;
         };
     }
-    // Two spellings of one file name one shell; a path that does not resolve
-    // matches only itself.
     try std.testing.expect(sameShellPath(arena, "/bin/../bin/sh", "/bin/sh"));
     try std.testing.expect(sameShellPath(arena, "/missing/zsh", "/missing/zsh"));
     try std.testing.expect(!sameShellPath(arena, "/missing/zsh", "/missing/../missing/zsh"));
@@ -5279,7 +5051,6 @@ test "a call reads the startup files only when admission resolves it to a user-p
 test "trace keeps a user-profile run cancelled before it starts as reading no startup files" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
-    // Set before the call, so the runner stops before it starts a shell.
     var cancel = std.atomic.Value(bool).init(true);
     const builtin_tools = @import("../../builtins/tools.zig");
     var rt = TestRuntime{ .tool_registry = builtin_tools.registry, .cancel_flag = &cancel };
@@ -5287,8 +5058,6 @@ test "trace keeps a user-profile run cancelled before it starts as reading no st
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
-    // The shell tool reports the cancel as a failed result with no command
-    // result; a cancel the runner raises instead ends as an error.
     if (executeTestRunCommand(rt.context(), arena_state.allocator(), .{
         .id = "cancelled_run",
         .name = "shell",
@@ -5301,7 +5070,6 @@ test "trace keeps a user-profile run cancelled before it starts as reading no st
     try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotFailedToolCalls(&kept));
     try std.testing.expectEqualStrings("cancelled_run", kept[0].callId());
     try std.testing.expect(kept[0].outcome != .succeeded and kept[0].outcome != .command_failed);
-    // The trace writes `redefined` only for a call marked as reading them.
     try std.testing.expect(!kept[0].reads_startup_files);
 }
 
@@ -5318,7 +5086,6 @@ test "the startup-file check of a failed run leaves nothing in the call's alloca
     const command_ctx = try tool_admission.runCommandContext(ctx.admissionInput(), result_arena, call);
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
-    // The agent loop passes its turn's arena as a shell call's allocator.
     const result = try executeToolCallAuthorized(ctx, .{
         .call_allocator = turn.allocator(),
         .result_allocator = result_arena,
@@ -5332,7 +5099,6 @@ test "the startup-file check of a failed run leaves nothing in the call's alloca
         .max_tool_result_bytes = ctx.max_tool_result_bytes,
     });
     defer if (result.command_replay_capture) |capture| capture.abort(result_arena);
-    // The command ran and failed, so the check ran and found the user profile.
     try std.testing.expect(result.command_result_json != null);
     var kept: [1]diagnostics.FailedToolCall = undefined;
     try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotFailedToolCalls(&kept));
@@ -6510,7 +6276,6 @@ test "executeToolCall searches large files in normal runtime" {
         .arguments_json = "{\"pattern\":\"needle\",\"path\":\"oversized\"}",
     });
 
-    // A 260 KiB file, its second line one long run, is searched in full.
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
     try std.testing.expectEqualStrings("[grep] 1 matches for needle\n - oversized/huge.txt:1: needle hidden\n", result.model_output);
 
@@ -7981,7 +7746,6 @@ const McpFixture = struct {
         return .{ .model_output = try arena.dupe(u8, "mcp ok") };
     }
 
-    /// A server that has no room for its first `full_sends` sends.
     const FullContext = struct {
         full_sends: usize,
         sends: usize = 0,
@@ -8071,14 +7835,6 @@ test "toolbox search forwards permission rules to MCP search" {
     try std.testing.expectEqual(@as(usize, 0), permission_context.search_rule_count);
 }
 
-// Full access ignores deny rules on every MCP path, so each reader of the
-// rules takes them from `permissions.mcpRules` with the mode of its context
-// (tests/tla/mcp_host/McpRules.tla). The six readers are the dispatch field
-// (toolbox search reads it), the bridge's list and search (`lookupBridge`), a
-// toolbox run or the bridge (`resolveUnselectedMcpTool`), an open of a tool, the
-// refresh of a tool whose definition changed (`refreshChangedMcpTool`), and the
-// per-step snapshot (`snapshotMcpDefinition`). In ask and auto each reads the
-// host's rules.
 test "every MCP reader takes the host's rules outside full access and none in it" {
     var permission_context = McpFixture.PermissionContext{};
     var rules = [_]types.PermissionRule{
@@ -8184,7 +7940,6 @@ test "MCP unadvertised dynamic names stay unsupported without a runtime call" {
 test "a toolbox run of an MCP tool the server removed says it is no longer available" {
     var marker: u8 = 0;
     const advertised = [_][]const u8{ "mcp_fixture\x07echo", "mcp_fixture_echo" };
-    // The host no longer has an admitted tool, so its call comes back empty.
     var gone_rt = TestRuntime{
         .mcp_ctx = @ptrCast(&marker),
         .mcp_has_tool = McpFixture.hasTrue,
@@ -8192,7 +7947,6 @@ test "a toolbox run of an MCP tool the server removed says it is no longer avail
         .advertised_dynamic_tool_names = &advertised,
     };
     defer gone_rt.deinit(std.testing.allocator);
-    // Without an MCP runtime the call is unsupported before it dispatches.
     var no_rt = TestRuntime{};
     defer no_rt.deinit(std.testing.allocator);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -8203,7 +7957,6 @@ test "a toolbox run of an MCP tool the server removed says it is no longer avail
     const cases = [_]struct { rt: *TestRuntime, name: []const u8, carried_by: ?[]const u8, message: []const u8 }{
         .{ .rt = &gone_rt, .name = "mcp_fixture\x07echo", .carried_by = "toolbox", .message = run_message },
         .{ .rt = &no_rt, .name = "mcp_fixture\x07echo", .carried_by = "toolbox", .message = run_message },
-        // A direct call of the same tool keeps the generic message on both paths.
         .{ .rt = &gone_rt, .name = "mcp_fixture_echo", .carried_by = null, .message = "Unsupported tool: mcp_fixture_echo" },
         .{ .rt = &no_rt, .name = "mcp_fixture_echo", .carried_by = null, .message = "Unsupported tool: mcp_fixture_echo" },
     };
@@ -8233,7 +7986,6 @@ test "MCP dynamic tool executes after its schema was advertised" {
     try expectToolOutput(rt.context(), "mcp_fs_read", "{}", "mcp ok");
     try std.testing.expectEqual(@as(usize, 1), counting.calls);
 
-    // A name the request did not advertise is refused and reaches no server.
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const refused = try executeToolCall(rt.context(), arena_state.allocator(), .{
@@ -9581,8 +9333,6 @@ test "vision runtime preserves partial success and exact total outage notices" {
     const partial_json =
         "{\"images\":[" ++
         "{\"image_id\":1,\"status\":\"ok\",\"summary\":\"read\",\"visible_text\":[],\"details\":[]}]}";
-    // The malformed response is scripted twice because a structurally invalid
-    // successful response is retried once. The outage before it is not retried.
     const responses = [_]VisionGatewayResponse{
         .{ .content = partial_json },
         .{ .status = .service_unavailable },
@@ -9667,7 +9417,6 @@ test "vision runtime classifies an empty successful provider result as invalid" 
     );
     try std.testing.expect(result.interactive_notice == null);
     try std.testing.expect(result.system_notice == null);
-    // An empty successful response is structurally invalid, so it earns the single retry.
     try std.testing.expectEqual(@as(usize, 2), fixture.call_count);
 }
 
@@ -9766,27 +9515,17 @@ test "vision cancellation stops later batches and does not surface the outage ti
     try std.testing.expectEqual(@as(usize, 1), fixture.call_count);
 }
 
-/// The real shell tool, which registers its call with the bridge, in place of
-/// the double the other tests' registry uses.
 const bridge_test_registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.shell} };
 
-/// A shell call run through `executeToolCallAuthorized` on its own thread. Its
-/// command publishes the bridge's socket and token and holds until the test
-/// is done, so the test can make the command's `fx mcp call` itself.
 const HeldShellCall = struct {
     ctx: Context,
     request: tool_contracts.ToolExecutionRequest,
 
     fn run(self: *HeldShellCall) void {
-        // The result is in the call's arena, which the test frees.
         _ = executeToolCallAuthorized(self.ctx, self.request) catch return;
     }
 };
 
-/// What the bridge answers `tool`, called as a shell command's `fx mcp call` is,
-/// while a shell call runs under `rt` with `grants` in its request: the answer
-/// of the nested check that `executeToolCallAuthorized` set up from that
-/// request, and not what a `Context` holds.
 fn nestedBridgeStatus(rt: *TestRuntime, grants: []const PermissionGrant, tool: []const u8) !mcp_call_wire.Status {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -9797,23 +9536,19 @@ fn nestedBridgeStatus(rt: *TestRuntime, grants: []const PermissionGrant, tool: [
     var test_arena = std.heap.ArenaAllocator.init(alloc);
     defer test_arena.deinit();
     const arena = test_arena.allocator();
-    // The shell call allocates on its own thread, so it gets its own arena.
     var call_arena = std.heap.ArenaAllocator.init(alloc);
     defer call_arena.deinit();
     const env_file = try std.Io.Dir.path.join(arena, &.{ dir, "bridge.env" });
     const done_file = try std.Io.Dir.path.join(arena, &.{ dir, "done" });
-    // The clean profile has no PATH of its own, and `sleep` is not a builtin.
     const command = try arena.print(
         "PATH=/usr/bin:/bin; printf '%s\\n%s\\n' \"$FX_MCP_CALL_SOCKET\" \"$FX_MCP_CALL_TOKEN\" > '{s}'; until [ -f '{s}' ]; do sleep 0.05; done",
         .{ env_file, done_file },
     );
     var arguments: std.Io.Writer.Allocating = .init(arena);
-    // The command's own timeout ends the thread if the test cannot.
     try arguments.writer.writeAll("{\"action\":\"run\",\"yield_time_ms\":30000,\"timeout_ms\":20000,\"command\":");
     try text_utils.writeJsonCompact(command, &arguments.writer);
     try arguments.writer.writeAll("}");
     const call: ToolCall = .{ .id = "hold", .name = "shell", .arguments_json = try arguments.toOwnedSlice() };
-    // The shell tool reaches the bridge only through the host's managed runtime.
     var managed = managed_execution.Runtime.init(alloc);
     defer managed.deinit();
     var ctx = rt.context();
@@ -9835,8 +9570,6 @@ fn nestedBridgeStatus(rt: *TestRuntime, grants: []const PermissionGrant, tool: [
     defer thread.join();
     defer writeTestFile(tmp.dir, "w/done", "") catch {};
 
-    // No event says the command has written the file, so this is a bounded
-    // poll, until the file holds the socket and a whole token.
     var socket_path: []const u8 = "";
     var token: ?mcp_call.Token = null;
     var waited: usize = 0;
@@ -9853,7 +9586,6 @@ fn nestedBridgeStatus(rt: *TestRuntime, grants: []const PermissionGrant, tool: [
     return reply.header.status;
 }
 
-/// A tool definition the bridge's review accepts: a description and an input schema.
 fn echoMcpSchema(_: *anyopaque, arena: Allocator, _: []const u8, _: types.PermissionRuleSet, _: context_limits.Values, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!?tool_mcp_runtime.ToolSchemaResult {
     return .{ .selected = .{ .model_output = try arena.dupe(u8, "{\"description\":\"Echoes its text.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}") } };
 }
@@ -9878,17 +9610,13 @@ test "a command's fx mcp call is checked against the approvals its tool call beg
     };
     defer rt.deinit(std.testing.allocator);
 
-    // The approval the call began with lets the nested call run, with no prompt.
     try std.testing.expect(try nestedBridgeStatus(&rt, &echo, "mcp_fixture_echo") != .denied);
     try std.testing.expectEqual(@as(usize, 1), counting.calls);
 
-    // Without it the nested call is not allowed, and the tool does not run.
     try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &.{}, "mcp_fixture_echo"));
-    // An approval of another tool does not cover it.
     try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &other, "mcp_fixture_echo"));
     try std.testing.expectEqual(@as(usize, 1), counting.calls);
 
-    // A deny rule still wins over the approval.
     var deny_rules = [_]types.PermissionRule{
         .{ .permission = @constCast("mcp_fixture_echo"), .pattern = @constCast("mcp_fixture_echo"), .action = .deny },
     };
@@ -9896,7 +9624,6 @@ test "a command's fx mcp call is checked against the approvals its tool call beg
     try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &echo, "mcp_fixture_echo"));
     rt.permission_rules = .{};
 
-    // A tool this agent is not offered stays unavailable, approval or not.
     rt.mcp_tool_schema = goneMcpSchema;
     try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &echo, "mcp_fixture_echo"));
     try std.testing.expectEqual(@as(usize, 1), counting.calls);
@@ -9919,12 +9646,10 @@ test "in auto mode a command's fx mcp call skips the safety check for the approv
     };
     defer rt.deinit(std.testing.allocator);
 
-    // The approved tool runs without a review.
     try std.testing.expect(try nestedBridgeStatus(&rt, &echo, "mcp_fixture_echo") != .denied);
     try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
     try std.testing.expectEqual(@as(usize, 1), counting.calls);
 
-    // Another tool, and the same tool without the approval, each get one.
     try std.testing.expect(try nestedBridgeStatus(&rt, &echo, "mcp_fixture_other") != .denied);
     try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
     try std.testing.expect(try nestedBridgeStatus(&rt, &.{}, "mcp_fixture_echo") != .denied);
@@ -10022,7 +9747,6 @@ test "2019_T3: checkNestedCall with allow_always on shell interact and stop stor
     try std.testing.expectEqualStrings("terminal", recorder.grants.items[0].tool_name);
     try std.testing.expect(permissions.sessionGrantAllowed(recorder.grants.items, "terminal", "shell"));
 
-    // A subsequent stop call now matches the retained "terminal" grant with no new prompt.
     const stop_call = ToolCall{
         .id = "subagent:term:stop1",
         .name = "shell",

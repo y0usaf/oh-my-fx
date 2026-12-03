@@ -1,11 +1,3 @@
-// What each MCP path shows for a tool a deny rule names, by permission mode.
-// One `fx ask` run per mode: a fake gateway scripts the model's calls (toolbox
-// search, open of a small and of a large server, open and run of a tool, and
-// a shell command's `fx mcp call` list, search, help and call), and each
-// answer is read as shown or hidden. A subagent can run the same calls (its
-// run saves the session, which subagents need).
-// Shared by tests/e2e/mcp-stdio.test.ts and the TLA+ driver
-// tests/tla/drivers/mcp_host/mcp-rules.test.ts.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +10,6 @@ export type PathName =
   | "search" | "open_small" | "open_large" | "open_tool" | "run"
   | "bridge_list" | "bridge_search" | "bridge_help" | "bridge_call";
 
-/** The small server's tool, the large server's tool, and a tool of the large server no rule names. */
 export const SMALL_TOOL = "mcp_fixture_echo";
 export const LARGE_TOOL = "mcp_big_tool_01";
 export const OTHER_TOOL = "mcp_big_tool_02";
@@ -29,54 +20,32 @@ export interface Observation { path: PathName; tool: string; shown: boolean; tex
 export interface PathsRun {
   code: number; stdout: string; stderr: string;
   observations: Observation[];
-  /** The text of each step's result, by step id, for the words a guard compares. */
   texts: Record<string, string>;
-  /** The tool name of each `tools/call` the small server received, in order. */
   fixtureCalls: string[];
 }
 export interface PathsOptions {
-  /** The fx binary under test. */
   bin: string;
   mode: Mode;
-  /** Who makes the calls: the main agent, or a subagent it starts. */
   agent?: "main" | "child";
-  /** The settings' `permission` object. */
   rules: Record<string, unknown>;
-  /** A subagent's profile limits it to these servers. */
   childServers?: string[];
-  /** A subagent's profile sets its own permission mode (the mode it runs in, else the host's). */
   childMode?: Mode;
-  /** Skip the steps that need an approval (`ask` mode): only search and open. */
   readOnly?: boolean;
-  /** The small server never starts (it exits at once). */
   down?: boolean;
-  /**
-   * More servers in the profile: `keyed` is held for a variable that is not set, `locked` answers every request with a 401,
-   * `linear` is held for a variable that is not set, and `linear_dev` runs the small server's fixture, so its name has `linear`'s as a prefix.
-   */
   extraServers?: Array<"keyed" | "locked" | "linear" | "linear_dev">;
-  /** An extra scratch folder name. */
   label?: string;
-  /** Run only these built-in steps, each as `<path>:<tool>` (default: all of them). */
   only?: string[];
-  /** Steps run after the built-in ones, in the order given. */
   extra?: ScriptStep[];
-  /** Built-in steps the parent runs before it starts its subagent, each as `<path>:<tool>` (agent "child" only). Their texts are in `texts`, under `parent:<id>`. */
   parentFirst?: string[];
-  /** The small server renames its tool to this when a step creates `LIST_CHANGE_RELEASE` in the workspace, and says so with `list_changed`. */
   listChange?: { to: string };
 }
 
-/** The variable the `keyed` server (see `extraServers`) is held for. */
 export const NOT_SET_VARIABLE = "FX_MCP_RULES_PATHS_NOT_SET";
 
-/** The file, in the workspace, that makes the small server change its tool list (see `listChange`). */
 export const LIST_CHANGE_RELEASE = "list-change-release";
 
-/** One call the fake model makes, by its tool call id. */
 export interface ScriptStep { id: string; name: string; args: Record<string, unknown> }
 
-/** A shell command whose two streams are printed after its exit code, so the shell tool's merge of them cannot interleave. */
 export function shellStep(id: string, command: string): ScriptStep {
   return { id, name: "shell", args: { action: "run", command: `${command} > out.txt 2> err.txt; echo "exit=$?"; cat out.txt; cat err.txt` } };
 }
@@ -188,7 +157,6 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
   ];
   const first = pick(options.parentFirst ?? []);
   const texts: Record<string, string> = {};
-  // The parent's turn waits until the subagent's last step, so fx ask stays alive for it.
   let releaseParent: (response: Response) => void = () => {};
   const parentHold = new Promise<Response>((resolve) => { releaseParent = resolve; });
   const gateway = startDynamicFakeGateway(
@@ -252,14 +220,12 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
   }
 }
 
-/** The observation of one path and tool; throws when the run did not reach it. */
 export function seen(run: PathsRun, path: PathName, tool: string): Observation {
   const found = run.observations.find((o) => o.path === path && o.tool === tool);
   if (!found) throw new Error(`the run never reached ${path} for ${tool}; exit ${run.code}: ${run.stderr.slice(-300)}`);
   return found;
 }
 
-/** The tool name of each `tools/call` that the small server's wire log shows. */
 function fixtureCalls(wireLog: string): string[] {
   if (!existsSync(wireLog)) return [];
   return readFileSync(wireLog, "utf8")

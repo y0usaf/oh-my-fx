@@ -11,7 +11,6 @@ pub const Stream = enum {
     stderr,
 };
 
-/// Receives borrowed foreground output. Returning an error aborts the command.
 pub const Callback = *const fn (
     ctx: *anyopaque,
     lifecycle_id: ?types.ToolLifecycleId,
@@ -19,8 +18,6 @@ pub const Callback = *const fn (
     chunk: []const u8,
 ) anyerror!void;
 
-/// Maximum bytes added around unchanged stdout/stderr bodies by
-/// `formatCommandResult`.
 pub const max_foreground_result_envelope_bytes: usize =
     "exit_code=-9223372036854775808\n".len +
     "<stdout>\n".len + "\n</stdout>\n".len +
@@ -47,8 +44,6 @@ const TransformEvent = struct {
     byte: u8,
 };
 
-/// Incrementally converts raw command bytes into presentation-safe logical
-/// record operations. The caller owns record storage and line identity.
 pub const Decoder = struct {
     utf8_pending: [4]u8 = undefined,
     utf8_pending_len: usize = 0,
@@ -71,7 +66,6 @@ pub const Decoder = struct {
         if (self.escape_state != .none) try self.flushIncompleteEscape(sink);
     }
 
-    /// Returns true when the next callback has no dependency on prior bytes.
     pub fn isIdle(self: *const Decoder) bool {
         return self.utf8_pending_len == 0 and
             !self.pending_cr and
@@ -339,9 +333,6 @@ pub const CanonicalOutput = struct {
             .output = self,
             .stream = stream,
         };
-        // Reserve source ownership before decoding. A callback may contain
-        // only a partial UTF-8/escape sequence, but a later callback on the
-        // other stream must not overtake its eventual visible record.
         if (raw.len > 0) try sink.beginRecord();
         try self.decoders[streamIndex(stream)].append(raw, &sink);
     }
@@ -467,9 +458,6 @@ fn transformEventsEqual(
     return true;
 }
 
-/// Parses the complete foreground command result grammar and returns its
-/// canonical stdout/stderr records. Ambiguous or partial envelopes return
-/// null so callers retain ordered replay evidence instead of guessing.
 pub fn canonicalizeForegroundResult(
     alloc: Allocator,
     result: []const u8,

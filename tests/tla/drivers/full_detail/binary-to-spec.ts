@@ -1,24 +1,3 @@
-// Binary to spec: runs the built fx binary through one turn of two model
-// steps against a fake gateway, reads what Ctrl+O shows live and after a
-// resume in a new process, and has TLC check both views against
-// FullDetailOrder (TraceFullDetailOrder.tla).
-//
-// Two runs. In the first the first call is refused with a 429 and retried,
-// the step's text and a tool follow, and the second step answers; the turn
-// commits. In the second fx is killed while the second step's request is
-// still open, so the resume shows what the last write of the turn held.
-//
-// Each Ctrl+O row the model knows becomes one of its items: the prompt, a
-// failed attempt, a step's text, a call's record (its gen ID line) and a
-// tool. Rows the model leaves out, such as times and the turn's totals, are
-// skipped. --self-check also hands TLC a resume whose record sits above its
-// text, which the model must reject.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/full_detail/binary-to-spec.ts [--self-check]
-//
-// Exit codes: 0 every run is a behavior of the model, 1 a run is not (or a
-// self-check was not rejected), 2 a toolchain or setup failure.
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -71,7 +50,6 @@ function answer(): Response {
   ]);
 }
 
-/// The model's items in the order Ctrl+O shows them.
 export function itemsOf(rows: string[]): Item[] {
   const items: Item[] = [];
   let step = 1;
@@ -106,8 +84,6 @@ async function start(cmd: string, cwd: string, env: Record<string, string | unde
   return session;
 }
 
-/// One run: live Ctrl+O at the end of the turn (or once the second request
-/// is open), then Ctrl+O after quitting and resuming.
 async function observe(bin: string, crash: boolean): Promise<{ live: Item[]; replay: Item[]; rows: string[][] }> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-full-detail-drive-")));
   const home = join(root, "home");
@@ -121,8 +97,6 @@ async function observe(bin: string, crash: boolean): Promise<{ live: Item[]; rep
         return new Promise<Response>(() => {});
       }
     : answer();
-  // After the crash, the resumed fx sends the interrupted request again. It
-  // gets no answer either, so the resume shows only what the turn saved.
   const gateway = startFakeGateway(
     crash ? [refused(), toolStep(), second, () => new Promise<Response>(() => {})] : [refused(), toolStep(), second],
   );
@@ -162,8 +136,6 @@ async function observe(bin: string, crash: boolean): Promise<{ live: Item[]; rep
   }
 }
 
-/// Whether TLC finds a behavior of FullDetailOrder that shows `live` and
-/// then `replay`.
 async function isBehavior(dir: string, live: Item[], replay: Item[]): Promise<boolean> {
   mkdirSync(dir, { recursive: true });
   writeFileSync(
@@ -187,7 +159,6 @@ async function isBehavior(dir: string, live: Item[], replay: Item[]): Promise<bo
       "NEXT Next",
       "CONSTRAINT OnObservedRun",
       "INVARIANT NotTheRun",
-      // A committed or stopped turn has no next step.
       "CHECK_DEADLOCK FALSE",
     ].join("\n") + "\n",
   );
@@ -214,7 +185,6 @@ async function main() {
     console.log(`${name}: live ${run.live.length} items, resume ${run.replay.length} items: ${ok ? "a behavior of the model" : "NOT a behavior of the model"}`);
     if (!ok) failed = true;
     if (!crash && process.argv.includes("--self-check")) {
-      // A resume that shows the first call's record above its text.
       const swapped = [...run.replay];
       const text = swapped.findIndex((it) => it.t === "text");
       const rec = swapped.findIndex((it) => it.t === "rec");

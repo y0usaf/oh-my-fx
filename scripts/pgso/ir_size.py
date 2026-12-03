@@ -1,136 +1,4 @@
 #!/usr/bin/env python3
-"""Size passes for PGSO bitcode, run through the pinned LLVM C library.
-
-    ir_size.py --libllvm <libLLVM.dylib> outline-helpers <in.bc> <out.bc>
-    ir_size.py --libllvm <libLLVM.dylib> sparse-constants <in.bc> <out.bc>
-    ir_size.py --libllvm <libLLVM.dylib> overlay-constants <in.bc> <out.bc>
-    ir_size.py --libllvm <libLLVM.dylib> expand-constant-exprs <in.bc> <out.bc>
-    ir_size.py --libllvm <libLLVM.dylib> swap-compares <in.bc> <out.bc>
-    ir_size.py --libllvm <libLLVM.dylib> widen-constants <in.bc> <out.bc>
-    ir_size.py --libllvm <libLLVM.dylib> check-outlined <in.bc>
-    ir_size.py --libllvm <libLLVM.dylib> dropped-outputs <in.bc>
-    ir_size.py --libllvm <libLLVM.dylib> minsize-functions <in.bc> <out.json>
-    ir_size.py --libllvm <libLLVM.dylib> no-outline <in.bc> <out.bc> --functions <names.txt>
-    ir_size.py --libllvm <libLLVM.dylib> name-functions <in.bc> <out.bc>
-    ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] <in.bc> <out.bc>
-
-outline-helpers marks small shared std helpers as noinline: the allocator's
-slice free, remap, and aligned allocation, the writer's write, writeAll,
-writeByte, and allocating writer setup and teardown, the byte list's append,
-every list's teardown, slice equality and prefix checks, case-insensitive
-ASCII equality, and the Io mutex's lock and unlock.
-Zig inlines them at thousands of call sites (free alone at about
-11,000 in fx); one out-of-line copy per instantiation keeps the same checks,
-poisoning, and calls. Run it on the emitted bitcode, before instrumentation,
-so training and profile use see the same inlining.
-
-sparse-constants rewrites copies from mostly undefined internal constants
-into stores of their defined scalar leaves. Zig materializes `return error.X`
-from a function returning a large `E!T` as a constant `{ T undef, code,
-padding undef }` copied into the result. Copying undefined bytes is refined
-by leaving the destination bytes unchanged, so only the defined bytes are
-stored. A constant with too many defined bytes for that, such as the default
-value of a large struct, whose leaves are almost all zero, is copied instead
-as a zero fill of the copied bytes followed by stores of its nonzero leaves.
-Run `opt -passes=globaldce,verify` afterwards to drop dead constants.
-
-overlay-constants packs the mostly undefined internal constants that are
-still referenced, the same `return error.X` results plus `return null` results
-`{ T undef, i8 0 }`, into one shared constant. They are `unnamed_addr`, so
-only their contents matter, and an undefined byte may hold any value: two
-constants can overlap wherever neither defines a byte the other defines
-differently. Each keeps its alignment and its full size inside the blob and
-becomes an alias of its offset, so every reference stays its own symbol. A
-constant that hot code uses, or one small enough for codegen to expand its
-copies into stores, never gets another constant's nonzero byte in its
-undefined bytes, so those copies still read zeros and compile as before.
-Constants that hold relocated pointers, compare or convert their address,
-live in a named section, are thread-local, or are listed in llvm.used stay as
-they are. Run it after sparse-constants, then `opt -passes=globaldce,verify`.
-
-expand-constant-exprs rebuilds each constant expression an instruction uses
-as an operand, such as `getelementptr (i8, ptr @g, i64 16)`, as an
-instruction of its own. LLVM's IR outliner does not see constants nested in
-a constant expression when it matches regions, so two regions that differ
-only in an instruction's constant, one with 16 and one with 8898, can share a
-parameter that also replaces the nested 16: the second region then reads
-`@g + 8898`. With the expressions rebuilt as instructions, every constant is
-an operand the outliner compares. Run it on the outliner's input right
-before `opt -passes=iroutliner`, with no pass between that could fold them
-back.
-PHI nodes, landing pads, call targets, and intrinsic calls keep their
-expressions: the outliner never moves an intrinsic call or a PHI's incoming
-constant into a region, and a call target must stay a direct callee.
-
-swap-compares rewrites each greater-than comparison, such as `icmp ugt %a,
-%b`, as the less-than comparison with its operands swapped, `icmp ult %b,
-%a`, keeping its flags and debug location. LLVM's IR outliner matches the two
-forms as one region by reversing the operands it compares, but it passes the
-reversed region's operands to the outlined function in their original order,
-so that region computes `a < b` instead of `a > b`. A PGSO build of the
-current source turned a skill file read's bounds check around this way and
-panicked on the first chunk. With no greater-than comparison left, the
-outliner matches only comparisons written the same way. Run it on the
-outliner's input right before `opt -passes=iroutliner`, after
-expand-constant-exprs.
-
-widen-constants rebuilds each i1 and i16 integer constant an instruction uses
-as an operand, such as the `i1 true` in `call void @f(i1 true)`, as a trunc of
-an i8 or i32 constant. When regions differ in a constant, LLVM's IR outliner
-passes it as a parameter and replaces every use of the first region's constant
-in the outlined function, including the constant each exit returns to tell the
-caller where to continue: i1 for two exits, i16 for more. A region that passes
-`true` where the first passed `false` then returns `true` from the `false`
-exit, and the caller takes the other branch. A PGSO build of the unit tests
-took a slash menu test's `orelse` panic this way on a non-null result. With
-those constants rebuilt, the outliner only passes them as i8 and i32
-parameters, which no exit returns. PHI incoming constants keep their
-constants: rebuilding one at the end of its incoming block turns it into a
-value the region must hand back, and the outliner then sometimes drops that
-store. check-outlined catches a PHI constant that becomes an exit's value.
-Intrinsic arguments that must be immediate, assume-like intrinsics, inline
-asm, GEP indices, and switch cases also keep their constants. Run it on the
-outliner's input right before `opt -passes=iroutliner`, after swap-compares.
-The LLVM bug is https://github.com/llvm/llvm-project/issues/239125.
-
-check-outlined fails when an outlined function holds a constant expression
-that the outliner rebuilt from a parameter: an instruction LLVM named
-`constexpr`, or a constant expression with a non-constant operand. It also
-fails when an outlined function returns something other than a constant,
-because each exit returns its own constant, and when it has a block other
-than its entry that nothing branches to (see dropped-outputs). After
-expand-constant-exprs and widen-constants the first two should not exist, so
-a hit is a form these guards do not cover.
-
-dropped-outputs prints, as JSON, each outlined function with a block other
-than its entry that nothing branches to, and the functions that call it.
-When two regions store the same outputs in two different ways, LLVM's IR
-outliner needs a switch to pick the stores, but it builds the switch only
-when the stored outputs differ, and the release build skips the assertion
-that catches the case. The stores are left in blocks nothing branches to, so
-each caller reads its output uninitialized. A transformed unit test read a
-garbage error code this way. Nothing else the outliner builds is
-unreachable. The pipeline marks those callers `nooutline` and outlines
-again. The LLVM bug is https://github.com/llvm/llvm-project/issues/239126.
-
-minsize-functions writes the names of the defined functions, and of those
-that carry `minsize`, to a JSON file. Profile use marks the functions it
-judges cold `minsize`.
-
-name-functions gives each defined private function internal linkage. Zig
-emits every function private, and a private function has no symbol in the
-object, so a link that orders by symbol cannot place it. Internal linkage
-generates the same code and keeps a local symbol, which the final link strips.
-
-no-outline adds `nooutline` to the defined functions listed one per line in
-the --functions file. The IR outliner and llc's machine outliner both skip
-such functions, so their code stays in place instead of moving into shared
-helpers elsewhere in the binary. It fails when no listed function is defined.
-
-Every command prints a JSON summary on stdout and exits nonzero when the
-input cannot be read. outline-helpers also fails when no allocator free helper
-matches, because that means std naming changed and the pass went stale.
-"""
 from __future__ import annotations
 
 import argparse
@@ -158,28 +26,16 @@ MAX_DEFINED_BYTES = 128
 MAX_LEAVES = 16
 MEMCPY_SITE_BYTES = 16
 STORE_BYTES = 8
-# sparse-constants: a constant too large for leaf stores alone, such as a
-# struct's default value, is copied as a zero fill plus stores of its nonzero
-# leaves, at most this many and this many bytes.
 ZERO_FILL_COPY_MAX_LEAVES = 128
 ZERO_FILL_COPY_MAX_BYTES = 512
 MEMSET_SITE_BYTES = 16
-# overlay-constants: at most this share of a member's bytes may be defined
-# and nonzero, and members below OVERLAY_GUARD_BYTES (the largest copy
-# AArch64 expands into stores in size-optimized code) keep zeros in their
-# undefined bytes.
 OVERLAY_MAX_NONZERO_SHARE = 0.25
 OVERLAY_GUARD_BYTES = 64
 OVERLAY_MAX_ALIGN = 16
 OVERLAY_BLOB = b"pgso.overlaid_constants"
-# zero-fill-globals: writable globals at least this large whose nonzero
-# defined bytes fit in ZERO_FILL_MAX_STORED_BYTES move to zero-fill.
 ZERO_FILL_MIN_BYTES = 4096
 ZERO_FILL_MAX_STORED_BYTES = 64
 ZERO_FILL_MAX_STORES = 8
-# cold-memops: inside minsize functions, rewrite non-volatile constant-length
-# llvm.memcpy / llvm.memmove / llvm.memset intrinsics strictly longer than this
-# many bytes into nobuiltin libc calls so codegen does not unroll them inline.
 COLD_MEMOP_MIN_BYTES = 16
 COLD_MEMOP_INTRINSICS = {
     "llvm.memcpy.p0.p0.i64": ("memcpy", False),
@@ -198,15 +54,10 @@ GLOBAL_UNNAMED_ADDR = 2
 CASTS = {30: "trunc", 39: "ptrtoint", 40: "inttoptr", 41: "bitcast", 60: "addrspacecast", 69: "ptrtoaddr"}
 OUTLINED_PREFIX = "outlined_ir_func"
 
-# LLVMIntPredicate and LLVMRealPredicate values: each greater-than predicate
-# that LLVM's IR similarity analysis reverses, mapped to its swapped form.
-SWAPPED_INT_PREDICATES = {34: 36, 35: 37, 38: 40, 39: 41}  # ugt, uge, sgt, sge
-SWAPPED_REAL_PREDICATES = {2: 4, 3: 5, 10: 12, 11: 13}  # ogt, oge, ugt, uge
+SWAPPED_INT_PREDICATES = {34: 36, 35: 37, 38: 40, 39: 41}
+SWAPPED_REAL_PREDICATES = {2: 4, 3: 5, 10: 12, 11: 13}
 TRUNC = 30
-# widen-constants: the IR outliner's exit selectors are i1 or i16, so those
-# constants are rebuilt from constants of these widths.
 WIDENED_WIDTHS = {1: 8, 16: 32}
-# The intrinsics LLVM calls assume-like, which the IR outliner never moves.
 ASSUME_LIKE_INTRINSICS = (
     "llvm.assume",
     "llvm.sideeffect",
@@ -493,10 +344,6 @@ def _leaves(llvm: Llvm, td, value, base: int, out: list) -> None:
 
 
 def _copy_leaves(llvm: Llvm, td, init, *, ctx=None, byteorder: str | None = None) -> tuple[list, bool]:
-    """The leaves a rewritten copy of `init` stores, and whether it zero-fills
-    the copied bytes first. A constant within the leaf limits stores every
-    defined leaf, zeros included; a larger one stores only its nonzero leaves
-    after the zero fill."""
     leaves: list = []
     try:
         _leaves(llvm, td, init, 0, leaves)
@@ -627,7 +474,6 @@ def sparse_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> 
 
 
 def _image(llvm: Llvm, td, value, base: int, image: bytearray, defined: bytearray) -> None:
-    """Record the defined bytes of a constant; undefined bytes stay unset."""
     if llvm.IsUndef(value):
         return
     ty = llvm.TypeOf(value)
@@ -672,7 +518,6 @@ def _image(llvm: Llvm, td, value, base: int, image: bytearray, defined: bytearra
 
 
 def _address_used(llvm: Llvm, value, depth: int = 0) -> bool:
-    """True when a use compares the address or converts it to an integer."""
     use = llvm.FirstUse(value)
     while use:
         user = llvm.GetUser(use)
@@ -701,8 +546,6 @@ def _used_by_hot_code(llvm: Llvm, value, minsize: int, depth: int = 0) -> bool:
 
 
 def _listed_as_used(llvm: Llvm, mod) -> set:
-    """Globals that llvm.used or llvm.compiler.used keep; an alias cannot
-    stand in for them there."""
     listed = set()
     for name in (b"llvm.used", b"llvm.compiler.used"):
         used = llvm.GetNamedGlobal(mod, name)
@@ -743,15 +586,11 @@ def _overlay_members(llvm: Llvm, mod, td, minsize: int) -> list:
         except _Skip:
             pass
         glob = llvm.NextGlobal(glob)
-    # The members with the most nonzero bytes are the hardest to place.
     members.sort(key=lambda m: (-m[0], -m[1], -m[2]))
     return members
 
 
 def _pack(members: list) -> tuple[bytearray, list[int]]:
-    """First fit: each member at the lowest aligned offset where its defined
-    bytes agree with the blob and no guarded member's undefined byte would
-    receive a nonzero byte."""
     blob, defined, guard = bytearray(), bytearray(), bytearray()
     nonzero_at: list[int] = []
     offsets = []
@@ -817,8 +656,6 @@ def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
         for (_, _, _, _, _, glob), base in zip(members, offsets):
             index = (P * 1)(llvm.ConstInt(i64, base, 0))
             target = llvm.ConstGEP2(i8, blob, index, 1) if base else blob
-            # One alias per member keeps each reference its own symbol, so
-            # codegen does not share a blob base across a function's offsets.
             name = llvm.name(glob).encode()
             llvm.SetValueName2(glob, b"", 0)
             alias = llvm.AddAlias2(mod, llvm.GlobalValueType(glob), 0, target, name)
@@ -841,8 +678,6 @@ def _append_coalesced_bytes(
     max_leaves: int,
     max_bytes: int,
 ) -> None:
-    """Splits contiguous nonzero runs in `raw` into unaligned 8-, 4-, 2-, and
-    1-byte integer stores in `byteorder`."""
     widths = (
         (8, llvm.Int64Ty(ctx)),
         (4, llvm.Int32Ty(ctx)),
@@ -880,8 +715,6 @@ def _nonzero_leaves(
     ctx=None,
     byteorder: str | None = None,
 ) -> None:
-    """Collects (offset, constant, size, alignment) for each defined nonzero
-    scalar in `value`; undefined and zero parts hold nothing to restore."""
     if llvm.IsUndef(value) or llvm.IsNull(value):
         return
     ty = llvm.TypeOf(value)
@@ -941,13 +774,10 @@ def _zero_fill_plan(llvm: Llvm, td, glob):
         _nonzero_leaves(llvm, td, initializer, 0, stores)
     except _Skip:
         return None
-    # Without a nonzero byte, LLVM already puts the global in zero-fill.
     return (glob, ty, size, stores) if stores else None
 
 
 def _entry_function(llvm: Llvm, mod):
-    """`main`, or the function it aliases: Zig defines the program's `main`
-    as an alias of an internal function."""
     entry = llvm.GetNamedFunction(mod, b"main")
     if entry:
         return entry
@@ -956,14 +786,6 @@ def _entry_function(llvm: Llvm, mod):
 
 
 def zero_fill_globals(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
-    """Moves large writable globals that are almost all zero or undefined to
-    zero-fill, which takes no space in the file, and stores their few nonzero
-    bytes at the start of `main` instead.
-
-    A writable global with even one nonzero byte in its initializer is
-    written out whole. `main` runs before anything else in the program reads
-    these globals, and no later pipeline stage evaluates stores back into an
-    initializer, so every read sees the same value as before."""
     ctx, mod = llvm.load(source)
     td = llvm.CreateTD(llvm.GetDL(mod))
     summary = {"pass": "zero-fill-globals", "zero_filled_globals": 0, "zero_filled_bytes": 0, "stored_bytes": 0}
@@ -1017,8 +839,6 @@ def _users(llvm: Llvm, value) -> list:
 
 
 def _error_names(llvm: Llvm, td, table) -> list[bytes]:
-    """Each entry's name: Zig fills the table with (pointer, length) pairs
-    into NUL-terminated strings, and leaves entry 0 undefined."""
     ty = llvm.GlobalValueType(table)
     initializer = llvm.GetInitializer(table)
     if (
@@ -1057,8 +877,6 @@ def _error_names(llvm: Llvm, td, table) -> list[bytes]:
 
 
 def _select_arm(llvm: Llvm, inst, value) -> tuple | None:
-    """When `inst` is a scalar `select` with `value` as exactly one arm,
-    returns `(condition, picks_value_on_true)`, else None."""
     if not llvm.IsASelectInst(inst) or llvm.NumOperands(inst) != 3:
         return None
     cond = llvm.GetOperand(inst, 0)
@@ -1072,7 +890,6 @@ def _select_arm(llvm: Llvm, inst, value) -> tuple | None:
 
 
 def _length_reads(llvm: Llvm, pointer) -> None:
-    """Verifies every use of `pointer` is a 64-bit integer load."""
     for user in _users(llvm, pointer):
         ty = llvm.TypeOf(user)
         if not llvm.IsALoadInst(user) or llvm.TypeKind(ty) != INTEGER or llvm.IntWidth(ty) != 64:
@@ -1080,8 +897,6 @@ def _length_reads(llvm: Llvm, pointer) -> None:
 
 
 def _passes_to_length_reader(llvm: Llvm, call, field) -> bool:
-    """Whether `call` passes `field` only as arguments of a function defined in
-    the module that only loads a 64-bit length from them."""
     callee = llvm.IsAFunction(llvm.CalledValue(call))
     if not callee or llvm.IsDeclaration(callee):
         return False
@@ -1100,13 +915,9 @@ def _passes_to_length_reader(llvm: Llvm, call, field) -> bool:
 
 
 def _passes_to_reader(llvm: Llvm, call, entry) -> bool:
-    """Whether `call` passes `entry` only as arguments of a function defined in
-    the module that only reads them, like the pair copies the IR outliner
-    makes. The callee is left unchanged."""
     callee = llvm.IsAFunction(llvm.CalledValue(call))
     if not callee or llvm.IsDeclaration(callee):
         return False
-    # The called function is a call's last operand.
     arguments = llvm.NumOperands(call) - 1
     if arguments != llvm.CountParams(callee):
         return False
@@ -1128,11 +939,6 @@ def _entry_reads(
     allow_calls: bool = True,
     allow_select: bool = False,
 ) -> tuple[list, list, list, list, list, list, list, list, list]:
-    """The loads of an entry's name pointer and length, the length-field
-    addresses, the PHIs that merge entries, the calls that pass the entry to a
-    function that only reads it, the scalar selects that choose between the
-    entry (or its length field) and another pointer before reading, and the
-    PHIs and read-only calls on the length field. Anything else stops the pass."""
     (
         name_loads,
         length_loads,
@@ -1195,9 +1001,6 @@ def _entry_reads(
 
 
 def _select_plan(llvm: Llvm, gep, entry_selects: list, length_selects: list):
-    """For selects reading an error-name entry (and/or its +8 length field),
-    verifies they all sit in one block under one (condition, polarity) and
-    returns `(earliest_select, condition, picks_table_on_true)`."""
     if not entry_selects and not length_selects:
         return None
     arms = [(_select_arm(llvm, sel, gep), sel) for sel in entry_selects]
@@ -1220,9 +1023,6 @@ def _select_plan(llvm: Llvm, gep, entry_selects: list, length_selects: list):
 
 
 def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
-    """`pgso.error_name(index)` returns the same (pointer, length) pair as the
-    table entry. The names share one blob, each still NUL-terminated, and an
-    entry's length is the distance to the next name minus its NUL."""
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     blob = b"".join(name + b"\x00" for name in names)
     offsets = [0]
@@ -1262,7 +1062,6 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
 
 
 def _enclosing_function_name(llvm: Llvm, value, depth: int = 0) -> str | None:
-    """The first function name reachable from `value` through its users."""
     if llvm.IsAInstruction(value):
         return llvm.name(llvm.BlockParent(llvm.InstParent(value)))
     if depth >= 4:
@@ -1275,8 +1074,6 @@ def _enclosing_function_name(llvm: Llvm, value, depth: int = 0) -> str | None:
 
 
 def _describe_table_user(llvm: Llvm, user) -> tuple[str | None, str]:
-    """Describes an unrecognized user of `__zig_error_name_table` as
-    `(function_name_or_none, user_kind)` for skip diagnostics."""
     if llvm.IsAInstruction(user):
         fn_name = llvm.name(llvm.BlockParent(llvm.InstParent(user)))
         if llvm.IsACallInst(user) or llvm.IsAInvoke(user) or llvm.IsACallBr(user):
@@ -1309,8 +1106,6 @@ def _describe_table_user(llvm: Llvm, user) -> tuple[str | None, str]:
 
 
 def _const_gep_entry_offset(llvm: Llvm, td, ce, table, count: int) -> tuple[int, int] | None:
-    """When `ce` is a ConstantExpr GEP into `table` at a valid entry (`rem=0`)
-    or length-field (`rem=8`) byte offset, returns `(entry_index, rem)`."""
     if not llvm.IsAConstantExpr(ce) or llvm.ConstOpcode(ce) != GET_ELEMENT_PTR:
         return None
     n = llvm.NumOperands(ce)
@@ -1353,8 +1148,6 @@ def _const_gep_entry_offset(llvm: Llvm, td, ce, table, count: int) -> tuple[int,
 
 
 def _is_eh_pad(llvm: Llvm, inst) -> bool:
-    """Whether `inst` is an exception-handling pad that must remain the first
-    non-PHI instruction in its basic block (so nothing may be inserted before it)."""
     return bool(
         llvm.IsACatchSwitchInst(inst)
         or llvm.IsACatchPadInst(inst)
@@ -1387,9 +1180,6 @@ def _max_load_align(llvm: Llvm, pointer, *, allow_calls: bool = False) -> int:
 
 
 def _slot_alignment(llvm: Llvm, table, gep, reads) -> int:
-    """Alignment for a spilled `{ ptr, i64 }` stack slot: at least
-    `ERROR_NAME_ENTRY_BYTES`, the table's alignment, and the largest alignment
-    of any load redirected to it."""
     best = max(ERROR_NAME_ENTRY_BYTES, llvm.GetAlignment(table))
     _, _, _, gep_phis, gep_calls, entry_selects, length_selects, gep_length_phis, gep_length_calls = reads
     for sel in entry_selects:
@@ -1408,9 +1198,6 @@ def _slot_alignment(llvm: Llvm, table, gep, reads) -> int:
 
 
 def _materialize_table_const_geps(llvm: Llvm, ctx, td, table, count: int) -> None:
-    """Rewrites valid instruction-only ConstantExpr GEPs into `table` (such as
-    constant error indices folded by `ipsccp`) into real GEP instructions so
-    the standard `compact-error-names` proof and rewrite handle them."""
     builder = llvm.CreateBuilder(ctx)
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     entry_ty = llvm.ArrayType2(i8, ERROR_NAME_ENTRY_BYTES)
@@ -1450,8 +1237,6 @@ def _materialize_table_const_geps(llvm: Llvm, ctx, td, table, count: int) -> Non
         ce_users = _users(llvm, user)
         if not ce_users or not all(llvm.IsAInstruction(u) for u in ce_users):
             continue
-        # Ensure every insertion point (PHI predecessor terminator or direct
-        # user) accepts an instruction before it (never an EH pad such as catchswitch).
         valid = True
         for u in ce_users:
             if llvm.IsAPHINode(u):
@@ -1482,9 +1267,6 @@ def _materialize_table_const_geps(llvm: Llvm, ctx, td, table, count: int) -> Non
 
 
 def _slot_clobbered_before_read(llvm: Llvm, gep, phi, readers: set) -> bool:
-    """Whether a CFG path from `phi` can execute `gep` (overwriting its stack
-    slot) and then reach any instruction in `readers` before re-entering
-    `phi`'s block (where `phi` takes its next iteration's value)."""
     phi_block = llvm.InstParent(phi)
     gep_block = llvm.InstParent(gep)
     seen_gep = False
@@ -1536,17 +1318,6 @@ def _slot_clobbered_before_read(llvm: Llvm, gep, phi, readers: set) -> bool:
 
 
 def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
-    """Reads error names through one function over a compact table.
-
-    Zig's `__zig_error_name_table` holds a 16-byte (pointer, length) entry
-    per error and is read in place at every `@errorName`, so its pointers
-    keep it in relocated data. Each read becomes a call to
-    `pgso.error_name`, which returns the same pair from 16-bit offsets into
-    one blob of the same NUL-terminated names. Where a PHI merges an entry's
-    address with another pointer, or a call passes it to a function that only
-    reads it, the pair goes to a stack slot laid out like the entry, and the
-    PHI or call carries the slot. Any table entry or use the pass does not
-    recognize leaves the module unchanged."""
     ctx, mod = llvm.load(source)
     td = llvm.CreateTD(llvm.GetDL(mod))
     summary = {"pass": "compact-error-names", "rewritten_reads": 0, "spilled_reads": 0, "names": 0}
@@ -1589,8 +1360,6 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
             for phi in reads[3]:
                 phis.setdefault(phi, []).append(user)
         for phi, sources in phis.items():
-            # The merged pointer must itself be read only as an entry, and no
-            # spilled GEP feeding it may overwrite its stack slot before a read.
             try:
                 phi_reads = _entry_reads(llvm, phi, allow_phi=False)
                 readers = (
@@ -1646,8 +1415,6 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
             slot = new_slot(first_sel, slot_align)
             llvm.PositionBefore(builder, first_sel)
             zero = llvm.ConstInt(i64, 0, 0)
-            # When the select takes the other pointer, `index` may not be read
-            # in the original program; index 0 is always in bounds in the offset table.
             safe_index = (
                 llvm.BuildSelect(builder, cond, index, zero, b"")
                 if picks_true
@@ -1725,16 +1492,11 @@ def _expandable_operands(llvm: Llvm, inst) -> range:
     if llvm.IsAPHINode(inst) or _is_eh_pad(llvm, inst) or llvm.IsAIntrinsic(inst):
         return range(0)
     if llvm.IsACallInst(inst) or llvm.IsAInvoke(inst) or llvm.IsACallBr(inst):
-        # The last operand is the callee.
         return range(count - 1)
     return range(count)
 
 
 def _rebuild(llvm: Llvm, builder, expression, before, summary: dict):
-    """An instruction before `before` computing `expression`, or None when its
-    opcode is not one this pass rebuilds. The builder folds an instruction
-    whose operands are all constants back into an expression, so each one is
-    built on a frozen placeholder and then given the constant."""
     opcode = llvm.ConstOpcode(expression)
     if opcode != GET_ELEMENT_PTR and opcode not in CASTS:
         summary["kept_expressions"] += 1
@@ -1790,8 +1552,6 @@ def expand_constant_exprs(llvm: Llvm, source: pathlib.Path, output: pathlib.Path
 
 
 def _swapped_compare(llvm: Llvm, builder, inst):
-    """The less-than form of `inst` before it, or None when `inst` is not a
-    greater-than comparison."""
     if llvm.IsAICmpInst(inst):
         predicate = SWAPPED_INT_PREDICATES.get(llvm.ICmpPredicate(inst))
         build = llvm.BuildICmp
@@ -1809,7 +1569,6 @@ def _swapped_compare(llvm: Llvm, builder, inst):
     elif llvm.IsAFCmpInst(swapped):
         llvm.SetFastMathFlags(swapped, llvm.FastMathFlags(inst))
     else:
-        # The builder folded two constants into one.
         return swapped
     location = llvm.DebugLoc(inst)
     if location:
@@ -1840,20 +1599,11 @@ def swap_compares(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dic
 
 
 def _widenable_operands(llvm: Llvm, inst) -> range:
-    """The operands of `inst` that the IR outliner could turn into parameters
-    and that may hold a value other than a constant."""
     if (
-        # A trunc for a PHI's incoming constant would sit in the incoming
-        # block, and where that block is in a region and the PHI is not, the
-        # outliner can drop the region's store of the PHI's value.
         llvm.IsAPHINode(inst)
         or _is_eh_pad(llvm, inst)
         or llvm.IsAAllocaInst(inst)
-        # The outliner only matches GEPs with equal indices, and struct
-        # indices must stay constant.
         or llvm.IsAGEPInst(inst)
-        # Switch cases must stay constant. Other terminators but `br` never
-        # join a region.
         or (llvm.IsATerminator(inst) and not llvm.IsABranch(inst))
     ):
         return range(0)
@@ -1861,7 +1611,6 @@ def _widenable_operands(llvm: Llvm, inst) -> range:
         return range(llvm.NumOperands(inst))
     callee = llvm.CalledValue(inst)
     if llvm.IsAInlineAsm(callee):
-        # An inline asm operand may need an immediate.
         return range(0)
     if llvm.IsAIntrinsic(inst) and llvm.name(callee).startswith(ASSUME_LIKE_INTRINSICS):
         return range(0)
@@ -1869,8 +1618,6 @@ def _widenable_operands(llvm: Llvm, inst) -> range:
 
 
 def _wide_constant(llvm: Llvm, ctx, constant):
-    """The wider constant `constant` is rebuilt from, or None when it is not
-    an i1 or i16 integer."""
     if not llvm.IsAConstantInt(constant):
         return None
     width = WIDENED_WIDTHS.get(llvm.IntWidth(llvm.TypeOf(constant)))
@@ -1880,9 +1627,7 @@ def _wide_constant(llvm: Llvm, ctx, constant):
 
 
 def _truncated(llvm: Llvm, builder, wide, narrow_type, before):
-    """`trunc wide to narrow_type` as an instruction before `before`."""
     llvm.PositionBefore(builder, before)
-    # The builder folds a cast of a constant, so cast a placeholder.
     placeholder = llvm.BuildFreeze(builder, wide, b"")
     inst = llvm.BuildCast(builder, TRUNC, placeholder, narrow_type, b"pgso.wide")
     llvm.SetOperand(inst, 0, wide)
@@ -1925,8 +1670,6 @@ def _holds_parameter(llvm: Llvm, expression) -> bool:
 
 
 def _unreachable_blocks(llvm: Llvm, fn) -> list[tuple[str, bool]]:
-    """The non-entry blocks of `fn` that no terminator branches to, each with
-    whether it stores through one of `fn`'s parameters."""
     blocks, targets = [], set()
     block = llvm.FirstBlock(fn)
     while block:
@@ -1960,16 +1703,6 @@ def _callers(llvm: Llvm, fn) -> list[str]:
 
 
 def _dropped_outputs(llvm: Llvm, mod) -> tuple[int, list[dict]]:
-    """The number of outlined functions in `mod`, and those with a non-entry
-    block that nothing branches to.
-
-    The IR outliner leaves such blocks when two regions store the same
-    outputs in two different ways, which needs a switch it only builds when
-    the stored outputs differ. The blocks hold the stores of the region's
-    outputs, so those stores never run and each caller reads its output slot
-    uninitialized. Nothing else the outliner or CodeExtractor builds is
-    unreachable.
-    """
     count, instances = 0, []
     fn = llvm.FirstFunction(mod)
     while fn:
@@ -2033,11 +1766,6 @@ def check_outlined(llvm: Llvm, source: pathlib.Path) -> dict:
 
 
 def minsize_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
-    """Write the defined functions, and those marked `minsize`, to `output`.
-
-    Profile use marks the functions it judges cold `minsize`. The lists go to
-    a file because a whole program's names outgrow captured output.
-    """
     _, mod = llvm.load(source)
     minsize = llvm.kind("minsize")
     defined: list[str] = []
@@ -2093,13 +1821,6 @@ def cold_memops(
     *,
     min_bytes: int = COLD_MEMOP_MIN_BYTES,
 ) -> dict:
-    """Inside `minsize` functions, rewrite non-volatile constant-length memory
-    intrinsics strictly larger than `min_bytes` into `nobuiltin` libc calls.
-
-    Hot functions without `minsize` keep inline copies and fills; volatile
-    operations, variable lengths, inline-only intrinsics, and lengths at or
-    under `min_bytes` are left untouched.
-    """
     if min_bytes < 0:
         raise PassError("--min-bytes must be non-negative")
     ctx, mod = llvm.load(source)

@@ -99,7 +99,6 @@ pub fn permissionModeLabel(mode: PermissionMode) []const u8 {
     return mode.label();
 }
 
-/// Human-readable name; permissionModeLabel retains the persisted and wire value.
 pub fn permissionModeDisplayLabel(mode: PermissionMode) []const u8 {
     return switch (mode) {
         .ask => "ask",
@@ -124,9 +123,6 @@ pub fn clearAllowedTools(alloc: std.mem.Allocator, grants: *std.ArrayList(types.
     grants.clearRetainingCapacity();
 }
 
-/// Records an approval made under `shell_epoch`. A row for the same tool and
-/// pattern is not added twice: a bash row made in an older epoch takes the
-/// current one, since a bash approval is held only in the epoch it was made in.
 pub fn allowToolForSession(
     alloc: std.mem.Allocator,
     grants: *std.ArrayList(types.PermissionGrant),
@@ -149,7 +145,6 @@ pub fn permissionTargetForCall(
     call: types.ToolCall,
     target_kind: PermissionTargetKind,
 ) ![]const u8 {
-    // A toolbox open or search is decided as the tool it replaced.
     if (call.toolbox_lookup) |lookup| return arena.dupe(u8, lookup.target);
     if (isTypedFileMutationTool(call.name)) {
         return error.TypedFileMutationTargetRequired;
@@ -315,9 +310,6 @@ pub fn permissionTargetForCallInScope(
     return arena.print("{s}::{s}", .{ cwd, command });
 }
 
-/// Resolves the canonical requested path without requiring it to exist.
-/// Callers must first establish that the tool's ordinary target contract is
-/// an existing `path` argument.
 pub fn missingPathTargetForCallInScope(
     arena: std.mem.Allocator,
     scope: workspace_access.AccessScope,
@@ -334,9 +326,6 @@ pub fn missingPathTargetForCallInScope(
     );
 }
 
-/// Returns a normalized scope-checked identity for an existing-path request
-/// whose filesystem lookup failed before the tool could report that failure.
-/// This does not establish that the path exists or authorize execution.
 pub fn unresolvedPathTargetForCallInScope(
     arena: std.mem.Allocator,
     scope: workspace_access.AccessScope,
@@ -403,10 +392,6 @@ const FileTargetPolicyDecision = union(enum) {
     prompt_required: bool,
 };
 
-/// Whether `target`, a canonical path from the resolver, is the hooks trust file of the profile fx uses. The
-/// folder is resolved the way a target is, so a symlinked parent cannot hide the file. A process with no home
-/// folder has no trust file, so nothing is refused. Names compare without case, because on macOS a name that
-/// differs only in case can be the same file.
 fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     const home = io_mod.homeDir() orelse return false;
     const trust_path = try hooks_host.trust.path(alloc, home);
@@ -448,7 +433,6 @@ pub fn prepareFileMutationTargets(
         return .{ .target_resolution_failure = .invalid_path };
     }
 
-    // Every file tool admits its target here, before any permission mode, so full access is checked too.
     if (try namesHooksTrustFile(alloc, bounded.canonical_target_path)) {
         return .{ .target_resolution_failure = .hooks_trust_file };
     }
@@ -562,8 +546,6 @@ pub fn evaluatePreparedFileMutationTargetsInScope(
     return .{ .evaluated = evaluated };
 }
 
-/// Consumes a structurally validated target proof and projects policy-neutral
-/// execution targets for YOLO admission.
 pub fn authorizePreparedFileMutationTargets(
     alloc: std.mem.Allocator,
     prepared: *file_mutation_contract.ResolvedFileMutationTargets,
@@ -1099,7 +1081,6 @@ test "a deny keyed by a tool's name hides it, and a shell deny hides monitor too
     try std.testing.expect(rulesHideTool(.{ .rules = &monitor_denied }, "monitor"));
     try std.testing.expect(!rulesHideTool(.{ .rules = &monitor_denied }, "shell"));
 
-    // An allow or a deny of one command hides nothing.
     var narrow = [_]types.PermissionRule{
         .{ .permission = @constCast("shell"), .pattern = @constCast("*"), .action = .allow },
         .{ .permission = @constCast("shell"), .pattern = @constCast("rm *"), .action = .deny },
@@ -1122,7 +1103,6 @@ test "the hooks trust file is refused as a file-mutation target, and a file besi
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
 
-    // The workspace is the home folder, so the trust file is inside it and resolves like any target.
     switch (try prepareFileMutationTargets(alloc, home, testWriteMutationInput(".fx/hooks-trust.json"))) {
         .target_resolution_failure => |failure| try std.testing.expectEqual(
             file_mutation_contract.FileTargetResolutionFailure.hooks_trust_file,
@@ -1180,9 +1160,6 @@ pub fn ruleDecisionForPermissionPattern(rules: types.PermissionRuleSet, permissi
     return evaluateRuleset(rules.rules, permission, pattern) orelse fallback;
 }
 
-/// The permission rules every MCP path uses for an agent running in `mode`: none in full access, the
-/// host's `rules` otherwise. Each reader passes the mode of the agent that uses the tool. The model is
-/// tests/tla/mcp_host/McpRules.tla (`FullAccessIgnoresRules`, `DenyHoldsOutside`, `PathsAgree`).
 pub fn mcpRules(mode: types.PermissionMode, rules: types.PermissionRuleSet) types.PermissionRuleSet {
     return if (mode == .yolo) .{} else rules;
 }
@@ -1196,12 +1173,6 @@ pub fn rulesDenyAllTargetsForTool(rules: types.PermissionRuleSet, tool_name: []c
     return rulesDenyAllTargetsForPermissionAndTool(rules, permissionNameForTool(tool_name), tool_name);
 }
 
-/// Whether a rule takes `tool_name` away: a deny of every target keyed by the
-/// tool's name, or for `monitor`, which runs commands as the shell tool
-/// does, keyed by `shell`. fx leaves such a tool out of the tools it sends
-/// and refuses a call of it all the same, by name or through toolbox, even
-/// when the call's own permission, such as `bash` for a shell run, has no
-/// rule (FXC-2496). Only a deny counts, so no allow gets wider.
 pub fn rulesHideTool(rules: types.PermissionRuleSet, tool_name: []const u8) bool {
     if (rulesDenyAllTargetsForTool(rules, tool_name)) return true;
     return std.mem.eql(u8, tool_name, "monitor") and rulesDenyAllTargetsForTool(rules, "shell");
@@ -1237,24 +1208,16 @@ pub fn sessionGrantAllowed(grants: []const types.PermissionGrant, tool_name: []c
     return sessionGrantMatch(grants, tool_name, target_path) != null;
 }
 
-/// Whether a remembered grant applies in shell approval epoch `shell_epoch`.
-/// Only a bash grant depends on the epoch: a shell refresh retires it. Every
-/// other grant applies in any epoch.
 pub fn grantAppliesInShellEpoch(grant: types.PermissionGrant, shell_epoch: u64) bool {
     if (!std.mem.eql(u8, permissionNameForTool(grant.tool_name), "bash")) return true;
     return grant.shell_epoch == shell_epoch;
 }
 
-/// Moves a bash grant to a newer shell approval epoch. A record from an older
-/// epoch never moves a live grant back, so a late write cannot revive a retired
-/// approval. Other grants apply in every epoch and keep theirs.
 pub fn advanceGrantShellEpoch(grant: *types.PermissionGrant, shell_epoch: u64) void {
     if (!std.mem.eql(u8, permissionNameForTool(grant.tool_name), "bash")) return;
     if (shell_epoch > grant.shell_epoch) grant.shell_epoch = shell_epoch;
 }
 
-/// The remembered grant that authorizes `target_path`, or null. A bash grant
-/// matches only in the shell approval epoch it was made in: a refresh retires it.
 pub fn sessionGrantMatch(grants: []const types.PermissionGrant, tool_name: []const u8, target_path: []const u8) ?types.PermissionGrant {
     const permission = permissionNameForTool(tool_name);
     const pattern = patternForSessionGrantMatch(tool_name, target_path);
@@ -1518,8 +1481,6 @@ pub fn formatPermissionsStatus(
     }).renderText(alloc);
 }
 
-/// Reports whether a remembered session grant still applies. A shell refresh
-/// retires the shell command grants made before it.
 pub fn sessionGrantIsLive(grant: types.PermissionGrant) bool {
     return grantAppliesInShellEpoch(grant, shell_snapshot.processOwner().approvalEpoch());
 }
@@ -1532,8 +1493,6 @@ pub fn liveSessionGrantCount(grants: []const types.PermissionGrant) usize {
     return count;
 }
 
-/// Copies the grants that still apply, for display. Caller frees the slice;
-/// the grant strings stay borrowed.
 pub fn liveSessionGrants(alloc: std.mem.Allocator, grants: []const types.PermissionGrant) ![]types.PermissionGrant {
     var live: std.ArrayList(types.PermissionGrant) = .empty;
     errdefer live.deinit(alloc);
@@ -1554,7 +1513,6 @@ pub fn permissionNameForTool(tool_name: []const u8) []const u8 {
     return tool_name;
 }
 
-/// Returns the persistent rule pattern for a session grant. Caller owns the returned slice.
 pub fn permissionRulePatternForGrant(alloc: std.mem.Allocator, workspace_root: []const u8, permission_name: []const u8, pattern: []const u8) ![]u8 {
     const permission = permissionNameForTool(permission_name);
     if (isWebSearchToolName(permission)) return alloc.dupe(u8, "*");
@@ -1680,11 +1638,6 @@ fn evaluateWebFetchRuleset(rules: []const types.PermissionRule, pattern: []const
     return matched;
 }
 
-/// Whether `rule` decides a web_fetch call whose target is the canonical `domain:<host>` `target`.
-/// An allow matches only its exact canonical host, so a broad allow never authorizes a host.
-/// A deny or ask matches through the same permission and pattern wildcards as other tools,
-/// so `"*"`, `"web_fetch"`, and `domain:*` restrict every host they cover. Its `domain:`
-/// pattern is compared lowercased with one trailing dot removed, as the target is.
 fn webFetchRuleApplies(rule: types.PermissionRule, target: []const u8) bool {
     if (rule.action == .allow) {
         return std.mem.eql(u8, rule.permission, web_fetch_permission) and
@@ -1698,12 +1651,8 @@ fn webFetchRuleApplies(rule: types.PermissionRule, target: []const u8) bool {
     return wildcard.match(pattern, target);
 }
 
-/// The longest host name, without its trailing dot, plus the `domain:` prefix.
 const max_web_fetch_domain_pattern_len = "domain:".len + 253;
 
-/// Writes a `domain:` pattern into `buf` with its host lowercased and one trailing dot removed,
-/// the same host rule the fetch target uses. Returns null when `pattern` is not a `domain:`
-/// pattern or does not fit `buf`.
 fn normalizedWebFetchDomainPattern(pattern: []const u8, buf: []u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, pattern, "domain:")) return null;
     const host = stripOneRootDot(pattern["domain:".len..]);
@@ -1716,10 +1665,6 @@ fn normalizedWebFetchDomainPattern(pattern: []const u8, buf: []u8) ?[]const u8 {
     return buf[0..len];
 }
 
-/// Counts web_fetch rules that can never decide a fetch, so `/allowlist` can warn about them.
-/// An allow is ignored unless its pattern is an exact canonical `domain:<host>`. A deny or ask
-/// is ignored unless its pattern is `*` or a `domain:` pattern that fits the buffer. A `domain:`
-/// pattern is checked only for length, so a `domain:` deny that matches no host is not counted.
 pub fn webFetchRuleWarningCount(rules: []const types.PermissionRule) usize {
     var count: usize = 0;
     var buf: [max_web_fetch_domain_pattern_len]u8 = undefined;
@@ -2110,8 +2055,6 @@ test "permissionDecisionFromIndex maps approval choices" {
 }
 
 test "sessionGrantAllowed maps tool categories and matches command grants exactly" {
-    // Command grants are current only in the snapshot epoch they were made
-    // in, so start from a fresh process owner.
     shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     const grants = [_]types.PermissionGrant{
@@ -2164,7 +2107,6 @@ test "permissionTargetForCall decides toolbox opens and install skill targets" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // The target is the skill the open names, never the raw location.
     const skill_call: types.ToolCall = .{
         .id = "call_1",
         .name = "toolbox",
@@ -2497,7 +2439,6 @@ test "mcpRules gives no rules in full access and the host's rules in every other
         try std.testing.expectEqual(@as(usize, 1), used.rules.len);
         try std.testing.expect(rulesDenyAllTargetsForPermission(used, "mcp_fixture_echo"));
     }
-    // Full access sees no denial of a tool the rules name.
     try std.testing.expect(!rulesDenyAllTargetsForPermission(mcpRules(.yolo, rules), "mcp_fixture_echo"));
 }
 
@@ -2692,9 +2633,6 @@ test "web_fetch exact matcher never calls generic url wildcard matcher" {
     try std.testing.expectEqual(RuleDecision.allow, try ruleDecisionFor(alloc, rules, "/tmp/workspace", "web_fetch", target, .none));
 }
 
-// #2153 and spec A2: a configured rule matches the command with its placement stripped
-// (patternForRuleMatch), so a configured allow or deny applies to local and remote runs alike.
-// A remote run therefore never escapes a configured deny.
 test "a configured allow or deny for make matches a remote make as well as a local one" {
     const alloc = std.testing.allocator;
     const local_target = "/tmp/workspace::make";
@@ -3674,14 +3612,12 @@ test "a shell refresh resets remembered command grants only" {
     try std.testing.expect(!sessionGrantAllowed(&grants, "run_command", command));
     try std.testing.expect(sessionGrantAllowed(&grants, "edit_file", "/tmp/workspace/a.zig"));
 
-    // Listings and counts show only the grants that still apply.
     try std.testing.expectEqual(@as(usize, 1), liveSessionGrantCount(&grants));
     const listing = try formatPermissionsStatus(std.testing.allocator, "/tmp/workspace", .ask, &grants, .{});
     defer std.testing.allocator.free(listing);
     try std.testing.expect(std.mem.find(u8, listing, " - bash -> ") == null);
     try std.testing.expect(std.mem.find(u8, listing, " - edit -> ") != null);
 
-    // A grant made after the refresh carries the new epoch and matches again.
     const later = [_]types.PermissionGrant{.{ .tool_name = @constCast("bash"), .target_path = @constCast(command), .shell_epoch = owner.approvalEpoch() }};
     try std.testing.expect(sessionGrantAllowed(&later, "run_command", command));
     try std.testing.expectEqual(@as(usize, 1), liveSessionGrantCount(&later));

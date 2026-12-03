@@ -1,9 +1,3 @@
-//! Marks the thread that runs the TUI input loop. A network request made on
-//! that thread freezes typing and drawing until the server answers, so the
-//! request entry points report one. With `FX_TEST_INPUT_LOOP_NETWORK_GUARD=1`,
-//! which the terminal tests set, the report is a panic, so any test that
-//! reaches such a request fails.
-
 const std = @import("std");
 const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
@@ -12,7 +6,6 @@ const strict_env = "FX_TEST_INPUT_LOOP_NETWORK_GUARD";
 
 threadlocal var on_input_loop: bool = false;
 
-/// Marks the calling thread as the input loop until `leave`.
 pub fn enter() void {
     on_input_loop = true;
 }
@@ -21,8 +14,6 @@ pub fn leave() void {
     on_input_loop = false;
 }
 
-/// Reports a blocking network request that is about to start on the calling
-/// thread. Requests on any other thread pass silently.
 pub fn noteNetworkRequest(kind: []const u8) void {
     if (!on_input_loop) return;
     debug_trace.logf("network", "request on input loop kind={s}", .{kind});

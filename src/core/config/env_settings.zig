@@ -1,7 +1,3 @@
-//! The documented `FX_*` variables that override a setting for the whole
-//! process, read the way fx reads them, so `fx config list` and `get` can show
-//! the value fx uses and where it came from.
-
 const std = @import("std");
 const agent_steps = @import("agent_steps.zig");
 const compactor = @import("../compactor/compactor.zig");
@@ -14,26 +10,17 @@ const types = @import("../shared/types.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Override = struct {
-    /// The variable, such as `FX_MAX_AGENT_STEPS`.
     variable: []const u8,
-    /// The dotted setting it overrides, such as `max_agent_steps`.
     key: []const u8,
-    /// The value fx uses, in settings-file form.
     value: std.json.Value,
 };
 
-/// `FX_SOUND` is a preset for the whole `sound` group.
 pub const SoundPreset = enum {
-    /// Every sound off.
     off,
-    /// Turn-end and attention sounds on, `max` off.
     on,
-    /// Every sound on.
     max,
 };
 
-/// The preset `FX_SOUND` names: `max`, or `0`, `false`, or `off` for off.
-/// Any other non-blank value turns sounds on.
 pub fn soundPreset(raw: []const u8) ?SoundPreset {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return null;
@@ -44,15 +31,10 @@ pub fn soundPreset(raw: []const u8) ?SoundPreset {
     return if (off) .off else .on;
 }
 
-/// True when `FX_AUTO_UPGRADE` turns automatic upgrades off: `0` or `false`.
-/// No value turns them on.
 pub fn autoUpgradeOff(raw: []const u8) bool {
     return std.mem.eql(u8, raw, "0") or std.ascii.eqlIgnoreCase(raw, "false");
 }
 
-/// True when a test switch such as `FX_TEST_SKIP_ONBOARDING` is set to a
-/// non-blank value other than `0` or `false` (any case), after trimming
-/// spaces, tabs, CR and LF.
 pub fn testSwitchOn(raw: ?[]const u8) bool {
     const value = raw orelse return false;
     const trimmed = std.mem.trim(u8, value, " \t\r\n");
@@ -60,11 +42,6 @@ pub fn testSwitchOn(raw: ?[]const u8) bool {
     return !std.mem.eql(u8, trimmed, "0") and !std.ascii.eqlIgnoreCase(trimmed, "false");
 }
 
-/// Every documented `FX_*` setting override set in this process, in a fixed
-/// order, with the value fx uses. A value fx ignores or rejects, such as
-/// `FX_MAX_AGENT_STEPS=many`, is left out. `FX_MODEL` overrides the model of
-/// `provider`, the provider fx would use without it. Everything, including
-/// the returned slice, is allocated with `arena`.
 pub fn collect(arena: Allocator, provider: model_provider.ProviderId) ![]Override {
     var list: std.ArrayList(Override) = .empty;
     const getenv = io_mod.getenv;
@@ -112,7 +89,6 @@ pub fn collect(arena: Allocator, provider: model_provider.ProviderId) ![]Overrid
         }
     }
     if (agent_steps.parseMaxAgentSteps(getenv("FX_MAX_AGENT_STEPS"))) |steps| {
-        // fx accepts any usize, which can exceed a JSON integer.
         const value: std.json.Value = if (std.math.cast(i64, steps)) |fits|
             .{ .integer = fits }
         else
@@ -165,8 +141,6 @@ test "a test switch is on for any value but blank, 0, or false" {
 
 var test_empty_environ: ?*std.process.Environ.Map = null;
 
-/// An empty environment that outlives every test, for a test that installs
-/// its own to restore afterwards.
 pub fn emptyTestEnviron() !*const std.process.Environ.Map {
     if (test_empty_environ) |map| return map;
     const map = try std.heap.page_allocator.create(std.process.Environ.Map);
@@ -185,11 +159,9 @@ test "collect shows each set override as the setting fx uses, and skips ignored 
         .{ "FX_PROVIDER", "codex" },
         .{ "FX_MODEL", " gpt-test " },
         .{ "FX_MAX_AGENT_STEPS", "12" },
-        // Out of range, so fx ignores it.
         .{ "FX_AUTO_COMPACT_PERCENT", "5" },
         .{ "FX_PERMISSION_MODE", "yolo" },
         .{ "FX_SOUND", "max" },
-        // Only `0` and `false` mean anything.
         .{ "FX_AUTO_UPGRADE", "1" },
     }) |entry| try env.put(entry[0], entry[1]);
     io_mod.setEnvironMap(&env);

@@ -60,8 +60,6 @@ pub fn terminalActionFieldCorrectionJson(
     return try out.toOwnedSlice();
 }
 
-/// Code of the shell failure for a terminal that ended with the fx process
-/// that started it. Such terminals are never reattached.
 pub const terminal_ended_error_code = "TerminalEnded";
 
 pub fn isTerminalEndedFailure(
@@ -241,11 +239,6 @@ pub fn toolReviewHeldJson(
     return try out.toOwnedSlice();
 }
 
-/// The one-line text form of a denied or held tool result, for callers that
-/// print a message instead of returning JSON, such as `fx mcp call`. It says
-/// what the agent would read in the JSON form: why the tool did not run, the
-/// reviewer's advice when there is any, and what to do next. Caller owns the
-/// returned slice.
 pub fn permissionDenialText(
     alloc: Allocator,
     tool_name: []const u8,
@@ -271,7 +264,6 @@ pub fn permissionDenialText(
     return masked;
 }
 
-/// Whether a held review failed because the reviewer's reply was malformed.
 fn heldByMalformedResponse(
     reason: types.ToolPermissionDenialReason,
     review_cause: ?auto_classifier.InvalidReason,
@@ -280,8 +272,6 @@ fn heldByMalformedResponse(
         if (review_cause) |cause| cause.is_malformed_completion() else false;
 }
 
-/// Whether a review cleared the action but did not read the user's full stored
-/// answers, so fx holds it as unavailable.
 fn heldByUnreadStoredAnswers(
     reason: types.ToolPermissionDenialReason,
     review_cause: ?auto_classifier.InvalidReason,
@@ -483,10 +473,6 @@ fn filesystemAccessDeniedSuggestion() []const u8 {
     return "Do not retry this path unchanged or propose a symlink. fx permissions cannot override the operating system. Ask the user to correct OS filesystem permissions or move/copy the project to an accessible location.";
 }
 
-/// Builds the model-facing result for arguments fx could not parse. The
-/// conversation replays such a call with `{}`, so a diagnostic, when present,
-/// reports how much input arrived and where parsing stopped. Rejected
-/// argument bytes are never quoted.
 pub fn malformedToolArgumentsJson(
     alloc: Allocator,
     tool_name: []const u8,
@@ -651,9 +637,7 @@ test "review response errors distinguish invalid decisions from unavailable tran
     const unavailable = try toolReviewHeldJson(alloc, "edit_file", .review_unavailable, null, .transport_transient);
     defer alloc.free(unavailable);
     try std.testing.expect(std.mem.find(u8, unavailable, "Safety reviewer unavailable; action held") != null);
-    // The same action gets a new review later in the turn.
     try std.testing.expect(std.mem.find(u8, unavailable, "The action did not run because safety review was unavailable. Wait, then try the same action again.") != null);
-    // Once the turn has no reviews left, trying again cannot help.
     const spent = try toolReviewHeldJson(alloc, "edit_file", .review_unavailable, null, .turn_review_budget_exhausted);
     defer alloc.free(spent);
     try std.testing.expect(std.mem.find(u8, spent, "this turn used all of its safety reviews") != null);

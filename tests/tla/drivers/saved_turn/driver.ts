@@ -1,37 +1,3 @@
-// Runs the built fx binary along tests/tla/saved_turn/SavedTurn.tla and has TLC
-// check every turn it observes (SavedTurnTrace.tla).
-//
-// Each scenario is one turn of fx against a local fake gateway that serves a
-// script of replies: tool calls, an empty reply that stops for `other` (which
-// fx answers with its nudge), a blank reply after silent tool steps (which fx
-// answers with "Summarize what you just did."), and a final answer. Some replies
-// switch the git branch of the workspace while fx handles them, as another
-// process would, so the runtime context changes between two steps and fx adds a
-// note at the next one. Then a second turn follows: `fx ask --resume`, or a
-// second ACP prompt in the same session.
-//
-// The driver maps every request of the first turn, and the part of the second
-// turn's first request that holds the first turn, to the model's atoms (C, R,
-// A, N, K, T: see SavedTurn.tla), and TLC replays them through the model's own
-// actions. A request the model cannot send, or a next turn whose restored turn
-// is not what the model's Restore gives, is REJECTED.
-//
-// Every scenario is also replayed through the model of fx before the change
-// (Bug = "append_notes"). The scenarios where a note and fx's own prompt share a
-// boundary tell the two models apart, so a run is a self-check of the model too:
-//   --self-check   the built binary, which must be ACCEPTED by the design in every
-//                  scenario, and REJECTED by the old model in the order-sensitive
-//                  ones
-//   --planted      a binary that has the bug (FX_BIN, such as one built before the
-//                  change), which the design must REJECT in the order-sensitive
-//                  scenarios, where the old model ACCEPTS it
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/saved_turn/driver.ts --self-check
-//   FX_BIN=/path/to/older/fx bun tests/tla/drivers/saved_turn/driver.ts --planted
-//
-// Exit codes: 0 every verdict as expected, 1 a verdict that is not, 2 a
-// toolchain, build, or harness failure.
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary, targetHelpers, testEnvironment } from "../lib/context";
@@ -43,7 +9,6 @@ type Scenario = {
   name: string;
   via: "ask" | "acp";
   replies: Reply[];
-  // A note and fx's own prompt share a boundary, so the order they join in matters.
   orderSensitive: boolean;
 };
 type Observation = { name: string; sent: string[][]; next: string[]; evidence: Record<string, unknown> };
@@ -135,15 +100,11 @@ function promptOf(body: string): PromptMessage[] {
   return JSON.parse(body).prompt as PromptMessage[];
 }
 
-// The atom of a user message fx wrote or the user typed, without a carried note.
 function userAtom(own: string): string {
   if (own.includes(NUDGE) || own.includes(SUMMARIZE)) return "K";
   throw new Error(`a user message the driver cannot map: ${JSON.stringify(own.slice(0, 120))}`);
 }
 
-// The atoms of the messages in prompt[from, to). A context note rides on the
-// message before it, so its text carries the note's block; the note is an atom
-// of its own right after that message's own.
 function atoms(prompt: PromptMessage[], from: number, to: number): string[] {
   const result: string[] = [];
   for (const message of prompt.slice(from, to)) {
@@ -167,7 +128,6 @@ function atoms(prompt: PromptMessage[], from: number, to: number): string[] {
   return result;
 }
 
-// The turn's own user message, and the atoms after it, whose note it may carry.
 function turnAtoms(prompt: PromptMessage[], rootText: string, end: number = prompt.length): string[] {
   const root = prompt.findIndex((message) => message.role === "user" && textOf(message).startsWith(rootText));
   if (root < 0) throw new Error(`no user message starts with ${JSON.stringify(rootText)}`);
@@ -221,7 +181,6 @@ async function runAsk(args: string[], ws: Workspace, env: Record<string, string>
   try {
     json = JSON.parse(stdout.trim());
   } catch {
-    // The evidence below says what fx printed.
   }
   return { exit, json, tail: `${stdout}\n${stderr}`.slice(-400) };
 }
@@ -250,7 +209,6 @@ async function runScenario(helpers: any, scenario: Scenario, scratch: string): P
       const second = await runAsk(["--resume", first.json.session_id ?? "missing", SECOND_PROMPT], ws, env);
       evidence = { first: first.exit, second: second.exit, firstTail: first.tail, secondTail: second.tail, turnRequests };
     } else {
-      // The turn's own requests are the ones before the second prompt's.
       let turnRequests = 0;
       const stops = await runAcpTwice(ws, env, () => {
         turnRequests = bodies.length;
@@ -262,8 +220,6 @@ async function runScenario(helpers: any, scenario: Scenario, scratch: string): P
       throw new Error(`scenario ${scenario.name}: ${bodies.length} requests, ${turnRequests} in the first turn; ${JSON.stringify(evidence)}`);
     }
     const sent = bodies.slice(0, turnRequests).map((body) => turnAtoms(promptOf(body), FIRST_PROMPT));
-    // The second turn's first request: its last message is the new prompt, and
-    // the first turn's final reply is the one before it.
     const followUp = promptOf(bodies[turnRequests]!);
     const next = turnAtoms(followUp, FIRST_PROMPT, followUp.length - 2);
     return { name: scenario.name, sent, next, evidence: { ...evidence, served } };
@@ -273,8 +229,6 @@ async function runScenario(helpers: any, scenario: Scenario, scratch: string): P
   }
 }
 
-// A minimal ACP client: JSON lines over the agent's standard input and output.
-// Two prompts in one session; `afterFirst` runs when the first one has ended.
 async function runAcpTwice(ws: Workspace, env: Record<string, string>, afterFirst: () => void): Promise<string[]> {
   const child = Bun.spawn([binary, "acp"], { cwd: ws.workspace, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   const lines: string[] = [];
@@ -409,7 +363,6 @@ async function main(): Promise<number> {
       console.log(`TOOL_ERROR in ${scenario.name}: ${design.dir} ${today.dir}`);
       return 2;
     }
-    // The binary under test is the design's, or a planted bug's.
     const wantDesign: Verdict = planted && scenario.orderSensitive ? "REJECTED" : "ACCEPTED";
     const wantToday: Verdict = scenario.orderSensitive ? (planted ? "ACCEPTED" : "REJECTED") : "ACCEPTED";
     const ok = design.verdict === wantDesign && today.verdict === wantToday;

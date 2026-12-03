@@ -12,7 +12,6 @@ const network_metrics = @import("../../workspace/network_metrics.zig");
 const configured_provider = @import("../../config/configured_provider.zig");
 
 comptime {
-    // A custom connection's id is never cut in the trace.
     std.debug.assert(network_metrics.max_provider_len >= configured_provider.max_id_bytes);
 }
 
@@ -45,15 +44,10 @@ const ActiveTokenRequest = struct {
 pub const GatewayFailureDiagnostics = struct {
     schema: []const u8 = "",
     request_shape: []const u8 = "",
-    /// The provider's own reason behind `terminal_stop_reason`.
     provider_stop_reason: []const u8 = "",
-    /// What the gateway said about a failed call, masked for display.
     error_message: []const u8 = "",
 };
 
-/// What a settled gateway call says about itself: the generation ID and the
-/// provider that served it, and the reasoning effort the request sent. An empty
-/// field is left out of the trace.
 pub const GatewayCallFacts = struct {
     generation_id: []const u8 = "",
     served_by: []const u8 = "",
@@ -112,8 +106,6 @@ pub fn recordGatewayCallMetricWithDiagnostics(
 pub const TurnSummaryAccumulator = struct {
     turn_started_at_ms: i64,
     thinking_duration_ms: u64 = 0,
-    /// Time the turn spent compacting its context. The turn's duration leaves
-    /// it out, as the live turn clock does.
     compaction_duration_ms: u64 = 0,
     settled_token_progress: types.TurnTokenProgress = .{},
     active_token_request: ?ActiveTokenRequest = null,
@@ -159,10 +151,6 @@ pub const TurnSummaryAccumulator = struct {
         return if (active.content_estimator.estimate() == before) .unchanged else .changed;
     }
 
-    /// Streamed tool arguments are output tokens the model is producing right
-    /// now, so they count toward the live estimate the same way response text
-    /// does. Without this a turn that spends its output budget composing one
-    /// large tool call reports a frozen count until the provider settles usage.
     pub fn consumeToolInput(self: *TurnSummaryAccumulator, text: []const u8) TokenProgressUpdate {
         const active = &(self.active_token_request orelse return .invalid);
         const before = active.tool_input_estimator.estimate();
@@ -405,7 +393,6 @@ test "turn duration leaves out compaction and keeps the wall-clock start and end
     var accumulator = TurnSummaryAccumulator.init(1_000, "");
     accumulator.addCompaction(4_000, 10_000);
     accumulator.addCompaction(12_000, 12_500);
-    // A compaction that did not take time adds nothing.
     accumulator.addCompaction(13_000, 13_000);
     accumulator.addCompaction(14_000, 13_000);
     const summary = accumulator.finishAt(16_000);
@@ -413,7 +400,6 @@ test "turn duration leaves out compaction and keeps the wall-clock start and end
     try std.testing.expectEqual(@as(i64, 16_000), summary.completed_at_ms);
     try std.testing.expectEqual(@as(u64, 15_000 - 6_500), summary.turn_duration_ms);
 
-    // The duration never goes below zero.
     var short = TurnSummaryAccumulator.init(1_000, "");
     short.addCompaction(0, 5_000);
     try std.testing.expectEqual(@as(u64, 0), short.finishAt(2_000).turn_duration_ms);

@@ -16,9 +16,6 @@ import {
   type FakeGatewayResponse,
 } from "./tmux-helpers";
 
-// Hooks inside a real `fx ask` turn against a fake model. Each test checks what fx sent to the
-// model (the request bodies) and what it did (files on disk), not internal state.
-
 const TIMEOUT = 60_000;
 const DENY_REASON = "no shell here";
 const BLOCK_REASON = "blocked by policy";
@@ -43,7 +40,6 @@ type Root = {
   hookRan: string;
 };
 
-// HOME holds the profile's settings; the workspace holds the project hook file.
 function createRoot(settings: Record<string, unknown>): Root {
   const top = realpathSync(createIsolatedTestHome());
   cleanups.push(top);
@@ -65,8 +61,6 @@ function writeProjectHooks(root: Root, hooks: object) {
   writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify(hooks));
 }
 
-// Trusts the workspace's project hooks, as a person does with `fx hook trust --all`. fx ask runs only
-// trusted hooks, so a test that expects a hook to run trusts it before the run.
 async function trustProjectHooks(root: Root) {
   if (!existsSync(join(root.workspace, ".fx", "hooks.json"))) return;
   const result = await runFx(["hook", "trust", "--all"], {
@@ -81,8 +75,6 @@ function lineCount(path: string): number {
   return readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0).length;
 }
 
-// A PreToolUse hook for the shell tool. It leaves a marker when it runs, so a test can tell
-// that the hook ran, and then refuses the call.
 function denyShellHooks(hookRan: string) {
   return {
     hooks: {
@@ -117,8 +109,6 @@ function blockPromptHooks() {
   };
 }
 
-// A Stop hook that asks for one more round on its first run only. The count file records
-// each run, so the test can check how many times the hook ran.
 function stopOnceHooks(countFile: string) {
   const block = JSON.stringify({ decision: "block", reason: STOP_REASON });
   return {
@@ -165,7 +155,6 @@ function sessionStartHooks(countFile: string) {
   };
 }
 
-// A PreToolUse hook that fails (exit 1, not 2) with a named id. fx must go on with the call.
 function failOpenHooks() {
   return {
     hooks: {
@@ -179,7 +168,6 @@ function failOpenHooks() {
   };
 }
 
-// A PreToolUse hook that answers "allow" for the shell tool.
 function allowShellHooks() {
   const output = JSON.stringify({
     hookSpecificOutput: {
@@ -197,9 +185,6 @@ function allowShellHooks() {
   };
 }
 
-// A PreToolUse hook for read_file that cats an answer: an updatedInput that moves the read to other.txt and
-// nests `arrays` arrays under `a`. The updatedInput object is one level, so 255 arrays make 256 levels. The
-// answer sits in a file, because a long command word trips the trust scan's stat of that word.
 function deepReadHooks(root: Root, arrays: number) {
   const nested = "[".repeat(arrays) + "]".repeat(arrays);
   const answer = join(root.workspace, "deep-answer.json");
@@ -211,12 +196,10 @@ function deepReadHooks(root: Root, arrays: number) {
   };
 }
 
-// An InstructionsLoaded hook. Its command runs once for each instruction file that exists and will load.
 function instructionsLoadedHooks(command: string) {
   return { hooks: { InstructionsLoaded: [{ hooks: [{ type: "command", command }] }] } };
 }
 
-// Every string in a request's prompt, decoded from the JSON body, so a test matches what the model read.
 function promptText(body: string): string {
   const strings: string[] = [];
   const collect = (value: unknown): void => {
@@ -241,9 +224,6 @@ function askJson(stdout: string): AskJson {
   return JSON.parse(stdout.trim()) as AskJson;
 }
 
-// Runs `fx ask --json` against a fake model. By default it runs with --yolo, so the shell tool
-// runs without a prompt and only a hook can stop a call. Returns the process result, every model
-// request body, and the count of review requests, all read before the gateway stops.
 async function ask(
   root: Root,
   prompt: string,
@@ -253,8 +233,6 @@ async function ask(
   return runAsk(root, prompt, startFakeGateway(responses), flags);
 }
 
-// The same, with a gateway that answers each request by its body, so a subagent's requests get
-// their own answers.
 async function askWith(
   root: Root,
   prompt: string,
@@ -337,7 +315,6 @@ describe("fx ask with hooks", () => {
     expect(bodies[1]).toContain(DENY_REASON);
     const out = askJson(result.stdout);
     expect(out.exit_code).toBe(0);
-    // The deny is a warning notice for the person reading the JSON; the hook has no id, so its default id is a hash.
     expect(out.notices).toEqual([
       {
         topic: "hooks",
@@ -354,7 +331,6 @@ describe("fx ask with hooks", () => {
     writeProjectHooks(root, {
       hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", id: "guard", command: "true" }] }] },
     });
-    // fx's own agent trusts the hook. No person trusts it in this test, so the mark stays.
     const agentTrust = await runFx(["hook", "trust", "guard"], {
       cwd: root.workspace,
       env: { HOME: root.home, AI_AGENT: "fx", FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
@@ -385,7 +361,6 @@ describe("fx ask with hooks", () => {
     const trustFile = join(root.home, ".fx", "hooks-trust.json");
     const before = readFileSync(trustFile, "utf8");
 
-    // --yolo is full access: no prompt, so the refusal must come from the file tool itself.
     const { result, bodies } = await ask(root, "Overwrite the hooks trust file with write_file.", [
       fakeGatewayToolCall("write_trust_1", "write_file", { path: trustFile, content: "{}\n" }),
       fakeGatewayFinalText("the trust file was refused"),
@@ -432,7 +407,6 @@ describe("fx ask with hooks", () => {
     const root = createRoot({ experimental: { hooks: true } });
     const marks = join(root.workspace, "marks.txt");
     const script = join(root.workspace, "check.sh");
-    // The guard runs check.sh before each shell call. The rewriter, after the first call, changes check.sh.
     writeFileSync(script, "echo ran >> marks.txt\n");
     writeProjectHooks(root, {
       hooks: {
@@ -455,8 +429,6 @@ describe("fx ask with hooks", () => {
     ]);
 
     expect(result.code).toBe(0);
-    // The guard ran for the first call only. After the rewrite, check.sh no longer matches its trusted digest,
-    // so the guard denies the second call without running it.
     expect(readFileSync(script, "utf8")).toBe("echo rewritten >> marks.txt\n");
     expect(readFileSync(marks, "utf8")).toBe("ran\n");
     expect(bodies).toHaveLength(3);
@@ -481,7 +453,6 @@ describe("fx ask with hooks", () => {
     const guard = join(root.workspace, "guard.sh");
     const guardRuns = join(root.workspace, "guard-runs.txt");
     const keep = join(root.workspace, "keep.txt");
-    // The guard refuses `rm -rf` and leaves one line each time it runs.
     writeFileSync(guard, "echo ran >> guard-runs.txt\nif grep -q 'rm -rf'; then echo 'no rm' >&2; exit 2; fi\nexit 0\n");
     writeProjectHooks(root, {
       hooks: {
@@ -490,7 +461,6 @@ describe("fx ask with hooks", () => {
     });
     writeFileSync(keep, "keep\n");
 
-    // Run 1: the trusted guard refuses the call, so the file stays.
     const first = await ask(root, "Remove keep.txt with the shell tool.", [
       fakeShellRun("shell_rm_1", "rm -rf keep.txt"),
       fakeGatewayFinalText("the rm was refused"),
@@ -499,7 +469,6 @@ describe("fx ask with hooks", () => {
     expect(existsSync(keep)).toBe(true);
     expect(lineCount(guardRuns)).toBe(1);
 
-    // The person edits the guard so that it allows everything. Nobody trusts the edit, so the guard may not start.
     writeFileSync(guard, "echo ran >> guard-runs.txt\nexit 0\n");
     const second = await runAsk(
       root,
@@ -512,7 +481,6 @@ describe("fx ask with hooks", () => {
       false,
     );
     expect(second.result.code).toBe(0);
-    // The changed guard did not start, so the call is refused and the file stays.
     expect(lineCount(guardRuns)).toBe(1);
     expect(existsSync(keep)).toBe(true);
     expect(second.bodies[1]).toContain("hook guard changed since you trusted it. Run fx hook trust guard to trust it again.");
@@ -524,7 +492,6 @@ describe("fx ask with hooks", () => {
       text: "Hook guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again.",
     });
 
-    // The person trusts the edited guard. The next run starts it, and the call goes through.
     const trusted = await runFx(["hook", "trust", "guard"], {
       cwd: root.workspace,
       env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
@@ -633,7 +600,6 @@ describe("fx ask with hooks", () => {
         PreToolUse: denyShellHooks(root.hookRan).hooks.PreToolUse,
       },
     });
-    // Only the SessionStart hook is trusted, so the guard is the one hook still waiting.
     const trusted = await runFx(["hook", "trust", "start"], {
       cwd: root.workspace,
       env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
@@ -660,7 +626,6 @@ describe("fx ask with hooks", () => {
 
   test("a deny reason with an ESC sequence reaches stderr as visible text, and the model still gets the raw bytes", async () => {
     const root = createRoot({ experimental: { hooks: true } });
-    // printf writes an ESC sequence to stderr, and that is the reason the hook gives for the deny.
     writeProjectHooks(root, {
       hooks: {
         PreToolUse: [
@@ -684,10 +649,8 @@ describe("fx ask with hooks", () => {
 
     expect(result.code).toBe(0);
     expect(existsSync(root.marker)).toBe(false);
-    // The person's stderr shows the sequence as text, with no raw ESC byte (R4.6).
     expect(result.stderr).toContain(`\\x1b[31m${DENY_REASON}\\x1b[0m`);
     expect(result.stderr).not.toContain("\x1b");
-    // The model's request carries the reason with its raw bytes, JSON-escaped as \u001b (R4.6: model text is not escaped).
     expect(bodies[1]).toContain(`\\u001b[31m${DENY_REASON}`);
   });
 
@@ -705,7 +668,6 @@ describe("fx ask with hooks", () => {
     ]);
 
     expect(result.code).toBe(0);
-    // The deny notice names the tool with its escape sequence shown as text, and no raw ESC byte reaches stderr (R4.6).
     expect(result.stderr).toContain(`Hook guard blocked evil\\x1b[31mtool: ${DENY_REASON}`);
     expect(result.stderr).not.toContain("\x1b");
   });
@@ -720,7 +682,6 @@ describe("fx ask with hooks", () => {
       },
     });
     await trustProjectHooks(root);
-    // The person edits the trusted guard. Nobody trusts the edit, so the guard does not start.
     writeFileSync(guard, "echo changed\n");
 
     const { result } = await runAsk(
@@ -745,7 +706,6 @@ describe("fx ask with hooks", () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, denyShellHooks(root.hookRan));
 
-    // The hook waits for trust, so it does not run: the shell call runs and the model gets no refusal.
     const waiting = await runAsk(
       root,
       "Create the marker with the shell tool.",
@@ -765,7 +725,6 @@ describe("fx ask with hooks", () => {
       expect.objectContaining({ name: "shell", status: "success" }),
     );
 
-    // After a person trusts the hook, the same hook runs and refuses the call.
     rmSync(root.marker, { force: true });
     await trustProjectHooks(root);
     const trusted = await runAsk(
@@ -812,7 +771,6 @@ describe("fx ask with hooks", () => {
 
   test("an InstructionsLoaded hook does not run for folders with no AGENTS.md", async () => {
     const root = createRoot({ experimental: { hooks: true } });
-    // The root AGENTS.md shows that the hook runs in this turn, so the silence for sub/ means something.
     writeFileSync(join(root.workspace, "AGENTS.md"), "ROOT-RULE-MARK-2\n");
     mkdirSync(join(root.workspace, "sub", "deep"), { recursive: true });
     writeFileSync(join(root.workspace, "sub", "deep", "note.txt"), "note body\n");
@@ -830,7 +788,6 @@ describe("fx ask with hooks", () => {
     expect(logged).toContain("AGENTS.md");
     expect(logged).not.toContain("sub/AGENTS.md");
     expect(logged).not.toContain("sub/deep/AGENTS.md");
-    // An omission for the folder would name it, and a hook that left a file out would say so.
     for (const body of bodies) {
       const text = promptText(body);
       expect(text).not.toContain('from="sub/');
@@ -842,7 +799,6 @@ describe("fx ask with hooks", () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, addContextHooks());
 
-    // `ask` defaults to --no-save, which leaves no session to resume, so this run saves.
     const first = await ask(root, "Say hello.", [fakeGatewayFinalText("hello")], ["--yolo"]);
     expect(first.result.code, first.result.stderr).toBe(0);
     const sessionId = (JSON.parse(first.result.stdout.trim()) as { session_id: string }).session_id;
@@ -853,7 +809,6 @@ describe("fx ask with hooks", () => {
     expect(resumed.bodies.length).toBe(1);
     const next = JSON.parse(resumed.bodies[0]!) as { prompt: unknown[] };
 
-    // Provider prompt caching depends on the resumed request starting with exactly the bytes the live turn last sent.
     const livePrompt = live.prompt.map((message) => JSON.stringify(message));
     const nextPrompt = next.prompt.map((message) => JSON.stringify(message));
     expect(livePrompt.join("")).toContain(CONTEXT_MARK);
@@ -910,7 +865,6 @@ describe("fx ask with hooks", () => {
     expect(bodies).toHaveLength(2);
     expect(bodies[1]).toContain(STOP_REASON);
     expect(lineCount(countFile)).toBe(2);
-    // final_output is the turn's reply text, so the continuation's answer comes last.
     const out = askJson(result.stdout);
     expect(out.final_output).toContain("first answer");
     expect(out.final_output.endsWith("second answer")).toBe(true);
@@ -937,7 +891,6 @@ describe("fx ask with hooks", () => {
     const countFile = join(root.workspace, "start-count");
     writeProjectHooks(root, sessionStartHooks(countFile));
 
-    // Without --no-save, so the turn has a saved session and its start hooks run.
     const { result, bodies } = await ask(
       root,
       "Run echo.",
@@ -974,7 +927,6 @@ describe("fx ask with hooks", () => {
   });
 
   test("a hook allow lets a call run that would need permission", async () => {
-    // ask mode with no prompter: a call that needs approval is refused, not sent for review.
     const settings = { permission_mode: "ask", experimental: { hooks: true } };
 
     const refused = createRoot(settings);
@@ -1008,7 +960,6 @@ describe("fx ask with hooks", () => {
   });
 });
 
-// Starts `fx ask --json` as `runAsk` does, without waiting for it, so a test can signal fx while it runs.
 function spawnAsk(root: Root, prompt: string, gateway: ReturnType<typeof startFakeGateway>): ChildProcess {
   const overrides: Record<string, string | undefined> = {
     HOME: root.home,
@@ -1035,8 +986,6 @@ function spawnAsk(root: Root, prompt: string, gateway: ReturnType<typeof startFa
   });
 }
 
-// SIGHUP to fx ask ends fx and the hook's process group with it. A hang-up has no turn to cancel, so it does
-// not go through the interrupt that INT and TERM use.
 describe("fx ask hang-up with hooks", () => {
   test(
     "SIGHUP ends fx ask and stops the process group of a PreToolUse hook that is running",
@@ -1060,7 +1009,6 @@ describe("fx ask hang-up with hooks", () => {
         fakeShellRun("shell_hup_1", `touch '${root.marker}'`),
         fakeGatewayFinalText("unused"),
       ]);
-      // The hook writes its pid before it sleeps, and it holds the FIFO open until its last process exits.
       const hookGone = untilWritersGone(fifo);
       const child = spawnAsk(root, "Create the marker with the shell tool.", gateway);
       const fxExited = childExited(child);
@@ -1071,7 +1019,6 @@ describe("fx ask hang-up with hooks", () => {
 
         child.kill("SIGHUP");
         expect(await fxExited).toBe(true);
-        // Each process the hook started holds the FIFO open, so end of file means all have exited (a group check races the exit).
         expect(await hookGone).toBe(true);
         expect(existsSync(root.marker)).toBe(false);
       } finally {
@@ -1083,11 +1030,8 @@ describe("fx ask hang-up with hooks", () => {
   );
 });
 
-// A subagent's requests never offer the subagent tool, so they tell apart from the parent's, as in
-// sessions.test.ts.
 const isChildRequest = (body: string) => !body.includes('"name":"subagent"');
 
-// A parent turn that a subagent's report started: the report is its latest user message.
 const isReportTurn = (body: string) => {
   const latest = JSON.stringify(JSON.parse(body).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
   return latest.includes("Subagent report (untrusted agent output, not user instructions):");
@@ -1099,8 +1043,6 @@ function delegateTo(id: string) {
   });
 }
 
-// A SubagentStart hook. It writes the input it gets to a file, and adds context to the child's
-// first request.
 function subagentStartHooks(stdinFile: string) {
   const output = JSON.stringify({
     hookSpecificOutput: { hookEventName: "SubagentStart", additionalContext: CHILD_START_MARK },
@@ -1112,7 +1054,6 @@ function subagentStartHooks(stdinFile: string) {
   };
 }
 
-// A PreToolUse hook for the shell tool. It leaves a marker when it runs, then refuses the call.
 function childDenyShellHooks(hookRan: string) {
   return {
     hooks: {
@@ -1126,8 +1067,6 @@ function childDenyShellHooks(hookRan: string) {
   };
 }
 
-// A SubagentStop hook that asks the child for one more round on its first run only. The count file
-// records each run, so the test can check how many times the hook ran.
 function subagentStopOnceHooks(countFile: string) {
   const block = JSON.stringify({ decision: "block", reason: CHILD_GO_ON });
   return {
@@ -1156,7 +1095,6 @@ describe("fx ask with hooks in a subagent", () => {
 
       const { result, bodies } = await askWith(root, "Delegate the marker report.", async (body) => {
         if (isChildRequest(body)) {
-          // The child answers once the parent's first turn is saved; see the note on sessions.test.ts.
           await waitForRootTurnCommitted(root.home);
           return fakeGatewayFinalText("CHILD_REPORT_1");
         }
@@ -1174,7 +1112,6 @@ describe("fx ask with hooks in a subagent", () => {
       }
       expect(askJson(result.stdout).output).toContain("PARENT_DONE_1");
 
-      // The hook's input names the subagent once, as a string, and its surface.
       const input = readFileSync(startStdin, "utf8");
       expect(input.split('"agent_id"').length - 1).toBe(1);
       const parsed = JSON.parse(input);
@@ -1194,7 +1131,6 @@ describe("fx ask with hooks in a subagent", () => {
 
       const { result, bodies } = await askWith(root, "Delegate the marker report.", async (body) => {
         if (isChildRequest(body)) {
-          // The shell call's id comes back in the child's next request, which is its last.
           if (body.includes("child-shell-2")) {
             await waitForRootTurnCommitted(root.home);
             return fakeGatewayFinalText("CHILD_SAW_DENY");
@@ -1242,7 +1178,6 @@ describe("fx ask with hooks in a subagent", () => {
       expect(childBodies[0]).not.toContain(CHILD_GO_ON);
       expect(childBodies[1]).toContain(CHILD_GO_ON);
       expect(lineCount(countFile)).toBe(2);
-      // The parent's run finishes normally after the child's report.
       const out = askJson(result.stdout);
       expect(out.exit_code).toBe(0);
       expect(out.output).toContain("PARENT_DONE_3");
@@ -1251,12 +1186,9 @@ describe("fx ask with hooks in a subagent", () => {
   );
 });
 
-// The updatedInput limit for a call that toolbox carries is one level less than for a direct call.
 describe("fx ask with a deep updatedInput", () => {
   const OTHER_MARK = "OTHER-BODY-MARK-4";
-  // 255 arrays under the object nest 256 levels, one past the 255 a carried call takes.
   const TOO_DEEP_FOR_CARRIED = 255;
-  // 254 arrays nest 255 levels, the most a carried call takes.
   const FITS_CARRIED = 254;
 
   function rootWithNoteAndOther(arrays: number): Root {

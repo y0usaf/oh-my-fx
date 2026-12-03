@@ -1,45 +1,4 @@
 #!/usr/bin/env node
-// Checks the sizes of the packages libfx publishes. package-size-rules.mjs
-// judges them: each size must stay under its ceiling in
-// package-size-ceilings.json, which sits about 10% above the size it was set
-// at and changes only in a pull request of its own, and must not grow more
-// than 1% against the sizes measured on the base commit, unless the pull
-// request has the ci:size-growth label. CI uploads each push to main's sizes
-// (--sizes-out), and scripts/sdk-package-size-base.sh finds the base's.
-//
-// It also checks how each native addon was compiled (addNapiArtifact in
-// build.zig): each one leaves out unwind tables, which a ceiling's headroom
-// would not catch, and keeps frame pointers, which Apple's ABI requires.
-//
-// It also checks that each native addon leaves out fx's built-in tools, which
-// libfx agents never run (builtin_tools in build.zig). Their code would add
-// about 0.8 MB to an addon, less than a ceiling's headroom.
-//
-// It also checks that fx-core.wasm and each addon leave out text that only
-// the full ACP kernel, which `fx acp` runs, uses. libfx builds its kernel
-// switches as constants (libfx_kernel in build.zig), so the branches that
-// hold that text are not compiled in.
-//
-// It also checks that they leave out fx's own MCP engine, since libfx hosts
-// get MCP through sdk/mcp.js, and the TLS client that engine needs; the
-// addon's model requests go through the host's fetch.
-//
-// It also checks that they leave out fx's own native features: terminals,
-// the subagent runtime, the skill loader, workspace capture, and command
-// planning and execution. libfx hosts bring their own tools.
-//
-//   node sdk/tests/test-package-size.mjs <libfx.tgz> --native-dir <dir> [--print]
-//     [--event <name>] [--base <base.json>] [--growth-label]
-//     [--changed-files <file>] [--sizes-out <file>]
-//
-// --print prints the measured sizes as JSON, in the shape of
-// package-size-ceilings.json, instead of checking them.
-// --event is the GitHub event name; without it the run judges as on push.
-// --base is the file sdk-package-size-base.sh writes: {commit, exact, sizes}.
-// --growth-label says the pull request has the ci:size-growth label.
-// --changed-files lists the pull request's files as `git diff --name-status`
-// prints them.
-// --sizes-out writes the measured sizes as JSON before they are judged.
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -82,8 +41,6 @@ if (changedFilesPath !== null) {
     changedFiles.push({ status, path });
   }
 }
-// Each text must still be in its source file, so the check can't pass only
-// because a message was reworded.
 const fullKernelOnly = [
   { text: "Blocked by the content filter. Change your request and send it again.", source: "src/acp/prompt.zig" },
   { text: "Steering prompt text exceeds the 64 KiB limit", source: "src/acp/server.zig" },
@@ -94,7 +51,6 @@ for (const { text, source } of fullKernelOnly) {
   assert.ok(code.includes(text), `${source} no longer contains "${text}"; use other text that only the full kernel uses`);
 }
 const withFullKernel = [];
-// `zig env` prints ZON, and its lib_dir holds Zig's standard library.
 function zigLibDirectory() {
   const env = spawnSync("zig", ["env"], { encoding: "utf8" });
   assert.ok(!env.error, `zig env could not run (${env.error?.message}); the TLS marker check reads Zig's standard library, so put zig on PATH`);
@@ -103,8 +59,6 @@ function zigLibDirectory() {
   assert.ok(match, `zig env printed no lib_dir: ${env.stdout}`);
   return match[1];
 }
-// The TLS text is the label of the TLS 1.3 client key schedule, which the
-// addon's TLS client gets from Zig's standard library.
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const leftOutOfLibfx = [
   { text: "Mcp-Session-Id", source: resolve(repoRoot, "src/mcp/protocol/http_headers.zig") },
@@ -138,7 +92,6 @@ async function unpackedBytes(dir) {
   return total;
 }
 
-// The package as npm would unpack it, measured from the tarball itself.
 async function measurePackage(path) {
   const dir = await mkdtemp(resolve(tmpdir(), "libfx-size-"));
   const untar = spawnSync("tar", ["-xzf", path, "-C", dir, "--strip-components=1"]);
@@ -150,8 +103,6 @@ const measured = {};
 const libfx = await measurePackage(tarball);
 try {
   measured.libfx = { packed: libfx.packed, unpacked: libfx.unpacked };
-  // The .wasm files as a deployment carries them, and the JavaScript every
-  // agent loads, compressed as a browser downloads it.
   for (const file of ["fx-core.wasm", "fx-term.wasm"]) measured[file] = { bytes: (await stat(join(libfx.dir, file))).size };
   for (const file of ["engine.js", "wasm-runtime.js", "fx-sdk.js"]) {
     measured[file] = { gzip: gzipSync(await readFile(join(libfx.dir, file)), { level: 9 }).length };
@@ -163,10 +114,6 @@ try {
 } finally {
   await rm(libfx.dir, { recursive: true, force: true });
 }
-// Functions that point the frame pointer at their frame record: on arm64,
-// `add x29, sp, #imm` (or `mov x29, sp`); on x86-64, `push rbp; mov rbp, rsp`.
-// An addon built with frame pointers has about 5,000, and one built without
-// them a few hundred at most.
 function frameRecordSetups(addon, packageName) {
   let count = 0;
   if (packageName.includes("arm64")) {
@@ -178,8 +125,6 @@ function frameRecordSetups(addon, packageName) {
   return count;
 }
 const miscompiled = [];
-// Descriptions of three built-in tools. Each must still be in fx's source, so
-// the check can't pass only because a description was reworded.
 const toolSource = await readFile(new URL("../../src/builtins/tools.zig", import.meta.url), "utf8");
 const toolDescriptions = [
   "Fetch a public http(s) URL the user named and return its text",
@@ -195,7 +140,6 @@ for (const [name, path] of Object.entries(nativeTarballs(nativeDir))) {
   const platform = await measurePackage(path);
   measured[name] = { packed: platform.packed, unpacked: platform.unpacked };
   const addon = await readFile(join(platform.dir, "libfx.node"));
-  // .eh_frame on Linux, __eh_frame and __unwind_info on macOS.
   for (const section of ["eh_frame", "__unwind_info"]) if (addon.includes(section)) miscompiled.push(`${name}: has ${section}`);
   const frames = frameRecordSetups(addon, name);
   if (frames < 1000) miscompiled.push(`${name}: only ${frames} functions set up a frame record`);
@@ -222,7 +166,6 @@ if (sizesOutPath !== null) await writeFile(sizesOutPath, `${JSON.stringify(measu
 
 const { lines, warnings, failures } = judgePackageSizes({ measured, ceilings, base, event, growthLabel, changedFiles });
 for (const line of lines) console.log(line);
-// GitHub reads these lines as annotations on the run.
 for (const warning of warnings) console.log(`::warning::${warning}`);
 for (const failure of failures) console.log(`::error::${failure}`);
 assert.deepEqual(failures, [], `the package sizes broke a rule in package-size-rules.mjs:\n${failures.join("\n")}`);

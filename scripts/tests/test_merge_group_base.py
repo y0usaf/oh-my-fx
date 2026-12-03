@@ -1,11 +1,3 @@
-"""Runs the change detectors of the merge queue's required checks on queue commits.
-
-A merge queue commit can sit on the pull requests queued before it, or on the
-other commits of a rebased pull request, so its first parent is not always the
-queue's base. Each test builds such a queue in a throwaway repository, clones
-it as the workflow's checkout does, and runs the workflow's own detection step
-there with a `merge_group` event.
-"""
 
 from __future__ import annotations
 
@@ -21,9 +13,6 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 
-# Each required check's detection step: its workflow, the step's name line,
-# the env its expressions give a merge_group event, and the output that a
-# change to every watched path below must set.
 DETECTORS = {
     "ci": (
         "ci.yml",
@@ -45,12 +34,10 @@ DETECTORS = {
     ),
 }
 
-# One change that every detector above acts on.
 WATCHED = ("src/mcp/engine.zig", "src/tools/shell/shell.zig", "build.zig")
 
 
 def run_block(workflow: str, name_line: str) -> str:
-    """Returns the shell script of the step that starts with `name_line`."""
     start = workflow.index(name_line) + len(name_line)
     lines = workflow[start:].splitlines()
     for index, line in enumerate(lines):
@@ -69,7 +56,6 @@ def run_block(workflow: str, name_line: str) -> str:
 
 
 def isolated_env(home: pathlib.Path, **extra: str) -> dict[str, str]:
-    """git without the user's or the system's config or any GIT_* variable."""
     return {
         "PATH": os.environ["PATH"],
         "HOME": str(home),
@@ -130,9 +116,6 @@ class MergeGroupBaseTests(unittest.TestCase):
         self.commit(self.origin, name)
 
     def queue_two_pull_requests(self) -> str:
-        """Queues a pull request that changes every watched path, then a
-        docs-only one on top of it, as GitHub's merge queue does when it
-        groups or stacks entries. Returns the second entry's queue branch."""
         self.branch_with("first", WATCHED)
         self.branch_with("second", ("docs/guide.md",))
         queue = "gh-readonly-queue/main/pr-2-second"
@@ -142,8 +125,6 @@ class MergeGroupBaseTests(unittest.TestCase):
         return queue
 
     def queue_rebased_pull_request(self) -> str:
-        """Queues one rebased pull request whose first commit changes every
-        watched path and whose last commit changes only docs."""
         queue = "gh-readonly-queue/main/pr-3-rebased"
         self.git(self.origin, "checkout", "-q", "-B", queue, "main")
         for path in WATCHED:
@@ -154,7 +135,6 @@ class MergeGroupBaseTests(unittest.TestCase):
         return queue
 
     def detect(self, detector: str, queue: str, event: dict | None = None) -> subprocess.CompletedProcess:
-        """Clones `queue` with the checkout's depth and runs the detector's step."""
         workflow_name, name_line, step_env, _ = DETECTORS[detector]
         clone = self.root / f"clone-{detector}-{queue.rsplit('/', 1)[-1]}"
         subprocess.run(
@@ -163,7 +143,6 @@ class MergeGroupBaseTests(unittest.TestCase):
             capture_output=True,
             env=isolated_env(self.home),
         )
-        # The step calls the repository's scripts by relative path.
         (clone / "scripts").symlink_to(REPO_ROOT / "scripts", target_is_directory=True)
         script = self.root / f"{detector}.sh"
         script.write_text(run_block((WORKFLOWS / workflow_name).read_text(encoding="utf-8"), name_line), encoding="utf-8")
@@ -183,7 +162,6 @@ class MergeGroupBaseTests(unittest.TestCase):
             RUNNER_TEMP=str(runner_temp),
             **step_env,
         )
-        # GitHub's default run shell.
         result = subprocess.run(["bash", "-e", str(script)], cwd=clone, env=env, capture_output=True, text=True)
         result.stdout = output.read_text(encoding="utf-8")
         shutil.rmtree(clone)
@@ -222,7 +200,6 @@ class MergeGroupBaseTests(unittest.TestCase):
             {"merge_group": {}},
             {"merge_group": {"base_sha": "main"}},
             {"merge_group": {"base_sha": None}},
-            # The shell drops a trailing newline, so the check must read the raw value.
             {"merge_group": {"base_sha": self.base_sha + "\n"}},
             {"merge_group": {"base_sha": " " + self.base_sha}},
         )

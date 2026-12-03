@@ -1,8 +1,5 @@
 name: macOS arm64 PGSO candidate
 
-# This runs every night on main, and the stable release always runs it.
-# Pull requests do not run it: dispatch this workflow on a branch to qualify a
-# change.
 on:
   workflow_call:
     inputs:
@@ -23,15 +20,9 @@ on:
         description: fx's Google OAuth client secret, built into the binary for plan sign-in
         required: false
   workflow_dispatch:
-  # Pull requests do not run this qualification: it takes over an hour, and
-  # every stable release runs it. A pull request that changes the PGSO
-  # pipeline runs it with `gh workflow run pgso-macos-arm64.yml --ref <branch>`.
   schedule:
     - cron: "43 5 * * *"
 
-# A called workflow evaluates this group with its caller's github context, so
-# github.workflow keeps the Release workflow's call apart from a manual
-# dispatch on the same branch, which would otherwise cancel it.
 concurrency:
   group: pgso-macos-arm64-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -57,7 +48,7 @@ jobs:
       startup: ${{ steps.plan.outputs.startup }}
       heavy: ${{ steps.plan.outputs.heavy }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
 
@@ -77,7 +68,6 @@ jobs:
 
       - name: Build immutable seed artifacts
         env:
-          # Only release runs ask for it; nightly and dispatched runs build without it.
           FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ inputs.embed-google-client-secret && secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
         run: |
           python3 -m scripts.pgso build \
@@ -108,7 +98,7 @@ jobs:
 
       - name: Upload immutable seed
         id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: pgso-seed-${{ github.sha }}-attempt-${{ github.run_attempt }}
           overwrite: true
@@ -132,7 +122,7 @@ jobs:
       max-parallel: 20
       matrix: ${{ fromJSON(needs.seed.outputs.training) }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
 
@@ -151,7 +141,7 @@ jobs:
         working-directory: tests/e2e
 
       - name: Download immutable seed
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ needs.seed.outputs.artifact-id }}
           merge-multiple: true
@@ -176,7 +166,7 @@ jobs:
 
       - name: Upload training evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: pgso-training-${{ github.sha }}-${{ matrix.id }}-attempt-${{ github.run_attempt }}
           overwrite: true
@@ -197,7 +187,7 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
 
@@ -211,14 +201,14 @@ jobs:
           llvm: "true"
 
       - name: Download immutable seed
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ needs.seed.outputs.artifact-id }}
           merge-multiple: true
           path: ${{ runner.temp }}/fx-pgso-seed
 
       - name: Download all training shards
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: pgso-training-${{ github.sha }}-*
           path: ${{ runner.temp }}/fx-pgso-training
@@ -237,7 +227,7 @@ jobs:
       - name: Upload candidate and build evidence
         id: upload
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: pgso-candidate-${{ github.sha }}-attempt-${{ github.run_attempt }}
           overwrite: true
@@ -277,7 +267,7 @@ jobs:
       max-parallel: 20
       matrix: ${{ fromJSON(needs.seed.outputs.behavior) }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
 
@@ -295,8 +285,6 @@ jobs:
         run: bun install --frozen-lockfile
         working-directory: tests/e2e
 
-      # The fake Vercel API runs the sandbox scripts with GNU find, GNU coreutils and bash 4.4, as the Linux sandbox has them.
-      # Only the jobs that run verify-runner or verify-sandbox-provider need them.
       - name: Install the GNU tools the runner E2E files need
         if: contains(matrix.scenarios, 'verify-runner') || contains(matrix.scenarios, 'verify-sandbox-provider')
         env:
@@ -304,7 +292,7 @@ jobs:
         run: brew install --quiet bash coreutils findutils
 
       - name: Download candidate
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ needs.candidate.outputs.artifact-id }}
           merge-multiple: true
@@ -328,7 +316,7 @@ jobs:
 
       - name: Upload behavior evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: pgso-behavior-${{ github.sha }}-${{ matrix.id }}-attempt-${{ github.run_attempt }}
           overwrite: true
@@ -352,7 +340,7 @@ jobs:
       max-parallel: 6
       matrix: ${{ fromJSON(needs.seed.outputs.startup) }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
 
@@ -366,7 +354,7 @@ jobs:
           hyperfine: "true"
 
       - name: Download candidate
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ needs.candidate.outputs.artifact-id }}
           merge-multiple: true
@@ -387,7 +375,7 @@ jobs:
 
       - name: Upload startup evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: pgso-startup-${{ github.sha }}-${{ matrix.name }}-attempt-${{ github.run_attempt }}
           overwrite: true
@@ -409,7 +397,7 @@ jobs:
       max-parallel: 6
       matrix: ${{ fromJSON(needs.seed.outputs.heavy) }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
 
@@ -417,7 +405,7 @@ jobs:
         run: test "$(uname -m)" = arm64
 
       - name: Download candidate
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ needs.candidate.outputs.artifact-id }}
           merge-multiple: true
@@ -453,7 +441,7 @@ jobs:
 
       - name: Upload heavy-workload evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: pgso-heavy-${{ github.sha }}-${{ matrix.name }}-attempt-${{ github.run_attempt }}
           overwrite: true
@@ -473,7 +461,7 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
 
@@ -481,26 +469,26 @@ jobs:
         run: test "$(uname -m)" = arm64
 
       - name: Download candidate
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ needs.candidate.outputs.artifact-id }}
           merge-multiple: true
           path: ${{ runner.temp }}/fx-pgso-candidate
 
       - name: Download behavior evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: pgso-behavior-${{ github.sha }}-*
           path: ${{ runner.temp }}/fx-pgso-behavior
 
       - name: Download startup evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: pgso-startup-${{ github.sha }}-*
           path: ${{ runner.temp }}/fx-pgso-startup
 
       - name: Download heavy-workload evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: pgso-heavy-${{ github.sha }}-*
           path: ${{ runner.temp }}/fx-pgso-heavy
@@ -520,7 +508,7 @@ jobs:
       - name: Upload aggregate evidence
         id: upload
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: pgso-evidence-macos-arm64-${{ github.sha }}-attempt-${{ github.run_attempt }}
           overwrite: true

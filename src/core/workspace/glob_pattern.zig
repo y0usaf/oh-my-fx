@@ -2,24 +2,20 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
-/// Maximum accepted glob pattern length in bytes.
 pub const max_pattern_bytes: usize = 4096;
 
 const max_pattern_segments: usize = max_pattern_bytes + 1;
 
-/// Error set for compiling a borrowed glob pattern.
 pub const CompileError = error{
     OutOfMemory,
     PatternTooLong,
 };
 
-/// Borrowed, pre-split glob pattern for matching workspace paths.
 pub const Pattern = struct {
     raw: []const u8,
     segments: []const []const u8,
     has_path_separator: bool,
 
-    /// Compiles a borrowed pattern. Caller owns the segment slice and releases it with deinit.
     pub fn compile(alloc: Allocator, raw: []const u8) CompileError!Pattern {
         if (raw.len > max_pattern_bytes) return error.PatternTooLong;
 
@@ -42,7 +38,6 @@ pub const Pattern = struct {
         };
     }
 
-    /// Frees the owned segment slice. The raw pattern bytes are borrowed.
     pub fn deinit(self: *Pattern, alloc: Allocator) void {
         if (self.has_path_separator) alloc.free(self.segments);
         self.* = .{
@@ -52,7 +47,6 @@ pub const Pattern = struct {
         };
     }
 
-    /// Returns true when the pattern matches a path. Patterns without slash match the basename.
     pub fn matchesPath(self: Pattern, candidate_path: []const u8) bool {
         if (!self.has_path_separator) {
             return matchSegment(self.raw, std.Io.Dir.path.basename(candidate_path));
@@ -60,7 +54,6 @@ pub const Pattern = struct {
         return matchSegmented(self.segments, candidate_path);
     }
 
-    /// Returns true when a slash-free pattern matches a single basename.
     pub fn matchesBasename(self: Pattern, basename: []const u8) bool {
         if (self.has_path_separator) return false;
         return matchSegment(self.raw, basename);

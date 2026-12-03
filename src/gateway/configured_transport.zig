@@ -1,9 +1,3 @@
-//! Sends requests to a custom model connection
-//! (`src/core/config/configured_provider.zig`) for every protocol it can
-//! speak: the credential and header rules, the connection's own bounds on how
-//! long a request may wait, the masking of secrets in a server's error text,
-//! and the request for the server's model list. Each protocol's adapter
-//! builds the body and reads the reply.
 const std = @import("std");
 const collections = @import("../core/shared/collections.zig");
 const build_options = @import("build_options");
@@ -23,42 +17,27 @@ const command_auth = if (build_options.libfx) struct {} else @import("../core/au
 const ExtraHeader = if (build_options.libfx) struct { name: []const u8, value: []u8 } else @import("../core/auth/command_helper.zig").Header;
 const Allocator = std.mem.Allocator;
 
-/// fx's own bounds, for a connection whose settings name none.
 pub const default_connect_ms: u32 = 30_000;
 pub const default_first_response_ms: u32 = 120_000;
-/// How long an error body or a model list may take to arrive.
 const short_reply_ms: u32 = 30_000;
 const max_error_bytes = 64 * 1024;
 const max_secret_bytes = 16 * 1024;
-/// The largest model list fx reads. A router lists thousands of models.
 pub const max_models_bytes = 4 * 1024 * 1024;
 
-/// Reads a successful streamed reply. `progress` is told about each event.
 pub const ConsumeFn = *const fn (alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) anyerror!streams.Result;
 
-/// The connection's extra headers with their values read from the
-/// environment (and any helper headers), plus the header its protocol needs.
-/// Free with `deinit`, which wipes the values.
 pub const Headers = struct {
     list: []std.http.Header = &.{},
-    /// How many entries of `list` own a value. Settings headers come first
-    /// (`0..settings_owned`), followed by helper headers (`settings_owned..owned`).
     owned: usize = 0,
     settings_owned: usize = 0,
-    /// The allocation `list` is a prefix of.
     storage: []std.http.Header = &.{},
 
-    /// Fails with `MissingConfiguredProviderHeader` when a header's variable
-    /// is unset or empty, and with `InvalidConfiguredProviderHeader` when its
-    /// value could not travel in a header.
     pub fn resolve(alloc: Allocator, definition: *const definitions.Definition, extra: []const ExtraHeader) !Headers {
         const list = try alloc.alloc(std.http.Header, definition.headers.len + extra.len + 1);
         var headers: Headers = .{ .list = list[0..0], .storage = list };
         errdefer headers.deinit(alloc);
         var version_given = false;
         for (definition.headers) |header| {
-            // `config_runtime.configuredProviderMessage` names the header and
-            // its variable for these errors, by the same rule.
             const value = io.getenv(header.env);
             switch (definitions.header_value(value)) {
                 .usable => {},
@@ -102,9 +81,6 @@ pub const Headers = struct {
         self.* = .{};
     }
 
-    /// `detail` with the bearer token and every header value replaced by
-    /// asterisks, in the forms a server may quote them. Takes `detail` and
-    /// returns owned text.
     fn mask(self: *const Headers, alloc: Allocator, detail: []u8, token: ?[]const u8) Allocator.Error![]u8 {
         var masked = detail;
         if (token) |value| masked = try maskOne(alloc, masked, value);
@@ -143,9 +119,6 @@ fn commandConnection(definition: *const definitions.Definition) command_auth.Con
     };
 }
 
-/// The bearer token `request` carries, checked against the connection's auth.
-/// An adapter calls this before it builds a body, so a request with the wrong
-/// credential fails on that and not on what the body would have held.
 pub fn tokenOf(definition: *const definitions.Definition, request: streams.ModelRequest) !?[]const u8 {
     if (request.credential.credentialSource() != .configured) return error.ConfiguredProviderCredentialRequired;
     const token = request.credential.secret();
@@ -165,10 +138,6 @@ fn firstResponseMs(definition: *const definitions.Definition) u32 {
     return definition.timeouts.first_response_ms orelse default_first_response_ms;
 }
 
-/// Sends `payload` to the connection's request URL and reads the reply with
-/// `consume`. A wait that runs out ends this attempt
-/// (`tests/tla/configured_provider/ConfiguredDeadlines.tla`); request recovery
-/// decides whether to send again.
 pub fn send(alloc: Allocator, definition: *const definitions.Definition, request: streams.ModelRequest, payload: []const u8, consume: ConsumeFn) !streams.Result {
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
     if (definition.auth == .command) {
@@ -192,7 +161,6 @@ pub fn send(alloc: Allocator, definition: *const definitions.Definition, request
         return result;
     }
     const token = try tokenOf(definition, request);
-    // Before anything is sent: a header that cannot be filled in fails here.
     var headers = try Headers.resolve(alloc, definition, &.{});
     defer headers.deinit(alloc);
     return postAndClassify(alloc, definition, request, token, &headers, payload, consume);
@@ -207,7 +175,6 @@ fn postAndClassify(
     payload: []const u8,
     consume: ConsumeFn,
 ) !streams.Result {
-    // The wait the request is in, so a bound that runs out can name itself.
     var wait: request_deadlines.Wait = .connecting;
     return post(alloc, definition, request, token, headers, payload, consume, &wait) catch |err| {
         request.attempt_evidence.network_failure = client_mod.networkFailureEvidence(err, request.delivery.load());
@@ -253,13 +220,10 @@ fn post(
     const http = &opened.request;
     var watch: client_mod.ConnectionWatch = .init(.{
         .timeout_ms = firstResponseMs(definition),
-        // The connection's own bound holds for every request on it. Without
-        // one, a request with a deadline of its own needs no stall window.
         .stall_timeout_ms = if (timeouts.stall_ms) |stall_ms| stall_ms else client_mod.ConnectionWatch.bodyStallTimeoutMs(request.deadline),
     });
     defer watch.stop();
     if (http.connection) |connection| try watch.start(request.cancel_flag, request.deadline, connection.stream_writer.stream);
-    // The wait for the first response also bounds sending the request.
     if (watch.armHead()) |err| return err;
     http.transfer_encoding = .{ .content_length = payload.len };
     var buffer: [8192]u8 = undefined;
@@ -273,7 +237,6 @@ fn post(
     if (watch.commitHead()) |err| return err;
     wait.* = .streaming;
     if (response.head.status != .ok) {
-        // An error body is read under its own bound.
         watch.stop();
         watch = .init(.{ .patient = true, .stall_timeout_ms = std.math.maxInt(i64) });
         if (http.connection) |connection| try watch.start(request.cancel_flag, phaseDeadline(short_reply_ms, request.deadline), connection.stream_writer.stream);
@@ -299,8 +262,6 @@ fn post(
         result.deinit(alloc);
         return err;
     }
-    // A reply that reports its own failure may quote a secret, as an error
-    // body may.
     if (result == .failed and result.failed.ownership == .owned) {
         if (result.failed.detail) |detail| {
             result.failed.detail = null;
@@ -315,7 +276,6 @@ fn post(
 
 pub const ModelsFailure = enum {
     cancelled,
-    /// The connection's bearer variable, or a header's, is unset.
     credential,
     transport,
     timeout,
@@ -335,7 +295,6 @@ pub const ModelsFailure = enum {
 };
 
 pub const ModelsResult = union(enum) {
-    /// Owned ids, in the server's order, without duplicates. Free with `freeIds`.
     ids: std.ArrayList([]u8),
     failure: ModelsFailure,
 };
@@ -389,17 +348,10 @@ const ModelsOperation = struct {
     }
 };
 
-/// A cut-off or broken answer is `malformed`; any other failure to get one is `transport`.
 fn modelsFailureFor(err: anyerror) ModelsFailure {
     return if (catalog_fetch_failure.classify(err).category == .malformed_response) .malformed else .transport;
 }
 
-/// Asks the connection's server for its model list (`GET {base_url}/models`)
-/// with the connection's own key and headers, read from the environment here
-/// because a model list request carries no credential of its own. One
-/// request, bounded by the connection's wait for a first response; a reply
-/// that arrives at the bound loses (`tests/tla/configured_provider/ConfiguredCatalog.tla`
-/// RequestSettles, TokenStaysWithItsConnection).
 pub fn fetchModelIds(alloc: Allocator, definition: *const definitions.Definition, cancel_flag: ?*std.atomic.Value(bool)) Allocator.Error!ModelsResult {
     var never_cancelled = std.atomic.Value(bool).init(false);
     const cancel = cancel_flag orelse &never_cancelled;
@@ -480,9 +432,6 @@ fn fetchModelsWithAuth(
     return parseModelIds(alloc, response.body);
 }
 
-/// The ids in a model list body: `{"data":[{"id":...}]}`, as OpenAI-style
-/// servers send it, or a bare array of the same entries. An entry with no
-/// usable id is skipped; a body of another shape is malformed.
 pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsResult {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -513,7 +462,6 @@ pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsR
         const owned = try alloc.dupe(u8, id);
         errdefer alloc.free(owned);
         try ids.append(alloc, owned);
-        // The map must not point into `parsed`, which a longer-lived caller frees.
         slot.key_ptr.* = owned;
     }
     return .{ .ids = ids };
@@ -521,8 +469,6 @@ pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsR
 
 test "model list ids keep the server's order, drop repeats, and skip entries with no usable id" {
     const alloc = std.testing.allocator;
-    // The reply a real local server sent, as recorded in
-    // tests/e2e/fixtures/custom-endpoint-captures/models.json.
     const captured = "{\"object\":\"list\",\"data\":[{\"id\":\"qwen2.5:0.5b\",\"object\":\"model\",\"created\":1790619955,\"owned_by\":\"library\"},{\"id\":\"qwen2.5:1.5b\",\"object\":\"model\",\"created\":1789143667,\"owned_by\":\"library\"}]}";
     var result = try parseModelIds(alloc, captured);
     defer freeIds(alloc, &result.ids);
@@ -562,9 +508,6 @@ test "model list parsing releases its ids on any allocation failure" {
     try std.testing.checkAllAllocationFailures(@import("../core/shared/testing_allocator.zig").no_resize, testParseAllocations, .{});
 }
 
-/// Asks a custom connection for its model list through a loopback server that
-/// sends `answer`, or a closed port when `answer` is null. The result must be
-/// the failure `expected`.
 fn expectModelListFailure(answer: ?[]const u8, expected: ModelsFailure) !void {
     const alloc = std.testing.allocator;
     var server: ?raw_answer_testing.AnswerServer = null;
@@ -650,9 +593,7 @@ const CaptureServer = struct {
                 self.count = index + 1;
                 var write_buffer: [4096]u8 = undefined;
                 var writer = stream.writer(zio, &write_buffer);
-                // A client that already hung up needs no answer; the test checks what the client got.
                 writer.interface.writeAll(answer) catch {};
-                // A failed flush is the same hang-up.
                 writer.interface.flush() catch {};
             }
         }

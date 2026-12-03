@@ -1,24 +1,3 @@
-//! A JSON-lines shell around the real `fx mcp call` bridge core, for the Bun
-//! drivers.
-//!
-//! Built from `src/core/mcp_host/mcp_call.zig` (or a planted-bug copy of it)
-//! as the `mcp_call` module. `--capacity N` sets the calls in flight at once
-//! and `--entries M` the requests the core holds at once, as MaxInFlight and
-//! MaxEntries do in the model. On start it prints the core's zero state. Then
-//! it reads one event per line and prints one line per event:
-//!
-//!   in:  {"event":"started","token":"t1"}
-//!        {"event":"request","token":"t1","version":1}
-//!        {"event":"authorized","id":0,"allow":true}
-//!        {"event":"call_finished","id":0,"outcome":"ok"}
-//!        {"event":"queue_timeout","id":1}
-//!   out: {"state":{"open":true,"next":1,"registered":[...],"entries":[...]},"out":[...]}
-//!
-//! `state` is `mcp_call.abstract`, and `out` is the effects `step` returned,
-//! in the spec's record shapes. The harness is a shell: it maps the model's
-//! names for owners and tokens onto the core's ids and 32-byte tokens and
-//! back, and holds the state between lines. A crash is the driver killing
-//! this process.
 const std = @import("std");
 const mcp_call = @import("mcp_call");
 

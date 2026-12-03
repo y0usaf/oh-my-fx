@@ -148,8 +148,6 @@ test "Google reviewer request carries the forced decision tool and no response_f
     try std.testing.expect(std.mem.find(u8, body, "\"name\":\"permission_decision\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"tool_choice\":\"any\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"response_format\"") == null);
-    // The pending call has no Gemini signature, so Google refuses the review
-    // with HTTP 400 unless the skip step comes right before it.
     try std.testing.expect(std.mem.find(u8, body, "skip_thought_signature_validator") != null);
     try std.testing.expect(std.mem.find(
         u8,

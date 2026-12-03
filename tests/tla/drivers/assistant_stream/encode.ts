@@ -1,5 +1,3 @@
-// Token to bytes. Each piece carries at most one leading space, so one piece is
-// one token and the streamed text reads as the model's source.
 import type { Sequence, Tok } from "./model";
 
 export function bytesOf(tok: Tok, index: number): string {
@@ -16,8 +14,6 @@ export function bytesOf(tok: Tok, index: number): string {
   }
 }
 
-// No space next to a line break, none before a closing mark, none after an
-// opening mark: CommonMark would not close or open the emphasis otherwise.
 export function pieceOf(seq: Sequence, index: number): string {
   const tok = seq[index]!;
   const prev = index > 0 ? seq[index - 1] : undefined;

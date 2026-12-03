@@ -1,49 +1,3 @@
-// Runs the built fx binary along tests/tla/subagent/SteerQueue.tla: main's
-// messages into its subagents' running turns (Owner.steer in
-// src/core/subagent/managed_owner.zig).
-//
-// Each walk is one `fx ask` against a local fake gateway. The driver plays
-// main's model and every subagent's model. Main's replies call the subagent
-// tool: `message` to start an idle subagent or steer a working one, `stop`,
-// and `close`. A subagent's model request is held until the driver lets it
-// go: a tool call makes the subagent's next step read every waiting message,
-// and a final answer ends its work. So the driver decides when each event
-// happens, and fx decides what to answer.
-//
-// The walk is planned from the model's enabled actions (spec to code), and
-// after every event the driver compares what fx answered with what the model
-// predicts. Then TLC replays the whole run through the model's own actions
-// (SteerQueueTrace.tla, code to spec). Messages that can't be refused go in
-// one model step; one that the model may refuse goes alone, so the order fx
-// handles them in never matters.
-//
-// Entries leave only at a new work and a close. With fx's trace on, the
-// driver checks each start's `feedback_settled_dropped` count and each
-// close's `feedback_forgotten` count against what the model holds for that
-// subagent (SteerQueue.tla EntriesFromThisWork and ClosedHoldsNothing).
-//
-// The first walk, "lifetime", is fixed: 64 messages, read, then one more,
-// which fx before the fix refused; a second subagent filled to exactly 64
-// unread, one more refused, read, then one more accepted. The rest are seeded
-// random walks. --self-check also replays the lifetime walk through the model
-// of fx before the fix (Bug = "today"), which must reject it.
-//
-// --stress N starts --children subagents (20 by default in this mode) and
-// sends each 30 messages per round for N rounds, reading after each round;
-// it prints the wall time and fx's peak memory, and TLC checks the trace.
-// --race N lets every subagent read while main's next messages go in, for N
-// rounds; the order is not fixed, so instead of a trace it checks that every
-// accepted message reaches its subagent exactly once and none is refused.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/subagent/driver.ts
-//   bun tests/tla/drivers/subagent/driver.ts --self-check --random 8 --seed 7
-//   bun tests/tla/drivers/subagent/driver.ts --random 0 --stress 10
-//   bun tests/tla/drivers/subagent/driver.ts --random 0 --race 20 --children 6
-//
-// Exit codes: 0 every walk matched and TLC accepted it (and the self-check
-// rejected), 1 fx answered something the model doesn't allow, 2 a toolchain,
-// build, or harness failure.
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary, targetHelpers, targetModule, testEnvironment } from "../lib/context";
@@ -53,9 +7,6 @@ const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 
 const CAP = 64;
 const MAIN_MARK = "DRIVER_MAIN";
-// A long walk fills main's context, and fx compacts it mid-turn. That
-// request is not one of main's steps; it gets plain notes, as the E2E tests'
-// fake gateways give.
 const COMPACTION_MARK = "You write compaction notes";
 
 type Op = "start" | "steer" | "read" | "end" | "cancel" | "close";
@@ -102,7 +53,6 @@ function rng(seed: number): () => number {
   };
 }
 
-// The model's state and actions, as SteerQueue.tla with Bug = "none".
 class Model {
   spawned = new Map<string, boolean>();
   running = new Map<string, boolean>();
@@ -169,7 +119,6 @@ function names(count: number): string[] {
   return Array.from({ length: count }, (_, i) => `c${i + 1}`);
 }
 
-// Ends every running subagent, reading first where messages wait.
 function finish(model: Model, plan: Planned[]) {
   for (const c of model.children) {
     if (!model.running.get(c)) continue;
@@ -206,7 +155,6 @@ function randomPlan(seed: number, count: number, ops: number): { children: strin
     if (choices.length === 0) break;
     const next = pick(choices);
     if (next.op === "steer") {
-      // Bursts that stop short of the limit, reach it, or go past it.
       const room = CAP - model.waiting.get(next.child)!;
       const burst = pick([1, 2, 5, Math.max(1, room - 1), room, room + 1, room + 2]);
       for (let i = 0; i < burst; i += 1) { model.apply("steer", next.child); plan.push(next); }
@@ -240,7 +188,6 @@ function allStrings(value: unknown, out: string[] = []): string[] {
   return out;
 }
 
-// The text of tool result `id` in a request body, or "" when it has none.
 function toolResultText(body: string, id: string): string {
   let found = "";
   const walk = (value: any) => {
@@ -270,8 +217,6 @@ const marker = (c: string, n: number) => `MSG-${c}-${String(n).padStart(5, "0")}
 
 type Outcome = { events: Event[]; mismatch: Event | null; seconds: number; maxRss: number | null; exit: number | null; stderr: string; delivery: string[]; compactions: number };
 
-// Runs one planned walk on the built fx. In race mode the plan is ignored
-// and `race` rounds of concurrent reads and messages run instead.
 async function runWalk(label: string, children: string[], plan: Planned[], scratch: string, race = 0): Promise<Outcome> {
   const helpers = await targetHelpers();
   const fakeModel: string = helpers.FAKE_GATEWAY_MODEL;
@@ -313,7 +258,6 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
     const timer = setTimeout(() => reject(new Error(`${label}: ${c} sent no model request within ${ms} ms`)), ms);
     waiters.set(c, [...(waiters.get(c) ?? []), (body) => { clearTimeout(timer); resolve(body); }]);
   });
-  // How many works of subagent `c` main's saved log has finished.
   const finishedCount = (c: string): number => {
     const root = join(home, ".fx", "sessions", "v2");
     if (!existsSync(root)) return 0;
@@ -328,7 +272,6 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
     }
     return count;
   };
-  // fx's ids for subagent `c`, from main's saved log.
   const childIds = (c: string): Set<string> => {
     const ids = new Set<string>();
     const root = join(home, ".fx", "sessions", "v2");
@@ -342,7 +285,6 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
     }
     return ids;
   };
-  // The counts of every `event` trace line for subagent `c`.
   const traceCounts = (event: string, c: string): number[] => {
     if (!existsSync(tracePath)) return [];
     const ids = childIds(c);
@@ -352,8 +294,6 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
     }
     return counts;
   };
-  // How many entries of `c` fx dropped at its last start or close, against
-  // the `kept` entries the model holds. fx traces only a drop of one or more.
   const dropped = async (event: string, c: string, kept: number): Promise<number> => {
     const key = `${event} ${c}`;
     const before = traceSeen.get(key) ?? 0;
@@ -383,8 +323,6 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
       console.error(`${label}: event ${events.length}, ${planned.op} ${planned.child}: fx ${str(result)}, model ${str(predicted)}`);
     }
   };
-  // After a mismatch the walk stops: every held subagent ends, so fx ask
-  // can deliver their reports and exit.
   const releaseAll = () => {
     for (const [c, resolve] of held) { held.delete(c); resolve(final(`DONE ${c}`)); }
   };
@@ -395,7 +333,6 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
     resolve(response);
   };
 
-  // Child-side events run here, while main's request waits.
   const runChildEvent = async (planned: Planned) => {
     const c = planned.child;
     const predicted = model.apply(planned.op, c);
@@ -466,7 +403,6 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
     return tools(batch.map((call) => ({ id: call.id, name: "subagent", input: call.input })));
   };
 
-  // Race mode: every running subagent reads while main's messages go in.
   let raceRound = 0;
   const raceStep = async (): Promise<Response> => {
     if (raceRound === 0) {
@@ -475,16 +411,13 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
     }
     if (raceRound <= race) {
       raceRound += 1;
-      // Each subagent takes a step now, while the next messages go in.
       const reads = children.map((c) => { release(c, readCall(c)); return nextArrival(c); });
       const batch = children.flatMap((c) => Array.from({ length: 8 }, () => toolCall({ op: "steer", child: c }, "accepted")));
       await Promise.all(reads);
       return send(batch);
     }
-    // Once: the subagents' reports wake main again after its final answer.
     if (raceRound > race + 1) return final("DRIVER_DONE");
     raceRound += 1;
-    // Read until each subagent has seen every accepted message, then end it.
     for (const c of children) {
       for (let attempt = 0; attempt < 4; attempt += 1) {
         release(c, readCall(c));
@@ -508,8 +441,6 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
           await runChildEvent(planned);
           continue;
         }
-        // Main-side: messages the model accepts go together; anything else
-        // goes alone.
         const batch: Call[] = [];
         while (index < plan.length) {
           const next = plan[index]!;
@@ -521,7 +452,6 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
           if (!(next.op === "steer" && predicted === "accepted")) break;
           const following = plan[index];
           if (!following || following.op !== "steer" || batch.length >= 200) break;
-          // The next message might be refused: it goes in its own step.
           if (model.waiting.get(following.child)! >= CAP) break;
         }
         return send(batch);
@@ -588,7 +518,6 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
   gateway.stop();
   const seconds = Number(((performance.now() - started) / 1000).toFixed(2));
   const maxRss = child.resourceUsage()?.maxRSS ?? null;
-  // Race mode: each accepted message reaches its subagent exactly once.
   const delivery: string[] = [];
   if (race > 0) {
     for (const c of children) {

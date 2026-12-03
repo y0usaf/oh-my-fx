@@ -5,7 +5,6 @@ import { assertToolNotUsed, cleanupWorkDir, createWorkDir, runEval } from "./eva
 
 const TIMEOUT = 240_000;
 const CLI_TIMEOUT = 180;
-// Unique to the build's last line, so the answer can only come from there.
 const FAILURE_DETAIL = "checksum mismatch in bundle-7f3a";
 
 let workDir: string | null = null;
@@ -29,8 +28,6 @@ describe("eval: long command output", () => {
           cwd: workDir,
           timeoutSec: CLI_TIMEOUT,
           setup: async (dir: string) => {
-            // About 100 KB of steps, more than the 64 KiB a running command
-            // keeps, then the line that says why the build stopped.
             const script = join(dir, "build.sh");
             writeFileSync(
               script,
@@ -49,8 +46,6 @@ describe("eval: long command output", () => {
         call.name === "shell" && /build\.sh/.test(call.command_result?.command ?? "")
       );
       expect(builds.length, "expected exactly one shell run of ./build.sh").toBe(1);
-      // The last line must be in the first shell result, so the model must
-      // not need to read the full output again.
       assertToolNotUsed(result, "read_tool_result");
       expect(result.json.output).toContain(FAILURE_DETAIL);
     },

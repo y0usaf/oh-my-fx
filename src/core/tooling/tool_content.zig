@@ -30,9 +30,6 @@ pub fn parseRichResult(alloc: Allocator, bytes: []const u8, text_limit: usize, i
     return .{ .rich = .{ .text = body, .images = images, .is_error = is_error } };
 }
 
-/// Names each image a libfx host stored before it sent the result: one whose
-/// decoded bytes hash to a `stored` mark the result carries. A mark that
-/// matches no image leaves the images inline.
 fn nameStoredImages(alloc: Allocator, images: []types.ToolImage, values: []const std.json.Value) Allocator.Error!void {
     var marks: usize = 0;
     for (values) |item| {
@@ -63,8 +60,6 @@ fn nameStoredImages(alloc: Allocator, images: []types.ToolImage, values: []const
     if (named < marks) debug_trace.logf("tools", "event=host_tool_images_not_stored marks={d} named={d} reason=name_mismatch", .{ marks, named });
 }
 
-/// Replaces binary fields in a caller-owned parsed MCP block with delivery notes.
-/// Images themselves travel through the typed result, never JSON text.
 pub fn projectMediaForText(alloc: std.mem.Allocator, content: *std.json.Value) std.mem.Allocator.Error!void {
     if (content.* == .array) {
         for (content.array.items) |*item| try projectMediaBlock(alloc, item);
@@ -112,7 +107,6 @@ test "a host tool image is named only when its stored mark is the digest of its 
             types.freeToolImages(alloc, rich.images);
         }
         try std.testing.expectEqual(@as(usize, 1), rich.images.len);
-        // A mark that does not match leaves the image inline, never lost.
         try std.testing.expectEqualStrings(data, rich.images[0].data);
         try std.testing.expectEqual(case.named, rich.images[0].name != null);
         if (case.named) try std.testing.expectEqualStrings(&name, &rich.images[0].name.?);

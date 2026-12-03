@@ -3,13 +3,9 @@ import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } f
 const protocolVersion = "2026-07-28";
 const wireLogPath = process.env.FX_MCP_WIRE_LOG;
 const pidPath = process.env.FX_MCP_PID_PATH;
-// FX_MCP_RESULT_PAD_BYTES puts that many bytes before the result text, for
-// results too large to pass through the environment.
 const resultText = "p".repeat(Number(process.env.FX_MCP_RESULT_PAD_BYTES ?? "0")) +
   (process.env.FX_MCP_RESULT_TEXT ?? "MODERN_MCP_TOOL_RESULT");
 const mode = process.env.FX_MCP_MODE ?? "normal";
-// FX_MCP_FAILURE_TEXT is a JSON string: the text a `tool_failure` error carries,
-// or the message of a `tool_protocol_error` JSON-RPC error.
 const failureText = process.env.FX_MCP_FAILURE_TEXT === undefined
   ? "Invalid input: labels require at least one item\nretry rejected"
   : JSON.parse(process.env.FX_MCP_FAILURE_TEXT);
@@ -33,42 +29,23 @@ const catalogDelayMs = Math.max(
   Number(process.env.FX_MCP_CATALOG_DELAY_MS ?? "0") || 0,
 );
 const rawFormSchema = process.env.FX_MCP_RAW_FORM_SCHEMA;
-// FX_MCP_LIST_REPLY is raw JSON text that goes out as written after the id of every tools/list reply: `"result":{...}`
-// or `"error":{...}`. A test gives fx a list it refuses, with a repeated or escaped key that JSON.stringify cannot write.
 const rawListReply = process.env.FX_MCP_LIST_REPLY;
-// FX_MCP_LIST_LINE is a whole tools/list reply line as written, with `{id}` standing for the request's id: a test puts the
-// id after a part fx cannot read, so that the line names no request.
 const rawListLine = process.env.FX_MCP_LIST_LINE;
 const rawFormSchemaMark = "raw-form-schema-mark";
-// FX_MCP_MRTR_RAW is JSON: the rounds of mode mrtr_raw, `[{ "requests": "<raw JSON text>", "state": "<raw JSON text>" }]`.
-// FX_MCP_RAW_LINES is a file that gets every tools/call line exactly as it arrived, before anything reads it.
 const mrtrRawRounds = process.env.FX_MCP_MRTR_RAW ? JSON.parse(process.env.FX_MCP_MRTR_RAW) : [];
 const rawLinesPath = process.env.FX_MCP_RAW_LINES;
 let mrtrRawCalls = 0;
 const compactField = process.env.FX_MCP_COMPACT_FIELD ? JSON.parse(process.env.FX_MCP_COMPACT_FIELD) : null;
-// FX_MCP_CALL_DELAY_MS holds each tools/call that long before answering it,
-// so a test with a short operation_timeout_ms can land just before or just
-// after the deadline. FX_MCP_CATALOG_DELAY_MS does the same for discovery.
 const callDelayMs = Math.max(
   0,
   Number(process.env.FX_MCP_CALL_DELAY_MS ?? "0") || 0,
 );
-// In mode subscription_cache the tool is renamed 50 ms after fx listens, unless
-// FX_MCP_LIST_CHANGE_RELEASE_PATH is set: then the rename waits until that file
-// exists, so a test can change the list at a moment it picks.
 const listChangeReleasePath = process.env.FX_MCP_LIST_CHANGE_RELEASE_PATH;
-// FX_MCP_CALL_RELEASE_PATH holds each tools/call until that file exists, and
-// FX_MCP_CALL_STARTED_PATH gets this process's pid when a call arrives, so a
-// test can act while a call is out and then let it end.
 const callReleasePath = process.env.FX_MCP_CALL_RELEASE_PATH;
 const callStartedPath = process.env.FX_MCP_CALL_STARTED_PATH;
-// FX_MCP_FOREVER_STARTED_PATH gets a line when a progress_forever call starts.
 const foreverStartedPath = process.env.FX_MCP_FOREVER_STARTED_PATH;
-// FX_MCP_FOREVER_GATE_PATH: a progress_forever call sends no progress until this file exists.
 const foreverGatePath = process.env.FX_MCP_FOREVER_GATE_PATH;
 const foreverCalls = new Map();
-// A held call ends with its input: fx closing a stopped server's input must
-// still let the process exit.
 const heldCalls = new Set();
 process.stdin.on("end", () => {
   for (const timer of heldCalls) clearInterval(timer);
@@ -82,9 +59,6 @@ const collidingChoices = [
   { const: "escape-raw", title: "Collision\u001b[2J" },
   { const: "escape-literal", title: "Collision\\x1b[2J" },
 ];
-// typed_arguments: a tool whose fields have other types than string, checked
-// on each call the way strict servers such as Datadog's do, with a -32602
-// error that names the first field of the wrong type.
 const typedArgumentsSchema = {
   type: "object",
   properties: {
@@ -104,19 +78,14 @@ let subscriptionRequestId;
 const stalledRequestIds = new Set();
 let buffer = Buffer.alloc(0);
 
-// Written whole: the test polls for the file and reads it at once, and the temp
-// name is this process's own: two copies can share one pid path
-// (mcp-shared.test.ts "stdio MCP fixtures that share one pid path").
 if (pidPath) {
   const pidTempPath = `${pidPath}.${process.pid}.tmp`;
   writeFileSync(pidTempPath, String(process.pid));
   renameSync(pidTempPath, pidPath);
 }
-// Some servers keep running after their input closes, or ignore SIGTERM.
 if (process.env.FX_MCP_IGNORE_EOF === "1") setInterval(() => {}, 1 << 30);
 if (process.env.FX_MCP_IGNORE_TERM === "1") process.on("SIGTERM", () => {});
 const eofPath = process.env.FX_MCP_EOF_PATH;
-// A server slow to start: its first answer comes this late.
 const discoverDelayMs = Number(process.env.FX_MCP_DISCOVER_DELAY_MS ?? "0") || 0;
 if (eofPath) process.stdin.on("end", () => appendFileSync(eofPath, `${process.pid}\n`));
 if (environmentCapturePath) {
@@ -133,8 +102,6 @@ if (process.env.FX_MCP_ENV_NAMES_CAPTURE) {
 }
 if (stallRecovery) setInterval(() => {}, 1000);
 
-// FX_MCP_ESCAPE_KEYS=mode,url: write each of these keys with one \uXXXX escape (mode becomes m\u006fde) in every
-// message this server sends. The bytes still mean the same key to any JSON reader that decodes keys.
 const escapedKeys = (process.env.FX_MCP_ESCAPE_KEYS ?? "").split(",").filter(Boolean);
 function writeEscapedKeys(line) {
   for (const key of escapedKeys) {
@@ -144,9 +111,6 @@ function writeEscapedKeys(line) {
   return line;
 }
 
-// structured_copy_line: a result whose text repeats its structuredContent as JSON with other spacing, as the MCP spec
-// asks, on one stdout line FX_MCP_LINE_BYTES long or one byte shorter, so a test can put a result right under fx's
-// line limit.
 function structuredCopyLine(id) {
   const reply = (blob) => ({
     jsonrpc: "2.0",
@@ -163,7 +127,6 @@ function structuredCopyLine(id) {
 
 function send(message) {
   let line = writeEscapedKeys(JSON.stringify(message));
-  // A form schema given as raw JSON text goes out as written, with its escapes.
   if (rawFormSchema !== undefined) line = line.replace(`"${rawFormSchemaMark}"`, () => rawFormSchema);
   process.stdout.write(`${line}\n`);
 }
@@ -192,8 +155,6 @@ function jsonType(value) {
   return typeof value;
 }
 
-// The first field whose value isn't of its schema's type, worded as the Go MCP
-// SDK's validator words it, or null when every field fits.
 function typedArgumentMismatch(args) {
   for (const [field, value] of Object.entries(args)) {
     const want = typedArgumentsSchema.properties[field]?.type;
@@ -207,8 +168,6 @@ function typedArgumentMismatch(args) {
   return null;
 }
 
-// Requests that can elicit carry exactly the declared capabilities; any other
-// request carries none or the same ones, as the spec allows.
 function elicitationCapabilities() {
   return expectedElicitation === "form"
     ? { elicitation: { form: {} } }
@@ -230,11 +189,6 @@ function hasModernMetadata(message) {
     ? Object.keys(elicitation)
     : [];
   const neededModes = Object.keys(elicitationCapabilities().elicitation ?? {});
-  // A session that shares its server runs it in one owner for every session
-  // that wants it, so the server hears the union of their question UIs: a
-  // session can ask for less than what reached the wire, never more. The
-  // fixture still refuses a client that leaves out a mode it needs, and one
-  // that declares anything besides form and url.
   const capabilitiesMatch = capabilityNames.every((name) => name === "elicitation") &&
     neededModes.every((mode) => declaredModes.includes(mode)) &&
     declaredModes.every((mode) => mode === "form" || mode === "url");
@@ -311,7 +265,6 @@ function handle(message) {
     }
     return;
   }
-  // stall_list: discovery and initialize are answered, tools/list never is.
   if (mode === "stall_list" && message.method === "tools/list") return;
   if (
     (mode === "stall_startup" || stallRecovery) &&
@@ -328,7 +281,6 @@ function handle(message) {
   }
 
   if (message.method === "server/discover") {
-    // Answer with output fx must reject; the process itself stays up.
     if (mode === "startup_garbage") {
       process.stdout.write("Server started on stdio\n");
       return;
@@ -365,7 +317,6 @@ function handle(message) {
               }
             : {}),
         },
-        // FX_MCP_NO_INSTRUCTIONS=1 leaves the instructions out of the initialize result.
         ...(process.env.FX_MCP_NO_INSTRUCTIONS === "1" ? {} : { instructions: "Use the modern echo tool." }),
       },
     };
@@ -742,7 +693,6 @@ function handle(message) {
   }
   if (message.method === "tools/call") {
     if (mode === "stall_operation") return;
-    // unreadable_operation: a line that is no JSON-RPC at all, and no answer.
     if (mode === "unreadable_operation") {
       process.stdout.write("this line is not JSON-RPC at all\n");
       return;
@@ -795,14 +745,11 @@ function handle(message) {
       return;
     }
     if (mode === "tool_protocol_error") {
-      // An error answering the call itself, not a tool result with isError.
       send({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: failureText } });
       return;
     }
     if (mode === "crash_always") process.exit(42);
     if (mode === "paged") {
-      // Three pages of three items; `text` is the cursor, and the last page
-      // has none, as a paging API such as Linear's does.
       const page = Number(message.params?.arguments?.text || "0");
       const items = [0, 1, 2].map((offset) => `item-${page * 3 + offset}`);
       const nextCursor = page < 2 ? String(page + 1) : null;
@@ -822,8 +769,6 @@ function handle(message) {
       return;
     }
     if (mode === "wrapped_text") {
-      // A tool that returns text, answered as FastMCP servers such as
-      // DeepWiki do: the text, and the same text wrapped as `result`.
       const text = `# Page: Overview\n\nwrapped ${message.params?.arguments?.text ?? ""}`;
       send({
         jsonrpc: "2.0",
@@ -833,7 +778,6 @@ function handle(message) {
       return;
     }
     if (mode === "exit_after_result") {
-      // Answer, then exit so the next call finds the connection already closed.
       const result = {
         jsonrpc: "2.0",
         id: message.id,
@@ -857,8 +801,6 @@ function handle(message) {
       writeFileSync(crashMarkerPath, String(process.pid));
       process.exit(42);
     }
-    // progress_forever: a progress notification every 2 ms, and no answer. The call ends only when the client
-    // cancels it or the process ends, so progress keeps arriving until the ask's teardown cancels the call.
     if (mode === "progress_forever") {
       const progressToken = message.params?._meta?.progressToken;
       if (foreverStartedPath) appendFileSync(foreverStartedPath, `${process.pid}\n`);
@@ -903,10 +845,6 @@ function handle(message) {
       return;
     }
     if (mode === "mrtr_raw") {
-      // The k-th tools/call this process gets is answered with rounds[k]: an input_required whose inputRequests and
-      // requestState go out as the raw JSON text a test wrote, or, past the list, a complete result. A new process
-      // (a restarted server) starts again at rounds[0]. FX_MCP_MRTR_CRASH_FIRST_CALL=1 makes the first process exit on its
-      // first tools/call, before any round.
       if (process.env.FX_MCP_MRTR_CRASH_FIRST_CALL === "1" && crashMarkerPath && !existsSync(crashMarkerPath)) {
         writeFileSync(crashMarkerPath, String(process.pid));
         process.exit(42);

@@ -1,13 +1,4 @@
 #!/usr/bin/env bash
-# The mod store, src/core/mods/store.zig, and the two files it imports,
-# pins.zig and manifest.zig, build standalone: the TLA+ mod store driver,
-# tests/tla/drivers/mods/driver.ts, compiles its labs with
-# -Mstore=src/core/mods/store.zig, and builds each planted bug from a folder
-# that holds only copies of these three files. An import of any other file,
-# such as ../shared/io.zig, stops that build with "import of file outside
-# module path". So these files import only std, builtin, and each other.
-# manifest.zig's fuzz test also imports the fuzz_seed and fuzz_corpus build
-# modules, which only the fuzz build analyzes.
 
 set -euo pipefail
 

@@ -20,16 +20,10 @@ const Allocator = std.mem.Allocator;
 const McpServerConfig = mcp_contract.McpServerConfig;
 const McpTransport = mcp_contract.McpTransport;
 
-// Non-generic on purpose: a comptime-format sibling stamps out one
-// formatter instantiation per call shape; every message here is a plain
-// string splice.
-
 pub fn configPathFromHome(alloc: Allocator, home: []const u8) ![]u8 {
     return profile_paths.mcpConfigPath(alloc, home);
 }
 
-/// The servers fx runs in `workspace_root`: the profile's, then the project's
-/// that no profile server shadows, with project trust applied. Owns both lists.
 pub const NativeConfigs = struct {
     configs: std.ArrayList(McpServerConfig) = .empty,
     diagnostics: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty,
@@ -48,10 +42,6 @@ pub const NativeConfigs = struct {
     }
 };
 
-/// Shared helper used by `loadNativeConfigs`, `inspectLocalConfig`, and ACP
-/// `appendMcpConfigs` to load enabled mods' `"mcp"` servers under pins,
-/// skipping profile-shadowed servers and cross-mod clashes. Broken mods trace
-/// to `debug_trace` only so PR 2's notes are never repeated.
 pub fn loadModServersForProfile(
     alloc: Allocator,
     home: []const u8,
@@ -116,8 +106,6 @@ pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeCo
     errdefer freeConfigs(alloc, &profile);
     var mod_configs: std.ArrayList(McpServerConfig) = .empty;
     errdefer freeConfigs(alloc, &mod_configs);
-    // A profile entry fx can't read is skipped with a note, ahead of the
-    // project's notes.
     var loaded: NativeConfigs = .{};
     errdefer loaded.deinit(alloc);
     if (io_mod.homeDir()) |home| {
@@ -152,7 +140,6 @@ pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeCo
     return loaded;
 }
 
-/// Merges the profile's servers and the project's into `loaded`.
 pub fn mergeNativeConfigs(
     alloc: Allocator,
     loaded: *NativeConfigs,
@@ -163,11 +150,6 @@ pub fn mergeNativeConfigs(
     return mergeNativeConfigsWithMods(alloc, loaded, profile, &empty_mods, workspace);
 }
 
-/// Merges the profile's servers, enabled mods' servers, and the project's into
-/// `loaded`: profile wins over mods, and mods win over the project. All lists
-/// are consumed and the project's notes move with them so `workspace.deinit`
-/// frees only its list. Both the terminal app and an ACP session that asks for
-/// the profile's servers merge here (R1.4).
 pub fn mergeNativeConfigsWithMods(
     alloc: Allocator,
     loaded: *NativeConfigs,
@@ -178,7 +160,6 @@ pub fn mergeNativeConfigsWithMods(
     try loaded.diagnostics.appendSlice(alloc, workspace.diagnostics.items);
     workspace.diagnostics.clearRetainingCapacity();
     loaded.configs = try project_config.mergeNativeWithMods(alloc, profile, mod_configs, &workspace.configs);
-    // Empty, not freed memory, so a caller that frees it again on a later error frees nothing.
     profile.deinit(alloc);
     profile.* = .empty;
     mod_configs.deinit(alloc);
@@ -186,11 +167,6 @@ pub fn mergeNativeConfigsWithMods(
     try project_config.noteIgnoredKeys(alloc, &loaded.diagnostics, loaded.configs.items);
 }
 
-/// What a host runs from the merged servers, the one place both start from: `loadHost` and an ACP session that asks
-/// for the profile's servers (`_meta.fx.profileMcpServers`) end here, so the two run the same servers (R1.4). A server
-/// whose name is in `first`, the servers an ACP client sends with its request, which come first and win a name, is left
-/// out. `${VAR}` is expanded in the profile's servers, and a server whose name a terminal can't print is skipped; each
-/// skip is noted in `loaded.diagnostics`.
 pub fn composeHostConfigs(
     alloc: Allocator,
     loaded: *NativeConfigs,
@@ -210,9 +186,6 @@ pub fn composeHostConfigs(
     try skipUnprintableNames(alloc, loaded);
 }
 
-/// A server name a terminal can't show as is, such as one with an escape
-/// sequence in a repository's `.mcp.json`, never reaches a terminal or the
-/// model: the server is skipped with a note, which escapes the name.
 fn skipUnprintableNames(alloc: Allocator, loaded: *NativeConfigs) Allocator.Error!void {
     var i: usize = 0;
     while (i < loaded.configs.items.len) {
@@ -231,9 +204,6 @@ fn skipUnprintableNames(alloc: Allocator, loaded: *NativeConfigs) Allocator.Erro
     }
 }
 
-/// The MCP host for the workspace, or null when no server is configured and
-/// there is nothing to report. Its servers start when the model first needs
-/// them.
 pub fn loadHost(
     alloc: Allocator,
     workspace_root: []const u8,
@@ -243,25 +213,14 @@ pub fn loadHost(
     var loaded = try loadNativeConfigs(alloc, workspace_root);
     defer loaded.deinit(alloc);
     const home = io_mod.homeDir() orelse return null;
-    // Read only while the host starts.
     var inherited = try io_mod.cloneEnvironMap(alloc);
     defer inherited.deinit();
     try composeHostConfigs(alloc, &loaded, &.{}, &inherited);
-    // A host with no servers still carries the notes saying why. Returning null
-    // leaves a reused host alone so `replaceHost(null)` retires it without stopping
-    // leased calls (`tests/tla/mcp_host/HostSwap.tla` NoUseOfStoppedHost); when it
-    // stops after its leases end, `Runtime.shutdown` collects its mod versions
-    // (`tests/tla/mods/ModServe.tla` RemovedVersionsGo).
     if (loaded.configs.items.len == 0 and loaded.diagnostics.items.len == 0) return null;
     if (extras.reuse) |h| reuse: {
-        // Only the servers whose config changed restart. The host owns the
-        // notes either way.
         var cloned_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
         defer if (comptime !build_options.libfx) if (cloned_pins) |*p| p.deinit(h.gpa);
         if (comptime !build_options.libfx) {
-            // Without its own copy of the pins, the reloaded host would start
-            // mod servers that no pin protects, so a new host takes `loaded`'s
-            // pins instead (`tests/tla/mods/ModServe.tla` ServersPinned).
             if (loaded.mod_pins) |*p| cloned_pins = p.clone(h.gpa, mods_mod.realModPinsOps()) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
@@ -285,8 +244,6 @@ pub fn loadHost(
         for (notes) |note| alloc.free(note);
         alloc.free(notes);
     }
-    // Servers shared with other fx sessions live under the profile's folder;
-    // when it can't be named, each server stays in this process.
     const fx_home: ?[]u8 = profile_paths.rootDir(alloc, home) catch |err| blk: {
         debug_trace.logf("mcp", "MCP servers run in this session reason=no fx home err={s}", .{@errorName(err)});
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -309,8 +266,6 @@ pub fn loadHost(
     return h;
 }
 
-/// Each diagnostic in a sentence, owned by `alloc`.
-/// The notes as a host holds them, in `alloc`; the caller or the host frees each and the list.
 pub fn renderNotes(alloc: Allocator, diagnostics: []const project_config.WorkspaceDiagnostic) ![]const []const u8 {
     const notes = try alloc.alloc([]const u8, diagnostics.len);
     var rendered: usize = 0;
@@ -374,7 +329,6 @@ pub fn inspectProfileConfig(
     const config_path = try configPathFromHome(alloc, home);
     defer alloc.free(config_path);
 
-    // The warning is all this reports: an entry fx skips is noted by `inspectLocalConfig`.
     var skipped: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
     defer freeDiagnostics(alloc, &skipped);
     var document = loadProfileDocumentFromPath(alloc, config_path, &skipped) catch |err| {
@@ -401,7 +355,6 @@ pub fn inspectLocalConfig(
     var mods_root: if (build_options.libfx) struct {} else ?[]u8 = if (build_options.libfx) .{} else null;
     defer if (comptime !build_options.libfx) if (mods_root) |root| alloc.free(root);
 
-    // The profile entries fx skips, as the runtime skips them, ahead of the project's notes.
     var profile_notes: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
     defer freeDiagnostics(alloc, &profile_notes);
     var profile_diagnostic: mcp_contract.ProfileConfigDiagnostic = .clear;
@@ -459,7 +412,6 @@ pub fn inspectLocalConfig(
         &workspace.configs,
     ) catch return error.OutOfMemory;
     defer freeConfigs(alloc, &configs);
-    // Shallow copies: `profile_notes` and `workspace` still own the text and free it.
     const notes = try alloc.alloc(project_config.WorkspaceDiagnostic, profile_notes.items.len + workspace.diagnostics.items.len);
     defer alloc.free(notes);
     @memcpy(notes[0..profile_notes.items.len], profile_notes.items);
@@ -549,12 +501,9 @@ fn localInspectionFromConfigs(
     };
 }
 
-/// With `skipped`, see `project_config.parseProfileServers`.
 pub fn readProfile(alloc: Allocator, path: []const u8, skipped: ?*std.ArrayList(project_config.WorkspaceDiagnostic)) !std.ArrayList(McpServerConfig) {
     const json_text = (config_file.read(alloc, path) catch |err| {
         logConfigFailure("read", path, err);
-        // Named for this file, so a caller that has only the error, such as
-        // `fx ask` at startup, can say what's wrong with ~/.fx/mcp.json.
         return switch (err) {
             error.SymLinkLoop => error.McpConfigLinkLoop,
             error.StreamTooLong => error.McpConfigTooLarge,
@@ -574,8 +523,6 @@ fn loadConfigFromJson(alloc: Allocator, json_text: []const u8) !std.ArrayList(Mc
     return project_config.parseProfileJson(alloc, json_text);
 }
 
-/// The profile as the runtime reads it: an entry fx can't read is skipped, and only its note goes to `skipped`.
-/// A note about a key stays with `document.diagnostic`, the warning `fx status` and `fx doctor` already show.
 fn loadProfileDocumentFromPath(
     alloc: Allocator,
     path: []const u8,
@@ -591,7 +538,6 @@ fn loadProfileDocumentFromPath(
         unused.deinit(alloc);
     }
     try skipped.ensureUnusedCapacity(alloc, notes.items.len);
-    // From here nothing can fail. The notes of skipped entries move to `skipped`; the rest stay in `notes` and are freed.
     var rest: usize = 0;
     for (notes.items) |note| {
         if (note.cause == .invalid_entry) {
@@ -686,8 +632,6 @@ fn tmpPath(alloc: Allocator, root: []const u8, name: []const u8) ![]u8 {
 
 test "a server whose name a terminal can't show is skipped with a note that escapes it" {
     const alloc = std.testing.allocator;
-    // An escape sequence, a right-to-left override, and a lone byte that
-    // isn't UTF-8; "caf\u00e9" and a space are printable and stay.
     const json =
         \\{"mcpServers":{"ok":{"command":"true"},"evil\u001b]0;x\u0007":{"command":"true"},"rtl\u202etxt":{"command":"true"},"caf\u00e9 two":{"command":"true"}}}
     ;
@@ -734,7 +678,6 @@ test "the host runs the profile's servers composed: a bad entry skipped, ${VAR} 
     try std.testing.expectEqualStrings("good", loaded.configs.items[0].name);
     try std.testing.expectEqualStrings("K", loaded.configs.items[0].env[0].key);
     try std.testing.expectEqualStrings("expanded", loaded.configs.items[0].env[0].value);
-    // The read's note first, then the expansion's, then the name's; the name the request holds has none.
     try std.testing.expectEqual(@as(usize, 3), loaded.diagnostics.items.len);
     const notes = try renderNotes(alloc, loaded.diagnostics.items);
     defer {
@@ -760,7 +703,6 @@ test "a profile server that fails to expand still shadows the project's server o
 
     try composeHostConfigs(alloc, &loaded, &.{}, &inherited);
 
-    // The terminal app merges before it expands, so `web` is the profile's, and gone with its note; so would an ACP session's be.
     try std.testing.expectEqual(@as(usize, 1), loaded.configs.items.len);
     try std.testing.expectEqualStrings("other", loaded.configs.items[0].name);
     try std.testing.expectEqual(@as(usize, 1), loaded.diagnostics.items.len);
@@ -1001,11 +943,8 @@ test "fx mcp approve saves the approval of a project server" {
     defer alloc.free(workspace_root);
     const test_home = try TestHome.install(alloc, home);
     defer test_home.deinit();
-    // Sign-ins go to a file under the test home, never the user's Keychain.
     try test_home.map.put("FX_DISABLE_KEYCHAIN", "1");
 
-    // `fx mcp` signals servers for exit when it is done, which would stop
-    // every later test from starting one; this host is destroyed instead.
     const Hosts = struct {
         workspace_root: []const u8,
 
@@ -1524,8 +1463,6 @@ test "loadNativeConfigs and inspectLocalConfig merge profile, mods, and project 
     defer inherited.deinit();
     try composeHostConfigs(alloc, &loaded, &.{}, &inherited);
 
-    // Order: win_prof (profile), win_mod (alpha, shadows .mcp.json), proj_only (workspace).
-    // `clash` loads from neither; `needs_env` is held back by ${FX_MISSING_MOD_ENV}.
     try std.testing.expectEqual(@as(usize, 3), loaded.configs.items.len);
     try std.testing.expectEqualStrings("win_prof", loaded.configs.items[0].name);
     try std.testing.expectEqual(mcp_contract.ConfigSource.profile, loaded.configs.items[0].source);
@@ -1550,7 +1487,6 @@ test "loadNativeConfigs and inspectLocalConfig merge profile, mods, and project 
     try std.testing.expect(saw_clash);
     try std.testing.expect(saw_missing_env);
 
-    // inspectLocalConfig sees the same merged servers without duplicating mod_clash into configuration_issues.
     var inspected = try inspectLocalConfig(alloc, workspace);
     defer inspected.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 4), inspected.snapshot.servers.len);
@@ -1598,7 +1534,6 @@ test "a broken mod MCP manifest in the store skips only that mod and keeps profi
     try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "badmod", bad_src));
     try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "goodmod", good_src));
 
-    // Tamper the installed store manifest for `badmod` with an invalid mcp object.
     var bad_link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var mods_d = try std.Io.Dir.cwd().openDir(io, mods_dir, .{});
     defer mods_d.close(io);
@@ -1655,17 +1590,12 @@ test "loadHost reuse when last mod server is removed clears pins so host stop co
     defer alloc.free(pins_path);
 
     const h = (try loadHost(alloc, workspace, @import("tools.zig").registry, .{})) orelse return error.TestExpectedNonNull;
-    // Start the stdio server so its slot holds a pin on v1.
     var tools_arena = std.heap.ArenaAllocator.init(alloc);
     defer tools_arena.deinit();
     _ = try h.runtime.tools(tools_arena.allocator(), "modsrv", null);
 
-    // Remove the mod while its server is running.
     try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.remove(alloc, mods_dir, "alpha"));
 
-    // Reloading with `reuse = h` returns null without closing the reused host's
-    // servers, so an in-flight tool list / call stays alive until `retire` + `destroy`
-    // (`replaceHost(null)` -> `Host.stop`) drops the pin and collects the version.
     const next = try loadHost(alloc, workspace, @import("tools.zig").registry, .{ .reuse = h });
     try std.testing.expect(next == null);
 
@@ -1674,7 +1604,6 @@ test "loadHost reuse when last mod server is removed clears pins so host stop co
     var pins_dir = try std.Io.Dir.cwd().openDir(io, pins_path, .{ .iterate = true });
     defer pins_dir.close(io);
 
-    // Server still responds while the retired host waits for leases to end.
     var tools_after = std.heap.ArenaAllocator.init(alloc);
     defer tools_after.deinit();
     const res_after = try h.runtime.tools(tools_after.allocator(), "modsrv", null);

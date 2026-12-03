@@ -240,7 +240,6 @@ class BinarySizeCliTests(unittest.TestCase):
                 parse_macho_sections(report)
 
 
-# The indent of each compare job key the tests read.
 JOB_KEY_INDENT = {
     "name": 4,
     "runs-on": 4,
@@ -255,7 +254,6 @@ JOB_KEY_INDENT = {
 
 
 def workflow_value(workflow: str, key: str) -> str:
-    """Returns the one value the compare job gives `key`, such as `runs-on`."""
     indent = " " * JOB_KEY_INDENT[key]
     values = re.findall(rf"^{indent}{re.escape(key)}: (.+)$", workflow, re.MULTILINE)
     if len(values) != 1:
@@ -264,11 +262,6 @@ def workflow_value(workflow: str, key: str) -> str:
 
 
 def evaluate_expression(expression: str, context: dict[str, str]) -> object:
-    """Evaluates the subset of GitHub expression syntax the workflow uses.
-
-    `&&` and `||` return an operand, as Python's `and` and `or` do, so a
-    straight translation keeps their meaning.
-    """
     python = re.sub(
         r"\b(?:github|matrix)\.[a-z_]+\b",
         lambda match: repr(context[match.group(0)]),
@@ -288,7 +281,6 @@ def expand_template(template: str, context: dict[str, str]) -> str:
 
 
 def size_jobs(workflow: str, event_name: str) -> list[dict[str, str]]:
-    """Expands the compare job's matrix for one event, as GitHub would."""
     event = {"github.event_name": event_name}
     os_values = evaluate_expression(workflow_value(workflow, "os").removeprefix("${{").removesuffix("}}"), event)
     arch_values = workflow_value(workflow, "arch").strip("[]").split(", ")
@@ -341,13 +333,9 @@ MACOS_SIZE_JOBS = [
 
 
 def checkout_fetches_full_history(workflow: str) -> bool:
-    """The compare job checks out every commit, so the base commit is there."""
     return re.search(r"^          fetch-depth: 0(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
 
 
-# The step gates the workflow tests check: the cache save on a push, the
-# base measurement, and the comparison.
-# The cache save step; its push gate keeps pull requests from saving.
 SAVE_STEP = "      - name: Save head binary\n"
 GATE_LINES = (
     "if: github.event_name == 'push'",
@@ -357,7 +345,6 @@ GATE_LINES = (
 
 
 def reads_contents(workflow: str) -> bool:
-    """The workflow token gets read access to the repository contents."""
     return re.search(r"^permissions:\n  contents: read(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
 
 
@@ -403,8 +390,6 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(workflow_step(self.workflow, SAVE_STEP), GATE_LINES[0]))
 
     def test_main_saves_from_the_path_pull_requests_restore(self) -> None:
-        # actions/cache folds the path list into the cache version, so a save
-        # and a restore with different paths never meet.
         cache_steps = re.findall(
             r"uses: actions/cache/(save|restore)@v4\n\s+(?:id: [\w-]+\n\s+)?with:\n\s+path: (.+)\n",
             self.workflow,

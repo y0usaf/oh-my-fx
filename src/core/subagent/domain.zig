@@ -42,7 +42,6 @@ pub const QueuedMessage = struct {
     }
 };
 
-/// Immutable authority captured once for one child turn.
 pub const AdmissionSnapshot = struct {
     parent_id: []u8,
     source_id: []u8,
@@ -58,7 +57,6 @@ pub const AdmissionSnapshot = struct {
     integration_names: [][]u8,
     mcp_view: ?mcp_access.View = null,
 
-    /// An owned copy, made the way `captureAdmission` makes the original.
     pub fn clone(self: *const AdmissionSnapshot, alloc: Allocator) AdmissionError!AdmissionSnapshot {
         return captureAdmission(alloc, .{
             .parent_id = self.parent_id,
@@ -121,8 +119,6 @@ pub fn captureAdmission(
     validateId(input.parent_id) catch return error.InvalidAdmissionItem;
     validateId(input.source_id) catch return error.InvalidAdmissionItem;
     validateBoundedText(input.model, max_model_bytes) catch return error.InvalidModel;
-    // Integration names mirror the parent's MCP catalog, which is already
-    // bounded per server by the MCP tool limits, so they carry no count cap.
     if (input.tool_names.len > max_admission_items or
         input.rules.rules.len > max_admission_items or
         input.grants.len > max_admission_items)

@@ -1,7 +1,3 @@
-//! The model tool projection for a surface that advertises `shell`. Every
-//! surface builds its projection through this file, so the choice between the
-//! four `shell` schemas is made in one place.
-
 const std = @import("std");
 const build_options = @import("build_options");
 const builtin_tools = @import("tools.zig");
@@ -14,8 +10,6 @@ const tool_set_contract = @import("../core/tooling/tool_set.zig");
 
 pub const ShellVariant = builtin_tools.ShellVariant;
 
-/// Builds through `registry`, the mode-aware path that `fx ask` and ACP use.
-/// The default variant is the plain build.
 pub fn buildModelToolProjection(
     alloc: std.mem.Allocator,
     registry: mode_registry.Registry,
@@ -30,8 +24,6 @@ pub fn buildModelToolProjection(
     return registry.buildModelToolProjection(alloc, withTools(tool_set, tools), mode_id, options);
 }
 
-/// Builds for a set with no mode, the path the TUI uses. The default variant
-/// is the plain build.
 pub fn buildModelToolProjectionForSet(
     alloc: std.mem.Allocator,
     tool_set: tool_set_contract.ToolSet,
@@ -44,15 +36,11 @@ pub fn buildModelToolProjectionForSet(
     return tool_projection.buildModelToolProjectionForSet(alloc, withTools(tool_set, tools), options);
 }
 
-/// A copy of the tool list with its `shell` tool replaced. Null when the
-/// variant is the default, or when the set has no terminal `shell` tool.
 fn swappedTools(
     alloc: std.mem.Allocator,
     tool_set: tool_set_contract.ToolSet,
     variant: ShellVariant,
 ) !?[]tool_dispatch.Tool {
-    // libfx's addon is built without fx's built-in tools (builtin_tools in build.zig). Its shell
-    // schema is then never swapped, so the tools' descriptions stay out of the addon.
     if (comptime !build_options.builtin_tools) return null;
     if (!variant.process_only and !variant.runner) return null;
     const shell_index = shellIndex(tool_set) orelse return null;

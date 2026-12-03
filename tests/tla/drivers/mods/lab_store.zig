@@ -1,13 +1,3 @@
-//! Runs `src/core/mods/store.zig` under step-by-step stdin/stdout control
-//! for `tests/tla/drivers/mods/driver.ts`.
-//!
-//! Commands:
-//! - `lab_store change <root> <add|update|disable|enable|remove> <name> [<source_dir>]`
-//! - `lab_store load <root> <name>`
-//!
-//! Uses `std.Io.File.tryLock` / `unlock` for advisory locking with a 50 ms
-//! deadline so a SIGKILLed process drops its lock in the OS kernel, matching
-//! `tests/tla/mods/ModStore.tla`.
 
 const std = @import("std");
 const store = @import("store");
@@ -63,7 +53,6 @@ fn acquireLabLock(
             file.close(io);
             return .busy;
         }
-        // Polls like the store's own lock wait; a sleep cut short only polls sooner.
         io.sleep(.fromMilliseconds(lock_poll_interval_ms), .awake) catch {};
     }
 }

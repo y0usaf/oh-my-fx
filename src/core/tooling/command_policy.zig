@@ -7,21 +7,17 @@ pub const DestructiveEffect = enum {
     remove_files,
 };
 
-/// Returns a destructive effect only when it appears at an executed command
-/// position. Unknown wrappers and quoted or argument text remain unresolved.
 pub fn destructive_effect_for(command: []const u8) ?DestructiveEffect {
     var buffer: [max_joined_command_bytes]u8 = undefined;
     const analysis = command_classification.analysis_command_tail(joinLineContinuations(command, &buffer));
     return destructive_effect_in_analysis(analysis);
 }
 
-/// Returns a short policy note for command text with a high-risk shape.
 pub fn command_risk_note_for(command: []const u8) ?[]const u8 {
     const risk = destructive_effect_for(command) orelse return null;
     return risk_note_for(risk);
 }
 
-/// Returns a narrow alternative when the command text has an unambiguous safer path.
 pub fn command_safer_alternative_for(written: []const u8) ?[]const u8 {
     var buffer: [max_joined_command_bytes]u8 = undefined;
     const command = joinLineContinuations(written, &buffer);
@@ -61,7 +57,6 @@ fn safer_alternative_for_risk(risk: DestructiveEffect) []const u8 {
     };
 }
 
-/// Returns an informational annotation for non-error non-zero exit codes.
 pub fn semantic_exit_annotation(command_text: []const u8, exit_code: i64, stderr_text: []const u8) ?[]const u8 {
     if (exit_code == 0) return null;
 
@@ -86,17 +81,8 @@ pub fn semantic_exit_annotation(command_text: []const u8, exit_code: i64, stderr
     return null;
 }
 
-/// The longest command whose line continuations the policy joins before it
-/// reads the words. A longer command is read as written.
 const max_joined_command_bytes = 64 * 1024;
 
-/// `command` without the `\` and newline pairs that the shell removes before
-/// it splits words, so `r\<newline>m` and `sudo \<newline>-u root rm` read
-/// as `rm` and `sudo -u root rm`. A pair stays in single quotes, in a
-/// comment, and after an escaping `\`. The joined command goes to `buffer`.
-/// `command` comes back as written when it has no pair, when it does not fit,
-/// or when it has a here-document or a `$'...'` quote, whose pairs the shells
-/// read differently.
 fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
     if (std.mem.find(u8, command, "\\\n") == null or command.len > buffer.len) return command;
     if (std.mem.find(u8, command, "<<") != null or std.mem.find(u8, command, "$'") != null) return command;
@@ -104,8 +90,6 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
     var len: usize = 0;
     var quote: enum { none, single, double } = .none;
     var in_comment = false;
-    // Whether the next byte starts a word, so a `#` there starts a comment.
-    // A removed pair keeps it: `a\<newline>#b` is the word `a#b`.
     var word_start = true;
     var i: usize = 0;
     while (i < command.len) : (i += 1) {
@@ -183,7 +167,6 @@ fn destructive_effect_in_analysis(command: []const u8) ?DestructiveEffect {
             in_comment = true;
             continue;
         }
-        // `\r` is not a blank to the shell, so it stays part of the word.
         if (ch == ' ' or ch == '\t') {
             word_active = false;
             continue;
@@ -243,8 +226,6 @@ fn warning_at_command_position(command: []const u8) ?DestructiveEffect {
     return null;
 }
 
-/// Where the next word starts after `cursor`: past the blanks and the line
-/// continuations, which the shell removes before it reads words.
 fn skipBlanks(command: []const u8, cursor: usize) usize {
     var at = cursor;
     while (true) {
@@ -794,8 +775,6 @@ test "command risk note detects privilege-wrapped git reset" {
 }
 
 test "command risk note sees past quoted and escaped assignment values" {
-    // Each value hides a space from a split on whitespace, so `ls` looked
-    // like the command and the removal like its arguments.
     for ([_][]const u8{
         "CI='x ls' rm -rf /tmp/x",
         "CI=\"x ls\" rm -rf /tmp/x",
@@ -807,13 +786,10 @@ test "command risk note sees past quoted and escaped assignment values" {
         try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(command).?);
     }
     try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("CI='x ls' git reset --hard").?);
-    // An assignment whose quote never closes names no command.
     try std.testing.expect(command_risk_note_for("CI='x ls rm -rf /tmp/x") == null);
 }
 
 test "command risk note sees past substitutions in safe assignment values" {
-    // Each value holds a space, so a split on whitespace ended the
-    // assignment inside the substitution and found no command after it.
     for ([_][]const u8{
         "CI=$(echo a b) rm -rf /tmp/x",
         "CI=\"$(echo a b)\" rm -rf /tmp/x",
@@ -824,10 +800,7 @@ test "command risk note sees past substitutions in safe assignment values" {
         try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
         try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(command).?);
     }
-    // Other assignments stay in the analyzed command, and a substitution can
-    // expand to any command, so the note doesn't guess.
     try std.testing.expect(command_risk_note_for("X=$(date +%s) rm -rf /tmp/x") == null);
-    // A `)` in a comment inside the substitution does not end it.
     try std.testing.expectEqualStrings(
         "note: command may remove files forcefully",
         command_risk_note_for("CI=$(echo a\n# 1) step\necho b) rm -rf /tmp/x").?,
@@ -835,8 +808,6 @@ test "command risk note sees past substitutions in safe assignment values" {
 }
 
 test "command risk note reads a carriage return as part of a word" {
-    // The shell reads `a\r#` as one word, so the `#` starts no comment and
-    // the removal after it runs.
     for ([_][]const u8{
         "CI=$(echo a\r# ) rm -rf /tmp/x",
         "printf a\r#x; rm -rf /tmp/x",
@@ -844,13 +815,10 @@ test "command risk note reads a carriage return as part of a word" {
         try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
         try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(command).?);
     }
-    // After a newline, a `#` still starts a comment that hides the removal.
     try std.testing.expect(command_risk_note_for("printf a\r\n# x; rm -rf /tmp/x") == null);
 }
 
 test "command risk note keeps a carriage return inside a top-level word" {
-    // Each `\r` is part of a word to the shell, so no `#` after it starts a
-    // comment, no assignment ends at it, and `\r--help` is a path, not an option.
     for ([_][]const u8{
         "\r#x; rm -rf /tmp/x",
         "rm -rf \r# /tmp/x",
@@ -862,13 +830,10 @@ test "command risk note keeps a carriage return inside a top-level word" {
     }) |command| {
         try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
     }
-    // `CI=x\rrm` is one assignment, so the shell runs `-rf`, not `rm`.
     try std.testing.expect(command_risk_note_for("CI=x\rrm -rf /tmp/x") == null);
 }
 
 test "command risk note sees a removal after an unspaced operator" {
-    // The shell runs the removal after each operator, with or without a space
-    // or a `\r` before it.
     for ([_][]const u8{
         "CI=a;rm -rf /tmp/x",
         "CI=a&rm -rf /tmp/x",
@@ -905,8 +870,6 @@ test "command risk note sees a removal after a redirection in a skipped word" {
 }
 
 test "command notes skip a command after a syntax error next to a redirection" {
-    // sh, dash, bash, and zsh reject `)>`, `>)`, `>;`, and `<;`, so no
-    // command runs, and zsh exits 1 for it.
     for ([_][]const u8{ "CI=a)>out rm -rf /tmp/x", "CI=a>; rm -rf /tmp/x", "CI=a<; rm -rf /tmp/x" }) |command| {
         try std.testing.expect(command_risk_note_for(command) == null);
         try std.testing.expect(command_safer_alternative_for(command) == null);
@@ -916,7 +879,6 @@ test "command notes skip a command after a syntax error next to a redirection" {
 }
 
 test "command notes skip a command after a two-byte redirection with no target" {
-    // sh, dash, bash, and zsh run no command for any of these.
     for ([_][]const u8{
         "CI=a>&; rm -rf /tmp/x",
         "CI=a<&; rm -rf /tmp/x",
@@ -933,12 +895,10 @@ test "command notes skip a command after a two-byte redirection with no target" 
     for ([_][]const u8{ "CI=a>&; grep foo", "CI=a<&; grep foo", "CI=a>|; grep foo", "CI=a>; grep foo", "CI=a>&&>out diff a b" }) |command| {
         try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
     }
-    // With its target, the redirection leaves the next command its note.
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=a>&2; rm -rf /tmp/x").?);
 }
 
 test "command notes skip a command after a redirection the shell rejects, and keep a pipe split by a newline" {
-    // sh, dash, bash, and zsh run no command for any of these.
     for ([_][]const u8{
         "CI=a>&\nrm -rf /tmp/x",
         "CI=a>\nrm -rf /tmp/x",
@@ -951,12 +911,10 @@ test "command notes skip a command after a redirection the shell rejects, and ke
     for ([_][]const u8{ "grep foo >", "diff a b ># comment\ngrep foo", "diff a b >); grep foo", "CI=a>\n grep foo" }) |command| {
         try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
     }
-    // A pipe at the end of a line still hands its exit to the next command.
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("diff a b |\ngrep foo", 1, "").?);
 }
 
 test "command notes skip a command after a redirection that a comment, the end, or <<- leaves without a target" {
-    // sh, dash, bash, and zsh run no command for any of these.
     for ([_][]const u8{
         "CI=a>#note\nrm -rf /tmp/x",
         "CI=a>&#note\nrm -rf /tmp/x",
@@ -976,7 +934,6 @@ test "command notes skip a command after a redirection that a comment, the end, 
     }) |command| {
         try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
     }
-    // An escaped or quoted `#` is the redirection's target, so `rm` runs.
     for ([_][]const u8{ "CI=a>\\#note rm -rf /tmp/x", "CI=a>\"#note\" rm -rf /tmp/x" }) |command| {
         try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
     }
@@ -1049,8 +1006,6 @@ test "semantic annotation explains grep exit one" {
 }
 
 test "semantic annotation sees past substitutions in assignment values" {
-    // Each value holds a space, so a split on whitespace ended the word
-    // inside the substitution and found no command.
     for ([_][]const u8{
         "CI=$(echo a b) grep foo .",
         "CI=\"$(echo a b)\" grep foo .",
@@ -1060,7 +1015,6 @@ test "semantic annotation sees past substitutions in assignment values" {
     }) |command| {
         try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation(command, 1, "").?);
     }
-    // A substitution that never closes names no command.
     try std.testing.expect(semantic_exit_annotation("CI=$(echo a b grep foo .", 1, "") == null);
 }
 
@@ -1127,14 +1081,12 @@ test "semantic annotation ignores quoted pipe" {
 }
 
 test "semantic annotation reads the command a comment leaves" {
-    // The `; grep foo` is in a comment, so `ls` ran last and its exit means nothing here.
     try std.testing.expect(semantic_exit_annotation("ls # ; grep foo", 1, "") == null);
     try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b # | grep x", 1, "").?);
 }
 
 test "semantic annotation sees past operators inside substitutions" {
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep $(echo a; echo b) file", 1, "").?);
-    // A backslash and a newline between `$` and `(` still open a substitution, so `ls` ran last.
     try std.testing.expect(semantic_exit_annotation("ls $\\\n(echo a; grep foo)", 1, "") == null);
 }
 
@@ -1143,18 +1095,14 @@ test "semantic annotation reads the last command before a trailing comment line"
 }
 
 test "semantic annotation reads line continuations as the shell does" {
-    // A line of only a continuation runs nothing, so `diff` ran last.
     try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b\n\\\n# note", 1, "").?);
-    // `|\<newline>|` is `||`, which gets no note, as `||` does: the exit can come from either side.
     try std.testing.expect(semantic_exit_annotation("false |\\\n| grep foo", 1, "") == null);
 }
 
 test "semantic annotation reads a redirection to stdout as part of the command" {
-    // `2>&1` sends errors to stdout and starts no background job, so `grep` ran last.
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep foo bar 2>&1", 1, "").?);
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep foo bar &>out", 1, "").?);
     try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b <&0", 1, "").?);
-    // `>|` writes the file `grep`, so `ls` ran last and its exit means nothing here.
     try std.testing.expect(semantic_exit_annotation("ls >| grep", 1, "") == null);
 }
 
@@ -1163,7 +1111,6 @@ test "command risk note sees a substitution opened across a line continuation" {
 }
 
 test "command risk note reads words that line continuations split or separate" {
-    // The shell removes each `\` and newline pair before it splits words.
     const remove = "note: command may remove files forcefully";
     const discard = "note: command may discard version-control state";
     for ([_]struct { []const u8, ?[]const u8 }{
@@ -1180,9 +1127,7 @@ test "command risk note reads words that line continuations split or separate" {
         .{ "git reset \\\n--hard", discard },
         .{ "rm \\\n--help", null },
         .{ "rm \\\n", null },
-        // After a blank, the joined `#` starts a comment.
         .{ "echo a \\\n# rm -rf /tmp/x", null },
-        // `\\` is a literal `\`, so the joined program is `\rm`.
         .{ "\\\\\\\nrm -rf /tmp/x", null },
     }) |case| {
         const note = command_risk_note_for(case[0]);
@@ -1200,11 +1145,9 @@ test "safer path and exit note read words that line continuations split" {
 }
 
 test "command notes read a command as written when its line continuations cannot be joined" {
-    // A here-document and a `$'...'` quote keep their pairs, so nothing is joined.
     try std.testing.expect(semantic_exit_annotation("cat <<E\n\\\nE\ngr\\\nep foo bar", 1, "") == null);
     try std.testing.expect(semantic_exit_annotation("echo $'a\\\nb'; gr\\\nep foo bar", 1, "") == null);
 
-    // A command longer than the join buffer still gets the note that its words as written show.
     const alloc = std.testing.allocator;
     const long = try std.mem.concat(alloc, u8, &.{ "echo ", &@as([max_joined_command_bytes]u8, @splat('a')), ";\\\nrm -rf /tmp/x" });
     defer alloc.free(long);
@@ -1240,7 +1183,6 @@ fn expectSameNote(expected: ?[]const u8, actual: ?[]const u8) !void {
 }
 
 test "command risk note sees a removal after a line continuation at the start of a command" {
-    // The shell removes each `\` and newline pair before it reads words, so `rm` is the program.
     for ([_][]const u8{
         "\\\nrm -rf /tmp/x",
         "echo a;\\\nrm -rf /tmp/x",

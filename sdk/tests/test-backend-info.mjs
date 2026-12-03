@@ -108,7 +108,6 @@ try {
 
   const defaultMissing = await getBackendInfo({ backend: "native" });
   assert.equal(defaultMissing.backend, "unavailable");
-  // The source checkout has no platform package installed.
   const nativePackage = { "darwin-arm64": "@libfx/libfx-darwin-arm64", "darwin-x64": "@libfx/libfx-darwin-x64",
     "linux-arm64": "@libfx/libfx-linux-arm64-gnu", "linux-x64": "@libfx/libfx-linux-x64-gnu" }[`${process.platform}-${process.arch}`];
   assert.equal(defaultMissing.attempts[0].reason.code, "LIBFX_NATIVE_ARTIFACT_MISSING");

@@ -1,28 +1,3 @@
-/**
- * Model-backed A/B eval of the tools fx sends: whether a conversation's tools
- * stay the same, and what that does to the prompt cache.
- *
- * Each task is one conversation in its own profile and folder, with a skill,
- * the fixture MCP server, and two markdown files:
- *
- * - skill: read a skill and quote its first rule;
- * - mcp: run the fixture MCP server's echo tool and quote its result;
- * - file: find a markdown file by its content and quote a value from it;
- * - added: in the TUI, answer one prompt, then use an MCP server added to the
- *   profile while the session runs;
- * - many: run one tool of an MCP server with 100 tools.
- *
- * A recording proxy in front of AI Gateway keeps every request and the usage
- * its stream reports. The main agent's requests are the ones whose tools
- * include read_file, so auto mode's reviewer and title requests are left out.
- * Per conversation it reports how many different tool lists the requests
- * sent (1 means the tools never changed), the input of every request after
- * the first and how much of it was read from the cache, the request count,
- * the bytes of the first request's tools, and whether the answer is right.
- *
- * It compares two explicit fx binaries on the same models. Results vary
- * between runs. It makes billed calls and is not a pull request check.
- */
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,9 +21,7 @@ export type TaskName = "skill" | "mcp" | "file" | "added" | "many";
 
 export interface Task {
   name: TaskName;
-  /** One prompt for `fx ask`; the TUI task's two prompts, in order. */
   prompts: string[];
-  /** Whether the answer is right. */
   check: (answer: string) => boolean;
 }
 
@@ -87,7 +60,6 @@ interface Body {
   tools?: Array<{ name?: string }>;
 }
 
-/** The main agent's requests: those whose tools include read_file. */
 export function mainAgentRequests(requests: RecordedRequest[]): RecordedRequest[] {
   return requests.filter((r) => ((r.body as Body | null)?.tools ?? []).some((tool) => tool.name === "read_file"));
 }
@@ -99,11 +71,8 @@ export interface ConversationSummary {
   answerRight: boolean;
   exitedCleanly: boolean;
   requests: number;
-  /** Different tool lists the main agent's requests sent; 1 means unchanged. */
   toolLists: number;
-  /** Bytes of the first request's tools, as JSON. */
   toolBytes: number;
-  /** Input of every request after the first, and the part read from the cache. */
   laterInput: number;
   laterCacheRead: number;
   usageMissing: number;
@@ -136,18 +105,12 @@ export interface SideTotals {
   side: string;
   conversations: number;
   answersRight: number;
-  /** Conversations whose main agent sent more than one tool list. */
   toolsChanged: number;
   laterInput: number;
   laterCacheRead: number;
-  /** The part of later input not read from the cache. */
   laterUncached: number;
   requests: number;
   manyRequests: number;
-  /**
-   * The fewest and most bytes of a first request's tools in the `fx ask`
-   * tasks. They differ by model; the TUI sends more tools, so it is left out.
-   */
   toolBytes: { min: number; max: number };
 }
 
@@ -170,7 +133,6 @@ export function sideTotals(summaries: ConversationSummary[], side: string): Side
   };
 }
 
-/** The profile and folder every task starts from; the TUI task adds its server later. */
 export function writeTaskFixture(root: string, opts: { mcp: boolean; manyUrl?: string }): { home: string; workspace: string } {
   const home = join(root, "home");
   const workspace = join(root, "ws");
@@ -189,11 +151,6 @@ export function writeTaskFixture(root: string, opts: { mcp: boolean; manyUrl?: s
   return { home, workspace };
 }
 
-/**
- * The fixture MCP server, and the 100-tool one when `manyUrl` names it. The
- * TUI asks for form and URL elicitation and `fx ask` for none; the fixture
- * refuses a client that doesn't ask for what it expects.
- */
 export function writeMcpConfig(home: string, opts: { manyUrl?: string; tui?: boolean } = {}): void {
   const servers: Record<string, unknown> = {
     fixture: {
@@ -236,7 +193,6 @@ function finalOutput(stdout: string): string {
   }
 }
 
-/** Runs one task with `binary` and `model` in a fresh profile and folder. */
 export async function runTask(
   task: Task,
   opts: { binary: string; side: string; model: string; timeoutMs: number; manyUrl: string; upstream?: string },
@@ -315,11 +271,6 @@ export function loadToolboxAbConfigFromEnv(env: NodeJS.ProcessEnv = process.env)
   };
 }
 
-/**
- * Runs every task on both binaries for each model, one model's tasks at a
- * time in parallel; writes one JSON file per conversation and a summary with
- * each side's totals.
- */
 export async function runToolboxAbComparison(config = loadToolboxAbConfigFromEnv()): Promise<{ summaries: ConversationSummary[]; totals: SideTotals[] }> {
   mkdirSync(config.outputDir, { recursive: true });
   const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 100, resultText: MARKERS.many });

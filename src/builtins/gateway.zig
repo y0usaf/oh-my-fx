@@ -206,8 +206,6 @@ pub fn buildAgentRequest(
     var provider_options = request.provider_options;
     provider_options.cache_markers = vercel_model_policy.cacheMarkers(request.model);
     provider_options.single_system_message = vercel_model_policy.singleSystemMessage(request.model);
-    // An effort update is an OpenAI message: no other model gets one, even
-    // when the caller left the anchor's options on (D106).
     if (!vercel_model_policy.effortUpdates(request.model)) provider_options.effort_updates = null;
 
     if (request.verified_images) |images| {
@@ -387,15 +385,12 @@ fn finalizeAgentRequestBody(
 }
 
 test "the Gateway stream says which replies bind their reasoning in every form, as it says which compact for its own ids" {
-    // `vercel_model_policy` "every Gateway id binds its reasoning exactly when
-    // its provider compacts it" keeps the two answers equal for Gateway ids.
     try std.testing.expect(agent_stream_provider.binds_reasoning_fn == &vercel_model_policy.bindsReasoningAnyForm);
     for ([_][]const u8{ "anthropic/claude-opus-5.5", "openai/gpt-6.1-sol", "google/gemini-3-flash", "anthropic/claude-sonnet-4.5", "xai/grok-4" }) |model| {
         try std.testing.expectEqual(agent_stream_provider.providerCompaction(model) != null, agent_stream_provider.bindsReasoning(model));
     }
     try std.testing.expect(agent_stream_provider.bindsReasoning("anthropic/claude-opus-5.5"));
     try std.testing.expect(!agent_stream_provider.bindsReasoning("google/gemini-3-flash"));
-    // A reply a custom connection or Codex wrote names its model its own way.
     for ([_][]const u8{ "claude-opus-4-6", "claude-opus-4-6@20260115", "gpt-6.1-sol" }) |model| {
         try std.testing.expect(agent_stream_provider.bindsReasoning(model));
         try std.testing.expect(agent_stream_provider.providerCompaction(model) == null);
@@ -518,7 +513,6 @@ test "agent request builder sends stable cache markers in each family's syntax" 
         try std.testing.expectEqual(case.anthropic, std.mem.count(u8, body, "\"cacheControl\""));
         try std.testing.expectEqual(case.openai, std.mem.count(u8, body, "\"promptCacheBreakpoint\""));
         try std.testing.expectEqual(case.bedrock, std.mem.count(u8, body, "\"cachePoint\""));
-        // The caller's instructions are not modified.
         try std.testing.expect(instructions[0].cache_breakpoint);
     }
 }
@@ -557,11 +551,8 @@ test "agent requests carry delivered rules in the tool result for every family, 
             .tool_choice = .auto,
             .provider_options = options,
         });
-        // The rules end the tool result's text, and the instructions are the
-        // request's only system message.
         try std.testing.expect(std.mem.find(u8, body, carried) != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\"role\":\"system\""));
-        // Only the stable instructions carry a marker, for the families fx marks.
         const markers: usize = @intFromBool(vercel_model_policy.cacheMarkers(model) != .none);
         try std.testing.expectEqual(markers, std.mem.count(u8, body, "\"cacheControl\"") + std.mem.count(u8, body, "\"promptCacheBreakpoint\"") + std.mem.count(u8, body, "\"cachePoint\""));
     }
@@ -739,8 +730,6 @@ fn streamAgentCompletion(
     alloc: Allocator,
     request: agent_stream_provider_contract.ModelRequest,
 ) anyerror!agent_stream_provider_contract.Result {
-    // The provider runtime installs a process-long gateway connection pool as
-    // the provider context; nothing else uses this context today.
     const shared_pool: ?*http_pool.HttpPool = if (context) |ctx| @ptrCast(@alignCast(ctx)) else null;
     const credential_source = request.credential.credentialSource();
     if (credential_source == .configured) return agent_stream_provider_contract.failResult(error.ConfiguredCredentialCannotAuthorizeGateway);
@@ -812,8 +801,6 @@ fn streamAgentCompletion(
         .failed = .{
             .kind = gatewayFailureKind(alloc, result.status, result.err_body),
             .http_status = result.status,
-            // The body can echo the credential it refused, and it reaches the
-            // screen and the trace.
             .detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret() orelse "") else null,
             .diagnostics = .{
                 .schema = diagnostics.schema,
@@ -829,9 +816,6 @@ fn streamAgentCompletion(
     } };
 }
 
-/// Gateway reports the last provider it tried, so a provider's size rejection
-/// can arrive as a 400 from a later fallback. Classify it as too large. A 429
-/// whose body names a used-up quota is not a rate limit a wait outlives.
 fn gatewayFailureKind(alloc: Allocator, status: std.http.Status, err_body: ?[]const u8) agent_stream_provider_contract.FailureKind {
     const kind = gateway_client.httpFailureKind(alloc, agent_stream_provider_contract.FailureKind.fromHttpStatus(status), err_body);
     if (kind != .invalid_request) return kind;
@@ -855,7 +839,6 @@ test "Gateway 429 naming a used-up quota is not a rate limit" {
     try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.quota_exhausted, gatewayFailureKind(alloc, .too_many_requests, quota_body));
     try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.rate_limited, gatewayFailureKind(alloc, .too_many_requests, "{\"error\":{\"code\":\"rate_limit_exceeded\"}}"));
     try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.rate_limited, gatewayFailureKind(alloc, .too_many_requests, null));
-    // Only a 429 changes kind.
     try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.forbidden, gatewayFailureKind(alloc, .forbidden, quota_body));
 }
 
@@ -887,12 +870,8 @@ fn fetchCredits(
     );
 }
 
-/// Waits `delay_ns` before the next try, or ends early with `error.Cancelled`.
 const CreditsRetryWaitFn = *const fn (delay_ns: u64, cancel_flag: *std.atomic.Value(bool)) (std.Io.Cancelable || error{Cancelled})!void;
 
-/// Fetches the credits answer. After each failed try, the plan in
-/// `catalog_fetch_failure.retryWaitNs` says whether to wait and try again;
-/// `retried` records that a retry ran.
 fn fetchCreditsAnswer(
     alloc: Allocator,
     api_key: ?[]const u8,
@@ -914,11 +893,6 @@ fn fetchCreditsAnswer(
     }
 }
 
-/// An fx login can reach several teams, so `/v1/credits` rejects it outright
-/// unless the request names one. The endpoint reads the team from a `teamId`
-/// query value and ignores `x-vercel-ai-gateway-team`, which is the reverse of
-/// the inference endpoint. An API key carries its own team and resolves to no
-/// team here, so the query value is added for logins only.
 fn fetchCreditsWithFetch(
     alloc: Allocator,
     api_key: ?[]const u8,
@@ -979,7 +953,6 @@ fn creditsSnapshotFromJsonValue(
     if (obj.get("balance")) |field| {
         if (field == .string) snapshot.balance = try alloc.dupe(u8, field.string);
     }
-    // The Gateway reports spend as `total_used`; older responses named it `used`.
     for ([_][]const u8{ "total_used", "used" }) |key| {
         const field = obj.get(key) orelse continue;
         if (field != .string) continue;
@@ -989,7 +962,6 @@ fn creditsSnapshotFromJsonValue(
     if (obj.get("plan")) |field| {
         if (field == .string) snapshot.plan = try alloc.dupe(u8, field.string);
     }
-    // The team's Token Pass credit, or null when it has no active Token Pass.
     if (obj.get("token_pass")) |field| switch (field) {
         .null => snapshot.no_token_pass = true,
         .object => |credit| snapshot.token_pass = try tokenPassCreditFromJson(alloc, credit),
@@ -999,11 +971,6 @@ fn creditsSnapshotFromJsonValue(
     return snapshot;
 }
 
-/// The Token Pass credit in a credits reply, owned by the caller. AI Gateway
-/// sends the object to every team with an active Token Pass, with a
-/// `remaining` of "0" once the credit is used up and null when it cannot
-/// read the balance. The values reach the terminal, so only a plain amount
-/// and an ISO 8601 time are kept; anything else reads as unknown.
 fn tokenPassCreditFromJson(alloc: Allocator, credit: std.json.ObjectMap) !output_contracts.CreditsSnapshot.TokenPassCredit {
     const remaining = if (jsonString(credit.get("remaining"))) |value| (if (isCreditAmount(value)) value else null) else null;
     const resets_at = if (jsonString(credit.get("resets_at"))) |value| (if (isIsoTime(value)) value else null) else null;
@@ -1021,7 +988,6 @@ fn jsonString(value: ?std.json.Value) ?[]const u8 {
     return if (field == .string) field.string else null;
 }
 
-/// A decimal amount such as `79.92906` or `-1`.
 fn isCreditAmount(text: []const u8) bool {
     if (text.len == 0 or text.len > 32) return false;
     const digits = if (text[0] == '-') text[1..] else text;
@@ -1038,7 +1004,6 @@ fn isCreditAmount(text: []const u8) bool {
     return seen_digit;
 }
 
-/// A time such as `2026-12-05T08:00:00.000Z`.
 fn isIsoTime(text: []const u8) bool {
     if (text.len == 0 or text.len > 40) return false;
     for (text) |byte| switch (byte) {
@@ -1062,8 +1027,6 @@ test "built-in credits provider reads the Token Pass credit" {
     try std.testing.expectEqualStrings("2026-12-05T08:00:00.000Z", snapshot.token_pass.?.resets_at.?);
     try std.testing.expect(!snapshot.no_token_pass);
 
-    // An explicit null: the team has no active Token Pass. A reply from
-    // before the field existed says nothing either way.
     for ([_]struct { body: []const u8, no_token_pass: bool }{
         .{ .body = "{\"balance\":\"1\",\"token_pass\":null}", .no_token_pass = true },
         .{ .body = "{\"balance\":\"1\"}", .no_token_pass = false },
@@ -1076,9 +1039,6 @@ test "built-in credits provider reads the Token Pass credit" {
         try std.testing.expectEqual(case.no_token_pass, without.no_token_pass);
     }
 
-    // An object means an active Token Pass whatever its amount says: used
-    // up is "0", and a balance the Gateway could not read, or a value that
-    // could forge lines or drive the terminal, reads as unknown.
     for ([_]struct { body: []const u8, remaining: ?[]const u8 }{
         .{ .body = "{\"token_pass\":{\"remaining\":\"0\",\"resets_at\":\"2026-12-05T08:00:00.000Z\"}}", .remaining = "0" },
         .{ .body = "{\"token_pass\":{\"remaining\":null,\"resets_at\":\"2026-12-05T08:00:00.000Z\"}}", .remaining = null },
@@ -1101,7 +1061,6 @@ test "built-in credits provider reads the Token Pass credit" {
         try std.testing.expect(!with.no_token_pass);
     }
 
-    // A malformed reset time drops only the time.
     var bad_time = try std.json.parseFromSlice(
         std.json.Value,
         std.testing.allocator,
@@ -1338,8 +1297,6 @@ fn fetchCliModelCatalog(
 
 pub fn resolveChatUrl(fallback: []const u8, override: ?[]const u8) []const u8 {
     const candidate = override orelse return fallback;
-    // The chat URL carries the bearer token and full request payload; only a
-    // loopback HTTP override is trusted for local testing.
     if (!gateway_client.isLoopbackHttpUrl(candidate)) return fallback;
     return candidate;
 }
@@ -2780,8 +2737,6 @@ pub fn fetchModelIdsCancellable(
 
 pub const model_catalog_provider = model_catalog.Provider{
     .fetch_fn = fetchCatalogForProvider,
-    // An active session refetches a stale catalog so newly released models
-    // appear without a restart. Only user activity starts the refetch.
     .refresh_interval_ms = 5 * std.time.ms_per_min,
     .reports_connection = true,
 };
@@ -2883,7 +2838,6 @@ fn fetchModelCatalogResponse(
 
     const api_key = access.authorizationCredential();
     const gateway_team = modelCatalogHeaderTeam(access);
-    // One-shot fetches pass no flag but still get the size cap and deadline.
     var never_cancelled = std.atomic.Value(bool).init(false);
     return gateway_client.fetchGatewayJsonCancellable(
         alloc,
@@ -2895,12 +2849,6 @@ fn fetchModelCatalogResponse(
     );
 }
 
-/// The catalog follows the same team contract as `/v1/credits`: it rejects an
-/// fx login unless the request names the team in a `teamId` query value, and
-/// the `x-vercel-ai-gateway-team` header does not satisfy it. Other
-/// credentials carry their team in that header. Every catalog transport builds
-/// its request from this function and `modelCatalogHeaderTeam` so they agree.
-/// Returns a caller-owned path, or null when `path` is used unchanged.
 pub fn modelCatalogTeamPath(
     alloc: Allocator,
     path: []const u8,
@@ -2912,8 +2860,6 @@ pub fn modelCatalogTeamPath(
     return try alloc.print("{s}?teamId={s}", .{ path, team });
 }
 
-/// Returns the `x-vercel-ai-gateway-team` value for a catalog request, borrowed
-/// from `access`, or null for an fx login, whose team travels in the query.
 pub fn modelCatalogHeaderTeam(access: credentials.CatalogAccess) ?[]const u8 {
     if (access.credentialSource() == .fx_login) return null;
     return access.teamContext();
@@ -2950,14 +2896,11 @@ test "model catalog names an fx login team in the query and other teams in the h
 
 fn catalogRequestFailure(err: anyerror) model_catalog.Failure {
     if (err == error.OutOfMemory) return .{ .category = .resource_exhausted };
-    // The size cap is the gateway's own limit, so catalog_fetch_failure.classify does not sort it.
     if (err == error.GatewayJsonResponseTooLarge) return .{ .category = .malformed_response };
     const sorted = catalog_fetch_failure.classify(err);
-    // The gateway keeps its own transport policy below, so a refused connection stays not retryable.
     if (sorted.category != .transport) return sorted;
     return .{
         .category = .transport,
-        // A request that hit the fetch deadline is worth retrying.
         .retryable = err == error.Timeout or gateway_client.isRetryableGatewayError(err),
     };
 }
@@ -2985,7 +2928,6 @@ test "catalog request failures preserve transport and cancellation facts" {
 
 const loaded_catalog_json = "{\"data\":[{\"id\":\"fx/test-model\",\"type\":\"language\"}]}";
 
-/// Serves `answer` once, then fetches the AI Gateway catalog through the provider the product uses.
 fn fetchCatalogFromLoopbackAnswer(alloc: std.mem.Allocator, answer: []const u8) !model_catalog.ProviderResult {
     var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
     const models_url = try server.url(alloc, models_path);
@@ -3275,7 +3217,6 @@ test "model catalog GET sends fx user agent without attribution headers" {
 
     try std.testing.expectEqualStrings(gateway_client.user_agent, fixture.capturedHeaderValue("user-agent").?);
     try std.testing.expect(std.mem.find(u8, fixture.capturedHeaderValue("user-agent").?, "zig") == null);
-    // Attribution headers stay on model generation requests only.
     try std.testing.expect(fixture.capturedHeaderValue("http-referer") == null);
     try std.testing.expect(fixture.capturedHeaderValue("x-title") == null);
     if (fixture.failure()) |err| return err;
@@ -3400,21 +3341,16 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
         .max_tokens = max_tokens,
         .web_search_price = web_search_price,
         .fast_variant_of = fast_variant_of,
-        // AI Gateway marks the models a team's Token Pass pays for, only for
-        // a team with an active pass.
         .token_pass = if (entry.object.get("token_pass")) |value| value == .bool and value.bool else false,
     };
 }
 
-/// The model whose Fast mode runs the model `id`; null when the catalog names
-/// none, or names something other than another model's id.
 fn parseFastVariantOf(alloc: std.mem.Allocator, value: ?std.json.Value, id: []const u8) !?[]u8 {
     const raw = value orelse return null;
     if (raw != .string or raw.string.len == 0 or std.mem.eql(u8, raw.string, id)) return null;
     return try alloc.dupe(u8, raw.string);
 }
 
-/// The catalog's display name without surrounding whitespace; null when it is missing, not a string, or blank.
 fn parseModelName(alloc: std.mem.Allocator, value: ?std.json.Value) !?[]u8 {
     const raw = value orelse return null;
     if (raw != .string) return null;
@@ -3871,7 +3807,6 @@ test "an OAuth request stops at once when cancelled during a lookup that hangs" 
     var stuck = stuck_lookup_testing.StuckLookups.install();
     defer {
         stuck.release();
-        // A job that is still open fails the test's leak check.
         gateway_client.waitForOwnClientOpenJobs() catch {};
         stuck.deinit();
     }

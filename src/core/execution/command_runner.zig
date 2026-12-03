@@ -24,8 +24,6 @@ pub const CommandOutputStream = command_contract.CommandOutputStream;
 pub const CommandOutputCallback = command_contract.CommandOutputCallback;
 pub const CommandExecutionResult = command_contract.RunCommandResult;
 
-/// Foreground command execution configuration. Borrowed slices and callbacks
-/// must remain valid for the duration of executeCommand.
 pub const Config = struct {
     max_command_output_bytes: usize,
     cancel_flag: ?*std.atomic.Value(bool) = null,
@@ -40,22 +38,10 @@ pub const Config = struct {
     timeout_started_ms: ?i64 = null,
     command_artifact_capability: ?*session_child_store.SessionChildCapability = null,
     command_artifact_dir: ?[]const u8 = null,
-    /// Shell snapshot epoch of the remembered grant that admitted a `user`
-    /// profile command, or null when it was not admitted by a grant.
     shell_grant_epoch: ?u64 = null,
-    /// How long a stop waits after SIGTERM before SIGKILL, in milliseconds and
-    /// positive. Null keeps the built-in grace, 700 ms. The parent's own
-    /// escalation waits 100 ms longer.
     termination_grace_ms: ?i64 = null,
-    /// What a timeout does. A local command is killed at once (`force`). A runner
-    /// launch gets the stop a `stop` gets (`graceful`): SIGTERM, then SIGKILL
-    /// after the grace, so the runner can clean up its remote command (spec L3, R2.3).
     timeout_stop: TimeoutStop = .force,
-    /// Variables added to the command's environment after `AI_AGENT`,
-    /// such as the `fx mcp call` bridge's address. Borrowed for the run.
     extra_environment: []const EnvironmentVariable = &.{},
-    /// Optional lifecycle hooks for the spawned command process (`pid` is valid
-    /// between `on_process_started` and `on_process_exited`).
     process_observer_ctx: ?*anyopaque = null,
     on_process_started: ?*const fn (ctx: ?*anyopaque, pid: std.posix.pid_t, include_root: bool) void = null,
     on_process_exited: ?*const fn (ctx: ?*anyopaque) void = null,
@@ -89,24 +75,9 @@ const command_artifact_log_suffix = ".log";
 const command_artifact_stdout_suffix = ".stdout.log";
 const command_artifact_stderr_suffix = ".stderr.log";
 const pending_output_flush_bytes: usize = 4096;
-/// Idle wait between stop checks while capturing output. Reads return as soon
-/// as output arrives, so this bounds only how long a silent command takes to
-/// observe a cancel or force-kill request.
 const capture_stop_poll_ms: i64 = 20;
-/// After a command finishes on its own, capture keeps reading its leftover
-/// output until it has waited this long in total for more. Leftover output is
-/// already in the pipes and reads without waiting, so time spent delivering it
-/// never ends the drain. Only a detached daemon that kept a pipe open can keep
-/// the pipes from reaching end of file, and this bounds waiting on it.
 const natural_completion_wait_ms: i64 = 1_000;
-/// Live delivery of drained output ends this long after a natural completion,
-/// so a reader too slow to keep up with a detached writer cannot hold the
-/// call. Capture keeps reading and collecting the output after that.
 const natural_completion_live_ms: i64 = 10_000;
-/// Most output capture reads after a natural completion. A finished command
-/// leaves at most one pipe buffer per stream behind, and Linux lets a pipe
-/// buffer grow to 1 MiB by default, so reading this much means the command's
-/// own output is done and a detached process is still writing.
 const natural_completion_drain_max_bytes: usize = 2 * 1024 * 1024;
 pub const termination_settle_timeout_ms: i64 = 5_000;
 pub const supports_foreground_session = builtin.link_libc and
@@ -121,12 +92,7 @@ const foreground_session_setup_timeout_ms: i64 = 5000;
 pub const TimeoutStop = enum { force, graceful };
 const foreground_target_termination_grace_ms: i64 = 700;
 const foreground_target_cleanup_wait_ms: i64 = 250;
-/// The parent waits this much longer than the supervisor's grace before it
-/// sends SIGKILL itself, so the supervisor's own SIGKILL comes first.
 const parent_termination_escalation_margin_ms: i64 = 100;
-/// How long `finishDetachedSession` waits after closing the lifeline. The
-/// supervisor's own cleanup ends within its termination grace and cleanup
-/// wait; the rest is margin.
 const detached_session_exit_wait_ms: i64 =
     foreground_target_termination_grace_ms + foreground_target_cleanup_wait_ms + 1000;
 const foreground_supervisor_handoff_ms: i64 = 200;
@@ -183,17 +149,12 @@ fn readForegroundSessionInputExact(buffer: []u8) !void {
     }
 }
 
-/// What the foreground supervisor's control argument carries: the deadline
-/// (null for none) and the stop grace after SIGTERM.
 const ForegroundSessionControl = struct {
     deadline_ms: ?i64,
     termination_grace_ms: i64,
-    /// The request the deadline makes: a graceful stop or a force kill.
     at_deadline: ForegroundSessionTerminationRequest,
 };
 
-/// Parses `<deadline|none>` or `<deadline|none>:<grace_ms>`. Without a grace the
-/// supervisor uses `foreground_target_termination_grace_ms`.
 fn parseForegroundSessionControl(text: []const u8) !ForegroundSessionControl {
     var fields = std.mem.splitScalar(u8, text, ':');
     const deadline_text = fields.next() orelse return error.InvalidForegroundSessionInvocation;
@@ -221,9 +182,6 @@ fn parseForegroundSessionControl(text: []const u8) !ForegroundSessionControl {
     };
 }
 
-/// Writes the control argument that `parseForegroundSessionControl` reads. A
-/// null grace writes the deadline alone, so the supervisor keeps its built-in
-/// grace.
 fn formatForegroundSessionControl(
     scratch: Allocator,
     deadline_ms: ?i64,
@@ -244,8 +202,6 @@ fn formatForegroundSessionControl(
     return scratch.print("{s}:{d}", .{ deadline_text, grace });
 }
 
-/// The request a deadline makes: a graceful stop for a runner launch (spec L3),
-/// a force kill for a local command, as `main` has always done.
 fn deadlineRequest(stop: TimeoutStop) ForegroundSessionTerminationRequest {
     return switch (stop) {
         .force => .force,
@@ -253,7 +209,6 @@ fn deadlineRequest(stop: TimeoutStop) ForegroundSessionTerminationRequest {
     };
 }
 
-/// The signal a timed-out run sends its process group or supervisor first.
 fn timeoutIntent(stop: TimeoutStop) TerminationIntent {
     return switch (stop) {
         .force => .force,
@@ -362,11 +317,6 @@ pub fn runForegroundSessionBootstrap(args: []const [:0]const u8) !void {
         };
         target_input.close(zio);
     } else {
-        // A large script can exceed the pipe buffer, and on macOS the target
-        // stays suspended until waitForForegroundTarget resumes it, so it is
-        // written while the target runs. The target already exec'd with the
-        // default SIGPIPE disposition; ignoring it here only keeps a target
-        // that stops reading from killing the supervisor.
         const ignore_action: std.posix.Sigaction = .{
             .handler = .{ .handler = std.posix.SIG.IGN },
             .mask = std.posix.sigemptyset(),
@@ -396,13 +346,10 @@ pub fn runForegroundSessionBootstrap(args: []const [:0]const u8) !void {
         writeForegroundSessionReplaceFailure(failure_nonce, err);
         std.process.exit(foreground_session_replace_failure_exit_code);
     };
-    // The target has exited, so the writer finished or saw a broken pipe.
     if (script_writer) |writer| writer.join();
     exitForegroundSessionSupervisor(term);
 }
 
-/// Scripts up to this size fit in any pipe buffer, so they are written before
-/// the target is resumed.
 const foreground_session_inline_script_bytes: usize = 4096;
 
 fn writeForegroundTargetScript(target_input: std.Io.File, script: []const u8) void {
@@ -493,10 +440,8 @@ const ChildWaiter = struct {
     child: *std.process.Child,
     io: std.Io,
     ready: std.atomic.Value(bool) = .init(false),
-    /// Set with `ready`, so a loop that waits on it wakes when the child exits.
     done: std.Io.Event = .unset,
     result: std.process.Child.WaitError!std.process.Child.Term = undefined,
-    /// When the wait returned. Valid once `ready` is observed.
     completed_ms: i64 = 0,
     future: ?std.Io.Future(void) = null,
 
@@ -548,21 +493,6 @@ const ChildWaiter = struct {
     }
 };
 
-/// The pace at which the foreground supervisor refreshes the target's process
-/// tree. On macOS a refresh lists the children of every tracked process, and
-/// each list scans the whole process table, so a refresh every millisecond
-/// costs a supervisor whose command only waits several percent of a core.
-///
-/// The pace stays at `foreground_refresh_fast_ns` while the tree can change
-/// quickly: for `foreground_refresh_fast_window_ms` after the command starts
-/// and after the tracked set grows, and while a stop is in progress. A quiet
-/// tree waits twice as long after each refresh, up to
-/// `foreground_refresh_slow_ns`, and never past the command's deadline. The
-/// target's exit wakes the supervisor at once, so the pace never delays a
-/// command's completion. A process that a short-lived parent starts in a
-/// quiet stretch is still found: on macOS the lineage scan matches its
-/// original parent or the inherited witness when the target exits or a stop
-/// begins, and on Linux the supervisor is its subreaper.
 const ForegroundRefreshPace = struct {
     interval_ns: u64 = foreground_refresh_fast_ns,
     fast_until_ms: i64,
@@ -572,8 +502,6 @@ const ForegroundRefreshPace = struct {
         return .{ .fast_until_ms = now_ms +| foreground_refresh_fast_window_ms };
     }
 
-    /// The wait before the next refresh, after a refresh at `now_ms` that
-    /// tracked `tracked` descendants.
     fn next(
         self: *ForegroundRefreshPace,
         now_ms: i64,
@@ -714,7 +642,6 @@ fn waitForForegroundTarget(
 const CompletedTargetCleanup = struct {
     terminated: usize = 0,
     kept_detached: usize = 0,
-    /// The latest pass could not inspect or signal every tracked process.
     incomplete: bool = false,
 
     fn record(self: *CompletedTargetCleanup, delivery: process_tree.CompletionDelivery) void {
@@ -724,10 +651,6 @@ const CompletedTargetCleanup = struct {
     }
 };
 
-/// Stops what a naturally completed command left in its session. Daemons
-/// that moved to their own session keep running, so background servers that
-/// tools start survive between calls. Cancellation, timeout, and owner loss
-/// still stop them.
 fn cleanupCompletedForegroundTarget(
     descendants: *process_tree.Tracker,
     target_pid: std.posix.pid_t,
@@ -896,7 +819,6 @@ fn exitForegroundSessionSupervisor(term: std.process.Child.Term) noreturn {
     }
 }
 
-/// Executes one command and returns an owned formatted result.
 pub fn executeCommand(
     cfg: Config,
     arena: Allocator,
@@ -957,9 +879,6 @@ pub fn executeCommandInEnvironment(
     );
 }
 
-/// Runs a placed command's launch text (spec L3) as `/bin/sh -c` without `-l`. The
-/// runner keeps fx's own environment: no clean start, no zsh prelude and no snapshot
-/// replay, so no startup file can change it.
 pub fn executeRunnerLaunch(
     cfg: Config,
     arena: Allocator,
@@ -980,14 +899,10 @@ pub fn executeRunnerLaunch(
 
 fn snapshotEligible(shell_path: []const u8, command: []const u8) bool {
     if (comptime !shell_snapshot.isSupported() or !supports_foreground_session) return false;
-    // A NUL cannot travel through the stdin script; keep today's argv path,
-    // which rejects it at spawn.
     return shell_resolver.shellKind(shell_path) != null and
         std.mem.findScalar(u8, command, 0) == null;
 }
 
-/// The result for a command whose remembered approval predates a shell
-/// refresh. Nothing ran; requesting the command again asks for approval.
 fn approvalResetResult(
     arena: Allocator,
     command: []const u8,
@@ -1006,9 +921,6 @@ fn approvalResetResult(
     );
 }
 
-/// Runs a `user` profile command in a clean shell restored from the process
-/// snapshot. Returns null when the command must use full startup instead:
-/// no snapshot is available, or its replay failed before the command started.
 fn executeWithSnapshot(
     arena: Allocator,
     scratch: Allocator,
@@ -1078,16 +990,11 @@ fn executeWithSnapshot(
         script,
         &generation.environ,
     ) catch |err| {
-        // A run that timed out or was cancelled still reports the output it
-        // produced, including any bytes held as a possible marker.
         if (presented) |*filter| filter.finishOrLog();
         if (accepted) |*filter| filter.finishOrLog();
         return err;
     };
     if (snapshotReplayFailed(result, failure_marker)) {
-        // The replay stopped before the command started, so the command has
-        // not run. Fail this snapshot and let the caller run it once with
-        // full startup.
         debug_trace.logf(
             "core",
             "command runner snapshot replay failed generation={d}; dropped its failure marker from the live output; rerunning with full startup",
@@ -1101,11 +1008,6 @@ fn executeWithSnapshot(
     return try formatCollectedOutput(arena, command, cwd, result);
 }
 
-/// Passes a snapshot run's output on to one of the caller's callbacks without
-/// the replay failure marker. A run whose replay failed is discarded and the
-/// command reruns with full startup, so the marker must reach neither the live
-/// view nor the output the model reads. Stderr bytes that could begin the
-/// marker wait for the next chunk, or for `finish` when the run is kept.
 const ReplayMarkerFilter = struct {
     const marker_bytes = shell_resolver.snapshot_replay_failure_prefix.len + foreground_session_failure_nonce_hex_bytes;
 
@@ -1116,9 +1018,6 @@ const ReplayMarkerFilter = struct {
     held: [marker_bytes]u8 = undefined,
     held_len: usize = 0,
 
-    /// Puts a filter in `slot` in front of the callback the two fields name,
-    /// and points the fields at it. Leaves `slot` null when there is no
-    /// callback. `slot` must outlive the run.
     fn install(
         slot: *?ReplayMarkerFilter,
         marker: []const u8,
@@ -1154,14 +1053,12 @@ const ReplayMarkerFilter = struct {
         self.held_len = keep;
     }
 
-    /// Delivers the bytes still held when a kept run ends.
     fn finish(self: *ReplayMarkerFilter) !void {
         const held_len = self.held_len;
         self.held_len = 0;
         try self.forward(self.held[0..held_len]);
     }
 
-    /// `finish` for a path that cannot return the callback's error.
     fn finishOrLog(self: *ReplayMarkerFilter) void {
         const held_len = self.held_len;
         self.finish() catch |err| debug_trace.logf(
@@ -1171,9 +1068,6 @@ const ReplayMarkerFilter = struct {
         );
     }
 
-    /// Decides the held bytes against the start of `chunk`: forwards the ones
-    /// that cannot begin the marker and drops a completed marker. Returns the
-    /// part of `chunk` still to scan, or null when all of it is held.
     fn resolveHeld(self: *ReplayMarkerFilter, chunk: []const u8) !?[]const u8 {
         var window: [2 * marker_bytes]u8 = undefined;
         const held_len = self.held_len;
@@ -1193,7 +1087,6 @@ const ReplayMarkerFilter = struct {
         if (start == held_len) return chunk;
         const candidate = joined[start..];
         if (candidate.len >= self.marker.len) return chunk[start + self.marker.len - held_len ..];
-        // Still a partial marker, which means `take` consumed the whole chunk.
         std.debug.assert(take == chunk.len);
         @memcpy(self.held[0..candidate.len], candidate);
         self.held_len = candidate.len;
@@ -1205,7 +1098,6 @@ const ReplayMarkerFilter = struct {
         try self.callback(self.ctx, self.lifecycle_id, .stderr, bytes);
     }
 
-    /// Length of the longest proper prefix of `marker` that `bytes` ends with.
     fn markerPrefixAtEnd(bytes: []const u8, marker: []const u8) usize {
         var keep = @min(bytes.len, marker.len - 1);
         while (keep > 0) : (keep -= 1) {
@@ -1684,7 +1576,6 @@ fn executeProcessWithInput(
     );
 }
 
-/// `environ_map` replaces the inherited environment for the command when set.
 fn executeProcessWithScript(
     scratch: Allocator,
     cfg: Config,
@@ -1762,7 +1653,6 @@ fn executeProcessWithDetachedSession(
     try helper_argv.appendSlice(scratch, argv);
 
     const started_ms = io_mod.milliTimestamp();
-    // The supervisor passes its environment through to the target shell.
     var child = try std.process.spawn(io_mod.getIo(), .{
         .argv = helper_argv.items,
         .stdin = .pipe,
@@ -1811,7 +1701,6 @@ fn executeProcessWithDetachedSession(
         process_group_id,
         .foreground_supervisor,
     );
-    // Judge the deadline at the supervisor's exit, not after the output drain.
     collected.source = reconcileForegroundTerminationSource(
         collected.source,
         deadline_ms,
@@ -1833,12 +1722,6 @@ fn executeProcessWithDetachedSession(
     );
 }
 
-/// Starts `argv` in a new session through the foreground supervisor, so it
-/// has no controlling terminal: an interactive login shell can neither stop
-/// on nor draw over the terminal fx runs in. The target's stdin is empty;
-/// stdout and stderr are pipes. `child.stdin` stays open as the supervisor's
-/// lifeline: closing it ends the session. The caller owns the child and ends
-/// the session with `finishDetachedSession`.
 pub fn spawnDetachedSession(
     scratch: Allocator,
     argv: []const []const u8,
@@ -1893,13 +1776,6 @@ pub fn spawnDetachedSession(
     return child;
 }
 
-/// Ends a live session from `spawnDetachedSession` and returns how its
-/// supervisor exited. Closing the lifeline makes the supervisor stop the
-/// target and every descendant it tracks, then exit on its own. fx does not
-/// signal the supervisor first: it is a child subreaper, and on gVisor
-/// killing a subreaper that still has children ends the whole sandbox. Its
-/// process group is killed only if it is still running after
-/// `detached_session_exit_wait_ms`.
 pub fn finishDetachedSession(
     child: *std.process.Child,
 ) std.process.Child.WaitError!std.process.Child.Term {
@@ -1912,7 +1788,6 @@ pub fn finishDetachedSession(
     debug_trace.logf("core", "detached session lifeline closed pid={d}", .{pid});
     var waiter = ChildWaiter.init(child);
     waiter.start() catch |err| {
-        // The supervisor still exits on its own, so wait for it here.
         debug_trace.logf("core", "detached session exit watch unavailable pid={d} err={s}", .{ pid, @errorName(err) });
         return child.wait(io);
     };
@@ -2437,11 +2312,6 @@ test "zsh user profile reports natural SIGTERM after alias-safe startup" {
     try std.testing.expectEqual(@as(?i64, null), foreground.exit_code);
     try std.testing.expectEqual(@as(?u32, @backingInt(std.posix.SIG.TERM)), foreground.signal);
 
-    // The startup files ran once into the snapshot. The aliased `builtin`
-    // could not intercept the alias-safe `\builtin eval` that runs the
-    // command, and the replayed TRAPDEBUG still observed it. The log holds a
-    // line for each command TRAPDEBUG saw, and Debian's and Ubuntu's global
-    // compinit defines hundreds of functions, so it can pass 64 KiB.
     const debug_output = try readAbsoluteFile(arena, debug_log, 4 * 1024 * 1024);
     try std.testing.expect(std.mem.find(u8, debug_output, "builtin eval") != null);
     try std.testing.expect(std.mem.find(u8, debug_output, "kill -TERM $$") != null);
@@ -2468,8 +2338,6 @@ fn writeSnapshotTestShell(
     return writeSnapshotTestShellFor(arena, tmp, "zsh", ".zshrc", zshrc);
 }
 
-/// Writes a wrapper named after the shell that pins HOME (and ZDOTDIR) to a
-/// temporary home holding `rc_name`.
 fn writeSnapshotTestShellFor(
     arena: Allocator,
     tmp: *std.testing.TmpDir,
@@ -2535,7 +2403,6 @@ test "bash user profile commands reuse one startup-file snapshot" {
         paths.workspace,
         .{ .user = paths.shell },
     );
-    // The command and its exit trap write to stderr after the replay hid it.
     inline for (.{ "alias-ok", "function-ok", "exported", "path-ok", "stdin-closed", "stderr-ok", "trap-ok" }) |expected| {
         try std.testing.expect(std.mem.find(u8, first.output, expected) != null);
     }
@@ -2569,8 +2436,6 @@ test "bash user profile snapshot restores a helper that needs extglob" {
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // bash parses `@(a|b)` only with extglob on, so a replay that defines
-    // the helper before it restores the option fails as a whole.
     const paths = try writeSnapshotTestShellFor(
         arena,
         &tmp,
@@ -2585,7 +2450,6 @@ test "bash user profile snapshot restores a helper that needs extglob" {
         const result = try executeCommandInEnvironment(config, arena, "_fxsnap_glob_helper a", paths.workspace, .{ .user = paths.shell });
         try std.testing.expectEqualStrings("exit_code=0\n<stdout>\nglob-ok\n</stdout>\n", result.output);
     }
-    // Both commands ran from the snapshot, so startup ran only for its capture.
     const loads_path = try std.Io.Dir.path.join(arena, &.{ paths.home, "rc-loads.log" });
     try std.testing.expectEqualStrings("loaded\n", try readAbsoluteFile(arena, loads_path, 4096));
 }
@@ -2602,8 +2466,6 @@ test "user profile commands reuse one startup-file snapshot" {
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // Thousands of functions push the replay past the pipe buffer, so the
-    // supervisor must stream it while the shell reads.
     const paths = try writeSnapshotTestShell(
         arena,
         &tmp,
@@ -2626,7 +2488,6 @@ test "user profile commands reuse one startup-file snapshot" {
         paths.workspace,
         .{ .user = paths.shell },
     );
-    // The command and its exit trap write to stderr after the replay hid it.
     inline for (.{ "alias-ok", "function-ok", "exported", "path-ok", "bulk-2999", "stdin-closed", "stderr-ok", "trap-ok" }) |expected| {
         try std.testing.expect(std.mem.find(u8, first.output, expected) != null);
     }
@@ -2669,9 +2530,6 @@ test "bash user profile snapshot restores a replay larger than the pipe buffer" 
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // bash 3.2, macOS's /bin/bash, sources a pipe only as far as the bytes
-    // it holds at that moment. Thousands of functions push the replay well
-    // past that, so a partial read would lose the last ones and the command.
     const paths = try writeSnapshotTestShellFor(
         arena,
         &tmp,
@@ -2685,7 +2543,6 @@ test "bash user profile snapshot restores a replay larger than the pipe buffer" 
         const result = try executeCommandInEnvironment(config, arena, "fxsnap_bulk_2999", paths.workspace, .{ .user = paths.shell });
         try std.testing.expectEqualStrings("exit_code=0\n<stdout>\nbulk-2999\n</stdout>\n", result.output);
     }
-    // Both commands ran from the snapshot, so startup ran only for its capture.
     const loads_path = try std.Io.Dir.path.join(arena, &.{ paths.home, "rc-loads.log" });
     try std.testing.expectEqualStrings("loaded\n", try readAbsoluteFile(arena, loads_path, 4096));
 }
@@ -2702,8 +2559,6 @@ test "zsh user profile snapshot restores a function that replaces a default alia
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // zsh starts with a `run-help` alias, and Debian's and Ubuntu's global
-    // zshrc replace it with a function, as this startup file does.
     const paths = try writeSnapshotTestShell(
         arena,
         &tmp,
@@ -2716,7 +2571,6 @@ test "zsh user profile snapshot restores a function that replaces a default alia
         const result = try executeCommandInEnvironment(config, arena, "run-help", paths.workspace, .{ .user = paths.shell });
         try std.testing.expectEqualStrings("exit_code=0\n<stdout>\nrun-help-function\n</stdout>\n", result.output);
     }
-    // Both commands ran from the snapshot, so startup ran only for its capture.
     const loads_path = try std.Io.Dir.path.join(arena, &.{ paths.home, "rc-loads.log" });
     try std.testing.expectEqualStrings("loaded\n", try readAbsoluteFile(arena, loads_path, 4096));
 }
@@ -2737,7 +2591,6 @@ test "user profile command with an approval from an earlier shell epoch does not
     const marker_path = try std.Io.Dir.path.join(arena, &.{ paths.workspace, "ran.log" });
     const command = try arena.print("print -r -- ran >> {s}", .{try shellQuote(arena, marker_path)});
 
-    // The grant was checked under epoch 0; a refresh moved the shell to 1.
     shell_snapshot.processOwner().markDirty(.user_reload);
     const stale = try executeCommandInEnvironment(
         .{ .max_command_output_bytes = 16 * 1024, .shell_grant_epoch = 0 },
@@ -2775,9 +2628,6 @@ fn brokenReplayCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.Ca
     return .{ .ready = generation };
 }
 
-/// Runs `command` once with both output callbacks captured, through a replay
-/// that fails, and checks that only the full-startup rerun's stdout `done\n`
-/// reached either callback: no replay error and no failure marker.
 fn expectFailedReplayHidden(
     arena: Allocator,
     command: []const u8,
@@ -2830,7 +2680,6 @@ test "user profile command reruns once with full startup after a failed replay" 
     try expectFailedReplayHidden(arena, command, paths);
     try std.testing.expectEqualStrings("ran\n", try readAbsoluteFile(arena, marker_path, 4096));
 
-    // Later commands fall back to full startup without retrying the replay.
     _ = try executeCommandInEnvironment(config, arena, command, paths.workspace, .{ .user = paths.shell });
     try std.testing.expectEqualStrings("ran\nran\n", try readAbsoluteFile(arena, marker_path, 4096));
     const loads_path = try std.Io.Dir.path.join(arena, &.{ paths.home, "rc-loads.log" });
@@ -2869,7 +2718,6 @@ test "timed-out user profile command keeps stderr that could begin the replay ma
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const paths = try writeSnapshotTestShell(arena, &tmp, "");
-    // Capture the snapshot first so the timeout covers only the command.
     _ = try executeCommandInEnvironment(
         .{ .max_command_output_bytes = 1024 },
         arena,
@@ -2878,8 +2726,6 @@ test "timed-out user profile command keeps stderr that could begin the replay ma
         .{ .user = paths.shell },
     );
 
-    // The trailing `f` could begin the marker, so the filter holds it until
-    // the run ends, which here is a timeout.
     var accepted: StreamCapture = .{ .alloc = arena };
     try std.testing.expectError(error.TimeoutExpired, executeCommandInEnvironment(.{
         .max_command_output_bytes = 1024,
@@ -2915,7 +2761,6 @@ test "replay marker filter drops the marker however chunks split it" {
         .{ .input = marker, .expected = "" },
         .{ .input = "warning\n" ++ marker, .expected = "warning\n" },
         .{ .input = "ff" ++ marker ++ "f", .expected = "fff" },
-        // Partial markers that never complete pass through unchanged.
         .{ .input = "err\nfx-shell-snapshot\nfx-done\n", .expected = "err\nfx-shell-snapshot\nfx-done\n" },
         .{ .input = "ends with fx-shell-snap", .expected = "ends with fx-shell-snap" },
     };
@@ -2923,7 +2768,6 @@ test "replay marker filter drops the marker however chunks split it" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for (cases) |case| {
-        // Every cut into two chunks, then one byte per chunk.
         for (0..case.input.len + 2) |cut| {
             var sink: Sink = .{ .alloc = arena };
             var slot: ?ReplayMarkerFilter = null;
@@ -2932,7 +2776,6 @@ test "replay marker filter drops the marker however chunks split it" {
             ReplayMarkerFilter.install(&slot, marker, &ctx, &callback);
             if (cut <= case.input.len) {
                 try callback.?(ctx.?, null, .stderr, case.input[0..cut]);
-                // Stdout is never filtered.
                 try callback.?(ctx.?, null, .stdout, marker);
                 try callback.?(ctx.?, null, .stderr, case.input[cut..]);
             } else {
@@ -2960,7 +2803,6 @@ test "zsh commands keep words that start with = literal in every captured profil
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // Startup files that turn the option on explicitly do not reach the command.
     const paths = try writeSnapshotTestShell(
         arena,
         &tmp,
@@ -2988,9 +2830,6 @@ test "a startup file's builtin function never runs in place of fx's shell setup"
     if (comptime !shell_snapshot.isSupported() or !supports_foreground_session) return;
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
 
-    // zsh and bash run a function before a builtin of the same name, so this
-    // one would run in place of every `\builtin` line fx adds. It leaves a log
-    // each time it runs.
     const rc = "builtin() { echo hijacked >> \"$HOME/hijack.log\"; }\n";
     const command = "echo before; echo ======; echo after";
     const expected = "exit_code=0\n<stdout>\nbefore\n======\nafter\n</stdout>\n";
@@ -3172,7 +3011,6 @@ const TerminationSource = enum {
 const CollectedOutput = struct {
     source: TerminationSource,
     output_incomplete: bool = false,
-    /// When the leader was seen exiting on its own, before any output drain.
     natural_completion_ms: ?i64 = null,
 };
 
@@ -3243,8 +3081,6 @@ const OutputChunkEmitter = struct {
     stdout_pending: std.ArrayList(u8) = .empty,
     stderr_pending: std.ArrayList(u8) = .empty,
     presentation_suppressed: bool = false,
-    /// Set during the drain after a natural completion. Live delivery ends at
-    /// this time or on a cancel, while the output is still collected.
     live_until_ms: ?i64 = null,
 
     fn deinit(self: *@This(), arena: Allocator) void {
@@ -3312,8 +3148,6 @@ const OutputChunkEmitter = struct {
             @memmove(pending.items[0..remaining], pending.items[line_start..]);
             pending.items.len = remaining;
         }
-        // The final flush always delivers the last partial line. It is one
-        // callback, so it cannot stretch the drain.
         if (!flush_remainder and pending.items.len > 0 and self.liveDeliveryEnded(cfg)) {
             self.suppressPresentation(error.OutputDrainInterrupted);
             return;
@@ -3673,8 +3507,6 @@ fn collectOutput(
     var natural_drain: ?NaturalDrain = null;
 
     while (true) {
-        // Observe the leader before any deadline or cancel so a command that
-        // already exited on its own is never signaled or reclassified.
         if (leader_status.* == null) {
             if (observer.observe()) |status| {
                 leader_status.* = status;
@@ -3744,8 +3576,6 @@ fn collectOutput(
             ) orelse break :drain_stop;
             const cuts_output = drain.cutsCommandOutput(reason);
             if (cuts_output and !drain.confirming) {
-                // One more read shows whether the command's own output is
-                // still waiting or has all been read.
                 drain.confirming = true;
                 break :drain_stop;
             }
@@ -3863,15 +3693,11 @@ fn collectOutput(
     };
 }
 
-/// Leftover-output drain after a command finishes on its own.
 const NaturalDrain = struct {
     completed_ms: i64,
     waited_ns: i128 = 0,
     bytes: usize = 0,
-    /// A read that found nothing for a whole poll shows the command's own
-    /// leftover output has all been read. Later output is a daemon's.
     leftover_read: bool = false,
-    /// One more read is confirming whether a stop would cut command output.
     confirming: bool = false,
 
     const Stop = enum {
@@ -3881,19 +3707,13 @@ const NaturalDrain = struct {
         byte_limit,
     };
 
-    /// Records one read. Every wait counts, because leftover output reads
-    /// without waiting and only a detached writer makes capture wait.
     fn record(self: *NaturalDrain, read_len: usize, timed_out: bool, waited_ns: i128) void {
         self.bytes +|= read_len;
         self.waited_ns +|= @max(waited_ns, 0);
         if (timed_out) self.leftover_read = true;
-        // A read that returns nothing without timing out ended one stream,
-        // which settles nothing about the other, so confirmation starts over.
         if (read_len == 0) self.confirming = false;
     }
 
-    /// Reading ends at end of file, at the wait limit, on a cancel, at the
-    /// deadline, or once the byte budget shows a detached writer.
     fn stop(
         self: NaturalDrain,
         now_ms: i64,
@@ -3909,8 +3729,6 @@ const NaturalDrain = struct {
         return null;
     }
 
-    /// Whether stopping now can drop the command's own output. The wait limit
-    /// and the byte budget are reached only after that output was read.
     fn cutsCommandOutput(self: NaturalDrain, reason: Stop) bool {
         return switch (reason) {
             .cancelled, .deadline => !self.leftover_read,
@@ -3918,8 +3736,6 @@ const NaturalDrain = struct {
         };
     }
 
-    /// When live delivery of drained output ends, so a slow reader cannot
-    /// hold the drain past its deadline or live limit.
     fn liveUntilMs(self: NaturalDrain, deadline_ms: ?i64) i64 {
         const limit_ms = self.completed_ms + natural_completion_live_ms;
         const deadline = deadline_ms orelse return limit_ms;
@@ -4099,16 +3915,10 @@ fn collectSpawnedProcess(
     };
 }
 
-/// Whether `raw`, the value of `FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT`,
-/// makes a finished command's status indeterminate. Only an on value such as
-/// `1` turns it on.
 fn indeterminateAfterExitForced(raw: ?[]const u8) bool {
     return env_settings.testSwitchOn(raw);
 }
 
-/// Whether `raw`, the value of `FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT`,
-/// makes a finished command's output incomplete. Only an on value such as `1`
-/// turns it on.
 fn outputIncompleteAfterExitForced(raw: ?[]const u8) bool {
     return env_settings.testSwitchOn(raw);
 }
@@ -4136,9 +3946,6 @@ fn mapTerminationError(
     };
 }
 
-/// How long the parent waits after SIGTERM before it sends SIGKILL itself. It
-/// is the supervisor's grace plus a margin, so the supervisor's SIGKILL comes
-/// first. Null keeps the built-in grace, which gives 800 ms.
 fn parentTerminationEscalationMs(cfg: Config) i64 {
     return (cfg.termination_grace_ms orelse foreground_target_termination_grace_ms) +
         parent_termination_escalation_margin_ms;
@@ -4196,8 +4003,6 @@ fn updateTerminationSignal(
 
     if (signal_started_ms.*) |sent_ms| {
         if (!force_kill_sent.*) {
-            // A force request (process exit) escalates a cooperative stop
-            // that is still inside its grace window.
             const grace_expired = now_ms - sent_ms >= parentTerminationEscalationMs(cfg);
             if (grace_expired or cancelRequested(cfg.force_cancel_flag)) {
                 try observer.signal(process_group_id, termination_protocol, .force);
@@ -4273,8 +4078,6 @@ fn remainingProcessGroupAlive(process_group_id: ?std.posix.pid_t) bool {
         };
         break :blk .alive;
     };
-    // On macOS, kill(-pgid, 0) briefly returns EPERM right after wait4 reaps
-    // the group leader; settle it by counting live members in the group.
     const live_members: ?usize = if (comptime builtin.target.os.tag == .macos)
         if (probe == .permission_denied) process_tree.darwinProcessGroupLiveMemberCount(pid) else null
     else
@@ -4540,15 +4343,12 @@ test "a timeout gives a runner launch a graceful stop, and kills a local command
     const arena = arena_state.allocator();
     const dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
 
-    // The trap writes its marker only when SIGTERM arrives before the kill.
     const runner_script = "trap 'echo stopped > runner.txt' TERM; sleep 5 & wait";
-    // The launch is stopped by its timeout, so this test reads only the marker that the trap leaves.
     _ = executeRunnerLaunch(.{ .max_command_output_bytes = 1024, .timeout_ms = 300 }, arena, runner_script, dir) catch {};
     const runner_marker = try readAbsoluteFile(arena, try std.Io.Dir.path.join(arena, &.{ dir, "runner.txt" }), 64);
     try std.testing.expectEqualStrings("stopped\n", runner_marker);
 
     const local_script = "trap 'echo stopped > local.txt' TERM; sleep 5 & wait";
-    // Same as above: the timeout stops the command, and the test reads only the marker it leaves.
     _ = executeCommand(.{ .max_command_output_bytes = 1024, .timeout_ms = 300 }, arena, local_script, dir) catch {};
     try std.testing.expectError(
         error.FileNotFound,
@@ -4666,9 +4466,6 @@ test "foreground session owner loss kills the target and descendant before delay
     defer alloc.free(quoted_pids);
     const quoted_effect = try shellQuote(alloc, effect_path);
     defer alloc.free(quoted_effect);
-    // Keep a write window open, but publish readiness only after the PID
-    // record is complete. The temp file is named for this shell, as every
-    // test pid writer's is.
     const target_script = try alloc.print(
         "sleep 30 & child=$!; (sleep 0.05; printf '%s %s' \"$$\" \"$child\") > {s}.$$.pending && mv {s}.$$.pending {s}; sleep 3; printf FINISHED > {s}",
         .{ quoted_pids, quoted_pids, quoted_pids, quoted_effect },
@@ -4732,10 +4529,6 @@ test "finishing a detached session leaves cleanup to its supervisor" {
     defer alloc.free(pid_path);
     const quoted_pid = try shellQuote(alloc, pid_path);
     defer alloc.free(quoted_pid);
-    // The descendant leaves the supervisor's process group before it records
-    // its PID, so killing that group cannot stop it. Only the supervisor's
-    // own cleanup can. It ignores SIGHUP: the kernel's hang-up of an orphaned group could end it.
-    // Its temp file is named for its own PID, as every test pid writer's is.
     const script = try alloc.print(
         "python3 -c 'import os,signal,sys,time; signal.signal(signal.SIGHUP,signal.SIG_IGN); os.setpgid(0,0); p=sys.argv[1]; " ++
             "t=p+\".\"+str(os.getpid())+\".pending\"; open(t,\"w\").write(str(os.getpid())); os.rename(t,p); " ++
@@ -5014,10 +4807,6 @@ test "raw process execution transports long scripts without exposing stdin" {
 test "raw process execution transports a script larger than any pipe buffer" {
     if (builtin.target.os.tag == .windows) return;
 
-    // On macOS the target starts suspended, so a helper that writes the script
-    // before the target reads it hangs once the script outgrows the pipe. The
-    // test above fits an idle 64 KiB pipe whole; this one exceeds every pipe
-    // buffer.
     const alloc = std.testing.allocator;
     var script: std.ArrayList(u8) = .empty;
     defer script.deinit(alloc);
@@ -6048,7 +5837,6 @@ test "foreground session control writes the form the supervisor reads" {
 }
 
 test "foreground termination honors a custom stop grace" {
-    // With a 1500 ms grace, SIGKILL moves from 1700 ms to 2500 ms after SIGTERM.
     try std.testing.expectEqual(
         ForegroundTerminationAction.none,
         decideForegroundTerminationAction(.graceful, 1000, false, 2499, 1500),
@@ -6130,9 +5918,6 @@ test "timeout prevents captured user shell from evaluating trailing statements" 
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
     std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/zsh", .{}) catch
         return error.SkipZigTest;
-    // The timeout can expire while the process owner is still capturing the
-    // user's zsh. Resetting the owner on the way out joins that capture, so
-    // the capture never outlives this test or its allocator.
     shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
 
@@ -6165,10 +5950,6 @@ test "timeout prevents captured user shell from evaluating trailing statements" 
 }
 
 test "child commands inherit the test runner environment" {
-    // A test fixture that installs its own environment resets it on teardown.
-    // One that leaves even an empty map behind gives the child processes of
-    // every later test no environment, so a login shell whose startup files
-    // read `$HOME` fails.
     var expected = try std.process.Environ.createMap(std.testing.environ, std.testing.allocator);
     defer expected.deinit();
     const home = expected.get("HOME") orelse return error.SkipZigTest;
@@ -6244,8 +6025,6 @@ test "timeout terminates redirected descendant after setsid" {
     defer tmp.cleanup();
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
-    // The command runs in `workspace` and names its files relative to it, so a quote
-    // or a space in the checkout path cannot break the command text.
     const pid_name = "escaped-timeout.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
@@ -6364,7 +6143,6 @@ test "timeout terminates environment-sanitized double-fork descendants" {
         const pid = try testing_pid.parse(line);
         try pids.append(alloc, pid);
     }
-    // Pids before `gone` are confirmed exited, so the cleanup signals only the rest.
     var gone: usize = 0;
     defer for (pids.items[gone..]) |pid| {
         std.posix.kill(pid, std.posix.SIG.KILL) catch {};
@@ -6470,8 +6248,6 @@ test "natural command completion keeps a daemon that detached after setsid" {
     const pid_name = "escaped-child.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
-    // Natural cleanup stops the child while it is still in the command
-    // session, so the parent waits for readiness after setsid and redirection.
     const command = try alloc.print(
         "python3 -c 'import os,time\n" ++
             "ready_r,ready_w=os.pipe()\n" ++
@@ -6517,8 +6293,6 @@ test "natural command completion keeps a double-forked daemon and its children" 
     const pid_name = "daemon.pids";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
-    // The daemon keeps every inherited descriptor except the output streams,
-    // like CLIs that spawn a detached background server and a browser child.
     const command = try alloc.print(
         "python3 -c 'import os,time\n" ++
             "ready_r,ready_w=os.pipe()\n" ++
@@ -6571,8 +6345,6 @@ test "natural command completion returns while a detached daemon keeps command o
     const pid_name = "output-holder.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
-    // The daemon keeps a duplicate of the output pipe on a high descriptor,
-    // so end of file never arrives while it runs.
     const command = try alloc.print(
         "python3 -c 'import os,time\n" ++
             "ready_r,ready_w=os.pipe()\n" ++
@@ -6623,8 +6395,6 @@ test "natural command completion keeps a detached daemon that hides its descript
     const pid_name = "hidden-daemon.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
-    // Like ssh-agent, the daemon turns off Linux process inspection, then it
-    // closes every descriptor. Neither may decide whether it survives.
     const command = try alloc.print(
         "python3 -c 'import ctypes,os,sys,time\n" ++
             "ready_r,ready_w=os.pipe()\n" ++
@@ -6661,7 +6431,6 @@ test "natural command completion keeps a detached daemon that hides its descript
 test "natural completion drain counts every wait and cuts output only before the leftover is read" {
     const wait_limit_ns: i128 = natural_completion_wait_ms * std.time.ns_per_ms;
     var drain: NaturalDrain = .{ .completed_ms = 1_000 };
-    // Leftover output reads without waiting, however slowly it is delivered.
     drain.record(4096, false, 0);
     try std.testing.expectEqual(@as(?NaturalDrain.Stop, null), drain.stop(9_000, false, null));
     try std.testing.expect(drain.cutsCommandOutput(.cancelled));
@@ -6669,21 +6438,16 @@ test "natural completion drain counts every wait and cuts output only before the
     try std.testing.expect(!drain.cutsCommandOutput(.wait_limit));
     try std.testing.expect(!drain.cutsCommandOutput(.byte_limit));
 
-    // Waits count even when a detached writer's output ends them.
     drain.record(16, false, wait_limit_ns - 1);
     try std.testing.expectEqual(@as(?NaturalDrain.Stop, null), drain.stop(9_000, false, null));
     drain.record(16, false, 1);
     try std.testing.expectEqual(@as(?NaturalDrain.Stop, .wait_limit), drain.stop(9_000, false, null));
 
-    // A stream reaching end of file restarts a confirmation but proves
-    // nothing about the other stream.
     drain.confirming = true;
     drain.record(0, false, 0);
     try std.testing.expect(!drain.confirming);
     try std.testing.expect(drain.cutsCommandOutput(.cancelled));
 
-    // A read that finds nothing for a whole poll shows the command's own
-    // output is done.
     drain.record(0, true, 0);
     try std.testing.expect(!drain.cutsCommandOutput(.cancelled));
     try std.testing.expect(!drain.cutsCommandOutput(.deadline));
@@ -6694,7 +6458,6 @@ test "natural completion drain counts every wait and cuts output only before the
     try std.testing.expectEqual(@as(?NaturalDrain.Stop, .cancelled), busy.stop(1_001, true, null));
     try std.testing.expectEqual(@as(?NaturalDrain.Stop, .deadline), busy.stop(1_500, false, 1_500));
     try std.testing.expectEqual(@as(?NaturalDrain.Stop, null), busy.stop(1_499, false, 1_500));
-    // The live limit ends only delivery. Reading continues past it.
     const limit_ms = busy.completed_ms + natural_completion_live_ms;
     try std.testing.expectEqual(@as(?NaturalDrain.Stop, null), busy.stop(limit_ms + 1, false, null));
     try std.testing.expectEqual(limit_ms, busy.liveUntilMs(null));
@@ -6723,8 +6486,6 @@ test "natural completion delivers all leftover output to a slow consumer" {
     defer tmp.cleanup();
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
-    // The command exits with its last lines still in the pipe, and delivery
-    // takes 10 ms per line, so draining them takes well over one second.
     var consumer = SlowOutputConsumer{ .delay_ms = 10 };
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
@@ -6750,8 +6511,6 @@ test "natural command completion stops a same-session process that left the proc
     const pid_name = "own-group.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
-    // A process group kill cannot reach this child, so only the session
-    // rule stops it. It ignores SIGHUP: the kernel's hang-up of an orphaned group could end it.
     const command = try alloc.print(
         "python3 -c 'import os,signal,time\n" ++
             "ready_r,ready_w=os.pipe()\n" ++
@@ -6799,12 +6558,6 @@ test "natural completion keeps its exit when the deadline passes during the outp
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
     const timeout_ms: usize = 3_000;
-    // The command exits 500 ms before its deadline while a detached daemon
-    // keeps the output open, so the deadline lands inside the drain, which
-    // waits up to natural_completion_wait_ms. It times its exit by the wall
-    // clock, so a slow Python start on a busy machine cannot push the exit
-    // past the deadline. Its last line has no newline, so only the final
-    // flush delivers it live.
     const exit_at_ms = io_mod.milliTimestamp() + @as(i64, @intCast(timeout_ms)) - 500;
     const command = try alloc.print(
         "python3 -c 'import os,sys,time\n" ++
@@ -6864,8 +6617,6 @@ test "natural completion stops waiting on a detached daemon that keeps writing" 
     const pid_name = "chatty-daemon.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
-    // The daemon writes to the command's output every 5 ms, so the pipes
-    // never reach end of file and no read waits a whole poll.
     const command = try alloc.print(
         "python3 -c 'import os,time\n" ++
             "ready_r,ready_w=os.pipe()\n" ++
@@ -6906,9 +6657,7 @@ test "natural completion stops waiting on a detached daemon that keeps writing" 
 const CancelOnOutput = struct {
     cancel: *std.atomic.Value(bool),
     needle: []const u8,
-    /// Matching chunks to receive before cancelling.
     cancel_after: usize = 1,
-    /// Time each matching chunk takes to deliver.
     delay_ms: u64 = 0,
     seen: usize = 0,
 
@@ -6932,8 +6681,6 @@ test "natural completion ends live delivery of drained output at a cancel" {
     const pid_name = "burst-daemon.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
-    // After the command exits, the daemon writes 200 lines at once, and the
-    // reader takes 20 ms per line and cancels at the 20th.
     const command = try alloc.print(
         "python3 -c 'import os,time\n" ++
             "ready_r,ready_w=os.pipe()\n" ++
@@ -6986,8 +6733,6 @@ test "natural completion keeps complete output when a cancel follows the command
     defer tmp.cleanup();
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
-    // Delivering the last line takes long enough for the command to exit
-    // and both pipes to reach end of file before the cancel lands.
     var cancel = std.atomic.Value(bool).init(false);
     var trigger = CancelOnOutput{ .cancel = &cancel, .needle = "FINAL-LINE", .delay_ms = 300 };
     const result = try executeCommand(.{
@@ -7017,8 +6762,6 @@ test "natural completion keeps complete output when a cancel follows only daemon
     const pid_name = "late-daemon.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
-    // The daemon writes once after the command exits, and that output
-    // triggers the cancel, so only daemon output is left unread.
     const command = try alloc.print(
         "python3 -c 'import os,time\n" ++
             "ready_r,ready_w=os.pipe()\n" ++
@@ -7091,14 +6834,11 @@ test "output emitter delivers each line once and flushes the last partial line a
     try std.testing.expectEqualStrings("one\ntwo\nthree\n", recorder.delivered.items);
     try std.testing.expectEqual(@as(usize, 3), recorder.calls);
 
-    // Once live delivery has ended, the final flush still delivers the last
-    // partial line.
     emitter.live_until_ms = 0;
     emitter.flush(alloc, cfg);
     try std.testing.expectEqualStrings("one\ntwo\nthree\nfour", recorder.delivered.items);
     try std.testing.expectEqual(@as(usize, 4), recorder.calls);
 
-    // Later lines are collected by the caller but no longer delivered live.
     var ended: OutputChunkEmitter = .{ .live_until_ms = 0 };
     defer ended.deinit(alloc);
     ended.emitPending(alloc, &ended.stdout_pending, .stdout, "late\n", cfg, false);
@@ -7114,9 +6854,6 @@ test "natural completion marks output incomplete when the deadline cuts leftover
     defer tmp.cleanup();
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
-    // The command exits at once, but delivering its 200 lines takes about
-    // eight seconds, so the deadline lands while its output is still unread.
-    // The 3 s give a slow Python start on a busy machine time to exit first.
     var consumer = SlowOutputConsumer{ .delay_ms = 40 };
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
@@ -7129,12 +6866,9 @@ test "natural completion marks output incomplete when the deadline cuts leftover
     try std.testing.expectEqual(@as(?i64, 0), command_result.exit_code);
     try std.testing.expect(!command_result.timed_out);
     try std.testing.expect(command_result.output_incomplete);
-    // Live delivery ends at the deadline, so the confirming read is not
-    // delivered line by line.
     try std.testing.expect(consumer.lines < 100);
 }
 
-/// Reads whitespace-separated PIDs. The caller owns the returned slice.
 fn readPidsForTest(alloc: Allocator, path: []const u8) ![]std.posix.pid_t {
     const text = try readAbsoluteFile(alloc, path, 256);
     defer alloc.free(text);
@@ -7151,7 +6885,6 @@ fn readPidsForTest(alloc: Allocator, path: []const u8) ![]std.posix.pid_t {
 fn stopProcessesForTest(pids: []const std.posix.pid_t) void {
     for (pids) |pid| {
         _ = testing_pid.check(pid) catch continue;
-        // A process that already exited has nothing left to stop, so its kill error is not a test failure.
         std.posix.kill(pid, std.posix.SIG.KILL) catch {};
     }
 }
@@ -7277,8 +7010,6 @@ test "foreground supervisor fallback leaves the parent two termination polls" {
     );
 }
 
-/// Walks `pace` through a quiet tree from `now_ms` until it reaches the slow
-/// pace, and returns the time then.
 fn quietForegroundRefreshPaceForTest(pace: *ForegroundRefreshPace, now_ms: i64) i64 {
     var now = now_ms;
     while (true) {
@@ -7345,7 +7076,6 @@ test "a quiet two-second command refreshes its tree a tenth as often as a fixed 
     while (now_ns < two_seconds_ns) : (refreshes += 1) {
         now_ns += pace.next(@intCast(now_ns / std.time.ns_per_ms), 0, false, null);
     }
-    // A fixed one-millisecond pace refreshes 2,000 times.
     try std.testing.expect(refreshes <= two_seconds_ns / std.time.ns_per_ms / 10);
 }
 
@@ -7367,14 +7097,9 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
         defer tmp.cleanup();
         const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
         defer alloc.free(workspace);
-        // The trap sits inside single quotes, so a quoted path would end them at a
-        // quote in the checkout path. The command names its file relative to `workspace`.
         const term_name = "tie.term";
         const term_path = try std.Io.Dir.path.join(alloc, &.{ workspace, term_name });
         defer alloc.free(term_path);
-        // `wait` lets the trap run as soon as TERM arrives. A shell defers it
-        // while a foreground `sleep` runs, and a `sleep` that starts after
-        // fx's last look at the process tree outlasts the grace period.
         const command = try alloc.print(
             "trap 'printf TERM > {s}; sleep 3; exit 130' TERM; printf 'TIE-READY\n'; while :; do sleep 1 & wait $!; done",
             .{term_name},
@@ -7473,9 +7198,6 @@ test "supervisor fallback force remains timeout dominant" {
     defer alloc.free(workspace);
     const term_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "fallback.term" });
     defer alloc.free(term_path);
-    // This test asserts that the file is absent, so the trap must write to the
-    // absolute path in whatever folder a login shell profile leaves the command.
-    // The path travels in the environment, which needs no quoting inside the trap.
     const environment = [_]EnvironmentVariable{.{ .name = "FX_TEST_TERM", .value = term_path }};
     const command = "trap 'printf TERM > \"$FX_TEST_TERM\"; exit 130' TERM; printf 'FALLBACK-BLOCK\n'; while :; do sleep 1; done";
 
@@ -7607,7 +7329,6 @@ test "collectSpawnedProcess aborts process group before reporting exit on drain 
     try std.testing.expect(recorder.started_before_exit);
     try std.testing.expect(!recorder.exited_while_alive);
 
-    // Normal completion keeps the same 1:1 callback order and post-wait guarantee.
     var normal: Recorder = .{};
     const normal_result = try executeCommand(.{
         .max_command_output_bytes = 1024,
@@ -7621,8 +7342,6 @@ test "collectSpawnedProcess aborts process group before reporting exit on drain 
     try std.testing.expect(normal.started_before_exit);
     try std.testing.expect(!normal.exited_while_alive);
 
-    // Error unwind from on_accepted_output_chunk still aborts the group before
-    // reporting process exit.
     const FailingAcceptedChunk = struct {
         fn onChunk(_: *anyopaque, _: ?types.ToolLifecycleId, _: CommandOutputStream, _: []const u8) !void {
             return error.TestInjectedFailure;
@@ -7680,7 +7399,6 @@ test "processGroupAliveFromProbe settles PermissionDenied only when zero live gr
 
 const AbortCaseFailure = enum { none, before_abort, after_gone_check };
 
-/// Stands for a gone check that fails, after the process is really gone.
 fn goneCheck(pid: std.posix.pid_t, fail_at: AbortCaseFailure) !void {
     try expectProcessGone(pid);
     if (fail_at == .after_gone_check) return error.TestInjectedFailure;
@@ -7697,11 +7415,8 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
     const raw_pid = try io_mod.readFileToEnd(alloc, &observer.stdout, 64);
     defer alloc.free(raw_pid);
     const bg_pid = try testing_pid.parse(raw_pid);
-    // Until the abort is seen to end it, so its pid is never signalled after another process may reuse it.
     var bg_alive = true;
     defer if (bg_alive) {
-        // In the injected failure after the gone check the process is known to be gone, so the count stands for
-        // the kill and no signal goes to a pid that may be reused.
         cleanup_kills.* += 1;
         if (fail_at != .after_gone_check) _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
     };
@@ -7760,7 +7475,6 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
 
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
-    // Keep stderr inherited by the background child so its EOF signals exit.
     var child = try std.process.spawn(io, .{
         .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
         .stdin = .ignore,
@@ -7770,7 +7484,6 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     });
     const pgid = child.id.?;
     defer cleanupChild(&child);
-    // Best-effort test cleanup: the process group may already be gone.
     errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
 
     var cleanup_kills: u32 = 0;
@@ -7792,7 +7505,6 @@ test "FXC-2260: ProcessObserver.abort test cleans up started observer on early e
     });
     const pgid = child.id.?;
     defer cleanupChild(&child);
-    // Best-effort test cleanup: the process group may already be gone.
     errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
 
     var cleanup_kills: u32 = 0;
@@ -7826,7 +7538,6 @@ test "ProcessObserver.abort test kills the background child after a failed gone 
     });
     const pgid = child.id.?;
     defer cleanupChild(&child);
-    // Best-effort test cleanup: the process group may already be gone.
     errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
 
     var cleanup_kills: u32 = 0;
@@ -7873,8 +7584,6 @@ test "refreshForegroundTargetTree prunes exited short-lived children while keepi
     for (0..30) |_| {
         try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
         try std.testing.expectEqual(@as(u8, 'C'), byte[0]);
-        // Pass a dedicated idle root instead of the test runner PID, which holds
-        // process-wide test helper children (e.g. mcp/io/process.zig's reaper).
         try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
         try std.testing.expect(descendants.processes.items.len >= 1);
         try parent.stdin.?.writeStreamingAll(io, "\n");
@@ -7882,12 +7591,10 @@ test "refreshForegroundTargetTree prunes exited short-lived children while keepi
         try std.testing.expectEqual(@as(u8, 'D'), byte[0]);
     }
     if (comptime builtin.target.os.tag == .macos) {
-        // Advance past the macOS lineage cooldown so the final check prunes immediately without sleeping.
         descendants.last_macos_lineage_scan_ms = null;
     }
     try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
     if (comptime builtin.target.os.tag == .macos) {
-        // The root may exit before refresh(), which scans first and starts the cooldown.
         const due_ms = if (descendants.last_macos_lineage_scan_ms) |last_ms|
             last_ms +% process_tree.Tracker.macos_lineage_prune_interval_ms
         else
@@ -7964,7 +7671,6 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
         }
         _ = target.kill(io);
         if (grandchild_pid) |pid| {
-            // Best-effort cleanup when the test fails before stopAll terminates the grandchild.
             _ = std.posix.kill(pid, std.posix.SIG.KILL) catch {};
         }
     }
@@ -7995,7 +7701,6 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     }
     try std.testing.expect(saw_middle);
 
-    // Let middle spawn a close_fds grandchild and exit; sh reaps middle and emits D.
     try target.stdin.?.writeStreamingAll(io, "\n");
     line_len = 0;
     while (line_len < line_buf.len) {
@@ -8022,7 +7727,6 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     const d_line = line_buf[0..line_len];
     try std.testing.expectEqualStrings("D", d_line);
 
-    // Refresh + pruneExited must adopt the grandchild before dropping the exited middle parent.
     try refreshForegroundTargetTree(&descendants, target.id.?);
     var saw_grandchild = false;
     var middle_still_present = false;
@@ -8033,7 +7737,6 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     try std.testing.expect(!middle_still_present);
     try std.testing.expect(saw_grandchild);
 
-    // Forced stop must terminate the adopted grandchild.
     forceKillForegroundTargetDescendants(&descendants);
     var killed = false;
     for (0..100) |_| {
@@ -8041,7 +7744,6 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
             killed = true;
             break;
         }
-        // Polling interval until the kernel reaps or removes the SIGKILLed grandchild.
         io.sleep(.{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake) catch {};
     }
     try std.testing.expect(killed);

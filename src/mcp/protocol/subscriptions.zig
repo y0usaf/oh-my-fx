@@ -1,17 +1,10 @@
-//! Subscriptions (2026): the `subscriptions/listen` request, and what
-//! the server sends on one: the acknowledgment's filter, the
-//! `subscriptionId` in every message's `_meta`, which list changed, and the
-//! request a server's `notifications/cancelled` names. Pure.
-
 const std = @import("std");
 const wire = @import("wire.zig");
 const core = @import("../core/subscription.zig");
 
 const id_key = "io.modelcontextprotocol/subscriptionId";
-/// The filter's list-changed fields, in `core.Kind` order.
 const filter_fields = [_][]const u8{ "toolsListChanged", "promptsListChanged", "resourcesListChanged" };
 
-/// A `subscriptions/listen` request asking for `filter`.
 pub fn writeListen(out: *std.Io.Writer, id: wire.RequestId, meta: wire.Meta, filter: core.Filter) wire.EncodeError!void {
     var w: wire.Writer = try .request(out, id, "subscriptions/listen", meta);
     try w.field("notifications");
@@ -28,8 +21,6 @@ pub fn writeListen(out: *std.Io.Writer, id: wire.RequestId, meta: wire.Meta, fil
     try w.end();
 }
 
-/// The `subscriptionId` in `params._meta`, or null. The client's
-/// listens have integer ids, so any other value names none of them.
 pub fn subscriptionId(params: ?[]const u8) ?wire.RequestId {
     var meta: [1]?[]const u8 = undefined;
     wire.objectFields(params orelse return null, &.{"_meta"}, &meta) catch return null;
@@ -38,10 +29,7 @@ pub fn subscriptionId(params: ?[]const u8) ?wire.RequestId {
     return wire.decimal(id[0] orelse return null);
 }
 
-/// What a notification on a subscription says.
 pub const Notice = union(enum) {
-    /// `notifications/subscriptions/acknowledged`, with the filter the server
-    /// agreed to: the list-changed fields that are `true`.
     acknowledged: core.Filter,
     changed: core.Kind,
     other,
@@ -70,7 +58,6 @@ fn ackFilter(params: ?[]const u8) core.Filter {
     return filter;
 }
 
-/// The request a `notifications/cancelled` names, or null.
 pub fn cancelledId(params: ?[]const u8) ?wire.RequestId {
     var found: [1]?[]const u8 = undefined;
     wire.objectFields(params orelse return null, &.{"requestId"}, &found) catch return null;

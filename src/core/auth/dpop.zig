@@ -1,8 +1,3 @@
-//! ES256 DPoP proofs (RFC 9449) for Google's OAuth token endpoint.
-//!
-//! Every function here is pure: the key, the clock reading, the jti entropy,
-//! and the signature noise all come in as arguments.
-
 const std = @import("std");
 const base64_decode = @import("../shared/base64_decode.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -65,45 +60,35 @@ pub fn keyPairFromSeed(seed: [seed_bytes]u8) Error!KeyPair {
     return KeyPair.generateDeterministic(seed) catch error.InvalidDpopKey;
 }
 
-/// The caller owns the returned slice. It is a secret: zero it before freeing.
 pub fn encodeSecretKeyAlloc(alloc: std.mem.Allocator, key_pair: KeyPair) Error![]u8 {
     var secret = key_pair.secret_key.toBytes();
     defer std.crypto.secureZero(u8, &secret);
     return base64UrlAlloc(alloc, &secret);
 }
 
-/// Inverse of encodeSecretKeyAlloc. Any other text is InvalidDpopKey.
 pub fn decodeSecretKey(text: []const u8) Error!KeyPair {
     if (text.len != secret_key_text_len) return error.InvalidDpopKey;
     var secret: [secret_key_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &secret);
     b64.Decoder.decode(&secret, text) catch return error.InvalidDpopKey;
-    // The decoder ignores the unused bits of the last character; encoding again rejects them.
     var canonical: [secret_key_text_len]u8 = undefined;
     defer std.crypto.secureZero(u8, &canonical);
     if (!std.mem.eql(u8, b64.Encoder.encode(&canonical, &secret), text)) return error.InvalidDpopKey;
-    // Signing rejects a scalar at or above the group order, but building the key pair does not.
     _ = Scheme.Curve.scalar.Scalar.fromBytes(secret, .big) catch return error.InvalidDpopKey;
     const secret_key = try Scheme.SecretKey.fromBytes(secret);
     return Scheme.KeyPair.fromSecretKey(secret_key) catch error.InvalidDpopKey;
 }
 
-/// The caller owns the returned slice. Google rejects a random jti on code
-/// exchange, so the jti is the hash of the URL-decoded code.
 pub fn codeExchangeJtiAlloc(alloc: std.mem.Allocator, code: []const u8) Error![]u8 {
     var digest: [digest_bytes]u8 = undefined;
     Sha256.hash(code, &digest, .{});
     return base64UrlAlloc(alloc, &digest);
 }
 
-/// The caller owns the returned slice.
 pub fn randomJtiAlloc(alloc: std.mem.Allocator, entropy: [jti_entropy_bytes]u8) Error![]u8 {
     return base64UrlAlloc(alloc, &entropy);
 }
 
-/// The caller owns the returned slice. A null `noise` gives deterministic
-/// signatures, for tests. Pass random noise in production. A signing failure
-/// is reported as InvalidDpopKey.
 pub fn proofAlloc(
     alloc: std.mem.Allocator,
     key_pair: KeyPair,
@@ -122,7 +107,6 @@ pub fn proofAlloc(
     return std.mem.join(alloc, ".", &.{ signing_input, signature_b64 });
 }
 
-/// The caller owns the returned slice: "base64url(header).base64url(payload)".
 fn signingInputAlloc(alloc: std.mem.Allocator, key_pair: KeyPair, claims: Claims) Error![]u8 {
     const header_json = try headerJsonAlloc(alloc, key_pair);
     defer alloc.free(header_json);
@@ -164,17 +148,14 @@ fn payloadJsonAlloc(alloc: std.mem.Allocator, claims: Claims) Error![]u8 {
     return jsonAlloc(alloc, payload);
 }
 
-/// The caller owns the returned slice. Omits null optional fields.
 fn jsonAlloc(alloc: std.mem.Allocator, value: anytype) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
-    // The allocating writer fails only when it cannot allocate.
     std.json.Stringify.value(value, options, &out.writer) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
-/// The caller owns the returned slice.
 fn base64UrlAlloc(alloc: std.mem.Allocator, bytes: []const u8) Error![]u8 {
     const text = try alloc.alloc(u8, b64.Encoder.calcSize(bytes.len));
     _ = b64.Encoder.encode(text, bytes);
@@ -456,8 +437,6 @@ test "decodeSecretKey rejects non-zero unused bits in the last character" {
     const alloc = std.testing.allocator;
     const text = try encodeSecretKeyAlloc(alloc, try keyPairFromSeed(test_seed));
     defer alloc.free(text);
-    // The last character's two low bits are unused. Adding one sets one of them
-    // and keeps the character in the alphabet, because its index is a multiple of 4.
     text[text.len - 1] += 1;
     try std.testing.expectError(error.InvalidDpopKey, decodeSecretKey(text));
 }

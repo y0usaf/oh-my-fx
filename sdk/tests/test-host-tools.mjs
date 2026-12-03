@@ -33,7 +33,6 @@ const server = createServer((request, response) => {
       const lookup = payload.tools?.find((tool) => tool.name === "lookup");
       assert.ok(lookup, `host tool was not advertised to the model: ${JSON.stringify(payload.tools)}`);
       assert.equal(lookup.inputSchema.properties.key.type, "string");
-      // The model writes count's typed fields as JSON text.
       const countCall = {
         type: "tool-call",
         toolCallId: "call_2",
@@ -118,8 +117,6 @@ try {
   assert.equal(text.trim(), "done");
   assert.equal(toolCalls, 2);
   assert.equal(modelRequests, 2);
-  // Values the model wrote as JSON text arrive as the types inputSchema
-  // names; a string field keeps its text.
   assert.deepEqual(countInput, { limit: 40, exact: true, tags: ["a", "b"], label: "40" });
   assert.equal(await agent.close(), undefined);
   agent = null;
@@ -130,7 +127,6 @@ try {
   await new Promise((resolveClose) => server.close(resolveClose));
 }
 
-// Unregistered built-in file mutation names fail as tool errors and keep the engine alive.
 let unregisteredRequests = 0;
 const unregisteredServer = createServer((request, response) => {
   let body = "";

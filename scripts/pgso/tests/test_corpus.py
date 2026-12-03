@@ -1155,14 +1155,11 @@ def default_scenario_timeout_seconds() -> float:
 
 class PgsoBehaviorJobTimeoutTests(unittest.TestCase):
     def test_tui_resume_has_more_than_the_default_timeout(self) -> None:
-        # macOS arm64 ran 139 of its 186 tests in the default 1800 s (validate-only release run 46585558237),
-        # so the whole file needs about 2400 s there.
         corpus = load_corpus(CORPUS_PATH, repo_root=REPO_ROOT)
         scenario = next(s for s in corpus.verification_scenarios if s.name == "verify-tui-resume")
         self.assertGreater(scenario.timeout_seconds, default_scenario_timeout_seconds())
 
     def test_each_verify_job_outlasts_the_longest_scenario_and_one_more(self) -> None:
-        # The behavior jobs run every candidate scenario, training and verification alike.
         corpus = load_corpus(CORPUS_PATH, repo_root=REPO_ROOT)
         longest = max(s.timeout_seconds for s in corpus.candidate_scenarios)
         needed_minutes = (longest + default_scenario_timeout_seconds()) / 60

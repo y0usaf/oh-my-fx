@@ -1,21 +1,3 @@
-//! The session manager: one append-only log per session, one owner for
-//! session storage and the live-session lifecycle.
-//!
-//! This file (L4) is the only public root; fx imports it and nothing else.
-//! A process creates one `Manager` with `init`, which does no disk I/O.
-//! Thirteen operations cover every host (`tests/tla/session_manager/system-design.md`
-//! "API"), plus `verify` and `rebuild` for doctor:
-//!
-//!   openNew  openResume  openFork  openImport        -> Session
-//!   Session.append  Session.putBlob  Session.state  Session.read  Session.close
-//!   read  getBlob  list  delete                       (by id, no lock)
-//!
-//! Every input is checked here; the levels below trust it. A Session is
-//! safe to use from any thread, and each call on it is atomic relative to
-//! the others. Index (catalog) failures never fail a session change: the
-//! session data is already durable, and the failure is reported through
-//! the diagnostics callback (`index_stale`).
-
 const std = @import("std");
 const schema = @import("schema.zig");
 const storage = @import("storage.zig");
@@ -60,12 +42,9 @@ pub const max_blob_bytes = session_mod.max_blob_bytes;
 pub const new_id_len = schema.new_id_len;
 pub const newId = schema.newId;
 pub const validId = schema.validId;
-/// Largest `data` or `value` accepted in one event; the adapter moves
-/// bodies above its own, smaller threshold into blobs.
 pub const max_value_bytes: usize = log_mod.max_line_bytes - 64 * 1024;
 const max_text_bytes = 4096;
 
-/// An I/O failure with its OS cause when known, `Io` otherwise (D29).
 pub const IoFault = storage.IoFault;
 pub const OpenError = error{ InvalidArgument, NotFound, Busy, ChildSession, Corrupt, UnsupportedVersion, InvalidForkPoint, Exists, OutOfMemory } || storage.IoFault;
 pub const AppendError = error{ InvalidArgument, InvalidTransition, SessionClosed, TooLarge, OutOfMemory } || storage.IoFault;
@@ -82,18 +61,11 @@ pub const RebuildError = error{ Busy, OutOfMemory } || storage.IoFault;
 pub const Backend = enum { posix };
 
 pub const InitOptions = struct {
-    /// The sessions root, `~/.fx/sessions/v2` in fx (D19); created on first
-    /// use, with any missing parent folders, all `0700`.
     root: []const u8,
     backend: Backend = .posix,
-    /// Called once for every repair or drop (D14).
     diagnostics: ?Diagnostics = null,
-    /// How long an open waits for a session or index lock before Busy.
     lock_wait_ms: u64 = 2000,
-    /// Snapshot distance (D7).
     snapshot_every_bytes: u64 = session_mod.default_snapshot_every_bytes,
-    /// Index size past which an append rewrites the index with one line
-    /// per id, once at least half its lines are stale.
     index_compact_bytes: u64 = 1 << 20,
 };
 
@@ -101,20 +73,13 @@ pub const NewOptions = struct {
     workspace: []const u8,
     host: Host,
     role: Role = .root,
-    /// Required for a child session.
     parent: ?[]const u8 = null,
-    /// A child's id, already named in its parent's `child_spawned` (D34); a
-    /// root always gets a fresh one. A taken id fails the first turn's
-    /// append and leaves the existing session as it was.
     id: ?[]const u8 = null,
 };
 
 pub const ResumeTarget = union(enum) {
     id: []const u8,
-    /// The newest updated root session in the workspace (`--resume last`).
     last,
-    /// The root session this host last worked in, in the workspace (`-c` is
-    /// `.last_opened = .app`, D104).
     last_opened: Host,
 };
 
@@ -123,9 +88,6 @@ pub const ResumeOptions = struct {
     workspace: []const u8,
     host: Host,
     parent: ?[]const u8 = null,
-    /// How long this open waits for the session's writer lock before Busy;
-    /// null uses the manager's `lock_wait_ms`. A picker passes 0 so a
-    /// session open elsewhere shows as busy at once (D38).
     lock_wait_ms: ?u64 = null,
 };
 
@@ -134,14 +96,12 @@ pub const ForkOptions = struct {
     at: ForkPoint,
     workspace: []const u8,
     host: Host,
-    /// The source's children the fork takes a copy of (D97).
     children: []const ChildCopy = &.{},
 };
 
 pub const ChildCopy = session_mod.ChildCopy;
 
 pub const ImportOptions = struct {
-    /// The v1 id, kept (D8).
     id: []const u8,
     workspace: []const u8,
     host: Host,
@@ -150,13 +110,10 @@ pub const ImportOptions = struct {
     created_ms: u64,
 };
 
-/// A saved session as `peek` reads it. Owns everything; free with `deinit`.
 pub const Peeked = struct {
     role: Role,
-    /// A child's parent; null for a root.
     parent: ?[]u8 = null,
     workspace: []u8,
-    /// With `created_ms` and `updated_ms` set, as `Session.state` sets them.
     state: State,
 
     pub fn deinit(p: *Peeked, gpa: std.mem.Allocator) void {
@@ -175,9 +132,6 @@ pub const Manager = struct {
     root_open: bool = false,
     index_lock: catalog_mod.IndexLock = .{},
 
-    /// No disk I/O happens here; the root opens on first use. `gpa` must be
-    /// thread-safe when Sessions are used from several threads. The Manager
-    /// must outlive every Session.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, options: InitOptions) error{ InvalidArgument, OutOfMemory }!*Manager {
         if (options.root.len == 0 or !std.unicode.utf8ValidateSlice(options.root)) return error.InvalidArgument;
         const m = try gpa.create(Manager);
@@ -200,7 +154,6 @@ pub const Manager = struct {
         return m;
     }
 
-    /// Every Session must be closed and released first.
     pub fn deinit(m: *Manager) void {
         m.index_lock.close(m.env.s);
         if (m.root_open) m.env.s.closeDir(m.env.root);
@@ -208,8 +161,6 @@ pub const Manager = struct {
         m.gpa.destroy(m);
     }
 
-    /// Test and driver builds only: report internal steps to a tracer, and
-    /// optionally plant a known bug the trace check must reject.
     pub fn setTracing(
         m: *Manager,
         observer: if (storage.hooks) session_mod.Observer else void,
@@ -221,7 +172,6 @@ pub const Manager = struct {
         }
     }
 
-    /// Test and driver builds only: route storage through a fault injector.
     pub fn setFault(m: *Manager, fault: if (storage.hooks) *storage.Fault else void) void {
         if (storage.hooks) m.env.s.fault = fault;
     }
@@ -235,9 +185,6 @@ pub const Manager = struct {
         m.root_open = true;
     }
 
-    /// `ready` for calls that only find or read: a missing root is not
-    /// created, so reading on a machine that never saved a session writes
-    /// nothing. False means there is nothing to find.
     fn readyToRead(m: *Manager) storage.IoFault!bool {
         {
             const io = m.env.s.io;
@@ -259,15 +206,10 @@ pub const Manager = struct {
         return std.math.cast(u64, std.Io.Timestamp.now(m.env.s.io, .real).toMilliseconds()) orelse 0;
     }
 
-    /// Records an index failure that did not fail the session change.
     fn indexStale(m: *Manager, id: []const u8) void {
         diag.report(m.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
     }
 
-    // -- open -----------------------------------------------------------------
-
-    /// A new session in memory. Nothing touches the disk until its first
-    /// turn (D2).
     pub fn openNew(m: *Manager, options: NewOptions) OpenError!Session {
         try checkText(options.workspace);
         try checkRoleParent(options.role, options.parent);
@@ -285,17 +227,14 @@ pub const Manager = struct {
         return .{ .manager = m, .inner = inner };
     }
 
-    /// Opens a saved session for writing: Busy if another process has it.
     pub fn openResume(m: *Manager, options: ResumeOptions) OpenError!Session {
         try checkText(options.workspace);
         if (options.parent) |p| try checkId(p);
-        // Arguments are checked before the disk is asked anything.
         switch (options.target) {
             .id => |id| try checkId(id),
             .last, .last_opened => {},
         }
         if (!try readyToRead(m)) return error.NotFound;
-        // An id resolved from the index is owned here.
         var resolved: ?[]u8 = null;
         defer if (resolved) |r| m.gpa.free(r);
         const id: []const u8 = switch (options.target) {
@@ -321,8 +260,6 @@ pub const Manager = struct {
             else => |io_err| storage.ioFault(io_err),
         };
         const session: Session = .{ .manager = m, .inner = inner, .resumed_by = options.host };
-        // The repair may have moved the workspace or interrupted a turn, so
-        // the whole entry is written, not only the open time (D42).
         session.updateIndex();
         return session;
     }
@@ -335,9 +272,6 @@ pub const Manager = struct {
         };
     }
 
-    /// A new root session that starts as a copy of `source` up to a turn
-    /// boundary (D5). The source is never changed, and may be damaged
-    /// (`.last_good`, D15).
     pub fn openFork(m: *Manager, options: ForkOptions) OpenError!Session {
         try checkId(options.source);
         try checkText(options.workspace);
@@ -356,17 +290,12 @@ pub const Manager = struct {
             else => |io_err| storage.ioFault(io_err),
         };
         defer m.gpa.free(forked.copies);
-        // Each copy is whole on disk; closing it appends `closed`, and the
-        // index lists it as its parent's child.
         for (forked.copies) |copy| (Session{ .manager = m, .inner = copy }).release();
         const session: Session = .{ .manager = m, .inner = forked.session };
         session.updateIndex();
         return session;
     }
 
-    /// `source`'s state just past fork point `at`: which children it had
-    /// then, and how each one's newest work stood (D97). The caller frees
-    /// it with `deinit`.
     pub fn stateAt(m: *Manager, source: []const u8, at: ForkPoint) OpenError!State {
         try checkId(source);
         if (!try readyToRead(m)) return error.NotFound;
@@ -376,9 +305,6 @@ pub const Manager = struct {
         };
     }
 
-    /// The v1 conversion only (D8): a new session under an existing id,
-    /// whose batches keep their original times (`Session.appendAt`). Exists
-    /// if the id is taken now or was ever deleted.
     pub fn openImport(m: *Manager, options: ImportOptions) OpenError!Session {
         try checkId(options.id);
         try checkText(options.workspace);
@@ -406,22 +332,12 @@ pub const Manager = struct {
         return .{ .manager = m, .inner = inner, .import = true };
     }
 
-    /// The v1 conversion only (D59, D61): removes the staging an abandoned
-    /// import of `id` left in `.tmp/{id}`, so nothing of it stays and the
-    /// next import starts clean. A published session, even a child whose
-    /// root never landed, is left alone: `tests/tla/session_manager/Catalog.tla` lets no removed
-    /// id come back. The caller holds the v1 locks that keep any other
-    /// import of `id` away.
     pub fn discardImport(m: *Manager, id: []const u8) DiscardError!void {
         try checkId(id);
         if (!try readyToRead(m)) return;
         try session_mod.discardStaging(&m.env, id);
     }
 
-    // -- by id, without a lock ------------------------------------------------
-
-    /// A page of lines: forward from `.start` or a cursor, or backward from
-    /// `.end` or a cursor. The caller frees the page.
     pub fn read(m: *Manager, gpa: std.mem.Allocator, id: []const u8, from: From, direction: Direction, limit: usize) ReadError!Page {
         try checkId(id);
         if (limit == 0) return error.InvalidArgument;
@@ -429,10 +345,6 @@ pub const Manager = struct {
         return session_mod.readPage(&m.env, gpa, id, from, direction, limit);
     }
 
-    /// A blob's bytes, checked against its hash. The caller frees them.
-    /// A saved session's state, folded without its lock as the catalog
-    /// reads it: line 1, the newest snapshot, then the tail (D37). A torn
-    /// tail is left as it is, and a child needs no parent to be read.
     pub fn peek(m: *Manager, gpa: std.mem.Allocator, id: []const u8) OpenError!Peeked {
         try checkId(id);
         if (!try readyToRead(m)) return error.NotFound;
@@ -452,9 +364,6 @@ pub const Manager = struct {
         };
     }
 
-    /// The session `host` last worked in, in `workspace`, from the index
-    /// alone, as `openResume` picks it for `.last_opened` (D104). The caller
-    /// frees it.
     pub fn lastOpened(m: *Manager, gpa: std.mem.Allocator, workspace: []const u8, host: Host) OpenError!?[]u8 {
         try checkText(workspace);
         if (!try readyToRead(m)) return null;
@@ -463,16 +372,12 @@ pub const Manager = struct {
         return try gpa.dupe(u8, id);
     }
 
-    /// Whether another process has session `id` open for writing. When none
-    /// has, this holds its lock for an instant (`session.zig` `isBusy`).
     pub fn isBusy(m: *Manager, id: []const u8) OpenError!bool {
         try checkId(id);
         if (!try readyToRead(m)) return error.NotFound;
         return session_mod.isBusy(&m.env, id);
     }
 
-    /// Whether another process has session `id` open for writing, and its PID
-    /// when recorded (`session.zig` `lockStatus`).
     pub fn lockStatus(m: *Manager, id: []const u8) OpenError!LockStatus {
         try checkId(id);
         if (!try readyToRead(m)) return error.NotFound;
@@ -486,9 +391,6 @@ pub const Manager = struct {
         return session_mod.readBlob(&m.env, gpa, id, hash);
     }
 
-    /// The path of a durable blob of session `id`, for a tool that opens
-    /// files by path, such as a web-fetch download (D49). The file is
-    /// read-only; only `getBlob` checks its bytes. The caller frees it.
     pub fn blobPath(m: *Manager, gpa: std.mem.Allocator, id: []const u8, hash: []const u8) BlobError![]u8 {
         try checkId(id);
         if (!schema.validBlobHash(hash)) return error.InvalidArgument;
@@ -497,16 +399,11 @@ pub const Manager = struct {
         return std.Io.Dir.path.join(gpa, &.{ m.root_path, id, "blobs", hash });
     }
 
-    /// Root sessions, newest first, from the index alone.
     pub fn list(m: *Manager, gpa: std.mem.Allocator, filter: Filter, cursor: ?ListCursor, limit: usize) ListError!ListPage {
         if (!try readyToRead(m)) return .{ .arena = .init(gpa), .items = &.{}, .next = null };
         return m.catalog().list(gpa, filter, cursor, @max(limit, 1));
     }
 
-    /// Deletes a session and the children it owns. Busy if any is open.
-    /// Order per session (`tests/tla/session_manager/Catalog.tla`): children first, then the
-    /// rename to `.trash`, the index tombstone, and the purge. fx removes
-    /// the matching terminal folders (D13).
     pub fn delete(m: *Manager, id: []const u8) DeleteError!void {
         try checkId(id);
         if (!try readyToRead(m)) return error.NotFound;
@@ -530,12 +427,10 @@ pub const Manager = struct {
         try session_mod.purgeTrashed(&m.env, id);
     }
 
-    /// Doctor: checks every line and snapshot of one session.
     pub fn verify(m: *Manager, id: []const u8) VerifyError!Verified {
         return m.verifyWith(id, .{});
     }
 
-    /// Doctor: `verify`, with the blob check and the stop `options` choose.
     pub fn verifyWith(m: *Manager, id: []const u8, options: VerifyOptions) VerifyError!Verified {
         try checkId(id);
         if (!try readyToRead(m)) return error.NotFound;
@@ -546,7 +441,6 @@ pub const Manager = struct {
         };
     }
 
-    /// Doctor: re-derives the index and sweeps leftovers.
     pub fn rebuild(m: *Manager) RebuildError!Rebuilt {
         try ready(m);
         return m.catalog().rebuild(m.gpa);
@@ -557,30 +451,22 @@ pub const Session = struct {
     manager: *Manager,
     inner: *session_mod.Session,
     import: bool = false,
-    /// The host that resumed the session; null when this handle created it.
     resumed_by: ?Host = null,
 
     pub fn id(s: Session) []const u8 {
         return s.inner.id();
     }
 
-    /// Appends a batch and returns the seq of its last line. Returns after
-    /// the fsync when the batch holds a durable-class event (D3).
     pub fn append(s: Session, events: []const Event) AppendError!u64 {
         if (s.import and s.inner.awaitsPublish()) return error.InvalidArgument;
         return s.appendChecked(events, null);
     }
 
-    /// Import only, before `publishImport`: appends a batch stamped with its
-    /// original time. It stays in memory until the publish (D59).
     pub fn appendAt(s: Session, events: []const Event, ts_ms: u64) AppendError!u64 {
         if (!s.import or !s.inner.awaitsPublish()) return error.InvalidArgument;
         return s.appendChecked(events, ts_ms);
     }
 
-    /// Import only (D59): publishes every batch at once, then lists the
-    /// session. A family publishes its children before its root. Until
-    /// then nothing of the import is visible.
     pub fn publishImport(s: Session) AppendError!void {
         if (!s.import) return error.InvalidArgument;
         try s.manager.ready();
@@ -589,55 +475,34 @@ pub const Session = struct {
     }
 
     fn appendChecked(s: Session, events: []const Event, ts_ms: ?u64) AppendError!u64 {
-        // Only an import's original batches replay v1's interruptions.
         try checkEvents(s.manager.gpa, events, ts_ms != null);
-        // The root opens on the first publish at the latest, and an append
-        // that stays held in memory does no disk I/O at all (D2).
         if (!s.inner.staysHeld(events)) try s.manager.ready();
         const result = try s.inner.appendReport(events, ts_ms);
-        // A turn's start is written at once, one index line per turn, so `-c`
-        // finds the session a host worked in last even when fx dies before
-        // the close and another window worked meanwhile (D104, R3.7). Its end
-        // is written at once too, so the list's time and turn count are final
-        // without waiting for a close that a crash or a closed tab never
-        // reaches (D107).
         if (result.published or result.listing_changed or result.turn_started or result.turn_ended) s.updateIndex();
         return result.last_seq;
     }
 
-    /// Stores a large body and returns its hash, once it is durable (D6).
     pub fn putBlob(s: Session, bytes: []const u8) AppendError!BlobHash {
         return s.inner.putBlob(bytes);
     }
 
-    /// As `putBlob`, for the first `len` bytes of an open file outside the
-    /// session, copied in chunks (D44). A file shorter than `len` is `Io`.
     pub fn putBlobFile(s: Session, file: std.Io.File, len: u64) AppendError!BlobHash {
         return s.inner.putBlobFile(file, len);
     }
 
-    /// A page of this session's lines through its own open log: the current
-    /// session's scrollback, with no open per page. `Manager.read` is for a
-    /// session that is not open here. The caller frees the page.
     pub fn read(s: Session, gpa: std.mem.Allocator, from: From, direction: Direction, limit: usize) SessionReadError!Page {
         if (limit == 0) return error.InvalidArgument;
         return s.inner.readPage(gpa, from, direction, limit);
     }
 
-    /// Whether the session's log is on disk now, so a resume finds it.
     pub fn onDisk(s: Session) bool {
         return s.inner.onDisk();
     }
 
-    /// An owned copy of the folded state; free with `State.deinit`.
     pub fn state(s: Session, gpa: std.mem.Allocator) error{OutOfMemory}!State {
         return s.inner.stateCopy(gpa);
     }
 
-    /// Whether every turn of the session ran in `workspace`: the session was
-    /// made there and never resumed from another folder, which a `set
-    /// workspace` line records. A saved path relative to a turn's workspace
-    /// then names a file in `workspace`.
     pub fn ranOnlyIn(s: Session, gpa: std.mem.Allocator, workspace: []const u8) error{OutOfMemory}!bool {
         if (!std.mem.eql(u8, s.inner.identity.workspace, workspace)) return false;
         var copy = try s.state(gpa);
@@ -645,8 +510,6 @@ pub const Session = struct {
         return copy.workspace == null;
     }
 
-    /// Interrupts an open turn, appends `closed`, syncs, updates the index
-    /// and releases the lock. Later calls get SessionClosed.
     pub fn close(s: Session) CloseError!void {
         const was_live = s.inner.closeReport() catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -655,19 +518,11 @@ pub const Session = struct {
         if (was_live) s.updateIndex();
     }
 
-    /// Frees the handle, closing it first if needed. No other thread may
-    /// still use it.
     pub fn release(s: Session) void {
         s.close() catch {};
         s.inner.destroy();
     }
 
-    /// Writes the session's entry. When the host using the session worked
-    /// in it through this handle, that host gets the session's activity time
-    /// as its open time, so `-c` finds the session the host last worked in,
-    /// not one it only opened. An import's own lines are no host's work
-    /// (D104). The whole entry comes from one read of the session, so it can
-    /// never describe a log at one moment with a time from another (D107).
     fn updateIndex(s: Session) void {
         const m = s.manager;
         var arena = std.heap.ArenaAllocator.init(m.gpa);
@@ -692,16 +547,12 @@ pub const Session = struct {
             .language = st.language,
             .parent = identity.parent,
             .created_ms = created_ms,
-            // The newest activity's time, else the created time, as a
-            // rebuild computes it (D20, D104).
             .updated_ms = if (st.updated_ms != 0) st.updated_ms else created_ms,
             .turns = st.committed + st.interrupted,
         };
     }
 };
 
-/// Test and driver builds only (`-Dhooks=true`): fault injection, the trace
-/// writer and the internals a tracer reads. Empty in the build fx uses.
 pub const hooks = if (storage.hooks) struct {
     pub const Fault = storage.Fault;
     pub const flipBit = @import("storage_fault.zig").flipBit;
@@ -712,9 +563,6 @@ pub const hooks = if (storage.hooks) struct {
     pub const log = log_mod;
     pub const schema = @import("schema.zig");
 } else struct {};
-
-// ---------------------------------------------------------------------------
-// Input checks (pure)
 
 fn checkText(text: []const u8) error{InvalidArgument}!void {
     if (text.len == 0 or text.len > max_text_bytes) return error.InvalidArgument;
@@ -732,8 +580,6 @@ fn checkRoleParent(role: Role, parent: ?[]const u8) error{InvalidArgument}!void 
     }
 }
 
-/// Valid JSON with no surrounding whitespace: a reader gets exactly these
-/// bytes back, and a resumed state equals the live one.
 fn checkJson(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
     if (raw.len > max_value_bytes) return error.TooLarge;
     if (raw.len == 0 or schema.isJsonSpace(raw[0]) or schema.isJsonSpace(raw[raw.len - 1])) return error.InvalidArgument;
@@ -745,8 +591,6 @@ fn checkJsonString(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
     if (raw.len < 2 or raw[0] != '"') return error.InvalidArgument;
 }
 
-/// A JSON string of 1 to 24 bytes, as v1 stores a conversation language
-/// (D18); any bytes, so every v1 value converts.
 fn checkLanguage(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
     try checkJsonString(gpa, raw);
     const parsed = std.json.parseFromSlice([]const u8, gpa, raw, .{}) catch |err| return switch (err) {
@@ -764,8 +608,6 @@ test "checkLanguage reports running out of memory, never a bad language" {
 
 const max_language_bytes = 24;
 
-/// What a host may send: valid JSON for fx's content, and only the kinds
-/// and reasons that belong to hosts. The manager writes the rest itself.
 fn checkEvents(gpa: std.mem.Allocator, events: []const Event, import: bool) AppendError!void {
     if (events.len == 0) return error.InvalidArgument;
     for (events) |event| switch (event) {
@@ -776,8 +618,6 @@ fn checkEvents(gpa: std.mem.Allocator, events: []const Event, import: bool) Appe
             for (piece.blobs) |hash| if (!schema.validBlobHash(hash)) return error.InvalidArgument;
         },
         .compacted => |data| try checkJson(gpa, data),
-        // Crash and close interruptions are the manager's; an import
-        // replays whatever v1 recorded.
         .turn_interrupted => |reason| switch (reason) {
             .cancel, .failed => {},
             .closed, .crash => if (!import) return error.InvalidArgument,
@@ -828,7 +668,6 @@ const max_accepted_images = 64;
 const max_image_ref_bytes = std.Io.Dir.max_path_bytes;
 const max_image_media_type_bytes = 128;
 
-/// Folded into every snapshot for each child, so kept small (D22).
 fn checkChildData(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
     if (raw.len > max_child_data_bytes) return error.TooLarge;
     try checkJson(gpa, raw);
@@ -850,7 +689,6 @@ test {
     _ = @import("catalog.zig");
     _ = @import("lock_wait.zig");
     _ = @import("testing_corpus.zig");
-    // Fault injection and traces exist only with -Dhooks=true.
     if (storage.hooks) {
         _ = @import("storage_fault.zig");
         _ = @import("trace.zig");
@@ -858,17 +696,12 @@ test {
 }
 
 const boundary_tests = struct {
-    //! The module boundary, checked on every test run: files under `src/` import
-    //! only the standard library, the build options, or a sibling in `src/`.
-    //! Nothing from fx reaches in, and nothing here reaches out.
-
     const build_options = @import("build_options");
 
     const Violation = struct {
         import: []const u8,
     };
 
-    /// Pure: returns the first import in `source` that crosses the boundary.
     fn firstViolation(source: []const u8) ?Violation {
         const marker = "@import(\"";
         var at: usize = 0;
@@ -888,7 +721,6 @@ const boundary_tests = struct {
         for (packages) |package| {
             if (std.mem.eql(u8, name, package)) return true;
         }
-        // A sibling file: `x.zig` with no path separator and no parent reference.
         return std.mem.endsWith(u8, name, ".zig") and
             std.mem.findScalar(u8, name, '/') == null and
             std.mem.findScalar(u8, name, '\\') == null;
@@ -937,8 +769,6 @@ test {
 }
 
 const api_tests = struct {
-    //! The API as fx will use it: this file imports only `api.zig`.
-
     const api = @import("api.zig");
 
     const testing = std.testing;
@@ -1007,7 +837,6 @@ const api_tests = struct {
 
     const piece: api.Event = .{ .item = .{ .type = "assistant", .data = "{\"text\":\"hi\"}" } };
 
-    /// Returns once the wall clock shows a later millisecond than when called.
     fn nextMillisecond() !void {
         const start = std.Io.Timestamp.now(io, .real).toMilliseconds();
         while (std.Io.Timestamp.now(io, .real).toMilliseconds() == start) try io.sleep(.fromMilliseconds(1), .awake);
@@ -1021,14 +850,11 @@ const api_tests = struct {
         return ids;
     }
 
-    /// Holds that `items` names exactly `expected`, in that order, once each:
-    /// a count alone would let a wrong session, or a repeated one, pass.
     fn expectListedExactly(items: anytype, expected: []const []const u8) !void {
         try testing.expectEqual(expected.len, items.len);
         for (expected, 0..) |id, i| try testing.expectEqualStrings(id, items[i].id);
     }
 
-    /// `expectIdSet` for a page's rows rather than a list of ids.
     fn expectListedSet(items: anytype, expected: []const []const u8) !void {
         try testing.expectEqual(expected.len, items.len);
         for (expected) |id| {
@@ -1040,9 +866,6 @@ const api_tests = struct {
         }
     }
 
-    /// Holds that `ids` names exactly `expected`, once each, in any order: the
-    /// count as well as the membership, so an extra row or a repeated one
-    /// fails too.
     fn expectIdSet(ids: []const []const u8, expected: []const []const u8) !void {
         try testing.expectEqual(expected.len, ids.len);
         for (expected) |id| {
@@ -1064,13 +887,10 @@ const api_tests = struct {
         try f.init();
         defer f.deinit();
         try testing.expectError(error.FileNotFound, f.dir());
-        // Held settings and a close before any turn: still nothing, not even the
-        // root folder, so fx starting up does no session I/O (D2).
         const s = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
         _ = try s.append(&.{.{ .set = .{ .key = .title, .value = "\"draft\"" } }});
         s.release();
         try testing.expectError(error.FileNotFound, f.dir());
-        // The first turn creates the root and publishes the session.
         const t = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
         defer t.release();
         _ = try t.append(&.{ .turn_started, piece, .turn_committed });
@@ -1082,7 +902,6 @@ const api_tests = struct {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
-        // An editor listing sessions on a machine that never saved one.
         var page = try f.manager.list(gpa, .all, null, 10);
         try testing.expectEqual(@as(usize, 0), page.items.len);
         page.deinit();
@@ -1092,7 +911,6 @@ const api_tests = struct {
         try testing.expectError(error.NotFound, f.manager.verify("AAAAAAAAAAAA"));
         try testing.expectError(error.NotFound, f.manager.delete("AAAAAAAAAAAA"));
         try testing.expectError(error.FileNotFound, f.dir());
-        // Once a session is saved, the same calls find it.
         const s = try f.manager.openNew(.{ .workspace = "/w", .host = .acp });
         _ = try s.append(&.{ .turn_started, piece, .turn_committed });
         const id = try gpa.dupe(u8, s.id());
@@ -1136,7 +954,6 @@ const api_tests = struct {
         const id = try gpa.dupe(u8, s.id());
         defer gpa.free(id);
 
-        // Listed from the first turn on, with its title.
         {
             var page = try m.list(gpa, .{ .workspace = "/w" }, null, 10);
             defer page.deinit();
@@ -1153,7 +970,6 @@ const api_tests = struct {
             try testing.expectEqual(@as(u64, 1), page.items[0].turns);
         }
 
-        // Scrollback: newest first.
         var back = try m.read(gpa, id, .end, .backward, 2);
         defer back.deinit();
         try testing.expectEqual(api.Kind.closed, back.entries[0].kind.?);
@@ -1162,7 +978,6 @@ const api_tests = struct {
         defer gpa.free(bytes);
         try testing.expectEqualStrings("big tool output", bytes);
 
-        // Resume, state, and verify.
         const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .ask });
         var state = try r.state(gpa);
         defer state.deinit(gpa);
@@ -1179,7 +994,6 @@ const api_tests = struct {
         try f.init();
         defer f.deinit();
         const m = f.manager;
-        // Written in the same millisecond, as a fast machine does.
         for ([_][]const u8{ "1786460757753-tie-f", "1786460757753-tie-c", "1786460757753-tie-e", "1786460757753-tie-a", "1786460757753-tie-d", "1786460757753-tie-b" }) |id| {
             const s = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
             _ = try s.appendAt(&.{ .turn_started, .turn_committed }, 2000);
@@ -1190,7 +1004,6 @@ const api_tests = struct {
         defer freeIds(ids);
         try testing.expectEqual(@as(usize, 6), ids.len);
         try testing.expectEqualStrings("1786460757753-tie-a", ids[0]);
-        // Paged two at a time, through the tie, the order is the same.
         var cursor: ?ListCursor = null;
         var paged: usize = 0;
         while (true) {
@@ -1218,8 +1031,6 @@ const api_tests = struct {
         const a_id = try gpa.dupe(u8, a.id());
         defer gpa.free(a_id);
         a.release();
-        // b's turn comes a millisecond later at least, so b is the newer one
-        // however fast this runs; opening a session moves no time (D104).
         try nextMillisecond();
         const b = try m.openNew(.{ .workspace = "/w", .host = .ask });
         _ = try b.append(&.{ .turn_started, .turn_committed });
@@ -1230,13 +1041,10 @@ const api_tests = struct {
         _ = try other.append(&.{ .turn_started, .turn_committed });
         other.release();
 
-        // The app opens a; then ask and acp open b.
         (try m.openResume(.{ .target = .{ .id = a_id }, .workspace = "/w", .host = .app })).release();
         (try m.openResume(.{ .target = .{ .id = b_id }, .workspace = "/w", .host = .ask })).release();
         (try m.openResume(.{ .target = .{ .id = b_id }, .workspace = "/w", .host = .acp })).release();
 
-        // b has the newest turn; the app worked only in a. This check runs
-        // as `fx ask --resume last`.
         {
             const last = try m.openResume(.{ .target = .last, .workspace = "/w", .host = .ask });
             defer last.release();
@@ -1268,13 +1076,11 @@ const api_tests = struct {
         defer gpa.free(ask_id);
         ask.release();
 
-        // `fx --resume <ask session>`, quit with no turn.
         (try m.openResume(.{ .target = .{ .id = ask_id }, .workspace = "/w", .host = .app })).release();
         const kept = (try m.lastOpened(gpa, "/w", .app)).?;
         defer gpa.free(kept);
         try testing.expectEqualStrings(app_id, kept);
 
-        // A turn there is work, so -c moves to it.
         {
             const r = try m.openResume(.{ .target = .{ .id = ask_id }, .workspace = "/w", .host = .app });
             defer r.release();
@@ -1285,7 +1091,6 @@ const api_tests = struct {
         try testing.expectEqualStrings(ask_id, moved);
     }
 
-    /// Lines in the index file now.
     fn indexLines(f: *Fixture) !usize {
         var dir = try f.dir();
         defer dir.close(io);
@@ -1299,17 +1104,14 @@ const api_tests = struct {
         try f.init();
         defer f.deinit();
         const m = f.manager;
-        // Window A works in its session and stays open.
         const a = try m.openNew(.{ .workspace = "/w", .host = .app });
         _ = try a.append(&.{ .turn_started, piece, .turn_committed });
         const a_id = try gpa.dupe(u8, a.id());
         defer gpa.free(a_id);
-        // Window B works in another session and quits.
         try nextMillisecond();
         const b = try m.openNew(.{ .workspace = "/w", .host = .app });
         _ = try b.append(&.{ .turn_started, piece, .turn_committed });
         b.release();
-        // Window A starts a second turn and is killed mid-turn.
         try nextMillisecond();
         _ = try a.append(&.{ .turn_started, piece });
         a.inner.abandon();
@@ -1329,8 +1131,6 @@ const api_tests = struct {
         for (0..3) |_| {
             const before = try indexLines(&f);
             _ = try s.append(&.{ .turn_started, piece });
-            // The 50 items in the turn write nothing: the entry is written
-            // when the turn's facts become final, not on every line.
             for (0..50) |_| _ = try s.append(&.{piece});
             _ = try s.append(&.{.turn_committed});
             try testing.expectEqual(before + 2, try indexLines(&f));
@@ -1363,8 +1163,6 @@ const api_tests = struct {
         const s = try m.openImport(.{ .id = imported, .workspace = "/w", .host = .app, .created_ms = 1000 });
         _ = try s.appendAt(&.{ .turn_started, piece }, 2000);
         try s.publishImport();
-        // The close interrupts the imported turn: the import's line, not
-        // the app's work.
         s.release();
         try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
         var peeked = try m.peek(gpa, imported);
@@ -1394,7 +1192,6 @@ const api_tests = struct {
 
         const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
         _ = try r.append(&.{ .turn_started, piece });
-        // fx is killed mid-turn: nothing more is written, not even `closed`.
         r.inner.abandon();
         const continued = (try m.lastOpened(gpa, "/w", .app)).?;
         defer gpa.free(continued);
@@ -1412,14 +1209,11 @@ const api_tests = struct {
         defer gpa.free(id);
         s.release();
 
-        // Still open: the index names the new workspace before any close.
         const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/x", .host = .app });
         try expectListedIn(m, "/x", id);
         try expectListedIn(m, "/w", null);
         r.release();
         try expectListedIn(m, "/x", id);
-        // The host that worked in it finds it in /x. The app's open with no
-        // turn is not work, so the app's `-c` finds it only after a turn (D104).
         const acp = try m.openResume(.{ .target = .{ .last_opened = .acp }, .workspace = "/x", .host = .acp });
         try testing.expectEqualStrings(id, acp.id());
         acp.release();
@@ -1449,8 +1243,6 @@ const api_tests = struct {
         const same = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
         try testing.expect(try same.ranOnlyIn(gpa, "/w"));
         same.release();
-        // Once resumed from /x, its turns may have run there, even after it
-        // comes back to /w.
         const moved = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/x", .host = .app });
         try testing.expect(!try moved.ranOnlyIn(gpa, "/x"));
         try testing.expect(!try moved.ranOnlyIn(gpa, "/w"));
@@ -1501,8 +1293,6 @@ const api_tests = struct {
         defer f.deinit();
         const m = f.manager;
         const p = try m.openNew(.{ .workspace = "/w", .host = .app });
-        // Released below, once the listing has been checked; an assertion that
-        // fails first must not leak the handle.
         var released = false;
         defer if (!released) p.release();
         _ = try p.append(&.{ .turn_started, piece, .turn_committed });
@@ -1521,12 +1311,8 @@ const api_tests = struct {
         defer gpa.free(fork_id);
         fork.release();
 
-        // Children are never listed.
         const ids = try listIds(m, .all);
         defer freeIds(ids);
-        // The parent and the fork are listed, once each and nothing else, and
-        // the child never is. Their order is not fixed here: a fork carries
-        // the times of the turns it copied, so it can sort below its source.
         try expectIdSet(ids, &.{ p_id, fork_id });
         for (ids) |id| try testing.expect(!std.mem.eql(u8, id, c_id));
 
@@ -1539,7 +1325,6 @@ const api_tests = struct {
         defer freeIds(after);
         try testing.expectEqual(@as(usize, 1), after.len);
         try testing.expectEqualStrings(fork_id, after[0]);
-        // A deleted id never comes back, not even through an import.
         try testing.expectError(error.Exists, m.openImport(.{ .id = p_id, .workspace = "/w", .host = .app, .created_ms = 1 }));
         try testing.expectError(error.NotFound, m.delete(p_id));
     }
@@ -1554,8 +1339,6 @@ const api_tests = struct {
         const child_id = "1786460757753-child";
         _ = try p.append(&.{ .turn_started, .{ .child_spawned = .{ .child = child_id, .work_id = "w1" } } });
 
-        // The first attempt never starts a turn, as when a crash loses the work:
-        // nothing reaches the disk, and the id stays free for the next attempt.
         const lost = try m.openNew(.{ .workspace = "/w", .host = .child, .role = .child, .parent = p.id(), .id = child_id });
         try testing.expectEqualStrings(child_id, lost.id());
         lost.release();
@@ -1567,7 +1350,6 @@ const api_tests = struct {
         var page = try m.read(gpa, child_id, .start, .forward, 1);
         defer page.deinit();
         try testing.expectEqual(api.Kind.session_created, page.entries[0].kind.?);
-        // Resuming it needs its parent, as for any child.
         try testing.expectError(error.ChildSession, m.openResume(.{ .target = .{ .id = child_id }, .workspace = "/w", .host = .child }));
         const again = try m.openResume(.{ .target = .{ .id = child_id }, .workspace = "/w", .host = .child, .parent = p.id() });
         again.release();
@@ -1608,7 +1390,6 @@ const api_tests = struct {
         try f.init();
         defer f.deinit();
         const m = f.manager;
-        // Nothing saved yet: NotFound, and the root is not created.
         try testing.expectError(error.NotFound, m.peek(gpa, "1786460757753-none"));
         try testing.expectError(error.InvalidArgument, m.peek(gpa, "../escape"));
 
@@ -1616,7 +1397,6 @@ const api_tests = struct {
         _ = try p.append(&.{ .turn_started, piece, .turn_committed, .{ .set = .{ .key = .title, .value = "\"T\"" } } });
         const p_id = try gpa.dupe(u8, p.id());
         defer gpa.free(p_id);
-        // Open for writing elsewhere: peek still reads it.
         {
             var peeked = try m.peek(gpa, p_id);
             defer peeked.deinit(gpa);
@@ -1632,7 +1412,6 @@ const api_tests = struct {
         c.release();
         p.release();
 
-        // A child reads without its parent.
         {
             var peeked = try m.peek(gpa, "1786460757753-peek-kid");
             defer peeked.deinit(gpa);
@@ -1640,7 +1419,6 @@ const api_tests = struct {
             try testing.expectEqualStrings(p_id, peeked.parent.?);
         }
 
-        // A torn tail is read around and left in place.
         var root = try f.dir();
         defer root.close(io);
         const log_path = try std.Io.Dir.path.join(gpa, &.{ p_id, "log.jsonl" });
@@ -1668,7 +1446,6 @@ const api_tests = struct {
         try testing.expectError(error.InvalidArgument, s.append(&.{.turn_started}));
         _ = try s.appendAt(&.{ .turn_started, piece, .turn_committed }, 2000);
         _ = try s.appendAt(&.{ .turn_started, .{ .turn_interrupted = .crash } }, 3000);
-        // Held in memory until the publish (D59): nothing is on disk.
         try testing.expectError(error.NotFound, m.env.s.stat(m.env.root, "1786460757753-v1"));
         try s.publishImport();
         s.release();
@@ -1678,7 +1455,6 @@ const api_tests = struct {
         try testing.expectEqual(@as(u64, 2000), page.entries[1].ts_ms);
         try testing.expectEqual(@as(u64, 3000), page.entries[5].ts_ms);
         try testing.expectError(error.Exists, m.openImport(.{ .id = "1786460757753-v1", .workspace = "/w", .host = .app, .created_ms = 1 }));
-        // The list shows the original times, not the time of the conversion (D20).
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
@@ -1694,7 +1470,6 @@ const api_tests = struct {
         const m = f.manager;
         const id = "1786460757753-staged";
         {
-            // Abandoned before its publish, as a crash would: nothing visible.
             const s = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
             _ = try s.putBlob("a side file from the abandoned try");
             _ = try s.appendAt(&.{ .turn_started, piece, .turn_committed }, 2000);
@@ -1707,12 +1482,10 @@ const api_tests = struct {
             const hash = try s.putBlob("a v1 side file");
             const refs = [_][]const u8{&hash};
             _ = try s.appendAt(&.{ .turn_started, piece, .{ .item = .{ .type = "tool_result", .data = "{\"tool\":1}", .blobs = &refs } }, .turn_committed }, 2000);
-            // A reference to a blob that was never staged is refused.
             const missing = [_][]const u8{&schema.blobHash("never stored")};
             try testing.expectError(error.InvalidTransition, s.appendAt(&.{ .turn_started, .{ .item = .{ .type = "tool_result", .data = "{}", .blobs = &missing } } }, 3000));
             try testing.expectError(error.NotFound, m.env.s.stat(m.env.root, id));
             try s.publishImport();
-            // Published and live: later turns append as usual.
             _ = try s.append(&.{ .turn_started, piece, .turn_committed });
             const body = try m.getBlob(gpa, id, &hash);
             defer gpa.free(body);
@@ -1720,8 +1493,6 @@ const api_tests = struct {
         }
         var page = try m.read(gpa, id, .start, .forward, 20);
         defer page.deinit();
-        // One header, then the imported turn, then the new one: the
-        // abandoned try's lines are nowhere.
         var headers: usize = 0;
         var turns: usize = 0;
         for (page.entries) |entry| if (entry.body) |body| switch (body) {
@@ -1740,7 +1511,6 @@ const api_tests = struct {
         try f.init();
         defer f.deinit();
         const m = f.manager;
-        // Nothing on disk yet: nothing to do, and the root is not created.
         try m.discardImport("1786460757753-none");
         try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, f.root, .{}));
         try testing.expectError(error.InvalidArgument, m.discardImport("../x"));
@@ -1758,7 +1528,6 @@ const api_tests = struct {
         try testing.expectError(error.NotFound, m.env.s.stat(tmp, id));
         try m.discardImport(id);
 
-        // A published session stays, a child whose root never landed too.
         const child = "1786460757753-orphan";
         {
             const s = try m.openImport(.{ .id = child, .workspace = "/w", .host = .app, .role = .child, .parent = "1786460757753-root", .created_ms = 1000 });
@@ -1796,7 +1565,6 @@ const api_tests = struct {
         try testing.expectEqualStrings(value, st.v1_source.?);
     }
 
-    /// `ts` of the newest line in a session's log.
     fn newestTs(m: *api.Manager, id: []const u8) !u64 {
         var page = try m.read(gpa, id, .end, .backward, 1);
         defer page.deinit();
@@ -1824,8 +1592,6 @@ const api_tests = struct {
         try testing.expectEqual(try newestTs(m, id), first.updated_ms);
         s.release();
 
-        // Resume reads both back from the log; the list shows the same times.
-        // The newest line is now `closed`, which is not activity (D104).
         const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
         var st = try r.state(gpa);
         defer st.deinit(gpa);
@@ -1839,7 +1605,6 @@ const api_tests = struct {
         try testing.expectEqual(first.created_ms, listed.items[0].created_ms);
         try testing.expectEqual(first.updated_ms, listed.items[0].updated_ms);
 
-        // A fork is created now; its copied lines keep older times.
         const fk = try m.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
         defer fk.release();
         var forked = try fk.state(gpa);
@@ -1854,8 +1619,6 @@ const api_tests = struct {
         defer f.deinit();
         const m = f.manager;
         const s = try m.openNew(.{ .workspace = "/w", .host = .app });
-        // The handle stays open until after the check, so no close writes the
-        // entry: only the turn's own lines can.
         defer s.release();
         _ = try s.append(&.{.turn_started});
         try nextMillisecond();
@@ -1902,9 +1665,6 @@ const api_tests = struct {
         const newest = try newestTs(m, id);
         s.release();
 
-        // The entry the close wrote describes the log as the close left it,
-        // so it carries a real stamp and not the zeros a closed handle used
-        // to answer with.
         var dir = try f.dir();
         defer dir.close(io);
         const before = try dir.readFileAlloc(io, "index.jsonl", gpa, .limited(1 << 20));
@@ -1914,8 +1674,6 @@ const api_tests = struct {
         try testing.expect(std.mem.find(u8, line, "\"log\":0,") == null);
         const lines_after_close = std.mem.count(u8, before, "\n");
 
-        // Nothing is owed, so the first listing repairs nothing and writes
-        // nothing: a read-only profile lists a clean session (D107).
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
@@ -1938,16 +1696,12 @@ const api_tests = struct {
         try nextMillisecond();
         _ = try s.append(&.{.turn_committed});
 
-        // The state and the stamp a writer builds an entry from are one read,
-        // so what it writes describes one moment of the log and no later
-        // listing has to guess which (D107).
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         var snapshot = try s.inner.indexSnapshot(arena.allocator());
         defer snapshot.state.deinit(arena.allocator());
         try testing.expectEqual(@as(u64, 1), snapshot.state.committed);
         try testing.expectEqual(try newestTs(m, s.id()), snapshot.state.updated_ms);
-        // The stamp is the log the state came from, so it is real.
         try testing.expect(snapshot.log.len > 0);
     }
 
@@ -1958,12 +1712,8 @@ const api_tests = struct {
         const m = f.manager;
         const s = try m.openNew(.{ .workspace = "/w", .host = .app });
         defer s.release();
-        // Two windows on one session append at once, each write racing the
-        // other's index write.
         const Run = struct {
             fn turns(session: Session) void {
-                // A failed append shows in the count the test checks after
-                // the join, which is what this test is about.
                 for (0..20) |_| _ = session.append(&.{ .turn_started, piece, .turn_committed }) catch {};
             }
         };
@@ -1971,9 +1721,6 @@ const api_tests = struct {
         for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Run.turns, .{s});
         for (threads) |thread| thread.join();
 
-        // The entry is built from one read of the session, so its count and
-        // the stamp of the log it names cannot come from two moments and
-        // leave a stale entry that no later listing repairs (D107).
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         var snapshot = try s.inner.indexSnapshot(arena.allocator());
@@ -1985,11 +1732,6 @@ const api_tests = struct {
         try testing.expectEqual(st.size, snapshot.log.len);
         try testing.expectEqual(@as(u64, @intCast(st.mtime.toMilliseconds())), snapshot.log.mtime_ms);
 
-        // Every entry the race wrote is one moment of the log: folding the
-        // log's first `log.len` bytes gives exactly its turn count. Two
-        // threads may append out of order, and a listing repairs an entry the
-        // log has moved past, so only a pair that never existed is wrong
-        // (D107).
         const id = try gpa.dupe(u8, s.id());
         defer gpa.free(id);
         var dir = try f.dir();
@@ -1998,7 +1740,6 @@ const api_tests = struct {
         defer gpa.free(index_bytes);
         var lines: usize = 0;
         var max_turns: u64 = 0;
-        // Each record is parsed with its newline, as the fold reads it.
         const log_bytes = try f.tmp.dir.readFileAlloc(io, log_path, gpa, .limited(1 << 20));
         defer gpa.free(log_bytes);
         var at: usize = 0;
@@ -2009,9 +1750,6 @@ const api_tests = struct {
                 else => continue,
             };
             if (!std.mem.eql(u8, put.id, id)) continue;
-            // Folding the log's first `log.len` bytes must give this entry's
-            // own count; a stale count with a newer stamp is the poisoning
-            // the single snapshot exists to prevent.
             try testing.expect(put.log.len <= log_bytes.len);
             const committed = std.mem.count(u8, log_bytes[0..put.log.len], "\"kind\":\"turn_committed\"");
             if (committed != put.turns) {
@@ -2022,11 +1760,8 @@ const api_tests = struct {
             lines += 1;
         }
         try testing.expect(lines > 1);
-        // The race reached the last turn: some entry holds all forty.
         try testing.expectEqual(@as(u64, 40), max_turns);
 
-        // And the listing agrees with the log, repairing any entry the log
-        // has moved past.
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
@@ -2034,8 +1769,6 @@ const api_tests = struct {
         try testing.expectEqual(@as(u64, 40), listed.items[0].turns);
     }
 
-    /// Holds the index lock from this process, as another fx would, and
-    /// answers the file that holds it. Free it with `releaseIndexLockOfTest`.
     fn holdIndexLockOfTest(m: *api.Manager) !storage.File {
         const s = m.env.s;
         const file = s.openFile(m.env.root, "index.lock", .read_write) catch
@@ -2055,7 +1788,6 @@ const api_tests = struct {
         try f.init();
         defer f.deinit();
         const m = f.manager;
-        // A wait long enough to measure, and short enough for a test.
         m.env.options.lock_wait_ms = 100;
 
         const first = try m.openNew(.{ .workspace = "/w", .host = .app });
@@ -2085,12 +1817,6 @@ const api_tests = struct {
         var held = true;
         defer if (held) releaseIndexLockOfTest(m, lock);
 
-        // One refusal for the damaged line, then the same listing again with
-        // three more sessions whose folders are gone. The pass pays the wait
-        // once, so the second costs one wait, not one wait per entry that
-        // wanted a write. A bound tied to the wait itself, not to what the
-        // first listing happened to cost, so a slow machine cannot pass it
-        // for the wrong reason.
         const one = try timeList(m, &.{ kept, gone[0], gone[1], gone[2] }, &.{});
         for (gone) |id| {
             const path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", id });
@@ -2105,8 +1831,6 @@ const api_tests = struct {
         try testing.expect(many < one + m.env.options.lock_wait_ms / 2);
     }
 
-    /// Times one listing and holds it to what it must answer: exactly these
-    /// sessions, once each, and none of `gone`.
     fn timeList(m: *api.Manager, expected: []const []const u8, gone: []const []const u8) !u64 {
         const started = std.Io.Timestamp.now(io, .awake);
         var page = try m.list(gpa, .all, null, 10);
@@ -2133,7 +1857,6 @@ const api_tests = struct {
         try testing.expectEqual(@as(u64, 2000), st.updated_ms);
         s.release();
         for (0..2) |pass| {
-            // The second pass reads the time back from the log alone.
             if (pass == 1) _ = try m.rebuild();
             var listed = try m.list(gpa, .all, null, 10);
             defer listed.deinit();
@@ -2159,7 +1882,6 @@ const api_tests = struct {
         s.release();
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
-        // The turn ran until the close interrupted it.
         try testing.expectEqual(@as(usize, 1), listed.items.len);
         try testing.expectEqualStrings(id, listed.items[0].id);
         try testing.expect(listed.items[0].updated_ms > running.updated_ms);
@@ -2184,7 +1906,6 @@ const api_tests = struct {
         try f.init();
         defer f.deinit();
         const m = f.manager;
-        // Two sessions the app worked in long ago; the import keeps their times.
         const older = "1786460757753-older";
         const newer = "1786460757753-newer";
         for ([_]struct { []const u8, u64 }{ .{ older, 2000 }, .{ newer, 5000 } }) |saved| {
@@ -2194,11 +1915,9 @@ const api_tests = struct {
             s.release();
         }
 
-        // The app opens the newer one, then the older one, and leaves each.
         (try m.openResume(.{ .target = .{ .id = newer }, .workspace = "/w", .host = .app })).release();
         (try m.openResume(.{ .target = .{ .id = older }, .workspace = "/w", .host = .app })).release();
         for (0..2) |pass| {
-            // The second pass reads the times back from the logs alone.
             if (pass == 1) _ = try m.rebuild();
             var listed = try m.list(gpa, .all, null, 10);
             defer listed.deinit();
@@ -2206,10 +1925,8 @@ const api_tests = struct {
             try testing.expectEqual(@as(u64, 5000), listed.items[0].updated_ms);
             try testing.expectEqual(@as(u64, 2000), listed.items[1].updated_ms);
         }
-        // Neither the import nor an open with no turn is the app's work.
         try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
 
-        // A turn in the older one is new activity: it leads the list and -c.
         {
             const r = try m.openResume(.{ .target = .{ .id = older }, .workspace = "/w", .host = .app });
             defer r.release();
@@ -2290,7 +2007,6 @@ const api_tests = struct {
         try f.init();
         defer f.deinit();
         const m = f.manager;
-        // Two settings of 3 MiB each fit one line apiece, but not one snapshot.
         const big = try gpa.alloc(u8, 3 << 20);
         defer gpa.free(big);
         @memset(big, 'a');
@@ -2333,7 +2049,6 @@ const api_tests = struct {
         var root = try f.dir();
         defer root.close(io);
 
-        // A folder vanishes behind the manager's back.
         try root.deleteTree(io, ids[0]);
         const healed = try listIds(m, .all);
         defer freeIds(healed);
@@ -2343,7 +2058,6 @@ const api_tests = struct {
         defer freeIds(again);
         try testing.expectEqual(@as(usize, 1), f.recorder.count(.index_healed));
 
-        // The index is lost, and a leftover sits in .trash.
         try root.deleteFile(io, "index.jsonl");
         try root.createDirPath(io, ".trash/leftover");
         const empty = try listIds(m, .all);
@@ -2392,7 +2106,6 @@ const api_tests = struct {
         const m = f.manager;
         var first: ?[]u8 = null;
         defer if (first) |id| gpa.free(id);
-        // Live lines alone are past 4096 bytes.
         for (0..30) |_| {
             const s = try m.openNew(.{ .workspace = "/w", .host = .app });
             _ = try s.append(&.{ .turn_started, .turn_committed });
@@ -2404,10 +2117,7 @@ const api_tests = struct {
         var before = try root.statFile(io, "index.jsonl", .{});
         var rewrites: usize = 0;
         var rewritten_size: u64 = std.math.maxInt(u64);
-        // Once rewritten, the index stays within twice what the rewrite
-        // left, plus the two lines a resume and its close append.
         var largest_since: u64 = 0;
-        // Two appends each: the resume's and the close's.
         for (0..60) |_| {
             (try m.openResume(.{ .target = .{ .id = first.? }, .workspace = "/w", .host = .app })).release();
             const st = try root.statFile(io, "index.jsonl", .{});
@@ -2443,7 +2153,6 @@ const api_tests = struct {
         try testing.expectError(error.InvalidArgument, s.append(&.{.{ .turn_interrupted = .crash }}));
         try testing.expectError(error.InvalidArgument, s.append(&.{}));
         try testing.expectError(error.InvalidArgument, m.getBlob(gpa, s.id(), "nothex"));
-        // Nothing was written by any refused call.
         var page = try m.read(gpa, s.id(), .start, .forward, 10);
         defer page.deinit();
         try testing.expectEqual(@as(usize, 2), page.entries.len);
@@ -2463,7 +2172,6 @@ const api_tests = struct {
         _ = try s.append(&.{.turn_committed});
         s.release();
 
-        // `read` gives every type back, in order.
         var page = try m.read(gpa, id, .start, .forward, 100);
         defer page.deinit();
         var seen: usize = 0;
@@ -2475,7 +2183,6 @@ const api_tests = struct {
         }
         try testing.expectEqual(types.len, seen);
 
-        // On disk the type is a plain field, so `grep` and `jq` find a steer.
         var dir = try f.dir();
         defer dir.close(io);
         var path: [300]u8 = undefined;
@@ -2492,7 +2199,6 @@ const api_tests = struct {
         const s = try m.openNew(.{ .workspace = "/w", .host = .app });
         const id = try gpa.dupe(u8, s.id());
         defer gpa.free(id);
-        // Held before the first turn, like any setting (D2).
         _ = try s.append(&.{.{ .set = .{ .key = .language, .value = "\"es\"" } }});
         _ = try s.append(&.{ .turn_started, piece, .turn_committed });
         try expectListedLanguage(m, "\"es\"");
@@ -2500,14 +2206,12 @@ const api_tests = struct {
         _ = try s.append(&.{.{ .set = .{ .key = .language, .value = "\"und-Latn\"" } }});
         try expectListedLanguage(m, "\"und-Latn\"");
 
-        // Refused: not a string, empty, longer than 24 bytes. Nothing changes.
         for ([_][]const u8{ "42", "\"\"", "\"" ++ &@as([25]u8, @splat('x')) ++ "\"" }) |bad| {
             try testing.expectError(error.InvalidArgument, s.append(&.{.{ .set = .{ .key = .language, .value = bad } }}));
         }
         s.release();
         try expectListedLanguage(m, "\"und-Latn\"");
 
-        // The index is derived: a rebuild finds the language in the log.
         _ = try m.rebuild();
         try expectListedLanguage(m, "\"und-Latn\"");
 
@@ -2532,7 +2236,6 @@ const api_tests = struct {
         const m = f.manager;
         const s = try m.openNew(.{ .workspace = "/w", .host = .app });
         defer s.release();
-        // Nothing on disk before the first turn: an empty page, not an error.
         var empty = try s.read(gpa, .end, .backward, 10);
         try testing.expectEqual(@as(usize, 0), empty.entries.len);
         empty.deinit();
@@ -2577,7 +2280,6 @@ const api_tests = struct {
         for (0..200) |_| {
             var page = try s.read(gpa, .end, .backward, 20);
             defer page.deinit();
-            // Newest first, one line after another, never a torn line.
             for (page.entries[1..], page.entries[0 .. page.entries.len - 1]) |older, newer| {
                 try testing.expectEqual(newer.seq - 1, older.seq);
             }
@@ -2596,8 +2298,6 @@ const api_tests = struct {
         const s = try m.openNew(.{ .workspace = "/w", .host = .app });
         defer s.release();
         _ = try s.append(&.{ .turn_started, piece, .turn_committed });
-        // Each append writes the index entry, which reads the workspace,
-        // while the other thread's append replaces it.
         const Mover = struct {
             fn run(session: api.Session, value: []const u8) void {
                 for (0..200) |_| _ = session.append(&.{.{ .set = .{ .key = .workspace, .value = value } }}) catch return;
@@ -2632,7 +2332,6 @@ const api_tests = struct {
                 return std.Io.Timestamp.now(io, .awake).toMilliseconds() - started;
             }
         };
-        // The fixture's manager waits 50 ms; each open's own wait wins.
         try testing.expect(try Timed.busyAfterMs(m, id, 400) >= 400);
         try testing.expect(try Timed.busyAfterMs(m, id, 0) < 400);
         try testing.expect(try Timed.busyAfterMs(m, id, null) < 400);
@@ -2643,18 +2342,11 @@ const api_tests = struct {
         reopened.release();
     }
 
-    /// `io` with sleeps that return at once and move a fake monotonic clock
-    /// `factor` times as far as they asked, as a loaded machine or a
-    /// background process stretches every sleep. It never waits in real time
-    /// (`RULES.md` R7.3). The copied vtable and the clock are process
-    /// storage, so one test uses it at a time.
     const SlowSleeps = struct {
         var vtable: std.Io.VTable = undefined;
         var awake_ns: i96 = 0;
         var factor: i96 = 1;
         var sleeps: u64 = 0;
-        /// Past this, a sleep is canceled, so a wait that never ends fails
-        /// its test instead of hanging it.
         const max_sleeps: u64 = 100_000;
 
         fn wrap(sleep_factor: i96) std.Io {
@@ -2678,8 +2370,6 @@ const api_tests = struct {
                     if (sleeps > max_sleeps) return error.Canceled;
                     awake_ns += duration.raw.nanoseconds * factor;
                 },
-                // The lock waits sleep only for a duration; any other sleep is
-                // canceled, which ends the wait early and fails its test.
                 .none, .deadline => return error.Canceled,
             }
         }
@@ -2689,13 +2379,11 @@ const api_tests = struct {
             sleeps = 0;
         }
 
-        /// The fake monotonic milliseconds since `wrap` or `restart`.
         fn elapsedMs() i96 {
             return @divTrunc(awake_ns, std.time.ns_per_ms);
         }
     };
 
-    /// The wait took its whole budget and at most one stretched sleep more.
     fn expectWaitEndsAtBudget(budget_ms: i96, longest_sleep_ms: i96) !void {
         const waited_ms = SlowSleeps.elapsedMs();
         if (waited_ms < budget_ms or waited_ms > budget_ms + longest_sleep_ms) {
@@ -2715,7 +2403,6 @@ const api_tests = struct {
         const contender = try api.Manager.init(gpa, SlowSleeps.wrap(3), .{ .root = f.root, .lock_wait_ms = 2000 });
         defer contender.deinit();
         try testing.expectError(error.Busy, contender.openResume(.{ .target = .{ .id = held.id() }, .workspace = "/w", .host = .app }));
-        // Each 10 ms retry sleep lasts 30 ms, which 2000 ms is no multiple of.
         try expectWaitEndsAtBudget(2000, 30);
     }
 
@@ -2741,7 +2428,6 @@ const api_tests = struct {
         SlowSleeps.restart();
         try s.close();
         try testing.expectEqual(@as(usize, 1), recorder.count(.index_stale));
-        // Each 5 ms retry sleep lasts 15 ms, which 2000 ms is no multiple of.
         try expectWaitEndsAtBudget(2000, 15);
     }
 
@@ -2756,7 +2442,6 @@ const api_tests = struct {
         const contender = try api.Manager.init(gpa, SlowSleeps.wrap(0), .{ .root = f.root, .lock_wait_ms = 2000 });
         defer contender.deinit();
         try testing.expectError(error.Busy, contender.openResume(.{ .target = .{ .id = held.id() }, .workspace = "/w", .host = .app }));
-        // As many 10 ms sleeps as fit in 2000 ms, as before the clock counted.
         try testing.expectEqual(@as(u64, 200), SlowSleeps.sleeps);
     }
 
@@ -2767,7 +2452,6 @@ const api_tests = struct {
             defer f.deinit();
             const m = f.manager;
             const s = try m.openNew(.{ .workspace = "/w", .host = .app });
-            // Turn 1 names no blob, turn 2 names one, turn 3 names none.
             _ = try s.append(&.{ .turn_started, piece, .turn_committed });
             _ = try s.append(&.{.turn_started});
             const hash = try s.putBlob("the body of a long answer");
@@ -2784,8 +2468,6 @@ const api_tests = struct {
             const path = try gpa.print("{s}/blobs/{s}", .{ id, &hash });
             defer gpa.free(path);
             if (overwrite) {
-                // A blob is read-only (D49), so damage replaces the file, as
-                // an editor that renames over it would.
                 try testing.expectError(error.AccessDenied, root.writeFile(io, .{ .sub_path = path, .data = "x" }));
                 try root.deleteFile(io, path);
                 try root.writeFile(io, .{ .sub_path = path, .data = "the body of a long ANSWER" });
@@ -2793,13 +2475,11 @@ const api_tests = struct {
                 try root.deleteFile(io, path);
             }
 
-            // The log is intact; the blob it names is not.
             const verified = try m.verify(id);
             try testing.expectEqual(@as(u64, 1), verified.bad_blobs);
             try testing.expectEqual(@as(?u64, null), verified.damaged_at);
             try testing.expectError(if (overwrite) error.Corrupt else error.NotFound, m.getBlob(gpa, id, &hash));
 
-            // Recover copies turn 1 only; a fork past turn 1 is refused.
             const copy = try m.openFork(.{ .source = id, .at = .last_good, .workspace = "/w", .host = .app });
             var st = try copy.state(gpa);
             defer st.deinit(gpa);
@@ -2817,11 +2497,9 @@ const api_tests = struct {
         defer f.deinit();
         const m = f.manager;
         const s = try m.openNew(.{ .workspace = "/w", .host = .app });
-        // Held before the first turn: nothing is on disk, so no blob exists.
         const absent = [_][]const u8{&@as([64]u8, @splat('a'))};
         try testing.expectError(error.InvalidTransition, s.append(&.{.{ .set = .{ .key = .moved_files, .value = "{}", .blobs = &absent } }}));
         _ = try s.append(&.{ .turn_started, piece, .turn_committed });
-        // A malformed hash is refused at the boundary, a missing one by the rule.
         const malformed = [_][]const u8{"../x"};
         try testing.expectError(error.InvalidArgument, s.append(&.{.{ .set = .{ .key = .moved_files, .value = "{}", .blobs = &malformed } }}));
         try testing.expectError(error.InvalidTransition, s.append(&.{.{ .set = .{ .key = .moved_files, .value = "{}", .blobs = &absent } }}));
@@ -2849,7 +2527,6 @@ const api_tests = struct {
         defer gpa.free(body);
         try testing.expectEqualStrings("a body from the side folder", body);
 
-        // A lost blob that only the setting names damages the session there.
         var root = try f.dir();
         defer root.close(io);
         const path = try gpa.print("{s}/blobs/{s}", .{ id, &hash });
@@ -2875,7 +2552,6 @@ const api_tests = struct {
         const refs = [_][]const u8{&hash};
         const value = try gpa.print("{{\"map\":\"{s}\"}}", .{&hash});
         defer gpa.free(value);
-        // Two lines name the same blob.
         _ = try s.append(&.{.{ .set = .{ .key = .moved_files, .value = value, .blobs = &refs } }});
         _ = try s.append(&.{.{ .set = .{ .key = .moved_files, .value = value, .blobs = &refs } }});
         const id = try gpa.dupe(u8, s.id());
@@ -2886,13 +2562,10 @@ const api_tests = struct {
         defer root.close(io);
         const path = try gpa.print("{s}/blobs/{s}", .{ id, &hash });
         defer gpa.free(path);
-        // Other bytes under the same name: only reading the blob finds it,
-        // and it counts once though two lines name it.
         try root.deleteFile(io, path);
         try root.writeFile(io, .{ .sub_path = path, .data = "A body from the side folder" });
         try testing.expectEqual(@as(u64, 1), (try m.verify(id)).bad_blobs);
         try testing.expectEqual(@as(u64, 0), (try m.verifyWith(id, .{ .blobs = .exists })).bad_blobs);
-        // A missing blob is found either way.
         try root.deleteFile(io, path);
         try testing.expectEqual(@as(u64, 1), (try m.verifyWith(id, .{ .blobs = .exists })).bad_blobs);
 
@@ -2908,7 +2581,6 @@ const api_tests = struct {
         const whole = try m.verify(id);
         try testing.expectEqual(@as(?u64, null), whole.stopped_at);
 
-        // A stop that comes once the last line is read leaves the check whole.
         const AfterLast = struct {
             lines: u64,
             asked: u64 = 0,
@@ -2922,7 +2594,6 @@ const api_tests = struct {
         const late = try m.verifyWith(id, .{ .stop = .{ .context = &after, .requested = AfterLast.requested } });
         try testing.expectEqual(@as(?u64, null), late.stopped_at);
         try testing.expectEqual(whole.lines, late.lines);
-        // One line earlier, it stops at the last line.
         var before: AfterLast = .{ .lines = whole.lines - 1 };
         const cut = try m.verifyWith(id, .{ .stop = .{ .context = &before, .requested = AfterLast.requested } });
         try testing.expect(cut.stopped_at != null);
@@ -2936,14 +2607,12 @@ const api_tests = struct {
         const m = f.manager;
         const s = try m.openNew(.{ .workspace = "/w", .host = .app });
         _ = try s.append(&.{ .turn_started, piece });
-        // Mid-turn, as auto compaction runs: the records and their map.
         const record = try s.putBlob("T1 shell: ls\nResult:\nfirst\n");
         const first_map = try s.putBlob("{\"compacted-T1.txt\":\"r\"}");
         const first = try gpa.print("{{\"map\":\"{s}\"}}", .{&first_map});
         defer gpa.free(first);
         _ = try s.append(&.{.{ .set = .{ .key = .compaction_records, .value = first, .blobs = &.{ &record, &first_map } } }});
         _ = try s.append(&.{ piece, .turn_committed });
-        // A later compaction rewrites the map; the newest value wins.
         _ = try s.append(&.{.turn_started});
         const second_map = try s.putBlob("{\"compacted-T1.txt\":\"r\",\"compacted-M1.txt\":\"m\"}");
         const second = try gpa.print("{{\"map\":\"{s}\"}}", .{&second_map});
@@ -2961,7 +2630,6 @@ const api_tests = struct {
         r.release();
         try testing.expectEqual(@as(u64, 0), (try m.verify(id)).bad_blobs);
 
-        // A fork at turn 1 keeps the first map and links its records.
         const fork = try m.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
         const fork_id = try gpa.dupe(u8, fork.id());
         defer gpa.free(fork_id);
@@ -3000,7 +2668,6 @@ const api_tests = struct {
         try testing.expectEqual(@as(std.posix.mode_t, storage.blob_mode), st.permissions.toMode() & 0o777);
         try testing.expectError(error.AccessDenied, std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_write }));
 
-        // A fork's hard link is the same read-only file under the fork's folder.
         const fork = try m.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
         const fork_id = try gpa.dupe(u8, fork.id());
         defer gpa.free(fork_id);
@@ -3011,7 +2678,6 @@ const api_tests = struct {
         const fork_st = try std.Io.Dir.cwd().statFile(io, fork_path, .{});
         try testing.expectEqual(@as(std.posix.mode_t, storage.blob_mode), fork_st.permissions.toMode() & 0o777);
 
-        // Only a well-formed hash this session holds has a path.
         try testing.expectError(error.NotFound, m.blobPath(gpa, id, &@as([64]u8, @splat('b'))));
         try testing.expectError(error.InvalidArgument, m.blobPath(gpa, id, "../x"));
         try testing.expectError(error.NotFound, m.blobPath(gpa, "nosuchsession", &hash));
@@ -3026,7 +2692,6 @@ const api_tests = struct {
         defer s.release();
         var spool_dir = testing.tmpDir(.{});
         defer spool_dir.cleanup();
-        // Larger than one copy chunk, and not a multiple of it.
         const body = try gpa.alloc(u8, 600 * 1024 + 7);
         defer gpa.free(body);
         for (body, 0..) |*byte, i| byte.* = @truncate(i *% 31);
@@ -3034,7 +2699,6 @@ const api_tests = struct {
         var spool = try spool_dir.dir.openFile(io, "spool", .{});
         defer spool.close(io);
 
-        // A held session has no folder for a blob.
         try testing.expectError(error.InvalidTransition, s.putBlobFile(spool, body.len));
         _ = try s.append(&.{.turn_started});
         const from_file = try s.putBlobFile(spool, body.len);
@@ -3042,7 +2706,6 @@ const api_tests = struct {
         try testing.expectEqualStrings(&from_file, &(try s.putBlob(body)));
         const prefix = try s.putBlobFile(spool, 10);
         try testing.expectEqualStrings(&schema.blobHash(body[0..10]), &prefix);
-        // A file shorter than claimed stores nothing.
         try testing.expectError(error.Io, s.putBlobFile(spool, body.len + 1));
         try testing.expectError(error.TooLarge, s.putBlobFile(spool, max_blob_bytes + 1));
 
@@ -3074,7 +2737,6 @@ const api_tests = struct {
         defer f.deinit();
         const m = f.manager;
         const s = try m.openNew(.{ .workspace = "/w", .host = .acp });
-        // The prompt is a JSON string; anything else is refused.
         try testing.expectError(error.InvalidArgument, s.append(&.{.{ .set = .{ .key = .client_prompt, .value = "{\"text\":1}" } }}));
         _ = try s.append(&.{
             .{ .set = .{ .key = .client_prompt, .value = "\"You run inside Mini.\"" } },

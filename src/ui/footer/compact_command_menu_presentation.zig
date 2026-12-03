@@ -14,7 +14,6 @@ const CompactCommandMenuProjection = render_input.CompactCommandMenuProjection;
 
 const column_gap: usize = 4;
 const workspace_pinned_rows = 5;
-/// Title row plus the blank row above the first toggle choice.
 const settings_row_offset: usize = 2;
 
 const ChoiceView = struct {
@@ -34,7 +33,6 @@ pub fn desiredRowCount(projection: CompactCommandMenuProjection, width: u16) u16
     return std.math.cast(u16, count) orelse std.math.maxInt(u16);
 }
 
-/// Rows the footer gives the menu in a terminal of `terminal_rows`.
 pub fn footerRowCount(projection: CompactCommandMenuProjection, width: u16, terminal_rows: u16) u16 {
     return switch (projection) {
         .info_panel => |panel| info_panel_presentation.footerRows(panel, width, terminal_rows),
@@ -460,7 +458,6 @@ test "compact status line menu renders toggled items without choose copy" {
         },
     } };
 
-    // Every catalog choice must be reachable as a rendered row.
     const rows = desiredRowCount(projection, 80);
     try std.testing.expectEqual(
         @as(u16, @intCast(settings_row_offset + settings_catalog.statuslineChoiceCount())),

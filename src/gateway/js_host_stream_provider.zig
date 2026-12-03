@@ -17,7 +17,6 @@ extern "fx" fn fx_http_stream_next(handle: i32, out_ptr: [*]u8, out_cap: usize) 
 extern "fx" fn fx_http_stream_close(handle: i32) void;
 extern "fx" fn fx_http_stream_retry_after(handle: i32) i32;
 
-/// The JS host's streaming fetch, shared by every model route in this runtime.
 pub const transport = host_stream_provider.Transport{
     .context = null,
     .open_fn = open,

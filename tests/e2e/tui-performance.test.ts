@@ -40,8 +40,6 @@ const EXTERNAL_REFRESH_BUDGETS_MS = { p50: 17, p90: 17, p95: 17 } as const;
 const ACTIVE_TURN_DESCRIPTOR_BUDGET = 7;
 const TIMEOUT = 60_000;
 const TAPE_FRAME_WAIT_TIMEOUT_MS = 100;
-// After the query, a frame repaints only the changed cells: the typed `needle`
-// and the new count `144` of the `Skills 144` header, side by side.
 const SKILLS_QUERY_TAPE_MARKER = "needle144";
 
 const LOCAL_MENU_ACTIONS = [
@@ -172,7 +170,6 @@ function frameLatency(
       return { firstPaint, contentReady: elapsed };
     }
   }
-  // A marker that is not on the tape yet is not a result: the caller re-reads.
   if (contentMarker !== undefined) return undefined;
   if (firstPaint !== undefined && lastPaint !== undefined) {
     return { firstPaint, contentReady: lastPaint };
@@ -191,8 +188,6 @@ async function measureAction(
   const fromIndex = readCompleteTape(tapePath).length;
   action();
   await waitReady();
-  // fx writes each tape frame after handing the bytes to the terminal, and the
-  // default tape has no per-frame ready signal, so the re-read is bounded.
   const deadline = Date.now() + TAPE_FRAME_WAIT_TIMEOUT_MS;
   let lastError: unknown;
   while (true) {
@@ -723,7 +718,6 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
       await session.sendText("Build the performance transcript.");
       await session.waitForText("PERF_TRANSCRIPT_TAIL", TIMEOUT);
 
-      // One correctness cycle also fences the inline prewarm before timing.
       session.sendKeysImmediate(["C-o"]);
       await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       expect(await session.captureFullScrollback()).toContain("PERF_TRANSCRIPT_HEAD");
@@ -766,9 +760,6 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
       session.sendKeysImmediate(["C-o"]);
       await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       let beforePrime = await session.capturePane();
-      // The first key moves one viewport into the three-viewport prepared
-      // window. Each loop then moves to its edge before the measured key
-      // crosses that edge and waits for the replacement window.
       session.sendKeysImmediate(["PageUp"]);
       await session.waitForPane(
         (pane) => pane !== beforePrime && pane.includes("esc close · pgup/pgdn scroll"),
@@ -972,8 +963,6 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
       await session.waitForComposer(TIMEOUT);
       const resourcesBefore = await waitForResourceStability(pid);
       expect(resourcesBefore.threads - preFeatureResources.threads).toBeLessThanOrEqual(2);
-      // Three terminal routes, the in-process terminal store's profile and
-      // sessions folders, plus command-replay logs, commands, and tool-results routes.
       expect(resourcesBefore.descriptors - preFeatureResources.descriptors).toBeLessThanOrEqual(8);
       expect(resourcesBefore.rssKib - preFeatureResources.rssKib).toBeLessThan(16 * 1024);
 

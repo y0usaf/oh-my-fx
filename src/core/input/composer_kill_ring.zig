@@ -23,8 +23,6 @@ const DeleteRequest = struct {
     range: kill_ring.DeleteRange,
 };
 
-/// Borrows the Core state changed by composer kill and yank actions.
-/// The containing input runtime retains ownership of every pointer and allocation.
 pub const State = struct {
     ring: *kill_ring.State,
     history: *edit_history.State,

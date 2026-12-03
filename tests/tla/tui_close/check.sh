@@ -1,14 +1,4 @@
 #!/bin/sh
-# Model-check how the interactive TUI ends on an outside SIGINT, SIGTERM, or
-# SIGHUP (TuiClose.tla), and require each config's expected verdict.
-#
-# current-*.cfg is today's code: each must break the one rule named.
-# design-a.cfg and design-b.cfg are the two designs: each must pass every rule.
-# mutant-*.cfg plants one defect in a design: the rule it names must catch it.
-# simulate-*.cfg run random behaviors in ideal and non-ideal conditions;
-# SIM_RUNS sets how many (default 20000).
-#
-# Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
 cd "$(dirname "$0")"

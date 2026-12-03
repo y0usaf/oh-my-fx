@@ -1,19 +1,12 @@
-//! `fx config schema`: a JSON Schema for the profile `settings.json` or a
-//! project `.fx.json`, built from the settings list so editors can complete
-//! and check those files. fx.sh serves a copy at each file's `$id`.
-
 const std = @import("std");
 const settings_keys = @import("settings_keys.zig");
 const settings_store = @import("settings_store.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 
 pub const File = enum {
-    /// The profile `settings.json`.
     profile,
-    /// A project `.fx.json`.
     project,
 
-    /// Where fx.sh serves this schema, for a file's `$schema`.
     pub fn url(self: File) []const u8 {
         return switch (self) {
             .profile => "https://fx.sh/schemas/settings.json",
@@ -22,10 +15,8 @@ pub const File = enum {
     }
 };
 
-/// Where in a file a key may appear.
 const Place = enum { profile, workspace, project };
 
-/// Writes the schema for `file` as indented JSON with a trailing newline.
 pub fn write(writer: *std.Io.Writer, file: File) !void {
     var jw: std.json.Stringify = .{ .writer = writer, .options = .{ .whitespace = .indent_2 } };
     try jw.beginObject();
@@ -66,8 +57,6 @@ fn includes(place: Place, key: settings_keys.Key) bool {
     };
 }
 
-/// `type`, `properties` for every key that may appear in `place`, and no
-/// other keys: the same ones `fx doctor` reports as unknown.
 fn writeObjectBody(jw: *std.json.Stringify, place: Place) !void {
     try field(jw, "type", "object");
     try jw.objectField("properties");
@@ -160,8 +149,6 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
         },
         .object => try field(jw, "type", "object"),
         .shortcuts => {
-            // Chord names are not listed here: the key grammar decides which are valid,
-            // and fx checks each name when it loads the profile.
             try field(jw, "type", "object");
             try jw.objectField("propertyNames");
             try jw.beginObject();
@@ -186,7 +173,6 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try field(jw, "$ref", "#/$defs/workspace");
             try jw.endObject();
         },
-        // No value is valid: fx refuses a file that sets the key.
         .refused => {
             try jw.objectField("not");
             try jw.beginObject();
@@ -201,8 +187,6 @@ fn field(jw: *std.json.Stringify, name: []const u8, value: []const u8) !void {
     try jw.write(value);
 }
 
-/// One `shortcuts` value: an fx command line as a string, or a saved model
-/// preset object with exactly the four preset fields.
 fn writeShortcutDef(jw: *std.json.Stringify) !void {
     try jw.beginObject();
     try field(jw, "description", "One personal key shortcut: an fx command line as a string, such as \"/fast\", or a saved model preset object.");

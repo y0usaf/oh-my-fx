@@ -132,8 +132,6 @@ fn fetchCatalogForProvider(
     return catalogFromBodies(alloc, response.body, modalities_json);
 }
 
-/// The catalog from the subscription proxy's model list and, when available,
-/// xAI's modality metadata. The result owns its catalog.
 pub fn catalogFromBodies(
     alloc: std.mem.Allocator,
     subscription_json: []const u8,
@@ -270,7 +268,6 @@ fn fetchCatalogResponse(
     );
 }
 
-/// The subscription model list, or a loopback test endpoint. Caller owns it.
 pub fn modelsUrl(alloc: std.mem.Allocator) ![]u8 {
     const base = io_mod.getenv(e2e_models_endpoint_env) orelse default_models_endpoint;
     if (io_mod.getenv(e2e_models_endpoint_env) != null and !gateway_client.isLoopbackHttpUrl(base)) {
@@ -279,7 +276,6 @@ pub fn modelsUrl(alloc: std.mem.Allocator) ![]u8 {
     return alloc.dupe(u8, base);
 }
 
-/// xAI's modality metadata, or a loopback test endpoint. Caller owns it.
 pub fn modalitiesUrl(alloc: std.mem.Allocator) ![]u8 {
     const base = io_mod.getenv(e2e_modalities_endpoint_env) orelse default_modalities_endpoint;
     if (io_mod.getenv(e2e_modalities_endpoint_env) != null and !gateway_client.isLoopbackHttpUrl(base)) {
@@ -350,8 +346,6 @@ fn parseCatalog(
             .has_tool_use = true,
             .has_reasoning = supports_reasoning,
             .reasoning_efforts = reasoning_efforts,
-            // xAI accepts service_tier "priority" endpoint-wide on the
-            // subscription proxy, so every catalog model offers Fast mode.
             .supports_fast_mode = true,
             .has_vision = has_vision,
             .has_file_input = has_vision,
@@ -385,7 +379,6 @@ fn appendProviderReasoningEfforts(
     }
 }
 
-/// Returns owned parsed metadata; the caller releases it with deinit.
 fn parseModalities(alloc: std.mem.Allocator, json: []const u8) !std.json.Parsed(std.json.Value) {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
     errdefer parsed.deinit();
@@ -725,11 +718,7 @@ const CatalogBodyFixture = struct {
     io_backend: std.Io.Threaded = .init_single_threaded,
     server: std.Io.net.Server,
     body: []const u8,
-    /// When set, the server sends these bytes as the whole answer instead of
-    /// a 200 response with `body`.
     raw_answer: ?[]const u8 = null,
-    /// When set, the server resets the connection after the answer instead of
-    /// closing it cleanly.
     reset_on_close: bool = false,
     thread: ?std.Thread = null,
     server_open: bool = true,
@@ -1102,7 +1091,6 @@ test "a Grok catalog fetch ends at its deadline during a lookup that hangs" {
     var stuck = stuck_lookup_testing.StuckLookups.install();
     defer {
         stuck.release();
-        // A job that is still open fails the test's leak check.
         gateway_client.waitForOwnClientOpenJobs() catch {};
         stuck.deinit();
     }

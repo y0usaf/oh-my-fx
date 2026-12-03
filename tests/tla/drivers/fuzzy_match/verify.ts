@@ -1,23 +1,3 @@
-// `bun run verify` from tests/tla/fuzzy_match/: the one gate for the fuzzy
-// match engine. In order, and every stage must pass:
-//
-//   1. the pinned TLC and the Java that runs it;
-//   2. TLC on every config in spec/;
-//   3. every planted spec bug caught by the law it names;
-//   4. the edge table agrees with the model, and a doctored one does not;
-//   5. the oracle agrees with TLC on the edge table, random cases, and
-//      random listings, and every planted oracle bug is caught;
-//   6. the built binary's Models and skills menus against the model;
-//   7. the engine: the edge table, random cases against the oracle and TLC,
-//      random listings built by its `Ranking` and `Filter` against the
-//      oracle and TLC, the laws on its own answers, the stress budgets, and
-//      every planted engine bug caught;
-//   8. every surface calls the engine, and the matchers it replaced are gone;
-//   9. traceability: design/GOAL.md and the checks name each other.
-//
-// Settings: FX_FUZZY_SEED (default 20261028), FX_FUZZY_RANDOM (random cases,
-// default 1500), FX_FUZZY_DIFFERENTIAL (engine against oracle, default
-// 20000), FX_BIN (the binary), FX_TLA_OUT (where the report goes).
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { binary } from "../lib/context.ts";
@@ -43,9 +23,6 @@ function stage(name: string, ok: boolean, summary: string) {
   if (!ok) failures.push(name);
 }
 
-// The surfaces design/CONTEXT.md lists. Each file must use the engine
-// through what its listing needs, `Ranking` for ranked surfaces (R10) and
-// `Filter` for filtered ones (R11), and none may keep a matcher it replaced.
 const CALLERS = [
   { file: "src/core/app/model_cache_runtime.zig", uses: ["fuzzy_match.Ranking("], gone: ["fn matchModelQuery(", "fn containsAlphanumericRun(", "fn containsWordStartSubsequence(", "ranked_model_matches"] },
   { file: "src/core/session/session_commands.zig", uses: ["fuzzy_match.Ranking("], gone: ["fuzzyModelScore(id, query)"] },
@@ -64,7 +41,6 @@ try {
   report.toolchain = toolchain;
   stage("toolchain", true, `tla2tools.jar sha256 ${toolchain.jarSha256.slice(0, 12)}, ${toolchain.javaVersion}`);
 
-  // 2. Every config, a few at a time.
   let at = performance.now();
   const cfgs = readdirSync(SPEC_DIR).filter((name) => name.startsWith("MC") && name.endsWith(".cfg")).sort();
   const files = specFiles();
@@ -77,14 +53,12 @@ try {
   const modelOk = models.every((m) => m.verdict === "pass" && m.tlcVersion === PINNED_TLC_VERSION);
   stage("model check", modelOk, `${models.map((m) => `${m.cfg} ${m.verdict}${m.property ? ` (${m.property})` : ""} ${m.distinctStates} states`).join(", ")}, ${elapsed(at)}`);
 
-  // 3.
   at = performance.now();
   const specBugs = await specMutations(join(out, "spec-mutations"));
   report.specMutations = specBugs;
   for (const bug of specBugs) if (!bug.caught) console.log(`  MISSED ${bug.id}: alone ${bug.alone}, full ${bug.full}`);
   stage("spec mutations", specBugs.every((b) => b.caught), `${specBugs.filter((b) => b.caught).length} of ${specBugs.length} caught, ${elapsed(at)}`);
 
-  // 4.
   at = performance.now();
   const edge = edgeCases();
   const judged = await judgeCases(join(out, "edge"), edge.map((c) => ({ query: c.query, fields: c.fields, expect: modelMatch(c.expect!) })));
@@ -96,7 +70,6 @@ try {
     judged.ok ? `${edge.length} of ${edge.length} agree with TLC; a doctored expectation is rejected: ${doctoredRejected}, ${elapsed(at)}`
       : `TLC disagrees with ${judged.bad.map((b) => `${edge[b.index - 1]!.id} (model: ${b.tier} ${b.field})`).join(", ")}`);
 
-  // 5.
   at = performance.now();
   const random = randomCases(seed, randomCount);
   const real = await judgeOracle(join(out, "oracle"), edge, random);
@@ -106,7 +79,6 @@ try {
   stage("oracle", real.handMismatches.length === 0 && real.tlcMismatches === 0 && real.listingMismatches === 0 && oracleBugs.every((b) => b.caught),
     `${edge.length + random.length} cases and ${real.listings} listings agree with TLC; ${oracleBugs.filter((b) => b.caught).length} of ${oracleBugs.length} planted bugs caught, ${elapsed(at)}`);
 
-  // 6.
   at = performance.now();
   if (!existsSync(binary)) {
     stage("binary", false, `missing ${binary}; run zig build first or set FX_BIN`);
@@ -117,7 +89,6 @@ try {
     stage("binary", run.ok, `${run.observations} menu states of ${binary} list exactly what the model lists, ${elapsed(at)}`);
   }
 
-  // 7.
   if (!engineExists()) {
     stage("engine", false, "src/core/shared/fuzzy_match.zig does not exist");
   } else {
@@ -160,7 +131,6 @@ try {
     stage("code mutations", bugs.length > 0 && codeBugs.every((b) => b.caught), `${codeBugs.filter((b) => b.caught).length} of ${codeBugs.length} caught, ${elapsed(at)}`);
   }
 
-  // 8.
   {
     const problems: string[] = [];
     for (const caller of CALLERS) {
@@ -174,7 +144,6 @@ try {
       : `${problems.length} problems in ${CALLERS.length} files`);
   }
 
-  // 9.
   const goal = readFileSync(join(MODEL_DIR, "design", "GOAL.md"), "utf8");
   const cfgInvariants = new Set(cfgs.flatMap((cfg) => configInfo(cfg).invariants));
   const lawProperties = [...goal.matchAll(/^\| L\d+ \|[^|]*\|([^|]*)\|/gm)].flatMap((m) => [...m[1]!.matchAll(/`(\w+)`/g)].map((p) => p[1]!));

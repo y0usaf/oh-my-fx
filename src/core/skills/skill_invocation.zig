@@ -17,7 +17,6 @@ else
 const Allocator = std.mem.Allocator;
 const ambiguous_skill_suffix_fmt = "; {d} additional advertised location{s} omitted by the {d}-byte tool-result limit. Refresh available skills and retry with an advertised name and location.";
 const discovery_model_notice = "<skill_discovery_warning details=\"context_notice\" />\n";
-/// How a skill's text starts when a call opens the skill.
 pub const content_name_prefix = "<skill_content name=\"";
 const test_workspace_roots = [_]skill_contract.RootSpec{
     .{ .source = .workspace_shared, .path = "skills" },
@@ -27,7 +26,6 @@ const test_root_policy: skill_contract.RootPolicy = .{
     .managed_root_source = .global_fx,
 };
 
-/// Borrows a previously discovered skill inventory for one invocation.
 pub const Catalog = struct {
     skills: []const skill_runtime.Skill,
     diagnostics: []const skill_runtime.SkillDiagnostic = &.{},
@@ -59,8 +57,6 @@ const LoadOptions = struct {
 
 const ExecuteOutput = skill_contract.ExecuteOutput;
 
-/// Owns every non-null output slice. Release it with `freeExecuteResult`, or
-/// transfer the model output with `takeModelOutput`.
 pub const ExecuteResult = union(enum) {
     loaded: ExecuteOutput,
     failure: ExecuteOutput,
@@ -84,13 +80,11 @@ pub const ExecuteResult = union(enum) {
     }
 };
 
-/// Borrows the identity selected by a caller.
 pub const ExplicitBinding = struct {
     name: []const u8,
     path: []const u8,
 };
 
-/// Owns `text` and all optional notices.
 pub const ExplicitPromptSection = struct {
     text: []u8,
     notice: ?[]u8 = null,
@@ -108,8 +102,6 @@ pub const ExplicitPromptSection = struct {
     }
 };
 
-/// Builds the ordered prompt section for explicit bindings and prompt matches.
-/// The returned section owns its output slices.
 pub fn buildExplicitPromptSection(
     alloc: Allocator,
     catalog: Catalog,
@@ -196,12 +188,8 @@ pub fn buildExplicitPromptSection(
     };
 }
 
-/// Opens the named skills' text, which a turn sends on its own message and
-/// saves as sent (D95).
 pub const explicit_heading = "Explicitly invoked skill content for this query:\n";
 
-/// Opens the short note an older fx saved in place of the named skills' text
-/// (D95). A turn recovered from such a checkpoint sends the text there again.
 pub const skill_used_open_tag = "<" ++ model_context_encoding.skill_used_tag ++ ">";
 
 fn appendExplicitLoadRow(alloc: Allocator, out: *std.Io.Writer, name: []const u8, failure: ?[]const u8) !void {
@@ -522,7 +510,6 @@ fn appendExplicitSkill(
     const result = try loadByIdentityWithOptions(alloc, catalog, name, location, null, 0, limits, null, .{ .mode = .whole, .cancel_flag = cancel_flag });
     defer freeExecuteResult(alloc, result);
     if (result.modelOutput().len +| 1 > remaining_bytes) return error.SkillContextTooLarge;
-    // The text rides on the user's message, where only fx opens a carried block.
     try model_context_encoding.writeCarriedEscaped(out, result.modelOutput());
     try out.writeByte('\n');
     if (result.contextNotice()) |notice| {
@@ -547,8 +534,6 @@ fn appendExplicitSkill(
     return failure == null;
 }
 
-/// Resolves and reads one skill from an already discovered catalog.
-/// The returned result owns its output slices.
 pub fn loadByIdentity(
     alloc: Allocator,
     catalog: Catalog,
@@ -591,7 +576,6 @@ pub fn loadWholeByLocation(
     return .{ .failure = .{ .model_output = try formatExactSkillNotFound(alloc, "", location, max_tool_result_bytes orelse 4096) } };
 }
 
-/// Selects without loading instructions. The caller owns the selected entry or failure.
 pub fn prepareIdentity(alloc: Allocator, catalog: Catalog, name: ?[]const u8, location: ?[]const u8, max_tool_result_bytes: usize) !skill_contract.CallPreparation {
     const resolution = if (name) |value|
         skill_runtime.resolveSkill(catalog.skills, value, location)
@@ -1042,8 +1026,6 @@ const missing_fallback = "Skill not found. Refresh available skills and retry wi
 const missing_at_location_suffix = "\". Refresh available skills and retry with an advertised name and location.";
 const missing_at_location_fallback = "Skill was not found at the advertised location. Refresh available skills and retry with an advertised name and location.";
 
-/// Whether `output` is the failure for a skill no name or location found, as
-/// against one fx found and couldn't read, such as a name two skills share.
 pub fn isNotFound(output: []const u8) bool {
     return std.mem.endsWith(u8, output, missing_suffix) or
         std.mem.eql(u8, output, missing_fallback) or
@@ -1219,8 +1201,6 @@ fn boundedSkillError(alloc: Allocator, text: []const u8, max_bytes: usize) error
     return @constCast(try tool_result_limits.prepareModelOutput(alloc, "skill", text, max_bytes));
 }
 
-/// Returns the owned model output and releases the result's optional notices.
-/// The caller owns the returned slice.
 pub fn takeModelOutput(alloc: Allocator, result: ExecuteResult) []u8 {
     return switch (result) {
         .loaded, .failure => |output| blk: {

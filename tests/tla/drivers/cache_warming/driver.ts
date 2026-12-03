@@ -1,23 +1,3 @@
-// Walks fx's cache-warming planner (src/core/agent/runtime/cache_warming.zig)
-// along its model, tests/tla/cache_warming/CacheWarming.tla.
-//
-// TLC writes the model's state graph. Most of its variables describe the
-// world the planner cannot see: the provider's entry, evictions, and sleeps.
-// Edges that look the same to the planner, the same action from the same
-// planner-visible state to the same planner-visible state, are walked once:
-// the driver walks to each such edge along a shortest path, so every
-// transition the planner can tell apart is checked at least once, and then
-// follows seeded random paths. Each model step becomes events for lab.zig,
-// which runs the real module at the times the driver's clock gives. After
-// every step the module's state and plan must match the model's next state.
-//
-// Usage (from the repository root):
-//   bun tests/tla/drivers/cache_warming/driver.ts
-//   bun tests/tla/drivers/cache_warming/driver.ts --self-check
-//   bun tests/tla/drivers/cache_warming/driver.ts --walks 1000 --steps 80 --seed 7
-//
-// Exit codes: 0 every walk matched, 1 a mismatch (or a self-check that was
-// not rejected), 2 a toolchain or build failure.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
@@ -36,13 +16,10 @@ type Result = {
 type Step = { label: string; from: string; to: string; ops: Op[] };
 type Walk = { steps: Step[] };
 
-// The driver's model: CacheWarming.tla constants for the graph it walks.
 const TTL = 20;
 const Cap = 20;
 const MaxSend = 1;
 const MaxSleep = 3;
-// The deadline equals the slowest answer, so the walk reaches both a late
-// answer and the deadline that cuts a ping off.
 const MaxPing = 2;
 const SlowPing = 2;
 const Interval = TTL - Math.floor(TTL / 10);
@@ -73,7 +50,6 @@ function fail(code: number, message: string): never {
   process.exit(code);
 }
 
-// mulberry32: small, seedable, and the same in every runtime.
 function rng(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -135,14 +111,10 @@ async function loadGraph(out: string): Promise<Graph> {
   return { states, next, init };
 }
 
-// What the planner can see of a model state: everything but the world.
 const plannerView = (s: Model) =>
   JSON.stringify([s.awake, s.sending, s.sendAge, s.armed, s.touchAge, s.reqAge, s.pings, s.inflight,
     s.pingAge, s.pingStale, s.pingHit, s.pingRefused, s.stopped]);
 
-// How far the clock moved in a step: the largest change of an age that did
-// not saturate. A step whose ages all saturated changes no planner decision,
-// so any length past the largest saturation does.
 function elapsed(label: string, s: Model, t: Model): number {
   if (label === "Tick") return 1;
   if (label !== "Sleep") return 0;
@@ -155,8 +127,6 @@ function elapsed(label: string, s: Model, t: Model): number {
   return gap > 0 ? gap : MaxSleep;
 }
 
-// The ping's answer as the next state shows it. A stale answer changes
-// nothing the planner holds, so any outcome the provider allows will do.
 function outcomeOf(s: Model, t: Model): string {
   if (s.pingRefused) return "failed";
   if (s.pingStale) return s.pingHit ? "read" : "missed";
@@ -164,14 +134,11 @@ function outcomeOf(s: Model, t: Model): string {
   return "read";
 }
 
-// The operations one model step becomes, at the driver's clock `now` after
-// the step's time has passed.
 function opsFor(label: string, s: Model, t: Model, now: number): Op[] {
   switch (label) {
     case "Send": case "Reset": case "Shutdown": return [{ op: "disarmed", now }];
     case "Complete": return [{ op: "armed", now, started: now - s.sendAge }];
     case "Wake": return [{ op: "woke", now }];
-    // A refused ping that fails was not resent: the planner must say why.
     case "Answer": return [
       ...(s.pingRefused ? [{ op: "resend", now, probe: true }] : []),
       { op: "answered", now, outcome: outcomeOf(s, t) },
@@ -187,7 +154,6 @@ const Start = 1_000;
 const initStep = (graph: Graph): Step =>
   ({ label: "Init", from: graph.init, to: graph.init, ops: [{ op: "walk", ttl: TTL, cap: Cap }] });
 
-// Turns a path of model edges into steps with ops on one clock.
 function stepsFor(graph: Graph, hops: { from: string; to: string; label: string }[]): Step[] {
   const steps: Step[] = [initStep(graph)];
   let now = Start;
@@ -200,9 +166,6 @@ function stepsFor(graph: Graph, hops: { from: string; to: string; label: string 
   return steps;
 }
 
-// Each walk picks among the possible next steps in proportion to
-// 1 / (1 + how often their action was taken so far), so rare actions such as
-// a late wake or a stale answer are exercised as often as a tick.
 function randomWalks(graph: Graph, seed: number): Walk[] {
   const random = rng(seed);
   const walks: Walk[] = [];
@@ -229,8 +192,6 @@ function randomWalks(graph: Graph, seed: number): Walk[] {
   return walks;
 }
 
-// One walk per edge the planner can tell apart: the shortest path from the
-// initial state to the edge's source, then the edge.
 function edgeWalks(graph: Graph): { walks: Walk[]; edges: number; distinct: number } {
   const parent = new Map<string, { from: string; label: string } | null>([[graph.init, null]]);
   const queue = [graph.init];
@@ -280,9 +241,6 @@ function runLab(bin: string, walks: Walk[], out: string, name: string): Result[]
 
 type Mismatch = { walk: number; step: number; label: string; path: string[]; field: string; model: unknown; real: unknown };
 
-// The refinement mapping: what the model's next state says the planner and
-// its plan must be. `tamper` expects a ping on the wire one step late, to
-// prove the checks can fail.
 function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean): { mismatches: Mismatch[]; seen: Map<string, number> } {
   const mismatches: Mismatch[] = [];
   const seen = new Map<string, number>();
@@ -303,7 +261,6 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
         failed = true;
         mismatches.push({ walk: w, step: i, label: step.label, path: walk.steps.slice(0, i + 1).map((x) => x.label), field, model, real });
       };
-      // The world changed; the planner has not heard of it.
       if (own.length === 0) return;
       for (const result of own) if (result.error) expect("lab error", null, result.error);
       const last = own[own.length - 1]!;
@@ -312,20 +269,17 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
 
       expect("armed", t.armed, real.armed);
       expect("why warming last stopped", t.stopped, real.stopped);
-      // A shutdown cancels the ping; the planner never hears its answer.
       if (t.awake) expect("ping on the wire", tamper && step.label === "Wake" ? s.inflight : t.inflight, real.in_flight);
       if (t.armed) {
         expect("pings since the arm", t.pings, Math.min(real.pings, MaxPings + 2));
         if (t.touchAge <= TTL) expect("last touch", now - t.touchAge, real.last_touch);
         if (t.reqAge <= Cap + TTL) expect("armed request start", now - t.reqAge, real.request_started);
       }
-      // Whether a refused ping may go out again (CacheWarming.tla ResendAllowed).
       if (step.label === "Resend") expect("resend", "allowed", own[0]!.resend);
       if (step.label === "Answer" && s.pingRefused) {
         const why = !s.armed || s.pingStale ? "stale" : s.touchAge > Interval + Late ? "late" : "allowed";
         expect("resend refused for", why, own[0]!.resend);
       }
-      // The plan the warmer carries out.
       if (step.label === "Wake" && t.inflight && !s.inflight) expect("plan", "ping", plan?.kind);
       if (t.stopped !== s.stopped && t.stopped !== "none") expect("plan", { kind: "stopped", stop: t.stopped }, { kind: plan?.kind, stop: plan?.stop });
       if (t.armed && !t.inflight && step.label !== "Wake") expect("planned wake", now - t.touchAge + Interval, plan?.at);
@@ -359,7 +313,6 @@ const coverage = [...outcome.seen.entries()].sort((a, b) => b[1] - a[1]).map(([l
 console.log(`steps per action: ${coverage}`);
 
 if (options.selfCheck) {
-  // Planted defects in the module, each a line of cache_warming.zig changed.
   const source = readFileSync(module, "utf8");
   const mutants = [
     {

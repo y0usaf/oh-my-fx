@@ -37,13 +37,7 @@ pub const SourceSet = std.EnumSet(credentials.Source);
 pub const CredentialRefreshMode = enum {
     if_needed,
     force,
-    /// Reads the stored credential again even when the request path verified
-    /// it recently, as after the user signs in. Refreshes only an expired one.
     reload,
-    /// Reads the stored credential as saved and never calls the issuer, as a
-    /// request that waits for a sign-in does to notice a login another fx
-    /// process saved. With `rejected_token`, a stored credential that still
-    /// holds that token counts as none.
     stored,
 };
 
@@ -75,16 +69,9 @@ fn sourceLabelOrMissing(source: ?credentials.Source) []const u8 {
     return credentials.sourceLabel(source orelse return "missing");
 }
 
-/// Names the screen a credential failure notice went to, so each screen
-/// hears of a failure once (`Runtime.recordCredentialFailure`). The app picks
-/// the values; `main_notice_screen` is main's.
 pub const NoticeScreen = u64;
 pub const main_notice_screen: NoticeScreen = 0;
 
-/// The screens that showed one credential failure's notice. It holds no
-/// allocation, so it keeps the first `capacity` screens; a screen past them
-/// is never noted and hears of the failure again on each prompt, a repeat
-/// rather than a lost notice.
 pub const NoticeScreens = struct {
     pub const capacity = 16;
 
@@ -101,7 +88,6 @@ pub const NoticeScreens = struct {
         return std.mem.findScalar(NoticeScreen, self.items[0..self.len], screen) != null;
     }
 
-    /// Notes `screen`, unless the list is full.
     pub fn add(self: *NoticeScreens, screen: NoticeScreen) void {
         if (self.contains(screen) or self.len == capacity) return;
         self.items[self.len] = screen;
@@ -215,7 +201,6 @@ pub const FailureSnapshot = struct {
         };
     }
 
-    /// Returns owned, detail-free text. The caller owns the returned slice.
     pub fn renderText(self: FailureSnapshot, alloc: Allocator) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
@@ -233,7 +218,6 @@ pub const FailureSnapshot = struct {
         return try out.toOwnedSlice();
     }
 
-    /// Returns owned JSON containing only the shared auth-failure facts.
     pub fn renderJson(self: FailureSnapshot, alloc: Allocator) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
@@ -254,16 +238,8 @@ pub const FailureSnapshot = struct {
     }
 };
 
-/// Process-local proof that a request-path credential load succeeded recently.
-/// The request path's defensive `.if_needed` reload reads the OS secret store
-/// (tens of milliseconds on macOS); when admission or an earlier step just
-/// proved the credential, repeating that read only adds latency. A stale skip
-/// costs one unauthorized response, which the existing force-refresh replay
-/// already recovers from.
 const request_path_verified_window_ms: u32 = 30_000;
 const source_none: u8 = std.math.maxInt(u8);
-// u32 keeps the stamp atomic-loadable on 32-bit wasm; wrapping subtraction
-// keeps window comparisons correct across the ~49 day wrap.
 var request_path_verified_ms = std.atomic.Value(u32).init(0);
 var request_path_verified_source = std.atomic.Value(u8).init(source_none);
 
@@ -276,9 +252,6 @@ fn noteRequestPathCredentialVerified(source: credentials.Source) void {
     request_path_verified_ms.store(stampNowMs(), .seq_cst);
 }
 
-/// True when one refreshable source's credential was loaded successfully within
-/// the skip window. Request-path callers use this to bypass a redundant
-/// defensive reload; admission and forced refreshes must not consult it.
 pub fn requestPathCredentialVerifiedRecently(source: credentials.Source) bool {
     const verified_ms = request_path_verified_ms.load(.seq_cst);
     if (verified_ms == 0) return false;
@@ -291,13 +264,6 @@ fn resetRequestPathCredentialVerification() void {
     request_path_verified_source.store(source_none, .seq_cst);
 }
 
-/// Returns one complete owned credential after a provider-specific refresh.
-/// The caller owns every field and must call `Credential.deinit`.
-/// `rejected_token` is the access token the provider just answered 401 for.
-/// With `.force` the saved fx, Codex, or Grok login then rotates only while
-/// it still holds that token, so a login another fx already refreshed is used
-/// as it is (`oauth.rejectedLoginRotates`). With `.stored` a saved login that
-/// still holds it is returned as none.
 pub fn refreshCredentialForAccount(
     transport: oauth_transport.Provider,
     alloc: Allocator,
@@ -326,7 +292,6 @@ pub fn refreshCredentialForAccount(
     }
 
     var credential = (loadCredentialForRefresh(alloc, transport, source, mode, rejected_token) catch |err| {
-        // A cancel ends the refresh quietly: it is not a failure (see prepareCredential).
         if (err == error.Cancelled) return error.Cancelled;
         debug_trace.logf(
             "auth",
@@ -350,29 +315,21 @@ pub fn refreshCredentialForAccount(
             return if (source == .google_subscription) error.GoogleAccountChanged else error.ChatGptAccountChanged;
         }
     }
-    // A stored read proves nothing about the login; only a send does.
     if (mode != .stored) noteRequestPathCredentialVerified(source);
     return credential;
 }
 
-/// The sign-in a background request, such as a session title or the model
-/// list, sends with: a source fx can refresh, with its account and team. Every
-/// fx process shares one stored copy of it.
 pub const SharedSignIn = struct {
     source: credentials.Source,
     account_id: ?[]const u8 = null,
     team: ?[]const u8 = null,
 
-    /// The shared sign-in for `source`, or null when fx stores none for it.
     pub fn forSource(source: ?credentials.Source, account_id: ?[]const u8, team: ?[]const u8) ?SharedSignIn {
         const active = source orelse return null;
         if (!credentials.sourceRefreshable(active)) return null;
         return .{ .source = active, .account_id = account_id, .team = team };
     }
 
-    /// Whether `stored` signs in as this sign-in: the same source, account,
-    /// and team. Another fx process can sign in to another team, and its token
-    /// must not carry this request.
     fn accepts(self: SharedSignIn, stored: credentials.Credential) bool {
         return stored.source == self.source and
             optionalBytesEqual(stored.accountId(), self.account_id) and
@@ -386,18 +343,6 @@ fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
     return std.mem.eql(u8, left_bytes, right_bytes);
 }
 
-/// Reads the stored credential for a background request before it sends.
-/// Another fx process may have refreshed the shared sign-in after this one
-/// read it, so the copy in memory can be rejected while the store already
-/// holds a newer token (tests/tla/session_title/SessionTitle.tla
-/// TitleFirstSendUsesStore). It never calls the issuer and never proves the
-/// request path's copy (`requestPathCredentialVerifiedRecently`): only the
-/// main turn refreshes the sign-in all fx processes share
-/// (tests/tla/session_title/SessionTitle.tla BackgroundNeverRefreshes). Null
-/// when nothing usable is stored, or when the stored sign-in belongs to
-/// another account or team, and the caller keeps the token it has. The caller
-/// owns the result. The read never waits for the store's lock: writers replace
-/// the login in one step, so it gets the login from before or after a write.
 pub fn readStoredCredential(alloc: Allocator, sign_in: SharedSignIn) Allocator.Error!?credentials.Credential {
     var stored = (credentials.loadStoredSource(alloc, sign_in.source) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -412,11 +357,6 @@ pub fn readStoredCredential(alloc: Allocator, sign_in: SharedSignIn) Allocator.E
     return stored;
 }
 
-/// The stored credential to send once more after the gateway rejected
-/// `rejected` with 401: only when another fx process has already replaced it
-/// (tests/tla/session_title/SessionTitle.tla TitleGivesUpOnlyWhenUnrecoverable).
-/// Null when the store still holds `rejected`, as `readStoredCredential`
-/// returns null otherwise. The caller owns the result.
 pub fn storedReplacement(alloc: Allocator, sign_in: SharedSignIn, rejected: []const u8) Allocator.Error!?credentials.Credential {
     var stored = (try readStoredCredential(alloc, sign_in)) orelse return null;
     if (std.mem.eql(u8, stored.token, rejected)) {
@@ -466,23 +406,11 @@ pub const CredentialPreparationError = Allocator.Error || error{
     CredentialAuthorityChanged,
     GoogleSignInRequired,
     GoogleSessionDamaged,
-    /// A cancel stopped the credential load. It is not a failure, so callers
-    /// end their work as a cancel and show no credential notice.
     Cancelled,
-    /// A saved session's custom connection no longer has the protocol,
-    /// base_url, or auth it was saved with (`model_provider.ProviderId.bind`).
-    /// Its history may go only to that connection, so nothing is sent
-    /// (`tests/tla/configured_provider/ConfiguredResume.tla` ChangedBindingSaysSo).
     ConfiguredProviderChanged,
-    /// A saved session's custom connection is no longer in settings
-    /// (`tests/tla/configured_provider/ConfiguredResume.tla` RemovedConnectionIsUnknown).
     ConfiguredProviderRemoved,
 };
 
-/// Resolves and refreshes one provider credential. The returned value is owned
-/// by the caller and must be released with `Credential.deinit`.
-/// Null means authentication is needed; storage, transport and authority
-/// failures stay errors. Non-null `preferred` is an exact Gateway source.
 pub fn prepareCredential(
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -631,7 +559,6 @@ pub fn preparationFailureNotice(err: anyerror) ?[]const u8 {
     };
 }
 
-/// Returns an owned, secret-free explanation shared by activation surfaces.
 pub fn preparationFailureText(alloc: Allocator, provider: model_provider.ProviderId, err: anyerror) ![]u8 {
     if (err == error.GoogleSignInRequired) return alloc.dupe(u8, credentials.google_sign_in_required_message);
     if (isGoogleSessionDamagedError(err)) return alloc.dupe(u8, credentials.google_session_damaged_message);
@@ -749,7 +676,6 @@ test "credential preparation preserves failure categories across providers" {
     );
 }
 
-/// Every request ends as a cancel, as after a Ctrl-C that stopped the refresh.
 const CancelledCredentialTransport = struct {
     fn execute(_: ?*anyopaque, _: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
         return error.Cancelled;
@@ -812,7 +738,6 @@ test "a cancel during an expired login refresh logs no refresh failure" {
     try std.testing.expect(std.mem.find(u8, trace, "credential refresh provider failed") == null);
 }
 
-/// The trace log's text, or empty when nothing was written to it.
 fn traceText(alloc: Allocator, path: []const u8) ![]u8 {
     const zio = io_mod.getIo();
     var file = std.Io.Dir.openFileAbsolute(zio, path, .{}) catch |err| switch (err) {
@@ -844,8 +769,6 @@ pub const AcquisitionAction = enum {
     change_team,
     switch_credential,
     switch_provider,
-    /// Clears a remembered choice so resolution returns to plain precedence.
-    /// Without it the only way back would be editing settings.json by hand.
     automatic,
 };
 
@@ -861,10 +784,7 @@ pub const PickerStage = enum {
 
 pub const ApiKeySaveStart = enum {
     started,
-    /// Nothing typed, so Enter is a no-op the user already understands.
     empty,
-    /// A previous save is still in flight. The entered key is discarded rather
-    /// than queued, so the caller must say so instead of failing silently.
     busy,
 };
 
@@ -880,10 +800,6 @@ pub const ApiKeySaveResult = union(enum) {
     gemini_reload_failed,
 };
 
-/// The save does a gateway round trip and a key-store write, either of which can
-/// take seconds. It runs on a worker so the event loop keeps drawing; the worker
-/// performs I/O only and hands the loaded credential back for the main thread to
-/// adopt, keeping `selected_credential` single-threaded.
 pub const ApiKeySaveOutcome = union(enum) {
     gateway_refused,
     gateway_unavailable,
@@ -912,8 +828,6 @@ const ApiKeySaveDeps = struct {
     loader: CredentialLoaderFn = loadCredentialSource,
 };
 
-/// The whole save sequence with no runtime state, so outcome behaviour can be
-/// tested synchronously while the worker owns only threading.
 fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) ApiKeySaveOutcome {
     switch (deps.target) {
         .gateway => {
@@ -964,8 +878,6 @@ const ApiKeySaveRuntime = struct {
     mutex: std.Io.Mutex = .init,
     thread: ?std.Thread = null,
     running: bool = false,
-    /// Owned for the worker's lifetime and zeroed by it, so the entry stage can
-    /// drop its own buffer the moment the save starts.
     key: std.ArrayList(u8) = .empty,
     outcome: ?ApiKeySaveOutcome = null,
     deps: ApiKeySaveDeps = .{},
@@ -1008,8 +920,6 @@ const ApiKeySaveRuntime = struct {
         self.running = false;
     }
 
-    /// Returns the finished outcome once, joining the worker first. Ownership of a
-    /// loaded credential passes to the caller.
     fn take(self: *Self, alloc: Allocator) ?ApiKeySaveOutcome {
         self.mutex.lockUncancelable(io_mod.getIo());
         if (self.running) {
@@ -1131,13 +1041,6 @@ pub const PromptCredentialRefreshPoll = union(enum) {
     }
 };
 
-/// Refreshes the prompt's credential on its own thread. A refresh is never
-/// cut off once it starts (`oauth_transport.Request` `outlives_cancel`): an
-/// issuer that rotates the refresh token has already retired the stored one,
-/// so a dropped answer would sign out every fx process that shares the login.
-/// A prompt that stops waiting hands the task to the runtime, which keeps it
-/// until the refresh ends and saves the new login
-/// (`Runtime.cancelPromptCredentialRefresh`).
 const PromptCredentialRefreshTask = struct {
     transport: oauth_transport.Provider,
     source: credentials.Source,
@@ -1204,7 +1107,6 @@ const PromptCredentialRefreshTask = struct {
         return result;
     }
 
-    /// Waits for the refresh to end and frees the task.
     fn deinit(self: *PromptCredentialRefreshTask) void {
         if (self.thread) |thread| thread.join();
         self.thread = null;
@@ -1213,9 +1115,6 @@ const PromptCredentialRefreshTask = struct {
         self.destroy();
     }
 
-    /// `deinit` for process exit, which never waits: a refresh still running
-    /// is left to end with the process. It holds only its own copies and a
-    /// static transport.
     fn leaveForExit(self: *PromptCredentialRefreshTask) void {
         if (self.poll()) return self.deinit();
         debug_trace.logf("auth", "prompt credential refresh left running reason=process_exit source={t}", .{self.source});
@@ -1231,15 +1130,10 @@ const PromptCredentialRefreshTask = struct {
     }
 };
 
-/// The tokens of a session the user signed out of, to revoke at its issuer.
 pub const RemoteRevocation = union(enum) {
-    /// Owned; allocated with `std.heap.c_allocator`.
     fx_login: oauth_session.Session,
-    /// The Grok refresh token. Owned; allocated with `std.heap.c_allocator`.
     grok: []u8,
-    /// The Codex refresh token. Owned; allocated with `std.heap.c_allocator`.
     codex: []u8,
-    /// The Google refresh token. Owned; allocated with `std.heap.c_allocator`.
     google: []u8,
 
     pub fn source(self: RemoteRevocation) credentials.Source {
@@ -1260,7 +1154,6 @@ pub const RemoteRevocation = union(enum) {
         };
     }
 
-    /// Identifies the sign-out in `pending_revocation`.
     fn refreshToken(self: RemoteRevocation) []const u8 {
         return switch (self) {
             .fx_login => |session| session.refresh_token,
@@ -1281,27 +1174,20 @@ pub const RemoteRevocation = union(enum) {
 const RemoteRevocationOutcome = struct {
     source: credentials.Source,
     failed: bool,
-    /// The failed revocation's tokens are kept, and fx revokes them later.
     retry_kept: bool,
 };
 
-/// How long shutdown waits for revocations in flight before cancelling them.
 const remote_revocation_shutdown_grace_ms: i64 = 2_000;
 
 const RemoteRevocationTask = struct {
     transport: oauth_transport.Provider,
     target: RemoteRevocation,
     future: std.Io.Future(void) = undefined,
-    /// Set when the revocation returns, so shutdown can wait on it.
     done: std.Io.Event = .unset,
     cancel: std.atomic.Value(bool) = .init(false),
     failed: bool = false,
-    /// Whether `target`'s tokens are kept (`pending_revocation`): a
-    /// confirmed revocation forgets them, and any other end leaves them for a
-    /// later retry.
     kept: bool,
 
-    /// Takes ownership of `target` only when the task starts.
     fn start(transport: oauth_transport.Provider, target: RemoteRevocation, kept: bool) !*RemoteRevocationTask {
         const alloc = std.heap.c_allocator;
         const task = try alloc.create(RemoteRevocationTask);
@@ -1324,7 +1210,6 @@ const RemoteRevocationTask = struct {
             debug_trace.logf("auth", "remote revocation failed source={t} err={s} kept={}", .{ self.target.source(), @errorName(err), self.kept });
             self.failed = true;
             if (self.kept and !pending_revocation.retryable(err)) {
-                // A retry could never revoke it, so nothing stays kept.
                 pending_revocation.forget(alloc, self.target.keptSource(), self.target.refreshToken());
                 self.kept = false;
             }
@@ -1333,7 +1218,6 @@ const RemoteRevocationTask = struct {
         self.done.set(io_mod.getIo());
     }
 
-    /// Awaits the task, releases it, and returns its outcome.
     fn finish(self: *RemoteRevocationTask) RemoteRevocationOutcome {
         self.future.await(io_mod.getIo());
         const outcome: RemoteRevocationOutcome = .{
@@ -1347,9 +1231,6 @@ const RemoteRevocationTask = struct {
     }
 };
 
-/// Revokes, on a worker, the sign-outs that earlier logouts kept because their
-/// provider did not confirm them (`pending_revocation`). The TUI starts one at
-/// launch, and shutdown cancels it: what it did not revoke stays kept.
 const KeptSignOutRetryTask = struct {
     transport: oauth_transport.Provider,
     future: std.Io.Future(void) = undefined,
@@ -1391,15 +1272,12 @@ const KeptSignOutRetryTask = struct {
     }
 };
 
-/// The launch credential lookup an interactive session resolves after its
-/// first frame instead of before it.
 pub const StartupCredentialRequest = struct {
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
 };
 
 pub const StartupCredentialOutcome = union(enum) {
-    /// The credential, when present, is owned by `std.heap.c_allocator`.
     resolved: credentials.Resolution,
     failed: anyerror,
 
@@ -1414,9 +1292,6 @@ pub const StartupCredentialOutcome = union(enum) {
     }
 };
 
-/// Runs the launch credential resolution on a worker so the first frame does
-/// not wait for Keychain reads. Only the worker writes `outcome`; the main
-/// thread reads it after the release/acquire completion and join.
 const StartupCredentialTask = struct {
     secret_store: host.SecretStore,
     request: StartupCredentialRequest,
@@ -1435,7 +1310,6 @@ const StartupCredentialTask = struct {
 
     fn workerMain(self: *StartupCredentialTask) void {
         defer self.done.store(true, .release);
-        // Matches the blocking launch path: stored credentials only, no network.
         const resolution = credentials.resolveForProvider(
             std.heap.c_allocator,
             oauth_transport.unavailable_provider,
@@ -1459,8 +1333,6 @@ const StartupCredentialTask = struct {
         return outcome;
     }
 
-    /// Waits for the worker: a Keychain read cannot be interrupted, so this
-    /// joins the same way an abandoned prompt credential refresh does.
     fn deinit(self: *StartupCredentialTask) void {
         var outcome = self.takeOutcome();
         outcome.deinit();
@@ -1480,8 +1352,6 @@ pub const ProviderPreparationIntent = union(enum) {
     },
 };
 
-/// How long team preparation waits for a slower `/credits` reply after
-/// `/models` finishes, so a stalled credits check never blocks login (`RULES.md` R2.3).
 pub const default_team_credits_wait_ms: i64 = 1_500;
 const team_credits_poll_ms: u64 = 10;
 
@@ -1504,9 +1374,6 @@ pub const ProviderPreparationInput = struct {
     }
 };
 
-/// Owns the preparation inputs and outcome until the event loop consumes it.
-/// Provider capabilities must outlive the task. Only the worker writes results;
-/// the main thread reads them after the release/acquire completion and join.
 pub const ProviderPreparation = struct {
     alloc: Allocator,
     input: ProviderPreparationInput,
@@ -1640,7 +1507,6 @@ pub const ProviderPreparation = struct {
                         self.credits_cancel.store(true, .seq_cst);
                         break;
                     }
-                    // Poll the concurrent credits task until it finishes or hits the wait budget (RULES.md R2.3).
                     io_mod.sleep(team_credits_poll_ms * std.time.ns_per_ms);
                 }
             } else {
@@ -1688,7 +1554,6 @@ const PreparationTestCatalog = struct {
     entered: std.atomic.Value(bool) = .init(false),
     release: std.atomic.Value(bool) = .init(false),
     cancelled: std.atomic.Value(bool) = .init(false),
-    /// Runs until released however it is cancelled, as a sign-in refresh does.
     ignores_cancel: bool = false,
 
     fn provider(self: *PreparationTestCatalog) model_catalog.Provider {
@@ -1794,7 +1659,6 @@ test "provider preparation at exit is cancelled and left running instead of wait
     try std.testing.expect(task.cancel_requested.load(.seq_cst));
     try std.testing.expect(!task.done.load(.acquire));
 
-    // The process would end here; the test lets the task finish and frees it.
     catalog.release.store(true, .release);
     try waitForPreparationTest(&task.done);
     task.deinit();
@@ -1810,7 +1674,6 @@ test "a cancelled provider switch ends at once while its sign-in refresh finishe
     var transport: HeldRefreshTransport = .{};
     var runtime: Runtime = .{ .oauth_transport = transport.provider() };
     errdefer runtime.deinit(alloc);
-    // Released before a failed check waits for the task.
     defer transport.release.store(true, .seq_cst);
     var catalog: PreparationTestCatalog = .{};
     catalog.release.store(true, .release);
@@ -1822,17 +1685,13 @@ test "a cancelled provider switch ends at once while its sign-in refresh finishe
     });
     try waitForPreparationTest(&transport.token_request_seen);
 
-    // Esc while the token request is on the wire: the switch ends at once,
-    // and the refresh, which is never cut off, keeps running.
     try std.testing.expect(runtime.cancelProviderPreparation());
     try std.testing.expect(runtime.takeCancelledProviderPreparation());
     try std.testing.expect(!runtime.providerPreparationPending());
     try std.testing.expectEqual(@as(usize, 1), runtime.cancelled_provider_preparations.items.len);
     try std.testing.expect(!transport.token_request_cancellable.load(.seq_cst));
-    // The refresh can hold the login's lock until it ends.
     try std.testing.expect(runtime.signInRefreshFinishing());
 
-    // Once it ends, the new login is saved and the runtime frees it.
     const task = runtime.cancelled_provider_preparations.items[0];
     transport.release.store(true, .seq_cst);
     try waitForPreparationTest(&task.done);
@@ -1869,7 +1728,6 @@ test "process exit leaves a cancelled provider preparation running instead of wa
     var runtime: Runtime = .{};
     defer runtime.deinit(alloc);
     var catalog: PreparationTestCatalog = .{ .ignores_cancel = true };
-    // Released before a failed check waits for the task.
     defer catalog.release.store(true, .release);
     try runtime.beginProviderPreparation(alloc, .{
         .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
@@ -1886,7 +1744,6 @@ test "process exit leaves a cancelled provider preparation running instead of wa
     try std.testing.expectEqual(@as(usize, 0), runtime.cancelled_provider_preparations.items.len);
     try std.testing.expect(!task.done.load(.acquire));
 
-    // The process would end here; the test lets the task finish and frees it.
     catalog.release.store(true, .release);
     try waitForPreparationTest(&task.done);
     task.deinit();
@@ -1979,12 +1836,8 @@ const InventoryRefreshTask = struct {
     }
 };
 
-/// What a team list was loaded for, so its result resumes the screen that
-/// asked for it.
 const TeamListPurpose = enum { change_team, provider_picker };
 
-/// Lists the fx login's Vercel teams off the input loop. Listing can renew
-/// the session first, and both steps talk to the network.
 const TeamListTask = struct {
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -2014,7 +1867,6 @@ const TeamListTask = struct {
         self.done.store(true, .release);
     }
 
-    /// Cancels the requests, awaits the task, and frees a list nobody took.
     fn deinit(self: *TeamListTask) void {
         self.cancel.store(true, .seq_cst);
         self.future.await(io_mod.getIo());
@@ -2065,8 +1917,6 @@ pub const Choice = union(enum) {
     }
 };
 
-/// What a picker row or column says while the team list loads in the
-/// background.
 pub const team_list_loading_label = "loading teams...";
 
 pub const google_plan_linked_details = [_][]const u8{
@@ -2085,7 +1935,6 @@ pub const PickerView = struct {
     include_skip: bool,
     stage: PickerStage = .root,
     fx_login_session_available: bool = false,
-    /// A team list is loading in the background for a picker.
     team_list_loading: bool = false,
     teams: []const login_flow.Team = &.{},
     current_team: ?[]const u8 = null,
@@ -2270,9 +2119,6 @@ pub const PickerView = struct {
     }
 };
 
-/// The sign-in rows a provider adds to the Welcome and Connections lists.
-/// The WASM terminal signs in only to Vercel, through its host's device
-/// login, so its other providers add none.
 fn connectionActions(id: model_provider.ProviderId) []const AcquisitionAction {
     if (comptime host_target.is_wasm) return if (id == .gateway) &.{.login} else &.{};
     return switch (id) {
@@ -2284,8 +2130,6 @@ fn connectionActions(id: model_provider.ProviderId) []const AcquisitionAction {
     };
 }
 
-/// Each visible provider's sign-in rows in catalog order, then the AI Gateway
-/// key row.
 const connection_actions: []const AcquisitionAction = blk: {
     var actions: []const AcquisitionAction = &.{};
     for (provider_picker_catalog.visible_providers) |id| actions = actions ++ connectionActions(id);
@@ -2300,8 +2144,6 @@ fn connectionChoiceAt(index: usize) ?Choice {
     return if (index < connection_actions.len) .{ .action = connection_actions[index] } else null;
 }
 
-/// Teams match by name or slug, and keep their order, as every fx menu
-/// filters (`fuzzy_match.Filter`).
 const TeamMatches = struct {
     teams: []const login_flow.Team,
     query: []const u8,
@@ -2347,8 +2189,6 @@ pub const StatusSnapshot = struct {
     chatgpt_connected: bool = false,
     grok_connected: bool = false,
     google_connected: bool = false,
-    /// The active credential is past its refresh deadline. Distinct from `refreshable`,
-    /// which answers whether this source type can refresh at all.
     expired: bool = false,
 
     pub fn deinit(self: *StatusSnapshot, alloc: Allocator) void {
@@ -2420,7 +2260,6 @@ pub const StatusSnapshot = struct {
         };
     }
 
-    /// Returns owned doctor status text containing no credential bytes.
     pub fn formatDoctorDetail(self: StatusSnapshot, alloc: Allocator) ![]u8 {
         if (self.missingHelp(.cli)) |help| return alloc.dupe(u8, help);
 
@@ -2482,9 +2321,6 @@ pub fn loadStatusSnapshotForProvider(
         else => false,
     };
     const google_connected = google_plan_connected or google_key_connected;
-    // Resolves in `.stored` mode: a diagnostic must not refresh, because refreshing
-    // rewrites the session file and performs network I/O. It reports the expired state
-    // instead of repairing it.
     const resolution = (if (provider) |selected_provider|
         credentials.resolveForProvider(
             alloc,
@@ -2503,7 +2339,6 @@ pub fn loadStatusSnapshotForProvider(
             preferred,
         )) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        // The store could not be interrogated, so its contents are unknown rather than absent.
         else => blk: {
             debug_trace.logf("auth", "status snapshot failed step=resolve err={s}", .{@errorName(err)});
             break :blk credentials.Resolution{ .stored_key_status = .unavailable };
@@ -2582,9 +2417,7 @@ pub const GatewayCredential = struct {
     api_key: ?[]const u8,
     gateway_team: ?[]const u8,
     source: credentials.Source,
-    /// The fx login account, when the credential carries one.
     account: ?[]const u8 = null,
-    /// The fx login team's slug, for display.
     team_slug: ?[]const u8 = null,
 };
 
@@ -2610,8 +2443,6 @@ pub const Runtime = struct {
     selected_credential: ?credentials.Credential = null,
     credential_failure: ?struct {
         failure: CredentialFailure,
-        /// The screens that showed this failure's notice
-        /// (`recordCredentialFailure`).
         notice_screens: NoticeScreens,
     } = null,
     source_inventory: SourceSet = .empty,
@@ -2620,10 +2451,6 @@ pub const Runtime = struct {
     fx_login_status: credentials.FxLoginReadStatus = .not_attempted,
     onboarding_skipped: bool = false,
     picker_active: bool = false,
-    /// Runs each time the picker opens from closed, before it shows, so the
-    /// app closes what the picker takes the footer from: the menus that
-    /// search with the composer, the session picker and its open too. The
-    /// app sets it once it has its final address (`App.rebindAfterInit`).
     picker_opening: ?PickerOpening = null,
     picker_selection: ?Choice = null,
     picker_include_skip: bool = false,
@@ -2638,32 +2465,19 @@ pub const Runtime = struct {
     sign_in_code_visible: bool = false,
     sign_in_code_input: std.ArrayList(u8) = .empty,
     api_key_input: std.ArrayList(u8) = .empty,
-    /// The key field is rendered as a `/provider` column instead of the staged
-    /// panel, so the composer keeps showing which path the user walked.
     api_key_inline: bool = false,
     api_key_returns_to_root: bool = false,
     api_key_target: ApiKeyTarget = .gateway,
     api_key_save: ApiKeySaveRuntime = .{},
     inventory_refresh_task: ?*InventoryRefreshTask = null,
     prompt_credential_refresh_task: ?*PromptCredentialRefreshTask = null,
-    /// Refreshes a prompt stopped waiting for, still running. Each still saves
-    /// the new login; finished ones are freed as the prompt refresh is used,
-    /// `deinit` waits for the rest, and process exit leaves them.
     abandoned_prompt_refreshes: std.ArrayList(*PromptCredentialRefreshTask) = .empty,
-    /// Preparations the user cancelled that still run, such as one in the
-    /// middle of a sign-in refresh, which is never cut off. The switch ends at
-    /// once (`takeCancelledProviderPreparation`); finished ones are freed as
-    /// preparations start, a full shutdown waits for the rest, and process
-    /// exit leaves them.
     cancelled_provider_preparations: std.ArrayList(*ProviderPreparation) = .empty,
-    /// Revocations of signed-out sessions still talking to their issuer.
     remote_revocation_tasks: std.ArrayList(*RemoteRevocationTask) = .empty,
-    /// The launch's retry of kept sign-outs (`beginKeptSignOutRetry`).
     kept_sign_out_retry_task: ?*KeptSignOutRetryTask = null,
     team_list_task: ?*TeamListTask = null,
     provider_preparation: ?*ProviderPreparation = null,
     startup_credential_task: ?*StartupCredentialTask = null,
-    /// The launch source inventory waits for the first frame.
     startup_inventory_deferred: bool = false,
     google_plan_label_buf: [288]u8 = undefined,
     google_plan_label_len: usize = 0,
@@ -2692,8 +2506,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// Fieldwise initialization avoids retaining inactive credential and
-    /// worker payloads in a static release-binary template.
     pub fn initInto(
         storage: *Self,
         validator: api_key_validator.Provider,
@@ -2780,16 +2592,12 @@ pub const Runtime = struct {
             task.deinit();
         }
         self.team_list_task = null;
-        // The user asked to end these sessions at their issuer, so shutdown
-        // gives revocations in flight a short grace period. A stalled issuer
-        // must not hold exit, so whatever is left after it is cancelled.
         const io = io_mod.getIo();
         const grace_deadline = std.Io.Clock.Timestamp.fromNow(io, .{
             .raw = .fromMilliseconds(remote_revocation_shutdown_grace_ms),
             .clock = .awake,
         });
         for (self.remote_revocation_tasks.items) |task| {
-            // A spurious wakeup also reports a timeout, so the clock decides.
             while (!task.done.isSet() and std.Io.Clock.Timestamp.now(io, .awake).compare(.lt, grace_deadline)) {
                 task.done.waitTimeout(io, .{ .deadline = grace_deadline }) catch |err| switch (err) {
                     error.Timeout => {},
@@ -2813,23 +2621,16 @@ pub const Runtime = struct {
         self.* = .{};
     }
 
-    /// Borrows the current credential until this runtime replaces or releases it.
     pub fn gatewayCredential(self: *const Self) ?GatewayCredential {
         return self.gatewayCredentialAt(io_mod.milliTimestamp(), .current);
     }
 
-    /// Borrows the credential a queued prompt hands to the worker, until this
-    /// runtime replaces or releases it. A refreshable credential past its
-    /// refresh deadline still qualifies, because the worker refreshes it before
-    /// the turn's first request. Queuing a prompt never waits on the network.
     pub fn queuedPromptCredential(self: *const Self) ?GatewayCredential {
         return self.gatewayCredentialAt(io_mod.milliTimestamp(), .worker_refreshes);
     }
 
     const CredentialFreshness = enum {
-        /// The token must be usable now.
         current,
-        /// A refreshable token may be due; the worker refreshes it first.
         worker_refreshes,
     };
 
@@ -2873,8 +2674,6 @@ pub const Runtime = struct {
         return self.oauth_transport;
     }
 
-    /// The selected sign-in as a background request sends with it, or null
-    /// when fx stores none for it.
     pub fn backgroundSignIn(self: *const Self) ?SharedSignIn {
         return SharedSignIn.forSource(self.credentialSource(), self.accountId(), self.gatewayTeam());
     }
@@ -2891,10 +2690,6 @@ pub const Runtime = struct {
         return credentials.catalogAccessAt(self.selected_credential, io_mod.milliTimestamp());
     }
 
-    /// Records recovery state even when silent. Returns true only when claiming
-    /// the first requested notice of this failure episode on `screen`. A prompt
-    /// shows on its own agent's screen, so a failure the person saw on one
-    /// screen is still news to a prompt that waits on another.
     pub fn recordCredentialFailure(
         self: *Self,
         failure: CredentialFailure,
@@ -2912,7 +2707,6 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// Recovery and catalog access concern only the selected credential.
     pub fn credentialFailure(self: *const Self) ?CredentialFailure {
         const episode = self.credential_failure orelse return null;
         return if (self.credentialSource() == episode.failure.source) episode.failure else null;
@@ -3039,10 +2833,6 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// Ends a cancelled preparation for the app at once and returns whether
-    /// there was one. One still running, such as one in the middle of a
-    /// sign-in refresh, which is never cut off (`oauth_transport.Request`
-    /// `outlives_cancel`), is kept until it ends, so nothing waits for it.
     pub fn takeCancelledProviderPreparation(self: *Self) bool {
         const task = self.provider_preparation orelse return false;
         if (!task.cancel_requested.load(.seq_cst)) return false;
@@ -3060,10 +2850,6 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// Whether a sign-in refresh that nothing waits for still runs: a
-    /// cancelled provider preparation or a refresh a prompt stopped waiting
-    /// for. It can hold the sign-in's lock, so the input loop must not take
-    /// that lock, as a logout or a team change does, until it ends.
     pub fn signInRefreshFinishing(self: *Self) bool {
         self.freeFinishedProviderPreparations();
         self.freeFinishedPromptRefreshes();
@@ -3092,7 +2878,6 @@ pub const Runtime = struct {
         return task;
     }
 
-    /// Waits for every preparation, cancelled ones too, and frees them.
     pub fn stopProviderPreparation(self: *Self) void {
         for (self.cancelled_provider_preparations.items) |task| task.deinit();
         self.cancelled_provider_preparations.clearAndFree(std.heap.c_allocator);
@@ -3101,11 +2886,6 @@ pub const Runtime = struct {
         task.deinit();
     }
 
-    /// `stopProviderPreparation` for process exit, which never waits. A
-    /// preparation still running, such as one in the middle of a sign-in
-    /// refresh, which is never cut off (`oauth_transport.Request`
-    /// `outlives_cancel`), is cancelled and left to end with the process. It
-    /// holds only its own copies and static providers.
     pub fn leaveProviderPreparationForExit(self: *Self) void {
         for (self.cancelled_provider_preparations.items) |task| leavePreparationForExit(task);
         self.cancelled_provider_preparations.clearAndFree(std.heap.c_allocator);
@@ -3179,9 +2959,6 @@ pub const Runtime = struct {
         return .{ .ready = task.action };
     }
 
-    /// Starts listing the fx login's teams in a `std.Io` task, unless one is
-    /// loading; `takeTeamList` returns the result once to the screen that
-    /// asked for it.
     pub fn beginTeamList(self: *Self, alloc: Allocator, purpose: TeamListPurpose) !void {
         if (self.team_list_task != null) return;
         self.team_list_task = try TeamListTask.start(alloc, self.oauth_transport, purpose);
@@ -3191,8 +2968,6 @@ pub const Runtime = struct {
         return self.team_list_task != null;
     }
 
-    /// Returns the finished list loaded for `purpose`, and null while it
-    /// loads or when none was asked for. The caller owns a returned list.
     pub fn takeTeamList(self: *Self, purpose: TeamListPurpose) ?anyerror!login_flow.TeamSelection {
         const task = self.team_list_task orelse return null;
         if (task.purpose != purpose or !task.done.load(.acquire)) return null;
@@ -3279,7 +3054,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// Every way the picker opens goes through here.
     fn activatePicker(self: *Self) void {
         if (!self.picker_active) {
             if (self.picker_opening) |opening| opening.run(opening.context);
@@ -3371,16 +3145,11 @@ pub const Runtime = struct {
         return false;
     }
 
-    /// Frees a team list adopted for the inline `/provider` picker. The staged
-    /// picker owns its list through its stages, so an active staged picker is
-    /// left alone.
     pub fn releaseLoadedTeamSelection(self: *Self, alloc: Allocator) void {
         if (self.picker_active) return;
         self.clearTeamSelection(alloc);
     }
 
-    /// Takes ownership of a loaded team list without opening the staged picker
-    /// band, so the inline `/provider` picker can render the teams as a column.
     pub fn adoptTeamSelection(self: *Self, alloc: Allocator, selection: *login_flow.TeamSelection) void {
         self.clearTeamSelection(alloc);
         self.team_selection = selection.take();
@@ -3477,9 +3246,6 @@ pub const Runtime = struct {
         self.openApiKeyPickerWithOptions(alloc, true, false, .google);
     }
 
-    /// Opens the key field for the inline `/provider` picker. The stage is the
-    /// same one the staged panel uses, so entry, saving, and cancelling all
-    /// keep working; only the rendering differs.
     pub fn openApiKeyPickerInline(self: *Self, alloc: Allocator) void {
         self.openApiKeyPickerWithOptions(alloc, false, true, .gateway);
     }
@@ -3514,7 +3280,6 @@ pub const Runtime = struct {
         return @min(self.api_key_input.items.len, max_api_key_mask_glyphs);
     }
 
-    /// Leaves the key field without saving, zeroing whatever was typed.
     pub fn cancelInlineApiKeyEntry(self: *Self, alloc: Allocator) void {
         if (!self.apiKeyInlineActive()) return;
         self.exitApiKeyStage(alloc, .screen_replacement);
@@ -3613,7 +3378,6 @@ pub const Runtime = struct {
         return self.sign_in_flow.browserUrlAlloc(alloc);
     }
 
-    /// True once when the sign-in worker has the device code ready.
     pub fn takeSignInBrowserPending(self: *Self) bool {
         return self.sign_in_flow.takeBrowserPending() and self.signInEntryActive();
     }
@@ -3675,8 +3439,6 @@ pub const Runtime = struct {
         if (!self.apiKeyEntryActive()) return false;
         if (self.api_key_input.items.len >= max_api_key_entry_bytes) return true;
         if (!apiKeyTakesByte(byte)) return true;
-        // Reserve the entry ceiling up front so growth never abandons an
-        // unzeroed buffer holding part of the key.
         try self.api_key_input.ensureTotalCapacityPrecise(alloc, max_api_key_entry_bytes);
         self.api_key_input.appendAssumeCapacity(byte);
         return true;
@@ -3684,9 +3446,6 @@ pub const Runtime = struct {
 
     pub const KeyPaste = enum { taken, too_long, no_key_field };
 
-    /// Adds pasted text to the key field whole, or not at all when the field
-    /// has no room for it. Bytes the field never takes are dropped, as when
-    /// typed.
     pub fn appendApiKeySlice(self: *Self, alloc: Allocator, bytes: []const u8) !KeyPaste {
         if (!self.apiKeyEntryActive()) return .no_key_field;
         var kept: usize = 0;
@@ -3708,9 +3467,6 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// Hands the entered key to a worker and pops the stage immediately. The key
-    /// store write can block for seconds on a locked keychain, and the gateway
-    /// check is a network round trip; neither may run on the event loop.
     pub fn beginApiKeySave(self: *Self, alloc: Allocator) ApiKeySaveStart {
         return self.beginApiKeySaveWithDeps(alloc, .{
             .ctx = self,
@@ -3725,7 +3481,6 @@ pub const Runtime = struct {
     fn beginApiKeySaveWithDeps(self: *Self, alloc: Allocator, deps: ApiKeySaveDeps) ApiKeySaveStart {
         if (!self.apiKeyEntryActive() or self.api_key_input.items.len == 0) return .empty;
 
-        // Ownership moves to the worker, so the stage exit below has nothing to zero.
         const key = self.api_key_input;
         self.api_key_input = .empty;
 
@@ -3749,8 +3504,6 @@ pub const Runtime = struct {
         return self.api_key_save.isSaving();
     }
 
-    /// Applies a finished save on the main thread. Adopting the credential here
-    /// keeps `selected_credential` off the worker.
     pub fn takeApiKeySaveResult(self: *Self, alloc: Allocator) ?ApiKeySaveResult {
         var outcome = self.api_key_save.take(alloc) orelse return null;
         return switch (outcome) {
@@ -3910,7 +3663,6 @@ pub const Runtime = struct {
                         return null;
                     },
                     .gemini_api_key, .setup => {},
-                    // Only reachable from the switch screen, never the root.
                     .automatic => unreachable,
                     .login, .chatgpt_login, .grok_login, .google_login => self.closePicker(alloc),
                 },
@@ -3922,8 +3674,6 @@ pub const Runtime = struct {
             },
             .switch_credential => switch (selected) {
                 .source => self.closePicker(alloc),
-                // Automatic is the only action this stage offers; the app
-                // handler clears the stored choice and closes the picker.
                 .action => |action| std.debug.assert(action == .automatic),
                 .provider, .team => unreachable,
             },
@@ -3954,23 +3704,14 @@ pub const Runtime = struct {
         }
     }
 
-    /// The loaded team list regardless of which picker is presenting it: the
-    /// staged picker only shows it during its team stage, while the inline
-    /// `/provider` picker renders it as a column without opening a stage.
     pub fn loadedTeamSelection(self: *Self) ?*login_flow.TeamSelection {
         return if (self.team_selection) |*selection| selection else null;
     }
 
-    /// Moves the credential into this session and returns whether any observed
-    /// credential field changed. Callers that distinguish secret rotation from
-    /// authority replacement should use `adoptPreparedCredential`.
     pub fn adoptCredential(self: *Self, alloc: Allocator, credential: *credentials.Credential) bool {
         return self.adoptPreparedCredential(alloc, credential) != .none;
     }
 
-    /// Moves one complete prepared credential into this runtime. The result
-    /// separates token/refresh-deadline rotation from provider, source,
-    /// account, or team authority changes so callers can preserve valid caches.
     pub fn adoptPreparedCredential(
         self: *Self,
         alloc: Allocator,
@@ -4083,9 +3824,6 @@ pub const Runtime = struct {
         return task.takeResult();
     }
 
-    /// The prompt no longer waits for its refresh. A refresh that still runs
-    /// is never cut off: the runtime keeps it until it ends and saves the new
-    /// login, and nothing waits for it here.
     pub fn cancelPromptCredentialRefresh(self: *Self) void {
         const task = self.prompt_credential_refresh_task orelse return;
         self.prompt_credential_refresh_task = null;
@@ -4111,8 +3849,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// For process exit, which never waits: prompt refreshes still running,
-    /// which are never cut off, are left to end with the process.
     pub fn leavePromptRefreshesForExit(self: *Self) void {
         if (self.prompt_credential_refresh_task) |task| task.leaveForExit();
         self.prompt_credential_refresh_task = null;
@@ -4121,10 +3857,6 @@ pub const Runtime = struct {
         self.abandoned_prompt_refreshes = .empty;
     }
 
-    /// Revokes a signed-out session's tokens on a worker and takes ownership
-    /// of `target`. Returns false, after releasing `target`, when the worker
-    /// cannot start; the revocation then did not happen. `kept` says whether
-    /// `target`'s tokens are kept to revoke later (`pending_revocation`).
     pub fn beginRemoteRevocation(self: *Self, target: RemoteRevocation, kept: bool) bool {
         var owned = target;
         if (comptime builtin.single_threaded) {
@@ -4144,9 +3876,6 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// Starts revoking, on a worker, the sign-outs that earlier logouts kept
-    /// because their provider did not confirm them. A host that manages
-    /// credentials keeps none.
     pub fn beginKeptSignOutRetry(self: *Self) void {
         if (comptime builtin.single_threaded) return;
         if (self.kept_sign_out_retry_task != null or self.authMode() == .host_managed) return;
@@ -4156,7 +3885,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// Returns one finished revocation's outcome, or null when none finished.
     pub fn takeRemoteRevocation(self: *Self) ?RemoteRevocationOutcome {
         for (self.remote_revocation_tasks.items, 0..) |task, index| {
             if (!task.done.isSet()) continue;
@@ -4166,10 +3894,7 @@ pub const Runtime = struct {
         return null;
     }
 
-    /// Starts resolving the launch credential on a worker. Returns false when
-    /// the worker cannot start; the caller then resolves the credential inline.
     pub fn beginStartupCredentialLoad(self: *Self, request: StartupCredentialRequest) bool {
-        // Single-threaded builds have no worker; the caller resolves inline.
         if (comptime builtin.single_threaded) return false;
         std.debug.assert(self.startup_credential_task == null);
         self.startup_credential_task = StartupCredentialTask.start(self.secret_store, request) catch |err| {
@@ -4179,14 +3904,10 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// Probing every source loads the Keychain framework, and the launch only
-    /// needs the inventory for onboarding, so an active credential lets the
-    /// probe wait until after the first frame.
     pub fn deferStartupSourceInventory(self: *Self) void {
         self.startup_inventory_deferred = true;
     }
 
-    /// Returns true once when the deferred launch inventory is due.
     pub fn takeDeferredStartupSourceInventory(self: *Self) bool {
         const deferred = self.startup_inventory_deferred;
         self.startup_inventory_deferred = false;
@@ -4197,7 +3918,6 @@ pub const Runtime = struct {
         return self.startup_credential_task != null;
     }
 
-    /// Returns the finished launch credential lookup once; null while it runs.
     pub fn takeStartupCredentialLoad(self: *Self) ?StartupCredentialOutcome {
         const task = self.startup_credential_task orelse return null;
         if (!task.done.load(.acquire)) return null;
@@ -4221,8 +3941,6 @@ pub const Runtime = struct {
         return self.adoptPreparedCredential(alloc, &credential);
     }
 
-    /// Drops the current selection and re-runs precedence after the user clears
-    /// a remembered credential source.
     pub fn reselectByPrecedence(self: *Self, alloc: Allocator) !bool {
         return self.reselectByPrecedenceWithDeps(alloc, self, probeCredentialSource, loadRuntimeCredentialSource);
     }
@@ -4443,10 +4161,6 @@ fn loadCredentialSource(_: ?*anyopaque, alloc: Allocator, source: credentials.So
 
 fn loadRuntimeCredentialSource(raw: ?*anyopaque, alloc: Allocator, source: credentials.Source) !?credentials.Credential {
     const self: *Runtime = @ptrCast(@alignCast(raw.?));
-    // Interactive selection paths run on keypresses; a source whose refresh
-    // the issuer rejects must read as "unavailable" (the callers all explain
-    // that), not ride a `try` chain out of the event loop. `resolve()` keeps
-    // its own error handling for startup status reporting.
     return credentials.loadSource(alloc, self.oauth_transport, self.secret_store, source) catch |err| switch (err) {
         error.OutOfMemory => err,
         else => {
@@ -4473,8 +4187,6 @@ fn displayTeam(credential: credentials.Credential) ?[]const u8 {
     return types.displayGatewayTeam(credential.team_slug, credential.team_id);
 }
 
-/// Takes the field `displayTeam` names out of `credential`, which keeps the
-/// other for its own `deinit`. Null when neither is a valid team name.
 fn takeDisplayTeam(alloc: Allocator, credential: *credentials.Credential) ?[]u8 {
     const shown = displayTeam(credential.*) orelse return null;
     if (credential.team_slug) |slug| if (slug.ptr == shown.ptr) {
@@ -4490,7 +4202,6 @@ fn takeDisplayTeam(alloc: Allocator, credential: *credentials.Credential) ?[]u8 
 
 test "the status view names a login's team only by a valid team name" {
     const alloc = std.testing.allocator;
-    // A saved login's slug is not checked when it loads.
     var bad_slug = credentials.Credential{
         .token = try alloc.dupe(u8, "token"),
         .source = .fx_login,
@@ -4526,7 +4237,6 @@ test "the status view names a login's team only by a valid team name" {
     defer neither.deinit(alloc);
     try std.testing.expect(displayTeam(neither) == null);
     try std.testing.expect(takeDisplayTeam(alloc, &neither) == null);
-    // Nothing was taken, so the credential still frees both.
     try std.testing.expect(neither.team_slug != null and neither.team_id != null);
 }
 
@@ -4588,8 +4298,6 @@ const ApiKeySaveFixture = struct {
     validation: api_key_validator.Result = .accepted,
     fail_store: bool = false,
     fail_load: bool = false,
-    /// Holds the worker inside `store` so a test can observe the in-flight
-    /// window without racing it.
     gate: ?*std.atomic.Value(bool) = null,
     validate_calls: usize = 0,
     store_calls: usize = 0,
@@ -4726,24 +4434,19 @@ test "a background request reads the stored sign-in without a refresh or a reque
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    // Expired long ago, as a login no fx process has refreshed.
     try home.store("stored-token", "team-id", 1);
     resetRequestPathCredentialVerification();
     defer resetRequestPathCredentialVerification();
 
     const sign_in: SharedSignIn = .{ .source = .fx_login, .team = "team-id" };
-    // Expired, and no transport exists here: the token comes back as saved.
     var stored = (try readStoredCredential(alloc, sign_in)).?;
     defer stored.deinit(alloc);
     try std.testing.expectEqualStrings("stored-token", stored.token);
     try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login));
 
-    // Another team's sign-in is never used.
     try std.testing.expect((try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-other" })) == null);
-    // Nothing stored for this source.
     try std.testing.expect((try readStoredCredential(alloc, .{ .source = .chatgpt_subscription })) == null);
 
-    // After a 401: a replacement only when the store holds another token.
     try std.testing.expect((try storedReplacement(alloc, sign_in, "stored-token")) == null);
     var replacement = (try storedReplacement(alloc, sign_in, "launch-token")).?;
     defer replacement.deinit(alloc);
@@ -4758,16 +4461,11 @@ test "a stored read for a request waiting for a sign-in finds only a login other
     defer home.deinit();
     resetRequestPathCredentialVerification();
     defer resetRequestPathCredentialVerification();
-    // No transport exists here, so a refresh would fail.
     const transport = oauth_transport.unavailable_provider;
 
-    // Nothing stored, as after another fx process removed the login.
     try std.testing.expect((try refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "refused-token")) == null);
-    // The store still holds the refused token.
     try home.store("refused-token", "team-id", stored_login_testing.far_future_ms);
     try std.testing.expect((try refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "refused-token")) == null);
-    // Another fx process signed in, and its login is read as saved, even
-    // expired, without a refresh or a request-path proof.
     try home.store("another-fx-token", "team-id", 1);
     var found = (try refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "refused-token")).?;
     defer found.deinit(alloc);
@@ -5005,18 +4703,15 @@ test "a credential failure claims one notice on each screen that hears of it" {
     const temporary = classifyCredentialFailure(.fx_login, error.OAuthRequestFailed);
     const subagent_screen: NoticeScreen = 7;
 
-    // Main's screen hears of it once; a subagent's screen still has to.
     try std.testing.expect(runtime.recordCredentialFailure(temporary, .{}));
     try std.testing.expect(!runtime.recordCredentialFailure(temporary, .{}));
     try std.testing.expect(runtime.recordCredentialFailure(temporary, .{ .screen = subagent_screen }));
     try std.testing.expect(!runtime.recordCredentialFailure(temporary, .{ .screen = subagent_screen }));
     try std.testing.expect(!runtime.recordCredentialFailure(temporary, .{ .notify = false, .screen = main_notice_screen }));
     try std.testing.expectEqual(temporary, runtime.credentialFailure().?);
-    // Back on main after the subagent's screen: main already heard of it.
     try std.testing.expect(!runtime.recordCredentialFailure(temporary, .{}));
     try std.testing.expect(!runtime.recordCredentialFailure(temporary, .{ .screen = subagent_screen }));
 
-    // A new failure is news to every screen again.
     const expired = classifyCredentialFailure(.fx_login, error.InvalidGrant);
     try std.testing.expect(runtime.recordCredentialFailure(expired, .{ .screen = subagent_screen }));
     try std.testing.expect(runtime.recordCredentialFailure(expired, .{}));
@@ -5142,7 +4837,6 @@ test "auth runtime withholds an fx credential across its expiry boundary" {
     try std.testing.expectEqualStrings("team_123", runtime.view().selected_team.?);
     try std.testing.expectEqual(credentials.Source.fx_login, runtime.statusSnapshotAt(40_000, .gateway, null).active_source.?);
 
-    // The source is still reported; only its freshness changes across the boundary.
     try std.testing.expect(!runtime.statusSnapshotAt(39_999, .gateway, null).expired);
     try std.testing.expect(runtime.statusSnapshotAt(40_000, .gateway, null).expired);
     try std.testing.expect(runtime.statusSnapshotAt(40_000, .gateway, null).refreshable());
@@ -5537,7 +5231,6 @@ test "auth status snapshot reports an expired session without claiming it is unr
         stale_detail,
     );
 
-    // The expired signal is additional state, never a downgrade of `refreshable`.
     try std.testing.expect(stale.refreshable());
     try std.testing.expect(stale.missingHelp(.cli) == null);
 }
@@ -5571,13 +5264,8 @@ test "auth runtime detects only credential sources that exist" {
     try std.testing.expect(!inventory.contains(.stored_key));
 }
 
-/// How long a test waits for a background source-inventory refresh. A busy
-/// machine can leave the refresh thread unscheduled for a long time, so this
-/// is a time limit, not a count of polls; a refresh that lands returns at once.
 const test_inventory_wait_ms: i64 = 10_000;
 
-/// Polls until the started inventory refresh finishes, or returns null if it
-/// does not finish within `test_inventory_wait_ms`.
 fn waitForSourceInventoryRefreshForTest(runtime: *Runtime) ?InventoryRefreshResult {
     const deadline_ms = io_mod.milliTimestamp() + test_inventory_wait_ms;
     while (true) {
@@ -6146,8 +5834,6 @@ test "clearing a remembered choice re-resolves even when no login was active" {
     var runtime: Runtime = .{};
     defer runtime.deinit(alloc);
 
-    // stored_key is last in precedence, so a session sitting on it must move
-    // once the remembered choice that pinned it there is gone.
     var pinned = try makeTestCredential(alloc, "stored-token", .stored_key, null, null);
     defer pinned.deinit(alloc);
     _ = runtime.adoptCredential(alloc, &pinned);
@@ -6179,7 +5865,6 @@ test "switch credential stage includes the active source and pops to its root ac
 
     const switch_view = runtime.pickerView();
     try std.testing.expectEqual(PickerStage.switch_credential, switch_view.stage);
-    // One resolvable source plus the trailing Automatic row.
     try std.testing.expectEqual(@as(usize, 2), switch_view.choiceCount());
     try std.testing.expect((Choice{ .action = .automatic }).eql(switch_view.choiceAt(1).?));
     try std.testing.expect((Choice{ .source = .stored_key }).eql(switch_view.selected_choice.?));
@@ -6342,7 +6027,6 @@ test "an api key save runs off the event loop and is reaped" {
         .store = ApiKeySaveFixture.store,
         .loader = ApiKeySaveFixture.load,
     }));
-    // The stage releases its buffer immediately; the worker owns the key now.
     try std.testing.expectEqual(@as(usize, 0), runtime.api_key_input.capacity);
     try std.testing.expect(!runtime.apiKeyEntryActive());
 
@@ -6440,7 +6124,6 @@ test "a second key submitted mid-save is refused, not silently dropped" {
     runtime.openApiKeyPicker(alloc);
     for ("vck_second") |byte| _ = try runtime.appendApiKeyByte(alloc, byte);
     try std.testing.expectEqual(ApiKeySaveStart.busy, runtime.beginApiKeySaveWithDeps(alloc, deps));
-    // The refused key is wiped rather than leaked or left in the entry buffer.
     try std.testing.expectEqual(@as(usize, 0), runtime.api_key_input.capacity);
     try std.testing.expect(runtime.takeApiKeySaveResult(alloc) == null);
 
@@ -6449,7 +6132,6 @@ test "a second key submitted mid-save is refused, not silently dropped" {
         if (runtime.takeApiKeySaveResult(alloc)) |value| break value;
     };
     try std.testing.expect(result == .saved);
-    // Exactly one save ran: the second key never reached the store.
     try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
 }
 
@@ -6467,7 +6149,6 @@ test "deinit joins a save worker that is still running" {
         .loader = ApiKeySaveFixture.load,
     }));
 
-    // Must not hang, must not leak the loaded credential the worker produced.
     runtime.deinit(alloc);
     try std.testing.expect(runtime.api_key_save.thread == null);
 }
@@ -6851,9 +6532,6 @@ test "auth runtime shutdown waits for a remote revocation in flight" {
     try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.seq_cst));
 }
 
-/// Answers discovery, then holds the token request until the test releases
-/// it, as a slow issuer would. It gives up early only when the request
-/// carries a cancel flag that is set.
 const HeldRefreshTransport = struct {
     token_request_seen: std.atomic.Value(bool) = .init(false),
     token_request_cancellable: std.atomic.Value(bool) = .init(false),
@@ -6894,15 +6572,12 @@ test "a prompt that leaves during its credential refresh lets the refresh finish
     runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null);
     while (!transport.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
 
-    // The prompt leaves while the token request is on the wire. Nothing waits
-    // for the issuer, and nothing cuts the request off: the runtime keeps it.
     runtime.cancelPromptCredentialRefresh();
     try std.testing.expect(runtime.prompt_credential_refresh_task == null);
     try std.testing.expectEqual(@as(usize, 1), runtime.abandoned_prompt_refreshes.items.len);
     try std.testing.expect(!transport.token_request_cancellable.load(.seq_cst));
     try std.testing.expect(runtime.signInRefreshFinishing());
 
-    // A full shutdown waits for it, and the new login is saved.
     transport.release.store(true, .seq_cst);
     runtime.deinit(alloc);
     var stored = (try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-id" })).?;
@@ -6929,7 +6604,6 @@ test "process exit leaves a prompt's credential refresh running instead of waiti
     try std.testing.expectEqual(@as(usize, 0), runtime.abandoned_prompt_refreshes.items.len);
     try std.testing.expect(!task.poll());
 
-    // The process would end here; the test lets the refresh finish and frees it.
     transport.release.store(true, .seq_cst);
     while (!task.poll()) std.Thread.yield() catch {};
     task.deinit();
@@ -6956,7 +6630,6 @@ const PreparationTestCredits = struct {
                     return .{ .err_message = alloc.dupe(u8, "cancelled") catch null };
                 }
             }
-            // Yielding is best-effort while the test waits for release or cancel.
             std.Thread.yield() catch {};
         }
         if (self.no_token_pass) return .{ .no_token_pass = true };
@@ -7003,7 +6676,6 @@ test "team preparation fetches credits in parallel with the model catalog" {
             try std.testing.expectEqualStrings("79.92906", task.credits.?.token_pass.?.remaining.?);
             break;
         }
-        // Yielding is best-effort while waiting for the worker thread to finish.
         std.Thread.yield() catch {};
     }
 }
@@ -7043,7 +6715,6 @@ test "team preparation cancels a slow credits lookup at its wait budget" {
             try std.testing.expect(credits.cancelled.load(.acquire));
             break;
         }
-        // Yielding is best-effort while waiting for the worker thread to finish.
         std.Thread.yield() catch {};
     }
 }

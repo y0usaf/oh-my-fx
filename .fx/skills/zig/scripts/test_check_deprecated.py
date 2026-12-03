@@ -1,4 +1,3 @@
-"""Contract tests for check_deprecated.py. Run: python3 -m unittest discover -s scripts"""
 import os
 import subprocess
 import sys
@@ -19,7 +18,6 @@ def scan(source, *extra, timeout=60):
 
 
 def review(source):
-    """Scan with --review, which lists review findings without failing."""
     return scan(source, "--review")
 
 
@@ -43,7 +41,6 @@ class FindsDeprecatedApis(unittest.TestCase):
         self.assertFlags('const std = @import("std");\nfn f(d: []u8, s: []const u8) void { std.mem.copyForwards(u8, d, s); }\n', "@memmove")
 
     def test_a_call_after_an_unclosed_literal_ending_in_a_backslash(self):
-        # The literal ends at its line, so the next line is code again.
         for opener in ('const s = "a\\', "const c = 'a\\"):
             with self.subTest(opener=opener):
                 self.assertFlags('const std = @import("std");\n' + opener + '\nconst i = std.mem.indexOfScalar(u8, "ab", 98);\n', "findScalar")
@@ -72,7 +69,6 @@ class FindsDeprecatedApis(unittest.TestCase):
         self.assertFlags("const v = void{};\n", "{}")
 
     def test_call_right_after_a_range(self):
-        # Observed miss: `..` before `std` looked like field access.
         self.assertFlags('const std = @import("std");\nfn f(s: []const u8) []const u8 { return s[0..std.mem.lastIndexOfScalar(u8, s, 47).?]; }\n', "findScalarLast")
 
     def test_i0_only_as_a_type(self):
@@ -103,13 +99,11 @@ class SameLineRules(unittest.TestCase):
         self.assertIn("[review] internal/link_once linkage", out)
 
     def test_the_word_after_the_tag_must_be_code(self):
-        # Observed: a local `.Debug` was reported because `mode` followed it in a comment or string.
         code, out = review("const e = if (x) .Debug else .Info; // optimize\nconst f = .Debug; const s = \"mode\";\n")
         self.assertNotIn("Debug/ReleaseSafe", out)
 
 
 def scan_tree(files, *extra):
-    """Scan a folder holding `files` (name -> source)."""
     with tempfile.TemporaryDirectory() as root:
         for name, source in files.items():
             with open(os.path.join(root, name), "w", encoding="utf-8") as f:
@@ -119,9 +113,6 @@ def scan_tree(files, *extra):
 
 
 class RulesThatCannotSeeTheReceiver(unittest.TestCase):
-    # Observed: valid code that declares these names itself failed the scan,
-    # which `Build & Test` runs on every pull request. Without the receiver's
-    # type, a match is something to read, not a failure.
     RING = (
         "pub const Ring = struct {\n"
         "    items: [4]u8 = @splat(0),\n"
@@ -165,7 +156,6 @@ class RulesThatCannotSeeTheReceiver(unittest.TestCase):
 
 class Aliases(unittest.TestCase):
     def test_a_local_alias_does_not_name_a_parameter_in_another_function(self):
-        # Observed: valid code. `mem` in b() is a parameter with its own indexOf.
         source = (
             "const std = @import(\"std\");\n"
             "const Finder = struct {\n    pub fn indexOf(_: Finder, _: []const u8) ?usize { return null; }\n};\n"
@@ -190,7 +180,6 @@ class Aliases(unittest.TestCase):
 
 class ValidCodeIsNotFlagged(unittest.TestCase):
     def test_double_pointer_types_are_not_array_repetition(self):
-        # Observed: `[]**u8` and `fn get() **u8` were reported as removed `**`.
         source = (
             "fn get() **u8 {\n    return undefined;\n}\n"
             "const T = []**u8;\n"
@@ -248,9 +237,6 @@ class InputItCannotTrust(unittest.TestCase):
         self.assertIn("x\\x1b[31mred\\x07.zig:2:", r.stdout)
 
     def test_one_long_line_takes_linear_time(self):
-        # Observed: 40000 `.Debug` tags on one line took about 30 s, because
-        # each one scanned the rest of the line for an optimize word. Twice
-        # as many take about 1.5 s now and about 2 minutes that way.
         tags = ", ".join([".Debug"] * 80000)
         code, out = scan(f"const a = .{{ {tags} }};\n", timeout=20)
         self.assertEqual(code, 0, out)
@@ -324,8 +310,6 @@ class ReviewHotspots(unittest.TestCase):
         self.assertEqual(strict_code, 1)
 
     def test_evented_io_is_a_review_hotspot(self):
-        # std.Io.Evented does not compile on 0.17.0 or 0.17.1; lazy analysis
-        # hides that until something calls it.
         source = 'const std = @import("std");\nvar ev: std.Io.Evented = undefined;\nconst ok: std.Io.Threaded = undefined;\n'
         code, out = scan(source, "--review")
         self.assertEqual(code, 0, out)

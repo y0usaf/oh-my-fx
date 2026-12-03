@@ -1,22 +1,14 @@
-//! The private sandbox config, `~/.fx/sandbox/config.json`, and the placement
-//! it gives a shell command. The caller reads the file and passes its text and
-//! the home folder. Parsing and deciding are pure: no I/O and no clock.
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const pathing = @import("../workspace/pathing.zig");
 
-/// Where a command runs. `profile` applies to `.isolated` only. Null means the
-/// profile named `default`.
 pub const Target = struct {
     placement: command_environment.Placement,
     profile: ?[]const u8 = null,
 };
 
-/// Set by a failed `parse`. The message names the field that failed, such as
-/// `rules[2].runner: unknown runner "sandbox"`. Its text lives in the
-/// arena that `parse` was given.
 pub const Diagnostic = struct {
     message: []const u8 = "",
 };
@@ -24,14 +16,11 @@ pub const Diagnostic = struct {
 pub const ParseError = error{ InvalidSandboxConfig, OutOfMemory };
 
 const Rule = struct {
-    /// The command pattern with surrounding whitespace removed. `decide.zig`
-    /// matches it against the trimmed command.
     pattern: []const u8,
     target: Target,
 };
 
 const Workspace = struct {
-    /// Absolute and normalized: no trailing slash, no `.` or empty segments.
     folder: []const u8,
     target: Target,
 };
@@ -51,36 +40,21 @@ const Remote = struct {
 };
 
 const FolderPaths = struct {
-    /// Absolute and normalized, like `Workspace.folder`.
     folder: []const u8,
-    /// Relative paths inside the folder's workspace root.
     paths: []const []const u8,
 };
 
 pub const Config = struct {
-    /// The provider program and its first arguments, with `~/` expanded. Null
-    /// means the built-in provider.
     provider: ?[]const []const u8 = null,
-    /// Passed to the provider before its subcommand.
     provider_args: []const []const u8 = &.{},
-    /// How long fx waits after SIGTERM before SIGKILL for a provider run.
     grace_ms: u32 = default_grace_ms,
-    /// Checked in order. The first rule that matches wins.
     rules: []const Rule = &.{},
-    /// The default target for each folder. The longest folder that contains
-    /// the workspace root wins.
     workspaces: []const Workspace = &.{},
-    /// Variables passed to remote runs.
     env: []const []const u8 = &.{},
-    /// Extra provider arguments for isolated runs, by profile name.
     profiles: []const Profile = &.{},
-    /// The Vercel destination that setup wrote. Null until setup runs.
     remote: ?Remote = null,
-    /// Repo paths sent to remote runs even when git ignores them, by folder.
     include: []const FolderPaths = &.{},
-    /// Repo paths brought back even when git ignores them, by folder.
     bring_back: []const FolderPaths = &.{},
-    /// Sandbox size for the built-in runner. Null means Vercel's default.
     vcpus: ?u8 = null,
 };
 
@@ -92,12 +66,8 @@ const max_path_entries = 50;
 const max_path_bytes = 1024;
 const known_keys = [_][]const u8{ "provider", "provider_args", "grace_ms", "rules", "workspaces", "env", "profiles", "remote", "include", "bring_back", "vcpus" };
 const remote_keys = [_][]const u8{ "backend", "team_id", "team_slug", "project_id", "project_name", "user_id", "confirmed_at" };
-/// Names that `env` refuses, so a config never passes a Vercel token to a run.
 const vercel_token_names = [_][]const u8{ "VERCEL_TOKEN", "VERCEL_AUTH_TOKEN", "VERCEL_OIDC_TOKEN" };
 
-/// Parses the config text. On failure, `diagnostic` names the field that is
-/// wrong and the error is `InvalidSandboxConfig`. `home` expands `~/`. The
-/// strings in the result live in `arena`.
 pub fn parse(
     arena: std.mem.Allocator,
     text: []const u8,
@@ -118,7 +88,6 @@ pub fn parse(
         if (!contains(&known_keys, key)) return failLabel(arena, diagnostic, key, ": unknown key");
     }
 
-    // Profiles come first, because a target must name a profile that is defined.
     const profiles: []const Profile = if (object.get("profiles")) |value|
         try parseProfiles(arena, diagnostic, value)
     else
@@ -179,14 +148,12 @@ pub fn parse(
     };
 }
 
-/// The largest config file fx reads.
 pub const max_bytes: usize = 256 * 1024;
 
 pub const Fingerprint = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 
 pub const FingerprintError = error{ OutOfMemory, InvalidSandboxConfig };
 
-/// The fingerprint of a missing config file: the fingerprint of an empty object.
 pub const absent_fingerprint: Fingerprint = blk: {
     @setEvalBranchQuota(100_000);
     var digest: Fingerprint = undefined;
@@ -194,11 +161,6 @@ pub const absent_fingerprint: Fingerprint = blk: {
     break :blk digest;
 };
 
-/// The fingerprint of the config keys other than `remote`, which setup's locked
-/// write compares with what this process loaded (spec U9). The object is written
-/// in canonical form (keys sorted at every level, no whitespace) and hashed with
-/// SHA-256, so the file's formatting and key order do not change it. `null` is a
-/// missing file.
 pub fn fingerprintWithoutRemote(arena: std.mem.Allocator, bytes: ?[]const u8) FingerprintError!Fingerprint {
     const text = bytes orelse return absent_fingerprint;
     var root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
@@ -243,13 +205,10 @@ fn writeCanonical(out: *std.Io.Writer, value: std.json.Value, arena: std.mem.All
     }
 }
 
-/// The `include` paths for a workspace root: those of the longest folder that
-/// contains the root, or none.
 pub fn includeFor(cfg: *const Config, workspace_root: []const u8) []const []const u8 {
     return pathsCovering(cfg.include, workspace_root);
 }
 
-/// The `bring_back` paths for a workspace root, chosen as `includeFor` chooses.
 pub fn bringBackFor(cfg: *const Config, workspace_root: []const u8) []const []const u8 {
     return pathsCovering(cfg.bring_back, workspace_root);
 }
@@ -260,9 +219,6 @@ fn pathsCovering(lists: []const FolderPaths, workspace_root: []const u8) []const
     return lists[index].paths;
 }
 
-/// The index of the longest entry in `folders` whose `folder` contains
-/// `workspace_root`, or null. `workspaces` and the path lists both use it, and
-/// `decide.zig` uses it for the folder default.
 pub fn longestCovering(folders: anytype, workspace_root: []const u8) ?usize {
     var best: ?usize = null;
     for (folders, 0..) |entry, index| {
@@ -310,8 +266,6 @@ fn parseProvider(
     return argv;
 }
 
-/// The provider program: an absolute path, a bare program name, or a `~/`
-/// path that `home` expands. A name that contains `/` must be absolute.
 fn parseProgram(
     arena: std.mem.Allocator,
     diagnostic: *Diagnostic,
@@ -417,8 +371,6 @@ fn parseWorkspaces(
     return workspaces;
 }
 
-/// An absolute, normalized folder. `~/` expands with `home`. Empty and `.`
-/// segments are dropped, and a `..` segment is an error.
 fn normalizeFolder(
     arena: std.mem.Allocator,
     diagnostic: *Diagnostic,
@@ -444,8 +396,6 @@ fn normalizeFolder(
     return folder.items;
 }
 
-/// A runner string: `local`, `remote`, `isolated`, or `isolated:<profile>`.
-/// `isolated:default` means the default profile, which is null in the target.
 fn parseTarget(
     arena: std.mem.Allocator,
     diagnostic: *Diagnostic,
@@ -497,7 +447,6 @@ fn parseEnv(arena: std.mem.Allocator, diagnostic: *Diagnostic, value: std.json.V
     return names;
 }
 
-/// The Vercel destination: six strings and the backend name.
 fn parseRemote(arena: std.mem.Allocator, diagnostic: *Diagnostic, value: std.json.Value) ParseError!Remote {
     const fields = switch (value) {
         .object => |map| map,
@@ -520,8 +469,6 @@ fn parseRemote(arena: std.mem.Allocator, diagnostic: *Diagnostic, value: std.jso
     };
 }
 
-/// `include` or `bring_back`: an object whose keys are folders, as in
-/// `workspaces`, and whose values are lists of repo paths.
 fn parseFolderPaths(
     arena: std.mem.Allocator,
     diagnostic: *Diagnostic,
@@ -549,7 +496,6 @@ fn parseFolderPaths(
     return lists;
 }
 
-/// The repo paths of one folder. `label` names the folder key in messages.
 fn parsePaths(
     arena: std.mem.Allocator,
     diagnostic: *Diagnostic,
@@ -567,9 +513,6 @@ fn parsePaths(
     return paths;
 }
 
-/// A repo path that a remote run may send or bring back: not empty, at most
-/// 1,024 bytes, relative, and made of plain names. It has no `.` or `..`
-/// segment, no empty segment, no trailing `/`, and no `.git` component in any case.
 pub fn validatePath(arena: std.mem.Allocator, diagnostic: *Diagnostic, text: []const u8, label: []const u8) ParseError!void {
     if (text.len == 0) return failLabel(arena, diagnostic, label, ": must not be empty");
     if (text.len > max_path_bytes) {
@@ -588,7 +531,6 @@ pub fn validatePath(arena: std.mem.Allocator, diagnostic: *Diagnostic, text: []c
     }
 }
 
-/// The sandbox size. Vercel offers these sizes; anything else is an error.
 fn parseVcpus(diagnostic: *Diagnostic, value: std.json.Value) ParseError!u8 {
     const number: i64 = switch (value) {
         .integer => |int| int,
@@ -600,7 +542,6 @@ fn parseVcpus(diagnostic: *Diagnostic, value: std.json.Value) ParseError!u8 {
     }
 }
 
-/// A JSON array whose items are all strings. `label` names the array in messages.
 fn stringArray(
     arena: std.mem.Allocator,
     diagnostic: *Diagnostic,
@@ -621,7 +562,6 @@ fn stringArray(
     return out;
 }
 
-/// The string at `label.key`. A missing key or a non-string value is an error.
 fn requiredString(
     arena: std.mem.Allocator,
     diagnostic: *Diagnostic,
@@ -636,7 +576,6 @@ fn requiredString(
     };
 }
 
-/// Expands a leading `~/` with `home`. Other text is returned unchanged.
 fn expandHome(
     arena: std.mem.Allocator,
     diagnostic: *Diagnostic,
@@ -1038,7 +977,6 @@ fn fuzzRemoteSection(_: void, smith: *std.testing.Smith) !void {
         else => {},
     };
     const remote = cfg.remote orelse return;
-    // A parsed remote keeps the strings its JSON gave: the same text, read again, holds the same values.
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
     const fields = root.object.get("remote").?.object;
     try std.testing.expectEqualStrings(fields.get("team_id").?.string, remote.team_id);

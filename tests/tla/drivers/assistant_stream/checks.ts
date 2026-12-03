@@ -1,8 +1,3 @@
-// The checks of StreamTail.tla, run after each piece and after the end. At each
-// step the driver asks two things: what the model says about an invariant at
-// that point, and what the screen shows. The step fails when the two answers
-// differ. The whole screen must also equal the model's screen (committed rows,
-// then tail rows), row by row.
 import { pieceOf } from "./encode";
 import { finalRows, predictAfter, type Row, type Sequence, type Variant } from "./model";
 import type { ObsRow, ObsScreen } from "./screen";
@@ -23,9 +18,6 @@ const keepsRows = (before: Cellish[][], now: Cellish[][]) =>
   before.every((row, j) => j < now.length && sameRow(row, now[j]!));
 const sameRows = (a: Cellish[][], b: Cellish[][]) =>
   a.length === b.length && a.every((row, j) => sameRow(row, b[j]!));
-// NoUnfinalMark: every mark cell on screen is a mark of the final output, on the same row.
-// A predicted mark is identified by its source token (n). An observed mark carries no
-// token, so it must sit between the same two words as a final mark on that row.
 function marksFinal(rows: Cellish[][], batch: Cellish[][], exact: boolean): boolean {
   return rows.every((row, l) =>
     row.every((cell, j) => cell.k !== "mark" || (l < batch.length && markIsFinal(row, j, batch[l]!, exact))),

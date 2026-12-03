@@ -168,7 +168,6 @@ fn loadSelected(ctx: tool_dispatch.DispatchContext, input: *const Input, prepare
     return skill_invocation.loadWholeByLocation(ctx.allocator, catalog, skill.path, input.resource, ctx.context_limits, ctx.max_tool_result_bytes, ctx.cancel_flag);
 }
 
-/// Decodes `args_json` and prepares the skill it names, as a call does.
 fn prepareForTest(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!skill_contract.CallPreparation {
     const decoded = try decode(ctx, args_json);
     const input = switch (decoded) {
@@ -414,7 +413,5 @@ test "skill decode parses its arguments in the scratch allocator and leaves only
         .failure => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqual(@as(usize, 4096), std.mem.count(u8, input.name.?, "a line\n"));
-    // The turn keeps the input's copy. The parse, another copy, went back
-    // when decode returned.
     try std.testing.expect(turn.requested_bytes < input.name.?.len + 4096);
 }

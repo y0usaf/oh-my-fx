@@ -50,19 +50,10 @@ pub const Kind = union(enum) {
     persistent: PersistentIdentity,
 };
 pub const Phase = enum { idle, running, awaiting_approval, interrupted, finished };
-/// `lost`: the work never reached the child's log before a crash; only a
-/// v2 parent's reopen repair records it (D33).
 pub const Outcome = enum { completed, failed, cancelled, interrupted, lost };
 
-/// Why a work ended cancelled, when fx knows: the user stopped its turn,
-/// fx quit while it ran, or the user closed the child from the agent list.
-/// A work that completed, and that the user closed while it ran or just
-/// after it returned, also has `user_close`.
 pub const Cause = enum { user_stop, fx_quit, user_close };
 
-/// Who started a finished work and why it was cancelled, or that the user
-/// closed a work that completed. A finish that owes a report saves them, so
-/// a report posted after a restart still says so.
 pub const EndFacts = struct {
     started_by: reports.StartedBy = .parent,
     cause: ?Cause = null,
@@ -77,12 +68,7 @@ pub const ActiveWork = struct {
     root_user_evidence_complete: bool = false,
     permission_mode: types.PermissionMode = .yolo,
     created_at_ms: i64,
-    /// Who started the work: its parent's message, or a turn the user typed
-    /// on the child's screen or its own child's report woke.
     started_by: reports.StartedBy = .parent,
-    /// The work this one continues, as its parent's spawn named it. The
-    /// report for that work is not owed (`reports.PendingFold`). Null for a
-    /// work that continues none. Owned.
     replaces: ?[]const u8 = null,
 
     pub fn deinit(self: *ActiveWork, alloc: Allocator) void {
@@ -151,9 +137,6 @@ pub const ActiveWork = struct {
     }
 };
 
-/// The admission a child's last work ran under, as its spawn line saved it.
-/// A continuation of that work copies it. Only these fields: a saved
-/// admission has no work id, message, or start time of its own. Owned.
 pub const Admission = struct {
     started_by: reports.StartedBy = .parent,
     permission_mode: types.PermissionMode,
@@ -190,36 +173,12 @@ pub const Child = struct {
     last_request_fingerprint: ?[32]u8 = null,
     last_outcome: ?Outcome = null,
     last_failure: ?types.ModelFailureDiagnostic = null,
-    /// Whether the last finished work owes the parent a report, recorded
-    /// on its `child_finished` line.
     last_report_owed: bool = false,
-    /// Who started the last finished work and why it was cancelled, or that
-    /// the user closed a work that completed, kept only when it owes a report.
     last_end: EndFacts = .{},
-    /// When the child reports back on its own. Set by its parent's
-    /// messages, and recorded on each spawn line.
     report_rule: reports.Rule = .final,
-    /// The agent profile the child started in, or null for fx's `agent`.
-    /// Fixed when the child is created. Owned.
     profile: ?[]u8 = null,
-    /// What that profile set when the child started: its tools, MCP servers,
-    /// and mode. Fixed when the child is created, and recorded on each spawn
-    /// line, so the child keeps them across a restart, a resume elsewhere,
-    /// and an edit of the profile. Null for a child that started in no
-    /// profile, one from before it was saved, and one whose profile did not
-    /// fit (`started_with.max_bytes`); such a child reads its profile by
-    /// name again. Owned.
     started_with: ?started_with_mod.StartedWith = null,
-    /// What the child is for, as its parent sees it in its list of
-    /// subagents: a short line from its first instructions or task
-    /// (`purposeOf`). Fixed when the child is created, and
-    /// recorded on each spawn line, so it survives a restart. Null for a
-    /// child from before it. Owned.
     purpose: ?[]u8 = null,
-    /// The admission the last work ran under, which a continuation of that
-    /// work copies. Null for a line from before the admission was saved,
-    /// since such a line names no permission mode, and a continuation must
-    /// not run under a guessed one. Owned.
     last_admission: ?Admission = null,
 
     pub fn deinit(self: *Child, alloc: Allocator) void {
@@ -337,7 +296,6 @@ pub const Registry = struct {
         return null;
     }
 
-    /// Records the profile a new child started in. A child keeps it for life.
     pub fn setProfile(self: *Registry, alloc: Allocator, child_id: []const u8, name: []const u8) !void {
         if (!profiles.validName(name)) return error.InvalidState;
         const child = self.findById(child_id) orelse return error.InvalidState;
@@ -345,15 +303,12 @@ pub const Registry = struct {
         child.profile = try alloc.dupe(u8, name);
     }
 
-    /// Records what the profile a new child started in set, which `setProfile`
-    /// named. A child keeps it for life. `started` is copied.
     pub fn setStartedWith(self: *Registry, alloc: Allocator, child_id: []const u8, started: started_with_mod.StartedWith) !void {
         const child = self.findById(child_id) orelse return error.InvalidState;
         if (child.profile == null or child.started_with != null) return error.InvalidState;
         child.started_with = try started_with_mod.dupe(alloc, started);
     }
 
-    /// Records what a new child is for. A child keeps it for life.
     pub fn setPurpose(self: *Registry, alloc: Allocator, child_id: []const u8, text: []const u8) !void {
         const child = self.findById(child_id) orelse return error.InvalidState;
         if (child.purpose != null) return error.InvalidState;
@@ -516,8 +471,6 @@ pub const Registry = struct {
         return self.finishWithReport(alloc, child_id, work_id, outcome, failure, false, .{});
     }
 
-    /// Finishes `work_id`, recording whether its end owes the parent a
-    /// report (`reports.reportable`), and for one that does, `end`.
     pub fn finishWithReport(
         self: *Registry,
         alloc: Allocator,
@@ -569,7 +522,6 @@ pub const Registry = struct {
     }
 };
 
-/// Held across a load, a change and its save.
 pub const Lock = struct {
     mutex: *std.Io.Mutex,
 
@@ -578,7 +530,6 @@ pub const Lock = struct {
     }
 };
 
-/// A parent's children, kept in its log (D22).
 pub const Store = struct {
     children: *V2Children,
     parent_id: []const u8,
@@ -599,36 +550,22 @@ pub const Store = struct {
         return self.children.save(alloc, registry);
     }
 
-    /// Closes idle child `child_id` for good under work id `work_id`, as
-    /// `V2Children.close` does. Hold the lock, as for a load and its save.
     pub fn close(self: Store, child_id: []const u8, work_id: []const u8) !void {
         return self.children.close(child_id, work_id);
     }
 
-    /// The name closed child `child_id` had, as `V2Children.closedName`
-    /// reads it. Hold the lock, as for a load.
     pub fn closedName(self: Store, alloc: Allocator, child_id: []const u8) !?[]u8 {
         return self.children.closedName(alloc, child_id);
     }
 };
 
-/// A parent's children in its v2 log (D22). The log is the record, and this
-/// copy is the truth while this process holds the parent, the only one that
-/// can append to it. Loaded on first use; each save appends what changed.
-/// Unfinished work's message and evidence live only here, as v1 drops them
-/// on restart too (`Registry.interruptActive`).
 pub const V2Children = struct {
     alloc: Allocator,
     parent: *session_adapter.Session,
-    /// The parent's workspace, borrowed; children share it.
     workspace: []const u8,
-    /// Held across a load, a change and its save, as v1's `children.lock`.
     lock: std.Io.Mutex = .init,
-    /// Guards `registry` and `seeds`, so an unlocked load never sees a swap.
     state: std.Io.Mutex = .init,
     registry: ?Registry = null,
-    /// Settings for children with no log yet, from their admission; taken
-    /// when their work first opens them (D34). Keys and models owned.
     seeds: collections.StringArrayMap(ChildSeed) = .empty,
 
     pub const ChildSeed = struct {
@@ -650,8 +587,6 @@ pub const V2Children = struct {
         self.* = undefined;
     }
 
-    /// Remembers `seed` for `child_id`. When `keep_existing` is true, an
-    /// already recorded seed stays in place.
     pub fn setSeed(self: *V2Children, child_id: []const u8, seed: ChildSeed, keep_existing: bool) !void {
         self.state.lockUncancelable(io_mod.getIo());
         defer self.state.unlock(io_mod.getIo());
@@ -669,7 +604,6 @@ pub const V2Children = struct {
         try self.seeds.put(self.alloc, key, owned);
     }
 
-    /// A copy of the seed for `child_id`, or null. Free its model.
     pub fn seedFor(self: *V2Children, alloc: Allocator, child_id: []const u8) !?ChildSeed {
         self.state.lockUncancelable(io_mod.getIo());
         defer self.state.unlock(io_mod.getIo());
@@ -699,10 +633,6 @@ pub const V2Children = struct {
         self.registry = copy;
     }
 
-    /// Closes idle child `child_id` for good: appends `closeLines` under
-    /// `work_id` and drops the child from this copy, so neither this process
-    /// nor a later open lists it again. Its own log stays on disk. Refused
-    /// while the child has unfinished work.
     fn close(self: *V2Children, child_id: []const u8, work_id: []const u8) !void {
         self.state.lockUncancelable(io_mod.getIo());
         defer self.state.unlock(io_mod.getIo());
@@ -711,7 +641,6 @@ pub const V2Children = struct {
             if (std.mem.eql(u8, child.id, child_id)) break i;
         } else return error.ChildUnavailable;
         if (current.children[index].active != null) return error.ChildBusy;
-        // Taken before the lines are written, so a failure changes nothing.
         const kept: []Child = if (current.children.len == 1) &.{} else try self.alloc.alloc(Child, current.children.len - 1);
         errdefer if (kept.len > 0) self.alloc.free(kept);
         {
@@ -733,11 +662,6 @@ pub const V2Children = struct {
         current.children = kept;
     }
 
-    /// The name closed child `child_id` had, from the close in the parent's
-    /// log, which writes it as a spawn does. A closed child is gone from the
-    /// registry, so a report owed from before its close is named this way.
-    /// Null when the log closed no such child or it had no name. `alloc`
-    /// owns the result.
     fn closedName(self: *V2Children, alloc: Allocator, child_id: []const u8) !?[]u8 {
         self.state.lockUncancelable(io_mod.getIo());
         defer self.state.unlock(io_mod.getIo());
@@ -767,9 +691,6 @@ pub const V2Children = struct {
     }
 };
 
-/// A saved parent session and its children in a temporary home, for the
-/// subagent modules' tests. Initialized in place, since `children` points at
-/// `parent`.
 pub const TestParent = struct {
     alloc: Allocator,
     tmp: std.testing.TmpDir,
@@ -813,8 +734,6 @@ pub const TestParent = struct {
         return .{ .children = &self.children, .parent_id = self.parent.id() };
     }
 
-    /// Starts child `child_id` with `history` as its log, as its first work
-    /// would. Close it with `close`.
     pub fn openChild(self: *TestParent, child_id: []const u8, history: []const types.HistoryTurn) !*session_adapter.Session {
         try self.parent.appendChildLines(&.{.{ .spawned = .{ .child = child_id, .work_id = "test-work", .data = "{\"kind\":\"persistent\"}" } }});
         const child = try session_adapter.Session.openChild(self.alloc, &self.store, self.parent.id(), child_id, self.home, self.seed(""));
@@ -824,52 +743,21 @@ pub const TestParent = struct {
     }
 };
 
-/// fx's data on a `child_spawned` line: who the child is and which request
-/// started the work. Every spawn repeats it, since the fold keeps the newest.
-/// `agent` and `by`, which fx writes only as JSON strings, read only from
-/// one, as `foldedName` and `spawnStartedBy` read them (`json_decode.Text`).
-/// `purpose` is the text a model or an older session gave, and `std.json`
-/// writes bytes that are not UTF-8 as an array of numbers, so it reads both
-/// and its reader checks it.
 const SpawnData = struct {
-    /// A named child's name; null for a one-off.
     agent: ?json_decode.Text = null,
     fingerprint: []const u8,
-    /// The agent profile the child started in. fx writes `main` when the
-    /// parent named none; older fx wrote null there.
     profile: ?[]const u8 = null,
-    /// Its report rule. This fx writes it on every spawn, which also marks
-    /// the work as one whose end owes its parent a report, so a crash that
-    /// repair closes as interrupted still reports (`spawnNamesRule`). Older
-    /// fx and converted v1 sessions never write it; a name this fx does not
-    /// know reads as `final`.
     report: ?[]const u8 = null,
-    /// Who started a work its parent didn't: `user` or `child`. Crash
-    /// repair's finish carries no fx data, so its report reads this.
     by: ?json_decode.Text = null,
-    /// What the child is for (`Child.purpose`). Older fx never writes it
-    /// and skips it.
     purpose: ?[]const u8 = null,
-    /// The work this one continues (`ActiveWork.replaces`). Absent on a
-    /// work that continues none, and on every line before continuations.
     replaces: ?[]const u8 = null,
-    /// The admission the work ran under (`ActiveWork`). Absent on a line from
-    /// before it was saved; a continuation then has no admission to copy.
-    /// A string, so a mode a later fx wrote still parses: `savedAdmission`
-    /// converts it and gives none for a mode this fx does not know.
     permission_mode: ?[]const u8 = null,
     root_user_intent_context: ?[]const u8 = null,
     root_user_messages: ?[]const []const u8 = null,
     root_user_evidence_complete: ?bool = null,
 };
 
-/// A spawn line's data. `rule` is null only for a converted v1 session,
-/// whose works owe no report, and then the line is written as before
-/// report rules existed. `work` is the work the line opens; its admission
-/// and what it continues go on the line, and null writes neither.
 fn spawnData(arena: Allocator, agent: ?[]const u8, fingerprint: []const u8, profile: ?[]const u8, rule: ?reports.Rule, by: reports.StartedBy, purpose: ?[]const u8, started: ?started_with_mod.StartedWith, work: ?ActiveWork) ![]const u8 {
-    // The members that are older than the admission fields, written as before:
-    // a null one is written as null, so the line keeps its bytes.
     const base = try stringifyAlloc(arena, .{
         .agent = agent,
         .fingerprint = fingerprint,
@@ -878,19 +766,12 @@ fn spawnData(arena: Allocator, agent: ?[]const u8, fingerprint: []const u8, prof
         .by = if (by == .parent) null else @tagName(by),
         .purpose = purpose,
     });
-    // What the profile set goes in after the rest, only when there is any, so
-    // a spawn of a child with none is written as before.
     const block: ?[]const u8 = if (started) |value| block: {
         const text = try started_with_mod.encode(arena, value);
         if (started_with_mod.fits(text)) break :block text;
         debug_trace.logf("subagent", "saved profile left out of a spawn line profile={s} bytes={d} limit={d}", .{ profile orelse "", text.len, started_with_mod.max_bytes });
         break :block null;
     } else null;
-    // The session keeps at most `max_child_data_bytes` of a child line's
-    // data. The admission goes in only as far as the line still fits: whole,
-    // then without its root requests, then not at all. The child starts all
-    // the same; only a continuation of this work then runs on less evidence,
-    // or not at all (`savedAdmission`).
     var line: []const u8 = undefined;
     for (std.enums.values(AdmissionPart)) |part| {
         line = try withBlock(arena, try withMembers(arena, base, try workMembers(arena, work, part)), block);
@@ -902,13 +783,8 @@ fn spawnData(arena: Allocator, agent: ?[]const u8, fingerprint: []const u8, prof
     return line;
 }
 
-/// How much of a work's admission a spawn line holds, most first.
 const AdmissionPart = enum { whole, without_root_requests, replaces_only };
 
-/// The admission and continuation fields of `work` as a JSON object, as far
-/// as `part` says. A field that is null or empty is left off, so a work
-/// without them adds nothing. The link to the work it replaces is always
-/// kept, since the report fold reads it (`reports.PendingFold`).
 fn workMembers(arena: Allocator, work: ?ActiveWork, part: AdmissionPart) ![]const u8 {
     const saved = work orelse return "{}";
     const replaces = nonEmptyText(saved.replaces);
@@ -919,13 +795,10 @@ fn workMembers(arena: Allocator, work: ?ActiveWork, part: AdmissionPart) ![]cons
         .permission_mode = @tagName(saved.permission_mode),
         .root_user_intent_context = nonEmptyText(saved.root_user_intent_context),
         .root_user_messages = if (!whole or saved.root_user_messages.len == 0) null else saved.root_user_messages,
-        // Requests left out leave the evidence incomplete, as a compacted
-        // conversation's is.
         .root_user_evidence_complete = saved.root_user_evidence_complete and (whole or saved.root_user_messages.len == 0),
     });
 }
 
-/// `json` with the saved profile block `block` added last, when there is one.
 fn withBlock(arena: Allocator, json: []const u8, block: ?[]const u8) ![]const u8 {
     const text = block orelse return json;
     return std.mem.concat(arena, u8, &.{ json[0 .. json.len - 1], ",\"" ++ started_with_mod.key ++ "\":", text, "}" });
@@ -936,7 +809,6 @@ fn nonEmptyText(text: ?[]const u8) ?[]const u8 {
     return if (value.len == 0) null else value;
 }
 
-/// `json` with the members of the JSON object `members` added after its own.
 fn withMembers(arena: Allocator, json: []const u8, members: []const u8) ![]const u8 {
     if (std.mem.eql(u8, members, "{}")) return json;
     return std.mem.concat(arena, u8, &.{ json[0 .. json.len - 1], ",", members[1 .. members.len - 1], "}" });
@@ -944,25 +816,18 @@ fn withMembers(arena: Allocator, json: []const u8, members: []const u8) ![]const
 
 fn stringifyOmittingNulls(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    // An allocating writer fails only when it cannot grow.
     std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     return out.written();
 }
 
-/// The longest purpose a child keeps, its ellipsis included.
 pub const purpose_max_bytes: usize = 100;
 const purpose_ellipsis = "…";
 
 const PurposeCut = struct {
     line: []const u8,
-    /// The line was longer and lost its end; an ellipsis follows it.
     cut: bool = false,
 };
 
-/// Pure: the part of `text` that says what a child is for: its first line
-/// with anything on it, ended at any control character and trimmed. A line
-/// longer than `purpose_max_bytes` is cut on a character boundary, with
-/// room left for an ellipsis. Text that is not UTF-8 gives nothing.
 fn purposeCut(text: []const u8) PurposeCut {
     var start: usize = 0;
     while (start < text.len) {
@@ -984,16 +849,10 @@ fn purposeControl(byte: u8) bool {
     return byte < 0x20 or byte == 0x7f;
 }
 
-/// Pure: whether `text`, read back from a log, is a purpose fx writes: one
-/// that `purposeCut` keeps exactly, so it is one short line of whole
-/// characters with no control character. A cut purpose's ellipsis keeps it.
 fn savedPurpose(text: []const u8) bool {
     return text.len > 0 and std.mem.eql(u8, purposeCut(text).line, text);
 }
 
-/// What a new child is for: the first line of the instructions its parent
-/// gave it, or else of its first task (`purposeCut`). Null when neither has
-/// one. Caller owns the result.
 pub fn purposeOf(alloc: Allocator, instructions: ?[]const u8, task: []const u8) !?[]u8 {
     const given = purposeCut(instructions orelse "");
     const chosen = if (given.line.len > 0) given else purposeCut(task);
@@ -1030,8 +889,6 @@ fn fuzzPurpose(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [512]u8 = undefined;
     const text = buffer[0..smith.slice(&buffer)];
     const cut = purposeCut(text);
-    // One line of whole characters, no longer than its cap, taken from the
-    // text as it was.
     try std.testing.expect(cut.line.len <= purpose_max_bytes);
     if (cut.cut) try std.testing.expect(cut.line.len <= purpose_max_bytes - purpose_ellipsis.len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut.line));
@@ -1061,8 +918,6 @@ test "every saved input of the subagent_purpose fuzz target starts with the leng
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_purpose);
 }
 
-/// Pure: who started the work a `child_spawned` line's `data` opens. A
-/// line without `by`, or one this fx can't read, is the parent's.
 pub fn spawnStartedBy(data: ?[]const u8) reports.StartedBy {
     const bytes = data orelse return .parent;
     var buf: [256]u8 = undefined;
@@ -1072,8 +927,6 @@ pub fn spawnStartedBy(data: ?[]const u8) reports.StartedBy {
     return endFactsOf(wire.by, null).started_by;
 }
 
-/// Whether a `child_spawned` line's data names a report rule: the work was
-/// started by fx that owes reports. Unreadable data names none.
 pub fn spawnNamesRule(data: ?[]const u8) bool {
     const bytes = data orelse return false;
     var buf: [256]u8 = undefined;
@@ -1083,9 +936,6 @@ pub fn spawnNamesRule(data: ?[]const u8) bool {
     return wire.report != null;
 }
 
-/// Whether a `child_spawned` line's data says the work it opens replaces
-/// `work_id`. Unreadable data replaces nothing. It compares inside the parse,
-/// since a parsed escaped string would not outlive its buffer.
 pub fn spawnReplaces(data: ?[]const u8, work_id: []const u8) bool {
     const bytes = data orelse return false;
     var buf: [256]u8 = undefined;
@@ -1096,9 +946,6 @@ pub fn spawnReplaces(data: ?[]const u8, work_id: []const u8) bool {
     return std.mem.eql(u8, replaces, work_id);
 }
 
-/// A `child_finished` line's `report` flag: true when its work owes a
-/// report, false when the line says it owes none, and null when the line
-/// carries no fx data, as a finish the manager's crash repair writes.
 pub fn finishOwesFlag(data: ?[]const u8) ?bool {
     const bytes = data orelse return null;
     var buf: [256]u8 = undefined;
@@ -1108,24 +955,14 @@ pub fn finishOwesFlag(data: ?[]const u8) ?bool {
     return wire.report orelse false;
 }
 
-/// fx's data on a `child_finished` line. Older fx skips `report`, and a
-/// line without it owes nothing, so an upgrade wakes no parent. `by` names
-/// who started a work the parent didn't, and `cause` why it was cancelled
-/// or that the user closed a completed work; a line that owes no report has
-/// neither.
-/// `by` and `cause` read only from a JSON string, as `finishEndFacts` reads
-/// them; `failure` is any text, as `SpawnData.purpose` is.
 const FinishData = struct {
     failure: ?[]const u8 = null,
     report: ?bool = null,
     by: ?json_decode.Text = null,
     cause: ?json_decode.Text = null,
-    /// The child is closed for good (`closeLines`). Older fx ignores it.
     closed: ?bool = null,
 };
 
-/// Pure: whether folded child `entry`'s newest line closed it for good.
-/// Data this fx can't read closes nothing.
 pub fn foldedClosed(entry: session_adapter.Child) bool {
     if (entry.open) return false;
     const bytes = entry.finish_data orelse return false;
@@ -1136,9 +973,6 @@ pub fn foldedClosed(entry: session_adapter.Child) bool {
     return wire.closed orelse false;
 }
 
-/// Pure: the name folded child `entry` goes by, from its newest spawn's
-/// data, or null for a one-off, a name that is not an agent name, or data
-/// this fx can't read. The name is copied into `arena`.
 pub fn foldedName(arena: Allocator, entry: session_adapter.Child) Allocator.Error!?[]const u8 {
     const bytes = entry.spawn_data orelse return null;
     const Wire = struct { agent: ?[]const u8 = null };
@@ -1158,8 +992,6 @@ test "a folded child's name is its spawn's agent, when it is an agent name" {
     try std.testing.expectEqual(@as(?[]const u8, null), try foldedName(arena, entry));
     entry.spawn_data = @constCast("{\"agent\":\"reviewer\",\"fingerprint\":\"ab\"}");
     try std.testing.expectEqualStrings("reviewer", (try foldedName(arena, entry)).?);
-    // A one-off, a name fx never gives, and data it can't read have none.
-    // "reviewer" as an array of numbers is not text either.
     for ([_][]const u8{ "{\"fingerprint\":\"ab\"}", "{\"agent\":\"Bad Name\"}", "{\"agent\":\"a\\u001b[31m\"}", "not json", "{\"agent\":7}", "{\"agent\":[114,101,118,105,101,119,101,114]}" }) |data| {
         entry.spawn_data = @constCast(data);
         try std.testing.expectEqual(@as(?[]const u8, null), try foldedName(arena, entry));
@@ -1206,10 +1038,6 @@ test "FXC-2206: foldedName returns OutOfMemory on parse OOM and null on malforme
     try std.testing.expectEqual(@as(?[]const u8, null), try bad_res);
 }
 
-/// Pure: the batch that closes idle child `child` for good in its parent's
-/// log, under work id `work_id`. Its spawn reads as an ordinary one, with
-/// no report rule, so it starts no report and an older fx lists the child
-/// idle; its finish says it closed. The lines borrow `child` and `arena`.
 fn closeLines(arena: Allocator, child: Child, work_id: []const u8) ![2]session_adapter.ChildLine {
     const fingerprint = try arena.dupe(u8, &std.fmt.bytesToHex(@as([32]u8, @splat(0)), .lower));
     return .{
@@ -1222,8 +1050,6 @@ fn closeLines(arena: Allocator, child: Child, work_id: []const u8) ![2]session_a
     };
 }
 
-/// Pure: the facts a finish line's `by` and `cause` name. A value this fx
-/// doesn't know reads as the default.
 fn textOf(value: ?json_decode.Text) ?[]const u8 {
     return if (value) |text| text.text else null;
 }
@@ -1235,8 +1061,6 @@ fn endFactsOf(by: ?[]const u8, cause: ?[]const u8) EndFacts {
     };
 }
 
-/// Pure: who started the work a `child_finished` line's `data` ends, and
-/// why it was cancelled, or that the user closed a completed work.
 pub fn finishEndFacts(data: ?[]const u8) EndFacts {
     const bytes = data orelse return .{};
     var buf: [256]u8 = undefined;
@@ -1246,21 +1070,11 @@ pub fn finishEndFacts(data: ?[]const u8) EndFacts {
     return endFactsOf(wire.by, wire.cause);
 }
 
-/// Pure: whether a fork can take a copy of folded child `entry` (D97):
-/// every child but one closed for good, or one whose newest work was lost,
-/// which had no log there to copy (D33).
 pub fn copyableAtFork(entry: session_adapter.Child) bool {
     if (!entry.open and entry.outcome == .lost) return false;
     return !foldedClosed(entry);
 }
 
-/// Pure: how a fork registers its copy of folded child `entry` (D97): one
-/// finished work item under its newest work id and spawn data. Work still
-/// open at the fork point reads as cancelled, as the copy's log ends it.
-/// The data says the copy owes no report, so the fork never wakes for work
-/// its source ran, even for an interrupted work, which a finish without fx
-/// data would owe (`reports.PendingFold`). Borrows `entry`; the finish data
-/// is in `arena`.
 pub fn forkCopy(arena: Allocator, entry: session_adapter.Child) !session_adapter.Session.ChildCopy {
     const outcome: session_adapter.ChildOutcome = if (entry.open) .cancelled else entry.outcome orelse .cancelled;
     var failure: ?[]const u8 = null;
@@ -1273,7 +1087,6 @@ pub fn forkCopy(arena: Allocator, entry: session_adapter.Child) !session_adapter
         failure = finish.failure;
     };
     var data: std.Io.Writer.Allocating = .init(arena);
-    // An allocating writer fails only when it cannot grow.
     std.json.Stringify.value(FinishData{ .failure = failure, .report = false }, .{ .emit_null_optional_fields = false }, &data.writer) catch return error.OutOfMemory;
     return .{
         .id = entry.id,
@@ -1284,12 +1097,9 @@ pub fn forkCopy(arena: Allocator, entry: session_adapter.Child) !session_adapter
     };
 }
 
-/// The data for a finish with `failure` and `report_owed`, or null when it
-/// has neither, so a finish that owes nothing is written as before.
 fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: EndFacts) Allocator.Error!?[]const u8 {
     if (failure == null and !report_owed) return null;
     var out: std.Io.Writer.Allocating = .init(arena);
-    // An allocating writer fails only when it cannot grow.
     std.json.Stringify.value(
         FinishData{
             .failure = failure,
@@ -1309,12 +1119,9 @@ test "a finish that owes a report saves who started its work and why it was canc
     const arena = arena_state.allocator();
     const end: EndFacts = .{ .started_by = .user, .cause = .fx_quit };
     try std.testing.expectEqual(end, finishEndFacts((try finishData(arena, null, true, end)).?));
-    // A finish that owes nothing is written as before, and saves neither.
     try std.testing.expect((try finishData(arena, null, false, end)) == null);
     try std.testing.expectEqual(EndFacts{}, finishEndFacts((try finishData(arena, "boom", false, end)).?));
-    // The parent's own work writes no `by`.
     try std.testing.expect(std.mem.find(u8, (try finishData(arena, null, true, .{})).?, "by") == null);
-    // An older fx's line, a value this fx doesn't know, and no data read as unknown.
     try std.testing.expectEqual(EndFacts{}, finishEndFacts("{\"report\":true}"));
     try std.testing.expectEqual(EndFacts{}, finishEndFacts("{\"report\":true,\"by\":\"robot\",\"cause\":\"meteor\"}"));
     try std.testing.expectEqual(EndFacts{}, finishEndFacts(null));
@@ -1349,7 +1156,6 @@ test "a fork's copy of a child owes no report, keeps a failure, and ends open wo
     try std.testing.expectEqualStrings("w1", copy.work_id);
     try std.testing.expectEqual(session_adapter.ChildOutcome.ok, copy.outcome);
     try std.testing.expectEqualStrings(spawn, copy.spawn_data.?);
-    // A report the source owes stays the source's.
     try std.testing.expectEqualStrings("{\"report\":false}", copy.finish_data.?);
     try std.testing.expectEqual(@as(?bool, false), finishOwesFlag(copy.finish_data));
 
@@ -1358,15 +1164,12 @@ test "a fork's copy of a child owes no report, keeps a failure, and ends open wo
     copy = try forkCopy(arena, entry);
     try std.testing.expectEqualStrings("{\"failure\":\"model refused\",\"report\":false}", copy.finish_data.?);
 
-    // An interrupted work owes nothing in the fork either, though a finish
-    // with no fx data would read as crash repair, which owes a report.
     entry.outcome = .interrupted;
     entry.finish_data = null;
     copy = try forkCopy(arena, entry);
     try std.testing.expectEqual(session_adapter.ChildOutcome.interrupted, copy.outcome);
     try std.testing.expectEqual(@as(?bool, false), finishOwesFlag(copy.finish_data));
 
-    // Work still open at the fork point ends in the copy's log, as cancelled.
     entry.open = true;
     entry.outcome = null;
     copy = try forkCopy(arena, entry);
@@ -1421,10 +1224,8 @@ test "a fork offers every child but one closed for good (D97)" {
     try std.testing.expect(copyableAtFork(entry));
     entry.finish_data = @constCast("{\"closed\":true}");
     try std.testing.expect(!copyableAtFork(entry));
-    // A child whose work runs is open, never closed.
     entry.open = true;
     try std.testing.expect(copyableAtFork(entry));
-    // One whose newest work was lost had no log to copy.
     entry.open = false;
     entry.outcome = .lost;
     entry.finish_data = null;
@@ -1438,13 +1239,10 @@ test "a spawn saves who started a work its parent didn't" {
     for ([_]reports.StartedBy{ .user, .child, .parent }) |by| {
         try std.testing.expectEqual(by, spawnStartedBy(try spawnData(arena, "reviewer", "ab", null, .final, by, null, null, null)));
     }
-    // The parent's own work names no one in `by`.
     try std.testing.expect(std.mem.find(u8, try spawnData(arena, "reviewer", "ab", null, .final, .parent, null, null, null), "\"by\":\"") == null);
-    // An older fx's line, a value this fx doesn't know, and no data read as the parent's.
     try std.testing.expectEqual(reports.StartedBy.parent, spawnStartedBy("{\"fingerprint\":\"ab\",\"report\":\"final\"}"));
     try std.testing.expectEqual(reports.StartedBy.parent, spawnStartedBy("{\"by\":\"robot\"}"));
     try std.testing.expectEqual(reports.StartedBy.parent, spawnStartedBy(null));
-    // "user" as an array of numbers is not text, so it starts no user work.
     try std.testing.expectEqual(reports.StartedBy.parent, spawnStartedBy("{\"by\":[117,115,101,114]}"));
     try std.testing.expectEqual(reports.StartedBy.parent, finishEndFacts("{\"by\":[117,115,101,114]}").started_by);
 }
@@ -1550,7 +1348,6 @@ test "a spawn line that would not fit the session leaves out the root requests, 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // A saved profile block near its own limit, as a long tool list makes.
     const tools: [58][]const u8 = @splat("a_tool_name_long_enough_to_fill_the_block_0123");
     const started: started_with_mod.StartedWith = .{ .source = .home, .permission_mode = .auto, .tools = &tools };
     try std.testing.expect(started_with_mod.fits(try started_with_mod.encode(arena, started)));
@@ -1560,8 +1357,6 @@ test "a spawn line that would not fit the session leaves out the root requests, 
     @memset(long_context, 'c');
     var work: ActiveWork = .{ .id = @constCast("work-2"), .message = @constCast("m"), .root_user_intent_context = long_context, .root_user_messages = &requests, .root_user_evidence_complete = true, .permission_mode = .ask, .created_at_ms = 1, .replaces = "work-1" };
 
-    // The intent context alone does not fit beside the block: the line keeps
-    // the block and the replaced work, and no admission.
     const bare = try spawnData(arena, "reviewer", fingerprint, "reviewer", .final, .parent, null, started, work);
     try std.testing.expect(bare.len <= session_adapter.max_child_data_bytes);
     const bare_spawn = try json_decode.parseFromSliceLeaky(SpawnData, arena, bare, .{ .ignore_unknown_fields = true });
@@ -1570,8 +1365,6 @@ test "a spawn line that would not fit the session leaves out the root requests, 
     try std.testing.expect(bare_spawn.permission_mode == null);
     try std.testing.expect(bare_spawn.root_user_intent_context == null);
 
-    // A short context fits once the requests are left out, as incomplete
-    // evidence.
     const long_requests = try arena.alloc(u8, 1200);
     @memset(long_requests, 'r');
     requests[1] = long_requests;
@@ -1584,7 +1377,6 @@ test "a spawn line that would not fit the session leaves out the root requests, 
     try std.testing.expect(cut.root_user_messages == null);
     try std.testing.expect(!cut.root_user_evidence_complete.?);
 
-    // With no profile block the whole admission fits, and stays complete.
     const whole = try json_decode.parseFromSliceLeaky(SpawnData, arena, try spawnData(arena, "reviewer", fingerprint, null, .final, .parent, null, null, work), .{ .ignore_unknown_fields = true });
     try std.testing.expectEqual(@as(usize, 2), whole.root_user_messages.?.len);
     try std.testing.expect(whole.root_user_evidence_complete.?);
@@ -1612,7 +1404,6 @@ test "a spawn line with more root requests than fx admits folds with no admissio
         .finish_data = null,
         .seq = 1,
     };
-    // The child still loads, so the registry does; only a continuation is off.
     var child = try childFromFolded(alloc, folded);
     defer child.deinit(alloc);
     try std.testing.expectEqualStrings("reviewer", child.agentName().?);
@@ -1638,7 +1429,6 @@ test "a work without the admission fields writes its spawn line as before" {
     const plain = try spawnData(arena, "reviewer", "ab", null, .final, .parent, null, null, null);
     try std.testing.expectEqualStrings("{\"agent\":\"reviewer\",\"fingerprint\":\"ab\",\"profile\":null,\"report\":\"final\",\"by\":null,\"purpose\":null}", plain);
 
-    // A work writes its permission mode and evidence flag, and the rest only when set.
     const bare: ActiveWork = .{ .id = @constCast("work-1"), .message = @constCast("review"), .created_at_ms = 1 };
     const line = try spawnData(arena, "reviewer", "ab", null, .final, .parent, null, null, bare);
     try std.testing.expect(std.mem.find(u8, line, "\"permission_mode\":\"yolo\"") != null);
@@ -1648,12 +1438,6 @@ test "a work without the admission fields writes its spawn line as before" {
     }
 }
 
-/// What the profile of folded child `entry` set when it started, from its
-/// newest spawn line, in `alloc`. Null when the line has none, which is a
-/// child from before it was saved or one whose profile did not fit. A block fx
-/// would not have written, or one with no profile named beside it, is not
-/// believed: the child has none, reads its profile by name again, and a trace
-/// line says so. `scratch` holds only the parse.
 fn savedStartedWith(alloc: Allocator, scratch: Allocator, entry: session_adapter.Child, profile: ?[]const u8) !?started_with_mod.StartedWith {
     const spawn = entry.spawn_data orelse return null;
     switch (try started_with_mod.read(scratch, spawn)) {
@@ -1672,14 +1456,9 @@ fn savedStartedWith(alloc: Allocator, scratch: Allocator, entry: session_adapter
     }
 }
 
-/// Pure: the registry a v2 parent's folded children describe. The
-/// manager's reopen repair has finished every open item, so an open one
-/// here means another writer and is refused. Instructions live in each
-/// child's own `prefs` (D34), read when its work runs.
 fn registryFromChildren(alloc: Allocator, parent_id: []const u8, folded: []const session_adapter.Child) !Registry {
     var registry = try Registry.init(alloc, parent_id);
     errdefer registry.deinit(alloc);
-    // A closed child is gone for good: it is neither listed nor counted.
     var open: usize = 0;
     var generation: u64 = 0;
     for (folded) |entry| {
@@ -1742,9 +1521,6 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
     if (spawn.profile) |name| if (!profiles.validName(name)) return error.InvalidState;
     const profile = if (spawn.profile) |name| try alloc.dupe(u8, name) else null;
     errdefer if (profile) |name| alloc.free(name);
-    // A purpose is one line that `purposeCut` keeps as it is; one fx would
-    // not have written, such as a long one or one with a line break or an
-    // escape, is not fx's, and the child keeps none.
     const purpose = if (spawn.purpose) |text| if (savedPurpose(text)) try alloc.dupe(u8, text) else null else null;
     errdefer if (purpose) |text| alloc.free(text);
     const started_with = try savedStartedWith(alloc, sa, entry, profile);
@@ -1776,13 +1552,6 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
     };
 }
 
-/// The admission a spawn line saved for its work, copied into `alloc` (see
-/// `Child.last_admission`). Null when the line names no permission mode, or
-/// one this fx does not know: a later fx wrote it, and a continuation never
-/// runs under a guessed mode. Null too when it lists more root requests than
-/// fx admits, which no line that fits `max_child_data_bytes` holds: the child
-/// still loads, and a continuation never runs on evidence fx did not read
-/// whole.
 fn savedAdmission(alloc: Allocator, child_id: []const u8, spawn: SpawnData) !?Admission {
     const mode_name = spawn.permission_mode orelse return null;
     const permission_mode = std.meta.stringToEnum(types.PermissionMode, mode_name) orelse {
@@ -1815,9 +1584,6 @@ fn savedAdmission(alloc: Allocator, child_id: []const u8, spawn: SpawnData) !?Ad
     };
 }
 
-/// Pure: the child lines that take the log from `old` to `next` (D22). A
-/// change of phase alone writes nothing. For each child a finish comes
-/// before a spawn, so new work on a finished child is one legal batch.
 fn planLines(arena: Allocator, old: Registry, next: Registry) ![]session_adapter.ChildLine {
     var lines: std.ArrayList(session_adapter.ChildLine) = .empty;
     for (old.children) |before| {
@@ -1852,12 +1618,6 @@ fn planLines(arena: Allocator, old: Registry, next: Registry) ![]session_adapter
     return lines.toOwnedSlice(arena);
 }
 
-/// The child lines that give a converted parent's v2 log the children
-/// of its v1 `registry` (D22, D56), so `registryFromChildren` rebuilds the
-/// same registry. `has_log[i]` says whether child `i` was converted too:
-/// one that was not is recorded lost (D33, D61), and work still open at
-/// v1's crash is interrupted, as v1 drops it on restart. A child that never
-/// had work has no line to write, which is traced.
 pub fn v1ImportLines(arena: Allocator, registry: Registry, has_log: []const bool) ![]session_adapter.ChildLine {
     std.debug.assert(has_log.len == registry.children.len);
     var lines: std.ArrayList(session_adapter.ChildLine) = .empty;
@@ -1903,7 +1663,6 @@ fn activeId(child: Child) ?[]const u8 {
 
 fn stringifyAlloc(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    // An allocating writer fails only when it cannot grow.
     text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
     return out.written();
 }
@@ -1918,7 +1677,6 @@ pub fn fxOutcome(outcome: session_adapter.ChildOutcome) Outcome {
     };
 }
 
-/// Only the manager's reopen repair records `lost` (D22).
 fn v2Outcome(outcome: Outcome) !session_adapter.ChildOutcome {
     return switch (outcome) {
         .completed => .ok,
@@ -1929,11 +1687,6 @@ fn v2Outcome(outcome: Outcome) !session_adapter.ChildOutcome {
     };
 }
 
-/// Listing check: reuses discovery's validated identity and every child
-/// marker. A legacy session without a metadata-level bit falls back to its
-/// first event, read only within a fixed 16 KiB bound; the session index
-/// caches the answer under the session's fingerprint, so it is paid once per
-/// change. A first event past the bound is unverifiable: listed, not cached.
 pub fn isDiscoveredManagedChildSession(
     sessions: session_store.Store,
     alloc: Allocator,
@@ -1951,7 +1704,6 @@ pub fn isDiscoveredManagedChildSession(
     }
     if (subagent_child) |identity| return identity;
     return sessions.loadListedLegacyChildIdentity(alloc, session_id) catch |err| switch (err) {
-        // A session without an event log has no first event to record it.
         error.SessionNotFound, error.FileNotFound => false,
         else => return err,
     };
@@ -1996,8 +1748,6 @@ pub fn capabilityHasManagedChildMarker(
     return false;
 }
 
-/// A v1 registry from `children.json` bytes, as `Store.load` parses it;
-/// also read by the v1 converter. Caller owns it.
 pub fn parseRegistry(alloc: Allocator, bytes: []const u8, parent_id: []const u8) !Registry {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
@@ -2446,7 +2196,6 @@ test "a v2 registry change writes only the child lines it implies (D22)" {
     var old = try Registry.init(alloc, parent_id);
     defer old.deinit(alloc);
 
-    // A new one-off child: one spawn, without a name.
     var next = try old.clone(alloc);
     var first = try testWork(alloc, "work-1", 0xab);
     defer first.deinit(alloc);
@@ -2460,14 +2209,12 @@ test "a v2 registry change writes only the child lines it implies (D22)" {
     try std.testing.expectEqualStrings(text_utils.repeat("ab", 32), spawn.fingerprint);
     advance(alloc, &old, next);
 
-    // A change of phase alone writes nothing.
     next = try old.clone(alloc);
     next.children[0].phase = .awaiting_approval;
     lines = try planLines(a, old, next);
     try std.testing.expectEqual(@as(usize, 0), lines.len);
     advance(alloc, &old, next);
 
-    // A failure: one finish that carries its text.
     next = try old.clone(alloc);
     try next.finish(alloc, one_off, "work-1", .failed, types.ModelFailureDiagnostic.init("boom"));
     lines = try planLines(a, old, next);
@@ -2477,7 +2224,6 @@ test "a v2 registry change writes only the child lines it implies (D22)" {
     try std.testing.expectEqualStrings("boom", finish.failure.?);
     advance(alloc, &old, next);
 
-    // A named child: its spawn carries its name.
     next = try old.clone(alloc);
     var second = try testWork(alloc, "work-2", 0xcd);
     defer second.deinit(alloc);
@@ -2487,7 +2233,6 @@ test "a v2 registry change writes only the child lines it implies (D22)" {
     try std.testing.expectEqualStrings("reviewer", (try std.json.parseFromSliceLeaky(SpawnData, a, lines[0].spawned.data.?, .{})).agent.?.text);
     advance(alloc, &old, next);
 
-    // Its finish and its next work in one save: the finish comes first.
     next = try old.clone(alloc);
     try next.finish(alloc, named, "work-2", .completed, null);
     var third = try testWork(alloc, "work-3", 0xef);
@@ -2501,7 +2246,6 @@ test "a v2 registry change writes only the child lines it implies (D22)" {
     try std.testing.expectEqualStrings("work-3", lines[1].spawned.work_id);
     advance(alloc, &old, next);
 
-    // A child never disappears, and only the manager records `lost`.
     var empty = try Registry.init(alloc, parent_id);
     defer empty.deinit(alloc);
     try std.testing.expectError(error.InvalidState, planLines(a, old, empty));
@@ -2527,7 +2271,6 @@ test "a finish that owes a report says so on its line, and the fold reads it bac
     try next.appendPersistent(alloc, named, "reviewer", "", first);
     advance(alloc, &old, next);
 
-    // Owed, with and without a failure; a failure alone is written as before.
     const cases = [_]struct { failure: ?[]const u8, owed: bool, data: ?[]const u8 }{
         .{ .failure = null, .owed = true, .data = "{\"report\":true}" },
         .{ .failure = "boom", .owed = true, .data = "{\"failure\":\"boom\",\"report\":true}" },
@@ -2555,7 +2298,6 @@ test "a finish that owes a report says so on its line, and the fold reads it bac
         advance(alloc, &old, next);
     }
 
-    // The fold reads the flag back; a line older fx wrote owes nothing.
     const fingerprint = text_utils.repeat("ab", 32);
     const spawn = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\"}";
     const folds = [_]struct { outcome: session_adapter.ChildOutcome, data: ?[]const u8, owed: bool }{
@@ -2606,12 +2348,10 @@ test "a v2 parent's folded children rebuild the registry v1 would hold (D22)" {
     try std.testing.expectEqualStrings("", failed.instructions());
     try std.testing.expectEqual(Phase.idle, failed.phase);
     try std.testing.expectEqualStrings("boom", failed.last_failure.?.view());
-    // A named child lost before its first turn can take new work (D33).
     const lost = registry.children[2];
     try std.testing.expectEqual(Phase.interrupted, lost.phase);
     try std.testing.expectEqual(Outcome.lost, lost.last_outcome.?);
 
-    // Open work, an unreadable spawn, or a failure on another outcome is refused.
     var bad = folded[1];
     bad.open = true;
     try std.testing.expectError(error.InvalidState, registryFromChildren(alloc, parent_id, &.{bad}));
@@ -2734,7 +2474,6 @@ test "a closed v2 child is gone for good, and an older fx still reads its log" {
         try registry.finish(alloc, reviewer, "work-1", .completed, null);
         try state_store.save(alloc, registry);
 
-        // Work still open refuses a close, and so does a child that isn't there.
         try std.testing.expectError(error.ChildBusy, state_store.close(tester, "fxclose:" ++ tester));
         try std.testing.expectError(error.ChildUnavailable, state_store.close("1786460757753-none", "fxclose:none"));
         try state_store.close(reviewer, "fxclose:" ++ reviewer);
@@ -2760,7 +2499,6 @@ test "a closed v2 child is gone for good, and an older fx still reads its log" {
     try std.testing.expectEqual(@as(usize, 1), registry.children.len);
     try std.testing.expectEqualStrings("tester", registry.children[0].agentName().?);
 
-    // An older fx folds the closed child from the same lines, as idle.
     const folded = try reopened.children(alloc);
     defer session_adapter.freeChildren(alloc, folded);
     try std.testing.expectEqual(@as(usize, 2), folded.len);
@@ -2792,15 +2530,12 @@ test "a folded child reads its spawn's agent and by, and its finish's by and cau
         .seq = 1,
     };
     {
-        // As fx writes them.
         var child = try childFromFolded(alloc, entry);
         defer child.deinit(alloc);
         try std.testing.expectEqualStrings("reviewer", child.kind.persistent.agent);
         try std.testing.expectEqual(reports.StartedBy.user, child.last_end.started_by);
         try std.testing.expectEqual(@as(?Cause, .fx_quit), child.last_end.cause);
     }
-    // Each as an array of numbers, which fx never writes: "reviewer", "user"
-    // and "fx_quit" as bytes. The line reads as one this fx cannot read.
     const spawn = entry.spawn_data;
     for ([_][]const u8{
         "{\"agent\":[114,101,118,105,101,119,101,114],\"fingerprint\":\"" ++ fingerprint ++ "\"}",
@@ -2865,7 +2600,6 @@ test "only open children count toward the registry's limit" {
         .open = false,
         .outcome = .ok,
         .spawn_data = try arena.dupe(u8, spawn),
-        // The first is closed, so the rest fit.
         .finish_data = if (i == 0) try arena.dupe(u8, "{\"closed\":true}") else null,
         .seq = i + 1,
     };
@@ -2885,14 +2619,10 @@ test "a spawn line saves what the profile set only when there is something to sa
     const fingerprint = std.fmt.bytesToHex(@as([32]u8, @splat(0)), .lower);
     const started: started_with_mod.StartedWith = .{ .source = .home, .permission_mode = .auto, .tools = &.{ "read_file", "!shell" }, .mcp_servers = &.{"github"} };
 
-    // A spawn without a block is written as it was before blocks.
     const plain = try spawnData(arena, "reviewer", &fingerprint, "main", .final, .parent, null, null, null);
     try std.testing.expect(std.mem.find(u8, plain, started_with_mod.key) == null);
-    // One with a block ends with it, and nothing else of the line changes.
     const saved = try spawnData(arena, "reviewer", &fingerprint, "reviewer", .final, .parent, null, started, null);
     try std.testing.expect(std.mem.endsWith(u8, saved, ",\"started_with\":{\"v\":1,\"from\":\"home\",\"permission_mode\":\"auto\",\"tools\":[\"read_file\",\"!shell\"],\"mcp_servers\":[\"github\"]}}"));
-    // The line stays JSON that a reader built before blocks takes, and the
-    // fingerprint and name it needs are where they were.
     const Older = struct { agent: ?[]const u8 = null, fingerprint: []const u8, profile: ?[]const u8 = null, report: ?[]const u8 = null };
     const older = try std.json.parseFromSliceLeaky(Older, arena, saved, .{ .ignore_unknown_fields = true });
     try std.testing.expectEqualStrings("reviewer", older.agent.?);
@@ -2901,15 +2631,10 @@ test "a spawn line saves what the profile set only when there is something to sa
 
     const cases = [_]struct { spawn: []const u8, kept: ?started_with_mod.StartedWith }{
         .{ .spawn = saved, .kept = started },
-        // From before blocks, and a child that started in no profile.
         .{ .spawn = plain, .kept = null },
-        // Not what fx writes: a version it does not know, a repository's
-        // profile with a mode, and a block with no profile named beside it.
         .{ .spawn = "{\"agent\":\"r\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":\"r\",\"started_with\":{\"v\":2,\"from\":\"home\"}}", .kept = null },
         .{ .spawn = "{\"agent\":\"r\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":\"r\",\"started_with\":{\"v\":1,\"from\":\"project\",\"permission_mode\":\"yolo\"}}", .kept = null },
         .{ .spawn = "{\"agent\":\"r\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"started_with\":{\"v\":1,\"from\":\"home\"}}", .kept = null },
-        // A repeated key, in the block or in a field fx does not read, is data
-        // that does not parse: the child loads, and its block is not believed.
         .{ .spawn = "{\"agent\":\"r\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":\"r\",\"started_with\":{\"v\":1,\"from\":\"home\",\"from\":\"home\"}}", .kept = null },
         .{ .spawn = "{\"agent\":\"r\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":\"r\",\"extra\":1,\"extra\":2,\"started_with\":{\"v\":1,\"from\":\"home\"}}", .kept = null },
     };
@@ -2930,8 +2655,6 @@ test "a spawn line saves what the profile set only when there is something to sa
         } else try std.testing.expect(child.started_with == null);
     }
 
-    // A repeated key in a field fx reads fails the child's load, as it did
-    // before blocks, so the fallback to the profile's name does not cover it.
     const repeated: session_adapter.Child = .{
         .id = try arena.dupe(u8, "1786460757753-0002"),
         .work_id = try arena.dupe(u8, "work"),
@@ -2943,7 +2666,6 @@ test "a spawn line saves what the profile set only when there is something to sa
     };
     try std.testing.expectError(error.InvalidState, childFromFolded(alloc, repeated));
 
-    // A block over its budget is left out of the line, not cut.
     var long: [40][]const u8 = undefined;
     for (&long, 0..) |*slot, index| slot.* = try arena.print("{s}{d}", .{ text_utils.repeat("t", 90), index });
     const too_big = try spawnData(arena, "reviewer", &fingerprint, "reviewer", .final, .parent, null, .{ .source = .home, .tools = &long }, null);
@@ -2985,12 +2707,10 @@ test "a v2 child keeps what its profile set after a reopen, on each of its spawn
         var first = try testWork(alloc, "work-1", 0x11);
         defer first.deinit(alloc);
         try registry.appendPersistent(alloc, saved_id, "reviewer", "", first);
-        // A block belongs to a profile that is named, and is set once.
         try std.testing.expectError(error.InvalidState, registry.setStartedWith(alloc, saved_id, started));
         try registry.setProfile(alloc, saved_id, "reviewer");
         try registry.setStartedWith(alloc, saved_id, started);
         try std.testing.expectError(error.InvalidState, registry.setStartedWith(alloc, saved_id, started));
-        // A child that saved only its profile's name, as the build before this did.
         var second = try testWork(alloc, "work-2", 0x22);
         defer second.deinit(alloc);
         try registry.appendPersistent(alloc, named_id, "older", "", second);
@@ -3006,8 +2726,6 @@ test "a v2 child keeps what its profile set after a reopen, on each of its spawn
     parent.close();
     parent_open = false;
 
-    // Reopened, and then given more work, which writes each child's spawn
-    // line again: the block is on that line too.
     for (0..2) |round| {
         const reopened = try session_adapter.Session.resumeSession(alloc, &store, .{ .id = parent_id }, "/w", .ask);
         defer reopened.close();
@@ -3164,9 +2882,6 @@ test "FXC-2112: V2Children.closedName returns OutOfMemory on parse OOM and null 
     const bad_id = "1786460757753-kid2";
     const valid_spawn =
         "{\"agent\":\"reviewer\",\"fingerprint\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"purpose\":\"a\\nb\"}";
-    // session_manager validates child_spawned.data as JSON on write, so broken
-    // JSON syntax cannot reach closedName; "{}" exercises invalid SpawnData
-    // decoding (missing required fields).
     try tp.parent.appendChildLines(&.{
         .{ .spawned = .{ .child = good_id, .work_id = "w1", .data = valid_spawn } },
         .{ .finished = .{ .child = good_id, .work_id = "w1", .outcome = .cancelled, .data = "{\"closed\":true}" } },

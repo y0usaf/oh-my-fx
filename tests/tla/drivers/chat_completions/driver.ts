@@ -1,37 +1,3 @@
-// Runs the built fx binary along tests/tla/chat_completions/ChatStream.tla and
-// has TLC check every reply it observes (ChatStreamTrace.tla).
-//
-// Each run is one `fx ask` on a configured openai-chat-completions connection
-// whose local fake server streams one reply made of ChatStream's events: body
-// chunks, a finished choice, usage trailers, and an end ([DONE], a clean
-// close, or a close inside an unterminated last event). A chunk's model may be
-// absent, empty, or one of two names, and its delta may carry an empty or a
-// populated legacy function_call. The driver runs a named list of edge cases,
-// then --random seeded replies. Wire details the model treats as the same,
-// such as an omitted or null finish_reason and the shape of an empty
-// function_call, are drawn from the seed too.
-//
-// For each run it records the events sent, whether fx completed the reply
-// (exit 0) or failed it, and the error fx named. When fx completes a reply
-// with a tool call it runs the tool and asks again; the server answers that
-// with plain text. TLC replays every run through the model's own actions.
-// --self-check also replays them through the model of fx before the change
-// (Bug = "today"), which must reject them. --bug NAME checks them against
-// another of the model's Bug values instead of the design.
-//
-// Every fx process runs under `env -i` with each variable written out: a
-// temporary HOME and FX_HOME, FX_DISABLE_KEYCHAIN=1, FX_SOUND=0, a fake key,
-// and Gateway URLs that point back at the local server. A request to any path
-// but the connection's chat URL is a harness failure.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/chat_completions/driver.ts
-//   bun tests/tla/drivers/chat_completions/driver.ts --self-check
-//   bun tests/tla/drivers/chat_completions/driver.ts --random 300 --seed 7 --jobs 8
-//   FX_BIN=/path/to/other/fx bun tests/tla/drivers/chat_completions/driver.ts --bug today
-//
-// Exit codes: 0 every reply accepted (and the self-check rejected), 1 a reply
-// the model cannot produce, 2 a toolchain, build, or harness failure.
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary } from "../lib/context";
@@ -82,7 +48,6 @@ const options = {
 };
 if (!BUGS.includes(options.bug)) throw new Error(`--bug takes one of ${BUGS.join(", ")}`);
 
-// mulberry32: a small seeded generator, so a failing reply replays.
 function generator(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -110,10 +75,8 @@ const done: End = { kind: "done" };
 const eof: End = { kind: "eof" };
 const cut: End = { kind: "cut" };
 
-// Every reply opens with text, so a completed one always has an answer.
 const opening = c("content");
 
-// The edge cases the examiner reports name, one reply each.
 const EDGES: Event[][] = [
   [c("content", "empty"), c("stop", "empty"), c("none", "empty", "none", true), done],
   [c("content", "empty"), c("content", "a"), c("stop", "empty"), c("none", "empty", "none", true), done],
@@ -174,7 +137,6 @@ function replies(): Event[][] {
   return all;
 }
 
-// The wire form of one reply. `next` draws the details the model ignores.
 function wire(events: Event[], next: () => number): string {
   let sawCall = false;
   const frames: string[] = [];
@@ -182,7 +144,6 @@ function wire(events: Event[], next: () => number): string {
     if (event.kind === "done") return frames.push("data: [DONE]\n\n");
     if (event.kind === "eof") return;
     if (event.kind === "cut") {
-      // A finish event the close interrupts: the reader must drop it.
       return frames.push(`data: ${JSON.stringify({ id: "chat-tla", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}`);
     }
     const chunk: Record<string, unknown> = { id: "chat-tla", object: "chat.completion.chunk" };
@@ -360,7 +321,6 @@ async function runTrace(observations: Observation[], bug: string, parent: string
   return { verdict: "TOOL_ERROR", dir };
 }
 
-// The first observation the model cannot produce: the shortest rejected prefix.
 async function firstMismatch(observations: Observation[], bug: string, parent: string): Promise<Observation | null> {
   let low = 1;
   let high = observations.length;

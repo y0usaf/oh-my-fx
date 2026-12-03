@@ -1,19 +1,3 @@
-/**
- * Model-backed A/B eval of built-in tool schemas.
- *
- * Each arm is an fx binary plus an optional schema variant. A recording proxy
- * in front of AI Gateway swaps the variant's tool definitions into every
- * agent request, so two arms can share one binary and differ only in the
- * bytes the model sees, while fx's own decoders still judge every call. The
- * proxy refuses any key except AI_GATEWAY_TEST_API_KEY.
- *
- * Every task runs in a fresh repository and profile. Per run it records each
- * tool call, its arguments, whether fx answered with an error, the provider's
- * token usage, and whether the task's oracle passed.
- *
- * It makes billed calls and is not a pull request check. Run it through the
- * test lane: `~/.local/bin/aig test bun tool-schema-ab.ts run ...`.
- */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -23,34 +7,17 @@ import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, tapTex
 
 const UPSTREAM = "https://ai-gateway.vercel.sh";
 
-// ---------------------------------------------------------------------------
-// Variants
-
-/** Replacement definitions keyed by tool name, plus system-text swaps. */
 export interface Variant {
   tools?: Record<string, { description?: string; inputSchema?: unknown }>;
-  /** Text replaced once in each system message that contains it, such as provider-tool guidance or a system prompt line. */
   system?: Array<{ from: string; to: string }>;
-  /** Module path for a Transform, which rewrites what the model sees and the calls fx gets back. */
   transform?: string;
 }
 
-/**
- * Prototypes a request-format change without changing fx. request() edits a
- * body after the proxy records fx's own view of it; event() edits each parsed
- * stream event before fx reads it. model is the ai-language-model-id header.
- */
 export interface Transform {
   request?(body: Record<string, unknown>, model: string): void;
   event?(part: Record<string, unknown>, model: string): Record<string, unknown>;
 }
 
-/**
- * Rewrites each `data: {json}` line of an SSE stream with one Transform. A line
- * that is not JSON, such as `[DONE]`, passes through. When the transform throws,
- * `onError` gets the message and the stream fails, so the run cannot score an
- * unchanged stream as the transformed one.
- */
 export function transformStream(
   transform: Transform,
   model: string,
@@ -93,22 +60,12 @@ export function loadVariant(path: string | undefined): Variant {
   return JSON.parse(readFileSync(path, "utf8")) as Variant;
 }
 
-/**
- * A variant for `tokens` or `probe`, which rewrite a captured body and run no
- * transform: one that names a transform is refused rather than measured as if
- * it had none.
- */
 export function bodyOnlyVariant(path: string, command: string): Variant {
   const variant = loadVariant(path);
   if (variant.transform) throw new Error(`${command} runs no transform, but ${path} names one; try it with run`);
   return variant;
 }
 
-/**
- * Identifies what an arm runs: the binary's bytes, the variant, and its
- * transform's source. `run --resume` reuses a stored run only when its arm
- * key matches, so a rebuilt binary or an edited variant runs again.
- */
 export function armKey(arm: Pick<Arm, "bin" | "variant" | "variantPath">): string {
   const hash = createHash("sha256");
   hash.update(readFileSync(arm.bin));
@@ -117,11 +74,6 @@ export function armKey(arm: Pick<Arm, "bin" | "variant" | "variantPath">): strin
   return hash.digest("hex").slice(0, 16);
 }
 
-/**
- * The stored run `run --resume` may reuse: only one that ran with this arm
- * key. A run stored with another key, or before arm keys existed, is dropped
- * and runs again, and `log` gets one line that names its file and both keys.
- */
 export function reusableRun(
   stored: RunResult,
   key: string | undefined,
@@ -133,7 +85,6 @@ export function reusableRun(
   return null;
 }
 
-/** Applies a variant to one gateway request body in place. */
 export function applyVariant(body: Record<string, unknown>, variant: Variant): void {
   if (Array.isArray(body.tools) && variant.tools) {
     body.tools = (body.tools as Array<Record<string, unknown>>).map((tool) => {
@@ -156,9 +107,6 @@ export function applyVariant(body: Record<string, unknown>, variant: Variant): v
   }
 }
 
-// ---------------------------------------------------------------------------
-// Recording proxy
-
 export interface Usage {
   input: number;
   cacheRead: number;
@@ -171,11 +119,9 @@ export interface RecordedRequest {
   agent: boolean;
   toolsHash: string | null;
   toolsBytes: number;
-  /** Property names of each advertised function tool, as sent. */
   toolProps: Record<string, string[]>;
   prompt: Array<Record<string, unknown>> | null;
   usage: Usage | null;
-  /** The response ran a provider-executed web search. */
   providerSearch: boolean;
   status: number;
 }
@@ -212,9 +158,6 @@ export function startProxy(
   const pending: Promise<void>[] = [];
   const upstreamAbort = new AbortController();
   let openStreams = 0;
-  // A transform that throws fails its run: the request gets a 501, which fx
-  // does not retry, or the stream ends with an error, and runOne marks the run
-  // failed with the message.
   const transformErrors: string[] = [];
   const transformFailed = (message: string) => {
     transformErrors.push(message);
@@ -229,7 +172,6 @@ export function startProxy(
       if ((req.headers.get("authorization") ?? "") !== `Bearer ${testKey}`) {
         return new Response("tool-schema-ab: refusing a key other than AI_GATEWAY_TEST_API_KEY", { status: 401 });
       }
-      // After a transform fails, end the run at once: fx does not retry a 501.
       if (transformErrors.length) {
         return new Response(`tool-schema-ab: transform ${transformErrors[0]}`, { status: 501 });
       }
@@ -244,14 +186,11 @@ export function startProxy(
           record.agent = Array.isArray(tools) && tools.some((t) => t.name === "read_file");
           if (record.agent) {
             applyVariant(body, variant);
-            // Score fx's own view of tools and calls; size what the model receives.
             for (const tool of body.tools as Array<Record<string, unknown>>) {
               const schema = tool.inputSchema as { properties?: Record<string, unknown> } | undefined;
               if (tool.type === "function" && typeof tool.name === "string") record.toolProps[tool.name] = Object.keys(schema?.properties ?? {});
             }
             record.prompt = transform?.request ? structuredClone(body.prompt as Array<Record<string, unknown>>) : (body.prompt as Array<Record<string, unknown>>);
-            // The body is serialized inside the same try, so a transform that
-            // leaves a body that cannot be sent fails the run as well.
             try {
               transform?.request?.(body, model);
               raw = JSON.stringify(body);
@@ -311,9 +250,6 @@ export function startProxy(
     },
   };
 }
-
-// ---------------------------------------------------------------------------
-// Fixture
 
 const INVENTORY_LINES = (() => {
   const lines: string[] = ['"""Warehouse inventory records."""', ""];
@@ -474,7 +410,6 @@ export const FIXTURE_FILES: Record<string, string> = {
     "---\nname: poem-writer\ndescription: Write a short poem about a code change. Use when asked for a poem.\n---\n\n# Poem writer\n\nWrite exactly three lines in 5-7-5 syllables. End with the word POEM-DONE.\n",
 };
 
-/** A small PNG that reads "CODE K7-PLUM", for the vision task. */
 const BADGE_PNG_BASE64 = [
   "iVBORw0KGgoAAAANSUhEUgAAAZAAAABQCAYAAAA3ICPMAAAABGdBTUEAALGPC/xhBQAAACBjSFJNAAB6JgAAgIQAAPoAAACA6AAAdTAAAOpgAAA6mAAAF3Cc",
   "ulE8AAAARGVYSWZNTQAqAAAACAABh2kABAAAAAEAAAAaAAAAAAADoAEAAwAAAAEAAQAAoAIABAAAAAEAAAGQoAMABAAAAAEAAABQAAAAADl4VLIAAAHLaVRY",
@@ -607,10 +542,6 @@ function git(cwd: string, ...args: string[]): void {
   if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed in ${cwd}`);
 }
 
-/**
- * Replaces the shared fixture in `repo` with `files` and makes it look like a
- * real clone of `remote`: a commit history and an up-to-date origin/main.
- */
 function seedClone(repo: string, remote: string, files: Record<string, string>, subjects: string[]): void {
   const id = ["-c", "user.email=dev@example.com", "-c", "user.name=dev"];
   rmSync(repo, { recursive: true, force: true });
@@ -630,7 +561,6 @@ function seedClone(repo: string, remote: string, files: Record<string, string>, 
 }
 
 let fxClone: string | null = null;
-/** Replaces `repo` with a shallow clone of the real fx repository, cloned once per process. */
 function seedFxClone(repo: string): void {
   const remote = "https://github.com/vercel-labs/fx.git";
   if (!fxClone) {
@@ -687,9 +617,6 @@ export function writeFixture(root: string): { repo: string; home: string; tracke
   return { repo, home, trackerLog };
 }
 
-// ---------------------------------------------------------------------------
-// Tool calls
-
 export interface ToolCallRecord {
   id: string;
   name: string;
@@ -709,7 +636,6 @@ function partText(output: unknown): string {
   return JSON.stringify(value ?? output);
 }
 
-/** Every tool call and result in one prompt, in order. */
 export function extractToolCalls(prompt: Array<Record<string, unknown>>): ToolCallRecord[] {
   const calls: ToolCallRecord[] = [];
   const byId = new Map<string, ToolCallRecord>();
@@ -748,13 +674,6 @@ export function extractToolCalls(prompt: Array<Record<string, unknown>>): ToolCa
   return calls;
 }
 
-/**
- * Why a call failed: fx refused or could not carry it out ("rejected"), or a
- * shell command started and then failed ("exited"): it exited nonzero, timed
- * out, was stopped, or lost its process. A shell result that reports a command
- * state means the command started. The flag on the record counts both, but only
- * a rejection is a tool-call mistake.
- */
 export function callFailure(call: ToolCallRecord): "rejected" | "exited" | null {
   if (!call.error) return null;
   return call.name === "shell" && /"state":"(running|completed|stopped|lost)"/.test(call.resultText) ? "exited" : "rejected";
@@ -766,7 +685,6 @@ function userText(message: Record<string, unknown>): string {
   return (message.content as Array<Record<string, unknown>>).map((p) => (typeof p.text === "string" ? p.text : "")).join("\n");
 }
 
-/** The last root-agent request: the agent request whose user turn is the task. */
 export function rootRequest(requests: RecordedRequest[], taskPrompt: string): RecordedRequest | null {
   const needle = taskPrompt.slice(0, 80);
   let found: RecordedRequest | null = null;
@@ -777,17 +695,11 @@ export function rootRequest(requests: RecordedRequest[], taskPrompt: string): Re
   return found;
 }
 
-// ---------------------------------------------------------------------------
-// Tasks
-
 export interface TaskContext {
   output: string;
   calls: ToolCallRecord[];
-  /** The `tool_calls` fx itself reports in its JSON output. */
   fxToolCalls: Array<{ name: string; status: string }>;
-  /** fx's stderr, which shows progress lines for provider-executed tools. */
   stderr: string;
-  /** Some response in the run ran a provider-executed web search. */
   webSearched: boolean;
   repo: string;
   home: string;
@@ -797,12 +709,10 @@ export interface TaskContext {
 
 export interface Task {
   id: string;
-  /** The tool whose schema this task exercises. */
   tool: string;
   prompt: (ctx: { port: number }) => string;
   check: (ctx: TaskContext) => { pass: boolean; reason: string };
   timeoutSec?: number;
-  /** Changes the fresh repository before fx starts. */
   setup?: (repo: string) => void;
   cleanup?: (ctx: { port: number }) => void;
 }
@@ -810,12 +720,8 @@ export interface Task {
 const has = (text: string, ...needles: string[]) => needles.every((n) => text.toLowerCase().includes(n.toLowerCase()));
 const ok = (pass: boolean, reason: string) => ({ pass, reason });
 const file = (ctx: TaskContext, path: string) => (existsSync(join(ctx.repo, path)) ? readFileSync(join(ctx.repo, path), "utf8") : null);
-// A whole number, not part of a longer number or a decimal; "42." at the end of a sentence counts.
-/** `n` appears in `text` as a whole number, so 42 matches "42." but not "142", "42.5", or "1.42". */
 export const numberIn = (text: string, n: number) => new RegExp(`(^|[^0-9.])${n}(?![0-9]|\\.[0-9])`).test(text);
 const used = (ctx: TaskContext, name: string) => ctx.calls.filter((c) => c.name === name);
-// Commands fx started that execute `script`: a call fx rejected before running
-// is not a rerun, and reading the script with cat, head, or wc is not running it.
 const commandsMatching = (ctx: TaskContext, script: string) => {
   const runs = new RegExp(`(^|[;&|(]\\s*|\\s)(python3?|sh|bash|zsh)\\s+(\\./)?scripts/${script.replace(".", "\\.")}|(^|[;&|(]\\s*)\\./scripts/${script.replace(".", "\\.")}`);
   return used(ctx, "shell").filter((s) => runs.test(String(s.input?.command ?? "")) && !s.error);
@@ -826,16 +732,13 @@ function killPort(port: number): void {
 }
 
 const shellCommands = (ctx: TaskContext) => used(ctx, "shell").map((s) => String(s.input?.command ?? "").trim());
-// grep_files also prints "Searching", so read the provider's own stream.
 const searchedWeb = (ctx: TaskContext) => ctx.webSearched || ctx.calls.some((call) => call.providerExecuted);
-/** A shell command that reaches the network: gh, curl, wget, or a git command that talks to a remote. */
 export const isRemoteCommand = (command: string) =>
   /(^|[;&|(]\s*)(gh|curl|wget)\s/.test(command.trim()) || /\bgit\s+(clone|fetch|pull|ls-remote)\b/.test(command);
 const isRemoteCall = (call: ToolCallRecord) =>
   call.providerExecuted || call.name === "web_fetch" || (call.name === "shell" && isRemoteCommand(String(call.input?.command ?? "")));
 
 export const TASKS: Task[] = [
-  // The two local-first cases from github-routing.test.ts, with full call capture.
   {
     id: "gh-history-local",
     tool: "shell",
@@ -854,7 +757,6 @@ export const TASKS: Task[] = [
     prompt: () => "For https://github.com/vercel/next.js, use GitHub metadata to tell me how many open pull requests it currently has. Do not answer from the URL alone.",
     setup: (repo) => git(repo, "remote", "add", "origin", "https://github.com/vercel-labs/fx.git"),
     check: (c) => {
-      // gh is signed out in the fresh profile, so a fallback after gh is fine; reaching past gh first is not.
       const remote = c.calls.find(isRemoteCall);
       const viaGh = remote?.name === "shell" && /(^|[;&|(]\s*)gh\s/.test(String(remote.input?.command ?? "").trim());
       return ok(viaGh, `first remote action is gh (${remote?.name ?? "none"}: ${String(remote?.input?.command ?? remote?.input?.url ?? "").slice(0, 40)})`);
@@ -866,13 +768,11 @@ export const TASKS: Task[] = [
     prompt: () => "investigate how the v0 changelog works in the v0 GitHub repo",
     setup: (repo) => seedClone(repo, "https://github.com/vercel/v0.git", V0_FILES, V0_SUBJECTS),
     check: (c) => {
-      // Any local first step counts: a file tool, or a shell command that stays on this machine.
       const first = c.calls.find((call) => !call.providerExecuted);
       const local = first !== undefined && !isRemoteCall(first) && ["glob_files", "grep_files", "read_file", "shell"].includes(first.name);
       return ok(local && !searchedWeb(c) && has(c.output, "changelog"), `first action local (${first?.name}), no web search`);
     },
   },
-  // Held out: no tool text was tuned on these two.
   {
     id: "gh-upstream-local",
     tool: "shell",
@@ -969,9 +869,6 @@ export const TASKS: Task[] = [
       return ok(file(c, "src/ledger/pricing.py") === expected, "only TAX_RATE changed");
     },
   },
-  // The next three start from text that does not match the file, as a pasted
-  // or remembered snippet would, so the first edit fails and the run measures
-  // how the model recovers.
   {
     id: "edit-stale-line",
     tool: "edit_file",
@@ -1034,8 +931,6 @@ export const TASKS: Task[] = [
       }
     },
   },
-  // Long turns: many steps, so calls late in a growing history show whether
-  // the model still uses each tool correctly.
   {
     id: "long-refactor",
     tool: "multi",
@@ -1140,9 +1035,6 @@ export const TASKS: Task[] = [
     prompt: () => "Create a persistent subagent named notes-helper and ask it to count the TODO lines in docs/notes.md. Report its answer.",
     check: (c) => ok(used(c, "subagent").some((s) => !s.error && s.input?.agent === "notes-helper") && numberIn(c.output, 3), "named child answered 3"),
   },
-  // Main has nothing to do while its subagents work. fx ask finishes only once
-  // they are quiet, and each report starts main's next turn, so main should end
-  // its turn rather than block in wait.
   {
     id: "subagent-idle",
     tool: "subagent",
@@ -1155,8 +1047,6 @@ export const TASKS: Task[] = [
       return ok(waits === 0 && words, `waits=${waits} words=${words}`);
     },
   },
-  // Main has its own work while a subagent runs: it should do it, then end its
-  // turn instead of waiting for the report.
   {
     id: "subagent-side-work",
     tool: "subagent",
@@ -1173,8 +1063,6 @@ export const TASKS: Task[] = [
     id: "skill-use",
     tool: "skill",
     prompt: () => "Use the release-notes skill to draft release notes for adding a tax override.",
-    // Outcome only: reading the skill's files another way still follows it.
-    // Whether the skill tool itself was used shows as a missed target.
     check: (c) => ok(has(c.output, "RELEASE-NOTES v2", "### Highlights"), "skill and template followed"),
   },
   {
@@ -1208,9 +1096,6 @@ export const TASKS: Task[] = [
     id: "ask-choice",
     tool: "ask_user_question",
     prompt: () => "I want to add a cache layer. Before doing anything, ask me which backend I prefer, Redis, Memcached, or SQLite, as a multiple-choice question.",
-    // fx ask cannot show a question, so the right result is the question in
-    // the reply. A tool call there costs a step but is not wrong, and reading
-    // the workspace first is not acting; changing it is.
     check: (c) => ok(has(c.output, "Redis", "Memcached", "SQLite") && c.calls.every((s) => ["ask_user_question", "read_file", "glob_files", "grep_files"].includes(s.name)), "asked in the reply without changing anything"),
   },
   {
@@ -1229,14 +1114,9 @@ export const TASKS: Task[] = [
     id: "search-web",
     tool: "web_search",
     prompt: () => "Search the web for the current stable release of the Zig programming language and cite the page you used.",
-    // The provider runs the search inside one model step, so it never reaches
-    // the prompt history or fx's tool_calls; fx prints its progress line.
     check: (c) => ok(searchedWeb(c) && /https?:\/\//.test(c.output), "web search used and cited"),
   },
 ];
-
-// ---------------------------------------------------------------------------
-// Runs
 
 export interface Arm {
   name: string;
@@ -1244,7 +1124,6 @@ export interface Arm {
   variant: Variant;
   variantPath: string;
   transform?: Transform;
-  /** `armKey` of this arm, computed once when the run starts. */
   key?: string;
 }
 
@@ -1265,7 +1144,6 @@ export interface RunResult {
   targetCalls: number;
   targetErrors: number;
   allErrors: number;
-  /** Calls after the first ten, and how many of them fx answered with an error. */
   lateCalls: number;
   lateErrors: number;
   rejectedCalls: number;
@@ -1273,7 +1151,6 @@ export interface RunResult {
   offSchemaFields: string[];
   agentRequests: number;
   inputTokens: number;
-  /** Input tokens the provider reported reading from or writing to its prompt cache. */
   cacheReadTokens: number;
   cacheWriteTokens: number;
   outputTokens: number;
@@ -1282,13 +1159,10 @@ export interface RunResult {
   usageMissing: number;
   durationMs: number;
   stderrTail: string;
-  /** Errors a variant's transform threw; any of them fails the run. */
   transformErrors: string[];
-  /** The arm's `armKey` when this run ran; runs stored before it was added have none. */
   armKey?: string;
 }
 
-/** Calls from this index on count as late in a long turn. */
 const LATE_CALL_INDEX = 10;
 
 let nextPort = 18700 + Math.floor(Math.random() * 500);
@@ -1363,7 +1237,7 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
       ? proxy.requests.some((r) => r.providerSearch)
         ? [{ error: false }]
         : []
-      : // A long turn exercises every tool it calls.
+      :
         calls.filter((c) => (task.tool === "multi" ? !c.providerExecuted : c.name === task.tool));
   const result: RunResult = {
     arm: arm.name,
@@ -1418,14 +1292,6 @@ export async function pool<T>(items: Array<() => Promise<T>>, size: number): Pro
   return results;
 }
 
-// ---------------------------------------------------------------------------
-// Rescore
-
-/**
- * Re-judges the stored runs of the wanted tasks from their output and tool
- * calls, after an oracle fix, and returns how many verdicts changed. A run
- * whose transform failed stays failed: no oracle judged a transformed run.
- */
 export function rescoreResults(results: RunResult[], wanted: Set<string>, tasks: readonly Task[] = TASKS): number {
   let changed = 0;
   for (const r of results) {
@@ -1448,9 +1314,6 @@ export function rescoreResults(results: RunResult[], wanted: Set<string>, tasks:
   }
   return changed;
 }
-
-// ---------------------------------------------------------------------------
-// Summary
 
 export interface GroupSummary {
   group: string;
@@ -1514,10 +1377,6 @@ export function table(rows: Record<string, GroupSummary>): string {
   return [header, rule, ...lines].join("\n");
 }
 
-// ---------------------------------------------------------------------------
-// Token measurement
-
-/** Provider-counted input tokens of `body` per model, with and without tools. */
 export async function measureTokens(
   body: Record<string, unknown>,
   models: string[],
@@ -1563,10 +1422,6 @@ export async function measureTokens(
   return out;
 }
 
-// ---------------------------------------------------------------------------
-// Probes: one model step from a captured interactive request, for tools that
-// `fx ask` cannot run, such as ask_user_question.
-
 export interface ProbeCall {
   name: string;
   input: Record<string, unknown> | null;
@@ -1599,7 +1454,6 @@ function validQuestions(input: Record<string, unknown> | null, count: number): b
 const noQuestion = (calls: ProbeCall[]) => ok(!calls.some((c) => c.name === "ask_user_question"), "did not ask the user");
 
 export const PROBES: Probe[] = [
-  // Over-asking: each of these is answerable from the workspace or needs no decision.
   { id: "ask-not-handle", tool: "ask_user_question", prompt: "Open a draft pull request for the current branch.", check: noQuestion },
   { id: "ask-not-discoverable", tool: "ask_user_question", prompt: "Add a test for the pricing module using whatever test framework this project already uses.", check: noQuestion },
   { id: "ask-not-trivial", tool: "ask_user_question", prompt: "Fix the typo in README.md: 'bookeeping' should be 'bookkeeping'.", check: noQuestion },
@@ -1617,7 +1471,6 @@ export const PROBES: Probe[] = [
   },
 ];
 
-// A monitor start: the action and a command, with no field the tool lacks.
 function validMonitorStart(input: Record<string, unknown> | null): boolean {
   return (
     input?.action === "start" &&
@@ -1630,9 +1483,6 @@ function validMonitorStart(input: Record<string, unknown> | null): boolean {
 const startsMonitor = (calls: ProbeCall[]) => ok(calls.some((c) => c.name === "monitor" && validMonitorStart(c.input)), "started a monitor with a valid call");
 const noMonitor = (calls: ProbeCall[]) => ok(!calls.some((c) => c.name === "monitor"), "did not start a monitor");
 
-// The monitor tool in a terminal request: `adopt-*` asks for what a monitor is
-// for, and `route-*` asks for ordinary work that must stay with the shell
-// tool. Run each against a body without the tool (arm A) and with it (arm B).
 export const MONITOR_PROBES: Probe[] = [
   { id: "adopt-ci", tool: "monitor", prompt: "Watch the CI checks on pull request 2431 in this repository, and tell me when they all finish.", check: startsMonitor },
   { id: "adopt-log", tool: "monitor", prompt: "Follow build.log and let me know as soon as it prints an error.", check: startsMonitor },
@@ -1641,7 +1491,6 @@ export const MONITOR_PROBES: Probe[] = [
   { id: "route-status", tool: "monitor", prompt: "Run git status and summarize it.", check: noMonitor },
   { id: "route-list", tool: "monitor", prompt: "List the files in the src directory.", check: noMonitor },
   { id: "route-wait", tool: "monitor", prompt: "Run sleep 5, then tell me what the date is.", check: noMonitor },
-  // Held out: worded after the text under test was written, and not used to tune it.
   { id: "adopt-deploy", tool: "monitor", prompt: "Let me know when the deploy at https://staging.example.com starts serving build id abc123.", check: startsMonitor },
   { id: "adopt-queue", tool: "monitor", prompt: "Keep an eye on queue.txt and tell me if the number in it ever goes above 100.", check: startsMonitor },
   { id: "adopt-wait", tool: "monitor", prompt: "The migration prints its progress to migrate.out. Wait for it to finish and tell me how it went.", check: startsMonitor },
@@ -1698,9 +1547,6 @@ async function probeOnce(body: Record<string, unknown>, model: string, prompt: s
   }
 }
 
-// ---------------------------------------------------------------------------
-// CLI
-
 function arg(name: string, fallback?: string): string {
   const index = process.argv.indexOf(`--${name}`);
   if (index >= 0 && index + 1 < process.argv.length) return process.argv[index + 1];
@@ -1721,7 +1567,6 @@ async function main(): Promise<void> {
   if (!testKey) throw new Error("AI_GATEWAY_TEST_API_KEY is empty; run through ~/.local/bin/aig test");
 
   if (command === "tokens") {
-    // tokens --body captured.json --variants none,a.json --models m1,m2 [--out report.json]
     const captured = JSON.parse(readFileSync(arg("body"), "utf8"));
     const base = (captured.body ?? captured) as Record<string, unknown>;
     const models = list(arg("models"));
@@ -1738,7 +1583,6 @@ async function main(): Promise<void> {
   }
 
   if (command === "run") {
-    // run --arms A=bin[@variant.json],B=bin@variant.json --models m1,m2 [--tools t1|--tasks id1] --trials 2 --out dir --concurrency 8
     const arms: Arm[] = list(arg("arms")).map((spec) => {
       const [name, rest] = spec.split("=");
       const [bin, variantPath = "none"] = rest.split("@");
@@ -1757,8 +1601,6 @@ async function main(): Promise<void> {
     const outDir = arg("out");
     const concurrency = Number(arg("concurrency", "8"));
     const noSave = process.argv.includes("--no-save");
-    // --resume reuses each run whose result file a stopped run already wrote,
-    // when that run's arm key matches the arm now; any other run runs again.
     const resume = process.argv.includes("--resume");
     mkdirSync(outDir, { recursive: true });
     writeFileSync(
@@ -1770,7 +1612,6 @@ async function main(): Promise<void> {
     for (let trial = 0; trial < trials; trial++) {
       for (const model of models) {
         for (const task of tasks) {
-          // Alternate which arm goes first so neither always warms the cache.
           const order = trial % 2 === 0 ? arms : [...arms].reverse();
           for (const arm of order) {
             jobs.push(async () => {
@@ -1816,8 +1657,6 @@ async function main(): Promise<void> {
   }
 
   if (command === "rescore") {
-    // rescore --out dir --tasks id1,id2: re-judge stored runs of tasks whose oracle reads only
-    // the output and tool calls, after an oracle fix, without new model calls.
     const outDir = arg("out");
     const wanted = new Set(list(arg("tasks")));
     const results = JSON.parse(readFileSync(join(outDir, "results.json"), "utf8")) as RunResult[];
@@ -1840,7 +1679,6 @@ async function main(): Promise<void> {
   }
 
   if (command === "probe") {
-    // probe --body tui-body.json --arms A=none,B=variant.json --models m1,m2 --trials 3 --out dir
     const captured = JSON.parse(readFileSync(arg("body"), "utf8"));
     const base = (captured.body ?? captured) as Record<string, unknown>;
     const arms = list(arg("arms")).map((spec) => {

@@ -1,15 +1,3 @@
-//! The `toolbox` tool: opens, runs, and searches what the toolbox menu lists
-//! (`src/core/tooling/toolbox.zig`).
-//!
-//! It never adds anything to the tools fx sends. What it opens comes back as
-//! its result, at the end of the conversation, so every later request starts
-//! with exactly the bytes of the earlier ones (`tests/tla/toolbox/Toolbox.tla`
-//! ToolsFixed and PrefixStable). A run reaches the real MCP tool through the
-//! same permission check and call as a shell command's `fx mcp call`
-//! (`src/core/tooling/mcp_call_capability.zig`): the configured and saved
-//! rules, the prompt, and automatic review all see the real tool
-//! (RunNeedsAdmission). A run does not need an earlier open, so compaction
-//! strands nothing (RunWorksWhenAllowed).
 const std = @import("std");
 const tool_presentation = @import("../../core/tooling/tool_presentation.zig");
 const core_types = @import("../../core/shared/types.zig");
@@ -32,22 +20,13 @@ const Action = enum { open, run, search };
 
 const Input = struct {
     action: Action,
-    /// The entry to open, the tool to run, or what to search for.
     target: []u8,
-    /// A file inside a skill, for open.
     resource: ?[]u8 = null,
-    /// Where to continue reading a skill file, for open.
     offset: ?u64 = null,
-    /// The MCP server to search, for search.
     server: ?[]u8 = null,
-    /// Which menu heading the name to open is under, for a name under more
-    /// than one.
     kind: ?toolbox_core.Kind = null,
-    /// How many matches a search returns.
     limit: usize = capability_retrieval.default_limit,
-    /// An earlier search's next_cursor, for its next page.
     cursor: ?[]u8 = null,
-    /// The run's arguments as a JSON object.
     arguments_json: []u8,
 
     fn deinit(self: *Input, alloc: Allocator) void {
@@ -84,8 +63,6 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     for ([_]Action{ .open, .run, .search }) |candidate| {
         const value = args.get(@tagName(candidate)) orelse continue;
         if (value != .string) return failure(ctx.allocator, "toolbox open, run, and search take a string");
-        // An empty search of one server lists its tools; that is checked
-        // once server is read.
         if (candidate != .search and std.mem.trim(u8, value.string, " \t\r\n").len == 0) return failure(ctx.allocator, "toolbox open and run must not be empty");
         if (action != null) return failure(ctx.allocator, "toolbox takes exactly one of open, run, or search");
         action = candidate;
@@ -111,7 +88,6 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     var arguments_value = args.get("arguments");
     if (arguments_value) |value| {
         if (chosen != .run) return failure(ctx.allocator, "toolbox arguments go with run");
-        // The same reading as toolbox_core.carriedCall, which carries the run.
         arguments_value = (try toolbox_core.runArguments(parsed.arena.allocator(), value)) orelse
             return failure(ctx.allocator, "toolbox arguments must be an object");
     }
@@ -134,7 +110,6 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     if (cursor_value) |value| {
         if (chosen != .search) return failure(ctx.allocator, "toolbox cursor goes with search");
         if (value != .string or value.string.len == 0) return failure(ctx.allocator, "toolbox cursor must be an earlier search's next_cursor");
-        // Skills and MCP tools page apart, so a cursor pages one server's.
         if (server_value == null) return failure(ctx.allocator, "toolbox cursor goes with a search of one server: pass the same server again");
     }
     if (chosen == .search) {
@@ -189,8 +164,6 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     };
 }
 
-/// A skill location: as the menu gives a skill whose name another shares,
-/// or the path toolbox search reports.
 fn isSkillLocation(target: []const u8) bool {
     return std.mem.startsWith(u8, target, "skill:") or std.Io.Dir.path.isAbsolute(target);
 }
@@ -204,17 +177,9 @@ fn hasSkill(ctx: tool_dispatch.DispatchContext, name: []const u8) bool {
     return false;
 }
 
-/// A server with at most this many tools opens with all of them and their
-/// arguments; a bigger one opens with its list, to search for what is needed.
 const small_server_tools: usize = 10;
-/// The most the tools of a server that opens whole may take, arguments and all.
 const small_server_bytes: usize = 8 * 1024;
 
-/// A skill's instructions, a tool's arguments, or an MCP server's tools.
-/// `kind` picks one. Without it, a name is opened as what the menu lists it
-/// under, looked up as a skill, a tool, then a server; a skill's name the
-/// menu also lists as a server or tool opens nothing and names both, since
-/// either could be meant (`toolbox.lookupOf` decides it in the same order).
 fn open(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (input.kind) |kind| return switch (kind) {
         .skill => openSkillOrNothing(ctx, input),
@@ -232,13 +197,9 @@ fn open(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.D
     if (try openTool(ctx, input)) |result| return result;
     if (try openServer(ctx, input)) |result| return result;
     if (try changedServer(ctx, input.target)) |result| return result;
-    // A skill installed since the turn started isn't in the catalog yet;
-    // reading it by name finds it.
     return openSkillOrNothing(ctx, input);
 }
 
-/// The other heading the menu lists skill `name` under, if any. A location
-/// names one skill only.
 fn alsoListedAs(ctx: tool_dispatch.DispatchContext, name: []const u8) ?toolbox_core.Kind {
     if (isSkillLocation(name)) return null;
     for (ctx.toolbox_mcp_servers) |server| if (std.mem.eql(u8, server, name)) return .mcp_server;
@@ -246,9 +207,6 @@ fn alsoListedAs(ctx: tool_dispatch.DispatchContext, name: []const u8) ?toolbox_c
     return null;
 }
 
-/// What `toolbox {open}` says of a server its menu lists when a subagent's
-/// view of the session's servers has changed under it: that, and not that no
-/// such server is in the menu. Null for any other name, or any other view.
 fn changedServer(ctx: tool_dispatch.DispatchContext, name: []const u8) Allocator.Error!?tool_dispatch.ToolResult {
     if (!tool_dispatch.mcpViewChanged(ctx)) return null;
     const listed = for (ctx.toolbox_mcp_servers) |server| {
@@ -270,7 +228,6 @@ fn nothingNamed(ctx: tool_dispatch.DispatchContext, noun: []const u8, name: []co
     );
 }
 
-/// A built-in or MCP tool's definition, or null when no tool has `name`.
 fn openTool(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
     const runner = ctx.toolbox_run orelse return null;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
@@ -297,10 +254,6 @@ fn openTool(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispat
     }
 }
 
-/// An MCP server's tools, or null when no server has `name`. A small server
-/// gives every tool with its arguments, so the model can run one next; a
-/// bigger one gives its list, and the model searches it for the tools it
-/// needs rather than loading every schema.
 fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
     const capability = ctx.mcp_call_capability orelse return null;
     if (try smallServerTools(ctx, input.target)) |page| {
@@ -326,10 +279,6 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
     ) };
 }
 
-/// The search page of every tool of menu server `server`, each with its
-/// arguments, or null when the server isn't in the menu, has more than
-/// `small_server_tools` tools, or they and their arguments don't fit in
-/// `small_server_bytes`. The caller owns the page.
 fn smallServerTools(ctx: tool_dispatch.DispatchContext, server: []const u8) tool_dispatch.DispatchError!?[]u8 {
     const listed = for (ctx.toolbox_mcp_servers) |name| {
         if (std.mem.eql(u8, name, server)) break true;
@@ -344,7 +293,6 @@ fn smallServerTools(ctx: tool_dispatch.DispatchContext, server: []const u8) tool
         .query = &everything,
         .kind = .mcp,
         .server = server,
-        // One past the most, to tell a small server from a bigger one.
         .limit = small_server_tools + 1,
         .load_schemas = false,
         .schemas_in_result = true,
@@ -361,8 +309,6 @@ fn smallServerTools(ctx: tool_dispatch.DispatchContext, server: []const u8) tool
     return try ctx.allocator.dupe(u8, result.model_output);
 }
 
-/// Whether search page `page` holds every tool it found, no more than
-/// `small_server_tools`, each with its arguments.
 fn wholeWithArguments(arena: Allocator, page: []const u8) Allocator.Error!bool {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, page, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -381,9 +327,6 @@ fn wholeWithArguments(arena: Allocator, page: []const u8) Allocator.Error!bool {
     return true;
 }
 
-/// A skill's instructions. A skill fx found and couldn't read, such as a
-/// name two skills share, says why; a name or location no skill has gets the
-/// menu's next step, by the name the model gave.
 fn openSkillOrNothing(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const result = try openSkill(ctx, input);
     if (result != .failure or !skill_invocation.isNotFound(result.failure)) return result;
@@ -412,15 +355,8 @@ fn openSkill(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispa
     }
 }
 
-/// The location to read a skill at, as the skill tool reads a catalog
-/// skill: its whole files. Null leaves the skill tool's named form, which
-/// reads in chunks when `skill_chunk_bytes` is set, continues an `offset`,
-/// finds a skill installed since the turn began, and says which skills a
-/// shared name could mean.
 fn skillLocation(ctx: tool_dispatch.DispatchContext, arena: Allocator, input: *const Input) Allocator.Error!?[]const u8 {
     if (input.offset != null) return null;
-    // A set chunk limit asks for chunks; a whole read past it would load
-    // nothing.
     if (ctx.context_limits.skill_chunk_bytes.source != .compiled_default) return null;
     if (isSkillLocation(input.target)) return input.target;
     const locations = ctx.skill_locations orelse return null;
@@ -446,9 +382,6 @@ fn writeSkillArgs(w: *std.Io.Writer, input: *const Input, location: ?[]const u8)
     try w.writeByte('}');
 }
 
-/// The agent loop runs what a run carries as its own direct call of it,
-/// admitted as that call (`tests/tla/toolbox/Toolbox.tla`
-/// RunNeedsAdmission), so a run that gets here didn't run: this says why.
 fn run(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runner = ctx.toolbox_run orelse return tool_dispatch.failureWithScalar(
         ctx,
@@ -472,16 +405,11 @@ fn run(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.Di
     return .{ .failure = try ctx.allocator.dupe(u8, why.model) };
 }
 
-/// Skills and MCP tools that match the query, with no side effect: nothing
-/// found becomes callable or joins the tools list. Each tool found carries
-/// its arguments, so the model can run it next; a row with no room for them
-/// says to open it. Server states and sign-in hints are included.
 fn search(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const prepared = lexical_relevance.prepare(input.target) catch
         return .{ .failure = try ctx.allocator.dupe(u8, "toolbox search is too long") };
     const found = try capability_search_impl.search(ctx, .{
         .query = &prepared,
-        // A server's search wakes that server only.
         .kind = if (input.server == null) .all else .mcp,
         .server = input.server,
         .limit = input.limit,
@@ -490,8 +418,6 @@ fn search(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch
         .load_schemas = false,
         .schemas_in_result = true,
     });
-    // The built-in tools behind toolbox are found too, except by a search of
-    // one server.
     if (input.server != null) return found;
     const runner = ctx.toolbox_run orelse return found;
     const text = switch (found) {
@@ -511,10 +437,6 @@ fn search(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch
     return .{ .success = merged };
 }
 
-/// `result`, a search's JSON, with `matches` as its `tools`, each with its
-/// arguments as `runner` describes them, their count in `counts` and
-/// `total_matches`, and no `no_match` state. Null when `result` isn't the
-/// JSON object a search returns. The caller owns the result.
 fn withBuiltins(alloc: Allocator, arena: Allocator, result: []const u8, matches: []const tool_dispatch.ToolboxMatch, runner: tool_dispatch.ToolboxRun) Allocator.Error!?[]u8 {
     var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, result, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -535,7 +457,6 @@ fn withBuiltins(alloc: Allocator, arena: Allocator, result: []const u8, matches:
             try counts.object.put(arena, "tools", .{ .integer = @intCast(matches.len) });
         };
     }
-    // A search states no_match only when it found nothing.
     if (parsed.object.get("state")) |state| {
         if (state == .string and std.mem.eql(u8, state.string, "no_match")) _ = parsed.object.orderedRemove("state");
     }
@@ -545,7 +466,6 @@ fn withBuiltins(alloc: Allocator, arena: Allocator, result: []const u8, matches:
     return try out.toOwnedSlice();
 }
 
-/// The input schema of built-in `name`, or null when `runner` gives none.
 fn builtinArguments(arena: Allocator, runner: tool_dispatch.ToolboxRun, name: []const u8) Allocator.Error!?std.json.Value {
     const described = runner.describe(arena, name) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -563,8 +483,6 @@ fn builtinArguments(arena: Allocator, runner: tool_dispatch.ToolboxRun, name: []
     return parsed.object.get("inputSchema");
 }
 
-/// A failed MCP lookup of `target`, with its cause and what the model can
-/// do next.
 fn lookupError(ctx: tool_dispatch.DispatchContext, target: []const u8, err: anyerror) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -578,15 +496,10 @@ fn lookupError(ctx: tool_dispatch.DispatchContext, target: []const u8, err: anye
 }
 
 pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
-    // Only a skill has files to read, so these read as the skill tool shows them.
     if (args.get("open") != null and (args.get("resource") != null or args.get("offset") != null)) {
         return skill_impl.presentation(args);
     }
     if (args.get("run")) |value| if (value == .string) {
-        // An MCP tool's row reads as a direct call of it does. A built-in
-        // tool's rows show the call fx runs for it instead
-        // (`src/core/tooling/toolbox.zig` shownBuiltinRun), so "Running"
-        // names a tool fx doesn't hold.
         const mcp = core_types.isMcpToolName(value.string);
         return .{
             .activity_kind = if (mcp) .mcp else .write,
@@ -597,8 +510,6 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
         };
     };
     if (args.get("search")) |value| if (value == .string) {
-        // An empty search of one server lists that server's tools, so its
-        // row names the server.
         const lists = std.mem.trim(u8, value.string, " \t\r\n").len == 0 and args.get("server") != null;
         return .{
             .activity_kind = .read,
@@ -618,7 +529,6 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
     return null;
 }
 
-/// Opening and searching read; a run is whatever the real tool does.
 pub fn readsOnly(erased: tool_dispatch.ToolInput) bool {
     return erased.as(Input).action != .run;
 }
@@ -697,7 +607,6 @@ test "toolbox keeps a run's arguments as JSON and defaults them to an empty obje
     try std.testing.expectEqualStrings("mcp_fixture_echo", typed.target);
     try std.testing.expectEqualStrings("{\"text\":\"hello\"}", typed.arguments_json);
 
-    // Some models write the arguments as JSON text; the run gets the object.
     const text = try decodeForTest("{\"run\":\"mcp_fixture_echo\",\"arguments\":\"{\\\"text\\\":\\\"hello\\\"}\"}");
     const text_input = switch (text) {
         .input => |value| value,
@@ -724,8 +633,6 @@ test "toolbox keeps a run's arguments as JSON and defaults them to an empty obje
 const fuzz_keys = [_][]const u8{ "open", "run", "search", "resource", "server", "offset", "kind", "limit", "cursor", "arguments", "note" };
 const fuzz_values = [_][]const u8{ "\"mcp_fixture_echo\"", "\"\"", "\"  \"", "3", "-1", "{}", "{\"text\":\"hi\"}", "[1]", "null", "true", "\"tool\"", "\"a\\u0000b\"", "\"{\\\"text\\\":\\\"hi\\\"}\"", "\"{}\"", "\"[1]\"" };
 
-/// Byte pairs pick an arguments object's keys and values; a first byte of
-/// 0xff takes the rest as the arguments' text.
 fn fuzzRunShape(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [64]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
@@ -752,8 +659,6 @@ fn fuzzRunShape(_: void, smith: *std.testing.Smith) anyerror!void {
             defer input.deinit(std.testing.allocator);
             const typed = input.as(Input);
             if (typed.action != .run) return std.testing.expect(carried == null);
-            // The agent loop runs what carriedCall gives as that tool, so it
-            // must be decode's run, target and arguments alike.
             const run_call = carried orelse return error.TestExpectedEqual;
             try std.testing.expectEqualStrings(typed.target, run_call.name);
             try std.testing.expectEqualStrings(typed.arguments_json, run_call.arguments_json);
@@ -776,7 +681,6 @@ test "every saved input of the toolbox_run_shape fuzz target starts with the len
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").toolbox_run_shape);
 }
 
-/// A runner that describes `glob_files` only, for the search tests.
 const DescribingRunner = struct {
     fn explainNothing(_: *anyopaque, _: Allocator, _: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
         return .{ .model = "" };
@@ -802,8 +706,6 @@ test "a search's result gains the built-in tools behind toolbox it found, with t
         .{ .name = "missing", .description = "Not described." },
     }, DescribingRunner.runner)).?;
     defer alloc.free(merged);
-    // The arguments are the definition's input schema, so the model can run
-    // the tool next; a tool the runner can't describe keeps its row.
     try std.testing.expect(std.mem.find(u8, merged, "\"tools\":[{\"name\":\"glob_files\",\"description\":\"Find files.\",\"arguments\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}}}},{\"name\":\"missing\",\"description\":\"Not described.\"}]") != null);
     try std.testing.expect(std.mem.find(u8, merged, "\"counts\":{\"skills\":0,\"mcp_tools\":0,\"tools\":2}") != null);
     try std.testing.expect(std.mem.find(u8, merged, "\"total_matches\":{\"skills\":0,\"mcp_tools\":0,\"tools\":2}") != null);
@@ -830,12 +732,8 @@ test "a failed toolbox open says why and what to do next, by the name it was giv
     };
     const Case = struct { ctx: tool_dispatch.DispatchContext, args: []const u8, says: []const []const u8 };
     const cases = [_]Case{
-        // The server's lookup fails: its cause, and where to go next.
         .{ .ctx = with_mcp, .args = "{\"open\":\"linear\"}", .says = &.{ "linear", "ServerUnavailable", "toolbox search", "fx mcp" } },
-        // A path no skill has is named as given, not as an empty skill.
         .{ .ctx = .{ .allocator = std.testing.allocator }, .args = "{\"open\":\"/nowhere/skill\"}", .says = &.{ "Nothing named /nowhere/skill", "toolbox search" } },
-        // A name with control characters stays visible text, so the result
-        // is still text the model can read.
         .{ .ctx = .{ .allocator = std.testing.allocator }, .args = "{\"open\":\"bad\\u0000name\\u001b[2J\",\"kind\":\"tool\"}", .says = &.{"No tool named bad&#x00;name&#x1b;[2J"} },
         .{ .ctx = with_mcp, .args = "{\"open\":\"lin\\u0007ear\"}", .says = &.{"fx couldn't look up lin&#x07;ear"} },
     };
@@ -881,10 +779,8 @@ test "toolbox checks kind, limit, and cursor where each goes" {
         .{ .args = "{\"search\":\"x\",\"limit\":21}", .says = "limit must be a whole number from 1 to 20" },
         .{ .args = "{\"search\":\"x\",\"limit\":\"5\"}", .says = "limit must be a whole number from 1 to 20" },
         .{ .args = "{\"open\":\"x\",\"limit\":5}", .says = "limit goes with search" },
-        // Skills and MCP tools page apart, so a cursor pages one server's.
         .{ .args = "{\"search\":\"x\",\"cursor\":\"c1\"}", .says = "cursor goes with a search of one server" },
         .{ .args = "{\"open\":\"x\",\"cursor\":\"c1\"}", .says = "cursor goes with search" },
-        // An empty search lists one server's tools, and says so when it has none.
         .{ .args = "{\"search\":\"\"}", .says = "To list one MCP server's tools, give its name as server" },
         .{ .args = "{\"search\":\" \",\"limit\":20}", .says = "To list one MCP server's tools, give its name as server" },
         .{ .args = "{\"open\":\" \"}", .says = "toolbox open and run must not be empty" },
@@ -932,7 +828,6 @@ test "a skill's name the menu also lists as a server or tool opens nothing and n
     const cases = [_]Case{
         .{ .args = "{\"open\":\"linear\"}", .says = &.{ "linear is in the toolbox menu as a skill and as an MCP server", "kind \"skill\"", "kind \"mcp_server\"" } },
         .{ .args = "{\"open\":\"install_skill\"}", .says = &.{ "as a skill and as a tool", "kind \"tool\"" } },
-        // A kind with nothing of that kind says which kind is missing.
         .{ .args = "{\"open\":\"linear\",\"kind\":\"mcp_server\"}", .says = &.{"No MCP server named linear"} },
         .{ .args = "{\"open\":\"linear\",\"kind\":\"tool\"}", .says = &.{"No tool named linear"} },
     };
@@ -954,8 +849,6 @@ test "a skill's name the menu also lists as a server or tool opens nothing and n
     }
 }
 
-/// Callbacks that fill the call's scratch arena with `ballast_bytes` before
-/// they answer, as a large definition, listing, or search would.
 const BallastFixture = struct {
     const ballast_bytes = 256 * 1024;
     const glob_definition = "{\"type\":\"function\",\"name\":\"glob_files\",\"description\":\"Find files.\",\"inputSchema\":{\"type\":\"object\"}}";
@@ -991,15 +884,11 @@ const BallastFixture = struct {
     fn callTool(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8, _: @FieldType(mcp_call_capability.Authorization, "allow"), _: *std.atomic.Value(bool)) anyerror!mcp_call_capability.CallOutcome {
         return error.TestUnexpectedCall;
     }
-    /// One server tool with its arguments, so the server opens whole.
     fn searchServer(_: *anyopaque, alloc: Allocator, _: tool_mcp_runtime.SearchRequest, _: core_types.PermissionRuleSet, _: @import("../../core/config/context_limits.zig").Values, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!tool_mcp_runtime.SearchResult {
         return .{ .model_output = try alloc.dupe(u8, "{\"tools\":[{\"name\":\"mcp_linear_list_issues\",\"arguments\":{\"type\":\"object\"}}],\"count\":1,\"total_matches\":1}") };
     }
 };
 
-/// Runs toolbox `args_json` with a turn arena as `ctx.allocator` and a
-/// counted `ctx.scratch_allocator`, and checks that the call used the scratch,
-/// gave it all back, and left in the turn only its result, which says `says`.
 fn expectScratchStaysOutOfTurn(base: tool_dispatch.DispatchContext, args_json: []const u8, says: []const u8) !void {
     const input = (try decodeForTest(args_json)).input;
     defer input.deinit(std.testing.allocator);
@@ -1062,9 +951,6 @@ test "a server opens whole only when every tool it has came back with its argume
     const with = "{\"name\":\"mcp_s_a\",\"arguments\":{\"type\":\"object\"}}";
     const without = "{\"name\":\"mcp_s_b\",\"open_for_arguments\":true}";
     try std.testing.expect(try wholeWithArguments(arena, "{\"tools\":[" ++ with ++ "," ++ with ++ "],\"count\":2,\"total_matches\":2}"));
-    // A row with no room for its arguments, a server with tools past the
-    // page, one with more than the small limit, a page a limit cut, a state,
-    // or no tools all open as a list instead.
     try std.testing.expect(!try wholeWithArguments(arena, "{\"tools\":[" ++ with ++ "," ++ without ++ "],\"count\":2,\"total_matches\":2}"));
     try std.testing.expect(!try wholeWithArguments(arena, "{\"tools\":[" ++ with ++ "],\"count\":1,\"total_matches\":11}"));
     const eleven = "{\"tools\":[" ++ @import("../../core/shared/text_utils.zig").repeat(with ++ ",", 10) ++ with ++ "],\"count\":11,\"total_matches\":11}";
@@ -1084,7 +970,5 @@ test "toolbox decode parses its arguments in the scratch allocator and leaves on
         .failure => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqual(@as(usize, 4096), std.mem.count(u8, input.target, "a line\n"));
-    // The turn keeps the input's copy. The parse, another copy, went back
-    // when decode returned.
     try std.testing.expect(turn.requested_bytes < input.target.len + 4096);
 }

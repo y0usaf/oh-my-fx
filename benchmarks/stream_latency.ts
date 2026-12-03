@@ -1,19 +1,3 @@
-// Measures how fast a streamed reply shows in the terminal, and how often a frame
-// shows markdown markup while the reply is still streaming.
-//
-// Each run starts fx in tmux against a fake gateway that streams one reply, one
-// delta every DELTA_INTERVAL_MS, while the script polls the pane. Per binary it
-// reports, as median and p95 over the runs:
-//   first word    from the gateway's first write to the first frame that shows a word
-//   per-word lag  from the delta that carries a word to the first frame that shows it
-//   full reply    from the first write to the first frame that shows the last word
-//   raw-mark frames  frames in which a reply row shows markup such as ** or a pipe row
-//
-//   bun benchmarks/stream_latency.ts --binary <path> [--binary <path> ...]
-//     [--runs N] [--scenario s1|s2|s3|s4 ...] [--json <path>]
-//
-// Binaries take turns, run by run, after WARMUP_RUNS unrecorded launches each, so
-// a before-and-after pair sees the same machine state. Needs tmux. Sound is off.
 
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -60,12 +44,9 @@ const LONG_REPLY =
 
 const HISTORY_BURST = Array.from({ length: 80 }, (_, i) => `line ${i + 1}`).join("\n");
 
-// Splits after every space, so each delta keeps its trailing space.
 const AFTER_SPACE = /(?<= )/;
-// Also splits after a blank line, so "Done." is its own delta.
 const AFTER_SPACE_OR_PARAGRAPH = /(?<= )|(?<=\n\n)/;
 
-// One 48-row pipe table, then a fenced block of 50 lines, then "Done.".
 function tallPieces(): string[] {
   const rows = Array.from({ length: 48 }, (_, i) => `| r${i + 1} | value ${i + 1} |\n`);
   const code = Array.from({ length: 50 }, (_, i) => `line ${i + 1}\n`);
@@ -114,10 +95,8 @@ const SCENARIOS: Scenario[] = [
   },
 ];
 
-// fx's own rows: the footer has an arrow, and the composer starts with a bar.
 const CHROME = /↑|^┃|· /;
 
-// Markup that fx hides while its line is open. A row that shows any of it is a raw-mark row.
 const RAW_MARKS: RegExp[] = [
   /\*\*/,
   /`/,
@@ -130,7 +109,6 @@ function normalizeWord(raw: string): string {
   return raw.replace(/[^A-Za-z0-9]/g, "");
 }
 
-// The words of one delta, with the marks that fx hides removed.
 function deltaWords(delta: string): string[] {
   return delta
     .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
@@ -142,7 +120,6 @@ function deltaWords(delta: string): string[] {
 
 type ExpectedWord = { text: string; occurrence: number; delta: number };
 
-// The occurrence number tells a repeated word apart: the Nth copy on screen is the Nth word here.
 function expectedWords(pieces: string[]): ExpectedWord[] {
   const seen = new Map<string, number>();
   const words: ExpectedWord[] = [];
@@ -156,7 +133,6 @@ function expectedWords(pieces: string[]): ExpectedWord[] {
   return words;
 }
 
-// The reply's rows: the lines below the last line that shows the prompt, minus fx's own rows.
 function replyRows(plain: string, prompt: string): string[] {
   const lines = plain.split("\n");
   const start = lines.findLastIndex((line) => line.includes(prompt));
@@ -179,7 +155,6 @@ function hasRawMark(rows: string[]): boolean {
   return rows.some((row) => RAW_MARKS.some((mark) => mark.test(row)));
 }
 
-// The gateway's stream. The send time of each delta goes into deltaTimes.
 function pacedReply(pieces: string[], deltaTimes: number[]): Response {
   const encoder = new TextEncoder();
   const events = pieces.map(
@@ -195,7 +170,6 @@ function pacedReply(pieces: string[], deltaTimes: number[]): Response {
           try {
             controller.enqueue(encoder.encode(events[next]));
           } catch {
-            // The client closed the stream early, so nothing is left to send.
             return;
           }
           next += 1;
@@ -209,7 +183,6 @@ function pacedReply(pieces: string[], deltaTimes: number[]): Response {
   );
 }
 
-// Captured without blocking, so the gateway's timer keeps running while tmux answers.
 async function capturePane(session: TmuxSession): Promise<string> {
   const proc = Bun.spawn(["tmux", "capture-pane", "-t", session.name, "-p", "-S", "-"], {
     stdout: "pipe",
@@ -221,8 +194,6 @@ async function capturePane(session: TmuxSession): Promise<string> {
 
 type Frame = { at: number; plain: string };
 
-// Polls the pane until done() is true, keeping each frame that differs from the last.
-// Returns the time of the frame that met done, or null at the deadline.
 async function pollUntil(
   session: TmuxSession,
   frames: Frame[],
@@ -269,7 +240,6 @@ function measure(scenario: Scenario, frames: Frame[], deltaTimes: number[], done
   };
 }
 
-// Fills the history first, so the measured reply streams below a long scrollback.
 async function showHistory(session: TmuxSession, history: History): Promise<void> {
   await session.sendText(history.prompt);
   const deadline = performance.now() + REPLY_DEADLINE_MS;
@@ -319,7 +289,6 @@ async function runOnce(binary: string, scenario: Scenario): Promise<Measurement>
 
     const frames: Frame[] = [];
     const deadline = performance.now() + REPLY_DEADLINE_MS;
-    // Polling starts before the send, so a first paint that lands during the send is kept.
     const replying = pollUntil(
       session,
       frames,

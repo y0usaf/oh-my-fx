@@ -101,18 +101,11 @@ fn call(
     };
 }
 
-/// How large an MCP result may come back. Where fx keeps results behind a
-/// handle, that store keeps it whole and the model sees a preview; only
-/// without one is it cut to the model's limit here.
 fn resultBytes(ctx: tool_dispatch.DispatchContext) usize {
     if (ctx.session_child_capability != null or ctx.tool_result_dir != null) return result_store.stored_text_max_bytes;
     return ctx.max_tool_result_bytes;
 }
 
-/// What a call of an MCP tool fx can't run says. A toolbox run (`carried_by`
-/// is set) was admitted, so its tool went away since, and its result says so
-/// in toolbox's words. A direct call gets the generic text. Either way the
-/// name is the model's, so the result writes it as visible text.
 pub fn unsupportedOutputTexts(
     alloc: Allocator,
     name: []const u8,
@@ -148,9 +141,6 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // The name is the model's, so it can hold any byte. `scalar` leaves a
-    // C1 control other than U+0085 and invalid UTF-8 as they are: a name from
-    // a provider's JSON never holds invalid UTF-8.
     const cases = [_]struct { name: []const u8, shown: []const u8, visible: bool }{
         .{ .name = "missing_tool", .shown = "Unsupported tool: missing_tool", .visible = true },
         .{ .name = "mcp_fs.read-2", .shown = "Unsupported tool: mcp_fs.read-2", .visible = true },
@@ -170,7 +160,6 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     };
     for (cases) |case| {
         const shown = (try unsupportedOutputTexts(arena, case.name, null)).model;
-        // Some cases hold control bytes, which `expectEqualStrings` would print raw (R4.6).
         @import("fuzz_seed").expectEqualEscaped(case.shown, shown) catch |failure| {
             std.debug.print("name: \"{f}\"\n", .{@import("fuzz_seed").preview(case.name)});
             return failure;
@@ -178,7 +167,6 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
         if (case.visible) for (shown) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
     }
 
-    // A long name keeps every byte: plain bytes as they are, escapes in full.
     const prefix = "Unsupported tool: ";
     const long = try arena.alloc(u8, 100_000);
     @memset(long, 'a');
@@ -208,9 +196,6 @@ test "every saved input of the unsupported_tool_name fuzz target starts with the
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").unsupported_tool_name);
 }
 
-/// Whatever the bytes, the name in the result holds no ASCII control and no
-/// delimiter, decodes back to the name, and reads as it was when it needs no
-/// encoding.
 fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
     var buffer: [1024]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -279,8 +264,6 @@ test "dynamic MCP descriptor executes through registered dispatch" {
     };
     const tools = [_]tool_dispatch.Tool{tool};
     const registry = tool_dispatch.Registry{ .tools = tools[0..] };
-    // A registry that holds the tool and one that does not name the same kind
-    // of call: an MCP tool's.
     const without_it = tool_dispatch.Registry{ .tools = tools[0..0] };
     const kind = tool_dispatch.toolActivityKind(registry, "mcp_fs_read");
     try std.testing.expectEqual(@as(@TypeOf(kind), .mcp), kind);

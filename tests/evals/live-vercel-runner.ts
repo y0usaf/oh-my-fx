@@ -1,17 +1,4 @@
 #!/usr/bin/env bun
-// AC-33: the shell runner against the real Vercel API. Run by hand, on request, never in CI.
-// This file is not a `*.test.ts`, so `bun test` does not find it. tests/AGENTS.md keeps credentialed,
-// on-request checks in tests/evals/.
-//
-//   FX_RUNNER_LIVE=1 FX_LIVE_TEAM_SLUG=<team slug> FX_LIVE_PROJECT_NAME=fx-live-<name> \
-//     bun tests/evals/live-vercel-runner.ts
-//
-// VERCEL_TOKEN is optional. Without it, the token comes from the Vercel CLI login file, found by the
-// same rule as fx's own login reader, so no token is needed on a command line.
-//
-// The project name must start with `fx-live-`. The script deletes only the sandboxes whose names fx
-// computes for this checkout and user, and only the ones this run created. It never prints the token,
-// team names, or ids; it prints key names and value types only, and the runner's own `fx:` lines.
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -39,8 +26,6 @@ async function runLive(): Promise<void> {
   const projectName = process.env.FX_LIVE_PROJECT_NAME;
   if (!projectName) refuse("set FX_LIVE_PROJECT_NAME to a project whose name starts with fx-live-");
   if (!projectName.startsWith(PROJECT_PREFIX)) refuse(`the project name must start with ${PROJECT_PREFIX}; this check never runs against another project`);
-// The login rule of fx (src/core/runner/vercel/credentials.zig): a set VERCEL_TOKEN wins. Otherwise the
-// first auth.json that exists decides, and a file that exists but is broken gives no token.
 const LOGIN_FILE_MAX_BYTES = 64 * 1024;
 const LOGIN_TOKEN_MAX_BYTES = 4 * 1024;
 const LOGIN_EXPIRY_MARGIN_S = 60;
@@ -55,8 +40,6 @@ function loginFilePaths(): string[] {
   return paths;
 }
 
-// The token in one login file, or null when the file is broken, expired, or holds no usable token.
-// The token itself is never printed.
 function tokenInLoginFile(path: string): string | null {
   try {
     const bytes = readFileSync(path);
@@ -106,12 +89,10 @@ async function api(method: string, path: string, body?: unknown): Promise<Answer
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
-// The top-level key names of a reply or an entry, sorted. Never values, and never the nested keys of an entry.
 function keysOf(value: unknown): string {
   return isRecord(value) ? Object.keys(value).sort().join(",") : "not an object";
 }
 
-// The runner's own `fx:` lines. Only those are printed, so no other stderr text reaches the output.
 function fxLines(text: string): string {
   return text
     .split("\n")
@@ -133,7 +114,6 @@ const digest = createHash("sha256").update(token).digest("hex");
 const hostKey = createHash("sha256").update(`${userId}\n${hostname()}`).digest("hex").slice(0, 8);
 const isolatedPrefix = `fx-iso-${hostKey}-`;
 
-// Resolved once: $TMPDIR is a link on macOS (/var is /private/var), and the runner refuses a link in its state path (N1).
 const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-live-")));
 const repo = join(home, "repo");
 mkdirSync(repo);
@@ -187,7 +167,6 @@ function sandboxInfo(): Record<string, any> {
 }
 
 const results: Array<{ item: string; status: "PASS" | "FAIL"; evidence: string }> = [];
-// On a failure, the runner's own `fx:` lines are printed under the item, so the cause shows next to it.
 function record(item: string, pass: boolean, evidence: string, runnerStderr = "") {
   const status = pass ? "PASS" : "FAIL";
   results.push({ item, status, evidence });
@@ -219,8 +198,6 @@ async function teamPages(): Promise<{ pass: boolean; evidence: string }> {
 
 const initial = await sandboxNames();
 try {
-  // Item 0: a fake token gets 403 from Vercel, so no account is used. The run must refuse with N11 (V13).
-  // N11 does not print Vercel's body; the body reading is covered by the unit and E2E tests.
   const probeToken = "vca_probe";
   const probeState = join(home, "state", createHash("sha256").update("live-probe").digest("hex").slice(0, 16));
   mkdirSync(probeState, { recursive: true });
@@ -288,9 +265,6 @@ try {
     record("6 extend-timeout", false, "sandbox.json has no session_id to extend");
   } else {
     const extend = await api("POST", `/v2/sandboxes/sessions/${encodeURIComponent(currentSession)}/extend-timeout?teamId=${teamId}`, { duration: 1800000 });
-    // A key list is a floor, not an exact match. The check fails when a key fx reads (the session's id, startedAt
-    // and timeout, as sandbox.zig reads them) or a key the fake serves is missing from the real answer. Keys the real
-    // answer has beyond those are information only, so a new Vercel field never fails a release check. Names only.
     const needTop = ["session"];
     const fakeSessionKeys = ["architecture", "createdAt", "cwd", "id", "interactivePort", "memory", "projectId", "region", "requestedAt", "runtime", "sourceSandboxName", "sourceSnapshotId", "startedAt", "status", "timeout", "updatedAt", "vcpus", "workloadType"];
     const needSession = [...new Set([...fakeSessionKeys, "id", "startedAt", "timeout"])];
@@ -330,7 +304,6 @@ try {
     `${first.stderr}${second.stderr}`,
   );
 
-  // Item 9: with sandbox.json gone, the run finds the sandbox by its name and resumes it, and creates none (V3).
   const seeded = await runOnce(runnerArgs("remote", 4, [], "echo lost-seed"));
   const seededName = sandboxInfo().name;
   const seededNames = await sandboxNames();

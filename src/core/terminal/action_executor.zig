@@ -12,9 +12,6 @@ pub const Context = struct {
     lifecycle_allocator: Allocator,
     runtime: *client.Runtime,
     cancel_flag: ?*std.atomic.Value(bool) = null,
-    /// When set, a request still pending `yield_grace_ms` after it starts is
-    /// cancelled and ends `.cancelled`, as `cancel_flag` would end it. Only
-    /// read-only waits pass it: cancelling one leaves the session running.
     yield_flag: ?*const std.atomic.Value(bool) = null,
     yield_grace_ms: i64 = 0,
 };
@@ -89,8 +86,6 @@ pub fn execute(
     }
 }
 
-/// A start that kept its in-flight mark for a caller that never receives the
-/// result has no one to end it.
 fn endUndeliveredStart(
     runtime: *client.Runtime,
     request: contracts.ActionRequest,
@@ -135,7 +130,6 @@ fn mapAdmissionError(err: client.AdmissionError) contracts.StructuredErrorCode {
     return switch (err) {
         error.QueueFull => .capacity_exceeded,
         error.TerminalUnavailable => .unsupported_host,
-        // The owning fx process is exiting and has ended its terminals.
         error.RuntimeStopping => .cancelled,
         else => .invalid_request,
     };

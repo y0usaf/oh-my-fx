@@ -58,10 +58,6 @@ try {
   if (input.endsWith(".tgz")) {
     await cp(resolve(input), resolve(app, "libfx.tgz"));
     manifest.dependencies.libfx = "file:./libfx.tgz";
-    // A local libfx has no published platform packages, so its optional
-    // dependencies point at local tarballs. The deployment installs the
-    // Linux one. pnpm 10 reads package.json overrides; pnpm 11 reads them
-    // only from pnpm-workspace.yaml.
     const nativeDir = nativeDirArgument();
     assert.ok(nativeDir, "a local tarball needs --native-dir <dir of platform package tarballs>");
     const overrides = {};
@@ -73,10 +69,6 @@ try {
     manifest.pnpm = { overrides };
     await writeFile(resolve(app, "pnpm-workspace.yaml"), `overrides:\n${Object.entries(overrides)
       .map(([name, spec]) => `  ${JSON.stringify(name)}: ${JSON.stringify(spec)}`).join("\n")}\n`);
-    // pnpm 11 cannot install from a lockfile that names another platform's
-    // local tarball: it links the skipped package's bins and fails with
-    // ENOTDIR. The deployment gets no lockfile and resolves fresh, as
-    // test-next-package.mjs installs.
     await rm(resolve(app, "pnpm-lock.yaml"), { force: true });
     await writeFile(resolve(app, "vercel.json"), JSON.stringify({ installCommand: `npx --yes ${manifest.packageManager} install` }));
   } else {

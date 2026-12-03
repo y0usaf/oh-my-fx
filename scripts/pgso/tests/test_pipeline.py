@@ -185,8 +185,6 @@ class PgsoPipelineTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
                 validate_temporal_link_map(invalid, obj, ("_alpha",))
         self.assertEqual("26.0", macos._parse_minos("      minos 26.0\n"))
-        # minos and its version fill one whole line, so a path or a longer
-        # value that holds them does not count.
         self.assertEqual("15.0", macos._parse_minos("  name /tmp/minos 1.2/libfoo.dylib (offset 24)\n      minos 15.0\n"))
         for invalid in ("      minos 13.0_bad\n", "      minos 13.0 x\n", "  name /tmp/minos 1.2/lib.dylib\n"):
             with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
@@ -314,7 +312,6 @@ class PgsoPipelineTests(unittest.TestCase):
         return Toolchain(**defaults)
 
     def replace_toolchain(self, **changes: object) -> Toolchain:
-        """`self.toolchain` with `changes`; macOS tool fields go to its tools."""
         tool_fields = {field.name for field in dataclasses.fields(macos.Tools)}
         tools = {name: value for name, value in changes.items() if name in tool_fields}
         shared = {name: value for name, value in changes.items() if name not in tool_fields}
@@ -352,10 +349,6 @@ print('{{}}')""",
         stdout_before: str = "",
         stderr_before: str = "",
     ) -> pathlib.Path:
-        """`zig build pgso-ir --verbose` installs an optimized, wrapped module
-        and prints `stdout_before` and `stderr_before`, then its compile; that
-        compile run again writes `rerun_output` to its `--verbose-llvm-bc`
-        path."""
         return self.write_executable(
             "bitcode-zig",
             f"""import pathlib,sys
@@ -418,8 +411,6 @@ else:
         self.assertEqual(sha256_file(self.paths.bitcode), digest)
 
     def test_emitted_bitcode_is_the_module_zig_generated_not_the_optimized_one(self) -> None:
-        # Zig 0.17.1's -femit-llvm-bc is optimized, and LLVM's writer wraps
-        # Darwin bitcode, which Zig's own writer never does.
         actions = self.root / "emit-optimized"
         toolchain = dataclasses.replace(
             self.toolchain,
@@ -455,9 +446,6 @@ if sys.argv[1] == 'build':
         self.assertFalse(self.paths.bitcode.exists())
 
     def test_emitted_bitcode_rejects_pgso_ir_output_it_only_saw_the_end_of(self) -> None:
-        # pgso-ir must print exactly one compile that emits bitcode. When the
-        # capture keeps only the tail of either stream, an earlier one can be
-        # cut off, and the one left would pass that check.
         earlier_compile = "info(verbose): zig build-exe -Mroot=src/other.zig -femit-llvm-bc --listen=-\n"
         self.spec.repo_root.mkdir(parents=True)
         for stream in ("stdout", "stderr"):
@@ -482,9 +470,6 @@ if sys.argv[1] == 'build':
                 self.assertTrue(lines[0].startswith("zig build pgso-ir "))
 
     def write_unreproducible_zig(self, actions: pathlib.Path, *, new_result_each_build: bool = False) -> pathlib.Path:
-        """Like Zig 0.17.1: the printed compile writes different bytes on every
-        run. `pgso-ir` installs the same optimized module each time, as on a
-        cache hit, unless `new_result_each_build` is set."""
         counter = self.root / "build-counter"
         return self.write_executable(
             "unreproducible-zig",
@@ -514,8 +499,6 @@ print('{}')""",
         )
 
     def test_a_later_emit_of_the_same_pgso_ir_result_matches_the_first(self) -> None:
-        # The distributed and benchmark flows emit twice in one run and
-        # require the same hash; Zig 0.17.1's compile is not reproducible.
         actions = self.root / "emit-twice"
         toolchain = dataclasses.replace(
             self.toolchain,
@@ -671,8 +654,6 @@ print('{{}}')""",
         self.assertNotIn("sparse-constants", actions.read_text())
 
     def outline_with_drops(self, drops: list[list[str]]) -> tuple[list[str], pathlib.Path]:
-        """Run the outlining path with a fake outliner whose nth result drops
-        the outputs of a function called from `drops[n]`."""
         actions = self.root / "drop-actions"
         state = self.root / "drop-state"
         opt = self.write_executable(
@@ -1452,7 +1433,6 @@ output.write_bytes(b'startup profile')""",
             )
 
         shown = show("fx", (("startup.cold", 1), ("startup.hot", 5), ("startup.inlined", 2), ("startup.shared", 3), ("other.cold", 0)))
-        # A heavy benchmark runs startup.shared, so it keeps its record.
         benchmark_shown = show("bench", (("startup.shared", 7000), ("startup.cold", 0)))
         profdata = self.write_executable(
             "exemption-profdata",
@@ -1592,7 +1572,6 @@ print('{{}}')""",
             )
 
     def profile_use_toolchain(self, actions: pathlib.Path) -> Toolchain:
-        """`self.toolchain` with fake profile-use tools that log to `actions`."""
         opt = self.write_executable(
             "profile-opt",
             f"""import pathlib,sys
@@ -1918,7 +1897,6 @@ else:
         ir.write_text("\n".join(markers))
         verify_release_safe_ir(ir)
 
-        # A longer message that only starts with the same words is not the panic.
         markers[2] = '@0 = private constant [26 x i8] c"index out of bounds today\\00"'
         ir.write_text("\n".join(markers))
         with self.assertRaisesRegex(PgsoError, "ReleaseSafe evidence missing: bounds panic"):
@@ -1933,12 +1911,10 @@ else:
 
         with self.assertRaisesRegex(PgsoError, "profile section alignment"):
             validate_profile_section_alignment(good.replace("2^14", "2^3", 1))
-        # otool -l indents each field under its "Section" line.
         validate_profile_section_alignment("\n".join(
             f"Section\n  sectname {name}\n   segname __DATA\n     align 2^14 (16384)\n    reloff 0"
             for name in ("__llvm_prf_cnts", "__llvm_prf_data", "__llvm_prf_bits")
         ))
-        # A field and its value stay on one line, and a name matches whole.
         for invalid in (
             good.replace("sectname __llvm_prf_cnts", "sectname\n__llvm_prf_cnts"),
             good.replace("align 2^14 (16384)", "align\n2^14 (16384)", 1),
@@ -1991,8 +1967,6 @@ else:
                 parse_macos_link_contract(invalid)
 
     def test_link_contract_reading_is_linear_on_blank_lines(self) -> None:
-        # An indent that may cross lines retries every later blank line from
-        # each line start, which is quadratic: seconds at this size.
         commands = self.good_candidate_metadata().load_commands + " \n" * 40_000
         start = time.perf_counter()
         self.assertEqual(self.good_link_contract(), parse_macos_link_contract(commands))
@@ -2019,7 +1993,6 @@ else:
         self.assertEqual("15.5", self.zig_env_sdk(" \n" * 40_000 + "}\n" + line)[1])
         elapsed = time.perf_counter() - start
         self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
-        # A quoted path never runs past its line.
         with self.assertRaisesRegex(PgsoError, "one lib_dir"):
             self.zig_env_sdk('    .lib_dir = "/a\n/b",\n')
 
@@ -2068,14 +2041,11 @@ else:
                 f"MH_MAGIC_64   {cputype}        ALL  0x00     EXECUTE    15        728   NOUNDEFS DYLDLINK TWOLEVEL PIE\n"
             )
         self.assertEqual("arm64", macos._parse_architecture(header("/tmp/fx", "ARM64")))
-        # The binary's own path on the first line does not count.
         self.assertEqual("x86_64", macos._parse_architecture(header("/tmp/macos-arm64/candidate", "X86_64")))
         for invalid in (
             header("/tmp/fx", "ARM64_32"),
-            # The candidate is 64-bit, so a 32-bit header row does not count.
             header("/tmp/fx", "ARM64").replace("MH_MAGIC_64", "MH_MAGIC   "),
             "/tmp/arm64/fx:\nMach header\n",
-            # A universal binary has a header row for each architecture.
             header("/tmp/fx (architecture x86_64)", "X86_64") + header("/tmp/fx (architecture arm64)", "ARM64"),
         ):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(PgsoError, "architecture"):
@@ -2083,7 +2053,6 @@ else:
 
     def test_a_profile_section_is_found_by_its_sectname_line(self) -> None:
         metadata = self.good_candidate_metadata()
-        # A path that holds __llvm_prf_ is not a section.
         validate_candidate_metadata(
             dataclasses.replace(metadata, load_commands=metadata.load_commands + "Load command 3\ncmd LC_RPATH\npath /tmp/__llvm_prf_x (offset 12)\n"),
             expected_minos="13.0", expected_contract=self.good_link_contract(),
@@ -2098,7 +2067,6 @@ else:
 
     def test_a_profile_runtime_is_found_by_its_dependency_row(self) -> None:
         metadata = self.good_candidate_metadata()
-        # The binary's own path on the first line is no dependency.
         rows = metadata.dependencies.split("\n", 1)[1]
         validate_candidate_metadata(
             dataclasses.replace(metadata, dependencies="/tmp/libclang_rt.profile_dir/fx:\n" + rows),
@@ -2112,7 +2080,6 @@ else:
                 ),
                 expected_minos="13.0", expected_contract=self.good_link_contract(),
             )
-        # Only a library's file name counts, not a folder above it.
         validate_candidate_metadata(
             dataclasses.replace(
                 metadata,

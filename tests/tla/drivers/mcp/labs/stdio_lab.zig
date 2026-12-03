@@ -1,49 +1,7 @@
-//! U03 to U05 and U10 lab: runs a script of host actions against a real
-//! server process through `mcp.stdio.Process`. Requests go through the U02
-//! request table and the U01 encoder, `detect` runs U04 version detection,
-//! `tools` and `call` run the U05 catalog, and `listen` runs U10
-//! subscriptions, so one run traces up to five machines ("stdio",
-//! "request", "era", "catalog", "subscription") for TLC.
-//! Everything the host sees is printed as JSON lines. Dev only; never moves
-//! into fx.
-//!
-//! Usage: stdio_lab <trace-path> <script> [options] -- <server argv...>
-//! Options: --max-attempts N, --grace-ms N, --term-ms N, --backoff-ms N,
-//!          --max-line N, --idle-ms N, --hard-ms N, --protocol-version V
-//!          (V adds the 2026 per-request _meta to every request, without detection),
-//!          --preferred V1,V2 (modern versions, most preferred first), --legacy V,
-//!          --probe-ms N, --max-pages N (the catalog's page limit)
-//!
-//! Script, one action per line (blank lines and lines starting with # are skipped):
-//!   start | stop | reconnect
-//!   detect                                       detect the era now and on every new process;
-//!                                                later requests carry the chosen version
-//!   era modern|legacy                            tell the stdio core the era by hand
-//!   tools                                        the host needs the tool list (U05)
-//!   call <name> [arguments-json]                 call a tool
-//!   invalidate                                   mark the tool list stale
-//!   send request|notification|response <json>   write a raw message
-//!   request <method> [params-json]               send through the request table
-//!   cancel <id>
-//!   listen <sub> <filter>                        open subscription <sub> (0..3) with a filter: bits
-//!                                                1 tools, 2 prompts, 4 resources (U10)
-//!   unlisten <sub>                               cancel it: notifications/cancelled
-//!   expect message|stderr|dropped|<state>|era-<era state>|catalog-idle|catalog-fresh|catalog-stale
-//!          [timeout_ms]                          (default 10000)
-//!   outcome <id> <outcome> [timeout_ms]          wait for a request's outcome
-//!   drain <ms>                                   handle whatever arrives for that long
-//!
-//! Output lines: {"did":...} after each action, {"seen":...} for each thing
-//! `next` returns, {"outcome":...} when a request ends, {"era":...} and
-//! {"tools":...} for detection and catalog results, {"call":...} for each
-//! tool call answer, {"sub":...} for what a subscription delivers, its
-//! acknowledgment and its end, and one {"final":...}.
-//! Exit codes: 0 the script ran, 1 an expectation wasn't met, 2 usage.
 
 const std = @import("std");
 const mcp = @import("mcp");
 
-/// Trace code is compiled in.
 pub const mcpv2_trace = true;
 const core = mcp.core.stdio_conn;
 const request = mcp.core.request;
@@ -118,11 +76,8 @@ fn parseOptions(arena: std.mem.Allocator, args: []const []const u8) !Options {
 
 const max_ids = 64;
 
-/// The steps call each other (a timed-out initialize steps the detector), so
-/// their error set is spelled out.
 const StepError = std.Io.Writer.Error || wire.EncodeError;
 
-/// Copies each top-level field of a JSON object into the message being written.
 fn writeFields(w: *wire.Writer, object: []const u8) !void {
     var stack: [512]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&stack);
@@ -138,7 +93,6 @@ fn writeFields(w: *wire.Writer, object: []const u8) !void {
             try w.field(key);
             try w.raw(object[start..scanner.cursor]);
         },
-        // Keys written with escapes aren't needed by any script.
         else => return error.Usage,
     };
 }
@@ -153,33 +107,22 @@ const Lab = struct {
     timers: [64]struct { timer: request.Timer, due_ms: i64 } = undefined,
     timer_count: usize = 0,
     outcomes: [max_ids]?request.Outcome = @splat(null),
-    /// What the request being sent is: a detection message, or an operation
-    /// with the version it carries: a scripted request (`pending_method` and
-    /// `pending_params`), a tool list page, or a tool call (the tool's name
-    /// and arguments in `pending_method` and `pending_params`).
     pending: union(enum) { discover: u8, initialize, script: era.Version, list: era.Version, call: era.Version, listen: struct { version: era.Version, filter: subscription.Filter } } = .{ .script = .none },
     pending_method: []const u8 = "",
     pending_params: ?[]const u8 = null,
     protocol_version: ?[]const u8 = null,
     detector: era.Detector,
     client: era.Client = .{ .info = .{ .name = "mcpv2-lab", .version = "0.0.0" } },
-    /// Set by `detect`: every new process detects before anything else.
     detecting: bool = false,
-    /// The process generation detection last started for.
     era_generation: core.Generation = 0,
-    /// The detection request in flight, if any.
     detection: ?struct { id: request.Id, initialize: bool } = null,
-    /// Probe timers (U04) and expiry timers (U05).
     machine_timers: [16]struct { kind: enum { probe, expiry }, value: u64, due_ms: i64 } = undefined,
     machine_timer_count: usize = 0,
     catalog: catalog.Catalog = .init(.{}),
     store: tools.Store = .{},
-    /// The process generation the catalog last started for.
     catalog_generation: core.Generation = 0,
-    /// The tool list page request in flight, if any.
     list_id: ?request.Id = null,
     call_ids: std.bit_set.Static(max_ids) = .empty,
-    /// U10: one server's subscriptions; the listens' ids.
     subs: subscription.Table = .init(.{ .stdio = true }),
     listen_ids: std.bit_set.Static(max_ids) = .empty,
 
@@ -193,8 +136,6 @@ const Lab = struct {
         try lab.out.flush();
     }
 
-    /// Steps the detector, traces it, and carries out its effects. Returns
-    /// the output, or null when the detector refused the event.
     fn stepEra(lab: *Lab, event: era.Event) StepError!?era.Output {
         var out: era.Output = .{};
         lab.detector.step(event, &out) catch |err| {
@@ -215,14 +156,11 @@ const Lab = struct {
             .ready => |version| {
                 lab.process.setEra(if (version == .legacy) .legacy else .modern) catch {};
                 try lab.print("era", .{ .ready = lab.versionName(version) });
-                // The catalog starts over for each new process, once its era is known.
                 const generation = lab.process.conn.generation;
                 if (lab.catalog_generation != generation) {
                     lab.catalog_generation = generation;
                     try lab.stepCatalog(.{ .process_started = if (version == .legacy) .legacy else .modern });
                 }
-                // SUBS-05: the listens a process exit ended go out again
-                // once the new process's era is known.
                 if (!lab.subs.up) try lab.stepSubs(.transport_up);
             },
             .failed => |failure| try lab.print("era", .{ .failed = @tagName(failure) }),
@@ -235,7 +173,6 @@ const Lab = struct {
         lab.machine_timer_count += 1;
     }
 
-    /// Steps the catalog, traces it, and carries out its effects on the store.
     fn stepCatalog(lab: *Lab, event: catalog.Event) StepError!void {
         var out: catalog.Output = .{};
         lab.catalog.step(event, &out) catch |err| return lab.print("did", .{ .catalog_error = @errorName(err) });
@@ -243,7 +180,6 @@ const Lab = struct {
         for (out.effects()) |effect| switch (effect) {
             .send_page => {
                 lab.list_id = try lab.sendOperation(.list);
-                // Never written (the table refused it): the page failed.
                 if (lab.list_id == null and lab.catalog.pending != .none) try lab.stepCatalog(.page_failed);
             },
             .discard_pages => lab.store.discard(),
@@ -271,8 +207,6 @@ const Lab = struct {
         try lab.print("tools", .{ .event = event, .fresh = fresh, .count = lab.store.current.len(), .names = names[0..count] });
     }
 
-    /// Reads a tool list page into the store and says what it means for the
-    /// catalog. The engine takes this over in U12.
     fn pageEvent(lab: *Lab, body: @FieldType(wire.Response, "body")) StepError!catalog.Event {
         switch (body) {
             .failure => |f| return if (f.code == wire.code.invalid_params and lab.catalog.pending == .next) .invalid_cursor else .page_refused,
@@ -283,7 +217,6 @@ const Lab = struct {
                     error.OutOfMemory => return .page_failed,
                     else => return .page_refused,
                 };
-                // `invalid` is every tool the page's own reading refused, as it was before the engine counted them by reason.
                 const invalid = added.invalid + added.repeated_field + added.unreadable;
                 if (invalid + added.duplicate > 0) {
                     try lab.print("tools", .{ .event = "dropped", .invalid = invalid, .duplicate = added.duplicate });
@@ -293,8 +226,6 @@ const Lab = struct {
         }
     }
 
-    /// Classifies the answer to request `id` for the catalog: a list page, or
-    /// a tool call answer.
     fn catalogAnswer(lab: *Lab, id: request.Id, body: @FieldType(wire.Response, "body")) StepError!void {
         if (lab.list_id == id) {
             lab.list_id = null;
@@ -311,8 +242,6 @@ const Lab = struct {
         if (tools.suggestsChangedList(call)) try lab.stepCatalog(.invalidated);
     }
 
-    /// The `_meta` for an operation request: what detection chose, or else the
-    /// `--protocol-version` option.
     fn metaFor(lab: *const Lab, version: era.Version, id: request.Id) wire.Meta {
         if (lab.detecting) return era.meta(lab.detector.config, lab.client, version, id);
         return .{
@@ -325,9 +254,6 @@ const Lab = struct {
         };
     }
 
-    /// Sends an operation request (anything but detection) through the request
-    /// table. Once `detect` was used, the detector must allow it (VER-08) and
-    /// picks its version. Returns its id, or null when it wasn't sent.
     fn sendOperation(lab: *Lab, kind: enum { script, list, call }) StepError!?request.Id {
         var version: era.Version = .none;
         if (lab.detecting) {
@@ -345,8 +271,6 @@ const Lab = struct {
         return if (lab.table.next_id != id) id else null;
     }
 
-    /// Sends a listen for subscription `sub` (U10) through the request table,
-    /// then tells the subscription core its id.
     fn sendListen(lab: *Lab, sub: u8, filter: subscription.Filter, resend: bool) StepError!void {
         var version: era.Version = .none;
         if (lab.detecting) {
@@ -372,17 +296,12 @@ const Lab = struct {
             },
             .acknowledged => |a| try lab.print("sub", .{ .sub = a.sub, .acknowledged = a.filter }),
             .ended => |e| try lab.print("sub", .{ .sub = e.sub, .ended = @tagName(e.end) }),
-            // SUBS-04: on stdio a cancel is notifications/cancelled.
             .cancel_listen => |id| try lab.stepRequest(.{ .cancel_requested = id }),
-            // On stdio the listens go out when the process is back instead.
             .arm_retry => {},
             .relisten => |sub| try lab.sendListen(sub, lab.subs.subs[sub].asked, true),
         };
     }
 
-    /// Sends a detection message through the request table. An abandoned
-    /// probe is never cancelled: a legacy server must see nothing before
-    /// initialize.
     fn sendDetection(lab: *Lab, what: @FieldType(Lab, "pending")) StepError!void {
         const id = lab.table.next_id;
         lab.pending = what;
@@ -390,8 +309,6 @@ const Lab = struct {
         if (lab.table.next_id != id) lab.detection = .{ .id = id, .initialize = what == .initialize };
     }
 
-    /// Classifies the answer to request `id` for the detector: the detection
-    /// request's answer, or -32022 to an operation request.
     fn eraAnswer(lab: *Lab, id: request.Id, body: @FieldType(wire.Response, "body")) !void {
         const config = lab.detector.config;
         if (lab.detection) |pending| if (pending.id == id) {
@@ -404,7 +321,6 @@ const Lab = struct {
         };
     }
 
-    /// Starts detection for each new process once `detect` was used.
     fn syncEra(lab: *Lab) !void {
         const c = lab.process.conn;
         if (!lab.detecting or c.state != .running or c.generation == lab.era_generation) return;
@@ -422,7 +338,6 @@ const Lab = struct {
         return std.Io.Clock.awake.now(lab.io).toMilliseconds();
     }
 
-    /// Steps the request table and carries out its effects.
     fn stepRequest(lab: *Lab, event: request.Event) StepError!void {
         var out: request.Output = .{};
         lab.table.step(event, &out) catch |err| return lab.print("did", .{ .request_error = @errorName(err) });
@@ -430,15 +345,12 @@ const Lab = struct {
         var lost: ?request.Id = null;
         for (out.effects()) |effect| switch (effect) {
             .write_request => |w| lab.sendEncoded(.request, w.id) catch {
-                // Not written (the connection isn't running): the request is lost.
                 lost = w.id;
             },
             .send_cancel => |id| lab.sendEncoded(.notification, id) catch {},
             .deliver => |d| {
                 if (d.id < max_ids) lab.outcomes[d.id] = d.outcome;
                 try lab.print("outcome", .{ .id = d.id, .outcome = @tagName(d.outcome) });
-                // Answers are classified where they arrive; here only a
-                // detection request that ended without one.
                 const unanswered = d.outcome != .result and d.outcome != .peer_error;
                 if (lab.detection) |pending| if (pending.id == d.id and unanswered) {
                     lab.detection = null;
@@ -449,7 +361,6 @@ const Lab = struct {
                     try lab.stepCatalog(.page_failed);
                 }
                 if (unanswered and d.id < max_ids) lab.call_ids.unset(d.id);
-                // SUBS-03: a server's notifications/cancelled ended a listen.
                 if (d.outcome == .ended) try lab.stepSubs(.{ .final = .{ .id = d.id, .end = .server_cancelled } });
             },
             .arm_timer => |a| {
@@ -478,7 +389,6 @@ const Lab = struct {
         if (lost) |id| try lab.stepRequest(.{ .transport_lost = id });
     }
 
-    /// Encodes request `id` (or a cancel for it) and writes it to the server.
     fn sendEncoded(lab: *Lab, kind: core.MessageKind, id: request.Id) !void {
         var buffer: std.Io.Writer.Allocating = .init(lab.gpa);
         defer buffer.deinit();
@@ -506,7 +416,6 @@ const Lab = struct {
         try lab.process.send(kind, buffer.written());
     }
 
-    /// Feeds what the host saw into the request table.
     fn handle(lab: *Lab, incoming: mcp.stdio.Incoming) !void {
         switch (incoming) {
             .message => |m| {
@@ -519,16 +428,13 @@ const Lab = struct {
                         } });
                         try lab.eraAnswer(id, r.body);
                         try lab.catalogAnswer(id, r.body);
-                        // A result ends a listen gracefully, an error refuses it.
                         if (id < max_ids and lab.listen_ids.isSet(id)) try lab.stepSubs(.{ .final = .{ .id = id, .end = if (r.body == .result) .result else .refused } });
                     } else if (r.body == .failure and lab.detector.pending == .discover) {
-                        // An error without an id during the probe means a legacy server.
                         _ = try lab.stepEra(.legacy_answer);
                     },
                     .notification => |n| if (std.mem.eql(u8, n.method, "notifications/cancelled")) {
                         if (subscriptions.cancelledId(n.params)) |id| try lab.stepRequest(.{ .server_cancel_received = id });
                     } else if (subscriptions.subscriptionId(n.params)) |sid| switch (subscriptions.notice(n.method, n.params)) {
-                        // SUBS-02: on stdio the subscriptionId is the only way to tell them apart.
                         .acknowledged => |f| try lab.stepSubs(.{ .acknowledged = .{ .id = sid, .filter = f } }),
                         .changed => |kind| try lab.stepSubs(.{ .notified = .{ .id = sid, .kind = kind } }),
                         .other => {},
@@ -539,7 +445,6 @@ const Lab = struct {
                         const value = std.fmt.parseFloat(f64, found[1] orelse return) catch return;
                         try lab.stepRequest(.{ .progress_received = .{ .token = token, .value = value } });
                     } else if (std.mem.eql(u8, n.method, "notifications/tools/list_changed")) {
-                        // Invalidates everything cached for the server.
                         try lab.stepCatalog(.invalidated);
                     },
                     .request => {},
@@ -551,18 +456,14 @@ const Lab = struct {
                 try lab.print("seen", .{ .state = @tagName(c.state), .lost = c.lost });
                 if (c.lost) {
                     for (lab.table.slots) |slot| if (slot.used) try lab.stepRequest(.{ .transport_lost = slot.id });
-                    // SUBS-05: the exit ends every listen.
                     if (lab.subs.up) try lab.stepSubs(.transport_down);
                 }
-                // A subscription waiting to listen again is demand.
                 if (c.state == .idle and lab.subs.waiting()) lab.process.start() catch {};
             },
             .timeout => {},
         }
     }
 
-    /// Handles one event or due timer, waiting at most until `until_ms`.
-    /// Returns what arrived, or `timeout`.
     fn pump(lab: *Lab, until_ms: i64) !mcp.stdio.Incoming {
         var wait = until_ms;
         for (lab.timers[0..lab.timer_count]) |t| wait = @min(wait, t.due_ms);
@@ -585,7 +486,6 @@ const Lab = struct {
                 }
             } else p += 1;
         }
-        // Fire every request timer that is due.
         var i: usize = 0;
         while (i < lab.timer_count) {
             if (lab.timers[i].due_ms <= lab.now()) {
@@ -636,7 +536,6 @@ const Lab = struct {
         }
     }
 
-    /// Runs one script line. Returns false when an expectation isn't met.
     fn run(lab: *Lab, line: []const u8) !bool {
         var words = std.mem.tokenizeScalar(u8, line, ' ');
         const verb = words.next() orelse return true;
@@ -725,7 +624,6 @@ const Lab = struct {
     }
 };
 
-/// A comma-separated version list, for --preferred and --legacy.
 fn versionList(arena: std.mem.Allocator, text: []const u8) ![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     var versions = std.mem.tokenizeScalar(u8, text, ',');

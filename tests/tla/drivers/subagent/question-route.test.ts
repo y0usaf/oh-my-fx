@@ -1,17 +1,3 @@
-// Runs the built fx along tests/tla/subagent/QuestionRoute.tla. Each walk plays
-// main and its subagents against a local gateway: a subagent asks with
-// ask_user_question, and its parent answers it with a message back, relays it
-// to its own parent, or, as main, asks the user in main's own box. fx ask runs
-// the walks with one level of subagents, a parent busy in a shell command, two
-// children, and a closed child; the app in tmux runs the walks where the user
-// answers main's box or presses Esc, and the one with a subagent's own child.
-// The driver reads what fx did from the requests it sends: each tool result of
-// the walk's calls and each message an agent's turn takes. It has TLC check
-// each walk against the model (QuestionRouteTrace.tla), and planted changes to
-// an accepted walk must be rejected.
-//
-//   bun test ./tests/tla/drivers/subagent/question-route.test.ts
-//   FX_BIN=<binary>   drives another build; fx before the change fails every walk
 import { expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -27,7 +13,6 @@ const NOT_SENT = "fx could not send your question to your parent";
 const CANCELLED = "(user cancelled the question)";
 const STOPPED = "aborted by user";
 
-// The model's agents and the names the walks give them in fx.
 type Agent = "main" | "c" | "d" | "g";
 const realName: Record<Exclude<Agent, "main">, string> = { c: "alpha", d: "delta", g: "gamma" };
 const modelName: Record<string, Agent> = { alpha: "c", delta: "d", gamma: "g" };
@@ -59,7 +44,6 @@ type Message = { role: string; content: unknown };
 const prompt = (body: string): Message[] => (JSON.parse(body) as { prompt?: Message[] }).prompt ?? [];
 const hasTools = (body: string) => body.includes('"tools"');
 
-/** The model name of the agent a request is from: a subagent's system prompt names it. */
 function agentOf(body: string): Agent | null {
   for (const message of prompt(body)) {
     if (message.role !== "system") continue;
@@ -69,10 +53,8 @@ function agentOf(body: string): Agent | null {
   return body.includes(MAIN_MARK) ? "main" : null;
 }
 
-/** Every user message's text, oldest first. */
 const userTexts = (body: string) => prompt(body).filter((message) => message.role === "user").map((message) => contentText(message.content));
 
-/** The tool results of a request, in order, as [call id, output]. */
 function toolResults(body: string): Array<[string, string]> {
   const results: Array<[string, string]> = [];
   for (const message of prompt(body)) {
@@ -84,7 +66,6 @@ function toolResults(body: string): Array<[string, string]> {
   return results;
 }
 
-/** The ids of every tool call the request's history holds. */
 function toolCallIds(body: string): string[] {
   const ids: string[] = [];
   for (const message of prompt(body)) {
@@ -96,7 +77,6 @@ function toolCallIds(body: string): string[] {
   return ids;
 }
 
-/** Whether the request's current turn, after its latest user message, holds a tool result. */
 function turnHasResult(body: string): boolean {
   const messages = prompt(body);
   const last = messages.findLastIndex((message) => message.role === "user");
@@ -114,7 +94,6 @@ const askFor = (asker: Agent, about: Agent) => call(`ask_${asker}_${about}`, "as
 const answerTo = (k: Agent, s: Agent, text: string) =>
   subagent(`answer_${k}_${s}`, { action: "message", agent: realName[k as Exclude<Agent, "main">], message: `QRA_${s} ${text}` });
 
-/** What the driver reads of fx: it turns each request into observations, once each. */
 class Recorder {
   observations: Obs[] = [];
   errors: string[] = [];
@@ -136,9 +115,7 @@ class Recorder {
     this.observations.push({ op: "answer", a, k, s, out });
   }
 
-  /** Reads one request of agent `who`. */
   read(who: Agent, body: string) {
-    // Each result of a walk's call, in the order the agent's calls ran.
     for (const [id, output] of toolResults(body)) {
       const key = `${who}:${id}`;
       if (this.seenResults.has(key)) continue;
@@ -156,15 +133,10 @@ class Recorder {
         this.observations.push({ op: "close", k: parts[1] as Agent });
       } else if (parts[0] === "askuser" && parts.length === 2) {
         this.observations.push({ op: "askuser", s: parts[1] as Agent });
-        // Esc on main's box ends main's turn; a box answered as cancelled
-        // leaves the turn running.
         if (output.includes(STOPPED)) this.observations.push({ op: "userstop", a: who });
         else this.observations.push({ op: output.includes(CANCELLED) ? "usercancel" : "useranswer" });
       }
     }
-    // Each message the agent's turn took, oldest first. A take can show
-    // before the call that sent it reads its result, so the send is
-    // recorded first.
     const ids = new Set(toolCallIds(body));
     for (const text of userTexts(body)) {
       for (const match of text.matchAll(/QRQ_([cdg])_([cdg])/g)) {
@@ -180,8 +152,6 @@ class Recorder {
       for (const match of text.matchAll(/QRA_([cdg])/g)) {
         if (who === "main") continue;
         const about = match[1] as Agent;
-        // Only the conversation that asked reads the answer: a new subagent
-        // of a closed one's name has no ask in its history.
         if (!ids.has(`ask_${who}_${about}`)) {
           if (!this.closed.has(who)) this.errors.push(`${who}: an answer about ${about} reached a turn that never asked`);
           continue;
@@ -320,14 +290,10 @@ async function checkTrace(observations: Obs[], dir: string): Promise<Verdict> {
   return "TOOL_ERROR";
 }
 
-// The walks. Each step answers one request of one agent; a step that sees
-// its own call's result ends its turn.
 const task = (k: Exclude<Agent, "main">, text = "QRT do your task") => subagent(`task_${k}`, { action: "message", agent: realName[k], message: text });
 const childAsks: Step = (who, body) => (who === "main" || turnHasResult(body) ? final(`QRW_${who}_DONE`) : askFor(who, who));
-/** Whether any user message of the request holds `text`: fx can group a turn's new messages. */
 const said = (body: string, text: string) => userTexts(body).some((entry) => entry.includes(text));
 
-/** main starts c, and answers its question itself. */
 const answerSelf: Walk = {
   name: "answer-self",
   surface: "ask",
@@ -345,9 +311,6 @@ const answerSelf: Walk = {
   ],
 };
 
-/** main is in a shell command when c asks: the question waits for the command, then joins main's turn.
- * The command says it started with one file, and runs until the driver sees c's question sent and
- * writes the other, so c asks inside it whatever the timing. */
 let tookAfterShell = false;
 const busyParent: Walk = {
   name: "busy-parent",
@@ -369,7 +332,6 @@ const busyParent: Walk = {
     if (!ids.includes("main_shell")) {
       rmSync(started, { force: true });
       rmSync(release, { force: true });
-      // Bounded at 30 s, so a walk that never sends the question still ends.
       const command = `touch '${started}'; i=0; while [ ! -e '${release}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; echo QRW_SHELL_DONE`;
       return call("main_shell", "shell", { action: "run", command });
     }
@@ -382,9 +344,6 @@ const busyParent: Walk = {
   expect: answerSelf.expect,
 };
 
-/** main starts c and d; each asks, and each answer reaches its own asker. The two run side by
- * side, and the driver sees a question as sent only at its asker's next request, so d asks only
- * once the driver saw c's question sent: the order the driver records is the mailbox's. */
 const twoChildren: Walk = {
   name: "two-children",
   surface: "ask",
@@ -415,7 +374,6 @@ const twoChildren: Walk = {
   ],
 };
 
-/** main reads c's question, closes c, then answers: the answer starts a new subagent of that name, never the asker. */
 const closedChild: Walk = {
   name: "closed-child",
   surface: "ask",
@@ -435,8 +393,6 @@ const closedChild: Walk = {
   ],
 };
 
-/** main asks the user in its own box, and answers c with what the user chose,
- * or itself once Esc ended main's turn. */
 function userWalk(name: string, key: "1" | "Escape"): Walk {
   return {
     name,
@@ -472,7 +428,6 @@ function userWalk(name: string, key: "1" | "Escape"): Walk {
   };
 }
 
-/** g asks c; c relays it to main; main answers c, and c answers g. */
 const nested: Walk = {
   name: "nested",
   surface: "app",
@@ -531,13 +486,9 @@ test("planted changes to an accepted walk are rejected", async () => {
   const index = (walk: Obs[], match: (o: Obs) => boolean) => walk.findIndex(match);
   const firstAnswer = index(two!, (o) => o.op === "answer" && o.k === "c");
   const tampered: Array<[string, Obs[]]> = [
-    // c's answer goes to d.
     ["answer to the wrong child", two!.map((o, i) => (i === firstAnswer ? { ...o, k: "d" } : o))],
-    // main reads a question nobody asked.
     ["take without ask", two!.filter((o) => !(o.op === "ask" && o.a === "c"))],
-    // A child's question is read by its grandparent.
     ["question skips its parent", deep!.map((o) => (o.op === "take" && o.kind === "question" && o.a === "c" ? { ...o, a: "main" as Agent } : o))],
-    // The user answers a box main never opened.
     ["user answers no box", [...deep!, { op: "useranswer" }]],
   ];
   for (const [name, walk] of tampered) {

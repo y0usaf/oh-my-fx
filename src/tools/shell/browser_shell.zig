@@ -171,7 +171,5 @@ test "browser shell decode parses its arguments in the scratch allocator and lea
         .failure => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqual(@as(usize, 4096), std.mem.count(u8, input.command, "a line\n"));
-    // The turn keeps the input's copy. The parse, another copy, went back
-    // when decode returned.
     try std.testing.expect(turn.requested_bytes < input.command.len + 4096);
 }

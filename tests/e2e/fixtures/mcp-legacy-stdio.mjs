@@ -5,8 +5,6 @@ const pidPath = process.env.FX_MCP_PID_PATH;
 const resultText = process.env.FX_MCP_RESULT_TEXT ?? "LEGACY_MCP_TOOL_RESULT";
 const mode = process.env.FX_MCP_MODE ?? "normal";
 const invalidationReleasePath = process.env.FX_MCP_INVALIDATION_RELEASE_PATH;
-// By default an old server that never heard of server/discover, at the
-// oldest version fx speaks.
 const legacyVersion = process.env.FX_MCP_LEGACY_VERSION ?? "2025-03-26";
 const discoveryVersions = process.env.FX_MCP_LEGACY_DISCOVERY_VERSIONS?.split(",");
 const discoveryMethodNotFound = process.env.FX_MCP_LEGACY_DISCOVERY_METHOD_NOT_FOUND === "1";
@@ -19,28 +17,20 @@ const elicitationUrl = process.env.FX_MCP_ELICITATION_URL ?? "https://example.te
 const urlRequiredOperation = process.env.FX_MCP_URL_REQUIRED_OPERATION ?? "tools";
 let buffer = Buffer.alloc(0);
 let messageCount = 0;
-// `initialize` is the first message, or the second after a discovery probe.
 let sawDiscovery = false;
 let toolsListCalls = 0;
 let currentToolName = "echo";
 let pendingToolCall = null;
-// FX_MCP_MODE=ping_before_initialize: the initialize answer, held until the
-// client answers this server's ping, as a server that blocks on it would.
 let pendingInitialize = null;
 let urlRequiredSent = false;
 let completionStage = 0;
 
-// Written whole: tests poll for the file and read it at once, and the temp
-// name is this process's own: two copies can share one pid path
-// (mcp-shared.test.ts "stdio MCP fixtures that share one pid path").
 if (pidPath) {
   const pidTempPath = `${pidPath}.${process.pid}.tmp`;
   writeFileSync(pidTempPath, String(process.pid));
   renameSync(pidTempPath, pidPath);
 }
 
-// Startup failure modes model a package runner that exits before the server
-// answers initialize, printing npm-style diagnostics to stderr.
 const startupFailure = mode === "startup_exit" || mode === "startup_exit_after_delay";
 if (startupFailure) {
   const fail = () => process.stderr.write(
@@ -51,8 +41,6 @@ if (startupFailure) {
   else setTimeout(fail, 400);
 }
 
-// FX_MCP_ESCAPE_KEYS=mode,url: write each of these keys with one \uXXXX escape (mode becomes m\u006fde) in every
-// message this server sends. The bytes still mean the same key to any JSON reader that decodes keys.
 const escapedKeys = (process.env.FX_MCP_ESCAPE_KEYS ?? "").split(",").filter(Boolean);
 function writeEscapedKeys(line) {
   for (const key of escapedKeys) {
@@ -64,23 +52,10 @@ function writeEscapedKeys(line) {
 
 function send(message) {
   let line = writeEscapedKeys(JSON.stringify(message));
-  // A form schema given as raw JSON text goes out as written, with its escapes.
   if (rawFormSchema !== undefined) line = line.replace(`"${rawFormSchemaMark}"`, () => rawFormSchema);
   process.stdout.write(`${line}\n`);
 }
 
-// FX_MCP_MODE=refused_reply: each tools/call follows its entry in FX_MCP_REFUSED's `calls`, a JSON
-// array of { bad, then, slowMs, progressEveryMs }. `bad` first writes a line fx refuses and cannot
-// attach to a call: "utf8_last" (bytes that are not UTF-8, the id after them), "deep_last" (JSON
-// nested past the engine's limit, the id last), "garbage" (a line with no JSON, as a notification
-// the server mangled would be), "cut_no_id" (a reply cut in the middle, with no id), "duplicate_id" (the
-// id twice, which names no call) or, with the id first, so that fx can still tell which call the line
-// answers and ends it at once: "utf8_first" (bytes that are not UTF-8 after it), "deep_first" (JSON nested
-// past the engine's limit after it), "cut" (the reply cut in the middle after it), "duplicate_escaped"
-// (`result` twice, the second time written `r\u0065sult`, which JSON reads as the same name) or "other_id"
-// (the id of a call that is not in flight, then bytes that are not UTF-8). `then` is "silent" (nothing
-// more), "exit" (the server exits), or by default the valid reply, `slowMs` later, with progress
-// for the call's own token every `progressEveryMs` until then.
 const refused = JSON.parse(process.env.FX_MCP_REFUSED ?? "{}");
 let refusedCalls = 0;
 
@@ -273,7 +248,6 @@ function handle(message) {
   log(message);
 
   if (pendingToolCall && message.id === "legacy-elicitation") {
-    // With a raw form schema the answer is whatever the test gave: the wire log has it.
     if (rawFormSchema === undefined) {
       if (message.jsonrpc !== "2.0" || message.result?.action !== "accept") process.exit(8);
       const answer = message.result?.content?.choice;
@@ -348,7 +322,6 @@ function handle(message) {
   }
   if (message.method === "initialize") {
     if (startupFailure) return;
-    // Answer with output fx must reject; the process itself stays up.
     if (mode === "startup_garbage") {
       process.stdout.write("not json\n");
       return;
@@ -363,12 +336,8 @@ function handle(message) {
     }
     if (requestedVersion === "2025-11-25") {
       const capability = message.params?.capabilities?.elicitation;
-      // URL questions exist from 2025-11-25; an older server answers with its
-      // own version and never asks for one.
       const asksForUrl = (mode === "url_required_error" || mode === "url_required_multiple") &&
         legacyVersion === "2025-11-25";
-      // FX_MCP_ALLOW_FORM_ONLY=1 lets a client that declares forms and no URLs connect, to see what fx
-      // does with a URL question it cannot take.
       const formOnly = process.env.FX_MCP_ALLOW_FORM_ONLY === "1" && capability?.form != null;
       if (
         (mode === "direct_form" || asksForUrl) &&
@@ -518,13 +487,6 @@ function handle(message) {
       return;
     }
     if (mode === "invalid_params") {
-      // A server built on the Go MCP SDK refuses arguments of the wrong type
-      // with -32602, in its validator's words, then the tool's schema, as
-      // Datadog's server does.
-      // A server may explain a refusal in the error's data: FX_MCP_PROTOCOL_ERROR_DATA is
-      // its JSON, FX_MCP_PROTOCOL_ERROR_DATA_BYTES is a data member of about that size,
-      // and FX_MCP_PROTOCOL_ERROR_CODE is the code. FX_MCP_PROTOCOL_ERROR_FAULT breaks the
-      // reply: "pieces" writes it in small chunks, and "cut" stops in the middle of it.
       const dataBytes = process.env.FX_MCP_PROTOCOL_ERROR_DATA_BYTES;
       const dataText = process.env.FX_MCP_PROTOCOL_ERROR_DATA;
       const reply = {
@@ -532,7 +494,6 @@ function handle(message) {
         id: message.id,
         error: {
           code: Number(process.env.FX_MCP_PROTOCOL_ERROR_CODE ?? -32602),
-          // FX_MCP_PROTOCOL_ERROR_MESSAGE replaces the whole message.
           message: process.env.FX_MCP_PROTOCOL_ERROR_MESSAGE ??
             ('validating "arguments": validating root: validating /properties/limit: ' +
               'type: "40" has type "string", want "number"\n\n' +
@@ -546,7 +507,6 @@ function handle(message) {
         },
       };
       const fault = process.env.FX_MCP_PROTOCOL_ERROR_FAULT;
-      // FX_MCP_PROTOCOL_ERROR_DATA_RAW is the data's text, written as it is, spaces and all.
       const rawData = process.env.FX_MCP_PROTOCOL_ERROR_DATA_RAW;
       if (rawData !== undefined) {
         reply.error.data = "@@RAW@@";
@@ -561,7 +521,6 @@ function handle(message) {
       if (fault === "cut") {
         process.stdout.write(line.slice(0, Math.floor(line.length / 2)), () => process.exit(0));
       } else {
-        // "pieces": 1,000 bytes at a time, with a breath between them.
         let sent = 0;
         const next = () => {
           if (sent >= line.length) return process.stdout.write("\n");
@@ -673,15 +632,10 @@ process.stdin.on("data", (chunk) => {
   }
 });
 
-// FX_MCP_DEEP_SITE nests JSON at one place, for the depth limit on a server's JSON. FX_MCP_DEEP_DEPTH is the
-// nesting depth of the root value fx checks (the result for the result sites, the tool object for the tool
-// sites), FX_MCP_DEEP_ID_LAST (any value) writes a result's id after the result, FX_MCP_DEEP_SHAPE is object (the default), array or mixed. Sites: structured, content_meta,
-// content_annotations, error_data, tool_meta, tool_annotations, tool_icons.
 function deepSite() {
   return process.env.FX_MCP_DEEP_SITE ?? "";
 }
 
-/** A value with exactly `depth` containers inside one another, and 1 at the bottom. */
 function deepValue(depth, objectRoot) {
   const shape = process.env.FX_MCP_DEEP_SHAPE ?? "object";
   let text = "1";
@@ -697,7 +651,6 @@ function sendDeepText(message, replacements) {
   let text = JSON.stringify(message);
   for (const [marker, value] of Object.entries(replacements)) text = text.replace(`"${marker}"`, () => value);
   if (process.env.FX_MCP_DEEP_FAULT === "cut") {
-    // The reply stops in the middle of the nesting, as a server that dies while writing it.
     process.stdout.write(text.slice(0, Math.floor(text.length / 2)), () => process.exit(0));
     return;
   }
@@ -715,7 +668,6 @@ function sendDeepToolList(message) {
   if (site === "tool_meta") deep._meta = "@@DEEP@@";
   if (site === "tool_annotations") deep.annotations = { x: "@@DEEP@@" };
   if (site === "tool_icons") deep.icons = [{ src: "https://example.test/icon.png", x: "@@DEEP@@" }];
-  // The tool object is one level, and the field's own wrapper levels come out of the depth.
   const inner = site === "tool_meta" ? depth - 1 : site === "tool_annotations" ? depth - 2 : depth - 3;
   const good = {
     name: currentToolName,
@@ -749,7 +701,6 @@ function sendDeepResult(message) {
     result.content[0].annotations = { x: "@@DEEP@@" };
     inner = depth - 4;
   }
-  // FX_MCP_DEEP_ID_LAST writes the id after the result, so a line fx cannot read names no call.
   const reply = process.env.FX_MCP_DEEP_ID_LAST ? { jsonrpc: "2.0", result, id: message.id } : { jsonrpc: "2.0", id: message.id, result };
   sendDeepText(reply, { "@@DEEP@@": deepValue(inner, site === "structured" || site === "content_meta") });
 }

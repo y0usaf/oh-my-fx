@@ -1,8 +1,3 @@
-// The engine stages: the harness built from the real
-// src/core/shared/fuzzy_match.zig (or a planted-bug copy) answers the edge
-// table, seeded random cases checked against the oracle and by TLC, random
-// listings built by its `Ranking` and `Filter`, the laws on its own answers,
-// and the stress budgets in design/GOAL.md.
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT } from "../lib/tlc.ts";
@@ -13,14 +8,10 @@ import { floorListings, randomListings } from "./mutations.ts";
 import { judgeCases, judgeListings, modelMatch } from "./tlc-cases.ts";
 
 const SHARED = join(REPO_ROOT, "src", "core", "shared");
-// The engine and the files it imports, copied so a planted bug never
-// touches src/.
 const ENGINE_FILES = ["fuzzy_match.zig", "ascii_case.zig", "display_width.zig", "unicode_display_data.zig"];
 
 export type Answer = { tier: Tier; field: number | null };
 
-/// Builds the harness from a copy of the engine in `dir`, with an optional
-/// replacement for fuzzy_match.zig. Throws with the compiler's output.
 export function buildHarness(dir: string, optimize: "Debug" | "ReleaseSafe" = "Debug", engineText?: string): string {
   const src = join(dir, "engine");
   mkdirSync(src, { recursive: true });
@@ -40,7 +31,6 @@ export function buildHarness(dir: string, optimize: "Debug" | "ReleaseSafe" = "D
 
 const fieldJson = (fields: Field[]) => fields.map((f) => ({ h: hex(f.bytes), k: f.kind }));
 
-/// Runs every request through one harness process, in order.
 async function ask(bin: string, requests: unknown[]): Promise<string[]> {
   const proc = Bun.spawn([bin], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   const stdin = proc.stdin as import("bun").FileSink;
@@ -73,9 +63,6 @@ async function engineListings(bin: string, lists: List[]): Promise<ListingAnswer
   return lines.map((line) => JSON.parse(line) as ListingAnswer);
 }
 
-/// How many listings differ from the oracle's, and how many disagree with
-/// themselves: `at` and `count` must read back what the walk shows, and
-/// `rankOf` must give each shown row its place.
 function compareListings(lists: List[], answers: ListingAnswer[]) {
   let inconsistent = 0;
   let differ = 0;
@@ -90,9 +77,6 @@ function compareListings(lists: List[], answers: ListingAnswer[]) {
   return { inconsistent, differ };
 }
 
-/// The real `Ranking` and `Filter` on seeded random listings and on lists
-/// built to make R11 matter: each agrees with itself and with the oracle,
-/// and TLC judges the first `tlcSample`.
 export async function listingsThroughEngine(dir: string, bin: string, seed: number, tlcSample: number) {
   const random = randomCases(seed, 3000, 32);
   const lists = [...floorListings(random, 400), ...randomListings(random)];
@@ -103,15 +87,12 @@ export async function listingsThroughEngine(dir: string, bin: string, seed: numb
   return { listings: lists.length, inconsistent, differ, tlcListings: sample.length, tlcBad: judged.bad.length };
 }
 
-/// The edge table through the engine: every answer must be the expected one.
 export async function edgeThroughEngine(bin: string, edge: Case[]) {
   const answers = await engineAnswers(bin, edge);
   const wrong = edge.flatMap((c, i) => (same(answers[i]!, c.expect!) ? [] : [{ id: c.id, got: answers[i]!, want: c.expect! }]));
   return { cases: edge.length, wrong };
 }
 
-/// Seeded random cases: the engine against the oracle on all of them, and
-/// TLC on the first `tlcSample` with the edge table.
 export async function randomThroughEngine(dir: string, bin: string, edge: Case[], seed: number, count: number, tlcSample: number) {
   const random = randomCases(seed, count, 64);
   const answers = await engineAnswers(bin, random);
@@ -125,7 +106,6 @@ export async function randomThroughEngine(dir: string, bin: string, edge: Case[]
   return { cases: random.length, differ, tlcCases: sample.length, tlcBad: judged.bad.length };
 }
 
-/// The query's prefixes, one character at a time, as the model counts them.
 function characterPrefixes(bytes: Uint8Array): Uint8Array[] {
   const out: Uint8Array[] = [];
   let index = 0;
@@ -139,12 +119,9 @@ function characterPrefixes(bytes: Uint8Array): Uint8Array[] {
 
 const UPPER_ASCII = (bytes: Uint8Array) => bytes.map((b) => (b >= 0x61 && b <= 0x7a ? b - 32 : b));
 const WHITESPACE = new Set([0x20, 0x09, 0x0a, 0x0d]);
-/// L2 covers prefixes with a word character, and blank ones.
 const narrowingApplies = (bytes: Uint8Array) =>
   bytes.every((b) => WHITESPACE.has(b)) || bytes.some((b) => b >= 0x80 || (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a));
 
-/// L2, L3, and L4 checked on the engine's own answers, independent of the
-/// oracle: narrowing over every prefix, substring hits kept, and case.
 export async function lawsOnEngine(bin: string, seed: number, count: number) {
   const base = randomCases(seed, count, 48);
   const probes: Case[] = [];
@@ -160,14 +137,12 @@ export async function lawsOnEngine(bin: string, seed: number, count: number) {
   const baseAnswers = await engineAnswers(bin, base);
   const probeAnswers = await engineAnswers(bin, probes);
   const broken: { law: string; id: string; query: string }[] = [];
-  // L2: when the whole query matches, so does every prefix it covers.
   probeAnswers.forEach((answer, k) => {
     const { kind, of } = kinds[k]!;
     const c = base[of]!;
     if (kind === "narrow" && baseAnswers[of]!.tier !== "none" && answer.tier === "none") broken.push({ law: "Narrowing", id: c.id, query: hex(probes[k]!.query) });
     if (kind === "upper" && !same(answer, baseAnswers[of]!)) broken.push({ law: "CaseInsensitive", id: c.id, query: hex(c.query) });
   });
-  // L3: a field that holds the whole trimmed query keeps the item at substring or better.
   base.forEach((c, i) => {
     const t = oracle.trim(atoms(c.query));
     const holds = c.fields.some((f) => oracle.contains(atoms(f.bytes), t));
@@ -176,7 +151,6 @@ export async function lawsOnEngine(bin: string, seed: number, count: number) {
   return { cases: base.length, probes: probes.length, broken };
 }
 
-/// The words B1's items are made of.
 const B1_WORDS = ["fix", "renderer", "add", "oauth", "login", "flow", "update", "skills", "menu", "fuzzy", "search", "session", "model", "picker", "cache", "test", "e2e", "zig", "release", "notes"];
 const EVERYDAY_WORDS = "the quick brown fox jumps over the lazy dog while a model renders the session and fixes login flow before release notes ship to every user who searches".split(" ");
 
@@ -196,24 +170,18 @@ function realisticItems(rand: () => number, n: number): Field[][] {
 const REALISTIC_QUERIES = ["fix", "oauth login", "fzsr", "renderer", "release notes", "model picker", "e2e", "zig", "cache test", "skills menu",
   "fuzzy", "sesion", "upd", "notes flow", "add", "picker", "login", "test", "rn", "mp"];
 
-/// `fastestNs` is the quickest of `passes` runs of every query over every
-/// item: on a shared machine the minimum is the measure load disturbs least.
 async function bench(bin: string, items: Field[][], queries: Uint8Array[], passes: number, legacy = false): Promise<{ fastestNs: number; matches: number }> {
   const [line] = await ask(bin, [{ bench: { items: items.map(fieldJson), queries: queries.map(hex), passes, legacy } }]);
   const parsed = JSON.parse(line!) as { ns: number; min_ns: number; passes: number; matches: number };
   return { fastestNs: parsed.min_ns, matches: parsed.matches / passes };
 }
 
-/// B1 to B5 from design/GOAL.md, on a ReleaseSafe harness. Times are the
-/// fastest of several runs; today's scan runs on the same input beside the
-/// engine for scale.
 export async function stress(bin: string, seed: number) {
   const rand = seededRandom(seed);
   const queries = REALISTIC_QUERIES.map(utf8);
   const results: Record<string, unknown> = {};
   const failures: string[] = [];
 
-  // B1: 5,000 realistic items, 20 queries; one pass is one query over all items.
   const items5k = realisticItems(rand, 5000);
   const b1 = await bench(bin, items5k, queries, 7);
   const b1Today = await bench(bin, items5k, queries, 7, true);
@@ -221,10 +189,6 @@ export async function stress(bin: string, seed: number) {
   results.B1 = { perPassMs: b1PerPassMs, todayPerPassMs: b1Today.fastestNs / queries.length / 1e6, matchesPerPass: b1.matches / queries.length, todayMatchesPerPass: b1Today.matches / queries.length, budgetMs: 5 };
   if (!(b1PerPassMs < 5)) failures.push(`B1: ${b1PerPassMs.toFixed(3)} ms per pass, budget 5 ms`);
 
-  // B2: adversarial repeats against today's substring scan on the same
-  // input. The query is shorter than the fields so today's scan compares at
-  // every position instead of stopping at once, and each field holds every
-  // query character so no character filter can skip the work.
   const field = () => utf8(`b${"a".repeat(239)}`);
   const adversarial = Array.from({ length: 1000 }, () => [
     { bytes: field(), kind: "name" as const }, { bytes: field(), kind: "text" as const }, { bytes: field(), kind: "text" as const },
@@ -236,7 +200,6 @@ export async function stress(bin: string, seed: number) {
   results.B2 = { engineMs: engine.fastestNs / 1e6, todayMs: legacy.fastestNs / 1e6, ratio, budget: 4 };
   if (!(ratio <= 4)) failures.push(`B2: ${ratio.toFixed(2)} times today's scan, budget 4`);
 
-  // B3: linear growth.
   const growth: { items: number; perPassMs: number }[] = [];
   for (const n of [1000, 2000, 4000, 8000]) {
     const items = realisticItems(rand, n);
@@ -249,16 +212,12 @@ export async function stress(bin: string, seed: number) {
     if (step > 2.5) failures.push(`B3: ${growth[i - 1]!.items} to ${growth[i]!.items} items took ${step.toFixed(2)} times longer, budget 2.5`);
   }
 
-  // B4: random bytes up to 4 KiB; every answer well formed.
   const huge = randomCases(seed + 1, 400, 4096).map((c) => ({ ...c, query: c.query.slice(0, 4096) }));
   const answers = await engineAnswers(bin, huge);
   const malformed = answers.filter((a, i) => !(a.tier in TIER_RANK) || (a.tier === "none") !== (a.field === null) || (a.field !== null && (a.field < 0 || a.field >= huge[i]!.fields.length)));
   results.B4 = { cases: huge.length, malformed: malformed.length };
   if (malformed.length > 0) failures.push(`B4: ${malformed.length} malformed answers`);
 
-  // B5: 64 KiB pastes over B1's items. Words from B1's own vocabulary are
-  // the worst case, since every item holds most of them and every query
-  // word must match (R4); R12 is what keeps each item's cost to its fields.
   const paste = (pieces: string[]) => {
     let out = "";
     for (let i = 0; out.length < 65536; i += 1) out += `${pieces[i % pieces.length]} `;
@@ -275,8 +234,6 @@ export async function stress(bin: string, seed: number) {
   return { results, failures };
 }
 
-/// Each planted engine bug, built and run on the edge table and random
-/// cases: it must change at least one answer.
 export async function codeMutations(dir: string, edge: Case[], seed: number, bugs: { id: string; find: string; replace: string }[]) {
   const original = readFileSync(ENGINE_SOURCE, "utf8");
   const random = randomCases(seed, 1500, 48);

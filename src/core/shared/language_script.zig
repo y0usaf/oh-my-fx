@@ -68,29 +68,13 @@ const Quote = enum {
     curly_double,
 };
 
-/// Where a character sits for the prose profiles: in prose, in a code span,
-/// inside a quotation or brackets, or on the quote mark or bracket that opens
-/// or closes one.
 const Place = enum { prose, code, quoted, mark };
 
-/// Follows the code spans, quotations, and brackets of a text, one character
-/// at a time, for every scan that reads only prose. A run of backticks opens
-/// a code span that only a run of the same length closes, so a lone backtick
-/// inside a fenced block does not end the block. Inside a quotation or
-/// brackets a backtick is quoted text, so a lone backtick in a quoted error
-/// message does not turn the rest of the text into code. A code span,
-/// quotation, or bracket that is not closed runs to the end of the text.
 const ProseFilter = struct {
-    /// The length of the backtick run that opened the current code span, or
-    /// 0 outside one.
     fence_len: usize = 0,
     quote: Quote = .none,
     delimiter_depth: usize = 0,
 
-    /// Reads a run of `len` backticks and returns where it sits: quoted text
-    /// inside a quotation or brackets, or code, as the run that opens a code
-    /// span, closes the one it has the length of, or sits inside one of
-    /// another length.
     pub fn backticks(self: *ProseFilter, len: usize) Place {
         if (self.fence_len == 0 and (self.quote != .none or self.delimiter_depth > 0)) return .quoted;
         if (self.fence_len == 0) {
@@ -101,7 +85,6 @@ const ProseFilter = struct {
         return .code;
     }
 
-    /// Reads one character that is not a backtick and returns where it sits.
     pub fn place(self: *ProseFilter, codepoint: u21) Place {
         if (self.fence_len > 0) return .code;
         if (self.quote != .none) {
@@ -145,8 +128,6 @@ fn profile_with_filter(text: []const u8, prose_only: bool, include_latin: bool) 
     return summarize(counts);
 }
 
-/// Counts the letters of a text. Invalid UTF-8 advances one byte, so a bad lead
-/// byte hides no valid character after it.
 fn count_text(text: []const u8, prose_only: bool) Counts {
     var counts: Counts = .{};
     var index: usize = 0;
@@ -220,8 +201,6 @@ fn is_open_delimiter(codepoint: u21) bool {
         codepoint == 0xFF08 or codepoint == 0x3010 or codepoint == 0x300C;
 }
 
-/// The closing brackets that end a span the prose profiles skip:
-/// ) ] } and the full-width, lenticular, and corner brackets ） 】 」.
 fn is_close_delimiter(codepoint: u21) bool {
     return codepoint == ')' or codepoint == ']' or codepoint == '}' or
         codepoint == 0xFF09 or codepoint == 0x3011 or codepoint == 0x300D;
@@ -263,11 +242,6 @@ fn is_latin_codepoint(codepoint: u21) bool {
         (codepoint >= 0x1E00 and codepoint <= 0x1EFF);
 }
 
-/// Whether a word of the prose satisfies `matches`. Prose is what `ProseFilter`
-/// keeps: text outside code spans, quotations, and brackets. A word is a run of
-/// ASCII letters and apostrophes, with its leading and trailing apostrophes left
-/// out. A digit, `-`, `_`, or `/` that touches the run makes it part of a path or
-/// identifier, so it is not a word.
 pub fn prose_word_matches(text: []const u8, matches: *const fn ([]const u8) bool) bool {
     var filter: ProseFilter = .{};
     var word: Word = .{};
@@ -295,7 +269,6 @@ pub fn prose_word_matches(text: []const u8, matches: *const fn ([]const u8) bool
 
 const Word = struct {
     start: ?usize = null,
-    /// Whether a digit, `-`, `_`, or `/` touches the run.
     joined: bool = false,
 };
 
@@ -308,15 +281,11 @@ fn end_word(text: []const u8, word: *Word, end: usize, matches: *const fn ([]con
     return trimmed.len > 0 and matches(trimmed);
 }
 
-/// Whether a character can be part of a word, or of a path or identifier: an
-/// ASCII letter, digit, apostrophe, `-`, `_`, or `/`.
 fn is_token_character(codepoint: u21) bool {
     return codepoint == '\'' or joins_word(codepoint) or
         (codepoint < 0x80 and std.ascii.isAlphabetic(@intCast(codepoint)));
 }
 
-/// Whether a character, next to letters, makes them a path or identifier rather
-/// than a word: an ASCII digit, `-`, `_`, or `/`.
 fn joins_word(codepoint: u21) bool {
     return codepoint < 0x80 and (std.ascii.isDigit(@intCast(codepoint)) or
         codepoint == '-' or codepoint == '_' or codepoint == '/');
@@ -439,9 +408,7 @@ test "language script prose word matcher reads words of the prose only" {
 test "language script counts the letters around a bad lead byte" {
     try std.testing.expectEqual(@as(usize, 3), profile("\xf0abc").letters);
     try std.testing.expectEqual(Script.latin, profile("\xf0abc").script.?);
-    // A cut-short sequence at the end hides no letter before it.
     try std.testing.expectEqual(@as(usize, 2), profile("\xf0ab").letters);
-    // A bad continuation byte hides no letter after it.
     try std.testing.expectEqual(@as(usize, 3), profile("ab\xe4\xb8c").letters);
 }
 
@@ -458,13 +425,9 @@ test "language script does not count the multiplication and division signs as La
 }
 
 test "language script prose profile closes a code span only at a backtick run of the same length" {
-    // A lone backtick inside a fenced block neither ends the block nor
-    // hides the prose after it.
     const lone_backtick = "```\nunexpected ` here\n```\n我会先检查锁文件。";
     try std.testing.expectEqual(Profile{ .script = .han, .letters = 8, .dominant_letters = 8 }, profile_prose(lone_backtick));
-    // "Run" and "and I will inspect it": 20 letters.
     const inline_span = "Run `` a`b `` and I will inspect it.";
     try std.testing.expectEqual(@as(usize, 20), profile_prose(inline_span).letters);
-    // A span that is not closed runs to the end.
     try std.testing.expectEqual(@as(usize, 3), profile_prose("Run ``zig build").letters);
 }

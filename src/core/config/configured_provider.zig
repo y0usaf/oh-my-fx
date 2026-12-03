@@ -13,15 +13,12 @@ pub const max_model_bytes = durable_model.max_bytes;
 const max_url_bytes = 2048;
 const max_env_bytes = 128;
 const max_json_bytes = 1024 * 1024;
-/// As many levels as fx offers for any model (`types.ReasoningEffort.max_options`).
 pub const max_effort_levels = 16;
 const max_effort_name_bytes = 64;
 const max_headers = 16;
 pub const max_header_name_bytes = 64;
 const max_command_args = 16;
 const max_command_arg_bytes = 1024;
-/// One day: longer than any wait a person sits through, and it keeps every
-/// bound far from overflow.
 pub const max_timeout_ms = 24 * 60 * 60 * 1000;
 
 pub const ParseError = Allocator.Error || error{
@@ -56,7 +53,6 @@ pub const Protocol = enum {
     @"openai-responses",
     @"anthropic-messages",
 
-    /// Where a model request goes, after the connection's base URL.
     pub fn request_path(self: Protocol) []const u8 {
         return switch (self) {
             .@"openai-chat-completions" => "/chat/completions",
@@ -65,13 +61,6 @@ pub const Protocol = enum {
         };
     }
 
-    /// The top-level request fields fx writes itself, plus `instructions`:
-    /// fx sends the system text as the first `input` item instead, so a
-    /// fragment cannot add a second copy. A model's `request` fields and its
-    /// effort levels cannot name one
-    /// (`tests/tla/configured_provider/ConfiguredRequest.tla`
-    /// OwnedKeysKeepFxValue). The reasoning controls are left out on purpose:
-    /// an effort level is how a connection sets them.
     pub fn owned_request_fields(self: Protocol) []const []const u8 {
         return switch (self) {
             .@"openai-chat-completions" => &.{ "model", "messages", "stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls", "max_tokens", "max_completion_tokens", "response_format" },
@@ -83,35 +72,25 @@ pub const Protocol = enum {
 
 pub const ToolChoiceMode = enum { omit, send };
 
-/// The Chat Completions field that carries the output limit. Servers differ:
-/// some read only one of the two and ignore the other without an error.
 pub const OutputLimitField = enum { max_tokens, max_completion_tokens };
 
-/// Describes a credential slot, never a credential value. Resolution belongs at
-/// the effectful edge; `none` must omit Authorization rather than supply a token.
 pub const Auth = union(enum) {
     none,
     bearer: []const u8,
-    /// The helper program and its arguments, run without a shell, that prints the connection's token; it holds the argv, never a token.
     command: []const []const u8,
 };
 
-/// A request header whose value is read from the environment variable `env`
-/// when a request is sent. Like `Auth`, it never holds the value.
 pub const Header = struct {
     name: []const u8,
     env: []const u8,
 };
 
-/// How long one request may wait. Null keeps fx's own bound for that wait
-/// (`tests/tla/configured_provider/ConfiguredDeadlines.tla`).
 pub const Timeouts = struct {
     connect_ms: ?u32 = null,
     first_response_ms: ?u32 = null,
     stall_ms: ?u32 = null,
 };
 
-/// One effort level a model offers, and the request fields that choose it.
 pub const EffortLevel = struct {
     name: []const u8,
     fields: request_fragment.Fragment,
@@ -123,12 +102,8 @@ pub const ModelMetadata = struct {
     max_output_tokens: ?u32 = null,
     supports_tool_use: ?bool = null,
     supports_vision: ?bool = null,
-    /// Chat Completions only. Null sends `max_tokens`.
     output_limit_field: ?OutputLimitField = null,
-    /// Fields sent with every request for the model.
     request: ?request_fragment.Fragment = null,
-    /// The levels fx offers for the model, in the settings' order. Null means
-    /// the settings do not say; an empty list says the model has none.
     reasoning_efforts: ?[]const EffortLevel = null,
 
     pub fn effort(self: *const ModelMetadata, name: []const u8) ?*const EffortLevel {
@@ -140,8 +115,6 @@ pub const ModelMetadata = struct {
     }
 };
 
-/// Registry owns all slices. Treat definitions as immutable while borrowed by
-/// requests; destroying the registry invalidates every definition and lookup.
 pub const Definition = struct {
     id: []const u8,
     protocol: Protocol,
@@ -149,43 +122,28 @@ pub const Definition = struct {
     auth: Auth,
     tool_choice_mode: ToolChoiceMode = .omit,
     reviewer_model: ?[]const u8 = null,
-    /// The model that names a session from its first prompt. Null: sessions
-    /// on this connection keep the title derived from the prompt.
     title_model: ?[]const u8 = null,
-    /// The model that reads images for a selected model that cannot. Null:
-    /// the connection has no image fallback.
     vision_model: ?[]const u8 = null,
     headers: []const Header = &.{},
     timeouts: Timeouts = .{},
-    /// Ask the server for its model list (`GET {base_url}/models`). Off unless
-    /// the settings turn it on, so fx never probes a server on its own
-    /// (`tests/tla/configured_provider/ConfiguredCatalog.tla` NoRequestWhenOff).
     fetch_models: bool = false,
-    /// Metadata for every model on the connection that does not set a field
-    /// itself, including one the settings do not declare. Its `id` is empty.
     model_defaults: ?ModelMetadata = null,
     model_metadata: []const ModelMetadata = &.{},
-    /// Helper working folder when this connection came from a mod (`<mods>/<name>`).
     working_dir: ?[]const u8 = null,
-    /// Installed mod name when this connection came from a mod; null for settings.json.
     mod_name: ?[]const u8 = null,
 
-    /// Caller owns the returned URL. base_url is already a validated API prefix.
     pub fn chat_url(self: Definition, alloc: Allocator) Allocator.Error![]u8 {
         return std.mem.concat(alloc, u8, &.{ self.base_url, "/chat/completions" });
     }
 
-    /// The URL model requests go to for the connection's protocol. Caller owns it.
     pub fn request_url(self: Definition, alloc: Allocator) Allocator.Error![]u8 {
         return std.mem.concat(alloc, u8, &.{ self.base_url, self.protocol.request_path() });
     }
 
-    /// The URL of the server's model list. Caller owns it.
     pub fn models_url(self: Definition, alloc: Allocator) Allocator.Error![]u8 {
         return std.mem.concat(alloc, u8, &.{ self.base_url, "/models" });
     }
 
-    /// Borrowed metadata; absence and unspecified fields remain unknown.
     pub fn model(self: Definition, id: []const u8) ?*const ModelMetadata {
         if (id.len > max_model_bytes) return null;
         for (self.model_metadata) |*metadata| {
@@ -194,9 +152,6 @@ pub const Definition = struct {
         return null;
     }
 
-    /// What the connection knows about `id`: the model's own metadata, with
-    /// `model_defaults` for each field it leaves out. Null when the settings
-    /// say nothing about the model. The result borrows `id` and the registry.
     pub fn metadata_for(self: Definition, id: []const u8) ?ModelMetadata {
         if (id.len > max_model_bytes) return null;
         const declared = self.model(id);
@@ -210,9 +165,6 @@ pub const Definition = struct {
         return merged;
     }
 
-    /// Non-secret route provenance, stable across credential rotation in the
-    /// same environment slot. Length framing prevents ambiguous concatenations.
-    /// This does not snapshot model/compatibility policy or authorize a send.
     pub fn binding_identity(self: Definition) [32]u8 {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("fx-configured-provider-v1");
@@ -240,22 +192,15 @@ pub const ModSource = struct {
     dir: []const u8,
 };
 
-/// Where in the providers object a refused setting is: its keys joined with
-/// dots, such as `local.model_metadata.m.request.messages`, for the message
-/// that tells the person (`config_runtime.configuredProviderMessage`). A key
-/// that is not a plain word is quoted, and a long one is cut on a character
-/// boundary, so the path stays one short line.
 pub const FailurePath = struct {
     bytes: [max_bytes]u8 = undefined,
     len: usize = 0,
     starts: [max_depth]usize = undefined,
     depth: usize = 0,
 
-    /// Deeper than any settings path: a connection, a model, a level, a field.
     const max_depth = 8;
     const max_key_bytes = 48;
     const cut_mark = "…";
-    /// Every segment at its longest, so a path never runs out of room.
     const max_bytes = max_depth * (max_key_bytes + cut_mark.len + 3);
 
     pub fn text(self: *const FailurePath) []const u8 {
@@ -298,12 +243,8 @@ fn leave(at: ?*FailurePath) void {
     if (at) |path| path.pop();
 }
 
-// `model_provider.zig` imports this file, so the advice spells the providers
-// out; a test keeps them in the catalog's order.
 const reserved_provider_advice = "gateway, google, codex, and grok are fx's own providers; give the connection another name";
 
-/// What the person does about a setting fx refused with `err`, or null when
-/// `err` is not one the settings parser returns.
 pub fn failure_advice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.ReservedRequestField => "fx writes this field itself; remove it",
@@ -340,10 +281,8 @@ pub fn mod_failure_advice(err: anyerror) ?[]const u8 {
     };
 }
 
-/// The longest header value fx sends from an environment variable.
 pub const max_header_value_bytes = 16 * 1024;
 
-/// Whether an environment variable's value can travel as a header value.
 pub const HeaderValue = enum { usable, unset, empty, too_long, unsendable };
 
 pub fn header_value(value: ?[]const u8) HeaderValue {
@@ -359,21 +298,12 @@ pub fn header_value(value: ?[]const u8) HeaderValue {
 pub const Registry = struct {
     definitions: []const Definition = &.{},
     warnings: []const []const u8 = &.{},
-    /// Holds every slice the definitions and warnings point at. Null for an
-    /// empty registry and for a view built from another registry's `definitions`.
     arena: ?*std.heap.ArenaAllocator = null,
 
-    /// Parse the providers object itself, not the surrounding settings object.
-    /// All returned storage is owned, independent of `providers`, and must be
-    /// freed with deinit using the same allocator. Errors leave no owned state.
-    /// PRECONDITION: the caller's JSON parser must reject duplicate keys at all
-    /// depths (including providers in the enclosing settings). Value's ObjectMap
-    /// cannot retain evidence of duplicates already discarded by another parser.
     pub fn parse(alloc: Allocator, providers: std.json.Value) ParseError!Registry {
         return parse_located(alloc, providers, null);
     }
 
-    /// `parse`, leaving in `at` where a refused setting is.
     pub fn parse_located(alloc: Allocator, providers: std.json.Value, at: ?*FailurePath) ParseError!Registry {
         return parse_located_impl(alloc, providers, at, null);
     }
@@ -387,7 +317,6 @@ pub const Registry = struct {
         return parse_located_impl(alloc, providers, at, mod_source);
     }
 
-    /// Parses a mod's `providers` directly into the caller-owned `owned` arena.
     pub fn parse_definitions_for_mod(
         owned: Allocator,
         providers: std.json.Value,
@@ -427,8 +356,6 @@ pub const Registry = struct {
         var iterator = providers.object.iterator();
         var index: usize = 0;
         while (iterator.next()) |entry| {
-            // Settings keep loading with a warning. A mod's connection is
-            // refused in `parse_definition` instead.
             if (mod_source == null) {
                 if (late_reserved_name(entry.key_ptr.*)) |reserved| {
                     const warning = try owned.print(
@@ -451,11 +378,6 @@ pub const Registry = struct {
         };
     }
 
-    /// Bounded, duplicate-rejecting convenience parser for a raw providers object.
-    /// std.json.Value parses iteratively; input size also bounds nesting/work.
-    /// The temporary JSON tree is released before returning the owned registry.
-    /// A string longer than a URL may be, a request field's value included, is
-    /// refused here.
     pub fn parse_json(alloc: Allocator, json: []const u8) ParseError!Registry {
         if (json.len > max_json_bytes) return error.LimitExceeded;
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{
@@ -479,7 +401,6 @@ pub const Registry = struct {
         self.* = .{};
     }
 
-    /// Returns a borrow valid until registry teardown. IDs are case-sensitive.
     pub fn get(self: Registry, id: []const u8) ?*const Definition {
         if (id.len > max_id_bytes) return null;
         for (self.definitions) |*definition| {
@@ -489,11 +410,8 @@ pub const Registry = struct {
     }
 };
 
-/// `owned` is the registry's arena: a failure frees nothing here.
 fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at: ?*FailurePath, mod_source: ?ModSource) ParseError!Definition {
     try validate_id(id);
-    // A mod is new, so it has no old connection to keep: fx's later own
-    // providers are refused like the first ones, not skipped with a warning.
     if (mod_source != null and is_late_reserved_id(id)) return error.ReservedProviderId;
     try check_fields(value, &.{ "protocol", "base_url", "auth", "tool_choice_mode", "reviewer_model", "title_model", "vision_model", "headers", "timeouts", "fetch_models", "model_defaults", "model_metadata" }, at);
     enter(at, "protocol");
@@ -563,7 +481,6 @@ fn optional_model(owned: Allocator, parent: std.json.Value, key: []const u8, at:
     return try owned.dupe(u8, present.string);
 }
 
-/// `owned` is the registry's arena; the returned slices live there.
 fn parse_auth(owned: Allocator, value: std.json.Value, at: ?*FailurePath, mod_dir: ?[]const u8) ParseError!Auth {
     try check_fields(value, &.{ "type", "env", "command" }, at);
     const kind = try required(value, "type");
@@ -589,9 +506,6 @@ fn parse_auth(owned: Allocator, value: std.json.Value, at: ?*FailurePath, mod_di
     return error.InvalidAuth;
 }
 
-/// The helper's argv, copied into `owned`. In settings.json, the program must be
-/// a bare name or an absolute path; inside a mod, relative paths resolve under
-/// `mod_dir` and any `..` segment is refused.
 fn command_argv(owned: Allocator, value: std.json.Value, mod_dir: ?[]const u8) ParseError![]const []const u8 {
     if (value != .array) return error.InvalidAuth;
     const items = value.array.items;
@@ -618,7 +532,6 @@ fn command_arg(owned: Allocator, value: std.json.Value, is_program: bool, mod_di
     return owned.dupe(u8, arg);
 }
 
-/// The name of an environment variable, borrowed from `value`.
 fn environment_name(value: std.json.Value) ParseError![]const u8 {
     if (value != .string) return error.InvalidEnvironmentName;
     const env = value.string;
@@ -630,11 +543,8 @@ fn environment_name(value: std.json.Value) ParseError![]const u8 {
     return env;
 }
 
-/// Headers fx sets on every request, or that the transport owns. `auth` is
-/// how a connection sets Authorization.
 const reserved_headers = [_][]const u8{ "authorization", "content-type", "content-length", "host", "accept", "accept-encoding", "user-agent", "connection", "transfer-encoding" };
 
-/// Whether `name` is one of `reserved_headers`, in any letter case.
 pub fn is_reserved_header(name: []const u8) bool {
     for (reserved_headers) |reserved| {
         if (std.ascii.eqlIgnoreCase(name, reserved)) return true;
@@ -658,7 +568,6 @@ fn parse_headers(owned: Allocator, value: std.json.Value, at: ?*FailurePath) Par
             if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", byte) == null) return error.InvalidHeaderName;
         }
         if (is_reserved_header(name)) return error.ReservedHeader;
-        // Header names are case-insensitive, so two spellings are one header.
         for (headers[0..index]) |earlier| {
             if (std.ascii.eqlIgnoreCase(earlier.name, name)) return error.DuplicateField;
         }
@@ -727,7 +636,6 @@ fn parse_model(owned: Allocator, protocol: Protocol, id: []const u8, metadata: s
     var limit_field: ?OutputLimitField = null;
     if (metadata.object.get("output_limit_field")) |field| {
         enter(at, "output_limit_field");
-        // The other protocols each have one field for the limit.
         if (protocol != .@"openai-chat-completions" or field != .string) return error.InvalidModelMetadata;
         limit_field = std.meta.stringToEnum(OutputLimitField, field.string) orelse return error.InvalidModelMetadata;
         leave(at);
@@ -775,7 +683,6 @@ fn parse_efforts(owned: Allocator, value: std.json.Value, fx_fields: []const []c
     return levels;
 }
 
-/// A request fragment; when a key is refused, `at` ends at that key.
 fn parse_fragment(owned: Allocator, value: std.json.Value, fx_fields: []const []const u8, at: ?*FailurePath) ParseError!request_fragment.Fragment {
     var refused: ?[]const u8 = null;
     return request_fragment.parseReporting(owned, value, fx_fields, &refused) catch |err| {
@@ -784,8 +691,6 @@ fn parse_fragment(owned: Allocator, value: std.json.Value, fx_fields: []const []
     };
 }
 
-/// A level's name follows the rule for an effort anywhere in fx
-/// (`types.ReasoningEffort`), and is never one of the words for "no level".
 fn validate_effort_name(name: []const u8) error{ LimitExceeded, InvalidEffortLevel }!void {
     if (name.len > max_effort_name_bytes) return error.LimitExceeded;
     if (name.len == 0) return error.InvalidEffortLevel;
@@ -813,7 +718,6 @@ fn optional_bool(parent: std.json.Value, key: []const u8, at: ?*FailurePath) Par
     return present.bool;
 }
 
-/// Refuses a key `allowed` does not list; `at` then ends at that key.
 fn check_fields(value: std.json.Value, allowed: []const []const u8, at: ?*FailurePath) ParseError!void {
     if (value != .object) return error.InvalidObject;
     for (value.object.keys()) |key| {
@@ -830,8 +734,6 @@ fn required(value: std.json.Value, name: []const u8) ParseError!std.json.Value {
     return value.object.get(name) orelse error.MissingField;
 }
 
-/// Built-in provider names added after custom connections shipped; skipped
-/// with a non-fatal warning in saved `providers` so existing files stay usable.
 pub const late_reserved_ids = [_][]const u8{"google"};
 
 pub fn late_reserved_name(id: []const u8) ?[]const u8 {
@@ -845,8 +747,6 @@ pub fn is_late_reserved_id(id: []const u8) bool {
     return late_reserved_name(id) != null;
 }
 
-// Named connection IDs are ASCII [A-Za-z][A-Za-z0-9_-]*. Built-in names are
-// reserved case-insensitively, matching the existing provider selector.
 pub fn validate_id(id: []const u8) error{ LimitExceeded, InvalidProviderId, ReservedProviderId }!void {
     if (id.len > max_id_bytes) return error.LimitExceeded;
     if (id.len == 0 or !std.ascii.isAlphabetic(id[0])) return error.InvalidProviderId;
@@ -867,8 +767,6 @@ pub fn validate_model_id(id: []const u8) error{ LimitExceeded, InvalidModelId }!
     }
 }
 
-/// Returns a borrow, removing only one optional trailing slash. No decoding,
-/// case folding, default-port removal, or path-prefix rewriting is performed.
 fn validate_url(url: []const u8) ParseError![]const u8 {
     if (url.len > max_url_bytes) return error.LimitExceeded;
     for (url) |byte| {
@@ -878,8 +776,6 @@ fn validate_url(url: []const u8) ParseError![]const u8 {
     if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return error.InvalidBaseUrl;
     const host = (uri.host orelse return error.InvalidBaseUrl).percent_encoded;
     if (host.len == 0) return error.InvalidBaseUrl;
-    // Check the complete authority: Uri.parse alone accepts some malformed
-    // bracket suffixes and parseInt accepts signs/underscores in ports.
     const rest = url[uri.scheme.len + 1 ..];
     if (!std.mem.startsWith(u8, rest, "//")) return error.InvalidBaseUrl;
     const authority = rest[2 .. 2 + (std.mem.findScalar(u8, rest[2..], '/') orelse rest.len - 2)];
@@ -906,8 +802,6 @@ fn validate_url(url: []const u8) ParseError![]const u8 {
         if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.InsecureBaseUrl;
         if (!std.mem.eql(u8, host, "127.0.0.1") and !std.mem.eql(u8, host, "[::1]") and !std.ascii.eqlIgnoreCase(host, "localhost")) return error.InsecureBaseUrl;
     }
-    // Preserve encoded path bytes but reject malformed escapes and encoded
-    // controls so later HTTP construction cannot reinterpret unsafe bytes.
     const path = uri.path.percent_encoded;
     var index: usize = 0;
     while (index < path.len) : (index += 1) {
@@ -1354,7 +1248,6 @@ test "configured provider reads connection options, request fields, and effort l
     try std.testing.expect(thinker.effort("medium") == null);
     try std.testing.expect(thinker.effort("HIGH") == null);
 
-    // A declared model keeps its own fields and takes the rest from the defaults.
     const merged = router.metadata_for("thinker").?;
     try std.testing.expectEqual(@as(?u32, 65536), merged.context_window);
     try std.testing.expectEqual(@as(?u32, 4096), merged.max_output_tokens);
@@ -1362,9 +1255,7 @@ test "configured provider reads connection options, request fields, and effort l
     try std.testing.expect(merged.supports_vision == null);
     try std.testing.expectEqualStrings("temperature", merged.request.?.fields[0].key);
     try std.testing.expectEqual(@as(usize, 3), merged.reasoning_efforts.?.len);
-    // "This model has no levels" is not the same as leaving the levels out.
     try std.testing.expectEqual(@as(usize, 0), router.metadata_for("plain").?.reasoning_efforts.?.len);
-    // A model the settings do not declare gets the defaults.
     const served = router.metadata_for("served-by-the-server").?;
     try std.testing.expectEqualStrings("served-by-the-server", served.id);
     try std.testing.expectEqual(@as(?u32, 65536), served.context_window);
@@ -1403,7 +1294,6 @@ test "configured provider connection options do not change a connection's identi
     var options = try Registry.parse_json(alloc, test_options_json);
     defer options.deinit(alloc);
     const identity = plain.get("router").?.binding_identity();
-    // A session saved before the options existed still resumes.
     try std.testing.expectEqual(identity, options.get("router").?.binding_identity());
     var other = plain.get("router").?.*;
     other.protocol = .@"openai-responses";
@@ -1478,8 +1368,6 @@ test "configured provider refuses fx's own fields and headers, and malformed opt
         };
     }
 
-    // Each protocol keeps its own fields, and only Chat Completions has two
-    // names for the output limit.
     const per_protocol = [_]struct { protocol: []const u8, fragment: []const u8, err: ?ParseError }{
         .{ .protocol = "openai-chat-completions", .fragment = "\"request\":{\"input\":1,\"system\":2,\"max_output_tokens\":3,\"reasoning\":{},\"thinking\":{}}", .err = null },
         .{ .protocol = "openai-responses", .fragment = "\"request\":{\"input\":1}", .err = error.ReservedRequestField },
@@ -1575,9 +1463,6 @@ test "every saved input of the configured_provider_definition fuzz target starts
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").configured_provider_definition);
 }
 
-/// Whatever bytes the settings hold, the parser refuses them or returns a
-/// registry that keeps its own limits: no fragment names a field fx writes
-/// for the connection's protocol, and no model offers more levels than fx can.
 fn fuzzDefinition(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
     var buffer: [4096]u8 = undefined;
@@ -1600,9 +1485,6 @@ fn fuzzDefinition(_: void, smith: *std.testing.Smith) anyerror!void {
     }
 }
 
-/// The path recorder agrees with `parse_json`: a parse that succeeds leaves
-/// the path empty, and a refusal of settings that name a connection leaves a
-/// path that is one printable line (`config_runtime.configuredProviderMessage`).
 fn expectPathMatchesVerdict(alloc: Allocator, json: []const u8) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{
         .duplicate_field_behavior = .@"error",
@@ -1645,14 +1527,11 @@ test "failure path quotes, cuts on a character boundary, and forgets a key it le
     try std.testing.expectEqualStrings("local.model_metadata.m", at.text());
     at.pop();
     at.pop();
-    // A key of 47 ASCII bytes and a three-byte character is not a plain word,
-    // and is cut before the character rather than inside it.
     at.push(text_utils.repeat("a", FailurePath.max_key_bytes - 1) ++ "\u{2026}");
     try std.testing.expectEqualStrings("local.\"" ++ text_utils.repeat("a", FailurePath.max_key_bytes - 1) ++ FailurePath.cut_mark ++ "\"", at.text());
     at.pop();
     at.pop();
     try std.testing.expectEqual(@as(usize, 0), at.text().len);
-    // Deeper than any settings path: the extra keys are kept out, not overrun.
     for (0..FailurePath.max_depth + 3) |_| at.push(text_utils.repeat("k", 200));
     try std.testing.expect(at.text().len <= FailurePath.max_bytes);
     for (0..FailurePath.max_depth + 3) |_| at.pop();
@@ -1697,12 +1576,6 @@ test "every saved input of the configured_request_fragments fuzz target starts w
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").configured_request_fragments);
 }
 
-/// Two fragments from arbitrary bytes, the model's and a level's, split at
-/// the first NUL, written after fx's own fields: the body stays one valid
-/// JSON object, every field fx writes keeps fx's value, and a field both set
-/// carries the level's value
-/// (`tests/tla/configured_provider/ConfiguredRequest.tla` OwnedKeysKeepFxValue,
-/// LevelBeatsRequest). The input's length picks the protocol whose fields fx owns.
 fn fuzzFragments(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1735,7 +1608,6 @@ fn fuzzFragments(_: void, smith: *std.testing.Smith) anyerror!void {
     }
 }
 
-/// A fragment parsed from `bytes`, or null when the settings would refuse it.
 fn fuzzFragment(arena: Allocator, bytes: []const u8, owned: []const []const u8) ?request_fragment.Fragment {
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{ .duplicate_field_behavior = .@"error", .max_value_len = max_url_bytes }) catch return null;
     return request_fragment.parse(arena, value, owned) catch null;
@@ -1756,7 +1628,6 @@ test "configured provider mod parsing resolves relative commands, rejects .., an
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{ .duplicate_field_behavior = .@"error" });
     defer parsed.deinit();
 
-    // Settings reject relative program paths with '/'.
     try std.testing.expectError(error.InvalidAuth, Registry.parse(alloc, parsed.value));
 
     var at: FailurePath = .{};
@@ -1781,7 +1652,6 @@ test "configured provider mod parsing resolves relative commands, rejects .., an
     try std.testing.expectEqualStrings("/usr/local/bin/glm-auth", abs.auth.command[0]);
     try std.testing.expectEqualStrings(mod_dir, abs.working_dir.?);
 
-    // Relative paths with `..` are refused with mod_failure_advice naming the mod containment rule.
     for ([_][]const u8{ "../outside", "bin/../../outside", "bin/..", "./../outside", "..", "." }) |bad_prog| {
         const bad_json = try alloc.print(
             "{{\"rel\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"command\",\"command\":[\"{s}\"]}}}}}}",
@@ -1795,7 +1665,6 @@ test "configured provider mod parsing resolves relative commands, rejects .., an
         try std.testing.expect(std.mem.find(u8, mod_failure_advice(error.InvalidAuth).?, "must stay inside the mod") != null);
     }
 
-    // Re-parsing for the same mod link yields the same binding_identity; changing provider or working_dir changes it.
     var reg2 = try Registry.parse_located_for_mod(alloc, parsed.value, null, .{ .name = "glm", .dir = mod_dir });
     defer reg2.deinit(alloc);
     try std.testing.expectEqual(rel.binding_identity(), reg2.get("rel").?.binding_identity());

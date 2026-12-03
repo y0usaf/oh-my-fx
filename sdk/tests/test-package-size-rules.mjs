@@ -1,13 +1,4 @@
 #!/usr/bin/env node
-// Checks the rules in package-size-rules.mjs with made-up sizes: the growth
-// limits on each event, the ci:size-growth label, an older base, no base,
-// the ceilings, and a ceiling change mixed with other files. Each case prints
-// PASS or FAIL, and the process exits 1 when any case fails.
-//
-//   node sdk/tests/test-package-size-rules.mjs [rules module]
-//
-// The optional argument loads another copy of the module, such as one with a
-// rule broken on purpose, to show that the cases catch it.
 import { strict as assert } from "node:assert";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -23,8 +14,6 @@ function test(name, body) {
   cases.push({ name, body });
 }
 
-// One package and metric, `libfx packed`, with a base of 100,000 bytes and a
-// ceiling far away unless a case sets them.
 function judge({ bytes, baseBytes = 100_000, ceiling = 200_000, base, event = "pull_request", growthLabel = false, changedFiles = null }) {
   return judgePackageSizes({
     measured: { libfx: { packed: bytes } },

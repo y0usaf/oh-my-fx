@@ -1,26 +1,3 @@
-// Walks fx's thinking-row clocks (src/core/output/turn_clock.zig, with the
-// compaction_activity.State it reads) along their model,
-// tests/tla/turn_clock/TurnClock.tla.
-//
-// TLC writes the model's state graph. The driver walks to every edge the
-// code can tell apart, the same action between the same states without the
-// model's ghost variables, along a shortest path, and then follows seeded
-// random paths. Each model step becomes events for lab.zig, which runs the
-// real code at the model's time in milliseconds. After every step the code's
-// marks, both clocks, and the compaction's phase must match the model's next
-// state. Each model second is 1000 ms, so the code's clocks are exact.
-//
-// --stress N adds one 24-hour turn with N compactions and N prompts on the
-// real code, with UI syncs lagging up to a frame behind each event, checked
-// against the time the turn worked to the millisecond.
-//
-// Usage (from the repository root):
-//   bun tests/tla/drivers/turn_clock/driver.ts
-//   bun tests/tla/drivers/turn_clock/driver.ts --self-check
-//   bun tests/tla/drivers/turn_clock/driver.ts --walks 2000 --steps 60 --seed 7 --stress 10000
-//
-// Exit codes: 0 every walk matched, 1 a mismatch (or a self-check that was
-// not rejected), 2 a toolchain or build failure.
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
@@ -44,7 +21,6 @@ type Result = {
 type Step = { label: string; from: string; to: string; ops: Op[] };
 type Walk = { steps: Step[] };
 
-// The driver's model: TurnClock.tla constants for the graph it walks.
 const MaxTime = 6;
 const MS = 1000;
 
@@ -73,7 +49,6 @@ function fail(code: number, message: string): never {
   process.exit(code);
 }
 
-// mulberry32: small, seedable, and the same in every runtime.
 function rng(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -85,8 +60,6 @@ function rng(seed: number): () => number {
   };
 }
 
-// The lab builds turn_clock.zig as its module; the file's own import of
-// compaction_activity.zig comes along from the same folder.
 function buildLab(moduleSource: string, out: string, name: string): string {
   const bin = join(out, name);
   const build = Bun.spawnSync(
@@ -136,20 +109,13 @@ async function loadGraph(out: string): Promise<Graph> {
   return { states, next, init };
 }
 
-// What the code can see of a model state: everything but the ghost count of
-// worked seconds and whether the UI has synced since the last event.
 const codeView = (s: Model) =>
   JSON.stringify([s.now, s.turn, s.prompt, s.phase, s.origin, s.opStart, s.compStart, s.started, s.since, s.written]);
 
-// The model counts the summary on a small scale; these are the percentages
-// the code is sent and keeps for each level. 100% is shown only while
-// saving, so the count itself stops at 99.
 const LEVEL_PERCENT = [0, 25, 50, 75, 99];
 
 const active = (phase: string) => ["preparation", "summary", "publication", "stopping"].includes(phase);
 
-// The operations one model step becomes, at the model's time in ms. An
-// automatic Begin alternates the two in-turn origins, which behave alike.
 function opsFor(label: string, s: Model, t: Model, index: number): Op[] {
   const now = t.now * MS;
   switch (label) {
@@ -163,8 +129,6 @@ function opsFor(label: string, s: Model, t: Model, index: number): Op[] {
     case "Stop": return [{ op: "stop", now }];
     case "Settle": return [{ op: "settle", now, ok: t.phase === "done" }];
     case "Dismiss": return [{ op: "dismiss", now }];
-    // A write that raises the count names its new level; any other changes
-    // nothing, as a 0 does.
     case "Write": return [{ op: "write", now, percent: LEVEL_PERCENT[t.fresh > s.fresh ? t.fresh : 0] }];
     case "StaleWrite": return [{ op: "stale_write", now, percent: LEVEL_PERCENT[3] }];
     case "Tick": return [{ op: "read", now }];
@@ -184,9 +148,6 @@ function stepsFor(graph: Graph, hops: { from: string; to: string; label: string 
   return steps;
 }
 
-// Each walk picks among the next steps in proportion to
-// 1 / (1 + how often their action was taken so far), so rare actions such
-// as Dismiss or Stop are exercised as often as a tick.
 function randomWalks(graph: Graph, seed: number): Walk[] {
   const random = rng(seed);
   const walks: Walk[] = [];
@@ -213,8 +174,6 @@ function randomWalks(graph: Graph, seed: number): Walk[] {
   return walks;
 }
 
-// One walk per edge the code can tell apart: the shortest path from the
-// initial state to the edge's source, then the edge.
 function edgeWalks(graph: Graph): { walks: Walk[]; edges: number; distinct: number } {
   const parent = new Map<string, { from: string; label: string } | null>([[graph.init, null]]);
   const queue = [graph.init];
@@ -262,9 +221,6 @@ const walkOps = (walks: Walk[]) => walks.flatMap((walk) => walk.steps.flatMap((s
 
 type Mismatch = { walk: number; step: number; label: string; path: string[]; field: string; model: unknown; real: unknown };
 
-// The refinement mapping: what the model's next state says the code must
-// show. `tamper` expects the turn clock a second ahead after a tick, to
-// prove the checks can fail.
 function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean): { mismatches: Mismatch[]; seen: Map<string, number> } {
   const mismatches: Mismatch[] = [];
   const seen = new Map<string, number>();
@@ -309,11 +265,6 @@ function report(name: string, walks: Walk[], outcome: ReturnType<typeof check>):
   return outcome.mismatches.length === 0;
 }
 
-// One long turn on the real code, off the model's graph: N compactions and N
-// prompts spread over 24 hours, events at any millisecond, and a UI sync up
-// to one frame (50 ms) after each event. The turn clock must show exactly
-// the time the turn ran while the last sync saw nothing waiting, and each
-// running compaction the time since it began.
 function stress(bin: string, out: string, count: number): boolean {
   const random = rng(options.seed + 1);
   const day = 24 * 3600 * MS;
@@ -336,7 +287,6 @@ function stress(bin: string, out: string, count: number): boolean {
     ops.push({ op: "sync", now });
     expected.push({ turn_seconds: Math.floor(work / MS), compaction_seconds: compaction ? Math.floor((now - compaction.began) / MS) : null });
   };
-  // The event lands, the clock runs for up to a frame, then the UI syncs.
   const event = (op: Op, apply: () => void = () => {}) => {
     ops.push({ ...op, now });
     expected.push(null);
@@ -396,7 +346,6 @@ console.log(`steps per action: ${coverage}`);
 if (options.stress > 0) ok = stress(lab, out, options.stress) && ok;
 
 if (options.selfCheck) {
-  // Planted defects in the code, each a line of turn_clock.zig changed.
   const source = readFileSync(module, "utf8");
   const mutants = [
     { name: "waits only on prompts", target: "return operation.active();", planted: "return operation.active() and false;" },

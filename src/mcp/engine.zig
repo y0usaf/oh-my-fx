@@ -1,11 +1,3 @@
-//! The engine: every configured server, each started only when something
-//! needs it (LazyConnect), the host's permission before every tool call,
-//! and one stream of events for the host. Each server is a
-//! `server.zig` Server behind its `core/engine.zig` gate. It is created on
-//! first use and kept until the host reloads without it, so its process
-//! outlives any one task or conversation. The host calls
-//! everything from one thread; only `wake` may come from another.
-
 const std = @import("std");
 const core = @import("core/engine.zig");
 const era = @import("core/era.zig");
@@ -26,22 +18,15 @@ pub const Phase = core.Phase;
 pub const Handle = core.Handle;
 
 pub const Transport = union(enum) {
-    /// The engine keeps its own copy of `environ_map`; `cwd` is
-    /// where the server starts, the host's own directory when null.
     stdio: struct { argv: []const []const u8, environ_map: ?*const std.process.Environ.Map = null, cwd: ?[]const u8 = null },
     http: struct { url: []const u8, headers: []const std.http.Header = &.{} },
 };
 
-/// One server as the host resolved it; the engine reads no config files.
 pub const Config = struct {
     name: []const u8,
     transport: Transport,
     auth: auth_client.Options = .{},
-    /// This server's own limits; null for the engine's.
     timeouts: ?request.Timeouts = null,
-    /// Host-owned identifier passed back to `Host.slot_destroyed` when this
-    /// slot is destroyed (`tests/tla/mods/ModServe.tla` ServersPinned); ignored
-    /// by `same()`.
     host_tag: u64 = 0,
 };
 
@@ -50,41 +35,21 @@ pub const Options = struct {
     era: era.Config = .{},
     gate: core.Config = .{},
     timeouts: request.Timeouts = .{},
-    /// Listen for tool list changes on 2026 servers.
     listen_tools: bool = true,
-    /// The host's reading of each tool that passes the structure check: a tool it refuses is left out and takes no name,
-    /// so a later tool of the name can be kept. With none, the engine keeps every such tool.
     judge: ?tools.Judge = null,
     trace: ?*trace.Writer = null,
 };
 
-/// How a call ended: the server's outcomes, and the engine's own.
 pub const Outcome = enum { result, failure, lost, http_failure, cancelled, rounds_exceeded, unsupported_input, malformed, needs_auth, auth_unavailable, denied, transport_failed };
 
 pub const Event = struct {
-    /// The server's name, valid until the next `reload`.
     server: []const u8,
     kind: union(enum) {
         phase: Phase,
-        /// A call ended. `answer` is set when the server answered, valid
-        /// until the next `next`.
-        /// `oversized`: a lost call's answer was over the message limit.
-        /// `refused_bytes`, `refused_body`: the length of what fx could not read, for a `malformed`
-        /// call, and whether it was an HTTP body (else a line); see `server.Event.called`.
-        /// `lost_why` and `status` are as there. `restarted`: the call's step took the link from ready to idle.
-        /// The protocol version the call used, read before a restart clears it.
         called: struct { call: Handle, outcome: Outcome, maybe_ran: bool, timed_out: bool, answer: ?tools.Call, oversized: bool = false, refused_bytes: u32 = 0, refused_body: bool = false, lost_why: ?server_mod.LostWhy = null, status: u16 = 0, restarted: bool = false, protocol: ?[]const u8 = null },
-        /// A call's server reported progress; `message` is terminal-safe and
-        /// valid until the next `next`.
         progress: struct { call: Handle, progress: f64, total: ?f64, message: ?[]const u8 },
-        /// A call needs the host's answers to its input requests:
-        /// `respond`, or `cancel`. Valid until then.
         input: struct { call: Handle, requests: []const mrtr.Request },
-        /// The rest as the server says it: tool lists, sign-in,
-        /// subscriptions, detection failures, and 2025 elicitations.
         server: server_mod.Event,
-        /// It held nothing for its idle limit, so its process stopped. It
-        /// starts again when something next needs it.
         stopped_idle,
     },
 };
@@ -96,22 +61,10 @@ pub const Status = struct {
     version: ?[]const u8,
     tools: usize,
     last_error: ?[]const u8,
-    /// Why fx refused the last list the server answered (`Server.listRefusal`), in the words of `tools.Refusal`,
-    /// which may name the HTTP status fx read; null when it did not. It is no failure of the server: `phase` and
-    /// `last_error` do not change. The words are lent from the server's buffer until its next refused page, so a
-    /// reader that keeps them copies them.
     list_refusal: ?[]const u8 = null,
-    /// The HTTP status behind `list_refusal` when it says the server is temporarily unavailable (429, 503), else 0.
-    /// A number, so it copies like one. Only an HTTP server has one, and the shared owner runs stdio servers only.
     list_unavailable: u16 = 0,
-    /// The first tool list of the server's process is on its way (`Server.listingFirstTools`): `tools` says 0 only
-    /// because none came yet.
     tools_pending: bool = false,
-    /// How many tools of the list the server serves fx left out, by reason (`Server.droppedTools`). Plain counts: it
-    /// holds no words and copies like a number.
     dropped: tools.Dropped = .{},
-    /// How the last process ended, and the last stdout line that answered
-    /// nothing since the server was last ready, until it starts again.
     exit: ?process.Exit,
     stray_line: ?[]const u8,
 };
@@ -120,11 +73,9 @@ pub const Error = server_mod.Error || error{ UnknownServer, UnknownCall, TooMany
 
 const Call = struct {
     handle: Handle,
-    /// The server's handle, once it was handed over.
     sent: ?server_mod.Handle = null,
     name: []u8,
     arguments: ?[]u8,
-    /// Sent once more after -32022 switched the version.
     resent: bool = false,
 };
 
@@ -137,12 +88,9 @@ const Slot = struct {
     tracer: trace.Writer = undefined,
     calls: std.ArrayList(Call) = .empty,
     backoff_due: ?i64 = null,
-    /// When a ready server's tries start over.
     stable_due: ?i64 = null,
-    /// When a server that holds nothing stops.
     idle_due: ?i64 = null,
     last_error: ?[]const u8 = null,
-    /// Dropped by `reload`: freed once it is down and the host read its events.
     retired_at: i64 = 0,
 };
 
@@ -156,12 +104,9 @@ pub const Engine = struct {
     slots: std.ArrayList(*Slot) = .empty,
     retired: std.ArrayList(*Slot) = .empty,
     bell: Bell,
-    /// Set by `wake`, so a `next` that wakes up empty returns.
     woken: std.atomic.Value(bool) = .init(false),
     next_handle: Handle = 1,
-    /// Where the next read starts, so one busy server can't starve the rest.
     cursor: usize = 0,
-    /// Room for a step that ends every call of a server, and its phase.
     events: [2 * core.max_calls + 8]Event = undefined,
     event_count: usize = 0,
 
@@ -172,7 +117,6 @@ pub const Engine = struct {
         for (servers) |c| try e.slots.append(gpa, try e.newSlot(c));
     }
 
-    /// Stdio servers stop together; whatever is still up after 3.5 s is killed.
     pub fn deinit(e: *Engine) void {
         for (e.slots.items) |slot| {
             if (slot.server) |s| s.close() catch {};
@@ -191,9 +135,6 @@ pub const Engine = struct {
         e.slots.deinit(e.gpa);
     }
 
-    /// Takes a new list of servers. One whose config is unchanged keeps
-    /// running; the rest are dropped, their calls ending cancelled, and new
-    /// ones are added, in the new order.
     pub fn reload(e: *Engine, servers: []const Config) Error!void {
         var kept: std.ArrayList(*Slot) = .empty;
         errdefer kept.deinit(e.gpa);
@@ -215,14 +156,11 @@ pub const Engine = struct {
         e.slots = kept;
     }
 
-    /// Whether `reload` keeps a server with exactly this config running.
     pub fn keeps(e: *const Engine, c: Config) bool {
         for (e.slots.items) |slot| if (same(slot.config, c)) return true;
         return false;
     }
 
-    /// Whether a server `reload` dropped under this name isn't gone yet, so a
-    /// new one of that name would run beside it.
     pub fn stopping(e: *const Engine, name: []const u8) bool {
         for (e.retired.items) |slot| if (std.mem.eql(u8, slot.config.name, name)) return true;
         return false;
@@ -250,21 +188,16 @@ pub const Engine = struct {
         };
     }
 
-    /// The last stderr lines of server `index`'s current or last process,
-    /// in `out`, until it starts again.
     pub fn stderrTail(e: *const Engine, index: usize, out: *[process.tail_max]u8) ?[]const u8 {
         const s = e.slots.items[index].server orelse return null;
         return s.stderrTail(out);
     }
 
-    /// The server's tools as it advertised them, valid until the next `next`.
     pub fn toolList(e: *Engine, name: []const u8) Error!*const tools.List {
         const slot = try e.find(name);
         return if (slot.server) |s| s.toolList() else &empty_list;
     }
 
-    /// The host needs the tool list: the server starts if it must, and a
-    /// `tools` event follows.
     pub fn needTools(e: *Engine, name: []const u8) Error!void {
         try e.step(try e.find(name), .need);
     }
@@ -273,17 +206,12 @@ pub const Engine = struct {
         try e.step(try e.find(name), .{ .drop = .{ .keep = false } });
     }
 
-    /// Drops the link and starts the server again, with its tries in a row
-    /// back to none.
     pub fn reconnect(e: *Engine, name: []const u8) Error!void {
         const slot = try e.find(name);
         try e.step(slot, .{ .drop = .{ .keep = true } });
         try e.step(slot, .need);
     }
 
-    /// Calls `tool` on server `name` with a JSON object, or null for none;
-    /// both are copied. The host's `allow` answers first. Every
-    /// call ends with one `called` event, a refused one too.
     pub fn call(e: *Engine, name: []const u8, tool: []const u8, arguments: ?[]const u8) Error!Handle {
         const slot = try e.find(name);
         const allowed = e.host.allow(e.host.context, slot.config.name, tool, arguments);
@@ -303,40 +231,32 @@ pub const Engine = struct {
         return handle;
     }
 
-    /// Whether call `handle` went to its server, so it may have run there.
     pub fn callSent(e: *Engine, handle: Handle) bool {
         const slot, const i = e.findCall(handle) orelse return false;
         return slot.calls.items[i].sent != null;
     }
 
-    /// Cancels a call: one waiting ends here, one in flight goes to its server.
     pub fn cancel(e: *Engine, handle: Handle) Error!void {
         const slot, const i = e.findCall(handle) orelse return;
         if (slot.calls.items[i].sent) |h| return slot.server.?.cancel(h);
         try e.step(slot, .{ .cancel = handle });
     }
 
-    /// Answers a call's input requests, as `server.zig` `respond`.
     pub fn respond(e: *Engine, handle: Handle, values: []const []const u8) Error!void {
         const slot, const i = e.findCall(handle) orelse return error.UnknownCall;
         const h = slot.calls.items[i].sent orelse return error.UnknownCall;
         try slot.server.?.respond(h, values);
     }
 
-    /// Answers a 2025 server's elicitation, as `server.zig` does.
     pub fn answerElicitation(e: *Engine, name: []const u8, id: elicit_core.Id, answer: elicitation.Answer) Error!void {
         const s = (try e.find(name)).server orelse return error.UnknownElicitation;
         try s.answerElicitation(id, answer);
     }
 
-    /// Sign-in, as `server.zig` does; a server that never started
-    /// is created for it.
     pub fn signIn(e: *Engine, name: []const u8, redirect_uri: []const u8) Error!void {
         try (try e.ensureServer(try e.find(name))).signIn(redirect_uri);
     }
 
-    /// `callback_url` must stay valid until the sign-in ends: the code in it
-    /// is read when it is redeemed.
     pub fn finishSignIn(e: *Engine, name: []const u8, callback_url: []const u8) Error!void {
         try (try e.ensureServer(try e.find(name))).finishSignIn(callback_url);
     }
@@ -345,22 +265,16 @@ pub const Engine = struct {
         try (try e.ensureServer(try e.find(name))).cancelSignIn();
     }
 
-    /// Hands server `name` a credential its host found saved since, as after
-    /// a sign-in, and starts the server; false when the server can't
-    /// use it, so it is still signed out and nothing starts.
     pub fn useCredential(e: *Engine, name: []const u8, saved: []const u8) Error!bool {
         if (!try e.adoptCredential(name, saved)) return false;
         try e.step(try e.find(name), .need);
         return true;
     }
 
-    /// `useCredential` without starting the server, so a sign-out that
-    /// follows revokes that credential and nothing is sent with it first.
     pub fn adoptCredential(e: *Engine, name: []const u8, saved: []const u8) Error!bool {
         return (try e.ensureServer(try e.find(name))).useCredential(saved);
     }
 
-    /// Sends the refresh server `name` said was due.
     pub fn refresh(e: *Engine, name: []const u8) Error!void {
         const server = (try e.find(name)).server orelse return;
         try server.refresh();
@@ -370,53 +284,35 @@ pub const Engine = struct {
         try (try e.ensureServer(try e.find(name))).signOut();
     }
 
-    /// Forgets the tokens a sign-in brought and the server refused: nothing
-    /// is revoked or saved.
     pub fn discardLogin(e: *Engine, name: []const u8) Error!void {
         try (try e.ensureServer(try e.find(name))).discardLogin();
     }
 
-    /// The 401 server `name` gave to a request that carried its login's token, with the words its
-    /// challenge named, when the server has accepted nothing since: null when there is none. A
-    /// failed refresh after the 401 leaves it. Valid until the next call into the engine.
     pub fn loginRejected(e: *Engine, name: []const u8) ?auth_client.Rejected {
         const server = (e.find(name) catch return null).server orelse return null;
         return server.loginRejection();
     }
 
-    /// What server `name` said to tell the model about it, from its
-    /// last discover or initialize result; null when it said nothing. Valid
-    /// until the next call into the engine.
     pub fn instructions(e: *Engine, name: []const u8) ?[]const u8 {
         const s = (e.find(name) catch return null).server orelse return null;
         return s.instructions;
     }
 
-    /// Server `name`'s sign-out is still revoking its token, so a host
-    /// whose program exits next can wait for the answer first.
     pub fn revoking(e: *Engine, name: []const u8) bool {
         const s = (e.find(name) catch return false).server orelse return false;
         return s.revoking();
     }
 
-    /// Server `name`'s `Server.revocationAnswer`; null when no server `name`
-    /// is running.
     pub fn revocationAnswer(e: *Engine, name: []const u8) ?u16 {
         const s = (e.find(name) catch return null).server orelse return null;
         return s.revocationAnswer();
     }
 
-    /// Writes server `name`'s sign-in credential for the host to keep
-    /// securely, and pass back in `Config.auth.saved`; false when there is
-    /// none to keep. A `credential` event says when it changed.
     pub fn saveCredential(e: *Engine, name: []const u8, w: *std.Io.Writer) Error!bool {
         const s = (try e.find(name)).server orelse return false;
         return s.saveCredential(w);
     }
 
-    /// Writes the credential server `name`'s next `signOut` revokes, as
-    /// `saveCredential` writes it: the one it holds, or, before it starts,
-    /// the one `restoreCredential` gave it. False when there is none.
     pub fn writeSignOutCredential(e: *Engine, name: []const u8, w: *std.Io.Writer) Error!bool {
         const slot = try e.find(name);
         if (slot.server) |s| return s.saveCredential(w);
@@ -425,25 +321,17 @@ pub const Engine = struct {
         return true;
     }
 
-    /// Gives server `name` the credential `saveCredential` wrote, as
-    /// `Config.auth.saved` does, for a host that reads it after `init`.
-    /// `saved` is copied. Call it before anything starts the server: a
-    /// running server keeps the sign-in it has.
     pub fn restoreCredential(e: *Engine, name: []const u8, saved: []const u8) Error!void {
         const slot = try e.find(name);
         std.debug.assert(slot.server == null);
         slot.config.auth.saved = try slot.arena.allocator().dupe(u8, saved);
     }
 
-    /// Wakes a `next` that waits, from any thread: it returns null early, so
-    /// the host can act on what it was woken for.
     pub fn wake(e: *Engine) void {
         e.woken.store(true, .release);
         e.bell.ring();
     }
 
-    /// The next event, waiting at most `timeout_ms`; null when none came, or
-    /// when `wake` was called. Events already waiting come first.
     pub fn next(e: *Engine, timeout_ms: u32) Error!?Event {
         const deadline = e.now() + timeout_ms;
         while (true) {
@@ -455,7 +343,6 @@ pub const Engine = struct {
                 if (slot.backoff_due) |due| if (due <= e.now()) {
                     slot.backoff_due = null;
                     try e.step(slot, .backoff_over);
-                    // A subscription waiting to listen again is demand.
                     if (slot.server) |s| if (s.waiting()) try e.step(slot, .need);
                 };
                 if (slot.stable_due) |due| if (due <= e.now()) {
@@ -466,11 +353,6 @@ pub const Engine = struct {
                     slot.idle_due = null;
                     try e.step(slot, .idle_over);
                 };
-                // What the host should see goes out before that server is
-                // read again, so the slices in it stay valid. What the same
-                // read queued is taken with it, so the gate is current when
-                // the host acts: a process exit's lost calls and its `down`
-                // are one step, as in the model.
                 if (slot.server) |s| while (e.event_count == 0) {
                     try e.onServer(slot, try s.poll() orelse break);
                     while (s.pending()) |more| try e.onServer(slot, more);
@@ -508,12 +390,7 @@ pub const Engine = struct {
                     .needs_auth => "needs_auth",
                     .auth_unavailable => "auth_unavailable",
                 };
-                // A request whose trusted roots did not load never reached the
-                // server, so that is why it failed, not what fx made of the silence.
                 if (slot.server.?.rootsError()) |err| slot.last_error = @errorName(err);
-                // One that needs a sign-in is dropped, as the host would,
-                // and what waits ends needs_auth; once signed in, the next
-                // need starts it again.
                 if (f == .needs_auth) return e.stepFor(slot, .{ .drop = .{ .keep = false } }, .needs_auth);
                 try e.step(slot, .down);
             },
@@ -522,8 +399,6 @@ pub const Engine = struct {
                 try e.step(slot, .down);
             },
             .tools => |result| {
-                // The gate waits for the list too: until it ends the server is
-                // busy and its idle timer stops nothing (Engine.tla).
                 try e.step(slot, .{ .listed = result.ok });
                 e.emit(slot, .{ .server = event });
             },
@@ -533,8 +408,6 @@ pub const Engine = struct {
                 } else return;
                 const s = slot.server.?;
                 const x = &slot.calls.items[i];
-                // -32022 after detection switched versions; the call
-                // goes out once more, with the new one.
                 if (c.answer) |a| if (a == .failure and a.failure.code == wire.code.unsupported_protocol_version and !x.resent and s.protocolVersion() != null) {
                     x.resent = true;
                     x.sent = try s.call(x.name, x.arguments);
@@ -542,10 +415,7 @@ pub const Engine = struct {
                 };
                 const done = slot.calls.orderedRemove(i);
                 free(e.gpa, done);
-                // Only a broken or ended stream counts toward a restart: a stdio loss means a dead process, which down restarts,
-                // and a reply too large to read shows the link works.
                 const ended: core.Event = if (c.outcome == .lost and !c.oversized and slot.config.transport == .http) .{ .lost = done.handle } else .{ .answered = done.handle };
-                // A lost call has no answer, so a restart's reset frees nothing `c` reads.
                 const was_ready = slot.gate.phase == .ready;
                 const protocol = s.protocolVersion();
                 try e.step(slot, ended);
@@ -573,7 +443,7 @@ pub const Engine = struct {
             .progress => |p| for (slot.calls.items) |x| if (x.sent != null and x.sent.? == p.handle) {
                 return e.emit(slot, .{ .progress = .{ .call = x.handle, .progress = p.progress, .total = p.total, .message = p.message } });
             },
-            .timeout => unreachable, // `poll` never says it
+            .timeout => unreachable,
             else => e.emit(slot, .{ .server = event }),
         }
     }
@@ -582,8 +452,6 @@ pub const Engine = struct {
         return e.stepFor(slot, event, null);
     }
 
-    /// Steps the gate and carries out its effects; `why` replaces the
-    /// outcome of the calls it cancels.
     fn stepFor(e: *Engine, slot: *Slot, event: core.Event, why: ?Outcome) Error!void {
         const before = slot.gate.phase;
         var out: core.Output = .{};
@@ -625,8 +493,6 @@ pub const Engine = struct {
                 if (slot.server) |s| try s.reset();
             },
         };
-        // An idle stop is not a failure: the host hears it to log, and the
-        // server starts again when something next needs it (LazyConnect).
         if (event == .idle_over and !out.ignored) e.emit(slot, .stopped_idle);
         if (slot.gate.phase != before) e.emit(slot, .{ .phase = slot.gate.phase });
     }
@@ -669,8 +535,6 @@ pub const Engine = struct {
         host.log(host.context, slot.config.name, line);
     }
 
-    /// Frees retired servers once they are down and nothing the host hasn't
-    /// read names them; after 3.5 s whatever still runs is killed.
     fn sweep(e: *Engine) Error!void {
         var i: usize = 0;
         while (i < e.retired.items.len) {
@@ -737,7 +601,7 @@ pub const Engine = struct {
     }
 
     fn emit(e: *Engine, slot: *Slot, kind: @FieldType(Event, "kind")) void {
-        if (e.event_count == e.events.len) return; // the host stopped reading; the newest are dropped
+        if (e.event_count == e.events.len) return;
         e.events[e.event_count] = .{ .server = slot.config.name, .kind = kind };
         e.event_count += 1;
     }
@@ -760,9 +624,6 @@ fn free(gpa: std.mem.Allocator, x: Call) void {
     if (x.arguments) |a| gpa.free(a);
 }
 
-/// The gate's limits for one server. An HTTP server never stops by idle: it
-/// holds no process, and stopping it would only drop its connection
-/// (`tests/tla/mcp/Engine.tla` IdleFire covers a server with a process).
 fn gateConfig(gate: core.Config, transport: Transport) core.Config {
     var config = gate;
     if (transport == .http) config.idle_ms = 0;
@@ -781,7 +642,6 @@ fn cloneEnv(a: std.mem.Allocator, m: *const std.process.Environ.Map) std.mem.All
     return copy;
 }
 
-/// The same variables with the same values, whichever map holds them.
 fn sameEnv(a: ?*const std.process.Environ.Map, b: ?*const std.process.Environ.Map) bool {
     const x = a orelse return b == null;
     const y = b orelse return false;
@@ -794,11 +654,6 @@ fn sameEnv(a: ?*const std.process.Environ.Map, b: ?*const std.process.Environ.Ma
     return true;
 }
 
-/// Whether two servers launch the same way: the same name, transport, argv,
-/// environment, directory, auth, and limits. A reload keeps the running one
-/// when this holds (`keeps`), and `src/core/mcp_host/share_key.zig` hashes
-/// exactly those fields, the name included, so two sessions agree on what one
-/// copy is.
 pub fn same(a: Config, b: Config) bool {
     if (!std.mem.eql(u8, a.name, b.name) or std.meta.activeTag(a.transport) != std.meta.activeTag(b.transport)) return false;
     switch (a.transport) {
@@ -825,12 +680,9 @@ pub fn same(a: Config, b: Config) bool {
 }
 
 test {
-    // Behavior is tested by the Bun driver through tools/labs/engine_lab.zig;
-    // this makes sure everything compiles.
     std.testing.refAllDecls(Engine);
 }
 
-/// A host that allows everything and logs nothing, for the tests below.
 const TestHost = struct {
     var context: u8 = 0;
     fn allow(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) bool {
@@ -861,7 +713,6 @@ test "wake from another thread ends a waiting next early" {
     try std.testing.expectEqual(@as(?Event, null), try e.next(10_000));
     try std.testing.expect(e.now() - started < 5_000);
 
-    // A wake before `next` is not lost: the next wait returns at once.
     e.wake();
     try std.testing.expectEqual(@as(?Event, null), try e.next(10_000));
     try std.testing.expect(e.now() - started < 5_000);
@@ -884,7 +735,6 @@ test "a credential restored after init is the one the server starts with" {
 
     var saved = "{\"access\":\"w1\"}".*;
     try e.restoreCredential("web", &saved);
-    // The engine keeps its own copy.
     @memset(&saved, 0);
     try std.testing.expectEqualStrings("{\"access\":\"w1\"}", e.slots.items[0].config.auth.saved.?);
     try std.testing.expectError(error.UnknownServer, e.restoreCredential("nope", "{}"));
@@ -920,7 +770,6 @@ test "a stdio server's environment counts by its variables, not the map that hol
     defer e.deinit();
     const argv = [_][]const u8{"/bin/cat"};
     try e.reload(&.{.{ .name = "s", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = &first } } }});
-    // The engine has its own copy: the map it was given may go.
     first.deinit();
     first = .init(gpa);
 
@@ -1004,8 +853,6 @@ test "an HTTP server never stops by idle, though a stdio server keeps the limit"
         .gate = .{ .idle_ms = 600_000 },
     }, &servers);
     defer e.deinit();
-    // An idle stop saves nothing for a server with no process, and dropping
-    // its connection would only make the next call pay for it.
     try std.testing.expectEqual(@as(u32, 0), e.slots.items[0].gate.config.idle_ms);
     try std.testing.expectEqual(@as(u32, 600_000), e.slots.items[1].gate.config.idle_ms);
 }
@@ -1027,7 +874,6 @@ test "a server's own timeouts replace the engine's, and the others keep the engi
     try std.testing.expectEqual(@as(u32, 20_000), plain.options.timeouts.start_ms);
     try std.testing.expectEqual(@as(u32, 5_000), tuned.options.timeouts.start_ms);
     try std.testing.expectEqual(@as(u32, 90_000), tuned.options.timeouts.idle_ms);
-    // A reload that changes only the timeouts replaces the server.
     var retimed = servers[1];
     retimed.timeouts = .{ .start_ms = 6_000 };
     try std.testing.expect(same(servers[1], servers[1]));
@@ -1035,8 +881,6 @@ test "a server's own timeouts replace the engine's, and the others keep the engi
     try std.testing.expect(!same(servers[0], .{ .name = "plain", .transport = servers[0].transport, .timeouts = .{} }));
 }
 
-/// Sends a call on a ready slot as `stepFor` does: the gate sends it at once,
-/// and the slot keeps it in flight under the server's handle.
 fn sendCall(e: *Engine, slot: *Slot, handle: Handle, sent: server_mod.Handle) !void {
     var out: core.Output = .{};
     try slot.gate.step(.{ .asked = .{ .call = handle, .allowed = true } }, &out);
@@ -1065,7 +909,6 @@ test "two calls lost in a row restart an HTTP link, not a stdio one" {
     for ([_]Handle{ 1, 2 }) |handle| {
         try sendCall(&e, web, handle, 100 + handle);
         try e.onServer(web, .{ .called = .{ .handle = 100 + handle, .outcome = .lost, .maybe_ran = true, .timed_out = false, .answer = null, .lost_why = .stream_broken, .status = 503 } });
-        // Only the second loss restarts the link, and the host hears it on that call.
         try expectLastLost(&e, .stream_broken, 503, handle == 2);
     }
     try std.testing.expectEqual(core.Phase.idle, web.gate.phase);
@@ -1102,7 +945,6 @@ test "oversized replies do not restart an HTTP link" {
     }
 }
 
-/// Checks the host event the engine emitted last: a lost call with its reason, status, and restart flag.
 fn expectLastLost(e: *const Engine, why: server_mod.LostWhy, status: u16, restarted: bool) !void {
     const last = e.events[e.event_count - 1];
     try std.testing.expect(last.kind == .called);

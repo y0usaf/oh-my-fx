@@ -1,28 +1,3 @@
-//! The MCP owner's routing: clients share servers, and this decides what goes
-//! where (D: `tests/tla/mcp_host/SharedServers.tla`). One `step` takes the
-//! route table and one event and returns the effects to run: it performs no
-//! I/O, reads no clock, and allocates nothing. `owner.zig` owns the socket,
-//! the clients' writer queues, and the engine, and feeds every result back as
-//! an event.
-//!
-//! Rules, from the model:
-//! - A session registers for a share key; the first registration adds that
-//!   key's server to the owner's engine.
-//! - `phase`, `tools`, `status`, and `stopped_idle` go to every client
-//!   registered for the key (`broadcast`).
-//! - A 2026 input request names its call, so it goes to that call's client.
-//! - A 2025 question names no call: it goes to the only client with calls in
-//!   flight on the key. When two or more clients have calls there, or that one
-//!   client cannot show that kind of question, the owner declines it.
-//! - A call's outcome and progress go only to its caller.
-//! - A client that leaves has each of its calls cancelled in the engine, and
-//!   nothing of another client's is touched. Later events for its calls are
-//!   dropped and logged.
-//!
-//! Engine handles exist only after the shell calls `Engine.call`, so a call is
-//! pending between the `call` effect and its `issued` event: a cancel or
-//! respond that arrives sooner waits for the handle, and `issue_failed` ends
-//! the call as a transport failure.
 const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
 const share_key = @import("share_key.zig");
@@ -30,26 +5,16 @@ const wire = @import("owner_wire.zig");
 
 const engine = mcp.engine;
 
-/// One socket, numbered by the shell and never reused.
 pub const ClientId = enum(u32) { _ };
 
-/// One call, numbered once and never reused, so a late answer can never reach
-/// a later call.
 pub const CallId = enum(u32) { _ };
 
 pub const max_clients = 256;
 pub const max_keys = 256;
 pub const max_calls = 1024;
-/// Calls one client may hold at once; the engine itself holds 24 per server.
 pub const max_calls_per_client = 24;
-/// Keys one client may register for.
 pub const max_keys_per_client = 32;
-/// 2025 questions the owner holds at once. Each names no call, so the owner
-/// remembers which client it showed it to.
 pub const max_questions = 64;
-/// The effects one step can produce: a leaving client cancels at most its own
-/// calls, answers the questions it holds, and disconnects the keys it alone
-/// was registered for.
 pub const max_effects = max_calls_per_client + max_questions + max_keys_per_client + 8;
 
 pub const Key = share_key.Key;
@@ -67,17 +32,13 @@ pub const Slot = struct {
 
 pub const Call = struct {
     id: CallId,
-    /// Null once its client left; its handle is still cancelled.
     client: ?ClientId,
     client_call: u32,
     key: Key,
     handle: ?engine.Handle = null,
-    /// A cancel arrived before the handle did.
     cancel_held: bool = false,
 };
 
-/// A 2025 question, which names no call: the owner remembers which client it
-/// showed it to, so only that client's answer reaches the server.
 pub const Question = struct {
     key: Key,
     slot: u8,
@@ -92,7 +53,6 @@ pub const State = struct {
     questions: [max_questions]?Question = @splat(null),
     next_call: u32 = 1,
 
-    /// Initializes `state` in place without materializing a 90 KiB struct literal.
     pub fn init(state: *State) void {
         for (&state.clients) |*slot| slot.* = null;
         for (&state.slots) |*slot| slot.* = null;
@@ -122,44 +82,30 @@ pub const EngineInput = struct { handle: engine.Handle, requests: []const u8 };
 pub const EngineQuestion = struct { key: Key, slot: u8, n: u32, kind: QuestionKind, params: []const u8, version: ?[]const u8, required: bool = false };
 
 pub const Event = union(enum) {
-    /// The shell numbered a new connection.
     hello: ClientId,
-    /// That client needs this key's server; the flags say which questions it
-    /// can show.
     registered: Registered,
-    /// The client stops using this key's server.
     unregister: struct { client: ClientId, key: Key },
-    /// The connection closed.
     gone: ClientId,
-    /// The session said goodbye, then closes. Its keys disconnect at once.
     bye: ClientId,
     need: struct { client: ClientId, key: Key },
     call: CallRequest,
     cancel: struct { client: ClientId, id: u32 },
     respond: struct { client: ClientId, id: u32, values: []const u8 = "" },
-    /// A 2025 question's answer, by its slot and number.
     answer: AnswerRequest,
-    /// The shell called `Engine.call` and got the handle.
     issued: Issued,
-    /// `Engine.call` failed.
     issue_failed: IssueFailed,
     engine_phase: struct { key: Key, phase: engine.Phase },
     engine_tools: struct { key: Key, ok: bool, fresh: bool, needs_auth: bool },
     engine_called: EngineCalled,
     engine_progress: EngineProgress,
-    /// The call's 2026 input requests, as JSON text that lives until the
-    /// effects run.
     engine_input: EngineInput,
-    /// A 2025 question, whose params live until the effects run.
     engine_question: EngineQuestion,
     engine_stopped_idle: struct { key: Key },
     engine_status: struct { key: Key },
-    /// The server completed, or withdrew, the 2025 question in `slot`.
     engine_elicitation_complete: struct { key: Key, slot: u8 },
     engine_elicitation_withdrawn: struct { key: Key, slot: u8 },
 };
 
-/// What every client registered for a key hears.
 pub const Broadcast = union(enum) {
     phase: engine.Phase,
     tools: struct { ok: bool, fresh: bool, needs_auth: bool },
@@ -169,49 +115,28 @@ pub const Broadcast = union(enum) {
     elicit_withdrawn: u8,
 };
 
-/// Why a client's request was refused, so its session can fall back. The wire
-/// message carries the same names, so the owner sends one without a mapping
-/// table to keep in step.
 pub const Refuse = wire.Refused;
 
-/// User state the core drops.
 pub const Drop = enum {
-    /// A cancel arrived before the engine had the call; it is held until then.
     cancel_held,
-    /// A cancel or respond for a call that already ended.
     late,
-    /// An engine event for a call whose client is gone.
     orphaned_call,
-    /// An answer from a client that is not registered for the key.
     answer_unregistered,
-    /// A 2025 question with no single caller that can show it.
     question_declined,
-    /// A second hello for a client id that is in use.
     client_twice,
-    /// An answer from a client the question was not shown to.
     answer_other,
-    /// An answer for a question the owner does not hold.
     answer_unknown,
-    /// A connection that was never numbered.
     unknown_client,
-    /// An unregister for a key the client is not registered for.
     unregister_unregistered,
 };
 
 pub const Effect = union(enum) {
     send: struct { to: ClientId, message: wire.OwnerMessage },
     broadcast: struct { key: Key, what: Broadcast },
-    /// One request refused, so its session falls back for that server or call
-    /// alone. `key` names the server it was about when it named one, and
-    /// `call` the session's call id when it was a call.
     refuse: struct { to: ClientId, reason: Refuse, key: ?Key = null, call: ?u32 = null },
-    /// The shell adds this key's server to the engine.
     register_slot: struct { key: Key },
-    /// The last client registered for the key left: the shell disconnects it,
-    /// so its server stops now instead of outliving its last session.
     disconnect: struct { key: Key },
     need: struct { key: Key },
-    /// The shell calls `Engine.call` and reports `issued` or `issue_failed`.
     call: struct { call: CallId, key: Key, tool: []const u8 = "", arguments: ?[]const u8 = null },
     cancel: struct { handle: engine.Handle },
     respond: struct { handle: engine.Handle, values: []const u8 = "" },
@@ -294,8 +219,6 @@ fn onRegistered(state: *State, added: Registered, out: *Output) void {
     if (fresh) {
         out.push(.{ .register_slot = .{ .key = added.key } });
     } else {
-        // The owner already runs this server: the joining session hears where
-        // it is, since no phase or status change may come for a while.
         out.push(.{ .broadcast = .{ .key = added.key, .what = .status } });
     }
 }
@@ -303,17 +226,14 @@ fn onRegistered(state: *State, added: Registered, out: *Output) void {
 fn onGone(state: *State, id: ClientId, out: *Output) void {
     const index = @backingInt(id);
     if (index == 0 or index > max_clients) return out.push(.{ .log = .{ .what = .unknown_client } });
-    if (state.clients[index - 1] == null) return; // already gone: bye, then the socket closed
+    if (state.clients[index - 1] == null) return;
     state.clients[index - 1] = null;
-    // A question it holds can never be answered now: decline it, so the
-    // server does not wait.
     for (&state.questions) |*maybe| {
         const question = if (maybe.*) |*value| value else continue;
         if (question.client != id) continue;
         out.push(.{ .answer = .{ .key = question.key, .slot = question.slot, .n = question.n, .action = .cancel } });
         maybe.* = null;
     }
-    // Its calls end; another client's calls are untouched.
     var cancelled: usize = 0;
     for (&state.calls) |*maybe| {
         const call = if (maybe.*) |*value| value else continue;
@@ -324,13 +244,9 @@ fn onGone(state: *State, id: ClientId, out: *Output) void {
             out.push(.{ .cancel = .{ .handle = handle } });
             cancelled += 1;
         } else {
-            // The shell will report the handle; the cancel goes then.
             call.cancel_held = true;
         }
     }
-    // A key it alone was registered for stops its server now, so no server
-    // outlives its last session, and its slot is freed so a long-lived owner
-    // keeps serving new keys: the key's next registration is a fresh one.
     for (&state.slots) |*maybe| {
         const slot = if (maybe.*) |*value| value else continue;
         if (!slot.clients.isSet(index - 1)) continue;
@@ -344,23 +260,17 @@ fn onGone(state: *State, id: ClientId, out: *Output) void {
     if (cancelled > 0) out.push(.{ .log = .{ .what = .orphaned_call, .client = id } });
 }
 
-/// One client stops using one key: it leaves that key's slot, its calls on
-/// that key end as cancelled, and the key's server stops once no client is
-/// left. Its calls and questions on other keys are untouched.
 fn onUnregister(state: *State, id: ClientId, key: Key, out: *Output) void {
     const index = @backingInt(id);
     if (index == 0 or index > max_clients or state.clients[index - 1] == null) return out.push(.{ .log = .{ .what = .unknown_client } });
     const slot = slotForMut(state, key) orelse return out.push(.{ .log = .{ .what = .unregister_unregistered, .client = id, .key = key } });
     if (!slot.clients.isSet(index - 1)) return out.push(.{ .log = .{ .what = .unregister_unregistered, .client = id, .key = key } });
-    // A question routed to it on this key can never be answered now.
     for (&state.questions) |*maybe| {
         const question = if (maybe.*) |*value| value else continue;
         if (question.client != id or !std.mem.eql(u8, &question.key, &key)) continue;
         out.push(.{ .answer = .{ .key = question.key, .slot = question.slot, .n = question.n, .action = .cancel } });
         maybe.* = null;
     }
-    // Its calls on this key end; another client's calls, and its own on other
-    // keys, are untouched.
     var cancelled: usize = 0;
     for (&state.calls) |*maybe| {
         const call = if (maybe.*) |*value| value else continue;
@@ -371,13 +281,10 @@ fn onUnregister(state: *State, id: ClientId, key: Key, out: *Output) void {
             out.push(.{ .cancel = .{ .handle = handle } });
             cancelled += 1;
         } else {
-            // The shell will report the handle; the cancel goes then.
             call.cancel_held = true;
         }
     }
     slot.clients.unset(index - 1);
-    // No session left on the key: its server stops now, and its slot is freed
-    // so the key's next registration is a fresh one.
     if (slot.clients.count() == 0) {
         _ = freeSlotIfEmpty(state, key);
         out.push(.{ .disconnect = .{ .key = key } });
@@ -463,8 +370,6 @@ fn onEngineCalled(state: *State, called: EngineCalled, out: *Output) void {
                     .answer = called.answer,
                     .refused_bytes = called.refused_bytes,
                     .refused_body = called.refused_body,
-                    // Why the engine lost it, when it did: the session logs the same
-                    // reason for a shared call as for one it ran itself.
                     .lost_why = called.lost_why,
                 },
             },
@@ -496,8 +401,6 @@ fn onEngineQuestion(state: *State, question: EngineQuestion, out: *Output) void 
         return out.push(.{ .answer = .{ .key = question.key, .slot = question.slot, .n = question.n, .action = .cancel } });
     };
     const held = freeQuestion(state) orelse {
-        // Nobody's answer could be told apart with more questions than this
-        // holds, so the server is told to cancel rather than wait.
         out.push(.{ .log = .{ .what = .question_declined, .key = question.key } });
         return out.push(.{ .answer = .{ .key = question.key, .slot = question.slot, .n = question.n, .action = .cancel } });
     };
@@ -512,9 +415,6 @@ fn onEngineQuestion(state: *State, question: EngineQuestion, out: *Output) void 
                     .n = question.n,
                     .params = question.params,
                     .version = question.version,
-                    // A required question is one its call's -32042 answer listed: the
-                    // session shows it with that call and answers it when the user
-                    // chooses, as the session's own engine does.
                     .required = question.required,
                 },
             },
@@ -522,8 +422,6 @@ fn onEngineQuestion(state: *State, question: EngineQuestion, out: *Output) void 
     });
 }
 
-/// The server completed or withdrew the question in `slot`: nothing is left
-/// to answer, so its record goes, whoever held it.
 fn clearQuestion(state: *State, key: Key, slot: u8) void {
     for (&state.questions) |*maybe| {
         const question = if (maybe.*) |*value| value else continue;
@@ -556,8 +454,6 @@ fn keysOf(state: *const State, client: ClientId) usize {
     return count;
 }
 
-/// The one client with a call in flight on the key that can show this kind of
-/// question, or null when there is none or more than one.
 fn singleCaller(state: *const State, key: Key, kind: QuestionKind) ?ClientId {
     var found: ?ClientId = null;
     for (state.calls) |maybe| {
@@ -617,8 +513,6 @@ fn slotForMut(state: *State, key: Key) ?*Slot {
     return null;
 }
 
-/// Frees the key's slot once no client is left on it, so a long-lived owner
-/// keeps serving new keys. True when it freed one.
 fn freeSlotIfEmpty(state: *State, key: Key) bool {
     for (&state.slots) |*maybe| {
         const slot = if (maybe.*) |*value| value else continue;
@@ -764,8 +658,6 @@ test "a 2025 question with one caller goes to it, and with two it is declined" {
     try testing.expectEqual(@as(usize, 1), output.len);
     try testing.expectEqual(@as(u32, 1), @backingInt(output.effects()[0].send.to));
 
-    // A second client's call in flight: the question names no call, so the
-    // owner declines it rather than show it in the wrong session.
     const second = startCall(&s, 2, 1, key_a, &output);
     issue(&s, second, 11, &output);
     output = .{};
@@ -812,7 +704,6 @@ test "a client that leaves ends only its own calls" {
         else => {},
     };
     try testing.expectEqual(@as(usize, 1), cancels);
-    // The other client's call still ends with it.
     output = .{};
     step(&s, .{ .engine_called = .{ .handle = 11, .outcome = .result, .maybe_ran = false, .timed_out = false, .oversized = false } }, &output);
     try testing.expectEqual(@as(u32, 2), @backingInt(output.effects()[0].send.to));
@@ -833,8 +724,6 @@ test "an unregister ends one session's calls on that key, and the server stops o
     issue(&s, other, 11, &output);
     issue(&s, elsewhere, 12, &output);
 
-    // One session leaves the key: only its call there ends, and the server
-    // stays for the session still on it.
     output = .{};
     step(&s, .{ .unregister = .{ .client = @fromBackingInt(1), .key = key_a } }, &output);
     var cancels: usize = 0;
@@ -848,8 +737,6 @@ test "an unregister ends one session's calls on that key, and the server stops o
     try testing.expectEqual(@as(usize, 1), cancels);
     try testing.expect(!hasEffect(output.effects(), .disconnect));
 
-    // The last session leaves it: its own call there ends too, and the key's
-    // server stops now.
     output = .{};
     step(&s, .{ .unregister = .{ .client = @fromBackingInt(2), .key = key_a } }, &output);
     var last: usize = 0;
@@ -864,7 +751,6 @@ test "an unregister ends one session's calls on that key, and the server stops o
     try testing.expectEqual(@as(usize, 1), last);
     try testing.expect(hasEffect(output.effects(), .disconnect));
 
-    // The call the first session still runs on another key is untouched.
     output = .{};
     step(&s, .{ .engine_called = .{ .handle = 12, .outcome = .result, .maybe_ran = false, .timed_out = false, .oversized = false } }, &output);
     try testing.expectEqual(@as(u32, 1), @backingInt(output.effects()[0].send.to));
@@ -891,7 +777,6 @@ test "an unregister answers cancel the questions it held on that key" {
         else => {},
     };
     try testing.expectEqual(@as(usize, 1), answers);
-    // Nothing is left to answer.
     output = .{};
     step(&s, .{ .answer = .{ .client = @fromBackingInt(1), .key = key_a, .slot = 1, .n = 1, .action = .cancel } }, &output);
     try testing.expect(!hasEffect(output.effects(), .answer));
@@ -907,7 +792,6 @@ test "an unregister for a key a client does not hold changes nothing" {
     step(&s, .{ .unregister = .{ .client = @fromBackingInt(1), .key = key_b } }, &output);
     try testing.expectEqual(@as(usize, 1), output.len);
     try testing.expect(output.effects()[0].log.what == .unregister_unregistered);
-    // The key it holds still serves it.
     output = .{};
     step(&s, .{ .need = .{ .client = @fromBackingInt(1), .key = key_a } }, &output);
     try testing.expect(!hasEffect(output.effects(), .refuse));
@@ -978,12 +862,10 @@ test "an answer for a question goes only from the client it was shown to" {
     try testing.expectEqual(@as(usize, 1), output.len);
     try testing.expectEqual(@as(u32, 1), @backingInt(output.effects()[0].send.to));
 
-    // Another client's answer is dropped: the question showed in session 1.
     output = .{};
     step(&s, .{ .answer = .{ .client = @fromBackingInt(2), .key = key_a, .slot = 1, .n = 7, .action = .accept } }, &output);
     try testing.expect(!hasEffect(output.effects(), .answer));
     try testing.expect(hasEffect(output.effects(), .log));
-    // The caller's own answer reaches the server.
     output = .{};
     step(&s, .{ .answer = .{ .client = @fromBackingInt(1), .key = key_a, .slot = 1, .n = 7, .action = .accept } }, &output);
     try testing.expectEqual(@as(usize, 1), output.len);
@@ -1002,19 +884,16 @@ test "a client that leaves answers the questions it holds and disconnects the ke
     output = .{};
     step(&s, .{ .engine_question = .{ .key = key_a, .slot = 1, .n = 3, .kind = .form, .params = "{}", .version = "2025-11-25" } }, &output);
 
-    // Session 2 still uses the key, so it stays; the held question is declined.
     output = .{};
     step(&s, .{ .gone = @fromBackingInt(1) }, &output);
     try expectDeclinedQuestion(output.effects());
     try testing.expect(!hasEffect(output.effects(), .disconnect));
 
-    // The last session leaves: the shell disconnects the key, so the server stops.
     output = .{};
     step(&s, .{ .bye = @fromBackingInt(2) }, &output);
     try testing.expectEqual(@as(usize, 1), output.len);
     try testing.expectEqualSlices(u8, &key_a, &output.effects()[0].disconnect.key);
 
-    // A server held by one session alone goes as soon as it leaves.
     var solo: State = .{};
     hello(&solo, 1);
     register(&solo, 1, key_b, true, true, &output);
@@ -1031,20 +910,17 @@ test "a 33rd key is refused for that key alone, and the keys before it stay" {
     var output: Output = .{};
     const hex = "0123456789abcdef";
     for (&keys, 0..) |*key, i| {
-        // One distinct key per slot, spelled as its launch config's hash is.
         key.* = "00000000000000000000000000000000".*;
         key.*[30] = hex[i / 16];
         key.*[31] = hex[i % 16];
         register(&s, 1, key.*, false, false, &output);
         try testing.expect(!hasEffect(output.effects(), .refuse));
     }
-    // The client holds its 32: one more is refused, and the reason names it.
     const extra: Key = "ffffffffffffffffffffffffffffffff".*;
     register(&s, 1, extra, false, false, &output);
     try testing.expectEqual(@as(usize, 1), output.len);
     try testing.expectEqual(Refuse.too_many_keys, output.effects()[0].refuse.reason);
     try testing.expectEqual(extra, output.effects()[0].refuse.key.?);
-    // The connection keeps its keys: a need on the first still goes out.
     output = .{};
     step(&s, .{ .need = .{ .client = @fromBackingInt(1), .key = keys[0] } }, &output);
     try testing.expect(!hasEffect(output.effects(), .refuse));
@@ -1056,13 +932,11 @@ test "a 25th call is refused for that call alone, and the client keeps its calls
     hello(&s, 1);
     register(&s, 1, key_a, true, true, &output);
     register(&s, 1, key_b, true, true, &output);
-    // The client fills its 24: each call starts on its first key.
     for (0..max_calls_per_client) |i| {
         _ = startCall(&s, 1, @intCast(i + 1), key_a, &output);
         try testing.expectEqual(@as(usize, 1), output.len);
         try testing.expect(output.effects()[0] == .call);
     }
-    // The 25th is refused, and the one effect names that call alone.
     output = .{};
     step(&s, .{ .call = .{ .client = @fromBackingInt(1), .id = 25, .key = key_a } }, &output);
     try testing.expectEqual(@as(usize, 1), output.len);
@@ -1070,7 +944,6 @@ test "a 25th call is refused for that call alone, and the client keeps its calls
     try testing.expectEqual(Refuse.too_many_calls, refused.reason);
     try testing.expectEqual(@as(u32, 25), refused.call.?);
     try testing.expectEqual(key_a, refused.key.?);
-    // It keeps the 24 calls it holds, and its other key still goes out.
     try testing.expectEqual(@as(usize, max_calls_per_client), heldBy(&s, @fromBackingInt(1)));
     output = .{};
     step(&s, .{ .need = .{ .client = @fromBackingInt(1), .key = key_b } }, &output);
@@ -1086,14 +959,11 @@ test "a second registration for the same key adds no second slot, and an unregis
     register(&s, 1, key_a, true, true, &output);
     try testing.expectEqual(@as(usize, 1), output.len);
     try testing.expect(std.meta.activeTag(output.effects()[0]) == .register_slot);
-    // A registration before hello is refused.
     output = .{};
     step(&s, .{ .registered = .{ .client = @fromBackingInt(2), .key = key_a, .ask_form = true, .ask_url = true } }, &output);
     try testing.expectEqual(Refuse.unknown_client, output.effects()[0].refuse.reason);
     hello(&s, 2);
     register(&s, 2, key_a, true, true, &output);
-    // The session that joins a server the owner already runs hears where it
-    // is; no second slot appears.
     try testing.expectEqual(@as(usize, 1), output.len);
     try testing.expect(std.meta.activeTag(output.effects()[0]) == .broadcast);
     try testing.expect(output.effects()[0].broadcast.what == .status);
@@ -1104,8 +974,6 @@ test "a second registration for the same key adds no second slot, and an unregis
     step(&s, .{ .need = .{ .client = @fromBackingInt(1), .key = key_b } }, &output);
     try testing.expectEqual(Refuse.not_registered, output.effects()[0].refuse.reason);
 }
-
-// ---- the model's invariants over random sequences ----
 
 const Live = struct { call: CallId, client: u32, key: Key };
 const Pending = struct { client: u32, key: Key };
@@ -1133,11 +1001,9 @@ const Model = struct {
         m.questions.deinit(gpa);
     }
 
-    /// Every check that follows from the model, run after one step.
     fn check(m: *Model, event: Event, output: *Output) !void {
         for (output.effects()) |effect| switch (effect) {
             .call => |made| {
-                // LostNotRetried: a call id is issued once, and never after it ended.
                 try testing.expect(!m.seen_call.contains(made.call));
                 try testing.expect(!m.ended.contains(made.call));
                 try m.seen_call.put(testing.allocator, made.call, {});
@@ -1147,18 +1013,14 @@ const Model = struct {
                 try m.pending.put(testing.allocator, made.call, .{ .client = @backingInt(client), .key = made.key });
             },
             .send => |sent| {
-                // Nothing goes to a client that left.
                 try testing.expect(!m.gone[@backingInt(sent.to)]);
                 switch (sent.message) {
                     .called, .progress, .input => {},
                     .question => |question| {
-                        // QuestionToCaller: only the single client with calls in
-                        // flight on the key hears it.
                         var callers: [4]bool = @splat(false);
                         var count: usize = 0;
                         for (m.live.values()) |live| {
                             if (!std.mem.eql(u8, &live.key, &question.key)) continue;
-                            // A call whose client left is no caller.
                             if (m.gone[live.client]) continue;
                             if (!callers[live.client]) {
                                 callers[live.client] = true;
@@ -1188,7 +1050,6 @@ const Model = struct {
             .engine_called => |called| {
                 const live = m.live.fetchSwapRemove(called.handle) orelse return error.NoSuchCall;
                 try m.ended.put(testing.allocator, live.value.call, {});
-                // NothingToNonCaller: whatever the event sends goes to the caller.
                 try expectSendsTo(output.effects(), live.value.client);
             },
             .engine_progress => |progress| {
@@ -1201,9 +1062,6 @@ const Model = struct {
             },
             .engine_question => |question| {
                 defer for (output.effects()) |effect| switch (effect) {
-                    // Records the session a question went to. A put that fails
-                    // only by out of memory records none, and the step that
-                    // reads it fails with NoSuchCall.
                     .send => |sent| if (sent.message == .question) m.questions.put(testing.allocator, questionId(question.key, question.n), @backingInt(sent.to)) catch {},
                     else => {},
                 };
@@ -1233,7 +1091,6 @@ const Model = struct {
                 if (count != 1) try testing.expectEqual(@as(usize, 0), sends);
             },
             .answer => |answer| {
-                // Only the client the question was shown to may answer it.
                 const holder = m.questions.get(questionId(answer.key, answer.n));
                 var answered = false;
                 for (output.effects()) |effect| if (effect == .answer) {
@@ -1246,8 +1103,6 @@ const Model = struct {
             },
             .unregister => |left| {
                 const client = @backingInt(left.client);
-                // ExitEndsOwnOnly: a client that leaves one key cancels its
-                // own calls there, and nobody else's.
                 for (output.effects()) |effect| switch (effect) {
                     .cancel => |cancel| {
                         const live = m.live.get(cancel.handle) orelse continue;
@@ -1257,17 +1112,12 @@ const Model = struct {
                     .answer => |answer| try testing.expectEqual(mcp.elicitation.Action.cancel, answer.action),
                     .disconnect => |gone| {
                         try testing.expect(std.mem.eql(u8, &gone.key, &left.key));
-                        // The server goes only with its last session, and the
-                        // key's slot goes with it, so its next registration is
-                        // a fresh one: no client is left on the key either way.
                         const left_on = clientsOf(&m.state, gone.key);
                         try testing.expect(left_on == null or left_on.?.count() == 0);
                         try testing.expect(slotFor(&m.state, gone.key) == null);
                     },
                     else => {},
                 };
-                // Its questions on that key are gone; the ones on other keys
-                // are still its own to answer.
                 var held: usize = 0;
                 var it0 = m.questions.iterator();
                 while (it0.next()) |entry| {
@@ -1292,13 +1142,9 @@ const Model = struct {
                     doomed[doomed_len] = entry.key_ptr.*;
                     doomed_len += 1;
                 }
-                // Removed after the walk: one swap-remove inside it can move
-                // the entry the walk has not reached yet.
                 for (doomed[0..doomed_len]) |id| _ = m.questions.fetchSwapRemove(id);
             },
             .gone, .bye => |client| {
-                // QuestionToCaller: a client that leaves answers the questions
-                // it was holding, so the server does not wait.
                 var answers: usize = 0;
                 for (output.effects()) |effect| if (effect == .answer) {
                     answers += 1;
@@ -1318,10 +1164,7 @@ const Model = struct {
                     doomed[doomed_len] = entry.key_ptr.*;
                     doomed_len += 1;
                 }
-                // Removed after the walk: one swap-remove inside it can move
-                // the entry the walk has not reached yet.
                 for (doomed[0..doomed_len]) |id| _ = m.questions.fetchSwapRemove(id);
-                // ExitEndsOwnOnly: a leaving client cancels its own calls only.
                 for (output.effects()) |effect| switch (effect) {
                     .cancel => |cancel| {
                         const live = m.live.get(cancel.handle) orelse continue;
@@ -1438,13 +1281,11 @@ fn randomRun(random: std.Random, steps: usize) !void {
     }
 }
 
-/// The test's name for a question: its key and number (the generator uses one slot).
 fn questionId(key: Key, n: u32) u64 {
     const which: u64 = if (std.mem.eql(u8, &key, &key_a)) 0 else 1000;
     return which + n;
 }
 
-/// The clients registered for a key, so the shell can send a broadcast to each.
 pub fn clientsOf(state: *const State, key: Key) ?std.bit_set.Static(max_clients) {
     const slot = slotFor(state, key) orelse return null;
     return slot.clients;

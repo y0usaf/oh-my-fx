@@ -1,13 +1,3 @@
-//! Drives `src/core/mods/pins.zig` and `src/core/mods/store.zig` under
-//! stdin/stdout control for `tests/tla/drivers/mods/driver.ts` (`use-walk`),
-//! stepping through `tests/tla/mods/ModUse.tla` design "pin".
-//!
-//! Subcommands:
-//! - `lab_use reader <root> <name>`
-//! - `lab_use install <root> <name> <source_dir> <token_hex>`
-//! - `lab_use remove <root> <name>`
-//! - `lab_use cleanup-version <root> <name> <token_hex>`
-//! - `lab_use collect <root> <name>`
 
 const std = @import("std");
 const store = @import("store");
@@ -193,7 +183,6 @@ fn acquireLabLock(
             file.close(io);
             return .busy;
         }
-        // Polls like the pin wait in pins.zig; a sleep cut short only polls sooner.
         io.sleep(.fromMilliseconds(lock_poll_interval_ms), .awake) catch {};
     }
 }

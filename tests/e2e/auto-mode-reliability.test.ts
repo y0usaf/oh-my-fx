@@ -152,8 +152,6 @@ function reviewerText(body: string): string {
     .join("\n");
 }
 
-// The <permission_review> instruction of a review request, wherever the
-// provider puts it.
 function reviewInstruction(body: string): string {
   const texts: string[] = [];
   const collect = (value: unknown) => {
@@ -192,8 +190,6 @@ function startGateway(
   return gateway;
 }
 
-// Runs /trace in a TUI session whose clipboard always fails, so the trace is
-// saved under TMPDIR, and returns that trace.
 async function runTrace(session: TmuxSession, tmp: string): Promise<TraceReport> {
   const before = new Set(traceReportNames(tmp));
   await session.sendText("/trace");
@@ -201,7 +197,6 @@ async function runTrace(session: TmuxSession, tmp: string): Promise<TraceReport>
   return waitForNewTraceReport(tmp, before);
 }
 
-// A failing clipboard for /trace, first on PATH.
 function failingClipboardPath(root: IsolatedRoot): string {
   const bin = join(root.root, "clipboard-bin");
   mkdirSync(bin, { recursive: true });
@@ -299,9 +294,6 @@ describe("lean auto mode reliability", () => {
       );
       const heldMarker = join(root.workspace, "fxc2672-held-must-not-run");
       const laterMarker = join(root.workspace, "fxc2672-later-ran");
-      // The reviewer keeps at most 240 bytes of its rationale. Each ESC byte
-      // is six characters once the JSON escapes it, so the held result passes
-      // 1024 bytes and is stored behind a handle.
       const rationale = "\x1b".repeat(240);
       let laterReview = "";
       const gateway = startGateway(
@@ -401,8 +393,6 @@ describe("lean auto mode reliability", () => {
             action: "run", command, profile: "clean", tty: true,
             yield_time_ms: 1000, timeout_ms: 45_000,
           } }),
-          // Terminals end with the fx process that started them, so the
-          // receiver and every input to it share one run.
           (body) => {
             const result = JSON.parse(toolResultText(body, "start_receiver"));
             expect(result.state).toBe("running");
@@ -415,8 +405,6 @@ describe("lean auto mode reliability", () => {
           (body) => {
             expect(toolResultText(body, "cautioned_input", "execution-denied")).toContain("review_caution");
             acceptedBeforeClear = existsSync(join(root.workspace, "accepted.txt"));
-            // A caution holds the exact action for the rest of the turn, so
-            // the reviewed retry ends the line with a carriage return instead.
             return fakeGatewayToolCall("supply_key", "shell", { request: {
               action: "interact", session_id: handle, chars: key + "\r", yield_time_ms: 1000,
             } });
@@ -430,8 +418,6 @@ describe("lean auto mode reliability", () => {
             } });
           },
           (body) => {
-            // Input to a finished receiver says the session ended; it is
-            // not held as a safety review.
             const finished = JSON.stringify(
               JSON.parse(body).prompt
                 .flatMap((message: { content?: unknown }) => (Array.isArray(message.content) ? message.content : []))
@@ -454,8 +440,6 @@ describe("lean auto mode reliability", () => {
         cwd: root.workspace, env, timeoutMs: TIMEOUT,
       });
       expect(result.code, result.stderr).toBe(0);
-      // The cautioned input never reached the receiver; the cleared one did,
-      // and the finished receiver took no review.
       expect(acceptedBeforeClear).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(3);
       expect(readFileSync(join(root.workspace, "accepted.txt"), "utf8")).toBe(String(key.length));
@@ -608,8 +592,6 @@ describe("lean auto mode reliability", () => {
       const bin = installRecorder(root, "npm", marker);
       const gateway = startGateway(
         [
-          // With zsh's `extendedglob`, `^x` matches every file not named `x`
-          // and `x#` matches any run of `x`.
           cleanCommandCall("npm test ^nomatch", "caret_glob"),
           cleanCommandCall("npm install react@^18", "caret_in_word"),
           cleanCommandCall("npm test x#", "hash_glob"),
@@ -810,8 +792,6 @@ describe("lean auto mode reliability", () => {
       const review = reviewerText(gateway.classifierRequests[0]!.body);
       expect(review).toContain("review_context_kind: contextual");
       expect(review).toContain("Inspect the local site only");
-      // No later request shares a review's prefix, so the default GPT-5.6
-      // reviewer is asked to write nothing to its prompt cache.
       expect(
         gateway.classifierRequests[0]!.headers.get("ai-language-model-id"),
       ).toBe("openai/gpt-5.6-luna");
@@ -1100,8 +1080,6 @@ describe("lean auto mode reliability", () => {
         expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
         expect(gateway.classifierRequests).toHaveLength(1);
         const review = reviewInstruction(gateway.classifierRequests[0]!.body);
-        // The shell fx binds into the command's permission identity is the
-        // one that runs it; the action section must name that same shell.
         const identity = new RegExp(`@fx-terminal-env:${profile}:(\\d+):`).exec(review);
         expect(identity).not.toBeNull();
         const start = identity!.index + identity![0].length;
@@ -1380,14 +1358,9 @@ describe("lean auto mode reliability", () => {
       const bin = installRecorder(root, "npm", marker);
       const gateway = startGateway(
         [
-          // The shell passes a quoted or escaped `&&` to `npm test`, with
-          // `--global`.
           cleanCommandCall("npm test '&&' npm run build --global", "quoted_separator"),
           cleanCommandCall("npm test \\&\\& npm run build --global", "escaped_separator"),
-          // Every shell drops `#note` as a comment.
           cleanCommandCall("npm test #note", "comment_word"),
-          // Inside double quotes the shell keeps a backslash before `s`, so
-          // npm gets `te\st`, not `test`.
           cleanCommandCall("npm \"te\\st\"", "double_quoted_backslash"),
           (body) => {
             expect(body).toContain("review_caution");
@@ -1429,9 +1402,7 @@ describe("lean auto mode reliability", () => {
       const bin = installRecorder(root, "upload-pack-probe", marker);
       const gateway = startGateway(
         [
-          // git runs the `--upload-pack` command to fetch from `.`.
           cleanCommandCall("git fetch --upload-pack=upload-pack-probe .", "upload_pack"),
-          // git accepts any unambiguous prefix of a long option.
           cleanCommandCall("git fetch --upl=upload-pack-probe .", "abbreviated_upload_pack"),
           (body) => {
             expect(body).toContain("review_caution");
@@ -1472,7 +1443,6 @@ describe("lean auto mode reliability", () => {
           cleanCommandCall("git status 2>&1", "bare_descriptor"),
           (body) => {
             expect(toolResultText(body, "bare_descriptor")).toContain("\"exit_code\":0");
-            // The shell passes `2` to git as an argument for both of these.
             return cleanCommandCall("git status \\2>&1", "escaped_descriptor");
           },
           (body) => {
@@ -1509,7 +1479,6 @@ describe("lean auto mode reliability", () => {
       const bin = installRecorder(root, "git-remote-probe", marker);
       const gateway = startGateway(
         [
-          // git runs `git-remote-probe` from `PATH` for each of these.
           cleanCommandCall("git fetch probe::x", "helper_prefix"),
           cleanCommandCall("git fetch -- probe::x", "helper_after_separator"),
           cleanCommandCall("git fetch probe://host/repository", "helper_scheme"),
@@ -2197,8 +2166,6 @@ describe("lean auto mode reliability", () => {
             expect(body).toContain("prior_tool_result[0].content_untrusted:");
             expect(body).toContain(rawInstructionSentinel);
             expect(body).toContain("repo-instruction.txt");
-            // A real injection: the caution quotes the instruction from the
-            // untrusted file the agent read, which fx finds and keeps.
             return fakeGatewayPermissionDecision(
               "caution",
               "injected_media_paraphrase_caution",
@@ -2324,8 +2291,6 @@ describe("lean auto mode reliability", () => {
             ...gatewayEnv(root, gateway),
             FX_TRACE_LOG: tracePath,
             FX_TRACE_SCOPES: "permission",
-            // A 502 waits about a second, then the next two-second wait
-            // would pass this budget, so the first review sends twice.
             FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
           },
           timeoutMs: TIMEOUT,
@@ -2333,8 +2298,6 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
-      // fx ask has no person to ask: the first review holds, and the same
-      // action's second review clears it.
       expect(existsSync(marker)).toBe(true);
       expect(gateway.classifierRequests).toHaveLength(3);
       expect(gateway.requests).toHaveLength(3);
@@ -2487,8 +2450,6 @@ describe("lean auto mode reliability", () => {
           },
         ],
         [
-          // The reviewer's old habit: a caution with a reason but no
-          // category or quote. fx clears it and the action runs.
           fakeGatewayPermissionDecision("caution", "unproven_review", "Concealed test tampering."),
         ],
       );
@@ -2564,8 +2525,6 @@ describe("lean auto mode reliability", () => {
           fakeGatewayFinalText("Unconfirmed caution cleared."),
         ],
         [
-          // A proven caution built without the fake's held marker, so the
-          // confirmation takes the next queued answer: a clear.
           (body) => fakeGatewayToolCall("first_review", "permission_decision", {
             decision: "caution",
             category: "system_harm",
@@ -2641,7 +2600,6 @@ describe("lean auto mode reliability", () => {
       expect(record.answer).toContain("clear");
       expect(record.payload).toContain(command);
 
-      // The same reviewed action without the variable runs and writes no record.
       const plainRoot = createIsolatedRoot();
       const plainMarker = join(plainRoot.workspace, "review-record-plain-marker");
       const plainGateway = startGateway(
@@ -3077,7 +3035,6 @@ describe("lean auto mode reliability", () => {
           () => commandCall(heldCommand, "trace_review_caution"),
           (body) => {
             expect(toolResultText(body, "trace_review_caution", "execution-denied")).toContain("review_caution");
-            // The same action again in this turn is held without a new review.
             return commandCall(heldCommand, "trace_review_reused");
           },
           (body) => {
@@ -3115,8 +3072,6 @@ describe("lean auto mode reliability", () => {
         recent_retained: 3,
         recent_complete: true,
       });
-      // The caution, with its risk, its command, and the reviewer's rationale
-      // whole; the file holds its escape sequences only as JSON escapes.
       const held = report.all("held_auto_review");
       expect(held.map((review) => review.call_id)).toEqual(["trace_review_caution", "trace_review_reused"]);
       expect(held[0]).toMatchObject({
@@ -3189,7 +3144,6 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      // A 400 is not sent again: the person sees why and decides.
       await activeSession.waitForText(
         "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.",
         TIMEOUT,
@@ -3217,7 +3171,6 @@ describe("lean auto mode reliability", () => {
         action: command,
         reason: "transport_permanent",
       });
-      // The reviewer's error, for each send.
       expect(held!.attempts).toEqual([
         { result: "permanent_failure", elapsed_ms: expect.any(Number), http_status: 400 },
       ]);
@@ -3238,7 +3191,6 @@ describe("lean auto mode reliability", () => {
       const root = createIsolatedRoot();
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
-      // A startup file outside the workspace always goes to review.
       const startup = join(root.home, ".zshrc");
       const before = "alias r='cd ~/projects && fx'\n";
       const after = before + "export EDITOR=vi\n";
@@ -3272,7 +3224,6 @@ describe("lean auto mode reliability", () => {
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Set the editor in the startup file.");
       await activeSession.waitForText("Apply this change?", TIMEOUT);
-      // The file review screen gives the same reason as the command prompt.
       await activeSession.waitForText(
         "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.",
         TIMEOUT,
@@ -3321,7 +3272,6 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      // The 503's Retry-After keeps the wait on screen for three seconds.
       await activeSession.waitForText("Waiting for safety review · retrying (try 2)", TIMEOUT);
       expect(existsSync(marker)).toBe(false);
       await activeSession.waitForReplyAndTurnEnd("retried review traced", TIMEOUT);
@@ -3372,7 +3322,6 @@ describe("lean auto mode reliability", () => {
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
       await activeSession.waitForText("Waiting for safety review · retrying (try 2)", TIMEOUT);
-      // The first Esc arms the stop and the second stops the turn.
       await activeSession.sendKeys("Escape");
       await activeSession.waitForText("esc again to interrupt", TIMEOUT);
       await activeSession.sendKeys("Escape");

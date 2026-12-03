@@ -1,5 +1,3 @@
-//! Test fixtures that encode decodable PNG images from raw scanlines.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
@@ -28,7 +26,6 @@ fn writeChunk(writer: *std.Io.Writer, kind: *const [4]u8, data: []const u8) std.
     try writer.writeAll(&checksum);
 }
 
-/// Encodes raw scanlines (each already prefixed with its filter byte).
 fn testEncode(alloc: Allocator, width: u32, height: u32, color_type: ColorType, bit_depth: u8, scanlines: []const u8, extra_chunks: []const [2][]const u8) ![]u8 {
     var idat = try std.Io.Writer.Allocating.initCapacity(alloc, 1024);
     defer idat.deinit();
@@ -56,8 +53,6 @@ fn testEncode(alloc: Allocator, width: u32, height: u32, color_type: ColorType, 
     return out.toOwnedSlice();
 }
 
-/// Test fixture: `png` with a zero-filled ancillary chunk of `padding_len`
-/// bytes after IHDR, which adds bytes without changing its pixels.
 pub fn testPaddedPng(alloc: Allocator, png: []const u8, padding_len: u32) ![]u8 {
     const ihdr_end = png_signature.len + 25;
     const padded = try alloc.alloc(u8, png.len + 12 + padding_len);
@@ -69,16 +64,12 @@ pub fn testPaddedPng(alloc: Allocator, png: []const u8, padding_len: u32) ![]u8 
     return padded;
 }
 
-/// Test fixture: a decodable solid 8-bit gray PNG.
 pub fn testSolidGrayPng(alloc: Allocator, width: u32, height: u32, value: u8) ![]u8 {
     const scanlines = try testSolidScanlines(alloc, width, height, &.{value});
     defer alloc.free(scanlines);
     return testEncode(alloc, width, height, .gray, 8, scanlines, &.{});
 }
 
-/// Test fixture: an 8-bit palette PNG of random pixels. A copy converted to
-/// RGB stores three bytes per pixel instead of one palette index, so it is
-/// larger than the source.
 pub fn testRandomPalettePng(alloc: Allocator, width: u32, height: u32) ![]u8 {
     var prng = std.Random.DefaultPrng.init(0x2000);
     const random = prng.random();
@@ -95,7 +86,6 @@ pub fn testRandomPalettePng(alloc: Allocator, width: u32, height: u32) ![]u8 {
     return testEncode(alloc, width, height, .palette, 8, scanlines, &.{.{ "PLTE", &palette }});
 }
 
-/// Builds unfiltered scanlines of a solid 8-bit image.
 fn testSolidScanlines(alloc: Allocator, width: u32, height: u32, pixel: []const u8) ![]u8 {
     const row_len = 1 + @as(usize, width) * pixel.len;
     const scanlines = try alloc.alloc(u8, row_len * height);

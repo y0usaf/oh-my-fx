@@ -64,8 +64,6 @@ pub const ResolvedPermissionTarget = struct {
     expected_identity: ?FileIdentity,
 };
 
-/// Owns the policy-neutral canonical target and filesystem identity proof for
-/// one decoded write_file or edit_file call.
 pub const ResolvedFileMutationTargets = struct {
     canonical_target_path: []const u8,
     anchor: VerifiedTraversalAnchor,
@@ -462,7 +460,6 @@ pub const FileTargetResolutionFailure = enum {
     path_state_changed,
     unsupported_path_operation,
     filesystem_unavailable,
-    /// The hooks trust file: it changes only through `fx hook trust`, so no file tool writes it.
     hooks_trust_file,
 };
 
@@ -609,9 +606,6 @@ pub const PrepareResult = union(enum) {
     semantic_failure: []const u8,
 };
 
-/// What a failed edit may show of its target. Lines of the file go into the
-/// failure only when reading the file needs no approval, so a failed edit
-/// cannot reveal a file that the read rules protect.
 pub const EditFailureDetail = enum { plain, file_lines };
 
 pub const FileExecutionAuthorization = struct {

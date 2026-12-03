@@ -1,40 +1,14 @@
-// Runs the built fx along tests/tla/managed_execution/QuietWait.tla, code to
-// spec: seeded shell commands that print at chosen moments and then go quiet
-// or exit, and a fake model that waits on each with shell interact calls of
-// chosen yields. Every interact result becomes one observation: why the wait
-// ended (from its state and how long it took), whether it said running,
-// carried quiet_notice and output, whether fx emitted a quiet_crossing event,
-// and whether quiet_ms had reached the limit. TLC then checks that QuietWait
-// has a behavior that gives every observation in order (QuietWaitTrace.tla).
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/managed_execution/binary.ts
-//   bun tests/tla/drivers/managed_execution/binary.ts --self-check
-//   bun tests/tla/drivers/managed_execution/binary.ts --runs 20 --seed 7
-//
-// --self-check also tampers one observation of each run that has one to
-// tamper, and requires TLC to reject it.
-//
-// Exit codes: 0 every run accepted, 1 a rejected run (or a tampered run that
-// was accepted), 2 a toolchain or harness failure.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { binary, targetHelpers, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 
-// The model's clock for this driver: one tick is TickMs of the binary's
-// time, and the quiet limit FX_TEST_SHELL_QUIET_NOTICE_MS is Limit ticks.
-// An interact without input waits at least 5 seconds
-// (effective_interact_yield_time in src/tools/shell/shell.zig), so the
-// yields start there.
 const TickMs = 1_000;
 const Limit = 3;
 const LimitMs = Limit * TickMs;
 const Yields = [5_000, 6_000, 8_000];
 const MaxCeil = Math.max(...Yields) / TickMs + 1;
-// A wait that ends this much before its yield ended early; one with a
-// notice that ends within EarlyMs of it may have ended either way.
 const EarlyMs = 300;
 const MODEL = "openai/gpt-5.5";
 
@@ -46,7 +20,6 @@ type Observation = {
   crossed: boolean;
   quietDue: boolean[];
   output: boolean;
-  // For the report.
   yieldMs: number;
   waitedMs: number;
   quietMs: number | null;
@@ -84,8 +57,6 @@ function rng(seed: number): () => number {
 
 type Plan = { command: string; yields: number[] };
 
-// A command prints one to three lines with pauses between them, then either
-// stays quiet or exits; the model waits two or three times.
 function planFor(random: () => number): Plan {
   const pick = <T>(items: T[]): T => items[Math.floor(random() * items.length)]!;
   const parts: string[] = [];
@@ -126,8 +97,6 @@ function countCrossings(tracePath: string): number {
 
 function observe(result: Record<string, any>, yieldMs: number, waitedMs: number, crossed: boolean): Observation {
   const running = result.state === "running";
-  // Under the new rule, a running wait never ends early before its ceiling; an
-  // early return yields `ends: []` so QuietWaitTrace rejects it.
   const ends = !running
     ? ["done"]
     : waitedMs < yieldMs - EarlyMs
@@ -170,7 +139,6 @@ async function runOnce(index: number, plan: Plan, out: string): Promise<Observat
     try {
       if (sent === 0) {
         sent += 1;
-        // yield 0 returns at once, so every output reaches an interact result.
         return fakeGatewayToolCall("quiet_run", "shell", {
           request: { action: "run", command: plan.command, profile: "clean", yield_time_ms: 0 },
         });
@@ -268,8 +236,6 @@ async function accepted(observations: Observation[], dir: string): Promise<boole
   fail(2, `TLC failed on the trace in ${dir} (exit ${run.exitCode}); see ${join(dir, "tlc.log")}`);
 }
 
-// One observation changed so that no behavior of the model gives it: a
-// notice on a result that had not reached the limit, or none on one that had.
 function tampered(observations: Observation[]): Observation[] | null {
   const at = observations.findIndex((o) => o.running && o.quietDue.length === 1);
   if (at < 0) return null;

@@ -1,8 +1,3 @@
-//! Owns the background rename. The main thread asks with `request`, which
-//! does no disk work. One task at a time checks the rex file, reads Rex's
-//! rename option and the session's label, and renames the session. A title
-//! that arrives while a call runs waits, and only the newest one is used.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -16,9 +11,7 @@ const rex_cli = @import("rex_cli.zig");
 pub const Request = struct {
     env: gate.Env,
     workspace_root: []const u8,
-    /// The `rex_session_rename` setting.
     setting_on: bool,
-    /// The main chat's title.
     title: []const u8,
 };
 
@@ -33,10 +26,8 @@ pub const Outcome = enum {
 };
 
 const trace_scope = "rex_rename";
-/// `rex session rename` prints nothing when it works.
 const max_rename_output_bytes = 4096;
 
-/// One title to apply. Its strings are owned copies, freed by `destroy`.
 const Pending = struct {
     label_buf: [plan.max_label_bytes]u8,
     label_len: usize,
@@ -50,31 +41,18 @@ const Pending = struct {
 };
 
 pub const Renamer = struct {
-    /// Guards `queue` and `pending`.
     mutex: std.Io.Mutex = .init,
     queue: queue_rules.State = .{},
-    /// The waiting title, set exactly when `queue.waiting` is true.
     pending: ?*Pending = null,
-    /// Set once at exit, after the queue stops. It kills a running `rex`.
     cancel: std.atomic.Value(bool) = .init(false),
-    /// The main thread's handle on the task. Awaited before the next starts.
     future: ?std.Io.Future(void) = null,
-    /// The allocator of the pending copies, set by the first `request` before
-    /// any task starts. Safe to use from the task's thread.
     alloc: std.mem.Allocator = undefined,
     has_alloc: bool = false,
-    /// The label fx last set with a rename that worked. A failed or skipped
-    /// rename leaves it unchanged. Only the task reads and writes it,
-    /// and tasks run one after another.
     last_applied_buf: [plan.max_label_bytes]u8 = undefined,
     last_applied_len: ?usize = null,
-    /// The last outcome, for tests.
     last_outcome: ?Outcome = null,
-    /// A title arrived before the first frame. Main thread only.
     deferred: bool = false,
 
-    /// Asks for the session to be named after `req.title`. Copies what it
-    /// keeps. `alloc` must be safe to use from a second thread.
     pub fn request(self: *Renamer, alloc: std.mem.Allocator, req: Request) void {
         if (comptime builtin.single_threaded) return;
         if (!req.setting_on) return trace("skipped", "setting_off");
@@ -92,21 +70,16 @@ pub const Renamer = struct {
         if (self.enqueue(pending)) self.startTask();
     }
 
-    /// Notes that a title arrived before the first frame, so the app asks
-    /// again once the frame is on screen. Startup starts no `rex` (R2.2).
     pub fn deferUntilFirstFrame(self: *Renamer) void {
         self.deferred = true;
     }
 
-    /// True once after `deferUntilFirstFrame`.
     pub fn takeDeferred(self: *Renamer) bool {
         const deferred = self.deferred;
         self.deferred = false;
         return deferred;
     }
 
-    /// Cancels the work, kills a running `rex` child, and waits for the task
-    /// to end. Fast: a `rex` call stops at its next watch step.
     pub fn stopForProcessExit(self: *Renamer) void {
         if (comptime builtin.single_threaded) return;
         {
@@ -119,20 +92,16 @@ pub const Renamer = struct {
         self.awaitTask();
     }
 
-    /// Frees everything. Calls stopForProcessExit first.
     pub fn deinit(self: *Renamer) void {
         self.stopForProcessExit();
         if (self.pending) |pending| destroyPending(self.alloc, pending);
         self.pending = null;
     }
 
-    /// Waits until the queued titles are applied. For tests.
     fn finishForTest(self: *Renamer) void {
         self.awaitTask();
     }
 
-    /// Makes `pending` the waiting title, or drops it after the stop. True
-    /// when no task runs, so the caller starts one.
     fn enqueue(self: *Renamer, pending: *Pending) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -153,7 +122,6 @@ pub const Renamer = struct {
     }
 
     fn startTask(self: *Renamer) void {
-        // The queue marked the last task as ended, so it is ending or has ended.
         self.awaitTask();
         self.future = io_mod.getIo().concurrent(run, .{self}) catch |err| {
             debug_trace.logf(trace_scope, "rename task did not start error={s}", .{@errorName(err)});
@@ -183,7 +151,6 @@ pub const Renamer = struct {
         }
     }
 
-    /// The waiting title, or null once the queue marks the task as ended.
     fn take(self: *Renamer) ?*Pending {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -219,16 +186,12 @@ pub const Renamer = struct {
 
         const wanted = pending.label();
         switch (plan.decide(current, wanted, self.lastApplied())) {
-            // Neither records the label: a person may have chosen it.
             .named_by_someone_else => return .named_by_someone_else,
             .already_named => return .already_named,
             .rename => {},
         }
         var rename_buf: [max_rename_output_bytes]u8 = undefined;
         if (cli.capture(&.{ "session", "rename", "--", pending.block, wanted }, &rename_buf) == null) {
-            // Rex can apply the label before the call fails, as with a rex
-            // that exits non-zero after renaming or a call the deadline
-            // ends late. A label that matches is fx's own.
             if (labelIs(&cli, a, pending.block, view_buf, wanted)) self.rememberApplied(wanted);
             return .rename_failed;
         }
@@ -236,7 +199,6 @@ pub const Renamer = struct {
         return .renamed;
     }
 
-    /// True when Rex reports `label` for the session that holds `block`.
     fn labelIs(cli: *const rex_cli.Cli, scratch: std.mem.Allocator, block: []const u8, view_buf: []u8, label: []const u8) bool {
         const view = cli.capture(&.{ "session", "inspect", "--json", "--", block }, view_buf) orelse return false;
         var current_buf: [plan.max_label_bytes]u8 = undefined;
@@ -295,8 +257,6 @@ fn trace(word: []const u8, reason: []const u8) void {
 
 const testing = std.testing;
 
-/// A fake `rex` that keeps the session label in `label` and the rename
-/// option's answer in `status.json`, both next to it.
 const fake_rex =
     \\#!/bin/sh
     \\d=$(dirname "$0")
@@ -392,7 +352,6 @@ test "fx leaves a session that a person named" {
     try testing.expectEqual(Outcome.named_by_someone_else, lab.renamer.last_outcome.?);
     try testing.expectEqualStrings("my project", try lab.label());
 
-    // fx named it, then the person renamed it: fx leaves the new name.
     try lab.write("label", "morning-atoll");
     lab.ask("First title", true);
     try testing.expectEqualStrings("First title", try lab.label());
@@ -444,7 +403,6 @@ test "a title fx did not apply never makes a later name fx's own" {
     lab.ask("Target", true);
     try testing.expectEqual(Outcome.named_by_someone_else, lab.renamer.last_outcome.?);
 
-    // The person later names the session the same as the skipped title.
     try lab.write("label", "Target");
     lab.ask("Hijacked", true);
     try testing.expectEqual(Outcome.named_by_someone_else, lab.renamer.last_outcome.?);

@@ -1,6 +1,3 @@
-// Grok (xAI subscription) credentials for libfx agents: the Grok endpoints,
-// how a Grok plan's credentials are checked and refreshed, and the headers
-// that carry them. `subscription.js` adds them at the fetch edge.
 import { normalizeCredentials } from "./subscription.js";
 
 export const grokIssuer = "https://auth.x.ai";
@@ -20,7 +17,6 @@ function endpointOf(url) {
   }
 }
 
-/** True only for the exact Grok endpoints the engine calls. */
 export function isGrokRequest(url) {
   const endpoint = endpointOf(url);
   return endpoint === `${proxyOrigin}${responsesPath}` ||
@@ -28,11 +24,6 @@ export function isGrokRequest(url) {
     endpoint === languageModelsEndpoint;
 }
 
-/**
- * Validates credentials from the host. The account id defaults to the access
- * token's `sub` claim when the token carries one; sign-in from `libfx/grok`
- * always returns it. Returns a new object.
- */
 export function normalizeGrokCredentials(value) {
   return normalizeCredentials(value, { label: "Grok", accountClaim: (claims) => claims?.sub });
 }
@@ -44,7 +35,6 @@ function grokError(code, message, status) {
   return error;
 }
 
-/** The xAI account an access token belongs to: the `sub` of its userinfo. */
 export async function grokAccountId(accessToken, { fetch, signal } = {}) {
   const doFetch = fetch ?? globalThis.fetch?.bind(globalThis);
   const response = await doFetch(`${grokIssuer}/oauth2/userinfo`, {
@@ -62,11 +52,6 @@ export async function grokAccountId(accessToken, { fetch, signal } = {}) {
   return info.sub;
 }
 
-/**
- * Exchanges a refresh token at xAI, keeping the old refresh token when the
- * response does not rotate it, and confirms the new token is for the same
- * account.
- */
 export async function refreshGrokCredentials(credentials, { fetch, signal } = {}) {
   if (credentials.refreshToken === undefined) throw new TypeError("Grok credentials have no refreshToken");
   const doFetch = fetch ?? globalThis.fetch?.bind(globalThis);
@@ -93,7 +78,6 @@ export async function refreshGrokCredentials(credentials, { fetch, signal } = {}
   return next;
 }
 
-/** Grok on a Grok plan, for `createSubscriptionAuthorizer()`. */
 export const grokSubscription = {
   provider: "grok",
   matches: isGrokRequest,

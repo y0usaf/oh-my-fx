@@ -1,9 +1,4 @@
 #!/usr/bin/env node
-// Shrinks the WebAssembly modules libfx packages with binaryen's wasm-opt -Oz,
-// in place. CI and the publisher run it after `zig build`; run
-// `npm ci --prefix sdk/tools` first.
-//
-//   node sdk/scripts/optimize-wasm.mjs zig-out/bin/fx-core.wasm zig-out/bin/fx-term.wasm
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
@@ -14,10 +9,6 @@ const binaryen = resolve(repoRoot, "sdk/tools/node_modules/binaryen");
 if (!existsSync(resolve(binaryen, "package.json"))) throw new Error("optimizing WebAssembly needs `npm ci --prefix sdk/tools` first");
 const wasmOpt = resolve(binaryen, JSON.parse(readFileSync(resolve(binaryen, "package.json"), "utf8")).bin["wasm-opt"]);
 
-// The features Zig enables for wasm32-wasi. A stripped module no longer
-// records them, so they are listed here, and wasm-opt may use no others. When
-// Zig adds one, wasm-opt rejects the module until it is listed; an unstripped
-// build names them in its target_features section.
 const features = [
   "bulk-memory-opt",
   "call-indirect-overlong",

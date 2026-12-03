@@ -1,5 +1,3 @@
-//! A configured MCP server's config, as `fx status` and `fx doctor` inspect it.
-
 const std = @import("std");
 const mcp_contract = @import("mcp_contract.zig");
 
@@ -7,7 +5,6 @@ const Allocator = std.mem.Allocator;
 
 pub const ConfigurationIssue = struct {
     message: []u8,
-    /// The entry is in `~/.fx/mcp.json`, not the project's `.mcp.json`.
     profile: bool = false,
     mod_name: ?[]u8 = null,
 

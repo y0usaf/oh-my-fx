@@ -1,13 +1,3 @@
-//! Drives the compaction row's number (`src/core/output/compaction_progress.zig`,
-//! through the `compaction_activity.State` that owns it) for the TLA+ driver
-//! in this folder. It reads one JSON operation per line from the file named
-//! by its first argument and writes one JSON result per operation to the
-//! file named by its second.
-//!
-//! The lab plays the worker's part and the UI tick's, and knows nothing about
-//! the model: it applies each event at the time the driver names, hands the
-//! row the time on each `read` as the tick does, and after every operation
-//! reports the number the row shows and the marks behind it.
 const std = @import("std");
 const compaction_activity = @import("compaction_activity");
 
@@ -18,11 +8,8 @@ const Op = struct {
 };
 
 const Result = struct {
-    /// The model's name for the phase: `none` without a row.
     phase: []const u8,
-    /// Operation.percent after the operation; null without a number.
     row: ?u8,
-    /// Operation.progress of the operation on the row; zeros without one.
     floor: u16 = 0,
     base: u8 = 0,
     notes: u8 = 0,
@@ -38,7 +25,6 @@ const Lab = struct {
     now: i64 = 0,
 };
 
-/// A settled compaction leaves no row, which the model calls `none`.
 fn phaseName(lab: *const Lab) []const u8 {
     const op = lab.activity.snapshot.operation orelse return "none";
     return switch (op.phase) {
@@ -73,7 +59,6 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
     } else if (is(op.op, "settle")) {
         lab.activity.settle(lab.id orelse return, .{ .outcome = .succeeded, .stage = .publication, .publication = .committed }, lab.now);
     } else if (is(op.op, "read")) {
-        // The UI's tick hands the row the time.
         lab.activity.observed(lab.now);
     } else {
         result.@"error" = "unknown op";
@@ -96,7 +81,6 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    // driver.ts always passes the operations file and the results file.
     if (args.len != 3) return error.ExpectedOpsAndResultsPaths;
     const input = try std.Io.Dir.cwd().readFileAlloc(io, args[1], arena, .limited(1 << 31));
     var file = try std.Io.Dir.cwd().createFile(io, args[2], .{});

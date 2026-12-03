@@ -315,8 +315,6 @@ async function runFirstCallToolScenario(args: {
   }
 }
 
-/// Runs one `fx ask` turn whose model calls each tool in `calls` in order,
-/// one per step, and returns each tool result's text.
 async function runToolSequence(
   root: ReturnType<typeof createIsolatedRoot>,
   calls: Array<{ name: string; input: object }>,
@@ -397,8 +395,6 @@ describe("filesystem path handling", () => {
       inline: true,
     },
     {
-      // The catalog lists some models, such as spacexai/grok-4.7, with vision
-      // and without file-input, which covers documents rather than images.
       name: "read_file attaches a workspace image inline for a vision model without file input",
       modelTags: ["reasoning", "tool-use", "implicit-caching", "vision", "structured-output"],
       inline: true,
@@ -499,11 +495,6 @@ describe("filesystem path handling", () => {
     "parallel read_file image calls keep their pixels through batch assembly",
     async () => {
       const root = createIsolatedRoot();
-      // Payloads larger than the turn arena's chunk size force dedicated
-      // allocations, which ArenaAllocator.free genuinely reclaims when the
-      // parallel run result is deinitialized after assembly. On the buggy
-      // path the retained history slices pointed at that freed memory and
-      // the next request build crashed or serialized garbage.
       const pngHeader = Buffer.from(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
         "base64",
@@ -756,7 +747,6 @@ describe("filesystem path handling", () => {
       } finally {
         firstGateway.stop();
       }
-      // The stored image is one of the session's blobs; damage it on disk.
       const blobs = join(sessionDir(root.home, sessionId), "blobs");
       const stored = readdirSync(blobs).filter((name) => readFileSync(join(blobs, name), "utf8").includes(pngBase64));
       expect(stored).toHaveLength(1);
@@ -832,8 +822,6 @@ describe("filesystem path handling", () => {
         expect(secondGateway.requests.length).toBe(1);
         const live = JSON.parse(liveBody) as { prompt: unknown[]; tools?: unknown };
         const next = JSON.parse(secondGateway.requests[0].body) as { prompt: unknown[]; tools?: unknown };
-        // Provider prompt caching depends on the resumed request starting
-        // with exactly the bytes the live session last sent.
         const livePrompt = live.prompt.map((message) => JSON.stringify(message));
         const nextPrompt = next.prompt.map((message) => JSON.stringify(message));
         expect(livePrompt.length).toBeGreaterThanOrEqual(3);
@@ -1537,7 +1525,6 @@ describe("filesystem path handling", () => {
       try {
         const target = join(root.workspace, "strategy.ts");
         writeFileSync(target, "export interface RacePlan {\n  laps: number;\n}\n");
-        // The requested removal is already applied, so both edits fail.
         const failingEdit = {
           path: "strategy.ts",
           old_string: "  trajectory?: Trajectory;\n}",
@@ -1647,7 +1634,6 @@ describe("filesystem path handling", () => {
       const root = createIsolatedRoot();
       try {
         mkdirSync(join(root.workspace, "src"), { recursive: true });
-        // 3,000 lines of 100 bytes, then the match on line 3,001.
         writeFileSync(
           join(root.workspace, "src", "big.txt"),
           `${"x".repeat(99)}\n`.repeat(3000) + "LARGE_FILE_NEEDLE\n",
@@ -1701,7 +1687,6 @@ describe("filesystem path handling", () => {
           "[grep] 1 files with matches for MAX_RETRIES\n - src/app.py\n",
         ]);
 
-        // A skipped folder is never opened, so one fx can't read is still named.
         chmodSync(join(root.workspace, "build"), 0o000);
         try {
           const unreadable = await runToolSequence(root, [{ name: "grep_files", input: grep }]);
@@ -1710,8 +1695,6 @@ describe("filesystem path handling", () => {
           chmodSync(join(root.workspace, "build"), 0o755);
         }
 
-        // Inside a git repository git's rules decide, so nothing is skipped
-        // by name and there is no note.
         const init = Bun.spawnSync(["git", "init", "-q"], { cwd: root.workspace });
         expect(init.exitCode).toBe(0);
         const inRepository = await runToolSequence(root, [
@@ -1874,8 +1857,6 @@ describe("filesystem path handling", () => {
           expectedResultRequest: ["HomeNotSet"],
         });
 
-        // Nothing resolves against the workspace: no tilde folder, and no
-        // profile written under the relative path.
         expect(existsSync(join(root.workspace, "~"))).toBe(false);
         expect(existsSync(join(root.workspace, "relative"))).toBe(false);
       } finally {

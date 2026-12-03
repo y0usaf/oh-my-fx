@@ -1,8 +1,5 @@
-//! Hook events: their names, what each one may change, and the data fx sends with it.
-
 const std = @import("std");
 
-/// Every point where a hook can run.
 pub const EventName = enum {
     session_start,
     session_end,
@@ -29,7 +26,6 @@ pub const EventName = enum {
     post_model_switch,
     turn_end,
 
-    /// The event's name in hook files and hook input, such as "PreToolUse".
     pub fn fileName(self: EventName) []const u8 {
         return switch (self) {
             .session_start => "SessionStart",
@@ -59,8 +55,6 @@ pub const EventName = enum {
         };
     }
 
-    /// Reads an event from a hook file name. The match is exact and case-sensitive
-    /// and never yields an internal event.
     pub fn fromFileName(name: []const u8) ?EventName {
         for (user_events) |tag| {
             if (std.mem.eql(u8, name, tag.fileName())) return tag;
@@ -68,7 +62,6 @@ pub const EventName = enum {
         return null;
     }
 
-    /// What a hook of this event may change.
     pub fn capabilities(self: EventName) Capabilities {
         return switch (self) {
             .session_start => .{ .context = true, .match = .source },
@@ -107,7 +100,6 @@ pub const EventName = enum {
     }
 };
 
-/// The user events, in enum order. Internal events are left out.
 pub const user_events: [23]EventName = .{
     .session_start,
     .session_end,
@@ -134,74 +126,49 @@ pub const user_events: [23]EventName = .{
     .post_model_switch,
 };
 
-/// What a hook's matcher is compared with for this event.
 const MatchKind = enum { none, tool_name, source, reason, load_reason, trigger, notification_type };
 
-/// What one hook of an event may change. Everything is off by default.
 pub const Capabilities = struct {
-    /// A hook may allow the action.
     allow: bool = false,
-    /// A hook may ask the user.
     ask: bool = false,
-    /// A hook may block the action.
     deny: bool = false,
-    /// A hook may replace the input.
     rewrite: bool = false,
-    /// A hook may add text for the model.
     context: bool = false,
-    /// A hook may make the agent keep going.
     continue_turn: bool = false,
-    /// A hook may end the turn.
     stop_turn: bool = false,
-    /// A hook may replace the tool output.
     replace_output: bool = false,
-    /// A hook may ask for one retry.
     retry: bool = false,
-    /// What a matcher is compared with, or none when the event has no matcher.
     match: MatchKind = .none,
 };
 
-/// Which fx front end runs the session.
 pub const Surface = enum { interactive, ask, acp, libfx, subagent };
 
-/// Where and when an event happened. Slices are borrowed from the caller for one run.
 pub const Scope = struct {
     surface: Surface,
     session_id: ?[]const u8 = null,
     turn_id: ?u64 = null,
     subagent_id: ?u64 = null,
-    /// The directory hook processes start in.
     cwd: []const u8,
-    /// The workspace root.
     project_dir: []const u8,
-    /// One of ask, auto, or full-access.
     permission_mode: []const u8,
     transcript_path: ?[]const u8 = null,
 };
 
-/// One field of event data.
 pub const Value = union(enum) {
     string: []const u8,
-    /// Raw JSON text that the caller guarantees is valid; it is copied into hook input as is.
     json: []const u8,
     boolean: bool,
     integer: i64,
     null_value,
 };
 
-/// One key and its value, as sent to a hook.
 pub const Field = struct { key: []const u8, value: Value };
 
-/// One event, ready to match hooks against.
 pub const Event = struct {
     name: EventName,
     scope: Scope,
-    /// What matchers test, such as the tool name; null when the event has no matcher.
     match_value: ?[]const u8 = null,
-    /// Event-specific data, such as tool_input; borrowed for one run.
     fields: []const Field = &.{},
-    /// The deepest `updatedInput` a PreToolUse answer may give for this call. A call that
-    /// another tool carries, such as `toolbox`, wraps the input one level deeper, so its caller passes one less.
     updated_input_max_depth: usize = 256,
 };
 

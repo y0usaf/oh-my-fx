@@ -76,10 +76,6 @@ async function startFx(
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace);
-  // fx reads the clipboard by running `osascript`, `pbpaste`, or `xclip` from
-  // PATH. These stubs stand in for them, so no test reads the developer's
-  // clipboard. The image read reports no image. The text reads serve the state
-  // files that setFakeClipboardText and setFakeClipboardFailure write.
   const binDir = join(root, "bin");
   const clipboardDir = join(root, "clipboard");
   mkdirSync(binDir);
@@ -136,7 +132,6 @@ async function startFx(
           id: FAKE_GATEWAY_MODEL,
           type: "language",
           tags: ["vision", "file-input", "tool-use"],
-          // Exercise composer byte limits independently of context compaction.
           context_window: 16_000_000,
           max_tokens: 64_000,
         }],
@@ -175,26 +170,21 @@ function writeShim(dir: string, name: string, script: string): void {
   chmodSync(join(dir, name), 0o755);
 }
 
-/// The text the fake clipboard holds. An empty string is an empty clipboard.
 function setFakeClipboardText(text: string): void {
   const clipboardDir = join(root!, "clipboard");
   rmSync(join(clipboardDir, "fail"), { force: true });
   writeFileSync(join(clipboardDir, "text"), text);
 }
 
-/// Makes the fake clipboard's text read exit 2 with its own stderr.
 function setFakeClipboardFailure(): void {
   writeFileSync(join(root!, "clipboard", "fail"), "");
 }
 
-/// The folders fx captures prompt images into, outside the session store,
-/// until a turn saves them (D44).
 function imageSnapshotDirs(): string[] {
   const tmp = realpathSync("/tmp");
   return readdirSync(tmp).filter((name) => name.startsWith("fx-image-snapshots-")).map((name) => join(tmp, name));
 }
 
-/// The image this run captured: the one snapshot folder made since `before`.
 function historyImageSnapshotPath(before: Set<string>): string {
   const made = imageSnapshotDirs().filter((dir) => !before.has(dir));
   expect(made).toHaveLength(1);
@@ -270,7 +260,6 @@ function userParts(requestIndex = 0): Array<{
   return message?.content ?? [];
 }
 
-// The request names each attached image's saved file ahead of the prompt.
 const IMAGE_LOCATION_NOTES = /^(\[Image #\d+ \(image\/[a-z]+\) [^\n]*\]\n)+/;
 
 function requestUserText(requestIndex: number): string {
@@ -278,8 +267,6 @@ function requestUserText(requestIndex: number): string {
     "";
 }
 
-// A named skill's text follows the typed prompt on the turn's message (D95 in
-// tests/tla/session_manager/system-design.md).
 const NAMED_SKILL_TEXT = /\n\nExplicitly invoked skill content for this query:\n[\s\S]*$/;
 
 function finalUserText(requestIndex = 0): string {
@@ -330,9 +317,6 @@ async function pasteExact(active: TmuxSession, text: string): Promise<void> {
   ]);
 }
 
-/// Pastes `text` and presses `key` in one tmux command, so the key reaches fx
-/// right behind the paste's end marker, as when a user presses a key while a
-/// large paste is still arriving.
 function pasteThenKey(active: TmuxSession, text: string, key: string): void {
   const buffer = `${active.name}-paste-then-key`;
   execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], {
@@ -400,8 +384,6 @@ tmuxTest(
 
     await active.sendHexBytes([...PASTE_START, ...PASTE_END]);
     await waitForTraceOrExit(active, CLIPBOARD_CHECK_TRACE);
-    // Input is handled in order, so the key that follows shows whether the
-    // empty paste added anything before it.
     await active.sendLiteralText("x");
     const pane = await active.waitForPane(
       (pane) => /^\s*(?:┃|❯|>)\s+x\s*$/m.test(pane),
@@ -446,7 +428,6 @@ tmuxTest(
     expect(pane).not.toContain("keephello");
     await waitForTraceOrExit(active, "composer paste dropped bytes=5 reason=stalled");
 
-    // The keys after the stall are the person's again, and a new paste lands whole.
     await active.sendLiteralText("x");
     await active.waitForPane((pane) => composerContains(pane, "keepx"), TIMEOUT);
     await active.sendHexBytes([...PASTE_START, ...textHex(" world"), ...PASTE_END]);
@@ -466,8 +447,6 @@ tmuxTest(
 
     await active.sendHexBytes([...PASTE_START, ...textHex("alpha")]);
     await waitForTraceOrExit(active, "paste begin owner=composer");
-    // fx stops for longer than the stall time while the rest of the paste,
-    // with a newline in it, waits in the terminal.
     const pid = active.processPid();
     process.kill(pid, "SIGSTOP");
     try {
@@ -579,8 +558,6 @@ tmuxTest(
       "0d",
       ...PASTE_END,
     ]);
-    // "/version", "\r", and the terminal's real end marker all follow the
-    // embedded one in the same delivery.
     await waitForTraceOrExit(
       active,
       "paste suffix dropped owner=composer bytes=15 reason=same_delivery_as_end_marker",
@@ -679,7 +656,6 @@ tmuxTest(
     await active.waitForPane((pane) => composerContains(pane, "PASTED_BODY"), TIMEOUT);
     expect(composerContains(await active.capturePane(), "TYPED")).toBe(false);
 
-    // Keys typed after the paste has been read are ordinary input again.
     await active.sendLiteralText(" AFTER");
     await active.waitForPane((pane) => composerContains(pane, "PASTED_BODY AFTER"), TIMEOUT);
     await active.sendKeys("Enter");
@@ -918,8 +894,6 @@ tmuxTest(
     stderrPath = join(root, "stderr.log");
     writeFileSync(stderrPath, "");
 
-    // The first answer overflows the viewport so its summary sits mid-line at
-    // the band bottom; the submitted card is taller than the screen.
     const filler = Array.from(
       { length: 240 },
       (_, index) => `FILLER_ANSWER_LINE_${String(index).padStart(3, "0")}`,
@@ -1237,7 +1211,6 @@ tmuxTest(
     expect(finalUserText(1)).toBe("[Image #2] describe history image");
     expect(userParts(0).filter((part) => part.type === "file")).toHaveLength(1);
     expect(userParts(1).filter((part) => part.type === "file")).toHaveLength(1);
-    // Each turn names the session copy of its image, not the pasted path.
     const savedPaths = [0, 1].map((requestIndex) => {
       const note = imageLocationNotes(requestIndex).match(
         /^\[Image #(\d+) \(image\/png\) is saved at ("(?:[^"\\]|\\.)*")\.\]\n$/,
@@ -1250,7 +1223,6 @@ tmuxTest(
       expect(readFileSync(saved)).toEqual(readFileSync(fixtureImagePath!));
       return saved;
     });
-    // The session keeps those bytes once, as the blob named by their hash.
     expect(savedPaths[1]).toBe(savedPaths[0]);
     expect(savedPaths[0]!.startsWith(join(root!, "home", ".fx", "sessions", "v2"))).toBe(true);
     expectCleanRuntime(active);
@@ -1293,8 +1265,6 @@ for (
         TIMEOUT,
       );
 
-      // The recalled image carries its bytes, checked against its digest, so
-      // the file fx captured it into is never read again (D84).
       scenario.damage(historyImageSnapshotPath(before));
       await active.sendKeys("Up");
       await active.waitForPane(
@@ -1493,7 +1463,6 @@ const ONE_PIXEL_PNG_BASE64 =
 const CLIPBOARD_IMAGE_REQUEST = "\x1b[?5522$p\x1b]5522;type=read;aW1hZ2UvcG5n\x1b\\";
 
 let ptyOutput = "";
-// Called by the pty's data handler when fx writes more output.
 let onPtyOutput: (() => void) | null = null;
 
 function visibleText(output: string): string {
@@ -1502,8 +1471,6 @@ function visibleText(output: string): string {
     .replace(/\x1b\[[0-9;?<>=]*[ -\/]*[@-~]/g, "");
 }
 
-// Waits on fx's output, not on a clock: each check runs when fx writes more.
-// The test's own timeout bounds the wait.
 async function waitForOutput(check: () => boolean, label: string): Promise<void> {
   const exited = ptyFx!.exited.then(() => `fx exited while waiting for ${label}`);
   while (!check()) {
@@ -1521,11 +1488,6 @@ function writeToFx(bytes: string): void {
   ptyFx!.terminal!.write(bytes);
 }
 
-// tmux keeps the kitty clipboard protocol (OSC 5522) from the pane, so these
-// tests are the terminal themselves: they run fx on its own pty and answer the
-// way Ghostty 1.4 and kitty answer over SSH.
-// A test that sets `answer` gets every gateway request; the others get one
-// final reply.
 async function startFxOnPty(answer?: (body: string) => Response | Promise<Response>): Promise<void> {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-terminal-clipboard-")));
   const home = join(root, "home");
@@ -1553,7 +1515,6 @@ async function startFxOnPty(answer?: (body: string) => Response | Promise<Respon
       HOME: home,
       TERM: "xterm-256color",
       NO_COLOR: "1",
-      // fx is on the far side of SSH, so the terminal must send the image.
       SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22",
       TMUX: undefined,
       AI_GATEWAY_API_KEY: "fake-terminal-clipboard-key",
@@ -1570,7 +1531,6 @@ async function startFxOnPty(answer?: (body: string) => Response | Promise<Respon
       data(terminal, chunk) {
         const text = Buffer.from(chunk).toString("latin1");
         ptyOutput += text;
-        // Answer the queries every terminal answers.
         if (text.includes("\x1b[6n")) terminal.write("\x1b[32;1R");
         if (text.includes("\x1b[c")) terminal.write("\x1b[?62;22;52c");
         const wake = onPtyOutput;
@@ -1582,7 +1542,6 @@ async function startFxOnPty(answer?: (body: string) => Response | Promise<Respon
   await waitForOutput(() => visibleText(ptyOutput).includes("Run /help for commands"), "the composer");
 }
 
-// Presses Ctrl+V and waits for fx to ask the terminal for the image.
 async function requestClipboardImage(): Promise<void> {
   const beforeRequest = ptyOutput.length;
   writeToFx("\x16");
@@ -1609,7 +1568,6 @@ test(
 
     expect(finalUserText()).toBe("[Image #1] describe");
     expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
-    // No byte of the reply reached the composer or the screen.
     expect(visibleText(ptyOutput)).not.toContain("status=");
     expect(visibleText(ptyOutput)).not.toContain(ONE_PIXEL_PNG_BASE64.slice(0, 16));
     expect(ptyFx!.exitCode).toBeNull();
@@ -1624,8 +1582,6 @@ test(
     await requestClipboardImage();
     writeToFx("\x1b[?5522;2$y");
 
-    // The network stalls after the first bytes of the next packet. With a
-    // request open, fx holds them, gives up after a second, and says so.
     const beforeStall = ptyOutput.length;
     writeToFx("\x1b]5");
     await waitForOutput(
@@ -1633,7 +1589,6 @@ test(
       "the timeout notice",
     );
 
-    // The rest of the packet arrives late, then the person types.
     writeToFx("522;type=read:status=OK\x1b\\");
     writeToFx("zq9");
     await waitForOutput(() => visibleText(ptyOutput.slice(beforeStall)).includes("zq9"), "the typed text");
@@ -1779,11 +1734,6 @@ function sendPasteEventText(text: string): void {
   writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
 }
 
-// The main agent starts a subagent, and the subagent asks one question. fx
-// sends a subagent's question to its parent, so main asks the person in its
-// own box. The subagent asks only once the test calls `showQuestion`, so the
-// test can open a menu first. `answers` gets each request that carries the
-// person's answer.
 function heldSubagentQuestion(question: string) {
   let showQuestion!: () => void;
   const shown = new Promise<void>((resolve) => {
@@ -1826,9 +1776,6 @@ async function waitForScreenText(text: string, since: number, label: string): Pr
   await waitForOutput(() => visibleText(ptyOutput.slice(since)).includes(text), label);
 }
 
-// Shows the held question, moves to its freeform row, and pastes `text` with
-// a paste event, then sends the answer. Fails at once if fx drops the paste.
-// Returns where fx's output stood when the answer was sent.
 async function pasteEventIntoFreeformAnswer(
   held: ReturnType<typeof heldSubagentQuestion>,
   question: string,

@@ -1,4 +1,3 @@
-"""Tests for scripts/check_libfx_boundary.py on small fixture trees."""
 
 from __future__ import annotations
 
@@ -134,8 +133,6 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         )
 
     def test_an_import_inside_a_comment_inside_an_import_call_does_not_count(self) -> None:
-        # Zig parses this call but reads no path from it, since its operand is
-        # in brackets: the check must not find one in the comment instead.
         found = self.crossings(
             {
                 "src/acp/server.zig": (
@@ -311,9 +308,6 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
             self.assertIn(text, err)
 
     def test_printed_paths_and_names_cannot_drive_the_terminal(self) -> None:
-        # An import path is printed decoded, and a path comes from the
-        # repository, so their control bytes and the bytes that are not UTF-8
-        # are written as \xNN.
         status, err = self.run_main({"src/wasm_core_main.zig": 'const x = @import("../../\\x1b]52;c;aGk=\\x07.zig");\n'})
         self.assertEqual(1, status)
         self.assert_printed_safely(err, "imports ../../\\x1b]52;c;aGk=\\x07.zig, which is outside the repository")

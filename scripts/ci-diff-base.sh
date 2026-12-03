@@ -1,16 +1,4 @@
 #!/usr/bin/env bash
-# Print the commit that CI's change detectors diff HEAD against.
-#
-# Usage: ci-diff-base.sh
-#
-# A pull request's merge commit has the base branch as its first parent, so
-# for a pull request this prints HEAD^1. A merge queue commit can sit on the
-# pull requests queued before it, or on the other commits of a rebased pull
-# request, so HEAD^1 can miss most of the change. For a merge_group event this
-# reads the queue's base commit from the event, fetches it, and prints it.
-#
-# It fails, and prints nothing, when it cannot name the base, so the check
-# that calls it fails instead of passing on a partial diff.
 set -euo pipefail
 
 if [ "${GITHUB_EVENT_NAME:-}" != merge_group ]; then
@@ -21,7 +9,6 @@ if [ "${GITHUB_EVENT_NAME:-}" != merge_group ]; then
   exit 0
 fi
 
-# jq checks the raw value: the shell drops a trailing newline from its output.
 if ! base="$(jq -er '.merge_group.base_sha | strings | select(test("\\A[0-9a-f]{40}\\z"))' "${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH is not set}")"; then
   echo "error: the merge_group event has no base_sha" >&2
   exit 1

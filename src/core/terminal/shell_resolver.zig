@@ -48,12 +48,6 @@ pub const Invocation = struct {
 };
 pub const rush_internal_mode = "--fx-internal-rush";
 
-/// Builds the argv used to re-exec the embedded Rush app through fx.
-///
-/// `self_executable` is comptime so release callers can provide the absolute
-/// fx path from build configuration without discovering it at runtime. Tests
-/// and development builds may pass null, which deliberately uses the stable
-/// internal executable token.
 pub fn rushInvocation(
     self_executable: ?[]const u8,
     clean_start: bool,
@@ -82,16 +76,11 @@ pub fn capturedRushInvocation(
     return invocation;
 }
 
-/// Builds the argv that re-executes this omfx process as the embedded rush
-/// shell, resolving the on-disk self path so spawns do not depend on PATH.
 pub fn capturedSelfInvocation(
     alloc: Allocator,
     clean_start: bool,
     command: []const u8,
 ) (ResolveError || Allocator.Error)!Invocation {
-    // pathForReexec consults the OS for the on-disk executable; on macOS the
-    // underlying query carries a wide error set, which collapses here so the
-    // public resolver error set stays small.
     const self_path = self_exe.pathForReexec(alloc) catch return error.UnsupportedShell;
     var invocation = try rushInvocation(self_path, clean_start);
     removeInteractiveFlag(&invocation);
@@ -178,28 +167,13 @@ pub fn profileShell(
 
 const captured_zsh_user_prelude = "\\builtin trap - TERM; ";
 
-/// A startup file can define a function named `builtin`, and zsh and bash run
-/// a function before a builtin of the same name, so every `\builtin` line fx
-/// adds would run the user's function instead. fx removes such a function
-/// before its own lines. The zsh test runs no command when there is no such
-/// function, so it can't fail under `errexit`; bash's `unset -f` succeeds
-/// either way.
 const zsh_unshadow_builtin = "(( ${+functions[builtin]} )) && \\unfunction builtin; ";
 const bash_unshadow_builtin = "\\unset -f builtin; ";
 
-/// zsh's `equals` option expands an unquoted word that starts with `=`, such
-/// as a `======` separator or the `==` in `[ a == b ]`, to the path of the
-/// command it names, and a word that names no command aborts the rest of the
-/// command line. Commands are written for POSIX shells, so every zsh launch
-/// turns the option off right before the command, after startup files or a
-/// snapshot replay have run.
 const zsh_command_prelude = zsh_unshadow_builtin ++ "\\builtin unsetopt equals; ";
 
 const runner_launch_shell = "/bin/sh";
 
-/// The runner launch kind (spec L3): `/bin/sh -c` without `-l`. A non-interactive
-/// POSIX shell reads no startup file, and the runner keeps fx's own environment, so
-/// there is no clean start, no zsh prelude and no snapshot replay.
 pub fn runnerLaunch(command: []const u8) Invocation {
     var invocation = Invocation{ .path = runner_launch_shell };
     invocation.append(runner_launch_shell);
@@ -219,19 +193,8 @@ pub fn capturedInvocation(
     return capturedSelfInvocation(alloc, false, command);
 }
 
-/// Stderr marker, followed by a nonce, that a snapshot bootstrap writes with
-/// exit status 125 when the replay stopped before the command could start.
 pub const snapshot_replay_failure_prefix = "fx-shell-snapshot-replay-failed:";
 
-/// Builds the clean-shell argv for a snapshot run. The shell sources the
-/// replay and the command from stdin, so no snapshot text or command appears
-/// in argv. `failure_marker` reaches stderr, with exit status 125, only when
-/// the replay stopped before the command started.
-///
-/// The replay runs with stderr saved on fd 9 and pointed at /dev/null, so
-/// its errors never reach the command's output. The command gets stderr back
-/// through its own redirection (`snapshotScript`), and the bootstrap restores
-/// it once the replay returns, for exit traps and the failure marker.
 pub fn snapshotInvocation(
     alloc: Allocator,
     shell_path: []const u8,
@@ -249,18 +212,10 @@ pub fn snapshotInvocation(
             invocation.append("expand_aliases");
         },
     }
-    // bash's `builtin exec` drops its redirections when it returns, and bash
-    // 3.2 hangs on a `command exec`, so bash uses plain `exec`. Nothing is
-    // replayed before the first one, and the second runs after the command, so
-    // removing a replayed function named `exec` there changes nothing it uses.
     const park_stderr: []const u8, const restore_stderr: []const u8 = switch (kind) {
         .zsh => .{ "\\builtin exec 9>&2 2>/dev/null; ", "\\builtin exec 2>&9 9>&-; " },
         .bash => .{ "exec 9>&2 2>/dev/null; ", "\\builtin unset -f exec; exec 2>&9 9>&-; " },
     };
-    // bash 3.2, macOS's /bin/bash, sources a pipe only as far as the bytes it
-    // holds at that moment, about 64 KB, so a larger replay would lose its
-    // end. That bash reads the whole script with a command substitution and
-    // evaluates it. bash 4 and later read a pipe to its end.
     const load_replay: []const u8 = switch (kind) {
         .zsh => "\\builtin source /dev/fd/0; ",
         .bash => "if (( BASH_VERSINFO[0] < 4 )); then \\builtin eval -- \"$(< /dev/fd/0)\"; " ++
@@ -277,8 +232,6 @@ pub fn snapshotInvocation(
         "if [[ -z ${__fx_snapshot_restored-} ]]; then \\builtin printf '%s' ",
     );
     try appendShellWord(&bootstrap, alloc, failure_marker);
-    // Re-raise the common termination signals so the supervisor reports a
-    // signal, as it does when the shell runs the command directly.
     try bootstrap.appendSlice(
         alloc,
         " >&2; \\builtin exit 125; fi; " ++
@@ -290,13 +243,6 @@ pub fn snapshotInvocation(
     return invocation;
 }
 
-/// Builds the stdin script for a snapshot run: the replay, the restored flag
-/// the bootstrap checks, and the command. The command is single-quoted so it
-/// is parsed only when `eval` runs, after the replayed aliases exist, and it
-/// runs with stdin from /dev/null so it cannot read the rest of the script.
-/// Its stderr is the one `snapshotInvocation` saved on fd 9, which it does
-/// not inherit. A redirection, unlike an `exec`, cannot be replaced by a
-/// replayed function or alias.
 pub fn snapshotScript(
     alloc: Allocator,
     kind: ShellKind,
@@ -315,24 +261,8 @@ pub fn snapshotScript(
     return output.toOwnedSlice(alloc);
 }
 
-/// Payload section markers written by `snapshotCaptureScript`. Each marker is
-/// followed by `:` and the capture nonce.
 pub const snapshot_marker_prefix = "FXSNAP:";
 
-// The replay starts by removing every alias. zsh starts with default aliases
-// such as `run-help`, and a startup file that replaces one with a function,
-// as Debian's and Ubuntu's global zshrc does, would otherwise make the
-// replayed `run-help () {` a parse error that stops the whole replay. The
-// captured `alias -L` lines then restore exactly the user's aliases.
-//
-// Completion functions start with `_`, a setup often has a thousand of them,
-// and a command never uses them, so the replay leaves them out. zsh autoloads
-// each one from a file of the same name, as compinit does for every
-// `#compdef` file, so a `_` function is left out only when
-// `functions_source` names no file or a file with the function's name. A `_`
-// helper that a startup file defines, such as the one a `pnpm` wrapper
-// calls, is replayed. zsh before 5.4 has no `functions_source`, so it leaves
-// out every `_` function.
 const zsh_capture_script =
     \\{
     \\\builtin zmodload zsh/parameter 2>/dev/null
@@ -364,14 +294,6 @@ const zsh_capture_script =
     \\} 2>/dev/null
 ;
 
-// bash has no autoload. bash-completion and git's completion script define
-// their `_` functions in files whose path contains `completion`, so the
-// replay leaves out a `_` function only when `declare -F`, with `extdebug`
-// on, reports such a file; the name alone does not decide. Under `extdebug`
-// a DEBUG trap that fails skips the next command, so the trap is cleared
-// first. bash parses a function's patterns when it reads the definition, so
-// the replay sets options such as `extglob` before the functions that use
-// them.
 const bash_capture_script =
     \\{
     \\\unset -f builtin
@@ -397,11 +319,6 @@ const bash_capture_script =
     \\} 2>/dev/null
 ;
 
-/// Builds the script a login shell runs once to capture its state as a
-/// NUL-delimited payload: exported environment, alias and function names, and
-/// a replay of functions, aliases, and selected options. Every section marker
-/// carries `nonce`, so output printed by the user's startup files cannot be
-/// mistaken for the payload. `nonce` must be ASCII hex.
 pub fn snapshotCaptureScript(
     alloc: Allocator,
     kind: ShellKind,
@@ -649,8 +566,6 @@ test "bootstrap construction cleans every allocation failure" {
 }
 
 test "the runner launch is /bin/sh -c with the exec text unchanged, without a login flag" {
-    // The text `launch.invocation` writes for a runner whose root has a space, a single
-    // quote and a dollar, and whose command has a quote and a dollar.
     const text = "exec /opt/fx/fx __fx_runner__ run --root '/Users/example/my repo'\\''s $x' -- 'echo '\\''a b'\\'' $HOME'";
     const invocation = runnerLaunch(text);
     try std.testing.expectEqualStrings("/bin/sh", invocation.path);

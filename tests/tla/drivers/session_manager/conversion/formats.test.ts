@@ -1,8 +1,3 @@
-// D61's converter behaviors through the real binary: older v1 formats,
-// `--resume last`, the read-only `fx session`, `fx sessions convert`, the
-// unreadable and slow-conversion messages, a crash's orphan child reused,
-// and two processes converting one family. Every step that involves a
-// request is observed and judged by TLC as in runtime.test.ts.
 import { expect } from "bun:test";
 import assert from "node:assert/strict";
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
@@ -13,15 +8,6 @@ import {
   makePrivate, MAX_BLOB_BYTES, observer, olderRelease, openVia, plainReplies, requireAccepted, scenario, TmuxSession, waitUntil, type Fixture,
 } from "./driver";
 
-// --- older v1 formats ----------------------------------------------------------
-
-// Each format, the last release that wrote it, and that release's command
-// tool: v0.3.16 began writing schema 3 (authority.json), v0.0.8 the current
-// format. Legacy has no child registry, so only schema 3 has a family.
-// v0.3.15 left the profile's folders readable by others (0755). v2 converts
-// it as written, while current v1 reads only private profiles, so every v1
-// reading of an older format (the observer's reference, the oracle's v1 side)
-// runs on a private copy; `private` makes the observed profile itself 0700.
 const LEGACY_RUN: [string, object] = ["run_command", { command: "seq 1 200000" }];
 const SCHEMA3_RUN: [string, object] = ["terminal", { action: "exec", command: "seq 1 200000", timeout_ms: 600_000 }];
 const FORMATS = [
@@ -31,9 +17,6 @@ const FORMATS = [
   { name: "a schema 3 family with a child", tag: "v0.0.7", family: true, marker: true, private: false, run: SCHEMA3_RUN },
 ];
 
-// The older build's replies, with the tools that release had. A plain turn
-// runs a command whose output v1 keeps as a side file; a family's parent
-// creates the child "helper", waits for it to settle, and answers.
 function olderReplies(f: Fixture, [tool, input]: [string, object]) {
   f.setRespond(body => {
     if (body.includes("conv-old-create")) {
@@ -50,10 +33,6 @@ function olderReplies(f: Fixture, [tool, input]: [string, object]) {
   });
 }
 
-// A session in v1's current format whose tool result v1 kept in
-// tool-results/, as the last v1 build writes it: v1 shows the result's text
-// bare, and the converted copy shows it with its handle and keeps the body
-// as a blob (D44, D47).
 scenario("a current-format session with a side file, written by the last v1 build, converts and the model sees the same", async f => {
   writeFileSync(join(f.workspace, "big.txt"), Array.from({ length: 4000 }, (_, n) => `line ${n} of a file read into a side file\n`).join(""));
   olderReplies(f, ["read_file", { path: "big.txt" }]);
@@ -75,11 +54,6 @@ scenario("a current-format session with a side file, written by the last v1 buil
   expect(o.matchedBlobs.length, "the observer matched no v2 blob to v1's side file").toBeGreaterThan(0);
 });
 
-// A subagent's own subagent, which fx v0.0.7 still let a subagent create:
-// the parent creates "helper", whose first turn creates "inner" and waits
-// for it. No fx opens "inner" now (a subagent has had no subagent tool since
-// v0.0.8), so conversion keeps it as it is and names it (D88); the family
-// around it converts as any family does.
 function nestedReplies(f: Fixture) {
   f.setRespond(body => {
     const childOf = (call: string) => /\\"child_id\\":\\"([^\\"]+)\\"/.exec(body)?.[1] ?? `missing-${call}`;
@@ -137,7 +111,6 @@ for (const { name, tag, family, marker, private: hidden, run: command } of FORMA
     const id: string = JSON.parse(run.stdout).session_id ?? ids[0];
     const dir = join(f.v1Root, id);
     assert.equal(existsSync(join(dir, "authority.json")), marker, `fx ${tag} did not write the expected format: ${readdirSync(dir).join(", ")}`);
-    // Legacy keeps a large result in tool-results/, schema 3 a command replay in logs/commands/.
     const sides = ["tool-results", "logs/commands"].filter(sub => existsSync(join(dir, sub)));
     assert(family ? ids.length > 1 : sides.length > 0, `fx ${tag} wrote no ${family ? "child" : "side file"}: ${ids.join(", ")}`);
     if (hidden) makePrivate(f.home);
@@ -154,9 +127,6 @@ for (const { name, tag, family, marker, private: hidden, run: command } of FORMA
     const label = `older-${tag}-${family ? "family" : "plain"}`;
     await requireAccepted(o, label);
 
-    // Planted: one byte of a v2 blob the observer matched to v1's body is
-    // changed, so the copy shows a body v1 never had; it must match no v1
-    // version and TLC must refuse it. The blob is restored afterwards.
     const [blob] = o.matchedBlobs;
     assert(blob, "the observer matched no v2 blob to a v1 result body");
     const bytes = readFileSync(blob);
@@ -175,14 +145,6 @@ for (const { name, tag, family, marker, private: hidden, run: command } of FORMA
   });
 }
 
-// --- a legacy reply over v1's event limit ---------------------------------------
-
-// A reply over the 64 MiB one v1 event holds, which the real v0.3.15 writer
-// keeps in session.json. Today's v1 cannot migrate the session, so it can
-// neither open nor salvage it, and the new build refuses it with the reason
-// and changes nothing (clause 5). No released writer leaves a legacy session
-// over v1's 256 MiB automatic limit that v1 could migrate: legacy releases
-// read at most 512 KiB to continue a session.
 scenario("a legacy reply over the 64 MiB an event holds is refused with the reason and left as it was, as v1 cannot migrate it", async f => {
   const piece = "L".repeat(64 * 1024);
   f.setRespond(() => fakeGatewaySse([
@@ -199,7 +161,6 @@ scenario("a legacy reply over the 64 MiB an event holds is refused with the reas
   const migrated = await f.fx(false, ["session", "migrate", id, "--allow-large", "--json"], premise);
   rmSync(premise, { recursive: true, force: true });
   assert.notEqual(migrated.code, 0, "today's v1 migrates the session, so the new build must open it");
-  // v1's migration of it fails, so it is read without migrating.
   const o = observer(f, id, f.home, false);
   await o.observe("create");
   expect(await o.damage(id)).toBe("lost");
@@ -211,21 +172,12 @@ scenario("a legacy reply over the 64 MiB an event holds is refused with the reas
   await requireAccepted(o, "large-reply");
 });
 
-// --- a prompt that is not UTF-8 ---------------------------------------------------
-
-// The one real such session, a test leftover a schema 3 build wrote, with its
-// paths changed to /Users/example at their lengths and its state's hash redone.
-// v1 shows it but can neither continue nor salvage it, so the new build shows
-// it, refuses every open with the reason, and changes nothing (D66).
 const NOT_UTF8 = "1784738825843-1784738825843707000-d16deab4f376c347";
 scenario("a schema 3 session whose prompt is not UTF-8 is shown, refused with the reason, and left as v1 leaves it", async f => {
   mkdirSync(f.v1Root, { recursive: true });
   cpSync(join(import.meta.dir, "fixtures", NOT_UTF8), join(f.v1Root, NOT_UTF8), { recursive: true });
-  // As its build left it, whatever modes a checkout gives the fixture's files.
   assert.equal(Bun.spawnSync(["chmod", "-R", "go-rwx", join(f.v1Root, NOT_UTF8)]).exitCode, 0);
   makePrivate(f.home);
-  // v1's migration refuses this session, which is why v1 cannot continue
-  // it; v1 shows it as it is, so it is read without migrating.
   const o = observer(f, NOT_UTF8, f.home, false);
   await o.observe("create");
   expect(await o.damage(NOT_UTF8)).toBe("lost");
@@ -248,10 +200,6 @@ scenario("a schema 3 session whose prompt is not UTF-8 is shown, refused with th
   await requireAccepted(o, "not-utf8");
 });
 
-// --- --resume last ----------------------------------------------------------------
-
-// The session `--resume last` opened, by its id: fx ask's own JSON, or which
-// session's first prompt the app shows as resumed.
 async function resumeLast(f: Fixture, host: "ask" | "app", ids: { v1: string; v2: string }): Promise<string | null> {
   if (host === "ask") {
     const run = await f.fx(true, ["ask", "--json", "--auto", "--resume", "last", "CONV_NEXT"]);
@@ -293,8 +241,6 @@ for (const host of ["ask", "app"] as const) {
       if (newer === "v1") {
         await o.observe("open", "opened");
       } else {
-        // Opening the v2 session is no request on the v1 root; the root is
-        // then opened by id, the request TLC needs.
         await o.observe("fresh");
         await o.observe("open", await openVia(f, v1, "ask"));
       }
@@ -302,8 +248,6 @@ for (const host of ["ask", "app"] as const) {
     });
   }
 }
-
-// --- fx session, read only ----------------------------------------------------
 
 scenario("fx session shows an unconverted v1 session read-only, as v1 reads it", async f => {
   plainReplies(f);
@@ -320,8 +264,6 @@ scenario("fx session shows an unconverted v1 session read-only, as v1 reads it",
   await o.observe("open", await openVia(f, id, "ask"));
   await requireAccepted(o, "session-read-only");
 });
-
-// --- fx sessions convert ----------------------------------------------------------
 
 scenario("fx sessions convert converts a family, skips a busy and an unreadable session, and says so", async f => {
   familyReplies(f);
@@ -345,8 +287,6 @@ scenario("fx sessions convert converts a family, skips a busy and an unreadable 
   o[busy].hold([busy]);
   await o[busy].observe("hold");
 
-  // JSON first: it converts the family; the text run after it has nothing
-  // left to convert and skips the same two.
   const json = await convertAll(f, true);
   for (const id of roots) await o[id].observe("all", json.answer(id));
   const text = await convertAll(f, false);
@@ -368,12 +308,6 @@ scenario("fx sessions convert converts a family, skips a busy and an unreadable 
   for (const id of roots) await requireAccepted(o[id], `convert-all-${id === family ? "family" : id === busy ? "busy" : "unreadable"}`);
 });
 
-// --- what a conversion leaves out -------------------------------------------------
-
-// A side file larger than one v2 blob (one real profile had a 16.8 GB command
-// replay) is left out of the copy and named, and the session's v1 folder
-// keeps it through the conversion and every later open, by what the copy
-// recorded, even once the file shrinks (D62).
 scenario("a side file too large for the new store is left out, named, and kept in the session's v1 folder (D62)", async f => {
   plainReplies(f);
   const id = (await f.v1Ask(["CONV_FIRST"])).session_id;
@@ -381,7 +315,6 @@ scenario("a side file too large for the new store is left out, named, and kept i
   mkdirSync(commands, { recursive: true, mode: 0o700 });
   const replay = join(commands, "replay.bin");
   writeFileSync(replay, "", { mode: 0o600 });
-  // Sparse: no disk for the hole.
   truncateSync(replay, MAX_BLOB_BYTES + 1);
   const o = observer(f, id);
   await o.observe("create");
@@ -397,9 +330,6 @@ scenario("a side file too large for the new store is left out, named, and kept i
   expect(statSync(replay).size).toBe(1);
 });
 
-// Hosted terminal state the copy can't take, here a link no fx writes, is
-// left out and named, and the session's v1 folder keeps it, by what the
-// copy recorded, even once the link is gone (D56).
 scenario("hosted terminal state the copy can't take is left out, named, and kept in the session's v1 folder (D56)", async f => {
   plainReplies(f);
   const id = (await f.v1Ask(["CONV_FIRST"])).session_id;
@@ -418,8 +348,6 @@ scenario("hosted terminal state the copy can't take is left out, named, and kept
   expect(o.observations.at(-1)?.keeps).toEqual([id]);
   expect(existsSync(join(f.v1Root, id))).toBe(true);
 });
-
-// --- why a damaged session can't be converted -------------------------------------
 
 scenario("a damaged session's error names the file and the reason in fx ask, ACP and the app", async f => {
   plainReplies(f);
@@ -441,12 +369,8 @@ scenario("a damaged session's error names the file and the reason in fx ask, ACP
   await requireAccepted(o, "damaged-errors");
 });
 
-// --- the slow-conversion notice ---------------------------------------------
-
 const NOTICE = "Converting this session from the previous session format";
 
-// What the host showed of the notice: fx ask's stderr, ACP agent text
-// updates, or the app's screen.
 function notices(f: Fixture, via: "ask" | "acp" | "app") {
   if (via === "ask") return f.runs.at(-1)!.stderr;
   if (via === "app") return f.said;
@@ -485,8 +409,6 @@ for (const via of ["ask", "acp", "app"] as const) {
   });
 }
 
-// --- a crash's orphan child, changed since, reused ----------------------------------
-
 scenario("a crash's published child is reused after an older build changed it, and its v1 folder stays", async f => {
   familyReplies(f);
   const id = (await f.v1Ask(["CONV_FAMILY"])).session_id;
@@ -497,7 +419,6 @@ scenario("a crash's published child is reused after an older build changed it, a
   await crashAtRename(f, o, id, f.stagingPath(id));
   assert(existsSync(join(f.v2Root, child, "log.jsonl")) && !existsSync(join(f.v2Root, id, "log.jsonl")),
     "Owned fault boundary not reached: the crash did not leave the child published and the root unpublished");
-  // The older build continues the parent, which messages the same child.
   f.setRespond(body => {
     if (body.includes("CONV_AGAIN")) {
       if (body.includes("CONV_CHILD_AGAIN")) return fakeGatewayFinalText("CONV_PARENT_AGAIN");
@@ -516,9 +437,6 @@ scenario("a crash's published child is reused after an older build changed it, a
   await requireAccepted(o, "orphan-reused");
 });
 
-// A crash's published child whose copy left something out is reused by the
-// next open, which keeps that child's v1 folder by what its copy recorded
-// (D60, D62).
 scenario("a crash's published child whose copy left something out is reused and keeps its v1 folder (D62)", async f => {
   familyReplies(f);
   const id = (await f.v1Ask(["CONV_FAMILY"])).session_id;
@@ -540,16 +458,12 @@ scenario("a crash's published child whose copy left something out is reused and 
   expect(existsSync(join(f.v1Root, id)), "the root's v1 folder stayed").toBe(false);
 });
 
-// --- two converters -----------------------------------------------------------------
-
 scenario("two processes opening one v1 family at once convert it once", async f => {
   familyReplies(f);
   const id = (await f.v1Ask(["CONV_FAMILY"])).session_id;
   const o = observer(f, id);
   await o.observe("create");
   assert(o.childId, "the v1 family has no child to convert");
-  // The first converter waits 300 ms at its root's publish holding the
-  // family's locks, so the second meets them taken.
   const fault = f.faultPaths("pause", [f.stagingPath(id)], 300);
   const args = ["ask", "--json", "--auto", "--resume", id, "CONV_NEXT"];
   const [first, second] = [f.start(true, args), f.start(true, args)];

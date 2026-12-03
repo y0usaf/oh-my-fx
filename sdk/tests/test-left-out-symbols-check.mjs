@@ -1,14 +1,4 @@
 #!/usr/bin/env node
-// Checks sdk/tests/test-left-out-symbols.mjs on small ELF64 files made here. A
-// file must have sections named exactly .symtab and .debug_str in its section
-// headers, since the name of a function LLVM inlined into a caller is only in
-// .debug_str; a file without either is refused, never passed. A left-out name
-// counts only as a whole function name or the end of a debug string. The
-// fixtures go to a temporary directory and the check runs as a child process,
-// as CI runs it. Each case prints PASS or FAIL, and the process exits 1 when
-// any case fails.
-//
-//   node sdk/tests/test-left-out-symbols-check.mjs
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -54,9 +44,6 @@ function assertPasses(result) {
   assert.ok(result.stdout.startsWith("PASS "), result.stdout);
 }
 
-// ELF64, little-endian: a 64-byte header, each section's bytes, then the
-// section header table, whose entry 0 is the null section and whose last
-// entry is .shstrtab.
 const ELF_HEADER_BYTES = 64;
 const SECTION_HEADER_BYTES = 64;
 const SYMBOL_BYTES = 24;
@@ -67,7 +54,6 @@ const SHT_RELA = 4;
 const STT_OBJECT = 1;
 const STT_FUNC = 2;
 
-// A string table of `list`, and the offset of each string in it.
 function strings(list) {
   const offsets = new Map();
   let text = "\0";
@@ -88,8 +74,6 @@ function elfHeader(tableOffset, count, namesIndex) {
   return header;
 }
 
-// Each section is { name, data, type, link }, `link` naming another section.
-// `names` replaces the section name table, for names a linker merged.
 function elf64(sections, { names } = {}) {
   const table = names ?? strings([...sections.map((section) => section.name), ".shstrtab"]);
   const all = [...sections, { name: ".shstrtab", type: SHT_STRTAB, data: table.data }];
@@ -108,7 +92,6 @@ function elf64(sections, { names } = {}) {
   return Buffer.concat([elfHeader(offset, all.length + 1, all.length), ...all.map((section) => section.data), headers]);
 }
 
-// .symtab and its .strtab, holding `symbols` ({ name, type }).
 function symbolSections(symbols, symtabName = ".symtab") {
   const names = strings(symbols.map((symbol) => symbol.name));
   const symtab = Buffer.alloc((symbols.length + 1) * SYMBOL_BYTES);
@@ -129,13 +112,9 @@ function debugStr(list, name = ".debug_str") {
   return { name, data: strings(list).data };
 }
 
-// A function and a debug string that every real addon has some of, since a
-// file whose sections hold no name at all is refused.
 const keptFunction = { name: "core.agent.runtime.agent.Agent.init" };
 const keptString = "init";
 
-// An addon with both sections: `functions` in .symtab, `debugStrings` in
-// .debug_str, each after the kept one, and any `extra` sections.
 function addon({ functions = [], debugStrings = [], extra = [] } = {}) {
   return elf64([
     ...symbolSections([keptFunction, ...functions.map((name) => ({ name }))]),

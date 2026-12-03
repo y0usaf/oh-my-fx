@@ -1,16 +1,3 @@
-// The trace bridge for tests/tla/gemini_auth/GeminiDpopRefreshTrace.tla,
-// modelled on tests/tla/drivers/auth/trace.ts: it writes TraceObs.tla from the
-// ordered log of fake Google / disk / harness events and runs TLC with sentinel
-// invariants. NotDone is violated exactly when the whole log is a behavior of
-// the wrapper; NotDoneClean and NotDoneDirty then tell whether that match
-// keeps every rule.
-//
-// Verdicts:
-//   ACCEPTED      the log matches and keeps every rule
-//   VIOLATES      the log matches and breaks a rule (`broken` names them)
-//   REJECTED      no match: `firstBad` is the first record no prefix match takes
-//   INCONCLUSIVE  an empty log
-//   TOOL_ERROR    anything else
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { TLA_ROOT, runTlc, sha256Text } from "../lib/tlc";
@@ -83,7 +70,6 @@ function traceObs(records: GeminiAuthEvent[], config: TraceConfig): string {
 
 const MODULE = "GeminiDpopRefreshTrace";
 
-/** Checks one run's log against GeminiDpopRefreshTrace.tla; writes everything under `dir`. */
 export async function checkTrace(
   records: GeminiAuthEvent[],
   config: TraceConfig,

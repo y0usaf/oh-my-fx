@@ -1,12 +1,3 @@
-//! The index of v1's sessions folder, written by every listing and read by the
-//! next one, so the v1 sessions not converted yet are listed without opening
-//! each one.
-//!
-//! Rows are bound to stat fingerprints of each session's classification
-//! inputs. A matching fingerprint reuses the row without opening the session;
-//! a mismatch reclassifies that one directory through canonical discovery.
-//! A missing, corrupt, or older-version index is ignored, and every session
-//! is classified from its directory, which remains the only authority.
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
@@ -28,18 +19,11 @@ const magic = "fx-resume-catalog-v6\n";
 const file_name = ".resume-catalog";
 const max_bytes = 64 * 1024 * 1024;
 const max_records = 100_000;
-/// A store with at most this many sessions is listed on the calling thread:
-/// below it, the helper threads cost more to start than they save, since each
-/// new thread zeroes its thread-local signal stack.
 const sessions_before_helper_threads = 16;
 const Fingerprint = [Sha256.digest_length]u8;
 
 const Entry = struct {
     value: union(enum) { visible: session_store.SessionSummary, excluded: []u8 },
-    /// The folder state these facts were read at, or null when it could not be
-    /// taken or changed while they were read. Only an entry that carries one
-    /// is written back, so every row in the file describes the bytes it came
-    /// from.
     fingerprint: ?Fingerprint = null,
 
     pub fn id(self: Entry) []const u8 {
@@ -71,8 +55,6 @@ const Summary = struct {
     has_checkpoint: bool,
     has_managed_children: bool,
 
-    /// The row contract `decodeRows` enforces: one row outside it rejects
-    /// the whole file.
     fn persistable(self: Summary) bool {
         if (self.created_at_ms < 0 or self.updated_at_ms < self.created_at_ms) return false;
         if (!std.unicode.utf8ValidateSlice(self.language)) return false;
@@ -91,8 +73,6 @@ const Summary = struct {
         return true;
     }
 
-    /// The row a store summary encodes to, so the writer and the reader check
-    /// the same contract.
     fn from(source: *const session_store.SessionSummary) Summary {
         return .{
             .workspace_root = source.workspace_root,
@@ -136,7 +116,6 @@ const Row = struct {
     },
 };
 
-/// Owns parsed cache bytes. Reused entries are separately owned by the caller.
 const Loaded = struct {
     bytes: ?[]u8 = null,
     parsed: ?[]Row = null,
@@ -162,8 +141,6 @@ const Loaded = struct {
     }
 
     fn loadChecked(alloc: Allocator, dir: std.Io.Dir) !Loaded {
-        // Opening a FIFO or device for reading can block, so the helper checks
-        // the entry and opens it without blocking before any read.
         var file = try io_mod.openExistingRegularFile(dir, file_name, .read_only);
         defer file.close(io_mod.getIo());
         const stat = try file.stat(io_mod.getIo());
@@ -217,18 +194,12 @@ const Loaded = struct {
     }
 };
 
-/// Encodes what this pass verified, as the file `decodeRows` reads: every row
-/// carries the fingerprint its facts were read at, so the next listing reuses
-/// it only while the folder still matches. Rows in id order, so an unchanged
-/// catalog encodes to the same bytes and is not written again.
 fn encode(alloc: Allocator, entries: []const Entry) ![]u8 {
     var rows = rowsOf(alloc, entries) orelse return error.OutOfMemory;
     defer rows.deinit(alloc);
     return encodeRows(alloc, rows.items);
 }
 
-/// The row an entry carries, or null when its facts were not stamped or the
-/// reader would refuse them.
 fn entryRow(entry: *const Entry) ?Row {
     const fingerprint_value = entry.fingerprint orelse return null;
     const value: @FieldType(Row, "value") = switch (entry.value) {
@@ -287,7 +258,6 @@ fn encodeRows(alloc: Allocator, rows_in: []const Row) ![]u8 {
     return out;
 }
 
-/// A listing never fails because its rows could not be written; it says why.
 fn logNotWritten(err: anyerror) void {
     debug_trace.logf("core", "session catalog cache not written err={s}", .{@errorName(err)});
 }
@@ -312,31 +282,16 @@ fn putOptionalString(alloc: Allocator, out: *std.ArrayList(u8), value: ?[]const 
     try putString(alloc, out, present);
 }
 
-/// Writes the rows this pass verified. Best effort: the folders stay the only
-/// authority, so a listing that cannot write simply reads them again next
-/// time, while a failed write never fails the listing. `previous` is the file
-/// as it was read, and an unchanged catalog is not written again.
 fn save(alloc: Allocator, dir: ?io_mod.VerifiedDir, entries: []const Entry, previous: ?[]const u8) void {
     var rows = rowsOf(alloc, entries) orelse return logNotWritten(error.OutOfMemory);
     defer rows.deinit(alloc);
     saveRows(alloc, dir, rows.items, previous);
 }
 
-/// The reader's ceiling is the file's size, header and digest included, so the
-/// writer counts them too.
 fn fileFits(payload_len: usize) bool {
     return magic.len + Sha256.digest_length + payload_len <= max_bytes;
 }
 
-/// Whether facts read this way may be written back.
-///
-/// A fenced read comes from `session.legacy.json`, a stable snapshot the
-/// fingerprint does not describe, so it may already be behind the session. A
-/// projection the log has moved past was not replayed, so its facts come from
-/// a manifest the fingerprint does not describe either. Everything else was
-/// read from files the fingerprint names, including a subagent role: the
-/// check reads the control and owner markers and the log's first event, and
-/// all of those are in it.
 fn cacheable(projection: session_store_types.ProjectionState, fenced: bool) bool {
     if (fenced) return false;
     return switch (projection) {
@@ -345,7 +300,6 @@ fn cacheable(projection: session_store_types.ProjectionState, fenced: bool) bool
     };
 }
 
-/// The rows the entries carry, in the order they were read.
 fn rowsOf(alloc: Allocator, entries: []const Entry) ?std.ArrayList(Row) {
     var rows: std.ArrayList(Row) = .empty;
     errdefer rows.deinit(alloc);
@@ -357,7 +311,6 @@ fn rowsOf(alloc: Allocator, entries: []const Entry) ?std.ArrayList(Row) {
     return rows;
 }
 
-/// Keeps what a cancelled pass verified, beside the rows it never reached.
 fn saveCancelled(
     alloc: Allocator,
     dir: ?io_mod.VerifiedDir,
@@ -385,18 +338,11 @@ fn saveCancelled(
     saveRows(alloc, dir, rows.items, cached.bytes);
 }
 
-/// Writes `rows`, each already verified against its folder. A pass that was
-/// cancelled adds the rows it did not visit, so the work it did keeps its
-/// value: a reader re-verifies every row before using it, so a row written
-/// earlier is always checked again.
 fn saveRows(alloc: Allocator, dir: ?io_mod.VerifiedDir, rows: []const Row, previous: ?[]const u8) void {
     const root = dir orelse return;
-    // A listing that a test holds to writing nothing must not write this file.
     if (io_mod.getenv("FX_TEST_FAIL_ON_DURABLE_MUTATION")) |value| {
         if (std.mem.eql(u8, value, "1")) return;
     }
-    // A profile with no v1 sessions gets no file: there is nothing to say,
-    // and a listing on a profile it does not own must leave it alone.
     if (rows.len == 0 and previous == null) return;
     const bytes = encodeRows(alloc, rows) catch |err| return logNotWritten(err);
     defer alloc.free(bytes);
@@ -482,7 +428,6 @@ const ByteCursor = struct {
     }
 };
 
-/// Stats are freshness evidence only. Cache misses still use canonical discovery and admission.
 fn fingerprint(dir: std.Io.Dir, id: []const u8) !?Fingerprint {
     try session_layout.validateSessionId(id);
     const before = (try statOptional(dir, id)) orelse return null;
@@ -490,11 +435,6 @@ fn fingerprint(dir: std.Io.Dir, id: []const u8) !?Fingerprint {
     var digest = Sha256.init(.{});
     addStat(&digest, before);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    // Classification observes each of these files, and its result depends on
-    // whether each is present: a legacy session carries no event log, and a
-    // schema_v3 session whose manifest is lost is listed from its log. Their
-    // presence, absence, or replacement must invalidate a cached row, so bind
-    // them into the digest.
     for ([_][]const u8{ "session.json", "events.jsonl", "authority.json", "authority.pending.json", "display.json" }) |name| {
         const path = try std.mem.print(&path_buffer, "{s}/{s}", .{ id, name });
         if (try statOptional(dir, path)) |stat| {
@@ -546,18 +486,11 @@ fn addStat(hash: *Sha256, stat: std.Io.File.Stat) void {
     }
 }
 
-/// Every listable session in newest-first order, plus the number of session
-/// directories that could not be classified during this refresh.
 pub const ActionableSessionCatalog = struct {
     summaries: std.ArrayList(session_store.SessionSummary) = .empty,
-    /// Rows this listing answered from the index instead of reading the
-    /// sessions, and the sessions it read. Diagnostics only: both are facts
-    /// about the same catalog.
     reused: usize = 0,
     read: usize = 0,
     skipped_invalid: usize = 0,
-    /// Owned ids of the sessions counted in `skipped_invalid`, which v2's
-    /// listing still shows until they are converted or refused (D59).
     invalid_ids: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *ActionableSessionCatalog, alloc: Allocator) void {
@@ -575,7 +508,6 @@ const CatalogRead = struct {
     iterator_mutex: std.Io.Mutex = .init,
     active_id: ?[]const u8,
     cancelled: *std.atomic.Value(bool),
-    /// The caller's own stop flag, so a menu that closes ends the scan too.
     external: ?*const std.atomic.Value(bool) = null,
     cache: *const Loaded,
     reused: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
@@ -599,7 +531,6 @@ const CatalogWorker = struct {
     read: *CatalogRead,
     alloc: Allocator,
     entries: std.ArrayList(Entry) = .empty,
-    /// Owned ids this worker counted in `skipped_invalid`.
     invalid: std.ArrayList([]u8) = .empty,
     failure: ?anyerror = null,
 
@@ -614,9 +545,6 @@ const CatalogWorker = struct {
         const dir = self.read.store.canonical_root.sessions orelse return;
         while (try self.read.nextId(self.alloc)) |id| {
             defer self.alloc.free(id);
-            // The stamp is worth taking whenever the folder may be written back:
-            // reused rows are verified against it, and a read here may end up in
-            // the file. A stat is far cheaper than the read it guards.
             const before = fingerprint(dir.dir, id) catch null;
             if (before) |stamp| {
                 if (try self.read.cache.reuse(self.alloc, id, stamp)) |value| {
@@ -627,15 +555,10 @@ const CatalogWorker = struct {
                     continue;
                 }
             }
-            // A fenced session is listed from its stable snapshot, which its
-            // own name says may be behind; it is never written back.
             var fenced = false;
             var candidate = self.read.store.readOnlyCandidate(self.alloc, id, self.read.cancelled) catch |err| switch (err) {
                 error.OutOfMemory, error.Cancelled => return err,
                 else => fallback: {
-                    // A legacy upgrade interrupted mid-rename stays listed from
-                    // its stable snapshot; opening it refuses it and keeps it
-                    // for `fx session recover` (D70).
                     if (self.read.store.readOnlyFencedLegacyCandidate(self.alloc, id, self.read.cancelled)) |value| {
                         fenced = true;
                         break :fallback value;
@@ -655,25 +578,11 @@ const CatalogWorker = struct {
             const is_active = if (self.read.active_id) |active| std.mem.eql(u8, id, active) else false;
             if (is_active and !candidate.summary.hasResumableContent()) continue;
             if (self.read.stopped()) return error.Cancelled;
-            // Empty sessions stay listed; the picker alone hides rows without
-            // resumable content.
             const managed: ?bool = child_state.isDiscoveredManagedChildSession(self.read.store, self.alloc, candidate.summary.id, candidate.subagent_child) catch |err| switch (err) {
                 error.OutOfMemory => return err,
-                // An unverifiable marker or first event stays listed, as
-                // `fx sessions` always did; exact resume still refuses a real
-                // child. What cannot be verified is not written back.
                 else => null,
             };
-            // Store the facts under the stamp taken after the read, and only when
-            // the folder did not move while it was read: otherwise the summary
-            // describes bytes the stamp no longer names, and a later listing
-            // would trust it for the newer ones.
             const after = fingerprint(dir.dir, id) catch null;
-            // Facts worth keeping: read from the session's own current files,
-            // not from a fence's older snapshot, a projection that could not
-            // be replayed, or a child check that could not answer. A stamp
-            // taken on both sides of the read, unchanged, so the summary and
-            // the folder it names are the same version.
             const authoritative = cacheable(candidate.projection_state, fenced);
             const verified: ?Fingerprint = blk: {
                 if (!authoritative) break :blk null;
@@ -693,8 +602,6 @@ const CatalogWorker = struct {
     }
 };
 
-/// Whether the store holds more than `session_limit` sessions, from their
-/// folder names alone.
 fn holdsMoreSessionsThan(store: session_store.Store, alloc: Allocator, session_limit: usize) !bool {
     var candidates = store.readOnlyCandidates();
     var session_count: usize = 0;
@@ -706,18 +613,12 @@ fn holdsMoreSessionsThan(store: session_store.Store, alloc: Allocator, session_l
     return false;
 }
 
-/// Every listable v1 session, newest first, `active_id` left out. Rows whose
-/// fingerprints still match the index are reused without opening their
-/// sessions; the rest are classified by canonical discovery. The rows this
-/// pass verified are written back, so the next listing needs only a stat per
-/// session. Caller owns the returned catalog.
 pub fn listActionableCatalog(
     store: session_store.Store,
     alloc: Allocator,
     active_id: ?[]const u8,
     external_cancel: ?*const std.atomic.Value(bool),
 ) !ActionableSessionCatalog {
-    // A worker that fails stops the others.
     var stop = std.atomic.Value(bool).init(false);
     if (external_cancel) |cancel| if (cancel.load(.acquire)) return error.Cancelled;
     const stop_requested = &stop;
@@ -731,7 +632,6 @@ pub fn listActionableCatalog(
         .external = external_cancel,
         .cache = &cached,
     };
-    // Worker storage is independent of the caller's allocator and ends after the merge.
     const worker_alloc = std.heap.c_allocator;
     const start_helpers = try holdsMoreSessionsThan(store, worker_alloc, sessions_before_helper_threads);
     var workers: [4]CatalogWorker = undefined;
@@ -766,9 +666,6 @@ pub fn listActionableCatalog(
         }
     }
     if (stop_requested.load(.acquire)) {
-        // The caller stopped waiting, but the work done so far is real: the
-        // menu that closes early still leaves the next listing a shorter
-        // scan, so keep what was verified and the rows not yet visited.
         saveCancelled(worker_alloc, store.canonical_root.sessions, &cached, &workers);
         return error.Cancelled;
     }
@@ -802,11 +699,6 @@ pub fn listActionableCatalog(
     catalog.reused = read.reused.load(.monotonic);
     catalog.read = entries.items.len -| catalog.reused;
     debug_trace.logf("core", "session catalog cache reused={d} read={d} skipped_invalid={d}", .{ catalog.reused, catalog.read, catalog.skipped_invalid });
-    // The rows this pass verified, so the next listing needs only a stat per
-    // session. Written after the facts are complete, atomically, and never at
-    // the cost of the listing. When every session was answered from the file
-    // and the file holds that many rows, it already says exactly this, so
-    // nothing is even encoded.
     const unchanged = catalog.read == 0 and
         (cached.parsed == null or cached.parsed.?.len == entries.items.len);
     if (!unchanged) save(worker_alloc, store.canonical_root.sessions, entries.items, cached.bytes);
@@ -828,7 +720,6 @@ test "catalog cache ignores a FIFO without blocking" {
     if (mkfifo(path, 0o600) != 0) return error.SkipZigTest;
     var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false }) };
     defer dir.close();
-    // Reading a FIFO waits for a writer that never comes; the index is ignored.
     var loaded = try Loaded.load(alloc, dir);
     defer loaded.deinit(alloc);
     try std.testing.expect(loaded.parsed == null);
@@ -863,10 +754,8 @@ test "catalog fingerprint binds authority fence display sidecar and missing even
         defer file.close(std.testing.io);
         try file.writeStreamingAll(std.testing.io, "{}\n");
     }
-    // Legacy sessions carry no event log; the fingerprint must still exist.
     const legacy = (try fingerprint(tmp.dir, "session")).?;
     try std.testing.expectEqual(legacy, (try fingerprint(tmp.dir, "session")).?);
-    // A later appearance of events.jsonl invalidates the legacy observation.
     {
         var file = try tmp.dir.createFile(std.testing.io, "session/events.jsonl", .{});
         defer file.close(std.testing.io);
@@ -874,9 +763,6 @@ test "catalog fingerprint binds authority fence display sidecar and missing even
     }
     const with_events = (try fingerprint(tmp.dir, "session")).?;
     try std.testing.expect(!std.mem.eql(u8, &legacy, &with_events));
-    // Adding or removing the authority marker, fence, or display sidecar must
-    // invalidate the observation even when session.json and events.jsonl are
-    // untouched.
     for ([_][]const u8{ "authority.json", "authority.pending.json", "display.json" }) |name| {
         const path = try std.testing.allocator.print("session/{s}", .{name});
         defer std.testing.allocator.free(path);
@@ -974,7 +860,6 @@ test "catalog rows encode exactly what the reader decodes, and bind their finger
     defer loaded.deinit(alloc);
     const rows = loaded.parsed.?;
     try std.testing.expectEqual(@as(usize, 2), rows.len);
-    // In id order, so an unchanged catalog encodes to the same bytes.
     try std.testing.expectEqualStrings("1786460757753-child", rows[0].id);
     try std.testing.expectEqualStrings("1786460757753-listed", rows[1].id);
     const summary = rows[1].value.visible;
@@ -986,7 +871,6 @@ test "catalog rows encode exactly what the reader decodes, and bind their finger
     try std.testing.expect(summary.display_metadata_present);
     try std.testing.expect(summary.has_checkpoint);
 
-    // A row answers only for the folder state it was read at.
     var reused = (try loaded.reuse(alloc, "1786460757753-listed", @as(Fingerprint, @splat(7)))).?;
     defer reused.deinit(alloc);
     try std.testing.expectEqualStrings("1786460757753-listed", reused.id());
@@ -1008,7 +892,6 @@ test "catalog save leaves a file that already says the same thing alone" {
     defer alloc.free(previous);
 
     save(alloc, dir, &.{entry}, previous);
-    // Nothing to say that the file does not already say: no write at all.
     try std.testing.expectError(error.FileNotFound, dir.dir.statFile(std.testing.io, file_name, .{}));
 }
 
@@ -1016,7 +899,6 @@ test "catalog save never fails the listing, even when the rows cannot be written
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // A folder where the file belongs: the replace cannot land.
     try tmp.dir.createDirPath(std.testing.io, file_name);
     var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false }) };
     defer dir.close();
@@ -1026,26 +908,17 @@ test "catalog save never fails the listing, even when the rows cannot be written
     };
     defer entry.deinit(alloc);
     save(alloc, dir, &.{entry}, null);
-    // The reader ignores what is there, so the next listing reads the folder.
     var loaded = try Loaded.load(alloc, dir);
     defer loaded.deinit(alloc);
     try std.testing.expect(loaded.parsed == null);
 }
 
 test "only a session read from its own current files is written back" {
-    // A projection the log agrees with, or one replayed from the log itself,
-    // is a fact. A fence's snapshot, a projection the log has moved past, and
-    // a child whose role could not be checked are not.
     try std.testing.expect(cacheable(.current, false));
     try std.testing.expect(cacheable(.replayed, false));
-    // No projection at all still means the facts came from the session's own
-    // files, which the fingerprint names.
     try std.testing.expect(cacheable(.missing, false));
     try std.testing.expect(cacheable(.invalid, false));
-    // A projection the log has moved past was read from a manifest that is not
-    // in the fingerprint.
     try std.testing.expect(!cacheable(.stale, false));
-    // A fenced read lists from its stable snapshot, which may be behind.
     try std.testing.expect(!cacheable(.current, true));
     try std.testing.expect(!cacheable(.replayed, true));
 }
@@ -1054,6 +927,5 @@ test "the writer's ceiling is the file the reader accepts, header included" {
     const overhead = magic.len + Sha256.digest_length;
     try std.testing.expect(fileFits(max_bytes - overhead));
     try std.testing.expect(!fileFits(max_bytes - overhead + 1));
-    // The payload alone may not fill the budget the file has.
     try std.testing.expect(!fileFits(max_bytes));
 }

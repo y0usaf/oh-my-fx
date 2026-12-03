@@ -42,7 +42,6 @@ pub const DurableSessionPreferences = struct {
     }
 };
 
-/// Decodes persisted preferences; the caller owns the returned model.
 pub fn parse_preferences(alloc: Allocator, value: std.json.Value) !DurableSessionPreferences {
     const raw = try requireObject(value);
     const legacy = raw.contains("connection_id") or raw.contains("model_id");
@@ -156,7 +155,6 @@ pub const RecoveryCheckpoint = struct {
     consumed_provider_attempts: usize,
     outstanding_reservation: bool = false,
 
-    /// Borrows the checkpoint's exact user and uncommitted response suffix.
     pub fn interruptedTurn(self: RecoveryCheckpoint) types.HistoryTurn {
         return .{ .interrupted = .{
             .user = self.user,
@@ -204,14 +202,6 @@ pub const RecoveryCheckpoint = struct {
     }
 };
 
-/// An owned copy of `pending`, a turn a stop left, ready to go on. An
-/// interrupted turn that does not hold fx's resume notice yet gets it after
-/// its finished steps, then each text of `inputs` follows as steering the
-/// model reads for the first time. The attempt budget starts over and no
-/// reservation is outstanding. The CLI and libfx both go on through it, so the
-/// same stop gives the model the same turn. A turn reads the notice once
-/// (`tests/tla/durable/Resumption.tla` AtMostOneNotice). Owned by `alloc`; the
-/// caller calls `deinit`.
 pub fn resumedCheckpoint(
     alloc: Allocator,
     pending: RecoveryCheckpoint,
@@ -239,10 +229,6 @@ pub fn resumedCheckpoint(
     view.execution.steering = steering;
     view.consumed_provider_attempts = 0;
     view.outstanding_reservation = false;
-    // A stop between steps has no call to answer. A confirmed result is already a
-    // finished step in the history. A call that never ran is not in it, so its
-    // response's partial text goes too, as the CLI's resume does, and the model
-    // cannot read a claim that the call ran.
     if (view.tool_state == .proven_unexecuted) view.assistant_source = @constCast("");
     view.tool_state = .none;
     return view.dupe(alloc);
@@ -255,16 +241,12 @@ fn holdsResumeNotice(steering: []const types.PersistedSteering) bool {
     return false;
 }
 
-/// A result that a turn saved as its call finished. Borrows its strings and images.
 pub const RecordedResult = struct {
     failed: bool,
     output: []const u8,
     images: []types.ToolImage = &.{},
 };
 
-/// The result that answers a call a stop left running (`continuation.answer`):
-/// its recorded result, or a failed result saying it may have partly run. Borrows
-/// `call_id`, `call_name` and `recorded`; a caller that keeps the result copies it.
 pub fn answeredResult(call_id: []const u8, call_name: []const u8, recorded: ?RecordedResult) types.PersistedToolResult {
     const value: RecordedResult = switch (continuation.answer(if (recorded == null) .unrecorded else .recorded)) {
         .recorded => recorded.?,
@@ -281,9 +263,6 @@ pub fn answeredResult(call_id: []const u8, call_name: []const u8, recorded: ?Rec
     };
 }
 
-/// The checkpoint that goes on from an interrupted history turn: its user
-/// turn and finished steps, with no partial reply and nothing sent yet.
-/// Owned by `alloc`; the caller calls `deinit`.
 pub fn stoppedTurnCheckpoint(
     alloc: Allocator,
     entry: types.InterruptedHistoryTurn,
@@ -295,8 +274,6 @@ pub fn stoppedTurnCheckpoint(
     return resumedCheckpoint(alloc, pending, stop, &.{});
 }
 
-/// The checkpoint of an unsent turn, as the agent loop saves it. It borrows
-/// `user`, `execution`, and `model`; a caller that keeps it copies it.
 pub fn unsentTurnCheckpoint(
     user: types.UserTurn,
     execution: types.ExecutionMemory,
@@ -314,7 +291,6 @@ pub fn unsentTurnCheckpoint(
         .authority = .{ .provider = provider, .model = @constCast(model) },
         .requested_fast_mode = false,
         .fast_mode = false,
-        // As the agent loop saves it: no cap of its own.
         .max_provider_attempts = std.math.maxInt(u16) + 1,
         .consumed_provider_attempts = 0,
         .outstanding_reservation = false,
@@ -400,7 +376,6 @@ test "a turn resumed again keeps its one resume notice where the model first saw
     try std.testing.expectEqual(@as(usize, 1), first.execution.steering.len);
     try std.testing.expectEqual(@as(usize, 1), first.execution.steering[0].after_tool_step_count);
 
-    // The turn finishes another step, then is interrupted again.
     var more_steps = [_]types.ToolExecutionStep{ .{}, .{} };
     var later = first;
     later.execution.tool_steps = &more_steps;
@@ -476,15 +451,8 @@ pub const DurableSessionState = struct {
     total_input_tokens: u64,
     total_output_tokens: u64,
     permission_state: session_permission_state.State = .{},
-    /// Last ordinary history commit correlated to durable subagent work. This
-    /// control-only marker is not included in model history.
     last_subagent_work_id: ?[]u8 = null,
-    /// True only for a parent-owned subagent session. This durable identity
-    /// keeps the session private even if owner sidecar publication is
-    /// interrupted immediately after creation.
     subagent_child: bool = false,
-    /// Active control state. It is never projected into model history and a
-    /// restored checkpoint requires explicit host authority before any send.
     recovery_checkpoint: ?RecoveryCheckpoint = null,
 
     pub fn deinit(self: *DurableSessionState, alloc: Allocator) void {
@@ -499,7 +467,6 @@ pub const DurableSessionState = struct {
         self.* = undefined;
     }
 
-    /// Retains legacy recovery evidence without granting permission to replay its route.
     pub fn archive_legacy_recovery(self: *DurableSessionState, alloc: Allocator) !bool {
         const checkpoint = if (self.recovery_checkpoint) |*value| value else return false;
         if (checkpoint.disposition != .history_only) return false;
@@ -577,7 +544,6 @@ pub const SessionMetadata = struct {
     model: []const u8,
     effort: []const u8,
     fast_mode: bool,
-    /// Omitted when false so schema-v4 headers remain readable by old binaries.
     ultrafast_mode: ?bool = null,
     title: ?[]const u8 = null,
     subagent_child: bool = false,
@@ -771,7 +737,6 @@ pub fn encodeState(state: DurableSessionState, writer: *std.Io.Writer) !EncodeSu
     };
 }
 
-/// Reads a persisted state, old or new. Caller owns the state.
 pub fn decodeState(alloc: Allocator, source: *std.Io.Reader, limits: DecodeLimits) !DurableSessionState {
     return decodeStateImpl(alloc, source, limits) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -781,17 +746,11 @@ pub fn decodeState(alloc: Allocator, source: *std.Io.Reader, limits: DecodeLimit
     };
 }
 
-/// Collects inline image bytes outside the JSON. Durable session files embed
-/// those bytes; the libfx kernel checkpoint stores them raw in its blob
-/// section and writes each image's blob index instead.
 pub const ImageBlobs = struct {
     alloc: Allocator,
     items: *std.ArrayList([]const u8),
 };
 
-/// Hands out a libfx kernel checkpoint's raw image blobs in the order
-/// `ImageBlobs` collected them. Each image must name the next unread blob, so a
-/// checkpoint cannot decode one blob into many images.
 pub const ImageBlobReader = struct {
     blobs: []const []const u8,
     next: usize = 0,
@@ -807,12 +766,9 @@ pub const ImageBlobReader = struct {
     }
 };
 
-/// An image's name in a libfx host's store: the lowercase hex SHA-256 of its
-/// bytes, as `ImageAttachment.snapshot_sha256` holds it for an inline image.
 const image_name_len = 2 * Sha256.digest_length;
 pub const ImageName = [image_name_len]u8;
 
-/// `text` as an image name, or null when it is not 64 lowercase hex digits.
 pub fn imageName(text: []const u8) ?ImageName {
     if (text.len != image_name_len) return null;
     for (text) |char| switch (char) {
@@ -828,7 +784,6 @@ pub fn imageNameOf(bytes: []const u8) ImageName {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-/// The images a libfx host's store holds, by name.
 pub const StoredImages = struct {
     names: std.array_hash_map.Auto(ImageName, void) = .empty,
 
@@ -841,7 +796,6 @@ pub const StoredImages = struct {
         try self.names.put(alloc, name, {});
     }
 
-    /// Whether `image` has bytes the store holds under its name.
     pub fn holds(self: *const StoredImages, image: types.ImageAttachment) bool {
         if (image.inline_data == null) return false;
         const name = imageName(image.snapshot_sha256 orelse return false) orelse return false;
@@ -849,9 +803,6 @@ pub const StoredImages = struct {
     }
 };
 
-/// Whether writing `user` names an image instead of holding its bytes, which
-/// only the naming format can: one `stored` holds, or one the session
-/// dropped, which keeps only its name with or without a store.
 pub fn namesImages(user: session.UserTurn, stored: ?*const StoredImages) bool {
     for (user.images) |image| {
         if (image.droppedFromSession()) return true;
@@ -860,12 +811,6 @@ pub fn namesImages(user: session.UserTurn, stored: ?*const StoredImages) bool {
     return false;
 }
 
-/// Whether `execution` is written as schema 11, 12, 13 or 14, with context
-/// notes (D93), a saved runtime context (D94), a toolbox record (D103) or a
-/// saved turn effort (D106), which an fx from before them rejects. A journal
-/// event, checkpoint, or snapshot that holds one says so
-/// in its own version, so an older reader reports a newer format instead of
-/// a corrupt one. Matches the choice in `writeExecutionMemoryJsonFrom`.
 pub fn executionUsesNotesSchema(execution: session.ExecutionMemory) bool {
     return execution.runtime_context != null or execution.context_notes.len > 0 or executionHasToolbox(execution) or executionHasEffort(execution);
 }
@@ -886,8 +831,6 @@ pub fn turnNamesImages(turn: session.HistoryTurn, stored: ?*const StoredImages) 
     };
 }
 
-/// Whether writing the items of `execution` after `from` names a tool image:
-/// one the host stored, when `stored` is given, or one the session dropped.
 pub fn executionNamesImages(execution: session.ExecutionMemory, from: ExecutionCounts, stored: ?*const StoredImages) bool {
     for (execution.tool_steps[from.tool_steps..]) |step| for (step.tool_results) |result| {
         if (toolImagesNameImages(result.tool_images, stored)) return true;
@@ -895,8 +838,6 @@ pub fn executionNamesImages(execution: session.ExecutionMemory, from: ExecutionC
     return false;
 }
 
-/// Whether writing `images` names one: one the host stored, when `stored` is
-/// given, or one the session dropped.
 pub fn toolImagesNameImages(images: []const types.ToolImage, stored: ?*const StoredImages) bool {
     for (images) |image| {
         if (image.droppedFromSession() or (stored != null and image.name != null)) return true;
@@ -904,26 +845,15 @@ pub fn toolImagesNameImages(images: []const types.ToolImage, stored: ?*const Sto
     return false;
 }
 
-/// Whether writing `checkpoint` names an image; with `delta`, only the
-/// execution items after it, which is all a delta progress writes.
 pub fn checkpointNamesImages(checkpoint: RecoveryCheckpoint, delta: ?ExecutionCounts, stored: ?*const StoredImages) bool {
     if (delta == null and namesImages(checkpoint.user, stored)) return true;
     return executionNamesImages(checkpoint.execution, delta orelse .{}, stored);
 }
 
-/// The images a libfx session with an image store keeps: its newest, at most
-/// `max_images` of them holding at most `max_bytes`. An open stages these from
-/// the host's store, with the open turn's, which the window leaves out. Older
-/// images leave the session and keep only their names, so a session never
-/// grows past what it can reopen.
 pub const ImageWindow = struct {
     max_images: usize = 4096,
     max_bytes: usize = 512 * 1024 * 1024,
 
-    /// How many of the oldest images leave the window. `sizes` holds each
-    /// image's bytes, oldest first, or null for one that already left, which
-    /// keeps it and every older one out. Once an image does not fit, it and
-    /// every older one leave.
     pub fn oldestOutside(self: ImageWindow, sizes: []const ?usize) usize {
         var kept: usize = 0;
         var bytes: usize = 0;
@@ -938,16 +868,11 @@ pub const ImageWindow = struct {
     }
 };
 
-/// Writes images the host stored as `inline_ref` names. Every other image
-/// keeps its bytes: in `blobs`, a libfx kernel checkpoint's blob section,
-/// when given, else inline.
 const ImageNames = struct {
     stored: *const StoredImages,
     blobs: ?ImageBlobs = null,
 };
 
-/// Images a libfx host staged from its store for an open, by name. Owns the
-/// bytes.
 pub const StagedImages = struct {
     images: std.array_hash_map.Auto(ImageName, []u8) = .empty,
     bytes: usize = 0,
@@ -958,10 +883,6 @@ pub const StagedImages = struct {
         self.* = undefined;
     }
 
-    /// Stages `bytes`, `alloc`-owned, as `name`. A staged image must be
-    /// exactly the bytes its name is the hash of. On success it owns `bytes`,
-    /// freeing them when it already holds the name; on error the caller
-    /// still owns them.
     pub fn add(self: *StagedImages, alloc: Allocator, name: ImageName, bytes: []u8) error{ OutOfMemory, ImageNameMismatch }!void {
         if (!std.mem.eql(u8, &imageNameOf(bytes), &name)) return error.ImageNameMismatch;
         if (self.images.contains(name)) {
@@ -979,16 +900,10 @@ pub const StagedImages = struct {
     }
 };
 
-/// Resolves `inline_ref` names to staged bytes while a libfx journal or
-/// checkpoint is read. A name it cannot resolve is recorded in `missing` with
-/// the size its record gives, and parses as an image without bytes, so one
-/// read names every image an open needs; a caller that needs any of them
-/// discards what it read.
 pub const ImageResolver = struct {
     alloc: Allocator,
     staged: *const StagedImages,
     missing: std.array_hash_map.Auto(ImageName, usize) = .empty,
-    /// The names it resolved, which the store therefore holds.
     resolved: std.array_hash_map.Auto(ImageName, void) = .empty,
 
     pub fn deinit(self: *ImageResolver) void {
@@ -997,8 +912,6 @@ pub const ImageResolver = struct {
         self.* = undefined;
     }
 
-    /// A copy of the bytes named `name`, owned by `alloc`, or null when none
-    /// were staged. `size` is the image's size as its record gives it.
     fn resolve(self: *ImageResolver, alloc: Allocator, name: ImageName, size: usize) Allocator.Error!?[]u8 {
         const bytes = self.staged.images.get(name) orelse {
             try self.missing.put(self.alloc, name, size);
@@ -1009,7 +922,6 @@ pub const ImageResolver = struct {
     }
 };
 
-/// Where a parse finds image bytes kept outside the image object.
 pub const ImageSources = struct {
     blobs: ?*ImageBlobReader = null,
     names: ?*ImageResolver = null,
@@ -1028,8 +940,6 @@ pub fn writeHistoryTurn(writer: *std.Io.Writer, turn: session.HistoryTurn) !void
     };
 }
 
-/// Like `writeHistoryTurn`, but appends inline image bytes to `image_blobs`
-/// and writes their indexes. The appended slices borrow from `turn`.
 pub fn writeHistoryTurnWithImageBlobs(
     writer: *std.Io.Writer,
     turn: session.HistoryTurn,
@@ -1038,8 +948,6 @@ pub fn writeHistoryTurnWithImageBlobs(
     return writeHistoryTurnTo(writer, turn, .{ .blobs = image_blobs });
 }
 
-/// Like `writeHistoryTurn`, but names the images `names.stored` holds
-/// instead of writing their bytes.
 pub fn writeHistoryTurnNamingImages(writer: *std.Io.Writer, turn: session.HistoryTurn, names: ImageNames) !void {
     return writeHistoryTurnTo(writer, turn, .{ .names = names });
 }
@@ -1128,8 +1036,6 @@ pub fn parseHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Histor
     return parseHistoryTurnWithImageBlobs(alloc, value, null);
 }
 
-/// Like `parseHistoryTurn`, but resolves `inline_blob` image references
-/// against `image_blobs`, the raw blob section of a libfx kernel checkpoint.
 pub fn parseHistoryTurnWithImageBlobs(
     alloc: Allocator,
     value: std.json.Value,
@@ -1138,8 +1044,6 @@ pub fn parseHistoryTurnWithImageBlobs(
     return parseHistoryTurnWithImages(alloc, value, .{ .blobs = image_blobs });
 }
 
-/// Like `parseHistoryTurn`, but reads the image bytes a libfx journal or
-/// checkpoint keeps outside each image from `sources`.
 pub fn parseHistoryTurnWithImages(
     alloc: Allocator,
     value: std.json.Value,
@@ -1551,23 +1455,16 @@ pub fn writeRecoveryCheckpoint(writer: *std.Io.Writer, checkpoint: RecoveryCheck
     };
 }
 
-/// Like `writeRecoveryCheckpoint`, but names the images `names.stored` holds
-/// instead of writing their bytes.
 pub fn writeRecoveryCheckpointNamingImages(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint, names: ImageNames) !void {
     return writeRecoveryCheckpointFrom(writer, checkpoint, null, .{ .names = names });
 }
 
-/// How many items of each list in an open turn's execution an earlier
-/// progress already holds.
 pub const ExecutionCounts = struct {
     tool_steps: usize = 0,
     files: usize = 0,
     steering: usize = 0,
 };
 
-/// `writeRecoveryCheckpoint` without the user's turn, and with only the
-/// execution items after `from`: what a progress adds to the one before it,
-/// which holds the rest.
 pub fn writeRecoveryCheckpointDelta(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint, from: ExecutionCounts) !void {
     return writeRecoveryCheckpointFrom(writer, checkpoint, from, .embed) catch |err| switch (err) {
         error.OutOfMemory => unreachable,
@@ -1575,8 +1472,6 @@ pub fn writeRecoveryCheckpointDelta(writer: *std.Io.Writer, checkpoint: Recovery
     };
 }
 
-/// Like `writeRecoveryCheckpointDelta`, but names the tool images the host
-/// stored instead of writing their bytes.
 pub fn writeRecoveryCheckpointDeltaNamingImages(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint, from: ExecutionCounts, names: ImageNames) !void {
     return writeRecoveryCheckpointFrom(writer, checkpoint, from, .{ .names = names });
 }
@@ -1629,9 +1524,6 @@ noinline fn writeRecoveryCheckpointFrom(writer: *std.Io.Writer, checkpoint: Reco
         if (checkpoint.requested_fast_mode) "true" else "false",
         if (checkpoint.fast_mode) "true" else "false",
     });
-    // Old readers exact-match the v2 checkpoint keys. Keep the optional pair
-    // absent at its all-false default, but preserve both values once either
-    // reports an Ultra selection.
     if (checkpoint.requested_ultrafast_mode or checkpoint.ultrafast_mode) {
         try writer.print(",\"requested_ultrafast_mode\":{s},\"ultrafast_mode\":{s}", .{
             if (checkpoint.requested_ultrafast_mode) "true" else "false",
@@ -1739,8 +1631,6 @@ fn decodeStateTail(
             permission_state = try parsePermissionState(alloc, value);
             permission_state_seen = true;
         } else if (std.mem.eql(u8, key, "usage")) {
-            // Sessions saved before /usage read provider reports kept their
-            // own usage here. It is skipped, in the place it always had.
             if (usage_seen or last_subagent_work_id != null or subagent_child_seen or recovery_checkpoint != null) return error.InvalidSessionFormat;
             try json_reader.skipValue();
             usage_seen = true;
@@ -1844,8 +1734,6 @@ pub fn parseRecoveryCheckpoint(alloc: Allocator, value: std.json.Value) !Recover
     return parseRecoveryCheckpointWithImages(alloc, value, .{});
 }
 
-/// Like `parseRecoveryCheckpoint`, but reads the image bytes a libfx journal
-/// keeps outside each image from `sources`.
 pub fn parseRecoveryCheckpointWithImages(alloc: Allocator, value: std.json.Value, sources: ImageSources) !RecoveryCheckpoint {
     const raw_object = try requireObject(value);
     const version = try requireU64(raw_object, "version");
@@ -1936,9 +1824,6 @@ pub fn parseRecoveryCheckpointWithImages(alloc: Allocator, value: std.json.Value
     };
 }
 
-/// Checkpoints from before fx stopped closing connections when the Mac wakes
-/// can name the cause `system_resumed`. fx recovered from it exactly like a
-/// lost connection, so it loads as one.
 fn recoveryCauseFromText(text: []const u8) ?types.ModelRecoveryCause {
     if (std.mem.eql(u8, text, "system_resumed")) return .connectivity_lost;
     return std.meta.stringToEnum(types.ModelRecoveryCause, text);
@@ -2071,10 +1956,6 @@ noinline fn writeUserTurn(writer: *std.Io.Writer, user: session.UserTurn, image_
         try writeSnapshotLocator(writer, image.snapshot_path);
         try writer.writeAll(",\"snapshot_sha256\":");
         try writeOptionalDurableBytes(writer, image.snapshot_sha256);
-        // Inline image bytes appear only for sessions without a filesystem
-        // snapshot backend, so durable sessions keep their exact format. An
-        // image the host stored is named instead; its name is the digest,
-        // and its size lets an open choose the images it keeps unread.
         if (image.inline_data) |inline_data| {
             const is_named = switch (image_mode) {
                 .names => |n| n.stored.holds(image),
@@ -2092,7 +1973,6 @@ noinline fn writeUserTurn(writer: *std.Io.Writer, user: session.UserTurn, image_
                 try writeDurableBytes(writer, inline_data);
             }
         } else if (image.droppedFromSession()) {
-            // An image the session dropped keeps only its digest.
             try writer.writeAll(",\"dropped\":true");
         }
         if (image.source_ref) |source_ref| {
@@ -2133,8 +2013,6 @@ pub noinline fn writeExecutionMemoryJson(
     return writeExecutionMemoryJsonFrom(writer, execution, format, .{}, false);
 }
 
-/// `writeExecutionMemoryJson` with each list starting after `from` items.
-/// The caller checks that every list holds at least that many.
 noinline fn writeExecutionMemoryJsonFrom(
     writer: *std.Io.Writer,
     execution: session.ExecutionMemory,
@@ -2143,17 +2021,8 @@ noinline fn writeExecutionMemoryJsonFrom(
     name_tool_images: bool,
 ) !void {
     std.debug.assert(from.tool_steps <= execution.tool_steps.len and from.files <= execution.files.len and from.steering <= execution.steering.len);
-    // Version 11 adds `context_notes` (D93), version 12 `runtime_context`
-    // (D94), version 13 `toolbox_menu` and `toolbox_noted` (D103) and
-    // version 14 `turn_effort` and `effort_update` (D106). Only an execution
-    // that has them uses them, so one without keeps version 10 and its exact
-    // bytes; an older fx rejects each version as it rejects every newer
-    // version.
     const with_effort = format == .durable and executionHasEffort(execution);
-    // Whether the toolbox keys are written: version 14 names them too.
     const with_toolbox = format == .durable and (executionHasToolbox(execution) or with_effort);
-    // Whether the `runtime_context` key is written: versions 13 and 14 name
-    // it too.
     const with_runtime_context = format == .durable and (execution.runtime_context != null or with_toolbox);
     try writer.writeAll(if (with_effort)
         "{\"schema_version\":14,\"tool_steps\":["
@@ -2182,10 +2051,6 @@ noinline fn writeExecutionMemoryJsonFrom(
         try writeExecutionSteering(writer, steering, format);
     }
     if (with_runtime_context or (format == .durable and execution.context_notes.len > 0)) {
-        // Only an execution with notes names them, so one without stays as
-        // before (D93); version 12 always names them. A delta writes them
-        // whole: the journal's merge keeps the delta's list (`journal.zig`
-        // mergeDelta).
         try writer.writeAll("],\"context_notes\":[");
         for (execution.context_notes, 0..) |note, i| {
             if (i > 0) try writer.writeByte(',');
@@ -2197,13 +2062,10 @@ noinline fn writeExecutionMemoryJsonFrom(
         }
     }
     if (with_runtime_context) {
-        // Whole in every delta too, like the notes above. Version 13 always
-        // names it, null when the turn captured none.
         try writer.writeByte(']');
         try writeOptionalRuntimeContext(writer, execution.runtime_context, format);
     }
     if (with_toolbox) {
-        // Whole in every delta too, like the notes above.
         try writeToolboxRecords(writer, execution, format);
     }
     if (with_effort) try writeTurnEffort(writer, execution);
@@ -2220,14 +2082,10 @@ noinline fn writeExecutionMemoryJsonFrom(
     try writer.writeByte('}');
 }
 
-/// Whether `execution` holds a toolbox record, which needs schema version 13
-/// (D103).
 fn executionHasToolbox(execution: session.ExecutionMemory) bool {
     return execution.toolbox_menu != null or execution.toolbox_noted != null;
 }
 
-/// Whether `execution` holds a saved turn effort, which needs schema version
-/// 14 (D106).
 fn executionHasEffort(execution: session.ExecutionMemory) bool {
     return execution.turn_effort != null or execution.effort_update != null;
 }
@@ -2295,16 +2153,12 @@ fn writeExecutionSteering(writer: *std.Io.Writer, steering: types.PersistedSteer
     try writer.print(",\"after_tool_step_count\":{d}}}", .{steering.after_tool_step_count});
 }
 
-/// A hash of an open turn's user turn and of each item its execution lists,
-/// as a progress writes them. A writer keeps the last progress's, so the next
-/// one can carry only what is new when every earlier item is unchanged.
 pub const ExecutionHashes = struct {
     user: u64,
     tool_steps: []u64,
     files: []u64,
     steering: []u64,
 
-    /// Whether `self`, a later progress's hashes, only appends to `earlier`.
     pub fn extends(self: ExecutionHashes, earlier: ExecutionHashes) bool {
         return self.user == earlier.user and
             startsWith(self.tool_steps, earlier.tool_steps) and
@@ -2336,8 +2190,6 @@ pub const ExecutionHashes = struct {
     }
 };
 
-/// The hashes of `checkpoint`'s user turn and execution items. Allocates in
-/// `alloc`, which owns the result; an arena suits it.
 pub fn executionHashes(alloc: Allocator, checkpoint: RecoveryCheckpoint) !ExecutionHashes {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -2348,10 +2200,6 @@ pub fn executionHashes(alloc: Allocator, checkpoint: RecoveryCheckpoint) !Execut
     errdefer alloc.free(tool_steps);
     for (execution.tool_steps, tool_steps) |step, *hash| {
         out.clearRetainingCapacity();
-        // The turn's execution is rebuilt before each progress, and a result
-        // whose message carries no time is stamped again then, so the
-        // comparison leaves the time out: a progress that extends another
-        // keeps the times it recorded.
         const results = try alloc.dupe(types.PersistedToolResult, step.tool_results);
         defer alloc.free(results);
         for (results) |*result| result.created_at_ms = 0;
@@ -2667,16 +2515,12 @@ fn writeExecutionFilePresentation(
     } else {
         try writer.writeAll("null");
     }
-    // Durable records omit an absent handle for compatibility with the
-    // shipped 9-key shape. Presentation JSON always includes the key.
     if (presentation.content_handle) |handle| {
         try writer.writeAll(",\"content_handle\":");
         try writeExecutionBytes(writer, handle, format);
     } else if (format == .presentation) {
         try writer.writeAll(",\"content_handle\":null");
     }
-    // Only presentations captured as review rows carry the key, so records
-    // without rows keep their shipped shape in both formats.
     if (presentation.review_lines) |rows| {
         try writer.writeAll(",\"review_lines\":");
         try writeExecutionFilePresentationLines(writer, rows, format);
@@ -2785,19 +2629,14 @@ fn parseUserTurn(alloc: Allocator, value: std.json.Value, sources: ImageSources)
             else => return error.InvalidSessionFormat,
         } else false;
         if (dropped) {
-            // An image the session dropped keeps only the digest naming it.
             if (inline_image.name != null or inline_data != null or snapshot_path != null) return error.InvalidSessionFormat;
             _ = imageName(snapshot_sha256 orelse return error.InvalidSessionFormat) orelse return error.InvalidSessionFormat;
         } else if (inline_image.name) |name| {
-            // A named image is the host's stored copy of exactly the bytes
-            // its digest names; with none staged, `sources` records it.
             if (snapshot_path != null) return error.InvalidSessionFormat;
             const digest = snapshot_sha256 orelse return error.InvalidSessionFormat;
             if (!std.mem.eql(u8, digest, &name)) return error.InvalidSessionFormat;
             if (inline_data) |inline_bytes| try validateInlineImageBytes(inline_bytes, media_type);
         } else if (inline_data) |inline_bytes| {
-            // Inline images carry their own bytes: no snapshot file, but the
-            // digest stays so request-time verification is unchanged.
             if (snapshot_path != null or snapshot_sha256 == null) return error.InvalidSessionFormat;
             try validateInlineImageBytes(inline_bytes, media_type);
         } else if ((snapshot_path == null) != (snapshot_sha256 == null)) return error.InvalidSessionFormat;
@@ -2815,16 +2654,11 @@ fn parseUserTurn(alloc: Allocator, value: std.json.Value, sources: ImageSources)
     return .{ .text = text, .images = images, .work_id = work_id };
 }
 
-/// An image's bytes as a parse found them, and its name when the object
-/// named it. A named image with no bytes was not staged.
 const InlineImage = struct {
     bytes: ?[]u8 = null,
     name: ?ImageName = null,
 };
 
-/// Reads an inline image's bytes from `inline_data`, from the raw blob of a
-/// libfx kernel checkpoint named by `inline_blob`, or from the host's staged
-/// copy named by `inline_ref`. Caller owns the bytes.
 fn parseInlineImageBytes(
     alloc: Allocator,
     image: std.json.ObjectMap,
@@ -2885,10 +2719,6 @@ fn imageAttachmentObject(value: std.json.Value) !std.json.ObjectMap {
     return value.object;
 }
 
-/// Format-level validation for image bytes embedded in a checkpoint or host
-/// session: bounded, non-empty, and sniffing to the declared media type.
-/// Content integrity beyond the payload envelope is verified at request time
-/// by `loadVerifiedSnapshot`.
 fn validateInlineImageBytes(bytes: []const u8, media_type: []const u8) !void {
     if (bytes.len == 0 or bytes.len > image_attachments.max_image_bytes) {
         return error.InvalidSessionFormat;
@@ -2902,7 +2732,6 @@ fn parseExecutionMemory(alloc: Allocator, value: std.json.Value) !session.Execut
     return parseExecutionMemoryWith(alloc, value, .{});
 }
 
-/// `parseExecutionMemory`, reading named tool images from `sources`.
 fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: ImageSources) !session.ExecutionMemory {
     const source = try requireObject(value);
     const schema_version = try requireU64(source, "schema_version");
@@ -2951,7 +2780,6 @@ fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: Im
     const toolbox_noted = if (object.get("toolbox_noted")) |noted| try parseToolboxNoted(noted) else null;
     const turn_effort: ?types.ReasoningEffort = if (object.get("turn_effort")) |label| try parseOptionalTurnEffort(label) else null;
     const effort_update: ?types.ReasoningEffort = if (object.get("effort_update")) |label| try parseOptionalTurnEffort(label) else null;
-    // Version 14 is written only for a turn that saved an effort.
     if (schema_version == 14 and turn_effort == null and effort_update == null) return error.InvalidSessionFormat;
     const turn_summary = if (schema_version >= 5)
         try parseOptionalTurnSummary(object.get("turn_summary").?)
@@ -2971,15 +2799,12 @@ fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: Im
     };
 }
 
-/// A saved turn effort or update is one effort label, `auto` included, or
-/// null for none (D106).
 fn parseOptionalTurnEffort(value: std.json.Value) !?types.ReasoningEffort {
     if (value == .null) return null;
     if (value != .string) return error.InvalidSessionFormat;
     return types.ReasoningEffort.parse(value.string) orelse error.InvalidSessionFormat;
 }
 
-/// Caller owns the text. Null when the turn kept no menu (D103).
 fn parseToolboxMenu(alloc: Allocator, value: std.json.Value) !?types.SavedToolboxMenu {
     if (value == .null) return null;
     const object = try exactObject(value, &.{ "text", "entries_hash" });
@@ -2987,16 +2812,12 @@ fn parseToolboxMenu(alloc: Allocator, value: std.json.Value) !?types.SavedToolbo
     return .{ .text = try parseRequiredDurableBytes(alloc, object, "text"), .entries_hash = entries_hash };
 }
 
-/// Null when the turn added no toolbox change note (D103).
 fn parseToolboxNoted(value: std.json.Value) !?types.ToolboxNoted {
     if (value == .null) return null;
     const object = try exactObject(value, &.{ "entries_hash", "compaction_count" });
     return .{ .entries_hash = try requireU64(object, "entries_hash"), .compaction_count = try requireUsize(object, "compaction_count") };
 }
 
-/// Caller owns the result. Boundaries never decrease and never pass the
-/// turn's steps.
-/// Caller owns the result. A saved runtime context has at least one message.
 fn parseRuntimeContext(alloc: Allocator, value: std.json.Value) ![][]u8 {
     if (value != .array or value.array.items.len == 0) return error.InvalidSessionFormat;
     for (value.array.items) |item| {
@@ -3044,7 +2865,6 @@ fn parsePersistedContextNotes(
     return notes;
 }
 
-/// The instruction files a note delivered. Caller owns the result.
 fn parseNoteSources(alloc: Allocator, value: std.json.Value) ![]types.ContextNoteSource {
     if (value != .array) return error.InvalidSessionFormat;
     if (value.array.items.len == 0) return &.{};
@@ -3210,7 +3030,6 @@ fn parseProviderReplay(alloc: Allocator, value: std.json.Value) !?types.Provider
     return try types.dupeProviderReplay(alloc, replay);
 }
 
-/// Writes `calls` as the JSON array durable history stores them in.
 pub fn writeToolCalls(writer: *std.Io.Writer, calls: []const session.ToolCall) !void {
     try writer.writeByte('[');
     for (calls, 0..) |tool_call, index| {
@@ -3220,7 +3039,6 @@ pub fn writeToolCalls(writer: *std.Io.Writer, calls: []const session.ToolCall) !
     try writer.writeByte(']');
 }
 
-/// Parses the array `writeToolCalls` writes. The caller owns the result.
 pub fn parseToolCalls(alloc: Allocator, value: std.json.Value) ![]session.ToolCall {
     if (value != .array) return error.InvalidSessionFormat;
     if (value.array.items.len == 0) return &.{};
@@ -3416,8 +3234,6 @@ fn parseToolResultWith(
             try exactObject(value, &(v4_keys.* ++ [_][]const u8{"tool_image_handle"}))
         else
             try exactObject(value, v4_keys), .extended = true },
-        // Versions 11 (D93), 12 (D94), 13 (D103) and 14 (D106) changed only
-        // the execution's keys.
         10, 11, 12, 13, 14 => blk: {
             const keys = v4_keys.* ++ [_][]const u8{"review_feedback"};
             break :blk .{ .object = if (value == .object and value.object.contains("tool_images"))
@@ -3589,17 +3405,10 @@ fn parseToolResultPresentations(
     };
 }
 
-/// Writes typed image blocks with persistence-owned source_ref spelling.
 pub fn writePersistedToolImages(writer: *std.Io.Writer, images: []const types.ToolImage) !void {
     return writeToolImagesTo(writer, images, false);
 }
 
-/// `writePersistedToolImages`, but with `naming`, an image the host stored is
-/// written as its name (`inline_ref`) and decoded size instead of its bytes.
-/// An image the session dropped is written as its name alone either way.
-/// Writes a tool result's `images` as a list: with `naming`, each the host
-/// stored by its name, and every other with its bytes; one the session
-/// dropped by its name alone. `parseToolImages` reads it back.
 pub fn writeToolImages(writer: *std.Io.Writer, images: []const types.ToolImage, naming: bool) !void {
     return writeToolImagesTo(writer, images, naming);
 }
@@ -3635,8 +3444,6 @@ fn writeToolImagesTo(writer: *std.Io.Writer, images: []const types.ToolImage, na
     try writer.writeByte(']');
 }
 
-/// Caller owns the images. Only field spelling is adapted; shared image
-/// admission retains its byte, count, media-type, and source-ref checks.
 pub fn parsePersistedToolImages(alloc: Allocator, content: []const std.json.Value) ![]types.ToolImage {
     if (content.len > image_data.max_tool_images) return error.ImageLimitExceeded;
     var has_source_ref = false;
@@ -3666,14 +3473,6 @@ pub fn parsePersistedToolImages(alloc: Allocator, content: []const std.json.Valu
     return image_data.parseToolImages(alloc, normalized[0..initialized]);
 }
 
-/// `parsePersistedToolImages`, but an image written by name (`inline_ref`)
-/// reads its bytes from the host's staged copy in `sources.names`. One the
-/// session dropped, or one an open has yet to stage, parses with its name and
-/// without bytes; the open's `missing` tells the two apart. Caller owns the
-/// images.
-/// Reads a list `writeToolImages` wrote. Caller owns the images. A name
-/// `sources.names` has no bytes for reads as an image without bytes, and the
-/// resolver records it as missing.
 pub fn parseToolImages(alloc: Allocator, content: []const std.json.Value, sources: ImageSources) ![]types.ToolImage {
     return parseToolImagesWith(alloc, content, sources);
 }
@@ -3691,8 +3490,6 @@ fn parseToolImagesWith(alloc: Allocator, content: []const std.json.Value, source
     for (content) |item| {
         if (item != .object) return error.InvalidImage;
         if (!item.object.contains("inline_ref")) {
-            // An image written inline keeps its own admission; an unsupported
-            // one parses as none, which the caller notes.
             const inline_images = try parsePersistedToolImages(alloc, &[_]std.json.Value{item});
             images.ensureUnusedCapacity(alloc, inline_images.len) catch |err| {
                 types.freeToolImages(alloc, inline_images);
@@ -3739,7 +3536,6 @@ fn parseNamedToolImage(alloc: Allocator, object: std.json.ObjectMap, sources: Im
     if (bytes.len != size) return error.InvalidSessionFormat;
     const encoded = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len));
     _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, bytes);
-    // The same admission as an image written inline.
     image_data.validateImage(alloc, encoded, mime_type) catch |err| {
         alloc.free(encoded);
         return err;
@@ -3747,7 +3543,6 @@ fn parseNamedToolImage(alloc: Allocator, object: std.json.ObjectMap, sources: Im
     return ownedToolImage(alloc, encoded, mime_type, source_ref, name);
 }
 
-/// A tool image owning `data`, which it takes, and copies of the rest.
 fn ownedToolImage(alloc: Allocator, data: []u8, mime_type: []const u8, source_ref: ?[]const u8, name: ImageName) Allocator.Error!types.ToolImage {
     errdefer alloc.free(data);
     const owned_type = try alloc.dupe(u8, mime_type);
@@ -3792,8 +3587,6 @@ fn parseToolResultImages(
         if (images != .array) return error.InvalidSessionFormat;
         const parsed = parseToolImagesWith(alloc, images.array.items, sources) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            // A named image that cannot be read is a format error, not an
-            // image to leave out: the record says the store holds it.
             if (err == error.InvalidSourceRef or err == error.InvalidSessionFormat) return error.InvalidSessionFormat;
             const notice = try alloc.print(
                 "{s}\n[Saved tool image unavailable: {s}]",
@@ -3946,7 +3739,6 @@ fn parseCommittedFilePresentation(
         "after_content",
         "lifecycle_id",
     };
-    // A handle came with externalized snapshots, and rows came after them.
     const object = try exactObjectWithOptionalKeys(
         value,
         &presentation_legacy_keys,
@@ -3974,7 +3766,6 @@ fn parseCommittedFilePresentation(
         object.get("lifecycle_id") orelse return error.InvalidSessionFormat,
     );
     errdefer if (lifecycle_id) |id| mem_utils.free(alloc, id.call_id);
-    // Older records predate externalized diff snapshots and carry no key.
     const content_handle = if (object.get("content_handle")) |handle_value|
         try parseOptionalDurableBytes(alloc, handle_value)
     else
@@ -4314,8 +4105,6 @@ noinline fn requireObject(value: std.json.Value) !std.json.ObjectMap {
     return value.object;
 }
 
-/// Accepts an object that has every `required` key, any subset of the
-/// `optional` keys, and no other key.
 fn exactObjectWithOptionalKeys(
     value: std.json.Value,
     required: []const []const u8,
@@ -5338,7 +5127,6 @@ test "execution memory codec writes context notes only for a turn that has them 
         defer encoded.deinit();
         try writeHistoryTurn(&encoded.writer, turn);
         try std.testing.expectEqual(with_notes, std.mem.find(u8, encoded.written(), "\"context_notes\"") != null);
-        // Only an execution with notes moves to version 11.
         const version = if (with_notes) "\"schema_version\":11" else "\"schema_version\":10";
         if (std.mem.find(u8, encoded.written(), version) == null) {
             std.debug.print("expected {s} in {s}\n", .{ version, encoded.written() });
@@ -5362,15 +5150,12 @@ test "execution memory codec writes context notes only for a turn that has them 
                 try std.testing.expectEqual(want_source.stamp, got_source.stamp);
             }
         }
-        // Presentation JSON never shows them.
         var shown: std.Io.Writer.Allocating = .init(alloc);
         defer shown.deinit();
         try writeExecutionMemoryJson(&shown.writer, turn.assistant.execution, .presentation);
         try std.testing.expect(std.mem.find(u8, shown.written(), "context_notes") == null);
     }
 
-    // Data an fx without notes wrote parses; notes need version 11, and notes
-    // past the turn's steps do not parse.
     for ([_]struct { json: []const u8, valid: bool }{
         .{ .json = "{\"schema_version\":10,\"tool_steps\":[],\"files\":[],\"steering\":[],\"turn_summary\":null}", .valid = true },
         .{ .json = "{\"schema_version\":10,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[{\"text\":\"n\",\"after_tool_step_count\":0}],\"turn_summary\":null}", .valid = false },
@@ -5404,7 +5189,6 @@ test "execution memory codec writes the runtime context only for the turn that c
         .{ .runtime = true, .notes = false, .version = "\"schema_version\":12" },
         .{ .runtime = true, .notes = true, .version = "\"schema_version\":12" },
     }) |case| {
-        // A turn without tool calls still records what it captured.
         const turn: session.HistoryTurn = .{ .assistant = .{
             .user = .{ .text = @constCast("prompt") },
             .assistant = @constCast("done"),
@@ -5439,7 +5223,6 @@ test "execution memory codec writes the runtime context only for the turn that c
         try std.testing.expect(std.mem.find(u8, shown.written(), "runtime_context") == null);
     }
 
-    // Only version 12 names it, always with the notes, and never empty.
     for ([_]struct { json: []const u8, valid: bool }{
         .{ .json = "{\"schema_version\":12,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":[\"a\",\"b\"],\"turn_summary\":null}", .valid = true },
         .{ .json = "{\"schema_version\":12,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":[],\"turn_summary\":null}", .valid = false },
@@ -5474,7 +5257,6 @@ test "execution memory codec writes the toolbox menu and noted hash only for a t
     var steps = [_]session.ToolExecutionStep{.{ .tool_calls = calls[0..], .tool_results = results[0..] }};
     var captured = [_][]u8{@constCast("Runtime context: permission mode is ask.")};
     var notes = [_]types.PersistedContextNote{.{ .text = @constCast("toolbox change"), .after_tool_step_count = 0 }};
-    // A hash past an i64, which JSON readers keep only as digits.
     const menu: types.SavedToolboxMenu = .{ .text = @constCast("lead\n- review\n- fixture"), .entries_hash = std.math.maxInt(u64) };
     const noted: types.ToolboxNoted = .{ .entries_hash = 7, .compaction_count = 2 };
     const Case = struct { menu: bool, noted: bool, runtime: bool, notes: bool, version: []const u8 };
@@ -5522,15 +5304,12 @@ test "execution memory codec writes the toolbox menu and noted hash only for a t
             try std.testing.expect(execution.toolbox_menu == null);
         }
         try std.testing.expectEqual(if (case.noted) noted else null, execution.toolbox_noted);
-        // fx's own state for the model, never shown.
         var shown: std.Io.Writer.Allocating = .init(alloc);
         defer shown.deinit();
         try writeExecutionMemoryJson(&shown.writer, turn.assistant.execution, .presentation);
         try std.testing.expect(std.mem.find(u8, shown.written(), "toolbox") == null);
     }
 
-    // Only version 13 names them, always both, each whole; older versions
-    // still read.
     for ([_]struct { json: []const u8, rejected: ?anyerror = null }{
         .{ .json = "{\"schema_version\":13,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":{\"text\":\"m\",\"entries_hash\":5},\"toolbox_noted\":null,\"turn_summary\":null}" },
         .{ .json = "{\"schema_version\":13,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":[\"a\"],\"toolbox_menu\":null,\"toolbox_noted\":{\"entries_hash\":5,\"compaction_count\":0},\"turn_summary\":null}" },
@@ -5619,7 +5398,6 @@ test "execution memory codec writes a turn's effort only when the turn saved one
         try std.testing.expect(std.mem.find(u8, shown.written(), "turn_effort") == null);
     }
 
-    // An interrupted turn with nothing else saves its effort too.
     const interrupted: session.HistoryTurn = .{ .interrupted = .{
         .user = .{ .text = @constCast("prompt") },
         .execution = .{ .turn_effort = effort("low"), .effort_update = effort("low") },
@@ -5629,8 +5407,6 @@ test "execution memory codec writes a turn's effort only when the turn saved one
     try writeHistoryTurn(&interrupted_encoded.writer, interrupted);
     try std.testing.expect(std.mem.find(u8, interrupted_encoded.written(), "\"turn_effort\":\"low\",\"effort_update\":\"low\"") != null);
 
-    // Only version 14 names them, with every key version 13 names, and a
-    // readable value; older versions read as before.
     const keys13 = "\"schema_version\":14,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],";
     for ([_]struct { json: []const u8, effort: ?[]const u8 = null, valid: bool }{
         .{ .json = "{" ++ keys13 ++ "\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":\"xhigh\",\"effort_update\":null,\"turn_summary\":null}", .effort = "xhigh", .valid = true },
@@ -5640,7 +5416,6 @@ test "execution memory codec writes a turn's effort only when the turn saved one
         .{ .json = "{" ++ keys13 ++ "\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":\"low\",\"turn_summary\":null}", .valid = false },
         .{ .json = "{" ++ keys13 ++ "\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":null,\"effort_update\":null,\"turn_summary\":null}", .valid = false },
         .{ .json = "{" ++ keys13 ++ "\"runtime_context\":[],\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":\"low\",\"effort_update\":null,\"turn_summary\":null}", .valid = false },
-        // Version 14 names the toolbox keys too.
         .{ .json = "{" ++ keys13 ++ "\"runtime_context\":null,\"turn_effort\":\"low\",\"effort_update\":null,\"turn_summary\":null}", .valid = false },
         .{ .json = "{\"schema_version\":13,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":\"low\",\"effort_update\":null,\"turn_summary\":null}", .valid = false },
         .{ .json = "{\"schema_version\":12,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":[\"a\"],\"turn_effort\":\"low\",\"turn_summary\":null}", .valid = false },
@@ -5694,7 +5469,6 @@ test "a turn with toolbox records and an effort round-trips at version 14; toolb
             std.debug.print("expected {s} in {s}\n", .{ case.version, encoded.written() });
             return error.TestUnexpectedResult;
         }
-        // Version 13 keeps its exact keys: no effort key in it.
         try std.testing.expectEqual(case.effort, std.mem.find(u8, encoded.written(), "\"turn_effort\"") != null);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
         defer parsed.deinit();
@@ -5715,7 +5489,6 @@ test "a turn with toolbox records and an effort round-trips at version 14; toolb
             try std.testing.expect(execution.turn_effort == null and execution.effort_update == null);
         }
         try std.testing.expectEqualStrings(captured[0], execution.runtime_context.?[0]);
-        // Writing the decoded turn again gives the same bytes.
         const again: session.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("done"), .execution = execution } };
         var reencoded: std.Io.Writer.Allocating = .init(alloc);
         defer reencoded.deinit();
@@ -5725,8 +5498,6 @@ test "a turn with toolbox records and an effort round-trips at version 14; toolb
 }
 
 test "a turn at version 14 reads its tool results back, with or without toolbox records (D106)" {
-    // Version 14 kept the tool result keys of version 13, so a saved turn
-    // with an effort and a tool step must resume.
     const alloc = std.testing.allocator;
     const effort = types.ReasoningEffort.literal;
     const menu: types.SavedToolboxMenu = .{ .text = @constCast("lead\n- review"), .entries_hash = 7 };
@@ -5773,7 +5544,6 @@ test "a turn at version 14 reads its tool results back, with or without toolbox 
         } else {
             try std.testing.expect(execution.turn_effort == null and execution.effort_update == null);
         }
-        // Writing the decoded turn again gives the same bytes.
         const again: session.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("read") }, .assistant = @constCast("done"), .execution = execution } };
         var reencoded: std.Io.Writer.Allocating = .init(alloc);
         defer reencoded.deinit();
@@ -5783,9 +5553,6 @@ test "a turn at version 14 reads its tool results back, with or without toolbox 
 }
 
 test "version 12 execution memory reads its tool results (D94)" {
-    // The shape a browser terminal saves after one shell command. Version 12
-    // kept the tool result keys of version 11, so a saved session with a tool
-    // step must resume.
     const alloc = std.testing.allocator;
     const json =
         \\{"schema_version":12,"tool_steps":[{"assistant":"Checking.","provider_replay":null,
@@ -5810,8 +5577,6 @@ test "version 12 execution memory reads its tool results (D94)" {
 test "committed file presentation codec reads shipped and spilled shapes" {
     const alloc = std.testing.allocator;
 
-    // Shipped shape: every record written by released fx has exactly these
-    // nine keys, with the snapshots inline and no content_handle key.
     const shipped =
         "{\"path\":\"note.txt\",\"kind\":\"added\",\"lines\":[{\"kind\":\"addition\",\"old_line\":null,\"new_line\":1,\"text\":\"line\"}],\"additions\":1,\"deletions\":0,\"truncated\":false,\"previous_content\":null,\"after_content\":\"line\\n\",\"lifecycle_id\":{\"turn_id\":9,\"call_id\":\"call_write\"}}";
     var shipped_parsed = try std.json.parseFromSlice(std.json.Value, alloc, shipped, .{});
@@ -5822,8 +5587,6 @@ test "committed file presentation codec reads shipped and spilled shapes" {
     try std.testing.expectEqualStrings("line\n", shipped_presentation.after_content.?);
     try std.testing.expect(shipped_presentation.content_handle == null);
 
-    // Spilled shape: snapshots live in the result store and the record
-    // carries only the handle.
     const spilled =
         "{\"path\":\"note.txt\",\"kind\":\"edited\",\"lines\":[],\"additions\":1,\"deletions\":1,\"truncated\":false,\"previous_content\":null,\"after_content\":null,\"lifecycle_id\":null,\"content_handle\":\"diff-0123456789abcdef-0123456789abcdef.json\"}";
     var spilled_parsed = try std.json.parseFromSlice(std.json.Value, alloc, spilled, .{});
@@ -5846,7 +5609,6 @@ test "committed file presentation codec reads shipped and spilled shapes" {
         parseCommittedFilePresentation(alloc, competing_parsed.value),
     );
 
-    // Unknown keys still fail closed.
     const unknown_key =
         "{\"path\":\"note.txt\",\"kind\":\"added\",\"lines\":[],\"additions\":1,\"deletions\":0,\"truncated\":false,\"previous_content\":null,\"after_content\":null,\"lifecycle_id\":null,\"surprise\":true}";
     var unknown_parsed = try std.json.parseFromSlice(std.json.Value, alloc, unknown_key, .{});
@@ -5856,8 +5618,6 @@ test "committed file presentation codec reads shipped and spilled shapes" {
         parseCommittedFilePresentation(alloc, unknown_parsed.value),
     );
 
-    // The writer omits content_handle for unspilled presentations, keeping
-    // the shipped 9-key shape readable by older builds.
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try writeExecutionFilePresentation(&out.writer, shipped_presentation, .durable);
@@ -5869,7 +5629,6 @@ test "committed file presentation codec reads shipped and spilled shapes" {
     try std.testing.expectEqualStrings("line\n", roundtrip.after_content.?);
     try std.testing.expect(roundtrip.content_handle == null);
 
-    // The writer emits the handle only when present, and it roundtrips.
     out.clearRetainingCapacity();
     try writeExecutionFilePresentation(&out.writer, spilled_presentation, .durable);
     try std.testing.expect(std.mem.find(
@@ -5934,8 +5693,6 @@ test "committed file presentation codec round trips captured review rows" {
         }
     }
 
-    // Rows are the only content source they can appear with, and each row
-    // has a known kind.
     const head = "{\"path\":\"lock.yaml\",\"kind\":\"edited\",\"lines\":[],\"additions\":1,\"deletions\":1,\"truncated\":false,";
     const rejected = [_][]const u8{
         head ++ "\"previous_content\":null,\"after_content\":null,\"lifecycle_id\":null,\"content_handle\":\"diff-0123456789abcdef-0123456789abcdef.json\",\"review_lines\":[]}",
@@ -5951,7 +5708,6 @@ test "committed file presentation codec round trips captured review rows" {
         );
     }
 
-    // A presentation without rows keeps the shipped shape.
     var without_rows = captured;
     without_rows.review_lines = null;
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -6083,7 +5839,6 @@ test "durable cancellation provenance roundtrips and cleans allocation failures"
             defer session.freeHistoryTurn(alloc, copy);
             var out: std.Io.Writer.Allocating = .init(alloc);
             defer out.deinit();
-            // This in-memory writer reports injected allocation failure as WriteFailed.
             writeHistoryTurn(&out.writer, copy) catch |err|
                 return if (err == error.WriteFailed) error.OutOfMemory else err;
             try std.testing.expectEqual(origin == .compaction, std.mem.find(u8, out.written(), "\"cancellation_origin\"") != null);
@@ -6671,14 +6426,9 @@ test "the image window keeps the newest images that fit, and drops every older o
     const window: ImageWindow = .{ .max_images = 3, .max_bytes = 100 };
     try std.testing.expectEqual(@as(usize, 0), window.oldestOutside(&.{}));
     try std.testing.expectEqual(@as(usize, 0), window.oldestOutside(&.{ 10, 20, 30 }));
-    // Three images at most: the oldest of four leaves.
     try std.testing.expectEqual(@as(usize, 1), window.oldestOutside(&.{ 10, 20, 30, 40 }));
-    // 100 bytes at most: 60 does not fit beside 40 and 30, so it and the
-    // 5 before it leave, though 5 alone would fit.
     try std.testing.expectEqual(@as(usize, 2), window.oldestOutside(&.{ 5, 60, 30, 40 }));
-    // An image already dropped keeps every older one out.
     try std.testing.expectEqual(@as(usize, 2), window.oldestOutside(&.{ 10, null, 30, 40 }));
-    // An image larger than the whole window leaves too.
     try std.testing.expectEqual(@as(usize, 1), window.oldestOutside(&.{101}));
 }
 
@@ -6717,15 +6467,10 @@ test "inline image parsing rejects missing digest and mismatched bytes" {
         bytes: []const u8,
     };
     const cases = [_]Template{
-        // Inline bytes without their digest cannot be verified at request time.
         .{ .snapshot_sha256 = null, .media_type = "image/png", .bytes = png },
-        // Bytes must sniff to the declared media type.
         .{ .snapshot_sha256 = &digest_hex, .media_type = "image/jpeg", .bytes = png },
-        // Empty and un sniffable payloads are not images.
         .{ .snapshot_sha256 = &digest_hex, .media_type = "image/png", .bytes = "" },
         .{ .snapshot_sha256 = &digest_hex, .media_type = "image/png", .bytes = "plain text" },
-        // A digest mismatch alone does not fail the codec parse (the payload
-        // envelope covers integrity), but the bytes must stay image-shaped.
         .{ .snapshot_sha256 = wrong_digest, .media_type = "image/png", .bytes = png },
     };
     const expect_failure = [_]bool{ true, true, true, true, false };
@@ -7099,7 +6844,6 @@ test "an old session's usage field is skipped in its place, and the rest loads" 
         }
     }.check, .{state_json});
 
-    // A new save leaves the field out.
     var source = std.Io.Reader.fixed(state_json);
     var decoded = try decodeState(alloc, &source, .{});
     defer decoded.deinit(alloc);
@@ -7108,7 +6852,6 @@ test "an old session's usage field is skipped in its place, and the rest loads" 
     _ = try encodeState(decoded, &saved.writer);
     try std.testing.expect(std.mem.find(u8, saved.written(), "\"usage\"") == null);
 
-    // The field still has to be where it always was.
     const misplaced = try std.mem.replaceOwned(u8, alloc, state_json, "\"last_subagent_work_id\":\"legacy-work\"}", "\"last_subagent_work_id\":\"legacy-work\",\"usage\":null}");
     defer alloc.free(misplaced);
     var misplaced_source = std.Io.Reader.fixed(misplaced);
@@ -7133,8 +6876,6 @@ test "every saved input of the session_optional_fields fuzz target starts with t
 }
 
 test "per-turn work provenance parser handles fuzzed ownership paths" {
-    // The fourth to sixth seeds hold context notes (schema 11, D93) and a
-    // saved runtime context (schema 12, D94).
     try std.testing.fuzz({}, fuzzWorkProvenanceHistoryTurn, .{ .corpus = &(@import("fuzz_seed").slices(.{
         "{\"kind\":\"assistant\",\"user\":{\"text\":\"prompt\",\"images\":[],\"work_id\":\"work-1\"},\"assistant\":\"reply\",\"execution\":{\"schema_version\":3,\"tool_steps\":[],\"files\":[]}}",
         "{\"kind\":\"assistant\",\"user\":{\"text\":\"prompt\",\"images\":[]},\"assistant\":\"reply\",\"execution\":{\"schema_version\":3,\"tool_steps\":[],\"files\":[]}}",

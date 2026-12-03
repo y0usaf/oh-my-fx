@@ -1,13 +1,3 @@
-// Fakes for fx processes that share one saved login: an issuer that rotates
-// the refresh token on every refresh and stops taking older access tokens, a
-// model endpoint that takes only the issuer's newest access token, and one
-// ordered log of what both saw. tests/e2e/auth-refresh.test.ts asserts on
-// them, and tests/tla/drivers/auth/ hands the log to TLC.
-//
-// The login is the fx login (the Vercel issuer and AI Gateway), or a Codex
-// or Grok subscription login (the provider's token endpoint and its
-// responses endpoint). Tokens are numbered by the issuer's generation, and
-// the saved login starts at generation 0.
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -20,38 +10,31 @@ import {
   startDynamicFakeGateway,
 } from "./tmux-helpers";
 
-/** Whose login the processes share. */
 export type SharedProvider = "fx" | "codex" | "grok";
 
 export const sharedAccess = (generation: number) => `shared-access-${generation}`;
 export const sharedRefresh = (generation: number) => `shared-refresh-${generation}`;
 
-/** The account every subscription token in these fakes belongs to. */
 export const SHARED_SUBSCRIPTION_ACCOUNT = "acct_shared_login";
 
-/** Generation `generation`'s access token for `provider`. */
 export function accessTokenFor(provider: SharedProvider, generation: number): string {
   if (provider === "fx") return sharedAccess(generation);
   if (provider === "grok") return `grok-shared-${generation}`;
-  // fx reads the Codex account from the token's namespaced claim.
   const payload = Buffer.from(JSON.stringify({
     "https://api.openai.com/auth": { chatgpt_account_id: SHARED_SUBSCRIPTION_ACCOUNT },
   })).toString("base64url");
   return `header.${payload}.shared-${generation}`;
 }
 
-/** Generation `generation`'s refresh token for `provider`. */
 export function refreshTokenFor(provider: SharedProvider, generation: number): string {
   return provider === "fx" ? sharedRefresh(generation) : `${provider}-shared-refresh-${generation}`;
 }
 
-/** The prompt that names a process, and the answer the model gives it. */
 export const sharedAskPrompt = (label: string) => `SHARED_LOGIN_ASK_${label}`;
 export const sharedAskAnswer = (label: string) => `SHARED_LOGIN_DONE_${label}`;
 
 const HOUR_MS = 3_600_000;
 
-/** A generation number from any provider's token, or -1 for anything else. */
 export function generationOf(token: string): number {
   const match = /^shared-(?:access|refresh)-(\d+)$/.exec(token) ??
     /^(?:codex|grok)-shared-refresh-(\d+)$/.exec(token) ??
@@ -60,7 +43,6 @@ export function generationOf(token: string): number {
   return match ? Number(match[1]) : -1;
 }
 
-/** One thing the fakes or the harness saw, in the order they saw it. */
 export type SharedLoginEvent =
   | { event: "send"; data: { p: string; tok: number } }
   | { event: "answer"; data: { p: string; tok: number; ok: boolean } }
@@ -73,13 +55,11 @@ export type SharedLoginEvent =
   | { event: "remove"; data: { none: number } }
   | { event: "kill"; data: { p: string } };
 
-/** Where fx's file store keeps `provider`'s saved login. */
 export function authPath(home: string, provider: SharedProvider = "fx"): string {
   const name = provider === "fx" ? "auth.json" : provider === "codex" ? "chatgpt-auth.json" : "grok-auth.json";
   return join(home, ".fx", name);
 }
 
-/** The generation the saved login holds, or -1 when there is none or it can't be read. */
 export function savedGeneration(home: string, provider: SharedProvider = "fx"): number {
   try {
     return generationOf(JSON.parse(readFileSync(authPath(home, provider), "utf8")).access_token);
@@ -88,12 +68,6 @@ export function savedGeneration(home: string, provider: SharedProvider = "fx"): 
   }
 }
 
-/**
- * Saves `provider`'s login for `generation` as fx's file store does, renamed
- * into place so an fx reading it never sees half a file. `expiresAtMs`
- * defaults to an hour from now. `refreshGeneration` names the saved refresh
- * token when it differs, as after a refresh that kept the old one.
- */
 export function writeSharedLogin(
   home: string,
   issuerUrl: string,
@@ -132,19 +106,13 @@ export function writeSharedLogin(
 }
 
 export type IssuerOptions = {
-  /** Awaited after the issuer redeems a refresh token and before it answers. */
   beforeAnswer?: (index: number) => Promise<void>;
-  /** An HTTP status to answer token request `index` with, without redeeming it. */
   failWith?: (index: number) => number | null;
-  /** Take the refresh token redeemed last once more, as an issuer with a reuse grace does. */
   reuseGrace?: boolean;
-  /** Refuse every refresh, as an issuer that revoked the login does. */
   refuseAll?: boolean;
-  /** Leave the refresh token out of the answer, as Codex may; the saved one stays good. */
   keepRefreshToken?: boolean;
 };
 
-/** A Codex or Grok SSE reply with `text`. */
 function responsesText(text: string): Response {
   return new Response(
     `data: ${JSON.stringify({ type: "response.output_text.delta", delta: text })}\n\n` +
@@ -153,16 +121,8 @@ function responsesText(text: string): Response {
   );
 }
 
-/** "drop" leaves a held model request without an answer. */
 export type SharedHoldResult = void | "drop";
 
-/**
- * One shared login's world: the saved login in `home`, the issuer, and the
- * model endpoint. `hold(label, attempt)` is awaited before the model endpoint
- * answers request `attempt` (0 for the first) of the process named `label`.
- * A hold that returns "drop" stands for an fx killed while it waited: the
- * endpoint records no answer for that request.
- */
 export function startSharedLoginWorld(opts: {
   home: string;
   provider?: SharedProvider;
@@ -173,11 +133,9 @@ export function startSharedLoginWorld(opts: {
   const provider = opts.provider ?? "fx";
   const issuerOptions = opts.issuer ?? {};
   const events: SharedLoginEvent[] = [];
-  /** The refresh token each token request carried. */
   const tokenRequests: string[] = [];
   const revoked = new Set<number>();
   let generation = 0;
-  /** The generation of the refresh token the issuer takes next. */
   let liveRefresh = 0;
   let lastRedeemed = -1;
   let loginRevoked = false;
@@ -186,10 +144,7 @@ export function startSharedLoginWorld(opts: {
     ? Response.json({ error: { code: "refresh_token_reused", message: "the refresh token was already used" } }, { status: 401 })
     : Response.json({ error: "invalid_grant" }, { status: 400 });
 
-  /** Redeems the refresh token one token request presented. */
   async function token(body: string): Promise<Response> {
-    // fx holds the login's lock and has read the saved login while it waits
-    // for this answer, so the file now is what it read.
     const saved = savedGeneration(home, provider);
     let presented = "";
     try {
@@ -215,7 +170,6 @@ export function startSharedLoginWorld(opts: {
         rotated = generation;
         if (!issuerOptions.keepRefreshToken) liveRefresh = generation;
       } else {
-        // A spent refresh token: the issuer revokes the whole login.
         loginRevoked = true;
       }
     }
@@ -235,7 +189,6 @@ export function startSharedLoginWorld(opts: {
 
   const accepts = (tok: number) => !loginRevoked && tok === generation && !revoked.has(tok);
   const attempts = new Map<string, number>();
-  /** Answers one model request that carried `authorization`. */
   async function model(body: string, authorization: string): Promise<Response> {
     const tok = generationOf(authorization.replace(/^Bearer /, ""));
     const label = /SHARED_LOGIN_ASK_(\w+)/.exec(body)?.[1] ?? "unknown";
@@ -243,9 +196,6 @@ export function startSharedLoginWorld(opts: {
     attempts.set(label, attempt + 1);
     events.push({ event: "send", data: { p: label, tok } });
     if ((await opts.hold?.(label, attempt)) === "drop") {
-      // Its fx is gone, so nothing reads this response. Ending the request
-      // this way, not by throwing, leaves the server no error to report into
-      // whichever test is running.
       return new Response(null, { status: 503 });
     }
     const ok = accepts(tok);
@@ -294,13 +244,9 @@ export function startSharedLoginWorld(opts: {
   });
   const issuerUrl = `http://127.0.0.1:${server.port}`;
 
-  // fx login's model requests go to the gateway; for a subscription it only
-  // keeps fx away from the real gateway.
   let gateway: ReturnType<typeof startDynamicFakeGateway>;
   gateway = startDynamicFakeGateway(async (body) => {
     if (provider !== "fx") return new Response("unexpected gateway request", { status: 500 });
-    // serveFakeGateway records each request just before it calls this, so
-    // the newest record is this one. Read it before the first await.
     const headers = gateway.requests[gateway.requests.length - 1]!.headers;
     return model(body, headers.get("authorization") ?? "");
   });
@@ -317,15 +263,10 @@ export function startSharedLoginWorld(opts: {
     get generation() {
       return generation;
     },
-    /** The model endpoint stops taking `tok`, as it does once another login replaced it. */
     revoke(tok: number) {
       revoked.add(tok);
       events.push({ event: "revoke", data: { tok } });
     },
-    /**
-     * Another fx's refresh, done outside the processes under test: the
-     * issuer rotates, and the new login is saved with `expiresAtMs`.
-     */
     replaceOutside(expiresAtMs = Date.now() + HOUR_MS) {
       lastRedeemed = liveRefresh;
       generation += 1;
@@ -334,7 +275,6 @@ export function startSharedLoginWorld(opts: {
       events.push({ event: "replace", data: { tok: generation, expired: expiresAtMs - 60_000 <= Date.now() } });
       return generation;
     },
-    /** Signs the login out from outside: the saved login is gone. */
     removeSaved() {
       rmSync(authPath(home, provider), { force: true });
       events.push({ event: "remove", data: { none: 0 } });
@@ -342,7 +282,6 @@ export function startSharedLoginWorld(opts: {
     noteKill(label: string) {
       events.push({ event: "kill", data: { p: label } });
     },
-    /** The environment for an fx that uses this world's saved login. */
     env(): Record<string, string | undefined> {
       const common = {
         HOME: home,
@@ -387,7 +326,6 @@ export function startSharedLoginWorld(opts: {
 
 export type SharedLoginWorld = ReturnType<typeof startSharedLoginWorld>;
 
-/** Resolves on the `count`th call, for every caller. */
 export function barrier(count: number): () => Promise<void> {
   let arrived = 0;
   let open = () => {};
@@ -407,11 +345,6 @@ export type SharedAsk = {
   done: Promise<{ code: number | null; stdout: string; stderr: string }>;
 };
 
-/**
- * Starts `fx ask --json --no-save` as process `label`, with the environment
- * `fxChildEnv` gives a test's fx, and keeps the handle so a test can kill it.
- * `bin` defaults to this checkout's zig-out/bin/fx.
- */
 export function spawnSharedAsk(
   world: SharedLoginWorld,
   label: string,
@@ -449,7 +382,6 @@ export function spawnSharedAsk(
   };
 }
 
-/** A small seeded generator, so a run with jitter can be replayed from its seed. */
 export function seededRandom(seed: number): () => number {
   let state = seed >>> 0 || 1;
   return () => {

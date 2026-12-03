@@ -1,13 +1,4 @@
 #!/bin/sh
-# Model-check how fx shows a streamed markdown reply while it arrives
-# (StreamTail.tla), and require each config's expected verdict.
-#
-# design-a and design-paced must pass every invariant and property. current-lag,
-# current-paced, current-gate, current-repair, design-b, and each mutant must each
-# break the invariant it names. The simulate-*.cfg configs run random traces; SIM_RUNS
-# sets how many (default 20000).
-#
-# Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
 cd "$(dirname "$0")"

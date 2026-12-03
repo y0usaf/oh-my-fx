@@ -24,23 +24,12 @@ const history_range = @import("../shared/history_range.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// What a child reads when its approval request could not be announced.
 const unannounced_approval_feedback = "fx could not tell your parent about this request, so it was refused.";
 
-/// What a child reads when fx could not hold the request for an answer.
 const unheld_approval_feedback = "fx could not hold this request for your parent's answer, so it was refused.";
 
-/// What a child reads when the approval screen for its request could not
-/// open, so fx denied the request without asking (`failApprovalScreen` in
-/// `src/core/app/app_render_runtime.zig`).
 pub const unshown_approval_feedback = "fx could not show this request, so it was refused.";
 
-/// Decides one tool call against a subagent's live authority, resolved fresh
-/// from `resolver` for `child_id`. The child engine and child agents both use
-/// it, so a subagent is held to its admission's tools and integrations
-/// whichever runs its turn: a name outside them, such as `subagent`, is
-/// unavailable.
-/// `user_mode` decides a turn no work of main's started (`Resolver.resolveForUser`).
 pub fn resolveLiveToolActionFor(
     resolver: *authority_mod.Resolver,
     child_id: []const u8,
@@ -121,7 +110,6 @@ test "child compaction preserves work identity and permits final commit" {
         .assistant = @constCast("child done"),
     } });
     try std.testing.expect(turn.committed);
-    // The compaction's active prefix and the final turn are one request.
     const history = try parent.store.childHistory(alloc, "child-compaction");
     defer types.freeHistoryTurnSlice(alloc, history);
     var requests: usize = 0;
@@ -140,8 +128,6 @@ pub const TurnPreferences = struct {
     provider: @import("../config/model_provider.zig").ProviderId = .gateway,
     model: []const u8,
     effort: types.ReasoningEffort,
-    /// The durable child preference wins when work resumes. Parent defaults are
-    /// used only while creating a new child session.
     ultrafast_mode: bool = false,
 };
 
@@ -163,9 +149,6 @@ pub const ServiceError = error{
 
 pub const Services = struct {
     context: ?*anyopaque = null,
-    /// Binds a run's turn to the child agent that will run it, setting its
-    /// `hosted_worker` and `hosted_release`. Absent where the host runs turns
-    /// itself. Blocks until bound.
     bind_fn: ?*const fn (
         ?*anyopaque,
         *TurnContext,
@@ -184,7 +167,6 @@ pub const Services = struct {
         *std.atomic.Value(bool),
     ) ServiceError!RunOutcome,
 
-    /// Binds `turn` to its child agent's worker, where the host has one.
     pub fn bind(self: Services, turn: *TurnContext, cancel: *std.atomic.Value(bool)) ServiceError!void {
         const bind_fn = self.bind_fn orelse return;
         return bind_fn(self.context, turn, cancel);
@@ -216,9 +198,6 @@ pub const CommitError = error{
     SessionCommitFailed,
 };
 
-/// Counts the slot-thread turns that hold a child agent's worker, so the
-/// main loop frees the agent only once none is left, and wakes the main loop
-/// when the last one lets go.
 pub const HostedRelease = struct {
     count: std.atomic.Value(u32) = .init(0),
     released: std.Io.Event = .unset,
@@ -227,8 +206,6 @@ pub const HostedRelease = struct {
         _ = self.count.fetchAdd(1, .acq_rel);
     }
 
-    /// Lets go of one hold. Wakes the waiter before the count drops: once it
-    /// reads zero it may free this, so nothing touches it afterwards.
     pub fn release(self: *HostedRelease) void {
         self.released.set(io_mod.getIo());
         _ = self.count.fetchSub(1, .release);
@@ -238,15 +215,12 @@ pub const HostedRelease = struct {
         return self.count.load(.acquire) > 0;
     }
 
-    /// Blocks until no hold is left, or `timeout_ms` passes. False on the
-    /// timeout, when a slot thread still holds the agent.
     pub fn waitReleased(self: *HostedRelease, timeout_ms: i64) bool {
         const deadline = io_mod.milliTimestamp() + timeout_ms;
         while (true) {
             if (!self.held()) return true;
             if (io_mod.milliTimestamp() >= deadline) return false;
             self.released.reset();
-            // A release between the check and the reset is not lost.
             if (!self.held()) return true;
             self.released.waitTimeout(io_mod.getIo(), .{ .duration = .{
                 .raw = .fromMilliseconds(50),
@@ -272,8 +246,6 @@ test "a hosted agent's waiter wakes when the last hold lets go, or times out" {
     try std.testing.expect(hosted.waitReleased(5_000));
 }
 
-/// The grant a subagent's approval offers when the call offers none: its tool
-/// and target, under the shell approval epoch it was made in.
 fn offeredChildGrant(call_name: []const u8, target: []const u8) types.PermissionGrant {
     return .{
         .tool_name = @constCast(call_name),
@@ -286,25 +258,15 @@ pub const TurnContext = struct {
     alloc: Allocator,
     runtime: session.SessionRuntime,
     worker: worker_runtime.WorkerRuntime = .{},
-    /// In the interactive app, the child agent's own worker runs the turn, so
-    /// approvals, cancel, and steering go to it instead of `worker`.
     hosted_worker: ?*worker_runtime.WorkerRuntime = null,
-    /// Counts this turn as using its child agent until `deinit`, so the agent
-    /// is not freed while a slot thread still holds its worker.
     hosted_release: ?*HostedRelease = null,
     managed_executions: managed_execution.Runtime,
-    /// The child session the turn writes, through the adapter. Null
-    /// for a hosted run, whose child's own agent saves its turns.
     child: ?*session_adapter.Session,
     live_authority: ?*authority_mod.Resolver = null,
     approval_registry: ?*approval_registry_mod.Registry = null,
     approval_worker_route: ?approval_registry_mod.WorkerRoute = null,
     child_id: ?[]const u8 = null,
-    /// The name the parent gave the child, such as `reviewer`, or null for a
-    /// one-off. Borrowed for the turn.
     child_name: ?[]const u8 = null,
-    /// What the child is for (`Child.purpose`), or null when it has none.
-    /// Borrowed for the turn.
     child_purpose: ?[]const u8 = null,
     active_work_id: ?[]const u8 = null,
     phase_context: ?*anyopaque = null,
@@ -314,35 +276,18 @@ pub const TurnContext = struct {
         []const u8,
         child_state.Phase,
     ) anyerror!void = null,
-    /// Asked when a hosted turn is about to begin, by the host that runs it
-    /// (the app's main loop, as it starts the run): whether it may begin.
-    /// False when the work's cancel is already set, so the turn must not
-    /// begin and the stop that set it has counted the work's unread messages.
-    /// Null where no slot owns the turn.
     begin_context: ?*anyopaque = null,
     begin_fn: ?*const fn (*anyopaque) bool = null,
-    /// Called once a child's approval request is registered, so its parent
-    /// hears that the child waits on it. Null when nothing listens.
     approval_note_context: ?*anyopaque = null,
     approval_note_fn: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) bool = null,
     live_metrics: ?*live_metrics.LiveMetrics = null,
-    /// This child's event queue, which only the main loop drains.
-    /// Borrowed from the subagent host for the turn.
     failure_diagnostic: ?types.ModelFailureDiagnostic = null,
     committed: bool = false,
-    /// Where the child's workspace captures go while
-    /// `experimental.workspace_capture` is on; null when it is off. A hosted
-    /// run's own agent captures instead (D98).
     workspace_capture: ?turn_capture.Target = null,
-    /// The run's cancel flag, which ends the child's capture in flight;
-    /// borrowed for the turn.
     capture_cancel: ?*const std.atomic.Value(bool) = null,
     turn_capture: turn_capture.TurnCapture = .{},
-    /// Orders capture saves with each other; the child's commits run on the
-    /// turn's own thread.
     capture_lock: std.Io.Mutex = .init,
 
-    /// A turn over a child, restored from its log.
     pub fn init(
         alloc: Allocator,
         child: *session_adapter.Session,
@@ -366,9 +311,6 @@ pub const TurnContext = struct {
         };
     }
 
-    /// A run whose child's own agent holds the session: the host keeps
-    /// the run's admission, approvals, phases, and result, and the agent saves
-    /// its turns itself, so nothing here touches the session.
     pub fn initHosted(alloc: Allocator, max_history_turns: usize) TurnContext {
         return .{
             .alloc = alloc,
@@ -384,12 +326,10 @@ pub const TurnContext = struct {
         return target.context(self.child orelse return null, self.capture_cancel);
     }
 
-    /// Whether the child's turns capture its workspace.
     pub fn capturesWorkspace(self: *TurnContext) bool {
         return self.workspaceCaptureContext() != null;
     }
 
-    /// The child's turn starts: its start capture (D98).
     pub fn startWorkspaceCapture(self: *TurnContext, fresh: bool, step: runtime_deps.AgentRuntimeDeps.WorkspaceCaptureStep) void {
         if (comptime !turn_capture.supported) return;
         if (step == .settle) return self.turn_capture.settle();
@@ -401,19 +341,16 @@ pub const TurnContext = struct {
         }
     }
 
-    /// A child's tool is about to act in `dir` (D98).
     pub fn reachWorkspace(self: *TurnContext, dir: []const u8, tool_name: []const u8) void {
         if (comptime !turn_capture.supported) return;
         const context = self.workspaceCaptureContext() orelse return;
         self.turn_capture.reach(context, dir, tool_name, &self.capture_lock);
     }
 
-    /// True when the child's own agent holds the session.
     pub fn isHosted(self: *const TurnContext) bool {
         return self.child == null;
     }
 
-    /// Whether a hosted turn may begin now (`begin_fn`). True when nothing asks.
     pub fn hostedTurnBegins(self: *TurnContext) bool {
         const begin = self.begin_fn orelse return true;
         return begin(self.begin_context orelse return true);
@@ -445,10 +382,7 @@ pub const TurnContext = struct {
         return &self.runtime;
     }
 
-    /// Opens the child's turn on disk as its work starts, so a body its
-    /// tools store is a blob of a session on disk (D44).
     pub fn beginTurn(self: *TurnContext) !void {
-        // A hosted run's turns are opened by the child's own agent.
         const child = self.child orelse return;
         try child.beginTurn();
     }
@@ -530,9 +464,6 @@ pub const TurnContext = struct {
             review,
             .{ .context = &context, .observe_fn = PermissionObservation.observe },
         ) catch |err| switch (err) {
-            // A request whose note went nowhere, or that fx could not hold for
-            // an answer, is refused at once with the reason the subagent reads
-            // (RULES.md R4.2): waiting would be for ever.
             error.PermissionRegistrationFailed, error.PermissionCapacityExceeded => return permission_request.OwnedPermissionResponse.init(
                 alloc,
                 .deny,
@@ -545,10 +476,7 @@ pub const TurnContext = struct {
     const PermissionObservation = struct {
         turn: *TurnContext,
         stable_id: [64]u8,
-        /// The exact call the request is for, which the parent's answer checks.
         call: types.ToolCall,
-        /// Set when the note to the parent could not be posted, so the refusal
-        /// names that reason instead of a request fx could not hold.
         note_failed: bool = false,
         grants: []const types.PermissionGrant,
 
@@ -573,19 +501,10 @@ pub const TurnContext = struct {
                 error.CapacityExceeded => error.PermissionCapacityExceeded,
                 else => error.PermissionRegistrationFailed,
             };
-            // The request is registered first, so the parent's answer finds it.
-            // Only a posted note counts as noted (`ParentApproval.tla` `Note`),
-            // and a note that could not be posted refuses the request at once
-            // (RULES.md R4.2), so the subagent never waits on a note nobody got.
             if (self.turn.approval_note_fn) |note| {
                 const child_id = self.turn.child_id orelse return;
                 const context = self.turn.approval_note_context orelse return;
                 if (!note(context, child_id, self.turn.child_name orelse child_id, request.label)) {
-                    // Not `resolve` here: this observer runs under the worker's
-                    // mutex, which resolving takes again, so it would deadlock.
-                    // Withdrawing and failing clears the worker's request before
-                    // it waits, and `requestChildPermission` answers it with the
-                    // refusal the subagent reads.
                     self.note_failed = true;
                     if (self.turn.approval_registry) |registry| registry.withdraw(&self.stable_id);
                     return error.PermissionRegistrationFailed;
@@ -676,7 +595,6 @@ pub const TurnContext = struct {
     }
 
     pub fn commit(self: *TurnContext, work_id: []const u8, turn: types.HistoryTurn) CommitError!void {
-        // The child's own agent saves a hosted run's turns.
         if (self.child == null) return error.SessionCommitFailed;
         if (self.committed) return error.TurnAlreadyCommitted;
         try self.appendCommittedHistory(work_id, turn);
@@ -697,10 +615,7 @@ pub const TurnContext = struct {
             return error.OutOfMemory;
         var prepared_owned = true;
         defer if (prepared_owned) session.freeHistoryTurn(self.alloc, prepared);
-        // The work id rides on the turn.
         const child = self.child orelse return error.SessionCommitFailed;
-        // The repository as the child's turn left it, saved with the commit
-        // that uses the turn's token.
         if (comptime turn_capture.supported) {
             if (self.workspaceCaptureContext()) |context| _ = self.turn_capture.end(context, &self.capture_lock);
         }
@@ -722,7 +637,6 @@ pub const TurnContext = struct {
         active_prefix: ?types.AssistantHistoryTurn,
         retained_from: ?types.ContextHistoryCut,
     ) !void {
-        // The child's own agent compacts a hosted run's session.
         const child = self.child orelse return error.SessionCommitFailed;
         var prefix: ?types.HistoryTurn = if (active_prefix) |value|
             try session.dupeHistoryTurn(self.alloc, .{ .assistant = value })
@@ -734,14 +648,11 @@ pub const TurnContext = struct {
         }
         const prepared = try session.prepareCompactedHistory(self.alloc, self.runtime.agent.history.items, summary, retained_from orelse .{ .turns = history_range.rawHistoryTurnCount(self.runtime.agent.history.items) });
         errdefer types.freeHistoryTurnSlice(self.alloc, prepared);
-        // The active prefix reaches the log with the turn's commit.
         try child.commitCompaction(summary, prefix != null, retained_from);
         self.runtime.commitCompactedHistory(self.alloc, prepared);
     }
 };
 
-/// A v2 child's turn that did not reach its log is dropped; the trace names
-/// the cause the commit error hides.
 fn commitFailed(child: *session_adapter.Session, work_id: []const u8, stage: []const u8, err: anyerror) CommitError {
     debug_trace.logf("subagent", "child turn dropped child_id={s} work_id={s} stage={s} err={s}", .{ child.id(), work_id, stage, @errorName(err) });
     return if (err == error.OutOfMemory) error.OutOfMemory else error.SessionCommitFailed;
@@ -779,10 +690,6 @@ test "subagent failure capture is bounded and keeps the first cause without allo
 }
 
 test "a subagent's tool calls are decided against its admission, whichever engine runs its turn" {
-    // Hiding a tool from the model does not stop a call to it. This shared
-    // decision is what refuses any tool the host does not grant, for the
-    // subagent engine and for child agents alike. `subagent` is decided like
-    // any other tool the host grants.
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
             return authority_mod.HostAuthority.capture(alloc, &.{ "read_file", "subagent" }, &.{}, .{}, &.{}) catch
@@ -815,8 +722,6 @@ test "a subagent's tool calls are decided against its admission, whichever engin
         .host = .{ .resolve_fn = Host.resolve },
     };
 
-    // The decision's authority borrows its allocator, as the agent runtime's
-    // per-action arena does.
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const Case = struct { name: []const u8, available: bool };
@@ -1051,8 +956,6 @@ test "a request whose note cannot be posted is refused at once and withdrawn" {
         null,
     );
     defer response.deinit();
-    // The worker's request was cleared before it waited, and the binding is
-    // gone, so the parent's answer can never find a request nobody was told of.
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, response.decision);
     try std.testing.expect(std.mem.find(u8, response.feedback.?, "could not tell your parent") != null);
     try std.testing.expect((try approvals.firstPendingForChild(alloc, "child-1")) == null);
@@ -1118,7 +1021,6 @@ test "a request the registry cannot hold is refused with its own reason" {
         .pin_fn = Route.pin,
         .release_fn = Route.release,
     };
-    // `max_pending` is 64: fill it so the next registration cannot be held.
     var slot: [16]u8 = undefined;
     for (0..approval_registry_mod.max_pending) |index| {
         const id = try std.mem.print(&slot, "fill-{d}", .{index});
@@ -1186,7 +1088,6 @@ test "a request is not counted as noted while its note is being posted" {
             response: permission_request.OwnedPermissionResponse,
             commit: ?worker_runtime.WorkerRuntime.PermissionCommit,
         ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
-            // The answer reaches the turn's own worker, which is what wakes it.
             const worker: *worker_runtime.WorkerRuntime = @ptrCast(@alignCast(raw));
             return worker.submitPermissionResponseAfterCommit(request_id, response, commit);
         }
@@ -1202,9 +1103,6 @@ test "a request is not counted as noted while its note is being posted" {
     const Phase = struct {
         fn apply(_: *anyopaque, _: []const u8, _: []const u8, _: child_state.Phase) anyerror!void {}
     };
-    // The note reads the registry from inside its own post, before the mark.
-    // `allPendingNoted` takes only the registry mutex, which the observer does
-    // not hold, so this cannot deadlock.
     const Posting = struct {
         approvals: *approval_registry_mod.Registry,
         root_id: []const u8,
@@ -1232,7 +1130,6 @@ test "a request is not counted as noted while its note is being posted" {
         .approval_note_context = &note_context,
         .approval_note_fn = Posting.note,
     };
-    // The route answers through the turn's own worker, so the request wakes.
     turn.approval_worker_route = .{
         .context = &turn.worker,
         .submit_fn = Route.submit,
@@ -1241,8 +1138,6 @@ test "a request is not counted as noted while its note is being posted" {
         .release_fn = Route.release,
     };
 
-    // The request waits for its answer, so it runs on its own thread, as it
-    // does on the subagent's.
     const Runner = struct {
         fn run(prompter: permission_prompter.Prompter, out: *?permission_request.OwnedPermissionResponse, done: *std.Io.Event) void {
             out.* = prompter.request(
@@ -1255,14 +1150,12 @@ test "a request is not counted as noted while its note is being posted" {
             done.set(io_mod.getIo());
         }
     };
-    // An answer is accepted only while the worker runs a turn.
     _ = turn.worker.beginDirectProcessing(1);
     defer turn.worker.finishProcessing();
     var response: ?permission_request.OwnedPermissionResponse = null;
     var done: std.Io.Event = .unset;
     const thread = try std.Thread.spawn(.{}, Runner.run, .{ turn.permissionPrompter(), &response, &done });
 
-    // Once the note returned, its mark is visible to the fallback.
     var marked_seen = false;
     var attempts: usize = 0;
     while (attempts < 500) : (attempts += 1) {
@@ -1286,7 +1179,6 @@ test "a request is not counted as noted while its note is being posted" {
 
     var answered = response orelse return error.TestUnexpectedResult;
     defer answered.deinit();
-    // The note's post never saw its own request counted as noted.
     try std.testing.expectEqual(false, note_context.noted_while_posting.?);
     try std.testing.expect(marked_seen);
     try std.testing.expectEqual(types.ToolPermissionDecision.once, answered.decision);
@@ -1343,8 +1235,6 @@ test "a refused stop answer ends a child's permission wait with the reason" {
     const Phase = struct {
         fn apply(_: *anyopaque, _: []const u8, _: []const u8, _: child_state.Phase) anyerror!void {}
     };
-    // The note signals that the request is registered, so the refusal below
-    // meets it without polling.
     const Note = struct {
         registered: *std.Io.Event,
 

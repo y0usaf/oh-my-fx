@@ -1,9 +1,3 @@
-//! Native workspace indexer: which files and folders exist under a set of
-//! roots, decided by git's ignore rules read as data. It never starts a
-//! process, so a repository's configuration cannot make it run a program.
-//! Outside code imports only this file; `scripts/check-indexer-boundary.sh`
-//! enforces that, the import allowlist and the no-process rule in CI.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -23,43 +17,23 @@ pub const Entry = scan_mod.Entry;
 pub const ScanResult = scan_mod.Result;
 pub const ScanError = scan_mod.Error;
 pub const default_skipped_names = scan_mod.default_skipped_names;
-/// The environment variables that locate git config. A saved listing is valid
-/// only under the values it was built with.
 pub const config_environment_names = git_config.environment_names;
-/// git's own reading of a config boolean: null (a key with no `=`) is true,
-/// any non-zero integer is true, and a value git rejects is null.
 pub const parseConfigBool = git_config.parseBool;
 
-/// Lists the files and folders under the absolute `root`: inside a git
-/// repository exactly what git shows, elsewhere everything except `.gitignore`
-/// matches and `options.skipped_names`. See `scan.zig` for the rules. `alloc`
-/// must be safe to use from several threads.
 pub const scan = scan_mod.scan;
 
 pub const Tree = tree_mod.Tree;
 pub const FolderStamp = tree_mod.FolderStamp;
-/// Whether a tree from `scan` or a snapshot still describes its root under
-/// the same skipped names, checked through its folder and source stamps
-/// without reading any folder. With a subtree, only folders at or below it
-/// are checked. A stamp recorded within the granularity margin of its scan is
-/// never trusted, so a change in the same clock tick always forces a scan.
 pub const isCurrent = tree_mod.isCurrent;
 
 pub const Snapshot = snapshot_mod.Snapshot;
-/// Loads the saved trees for exactly `roots` from the absolute path the
-/// caller chose, or null when missing or not admissible.
 pub const loadSnapshot = snapshot_mod.load;
-/// Saves trees atomically to the absolute path; an all-empty save deletes it.
 pub const saveSnapshot = snapshot_mod.save;
 
 pub const RepoFilters = struct {
-    /// Absolute git directory of the repository containing the root, found
-    /// the way git discovers one, or null outside a repository.
     git_dir: ?[]const u8,
-    /// Filter driver names with a `clean`, `smudge` or `process` command.
     names: []const []const u8,
 
-    /// Frees memory owned by the allocator passed to `repoFilters`.
     pub fn deinit(self: RepoFilters, alloc: Allocator) void {
         if (self.git_dir) |git_dir| alloc.free(git_dir);
         for (self.names) |name| alloc.free(name);
@@ -67,19 +41,12 @@ pub const RepoFilters = struct {
     }
 };
 
-/// The two ignore sources outside the tree that a remote run copies into the sandbox (V5),
-/// as bytes. `excludes_file` is what `core.excludesFile` names, and `info_exclude` is the
-/// common git directory's `info/exclude`. A source that cannot be read, or config the
-/// indexer cannot load, sets `unavailable`.
 pub const IgnoreFiles = struct {
     excludes_file: ?[]const u8 = null,
     info_exclude: ?[]const u8 = null,
     unavailable: bool = false,
 };
 
-/// Reads the excludes sources the way the scan reads them: through the same layout, config
-/// and settings, with the same follow rule for `core.excludesFile`. Read only. The bytes
-/// belong to `arena`.
 pub fn ignoreFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error!IgnoreFiles {
     const found = (layout.discover(arena, workspace_root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -111,12 +78,6 @@ pub fn ignoreFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error
 
 pub const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable };
 
-/// Finds the repository containing the absolute `workspace_root` and every
-/// filter driver its own config defines: `config`, `config.worktree` and the
-/// files they include, counting every `includeIf` as included so no condition
-/// can hide a driver. A repository config file that cannot be read within
-/// bounds, a malformed one, or an invalid `.git` file fails closed with
-/// `error.RepoConfigUnavailable`.
 pub fn repoFilters(alloc: Allocator, workspace_root: []const u8) RepoFiltersError!RepoFilters {
     if (!std.Io.Dir.path.isAbsolute(workspace_root)) return error.RepoConfigUnavailable;
     var arena_state = std.heap.ArenaAllocator.init(alloc);

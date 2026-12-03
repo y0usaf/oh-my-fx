@@ -1,11 +1,5 @@
 name: TLA+ fx mcp call
 
-# Checks the `fx mcp call` bridge model in tests/tla/mcp_call/: TLC on
-# McpCall.tla, the core's tests, both driver directions against the real core,
-# every planted bug, and DESIGN.md traceability. Every push to main runs it. A
-# pull request runs it only with the ci:tla-mcp-call label; dispatch this
-# workflow to run it on any branch.
-
 on:
   push:
     branches: [main]
@@ -14,8 +8,6 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # Adding some other label starts a run that skips the check, so it gets its
-  # own group instead of cancelling a check in progress.
   group: tla-mcp-call-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci:tla-mcp-call' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
@@ -37,13 +29,10 @@ jobs:
       VERCEL_OIDC_TOKEN: ""
     steps:
       - uses: actions/checkout@v4
-      # The check builds the core's tests and a harness around the real core.
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          # The build job saves this cache on main for its ReleaseSafe fx
-          # build, so this job does not start from an empty cache.
           cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2

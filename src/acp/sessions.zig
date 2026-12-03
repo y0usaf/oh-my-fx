@@ -65,9 +65,6 @@ const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
 const writeJsonStr = jsonrpc.writeJsonStr;
 
-/// The session id a `libfx/new` request names, or null when it names none.
-/// The id reaches gateway headers, so it must pass the session layout rules.
-/// Caller owns the returned slice.
 fn requestedLibfxSessionId(alloc: Allocator, params_raw: ?[]const u8) error{ InvalidSessionId, OutOfMemory }!?[]u8 {
     const raw = params_raw orelse return null;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
@@ -113,8 +110,6 @@ test "hook configuration OOM is not converted to an ACP parameter error" {
         var fixture: Fixture = .{};
         const alloc: Allocator = .{ .ptr = &fixture, .vtable = &.{ .alloc = Fixture.allocate, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = Fixture.free } };
         if (handler == handleNewLibfxSession) {
-            // That handler parses the optional session ID first, even for {}.
-            // Fail the first hooks allocation, not an allocation in that parse.
             fixture.fail_index = std.math.maxInt(usize);
             try std.testing.expect(try requestedLibfxSessionId(alloc, "{}") == null);
             fixture.fail_index = fixture.alloc_index;
@@ -133,8 +128,6 @@ pub fn handleNewLibfxSession(
     alloc: Allocator,
     msg: *jsonrpc.Message,
 ) !void {
-    // Checked before the active session is released, so a bad request
-    // leaves it in place.
     const requested = requestedLibfxSessionId(alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidSessionId => return state.writer.writeError(alloc, msg.id, .{
@@ -271,7 +264,6 @@ pub fn commitWasmSessionLocked(alloc: Allocator, session: *server.ActiveSessionS
     next.preferences.provider = session.provider;
     next.preferences.effort = session.effort;
     next.preferences.fast_mode = session.fast_mode;
-    // Ultrafast keeps its durable baseline, not the process-local request.
 
     const revision = try js_host_session_store.commit(alloc, next, session.wasm_revision);
     if (session.wasm_revision) |old| alloc.free(old);
@@ -403,7 +395,6 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
         error.OutOfMemory => return error.OutOfMemory,
         else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid hooks" }),
     };
-    // Validate the client system prompt before any session side effect.
     var client_system_prompt = client_instructions.parse(alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return state.writer.writeError(alloc, msg.id, .{
@@ -476,21 +467,13 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
     });
 }
 
-/// What `session/new` hands `startV2Session`.
 const V2Start = struct {
     observer_hooks: ?libfx_hooks.Config = null,
-    /// Owned; the session takes it over.
     mcp_host: ?*mcp_host.Host = null,
-    /// The request's `cwd`, borrowed as in v1.
     workspace: ?*workspace_binding.Binding,
-    /// Owned by the caller. The session takes the text over on success, and
-    /// this is then set to null.
     client_system_prompt: *?[]u8,
 };
 
-/// `session/new` on v2. The session stays in memory until its first prompt,
-/// so one that never gets a prompt leaves no session behind (D24). A client
-/// prompt goes to the side folder at once, as v1 saves it (D27).
 fn startV2Session(
     state: *server.ServerState,
     alloc: Allocator,
@@ -502,8 +485,6 @@ fn startV2Session(
     var session_host_owned = true;
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const workspace_root = if (start.workspace) |binding| binding.root else state.workspace_root;
-    // The new session replaces the active one, so its prompt ends first and
-    // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
     try server.awaitTokenPassForNewSession(state);
     const v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
@@ -861,8 +842,6 @@ fn handleRestoreSession(
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
 
     if (state.active_session) |*active| {
-        // Loading the active session into another workspace releases it and
-        // reopens it through the ordinary rebinding path below.
         if (sameSessionId(active.session_id, session_id) and workspace != null) {
             server.cancelAndReapActivePrompt(state);
             server.stopSubagentsForReopen(state);
@@ -885,7 +864,6 @@ fn handleRestoreSession(
         .message = "Session store not available",
     });
     {
-        // Converting a v1 session can be slow; the client is told why (D61).
         var notice: ConversionNotice = .{ .state = state, .alloc = alloc, .session_id = session_id };
         v2_store.notice = .{ .context = &notice, .emit = ConversionNotice.emit };
         defer v2_store.notice = null;
@@ -940,9 +918,6 @@ fn handleRestoreSession(
         durable.history,
         durable.permission_state,
     );
-    // Read before the active session is released, so an unreadable prompt
-    // fails this restore without replacing a different active session. A
-    // same-session `cwd` rebind has already released it above.
     var client_system_prompt: ?[]u8 = restoredClientSystemPrompt(state.alloc, v2.?) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ClientSystemPromptUnreadable => return state.writer.writeError(alloc, msg.id, .{
@@ -951,7 +926,6 @@ fn handleRestoreSession(
         }),
     };
     defer if (client_system_prompt) |text| state.alloc.free(text);
-    // The session's downloads are its blobs (D44).
     session_rt.configureWebFetchArtifactBlobs(alloc, try v2.?.childCapability(), v2.?.id());
     server.cancelAndReapActivePrompt(state);
     activateSession(state, .{
@@ -978,7 +952,6 @@ fn handleRestoreSession(
     model_owned = false;
     session_rt_owned = false;
     session_host_owned = false;
-    // One map, so a recovered read can name a call from an earlier turn.
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
     if (kind.replaysHistory()) {
@@ -998,11 +971,6 @@ fn handleRestoreSession(
     );
 }
 
-/// Adds the project's MCP servers after the request's own, and the user's profile servers too when the client sets
-/// `_meta.fx.profileMcpServers`. ACP sessions otherwise use only client-supplied and approved project servers. With the
-/// profile, the servers are the ones the terminal app runs: an entry fx can't read is skipped, `${VAR}` is expanded, a
-/// name a terminal can't print is skipped, and the host keeps a note for each skip (`builtin_mcp.composeHostConfigs`).
-/// Request entries win name collisions, and profile entries win over project entries.
 fn appendMcpConfigs(
     state: *server.ServerState,
     alloc: Allocator,
@@ -1044,7 +1012,6 @@ fn appendMcpConfigs(
         mod_configs = try builtin_mcp.loadModServersForProfile(alloc, home, profile.items, &loaded.diagnostics, &loaded.mod_pins, &loaded.mods_root);
     }
     try builtin_mcp.mergeNativeConfigsWithMods(alloc, &loaded, &profile, &mod_configs, &project);
-    // Read only while the servers are composed.
     var inherited = try io_mod.cloneEnvironMap(alloc);
     defer inherited.deinit();
     try builtin_mcp.composeHostConfigs(alloc, &loaded, configs.items.items, &inherited);
@@ -1071,8 +1038,6 @@ fn profileMcpRequested(alloc: Allocator, params_raw: ?[]const u8) bool {
     return acp_types.fxMetaBool(parsed.value.object, "profileMcpServers") orelse false;
 }
 
-/// The session's project servers, which run in its workspace, and the notes for the entries fx skipped. Empty when the
-/// project's choices can't be read.
 fn loadProjectMcpConfigs(
     state: *server.ServerState,
     alloc: Allocator,
@@ -1100,8 +1065,6 @@ fn loadProjectMcpConfigs(
     );
     errdefer workspace.deinit(alloc);
     traceAcpWorkspaceDiagnostics(workspace.diagnostics.items);
-    // Project servers run in the session's workspace, which a client `cwd`
-    // may have moved away from the directory fx was launched in.
     for (workspace.configs.items) |*config| {
         if (config.transport != .stdio or config.cwd != null) continue;
         config.cwd = try alloc.dupe(u8, workspace_root);
@@ -1137,36 +1100,6 @@ fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8
     return std.mem.eql(u8, active_session_id, requested_session_id);
 }
 
-/// A load or resume of the session that is already active, under its own
-/// `cwd`. The session stays open, so its subagent host and the children it
-/// runs stay too: a child that works goes on, and its report reaches the
-/// session as the next turn, as after `session/cancel`
-/// (`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren only needs
-/// the parent open while a child runs). The prompt that runs is cancelled and
-/// joined first.
-///
-/// A kept child runs beside this thread, so what the reload sets and a child
-/// reads is set under `subagent_authority_mutex`, which `runSubagentChild`
-/// reads it under: the mode, the permission mode, the hook config and the MCP
-/// host. A child reads its model route, credential and model catalog from its
-/// own copy (`ModelRoute` in prompt.zig), so a catalog refresh, which the
-/// reload skips while a subagent works, and the switches of
-/// `session/set_config_option`, which replace the catalog, free nothing a
-/// child reads. The rest the reload writes is atomic or under its own lock:
-/// the cancel flag, and the pending outbound requests of a kept child, such as
-/// an MCP elicitation, which end cancelled as they do after `session/cancel`.
-///
-/// A child that waits on an approval is stopped, as the reload always did,
-/// since in ACP an approval reaches no client and the wait would last until
-/// the child's turn ends (#1722 changes that). Its work ends interrupted and
-/// owes its report. The other children go on.
-///
-/// What the reload may not do to a working child is destroy the MCP host its
-/// tool context holds. So a session with no working subagent swaps its host
-/// for the new one, as it always has, and a session with one keeps its host
-/// and takes the new servers in place (`Host.reload`): a server whose config
-/// is the same keeps running with its calls, and a removed or changed one
-/// stops and ends its calls cancelled.
 fn reloadActiveSession(
     state: *server.ServerState,
     alloc: Allocator,
@@ -1214,10 +1147,7 @@ fn reloadActiveSession(
         active.observer_hooks = observer_hooks;
     }
     if (state.cfg.allowsAcpMcp() and !in_place) if (previous_host) |h| h.stop();
-    // A session whose host did not build when it opened gets one now, as
-    // every reload gave it before.
     if (state.subagent_host == null) server.enableSubagentHost(state);
-    // One map, so a recovered read can name a call from an earlier turn.
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
     if (kind.replaysHistory()) {
@@ -1229,8 +1159,6 @@ fn reloadActiveSession(
     return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks);
 }
 
-/// Sets the hook config of the active session under the lock its subagents
-/// read it with.
 fn setObserverHooks(state: *server.ServerState, observer_hooks: ?libfx_hooks.Config) void {
     state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
     defer state.subagent_authority_mutex.unlock(io_mod.getIo());
@@ -1338,18 +1266,10 @@ const SessionActivation = struct {
     effort: types.ReasoningEffort,
     session_rt: session_runtime.SessionRuntime,
     mcp_host: ?*mcp_host.Host = null,
-    /// Owned client prompt. The session takes it over on success; the caller
-    /// frees it when activation fails.
     client_system_prompt: ?[]u8 = null,
-    /// Workspace named by the request's `cwd`, installed once the previous
-    /// session is released. Left empty after a successful activation.
     workspace: ?*workspace_binding.Binding = null,
 };
 
-/// Returns the owned persisted client prompt of a restored session, or an
-/// empty slice when it has none. A stored prompt that cannot be read fails
-/// the restore instead of running the session without the client's
-/// instructions.
 fn restoredClientSystemPrompt(
     alloc: Allocator,
     session: *session_adapter.Session,
@@ -1368,8 +1288,6 @@ fn restoredClientSystemPrompt(
     return text orelse &.{};
 }
 
-/// Returns the tool identity record of a restored session
-/// (`tool_call_identities.restore`).
 fn restoredToolIdentities(
     alloc: Allocator,
     session: *session_adapter.Session,
@@ -1384,7 +1302,6 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
     if (activation.workspace) |binding| try workspace_binding.commit(state, binding);
     if (activation.credential) |credential| server.adoptServerCredential(state, credential);
     const start = server.loadStartingMode(state, state.alloc);
-    // Nothing after this load can fail before the session takes ownership.
     const tool_identities = try restoredToolIdentities(state.alloc, activation.v2);
     state.active_session = .{
         .session_id = activation.session_id,
@@ -1415,8 +1332,6 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
     server.enableSubagentHost(state);
 }
 
-/// A v2 storage fault as one sentence after `what`, such as "Session could
-/// not be loaded: the disk is full"; null for any other error.
 pub fn v2StorageFaultMessage(comptime what: []const u8, err: anyerror) ?[]const u8 {
     return switch (err) {
         error.AccessDenied => what ++ ": permission denied",
@@ -1435,8 +1350,6 @@ test "a v2 storage fault reads as its cause, and other errors have no such messa
     try std.testing.expect(v2StorageFaultMessage("Session could not be loaded", error.SessionBusy) == null);
 }
 
-/// A v2 store's notice that converting a v1 session is slow, sent to the
-/// client as the session's agent text, as fx's other notices are.
 const ConversionNotice = struct {
     state: *server.ServerState,
     alloc: Allocator,
@@ -1460,7 +1373,6 @@ fn handleLoadFailure(
         "session operation=load outcome=failed error={s}",
         .{@errorName(err)},
     );
-    // v2 names a storage fault (D29); v1 keeps its messages below.
     if (state.sessions_v2 != null) {
         if (v2StorageFaultMessage("Session could not be loaded", err)) |message| {
             return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = message });
@@ -1500,7 +1412,6 @@ fn handleLoadFailure(
         err == error.SessionPathUnsafe or
         err == error.DurablePathUnsafe)
     {
-        // A v1 session that can't be converted says why (D61).
         if (state.sessions_v2) |*store| if (err == error.InvalidSessionFormat) if (store.conversionProblem()) |problem| {
             const message = try alloc.print("Session could not be loaded (InvalidSessionFormat): {s}", .{problem});
             defer alloc.free(message);
@@ -1525,18 +1436,13 @@ pub fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *js
             .code = ErrorCode.invalid_params,
             .message = "Invalid params",
         });
-    // No store lists as no sessions.
     const v2_store = server.sessionsStore(state) orelse return state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
     return listV2Sessions(state, alloc, msg, v2_store, params);
 }
 
-/// Every v1 root of one listing, read once for all its pages. A connection keeps at most one.
-/// The next `session/list` that reaches it reuses or replaces it, and the connection's end frees it.
-/// It is a snapshot, so a v1 session deleted during a listing still shows on its later pages.
 pub const SessionListing = struct {
     v1_roots: session_adapter.V1Roots,
     next_updated_at_ms: i64,
-    /// Owned.
     next_id: []u8,
 
     pub fn deinit(listing: *SessionListing, alloc: Allocator) void {
@@ -1550,9 +1456,6 @@ pub const SessionListing = struct {
     }
 };
 
-/// The v1 roots for one page: the kept read when `continuation` names its
-/// page, else a fresh read. Any other kept listing is freed. The caller owns
-/// the result.
 fn takeV1Roots(
     state: *server.ServerState,
     v2_store: *session_adapter.Store,
@@ -1577,8 +1480,6 @@ fn takeV1Roots(
     return session_adapter.readV1Roots(v2_store, state.alloc);
 }
 
-/// `session/list` on v2, paged as v1 pages it: newest first, one
-/// workspace when `cwd` is given, and only what follows the cursor.
 fn listV2Sessions(
     state: *server.ServerState,
     alloc: Allocator,
@@ -1586,7 +1487,6 @@ fn listV2Sessions(
     v2_store: *session_adapter.Store,
     params: ListSessionsParams,
 ) !void {
-    // Matched as v1 matches it: exactly, after trailing slashes.
     const cwd = if (params.cwd) |value| session_store_paths.normalizeWorkspaceRoot(value) else null;
     var v1_roots = takeV1Roots(state, v2_store, params.continuation) catch |err| {
         debug_trace.logf("acp", "session operation=list outcome=failed backend=v2 error={s}", .{@errorName(err)});
@@ -1731,7 +1631,6 @@ fn sendActiveHistoryUpdates(
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
 ) !void {
     const active = &state.active_session.?;
-    // Every saved turn, not only those in memory.
     if (active.v2) |v2| {
         const Visitor = struct {
             state: *server.ServerState,
@@ -1791,13 +1690,9 @@ fn sendUserHistoryTurn(
     session_id: []const u8,
     user: types.UserTurn,
 ) !void {
-    // A turn the terminal app sent to resume an interrupted request replays
-    // as the line it showed, not as fx's note to the model.
     if (std.mem.eql(u8, user.text, session_runtime.resumed_request_prompt)) {
         return sendAgentHistoryChunk(state, alloc, session_id, session_runtime.resumed_request_notice.body);
     }
-    // A turn a subagent's report or message started is not the user's
-    // words, so it never replays as theirs; the agent's reply still does.
     if (user.author != .user) {
         debug_trace.logf("acp", "history replay skipped non-user prompt author={s} bytes={d}", .{ @tagName(user.author), user.text.len });
         return;
@@ -1888,19 +1783,14 @@ fn sendExecutionHistory(
         switch (frame) {
             .assistant_text => |text| try sendAgentHistoryChunk(state, alloc, session_id, text),
             .steering_text => |text| {
-                // A subagent's report a boundary took is not the user's
-                // message, so it isn't replayed as one.
                 if (agent_frame.isFrame(text)) {
                     debug_trace.logf("acp", "event=history_steering_skipped reason=subagent_frame bytes={d}", .{text.len});
                     continue;
                 }
-                // fx's resume notice is not the user's words: it replays as
-                // the notice the terminal app shows.
                 if (std.mem.eql(u8, text, turn_continuation.resume_notice)) {
                     try sendAgentHistoryChunk(state, alloc, session_id, session_runtime.resumed_request_notice.body);
                     continue;
                 }
-                // Nor is fx's own prompt to a stalled turn.
                 if (recovery_prompt.fromSaved(text) != null) {
                     debug_trace.logf("acp", "event=history_steering_skipped reason=recovery_prompt bytes={d}", .{text.len});
                     continue;
@@ -1925,7 +1815,6 @@ const ReplayToolCall = struct {
 
 const ReplayFrame = union(enum) {
     assistant_text: []const u8,
-    /// A steering message the turn absorbed, replayed where it was inserted.
     steering_text: []const u8,
     tool_call: ReplayToolCall,
 };
@@ -1945,8 +1834,6 @@ fn findToolResultIndex(results: []const types.PersistedToolResult, call_id: []co
     return null;
 }
 
-/// Calls whose saved output later replayed reads name, kept across the turns
-/// of one replay.
 const ReplaySources = struct {
     alloc: Allocator,
     workspace_root: []const u8,
@@ -1976,12 +1863,8 @@ fn planToolCallFrame(
         call,
         saved,
     );
-    // A toolbox run replays as the tool it ran, as it was shown live.
     const shown = try tool_call_presentation.shownCall(arena, call);
     const name = tool_call_presentation.acpToolName(shown.name);
-    // MCP identity comes from the live catalog, or from the identity recorded
-    // when the session made the call; it is never guessed from the exposed
-    // name.
     const mcp_identity = if (registry.lookup(shown.name) == null)
         (if (session_host) |h| try h.catalog.toolIdentity(arena, shown.name) else null) orelse
             if (identities) |record| try record.lookup(arena, shown.name) else null
@@ -1989,8 +1872,6 @@ fn planToolCallFrame(
         null;
     const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
     const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
-    // Parsed with the arena and returned in the frame; no deinit, the caller's
-    // arena frees it in bulk.
     const parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(
         std.json.Value,
         arena,
@@ -2008,9 +1889,6 @@ fn planToolCallFrame(
         .kind = tool_call_presentation.mapToolKind(name),
         .status = replayStatus(result),
         .raw_input = if (parsed) |p| p.value else null,
-        // Result content follows the same unmasked tool-update content
-        // contract as the live path; only arguments are masked for display
-        // (redactToolArgumentsJson).
         .content_text = if (result) |r| blk: {
             const content = if (r.status == .failure) (r.display_output orelse r.output) else r.output;
             break :blk if (content.len > 0)
@@ -2029,12 +1907,6 @@ fn activeSessionHost(state: *server.ServerState) ?*mcp_host.Host {
     return session.mcp_host;
 }
 
-/// Maps a persisted execution memory onto the same session/update frame
-/// sequence the live prompt path emits: interleaved assistant text plus one
-/// tool_call announcement (and final tool_call_update) per tool call, with
-/// absorbed steering replayed where the turn took it in.
-/// The returned frames borrow from `execution` and `arena`; the caller owns
-/// the slice and must free it with the arena.
 fn planExecutionReplay(
     arena: Allocator,
     registry: tool_dispatch.Registry,
@@ -2058,8 +1930,6 @@ fn planExecutionReplay(
             } else null;
             try frames.append(arena, .{ .tool_call = try planToolCallFrame(arena, registry, session_host, identities, replay_sources, call, result) });
         }
-        // Results without a surviving call record (e.g. trimmed history) still
-        // replay as completed frames so the transcript stays faithful.
         for (step.tool_results, 0..) |result, i| {
             if (matched[i]) continue;
             const call: types.ToolCall = .{
@@ -2071,17 +1941,10 @@ fn planExecutionReplay(
         }
         steering_index = try appendSteeringReplay(arena, &frames, execution.steering, steering_index, step_index + 1);
     }
-    // Entries past the last step still replay, in order, rather than vanish.
     _ = try appendSteeringReplay(arena, &frames, execution.steering, steering_index, null);
-    // `execution.context_notes`, `execution.runtime_context`, the toolbox
-    // records and `execution.turn_effort` never replay: they are fx's context
-    // for the model, not messages of the conversation (D93, D94, D103, D106).
     return frames.toOwnedSlice(arena);
 }
 
-/// Appends the steering entries recorded after `completed_steps` tool steps
-/// (every remaining entry when null), each preceded by the assistant text the
-/// turn had streamed before absorbing it. Returns the next unreplayed index.
 fn appendSteeringReplay(
     arena: Allocator,
     frames: *std.ArrayList(ReplayFrame),
@@ -2125,8 +1988,6 @@ fn sendHistoryToolCall(
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
-/// Replays absorbed steering. The original request ID is not persisted, so the
-/// frame carries a null `requestId`.
 fn sendSteeringHistoryChunk(state: *server.ServerState, alloc: Allocator, session_id: []const u8, text: []const u8) !void {
     var message_id: acp_types.MessageIdBuffer = undefined;
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2173,9 +2034,6 @@ fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 
     return out.toOwnedSlice();
 }
 
-/// Reports pending accepted prompts on load/resume through `agent_message_chunk`
-/// (same channel as `interruptedTurnNotice` and `ConversionNotice`), then marks
-/// them withdrawn so they are never sent to the model or re-reported.
 fn notifyPendingAcceptedInputs(
     state: *server.ServerState,
     alloc: Allocator,
@@ -2186,7 +2044,6 @@ fn notifyPendingAcceptedInputs(
     const v2 = active.v2 orelse return;
     var reader = v2.pendingInputsReader();
     defer reader.deinit();
-    // In-place ACP reloads reuse the open handle after prior withdrawals at higher seqs.
     reader.up_to_seq = null;
     var pending = reader.read(alloc, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -2273,7 +2130,6 @@ pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator)
     const updated_at_ms = if (active.wasm_state) |durable|
         durable.updated_at_ms
     else if (v2_info) |info|
-        // Not saved yet: a new session has no line before its first prompt.
         if (info.updated_ms > 0) info.updated_ms else io_mod.milliTimestamp()
     else
         io_mod.milliTimestamp();
@@ -2311,7 +2167,6 @@ pub fn sendActiveSessionUsageUpdate(state: *server.ServerState, alloc: Allocator
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
-/// The time as ISO 8601 UTC, or null when it is outside the years 1970 to 9999.
 fn formatIso8601(alloc: Allocator, timestamp_ms: i64) !?[]u8 {
     if (timestamp_ms < 0 or timestamp_ms > local_time.max_timestamp_ms) return null;
     const epoch_secs: u64 = @intCast(@divTrunc(timestamp_ms, 1000));
@@ -2405,10 +2260,7 @@ pub fn writeModeConfigOption(
         try writeJsonStr(mode.name, w);
         try w.writeAll(",\"description\":");
         try writeJsonStr(mode.description, w);
-        // ACP leaves extra value fields to `_meta`.
         try w.writeAll(",\"_meta\":{\"fx\":{\"permissionMode\":");
-        // ACP clients may read this field, so it keeps the original names,
-        // including `yolo` for full access, which settings no longer save.
         try writeJsonStr(@tagName(mode.permission_mode), w);
         try w.writeAll("}}}");
     }
@@ -2435,9 +2287,6 @@ pub const EffortConfigState = struct {
     current: types.ReasoningEffort,
 };
 
-/// Reasoning-effort selector state for the active session, or null when the
-/// active model advertises no effort options (matching the TUI, which hides
-/// the effort picker for those models).
 pub fn effortConfigState(state: *server.ServerState) ?EffortConfigState {
     const active = if (state.active_session) |*session| session else return null;
     const bundle = state.cfg.provider_set.select(active.provider);
@@ -2449,8 +2298,6 @@ pub fn effortConfigState(state: *server.ServerState) ?EffortConfigState {
     return .{ .efforts = capabilities.reasoning_efforts, .current = active.effort };
 }
 
-/// Active-session Fast selector state. Like the CLI's speed picker, the option
-/// is exposed only when the active model offers a Fast lane.
 pub fn fastConfigState(state: *server.ServerState) ?bool {
     const active = if (state.active_session) |*session| session else return null;
     const bundle = state.cfg.provider_set.select(active.provider);
@@ -2484,8 +2331,6 @@ test "writeFastConfigOption produces an off/on select with the current value" {
     try std.testing.expectEqualStrings("true", choices[1].object.get("value").?.string);
 }
 
-/// Active-session ultrafast selector state. The option is exposed only where
-/// `model_capabilities.ultrafastSupported` allows Ultrafast.
 pub fn ultrafastConfigState(state: *server.ServerState) ?bool {
     const active = if (state.active_session) |*session| session else return null;
     const bundle = state.cfg.provider_set.select(active.provider);
@@ -2528,8 +2373,6 @@ pub fn writeEffortConfigOption(
         try writeJsonStr(effort.displayLabel(), w);
         try w.writeAll("}");
     }
-    // A persisted effort the active model does not advertise still renders, so
-    // the select never shows a value outside its own option list.
     if (!current_listed) {
         try w.writeAll(",{\"value\":");
         try writeJsonStr(current.label(), w);
@@ -2644,8 +2487,6 @@ test "provider option lists the catalog providers in order, then configured conn
     }
 }
 
-// ACP clients take the first option with category `model` as the model
-// picker (`tests/tla/acp/AcpConfigCategories.tla` ModelPickerFirst).
 test "only the model option uses the model config category" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2806,11 +2647,9 @@ test "ACP load of the active session keeps its subagent host and the session it 
         };
         try request.handler(&state, arena, &msg);
 
-        // The host, its children, and the session they append to are the ones that were there.
         try std.testing.expect(state.subagent_host.? == subagents);
         try std.testing.expect(state.subagent_v2_children.? == children);
         try std.testing.expect(state.active_session.?.v2.? == parent);
-        // What a reload always did still happens: the mode starts over.
         try std.testing.expectEqualStrings(
             test_session_mode_registry.default_mode_id,
             state.active_session.?.mode,
@@ -2818,7 +2657,6 @@ test "ACP load of the active session keeps its subagent host and the session it 
         _ = server.applySessionMode(state.cfg.mode_registry, &state.active_session.?, "review");
     }
 
-    // A session whose host did not build when it opened gets one on a reload, as it always did.
     server.disableSubagentHost(&state);
     try std.testing.expect(state.subagent_host == null);
     try std.testing.expect(state.subagent_v2_children == null);
@@ -2836,7 +2674,6 @@ test "ACP load of the active session keeps its subagent host and the session it 
     const rebuilt = state.subagent_host orelse return error.TestUnexpectedResult;
     try std.testing.expect(state.subagent_v2_children != null);
     try std.testing.expect(state.active_session.?.v2.? == parent);
-    // It is wired to the live server: a report a child posts reaches this session's queue.
     try std.testing.expect(rebuilt.report_sink.?.context == @as(?*anyopaque, @ptrCast(&state)));
 }
 
@@ -3227,7 +3064,6 @@ test "execution replay titles reads with the call whose saved output they read" 
     try std.testing.expectEqual(@as(usize, 2), frames.len);
     try std.testing.expectEqualStrings("Searching zig build test output for \"error:\"", frames[1].tool_call.title);
 
-    // A later turn replayed with the same sources still names the command.
     var later_calls = [_]types.ToolCall{
         .{ .id = "later", .name = "read_tool_result", .arguments_json = "{\"request\":{\"handle\":\"" ++ replay ++ "\"}}" },
     };
@@ -3387,9 +3223,6 @@ const test_session_mode_registry = mode_registry.Registry{
     .modes = test_session_modes[0..],
 };
 
-/// AI Gateway's catalog with a fetch that fails at once, as on a runner with
-/// no network. Session requests in these tests still refresh the catalog,
-/// but never reach AI Gateway (R7.3), and no load outlives its test.
 const OfflineTestCatalog = struct {
     var fetch_count = std.atomic.Value(usize).init(0);
 
@@ -3402,8 +3235,6 @@ const OfflineTestCatalog = struct {
 const acp_session_test_bundle = bundle: {
     var catalog = test_builtin_gateway.model_catalog_provider;
     catalog.fetch_fn = OfflineTestCatalog.fetch;
-    // A catalog that reports no connection loads on the caller's thread
-    // (`CapabilityResolver.loadWithin`).
     catalog.reports_connection = false;
     var gateway_bundle = test_builtin_gateway.provider_bundle;
     gateway_bundle.model_catalog = catalog;
@@ -3719,8 +3550,6 @@ test "ACP host-disabled new load and resume skip project MCP effects" {
         .{},
     );
     defer captured_file.close(io_mod.getIo());
-    // Each session response lists the model catalog, which grows with the
-    // Gateway's, so the whole capture is read rather than a fixed slice.
     const captured = try io_mod.readFileToEnd(alloc, &captured_file, 1024 * 1024);
     defer alloc.free(captured);
     try std.testing.expectEqual(
@@ -3861,7 +3690,6 @@ test "a switch away from a session drops the reports its host queued and closes 
     };
     try handleNewSession(&state, arena, &new_msg);
     const subagents = state.subagent_host.?;
-    // A report and a message the host posted that no prompt took.
     try subagents.report_sink.?.post(subagents, .{ .report = .{ .agent = "reviewer", .child_id = "child-1", .work_id = "work-1", .call_id = "call-1", .outcome = .completed, .output = "done" } });
     try subagents.report_sink.?.post(subagents, .{ .message = .{ .to = .owner, .agent = "reviewer", .child_id = "child-1", .text = "found it" } });
     try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
@@ -3871,15 +3699,12 @@ test "a switch away from a session drops the reports its host queued and closes 
     try std.testing.expect(state.subagent_host == null);
     try std.testing.expectEqual(@as(usize, 0), state.worker.queuedPromptCount());
     try std.testing.expectEqual(@as(usize, 0), state.report_calls.items.len);
-    // The session stays until the switch releases it.
     try std.testing.expect(state.active_session != null);
-    // With no session to leave, a second call has nothing to do.
     try server.releaseActiveSession(&state);
     server.stopSubagentsForSwitch(&state);
     try std.testing.expect(state.active_session == null);
 }
 
-/// One `session/list` answer read back from the test's capture file: its session ids in order, and its nextCursor.
 const ListedPage = struct {
     ids: []const []const u8,
     next_cursor: ?[]const u8,
@@ -3945,7 +3770,6 @@ test "a paged session/list reads v1's sessions once for the whole listing" {
     defer state.deinit();
     state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
 
-    // 101 v2 root sessions: one more than a page holds, so the listing takes two pages.
     const v2_session_count: u64 = 101;
     var id_buf: [32]u8 = undefined;
     var i: u64 = 0;
@@ -3957,7 +3781,6 @@ test "a paged session/list reads v1's sessions once for the whole listing" {
         try s.publishImport();
     }
 
-    // One v1 root session, copied as v1 left it: its folder and its three files, private.
     const v1_id = "cb1PK0RGxCmY";
     const fixture_dir_path = try std.Io.Dir.path.join(arena, &.{ @import("test_paths").source_root, "..", "tests", "fixtures", "v1-sessions", "plain", "sessions", v1_id });
     var fixture_dir = try std.Io.Dir.cwd().openDir(io, fixture_dir_path, .{});
@@ -3982,7 +3805,6 @@ test "a paged session/list reads v1's sessions once for the whole listing" {
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "core,acp");
     defer debug_trace.resetForTest();
 
-    // Page through the listing as a client does, following each nextCursor.
     const max_list_pages: usize = 10;
     const expected_total_ids: usize = 102;
     var seen = std.StringHashMap(void).init(alloc);
@@ -4013,13 +3835,11 @@ test "a paged session/list reads v1's sessions once for the whole listing" {
     try std.testing.expectEqual(total_ids, seen.count());
     try std.testing.expectEqual(@as(usize, 1), v1_hits);
 
-    // An abandoned listing: page 1 with no cursor, never followed. It keeps its roots until the restart drops them.
     const abandoned = try listOnePage(&state, arena, &capture, next_id, null);
     next_id += 1;
     try std.testing.expect(abandoned.ids.len <= listed_ids.items.len);
     for (abandoned.ids, 0..) |id, index| try std.testing.expectEqualStrings(listed_ids.items[index], id);
 
-    // A restart: page 1 with no cursor, page 2 from its cursor (the listing ends), then page 2 again.
     const restart_first = try listOnePage(&state, arena, &capture, next_id, null);
     next_id += 1;
     const restart_cursor = restart_first.next_cursor orelse return error.TestUnexpectedResult;
@@ -4036,7 +3856,6 @@ test "a paged session/list reads v1's sessions once for the whole listing" {
     try std.testing.expectEqual(restart_second.ids.len, repeated.ids.len);
     for (repeated.ids, 0..) |id, index| try std.testing.expectEqualStrings(restart_second.ids[index], id);
 
-    // Closing the trace flushes it to disk before it is read.
     debug_trace.resetForTest();
     const trace = try tmp.dir.readFileAlloc(io, "trace.log", arena, .limited(1 << 20));
     var catalog_reads: usize = 0;
@@ -4052,9 +3871,6 @@ test "a paged session/list reads v1's sessions once for the whole listing" {
         if (std.mem.find(u8, trace_line, "session operation=list v1_roots=dropped") != null) v1_roots_dropped += 1;
         if (std.mem.find(u8, trace_line, "v1_roots=dropped reason=new_listing") != null) dropped_by_new_listing += 1;
     }
-    // Four reads: the first listing, the abandoned page 1, the restart's page 1, and the repeated cursor.
-    // Two reuses: page 2 of the first listing and page 2 of the restart. The restart drops the abandoned
-    // listing's roots, as a new listing. The repeated cursor reads again, since the restart's listing has ended.
     try std.testing.expectEqual(@as(usize, 4), catalog_reads);
     try std.testing.expectEqual(@as(usize, 2), v1_roots_reused);
     try std.testing.expectEqual(@as(usize, 4), v1_roots_read);
@@ -4156,13 +3972,10 @@ test "a reload under another cwd and a libfx/new drop what the host they replace
     try handleNewSession(&state, arena, &new_msg);
     const subagents = state.subagent_host.?;
     try subagents.report_sink.?.post(subagents, .{ .report = .{ .agent = "reviewer", .child_id = "child-1", .work_id = "work-1", .call_id = "call-1", .outcome = .completed, .output = "done" } });
-    // A child's message sits between two reports, and no log of the parent holds it.
     try subagents.report_sink.?.post(subagents, .{ .message = .{ .to = .owner, .agent = "reviewer", .child_id = "child-1", .text = "a note for you" } });
     try subagents.report_sink.?.post(subagents, .{ .report = .{ .agent = "reviewer", .child_id = "child-3", .work_id = "work-3", .call_id = "call-3", .outcome = .completed, .output = "done" } });
     try std.testing.expectEqual(@as(usize, 3), state.worker.queuedPromptCount());
 
-    // A reload under another cwd: the host is joined and the reports the log owes are dropped, which it posts again.
-    // The message stays queued for the reopened session, with its call, and the session stays until it is released.
     server.stopSubagentsForReopen(&state);
     try std.testing.expect(state.subagent_host == null);
     try std.testing.expectEqual(@as(usize, 1), state.worker.queuedPromptCount());
@@ -4170,11 +3983,9 @@ test "a reload under another cwd and a libfx/new drop what the host they replace
     try std.testing.expect(state.report_calls.items[0].outcome == null);
     try std.testing.expectEqualStrings("child-1", state.report_calls.items[0].child_id);
     try std.testing.expect(state.active_session != null);
-    // With no session to reload, a second call has nothing to do.
     try server.releaseActiveSession(&state);
     server.stopSubagentsForReopen(&state);
 
-    // A libfx/new session replaces a session whose host queued a report, and drops all the mail, a message too.
     try handleNewSession(&state, arena, &new_msg);
     const next = state.subagent_host.?;
     try next.report_sink.?.post(next, .{ .report = .{ .agent = "reviewer", .child_id = "child-2", .work_id = "work-2", .call_id = "call-2", .outcome = .completed, .output = "done" } });
@@ -4278,7 +4089,6 @@ test "eb03: ACP session/load and session/resume report pending accepted inputs o
         const sid = try arena.dupe(u8, state.active_session.?.session_id);
         try server.releaseActiveSession(&state);
 
-        // Truncate the capture file before the first restore so we inspect only restore output.
         var restore_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-restore.jsonl", .{ .read = true });
         defer restore_capture.close(io_mod.getIo());
         state.writer = .{ .stdout = restore_capture };
@@ -4300,7 +4110,6 @@ test "eb03: ACP session/load and session/resume report pending accepted inputs o
         try std.testing.expect(std.mem.find(u8, first_out, "undelivered steer two") != null);
         try std.testing.expectEqual(@as(usize, 1), state.active_session.?.session_rt.agent.history.items.len);
 
-        // A second restore does not report them again.
         try server.releaseActiveSession(&state);
         var second_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-restore-2.jsonl", .{ .read = true });
         defer second_capture.close(io_mod.getIo());
@@ -4394,7 +4203,6 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
     defer remaining.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
 
-    // Reloading on the same open handle sees the withdrawal at seq > opened_last_seq.
     var second_calls: usize = 0;
     const CountWriter = struct {
         fn write(raw: ?*anyopaque, _: []const u8) !void {
@@ -4606,7 +4414,6 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
     defer alloc.free(out);
     try std.testing.expect(std.mem.find(u8, out, "Couldn't restore prompts sent before fx stopped: corrupt.") != null);
 
-    // Close active_session, restore log.jsonl, and verify the accepted record is still pending.
     state.active_session.?.session_rt.deinit(alloc);
     alloc.free(state.active_session.?.session_id);
     alloc.free(state.active_session.?.model);
@@ -4777,8 +4584,6 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
         .title = recorded_title[0..],
     });
 
-    // Each allocation in turn fails, once. An out-of-memory error that the
-    // replay swallows shows up as a success after the induced failure.
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
@@ -4795,8 +4600,6 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
         }
     }
 
-    // FXC-2586: without a live catalog the replay reads the recorded
-    // identity, and its out-of-memory errors fail the replay too.
     fail_index = 0;
     while (true) : (fail_index += 1) {
         var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);

@@ -1,15 +1,3 @@
-//! Runs the pure command-auth planner (`src/core/auth/command_token.zig`) for
-//! the TLA+ driver in this folder. It reads one JSON operation per line from
-//! the file named by its first argument and writes one JSON result per
-//! operation to the file named by its second.
-//!
-//! The lab plays fx's I/O side: it applies each plan to the requests and
-//! connections. The planner mutates a copy of a connection, and the lab keeps
-//! that copy only when the plan is one it accepts, so a refused operation
-//! changes nothing.
-//!
-//! `runs` counts the helper runs fx would have started and not yet ended, so
-//! a planner that starts a second run shows.
 const std = @import("std");
 const command_token = @import("command_token");
 
@@ -20,7 +8,6 @@ const c2 = 1;
 const r1 = 0;
 const r2 = 1;
 const r3 = 2;
-// r1 and r2 belong to c1, r3 belongs to c2.
 const request_conns = [_]usize{ c1, c1, c2 };
 
 const unknown_op = "unknown op";
@@ -151,8 +138,6 @@ fn replay(lab: *Lab, index: usize) ?[]const u8 {
     return acquire(lab, index);
 }
 
-// A woken request asks the planner whether its held token is still deliverable,
-// as waitLocked does. If it is not, the request plans again, as a new request does.
 fn collect(lab: *Lab, index: usize) ?[]const u8 {
     const request = &lab.requests[index];
     if (request.phase != .woken) return request_not_woken;
@@ -165,8 +150,6 @@ fn collect(lab: *Lab, index: usize) ?[]const u8 {
     return acquire(lab, index);
 }
 
-// A run that printed wakes its waiters; each one takes the token when it runs
-// `collect`, as fx does, so a refusal in between is seen.
 fn printed(lab: *Lab, conn_index: usize) ?[]const u8 {
     const conn = &lab.conns[conn_index];
     var next = conn.*;
@@ -254,8 +237,6 @@ fn cancel(lab: *Lab, index: usize) ?[]const u8 {
     return null;
 }
 
-// fx begins to exit: every run stops, and every request that waits ends with
-// helper. The planner starts nothing afterwards.
 fn shutdownAll(lab: *Lab) void {
     for (&lab.conns) |*conn| {
         var next = conn.*;
@@ -352,7 +333,6 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    // driver.ts always passes the operations file and the results file.
     if (args.len != 3) return error.ExpectedOpsAndResultsPaths;
     const input = try std.Io.Dir.cwd().readFileAlloc(io, args[1], arena, .limited(1 << 30));
     var file = try std.Io.Dir.cwd().createFile(io, args[2], .{});

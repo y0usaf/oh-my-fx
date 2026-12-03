@@ -104,8 +104,6 @@ pub const UserSettingsPatch = struct {
     provider: ?model_provider.ProviderId = null,
     permission_mode: ?types.PermissionMode = null,
     credential_source: ?types.CredentialSource = null,
-    /// Removes the key entirely so resolution returns to plain precedence.
-    /// Distinct from a null `credential_source`, which means "leave unchanged".
     clear_credential_source: bool = false,
     yolo_acknowledged: ?bool = null,
     effort: ?types.ReasoningEffort = null,
@@ -121,9 +119,7 @@ pub const UserSettingsPatch = struct {
     notification_attention_required: ?bool = null,
     notification_max: ?bool = null,
     experimental_hooks: ?bool = null,
-    /// `light`, `dark`, or a theme file name under ~/.fx/themes.
     theme: ?[]const u8 = null,
-    /// `sandbox_team` and `sandbox_project`, Vercel names the remote runner copies to.
     sandbox_team: ?[]const u8 = null,
     sandbox_project: ?[]const u8 = null,
     auto_upgrade: ?bool = null,
@@ -136,17 +132,10 @@ pub const UserSettingsPatch = struct {
     cache_warming: ?bool = null,
     rex_session_rename: ?bool = null,
     message_background: ?bool = null,
-    /// `experimental.sandbox_execution`, the profile-only switch for sandboxed shell runs.
     experimental_sandbox_execution: ?bool = null,
-    /// `experimental.monitor`, the profile-only switch for the monitor tool.
     experimental_monitor: ?bool = null,
-    /// One `tool_placement.<tool>` entry.
     tool_placement: ?ToolPlacementPatch = null,
-    /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
     shortcut: ?ShortcutPatch = null,
-    /// Removes a plain setting, such as `fast_mode` or `status_line.context`,
-    /// so it falls back to its default. Distinct from the fields above, where
-    /// null means "leave unchanged".
     remove: ?[]const u8 = null,
 
     fn isEmpty(self: UserSettingsPatch) bool {
@@ -191,29 +180,17 @@ pub const UserSettingsPatch = struct {
 };
 
 pub const ToolPlacementPatch = struct {
-    /// A built-in tool that can move, `tool_placement.Tool`.
     tool: []const u8,
-    /// `toolbox` or `direct`.
     placement: []const u8,
 };
 
-/// Decides whether a whole `shortcuts` object is valid after a change. The
-/// shortcut grammar lives above this module, so the caller passes it in.
 pub const ShortcutCheck = *const fn (object: std.json.Value) bool;
 
 pub const ShortcutPatch = struct {
-    /// The chord to write, spelled canonically when the store writes it. When
-    /// it is null, `key` is used as the raw entry name, such as a malformed
-    /// entry that `unset` removes.
     chord: ?shortcut_rules.Chord = null,
     key: []const u8 = "",
-    /// A model preset as JSON text to add, or null. Null with `command` null
-    /// removes the key.
     action_json: ?[]const u8,
-    /// One fx command line to add, written as a JSON string such as "/fast". The
-    /// store builds the string itself, so the caller's text needs no encoding.
     command: ?[]const u8 = null,
-    /// Run on the whole object after the change; a false result refuses it.
     check: ShortcutCheck,
 };
 
@@ -393,8 +370,6 @@ const SettingsMutation = union(enum) {
     }
 };
 
-/// What a tightening read-only open changed: `~/.fx` or `settings.json` let
-/// group or others write, and the open took that write access away.
 pub const Tightened = struct {
     home: bool = false,
     settings: bool = false,
@@ -409,8 +384,6 @@ pub const Store = struct {
     display_root: []u8,
     availability: Availability,
     mode: OpenMode,
-    /// A read-only open removes group and other write access instead of
-    /// refusing it. Only `initFromHomeTighteningReadOnly` sets it.
     tighten_loose_modes: bool = false,
     tightened: Tightened = .{},
     commit_count: usize = 0,
@@ -432,11 +405,6 @@ pub const Store = struct {
         return openFromHome(alloc, home_path, mode, false);
     }
 
-    /// A read-only open for startup: when `~/.fx` or `settings.json` lets
-    /// group or others write, it removes that access and records it in
-    /// `tightened` so startup can tell the user, instead of refusing to load.
-    /// It still refuses when the change fails, for example on a folder the
-    /// user does not own.
     pub fn initFromHomeTighteningReadOnly(alloc: Allocator, home_path: []const u8) !Store {
         return openFromHome(alloc, home_path, .read_only, true);
     }
@@ -1010,9 +978,6 @@ fn validateMutation(mutation: SettingsMutation) !void {
 
 pub const validateModel = durable_model.validate;
 
-/// Bounds on the gateway provider routing list (`provider_order`). Slugs are
-/// the gateway's provider identifiers (for example `anthropic`, `bedrock`,
-/// `vertexAnthropic`; case matters).
 pub const max_provider_order_entries: usize = 8;
 pub const max_provider_slug_bytes: usize = 64;
 
@@ -1059,20 +1024,14 @@ fn validateUserPatch(patch: UserSettingsPatch) !void {
     }
 }
 
-/// A plain setting `remove` may clear: a listed key that isn't a map, or one
-/// fixed child such as `status_line.context`.
 fn removablePath(path: []const u8) bool {
     if (settings_keys.unknownPart(path) != null) return false;
     const dot = std.mem.findScalar(u8, path, '.');
     const key = settings_keys.find(path[0 .. dot orelse path.len]) orelse return false;
-    // A map's entries are free-form; only a tool's placement is one fx sets.
     if (key.map) return tool_placement.toolOfKey(path) != null;
     return dot == null or key.children().len > 0;
 }
 
-/// Removes `path` and reports whether it was set. A parent object left empty
-/// goes too, and clearing `fast_mode` drops the fx-managed
-/// `fast_mode_model_bound` that belongs to it.
 fn removePath(object: *std.json.ObjectMap, path: []const u8) bool {
     const dot = std.mem.findScalar(u8, path, '.') orelse {
         const removed = object.orderedRemove(path);
@@ -1090,14 +1049,8 @@ fn removeChild(object: *std.json.ObjectMap, parent_key: []const u8, child: []con
     return true;
 }
 
-/// Longest key under `shortcuts`, in bytes. The shortcut map owns the limit;
-/// this store reads it from there.
 pub const max_shortcut_key_bytes = shortcut_rules.max_key_bytes;
 
-/// A key that names one `shortcuts` entry: printable ASCII without spaces. A
-/// dot is allowed, since a chord may be `ctrl+.`: the key is stored as one JSON
-/// object key, never as a path, so it can't reach a sibling entry. The caller
-/// spells the key canonically before it gets here.
 fn validShortcutKey(key: []const u8) bool {
     if (key.len == 0 or key.len > max_shortcut_key_bytes) return false;
     for (key) |byte| {
@@ -1106,15 +1059,11 @@ fn validShortcutKey(key: []const u8) bool {
     return true;
 }
 
-/// The entry name a patch writes: its chord spelled canonically into `buffer`,
-/// or its raw key when no chord is set. Null for a raw key that isn't valid.
 fn shortcutKeyText(patch: ShortcutPatch, buffer: *[max_shortcut_key_bytes]u8) ?[]const u8 {
     if (patch.chord) |chord| return chord.format(buffer);
     return if (validShortcutKey(patch.key)) patch.key else null;
 }
 
-/// Whether one existing key is the entry a patch names: the same chord in any
-/// spelling, or the exact raw name for a patch that carries no chord.
 fn keyNamesPatch(key: []const u8, patch: ShortcutPatch) bool {
     if (patch.chord) |chord| {
         const parsed = shortcut_rules.Chord.parseChecked(key) catch |err| switch (err) {
@@ -1126,27 +1075,17 @@ fn keyNamesPatch(key: []const u8, patch: ShortcutPatch) bool {
     return std.mem.eql(u8, key, patch.key);
 }
 
-/// Whether a reserved key's text spells `chord`'s canonical name in any case.
-/// The chord module parses case-insensitively, so this is exact: a key that
-/// spells the name of a non-reserved chord can't be reserved.
 fn reservedNameIs(key: []const u8, chord: shortcut_rules.Chord) bool {
     var buffer: [max_shortcut_key_bytes]u8 = undefined;
     const name = chord.format(&buffer) orelse return false;
     return std.ascii.eqlIgnoreCase(key, name);
 }
 
-/// The JSON value a set writes: a command line as a string, or a preset parsed
-/// from its JSON text, so a malformed preset never reaches the file.
 fn actionValue(arena: Allocator, patch: ShortcutPatch) !std.json.Value {
     if (patch.command) |command| return .{ .string = try arena.dupe(u8, command) };
     return std.json.parseFromSliceLeaky(std.json.Value, arena, patch.action_json.?, .{}) catch error.InvalidSettingsFormat;
 }
 
-/// Adds or removes one `shortcuts` entry in the fresh file, under the lock.
-/// A set refuses a key that already names the chord, in any spelling; a removal
-/// removes every key that names it and changes nothing when there is none.
-/// Either way the whole object must pass the caller's check, so a write never
-/// leaves an invalid map behind.
 fn applyShortcutPatch(arena: Allocator, root: *std.json.ObjectMap, patch: ShortcutPatch) !bool {
     var buffer: [max_shortcut_key_bytes]u8 = undefined;
     const key = shortcutKeyText(patch, &buffer) orelse return error.InvalidSettingsFormat;
@@ -1175,7 +1114,6 @@ fn applyShortcutPatch(arena: Allocator, root: *std.json.ObjectMap, patch: Shortc
             }
         }
         if (!removed) return false;
-        // An empty map is the same as no map, so the last unset drops the key.
         if (shortcut_entries.object.count() == 0) {
             _ = root.orderedRemove("shortcuts");
             return true;
@@ -1457,7 +1395,6 @@ fn applyUserPatchToRoot(
         application.changed = try putBool(arena, &experimental.object, "sandbox_execution", enabled) or application.changed;
     }
 
-    // The browser build has no monitor tool, so it writes no such setting.
     if (comptime !host_target.is_wasm) {
         if (patch.experimental_monitor) |enabled| {
             var experimental = if (root.object.getPtr("experimental")) |value| blk: {
@@ -1656,9 +1593,6 @@ fn cleanupLegacyWorkspacePreferences(
                 }
             }
         }
-        // A workspace entry can still hold the keys only fx config set writes,
-        // or the one fx config unset removes. Left there, the older copy
-        // would keep applying in that folder after the save reports success.
         for (configWrittenPaths(patch)) |maybe_path| {
             const path = maybe_path orelse continue;
             if (removePath(&entry.value_ptr.object, path)) {
@@ -1678,8 +1612,6 @@ fn cleanupLegacyWorkspacePreferences(
     }
 }
 
-/// The settings paths a patch from `fx config set` or `unset` writes that the
-/// `/settings` cleanup above doesn't already cover.
 fn configWrittenPaths(patch: UserSettingsPatch) [14]?[]const u8 {
     return .{
         if (patch.theme != null) "theme" else null,
@@ -2051,8 +1983,6 @@ fn putStringArray(
     return true;
 }
 
-/// The object at `name`, created when missing. A value that isn't an object
-/// was ignored by startup, so saving replaces it and logs what it dropped.
 fn ensureGroup(arena: Allocator, root: *std.json.ObjectMap, name: []const u8, changed: *bool) !*std.json.ObjectMap {
     const existing = root.get(name);
     if (existing == null or existing.? != .object) {
@@ -2411,7 +2341,6 @@ fn validateKnownSettingsObject(
         _ = context_limits.parseJsonObject(value) catch return error.InvalidSettingsFormat;
     }
     if (object.get("provider_order")) |value| {
-        // An empty array explicitly clears an inherited routing list.
         if (value != .array or value.array.items.len > max_provider_order_entries) {
             return error.InvalidSettingsFormat;
         }
@@ -2752,13 +2681,11 @@ test "workspace statusline patch writes globally and preserves nested leaf" {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
 
-    // Saving writes the status line under its current name.
     try std.testing.expect(parsed.value.object.get("statusLine") == null);
     const root_statusline = parsed.value.object.get("status_line").?.object;
     try std.testing.expectEqual(true, root_statusline.get("workspace").?.bool);
     try std.testing.expectEqual(@as(i64, 7), root_statusline.get("future").?.integer);
 
-    // A workspace copy keeps its name; workspace preferences are not saved.
     const nested_statusline = parsed.value.object.get("workspaces").?.object
         .get("/workspace").?.object.get("status_line").?.object;
     try std.testing.expectEqual(false, nested_statusline.get("workspace").?.bool);
@@ -2983,7 +2910,6 @@ test "fx config set and unset remove the workspace copy they would lose to" {
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 12), parsed.value.object.get("max_agent_steps").?.integer);
     try std.testing.expect(parsed.value.object.get("effort") == null);
-    // Nothing is left in the workspace entry, so it goes.
     if (parsed.value.object.get("workspaces")) |workspaces| try std.testing.expect(workspaces.object.get("/workspace") == null);
 }
 
@@ -3823,7 +3749,6 @@ test "tightening read-only open removes group and other write access and records
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home);
 
-    // The plain read-only open still refuses.
     try std.testing.expectError(error.PrivateStatePermissionsUnsupported, Store.initFromHome(alloc, home, .read_only));
 
     {
@@ -3849,7 +3774,6 @@ test "tightening read-only open removes group and other write access and records
 
 test "read-only settings refuse a group or an other write bit alone, and tightening clears it" {
     const alloc = std.testing.allocator;
-    // The home and file modes, and the modes tightening leaves.
     const cases = [_]struct { home: std.posix.mode_t, file: std.posix.mode_t, tight_home: std.posix.mode_t, tight_file: std.posix.mode_t }{
         .{ .home = 0o725, .file = 0o644, .tight_home = 0o705, .tight_file = 0o644 },
         .{ .home = 0o707, .file = 0o644, .tight_home = 0o705, .tight_file = 0o644 },
@@ -5016,7 +4940,6 @@ test "an unset removes a reserved entry under another spelling" {
     var store = try Store.initFromHome(alloc, home, .writable);
     defer store.deinit(alloc);
 
-    // The first reserved table entry is Ctrl+C; the file holds it in another case.
     var outcome = try store.applyUserPatch(alloc, .{ .shortcut = .{ .chord = shortcut_rules.reserved[0].chord, .action_json = null, .check = acceptShortcuts } });
     defer outcome.deinit(alloc);
     try std.testing.expect(outcome == .committed);

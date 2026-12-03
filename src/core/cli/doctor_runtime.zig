@@ -43,7 +43,6 @@ pub const Check = struct {
     status: CheckStatus,
     detail: []const u8,
     owned_detail: ?[]u8 = null,
-    /// What to run or change, for a check that found a problem.
     fix: ?[]const u8 = null,
     owned_fix: ?[]u8 = null,
 
@@ -63,7 +62,6 @@ pub const Snapshot = struct {
     permission_mode: types.PermissionMode,
     agent_step_limit: usize,
     checks: []Check,
-    /// The workspace is in a git repository, where fx pr and fx issue work.
     in_git_repository: bool = false,
 
     pub fn deinit(self: *Snapshot, alloc: Allocator) void {
@@ -76,7 +74,6 @@ pub const Snapshot = struct {
     }
 };
 
-/// Reads the hooks of a workspace for doctor's hooks check. Tests stand in for it, so they never read a real profile.
 pub const HookSummaryFn = *const fn (Allocator, bool, []const u8, []const u8) anyerror!output_contracts.HooksSummary;
 
 const CollectOptions = struct {
@@ -86,9 +83,6 @@ const CollectOptions = struct {
     summarize_hooks: HookSummaryFn = hook_verbs.loadSummary,
 };
 
-/// The checks that read only this machine, except the saved sessions, which
-/// `appendStateChecks` checks. The network and process checks live in
-/// `doctor_probes.zig`.
 pub fn collect(
     alloc: Allocator,
     secret_store: host.SecretStore,
@@ -131,7 +125,6 @@ pub fn collect(
     }
 
     var detailed = config_runtime.loadMergedSettingsDetailed(alloc, snapshot.workspace_root) catch |err| {
-        // Settings are unreadable, so no remembered choice is available to honour.
         snapshot.auth = try auth_runtime.loadStatusSnapshot(alloc, secret_store, null);
         try appendConfigLoadFailureCheck(&checks, alloc, "config", "failed to load config", err);
         try appendMcpConfigCheck(&checks, alloc, mcp_config_diagnostic);
@@ -200,7 +193,6 @@ fn appendConfigDiagnosticChecks(
             try appendCheckOwnedStaticFix(checks, alloc, "config", .warn, detail, "fix, disable, or remove that mod, then run fx doctor again");
             continue;
         }
-        // The cause is an environment variable, not a settings file.
         if (diagnostic.cause == .unsupported_proxy) {
             const detail = try alloc.dupe(u8, diagnostic.message orelse "a proxy variable is not used");
             try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, detail, "set the proxy variable to an http:// URL, or unset it");
@@ -236,7 +228,6 @@ fn appendConfigDiagnosticChecks(
     }
 }
 
-/// What to change for a diagnostic that leaves its settings file in use.
 fn configWarningFix(alloc: Allocator, diagnostic: config_runtime.ConfigDiagnostic, file: []const u8) ![]u8 {
     return switch (diagnostic.cause) {
         .invalid_additional_directories => alloc.print("fix additional_directories in {s}", .{file}),
@@ -253,8 +244,6 @@ fn configWarningFix(alloc: Allocator, diagnostic: config_runtime.ConfigDiagnosti
     };
 }
 
-/// Warns about each key fx doesn't know in the profile and project settings
-/// files, with the closest known key. Startup ignores these keys silently.
 fn appendUnknownSettingChecks(
     checks: *std.ArrayList(Check),
     alloc: Allocator,
@@ -271,7 +260,6 @@ fn appendUnknownSettingChecksFor(
     display_path: []const u8,
     file: settings_keys.File,
 ) !void {
-    // An unreadable or malformed file is already reported by the config check.
     const loaded = config_runtime.readSettingsFileJson(alloc, path) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return,
@@ -294,8 +282,6 @@ fn appendUnknownSettingChecksFor(
     }
 }
 
-/// Warns about a saved `permission_mode: "yolo"`, the older name for
-/// `full-access`.
 fn appendOldYolo(checks: *std.ArrayList(Check), alloc: Allocator, object: std.json.ObjectMap, workspace: ?[]const u8, display_path: []const u8) !void {
     const mode = object.get("permission_mode") orelse return;
     if (mode != .string or !std.mem.eql(u8, mode.string, "yolo")) return;
@@ -316,7 +302,6 @@ fn appendConfigCheck(
     }
     const user_exists = user_present and !configLayerRejected(diagnostics, .user);
     const repo_exists = repo_present and !configLayerRejected(diagnostics, .project);
-    // A file that exists but is ignored gets its own fail line.
     if (!user_exists and !repo_exists) return;
 
     const detail = try formatConfigPresence(alloc, user_exists, repo_exists);
@@ -333,7 +318,6 @@ fn configLayerRejected(
     return false;
 }
 
-/// Whether startup ignores the whole file for this cause.
 fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")) bool {
     {
         switch (cause) {
@@ -363,7 +347,6 @@ fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")
     }
 }
 
-/// The command that signs in to `provider`.
 pub fn loginCommand(provider: model_provider.ProviderId) []const u8 {
     return switch (provider) {
         .gateway => "fx login",
@@ -485,7 +468,6 @@ fn appendResolvedStartupCheck(
     if (snapshot.owned_model) |model| alloc.free(model);
     snapshot.owned_model = null;
     const selected = selection catch |err| {
-        // Startup refuses this provider, so no model would run.
         snapshot.model = "";
         const fix: []const u8 = switch (err) {
             error.CodexModelNotSelected => "fx provider codex",
@@ -519,23 +501,14 @@ fn formatConfigLoadFailure(alloc: Allocator, prefix: []const u8, err: anyerror) 
     return alloc.print("{s}: {s}", .{ prefix, @errorName(err) });
 }
 
-/// How `appendStateChecks` checks the saved sessions.
 pub const StateOptions = struct {
     orphans: session_adapter.OrphanSweep = .count,
-    /// Plain `fx doctor` uses `exists`; `fx doctor --deep` reads and hashes
-    /// every blob.
     blobs: @FieldType(session_adapter.DoctorOptions, "blobs") = .hash,
     stop: @FieldType(session_adapter.DoctorOptions, "stop") = null,
     progress: @FieldType(session_adapter.DoctorOptions, "progress") = null,
-    /// The limit `stop` enforces, in milliseconds, for the report; null when
-    /// there is none.
     limit_ms: ?i64 = null,
 };
 
-/// Reports damaged sessions, and counts side folders whose session is gone
-/// or removes them, as `options.orphans` says (D36). Rebuilds nothing.
-/// `collect` leaves these checks out, so `fx doctor` can run them while it
-/// waits on the network checks.
 pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, options: StateOptions) !void {
     var store = session_adapter.Store.openFromEnv(alloc) catch |err| {
         const status: CheckStatus = if (err == error.HomeNotSet) .warn else .fail;
@@ -576,7 +549,6 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
             try alloc.dupe(u8, "sessions saved by an older fx were not all read");
         try appendCheckOwned(checks, alloc, "sessions", .ok, detail);
     }
-    // The limit covers v1's unconverted sessions too (D73).
     if (report.checked + report.unfinished < report.sessions + report.unconverted) try appendSessionDiagnosticsTruncatedCheck(checks, alloc, report.checked + report.unfinished);
     if (report.removable > 0) try appendRemovableFoldersCheck(checks, alloc, report.removable);
     if (report.removed > 0) {
@@ -609,7 +581,6 @@ fn appendRemovableFoldersCheck(checks: *std.ArrayList(Check), alloc: Allocator, 
     try appendCheckOwnedStaticFix(checks, alloc, "session", .warn, detail, "fx doctor --fix");
 }
 
-/// The sessions could not be inspected at all.
 fn appendStateFailure(checks: *std.ArrayList(Check), alloc: Allocator, status: CheckStatus, err: anyerror) !void {
     const fix = switch (err) {
         error.HomeNotSet => "set HOME, then run fx doctor again",
@@ -619,11 +590,8 @@ fn appendStateFailure(checks: *std.ArrayList(Check), alloc: Allocator, status: C
     try appendCheckOwnedStaticFix(checks, alloc, "state", status, try alloc.print("failed to inspect sessions: {s}", .{@errorName(err)}), fix);
 }
 
-/// A session an older fx saved that can't be converted, with what
-/// `fx session recover` copies of it (D73). Its v1 folder is kept.
 fn appendStuckCheck(checks: *std.ArrayList(Check), alloc: Allocator, stuck: session_adapter.Doctor.Stuck) !void {
     if (stuck.recover == .nothing) {
-        // The one problem with no fix: fx can copy nothing out of it.
         const detail = try alloc.print(
             "session {s} saved by an older fx can't be converted: {s}; nothing in it can be copied, so it is kept as it is",
             .{ stuck.id, stuck.reason },
@@ -664,7 +632,6 @@ fn appendSessionsCountCheck(
     older_saved: bool,
 ) !void {
     if (count == 0) {
-        // Sessions only an older fx saved are not "no sessions" (D73).
         if (!older_saved) try appendCheck(checks, alloc, "sessions", .ok, "no saved sessions yet");
         return;
     }
@@ -673,7 +640,6 @@ fn appendSessionsCountCheck(
     try appendCheckOwned(checks, alloc, "sessions", .ok, detail);
 }
 
-/// Returns whether the workspace is in a git repository.
 fn appendGitCheck(checks: *std.ArrayList(Check), alloc: Allocator, workspace_root: []const u8) !bool {
     if (!try inGitRepository(alloc, workspace_root)) {
         try checks.append(alloc, .{ .name = "git", .status = .warn, .detail = "this folder is not in a git repository; fx pr and fx issue need one", .fix = "run git init here, or run fx in a repository" });
@@ -702,7 +668,6 @@ fn appendGitCheck(checks: *std.ArrayList(Check), alloc: Allocator, workspace_roo
     return true;
 }
 
-/// Whether `workspace_root` or a folder above it has a `.git` file or folder.
 fn inGitRepository(alloc: Allocator, workspace_root: []const u8) !bool {
     var dir: ?[]const u8 = workspace_root;
     while (dir) |current| : (dir = std.Io.Dir.path.dirname(current)) {
@@ -711,7 +676,6 @@ fn inGitRepository(alloc: Allocator, workspace_root: []const u8) !bool {
     return false;
 }
 
-/// The running fx, and any other `fx` on PATH that a shell could run instead.
 fn appendInstallCheck(checks: *std.ArrayList(Check), alloc: Allocator, version: []const u8, channel: []const u8) !void {
     const self_path = std.process.executablePathAlloc(io_mod.getIo(), alloc) catch {
         try appendCheckOwnedStaticFix(checks, alloc, "install", .warn, try alloc.print("fx {s}; fx could not find its own binary", .{version}), "reinstall fx from https://fx.sh, then run fx doctor again");
@@ -738,8 +702,6 @@ fn appendInstallCheck(checks: *std.ArrayList(Check), alloc: Allocator, version: 
     }
 }
 
-/// Notes the fx at `candidate`, which resolves to `real`, unless that is the running fx (`self_real`) or one already
-/// noted. Takes `real`: it is freed, or kept in `seen`, which the caller frees.
 fn noteOtherFx(checks: *std.ArrayList(Check), alloc: Allocator, seen: *std.ArrayList([]u8), self_real: []const u8, candidate: []const u8, real: []u8) !void {
     var known = std.mem.eql(u8, real, self_real);
     for (seen.items) |item| known = known or std.mem.eql(u8, item, real);
@@ -765,7 +727,6 @@ fn appendOtherFxCheck(checks: *std.ArrayList(Check), alloc: Allocator, candidate
     );
 }
 
-/// FX_ values that startup cannot read and replaces silently.
 fn appendEnvChecks(
     checks: *std.ArrayList(Check),
     alloc: Allocator,
@@ -787,14 +748,12 @@ fn appendEnvChecks(
     };
 }
 
-/// Skill files that skill discovery skips, with their paths.
 fn appendSkillChecks(checks: *std.ArrayList(Check), alloc: Allocator, workspace_root: []const u8, root_policy: skill_contract.RootPolicy) !void {
     var loaded = try skill_loading.loadSkills(alloc, workspace_root, root_policy);
     defer loaded.deinit(alloc);
     for (loaded.diagnostics) |diagnostic| try appendSkillDiagnosticCheck(checks, alloc, diagnostic);
 }
 
-/// The warning for one skill file that discovery skips. Its fix is fixed text, so only the detail is allocated.
 fn appendSkillDiagnosticCheck(checks: *std.ArrayList(Check), alloc: Allocator, diagnostic: skill_runtime.SkillDiagnostic) !void {
     const why: struct { []const u8, []const u8 } = switch (diagnostic.scope) {
         .root => .{ "could not be read, so some skills may be missing", "fix access to that folder" },
@@ -810,8 +769,6 @@ fn appendSkillDiagnosticCheck(checks: *std.ArrayList(Check), alloc: Allocator, d
     try appendCheckOwnedStaticFix(checks, alloc, "skills", .warn, try alloc.print("{s} {s}", .{ place, why[0] }), why[1]);
 }
 
-/// The place a skill diagnostic names. A mod's skill names its mod, so the
-/// person knows which install to fix. The caller owns the result.
 fn skillDiagnosticPlace(alloc: Allocator, diagnostic: skill_runtime.SkillDiagnostic) ![]u8 {
     if (diagnostic.source == .mod) {
         if (skill_runtime.modNameOfVersionPath(diagnostic.path)) |name| {
@@ -821,7 +778,6 @@ fn skillDiagnosticPlace(alloc: Allocator, diagnostic: skill_runtime.SkillDiagnos
     return alloc.dupe(u8, diagnostic.path);
 }
 
-/// Profile and theme names defined by two or more enabled mods.
 fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx_dir: ?[]const u8) !void {
     if (comptime build_options.libfx) return;
     const fx_dir = home_fx_dir orelse return;
@@ -874,7 +830,6 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
     }
 }
 
-/// One warning for a name that two or more mods define. `kind` starts its sentence and `fix` is not allocated.
 fn appendModClashCheck(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, comptime kind: []const u8, subject: []const u8, mods: []const []u8, fix: []const u8) !void {
     const mod_list = try joinNames(alloc, mods);
     defer alloc.free(mod_list);
@@ -913,8 +868,6 @@ fn appendCheck(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8
     });
 }
 
-/// Appends a check that owns its detail and its fix, if it has one. Both are
-/// freed when the append fails.
 pub fn appendCheckOwnedFix(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, status: CheckStatus, detail: []u8, fix: ?[]u8) !void {
     errdefer alloc.free(detail);
     errdefer if (fix) |owned| alloc.free(owned);
@@ -928,13 +881,11 @@ pub fn appendCheckOwnedFix(checks: *std.ArrayList(Check), alloc: Allocator, name
     });
 }
 
-/// Like `appendCheckOwnedFix`, for a fix that is not allocated.
 pub fn appendCheckOwnedStaticFix(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, status: CheckStatus, detail: []u8, fix: []const u8) !void {
     errdefer alloc.free(detail);
     try checks.append(alloc, .{ .name = name, .status = status, .detail = detail, .owned_detail = detail, .fix = fix });
 }
 
-/// Like `appendCheckOwnedFix`, for a fix written from `fmt`. `detail` is freed when the fix can't be allocated either.
 fn appendCheckPrintedFix(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, status: CheckStatus, detail: []u8, comptime fmt: []const u8, args: anytype) !void {
     const fix = alloc.print(fmt, args) catch |err| {
         alloc.free(detail);
@@ -955,8 +906,6 @@ fn appendCheckOwned(checks: *std.ArrayList(Check), alloc: Allocator, name: []con
 
 const hook_list_hint = "Run fx hook list for details.";
 
-/// The `hooks` check: ok when hooks are off, or when the hook files load with no problem and the
-/// trust file is not refused. Otherwise it warns and names each problem. It never fails doctor.
 fn appendHooksCheck(
     checks: *std.ArrayList(Check),
     alloc: Allocator,
@@ -1047,10 +996,6 @@ fn appendMcpConfigCheck(
     }
 }
 
-/// One failure for each issue the MCP config inspection found: a server of
-/// `~/.fx/mcp.json` or of the project's `.mcp.json` that does not load
-/// (`builtin_mcp.inspectLocalConfig`), which reads the profile as the runtime
-/// does, so one bad entry never fails the file (`appendMcpConfigCheck`).
 fn appendMcpIssueChecks(checks: *std.ArrayList(Check), alloc: Allocator, issues: []const mcp_health.ConfigurationIssue) !void {
     for (issues) |issue| {
         if (issue.mod_name) |mod_name| {
@@ -1245,7 +1190,6 @@ test "session count check preserves empty and latest details" {
 
     try appendSessionsCountCheck(&checks, alloc, 0, "", false);
     try appendSessionsCountCheck(&checks, alloc, 2, "session-2", false);
-    // Sessions only an older fx saved are not "no sessions" (D73).
     try appendSessionsCountCheck(&checks, alloc, 0, "", true);
 
     try std.testing.expectEqual(@as(usize, 2), checks.items.len);
@@ -1257,8 +1201,6 @@ test "session count check preserves empty and latest details" {
     try std.testing.expectEqualStrings("2 saved session(s); latest=session-2", checks.items[1].detail);
 }
 
-/// Runs the hooks check, with hooks on, in a workspace whose `.fx/hooks.json` is `hooks_text`.
-/// The HOME folder is a temporary one, with no hook file of its own.
 fn runHooksCheck(alloc: Allocator, hooks_text: []const u8) !std.ArrayList(Check) {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1417,11 +1359,8 @@ fn releaseChecks(alloc: Allocator, checks: *std.ArrayList(Check)) void {
     checks.deinit(alloc);
 }
 
-/// Every check below is built under an allocator that fails at each allocation in turn, which a leak in any of
-/// them shows as a leak of the test allocator. Each one runs to the end when nothing fails.
 const checks_oom_allocator = @import("../shared/testing_allocator.zig").no_resize;
 
-/// A message written through a writer that can't grow reports `WriteFailed`; it is the allocation that failed.
 fn outOfMemory(err: anyerror) anyerror {
     return if (err == error.WriteFailed) error.OutOfMemory else err;
 }
@@ -1436,7 +1375,6 @@ fn checkEveryConfigDiagnostic(alloc: Allocator) !void {
             defer releaseChecks(alloc, &checks);
             const diagnostic: config_runtime.ConfigDiagnostic = .{ .layer = layer, .cause = cause, .setting_key = &key, .recovery_path = &recovery, .message = &message };
             appendConfigDiagnosticChecks(&checks, alloc, &.{diagnostic}) catch |err| return outOfMemory(err);
-            // Without a recovery path, a backup that can't be named gets the general fix.
             var without: std.ArrayList(Check) = .empty;
             defer releaseChecks(alloc, &without);
             appendConfigDiagnosticChecks(&without, alloc, &.{.{ .layer = layer, .cause = cause }}) catch |err| return outOfMemory(err);
@@ -1585,7 +1523,6 @@ fn checkOtherFxNotes(alloc: Allocator) !void {
         for (seen.items) |item| alloc.free(item);
         seen.deinit(alloc);
     }
-    // The running fx, two others, and one of those again: only the two others are noted, and every path is freed once.
     for ([_][]const u8{ "/opt/self/fx", "/opt/a/fx", "/opt/b/fx", "/opt/a/fx" }) |real| {
         const owned = try alloc.dupe(u8, real);
         try noteOtherFx(&checks, alloc, &seen, "/opt/self/fx", "/usr/local/bin/fx", owned);
@@ -1605,7 +1542,6 @@ fn checkEverySkillDiagnostic(alloc: Allocator) !void {
     for ([_]skill_runtime.SkillDiagnosticScope{ .root, .candidate }) |scope| {
         const causes = [_]skill_runtime.SkillDiagnosticCause{ .{ .invalid_metadata = .missing_name }, .linked_candidate_unavailable, .unreadable, .oversized };
         for (causes) |cause| {
-            // A mod's skill names its mod, so the place is a second allocation before the detail.
             const places = [_]struct { []const u8, skill_runtime.SkillSource }{
                 .{ "/h/.fx/skills/bad", .global_fx },
                 .{ "/h/.fx/mods/.store/glm-0123456789abcdef/skills/bad", .mod },
@@ -1686,7 +1622,6 @@ test "the env checks that run out of memory at any allocation leak nothing" {
     try env.put("FX_MAX_AGENT_STEPS", "many");
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
-    // Both words for the step limit: a limit of 0 is no limit.
     try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkBadEnv, .{@as(usize, 40)});
     try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkBadEnv, .{@as(usize, 0)});
 }
@@ -1789,7 +1724,6 @@ test "doctor reports command auth program resolution without running it" {
     try std.testing.expect(std.mem.findScalar(u8, c_esc.detail, 0x1b) == null);
     try std.testing.expect(std.mem.find(u8, c_esc.detail, "bad\\x1b[31mprog") != null);
 
-    // Relative PATH entries must be ignored even when they contain an executable.
     const cwd_path = try io_mod.realpathAlloc(alloc, ".");
     defer alloc.free(cwd_path);
     try std.testing.expect(std.mem.startsWith(u8, bin_dir, cwd_path));
@@ -1804,7 +1738,6 @@ test "doctor reports command auth program resolution without running it" {
     try std.testing.expectEqual(CheckStatus.fail, c_rel_path.status);
     try std.testing.expect(std.mem.find(u8, c_rel_path.detail, "not found or not executable") != null);
 
-    // Doctor never executed the helper script.
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "bin/ran.marker", .{}));
 }
 

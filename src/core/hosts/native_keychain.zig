@@ -24,29 +24,19 @@ const FindGenericPasswordFn = *const fn (
 
 pub const service_name = "FX_AI_GATEWAY_API_KEY";
 pub const gemini_api_key_service_name = "FX_GEMINI_API_KEY";
-/// The sign-in credentials the MCP engine hands fx to keep, a different format.
-/// Not `FX_MCP_OAUTH_CREDENTIALS_V2`: fx builds that still run read and
-/// rewrite that item (`mcp_host/credentials.zig` says why).
 pub const mcp_host_credentials_service_name = "FX_MCP_OAUTH_CREDENTIALS_V3";
 pub const oauth_session_service_name = "FX_OAUTH_SESSION_V1";
 pub const google_session_service_name = "FX_GOOGLE_SESSION_V1";
-/// The fx login's sign-outs that its issuer did not confirm, kept to revoke
-/// later (`auth/pending_revocation.zig`).
 pub const oauth_pending_revocations_service_name = "FX_OAUTH_PENDING_REVOCATIONS_V1";
-/// MCP logins' sign-outs that their server did not confirm, kept the same way.
 pub const mcp_pending_revocations_service_name = "FX_MCP_PENDING_REVOCATIONS_V1";
 
-/// Backing store for a resolved account name. Must outlive any argv built from it.
 pub const AccountBuffer = [256]u8;
 
 const passwd_scratch_bytes = 2048;
 const max_mcp_credentials_bytes: usize = 1024 * 1024;
 const max_oauth_session_bytes: usize = 64 * 1024;
 const max_google_session_bytes: usize = 256 * 1024;
-/// `pending_revocation.max_record_bytes`.
 const max_oauth_pending_revocations_bytes: usize = 256 * 1024;
-/// How long one Keychain call may take, in milliseconds; leased locks held
-/// across Keychain calls allow each call this much (`shared/leased_lock.zig`).
 pub const keychain_call_ms: i64 = 10_000;
 pub const keychain_process_timeout: std.Io.Timeout = .{
     .duration = .{
@@ -126,10 +116,6 @@ fn userDefaultKeychainAvailableForCommand(
     return error.KeychainReadFailed;
 }
 
-/// Returns a slice borrowing `buf`. `USER` stays authoritative when set, because it
-/// is the only way to target a non-login account. ACP clients launched by GUI editors
-/// inherit a thinner environment than a shell, so the operating system supplies the
-/// account when `USER` is absent instead of failing the read.
 fn accountName(buf: *AccountBuffer) Error![]const u8 {
     if (io_mod.getenv("USER")) |user| {
         if (user.len > 0 and user.len <= buf.len) {
@@ -168,13 +154,10 @@ pub fn load(alloc: std.mem.Allocator) !?[]u8 {
     return loadFromService(alloc, service_name);
 }
 
-/// Caller owns the returned slice and must zero and free it via `secret.zeroAndFree`.
 pub fn loadGeminiApiKey(alloc: std.mem.Allocator) !?[]u8 {
     return loadFromService(alloc, gemini_api_key_service_name);
 }
 
-/// Checks Keychain metadata only. It never asks Security.framework for the
-/// secret value and never spawns the `security` command-line tool.
 pub fn contains() Error!host.SecretStorePresence {
     return containsService(service_name);
 }
@@ -243,14 +226,7 @@ fn loadFromService(alloc: std.mem.Allocator, service: []const u8) !?[]u8 {
     return loadFromChild(alloc, &.{ "/usr/bin/security", "find-generic-password", "-a", account, "-s", service, "-w" });
 }
 
-/// Runs `argv`, a Keychain read that prints the secret, and returns its
-/// output without the trailing newline. The caller owns the result and frees
-/// it with `secret.zeroAndFree` and `alloc`. Public for
-/// `native_keychain_reply_tests.zig`, which runs a fake child in its place.
 pub fn loadFromChild(alloc: std.mem.Allocator, argv: []const []const u8) !?[]u8 {
-    // The reply buffer grows by realloc as the child prints, and every block it
-    // outgrows holds the secret, so it grows through an allocator that wipes
-    // the blocks it gives back. Its blocks come straight from `alloc`.
     var wiping: secret.Wiping = .init(alloc);
     const result = std.process.run(wiping.allocator(), io_mod.getIo(), .{
         .argv = argv,
@@ -316,10 +292,6 @@ const store_value_script =
     \\exit [lindex $result 3]
 ;
 
-// `security add-generic-password -w` uses a 128-byte interactive buffer. MCP's
-// aggregate credential store is larger, so use the native Security API through
-// the stable system osascript host. Account and service are non-secret argv;
-// credential bytes travel only through stdin/stdout.
 const mcp_keychain_script =
     \\ObjC.import("Security");
     \\ObjC.import("Foundation");
@@ -376,7 +348,6 @@ fn storeValueArgv() [3][]const u8 {
     return .{ "/usr/bin/expect", "-c", store_value_script };
 }
 
-/// The returned argv borrows `account_buf`, which must outlive it.
 pub fn storeInteractiveArgv(account_buf: *AccountBuffer) Error![8][]const u8 {
     if (!isAvailable()) return error.UnsupportedPlatform;
     return storeArgv(try accountName(account_buf));
@@ -385,12 +356,10 @@ pub fn storeInteractiveArgv(account_buf: *AccountBuffer) Error![8][]const u8 {
 pub fn storeInteractive() Error!void {
     if (!isAvailable()) return error.UnsupportedPlatform;
 
-    // Let macOS prompt for the secret; do not put it in argv.
     var account_buf: AccountBuffer = undefined;
     return runInteractiveStore(try storeInteractiveArgv(&account_buf));
 }
 
-/// The Gemini API key item, prompted the same way as `storeInteractive`.
 pub fn storeGeminiApiKeyInteractive() Error!void {
     if (!isAvailable()) return error.UnsupportedPlatform;
 
@@ -457,7 +426,6 @@ pub fn deleteGoogleSession(alloc: std.mem.Allocator) Error!bool {
     return deleteMcpValueMac(alloc, google_session_service_name);
 }
 
-/// Returns error.KeychainItemNotFound when no sign-out is kept.
 pub fn loadOAuthPendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
     if (comptime builtin.target.os.tag == .macos) return loadMcpValueMacControlled(alloc, oauth_pending_revocations_service_name, null);
     return error.UnsupportedPlatform;
@@ -477,7 +445,6 @@ pub fn deleteOAuthPendingRevocations(alloc: std.mem.Allocator) Error!bool {
     return error.UnsupportedPlatform;
 }
 
-/// Returns error.KeychainItemNotFound when no MCP sign-out is kept.
 pub fn loadMcpPendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
     if (comptime builtin.target.os.tag == .macos) return loadMcpValueMacControlled(alloc, mcp_pending_revocations_service_name, null);
     return error.UnsupportedPlatform;
@@ -497,7 +464,6 @@ pub fn deleteMcpPendingRevocations(alloc: std.mem.Allocator) Error!bool {
     return error.UnsupportedPlatform;
 }
 
-/// Returns error.KeychainItemNotFound when nothing was stored yet.
 pub fn loadMcpHostCredentials(alloc: std.mem.Allocator) Error!?[]u8 {
     return loadMcpValueMacControlled(alloc, mcp_host_credentials_service_name, null);
 }
@@ -632,9 +598,6 @@ const McpKeychainRunEvent = union(enum) {
 fn runMcpKeychainChild(
     context: *const McpKeychainRunContext,
 ) anyerror!std.process.RunResult {
-    // The reply can hold a saved session or MCP credentials, so its buffer grows
-    // through an allocator that wipes the blocks it gives back (see
-    // `loadFromChild`). The result's blocks come straight from `context.alloc`.
     var wiping: secret.Wiping = .init(context.alloc);
     return std.process.run(wiping.allocator(), io_mod.getIo(), .{
         .argv = context.argv,
@@ -644,9 +607,6 @@ fn runMcpKeychainChild(
     });
 }
 
-/// Ends a keychain call's watch when its cancel flag is set or, with a deadline,
-/// when that passes. See `select_watch` for why the caller stops the watch
-/// instead of cancelling it.
 const KeychainCondition = struct {
     cancel_flag: ?*const std.atomic.Value(bool),
     deadline: ?std.Io.Clock.Timestamp = null,
@@ -665,8 +625,6 @@ const KeychainCondition = struct {
 
 const KeychainWatch = select_watch.Watch(KeychainCondition);
 
-/// Cancels a keychain read that is still running. A result that arrives anyway
-/// can hold credentials, so its output is zeroed before it is freed.
 fn abandonMcpKeychainRun(
     alloc: std.mem.Allocator,
     select: *std.Io.Select(McpKeychainRunEvent),
@@ -682,7 +640,6 @@ fn abandonMcpKeychainRun(
     };
 }
 
-/// Public for `native_keychain_reply_tests.zig`, which runs a fake child.
 pub fn runMcpKeychainProcess(
     alloc: std.mem.Allocator,
     argv: []const []const u8,
@@ -745,9 +702,6 @@ fn writeMcpStoreInputAll(input: std.Io.File, value: []const u8) anyerror!void {
     return input.writeStreamingAll(io_mod.getIo(), value);
 }
 
-/// Writes `value` to the store child's stdin by `deadline`. A child that
-/// stops reading is killed then, which ends the write; nothing has waited on
-/// it yet, so its pid is still its own. The caller's `child.kill` reaps it.
 fn writeMcpStoreInput(
     child: *std.process.Child,
     input: std.Io.File,
@@ -787,8 +741,6 @@ fn writeMcpStoreInput(
     }
 }
 
-/// Kills the store child, which ends a write it stopped reading, then takes
-/// the write's result.
 fn stopMcpStoreInput(
     select: *std.Io.Select(McpStoreInputEvent),
     watch: *KeychainWatch,
@@ -805,10 +757,6 @@ fn waitForMcpStoreChild(child: *std.process.Child) anyerror!std.process.Child.Te
     return child.wait(io_mod.getIo());
 }
 
-/// Cancels the store's wait, then kills and reaps the child unless that wait
-/// already reaped it. A cancelled `child.wait` clears `child.id` without
-/// reaping, so the caller's deferred `child.kill` would leave it running. The
-/// pid cannot have been reused, because nothing has reaped it.
 fn abandonMcpStore(
     select: *std.Io.Select(McpStoreEvent),
     watch: *KeychainWatch,
@@ -878,7 +826,6 @@ fn storeMcpValueMacControlled(
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
     const argv = mcpScriptArgv("store", account, service);
-    // One deadline for the call: writing the value and waiting for the child.
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), keychain_process_timeout.duration);
     var child = std.process.spawn(io_mod.getIo(), .{
         .argv = &argv,
@@ -1119,8 +1066,6 @@ test "cancellable MCP Keychain store wait interrupts a stalled child" {
     );
     thread.join();
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
-    // The cancelled wait clears child.id, so the deferred kill does nothing.
-    // The store must have killed and reaped the child itself.
     try std.testing.expectEqual(@as(std.c.pid_t, -1), std.c.waitpid(pid, null, std.c.W.NOHANG));
 }
 
@@ -1139,7 +1084,6 @@ test "a store value written to a child that doesn't read it ends at the deadline
     const input = child.stdin orelse return error.TestUnexpectedResult;
     child.stdin = null;
     defer input.close(std.testing.io);
-    // Larger than any pipe's buffer, so the write blocks on a reader that never reads.
     const value = try std.testing.allocator.alloc(u8, 1024 * 1024);
     defer std.testing.allocator.free(value);
     @memset(value, 'x');
@@ -1147,7 +1091,6 @@ test "a store value written to a child that doesn't read it ends at the deadline
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .raw = .fromMilliseconds(100), .clock = .awake });
     try std.testing.expectError(error.KeychainWriteFailed, writeMcpStoreInput(&child, input, value, null, deadline));
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 2_000);
-    // Killed, not yet reaped: the store's deferred kill reaps it.
     try std.testing.expectEqual(pid, child.id.?);
 }
 

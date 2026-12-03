@@ -1,13 +1,3 @@
-//! Drives the per-connection request bounds (`src/gateway/request_deadlines.zig`)
-//! for the TLA+ driver in this folder. It reads one JSON operation per line
-//! from the file named by its first argument and writes one JSON result per
-//! operation to the file named by its second.
-//!
-//! The lab owns the clock, which the module never reads: one model tick is
-//! `tick_ms` milliseconds, and the bounds are the model's, in ticks. It knows
-//! nothing else about the model. After every operation it reports the wait
-//! the module is in, how long that wait and the response's silence have
-//! lasted, and whether the module says the wait has run out.
 const std = @import("std");
 const request_deadlines = @import("request_deadlines");
 
@@ -42,7 +32,6 @@ const Lab = struct {
     cause: ?request_deadlines.Wait = null,
     waited_ms: u64 = 0,
 
-    // A start far from zero, so a module that subtracts the wrong way shows.
     const epoch_ms: u64 = 1_000_000;
 
     fn init() Lab {
@@ -70,8 +59,6 @@ fn run(lab: *Lab, op: Op) ?[]const u8 {
     }
     if (lab.ended != .no) return "the request has ended";
     if (is(op.op, "tick")) {
-        // Time always moves. The model's clocks stop at their cap, and
-        // `ticks` reports them capped the same way.
         lab.now_ms += tick_ms;
     } else if (is(op.op, "connects")) {
         lab.deadlines.connected(lab.now_ms);
@@ -117,7 +104,6 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    // driver.ts always passes the operations file and the results file.
     if (args.len != 3) return error.ExpectedOpsAndResultsPaths;
     const input = try std.Io.Dir.cwd().readFileAlloc(io, args[1], arena, .limited(1 << 30));
     var file = try std.Io.Dir.cwd().createFile(io, args[2], .{});

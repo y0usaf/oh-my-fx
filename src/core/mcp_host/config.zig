@@ -1,7 +1,3 @@
-//! fx's MCP servers as the engine runs them. Each config from `builtins/mcp.zig`
-//! `loadNativeConfigs` (profile first, then the project's) becomes an
-//! `mcp.engine.Config`, or is held back with the reason, which fx shows.
-
 const std = @import("std");
 const credentials = @import("credentials.zig");
 const mcp = @import("../../mcp/mcp.zig");
@@ -11,21 +7,12 @@ const slack = @import("slack.zig");
 const Allocator = std.mem.Allocator;
 const McpServerConfig = mcp_contract.McpServerConfig;
 
-/// Why a configured server is not given to the engine.
 pub const Held = enum {
-    /// `"enabled": false`.
     disabled,
-    /// A project server nobody approved yet.
     waiting_for_approval,
-    /// A project server the user rejected.
     rejected,
-    /// `"type": "sse"`: HTTP+SSE is deprecated and the engine doesn't speak it.
-    /// `"type": "acp"` from an editor: a draft that ACP v1 doesn't define.
     unsupported,
-    /// A header, token, or client secret names an environment variable that isn't set.
     missing_env,
-    /// A header or token names an environment variable whose value a header
-    /// can't carry: a line break or another control character.
     invalid_env,
 };
 
@@ -35,36 +22,21 @@ pub const Server = struct {
     scope: mcp_contract.ConfigScope,
     mod_name: ?[]const u8 = null,
     transport: mcp_contract.McpTransport,
-    /// An HTTP server's URL, which also keys its credential; null for stdio.
     url: ?[]const u8,
-    /// What a stdio server runs, to show what is trusted.
     command: ?[]const u8,
     callback_port: ?u16,
-    /// Signs in as fx's Slack app, whose redirect says `localhost`.
     slack_app: bool = false,
     held: ?Held = null,
-    /// An editor's server whose tools go to the model every turn (ACP
-    /// `_meta.fx.alwaysLoaded`).
     always_loaded: bool = false,
-    /// The variable a `missing_env` or `invalid_env` server names.
     missing: ?[]const u8 = null,
-    /// The workspace a `.mcp.json` server comes from: its saved login is that
-    /// workspace's own. Null for every other server.
     workspace: ?[]const u8 = null,
-    /// Its launch config matches other sessions' often enough to run one copy
-    /// for all of them (`isShared`); the runtime routes it to the owner once
-    /// that lands (`src/core/mcp_host/share_key.zig`).
     shared: bool = false,
 
-    /// What an HTTP server's login is saved under.
     pub fn credentialKey(s: Server) credentials.Key {
         return .{ .name = s.name, .url = s.url.?, .workspace = s.workspace, .mod_name = s.mod_name };
     }
 };
 
-/// `configs` copied into `arena`. The engine copies what it keeps, and the
-/// runtime keeps these too: a shared server registers its config with the
-/// owner, and one that cannot share runs from it here instead.
 pub fn keepEngineConfigs(arena: Allocator, configs: []const mcp.engine.Config) Allocator.Error![]mcp.engine.Config {
     const out = try arena.alloc(mcp.engine.Config, configs.len);
     for (configs, out) |c, *copy| {
@@ -101,15 +73,11 @@ pub fn keepEngineConfigs(arena: Allocator, configs: []const mcp.engine.Config) A
 
 pub const Resolved = struct {
     servers: []Server,
-    /// Per server: whether it is shared (see `isShared`). The runtime shares
-    /// its copy of the server once it routes by this.
     shared: []bool,
-    /// What the engine runs, in order: `engine[i]` is `servers[engine_server[i]]`.
     engine: []mcp.engine.Config,
     engine_server: []usize,
 };
 
-/// The command and its arguments as one line, quoting what a shell would split.
 fn commandLine(arena: Allocator, command: []const u8, args: []const []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (0..args.len + 1) |k| {
@@ -127,17 +95,11 @@ fn commandLine(arena: Allocator, command: []const u8, args: []const []const u8) 
     return out.items;
 }
 
-/// Allocates everything with `arena`; the engine copies what it keeps. Saved
-/// sign-in credentials are not read here: the runtime hands them to the
-/// engine from its own thread.
 pub fn resolve(
     arena: Allocator,
     configs: []const McpServerConfig,
     inherited: *const std.process.Environ.Map,
-    /// The workspace whose `.mcp.json` servers these are.
     workspace_root: []const u8,
-    /// The person's home directory, where a shared global server with no
-    /// `cwd` starts, so it never runs in one repo's directory.
     user_home: ?[]const u8,
 ) Allocator.Error!Resolved {
     const servers = try arena.alloc(Server, configs.len);
@@ -161,8 +123,6 @@ pub fn resolve(
         is_shared.* = isShared(c, s.held);
         s.shared = is_shared.*;
         if (s.held != null) continue;
-        // A shared server starts where a person expects: its own directory,
-        // else the project an editor or the repo named, else the user's home.
         const start_dir: ?[]const u8 = if (!s.shared)
             c.cwd
         else
@@ -176,7 +136,6 @@ pub fn resolve(
             auth.client_id = a.client_id;
             auth.client_metadata_url = a.client_metadata_url;
             auth.resource = a.resource;
-            // `oauth.scopes` stand in for the server's own list; a challenge's still win.
             if (a.scopes.len > 0) auth.scopes = try std.mem.join(arena, " ", a.scopes);
             if (a.client_secret_env) |variable| {
                 auth.client_secret = inherited.get(variable) orelse {
@@ -186,27 +145,17 @@ pub fn resolve(
                 };
             }
         }
-        // Slack registers no clients: without an app of the user's own, fx's
-        // Slack app signs in.
         if (auth.client_id == null and slack.isSlack(s.url)) auth.client_id = slack.client_id;
-        // Only Slack's own server signs in as fx's app, with the redirect
-        // and scopes the app has: another server that names fx's app signs
-        // in on its own, with a redirect Slack refuses.
         const fx_slack_app = if (auth.client_id) |id| std.mem.eql(u8, id, slack.client_id) else false;
         s.slack_app = fx_slack_app and slack.appServer(s.url);
         if (s.slack_app) {
             if (s.callback_port == null) s.callback_port = slack.callback_port;
             if (auth.scopes == null) auth.scopes = slack.scopes;
-            // Slack's tokens are for its origin with a trailing slash; the engine
-            // takes it only if it is the server's own.
             if (auth.resource == null) if (s.url) |url| {
                 auth.resource = try arena.print("{s}/", .{origin(url)});
             };
         }
-        // Where fx keeps logins, it decides each refresh.
         if (s.url != null) auth.refresh_via_host = true;
-        // The server's own limits: how long its start may take, and how long a
-        // request may go without an answer.
         var timeouts: @FieldType(mcp.engine.Options, "timeouts") = .{};
         timeouts.start_ms = c.startup_timeout_ms;
         timeouts.idle_ms = c.operation_timeout_ms;
@@ -217,9 +166,6 @@ pub fn resolve(
     return .{ .servers = servers, .shared = shared, .engine = engine.items, .engine_server = engine_server.items };
 }
 
-/// `servers` copied into `arena`, which outlives them: a server's strings
-/// that equal the ones its namesake in `prior` has are shared, so taking a
-/// config that changed little again costs little more than the list.
 pub fn keepServers(arena: Allocator, servers: []const Server, prior: []const Server) Allocator.Error![]Server {
     const out = try arena.alloc(Server, servers.len);
     for (servers, out) |s, *o| {
@@ -241,7 +187,6 @@ fn reuse(arena: Allocator, value: ?[]const u8, old: ?[]const u8) Allocator.Error
     return try arena.dupe(u8, v);
 }
 
-/// `url`'s scheme and authority, such as `https://mcp.slack.com`.
 fn origin(url: []const u8) []const u8 {
     const authority = (std.mem.find(u8, url, "://") orelse return url) + 3;
     return url[0 .. std.mem.findScalarPos(u8, url, authority, '/') orelse url.len];
@@ -258,26 +203,17 @@ fn heldFor(c: *const McpServerConfig) ?Held {
     return null;
 }
 
-/// A server is shared when it runs a process locally, nothing withholds it,
-/// and it does not opt out: one copy for every session whose launch config
-/// matches (`src/core/mcp_host/share_key.zig`).
 fn isShared(c: *const McpServerConfig, held: ?Held) bool {
     return c.transport == .stdio and c.enabled and held == null and c.acp_server_id == null and c.shared and c.source != .mod;
 }
 
-/// What a stdio server gets of fx's environment, as the MCP SDKs give it:
-/// these, then its config's `env`. Never fx's credentials or the rest.
 const inherited_names = [_][]const u8{ "HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER" };
 
-/// The engine's transport, or null when the server must be held back (and
-/// `s` says why).
 fn transportFor(
     arena: Allocator,
     c: *const McpServerConfig,
     inherited: *const std.process.Environ.Map,
     s: *Server,
-    /// Where a stdio server starts: the config's `cwd`, or the directory a
-    /// shared server is pinned to (`resolve`); null starts it in fx's own.
     start_dir: ?[]const u8,
 ) Allocator.Error!?mcp.engine.Transport {
     switch (c.transport) {
@@ -289,7 +225,6 @@ fn transportFor(
             const map = try arena.create(std.process.Environ.Map);
             map.* = .init(arena);
             for (inherited_names) |name| if (inherited.get(name)) |value| {
-                // An exported shell function isn't passed on.
                 if (!std.mem.startsWith(u8, value, "()")) try map.put(name, value);
             };
             for (c.env) |e| try map.put(e.key, e.value);
@@ -358,7 +293,6 @@ test "a server's startup and operation timeouts become its engine limits" {
     try testing.expectEqual(@as(u32, 600_000), r.engine[0].timeouts.?.hard_ms);
     try testing.expectEqual(@as(u32, 5_000), r.engine[1].timeouts.?.start_ms);
     try testing.expectEqual(@as(u32, 900_000), r.engine[1].timeouts.?.idle_ms);
-    // A request may go 15 minutes without an answer, so the 10-minute cap rises.
     try testing.expectEqual(@as(u32, 900_000), r.engine[1].timeouts.?.hard_ms);
 }
 
@@ -405,9 +339,7 @@ test "stdio and HTTP servers become engine configs; the rest are held back with 
     try testing.expectEqualStrings("t1", linear.transport.http.headers[0].value);
     try testing.expectEqualStrings("c1", linear.auth.client_id.?);
     try testing.expectEqualStrings("s1", linear.auth.client_secret.?);
-    // The runtime's thread hands over saved credentials later.
     try testing.expect(linear.auth.saved == null);
-    // fx keeps the logins, so it decides each refresh.
     try testing.expect(linear.auth.refresh_via_host);
     try testing.expectEqual(@as(?u16, 33418), r.servers[2].callback_port);
 
@@ -445,13 +377,11 @@ test "Slack signs in as fx's Slack app on port 3118 with the app's scopes, unles
     try testing.expect(r.engine[1].auth.resource == null);
     try testing.expect(r.engine[2].auth.client_id == null);
     try testing.expect(!r.servers[2].slack_app);
-    // Naming fx's Slack app doesn't make a server Slack: it signs in on its own.
     try testing.expectEqualStrings(slack.client_id, r.engine[3].auth.client_id.?);
     try testing.expect(!r.servers[3].slack_app);
     try testing.expect(r.servers[3].callback_port == null);
     try testing.expect(r.engine[3].auth.scopes == null);
     try testing.expect(r.engine[3].auth.resource == null);
-    // A port the config names wins.
     try testing.expect(r.servers[4].slack_app);
     try testing.expectEqual(@as(?u16, 4242), r.servers[4].callback_port);
 }
@@ -470,7 +400,6 @@ test "a stdio server gets only the MCP SDKs' few variables of fx's, then its own
     const configs = [_]McpServerConfig{.{ .name = "gh", .command = "gh-mcp", .env = &env }};
     const r = try resolve(arena_state.allocator(), &configs, &inherited, "/Users/example/repo", "/Users/example");
     const got = r.engine[0].transport.stdio.environ_map.?;
-    // SHELL held a function, so it isn't passed; the config's TERM wins.
     try testing.expectEqual(@as(usize, 6), got.count());
     for ([_][2][]const u8{ .{ "HOME", "/Users/me" }, .{ "LOGNAME", "me" }, .{ "PATH", "/usr/bin" }, .{ "USER", "me" }, .{ "TERM", "dumb" }, .{ "GITHUB_TOKEN", "g" } }) |pair| {
         try testing.expectEqualStrings(pair[1], got.get(pair[0]).?);
@@ -493,14 +422,10 @@ test "a shared stdio server starts in the directory its config names, its repo r
         .{ .name = "own", .command = "node", .args = &.{"s.js"}, .shared = false },
     };
     const r = try resolve(arena_state.allocator(), &configs, &inherited, "/Users/example/repo", "/Users/example");
-    // A config's own directory wins, for a shared server too.
     try testing.expectEqualStrings("/work/app", r.engine[0].transport.stdio.cwd.?);
-    // A global server never runs in one repo's directory.
     try testing.expectEqualStrings("/Users/example", r.engine[1].transport.stdio.cwd.?);
     try testing.expectEqualStrings("/Users/example/repo", r.engine[2].transport.stdio.cwd.?);
-    // An editor's server starts in the project it was given for.
     try testing.expectEqualStrings("/Users/example/repo", r.engine[3].transport.stdio.cwd.?);
-    // One that keeps its own copy keeps today's behavior.
     try testing.expect(r.engine[4].transport.stdio.cwd == null);
 }
 
@@ -523,7 +448,6 @@ test "a server is shared only when it is a local stdio server nothing withholds 
         r.servers[0].shared, r.servers[1].shared, r.servers[2].shared,
         r.servers[3].shared, r.servers[4].shared, r.servers[5].shared,
     });
-    // Until the runtime routes by it, a shared server still runs in this process's engine.
     try testing.expectEqual(@as(usize, 3), r.engine.len);
     try testing.expectEqualSlices(usize, &.{ 0, 1, 3 }, r.engine_server);
 }

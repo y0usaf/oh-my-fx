@@ -23,7 +23,6 @@ pub const AttemptEvidence = agent_stream_provider.AttemptEvidence;
 
 pub const StreamResult = agent_stream_provider.Result;
 
-/// A provider admits a request exactly once, before it can be sent.
 const InvocationAdmission = struct {
     attempt_evidence: *AttemptEvidence,
     trace_ctx: TraceContext,
@@ -51,19 +50,11 @@ const InvocationAdmission = struct {
     }
 };
 
-/// Every model request of the agent runtime passes here: the turn's
-/// requests, the same request sent again after a refreshed sign-in,
-/// compaction, and the requests beside a turn, such as titles and cache
-/// warming. A safety review sends from inside a tool's start, which
-/// `AgentRuntimeDeps.executeToolCall` holds before.
 pub fn streamModelCompletion(
     provider: agent_stream_provider.Provider,
     alloc: Allocator,
     request_value: agent_stream_provider.ModelRequest,
 ) !StreamResult {
-    // No model request leaves once a close has saved the turns
-    // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose). First, so
-    // a cancel that came with the close does not end the turn either.
     request_recovery.RequestRecovery.holdWhileClosing();
     if (request_value.cancel_flag.load(.seq_cst)) {
         return agent_stream_provider.failResult(error.Cancelled);
@@ -79,20 +70,13 @@ pub fn streamModelCompletion(
         .observed = if (observed) |*call| call else null,
     };
     var request = request_value;
-    // Every call goes through the wrapper, so the trace knows when its first
-    // output arrived. A bounded call's stream task ends before `stream`
-    // returns, so the wrapper outlives every event.
     request.events = .{ .context = &observed_events, .emit_fn = ObservedEvents.emit };
     request.admission = .{ .context = &admission, .admit_fn = InvocationAdmission.admit };
-    // Only the owned result escapes. HTTP and parser scratch is released after
-    // every attempt, including transport failure and cancellation.
     var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer scratch.deinit();
     const request_alloc = scratch.allocator();
     var result = provider.stream(request_alloc, request) catch |err| {
         if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled or request.cancel_flag.load(.seq_cst) } });
-        // A call cancelled or timed out after it streamed output keeps when
-        // that output arrived.
         runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, 0, 0, request.trace_ctx.turn_id, request.trace_ctx.step_id, request.trace_ctx.subagent_id, @errorName(err), "", .{}, .{
             .first_output_ms = firstOutputMs(started_at_ms, observed_events.first_output_at_ms),
         });
@@ -118,7 +102,6 @@ pub fn streamModelCompletion(
 const ObservedEvents = struct {
     upstream: agent_stream_provider.EventSink,
     observed: ?*observation.ModelCall,
-    /// When the call's first reasoning, text, or tool call arrived.
     first_output_at_ms: ?i64 = null,
     fn emit(raw: *anyopaque, event: agent_stream_provider.Event) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
@@ -138,9 +121,6 @@ const ObservedEvents = struct {
     }
 };
 
-/// The trace facts of a settled call. The reply's generation ID and provider
-/// are kept only as text a saved record accepts, and the effort label borrows
-/// from `sent_effort`, which the caller keeps for the call.
 fn gatewayCallFacts(completion: types.ModelCompletion, sent_effort: *const ?types.ReasoningEffort) runtime_telemetry.GatewayCallFacts {
     return .{
         .generation_id = checkedText(completion.generation_id),
@@ -221,8 +201,6 @@ fn recordProviderResultMetric(
     );
 }
 
-/// Milliseconds from a call's start to its first output, or null when none
-/// arrived.
 fn firstOutputMs(started_at_ms: i64, first_output_at_ms: ?i64) ?u32 {
     const at_ms = first_output_at_ms orelse return null;
     return @intCast(std.math.clamp(at_ms - started_at_ms, 0, std.math.maxInt(u32)));
@@ -254,8 +232,6 @@ test "the first output time keeps the first output and passes every event on" {
     try std.testing.expectEqual(@as(?i64, null), events.first_output_at_ms);
     ObservedEvents.emit(&events, .{ .reasoning_delta = "think" });
     try std.testing.expect(events.first_output_at_ms != null);
-    // A known value shows whether a later output writes the time again; the
-    // clock alone can read the same millisecond twice.
     events.first_output_at_ms = 1;
     ObservedEvents.emit(&events, .{ .content_delta = "text" });
     ObservedEvents.emit(&events, .{ .tool_started = .{ .id = "call_1", .name = "read" } });
@@ -294,7 +270,6 @@ test "a model call's output starts at its first output, once" {
 test "the time to first output is clamped to the trace's range" {
     try std.testing.expectEqual(@as(?u32, null), firstOutputMs(1_000, null));
     try std.testing.expectEqual(@as(?u32, 250), firstOutputMs(1_000, 1_250));
-    // A clock that stepped back gives zero, not a wrapped count.
     try std.testing.expectEqual(@as(?u32, 0), firstOutputMs(1_000, 900));
     try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), firstOutputMs(0, std.math.maxInt(i64)));
 }
@@ -508,12 +483,6 @@ test "the trace names the provider of a finished and a failed call" {
     try std.testing.expect(calls[1].isError());
 }
 
-/// The provider's words for `/trace`, clipped the way fx shows them, with
-/// the credential this call sent masked. Not every provider masks its error
-/// body, a provider can quote the request's key back, and trace output gets
-/// pasted into chats, so this masks it for every provider: in the body, and
-/// again after decoding, which can undo a JSON escape. The caller owns the
-/// result.
 fn traceErrorMessage(alloc: Allocator, status: std.http.Status, detail: []const u8, credential: ?[]const u8) ![]u8 {
     const masked = try alloc.dupe(u8, detail);
     defer alloc.free(masked);
@@ -526,13 +495,10 @@ fn traceErrorMessage(alloc: Allocator, status: std.http.Status, detail: []const 
 test "the trace's error message masks the key before clipping and after decoding" {
     const alloc = std.testing.allocator;
     const key = "fixture-secret-key";
-    // A JSON escape hides the key from a search until the message is decoded.
     const escaped = try traceErrorMessage(alloc, .unauthorized, "{\"error\":{\"message\":\"key fixture\\u002dsecret\\u002dkey refused\"}}", key);
     defer alloc.free(escaped);
     try std.testing.expect(std.mem.find(u8, escaped, "refused") != null);
     try std.testing.expect(std.mem.find(u8, escaped, key) == null);
-    // A long body clipped inside the key leaves a piece that no search
-    // after clipping finds.
     var long: [700]u8 = @splat('x');
     @memcpy(long[578..][0..key.len], key);
     const clipped = try traceErrorMessage(alloc, .unauthorized, &long, key);
@@ -565,15 +531,9 @@ pub const VisionToolMode = agent_stream_provider.VisionMode;
 
 pub const ToolImageProjection = struct {
     messages: []const types.ChatMessage,
-    /// True when at least one stored tool image was withheld from the request.
     stripped: bool,
 };
 
-/// Projects stored tool images into the request as `disposition` says, which
-/// the image route core decided (`src/core/images/image_route.zig`). Withheld
-/// images stay in the session image store, and each tool message that held
-/// one says why and what the model can do instead, so the next step is never
-/// a dead end.
 pub fn projectToolImageMessages(
     alloc: Allocator,
     messages: []const types.ChatMessage,
@@ -697,8 +657,6 @@ pub fn recordSelectedDynamicTools(alloc: Allocator, tools: *std.ArrayList(agent_
     for (execution.selected_dynamic_tools) |selected| try recordSelectedDynamicTool(alloc, tools, selected);
 }
 
-/// Adds or replaces one selected MCP definition. The parsed schema is
-/// allocated in `alloc`, which must outlive every step that advertises it.
 pub fn recordSelectedDynamicTool(alloc: Allocator, tools: *std.ArrayList(agent_stream_provider.DynamicFunctionTool), selected: @import("../../tooling/tool_mcp_runtime.zig").SelectedTool) !void {
     const name = selected.name;
     const schema_json = selected.schema_json;

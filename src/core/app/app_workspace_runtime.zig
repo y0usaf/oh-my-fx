@@ -123,7 +123,6 @@ pub fn Runtime(comptime App: type) type {
             invalidateScope(app);
         }
 
-        /// Installs `replacement` and clears it after taking ownership.
         pub fn install(app: *App, replacement: *Access) bool {
             if (comptime !runtime_profile.allows(App, .file_index)) {
                 app.workspace.access.deinit(app.alloc);

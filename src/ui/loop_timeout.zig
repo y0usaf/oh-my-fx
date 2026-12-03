@@ -17,9 +17,6 @@ pub const Facts = struct {
     animation_visible: bool = false,
     pacer_pending: bool = false,
     agent_active: bool = false,
-    /// Covers buffered terminal input across the action decoder (30 ms Esc flush),
-    /// theme monitor (75 ms candidate buffer), cursor probe, native clear probe,
-    /// and active bracketed paste.
     input_pending: bool = false,
     gesture_armed: bool = false,
     resize_pending: bool = false,
@@ -46,9 +43,6 @@ pub const Facts = struct {
     }
 };
 
-/// Returns the native poll timeout in ms. An idle session waits up to
-/// `idle_ms`; any background work not listed here waits at most that long and
-/// never hangs.
 pub fn timeoutMs(facts: Facts) i32 {
     if (facts.next_iteration_due) return 0;
     if (facts.focused()) return @min(active_ms, focused_ms);

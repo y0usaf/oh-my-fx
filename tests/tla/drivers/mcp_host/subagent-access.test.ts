@@ -1,10 +1,3 @@
-// SubagentAccess: a real subagent's `fx mcp call`. The fake model starts a
-// subagent with a profile, and the subagent's shell command runs the call
-// (tests/e2e/mcp-rules-paths.ts scripts it through a fake gateway, against a
-// small stdio server a and a large HTTP server b). Each call's answer is
-// recorded as a trace, and TLC checks it against SubagentAccess.tla: a call
-// runs exactly when the subagent's view and the deny rules of its mode allow
-// the tool, whether or not the tool's list was loaded before.
 import { expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -23,15 +16,10 @@ const SERVER_LETTER: Record<string, string> = { fixture: "a", big: "b" };
 const MODEL: Record<string, Value> = { ObsServers: ["a", "b"], ObsMaxRuns: 1, ObsMaxViews: 1, ObsBridge: true, ObsDeniedFirst: ["a"] };
 
 interface Scenario {
-  /** The servers the subagent's profile limits it to (default: both). */
   childServers?: string[];
-  /** The mode its profile sets; the host is in full access. */
   childMode?: "auto";
-  /** The tools whose `fx mcp call` its command runs, in order. */
   calls: string[];
-  /** What the parent ran before it started the subagent, as built-in steps. */
   parentFirst?: string[];
-  /** The servers whose lists that loaded. */
   loaded?: string[];
 }
 
@@ -50,7 +38,6 @@ async function trace(label: string, s: Scenario): Promise<TraceRecord[]> {
     { event: "create", data: { scope, mode } },
     ...s.calls.map((tool): TraceRecord => {
       const text = seen(result, "bridge_call", tool).text;
-      // Exit 5 is fx mcp call's refusal. Another exit (the host's own access check ends a call with 1) is "other", which the model does not take.
       const answer = text.includes("exit=0") ? "ran" : text.includes("exit=5") ? "refused" : "other";
       return { event: "bridge", data: { scope, mode, server: TOOL[tool]!.server, n: TOOL[tool]!.n, answer } };
     }),

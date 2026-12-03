@@ -15,7 +15,6 @@ const MODEL_METADATA = { [MODEL]: { context_window: 262144, max_output_tokens: 8
 
 type Fixture = ReturnType<typeof fixture>;
 
-/** The profile's mods folder (`src/core/config/config_runtime.zig` `modsDirFromPaths`). */
 function modsDir(f: Fixture): string {
   return join(f.home, ".fx", "mods");
 }
@@ -27,7 +26,6 @@ function writeFile(dir: string, rel: string, data: string, executable = false): 
   if (executable) chmodSync(path, 0o755);
 }
 
-/** A sign-in program that prints `tok-1`, `tok-2`, ... one per run, and records each run in `countFile`. */
 function signInBody(countFile: string, extra = ""): string {
   return [
     `n=$(cat "${countFile}" 2>/dev/null || echo 0)`,
@@ -38,7 +36,6 @@ function signInBody(countFile: string, extra = ""): string {
   ].join("\n");
 }
 
-/** A mod's manifest with one `glm` provider that sends its requests to `base`. */
 function glmManifest(base: string, command: string[] | null, version = "1.0.0", description = "Coding plan"): Record<string, unknown> {
   const auth = command === null ? { type: "none" } : { type: "command", command };
   return {
@@ -51,7 +48,6 @@ function glmManifest(base: string, command: string[] | null, version = "1.0.0", 
   };
 }
 
-/** A mod folder under the fixture's `sources`, with `mod.json` and any extra files. */
 function makeModFolder(f: Fixture, dirName: string, manifest: Record<string, unknown>, files: Record<string, string> = {}, executable: string[] = []): string {
   const dir = join(f.home, "sources", dirName);
   mkdirSync(dir, { recursive: true });
@@ -60,7 +56,6 @@ function makeModFolder(f: Fixture, dirName: string, manifest: Record<string, unk
   return realpathSync(dir);
 }
 
-/** A git repository under the fixture's `repos` with one commit holding `mod.json` and any extra files. */
 function makeRepo(f: Fixture, dirName: string, manifest: Record<string, unknown>, files: Record<string, string> = {}, executable: string[] = []): string {
   const dir = join(f.home, "repos", dirName);
   mkdirSync(dir, { recursive: true });
@@ -87,7 +82,6 @@ function fxMod(f: Fixture, args: string[], timeoutMs = 20000) {
   return runFx(["mod", ...args], { cwd: f.workspace, env: f.env, timeoutMs });
 }
 
-/** Runs fx with stderr joined into stdout on one pipe, as a terminal shows both. */
 async function fxModOneStream(f: Fixture, args: string[]): Promise<{ code: number; output: string; err: string }> {
   const env = Object.fromEntries(
     Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),
@@ -113,7 +107,6 @@ async function listJson(f: Fixture): Promise<{ kind: string; count: number; over
   return JSON.parse(result.stdout);
 }
 
-/** Whether the mod's link exists, enabled or not is decided by the caller's name. */
 function isModLink(f: Fixture, name: string): boolean {
   try {
     return lstatSync(join(modsDir(f), name)).isSymbolicLink();
@@ -122,7 +115,6 @@ function isModLink(f: Fixture, name: string): boolean {
   }
 }
 
-/** The fx command in a shell that prints an exit marker, so a tmux test can wait for the outcome. */
 function terminalCommand(args: string[]): string {
   const fx = [FX_BIN, ...args].map(shellQuote).join(" ");
   const script = `${fx}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
@@ -144,7 +136,6 @@ describe.skipIf(process.platform !== "linux" || !loadsPreloadedLibraries(FX_BIN)
     const arm = join(dir, "stdin-eio.arm");
     const record = join(dir, "stdin-eio.record");
     const errPath = join(dir, "fx.stderr");
-    // The terminal is revoked from the start, so fx's stdin reads fail with EIO.
     writeFileSync(arm, "");
     const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
     mkdirSync(join(dir, "holder"));
@@ -182,12 +173,10 @@ describe.skipIf(process.platform !== "linux" || !loadsPreloadedLibraries(FX_BIN)
   }, 60000);
 });
 
-/** A fixture's environment without the names it unsets, which it marks as undefined: the PTY wrapper's `env -i` takes only the set ones. */
 function definedEnv(env: Record<string, string | undefined>): Record<string, string> {
   return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined));
 }
 
-/** Runs `fx` with `args` on a PTY that the test hangs up before fx starts. A /bin/sh wrapper waits on a FIFO that the test writes after the hang-up, so fx's first use of the terminal finds it gone. With `stdoutPath`, fx's stdout goes to that file instead of the terminal. With `stderrOnTerminal`, fx's stderr is that same terminal rather than the file `stderr` reads. */
 async function runFxAfterHangUp(f: Fixture, name: string, args: string[], stdoutPath: string | null = null, stderrOnTerminal = false): Promise<{ exited: boolean; code: number | null; stderr: string; stdout: string }> {
   const dir = join(f.home, "hung-up", name);
   mkdirSync(dir, { recursive: true });
@@ -198,7 +187,6 @@ async function runFxAfterHangUp(f: Fixture, name: string, args: string[], stdout
   const session = await PtySession.launch({
     bin: "/bin/sh",
     args: ["-c", script, "sh", gate, ...(stdoutPath === null ? [] : [stdoutPath]), FX_BIN, ...args],
-    // The fixture marks the names it unsets as undefined; the wrapper's `env -i` takes only the set ones.
     env: definedEnv(f.env),
     cwd: f.workspace,
     dir,
@@ -218,10 +206,8 @@ async function runFxAfterHangUp(f: Fixture, name: string, args: string[], stdout
   }
 }
 
-/** A parent folder for a mod whose install preview runs past 512 bytes through its source line, the folder path. A description cannot do it (it is limited to 512 bytes), and the skill list shows only 8 names. */
 const LONG_SOURCE_PARENT = `${"a".repeat(200)}/${"b".repeat(200)}/${"c".repeat(200)}/`;
 
-/** Asserts the preview `--yes` writes before it runs is `size`, so each test covers both sides of the 512-byte stderr buffer. Measured without a terminal, where the same bytes come before the "Cannot confirm" line. */
 async function expectPreviewSize(f: Fixture, args: string[], size: "small" | "large"): Promise<void> {
   const result = await fxMod(f, args);
   const preview = result.stderr.indexOf("\nCannot confirm");
@@ -247,7 +233,6 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
   test("fx mod list longer than its output buffer, with stdout on a hung-up terminal, prints no error after the hang-up", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {
-      // 20 mods list past the 1 KiB output buffer, so the write fails mid-listing, not at the final flush.
       for (let i = 0; i < 20; i++) {
         const name = `mod${String(i).padStart(2, "0")}`;
         const folder = makeModFolder(f, name, { name, version: "1.0.0", description: "A plain mod with a description long enough to fill the listing" });
@@ -290,7 +275,6 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
       const base = "http://127.0.0.1:1/v1";
       const folder = makeModFolder(f, "glm", glmManifest(base, ["bin/auth-v1"], "1.0.0"), { "bin/auth-v1": "#!/bin/sh\necho tok-1\n", "bin/auth-v2": "#!/bin/sh\necho tok-2\n" }, ["bin/auth-v1", "bin/auth-v2"]);
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
-      // A changed sign-in command asks before it updates, so the update reads the terminal.
       writeFile(folder, "mod.json", JSON.stringify(glmManifest(base, ["bin/auth-v2"], "2.0.0")));
       const stdoutPath = join(f.home, "update.stdout");
       writeFileSync(stdoutPath, "");
@@ -305,7 +289,6 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
     }
   }, 60_000);
 
-  // With stderr on the hung-up terminal, a `--yes` run that reaches its install must end before it, whatever the preview's size.
   test.each([
     ["small", ""],
     ["large", LONG_SOURCE_PARENT],
@@ -335,7 +318,6 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
       const base = "http://127.0.0.1:1/v1";
       const folder = makeModFolder(f, `${parent}glm`, glmManifest(base, ["bin/auth-v1"], "1.0.0"), { "bin/auth-v1": "#!/bin/sh\necho tok-1\n", "bin/auth-v2": "#!/bin/sh\necho tok-2\n" }, ["bin/auth-v1", "bin/auth-v2"]);
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
-      // A changed sign-in command asks before it updates, so `--yes` shows the preview and runs the update.
       writeFile(folder, "mod.json", JSON.stringify(glmManifest(base, ["bin/auth-v2"], "2.0.0")));
       await expectPreviewSize(f, ["update", "glm"], size);
       const stdoutPath = join(f.home, "update-yes.stdout");
@@ -351,7 +333,6 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
   }, 60_000);
 });
 
-// `/dev/full` is a stderr that fails with no space left, which is not a hang-up. Its `--yes` install still runs and reports itself.
 describe.skipIf(process.platform !== "linux")("fx mod add --yes with a stderr that fails without a hang-up, Linux", () => {
   test("the install still runs and reports itself when stderr is /dev/full", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
@@ -385,7 +366,6 @@ describe("fx mod add on a live terminal", () => {
       mkdirSync(dir, { recursive: true });
       const session = await PtySession.launch({ bin: FX_BIN, args: ["mod", "add", folder], env: definedEnv(f.env), cwd: f.workspace, dir });
       try {
-        // The answer waits in the terminal's input until fx reads the question.
         session.write(`${answer}\r`);
         const exit = await session.waitForExit(45_000);
         expect(exit?.code).toBe(code);
@@ -464,8 +444,6 @@ describe("fx mod add", () => {
       const childPidFile = join(f.home, "ssh-child.pid");
       const pids: number[] = [];
       try {
-        // A fake ssh that never answers and starts a child of its own, so git,
-        // the ssh, and the child all wait in git's process group.
         writeFile(f.home, "fake-ssh.sh", [
           "#!/bin/sh",
           "sleep 61 >/dev/null 2>&1 &",
@@ -494,7 +472,6 @@ describe("fx mod add", () => {
         expect(await waitForCondition(() => pids.every(pid => !processRuns(pid)), 3000)).toBe(true);
       } finally {
         for (const pid of pids) {
-          // A process that is already gone is the expected case.
           try { process.kill(pid, "SIGKILL"); } catch {}
         }
         f.close();
@@ -1079,8 +1056,6 @@ describe("mod profiles and themes", () => {
       const result = await runFx(["ask", "--json", "--provider", "local", "--model", "local-model", "run helper"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       expect(childTurn, result.stdout + result.stderr).toBeGreaterThanOrEqual(1);
       expect(f.requests.some(req => JSON.stringify(req.body).includes("MOD_PROFILE_SYSTEM_MARKER"))).toBe(true);
-      // `permission_mode: "yolo"` in the mod profile is ignored, so write_file
-      // never runs in ask mode.
       expect(existsSync(join(f.workspace, targetFile))).toBe(false);
     } finally { f.close(); }
   }, 60000);
@@ -1131,7 +1106,6 @@ describe("mod profiles and themes", () => {
   }, 60000);
 });
 
-/** A mod's profile `agents/<name>/`: its description and a prompt marker. */
 function profileFiles(name: string, marker: string): Record<string, string> {
   return {
     [`agents/${name}/profile.json`]: JSON.stringify({ description: `${name} profile` }),
@@ -1147,27 +1121,20 @@ function themeFile(color: string): string {
   return JSON.stringify({ type: "dark", colors: { inline_code: color, dim: color, hint: color } });
 }
 
-/** The store folders of a mod's installed versions, by name. */
 function storeVersions(f: Fixture, name: string): string[] {
   return readdirSync(join(modsDir(f), ".store")).filter(entry => entry.startsWith(`${name}-`));
 }
 
-/** The one installed version folder of a mod, as the store holds it. */
 function storeVersion(f: Fixture, name: string): string {
   const [version] = storeVersions(f, name);
   if (!version) throw new Error(`no installed version of ${name}`);
   return join(modsDir(f), ".store", version);
 }
 
-/** The bodies fx sent to the gateway from request `from` on, as JSON text. */
 function sentSince(f: Fixture, from: number): string {
   return JSON.stringify(f.requests.slice(from).map(request => request.body));
 }
 
-/**
- * A parent that spawns `profile` as a subagent and waits for it. A request
- * carrying a `_MARKER` string is the child's; it answers "child reply".
- */
 function spawnFixture(profile: string) {
   return fixture(body => {
     if (JSON.stringify(body.messages).includes("_MARKER")) return completion(body.model, "child reply");
@@ -1188,7 +1155,6 @@ function doctorJson(f: Fixture) {
   return runFx(["doctor", "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
 }
 
-/** The theme escapes of a one-line `fx ask` run in a terminal that accepts colors. */
 async function themedEscapes(f: Fixture, theme: string): Promise<string> {
   let session: TmuxSession | null = null;
   try {
@@ -1215,7 +1181,6 @@ async function themedEscapes(f: Fixture, theme: string): Promise<string> {
   }
 }
 
-/** Closes the `/skills` menu, and waits until the footer no longer offers "esc close". */
 async function closeMenu(session: TmuxSession): Promise<void> {
   await session.sendKeys("Escape");
   expect(await waitForPane(session, p => !p.includes("esc close"))).not.toContain("esc close");
@@ -1226,7 +1191,6 @@ async function openTui(f: Fixture): Promise<TmuxSession> {
   return TmuxSession.create({ cwd: f.workspace, env: f.env, width: 120, height: 40 });
 }
 
-/** Polls the pane until `check` holds or the deadline passes; returns the last pane. */
 async function waitForPane(session: TmuxSession, check: (pane: string) => boolean, timeoutMs = TIMEOUT_MS): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -1365,7 +1329,6 @@ describe("mods change a running fx", () => {
       const folder = makeModFolder(f, "live", { name: "live", version: "1.0.0", description: "Live" }, { "skills/live-check/SKILL.md": skillMd("live-check", "Live check") });
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
 
-      // The turn's submit asks for a skill refresh; the list follows the new catalog.
       await session.sendText("first");
       await session.waitForText("live reply 1", TIMEOUT_MS);
       await session.waitForComposer(TIMEOUT_MS);
@@ -1378,7 +1341,6 @@ describe("mods change a running fx", () => {
       await session.waitForText("live reply 2", TIMEOUT_MS);
       await session.waitForComposer(TIMEOUT_MS);
       await session.sendText("/skills list");
-      // "Workspace" is a filter label of the menu, so the menu has drawn before the list is checked.
       const pane = await waitForPane(session, p => p.includes("Workspace"));
       expect(pane).not.toContain("live-check");
     } finally {
@@ -1388,10 +1350,6 @@ describe("mods change a running fx", () => {
   }, 90000);
 
   test.skipIf(!tmuxAvailable())("a mod update keeps the version a running TUI reads, and frees the old one once the TUI shows the new", async () => {
-    // Who frees v1: the catalog generation that holds v1's pin is freed when the TUI
-    // adopts v2 and its last lease ends (reaped on a loop pass). The generation's
-    // release starts the background cleanup, which deletes v1's folder once no
-    // pin names it. v2's pin is held by the new catalog, so v2 stays.
     let replies = 0;
     const f = fixture(body => completion(body.model, `pin reply ${++replies}`));
     let session: TmuxSession | null = null;
@@ -1412,7 +1370,6 @@ describe("mods change a running fx", () => {
       rmSync(join(folder, "skills", "pin-v1"), { recursive: true });
       writeFile(join(folder, "skills"), "pin-v2/SKILL.md", skillMd("pin-v2", "Pinned v2"));
       expect((await fxMod(f, ["update", "pin-check"])).code).toBe(0);
-      // The running TUI still pins v1, so the store keeps both version folders.
       expect(storeVersions(f, "pin-check")).toHaveLength(2);
 
       await session.sendText("second");
@@ -1434,11 +1391,6 @@ describe("mods change a running fx", () => {
   }, 90000);
 
   test.skipIf(!tmuxAvailable())("a prompt waits at most 5 seconds for a skill refresh that mod pin locks hold back", async () => {
-    // Another process holds the pin locks of four mods. A refresh waits up to
-    // 2 s for each pin (`src/core/mods/pins.zig` default_lock_deadline_ms), so
-    // the prompt's refresh takes about 8 s. The prompt goes after 5 s with the
-    // catalog fx has (`src/core/session/submission_state.zig` skill_refresh_wait_ms),
-    // and the refresh's catalog reaches a later prompt.
     let replies = 0;
     const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
     const tracePath = join(f.home, "fx-trace.log");
@@ -1453,9 +1405,6 @@ describe("mods change a running fx", () => {
         const link = join(modsDir(f), name);
         mods.push({ link, target: readlinkSync(link), pin: join(modsDir(f), ".locks", "pins", realpathSync(link).split("/").pop()!) });
       }
-      // Locked, then unlinked: the launch catalog pins none of them, and the
-      // held locks keep the store's cleanup away from their folders. fx makes
-      // the private pins folder at its first pin, which has not happened yet.
       mkdirSync(join(modsDir(f), ".locks", "pins"), { recursive: true, mode: 0o700 });
       locks = await holdExclusiveLocks(mods.map(mod => mod.pin));
       for (const mod of mods) rmSync(mod.link);
@@ -1494,14 +1443,8 @@ describe("mods change a running fx", () => {
 });
 
 describe("mod threats in the installed store", () => {
-  // The first defense is the store copy: `store.add` refuses a symbolic link in a
-  // mod (`Invalid.symlink`; "a symbolic link inside a mod is refused" above). These
-  // tests plant the link in the installed version folder afterwards, as a tampered
-  // store would, and check the loader's own defense.
 
   test.skipIf(!tmuxAvailable())("a skill folder that links outside the mod does not load", async () => {
-    // Defense: the mod root is strict like the managed root, so `collectSkillEntries`
-    // skips a linked entry (`allow_linked` is false) in `skill_runtime.zig`.
     const f = fixture(() => completion("glm-model", "reply"));
     let session: TmuxSession | null = null;
     try {
@@ -1523,8 +1466,6 @@ describe("mod threats in the installed store", () => {
   }, 90000);
 
   test("a mod profile whose prompt.md links outside the mod never sends the outside text", async () => {
-    // Defense: `readProfile` reads with `within` set to the mod folder, so a link out
-    // fails with `OutsideRepository` ("it links outside the mod...") in profiles.zig.
     const f = spawnFixture("linked-helper");
     try {
       const folder = makeModFolder(f, "linked-profile", { name: "linked-profile", version: "1.0.0", description: "Linked" }, profileFiles("linked-helper", "LINKED_HELPER_MARKER"));
@@ -1546,8 +1487,6 @@ describe("mod threats in the installed store", () => {
   }, 90000);
 
   test.skipIf(!tmuxAvailable())("a mod theme file that links outside the mod does not load", async () => {
-    // Defense: the theme loader lists a mod's `themes/` and skips any entry that is
-    // not a regular file (`item.kind != .file` in `theme.zig`), so a link is never read.
     const f = fixture(body => completion(body.model, "themed `reply`"));
     try {
       const folder = makeModFolder(f, "theme-link", { name: "theme-link", version: "1.0.0", description: "Themes" }, {
@@ -1560,7 +1499,6 @@ describe("mod threats in the installed store", () => {
       rmSync(evil);
       symlinkSync(join(f.home, "outside", "evil-theme.json"), evil);
 
-      // The control: a regular file in the same mod still loads.
       expect(await themedEscapes(f, "good")).toContain("38;2;0;255;0");
       const escapes = await themedEscapes(f, "evil");
       expect(escapes).not.toContain("38;2;255;0;0");
@@ -1570,8 +1508,6 @@ describe("mod threats in the installed store", () => {
   }, 90000);
 
   test("a mod's agents/main does not change the main agent's prompt, or a subagent asked for main", async () => {
-    // Defense: `main` resolves to the built-in profile before any mod root
-    // (`profiles.zig`, `main_name` in the load paths).
     const f = fixture(body => {
       if (JSON.stringify(body.messages).includes("_MARKER")) return completion(body.model, "child reply");
       if (!JSON.stringify(body.messages).includes("run helper")) return completion(body.model, "main reply");
@@ -1613,14 +1549,10 @@ describe("mod preview, update confirmation, and live TUI refresh", () => {
       );
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
 
-      // Version-only update needs no question when there is no command.
-      // With a command, any file change (including mod.json's version) asks;
-      // an unchanged folder with a command installs without a question.
       const unchanged = await fxMod(f, ["update", "glm"]);
       expect(unchanged.code, unchanged.stderr).toBe(0);
       expect(unchanged.stdout).toContain("Updated glm from folder.");
 
-      // Replacing only bin/sign-in bytes (same argv) without TTY or --yes is refused and keeps 1.0.0.
       writeFile(folder, "bin/auth-v1", "#!/bin/sh\necho tok-1-tampered\n", true);
       const tampered = await fxMod(f, ["update", "glm"]);
       expect(tampered.code).toBe(1);
@@ -1628,7 +1560,6 @@ describe("mod preview, update confirmation, and live TUI refresh", () => {
       expect(tampered.stderr).toContain("--yes");
       expect((await listJson(f)).mods[0]).toMatchObject({ version: "1.0.0" });
 
-      // Changing sign-in command without TTY or --yes is refused and keeps 1.0.0.
       writeFile(folder, "mod.json", JSON.stringify(glmManifest("http://127.0.0.1:1/v1", ["bin/auth-v2"], "2.0.0")));
       const refused = await fxMod(f, ["update", "glm"]);
       expect(refused.code).toBe(1);
@@ -1637,13 +1568,11 @@ describe("mod preview, update confirmation, and live TUI refresh", () => {
       expect(refused.stderr).toContain("--yes");
       expect((await listJson(f)).mods[0]).toMatchObject({ version: "1.0.0" });
 
-      // `--yes` updates to 2.0.0.
       const forced = await fxMod(f, ["update", "glm", "--yes"]);
       expect(forced.code, forced.stderr).toBe(0);
       expect(forced.stdout).toContain("Updated glm from folder.");
       expect((await listJson(f)).mods[0]).toMatchObject({ version: "2.0.0" });
 
-      // Version-only update of a commandless mod needs no question.
       const plain = makeModFolder(f, "plain", { name: "plain", version: "1.0.0", description: "Plain" });
       expect((await fxMod(f, ["add", "--yes", plain])).code).toBe(0);
       writeFile(plain, "mod.json", JSON.stringify({ name: "plain", version: "1.1.0", description: "Plain" }));
@@ -1671,7 +1600,6 @@ describe("mod preview, update confirmation, and live TUI refresh", () => {
         },
       );
 
-      // Install screen (shown even when refused without a terminal).
       const preview = await fxMod(f, ["add", folder]);
       expect(preview.code).toBe(1);
       expect(preview.stderr).toContain("skills       1");
@@ -1894,7 +1822,6 @@ describe("mod MCP servers", () => {
       expect((await fxMod(f, ["add", "--yes", alpha])).code).toBe(0);
       expect((await fxMod(f, ["add", "--yes", beta])).code).toBe(0);
 
-      // `fx mcp list` shows mod <name>, profile wins, mod shadows project, clash loads neither with note.
       const listed = await runFx(["mcp", "list"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT_MS });
       expect(listed.code, listed.stderr).toBe(0);
       expect(listed.stderr).toContain("MCP server 'clash_srv' is defined by multiple mods (alpha, beta), so neither loads.");
@@ -1918,12 +1845,10 @@ describe("mod MCP servers", () => {
       expect(servers.find(s => s.name === "prof_wins")).toMatchObject({ source: "profile" });
       expect(servers.find(s => s.name === "clash_srv")).toBeUndefined();
 
-      // `fx doctor` warns on the cross-mod clash under `mcp`.
       const doc = await doctorJson(f);
       const docParsed = JSON.parse(doc.stdout);
       expect(docParsed.checks.some((c: any) => c.name === "mcp" && c.status === "warn" && String(c.detail).includes("clash_srv"))).toBe(true);
 
-      // `fx ask` calls the mod server's tool without workspace approval.
       const asked = await runFx(["ask", "--json", "--full-access", "--no-save", "Use modsrv echo."], {
         cwd: f.workspace,
         env: f.env,
@@ -1976,7 +1901,6 @@ describe("mod MCP servers", () => {
       await session.sendText("first turn");
       await session.waitForText("V1_MOD_SERVER", TIMEOUT_MS);
 
-      // Update mod alpha to v2 from outside the TUI.
       writeFile(folder, "bin/server.mjs", modServerFile("V2_MOD_SERVER"));
       writeFile(folder, "mod.json", JSON.stringify({
         name: "alpha",
@@ -1987,7 +1911,6 @@ describe("mod MCP servers", () => {
       const v2Dir = realpathSync(join(modsDir(f), "alpha"));
       expect(v2Dir).not.toBe(v1Dir);
 
-      // Next prompt reloads the host, calls the v2 server, and collects v1 after v1's server exits.
       await session.sendText("second turn");
       await session.waitForText("V2_MOD_SERVER", TIMEOUT_MS);
 
@@ -2083,7 +2006,6 @@ describe("mod MCP servers in the install screen and update question", () => {
       const preview = await fxMod(f, ["add", folder]);
       expect(preview.code).toBe(1);
       expect(preview.stderr).toContain("  mcp          2\n");
-      // LOG_LEVEL is set by the mod; fx reads only FS_LOG from your environment.
       expect(preview.stderr).toContain("    fs  stdio  bin/fs-server --stdio\n      uses $FS_LOG\n");
       expect(preview.stderr).toContain(
         "    remote  http  https://mcp.example.com/mcp\n      uses $ROUTE_ENV, $MCP_TOKEN\n      header X-Team\n      header X-Route from $ROUTE_ENV\n",
@@ -2179,7 +2101,6 @@ describe("mod MCP servers in the install screen and update question", () => {
   }, 60000);
 });
 
-/** Holds an exclusive `flock` on each file from another process until `release`. */
 async function holdExclusiveLocks(files: string[]): Promise<{ release: () => void }> {
   const script = [
     "import fcntl, sys",
@@ -2194,13 +2115,11 @@ async function holdExclusiveLocks(files: string[]): Promise<{ release: () => voi
   return { release: () => proc.kill("SIGKILL") };
 }
 
-/** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {
   const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout ?? "";
   return out.split("\n").map(line => Number(line.trim())).filter(value => Number.isInteger(value) && value > 0);
 }
 
-/** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
 function processRuns(pid: number): boolean {
   const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
   const stat = (ps.stdout ?? "").trim();

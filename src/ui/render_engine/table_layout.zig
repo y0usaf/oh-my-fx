@@ -1,47 +1,26 @@
-//! Chooses how a table fits a width, and the column widths of a grid: a boxed
-//! grid when every column can keep its words whole inside the frame, then a
-//! borderless grid, then cards. It reads only its arguments, so the same table
-//! and width always give the same layout.
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 
-/// A word up to this many cells is never split: no column's kept word is
-/// capped below it, and a path, URL, or hash column keeps at least this many
-/// cells. A longer token may break at its marks, then anywhere.
 pub const whole_word_cells: usize = 16;
 
-/// A column never gets fewer cells than this unless its widest cell is
-/// narrower, so one row of a cell shows at least this much of a token
-/// (`text_utils.min_secret_cell_piece_bytes` relies on it).
 pub const min_column_cells: usize = 3;
 
-/// A token at least this many cells wide reads as a path, URL, or hash.
 const long_token_cells: usize = 20;
 
-/// Marks a word may break after, so `src/ui/`, `github-`, `not_`, and `a,`
-/// end a line instead of a cut inside a name.
 pub const token_break_marks = "/-_,";
 
-/// Marks that stay with the word they close instead of starting a line alone.
 pub const closing_punctuation = ",.;:)]}!?";
 
 pub const Layout = enum {
-    /// `│ a │ b │` inside a frame.
     boxed,
-    /// Columns two cells apart, with a rule under the header.
     borderless,
-    /// Each row as `Label: value` fields.
     cards,
 };
 
 pub const Column = struct {
-    /// Width of the widest cell on one line.
     natural: usize = 0,
-    /// Width of the widest run between spaces.
     word: usize = 0,
-    /// Width of the widest run that may not break (`longestPiece`).
     piece: usize = 0,
-    /// Words in body cells, and how many of them are at least `long_token_cells` wide.
     body_words: usize = 0,
     long_words: usize = 0,
 
@@ -56,37 +35,26 @@ pub const Column = struct {
         }
     }
 
-    /// The narrowest width that keeps every piece up to `whole_word_cells`
-    /// whole, and never below `min_column_cells` unless the column is narrower.
     pub fn need(column: Column) usize {
         const kept = @max(@min(column.piece, whole_word_cells), min_column_cells);
         return @min(kept, column.natural);
     }
 
-    /// Paths, URLs, and hashes make up at least half of the body words.
     fn tokenHeavy(column: Column) bool {
         return column.long_words > 0 and column.long_words * 2 >= column.body_words;
     }
 };
 
-/// Cells between two columns of a borderless grid. `/trace` finds the pieces of
-/// a secret that a column wraps by splitting a row at every gap of
-/// `text_utils.column_gap_spaces` or more spaces, so this gap is at least that.
 pub const borderless_gap_cells: usize = 2;
 
-/// Cells the boxed frame takes around `count` columns: `│ ` before each, and
-/// ` │` after the last, so three per column and one more.
 fn boxedFrameCells(count: usize) usize {
     return count * 3 + 1;
 }
 
-/// Cells between `count` borderless columns.
 fn borderlessGapCells(count: usize) usize {
     return borderless_gap_cells * (count -| 1);
 }
 
-/// The first layout that keeps every column at its need within `cols`. Fills
-/// `widths` for a grid; for cards it leaves `widths` unspecified.
 pub fn choose(columns: []const Column, cols: usize, widths: []usize) Layout {
     std.debug.assert(columns.len > 0 and columns.len == widths.len);
     if (fitWidths(columns, cols, boxedFrameCells(columns.len), widths)) return .boxed;
@@ -94,19 +62,10 @@ pub fn choose(columns: []const Column, cols: usize, widths: []usize) Layout {
     return .cards;
 }
 
-/// Marks a column whose width is still being chosen.
 const column_open = std.math.maxInt(usize);
 
-/// Fractional bits of the shared scale applied to natural widths.
 const scale_bits = 16;
 
-/// Chooses widths that fill `cols - frame`, each between the column's need
-/// and its natural width. Token-heavy columns settle first at their longest
-/// token, up to an even share and never below `whole_word_cells`, and prose
-/// wraps around them. Columns that fit within an even share keep their natural
-/// width. The rest grow by one shared factor of their natural width, keeping
-/// their longest word whole up to an even share of the open width. Returns
-/// false when the needs do not fit.
 fn fitWidths(columns: []const Column, cols: usize, frame: usize, widths: []usize) bool {
     if (cols <= frame) return false;
     const available = cols - frame;
@@ -133,8 +92,6 @@ fn fitWidths(columns: []const Column, cols: usize, frame: usize, widths: []usize
     }
     const break_words = word_total > available;
 
-    // At `low` the open columns fit, and at `high` each reaches its target,
-    // which overflows `available`, so the answer is lower.
     var low: u64 = 0;
     var high: u64 = (@as(u64, available) + 1) << scale_bits;
     while (high - low > 1) {
@@ -151,8 +108,6 @@ fn fitWidths(columns: []const Column, cols: usize, frame: usize, widths: []usize
         width.* = scaledColumnWidth(column, break_words, low, word_cap);
         assigned += width.*;
     }
-    // Settled columns sit at their natural or kept token width, and the open
-    // targets sum above `available`, so each pass finds room.
     while (assigned < available) {
         const before = assigned;
         for (columns, widths) |column, *width| {
@@ -167,14 +122,11 @@ fn fitWidths(columns: []const Column, cols: usize, frame: usize, widths: []usize
     return true;
 }
 
-/// What the columns still being chosen hold, as settling takes some away.
 const OpenColumns = struct {
     count: usize,
     need_total: usize,
     settled_total: usize = 0,
 
-    /// Whether settling a column at `width` leaves room for the needs of the
-    /// other open columns.
     fn canSettle(open: OpenColumns, available: usize, column: Column, width: usize) bool {
         return open.settled_total + width + (open.need_total - column.need()) <= available;
     }
@@ -186,11 +138,6 @@ const OpenColumns = struct {
     }
 };
 
-/// Token-heavy columns settle before the others, so prose wraps at its spaces
-/// instead of paths breaking. When every other column fits on one line beside
-/// token-heavy columns at their kept width, the others settle at their natural
-/// width; otherwise token-heavy columns settle at their kept width while the
-/// others' needs still fit. Returns whether the token-heavy columns settled.
 fn settleTokenHeavyColumns(columns: []const Column, available: usize, widths: []usize, open: *OpenColumns) bool {
     const token_cap = available / columns.len;
     var heavy_count: usize = 0;
@@ -217,16 +164,11 @@ fn settleTokenHeavyColumns(columns: []const Column, available: usize, widths: []
     return settle_heavy;
 }
 
-/// A token-heavy column keeps its longest token whole up to `token_cap`, an
-/// even share of the width, and never drops below `whole_word_cells`.
 fn keptTokenWidth(column: Column, token_cap: usize) usize {
     const kept = @max(whole_word_cells, @min(column.word, token_cap));
     return @min(column.natural, kept);
 }
 
-/// Settles every column that fits on one line within an even share of what
-/// remains, while the other open columns' needs still fit. A settled column
-/// takes no more than that share, so the share only grows for the rest.
 fn settleColumnsWithinShare(columns: []const Column, available: usize, widths: []usize, open: *OpenColumns) void {
     var settled_any = true;
     while (settled_any and open.count > 0) {
@@ -259,10 +201,6 @@ fn scaledColumnWidth(column: Column, break_words: bool, scale: u64, word_cap: us
 
 const ColumnSpan = struct { base: usize, target: usize };
 
-/// The width an open column starts from and the width it grows toward. It
-/// first keeps its longest word, up to `word_cap`, and grows toward one line;
-/// when that does not fit, it starts at its need and grows toward its longest
-/// word.
 fn columnSpan(column: Column, break_words: bool, word_cap: usize) ColumnSpan {
     const word = @max(column.need(), @min(column.word, column.natural));
     return if (break_words)
@@ -273,9 +211,6 @@ fn columnSpan(column: Column, break_words: bool, word_cap: usize) ColumnSpan {
 
 const CellWords = struct {
     longest: usize = 0,
-    /// Width of the widest run that may not break: words split at spaces, and
-    /// after a `token_break_marks` mark that is not the word's first unit when
-    /// more than closing punctuation follows it, as the cell wrapper breaks.
     longest_piece: usize = 0,
     count: usize = 0,
     long: usize = 0,
@@ -289,14 +224,11 @@ const CellWords = struct {
     }
 };
 
-/// Measures every word of `text` in one pass, ignoring escapes.
 fn cellWords(text: []const u8) CellWords {
     var words: CellWords = .{};
     var word: usize = 0;
     var piece: usize = 0;
     var units: usize = 0;
-    // The piece width at the last mark; the piece ends there once a unit that
-    // is not closing punctuation follows it.
     var piece_at_mark: ?usize = null;
     var index: usize = 0;
     while (index < text.len) {
@@ -332,7 +264,6 @@ fn cellWords(text: []const u8) CellWords {
     return words;
 }
 
-/// The widest run of `text` that may not break, in cells (`CellWords.longest_piece`).
 fn longestPiece(text: []const u8) usize {
     return cellWords(text).longest_piece;
 }
@@ -398,7 +329,6 @@ test "a wider screen never gives a table a narrower layout" {
 }
 
 test "a growing table never moves back to a wider layout" {
-    // Streamed rows only add text, so each measure only grows.
     var prng = std.Random.DefaultPrng.init(0x5747);
     var buffer: [12]Column = undefined;
     var widths: [12]usize = undefined;
@@ -424,24 +354,19 @@ test "choose keeps short columns whole and gives longer text more room" {
     try std.testing.expectEqual(Layout.boxed, choose(&wide, 70, &widths));
     try std.testing.expectEqualSlices(usize, &.{ 1, 20, 30 }, &widths);
 
-    // Proportional shares are 31 and 58 of the 89 open cells.
     const long = [_]Column{ testColumn(1, 1), testColumn(90, 24), testColumn(170, 14) };
     try std.testing.expectEqual(Layout.boxed, choose(&long, 100, &widths));
     try std.testing.expectEqualSlices(usize, &.{ 1, 31, 58 }, &widths);
 
-    // The proportional share of the second column is below its longest word.
     try std.testing.expectEqual(Layout.boxed, choose(&long, 60, &widths));
     try std.testing.expectEqualSlices(usize, &.{ 1, 24, 25 }, &widths);
 
-    // The boxed frame no longer fits the needs, 1, 16, and 14; the borderless gaps do.
     try std.testing.expectEqual(Layout.borderless, choose(&long, 40, &widths));
     try std.testing.expectEqual(Layout.cards, choose(&long, 34, &widths));
 }
 
 test "a column that fits an even share settles only while the others keep their needs" {
     var widths: [3]usize = undefined;
-    // 39 cells are open and an even share is 13, so the 13-cell column could
-    // settle, but then the others would get 26 cells for needs of 32.
     const columns = [_]Column{ testColumn(13, 4), testColumn(50, 16), testColumn(50, 16) };
     try std.testing.expectEqual(Layout.boxed, choose(&columns, 49, &widths));
     try std.testing.expectEqualSlices(usize, &.{ 5, 17, 17 }, &widths);
@@ -494,18 +419,14 @@ test "cellWords counts long tokens by display width" {
 
 test "a token-heavy column keeps its longest token up to an even share" {
     var widths: [2]usize = undefined;
-    // A path column beside prose: the 42-cell path is wider than the 26-cell share at 60.
     const path = Column{ .natural = 42, .word = 42, .piece = 11, .body_words = 2, .long_words = 2 };
     const why = Column{ .natural = 89, .word = 10, .piece = 10, .body_words = 30, .long_words = 0 };
     try std.testing.expectEqual(Layout.boxed, choose(&.{ path, why }, 60, &widths));
     try std.testing.expectEqualSlices(usize, &.{ 26, 27 }, &widths);
-    // At 100 the path fits in an even share, so it stays whole and the prose wraps.
     try std.testing.expectEqual(Layout.boxed, choose(&.{ path, why }, 100, &widths));
     try std.testing.expectEqualSlices(usize, &.{ 42, 51 }, &widths);
-    // At 120 the prose still cannot fit on one line beside the whole path, so it wraps again.
     try std.testing.expectEqual(Layout.boxed, choose(&.{ path, why }, 120, &widths));
     try std.testing.expectEqualSlices(usize, &.{ 42, 71 }, &widths);
-    // Prose that fits on one line beside the longest token keeps its natural width.
     const tokens = Column{ .natural = 60, .word = 30, .piece = 10, .body_words = 2, .long_words = 2 };
     const prose = Column{ .natural = 50, .word = 10, .piece = 10 };
     try std.testing.expectEqual(Layout.boxed, choose(&.{ tokens, prose }, 107, &widths));

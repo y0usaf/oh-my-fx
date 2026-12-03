@@ -3,7 +3,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const InstallResult = struct {
-    /// Owned names and backing storage returned by the provider.
     installed: std.ArrayList([]u8),
 
     pub fn deinit(self: *InstallResult, alloc: Allocator) void {
@@ -31,7 +30,6 @@ pub const InstallCommand = struct {
     filter: ?[]const u8,
 };
 
-/// Parsed command slices borrow from the original command input.
 pub const Command = union(enum) {
     list,
     show: []const u8,
@@ -47,14 +45,12 @@ pub const Notice = struct {
     reload: bool = false,
 };
 
-/// Provider output. Slice payloads are owned and released by `deinit`.
 pub const CommandResult = union(enum) {
     open_menu,
     focus_menu: []u8,
     notice: Notice,
     installed: InstallResult,
 
-    /// Releases every allocation returned by a provider.
     pub fn deinit(self: *CommandResult, alloc: Allocator) void {
         switch (self.*) {
             .open_menu => {},
@@ -73,7 +69,6 @@ pub const ExecuteCommandFn = *const fn (
     request: CommandRequest,
 ) anyerror!CommandResult;
 
-/// Product behavior supplied to the Core skills command harness.
 pub const Provider = struct {
     parse_command_fn: ParseCommandFn,
     execute_command_fn: ExecuteCommandFn,

@@ -1,6 +1,3 @@
-// The fx engine: options, sessions, journals and checkpoints, prompts,
-// tools, and errors. It runs on the runtime its caller supplies, the native
-// addon or the WebAssembly host, and loads neither itself.
 import { maxCoreMessageBytes } from "./core-output.js";
 import { codexSubscription } from "./chatgpt.js";
 import { customProviderDefinition, customProviderSpec } from "./custom-provider.js";
@@ -9,9 +6,7 @@ import { grokSubscription } from "./grok.js";
 import { createSubscriptionAuthorizer, credentialMemory } from "./subscription.js";
 import { toolObservation } from "./tool-observation.js";
 
-// Providers that run on a user's plan, authorized by the host's credentials.
 const subscriptionProviders = new Set(["codex", "grok"]);
-// Built-in providers authorized by a host-supplied API key.
 const apiKeyProviders = new Set(["google"]);
 
 const encoder = new TextEncoder();
@@ -20,46 +15,28 @@ const strictDecoder = new TextDecoder("utf-8", { fatal: true });
 const maxInstructionsBytes = 64 * 1024;
 const maxApiKeyBytes = 64 * 1024;
 const maxModelBytes = 1024;
-// Matches the kernel's ReasoningEffort.max_name_bytes.
 const maxEffortBytes = 64;
 const maxUrlBytes = 16 * 1024;
-// The answer a resumed turn gives a call its crash left running; matches
-// unfinished_tool_output in session_adapter.zig.
 const unfinishedToolOutput = "fx stopped while this tool was running, so it may have partly run. Check its effects before running it again.";
 const maxModelCatalogBytes = 4 * 1024 * 1024;
 const maxModelCatalogEntries = 10_000;
 const transportActivityIntervalMs = 250;
 const maxUnreadEventBytes = 1024 * 1024;
 const maxUnreadEvents = 256;
-// Prompt images travel as raw bytes beside the ACP frame and are base64
-// encoded only in the model request. An image may use 5 MiB of encoded
-// request data, and a prompt's images 8 MiB, so the raw limits are 3/4 of that.
-// The kernel still validates content and media type, and holds a prompt to
-// these limits too: `max_libfx_prompt_images` and
-// `max_libfx_prompt_images_bytes` in src/core/images/image_attachments.zig
-// must match them.
 const maxPromptImages = 8;
 const maxPromptImageDataBytes = 5 * 1024 * 1024;
 const maxPromptImagesDataBytes = 8 * 1024 * 1024;
 const maxPromptImageBytes = (maxPromptImageDataBytes / 4) * 3;
 const maxPromptImagesBytes = (maxPromptImagesDataBytes / 4) * 3;
-// Matches the native attachment table: one prompt's images or one checkpoint.
 const maxPendingAttachments = 8;
 const maxPendingAttachmentBytes = 8 * 1024 * 1024;
-// Matches the core's kernel checkpoint limit (max_checkpoint_bytes).
 const maxCheckpointBytes = 4 * 1024 * 1024;
-// Matches the core's journal load limit (journal.max_load_bytes).
 const maxJournalBytes = 4 * 1024 * 1024;
-// The core's ACP reader drops frames over 8 MiB without a request id to answer
-// (jsonrpc frame_resource_byte_limit), so the SDK must never emit one. The
-// envelope allowance covers the method key and request id.
 const maxPromptFrameBytes = 8 * 1024 * 1024;
 const promptFrameEnvelopeBytes = 128;
 const maxSteeringMessageBytes = 64 * 1024;
 const maxSteeringMessages = 64;
 const maxSteeringQueueBytes = 1024 * 1024;
-// tool_start events carry a bounded preview of the tool input; larger inputs
-// are marked truncated instead of dropped or sent whole.
 const maxToolStartInputBytes = 64 * 1024;
 
 function boundedString(value, name, maxBytes, required) {
@@ -89,8 +66,6 @@ function validateGatewayChatUrl(value) {
   }
 }
 
-// Mirrors the kernel's ReasoningEffort.parse: "auto"/"adaptive"/"default" pick
-// the model default; anything else must be a bounded effort name.
 function normalizeEffort(value) {
   if (value === undefined) return undefined;
   boundedString(value, "effort", maxEffortBytes, false);
@@ -100,8 +75,6 @@ function normalizeEffort(value) {
   return value;
 }
 
-// Mirrors the CLI's --fast/--no-fast toggle: a strict boolean, with undefined
-// leaving the model default in place.
 function normalizeFast(value) {
   if (value === undefined) return undefined;
   if (typeof value !== "boolean") {
@@ -118,8 +91,6 @@ function normalizeUltrafast(value) {
   return value;
 }
 
-// The model choice in `options`, a model object or a model ID with the
-// deprecated top-level options, as `{ model, effort, fast, ultrafast }`.
 export function normalizeModelChoice(options) {
   if (options.model !== null && typeof options.model === "object" && !Array.isArray(options.model)) {
     if (Object.hasOwn(options, "effort") || Object.hasOwn(options, "fast") || Object.hasOwn(options, "ultrafast")) {
@@ -146,8 +117,6 @@ export function normalizeModelChoice(options) {
   };
 }
 
-// Checks the observer given as `observe`, or as `hooks` (its deprecated name), and returns it
-// normalized, or undefined when neither is given. Error texts name the option the caller used.
 function normalizeObserve(options) {
   if (options.observe !== undefined && options.hooks !== undefined) {
     throw new TypeError("pass observe or hooks, not both; hooks is the old name of observe");
@@ -180,8 +149,6 @@ export function normalizeAgentOptions(value) {
     throw new TypeError("createFxEngine() options must be an object");
   }
   const options = { ...value };
-  // `observe` is the option's name. Both names normalize into the one `options.hooks` that the
-  // wire code reads, so the protocol with the core keeps its existing names.
   const observer = normalizeObserve(options);
   delete options.observe;
   if (observer === undefined) delete options.hooks;
@@ -189,7 +156,6 @@ export function normalizeAgentOptions(value) {
   if (Object.hasOwn(options, "env")) {
     throw new TypeError("createFxEngine() does not accept env; pass apiKey and model directly");
   }
-  // Derived from the caller's provider every time, so normalizing again agrees.
   const custom = options.provider !== null && typeof options.provider === "object"
     ? customProviderDefinition(options.provider)
     : undefined;
@@ -200,7 +166,6 @@ export function normalizeAgentOptions(value) {
   options.providerName = custom ? custom.name : options.provider;
   const subscription = subscriptionProviders.has(options.provider);
   const hostKeyProvider = apiKeyProviders.has(options.provider);
-  // Gateway needs its key; every other provider runs on the host's credentials.
   options.apiKey = boundedString(options.apiKey, "apiKey", maxApiKeyBytes, !subscription && !hostKeyProvider && !custom);
   if ((subscription || hostKeyProvider) && typeof options.credentials !== "function") {
     throw new TypeError(`provider "${options.provider}" needs a credentials() function`);
@@ -208,7 +173,6 @@ export function normalizeAgentOptions(value) {
   if (!subscription && !hostKeyProvider && !custom && options.credentials !== undefined) {
     throw new TypeError("credentials needs provider \"google\", \"codex\", \"grok\" or a custom provider");
   }
-  // An API key is never refreshed, so it has no onCredentials or refreshLock.
   for (const name of ["onCredentials", "refreshLock"]) {
     if (!subscription && options[name] !== undefined) throw new TypeError(`${name} needs provider "codex" or "grok"`);
   }
@@ -216,8 +180,6 @@ export function normalizeAgentOptions(value) {
     if (options[name] !== undefined && typeof options[name] !== "function") throw new TypeError(`${name} must be a function`);
   }
   Object.assign(options, normalizeModelChoice(options));
-  // fx's default model is a Gateway id. Google, Codex, Grok, and a custom provider
-  // name their own models, so each needs one, as the fx CLI asks for.
   if (custom && options.model === undefined) throw new TypeError("a custom provider needs a model");
   if ((subscription || hostKeyProvider) && options.model === undefined) {
     throw new TypeError(`provider "${options.provider}" needs a model; fx's default model is an AI Gateway id`);
@@ -229,7 +191,6 @@ export function normalizeAgentOptions(value) {
   if (options.sessionId !== undefined && options.sessionId !== null && !validSessionId(options.sessionId)) {
     throw new TypeError(`sessionId must be ${sessionIdRule}`);
   }
-  // A separate key, so normalizing these options again reads the caller's value.
   if (options.modelCatalog !== undefined) options.modelCatalogBody = modelCatalogBody(options.modelCatalog);
   if (options.persistence !== undefined) {
     const persistence = options.persistence;
@@ -251,29 +212,12 @@ export function normalizeAgentOptions(value) {
   return options;
 }
 
-// Keys for libfx's own session worker; symbols keep them off the engine's
-// public surface.
 export const engineInternals = Symbol.for("libfx.engineInternals");
 export const journalMarksWanted = Symbol.for("libfx.journalMarks");
-// A persistence's image store, `{ put(name, bytes), get(name) }`, which keeps
-// each image once, named by the SHA-256 of its bytes, so records and
-// checkpoints only name it. Durable sessions give one to the engines they
-// run; without it, images stay inline.
 export const persistenceImages = Symbol.for("libfx.persistenceImages");
-// `{ images, bytes }`: a smaller image window than the core's, the newest
-// images a session with an image store keeps, so tests can reach its edge.
 const imageWindowLimits = Symbol.for("libfx.imageWindow");
-// Marks an error the core answered a request with, as opposed to one from a
-// core that stopped answering.
 export const coreAnswered = Symbol.for("libfx.coreAnswered");
 
-/**
- * Another writer took over the session after this agent loaded it. A
- * persistence store rejects an append whose `expected` cursor is not its head
- * with this error; the agent stops its turn at once and makes no further
- * effect or write. Check `code === "FX_FENCED"` when the error may come from
- * another copy of libfx.
- */
 export class FxFencedError extends Error {
   constructor(message) {
     super(message);
@@ -282,7 +226,6 @@ export class FxFencedError extends Error {
   }
 }
 
-/** The journal, or the `checkpoint` option, was written by a newer libfx. */
 export class FxJournalVersionError extends Error {
   constructor(message) {
     super(message);
@@ -291,18 +234,12 @@ export class FxJournalVersionError extends Error {
   }
 }
 
-// A journal this libfx cannot open: more than one load holds
-// (FX_JOURNAL_TOO_LARGE), or events that do not fold (FX_JOURNAL_INVALID).
 function journalLoadError(message, code, cause) {
   const error = new Error(message, cause === undefined ? undefined : { cause });
   error.code = code;
   return error;
 }
 
-// The core's libfx/journal_open errors, by their exact message. The journal
-// tests open a journal for each, so rewording one fails them, except the size
-// limit: libfx refuses a journal over it before the core sees one, so that
-// entry is a backstop.
 const journalOpenErrorCodes = new Map([
   ["Invalid libfx journal", "FX_JOURNAL_INVALID"],
   ["libfx journal events are out of order", "FX_JOURNAL_INVALID"],
@@ -313,8 +250,6 @@ const journalOpenErrorCodes = new Map([
   ["libfx image does not match its name", "FX_JOURNAL_IMAGE_MISSING"],
 ]);
 
-// An image's name in a persistence's image store: the lowercase hex SHA-256
-// of its bytes, as the core names it.
 async function imageName(bytes) {
   const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
   let name = "";
@@ -328,14 +263,6 @@ function imageMissingError(name, cause) {
   return error;
 }
 
-/**
- * A persistence store that keeps a session's records and its latest
- * checkpoint in memory, for tests and for hosts that copy them elsewhere.
- * `records` is the stored list, oldest first. An append whose `expected`
- * cursor is not the last record's is refused, so a second agent cannot write
- * the same session, and an append that repeats a stored write's
- * `idempotencyKey` returns that write's cursor.
- */
 export function createMemoryPersistence() {
   const records = [];
   let checkpoint = null;
@@ -368,18 +295,10 @@ export function createMemoryPersistence() {
   };
 }
 
-// Marks the turn `agent.resume()` starts; never a caller-visible option.
 const resumeTurn = Symbol("libfx.resume");
-// Carries the follow-up a turn runs: `{ id, accepted }`.
 const followUpInput = Symbol("libfx.followUp");
-// Carries the ids of the calls a resumed turn runs again.
 const rerunCallIds = Symbol("libfx.rerun");
-// Marks a resume whose host already holds what the turn sent before it
-// stopped, as a durable session's stream does, so the turn does not send it
-// again. Any other resume runs in a host that saw none of it. Never a
-// caller-visible option; `fx-harness.js` sets it.
 export const resumeOutputShown = Symbol.for("libfx.resumeOutputShown");
-// A resume after the host cut the turn off at its own deadline: a close, not a crash.
 export const resumeAfterCutoff = Symbol.for("libfx.resumeAfterCutoff");
 
 function journalAppendError(cause) {
@@ -388,12 +307,6 @@ function journalAppendError(cause) {
   return error;
 }
 
-// Restoring an open turn needs only its newest progress, and the ones it
-// extends when it carries only what is new back to one that carries all of
-// it, and the results of calls no progress has answered yet. So an older
-// progress's state, and an answered call's result, are left out of a load
-// (data: null). A load then grows with the session's committed turns, not
-// with every step of every turn.
 function withoutSupersededProgress(events) {
   const kept = new Array(events.length);
   let superseded = false;
@@ -414,19 +327,14 @@ function withoutSupersededProgress(events) {
   return kept;
 }
 
-// A session id reaches gateway headers; the core applies the same rule.
 function validSessionId(id) {
   return typeof id === "string" && /^[A-Za-z0-9._-]{1,255}$/.test(id) &&
     id !== "." && id !== ".." && id.toLowerCase() !== "v2";
 }
 const sessionIdRule = "1 to 255 letters, digits, '.', '_' or '-'";
 
-// A record is one append's events as UTF-8 JSON. Its shape is libfx's; a
-// store keeps the bytes as they are.
 const journalRecordFormat = "libfx-journal-v1";
-// Checkpoints after the journal since the last one reaches this many bytes.
 const defaultCheckpointAfterBytes = 1024 * 1024;
-// A turn id reaches the journal and tool calls; the core applies the same rule.
 const turnIdRule = "1 to 128 letters, digits, '.', '_' or '-'";
 
 function validTurnId(id) {
@@ -437,7 +345,6 @@ function checkOnAmbiguous(onAmbiguous) {
   if (onAmbiguous !== undefined && typeof onAmbiguous !== "function") throw new TypeError("onAmbiguous must be a function");
 }
 
-// A call's input as the model wrote it: JSON when it parses, else the text.
 function parsedToolInput(text) {
   try { return JSON.parse(text); } catch { return text; }
 }
@@ -472,8 +379,6 @@ function decodeJournalRecord(data) {
   return value.events;
 }
 
-// The last `seq` a checkpoint covers, from its header: `FXSN`, a version
-// byte, then the seq as a little-endian u64. The core checks the rest.
 function checkpointSeq(bytes) {
   if (bytes.byteLength < 13 || decoder.decode(bytes.subarray(0, 4)) !== "FXSN") {
     throw journalLoadError("Invalid libfx journal", "FX_JOURNAL_INVALID");
@@ -481,9 +386,6 @@ function checkpointSeq(bytes) {
   return Number(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(5, true));
 }
 
-// Reads what `persistence.load()` returns: the latest checkpoint, if any, and
-// the records after it, as the events the core folds after that checkpoint.
-// Modeled in `tests/tla/durable/SnapshotTail.tla`.
 async function loadPersistence(persistence) {
   const loaded = await persistence.load();
   if (!loaded || typeof loaded !== "object") {
@@ -508,15 +410,11 @@ async function loadPersistence(persistence) {
   let bytes = 0;
   for await (const record of records) {
     if (!record || !validCursor(record.cursor)) throw new TypeError("each journal record needs a cursor string");
-    // The load limit applies once an open turn's older progress is dropped.
     const data = persistenceBytes(record.data, "a journal record's data");
     bytes += data.byteLength;
-    // A store may return records the checkpoint already covers.
     for (const event of decodeJournalRecord(data)) if (!(Number.isSafeInteger(event?.seq) && event.seq <= covered)) events.push(event);
     head = record.cursor;
   }
-  // A store whose log holds entries of its own between records names the
-  // entry the next record follows.
   if (loaded.head !== undefined) {
     if (loaded.head !== null && !validCursor(loaded.head)) throw new TypeError("persistence.load() head must be a cursor string or null");
     head = loaded.head;
@@ -524,22 +422,14 @@ async function loadPersistence(persistence) {
   return { checkpoint, events, head, tailBytes: bytes, lastSeq: events.at(-1)?.seq ?? covered };
 }
 
-// Events someone waits on, so the record holding one is a barrier: a steer
-// or withdrawal its caller awaits, and the end or yield a turn's result does.
 const waitedForEvents = new Set(["input_accepted", "input_withdrawn", "turn_committed", "turn_progress_cleared", "turn_yielded"]);
 
-// What a record's events say about turns, in order, for a store that tracks
-// them without reading records: a turn started, ended, or yielded, an input
-// was accepted or handed back unplaced, or the step the open turn is at, as
-// its tool steps finished and the state of its calls.
 function journalMarks(events) {
   const marks = [];
   for (const event of events) {
     if (event?.type === "turn_progress") {
       if (typeof event.turnId === "string") marks.push({ start: event.turnId });
-      // The inputs its model request carries for the first time.
       for (const id of Array.isArray(event.inputs) ? event.inputs : []) if (typeof id === "string") marks.push({ placed: id });
-      // A progress that carries only what is new counts all the turn's steps.
       const steps = Number.isSafeInteger(event.steps) ? event.steps : event.data?.execution?.tool_steps?.length;
       if (Number.isSafeInteger(steps)) marks.push({ step: `${steps}:${String(event.data?.tool_state ?? "none")}` });
     } else if (event?.type === "turn_committed" || event?.type === "turn_progress_cleared") marks.push({ end: true });
@@ -711,7 +601,6 @@ function promptImageDataBytes(prompt) {
   }, 0);
 }
 
-// Returns a Uint8Array view of an ArrayBuffer or typed array, or null.
 function byteView(value) {
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
   if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
@@ -720,7 +609,6 @@ function byteView(value) {
 
 const base64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-// Returns the decoded length of canonical, unwrapped base64, or -1.
 function canonicalBase64ByteLength(value) {
   if (value.length === 0 || value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) return -1;
   const groups = value.length / 4;
@@ -751,8 +639,6 @@ function checkPromptImagesByteLength(byteLength) {
   }
 }
 
-// Pixel inputs carry a private source and byteLength until preparation;
-// reference-only inputs remain public image descriptors without pixel data.
 function normalizePromptImage(block, index) {
   const sourceRef = normalizeImageSourceRef(block.sourceRef, `image prompt block ${index}`);
   const reference = sourceRef === undefined ? {} : { sourceRef };
@@ -786,7 +672,6 @@ function normalizePromptImage(block, index) {
   return { type: "image", source: "bytes", data: bytes, mimeType: block.mimeType, byteLength: bytes.byteLength, ...reference };
 }
 
-// With deferImageLimits, byte limits apply after resizeImage instead.
 function normalizePromptInput(input, { deferImageLimits = false } = {}) {
   if (typeof input === "string") return [{ type: "text", text: input }];
   if (!Array.isArray(input)) throw new TypeError("prompt input must be a string or an array of prompt blocks");
@@ -832,7 +717,6 @@ function normalizePromptInput(input, { deferImageLimits = false } = {}) {
   return prompt;
 }
 
-// The image types libfx's core takes, each known by how its bytes start.
 const imageSignatures = [
   ["image/png", 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]],
   ["image/jpeg", 0, [0xff, 0xd8, 0xff]],
@@ -843,7 +727,6 @@ const imageSignatures = [
 const imageTypes = new Set(imageSignatures.map(([type]) => type));
 const webpMarker = [0x57, 0x45, 0x42, 0x50];
 
-// The image type `bytes` start as, or null.
 function imageTypeOf(bytes) {
   const startsWith = (offset, signature) => bytes.length >= offset + signature.length && signature.every((byte, index) => bytes[offset + index] === byte);
   for (const [type, offset, signature] of imageSignatures) {
@@ -854,30 +737,18 @@ function imageTypeOf(bytes) {
   return null;
 }
 
-// Refuses image bytes that are not the type they declare, as libfx's core does.
 function checkImageBytesType(bytes, mimeType, index) {
   const type = imageTypeOf(bytes);
   if (type === null) throw new TypeError(`image prompt block ${index} is not a PNG, JPEG, GIF or WebP image`);
   if (type !== mimeType) throw new TypeError(`image prompt block ${index} holds ${type} data, not ${mimeType}`);
 }
 
-/**
- * Checks a prompt's input as libfx takes it and returns it normalized:
- * every check `prompt()` makes, and the ones libfx's core makes on images,
- * which would otherwise refuse the prompt only once it reached the core: a
- * supported image type, and bytes or base64 that are that type. A Blob is not
- * read, so its bytes are checked once read (`checkImageBytesType`). With
- * `resizeImage`, image bytes are checked after it runs instead. Throws a
- * TypeError or RangeError.
- */
 export function checkPromptInput(input, { resizeImage } = {}) {
   const resized = resizeImage !== undefined;
   const normalized = normalizePromptInput(input, { deferImageLimits: resized });
-  // The core takes no prompt without text or an image; a resource adds neither.
   if (!normalized.some((block) => block.type === "image" || (block.type === "text" && block.text.length > 0))) {
     throw new TypeError("prompt is empty");
   }
-  // resizeImage decides the final image sizes, so they are counted after it runs.
   checkPromptFrameSize(normalized, !resized);
   normalized.forEach((block, index) => {
     if (block.type !== "image" || (resized && block.data !== undefined)) return;
@@ -888,10 +759,6 @@ export function checkPromptInput(input, { resizeImage } = {}) {
   return normalized;
 }
 
-// Image bytes travel beside the frame as attachment references, but the model
-// request carries them base64 encoded and the native host caps that request at
-// 8 MiB. Images therefore count at their encoded size, the same budget they
-// had inside the frame. With countImages false, only the frame counts.
 function promptFrameSize(prompt, countImages = true) {
   const encodedImageBytes = countImages ? promptImageDataBytes(prompt) : 0;
   const projected = prompt.map((block) => block.type !== "image" ? block : {
@@ -910,8 +777,6 @@ function checkPromptFrameSize(prompt, countImages) {
   }
 }
 
-// Returns prompt blocks whose images carry { mimeType, bytes }. Synchronous
-// sources only: base64 is decoded and caller bytes are used in place.
 function preparePromptImages(blocks) {
   return blocks.map((block) => block.type !== "image" || block.data === undefined ? block : {
     type: "image",
@@ -927,12 +792,9 @@ function resizedPromptImage(value, index) {
     value.mimeType.length === 0 || value.mimeType.length > 128) {
     throw new TypeError(`resizeImage must return non-empty bytes and a mimeType for image prompt block ${index}`);
   }
-  // Copied because a hook may reuse its output buffer for the next image.
   return { bytes: bytes.slice(), mimeType: value.mimeType };
 }
 
-// Reads Blob images and applies resizeImage, then checks the final byte and
-// frame limits. Returns null when the turn is cancelled first.
 async function materializePromptImages(blocks, isCancelled, resizeImage) {
   let prepared = [];
   let imageBytes = 0;
@@ -965,7 +827,6 @@ async function materializePromptImages(blocks, isCancelled, resizeImage) {
     prepared.push(image);
     if (imageBytes > maxPromptImagesBytes) {
       prepared = omitReferencedImageData(prepared);
-      // Do not read more referenced Blobs after the actual aggregate overflows.
       blocks = omitReferencedImageData(blocks);
       imageBytes = prepared.reduce((total, entry) => total + (entry.bytes?.byteLength ?? 0), 0);
     }
@@ -973,8 +834,6 @@ async function materializePromptImages(blocks, isCancelled, resizeImage) {
   }
   if (promptFrameSize(prepared) > maxPromptFrameBytes) prepared = omitReferencedImageData(prepared);
   checkPromptFrameSize(prepared, true);
-  // A file's bytes, or what resizeImage made, are checked once there are
-  // some, after the size limits.
   prepared.forEach((image, index) => {
     if (image.type === "image" && image.bytes !== undefined) checkImageBytesType(image.bytes, image.mimeType, index);
   });
@@ -994,8 +853,6 @@ function normalizeSteeringInput(input) {
   return text;
 }
 
-// A tool set's shape, so a checkpoint can tell when the tools it continues
-// with changed since it was saved.
 function toolSchemaHash(descriptors) {
   const shape = JSON.stringify([...descriptors].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)));
   let hash = 0x811c9dc5;
@@ -1003,11 +860,6 @@ function toolSchemaHash(descriptors) {
   return hash.toString(16).padStart(8, "0");
 }
 
-// `tools` is an array of descriptors, or an object of descriptors keyed by
-// name. What `idempotent` and `writes` mean after a crash and for calls that
-// run together is modeled in `tests/tla/durable/ToolReplay.tla`, whose
-// `replay: "safe"` is an idempotent tool that does not write, and in
-// `tests/tla/durable/ParallelBatch.tla`.
 function normalizeHostTools(value) {
   if (value === undefined) return { descriptors: [], executors: new Map() };
   let entries;
@@ -1057,10 +909,6 @@ function normalizeHostTools(value) {
       description,
       inputSchema: schema,
       ...(writes === undefined ? {} : { writes }),
-      // The engine reads `idempotent`: such a tool runs beside others unless
-      // it `writes`, and one that does not write starts before its intent is
-      // stored. It is also in the shape a checkpoint records, so a change to
-      // it counts as a changed tool set.
       ...(idempotent === true ? { idempotent: true } : {}),
     });
     executors.set(name, execute);
@@ -1068,8 +916,6 @@ function normalizeHostTools(value) {
   return { descriptors, executors };
 }
 
-// The model catalog a host supplies, as the response body the core would
-// otherwise fetch: `{ data }` as AI Gateway returns it, or the entries alone.
 function modelCatalogBody(value) {
   const entries = Array.isArray(value) ? value : value?.data;
   if (!Array.isArray(entries)) throw new TypeError("modelCatalog must be an array of catalog entries or { data: [...] }");
@@ -1107,9 +953,6 @@ export function normalizeInstructions(value) {
   return instructions;
 }
 
-// `stored` maps an image's base64 data to its name in the image store, for
-// the images stored before the result goes to the core: their blocks carry
-// the name, so the core names them too.
 function hostToolContent(value, stored = null) {
   if (value?.type === "libfx.tool-result") {
     if (typeof value.text !== "string" || !Array.isArray(value.images) || value.images.length > 8) {
@@ -1164,29 +1007,18 @@ function base64ToBytes(value) {
   return bytes;
 }
 
-/**
- * One session on one fx core, with no durability of its own: `createFxAgent`
- * runs each durable session's turns on one of these, and a host with its own
- * storage may pass `persistence`. The core runs on `options.runtimeFactory`
- * or else `defaultRuntimeFactory`, the native addon or the WebAssembly host,
- * which the caller supplies so that this module loads neither.
- */
 export async function createFxEngine(options = {}, defaultRuntimeFactory = undefined) {
   options = normalizeAgentOptions(options);
   const runtimeFactory = options.runtimeFactory || defaultRuntimeFactory;
   if (typeof runtimeFactory !== "function") throw new TypeError("createFxEngine() needs a runtimeFactory");
   const hostTools = normalizeHostTools(options.tools);
   const instructions = normalizeInstructions(options.instructions);
-  // Recorded in every checkpoint this agent saves, so a later one can tell
-  // it continues with another libfx, other tools, or another model.
   const checkpointMeta = {
     libfxVersion: String(fxSdkApiVersion),
     toolSchemaHash: toolSchemaHash(hostTools.descriptors),
     model: options.model ?? "",
   };
   const initialCheckpoint = checkpointBytes(options.checkpoint);
-  // Checked before the core starts, and with the core's message, so both
-  // backends report it the same way.
   if (initialCheckpoint && initialCheckpoint.byteLength > maxCheckpointBytes) {
     throw new Error("libfx checkpoint is too large");
   }
@@ -1194,8 +1026,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   let nextId = 1;
   let sessionId = null;
   const hookScopes = new Map();
-  // Observation never participates in effects, journal barriers, or retries.
-  // Contain both throws and rejected promises, including an error handler's.
   const hookError = (error) => {
     try { Promise.resolve(options.hooks?.onError?.(error)).catch(() => {}); } catch {}
   };
@@ -1224,36 +1054,20 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   let closing = false;
   let coreExitError = null;
   const isCurrentTurn = (turn) => turn && activeTurn === turn && !turn.cancelled && !closing;
-  // Events go to the store in the order the core sends them, one append at
-  // a time: events that arrive together become one record, and so do all
-  // the events that arrive while an append is in flight. Each record's append
-  // names the cursor of the one before it, so a store refuses a write that
-  // does not continue what it holds, and says with `barrier` whether anyone
-  // waits for it: the core before an action others can see, such as a tool
-  // call with effects, or a caller for its input.
   const persistence = options.persistence ?? null;
-  // A persistence with an image store keeps each prompt image once, by
-  // name, and the core names it in records and checkpoints instead of
-  // holding its bytes.
   const imageStorage = persistence?.[persistenceImages] ?? null;
   const imageStore = imageStorage !== null;
   const wantsMarks = persistence?.marks === true || persistence?.[journalMarksWanted] === true;
   const checkpointAfterBytes = options.checkpointAfterBytes ?? defaultCheckpointAfterBytes;
-  // The store's last cursor, and the last seq its records hold.
   let journalHead = null;
   let appendedSeq = 0;
-  // Record bytes stored since the last checkpoint.
   let bytesSinceCheckpoint = 0;
   let appendTail = Promise.resolve();
-  // One per agent, so a store can tell a repeated write from another writer's.
   const writerId = crypto.randomUUID();
-  // Pipelined appends and barriers are modeled in `tests/tla/durable/Journal.tla`,
-  // and two processes appending to one log in `tests/tla/durable/Fencing.tla`.
   const journal = persistence && {
     append(events, barrier) {
       const data = encodeJournalRecord(events);
       const lastSeq = events.at(-1)?.seq;
-      // A store that tracks turns without reading records asks for marks.
       const marks = wantsMarks ? { marks: journalMarks(events) } : {};
       const appended = appendTail.then(async () => {
         const result = await persistence.append({ expected: journalHead, idempotencyKey: `${writerId}:${events[0]?.seq}`, data, barrier, ...marks });
@@ -1263,22 +1077,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         bytesSinceCheckpoint += data.byteLength;
         journalHook("journal.commit", { cursor: result.cursor, firstSeq: Number.isSafeInteger(events[0]?.seq) ? events[0].seq : null, lastSeq: Number.isSafeInteger(lastSeq) ? lastSeq : null, eventCount: events.length });
       });
-      // A failed append fails every later one: they would not continue it.
       appendTail = appended;
       return appended;
     },
   };
   let resumable = false;
-  // The host's ids for the turn a crash left open and the last turn that
-  // ended, so a retried prompt continues or skips its turn.
   let openTurnId = null;
   let lastTurnId = null;
-  // The calls the open turn left running: `{ id, name, arguments }`, and
-  // what the resume tells the model about each one it does not run again.
   let ambiguousCalls = [];
-  // Asks `onAmbiguous` about each of them, once. Returns the ids of the
-  // calls to run again, and the rest, which the resume answers as possibly
-  // run.
   const settleAmbiguous = (onAmbiguous) => {
     const calls = ambiguousCalls;
     ambiguousCalls = [];
@@ -1287,19 +1093,11 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       : calls.filter((call) => onAmbiguous({ executionId: call.id, name: call.name, input: parsedToolInput(call.arguments) }) === "rerun").map((call) => call.id);
     return { rerun, answered: calls.filter((call) => !rerun.includes(call.id)) };
   };
-  // Continues the open turn: the calls it left running run again or are
-  // answered as possibly run, and each answered one ends for the turn's
-  // viewers as it does for the model. Modeled in
-  // `tests/tla/durable/Resumption.tla`.
   const resumeOpenTurn = (promptOptions) => {
     const { rerun, answered } = settleAmbiguous(promptOptions.onAmbiguous);
     return normalizeTurn(startTurn(null, { ...promptOptions, [resumeTurn]: true, [rerunCallIds]: rerun }), answered);
   };
-  // Follow-ups waiting for the turn ahead of them, oldest first.
   const followUps = [];
-  // A follow-up this agent queued starts when the turn ahead of it ends, ahead
-  // of any the journal held: those have no caller, so each waits for
-  // `resume()` to start it, oldest first.
   const runNextFollowUp = (resuming = false) => {
     if (activeTurn || closing || journalFailure) return;
     const index = followUps.findIndex((entry) => (entry.held === true) === resuming);
@@ -1317,18 +1115,11 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   let journalQueue = [];
   let journalFlushScheduled = false;
   const journalPending = new Set();
-  // The append in flight, and whether anyone waits for the events queued
-  // behind it.
   let journalInFlight = null;
   let journalBarrier = false;
   let journalFailure = null;
-  // Set by `turn.cancel({ reason: "handoff" })`: the journal keeps the open
-  // turn for another agent, so this one stores nothing more.
   let handedOff = false;
   const handedOffError = () => new Error("this agent handed its session off; open it again to continue");
-  // Input events (`accepted:<id>`, `withdrawn:<id>`) once stored, and the
-  // steer and withdraw calls waiting for them, which resolve only then
-  // (`tests/tla/durable/Inbox.tla`).
   const durableInputs = new Set();
   const inputWaiters = new Map();
   const waitForInput = (key) => {
@@ -1355,17 +1146,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       inputWaiters.delete(key);
     }
   };
-  // close() reports a failure no turn or prompt call has reported yet.
   let journalFailureReported = false;
   const reportJournalFailure = () => {
     journalFailureReported = true;
     return journalFailure;
   };
-  // `barrier`: the core waits for these events before it goes on.
   const queueJournalEvents = (events, barrier = false) => {
     if (journalFailure || !Array.isArray(events) || events.length === 0) return;
     if (handedOff) {
-      // The agent that opens the session next decides about these inputs.
       const dropped = events
         .filter((event) => event?.type === "input_accepted" || event?.type === "input_withdrawn")
         .map((event) => `${event.type === "input_accepted" ? "accepted" : "withdrawn"}:${event.data?.id}`);
@@ -1373,19 +1161,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       return;
     }
     journalQueue.push(...events);
-    // A caller waits for its steer or withdrawal to be stored, and a turn's
-    // result for the turn's end or yield.
     if (barrier || events.some((event) => waitedForEvents.has(event?.type))) journalBarrier = true;
-    // A turn notes a new config right before its first progress, a barrier:
-    // the two go out in one write instead of two in a row.
     if (events.every((event) => event?.type === "session_config")) return;
     if (journalFlushScheduled) return;
     journalFlushScheduled = true;
     queueMicrotask(flushJournal);
   };
-  // Sends the queued events as one record, unless an append is in flight:
-  // then they wait for it, with any that arrive meanwhile, and go out
-  // together once it lands.
   function flushJournal() {
     journalFlushScheduled = false;
     if (journalFailure || journalInFlight || journalQueue.length === 0) return;
@@ -1403,15 +1184,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const settled = appended.then(() => {
       settleInputs(batch);
     }, (error) => {
-      // Later events would leave a gap after the failed batch.
       journalQueue = [];
       if (journalFailure) return;
       journalFailure = journalAppendError(error);
       emit("journal.error", { error: error instanceof Error ? error.name : "Error" });
       journalHook("journal.error", { error: error instanceof Error ? error.name : "Error", fenced: error?.code === "FX_FENCED" || error?.cause?.code === "FX_FENCED" });
       rejectInputWaiters([...inputWaiters.keys()], journalFailure);
-      // Nothing the turn does from here can be saved, and after a fence the
-      // session has another owner: stop the turn and its effects now.
       activeTurn?.cancel();
     }).finally(() => {
       journalPending.delete(settled);
@@ -1421,8 +1199,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     journalInFlight = settled;
     journalPending.add(settled);
   }
-  // The journal's own work, such as a heartbeat, ends with the agent: once,
-  // after the last append settles.
   let journalClosed = null;
   function closeJournal() {
     journalClosed ??= journalSettled().catch(() => {}).then(() => checkpointing);
@@ -1430,7 +1206,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   }
   async function journalSettled() {
     for (;;) {
-      // This caller waits for every event queued so far.
       if (journalQueue.length > 0) journalBarrier = true;
       if (journalFlushScheduled || journalQueue.length > 0) flushJournal();
       if (journalPending.size === 0) break;
@@ -1441,33 +1216,23 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const emit = (type, detail = {}) => {
     try { options.onEvent?.({ type, timestamp: performance.now(), ...detail }); } catch {}
   };
-  // A checkpoint saved by another libfx, with other tools, or for another
-  // model still restores; the host hears what changed.
   const compareCheckpointMeta = (saved) => {
     if (!saved || typeof saved !== "object") return;
     const changed = Object.keys(checkpointMeta).filter((key) => typeof saved[key] === "string" && saved[key] !== "" && saved[key] !== checkpointMeta[key]);
     if (changed.length) emit("checkpoint.mismatch", { sessionId, changed, saved, current: checkpointMeta });
   };
-  // Saves a checkpoint once the records since the last one reach
-  // `checkpointAfterBytes`, or with `force` whatever their size, at a point
-  // no turn is running: a turn's end, or where it yielded. A failed save
-  // leaves the journal as it was; the next turn's end tries again. Returns
-  // the save in flight, which never rejects.
   let checkpointing = null;
   const maybeCheckpoint = (force = false) => {
     if (checkpointing) return checkpointing;
     if (!persistence?.saveCheckpoint || closing || handedOff || journalFailure) return Promise.resolve();
     checkpointing = (async () => {
-      // The turn's last records may still be in flight; count them first.
       await journalSettled();
-      // A save begun before close() finishes; close() waits for it.
       if (activeTurn) return;
       if (bytesSinceCheckpoint === 0 || (!force && bytesSinceCheckpoint < checkpointAfterBytes)) return;
       const response = await request("libfx/snapshot", { sessionId, checkpointMeta });
       const id = response?.snapshotAttachment;
       if (!Number.isSafeInteger(id) || id <= 0) return;
       const bytes = runtime.takeAttachment?.(id);
-      // The core took it after every event this agent stored, and no later.
       if (!(bytes instanceof Uint8Array) || response.atSeq !== appendedSeq) return;
       const through = journalHead;
       const covered = bytesSinceCheckpoint;
@@ -1480,7 +1245,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     return checkpointing;
   };
   const hostFetch = options.fetch ?? globalThis.fetch?.bind(globalThis);
-  // Adds the host's credentials to the provider's own requests.
   const providerAuth = subscriptionProviders.has(options.provider)
     ? createSubscriptionAuthorizer([codexSubscription, grokSubscription], { credentials: options.credentials, onCredentials: options.onCredentials, refreshLock: options.refreshLock, fetch: hostFetch, memory: options[credentialMemory] })
     : options.provider === "google"
@@ -1497,7 +1261,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       endpoint = `${url.origin}${url.pathname}`;
       path = url.pathname;
     } catch {}
-    // A supplied catalog answers the core's catalog request without the network.
     if (options.modelCatalogBody && method === "GET" && path === "/coding-agent/v1/models") {
       return new Response(options.modelCatalogBody, { status: 200, headers: { "content-type": "application/json" } });
     }
@@ -1547,10 +1310,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     }
     throw new Error("transport retry exhausted");
   };
-  // A typed tool result's images go in the image store by name before the
-  // result reaches the core, as a prompt's do, so the session's records name
-  // them. The tool has already run, so an image the store refuses is not
-  // lost: it stays in the result, and the records hold it inline.
   const storedToolContent = async (value) => {
     const normalized = hostToolContent(value);
     if (!imageStore || !normalized.images?.some((image) => image.data !== undefined)) return normalized;
@@ -1558,15 +1317,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     for (const image of normalized.images) {
       if (image.data === undefined || stored.has(image.data)) continue;
       let bytes;
-      // Data that is not base64 is the core's to refuse.
       try { bytes = base64ToBytes(image.data); } catch { continue; }
       const name = await imageName(bytes);
       try {
         await imageStorage.put(name, bytes);
         stored.set(image.data, name);
       } catch {
-        // Not stored: the result keeps the image, and the records hold it
-        // inline.
       }
     }
     return stored.size ? hostToolContent(value, stored) : normalized;
@@ -1575,7 +1331,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const execute = hostTools.executors.get(name);
     const issuerSessionId = requestedSessionId ?? sessionId;
     const scope = hookScopes.get(`${issuerSessionId}:${toolCallId}`);
-    // Hook metadata is not authority to execute a foreign session's tool.
     const turn = issuerSessionId === sessionId
       ? activeTurn
       : null;
@@ -1592,8 +1347,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       if (!execute) throw new Error(`unknown host tool: ${String(name)}`);
       const execution = Promise.resolve().then(() => {
         if (controller.signal.aborted || !isCurrentTurn(turn)) return;
-        // The model's call id is stable across restores of a persisted
-        // session, so a tool can key its own retries on it.
         return execute(input, {
           signal: controller.signal,
           executionId: String(toolCallId ?? ""),
@@ -1626,7 +1379,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       controller.signal.removeEventListener("abort", onAbort);
       turn.toolControllers.delete(controller);
     }
-    // Providers reject an empty error result, which would end the session.
     if (isError && content === "") content = `Tool ${String(name)} failed without a message`;
     return { content, isError, rich, cancelled: controller.signal.aborted || !isCurrentTurn(turn) };
   };
@@ -1666,8 +1418,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     pending.set(id, { resolve, reject });
     try { send({ jsonrpc: "2.0", id, method, params }); } catch (error) { pending.delete(id); reject(error); }
   });
-  // Raw payloads ride beside the next frame instead of inside it. Payloads
-  // left by an earlier frame that never reached the core are dropped first.
   let nextAttachmentId = 1;
   const attachBytes = (payloads) => {
     if (typeof runtime.writeAttachment !== "function") throw new Error("fx runtime does not accept binary attachments");
@@ -1690,10 +1440,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) throw new Error("fx returned an invalid checkpoint");
     return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
-  // Stores each prompt image in the persistence's image store, by name,
-  // before the prompt that carries it is sent: nothing the core writes may
-  // name an image the store does not hold. Returns the blocks with their
-  // names, or null when the prompt stopped meanwhile.
   async function storePromptImages(blocks, stopped) {
     const named = [];
     for (const block of blocks) {
@@ -1710,8 +1456,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     return named;
   }
   const sendPrompt = (blocks, resuming = false, followUp = null, turnId = null, rerun = [], yieldAt = undefined, outputShown = false, hostStopped = false) => {
-    // A journaled turn given a time to stop at yields before its first model
-    // request after it, keeping the turn open.
     const stopAt = journal && yieldAt !== undefined ? { yieldAt } : {};
     if (resuming) {
       return request("session/prompt", { sessionId, prompt: [], _meta: { fx: { continueRecovery: true, ...(outputShown ? {} : { freshOutput: true }), ...(rerun.length ? { rerun } : {}), ...(hostStopped ? { hostStopped: true } : {}), ...stopAt } } });
@@ -1723,11 +1467,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       type: "image",
       mimeType: block.mimeType,
       ...(block.sourceRef === undefined ? {} : { sourceRef: block.sourceRef }),
-      // An image the store holds carries its name, so the core names it too.
       ...(block.bytes === undefined ? {} : { _meta: { fx: { attachment: ids[next++], ...(block.stored === undefined ? {} : { stored: block.stored }) } } }),
     });
-    // A follow-up's turn places it; the core records it as accepted first
-    // when the host could not. A journaled turn's first progress records its id.
     const fx = {
       ...(followUp ? { inputId: followUp.id, inputAccepted: followUp.accepted } : {}),
       ...((journal || options.hooks) && turnId ? { turnId } : {}),
@@ -1738,7 +1479,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   runtime.exited.then((code) => {
     hookScopes.clear();
     closing = true;
-    // An agent whose core exited writes nothing more.
     if (journal) void closeJournal().catch(() => {});
     const error = runtime.error ?? new Error(`fx-core exited with code ${code} before completing the ACP request`);
     coreExitError = error;
@@ -1783,7 +1523,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       return;
     }
     if (message.method === "libfx/journal_flush") {
-      // Every append the core sent before this request is already queued.
       let failure = null;
       try { await journalSettled(); } catch (error) { failure = error; }
       if (closing) return;
@@ -1858,7 +1597,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           ...(imageStore ? { imageStore: true } : {}),
           ...(imageStore && options[imageWindowLimits] ? { imageWindow: options[imageWindowLimits] } : {}),
         };
-        // One call: attaching again would drop the first attachment.
         const attachments = [];
         if (journalBytes) attachments.push(["journalAttachment", journalBytes]);
         if (checkpoint) attachments.push(["snapshotAttachment", checkpoint]);
@@ -1866,9 +1604,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         attachments.forEach(([name], index) => { params[name] = ids[index]; });
         return request("libfx/journal_open", params).catch(openFailed);
       };
-      // Stages the images a history names, read from the store, in batches
-      // the attachment table holds. A store that lacks one fails the open:
-      // the history without it is not the one saved.
       const stageImages = async (names) => {
         let batch = [];
         let batchBytes = 0;
@@ -1890,8 +1625,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         }
         await flush();
       };
-      // A history that names images opens once they are staged from the
-      // store: the core answers with the names it needs, all at once.
       let opened = await openOnce();
       if (Array.isArray(opened?.imagesNeeded)) {
         await stageImages(opened.imagesNeeded);
@@ -1908,7 +1641,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       journalHead = loaded.head;
       appendedSeq = loaded.lastSeq;
       bytesSinceCheckpoint = loaded.tailBytes;
-      // Follow-ups the journal holds, as accepted; each waits for `resume()`.
       for (const held of Array.isArray(opened?.followUps) ? opened.followUps : []) {
         followUps.push({ id: held.id, text: held.text, accepted: true, held: true });
       }
@@ -1927,22 +1659,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     get sessionId() {
       return sessionId;
     },
-    // What libfx's session worker needs beyond the public surface.
     [engineInternals]: {
-      // Resolves once every record the session started has landed: a
-      // turn's result does not wait for its last ones.
       settled() {
         return journal ? journalSettled() : Promise.resolve();
       },
-      // Saves a checkpoint now, at a turn's end or where it yielded, whatever
-      // has accumulated since the last; resolves once it is stored or skipped.
       checkpoint() {
         return maybeCheckpoint(true);
       },
-      // Resolves when the core this agent runs on exits.
       exited: runtime.exited,
-      // The turn the journal left open, if any, and the calls it left
-      // running, as `{ executionId, name, input }`.
       get openTurn() {
         if (!resumable) return null;
         return {
@@ -1951,12 +1675,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         };
       },
     },
-    /**
-     * Starts a turn. With `turnId`, a retried call is the same turn: when the
-     * journal left that turn open, this continues it as `resume()` does, and
-     * when that turn already ended, this returns a turn that has ended too,
-     * without running it again.
-     */
     prompt(input, promptOptions = {}) {
       if (closing) throw new Error("fx agent is closed");
       if (journalFailure) throw reportJournalFailure();
@@ -1972,18 +1690,10 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         }
         if (turnId === lastTurnId) return endedTurn(turnId);
       }
-      // A new prompt ends a turn the last process left open as interrupted.
       resumable = false;
       ambiguousCalls = [];
       return normalizeTurn(startTurn(input, { ...promptOptions, turnId: turnId ?? `turn_${crypto.randomUUID()}` }));
     },
-    /**
-     * Continues the turn the last process left open, with no new input, and
-     * returns it; returns null when the journal holds no open turn. The
-     * model is told the session was interrupted; calls that were running
-     * come back answered as possibly run, for the model to decide about,
-     * unless `onAmbiguous(call)` returns "rerun" for them.
-     */
     resume(promptOptions = {}) {
       if (closing) throw new Error("fx agent is closed");
       if (journalFailure) throw reportJournalFailure();
@@ -1994,7 +1704,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         resumable = false;
         return resumeOpenTurn(promptOptions);
       }
-      // With no open turn, the follow-ups the journal held are the work left.
       const next = followUps.find((entry) => entry.held);
       if (!next) return null;
       let started = null;
@@ -2006,12 +1715,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       runNextFollowUp(true);
       return started;
     },
-    /**
-     * Queues `input` to run as its own turn after the current one, or at once
-     * when no turn is running. Returns a promise for that turn, carrying the
-     * follow-up's `id` and `accepted`, which resolves `{ id }` once a
-     * journal holds it.
-     */
     followUp(input) {
       if (closing) return Promise.reject(new Error("fx agent is closed"));
       if (journalFailure) return Promise.reject(reportJournalFailure());
@@ -2023,7 +1726,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       const started = new Promise((resolve, reject) => { entry.resolveTurn = resolve; entry.rejectTurn = reject; });
       let accepted;
       if (journal && activeTurn && typeof runtime.steer !== "function") {
-        // The native core records it now, ahead of the turn that will run it.
         entry.accepted = true;
         accepted = request("libfx/follow_up", { sessionId, id, text })
           .then(() => waitForInput(`accepted:${id}`))
@@ -2034,8 +1736,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
             throw error;
           });
       } else {
-        // Its own turn records it with the first progress, a barrier; it is
-        // accepted once that is stored.
         accepted = started.then(() => (journal ? waitForInput(`accepted:${id}`) : undefined)).then(() => ({ id }));
       }
       followUps.push(entry);
@@ -2045,17 +1745,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       started.accepted = accepted;
       return started;
     },
-    /**
-     * The session's state as opaque bytes, when no prompt is running; pass
-     * them as `checkpoint` to restore it in a new agent.
-     */
     checkpoint() {
-      // One checkpoint runs at a time: each holds an outbound attachment until
-      // it is taken, and the native table holds only a few. An idle call still
-      // sends its request before returning, ahead of a later prompt(). The slot
-      // is claimed before that send, so a call from an event handler during it
-      // still waits. The count drops before the caller's own reaction to `run`,
-      // so a call made right after awaiting the previous one is idle.
       const previous = pendingCheckpoints > 0 ? checkpointTail : null;
       pendingCheckpoints++;
       let release;
@@ -2075,14 +1765,11 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       const turn = activeTurn;
       turn?.cancel();
       if (turn) await turn.result.catch(() => {});
-      // A checkpoint being taken needs the core; it finishes first.
       await checkpointing;
       closing = true;
-      // A journal keeps these; the next `resume()` runs them.
       for (const entry of followUps.splice(0)) entry.rejectTurn?.(new Error("fx agent closed before the follow-up ran"));
       runtime.closeStdin();
       await runtime.exited;
-      // Every append the session started has landed, or close reports why.
       if (journal) {
         let failure = null;
         try {
@@ -2097,8 +1784,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   };
   return agent;
 
-  // `answered`: calls a resumed turn answers as possibly run before it goes
-  // on, whose `tool_end` comes first.
   function normalizeTurn(rawTurn, answered = []) {
     const toolNames = new Map();
     const started = new Set();
@@ -2113,7 +1798,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         return delta ? { type: "reasoning_delta", delta } : null;
       }
       if (update.sessionUpdate === "user_message_chunk" && update.content?.type === "text") {
-        // A steer shows where it joined the turn, with the id it was sent with.
         const id = update._meta?.fx?.steering?.inputId;
         return { type: "user_message", text: update.content.text, ...(typeof id === "string" ? { id } : {}) };
       }
@@ -2177,7 +1861,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     };
   }
 
-  // A turn the journal shows already ended, returned for a retried prompt.
   function endedTurn(id) {
     return {
       id,
@@ -2199,8 +1882,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     return result;
   }
 
-  // The input object rides the event when it fits the preview budget; larger
-  // inputs become a bounded JSON prefix plus an explicit marker.
   function toolStartInput(rawInput) {
     if (rawInput === undefined || rawInput === null) return {};
     const serialized = JSON.stringify(rawInput);
@@ -2216,11 +1897,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const followUp = promptOptions[followUpInput] ?? null;
     const normalized = resuming ? [] : checkPromptInput(input, { resizeImage });
     const hasPixels = normalized.some((block) => block.type === "image" && block.data !== undefined);
-    // Blob reads, resizeImage and storing images run before the prompt
-    // frame is sent.
     const asyncImages = hasPixels && (resizeImage !== undefined || imageStore ||
       normalized.some((block) => block.type === "image" && block.source === "blob"));
-    // Snapshot caller-owned bytes, which could change before an async send.
     const prompt = asyncImages
       ? normalized.map((block) => block.type === "image" && block.source === "bytes" ? { ...block, data: block.data.slice() } : block)
       : preparePromptImages(normalized);
@@ -2242,7 +1920,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const promptStarted = asyncImages ? new Promise((resolve) => { resolvePromptStart = resolve; }) : null;
     let pendingSteeringCount = 0;
     let pendingSteeringBytes = 0;
-    // This turn's steers: whether each reached the core, or was withdrawn first.
     const steers = new Map();
     const withdrawnSteer = (id) => Object.assign(new Error("steer was withdrawn"), { code: "FX_STEER_WITHDRAWN", id });
     const startSteer = (id, text) => {
@@ -2263,8 +1940,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           const accepted = () => (journal ? waitForInput(`accepted:${id}`) : Promise.resolve());
           if (typeof runtime.steer === "function") {
             runtime.steer(text, id);
-            // The web core accepts it when it takes it at the next boundary,
-            // and shows where it joined the turn then.
             return accepted().then(() => ({ id }), (error) => (error?.code === "FX_STEER_WITHDRAWN" ? { id, withdrawn: true } : Promise.reject(error)));
           }
           return request("libfx/steer", { sessionId, text, id }).then(accepted).then(() => ({ id }));
@@ -2288,10 +1963,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     let finished = false;
     let cancelled = false;
     let yieldSent = null;
-    // Asks the core about this turn's running prompt: with the runtime's own
-    // `direct` call when it has one (WebAssembly), or else with `method`. It
-    // asks once the prompt starts, and not at all when the prompt never starts
-    // or the turn has ended.
     const askCore = (direct, method) => {
       const send = () => {
         if (finished || cancelled || activeTurn !== turn || closing) return undefined;
@@ -2306,8 +1977,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         : Promise.resolve().then(send);
     };
     const turn = {
-      // The host's id: the one it gave, or for a resumed turn, the one the
-      // turn started with.
       id: resuming ? openTurnId : promptOptions.turnId ?? null,
       push(update, size = encoder.encode(JSON.stringify(update)).length) {
         if (cancelled || finished) { discardedBytes += size; return; }
@@ -2338,14 +2007,11 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         resolvePromptStart?.(true);
         resolvePromptStart = null;
       },
-      // Resolves `{ id }` once the steer is accepted: in a journaled session,
-      // once its acceptance is stored. The promise carries `id` at once.
       steer(text, id = `in_${crypto.randomUUID()}`) {
         const steered = startSteer(id, text).then((value) => value ?? { id });
         steered.id = id;
         return steered;
       },
-      // 'withdrawn' when the model never saw the steer, else 'already_placed'.
       withdraw(id) {
         const local = steers.get(id);
         if (!local) return Promise.resolve("already_placed");
@@ -2365,16 +2031,11 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           return "withdrawn";
         });
       },
-      // Stops the turn at its next safe point: it ends "yielded", and resume()
-      // or the next agent continues it. Resolves once the core has the request.
       yield() {
         if (!journal) throw new TypeError("a yield needs persistence to keep the turn in");
         yieldSent ??= askCore("requestYield", "libfx/yield");
         return yieldSent;
       },
-      // For libfx's session worker: a steer that cannot join the turn, such
-      // as one with images, ends the turn at its next safe point, at once
-      // while the model streams a reply, so that steer can run next.
       [engineInternals]: {
         endForSteer() {
           return askCore("handOffSteering", "libfx/handoff").catch(() => {});
@@ -2387,7 +2048,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         if (finished || cancelled) return;
         if (reason === "handoff") {
           handedOff = true;
-          // The journal keeps queued follow-ups for the next agent.
           for (const entry of followUps.splice(0)) entry.rejectTurn?.(handedOffError());
         }
         cancelled = true;
@@ -2460,22 +2120,15 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     } else {
       try { response = sendPrompt(prompt, resuming, followUp, turn.id, promptOptions[rerunCallIds] ?? [], yieldAt, promptOptions[resumeOutputShown] === true, promptOptions[resumeAfterCutoff] === true); } catch (error) { response = Promise.reject(error); }
     }
-    // Appends after a turn's first progress are lazy, so the turn runs ahead
-    // of them, but its result waits until every record it wrote is stored:
-    // a turn counts as done only once its end is durable, and a failure
-    // among those records fails the turn.
     turn.result = response
       .then(async (value) => {
         if (journal) await journalSettled().catch(() => {});
         if (journalFailure) throw reportJournalFailure();
         if (value.stopReason === "yielded" && !cancelled) {
-          // The core keeps the turn open: `resume()` continues it here, or
-          // a later agent continues it from the journal.
           resumable = true;
           openTurnId = turn.id;
           ambiguousCalls = [];
         } else if (!handedOff) {
-          // A handed-off turn stays open for the next agent.
           if (turn.id) lastTurnId = turn.id;
           openTurnId = null;
         }
@@ -2486,8 +2139,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         rejectImagePrep = null;
         resolvePromptStart?.(error);
         resolvePromptStart = null;
-        // A failed append is why the core stopped, including when the turn
-        // was cancelled because of it; report the host's error.
         if (journalFailure) {
           terminalError = reportJournalFailure();
           throw terminalError;
@@ -2502,7 +2153,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         resumeOutput = null;
         signal?.removeEventListener("abort", abort);
         if (activeTurn === turn) activeTurn = null;
-        // A steer still queued when the turn ends never reached the model.
         if (typeof runtime.withdrawSteering === "function") {
           const untaken = [...steers.keys()].filter((id) => runtime.withdrawSteering(id));
           rejectInputWaiters(untaken.map((id) => `accepted:${id}`), new Error("the turn ended before it took the steer"));
@@ -2527,7 +2177,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   }
 }
 
-// The WebAssembly host shares these with the engine.
 export {
   cancelResponseBody,
   decoder,

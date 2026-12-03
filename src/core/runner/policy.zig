@@ -1,8 +1,3 @@
-//! The sandbox policy for one fx home: the parsed `~/.fx/sandbox/config.json`,
-//! the provider that runs placed commands, and the launch for each placed
-//! command. An app loads one `Policy` and calls `place` for each shell
-//! command. This file does I/O, so it is native only: a WASM build must not
-//! reference it.
 const std = @import("std");
 const command_environment = @import("../execution/command_environment.zig");
 const builtin = @import("builtin");
@@ -22,38 +17,25 @@ const profile_paths = @import("../shared/profile_paths.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The largest config file fx reads.
 const max_config_bytes: usize = config.max_bytes;
 
-/// Why `place` refuses. The login error is E5; its text is the one remote setup
-/// gives (`login_missing_text`).
 pub const PlaceError = error{
     SandboxConfigInvalid,
     SandboxProviderUnavailable,
     SandboxLoginMissing,
-    /// The workspace folder cannot be resolved (E16).
     SandboxWorkspaceUnresolved,
-    /// The keyed state folder cannot be created (E17).
     SandboxStateUnavailable,
-    /// A built-in placement has no launch, so remote setup did not prepare the runner (E18).
     SandboxRunnerNotPrepared,
     RemoteRunnerUnavailable,
     OutOfMemory,
 };
 
-/// Why a placement failed, as text for the model. `place` fills in `path` and
-/// `detail` for E16 and E17. A caller gives `reason` when the provider has no
-/// reason of its own. Each field is empty when it does not apply.
 pub const Refusal = struct {
-    /// The workspace folder (E16), or the keyed state folder (E17).
     path: []const u8 = "",
-    /// The operating-system error, by name.
     detail: []const u8 = "",
-    /// Why the provider cannot be used, when the provider itself gives none.
     reason: []const u8 = "",
 };
 
-/// Where one shell command runs. `launch` is set for a sandbox placement.
 pub const Placed = struct {
     placement: command_environment.Placement,
     profile: ?[]const u8 = null,
@@ -62,31 +44,20 @@ pub const Placed = struct {
 };
 
 const Loaded = union(enum) {
-    /// No config file: every command runs on this machine.
     missing,
     valid: config.Config,
-    /// The file could not be read or parsed. The text says why. Every shell
-    /// command is refused.
     invalid: []const u8,
 };
 
-/// The built-in provider and what a run needs from it. It sits behind a pointer,
-/// as the remote slot does, so `provisionBuiltin` can prepare it through a
-/// `*const Policy`. `arena` owns its strings, and they are allocated only under
-/// `mutex`.
 const Provider = struct {
     arena: std.heap.ArenaAllocator,
     mutex: std.Io.Mutex = .init,
     state: State = .not_prepared,
-    /// The provider program and its first arguments.
     argv: []const []const u8 = &.{},
-    /// Why the provider is unavailable. Empty when it is ready.
     reason: []const u8 = "",
     state_dir: []const u8 = "",
 
     const State = enum {
-        /// No config folder was present when the policy loaded. Remote setup
-        /// makes the folder and the provider.
         not_prepared,
         ready,
         unavailable,
@@ -99,7 +70,6 @@ const Provider = struct {
         reason: []const u8,
     };
 
-    /// A copy of the state, read under the lock.
     fn snapshot(self: *Provider) Snapshot {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -115,24 +85,12 @@ const Provider = struct {
 
 pub const Policy = struct {
     gpa: Allocator,
-    /// Owns every string in this policy.
     arena: std.heap.ArenaAllocator,
     loaded: Loaded = .missing,
-    /// The fingerprint of the config keys other than `remote`, as this process
-    /// loaded them. Setup's locked write compares against it (spec U9). A missing
-    /// file has the fingerprint of an empty object.
     config_fingerprint: config.Fingerprint = config.absent_fingerprint,
-    /// The process's remote state: the destination, the setup in flight, and
-    /// the decline marks (U3, U4, U10). A pointer, so a shared `*const Policy`
-    /// still reaches the state, which is locked inside. Freed by `destroy`.
     remote: *remote_slot.Slot,
-    /// Remote setup (spec R4 to R5, U1 to U11), behind a pointer for the same
-    /// reason as `remote`. Freed by `destroy`.
     remote_host: *setup_host.Host,
-    /// The built-in provider, behind a pointer so `provisionBuiltin` can
-    /// prepare it through a `*const Policy`. Freed by `destroy`.
     provider: *Provider,
-    /// The fx home and PATH this policy loaded with, to prepare the provider later.
     fx_home: []const u8 = "",
     path_env: ?[]const u8 = null,
     profiles: []const launch.Profile = &.{},
@@ -147,9 +105,6 @@ pub const Policy = struct {
         gpa.destroy(self);
     }
 
-    /// Where a shell command runs in `workspace_root`. A command whose config
-    /// target is local needs no launch. A sandbox target needs a ready
-    /// provider. The launch lives in `arena`.
     pub fn place(
         self: *const Policy,
         arena: Allocator,
@@ -175,7 +130,6 @@ pub const Policy = struct {
             .ready => {},
             .unavailable => return error.SandboxProviderUnavailable,
             .not_prepared => {
-                // Only the built-in runner's provider is made by remote setup (R1, U10).
                 if (cfg.provider == null) return .{
                     .placement = target.placement,
                     .profile = target.profile,
@@ -210,8 +164,6 @@ pub const Policy = struct {
         return .{ .placement = target.placement, .profile = target.profile, .launch = run, .reason = reason };
     }
 
-    /// The text to show when `place` refuses: the config
-    /// problem, or why the provider is not ready. Empty when there is none.
     pub fn message(self: *const Policy) []const u8 {
         return switch (self.loaded) {
             .invalid => |text| text,
@@ -224,9 +176,6 @@ pub const Policy = struct {
         no_destination,
     };
 
-    /// What a built-in run adds to the provider: its keyed state folder (spec L5)
-    /// and its L1 values. The destination comes from the in-memory slot (spec
-    /// R113), not from the config file, which the run never reads again.
     fn builtinRun(
         self: *const Policy,
         arena: Allocator,
@@ -239,10 +188,6 @@ pub const Policy = struct {
         const root = io_mod.realpathAlloc(arena, workspace_root) catch |err| return workspaceRefusal(refusal, workspace_root, err);
         const key = try repoKey(arena, destination.user_id, root);
         try ensureStateDir(arena, state_root, key, refusal);
-        // The digest of the login that the user check passed for this destination (R5, V1). The login
-        // is not read again here: a login that changed after the check must reach the runner unchanged,
-        // so the runner refuses it. Before this process has passed the check, the run needs setup: remote
-        // setup runs the check before the run starts, and placement is asked again then.
         const checked = self.remote.checkedHashFor(destination.user_id) orelse return .no_destination;
         const token_sha256 = try arena.dupe(u8, &std.fmt.bytesToHex(checked, .lower));
         return .{ .ready = .{
@@ -261,9 +206,6 @@ pub const Policy = struct {
         } };
     }
 
-    /// Whether `command` needs a Vercel destination on the built-in runner: a
-    /// remote run or an isolated one, both of which need the team and project
-    /// (A1). A third-party provider never runs setup.
     pub fn needsVercelDestination(
         self: *const Policy,
         workspace_root: []const u8,
@@ -279,19 +221,12 @@ pub const Policy = struct {
         return decide.decide(&cfg, workspace_root, command, runner).target.placement != .local;
     }
 
-    /// Runs remote setup for one call on the built-in runner (spec R4 to R5,
-    /// U1 to U11). A ready setup prepares the built-in provider, so placement can
-    /// launch the run.
     pub fn ensureRemote(self: *const Policy, call: setup_host.Call) Allocator.Error!setup_host.Result {
         const result = try setup_host.ensureReady(self.remote_host, call);
         if (std.meta.activeTag(result) == .ready) try self.provisionBuiltin();
         return result;
     }
 
-    /// Prepares the built-in provider once remote setup has written the config
-    /// (U10). It runs at most once: a provider that is ready or unavailable is
-    /// left as it is. A failure leaves the provider unavailable, with its reason,
-    /// so placement never asks for setup again.
     pub fn provisionBuiltin(self: *const Policy) Allocator.Error!void {
         const io = io_mod.getIo();
         self.provider.mutex.lockUncancelable(io);
@@ -310,10 +245,6 @@ pub const Policy = struct {
     }
 };
 
-/// Loads the policy for `fx_home`. `home` expands `~/` in the config. A bare
-/// provider name is looked up on `path_env`. The caller owns the result and
-/// releases it with `destroy`. A problem with the config or the provider is
-/// kept in the policy, so only memory failures make this return an error.
 pub fn load(alloc: Allocator, fx_home: []const u8, home: []const u8, path_env: ?[]const u8) Allocator.Error!*Policy {
     const self = try alloc.create(Policy);
     errdefer alloc.destroy(self);
@@ -341,10 +272,6 @@ pub fn load(alloc: Allocator, fx_home: []const u8, home: []const u8, path_env: ?
     return self;
 }
 
-/// The remote setup host of `self`: its slot, the fx home and the config
-/// fingerprint that this load read, and the login sources this process has. The
-/// strings it keeps live in the policy's arena. It holds no token: the token is
-/// read from the environment for each check.
 fn hostFor(self: *Policy, home: []const u8) Allocator.Error!setup_host.Host {
     const owned = self.arena.allocator();
     const home_copy = try owned.dupe(u8, home);
@@ -373,10 +300,6 @@ fn ownedEnv(arena: Allocator, key: []const u8) Allocator.Error!?[]const u8 {
     return try arena.dupe(u8, value);
 }
 
-/// Loads the policy for this process's fx home, for an app that runs tools. A
-/// missing config is a valid policy that places nothing. The load starts no
-/// process: no sweep runs at startup (spec I1). When the load runs out of memory,
-/// this logs it and returns null, so the sandbox switch has no effect.
 pub fn loadForProcess(alloc: Allocator) ?*Policy {
     const home = io_mod.homeDir() orelse "";
     const fx_home = (profile_paths.activeRoot(alloc, io_mod.homeDir()) catch |err| return loadFailed(err)) orelse {
@@ -389,10 +312,6 @@ pub fn loadForProcess(alloc: Allocator) ?*Policy {
     return load(alloc, real_home, home, io_mod.getenv("PATH")) catch |err| return loadFailed(err);
 }
 
-/// The fx home with its links resolved. The no-follow opens below refuse a link in any
-/// part of the path, and a home can reach fx through one: macOS reaches $TMPDIR through
-/// /var, a link to /private/var. A home that does not exist stays as given, so its
-/// "not found" answer does not change.
 fn realFxHome(alloc: Allocator, fx_home: []const u8) Allocator.Error![]u8 {
     return io_mod.realpathAlloc(alloc, fx_home) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -405,8 +324,6 @@ fn loadFailed(err: anyerror) ?*Policy {
     return null;
 }
 
-/// Reads the config. When it is valid, it also prepares the folders and the
-/// provider.
 fn read(self: *Policy, fx_home: []const u8, home: []const u8, path_env: ?[]const u8) Allocator.Error!void {
     const arena = self.arena.allocator();
     const zio = io_mod.getIo();
@@ -455,9 +372,6 @@ fn read(self: *Policy, fx_home: []const u8, home: []const u8, path_env: ?[]const
     try prepare(self.provider, fx_home, &sandbox, path_env, parsed);
 }
 
-/// Creates the state folder and finds the provider. A problem here leaves the
-/// provider unavailable, with its reason. It never fails the load. The caller
-/// holds the provider's lock once the policy is shared.
 fn prepare(
     provider: *Provider,
     fx_home: []const u8,
@@ -487,22 +401,14 @@ fn prepare(
     provider.state = .ready;
 }
 
-/// The provider's argv: the configured one, or the built-in runner (spec L1),
-/// which is this fx binary with the `__fx_runner__` subcommand. No script is
-/// written.
 fn providerArgv(arena: Allocator, configured: ?[]const []const u8) ![]const []const u8 {
     if (configured) |argv| return argv;
     const argv = try arena.alloc([]const u8, 2);
-    // The launch runs under `/bin/sh -c`, so `/proc/self/exe` would name that shell.
-    // The peer path names fx itself, as a process other than fx must launch it.
     argv[0] = try self_exe.pathForPeerReexec(arena);
     argv[1] = runner_main.subcommand;
     return argv;
 }
 
-/// Creates the keyed state folder under `state_root` (spec L5). The parent is
-/// opened with `iterate = true`, as the runner opens it. Any failure leaves the
-/// run unavailable.
 fn ensureStateDir(arena: Allocator, state_root: []const u8, key: []const u8, refusal: ?*Refusal) PlaceError!void {
     const io = io_mod.getIo();
     var parent = io_mod.openDirAbsoluteNoFollow(state_root, .{ .iterate = true }) catch |err| {
@@ -515,14 +421,12 @@ fn ensureStateDir(arena: Allocator, state_root: []const u8, key: []const u8, ref
     keyed.close();
 }
 
-/// Records E16 for a workspace folder that cannot be resolved, and returns its error.
 fn workspaceRefusal(refusal: ?*Refusal, workspace_root: []const u8, err: anyerror) PlaceError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     setRefusal(refusal, .{ .path = workspace_root, .detail = @errorName(err) });
     return error.SandboxWorkspaceUnresolved;
 }
 
-/// Records E17 for a keyed state folder that cannot be opened or created, and returns its error.
 fn stateRefusal(arena: Allocator, state_root: []const u8, key: []const u8, refusal: ?*Refusal, err: anyerror) PlaceError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     const path = try std.Io.Dir.path.join(arena, &.{ state_root, key });
@@ -544,8 +448,6 @@ pub const LastRemote = struct {
     }
 };
 
-/// Reads the `remote` destination from `{fx_home}/sandbox/config.json`, or null
-/// when the file or `remote` is absent or unreadable. Caller owns returned slices.
 pub fn readLastRemote(alloc: Allocator, fx_home: []const u8, home: []const u8) Allocator.Error!?LastRemote {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -576,15 +478,10 @@ pub fn readLastRemote(alloc: Allocator, fx_home: []const u8, home: []const u8) A
     return .{ .team_slug = slug, .project_name = project };
 }
 
-/// The keyed folder name (spec L5): the first 16 hex digits of the SHA-256 of the
-/// user id, a newline, and the canonical workspace root.
 pub fn repoKey(arena: Allocator, user_id: []const u8, root: []const u8) Allocator.Error![]const u8 {
     return consent.repoKey(arena, user_id, root);
 }
 
-/// Null when `program` names a runnable file. Otherwise, the reason it does
-/// not. An absolute path must be an executable file. A bare name is looked up
-/// on `path_env`.
 fn programProblem(arena: Allocator, path_env: ?[]const u8, program: []const u8) Allocator.Error!?[]const u8 {
     if (std.Io.Dir.path.isAbsolute(program)) {
         if (isExecutableFile(program)) return null;
@@ -615,7 +512,6 @@ fn notReady(provider: *Provider, comptime format: []const u8, args: anytype) All
 
 const testing = std.testing;
 
-/// Creates `fxhome` under `dir` and returns its absolute path.
 fn makeFxHome(alloc: Allocator, dir: std.Io.Dir) ![]u8 {
     try dir.createDirPath(testing.io, "fxhome");
     return io_mod.dirRealpathAlloc(alloc, dir, "fxhome");
@@ -626,7 +522,6 @@ fn writeConfigFile(dir: std.Io.Dir, text: []const u8) !void {
     try dir.writeFile(testing.io, .{ .sub_path = "fxhome/sandbox/config.json", .data = text });
 }
 
-/// A real workspace folder beside the fx home, because `place` resolves its root.
 fn makeRepo(alloc: Allocator, dir: std.Io.Dir) ![]u8 {
     try dir.createDirPath(testing.io, "repo");
     return io_mod.dirRealpathAlloc(alloc, dir, "repo");
@@ -881,7 +776,6 @@ test "a placed command's launch carries the root, state folder, env, profile arg
     try testing.expectEqualStrings("--gpu", run.profiles[0].args[0]);
     try testing.expectEqual(@as(u32, 2500), run.grace_ms);
 
-    // The state folder is created private.
     const state_stat = try std.Io.Dir.cwd().statFile(testing.io, state_dir, .{});
     const state_mode: u32 = state_stat.permissions.toMode() & 0o777;
     try testing.expectEqual(@as(u32, 0o700), state_mode);
@@ -946,7 +840,6 @@ test "remote setup prepares the built-in provider once the config exists, and pl
     try policy.provisionBuiltin();
     try testing.expectEqual(Provider.State.ready, policy.provider.state);
 
-    // Setup writes the destination into the slot. The login comes from the setup host's env.
     try policy.remote.setDestination(.{
         .team_id = "team_1",
         .team_slug = "acme",
@@ -955,7 +848,6 @@ test "remote setup prepares the built-in provider once the config exists, and pl
         .user_id = "usr_1",
     });
     policy.remote_host.env = .{ .vercel_token = "fx-policy-token", .home = policy.remote_host.home };
-    // The user check passed for this login during setup, so the slot holds its digest and user (R5).
     var checked: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash("fx-policy-token", &checked, .{});
     try policy.remote_host.user_check.store(alloc, checked, "usr_1");
@@ -968,7 +860,6 @@ test "remote setup prepares the built-in provider once the config exists, and pl
     try testing.expectEqualStrings("usr_1", built.user_id);
     try testing.expectEqualStrings(&sha256.hexDigest("fx-policy-token"), built.token_sha256);
 
-    // The state folder is keyed (spec L5): 16 hex digits under the shared state folder.
     const state_root = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "state" });
     try testing.expectEqualStrings(state_root, std.Io.Dir.path.dirname(run.state_dir).?);
     try testing.expectEqual(@as(usize, 16), std.Io.Dir.path.basename(run.state_dir).len);
@@ -999,8 +890,6 @@ test "a built-in run with no checked login needs setup and places no launch" {
         .project_name = "repo",
         .user_id = "usr_1",
     });
-    // No token in the env, and no login file under the home folder. No check has passed for this
-    // destination, so the run needs setup and places no launch. Remote setup then finds no login (E5).
     policy.remote_host.env = .{ .home = policy.remote_host.home };
     const placed = try policy.place(arena_state.allocator(), repo, "zig build test", .remote, null);
     try testing.expect(placed.launch == null);
@@ -1027,7 +916,6 @@ test "placement passes the digest that the user check passed, not a fresh read o
         .project_name = "repo",
         .user_id = "usr_1",
     });
-    // The user check passed for the login "fx-policy-token". The login has then changed to another token.
     var checked: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash("fx-policy-token", &checked, .{});
     try policy.remote_host.user_check.store(alloc, checked, "usr_1");
@@ -1053,7 +941,6 @@ test "a built-in provider that cannot be prepared after setup is unavailable, an
 
     const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
     defer policy.destroy();
-    // No sandbox folder exists, so preparing the provider fails.
     try policy.provisionBuiltin();
     try testing.expectEqual(Provider.State.unavailable, policy.provider.state);
     try testing.expect(std.mem.find(u8, policy.provider.reason, "the sandbox folder is missing") != null);
@@ -1145,7 +1032,6 @@ test "a built-in run whose keyed state folder cannot be created refuses with E17
         .project_name = "repo",
         .user_id = "usr_1",
     });
-    // A regular file where the keyed folder must go makes its creation fail.
     const root = try io_mod.realpathAlloc(arena, repo);
     const key = try repoKey(arena, "usr_1", root);
     const blocker = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "state", key });
@@ -1214,7 +1100,6 @@ test "ensureRemote is ready from the config's remote with no request, and then p
         .project_name = "fx-sandbox",
         .user_id = "usr_1",
     });
-    // The login's user is already cached for this token, so no request is made.
     const token = "fx-policy-token";
     policy.remote_host.env = .{ .vercel_token = token, .home = policy.remote_host.home };
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
@@ -1246,7 +1131,6 @@ test "ensureRemote refuses headless without consent, and accepts isolated once r
     const arena = arena_state.allocator();
 
     const isolated_config_text = "{\"rules\":[{\"command\":\"zig build*\",\"runner\":\"isolated\"}],\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"acme\",\"project_id\":\"prj_1\",\"project_name\":\"fx-sandbox\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"}}";
-    // The isolated rule must be in the config that load reads.
     try writeConfigFile(tmp.dir, isolated_config_text);
     const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
     defer policy.destroy();

@@ -19,7 +19,6 @@ if (scenario) {
   assert(scenarios.includes(scenario));
   await runScenario(scenario);
 } else {
-  // A blocked cooperative loop must fail the test, not hang the entire SDK lane.
   for (const name of scenarios) {
     const child = spawn(process.execPath, ["--experimental-wasm-jspi", script, wasmPath, name], {
       env: { PATH: process.env.PATH ?? "/usr/bin:/bin", FX_SOUND: "0", FX_E2E_DISABLE_DOTENV: "1" },
@@ -98,21 +97,14 @@ async function runScenario(name) {
   const wasm = await readFile(wasmPath);
   const head = "HOST_HISTORY_HEAD_73b4", tail = "HOST_HISTORY_TAIL_b149";
   let handoff;
-  // Each ordinary reply is larger than the turns kept unchanged, so older turns
-  // compact. Plain turns need no model call, but the first message sets a rule,
-  // so compacting asks the model to file it. Three of them stay below the
-  // automatic threshold, even with a cancelled attempt's followup.
   const automatic = name === "auto-cancel-headers";
   const seedTurns = automatic ? 1 : 3;
   const seedRule = "Always keep the history markers.";
   const seedReply = (turn) => `${turn === 1 ? head : `HOST_HISTORY_MIDDLE_${turn}`}\n${"history alpha beta gamma delta sample line\n".repeat(automatic ? 18_000 : 1_800)}HOST_SEED_DONE_${turn}${turn === seedTurns ? `\n${tail}` : ""}`;
   const activity = /Compacting \d+% \((?:\d+h)?(?:\d+m)?\d+s\)/;
   const forbidden = /Compacting|compaction|Context compacted|No context to compact|HOST_INTERNAL_HANDOFF_268a/i;
-  // Ctrl+O gives each compaction's model call its own line, as for every call;
-  // nothing else there may speak of compaction.
   const compactionCallLine = /^  (?:[A-Z][a-z]{2} \d{1,2} )?\d{2}:\d{2}:\d{2} · [^\n]* \(compaction\)$/gm;
   const withoutCompactionCallLines = (text) => text.replace(compactionCallLine, "");
-  // The line a successful compaction leaves in the transcript.
   const compactedLine = /Context compacted \((?:\d+h)?(?:\d+m)?\d+s\)/g;
   const compactedLines = (text) => text.match(compactedLine)?.length ?? 0;
   const withoutCompactedLines = (text) => text.replace(compactedLine, "");
@@ -161,12 +153,9 @@ async function runScenario(name) {
     }
     const body = JSON.parse(typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body));
     requests.push(body);
-    // A compaction request writes the turns out without tools, or follows the
-    // conversation with the notes request.
     const notesAfterConversation = JSON.stringify(body.messages?.at(-1) ?? "").includes("Write the compaction notes for the turns of the conversation above");
     if ((body.toolChoice?.type === "none" && body.tools?.length === 0) || notesAfterConversation) {
       summaries++;
-      // Retained windows vary by model; summarize only markers actually supplied.
       const source = JSON.stringify(body);
       const markers = [head, tail].filter((marker) => source.includes(marker));
       handoff = `Rules:\n- R1 (M1): "${seedRule}"\n\nFacts:\n- F1 (M1): HOST_INTERNAL_HANDOFF_268a: preserve ${markers.join(" and ")}; follow the latest request.`;
@@ -242,14 +231,11 @@ async function runScenario(name) {
       return markerStates.size === 2 && !rows[0].includes(first) && active.writes >= writes + 2;
     }, `${label} marker blink and elapsed time`, 5000);
   }
-  // Compaction leaves nothing in the transcript but one line for each
-  // compaction that succeeded on this screen.
   async function silentTranscript(compacted = 0) {
     assert.equal(compactedLines(grid(active.terminal)), compacted, "one compacted line for each successful compaction");
     assert(!forbidden.test(withoutCompactedLines(grid(active.terminal))), "compaction output leaked into inline scrollback");
     active.runtime.write("\x0f");
     await waitFor(() => active.terminal.buffer.active.type === "alternate" && grid(active.terminal).includes("esc close · pgup/pgdn scroll"), "full transcript");
-    // Ctrl+O shows one page, which may not reach the line.
     assert(compactedLines(grid(active.terminal)) <= compacted, "at most one compacted line for each successful compaction in Ctrl+O");
     assert(!forbidden.test(withoutCompactedLines(withoutCompactionCallLines(grid(active.terminal)))), "compaction output leaked into Ctrl+O");
     active.runtime.write("\x0f");
@@ -259,7 +245,6 @@ async function runScenario(name) {
     await start();
     for (let turn = 1; turn <= seedTurns; turn++) {
       active.runtime.write(`Seed ordinary historical turn ${turn}.${turn === 1 ? ` ${seedRule}` : ""}\r`);
-      // Each seed turn is one model request with no tool step: the save before the request, then the turn's end. Seeding never compacts, so nothing else commits.
       await waitFor(() => commits === 2 * turn && grid(active.terminal).includes(`HOST_SEED_DONE_${turn}`) && emptyComposer(grid(active.terminal)), `saved history turn ${turn}`, 20_000);
       assert.equal(ordinary, turn);
       assert.equal(summaries, 0, "seed history must stay below automatic compaction");
@@ -269,7 +254,6 @@ async function runScenario(name) {
     await stop();
     phase = "attempt";
     await start(["--resume", sessionId]);
-    // A known context window bounds the turns kept unchanged, so older turns compact.
     active.runtime.write("/model\r");
     await waitFor(() => grid(active.terminal).includes("128K context") && grid(active.terminal).includes("tab provider"), "model capabilities loaded");
     active.runtime.write("\x1b");
@@ -280,8 +264,6 @@ async function runScenario(name) {
     active.runtime.write(automatic ? `${cancelledPrompt}\r` : "/compact\r");
     await waitFor(() => summaries === 1 && hold, "summary held before headers");
     await ticking("held headers");
-    // An automatic turn saves its prompt as it starts, before its summary;
-    // /compact starts no turn and saves nothing.
     const promptCommits = automatic ? 1 : 0;
     assert.equal(commits, beforeCommits + promptCommits, "checkpoint before headers released");
     if (automatic) {
@@ -307,9 +289,6 @@ async function runScenario(name) {
       await waitFor(() => hold.aborted, "Ctrl+C reaches summary AbortSignal");
       await waitFor(() => !activity.test(grid(active.terminal)) && grid(active.terminal).includes("Compaction cancelled.") && emptyComposer(grid(active.terminal)), "scoped cancellation feedback");
       if (automatic) {
-        // The turn saved its prompt as it started. No model request was sent, so no save
-        // before one; the summary's save writes no checkpoint in this host; and the
-        // cancelled turn's end is its one more commit.
         await waitFor(() => commits === beforeCommits + promptCommits + 1, "automatic interruption persisted");
         const saved = new TextDecoder().decode(records.get(sessionId).bytes);
         assert.equal(saved.match(/"cancellation_origin"\s*:\s*"compaction"/g)?.length, 1, "save one compaction-origin interruption");
@@ -367,7 +346,6 @@ async function runScenario(name) {
     const reopened = JSON.stringify(requests.at(-1));
     assert(reopened.includes(head) && reopened.includes(tail));
     assert.equal(reopened.includes("HOST_INTERNAL_HANDOFF_268a"), name === "success");
-    // The line is not saved, so the reopened session does not show it.
     await silentTranscript();
     await stop();
     assert.deepEqual(headerMismatches, [], `${name}: session header mismatch`);

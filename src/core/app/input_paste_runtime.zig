@@ -104,12 +104,8 @@ test "pasted image slash removes only a prefix before a captured path" {
     try std.testing.expectEqualStrings("/image missing.png", stage.replacement.items);
 }
 
-/// The notice for a paste whose owner takes no text, such as a decision
-/// prompt or a device sign-in. Bracketed pastes and terminal paste events
-/// share it.
 pub const no_text_notice = "this prompt doesn't take pasted text";
 
-/// The notice for a sign-in paste longer than its entry takes.
 pub fn secretTooLongNotice(owner: paste_framing.Owner) []const u8 {
     return if (owner == .auth_code) "The authorization code is too long." else "The pasted key is too long.";
 }
@@ -123,16 +119,12 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return app.auth.signInCodeEntryActive();
         }
 
-        /// The `/login` key field or a device sign-in, which takes a paste
-        /// whole: none of its bytes is a key.
         fn authPickerEntryActive(app: *const App) bool {
             if (comptime !@hasField(App, "auth") or
                 !@hasDecl(@TypeOf(app.auth), "apiKeyEntryActive")) return false;
             return app.auth.signInEntryActive() or app.auth.apiKeyEntryActive();
         }
 
-        /// The bytes the key field still takes, so a key paste lands whole or
-        /// not at all: a paste past it is refused with a notice, never cut.
         fn apiKeyRoom(app: *const App) usize {
             if (comptime !@hasField(App, "auth") or
                 !@hasField(@TypeOf(app.auth), "api_key_input")) return auth_runtime.max_api_key_entry_bytes;
@@ -145,9 +137,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return app.auth.apiKeyEntryActive();
         }
 
-        /// Whether a paste captured for `owner` can put its text anywhere. A
-        /// prompt that takes no text, or a device sign-in, which has no text
-        /// field, drops it.
         pub fn captureTakesText(app: *const App, owner: paste_framing.Owner) bool {
             return switch (owner) {
                 .none, .decision_prompt => false,
@@ -156,8 +145,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
             };
         }
 
-        /// A subagent's wait card holds the keys, so a paste must not reach
-        /// the composer it covers, nor an empty one read the clipboard.
         fn waitCardActive(agent: *const AppAgent) bool {
             if (comptime !agents.hasAgentField(App, "wait_card_prompt")) return false;
             return agent.wait_card_prompt.isActive();
@@ -191,8 +178,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return captureTargetForOwner(app, agent, .composer, max_input_len);
         }
 
-        /// The capture target for a paste that starts now: whichever prompt or
-        /// the auth code entry owns input, otherwise the composer.
         pub fn pasteCaptureTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
             const owner: paste_framing.Owner = if (agent.question_prompt.isActive())
                 if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
@@ -204,7 +189,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .decision_prompt
             else if (authCodeEntryActive(app))
                 .auth_code
-                // After the code entry: a subagent's card can be lent while it is open.
             else if (waitCardActive(agent))
                 .decision_prompt
             else if (authPickerEntryActive(app))
@@ -275,8 +259,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
             }
 
             openPasteCapture(app, capture);
-            // A failed copy is traced once, by the reset, with every byte
-            // of `text`.
             app.input_runtime.paste.ingestDecodedSlice(app.alloc, text) catch |err| {
                 if (capture.owner == .auth_code or capture.owner == .auth_picker) {
                     app.input_runtime.paste.resetSecretWithTrace(.{ .finalize_failed = .{
@@ -311,9 +293,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 "paste end owner={s} bytes={d}",
                 .{ @tagName(owner), app.input_runtime.paste.byteCount() },
             );
-            // The paste is kept, but input that followed its end marker in the
-            // same delivery never runs: it may be clipboard content after an
-            // end marker embedded in the paste.
             if (finish.dropped_suffix_bytes > 0) {
                 debug_trace.logf(
                     "input",
@@ -332,8 +311,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return true;
         }
 
-        /// Drops the paste whose bytes fx cannot keep, and says so. `reason`
-        /// is `.invalid_utf8` or `.unsupported_bytes`; the reset traces it.
         fn rejectUnsupportedPaste(app: *App, reason: paste_framing.ResetReason, render_reason: render_request.Reason) !void {
             app.input_runtime.paste.resetWithTrace(reason);
             app.shell.render_requests.request(render_reason);
@@ -344,17 +321,14 @@ pub fn PasteEditRuntime(comptime App: type) type {
             }, true);
         }
 
-        /// True when every payload byte of the paste was one the owner's filter dropped.
         fn onlyDroppedBytes(app: *const App) bool {
             return app.input_runtime.paste.buffer.items.len == 0 and app.input_runtime.paste.carried_bytes > 0;
         }
 
-        /// Drops a paste whose bytes the owner's filter all removed, and says so.
         fn rejectFilteredPaste(app: *App, owner: paste_framing.Owner, render_reason: render_request.Reason) !void {
             try rejectUnsupportedPaste(app, .{ .unsupported_bytes = owner }, render_reason);
         }
 
-        /// Resets the paste after `owner` failed to take it and returns `err`.
         fn failPaste(app: *App, owner: paste_framing.Owner, err: anytype) @TypeOf(err) {
             app.input_runtime.paste.resetWithTrace(.{ .finalize_failed = .{
                 .owner = owner,
@@ -364,8 +338,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         pub fn finishPaste(app: *App, agent: *AppAgent, max_input_len: usize) !void {
-            // A sign-in paste with nowhere to go is dropped with one notice,
-            // whatever it holds: too long, unsupported, or control bytes.
             if (app.input_runtime.paste.owner == .auth_picker and !captureTakesText(app, .auth_picker)) {
                 return dropAuthPickerPaste(app);
             }
@@ -516,10 +488,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
             }
         }
 
-        /// Puts a key-field paste's text in the key field. A device sign-in
-        /// has no text field, and a key field that closed meanwhile is gone,
-        /// so there the paste is dropped and the notice says so. The text is
-        /// a secret either way, so its buffer is wiped.
         fn finishAuthPickerPaste(app: *App) !void {
             const paste = &app.input_runtime.paste;
             if (onlyDroppedBytes(app)) return rejectFilteredPaste(app, .auth_picker, .footer);
@@ -542,8 +510,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         return;
                     },
-                    // A key typed while a terminal paste event was read can
-                    // leave less room than the paste had when it began.
                     .too_long => return refuseLongSecretPaste(app, .auth_picker),
                     .no_key_field => {},
                 }
@@ -551,8 +517,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return dropAuthPickerPaste(app);
         }
 
-        /// Drops a sign-in paste that does not fit its entry, whole, with a
-        /// notice: a key or code is never cut.
         fn refuseLongSecretPaste(app: *App, owner: paste_framing.Owner) !void {
             app.input_runtime.paste.resetSecretWithTrace(.{ .input_limit = owner });
             app.shell.render_requests.request(.footer);
@@ -576,9 +540,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
             }, true);
         }
 
-        /// Menus whose query box is the composer: typing filters them and
-        /// closing them clears it. Under one, the composer holds only that
-        /// query, never a command to run or a skill to mention.
         pub fn catalogMenuOwnsComposer(app: *App) bool {
             const input = &app.input_runtime;
             if (input.effort_menu.active or input.help_menu.active or input.settings_menu.active) return true;
@@ -599,30 +560,22 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agents.screenAgentOf(app).session_persistence.session_picker.active) return true;
             }
-            // The agent list sets the draft aside and filters by the composer.
             if (comptime @hasField(App, "instances")) {
                 if (app.instances.agents_menu.open) return true;
             }
             return false;
         }
 
-        /// Whether the composer holds a query that something else owns: a
-        /// catalog menu's, or the model picker's while the person's draft
-        /// waits aside (a Ctrl+P flow, or a card's "Change model"). An image
-        /// attached there would outlive the query, so image input stays out.
         pub fn composerBorrowedAsQuery(app: *App) bool {
             if (catalogMenuOwnsComposer(app)) return true;
             return app.input_runtime.modelPickerHoldingDraft() != null;
         }
 
-        /// xterm.js terminals send an empty paste for Cmd+V when the clipboard holds only an image.
         fn checkClipboardOnEmptyPaste(app: *App) !void {
             if (composerBorrowedAsQuery(app)) {
                 debug_trace.logf("input", "composer paste empty action=none reason=menu_borrows_composer", .{});
                 return;
             }
-            // Input after the end marker in the same delivery means the marker came
-            // from pasted text, not from a terminal's Cmd+V.
             if (app.input_runtime.paste.unsafe_suffix_bytes > 0) {
                 debug_trace.logf("input", "composer paste empty action=none reason=same_delivery_as_end_marker", .{});
                 return;
@@ -637,7 +590,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 return rejectFilteredPaste(app, .composer, .footer);
             }
 
-            // Inline image paths create pending attachments, not pasted-text blocks.
             if (image_attachments.hasImagePathToken(app.input_runtime.paste.buffer.items)) {
                 if (!composerBorrowedAsQuery(app)) {
                     try handlePastedBytes(app, agent, app.input_runtime.paste.buffer.items, max_input_len);
@@ -713,12 +665,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             app.input_runtime.paste.buffer.clearRetainingCapacity();
         }
 
-        /// Pastes clipboard text the way a composer paste lands, for Ctrl+V with no
-        /// clipboard image.
         pub fn insertClipboardText(app: *App, agent: *AppAgent, text: []const u8, max_input_len: usize) !void {
-            // Cannot happen from key input: routeActivePasteByte hands every byte to
-            // an open paste before handleByte runs, so Ctrl+V never arrives while one
-            // is open. Kept so a future caller cannot reset a live capture.
             if (app.input_runtime.paste.owner != .none) {
                 debug_trace.logf("input", "clipboard text dropped bytes={d} reason=paste_in_progress", .{text.len});
                 return;
@@ -918,7 +865,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
         fn maybeOpenPastedSkillMenu(app: *App, start: usize, end: usize) void {
             if (comptime !@hasField(App, "skills")) return;
             if (app.skills.menu.active) return;
-            // A pasted `$name` is part of a borrowed query, not a mention.
             if (composerBorrowedAsQuery(app)) return;
 
             const input = app.input_runtime.edit_state.input.items;

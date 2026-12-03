@@ -1,19 +1,3 @@
-//! The notes of fx-compactor, kept beside the user's messages and the
-//! assistant's final replies, which stay word for word: what the assistant
-//! did in between, a line for every tool call, and the session's rules,
-//! facts, decisions and status. The conversation's model writes them for the
-//! new turns only; nothing it wrote before is ever changed. When a later
-//! compaction folds the previous one away, the model also writes the summary
-//! that stands in for it, saved whole as its L record. This file says what
-//! the model is asked for and reads what it wrote:
-//! - a note counts only for a turn or tool call of this compaction;
-//! - entries are only added: one repeated word for word is left out, and one
-//!   whose ID is taken is kept under the next free ID.
-//! lint.zig then checks what the notes and entries say.
-//! It also lists, from the tool calls alone, the skills and MCP tools used,
-//! and finds the sentences of the user's messages that may set rules, so the
-//! model files them instead of relying on its own recall.
-
 const std = @import("std");
 const checkpoint = @import("checkpoint.zig");
 const trace = @import("trace.zig");
@@ -22,50 +6,28 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// How the model starts the notes of a turn: `Turn 12`, or `Turn in
-/// progress`.
 pub const turn_label = "Turn";
 pub const in_between_label = "In between:";
 
-/// A turn the notes are asked for, and the tool calls it shows.
 pub const Heading = struct {
     number: usize,
-    /// T<first_tool> through T<last_tool>; zero when it shows none.
     first_tool: usize = 0,
     last_tool: usize = 0,
-    /// For a model reading the conversation itself, where turns and tool
-    /// calls carry no IDs: how the turn's first user message begins, and a
-    /// line naming each tool call, like `T12 shell: zig build test`.
     begins: []const u8 = "",
     tools: []const []const u8 = &.{},
 };
 
-/// What one request asks notes for.
 pub const Asked = struct {
-    /// The complete turns to note, in order.
     turns: []const Heading = &.{},
-    /// A turn still in progress follows them; its number is not used.
     open: ?Heading = null,
-    /// The highest number of each kind of entry so far, in `entry_kinds`
-    /// order; new entries are numbered above them.
     highest: [entry_kinds.len]usize = @splat(0),
-    /// Turns and tool calls can be opened later by their IDs.
     saved: bool,
-    /// The request follows the conversation itself rather than the turns
-    /// written out with their IDs.
     after_conversation: bool = false,
-    /// The previous compaction is saved whole as L<fold> and its turns leave
-    /// what the next assistant sees, so the model summarizes it. Zero when
-    /// there is none.
     fold: usize = 0,
 };
 
-/// A request that follows the conversation reads like the user's next
-/// message, so the model is told not to note it.
 const from_fx = " This request comes from fx, not from the user, so leave it and the writing of these notes out of every note and entry.";
 
-/// Appends the request for the notes. It lists the exact headings to write,
-/// since a model given an example heading may copy it instead.
 pub fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), asked: Asked) Allocator.Error!void {
     try text.appendSlice(alloc, if (asked.after_conversation)
         "Write the compaction notes for the turns of the conversation above that are listed below; the turns after them stay in the conversation as they are. Answer with text only and call no tools." ++ from_fx
@@ -106,8 +68,6 @@ pub fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), asked: Asked) Al
     try text.appendSlice(alloc, " Be exact: say what was verified, and mark anything only planned, assumed or not checked. Write only these notes.");
 }
 
-/// The section for the summary that stands in for the previous compaction,
-/// saved whole as L<fold>.
 fn writeEarlierSection(alloc: Allocator, text: *std.ArrayList(u8), fold: usize, after_conversation: bool) Allocator.Error!void {
     try text.print(alloc, "Earlier:\nthree to five sentences that stand in for the earlier compacted conversation {s}, which is saved whole as L{d} and leaves what the next assistant sees: what the user wanted, what was done and found, the decisions still in force, and where the work stood when it ended. Cover only that conversation; the turns after it and any turn in progress stay in view with the user's messages word for word, so leave them out. Its rules, status and open entries stay as they are, so do not repeat them.\n\n", .{
         if (after_conversation) "at the start of the conversation above" else "shown above",
@@ -117,10 +77,6 @@ fn writeEarlierSection(alloc: Allocator, text: *std.ArrayList(u8), fold: usize, 
 
 const entry_kinds = checkpoint.entry_kinds;
 
-/// Appends the request for what a first reply left out: the complete turns
-/// `missing`, and with a nonzero `fold` the summary of the previous
-/// compaction, saved whole as L<fold>. `highest` counts every entry so far,
-/// the first reply's too.
 pub fn writeFollowUp(alloc: Allocator, text: *std.ArrayList(u8), missing: []const Heading, highest: [entry_kinds.len]usize, after_conversation: bool, fold: usize) Allocator.Error!void {
     if (missing.len == 0) {
         try text.appendSlice(alloc, "Your notes left out the summary of the earlier compacted conversation. Write only that now, under this heading:\n\n");
@@ -143,8 +99,6 @@ pub fn writeFollowUp(alloc: Allocator, text: *std.ArrayList(u8), missing: []cons
     }
 }
 
-/// One line per turn, like `Turn 3 (T10–T19)`, then `Turn in progress`,
-/// each with how it begins and its tool calls when it has them.
 fn writeHeadings(alloc: Allocator, text: *std.ArrayList(u8), turns: []const Heading, open: ?Heading) Allocator.Error!void {
     for (turns) |turn| {
         try text.print(alloc, turn_label ++ " {d}", .{turn.number});
@@ -169,8 +123,6 @@ fn writeHeadingRest(alloc: Allocator, text: *std.ArrayList(u8), turn: Heading) A
     for (turn.tools) |line| try text.print(alloc, "  {s}\n", .{line});
 }
 
-/// Asks for new entries numbered after the highest of each kind, so no ID
-/// ever names two entries.
 fn writeHighestIds(alloc: Allocator, text: *std.ArrayList(u8), highest: [entry_kinds.len]usize) Allocator.Error!void {
     var written: usize = 0;
     for (entry_kinds, highest) |kind, number| {
@@ -181,26 +133,13 @@ fn writeHighestIds(alloc: Allocator, text: *std.ArrayList(u8), highest: [entry_k
     try text.appendSlice(alloc, if (written > 0) ". Number new entries after them." else " Number each kind from 1.");
 }
 
-/// One user message and its turn, M<turn>. Zero for messages from an older
-/// checkpoint format, which have no saved turn.
 pub const Message = struct { turn: usize, text: []const u8, in_progress: bool = false };
 
-/// A sentence from the user's messages that may set a rule.
 pub const Candidate = struct { turn: usize, text: []const u8, in_progress: bool = false };
 
-/// At most this much candidate text goes into one request, oldest first.
 const max_candidate_bytes = 12 * 1024;
-/// Longer lines are pasted output, not the user's own instructions.
 const max_candidate_line_bytes = 400;
 
-/// Sentences of `messages` that may set rules, found without a model, oldest
-/// first and without repeats: ones with words like "never", "only" or
-/// "not a". A short one keeps up to two sentences before it, so "Don't build
-/// it." keeps what "it" was. Questions, code blocks and lines that look like
-/// pasted output are skipped, and so are sentences a rule in `filed` already
-/// quotes, so a turn still in progress at each compaction is not filed
-/// again. They are recall only: the model decides which still apply. `arena`
-/// owns the result.
 pub fn candidates(arena: Allocator, messages: []const Message, filed: []const checkpoint.Entry) Allocator.Error![]const Candidate {
     var out: std.ArrayList(Candidate) = .empty;
     var bytes: usize = 0;
@@ -247,7 +186,6 @@ pub fn candidates(arena: Allocator, messages: []const Message, filed: []const ch
     return out.items;
 }
 
-/// Appends the candidates to the request, for the model to file.
 pub fn writeCandidates(alloc: Allocator, text: *std.ArrayList(u8), found: []const Candidate, saved: bool) Allocator.Error!void {
     if (found.len == 0) return;
     try text.appendSlice(alloc, "\n\nSentences from the user's messages that may set rules, found by code. File each one that still applies under Rules, quoted exactly with its turn ID; leave out complaints, reports and requests meant only for that moment:\n");
@@ -265,8 +203,6 @@ pub fn writeCandidates(alloc: Allocator, text: *std.ArrayList(u8), found: []cons
     }
 }
 
-/// Most of `line` is words, not code, paths, a pasted table or a quoted
-/// transcript.
 fn looksWritten(line: []const u8) bool {
     for ([_][]const u8{ "\u{2503}", "\u{2502}", "|", ">" }) |quoted| if (std.mem.startsWith(u8, line, quoted)) return false;
     var written: usize = 0;
@@ -274,7 +210,6 @@ fn looksWritten(line: []const u8) bool {
     return written * 10 >= line.len * 7;
 }
 
-/// The sentences of one line, split after `.`, `!` or `?` before a space.
 const Sentences = struct {
     text: []const u8,
     at: usize = 0,
@@ -298,7 +233,6 @@ const Sentences = struct {
     }
 };
 
-/// The words of `sentence`, lowercase, with curly apostrophes made straight.
 fn lowerWords(arena: Allocator, sentence: []const u8) Allocator.Error![]const []const u8 {
     var plain: std.ArrayList(u8) = .empty;
     var index: usize = 0;
@@ -330,7 +264,6 @@ fn hasRuleWords(words: []const []const u8) bool {
     return false;
 }
 
-/// A short sentence, or one about "it" or "that", needs the ones before it.
 fn needsContext(words: []const []const u8) bool {
     if (words.len < 7) return true;
     const skip = [_][]const u8{ "don't", "dont", "do", "not", "never", "only", "always", "please", "just", "so", "and", "but", "then" };
@@ -356,35 +289,22 @@ fn joinSentences(arena: Allocator, parts: []const []const u8) Allocator.Error![]
     return text.items;
 }
 
-/// A note for one turn or tool call.
 pub const Note = struct { number: usize, text: []const u8 };
 
-/// What the notes may be for: the turns and tool calls of one request. The
-/// turn in progress is turn zero.
 pub const Known = struct {
     turns: []const usize,
     tools: []const usize,
     open: bool = false,
 };
 
-/// What the model wrote for one request, read. lint.zig checks what it says.
 pub const Written = struct {
-    /// What the assistant did in between, per turn.
     works: []const Note = &.{},
-    /// Why a tool was used and what it showed, per tool call.
     tools: []const Note = &.{},
-    /// The new entries, in the order written.
     entries: []const checkpoint.Entry = &.{},
-    /// The complete turns the reply wrote an in-between line for, even
-    /// `none`, or kept a reply in none of the asked form as the notes of.
     noted: []const usize = &.{},
-    /// The summary of the earlier compacted conversation, when asked for.
     earlier: []const u8 = "",
-    /// Entries left out because they repeat an existing entry word for word.
     repeated: usize = 0,
-    /// Entries kept under the next free ID because theirs was taken.
     renumbered: usize = 0,
-    /// Notes left out because this request has no such turn or tool call.
     unknown: usize = 0,
 
     pub fn work(self: Written, turn: usize) []const u8 {
@@ -401,26 +321,12 @@ fn noteFor(notes: []const Note, number: usize) []const u8 {
     return "";
 }
 
-/// Notes longer than this are cut at a character boundary; the model is
-/// asked for far less.
 const max_work_bytes = 1200;
 const max_tool_note_bytes = 300;
-/// The summary of earlier compactions replaces the one before it, so this
-/// bounds it however many there are.
 const max_earlier_bytes = 2400;
-/// An entry numbered this far above the highest of its kind is renumbered.
 const max_id_gap = 1000;
-/// A reply in none of the asked form may say more, for every turn at once.
 const max_unread_bytes = 8 * 1024;
 
-/// Reads the model's notes. Notes for turns and tool calls that `known`
-/// does not have are left out, like entries repeating one of `earlier` word
-/// for word and lines copied with the mark of an entry another replaced. An
-/// entry whose ID is taken, by `highest` or by an earlier entry of the reply,
-/// or numbered far above the highest, is kept under the next free ID. A reply
-/// in none of the asked form becomes the notes of the newest turn, or with no
-/// turn asked for, the summary of earlier compactions. `arena` owns the
-/// result.
 pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const checkpoint.Entry, highest: [entry_kinds.len]usize) Allocator.Error!Written {
     const Building = struct { number: usize, text: std.ArrayList(u8) = .empty, limit: usize };
     var works: std.ArrayList(Building) = .empty;
@@ -488,7 +394,6 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
                 continue;
             }
             if (isNone(found.text)) continue;
-            // A run of calls shares one note, kept on its first call.
             try tool_notes.append(arena, .{ .number = found.number, .limit = max_tool_note_bytes });
             current = &tool_notes.items[tool_notes.items.len - 1];
             if (found.last > 0) try current.?.text.print(arena, "T{d}\u{2013}T{d}: ", .{ found.number, found.last });
@@ -502,9 +407,6 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
         }
     }
 
-    // A reply in none of the asked form is kept whole as the notes of the
-    // newest turn it covers rather than lost; asked for no turn, only for the
-    // summary of earlier compactions, it is that summary.
     if (works.items.len == 0 and tool_notes.items.len == 0 and sections.items.len == 0 and earlier_summary.items.len == 0 and unknown == 0) {
         const newest: ?usize = if (known.open) 0 else if (known.turns.len > 0) known.turns[known.turns.len - 1] else null;
         if (newest) |number| {
@@ -537,10 +439,6 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
         written.earlier = summary[0..cut];
     }
 
-    // New IDs are kept first, so a taken one never pushes a later entry off
-    // the ID the model gave it; taken ones, and numbers far above the
-    // highest, then get the next free IDs. A taken ID may be a rewrite or a
-    // new entry, so both entries stay.
     const Fate = enum { repeat, keep, renumber };
     const found = try items(arena, sections.items);
     const fates = try arena.alloc(Fate, found.len);
@@ -561,8 +459,6 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
         const reused = for (found[0..index], fates[0..index]) |other, other_fate| {
             if (other_fate == .keep and std.mem.eql(u8, other.id, item.id)) break true;
         } else false;
-        // Far above the highest is a slip, not a real number; renumbered, the
-        // numbers stay small and never run out.
         if (number <= before[kind] or reused or number - before[kind] > max_id_gap) {
             fate.* = .renumber;
             continue;
@@ -601,16 +497,12 @@ fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
     return text.len >= prefix.len and std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix);
 }
 
-/// `line` without Markdown around it: leading `#`, `-`, `*` and `>`, and
-/// every `**`.
 fn undecorated(arena: Allocator, line: []const u8) Allocator.Error![]const u8 {
     const start = std.mem.trimStart(u8, line, "#-*> \t");
     if (std.mem.find(u8, start, "**") == null) return start;
     return std.mem.replaceOwned(u8, arena, start, "**", "");
 }
 
-/// The turn a line like `Turn 12`, `[Turn 12]:`, `Turn 12 (T40–T45)` or
-/// `Turn in progress` starts the notes of; zero for the turn in progress.
 fn turnNumber(plain: []const u8) ?usize {
     var rest = std.mem.trim(u8, plain, "[]: ");
     if (!startsWithIgnoreCase(rest, turn_label ++ " ")) return null;
@@ -625,9 +517,6 @@ fn turnNumber(plain: []const u8) ?usize {
     return if (number > 0) number else null;
 }
 
-/// After its turn a heading has nothing, or its tool calls or a title set
-/// off like ` (T40–T45)`, `: title` or ` – title`. A sentence like `Turn 12
-/// was slow` is not a heading.
 fn endsHeading(rest: []const u8) bool {
     const after = std.mem.trimStart(u8, rest, " ");
     for ([_][]const u8{ "(", ":", "]", "\u{2013}", "\u{2014}", "-" }) |mark| {
@@ -636,8 +525,6 @@ fn endsHeading(rest: []const u8) bool {
     return after.len == 0;
 }
 
-/// What follows `In between:` or `In-between:` on its line, or null when
-/// `plain` does not start with either.
 fn inBetweenRest(plain: []const u8) ?[]const u8 {
     for ([_][]const u8{ in_between_label, "In-between:" }) |label| {
         if (startsWithIgnoreCase(plain, label)) return std.mem.trim(u8, plain[label.len..], " ");
@@ -645,8 +532,6 @@ fn inBetweenRest(plain: []const u8) ?[]const u8 {
     return null;
 }
 
-/// What follows the `Earlier:` heading of the summary of earlier compactions
-/// on its line, or null when `plain` is not it.
 fn earlierRest(plain: []const u8) ?[]const u8 {
     for ([_][]const u8{ "Earlier summary", "Earlier" }) |heading| {
         if (!startsWithIgnoreCase(plain, heading)) continue;
@@ -657,11 +542,8 @@ fn earlierRest(plain: []const u8) ?[]const u8 {
     return null;
 }
 
-/// A section of the notes after the turns', and Earlier, which only a request
-/// that folds the compaction before it asks for.
 pub const Section = enum { rules, facts, decisions, status, open, earlier };
 
-/// The section headings `read` accepts, a longer one before its prefix.
 const section_headings = [_]struct { name: []const u8, section: Section }{
     .{ .name = "Rules of the session", .section = .rules },
     .{ .name = "Facts of the session", .section = .facts },
@@ -675,8 +557,6 @@ const section_headings = [_]struct { name: []const u8, section: Section }{
 
 const SectionHeading = struct { section: Section, rest: []const u8 };
 
-/// The section a heading like `Rules:` or `Facts of the session:` starts and
-/// what follows it on its line, or null when `plain` is not one.
 fn sectionHeading(plain: []const u8) ?SectionHeading {
     for (section_headings) |heading| {
         if (!startsWithIgnoreCase(plain, heading.name)) continue;
@@ -687,16 +567,11 @@ fn sectionHeading(plain: []const u8) ?SectionHeading {
     return null;
 }
 
-/// What a line of the notes starts, read as `read` reads it.
 pub const LineStart = union(enum) {
-    /// A note for calls `first` through `last`.
     tools: struct { first: usize, last: usize },
     section: Section,
 };
 
-/// What `line` starts, or null for any other line. `arena` holds the line
-/// without its Markdown when it has any `**`, never more than `line.len`
-/// bytes.
 pub fn lineStart(arena: Allocator, line: []const u8) Allocator.Error!?LineStart {
     const plain = try undecorated(arena, std.mem.trim(u8, line, " \t\r"));
     if (toolNote(plain)) |note| return .{ .tools = .{ .first = note.number, .last = @max(note.number, note.last) } };
@@ -707,13 +582,10 @@ pub fn lineStart(arena: Allocator, line: []const u8) Allocator.Error!?LineStart 
 
 const ToolNote = struct {
     number: usize,
-    /// The last call of a run of calls sharing the note; zero for one call.
     last: usize = 0,
     text: []const u8,
 };
 
-/// A tool note like `T40: ran the tests` or `T40 (shell) - ran the tests`,
-/// or one for a run of calls like `T40–T44: read the loader`.
 fn toolNote(plain: []const u8) ?ToolNote {
     var rest = plain;
     const number = toolNumber(&rest) orelse return null;
@@ -738,7 +610,6 @@ fn toolNote(plain: []const u8) ?ToolNote {
     return null;
 }
 
-/// Reads `T` and its digits from the start of `text`, moving past them.
 fn toolNumber(text: *[]const u8) ?usize {
     const start = text.*;
     if (start.len < 2 or start[0] != 'T') return null;
@@ -750,13 +621,10 @@ fn toolNumber(text: *[]const u8) ?usize {
     return number;
 }
 
-/// A line like `T: none` or `Tools: none`, which names no call.
 fn isToolsLabel(plain: []const u8) bool {
     return startsWithIgnoreCase(plain, "T:") or startsWithIgnoreCase(plain, "Tools:");
 }
 
-/// A line copied from the compacted conversation, where an entry a later one
-/// replaced ends like ` (replaced by S2)`.
 fn copiesReplaced(rest: []const u8) bool {
     const line = std.mem.trimEnd(u8, rest, " .");
     const at = std.mem.findLast(u8, line, checkpoint.replaced_mark) orelse return false;
@@ -764,25 +632,17 @@ fn copiesReplaced(rest: []const u8) bool {
     return tail.len > 1 and tail[tail.len - 1] == ')' and checkpoint.isEntryId(tail[0 .. tail.len - 1]);
 }
 
-/// An entry's text after its ID, without the bullet, check box or bold mark
-/// around the ID: ` (T3): ...` of `- [x] **F1** (T3): ...`, saved after the
-/// ID as `F1 (T3): ...`.
 fn entryRest(item: Item) []const u8 {
-    // Nothing that may come before an ID contains one.
     const at = std.mem.find(u8, item.text, item.id).?;
     const rest = item.text[at + item.id.len ..];
     return if (std.mem.startsWith(u8, rest, "**")) rest[2..] else rest;
 }
 
 const Item = struct {
-    /// Like `D3`.
     id: []const u8,
-    /// The item's line and the indented lines that continue it.
     text: []const u8,
 };
 
-/// The items of a ledger, in order. An item starts with its ID, after any
-/// bullet, check box or bold mark, followed by `:`, `.` or `)`.
 fn items(arena: Allocator, text: []const u8) Allocator.Error![]const Item {
     var out: std.ArrayList(Item) = .empty;
     var at: usize = 0;
@@ -823,7 +683,6 @@ fn itemId(line: []const u8) ?[]const u8 {
     if (digits == 1) return null;
     var after = rest[digits..];
     if (std.mem.startsWith(u8, after, "**")) after = after[2..];
-    // A reference may sit between the ID and its colon, like `R1 (M2):`.
     after = std.mem.trimStart(u8, after, " ");
     while (after.len > 0 and (after[0] == '(' or after[0] == '[')) {
         const close = std.mem.findScalar(u8, after, if (after[0] == '(') ')' else ']') orelse return null;
@@ -833,16 +692,12 @@ fn itemId(line: []const u8) ?[]const u8 {
     return rest[0..digits];
 }
 
-/// One tool call, as the list of skills and MCP tools reads it.
 pub const Call = struct {
     number: usize,
     name: []const u8,
     arguments: []const u8,
 };
 
-/// `earlier` with the skills and MCP tools that `calls` used added, each
-/// counted, in the order first used. `toolbox_name` names a call to fx's
-/// toolbox tool, or is null where there is none. `arena` owns the result.
 pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []const Call, toolbox_name: ?[]const u8) Allocator.Error![]const checkpoint.Used {
     var list: std.ArrayList(checkpoint.Used) = .empty;
     for (earlier) |entry| {
@@ -866,19 +721,12 @@ pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []cons
 
 const Found = struct { kind: checkpoint.Used.Kind, name: []const u8 };
 
-/// The skill or MCP tool a call used: a `skill` call's location (and
-/// resource), an MCP tool by its name, an `mcp_features` call by its server
-/// and action, or what a call to fx's toolbox tool, named `toolbox_name`,
-/// opened or ran.
 fn usedBy(arena: Allocator, call: Call, toolbox_name: ?[]const u8) Allocator.Error!?Found {
     if (toolbox_name != null and std.mem.eql(u8, call.name, toolbox_name.?)) {
         if (try stringArgument(arena, call.arguments, "run")) |tool| {
             return if (types.isMcpToolName(tool)) .{ .kind = .mcp, .name = tool } else null;
         }
         const opened = try stringArgument(arena, call.arguments, "open") orelse return null;
-        // An MCP tool's definition isn't a use of it. Any other open is
-        // counted as the skill it most often is; a server's name can't be
-        // told apart from a skill's here.
         if (types.isMcpToolName(opened)) return null;
         const resource = try stringArgument(arena, call.arguments, "resource") orelse "";
         const name = if (resource.len == 0) opened else try arena.print("{s} {s}", .{ opened, resource });
@@ -890,9 +738,6 @@ fn usedBy(arena: Allocator, call: Call, toolbox_name: ?[]const u8) Allocator.Err
         const name = if (resource.len == 0) location else try arena.print("{s} {s}", .{ location, resource });
         return .{ .kind = .skill, .name = name };
     }
-    // The v1 client's `mcp_features` tool is gone (#1353), but sessions saved
-    // before it was removed still hold its calls, and a compaction of one must
-    // keep counting them as MCP use (R3.5).
     if (std.mem.eql(u8, call.name, "mcp_features")) {
         const server = try stringArgument(arena, call.arguments, "server") orelse "";
         const action = try stringArgument(arena, call.arguments, "action") orelse "";
@@ -904,7 +749,6 @@ fn usedBy(arena: Allocator, call: Call, toolbox_name: ?[]const u8) Allocator.Err
     return null;
 }
 
-/// The string `field` of JSON object `arguments`, or null.
 fn stringArgument(arena: Allocator, arguments: []const u8, field: []const u8) Allocator.Error!?[]const u8 {
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -935,8 +779,6 @@ test "where fx has no toolbox, a host's own tool named toolbox opens and runs no
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // A libfx host's tool may be named toolbox and take the same arguments;
-    // its calls are that tool's, not a skill or an MCP tool of fx's.
     const calls = [_]Call{
         .{ .number = 1, .name = "toolbox", .arguments = "{\"open\":\"my-host-item\"}" },
         .{ .number = 2, .name = "toolbox", .arguments = "{\"run\":\"mcp_host_echo\",\"arguments\":{}}" },
@@ -1004,9 +846,6 @@ test "notes are read per turn and tool call, and entries only ever add" {
     try testing.expectEqualStrings("ran the tests; 1 of 6 failed", written.tool(9));
     try testing.expectEqual(@as(usize, 1), written.unknown);
 
-    // The entry under D1's ID is kept under the next free ID, after the D2
-    // the model numbered right, and D1 stays too; entries keep their text as
-    // written.
     try testing.expectEqual(@as(usize, 0), written.repeated);
     try testing.expectEqual(@as(usize, 1), written.renumbered);
     try testing.expectEqual(@as(usize, 5), written.entries.len);
@@ -1016,9 +855,6 @@ test "notes are read per turn and tool call, and entries only ever add" {
     try testing.expectEqualStrings("D3 (M3): a rewrite of an entry that already exists", written.entries[3].text);
     try testing.expectEqualStrings("D2 (M4): no cache; replaces D1", written.entries[4].text);
 
-    // An entry repeated word for word is left out, and so is a line copied
-    // with the mark of an entry another replaced. One whose ID only a saved
-    // ledger still holds is renumbered above it.
     const again = try read(arena,
         \\Decisions:
         \\- D1 (M2): cache in a pickle file
@@ -1032,19 +868,15 @@ test "notes are read per turn and tool call, and entries only ever add" {
     try testing.expectEqualStrings("D8 (M5): the old loader (replaced by a new one) stays for tests", again.entries[0].text);
     try testing.expectEqualStrings("D9 (M5): keep the pickle cache", again.entries[1].text);
 
-    // Asked for no turn, only for the summary of earlier compactions, a
-    // reply without its heading is that summary.
     const summary_only = try read(arena, "The user fixed the build; the tests pass.", .{ .turns = &.{}, .tools = &.{8} }, &earlier, @splat(0));
     try testing.expectEqualStrings("The user fixed the build; the tests pass.", summary_only.earlier);
     try testing.expectEqual(@as(usize, 0), summary_only.works.len);
 
-    // An ID far above the highest is renumbered, so numbers never run out.
     const far = try read(arena, "Facts:\n- F18446744073709551615 (T8): the parser is slow\n- F1000 (T8): the loader is fast", .{ .turns = &.{3}, .tools = &.{8} }, &.{}, @splat(0));
     try testing.expectEqual(@as(usize, 1), far.renumbered);
     try testing.expectEqualStrings("F1001 (T8): the parser is slow", far.entries[0].text);
     try testing.expectEqualStrings("F1000 (T8): the loader is fast", far.entries[1].text);
 
-    // Without a turn in progress, its notes are left out.
     const closed = try read(arena, reply, .{ .turns = &.{3}, .tools = &.{8} }, &.{}, @splat(0));
     try testing.expectEqualStrings("", closed.work(0));
     try testing.expectEqualStrings("", closed.work(4));
@@ -1075,7 +907,6 @@ test "a run of tool calls may share a note, kept on its first call" {
     try testing.expectEqualStrings("", written.tool(7));
     try testing.expectEqualStrings("read the config", written.tool(9));
     try testing.expectEqual(@as(usize, 1), written.unknown);
-    // A line naming no call is not part of the turn's note.
     try testing.expectEqualStrings("Answered from memory.", written.work(3));
 }
 
@@ -1090,7 +921,6 @@ test "a reply in none of the asked form becomes the newest turn's notes" {
     try testing.expectEqualStrings("", complete.work(3));
     const running = try read(arena, prose, .{ .turns = &.{3}, .tools = &.{}, .open = true }, &.{}, @splat(0));
     try testing.expectEqualStrings(prose, running.work(0));
-    // A reply in the asked form for other turns is not taken as prose.
     const misplaced = try read(arena, "Turn 9\nIn between: elsewhere", .{ .turns = &.{3}, .tools = &.{} }, &.{}, @splat(0));
     try testing.expectEqual(@as(usize, 0), misplaced.works.len);
     try testing.expectEqual(@as(usize, 1), misplaced.unknown);
@@ -1161,8 +991,6 @@ test "sentences that may set rules are found in the user's messages, with what a
     try testing.expect(std.mem.find(u8, text.items, "- M2: \"Never modify anything under src/, the tool only reads it.\"\n") != null);
     try testing.expect(std.mem.find(u8, text.items, "- turn in progress: \"Keep going, but don't touch the tests.\"\n") != null);
 
-    // A sentence a rule already quotes is not offered again; only rules
-    // count, not a fact that happens to quote it.
     const filed = [_]checkpoint.Entry{
         .{ .id = "R1", .text = "R1 (turn in progress): \u{201C}Keep going, but don't touch the tests.\u{201D}" },
         .{ .id = "F2", .text = "F2 (M5): the user said \"Never use eval() or exec() for this.\"" },
@@ -1188,10 +1016,7 @@ test "the request asks only for the new turns and numbers entries after the high
         try testing.expect(std.mem.find(u8, text.items, part) != null);
     }
     try testing.expect(std.mem.find(u8, text.items, " The highest IDs so far: R2, F7, S1. Number new entries after them.") != null);
-    // A status closes an open entry the turns answered or finished, which
-    // otherwise stays in force for good.
     try testing.expect(std.mem.find(u8, text.items, "or answers or finishes an earlier open entry, end with \"replaces\" and that entry's ID.") != null);
-    // No example ID the model could copy as a real one.
     for ([_][]const u8{ "T40", "M2", "replaces D", "replaces S" }) |example| try testing.expect(std.mem.find(u8, text.items, example) == null);
     text.clearRetainingCapacity();
     try writeRequest(testing.allocator, &text, .{ .saved = false });

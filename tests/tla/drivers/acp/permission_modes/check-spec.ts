@@ -1,8 +1,3 @@
-// Exhaustive TLC check of the permission-mode contract plus mutation
-// qualification: each planted mutant must violate the named property, which
-// shows the properties are strong enough to catch that mistake.
-//
-//   bun tests/tla/drivers/acp/permission_modes/check-spec.ts
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { outDir } from "../../lib/tlc";
@@ -135,8 +130,6 @@ const MUTANTS: Mutant[] = [
 const SPEC_FILES = ["AcpPermissionModes.tla", "MCAcpPermissionModes.tla", "MCAcpPermissionModes.cfg"];
 const ACTION_PROPERTIES = new Set(["RejectedChangesNothing", "OpenSessionKeepsMode", "FullAccessOnlyByChoice"]);
 
-/// Checks a mutant against its target property alone, so a kill shows that
-/// property catches the mistake regardless of which one TLC checks first.
 function targetCfg(target: string): string {
   return [
     "CONSTANTS",

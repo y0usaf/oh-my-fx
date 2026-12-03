@@ -10,7 +10,6 @@ const PROGRAM_HEADER_BYTES = 56;
 const dir = mkdtempSync(join(tmpdir(), "fx-preloaded-libraries-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-// A little-endian ELF64 file whose program header table holds `types`, at `tableOffset`.
 function elf64(types: number[], tableOffset = 64): Buffer {
   const file = Buffer.alloc(Math.max(64, tableOffset + types.length * PROGRAM_HEADER_BYTES));
   file.writeUInt32BE(0x7f454c46, 0);
@@ -43,7 +42,6 @@ describe("elfHasInterpreter", () => {
     expect(elfHasInterpreter(at("far-dynamic", elf64([PT_INTERP], 4096)))).toBe(true);
   });
 
-  // fx can't tell these apart from a dynamic file, so the fault tests run and fail loudly.
   test.each([
     ["an empty file", Buffer.alloc(0)],
     ["a 16-byte ELF64 file", elf64([PT_LOAD]).subarray(0, 16)],
@@ -57,7 +55,6 @@ describe("elfHasInterpreter", () => {
     expect(elfHasInterpreter(at(name.replaceAll(" ", "-"), bytes))).toBe(true);
   });
 
-  // A FIFO with no writer would block an ordinary open for good.
   test("a FIFO counts as having one, without waiting for a writer", () => {
     const fifo = join(dir, "fifo");
     expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);

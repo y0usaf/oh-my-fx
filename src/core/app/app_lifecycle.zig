@@ -34,9 +34,6 @@ const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 pub const ResizeHandler = shell_runtime.ResizeHandler;
 pub const default_permission_mode = config_runtime.default_permission_mode;
 
-/// Compile-time terminal restoration for one async-signal-safe `write(2)` call.
-/// Resets terminal modes, clears fx's program status, and ends with a newline
-/// before the next shell prompt.
 const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ program_status.clear_sequence;
 const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n";
@@ -46,37 +43,19 @@ const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
 const alternate_screen_enter = "\x1b[?1049h";
 const alternate_mouse_tracking_enter = "\x1b[?1000h\x1b[?1006h";
 
-/// Original handlers, written at bootstrap and restored at shutdown.
-/// Signal context never mutates them.
 var old_sigterm_action: ?std.posix.Sigaction = null;
 var old_sighup_action: ?std.posix.Sigaction = null;
 
-/// The tty mode fx found at startup. Written once, before the close handlers
-/// are installed, and only read by them after that.
 var found_termios: ?std.posix.termios = null;
 
-/// Puts back the tty mode fx found at startup. It runs in signal context, so it
-/// uses the raw call, whose result cannot be reported from there, and TCSANOW,
-/// which does not wait for queued output the way DRAIN and FLUSH do.
-/// `tests/tla/tui_close/TuiClose.tla` `TtyRestored` pins this restore.
 fn restoreFoundTty(fd: std.posix.fd_t) void {
     const found = found_termios orelse return;
     _ = std.c.tcsetattr(fd, .NOW, &found);
 }
 
-/// Kills the process groups of fx's runs in flight, restores terminal state,
-/// stops the hook groups, installs the default disposition, and re-raises.
-/// The closer reaches this too, so the TUI's close path stops hook groups
-/// as well (R3.9). Must remain async-signal-safe: only `kill(2)` (directly
-/// and through `killLiveGroups`), `tcsetattr(3)`, `write(2)`, `sigaction(2)`,
-/// and `raise(3)`.
 fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.SIG) void {
-    // A sign-in helper or git runs in a group of its own, so the terminal's
-    // signal never reached it (`tests/tla/process_group/ProcessGroup.tla`
-    // `NoGroupAfterEnd`). The closer has already stopped them with `stopAll`.
     process_group.killLive();
     restoreFoundTty(std.posix.STDIN_FILENO);
-    // Signal context cannot recover from a failed async-signal-safe write.
     _ = std.c.write(
         std.posix.STDOUT_FILENO,
         restore.ptr,
@@ -101,27 +80,11 @@ fn tmuxAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
     abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, sig);
 }
 
-/// A terminal that hangs up is a closed window too, and fx often sees the
-/// hang-up before SIGHUP. With any agent's turn running, main's, another
-/// instance's, or a subagent's, fx closes here as the closer does: it saves
-/// every request in flight marked clean and ends by SIGHUP. Each turn stays
-/// open, and the next launch resumes main's and each instance's turn
-/// (`tests/tla/recovery/Resume.tla` Close, `tests/tla/tui_close/HangupClose.tla`
-/// RunningResumes); a subagent's work ends interrupted, and its report goes to
-/// main. A graceful shutdown would cancel those turns as Esc does, and nothing
-/// would send them again.
-/// Returns only when no turn is running.
 pub fn closeOnHangup(turn_running: bool) void {
     if (!turn_running) {
-        // The terminal's hang-up never reached a sign-in helper or git in a
-        // group of its own, and releasing the terminal next puts SIGHUP's
-        // default back, so stop them first
-        // (`tests/tla/process_group/ProcessGroup.tla` `ForeignRestore`).
         process_group.stopAll();
         return;
     }
-    // The window's SIGHUP often comes with the hang-up. Only one of the two
-    // closes: when the signal came first, its closer ends fx.
     closer.claimClose(std.posix.SIG.HUP);
     const saved = closer.saveAndStop();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
@@ -130,23 +93,13 @@ pub fn closeOnHangup(turn_running: bool) void {
     } else {
         abnormalExitHandlerWithRestore(abnormal_exit_restore, std.posix.SIG.HUP);
     }
-    // SIGHUP is blocked in this thread: end at once, with the status it
-    // gives, as a death by SIGHUP would.
     std.c._exit(128 + @as(c_int, @intCast(@backingInt(std.posix.SIG.HUP))));
 }
 
-/// Installs handlers for SIGINT, SIGTERM, and SIGHUP, so an externally ended
-/// fx saves the request in flight and restores the tty and the screen before
-/// dying. Raw mode turns the terminal's own Ctrl-C into a key, so a SIGINT
-/// here comes from outside. Called before raw mode turns on, with the tty
-/// mode fx found at startup.
 pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
     if (!shell_runtime.supports_resize_signal) return;
     found_termios = found;
 
-    // SIGINT, SIGTERM, and SIGHUP close fx through the closer: it saves
-    // every request in flight marked clean, then this restore re-raises
-    // (`closer.zig`). Without the closer, the restore runs as the handler.
     const finish: closer.Finish = if (tmux == null) abnormalExitHandler else tmuxAbnormalExitHandler;
     const handler: std.posix.Sigaction.handler_fn = if (closer.start(finish)) closer.handler else finish;
     const act: std.posix.Sigaction = .{
@@ -166,15 +119,9 @@ pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) 
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
 }
 
-/// SIGINT keeps its close handler. The shutdown guard holds SIGINT ignored
-/// while the normal shutdown runs and restores this handler when it ends, so
-/// restoring SIGINT's old action here would cut that shutdown
-/// (`tests/tla/tui_close/TuiClose.tla` `ShutdownNotCut`).
 pub fn uninstallAbnormalExitHandlers() void {
     if (!shell_runtime.supports_resize_signal) return;
     if (old_sigterm_action == null and old_sighup_action == null) return;
-    // fx ends next. A close signal that came first ends it instead, after its
-    // save, and this waits for that (`closer.claimExit`).
     closer.claimExit();
 
     if (old_sigterm_action) |old| {
@@ -195,10 +142,6 @@ pub const BootstrapConfig = struct {
     terminal_title: host.TerminalTitle,
     footer_rows: u16,
     startup_min_body_rows: u16 = 0,
-    /// The terminal still shows the screen of the fx build this launch
-    /// replaces after an update, and the first frame clears it and draws the
-    /// conversation from the top. Startup leaves that screen where it is
-    /// instead of scrolling it to keep rows free for the welcome.
     takes_over_screen: bool = false,
     default_model: []const u8,
     default_agent_step_limit: usize,
@@ -206,9 +149,7 @@ pub const BootstrapConfig = struct {
     auth_mode: credentials.AuthMode = .local,
     resize_handler: ResizeHandler,
     fx_version: []const u8 = "",
-    /// Interactive launch `--provider` override; null keeps the configured provider.
     provider_override: ?model_provider.ProviderId = null,
-    /// Interactive launch `--model`; stands in for a provider without a saved model.
     model_override: ?[]const u8 = null,
 };
 
@@ -256,8 +197,6 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         return record_tape.startFailure(err);
     };
 
-    // The shadow VT is load-bearing: frame commit diffs the target
-    // surface against it and records the accepted terminal state.
     try cfg.shell.enableShadowVt(cfg.alloc);
 
     const truecolor = ui_render.truecolorSupportedForValues(
@@ -265,18 +204,12 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         io_mod.getenv("TERM_PROGRAM"),
     );
     ui_render.setTruecolorSupport(truecolor);
-    // Theme selection: FX_THEME wins over the settings "theme" key; an empty
-    // FX_THEME counts as unset per the codebase convention. light/dark pin the
-    // builtin variant and skip the OSC 11 probe; any other value names a theme
-    // file under ~/.fx/themes.
     var configured_theme: ?[]const u8 = state.theme;
     if (startup_state.themeEnvOverride()) |value| configured_theme = value;
     if (if (configured_theme) |value| shared_theme.classifyValue(value) else null) |choice| {
         switch (choice) {
             .pin_light, .pin_dark => {
                 const light = choice == .pin_light;
-                // The flag marks "pinned", not the direction: any configured
-                // pin locks live theme updates out.
                 shared_theme.setSource(null, true);
                 ui_render.initTheme(light, null);
             },
@@ -299,8 +232,6 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
         ui_render.initTheme(detected.light, detected.rgb);
     }
-    // Custom themes keep live monitoring: terminal mode flips re-resolve the
-    // theme pair. Only a configured light/dark pin locks updates out.
     state.theme_monitor_enabled = !ui_render.themeInputLocked();
 
     const cursor = cfg.terminal.queryCursorPosition() catch blk: {
@@ -320,8 +251,6 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     }
     var launch_start_row = start_row;
     const effective_startup_min_body_rows = if (cfg.takes_over_screen) kept: {
-        // Scrolling here would move the old screen up until the first frame
-        // clears it.
         debug_trace.logf("render", "launch_scrollback_push skipped start_row={d} reason=first_frame_clears_terminal", .{start_row});
         break :kept cfg.startup_min_body_rows;
     } else try prepareStartupViewport(
@@ -330,8 +259,6 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         &launch_start_row,
         cfg.startup_min_body_rows,
     );
-    // Enable keyboard/paste protocol modes and disable autowrap for the
-    // interactive session. Shutdown restores each mode.
     try enableInteractiveTerminalModes(cfg.shell, cfg.metrics, true);
     try cfg.shell.initViewportWithReservedRows(cfg.metrics, launch_start_row, effective_startup_min_body_rows);
 
@@ -411,9 +338,6 @@ fn writeShutdownMarker(path: []const u8) !void {
     try marker.sync(io_mod.getIo());
 }
 
-// Test-only barrier holding `shutdownInteractiveShell` before `disableRawMode`
-// (`tests/e2e/tui-resume.test.ts`); compiled out of libfx and returns after one
-// getenv when unset. Move onto `test_markers.zig` after PR #2295 merges.
 var before_disable_raw_test_hook: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
 
 fn holdBeforeDisableRawMode() void {
@@ -443,9 +367,6 @@ pub fn shutdownInteractiveShell(
     shutdownInteractiveShellWithOptions(terminal, shell, metrics, terminal_title, true);
 }
 
-/// Restores the terminal without removing TERM/HUP close handlers yet, so
-/// `App.shutdownForProcessExit` keeps saving any active request until
-/// persistence finishes (`tests/tla/tui_close/TuiClose.tla` `CloseSavesRequest`).
 pub fn shutdownInteractiveShellForProcessExit(
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
@@ -472,11 +393,6 @@ fn shutdownInteractiveShellWithOptions(
     if (uninstall_close_handlers) uninstallAbnormalExitHandlers();
 }
 
-/// Stage timing for interactive shutdown. Each mark logs the delta since the
-/// previous stage plus the total, so a slow exit names its stage in
-/// FX_TRACE_LOG under the "shutdown" scope. Stages are also recorded in
-/// memory and persisted at exit, so the next session's /trace report shows
-/// the last shutdown breakdown without any flag.
 pub const ShutdownStageTrace = struct {
     pub const max_recorded_stages = 16;
 
@@ -521,8 +437,6 @@ pub const ShutdownStageTrace = struct {
     }
 };
 
-/// Persists the shutdown breakdown for the next session's /trace report.
-/// Best-effort: a diagnostics write failure must never fail exit.
 pub fn writeLastShutdownReport(alloc: Allocator, trace: *const ShutdownStageTrace) void {
     writeLastShutdownReportInner(alloc, trace) catch |err| {
         debug_trace.logf("shutdown", "last shutdown report write failed err={s}", .{@errorName(err)});
@@ -564,8 +478,6 @@ fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTra
     );
 }
 
-/// Reads the persisted shutdown breakdown for the /trace report. A home folder
-/// that is not known reads as missing; the bytes are allocated in `alloc`.
 pub fn readLastShutdownReport(alloc: Allocator) io_mod.FileRead {
     const home = io_mod.homeDir() orelse return .missing;
     const path = profile_paths.lastShutdownReportPath(alloc, home) catch return .unreadable;
@@ -573,10 +485,8 @@ pub fn readLastShutdownReport(alloc: Allocator) io_mod.FileRead {
     return readLastShutdownReportAt(alloc, path);
 }
 
-/// The most bytes of the saved shutdown report that the reader reads.
 const last_shutdown_max_bytes = 64 * 1024;
 
-/// Reads the shutdown breakdown at `path`, up to `last_shutdown_max_bytes`.
 fn readLastShutdownReportAt(alloc: Allocator, path: []const u8) io_mod.FileRead {
     return io_mod.readRegularFile(alloc, path, last_shutdown_max_bytes);
 }
@@ -622,9 +532,6 @@ test "shutdown stage trace bounds recorded stages" {
     try std.testing.expectEqual(ShutdownStageTrace.max_recorded_stages, trace.recordedStages().len);
 }
 
-/// Cooked-mode handoff for Ctrl-Z / SIGTSTP. Same terminal restore as
-/// shutdown, but keeps signal handlers, title, and recording so resume can
-/// continue the same session.
 fn suspendTerminalForJobControl(
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
@@ -635,9 +542,6 @@ fn suspendTerminalForJobControl(
     finishLeavingInteractiveMode(terminal, shell, metrics);
 }
 
-/// Raise SIGTSTP after restoring cooked mode; on SIGCONT rebuild interactive
-/// terminal state and request a full repaint. Platforms without job-control
-/// signals (same set as `supports_resize_signal`) are a no-op.
 pub fn suspendToJobControl(
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
@@ -667,8 +571,6 @@ fn finishLeavingInteractiveMode(terminal: *TerminalState, shell: *TranscriptRunt
     emitShutdownCleanupAndResume(shell, metrics);
 }
 
-/// Re-arm raw mode after a job-control continue, re-query layout in case the
-/// terminal was resized while stopped, then request a full repaint.
 fn resumeTerminalAfterJobControl(
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
@@ -700,10 +602,6 @@ fn normalExitRestoreSequence(tmux: ?[]const u8) []const u8 {
         tmux_normal_exit_restore;
 }
 
-/// Full transcript steady state is `active`: the terminal owns the
-/// full-transcript alternate screen and the shell projection is active.
-/// The drift states exist only while a recovery or approval handoff path
-/// is resolving a partially transitioned screen.
 const FullTranscriptLifecycleState = enum {
     inactive,
     active,
@@ -938,7 +836,6 @@ fn enterAlternateScreen(
 ) !void {
     if (terminal.alternate_screen_owner == owner) return;
     if (terminal.alternate_screen_owner != .none) return error.AlternateScreenAlreadyOwned;
-    // Keep the flag set if the write fails so shutdown still attempts a restore.
     terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
     try writeLifecycleTerminalBytes(shell, metrics, alternate_screen_enter);
@@ -973,15 +870,11 @@ fn setAlternateScreenMouseTracking(
         return;
     }
     if (enabled) {
-        // Keep the state armed on an enable write failure so leave/shutdown
-        // still attempts to restore the terminal mode.
         terminal.alternate_mouse_tracking_active = true;
         try writeLifecycleTerminalBytes(shell, metrics, alternate_mouse_tracking_enter);
         return;
     }
 
-    // Keep the state armed on a disable failure so leave/shutdown still
-    // attempts to restore the terminal mode.
     try writeLifecycleTerminalBytes(
         shell,
         metrics,
@@ -996,11 +889,7 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     }
     _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?7h\x1b[0m") catch {};
 
-    // Before a frame commits, this process has not drawn on the terminal, so
-    // erasing from a clamped startup row or printing a newline would disturb
-    // the previous screen (for example during an upgrade relaunch fallback).
     if (!shell.has_committed_frame and !shell.footer_viewport.has_frame) {
-        // Best-effort visibility restore during shutdown; caller is already exiting.
         _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?25h") catch {};
         return;
     }
@@ -1558,8 +1447,6 @@ test "uninstalling the close handlers waits for the closer once fx took a close 
     defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
     closer.resetForTest();
     defer closer.resetForTest();
-    // The handler takes SIGTERM before any closer thread can wake, so the
-    // save has not begun: the moment between the handler and the closer.
     closer.handler(.TERM);
     installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
     const Uninstaller = struct {
@@ -1572,14 +1459,11 @@ test "uninstalling the close handlers waits for the closer once fx took a close 
     var uninstaller = Uninstaller{};
     const thread = try std.Thread.spawn(.{}, Uninstaller.run, .{&uninstaller});
     while (closer.heldClaimsForTest() == 0 and !uninstaller.returned.load(.seq_cst)) {
-        // A failed yield only makes this wait look again sooner.
         std.Thread.yield() catch {};
     }
     const held = closer.heldClaimsForTest() == 1 and !uninstaller.returned.load(.seq_cst);
-    // Gives the claim back, as only a test can, so the uninstall ends.
     closer.resetForTest();
     thread.join();
-    // The shutdown neither ended fx nor gave SIGTERM and SIGHUP back.
     try std.testing.expect(held);
 }
 

@@ -1,11 +1,3 @@
-// Exhaustive TLC check of tests/tla/acp/AcpSharedSession.tla plus its planted
-// bugs: each mutant must violate the property it names, checked alone, which
-// shows that property catches that mistake. The rules have not landed in
-// src/acp/ yet, and several clients on one session need the leader's socket,
-// so there is no driver of fx here; the model's Today configs, in
-// tests/tla/acp/check.sh, show fx now.
-//
-//   bun tests/tla/drivers/acp/shared_session/check-spec.ts
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SPEC_DIR, outDir, runTlc, sha256File, tlcToolchain, writeJson } from "./tlc";
@@ -135,8 +127,6 @@ const MUTANTS: Mutant[] = [
 
 const SPEC_FILES = ["AcpSharedSession.tla", "MCAcpSharedSession.tla", "MCAcpSharedSession.cfg", "MCAcpSharedSessionThree.cfg"];
 
-/// Checks a mutant against its target property alone, so a kill shows that
-/// property catches the mistake whichever one TLC would check first.
 const TEMPORAL_PROPERTIES = new Set(["StopEffect"]);
 
 function targetCfg(target: string): string {

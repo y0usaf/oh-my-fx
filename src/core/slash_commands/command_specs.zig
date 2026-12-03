@@ -86,41 +86,23 @@ pub const SlashKind = enum {
 pub const OptionDoc = struct {
     flag: []const u8,
     description: []const u8,
-    /// Set for a removed spelling: help omits it, and the parser rejects it
-    /// with this hint, such as "use --resume <id>".
     replacement: ?[]const u8 = null,
-    /// Help omits it, but the parser still reads it, such as `--connect`.
     hidden: bool = false,
-    /// The fixed values the flag takes, which `fx completion` offers. A value
-    /// written in the flag itself, such as `--period <today|7d|month>`, needs no
-    /// list here. Leave it empty for free-form values.
     values: []const []const u8 = &.{},
 };
 
-/// A word that may follow a command, such as `set` in `fx config set`. Help
-/// lists these under "Commands:", and `fx completion` offers them.
 pub const SubcommandDoc = struct {
-    /// The word, then its arguments as help shows them: `set <key> <value>`.
-    /// A `<key>` right after the word means the next argument is a setting
-    /// key, which completion offers.
     usage: []const u8,
     description: []const u8,
-    /// Words that may follow this one, such as `install` after `slack`.
     subcommands: []const SubcommandDoc = &.{},
-    /// The flags this word takes. Completion offers these, not the
-    /// command's, after the word.
     options: []const OptionDoc = &.{},
-    /// The `<key>` is one `fx config set` changes, so completion offers only
-    /// those keys.
     settable_key: bool = false,
 
-    /// The word itself: `set` in `set <key> <value>`.
     pub fn name(self: SubcommandDoc) []const u8 {
         const end = std.mem.findScalar(u8, self.usage, ' ') orelse self.usage.len;
         return self.usage[0..end];
     }
 
-    /// Whether the argument after the word is a setting key.
     pub fn takesSettingKey(self: SubcommandDoc) bool {
         const rest = self.usage[self.name().len..];
         return std.mem.startsWith(u8, rest, " <key>");
@@ -134,12 +116,9 @@ pub const TopLevelSpec = struct {
     usage: []const u8,
     summary: []const u8,
     options: []const OptionDoc = &.{},
-    /// The words that may follow the command, listed under "Commands:".
     subcommands: []const SubcommandDoc = &.{},
     details: []const []const u8 = &.{},
     hidden_from_top_level_help: bool = false,
-    /// The name help shows after `fx `, when it isn't `token`: a command
-    /// reached only through an alias, such as `--resume`.
     help_title: ?[]const u8 = null,
 };
 
@@ -220,9 +199,6 @@ pub const SlashSpec = struct {
     presentation_category: ?SlashPresentationCategory = null,
     show_in_welcome: bool = false,
     has_args: bool = false,
-    /// The command does nothing useful without an argument, so choosing it
-    /// from the slash menu with Enter types it and waits for the argument
-    /// instead of running it bare.
     requires_args: bool = false,
     accepts_payload: bool = false,
     requires_prompt_credential: bool = false,
@@ -449,7 +425,6 @@ pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, k
     return try out.toOwnedSlice();
 }
 
-/// The widest `prefix usage` among the rows `writeSubcommandRows` prints.
 fn subcommandUsageWidth(subcommands: []const SubcommandDoc, prefix_len: usize) usize {
     var width: usize = 0;
     for (subcommands) |sub| {
@@ -459,8 +434,6 @@ fn subcommandUsageWidth(subcommands: []const SubcommandDoc, prefix_len: usize) u
     return width;
 }
 
-/// One row per word that has a description, then its own words prefixed
-/// with it, so `trust` lists `trust approve NAME`.
 fn writeSubcommandRows(writer: *std.Io.Writer, subcommands: []const SubcommandDoc, prefix: []const u8, width: usize) std.Io.Writer.Error!void {
     for (subcommands) |sub| {
         if (sub.description.len > 0) {
@@ -526,10 +499,6 @@ pub fn helpCatalogSpecAtForCategory(
 
 const help_categories = std.meta.tags(SlashPresentationCategory);
 
-/// The `/help` menu in its order, category and then registry order, kept by
-/// `fuzzy_match.Filter`. Base position `c * commands.len + i` holds command
-/// `i` only when it is in the `c`th category, and only that category's
-/// commands when the menu shows one.
 const HelpCatalogMatches = struct {
     commands: []const SlashSpec,
     category: ?SlashPresentationCategory,
@@ -550,8 +519,6 @@ fn helpCatalogFilter(registry: SlashRegistry, category: ?SlashPresentationCatego
     return .init(.{ .commands = registry.commands, .category = category, .query = query }, registry.commands.len * help_categories.len);
 }
 
-/// The `/help` menu matches a command by its name and every alias, and by
-/// the words of its help entry, description, and category.
 fn helpCatalogSpecMatch(spec: SlashSpec, query: []const u8) ?fuzzy_match.Match {
     const help_entry = spec.help_entry orelse return null;
     const description = spec.completion_description orelse return null;
@@ -568,8 +535,6 @@ fn helpCatalogSpecMatch(spec: SlashSpec, query: []const u8) ?fuzzy_match.Match {
     return fuzzy_match.match(query, fields[0 .. text_start + 3]);
 }
 
-/// Commands keep their aliases short; a mod's command past this many has
-/// its extra aliases ignored when matching.
 const help_field_limit = 16;
 
 pub fn topLevelUsage(registry: TopLevelRegistry, kind: TopLevelKind) []const u8 {
@@ -599,13 +564,8 @@ const SlashCompletionMatch = struct {
     command: []const u8,
 };
 
-/// A ranked listing orders by field only below `ranked_field_limit`, so the
-/// `/` menu matches a command and at most that many less one of the aliases
-/// shown in completion.
 const completion_field_limit = fuzzy_match.ranked_field_limit;
 
-/// The names the `/` menu matches a command by: the command, then the
-/// aliases it shows in completion. The matched one is the one shown.
 fn completionFields(spec: SlashSpec, buf: *[completion_field_limit]fuzzy_match.Field) []const fuzzy_match.Field {
     buf[0] = .{ .text = spec.command };
     if (!spec.show_aliases_in_completion) return buf[0..1];
@@ -614,9 +574,6 @@ fn completionFields(spec: SlashSpec, buf: *[completion_field_limit]fuzzy_match.F
     return buf[0 .. 1 + alias_count];
 }
 
-/// The `/` menu's commands in registry order, for `fuzzy_match.Ranking`.
-/// The prefix keeps its `/`, which matches every command's leading `/` and
-/// is ignored between words.
 const SlashCommandMatches = struct {
     commands: []const SlashSpec,
     prefix: []const u8,
@@ -633,8 +590,6 @@ fn slashCommandRanking(registry: SlashRegistry, prefix: []const u8) fuzzy_match.
     return .{ .context = .{ .commands = registry.commands, .prefix = prefix }, .len = registry.commands.len };
 }
 
-/// The command or alias the `/` menu shows for `spec`, or null when it
-/// does not match.
 pub fn matchedCompletionCommand(spec: SlashSpec, prefix: []const u8) ?[]const u8 {
     var buf: [completion_field_limit]fuzzy_match.Field = undefined;
     const fields = completionFields(spec, &buf);
@@ -704,9 +659,6 @@ pub fn nthSlashCompletion(registry: SlashRegistry, prefix: []const u8, n: usize)
     return (nthSlashCommandCompletionMatch(registry, prefix, n) orelse return null).command;
 }
 
-/// Returns the byte offset where the argument portion begins for
-/// known arg-completion commands. Returns 0 when
-/// the prefix is not an arg-completion command.
 pub fn argCompletionAnchor(prefix: []const u8) usize {
     if (mcpVerbsOn() and argCompletionPrefix(prefix, "/mcp") != null) return "/mcp ".len;
     if (argCompletionPrefix(prefix, "/launch") != null) return "/launch ".len;
@@ -718,10 +670,6 @@ pub fn argCompletionAnchor(prefix: []const u8) usize {
     return 0;
 }
 
-/// Like `nthSlashCompletion` but returns the display label only.
-/// For argument completions the command prefix is stripped so the bar
-/// shows only the argument. For everything else the
-/// full command string is returned unchanged.
 pub fn nthSlashCompletionLabel(registry: SlashRegistry, prefix: []const u8, n: usize) ?[]const u8 {
     if (runtimeArgQuery(registry, prefix)) |query| {
         const entry = nthRuntimeArg(query, n) orelse return null;
@@ -745,7 +693,6 @@ pub fn nthSlashCompletionLabel(registry: SlashRegistry, prefix: []const u8, n: u
     return nthSlashCompletion(registry, prefix, n);
 }
 
-/// Whether completion `n`, selected, draws its description selected too.
 pub fn nthSlashCompletionSelectsDescription(registry: SlashRegistry, prefix: []const u8, n: usize) bool {
     const query = runtimeArgQuery(registry, prefix) orelse return false;
     return (nthRuntimeArg(query, n) orelse return false).select_description;
@@ -949,20 +896,15 @@ const allowlist_global_add_tool_completions = scopedAllowlistCompletions("global
 const allowlist_workspace_remove_tool_completions = scopedAllowlistCompletions("workspace", allowlist_remove_tool_completions);
 const allowlist_global_remove_tool_completions = scopedAllowlistCompletions("global", allowlist_remove_tool_completions);
 
-/// `/mcp` completes the MCP verbs and server names.
 fn mcpVerbsOn() bool {
     return true;
 }
 
-/// The command a non-empty group of the app's completions is for.
 fn runtimeArgCommand(group: []const mod_registry.ArgumentCompletion) []const u8 {
     const first = group[0].full;
     return first[0 .. std.mem.findScalar(u8, first, ' ') orelse first.len];
 }
 
-/// The app's completions for the command `prefix` starts with, and what
-/// follows that command, untrimmed at the end so a finished word moves on
-/// to the next one.
 const RuntimeArgQuery = struct {
     group: []const mod_registry.ArgumentCompletion,
     text: []const u8,
@@ -979,9 +921,6 @@ fn runtimeArgQuery(registry: SlashRegistry, prefix: []const u8) ?RuntimeArgQuery
     return null;
 }
 
-/// Before the first space a verb matches by prefix. After it the verb must
-/// be complete, and the name matches as every menu matches. The list keeps
-/// its order (`fuzzy_match.Filter`).
 const RuntimeArgMatches = struct {
     group: []const mod_registry.ArgumentCompletion,
     query: []const u8,
@@ -1718,7 +1657,6 @@ test "rendered top-level help is a complete CLI navigation page" {
     try std.testing.expect(std.mem.find(u8, text, "Sign in to a model provider") != null);
     try std.testing.expect(std.mem.find(u8, text, "Sign out of a model provider") != null);
     try std.testing.expect(std.mem.find(u8, text, "Choose the active model provider") != null);
-    // `fx login --api-key` replaced the removed `fx setup`.
     try std.testing.expect(std.mem.find(u8, text, "Configure a Vercel AI Gateway API key") == null);
     try std.testing.expect(std.mem.find(u8, text, "login [provider] [--api-key]") != null);
     try std.testing.expect(std.mem.find(u8, text, "logout [provider] [--disconnect]") != null);
@@ -1881,7 +1819,6 @@ test "ACP help documents accepted options" {
     try std.testing.expect(std.mem.find(u8, text, "--model <id>") != null);
     try std.testing.expect(std.mem.find(u8, text, "--effort <level>") != null);
     try std.testing.expect(std.mem.find(u8, text, "--log-file <path>") != null);
-    // ACP sessions don't apply gateway provider routing.
     try std.testing.expect(std.mem.find(u8, text, "--provider-order") == null);
 }
 
@@ -2368,6 +2305,5 @@ test "app argument completions route each command to its own group" {
 
     try std.testing.expectEqualStrings("/mcp show", nthSlashCompletion(registry, "/mcp sh", 0).?);
     try std.testing.expect(!nthSlashCompletionSelectsDescription(registry, "/mcp ", 0));
-    // A command without a group, or without its space, completes nothing from the app.
     try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(registry, "/launchx "));
 }

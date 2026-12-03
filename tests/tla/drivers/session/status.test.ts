@@ -1,19 +1,3 @@
-// Runs the real fx binary along tests/tla/session/ShellSession.tla: a profile
-// outlives several processes, each of which launches, prompts, runs
-// `/status`, `/new`, `/clear`, `/resume` and `/fork`, then quits or crashes.
-// After every step the driver records what fx showed and saved, from fx's
-// own output only: the session each step opened from the wiring trace, each
-// `/status` panel as fx's virtual terminal replays it from the recorded
-// tape, the exit line, and the session folders on disk. TLC then replays the
-// whole run through the model (ShellSessionTrace.tla). Every panel must also
-// close without adding a row to the transcript.
-//
-// The scripted walk reaches every action and every case D90 names. The
-// random walks (FX_TLA_WALKS, default 2, of FX_TLA_STEPS steps, default 16,
-// from FX_TLA_SEED, default 1) choose among the steps a user could take
-// next; the driver tracks only what it did, never what fx should show.
-// Planted changes to a kept run must be rejected, and an empty run is no
-// evidence at all.
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { artifacts, binary, targetModule } from "../lib/context";
@@ -33,14 +17,8 @@ type Step =
   | { op: "resume"; marker: string }
   | { op: "fork"; up: number };
 
-/// What the driver did to one session: the prompts it holds, copied ones
-/// included, the marker its own prompts carry, the session it was forked
-/// from, and whether its first prompt was answered, which titles it (D52).
 type Tracked = { prompts: string[]; marker: string | null; source: string | null; titled: boolean };
 
-/// What the driver did, and nothing it expects fx to show: which process
-/// runs, which session it last opened, what each session was given, and
-/// whether a reply is held.
 class Walk {
   readonly profile: any;
   readonly observations: Observation[] = [];
@@ -48,7 +26,6 @@ class Walk {
   shell: any = null;
   blocked = false;
   held: { release(answer: string): Promise<void> } | null = null;
-  /// Each `/status` observation's index, per shell, filled once it ends.
   private pending: Array<{ shell: any; index: number }> = [];
   private prompts = 0;
   private markers = 0;
@@ -66,14 +43,10 @@ class Walk {
     return this.sessions.get(id)!;
   }
 
-  /// The saved sessions, as the last step left the disk.
   saved(): string[] {
     return Object.keys(this.observations.at(-1)?.disk ?? {});
   }
 
-  /// Saved sessions the `/resume` picker finds alone by their marker: not
-  /// open, not a fork, titled, and with no fork on disk, whose title and
-  /// copied prompts carry the same marker.
   pickable(): Array<{ id: string; marker: string }> {
     const saved = this.saved();
     const descends = (id: string, from: string): boolean => {
@@ -158,12 +131,10 @@ class Walk {
     if (step.op === "quit" || step.op === "crash") this.fillReports();
   }
 
-  /// The id the newest `/status` of an ended process showed.
   lastStatusId(): string {
     return this.observations.findLast((o) => o.op === "status" && o.id !== "none")!.id;
   }
 
-  /// The process is gone, and with it any reply it was waiting for.
   private ended() {
     this.shell.ended = true;
     this.held = null;
@@ -173,7 +144,6 @@ class Walk {
     }
   }
 
-  /// Each `/status` the ended shell ran gets the panel its tape replays.
   private fillReports() {
     const shell = this.shell;
     const mine = this.pending.filter((entry) => entry.shell === shell);
@@ -198,11 +168,6 @@ class Walk {
   }
 }
 
-/// Every action and every D90 case: a session unsaved until its first turn,
-/// saved while it runs, `/new` and `/clear` from saved and unsaved sessions,
-/// `/resume`, a fork before the first prompt and a later one, a resume of the
-/// id the exit line printed and of the id `/status` showed, crashes with and
-/// without a saved session, and a launch without a store.
 function scriptedSteps(): Array<Step | ((w: Walk) => Step)> {
   const pick = (w: Walk): Step => ({ op: "resume", marker: w.pickable()[0]!.marker });
   return [
@@ -226,7 +191,6 @@ function scriptedSteps(): Array<Step | ((w: Walk) => Step)> {
   ];
 }
 
-/// A small seeded generator, so a failing walk can be run again.
 function prng(seed: number) {
   let state = seed >>> 0 || 1;
   return (n: number) => {
@@ -237,9 +201,6 @@ function prng(seed: number) {
   };
 }
 
-/// The steps a user could take next, from what the driver did, each listed
-/// as often as it should be taken: prompts, forks and resumes more often
-/// than ending a process, so a walk reaches sessions worth checking.
 function choices(w: Walk): Step[] {
   const times = (count: number, step: Step): Step[] => Array.from({ length: count }, () => step);
   if (!w.shell) {
@@ -286,7 +247,6 @@ test.skipIf(!tmuxAvailable())("the scripted walk is a behavior of ShellSession",
   for (const op of ["launch", "launch_resume", "launch_no_store", "begin", "end", "status", "new", "clear", "resume", "fork", "quit", "crash"]) {
     expect(observations.some((o) => o.op === op)).toBe(true);
   }
-  // A fork before the first prompt: saved with no turn, and named at exit.
   const empty = observations.find((o) => o.op === "fork" && o.point === 1)!;
   expect(empty.disk[empty.id]).toBe(0);
   kept = observations;
@@ -308,9 +268,6 @@ for (let n = 0; n < walks; n++) {
   }, TIMEOUT);
 }
 
-/// The kept scripted run with one planted change. TLC must reject it, and
-/// the first step it cannot produce must be the one `plant` changed, whose
-/// index `plant` returns.
 function planted(name: string, plant: (observations: Observation[]) => number) {
   test.skipIf(!tmuxAvailable())(`planted: ${name} is rejected at the planted step`, async () => {
     if (!kept) throw new Error("the planted runs are made from the scripted walk's run; run this whole file");
@@ -350,7 +307,6 @@ planted("the exit line before D90, silent after a fork before the first prompt",
 });
 
 planted("a session never prompted left on disk", (o) => {
-  // The scripted walk runs /clear in a session /new opened and never prompted.
   const at = o.findIndex((step) => step.op === "clear");
   const left = o[at - 1]!;
   expect(left.op === "status" && !left.saved).toBe(true);

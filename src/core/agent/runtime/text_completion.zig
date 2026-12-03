@@ -1,8 +1,3 @@
-//! Asks a model once for text: one system message and one user message, no
-//! tools, or one more user message after a conversation sent exactly as the
-//! agent was about to send it. Also offers a conversation's connection to
-//! fx-compactor as its model caller.
-
 const std = @import("std");
 const observation = @import("observation.zig");
 const model_call_record = @import("model_call_record.zig");
@@ -35,43 +30,26 @@ pub const Request = struct {
     cancel_flag: *std.atomic.Value(bool),
     provider_options: model_capabilities.ResolvedProviderOptions = .{},
     max_output_tokens: ?u32 = null,
-    /// Longest text kept; a longer reply counts as truncated.
     max_bytes: usize,
     trace_ctx: debug_trace.TraceContext,
-    /// Receives the text kept, chunk by chunk, as it arrives.
     on_text: ?compactor.TextSink = null,
     system: []const u8,
     user: []const u8,
-    /// When set, `user` follows this request's messages, sent with its
-    /// instructions, tools and tool choice unchanged, so the provider can
-    /// reuse what it cached of them; `system` is not sent. Borrowed.
     conversation: ?agent_stream_provider.RequestData = null,
-    /// Receives what the provider reported the request used.
     usage_out: ?*types.Usage = null,
-    /// Takes the request's record once it settles, for Ctrl+O.
     model_calls: ?model_call_record.Sink = null,
 };
 
 pub const Reason = enum {
-    /// The request did not complete.
     transport,
-    /// The provider answered with an error.
     provider,
-    /// The model called a tool instead of answering.
     tool_call,
-    /// The model stopped before finishing, for example at its output limit.
     incomplete,
-    /// The reply was longer than `max_bytes`, or not valid UTF-8.
     truncated,
 };
 
 pub const Outcome = union(enum) {
-    /// Allocated with the caller's allocator.
     text: []u8,
-    /// No usable text. `detail` names the cause in `key=value` form, safe to
-    /// trace; allocated with the caller's allocator. `unauthorized` when the
-    /// provider rejected the credential with 401, `context_overflow` when it
-    /// refused the request as longer than the model's context window.
     failed: struct {
         reason: Reason,
         detail: []u8,
@@ -83,15 +61,10 @@ pub const Outcome = union(enum) {
 
 pub const Error = error{ Cancelled, OutOfMemory };
 
-/// What a request was for, as its call record names it. Only the
-/// compactor reports its requests (`CompactorCaller`).
 fn callPurpose(purpose: observation.ModelPurpose) types.ModelCallPurpose {
     return if (purpose == .compaction) .compaction else .turn;
 }
 
-/// Sends `request` and waits for the whole reply. A reply that came back
-/// whole stands even when a cancel came while it ended, since the compactor
-/// keeps a finished summary; anything less under a cancel is cancelled.
 pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
     const outcome = try sendAndRead(alloc, request);
     if (outcome == .text or !request.cancel_flag.load(.seq_cst)) return outcome;
@@ -173,12 +146,8 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
     ));
     const completion = switch (streamed) {
         .failed => |failure| {
-            // Provider error bodies are third-party text: mask secrets and
-            // neutralize control bytes before the detail reaches /trace.
             const detail = failure.detail orelse "";
             const masked = try text_utils.maskSecrets(alloc, detail);
-            // `maskSecrets` returns `detail` itself when it masks nothing, and
-            // `streamed` frees that.
             defer if (masked.ptr != detail.ptr) alloc.free(masked);
             var detail_buf: [512]u8 = undefined;
             const safe_detail = debug_trace.preview(debug_trace.terminalPreview(&detail_buf, masked), 240);
@@ -203,9 +172,6 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
     return .{ .text = try alloc.dupe(u8, capture.text.items) };
 }
 
-/// A cancel stopped the reply before the model ended it, so its call is a
-/// cancelled one. A reply the model ended stays whole and is kept; a
-/// provider's block may also end with `other` (`other_ends`).
 fn stoppedBeforeEnd(streamed: *const agent_stream_provider.Result, cancel_flag: *std.atomic.Value(bool), other_ends: bool) bool {
     if (!cancel_flag.load(.seq_cst)) return false;
     const completed = switch (streamed.*) {
@@ -220,7 +186,6 @@ fn providerFailed(alloc: Allocator, reason: compactor.FailureReason, comptime fm
     return .{ .failed = .{ .reason = reason, .detail = try alloc.print(fmt, args) } };
 }
 
-/// The same message as the agent sends it: what the provider reads of it.
 fn sameMessage(a: types.ChatMessage, b: types.ChatMessage) bool {
     if (a.role != b.role) return false;
     if (!std.mem.eql(u8, a.content orelse "", b.content orelse "")) return false;
@@ -275,17 +240,11 @@ fn onEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
     }
 }
 
-/// A conversation's connection to its model, offered to fx-compactor. Its own
-/// options and output limit apply to its own model; another model keeps the
-/// provider routing and prompt caching but gets only the reasoning asked for
-/// and its own output limit. A request after the conversation keeps the
-/// conversation's options except Ultrafast, which is reserved for agent turns.
 pub const CompactorCaller = struct {
     observer: ?*observation.Observer = null,
     stream_provider: agent_stream_provider.Provider,
     cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
     provider: model_provider.ProviderId,
-    /// The conversation's model.
     model: []const u8,
     api_key: []const u8,
     credential_source: ?types.CredentialSource = null,
@@ -295,23 +254,12 @@ pub const CompactorCaller = struct {
     retry_count: usize,
     provider_options: model_capabilities.ResolvedProviderOptions = .{},
     max_output_tokens: ?u32 = null,
-    /// What each model accepts.
     capabilities_context: *anyopaque,
     capabilities_fn: *const fn (context: *anyopaque, model: []const u8) model_capabilities.Capabilities,
-    /// The request the agent was about to send. A request after the
-    /// conversation repeats it unchanged before its own message. Borrowed.
     conversation: ?agent_stream_provider.RequestData = null,
-    /// Takes each request's record once it settles, for Ctrl+O.
     model_calls: ?model_call_record.Sink = null,
-    /// Accumulates reported token usage across compaction model calls when set.
     usage_total: ?*types.Usage = null,
-    /// Renews the credential once after the provider rejects it with 401, as
-    /// an agent turn does (`credential_renewal.renewRejected`). Null when the
-    /// caller cannot renew it. Must outlive the compaction.
     renewal_deps: ?*const runtime_deps.AgentRuntimeDeps = null,
-    /// The renewed credential `api_key` and `gateway_team` point to once
-    /// renewed, in `std.heap.c_allocator`, and how it was renewed. `deinit`
-    /// frees it unless `takeRenewed` took it.
     renewed: ?Renewed = null,
     renewal_tried: bool = false,
 
@@ -325,16 +273,12 @@ pub const CompactorCaller = struct {
         self.renewed = null;
     }
 
-    /// The renewed credential, now the caller's, in `std.heap.c_allocator`:
-    /// an agent turn sends it from then on. `api_key` and `gateway_team` still
-    /// point to it, so call this once the compaction is over.
     pub fn takeRenewed(self: *CompactorCaller) ?Renewed {
         const renewed = self.renewed orelse return null;
         self.renewed = null;
         return renewed;
     }
 
-    /// Borrows `self`, which must outlive the compaction.
     pub fn caller(self: *CompactorCaller) compactor.ModelCaller {
         return .{
             .context = self,
@@ -343,25 +287,16 @@ pub const CompactorCaller = struct {
             .provider = self.provider,
             .credential_source = self.credential_source,
             .sends_after_conversation = self.conversation != null,
-            // A Token Pass conversation of a team with Token Pass retries its
-            // summary on Token Pass.
             .fallback_model = if (self.provider == .gateway) token_pass_team.compactionFallback(self.model) else null,
             .provider_compaction = if (self.provider == .gateway) self.stream_provider.providerCompaction(self.model) else null,
         };
     }
 
-    /// Every route's stream says which replies bind their reasoning, for any
-    /// model whose replies a session on it may hold: fx's own summary over it
-    /// keeps none of them raw.
     fn bindsReasoning(context: *anyopaque, model: []const u8) bool {
         const self: *CompactorCaller = @ptrCast(@alignCast(context));
         return self.stream_provider.bindsReasoning(model);
     }
 
-    /// Sends the start of the request the agent was about to send, or all of
-    /// it, to the conversation's own model with the provider's compaction
-    /// option, and returns the block it writes. Never another model: only
-    /// this one can read the block.
     fn compactWithProvider(context: *anyopaque, alloc: Allocator, call: compactor.ProviderCall) compactor.CallError!compactor.ProviderReply {
         const self: *CompactorCaller = @ptrCast(@alignCast(context));
         const sent = self.conversation orelse return providerFailed(alloc, .provider, "kind=no_conversation", .{});
@@ -369,9 +304,6 @@ pub const CompactorCaller = struct {
             return providerFailed(alloc, .provider, "kind=unsupported model={s}", .{self.model});
         var conversation = sent;
         if (call.older) |older| {
-            // The session's projection of the compacted turns must be where
-            // the request starts, or the block would stand for something the
-            // provider never read before the kept turns.
             if (older.len > sent.messages.len) return providerFailed(alloc, .provider, "kind=prefix_mismatch older={d} sent={d}", .{ older.len, sent.messages.len });
             for (older, sent.messages[0..older.len], 0..) |projected, message, index| {
                 if (!sameMessage(projected, message)) {
@@ -388,18 +320,10 @@ pub const CompactorCaller = struct {
         }
         conversation.provider_options.compaction = kind;
         conversation.provider_options.ultrafast = false;
-        // Another fx process may have renewed the sign-in since the compaction
-        // read it: one more send with the renewed credential, as `send` does.
         var attempt = try self.providerCompactionAttempt(alloc, call, conversation);
         if (attempt == .unauthorized and try self.renewCredential(call.trace_ctx, attempt.unauthorized.renews_credential_on_replay)) {
             attempt = try self.providerCompactionAttempt(alloc, call, conversation);
         }
-        // When the model's own provider fails, the AI Gateway sends the
-        // request on to a fallback, and one that takes no effort update
-        // messages refuses it. One more send without them, with the same
-        // `reasoning`, so the block saves the effort its request named and
-        // the kept turns follow it unchanged (D106). If that fails too, fx
-        // writes its own summary, as for any failed block.
         if (attempt == .updates_refused) {
             var labels_buffer: [256]u8 = undefined;
             var labels: std.Io.Writer = .fixed(&labels_buffer);
@@ -420,18 +344,12 @@ pub const CompactorCaller = struct {
         return model_capabilities.sentEffortUpdates(conversation.provider_options, conversation.messages, &discard.writer) > 0;
     }
 
-    /// One provider compaction request: the provider's reply, a 401 the
-    /// sign-in can be renewed for, or a refusal of the effort update
-    /// messages it carried.
     const ProviderAttempt = union(enum) {
         reply: compactor.ProviderReply,
         unauthorized: struct { renews_credential_on_replay: bool = false },
         updates_refused,
     };
 
-    /// A block that came back whole stands even when a cancel came while it
-    /// ended, as `complete` keeps a whole reply; anything less under a cancel
-    /// is cancelled.
     fn providerCompactionAttempt(self: *CompactorCaller, alloc: Allocator, call: compactor.ProviderCall, conversation: agent_stream_provider.RequestData) compactor.CallError!ProviderAttempt {
         const attempt = try self.sendProviderCompaction(alloc, call, conversation);
         if (attempt == .reply and attempt.reply == .block) return attempt;
@@ -470,9 +388,6 @@ pub const CompactorCaller = struct {
                 .provider_options = conversation.provider_options,
                 .max_output_tokens = self.max_output_tokens,
                 .budget = .{ .cancel_flag = call.cancel_flag },
-                // No capture limit: the stream records the reply's provider
-                // replay only without one, and that replay is the block. The
-                // replay itself stops at `ProviderReplay.max_bytes`.
                 .content_capture_limit = null,
                 .delivery = &delivery,
                 .attempt_evidence = &attempt_evidence,
@@ -506,8 +421,6 @@ pub const CompactorCaller = struct {
         };
         if (capture.failed) return error.OutOfMemory;
         if (capture.saw_tool_call or completion.tool_calls.len > 0) return .{ .reply = try providerFailed(alloc, .tool_call, "", .{}) };
-        // Anthropic ends a compaction with its own stop reason, which reads
-        // as `other`; OpenAI's ends as a normal stop.
         if (completion.finish_reason != .stop and completion.finish_reason != .other) {
             return .{ .reply = try providerFailed(alloc, .incomplete, "finish_reason={s}", .{if (completion.finish_reason) |reason| @tagName(reason) else "missing"}) };
         }
@@ -562,9 +475,6 @@ pub const CompactorCaller = struct {
         });
     }
 
-    /// After a 401: the stored credential, or a forced refresh while the store
-    /// still holds the rejected one. Once per compaction. Returns whether the
-    /// call can be sent again.
     fn renewCredential(self: *CompactorCaller, trace_ctx: debug_trace.TraceContext, renews_on_replay: bool) Error!bool {
         if (renews_on_replay) {
             if (self.renewal_tried) return false;
@@ -578,16 +488,10 @@ pub const CompactorCaller = struct {
         const rejected = try alloc.dupe(u8, self.api_key);
         defer secret.zeroAndFree(alloc, rejected);
         const renewal = try credential_renewal.renewRejected(deps, alloc, .{ .source = self.credential_source, .account_id = self.account_id }, rejected, trace_ctx);
-        // Only the newest credential is kept. It is kept even when it is the
-        // rejected token, as an agent turn keeps it: the host's reload can
-        // free the credential this caller borrowed, as ACP's does, so a later
-        // send must use bytes of its own.
         if (renewal.forced != null) if (renewal.stored) |stored| credential_renewal.free(alloc, stored);
         const newest = renewal.newest() orelse return false;
         self.renewed = .{ .credential = newest, .mode = if (renewal.forced != null) .force else .reload };
         self.api_key = newest.token;
-        // A team the host now sends with the login, such as one the user
-        // picked, goes with the next send too.
         if (newest.gateway_team) |team| self.gateway_team = team;
         return renewal.resend;
     }
@@ -595,17 +499,11 @@ pub const CompactorCaller = struct {
     fn send(context: *anyopaque, alloc: Allocator, call: compactor.Call) compactor.CallError!compactor.Reply {
         const self: *CompactorCaller = @ptrCast(@alignCast(context));
         const own = std.mem.eql(u8, call.model, self.model);
-        // Only the conversation's own model reads it; the request is built
-        // for that model.
         var conversation: ?agent_stream_provider.RequestData = null;
         if (call.after_conversation) {
             if (!own or self.conversation == null) return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=no_conversation") } };
             conversation = self.conversation;
         }
-        // After the conversation, the agent's own options, reasoning too: the
-        // provider reuses its cache only for the same settings. Another model
-        // keeps the user's provider routing but none of the options chosen
-        // for this one.
         var options: model_capabilities.ResolvedProviderOptions = if (conversation) |sent| sent.provider_options else if (own) self.provider_options else .{
             .prompt_caching = self.provider_options.prompt_caching,
             .provider_order = self.provider_options.provider_order,
@@ -615,8 +513,6 @@ pub const CompactorCaller = struct {
         options.ultrafast = false;
         var usage: types.Usage = .{};
         var outcome = try self.completeCall(alloc, call, conversation, options, &usage);
-        // Another fx process may have renewed the sign-in since the compaction
-        // read it: one more send with the renewed credential.
         if (outcome == .failed and outcome.failed.unauthorized and try self.renewCredential(call.trace_ctx, outcome.failed.renews_credential_on_replay)) {
             alloc.free(outcome.failed.detail);
             usage = .{};
@@ -704,11 +600,8 @@ test "a compactor request after the conversation sends it unchanged, then the re
     try testing.expectEqual(@as(usize, 1), fake.tools);
     try testing.expectEqual(types.ToolChoice.auto, fake.tool_choice);
     try testing.expect(!fake.ultrafast);
-    // The provider reuses its cache only for the agent's own reasoning.
     try testing.expect(fake.reasoning.?.eql(types.ReasoningEffort.literal("high")));
 
-    // Without it, one system message and one user message, no tools, at the
-    // reasoning asked for.
     call.after_conversation = false;
     const alone = try caller.vtable.send(caller.context, testing.allocator, call);
     defer testing.allocator.free(alone.text);
@@ -719,7 +612,6 @@ test "a compactor request after the conversation sends it unchanged, then the re
     try testing.expect(!fake.ultrafast);
     try testing.expect(fake.reasoning.?.eql(types.ReasoningEffort.literal("none")));
 
-    // Another model never reads the conversation.
     call.after_conversation = true;
     call.model = "other";
     const other = try caller.vtable.send(caller.context, testing.allocator, call);
@@ -735,7 +627,6 @@ test "a compactor reply that came back whole stands after a cancel, and a cut on
         fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             try request.admission.admit();
-            // The person cancels while the reply ends.
             request.cancel_flag.store(true, .seq_cst);
             return .{ .completed = .{
                 .completion = .{
@@ -855,7 +746,6 @@ test "a compactor request carries host-managed authority without secret bytes an
     try testing.expectEqual(types.CredentialSource.host_managed, caller.credential_source.?);
     var cancel = std.atomic.Value(bool).init(false);
     var call: compactor.Call = .{ .model = "m", .reasoning = types.ReasoningEffort.literal("none"), .system = "s", .user = "u", .max_bytes = 1024, .cancel_flag = &cancel, .trace_ctx = .{} };
-    // The conversation's model and the fallback model alike.
     for ([_][]const u8{ "m", "other" }, 1..) |model, calls| {
         call.model = model;
         fake.credential_source = null;
@@ -909,19 +799,12 @@ test "a compaction request rejected with 401 is sent once more with the sign-in 
         modes: []const runtime_deps.CredentialRefreshMode,
         sends: usize,
         renewed: ?[]const u8,
-        /// The credential the caller holds after the send, its own copy.
         kept: ?[]const u8 = null,
     };
     const cases = [_]Case{
-        // Another fx renewed the sign-in: its stored token, and no refresh.
         .{ .tokens = &.{"stored-key"}, .modes = &.{.reload}, .sends = 2, .renewed = "stored-key" },
-        // The store still holds the rejected token: one forced refresh.
         .{ .tokens = &.{ "launch-key", "forced-key" }, .modes = &.{ .reload, .force }, .sends = 2, .renewed = "forced-key" },
-        // Nothing to renew to: the 401 stands after one send.
         .{ .tokens = &.{}, .modes = &.{.reload}, .sends = 1, .renewed = null },
-        // The store holds the rejected token and the forced refresh gives
-        // nothing: the 401 stands, and the caller keeps its own copy of the
-        // stored token, since the host's reload can free the one it borrowed.
         .{ .tokens = &.{"launch-key"}, .modes = &.{ .reload, .force }, .sends = 1, .renewed = null, .kept = "launch-key" },
     };
     var cancel = std.atomic.Value(bool).init(false);
@@ -965,7 +848,6 @@ test "a compaction request rejected with 401 is sent once more with the sign-in 
         }
     }
 
-    // A compaction renews once: a later 401 is not renewed again.
     var fake: Fake = .{ .reject_all = true };
     var hooks = support.FakeAgentRuntimeDeps.init(testing.allocator);
     defer hooks.deinit();
@@ -1037,9 +919,7 @@ test "a provider compaction request rejected with 401 is sent once more with the
     };
     const Case = struct { tokens: []const []const u8, sends: usize, block: bool };
     const cases = [_]Case{
-        // Another fx renewed the sign-in: the block comes back on its token.
         .{ .tokens = &.{"stored-key"}, .sends = 2, .block = true },
-        // Nothing to renew to: the 401 stands, and fx writes its own summary.
         .{ .tokens = &.{}, .sends = 1, .block = false },
     };
     const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "the agent's instructions" }};
@@ -1142,11 +1022,8 @@ test "a provider compaction request whose effort updates a fallback refuses goes
     const anchored: model_capabilities.ResolvedProviderOptions = .{ .reasoning = effort("high"), .effort_updates = .{ .listed = .fromSlice(&listed) } };
     const Case = struct { options: model_capabilities.ResolvedProviderOptions, refuses_all: bool, sends: usize, block: bool };
     const cases = [_]Case{
-        // The request carried an update: once more without it, and the block.
         .{ .options = anchored, .refuses_all = false, .sends = 2, .block = true },
-        // The request carried none: no second send, fx writes its own summary.
         .{ .options = .{ .reasoning = effort("high") }, .refuses_all = true, .sends = 1, .block = false },
-        // The send without updates fails too: no third send.
         .{ .options = anchored, .refuses_all = true, .sends = 2, .block = false },
     };
     const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "the agent's instructions" }};
@@ -1179,8 +1056,6 @@ test "a provider compaction request whose effort updates a fallback refuses goes
         const reply = try caller.vtable.compact_with_provider.?(caller.context, testing.allocator, .{ .older = null, .cancel_flag = &cancel, .trace_ctx = .{} });
         try testing.expectEqual(case.sends, fake.sends);
         if (case.sends == 2) {
-            // The second send leaves the updates out and names the same
-            // reasoning, the anchor the block then saves.
             try testing.expect(fake.with_updates[0] and !fake.with_updates[1]);
             try testing.expect(fake.reasoning[1].?.eql(effort("high")));
         }
@@ -1228,13 +1103,9 @@ test "the summary caller asks its route's stream which replies bind their reason
     };
     defer summary_model.deinit();
     const caller = summary_model.caller();
-    // The libfx host writes no compaction block, so the conversation's own
-    // model does not bind as a caller, but its replies still bind.
     try testing.expect(!caller.bindsReasoning());
     try testing.expect(caller.modelBindsReasoning("anthropic/claude-opus-5.5"));
     try testing.expect(!caller.modelBindsReasoning("google/gemini-3-flash"));
-    // Another route takes its own stream's answer, and a stream without one
-    // counts no reply as bound.
     summary_model.provider = .codex;
     try testing.expect(summary_model.caller().modelBindsReasoning("anthropic/claude-opus-5.5"));
     summary_model.stream_provider.binds_reasoning_fn = null;

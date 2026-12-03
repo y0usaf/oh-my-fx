@@ -1,14 +1,3 @@
-// Bundles each durability module with the World it wraps into one
-// self-contained ES module, so an app installs nothing more and never loads a
-// World of its own. Run with Bun: `bun sdk/scripts/bundle-durable.mjs <out>`.
-//
-// The Worlds stay bundled instead of becoming dependencies of libfx. Their
-// installed dependencies take about 29 MB, mostly zod and undici, against
-// about 2 MB bundled, and every libfx install would carry them, including apps
-// that never use durability. As optional peer dependencies, each app would
-// install them itself. libfx also loads each durability module through an
-// ignored import of one file, which a bundler copies without following its
-// imports, so the module must carry everything it runs.
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,8 +8,6 @@ const sourceDir = fileURLToPath(new URL("../durable/", import.meta.url));
 const worlds = new URL("../durable/node_modules/@workflow/", import.meta.url);
 const localWorld = await Bun.file(new URL("world-local/package.json", worlds)).json();
 
-// world-local versions its data directory from the package.json beside its
-// own module, which a bundle no longer has, so the version is pinned here.
 const marker = "export async function getPackageInfo() {";
 const pinWorldVersion = {
   name: "pin-world-local-version",
@@ -34,7 +21,6 @@ const pinWorldVersion = {
   },
 };
 
-// `world` carries no World; `local` and `vercel` inline it.
 for (const name of ["local", "vercel", "world"]) {
   const result = await Bun.build({
     entrypoints: [fileURLToPath(new URL(`../durable/${name}.mjs`, import.meta.url))],
@@ -42,12 +28,8 @@ for (const name of ["local", "vercel", "world"]) {
     naming: `${name}.mjs`,
     target: "node",
     format: "esm",
-    // The bundles are mostly the Worlds' own dependencies. Minified, a cold
-    // import of vercel.mjs takes about a fifth less time; the sourcemaps
-    // still name each original file and line.
     minify: true,
     sourcemap: "linked",
-    // cbor-x prefers an optional native addon and falls back without it.
     external: ["cbor-extract"],
     plugins: [pinWorldVersion],
   });
@@ -58,10 +40,6 @@ for (const name of ["local", "vercel", "world"]) {
   for (const { path } of result.outputs.filter(({ path }) => path.endsWith(".map"))) await packageSourceMap(path);
 }
 
-// Bun names each source by its path on the machine that bundled it. A map in
-// the package names it relative to sdk/durable instead, as in
-// `node_modules/@workflow/world-local/dist/index.js`, and leaves the sources
-// themselves out: they are about four times the size of the bundles.
 async function packageSourceMap(path) {
   const map = JSON.parse(await readFile(path, "utf8"));
   map.sources = map.sources.map((source) => {

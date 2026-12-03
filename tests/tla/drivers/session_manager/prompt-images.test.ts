@@ -1,14 +1,3 @@
-// Prompt images as blobs of a v2 session (D89) through the real binary,
-// judged by TLC. Each scenario runs `fx ask` against a fake gateway, then
-// writes what it observed, every turn's first request and saved user item
-// and the session's blobs folder, as one line per step of
-// tests/tla/session_manager/PromptImages.tla, and has TLC check the lines
-// through trace/PromptImagesTrace.tla. A note is observed as naming an image
-// only when the file it names is that image's blob in the request's own
-// session, so TLC rejects any other note. Faults planted into a kept run
-// must be rejected. A converted v1 session's import is observed by its user
-// item. Forks, which only the terminal makes, are checked by the spec and by
-// session_adapter.zig's D89 test.
 import { expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -21,7 +10,6 @@ const { solidPng } = await import(join(worktree, "tests", "e2e", "fixtures", "im
 const { copyV1Fixture, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 
 const TIMEOUT = 60_000;
-// Tagged for image input, so images go to the model inline.
 const MODEL = "google/gemini-2.5-flash";
 const TRACE_SPECS = ["PromptImagesTrace.tla", "PromptImagesTrace.cfg"];
 const MODEL_SPECS = ["PromptImages.tla"];
@@ -65,7 +53,6 @@ function fixture(name: string) {
     FX_GATEWAY_CHAT_URL: `http://127.0.0.1:${server.port}/v4/ai/language-model`,
     FX_MODEL: MODEL, NO_COLOR: "1",
   });
-  // Each distinct image gets the next label, d1, d2, ..., in the order seen.
   const labels = new Map<string, string>();
   const label = (digest: string) => {
     if (!labels.has(digest)) labels.set(digest, `d${labels.size + 1}`);
@@ -79,7 +66,6 @@ function fixture(name: string) {
       writeFileSync(path, solidPng(width, height));
       return path;
     },
-    /// One `fx ask` turn; its first request and its user item become lines.
     async ask(session: "source" | "fork", images: string[], resume?: string): Promise<string> {
       const before = requests.length;
       const args = ["ask", "--json", ...(resume ? ["--resume", resume] : [])];
@@ -103,9 +89,6 @@ function fixture(name: string) {
   };
 }
 
-/// The request's images: those sent inline, and those whose note names the
-/// image's own blob in `sessionDir`. A note naming any other file is
-/// observed under a label that no digest has, which TLC cannot match.
 function observeRequest(body: string, s: string, asked: string[], sessionDir: string, label: (d: string) => string): Line {
   const sent: string[] = [], noted: string[] = [];
   const prompt = JSON.parse(body).prompt as Array<{ content?: unknown }>;
@@ -130,8 +113,6 @@ function observeRequest(body: string, s: string, asked: string[], sessionDir: st
   return { event: "Request", s, asked: set(asked), sent: set(sent), noted: set(noted) };
 }
 
-/// The session's user item `at`, the last by default: each image by how the
-/// item keeps it, and the blobs the item lists.
 function observeWrite(sessionDir: string, s: string, label: (d: string) => string, at = -1): Line {
   const records: any[] = parseEndedJsonlLines(readFileSync(join(sessionDir, "log.jsonl"), "utf8"));
   const items = records.filter(line => line.kind === "item" && line.type === "user");
@@ -143,7 +124,6 @@ function observeWrite(sessionDir: string, s: string, label: (d: string) => strin
       inline.push(label(new Bun.CryptoHasher("sha256").update(Buffer.from(image.inline_data, "base64")).digest("hex")));
     }
   }
-  // These runs store no other blob, so the item lists images only.
   const listed = ((item.blobs ?? []) as string[]).map(label);
   return { event: "Write", s, refs: set(refs), inline: set(inline), listed: set(listed) };
 }
@@ -169,14 +149,11 @@ test("prompt images become blobs the notes name, across a resume (D89)", async (
   try {
     const a = f.image("a.png", 20, 10), b = f.image("b.png", 10, 20);
     const id = await f.ask("source", [a]);
-    // The same image again and a new one: one blob each, both noted.
     await f.ask("source", [a, b], id);
     f.blobs("source", id);
     const verdict = await judge("resume", f.lines);
     expect(verdict).toMatchObject({ accepted: true, matched: f.lines.length });
 
-    // Planted faults: a note naming the image's source file, an item that
-    // keeps a saved image inline, and a blob the item does not list.
     const noteSource = f.lines.map(line => line.event === "Request" ? { ...line, noted: set([...(line.noted as any).$set, "unsaved"]) } : line);
     expect((await judge("planted-note", noteSource)).accepted).toBe(false);
     const keptInline = f.lines.map((line, index) => index === 1 ? { ...line, refs: set([]), inline: (line as any).refs } : line);
@@ -193,7 +170,6 @@ test.skipIf(ignoresFileModes())("an image the session cannot save stays inline w
   try {
     const a = f.image("a.png", 20, 10), c = f.image("c.png", 12, 12);
     const id = await f.ask("source", [a]);
-    // The store can no longer add blobs: `a` is stored already, `c` is not.
     const blobs = join(f.sessionsRoot, id, "blobs");
     chmodSync(blobs, 0o500);
     try {
@@ -214,23 +190,17 @@ test.skipIf(ignoresFileModes())("an image the session cannot save stays inline w
 test("a converted v1 session's prompt images become blobs its next request names (D89)", async () => {
   const f = fixture("converted");
   try {
-    // v0.0.14 saved one turn with twenty attachments of one image.
     const [id] = copyV1Fixture(f.home, "many-images");
     const v1Images = join(f.home, ".fx", "sessions", id, "images");
     for (const name of readdirSync(v1Images)) f.label(sha256File(join(v1Images, name)));
-    // Resuming converts the session, then sends a new image with the old.
     await f.ask("source", [f.image("b.png", 10, 20)], id);
-    // The import wrote its item before the request went out.
     f.lines.unshift(observeWrite(join(f.sessionsRoot, id), "source", f.label, 0));
     f.blobs("source", id);
     const verdict = await judge("converted", f.lines);
     expect(verdict).toMatchObject({ accepted: true, matched: f.lines.length });
-    // The spec allows an image the store refused to stay inline, so the
-    // writable store's import must have saved it.
     expect(f.lines[0]).toMatchObject({ refs: { $set: ["d1"] }, inline: { $set: [] } });
     expect((f.lines[1] as any).noted.$set).toEqual(["d1", "d2"]);
 
-    // A planted fault: the imported item does not list its blob.
     const unlisted = f.lines.map((line, index) => index === 0 ? { ...line, listed: set([]) } : line);
     expect((await judge("planted-import-unlisted", unlisted)).accepted).toBe(false);
   } finally {

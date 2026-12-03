@@ -35,14 +35,11 @@ type Fixture = {
 
 type FixtureOptions = {
   settings?: Record<string, unknown>;
-  /// The rex script, or null for a Rex folder with no rex in it.
   script?: string | null;
   status?: string;
   sessionLabel?: string;
 };
 
-/// A fake `rex` that keeps the session label in `label` and Rex's rename
-/// option in `status.json`, and logs each call, one per line, in `calls.log`.
 function fakeRexScript(): string {
   return [
     "#!/bin/sh",
@@ -58,7 +55,6 @@ function fakeRexScript(): string {
   ].join("\n");
 }
 
-/// A Rex from before `rex skill status`: every command it lacks fails.
 const OLD_REX_SCRIPT = [
   "#!/bin/sh",
   'printf \'%s\\n\' "$*" >> "$(dirname "$0")/calls.log"',
@@ -75,7 +71,6 @@ function createFixture(options: FixtureOptions = {}): Fixture {
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
   mkdirSync(rexBin, { recursive: true });
-  // A model-written title would replace the first prompt's title later.
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false, ...options.settings }));
   if (options.script !== null) {
     writeFileSync(join(rexBin, "rex"), options.script ?? fakeRexScript());
@@ -142,7 +137,6 @@ function countOf(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
-/// Waits until the trace holds `needle` `count` times, and returns the trace.
 async function waitForTrace(fixture: Fixture, needle: string, count = 1): Promise<string> {
   const deadline = Date.now() + TIMEOUT;
   let text = "";
@@ -154,8 +148,6 @@ async function waitForTrace(fixture: Fixture, needle: string, count = 1): Promis
   throw new Error(`timed out waiting for ${count} of "${needle}" in ${fixture.trace}\n${text}`);
 }
 
-/// Runs one chat with one prompt, then `steps`, then quits. Returns the
-/// screen and scrollback from just before the quit.
 async function runChat(fixture: Fixture, steps: (session: TmuxSession) => Promise<void>): Promise<string> {
   const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(ANSWER));
   const session = await launchFx(fixture, gateway);
@@ -198,7 +190,6 @@ test.skipIf(!tmuxAvailable())(
         expect(sessionLabel(fixture)).toBe("Release checklist");
       });
       expect(renameCalls(fixture)).toEqual([`session rename -- ${BLOCK} ${PROMPT}`, `session rename -- ${BLOCK} Release checklist`]);
-      // Every session call names this pane's block, so no other session is touched.
       for (const line of rexCalls(fixture).filter((call) => call.startsWith("session "))) expect(line).toContain(BLOCK);
       expect(readText(fixture.stderr)).toBe("");
     }),
@@ -210,7 +201,6 @@ test.skipIf(!tmuxAvailable())(
   () =>
     withFixture({}, async (fixture) => {
       await runChat(fixture, () => waitForTrace(fixture, RENAMED).then(() => {}));
-      // A new Rex session for the same chat, as after a Rex restart.
       writeFileSync(join(fixture.rexBin, "label"), "quiet-meadow");
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(ANSWER));
       const session = await launchFx(fixture, gateway, " -c");
@@ -287,7 +277,6 @@ test.skipIf(!tmuxAvailable())(
         await waitForTrace(fixture, "[rex_rename] rex gate closed check=rex missing");
         await waitForTrace(fixture, "[rex_rename] outcome=failed reason=rex_unavailable");
       });
-      // The word rex on screen would be an error about it.
       expect(screen).not.toMatch(/\brex\b/i);
       expect(readText(fixture.stderr)).toBe("");
     }),

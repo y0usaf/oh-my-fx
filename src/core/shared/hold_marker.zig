@@ -1,15 +1,8 @@
-//! The marker file a test hold writes to tell its test that fx is held there.
-//! A hold reads the marker's path from the environment, so the marker is
-//! always a new file. fx never opens what already sits at that path: opening
-//! a FIFO for writing would block fx until something reads it, and a stale
-//! file or a symlink would be written through.
 const std = @import("std");
 const io_mod = @import("io.zig");
 
 const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
 
-/// Creates `path` with owner-only permissions, writes `contents`, and syncs
-/// it. Fails with `error.PathAlreadyExists` when anything is at `path`.
 pub fn write(path: []const u8, contents: []const u8) !void {
     var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{
         .exclusive = true,
@@ -32,9 +25,6 @@ test "a hold marker is never opened where a FIFO already sits" {
     const fifo = try std.Io.Dir.path.joinZ(std.testing.allocator, &.{ dir, "held" });
     defer std.testing.allocator.free(fifo);
     try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(fifo, 0o600));
-    // With a reader open, an open of the FIFO for writing returns instead of
-    // blocking, so an open that does not refuse the FIFO fails this test
-    // instead of hanging it.
     const reader = std.c.open(fifo, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true });
     try std.testing.expect(reader >= 0);
     defer _ = std.c.close(reader);

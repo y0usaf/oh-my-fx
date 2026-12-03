@@ -1,10 +1,3 @@
-//! `~/.fx/mcp.json` and `.mcp.json` edited in place. `add` and
-//! `remove` change one entry of the file's JSON tree, so keys fx doesn't
-//! know, the other top-level keys, the order, the spelling, and the text of
-//! numbers all stay as written. `update` writes only what fx's own reader
-//! then loads, and never a profile whose servers key looks misspelled
-//! (`tests/tla/mcp_host/ConfigEdit.tla` `AddedIsLoaded`, `NoRewriteOfMisspelled`).
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const project_config = @import("../mcp/project_config.zig");
@@ -13,8 +6,6 @@ const json_depth = @import("../shared/json_depth.zig");
 const Allocator = std.mem.Allocator;
 const json = std.json;
 
-/// Which file is edited: the profile reads `mcp` or `mcpServers`, a
-/// project's `.mcp.json` only `mcpServers`.
 pub const File = enum { profile, project };
 
 pub const Pair = struct { key: []const u8, value: []const u8 };
@@ -25,26 +16,17 @@ pub const Entry = union(enum) {
 };
 
 pub const Error = Allocator.Error || error{
-    /// The file isn't JSON, or repeats a key.
     Unreadable,
-    /// The file's top level, or its server list, isn't an object.
     NotAnObject,
-    /// A profile with both `mcp` and `mcpServers`.
     BothKeys,
-    /// `add`: the name is already in the file.
     Exists,
-    /// The file nests objects and arrays deeper than `json_depth.max_depth`.
     TooDeep,
 };
 
-/// An edit writes the whole file back with `std.json.Stringify`, which aborts from 257 levels in a
-/// safe build (a `{}` or `[]` is one level, as in `json_depth`), so a file past the shared limit is refused before it is parsed
-/// (`tests/tla/mcp_host/ConfigEdit.tla` `NoWriteOfDeep`). Reading such a file is not limited.
 fn requireShallow(text: []const u8) error{TooDeep}!void {
     if (json_depth.exceeds(text)) return error.TooDeep;
 }
 
-/// The file with `name` added. `text` is null when the file doesn't exist yet.
 pub fn add(alloc: Allocator, file: File, text: ?[]const u8, name: []const u8, entry: Entry) Error![]u8 {
     if (text) |t| try requireShallow(t);
     var arena: std.heap.ArenaAllocator = .init(alloc);
@@ -59,7 +41,6 @@ pub fn add(alloc: Allocator, file: File, text: ?[]const u8, name: []const u8, en
 
 pub const Removed = struct {
     text: []u8,
-    /// The entry's `url`, which keys an HTTP server's token.
     url: ?[]u8,
 
     pub fn deinit(r: *Removed, alloc: Allocator) void {
@@ -69,7 +50,6 @@ pub const Removed = struct {
     }
 };
 
-/// The file without `name`, or null when `name` isn't in it.
 pub fn remove(alloc: Allocator, file: File, text: []const u8, name: []const u8) Error!?Removed {
     try requireShallow(text);
     var arena: std.heap.ArenaAllocator = .init(alloc);
@@ -87,7 +67,6 @@ pub fn remove(alloc: Allocator, file: File, text: []const u8, name: []const u8) 
     return .{ .text = try render(alloc, root), .url = url };
 }
 
-/// Whether the file defines `name`; false for a file that can't be read.
 pub fn has(alloc: Allocator, file: File, text: []const u8, name: []const u8) bool {
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
@@ -103,25 +82,16 @@ pub const Change = union(enum) {
 
 pub const Updated = union(enum) {
     added,
-    /// The removed entry's `url`, owned by the caller's allocator.
     removed: ?[]u8,
     missing,
-    /// Nothing was written.
     refused: Refusal,
 };
 
-/// Why an edit isn't made. Both carry bounded text only, never an entry's URL or headers.
 pub const Refusal = union(enum) {
-    /// The reader would skip the new entry.
     entry: project_config.EntryProblem,
-    /// The profile has a key that looks like a misspelling of its servers key.
     misspelled: project_config.MisspelledKey,
 };
 
-/// Whether adding `name` to `file`, which held `before` and would hold `after`,
-/// is refused: the profile's servers key looks misspelled, or the reader would
-/// skip the new entry. Null for a file the reader loads the entry from. It runs
-/// the reader on the text as it will be written, so the rules stay the reader's.
 fn refusalOf(alloc: Allocator, file: File, before: ?[]const u8, after: []const u8, name: []const u8) Allocator.Error!?Refusal {
     if (file == .profile) {
         if (try misspelledIn(alloc, file, before)) |key| return .{ .misspelled = key };
@@ -130,18 +100,11 @@ fn refusalOf(alloc: Allocator, file: File, before: ?[]const u8, after: []const u
     return null;
 }
 
-/// The profile's misspelled servers key, found by reading every key; null for
-/// `.mcp.json`, whose keys fx doesn't check, and for a file that isn't there.
 fn misspelledIn(alloc: Allocator, file: File, text: ?[]const u8) Allocator.Error!?project_config.MisspelledKey {
     if (file != .profile) return null;
     return project_config.misspelledKey(alloc, text orelse return null);
 }
 
-/// Applies `change` to the file at `path`. Every MCP config write holds the
-/// profile's lock, next to `profile_path`, so two fx processes can't lose
-/// each other's change. The reader's check reads the file under that lock, as
-/// it is then, so a key that appears between two commands is found by the
-/// next one. A refused change writes nothing.
 pub fn update(alloc: Allocator, profile_path: []const u8, file: File, path: []const u8, change: Change) !Updated {
     var lock = try lockProfile(profile_path);
     defer lock.release();
@@ -169,13 +132,8 @@ pub fn update(alloc: Allocator, profile_path: []const u8, file: File, path: []co
     }
 }
 
-/// The most of an MCP config file `read` takes; a larger one fails with
-/// StreamTooLong.
 pub const max_read_bytes: usize = 1024 * 1024;
 
-/// The file's text, or null when it doesn't exist; owned by `alloc`. A path
-/// that isn't a regular file, such as a fifo, fails with DurablePathUnsafe
-/// instead of waiting for a writer.
 pub fn read(alloc: Allocator, path: []const u8) !?[]u8 {
     var f = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -187,14 +145,12 @@ pub fn read(alloc: Allocator, path: []const u8) !?[]u8 {
 
 const profile_lock_deadline_ms: u64 = 2_000;
 
-/// The lock every MCP config write holds, in the profile directory.
 pub fn lockProfile(profile_path: []const u8) !io_mod.TimedAdvisoryLock {
     var dir = try profileDir(profile_path);
     defer dir.close();
     return io_mod.acquireTimedAdvisoryLock(&dir, "mcp.lock", profile_lock_deadline_ms);
 }
 
-/// Replaces the profile file durably, readable only by its owner.
 pub fn replaceProfile(alloc: Allocator, profile_path: []const u8, text: []const u8) !void {
     var dir = try profileDir(profile_path);
     defer dir.close();
@@ -211,14 +167,10 @@ fn profileDir(profile_path: []const u8) !io_mod.VerifiedDir {
     return io_mod.openOrCreateVerifiedPrivateDir(&enclosing, std.Io.Dir.path.basename(parent));
 }
 
-/// A project's `.mcp.json` is shared, so it keeps its mode.
 fn write(alloc: Allocator, file: File, path: []const u8, text: []const u8) !void {
     switch (file) {
         .profile => try replaceProfile(alloc, path, text),
         .project => {
-            // A link isn't replaced, which forks the file it points to, nor
-            // followed, which could write outside the project.
-            // The profile's own replace refuses one too.
             if (std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false })) |stat| {
                 if (stat.kind == .sym_link or stat.nlink > 1) return error.Linked;
             } else |err| if (err != error.FileNotFound) return err;
@@ -373,8 +325,6 @@ test "add refuses what it can't edit safely" {
     try testing.expect(has(a, .profile, blank, "b"));
 }
 
-/// A config file with the server `a` and an unrelated key that nests `levels` arrays,
-/// so the file is `levels + 1` deep.
 fn nestedFile(a: Allocator, levels: usize) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, "{\"mcpServers\":{\"a\":{\"command\":\"x\"}},\"notes\":");
@@ -390,7 +340,6 @@ test "add and remove edit a file at the nesting limit and refuse one past it, wh
     const a = arena.allocator();
     const entry: Entry = .{ .stdio = .{ .command = "y" } };
     const at_limit = try nestedFile(a, json_depth.max_depth - 1);
-    // `std.json.Stringify` aborts from 257 levels; 100,000 is far past anything it could hold.
     const past_limit = [_]usize{ json_depth.max_depth, 256, 300, 100_000 };
     for ([_]File{ .profile, .project }) |file| {
         const added = try add(a, file, at_limit, "web", entry);
@@ -401,7 +350,6 @@ test "add and remove edit a file at the nesting limit and refuse one past it, wh
             const deep = try nestedFile(a, levels);
             try testing.expectError(error.TooDeep, add(a, file, deep, "web", entry));
             try testing.expectError(error.TooDeep, remove(a, file, deep, "a"));
-            // A read still finds the server, so a remove of it says why it won't edit the file.
             try testing.expect(has(a, file, deep, "a"));
         }
     }
@@ -483,7 +431,6 @@ test "a linked config file is never edited, whether a symlink or a hard link" {
             .no_dir => try testing.expectError(error.FileNotFound, write(alloc, .project, path, text)),
         }
     }
-    // The file the links point to is as it was.
     const shared = try tmp.dir.readFileAlloc(io, "shared.json", alloc, .limited(64));
     defer alloc.free(shared);
     try testing.expectEqualStrings("{}", shared);
@@ -514,7 +461,6 @@ test "read returns a file's text, follows a symlink, and refuses a fifo without 
     defer alloc.free(missing);
     try testing.expect(try read(alloc, missing) == null);
 
-    // Opening a fifo for reading waits for a writer that never comes.
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const fifo = try std.mem.printSentinel(&path_buf, "{s}/{s}", .{ root, "fifo.json" }, 0);
     if (mkfifo(fifo, 0o600) != 0) return error.SkipZigTest;
@@ -537,17 +483,12 @@ test "the profile is replaced durably: a held descriptor keeps the old file, the
     var fx_dir = try tmp.dir.openDir(io, "home/.fx", .{ .iterate = true });
     defer fx_dir.close(io);
 
-    // Seed a group-readable mode so the 0600 assertion below cannot pass just
-    // because the developer's umask already produced it.
     {
         var seed = try fx_dir.openFile(io, "mcp.json", .{ .mode = .read_write });
         defer seed.close(io);
         try seed.setPermissions(io, std.Io.File.Permissions.fromMode(0o644));
     }
 
-    // Hold the pre-save file open. A rename-over leaves this descriptor on the
-    // old, unlinked inode; an in-place truncate would empty it instead, which
-    // is the failure this save must not have.
     var held = try fx_dir.openFile(io, "mcp.json", .{});
     defer held.close(io);
 
@@ -593,8 +534,6 @@ test "a symlinked profile is refused, and the file it points to is left as it wa
     const path = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(external_path).?, ".fx", "mcp.json" });
     defer alloc.free(path);
 
-    // The durable helper refuses a target that is not a plain private file, so
-    // a symlinked config fails the save rather than writing through the link.
     try testing.expectError(error.DurablePathUnsafe, write(alloc, .profile, path, "{\"mcpServers\":{}}"));
 
     const untouched = try tmp.dir.readFileAlloc(io, "home/external.json", alloc, .limited(256));
@@ -622,8 +561,6 @@ const bad_entry: Entry = .{ .http = .{ .url = "http://example.com/mcp" } };
 const good_entry: Entry = .{ .http = .{ .url = "https://mcp.example/mcp" } };
 const authorized: Entry = .{ .http = .{ .url = "https://mcp.example/mcp", .headers = &.{.{ .key = "authorization", .value = "Bearer x" }} } };
 
-/// The entry problem an `update` refused with, or a failed test: an edit that wasn't refused,
-/// or was refused for a key, reads as a failure the test names, not a crash.
 fn refusedEntry(updated: Updated) !project_config.EntryProblem {
     switch (updated) {
         .refused => |refusal| switch (refusal) {
@@ -635,7 +572,6 @@ fn refusedEntry(updated: Updated) !project_config.EntryProblem {
     return error.TestUnexpectedResult;
 }
 
-/// The misspelled key an `update` refused with, or a failed test.
 fn refusedKey(updated: Updated) !project_config.MisspelledKey {
     switch (updated) {
         .refused => |refusal| switch (refusal) {
@@ -658,7 +594,6 @@ test "update writes what the reader loads, and a refused change writes nothing" 
     const project = try std.Io.Dir.path.join(alloc, &.{ home, ".mcp.json" });
     defer alloc.free(project);
 
-    // A missing profile stays missing when the first add is refused.
     const refused = try update(alloc, profile, .profile, profile, .{ .add = .{ .name = "web", .entry = bad_entry } });
     try testing.expectEqual(project_config.EntryProblem.url_insecure, try refusedEntry(refused));
     try testing.expect(try read(alloc, profile) == null);
@@ -668,7 +603,6 @@ test "update writes what the reader loads, and a refused change writes nothing" 
     const before = (try read(alloc, profile)).?;
     defer alloc.free(before);
 
-    // An Authorization header is the profile's to refuse and .mcp.json's to take.
     const auth = try update(alloc, profile, .profile, profile, .{ .add = .{ .name = "authd", .entry = authorized } });
     try testing.expectEqual(project_config.EntryProblem.authorization, try refusedEntry(auth));
     try testing.expect(try update(alloc, profile, .project, project, .{ .add = .{ .name = "authd", .entry = authorized } }) == .added);
@@ -686,7 +620,6 @@ test "update never rewrites a profile whose servers key looks misspelled, and re
     const profile = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "mcp.json" });
     defer alloc.free(profile);
 
-    // 70 other keys first, and the misspelled one last: the scan fx runs at load gives up on this file.
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try text.append(alloc, '{');
@@ -703,25 +636,20 @@ test "update never rewrites a profile whose servers key looks misspelled, and re
     defer alloc.free(same);
     try testing.expectEqualStrings(text.items, same);
 
-    // A name that is not under the real key is not found, so there is nothing to refuse.
     try testing.expect(try update(alloc, profile, .profile, profile, .{ .remove = "b" }) == .missing);
 
-    // The key the file already uses is the one the fix names.
     const old = "{\"mcp\":{\"a\":{\"command\":\"x\"}},\"MCP-Servers\":{\"b\":{\"command\":\"y\"}}}";
     try write(alloc, .profile, profile, old);
     const named = try update(alloc, profile, .profile, profile, .{ .add = .{ .name = "web", .entry = good_entry } });
     try testing.expectEqualStrings("MCP-Servers", (try refusedKey(named)).key());
     try testing.expectEqualStrings("mcp", (try refusedKey(named)).real());
 
-    // .mcp.json has no such check.
     const project = try std.Io.Dir.path.join(alloc, &.{ home, ".mcp.json" });
     defer alloc.free(project);
     try write(alloc, .project, project, "{\"servers\":{\"b\":{\"command\":\"y\"}}}");
     try testing.expect(try update(alloc, profile, .project, project, .{ .add = .{ .name = "web", .entry = good_entry } }) == .added);
 }
 
-// The entries and files a fuzzed add draws from: addresses that load, that the
-// reader skips for each reason it has, and headers and variables of every class.
 const fuzz_schemes = [_][]const u8{ "https", "https", "http", "HTTP", "ftp", "" };
 const fuzz_hosts = [_][]const u8{ "x.example", "localhost", "localhost.", "127.0.0.1", "127.0.0.2", "[::1]", "", "x y", "u:p@x.example", "u@localhost" };
 const fuzz_ports = [_][]const u8{ "", "", ":80", ":8080", ":0", ":99999", ":" };
@@ -733,8 +661,6 @@ const fuzz_env_names = [_][]const u8{ "K", "1X", "BAD NAME", "" };
 const fuzz_names = [_][]const u8{ "a", "web", "x-1", "s_2" };
 const fuzz_typo_keys = [_][]const u8{ "servers", "mcp_servers", "MCP-Servers", "mcpserver", "ModelContextProtocol", "notes", "mcp" };
 
-/// A profile or `.mcp.json` text: some unrelated top-level keys, the real
-/// servers key (or none), and a key that may or may not be a misspelling.
 fn fuzzBefore(a: Allocator, smith: *std.testing.Smith) Allocator.Error!?[]const u8 {
     if (smith.valueRangeAtMost(u8, 0, 5) == 0) return null;
     var out: std.ArrayList(u8) = .empty;
@@ -756,7 +682,6 @@ fn fuzzBefore(a: Allocator, smith: *std.testing.Smith) Allocator.Error!?[]const 
     if (smith.value(bool)) {
         if (!first) try out.append(a, ',');
         const key = fuzz_typo_keys[smith.index(fuzz_typo_keys.len)];
-        // Servers, or entries that aren't servers first: the load scan gives up on a wide one.
         const junk = smith.valueRangeAtMost(u8, 0, 70);
         try out.print(a, "\"{s}\":{{", .{key});
         for (0..junk) |i| try out.print(a, "\"n{d}\":{d},", .{ i, i });
@@ -792,8 +717,6 @@ fn fuzzEntry(a: Allocator, smith: *std.testing.Smith) Allocator.Error!Entry {
     return .{ .stdio = .{ .command = fuzz_commands[smith.index(fuzz_commands.len)], .args = args, .env = env } };
 }
 
-/// Writes `text` into `tmp` at `sub_path`, with the folders above it. A test's own
-/// write: no sync, so a fuzzed run stays quick.
 fn writeTempFile(tmp: *testing.TmpDir, sub_path: []const u8, text: []const u8) !void {
     if (std.Io.Dir.path.dirname(sub_path)) |parent| try tmp.dir.createDirPath(io_mod.getIo(), parent);
     var f = try tmp.dir.createFile(io_mod.getIo(), sub_path, .{ .truncate = true });
@@ -801,11 +724,6 @@ fn writeTempFile(tmp: *testing.TmpDir, sub_path: []const u8, text: []const u8) !
     try f.writeStreamingAll(io_mod.getIo(), text);
 }
 
-/// Whether fx's own loaders load `name` from `text`, written where they read it: the
-/// profile through `loadNativeConfigs`, which fx runs at start (with a folder of its
-/// own as HOME), and a project's `.mcp.json` through `workspace_config.load`, with
-/// the server approved. A server held back only for a variable that isn't set counts
-/// as loaded: the loader says why in a note, and `add` saves such a server.
 fn runtimeLoads(a: Allocator, file: File, text: []const u8, name: []const u8) !bool {
     const builtin_mcp = @import("../../builtins/mcp.zig");
     const workspace_config = @import("../mcp/workspace_config.zig");
@@ -823,7 +741,6 @@ fn runtimeLoads(a: Allocator, file: File, text: []const u8, name: []const u8) !b
             defer io_mod.resetEnvironForTest();
             var loaded = builtin_mcp.loadNativeConfigs(a, workspace) catch return false;
             defer loaded.deinit(a);
-            // `loadHost` expands the variables of what was loaded, as it starts the host, and drops an entry whose variable isn't valid.
             var inherited = try io_mod.cloneEnvironMap(a);
             defer inherited.deinit();
             try project_config.expandProfileConfigs(a, &loaded.configs, &loaded.diagnostics, &inherited);
@@ -839,7 +756,6 @@ fn runtimeLoads(a: Allocator, file: File, text: []const u8, name: []const u8) !b
     }
 }
 
-/// `configs` are the loader's servers and `diagnostics` its notes.
 fn loadedOrHeld(configs: anytype, diagnostics: []const project_config.WorkspaceDiagnostic, name: []const u8) bool {
     for (configs) |c| if (std.mem.eql(u8, c.name, name)) return true;
     for (diagnostics) |d| {
@@ -849,12 +765,8 @@ fn loadedOrHeld(configs: anytype, diagnostics: []const project_config.WorkspaceD
     return false;
 }
 
-/// How deep a fuzzed file nests its unrelated key: around the shared limit, and around the 256
-/// levels `std.json.Stringify` holds, which is where an edit used to abort.
 const fuzz_nesting = [_]usize{ 0, 1, 62, 63, 64, 65, 128, 255, 256, 257, 300, 1000 };
 
-/// An add or a remove of a file nested `fuzz_nesting` deep is refused as `TooDeep` exactly when the
-/// file is past the shared limit, and never aborts. Another refusal, such as a name that is there, is not.
 fn fuzzNested(a: Allocator, smith: *std.testing.Smith, file: File, name: []const u8, entry: Entry) !void {
     const text = try nestedFile(a, fuzz_nesting[smith.index(fuzz_nesting.len)]);
     const too_deep = json_depth.exceeds(text);
@@ -871,12 +783,10 @@ fn fuzzAddReaderAgree(_: void, smith: *std.testing.Smith) !void {
     const before = try fuzzBefore(a, smith);
     const entry = try fuzzEntry(a, smith);
     try fuzzNested(a, smith, file, name, entry);
-    // A file add refuses on its own (not JSON, both keys, a name that is there) has nothing to check.
     const after = add(a, file, before, name, entry) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return,
     };
-    // Whatever add writes is JSON, and it keeps what was there.
     const written = try std.json.parseFromSliceLeaky(std.json.Value, a, after, .{});
     try testing.expect(written == .object);
     if (before) |text| {
@@ -885,8 +795,6 @@ fn fuzzAddReaderAgree(_: void, smith: *std.testing.Smith) !void {
         while (keys.next()) |key| try testing.expect(written.object.contains(key.key_ptr.*));
     }
 
-    // The reader's check against fx's own loaders: it refuses an entry exactly when they
-    // would skip it (a refusal for a misspelled key says nothing of the entry).
     const refusal = try refusalOf(a, file, before, after, name);
     const loads = try runtimeLoads(a, file, after, name);
     const refused_entry = if (refusal) |why| why == .entry else false;
@@ -901,9 +809,7 @@ fn fuzzAddReaderAgree(_: void, smith: *std.testing.Smith) !void {
         });
         return error.TestUnexpectedResult;
     }
-    // No misspelled key is left for the next edit to find.
     if (refusal == null and file == .profile) try testing.expect(try project_config.misspelledKey(a, after) == null);
-    // The load path's bounded scan never finds a misspelling the edit's complete scan misses.
     if (before) |text| {
         var bounded = project_config.parseProfileDocument(a, text, null) catch return;
         defer bounded.deinit(a);

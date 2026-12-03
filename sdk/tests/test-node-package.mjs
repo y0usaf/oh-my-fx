@@ -11,8 +11,6 @@ const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const temp = await mkdtemp(join(tmpdir(), "libfx-node-package-"));
 const packageRoot = join(temp, "packages");
 const packageDir = join(packageRoot, "libfx");
-// The one platform package a local build produces, and the name node.js
-// imports it by.
 const nativePackages = {
   "linux-x64": "@libfx/libfx-linux-x64-gnu",
   "linux-arm64": "@libfx/libfx-linux-arm64-gnu",
@@ -59,12 +57,8 @@ try {
   assert.deepEqual(manifest.exports["./mcp"], typed("mcp.d.ts", "./mcp.js"));
   assert.deepEqual(manifest.exports["./skills"], typed("skills.d.ts", "./skills.js"));
   assert.deepEqual(manifest.exports["./skills/node"], typed("skills-node.d.ts", "./skills-node.js"));
-  // No module does work on import, so bundlers may drop the ones an app never
-  // uses. require() of node.js needs Node.js 20.19 or 22.12.
   assert.equal(manifest.sideEffects, false);
   assert.equal(manifest.engines.node, "^20.19.0 || >=22.12.0");
-  // libfx pins every platform's package to its own version, and a local
-  // build produces the one for this machine.
   assert.equal(manifest.version, "1.2.3-test.4");
   assert.deepEqual(manifest.optionalDependencies, Object.fromEntries(Object.values(nativePackages).map((name) => [name, manifest.version])));
   assert.deepEqual((await readdir(packageRoot)).sort(), ["libfx", basename(localNativeDir)].sort());
@@ -77,18 +71,14 @@ try {
   assert.deepEqual(nativeManifest.exports, { ".": "./index.js", "./package.json": "./package.json" });
   assert.deepEqual((await readdir(localNativeDir)).sort(), ["LICENSE", "README.md", "index.js", "libfx.node", "package.json"]);
   assert.ok(!(await readdir(packageDir)).some((name) => name.endsWith(".node")), "libfx itself carries no native addon");
-  // Every `types` condition names a declaration the package carries.
   for (const target of JSON.stringify(manifest.exports).match(/\.\/types\/[^"]+/g)) {
     assert.ok(existsSync(join(packageDir, target)), `package is missing ${target}`);
   }
 
   const archiveValidator = packageJob.match(/- name: Validate package archive\n\s+run: \|\n\s+node -e '([\s\S]*?)'/)?.[1];
   assert.ok(archiveValidator, "publisher archive validation must exist");
-  // The publisher keeps its pack reports in the job's own $RUNNER_TEMP; the
-  // test points it at this run's folder, where it writes the same names.
   assert.match(archiveValidator, /process\.env\.RUNNER_TEMP/, "the archive check reads its report from $RUNNER_TEMP");
   const reportPath = join(temp, "libfx-pack.json");
-  // Every file, at its path in the package, as `npm pack` reports them.
   const archiveFiles = new Set((await readdir(packageDir, { recursive: true, withFileTypes: true }))
     .filter((entry) => entry.isFile())
     .map((entry) => relative(packageDir, join(entry.parentPath, entry.name)).split(sep).join("/")));
@@ -102,8 +92,6 @@ try {
     /unexpected package file count|package is missing/,
   );
 
-  // The publisher's platform package check, on reports for every package
-  // libfx pins, then on sets it must reject.
   const platformValidator = packageJob.match(/- name: Validate platform package archives\n\s+run: \|\n\s+node -e '([\s\S]*?)'/)?.[1];
   assert.ok(platformValidator, "publisher platform package validation must exist");
   assert.match(platformValidator, /process\.env\.RUNNER_TEMP/, "the platform check reads its reports from $RUNNER_TEMP");
@@ -129,16 +117,12 @@ try {
     assert.match(rejected.stderr, message);
   }
 
-  // node.cjs only runs node.js, which imports each platform's package by a
-  // literal name that bundlers and file tracers follow, and names no addon.
   assert.equal(await readFile(join(packageDir, "node.cjs"), "utf8"), await readFile(resolve(repoRoot, "sdk/node.cjs"), "utf8"));
   const source = await readFile(resolve(repoRoot, "sdk/node.js"), "utf8");
   assert.doesNotMatch(source, /libfx\.(linux|darwin)-[a-z0-9]+\.node/, "node.js names a bundled addon");
   for (const name of Object.values(nativePackages)) {
     assert.ok(source.includes(`import("${name}")`), `node.js must import ${name} by a literal name`);
   }
-  // Each durable bundle links a sourcemap that names its sources relative to
-  // sdk/durable and leaves their text out.
   for (const name of ["local", "vercel", "world"]) {
     const bundle = await readFile(join(packageDir, "durable", `${name}.mjs`), "utf8");
     assert.ok(bundle.trimEnd().endsWith(`//# sourceMappingURL=${name}.mjs.map`), `durable/${name}.mjs must link its sourcemap`);
@@ -191,8 +175,6 @@ try {
   const esm = run(process.execPath, ["esm.mjs"], { cwd: consumerDir });
   const cjsResult = run(process.execPath, ["cjs.cjs"], { cwd: consumerDir });
   assert.deepEqual(JSON.parse(cjsResult.stdout), JSON.parse(esm.stdout));
-  // Without require() of ES modules, as before Node.js 20.19 and 22.12,
-  // require("libfx") names the versions it needs.
   const oldNode = spawnSync(process.execPath, ["--no-experimental-require-module", "cjs.cjs"], { cwd: consumerDir, encoding: "utf8" });
   assert.notEqual(oldNode.status, 0, "require() without require(esm) must fail");
   assert.match(oldNode.stderr, /require\("libfx"\) needs Node\.js 20\.19, 22\.12, or newer/);

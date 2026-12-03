@@ -1,394 +1,3 @@
-//! The `/trace` report: a private diagnostic snapshot of one fx session,
-//! written as JSON Lines so that a program can read it.
-//!
-//! ## Format
-//!
-//! A trace is UTF-8 text with one JSON object per line, each line ending in
-//! `\n`. Every object is a record, and its first key is `type`. The first
-//! record is the `fx_trace` header and the last is `end`; a file without an
-//! `end` record was cut off while it was written. Records come in the order
-//! below. A section with a list writes one summary record and then one record
-//! per item.
-//!
-//! Conventions for every record:
-//!
-//! - A time is two fields: `<name>` is ISO 8601 UTC with milliseconds, such as
-//!   `2026-11-11T19:14:21.123Z`, and `<name>_ms` is Unix time in
-//!   milliseconds. Both are left out when the time is unknown or outside the
-//!   years 1970 to 9999.
-//! - A field with no value is left out; no field is `null`.
-//! - Counts, sizes, and durations are integers; durations end in `_ms`.
-//! - `source` is `parent` for the main agent, or `subagent` with a
-//!   `subagent_id`.
-//! - Text that may hold user, model, tool, or terminal content is marked
-//!   "masked": obvious secrets in it are replaced with `[redacted]`. A byte that
-//!   is not valid UTF-8 in any string is written as the text `\xNN`.
-//! - Internal search tool names are written as `web_search`.
-//!
-//! A reader skips record types and fields it does not know. Adding a type or a
-//! field keeps `format_version`; removing or renaming one, or changing what a
-//! field means, raises it.
-//!
-//! ## Records
-//!
-//! - `fx_trace`: `format_version` (1), `fx_version`, `git_commit`,
-//!   `update_channel` (`stable` or `dev`, the build's update channel),
-//!   `written_at`, and `notice`, the privacy warning.
-//! - `fatal_error`: only in a crash report, right after the header: `error`,
-//!   the error's name, `message`, the same plain words fx shows, and `at`, the
-//!   time the error ended the session.
-//! - `crash_report_truncated`: only in a crash report that was cut to fit
-//!   `last_crash_max_bytes`, right before `end`: `limit_bytes`,
-//!   `original_bytes` (the size before the cut), `dropped_transcript_records`
-//!   (the `transcript` and `transcript_entry` records), and
-//!   `dropped_other_records` (the trace log and every other record).
-//! - `summary`: `os`, `arch`, `build` (`Debug`, `ReleaseSafe`, `ReleaseFast`,
-//!   or `ReleaseSmall`), `model`, `fast_mode`, `permission_mode`, `workspace`.
-//! - `current_state`: `session_id`, `session_dir`, `agent_step_limit`,
-//!   `effort`, `input_tokens`, `output_tokens`, `web_search_requests`; `auth`
-//!   {`source`, `refreshable`, `gateway_team`}; `process` {`pid`, `open_fds`,
-//!   and `memory` {`pid`, `ppid`, `rss_kib`, `vsz_kib`, `elapsed`, `stat`}, or
-//!   `memory_lines` with the `ps` output when it has another shape. A crash
-//!   report writes `memory` as {`status`: `unavailable`} and runs no `ps`}; `worker`
-//!   {`processing`, `queued`, `cancel_requested`, `pending_permission`
-//!   (masked)}, or {`status`: `unavailable`} in a crash report whose worker lock
-//!   was busy; `pending_questions` {`count`, `questions`: the first 3 as
-//!   {`question` (masked), `options`, a count}}; `pending_images` {`count`,
-//!   `images`: the first 3 as {`media_type`, `path` (masked)}};
-//!   `project_context` {`enabled`, `loaded`, `bytes`}; `fx_trace`, whether
-//!   `FX_TRACE` is on; `trace_log` (masked), the debug log path; `stream`
-//!   {`active`, `chunks`, `reads`, `lists`, `writes`, `edits`, `commands`,
-//!   `subagents`, `last_activity`}; `terminal` {`cols`, `rows`}; `metrics`
-//!   {`ansi_bytes`, `full_redraws`, `debounced_resizes`, `footer_updates`,
-//!   `stream_chunks`}.
-//! - `problems`: `count`, then that many `problem` records, each with a `kind`:
-//!   `active_turn` {`processing`, `stream_active`, `queued`}: the trace was
-//!   taken during a turn, so it may be partial; `interrupted_turn`
-//!   {`in_flight_tool`, `completed_tools`, a count}; `session_title`
-//!   {`status`, `reason`, `detail`}; `network_call`, for the newest 3 failed
-//!   calls, with `call` holding the `network_call` fields; `os_error`, for
-//!   the newest 3, with the `os_error` fields; `tool_call`, for
-//!   the newest 5 calls that did not succeed, with `call` {`at`, `name`,
-//!   `outcome`, `duration_ms`, `source`, `cause`, `call_id`}, from the kept
-//!   failures that later successful calls do not remove; `compaction` {`event`,
-//!   `turn_id`, `detail`}, for the newest 3 failures; `mcp_server` {`issue`
-//!   (`failed`, `retrying`, `missing_env`, `invalid_env`, or `needs_login`),
-//!   `name`, `variable`, `error` (masked), `reason`, for `needs_login` only:
-//!   the newest reason in the `mcp_sign_in_event` records, left out when none
-//!   is kept}; `model_catalog` {`event`,
-//!   `detail`}, for the newest 3 failures; `sign_in` {`at`, `event`,
-//!   `detail`}, for the newest 3 failed `sign_in_event` records;
-//!   `worker_unavailable` {`reason`: `lock_busy`}, in place of `active_turn`
-//!   in a crash report whose worker lock was busy.
-//! - `last_shutdown`: `status` (`recorded`, `none`, or `unreadable`),
-//!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
-//! - `last_crash`: `status` (`recorded`, `none`, `too_large`, `unreadable`, `stale`, `future`, or `undated`), the crash
-//!   report that `writeCrashReport` saved. A missing file is `none`, and a file
-//!   that cannot be read is `unreadable`. When `recorded`: `error`, `message`,
-//!   and `pc_offset` when present (from the `fatal_error` record), `at` and
-//!   `at_ms`, `fx_version` and `git_commit` (from the header), `records` (the
-//!   lines embedded), and `skipped` (the lines that are not JSON objects). Then
-//!   a `last_crash_record` per embedded line, with the line's object as
-//!   `record`.
-//! - `compaction`: `retained`, `failed`, `overwritten_before`, the events the
-//!   bounded ring dropped; then a `compaction_event` per retained event:
-//!   `at`, `sequence`, `event`, `turn_id`, `step_id`, `subagent_id`, `failed`,
-//!   `detail`, and `truncated`, whether the detail was cut when recorded.
-//!   These are recorded even when `FX_TRACE` is off. A `detail` holds
-//!   internal counters and names, and for a failed summary request the
-//!   provider's error text, which is masked when it is recorded, so the trace
-//!   does not mask it again.
-//!   The `compaction` record also has `kept_failures`, the failed events
-//!   kept apart from the ring, at most 32, which later events never push out
-//!   (0 when none failed), and `session_failures`, every failed event this
-//!   session. Then a `failed_compaction_event` per kept failure, oldest
-//!   first, with the `compaction_event` fields and the same `sequence`; the
-//!   `compaction` problems come from these.
-//! - `interrupted_turn`, only when the last turn was interrupted by the user:
-//!   `in_flight_tool`, `in_flight_args` (masked, the first 1200 bytes),
-//!   `in_flight_args_bytes`, and `completed_tools`, a list of names.
-//! - `session_title`: `setting`, `title` (masked; left out when there is
-//!   none), and `generation` {`status`, `session`, `model`, `reason`,
-//!   `detail`, `elapsed_ms`}.
-//! - `subagents`: `open`, the open subagents; `turns_retained` and
-//!   `turns_total`, the subagent turns the bounded ring holds and the ones
-//!   started this session; `registry_error`, when a host's registry could
-//!   not be read; `registry` {`status`: `skipped`, `reason`: `crash_report`}
-//!   in a crash report, which reads no registry, so each `activity` and
-//!   `last_outcome` is `unknown`; `unmatched_subagent_ids`, the
-//!   `subagent_id`s in the tool-call window whose turn the ring no longer
-//!   holds. Then a `subagent`
-//!   per open subagent, in the order they started, and per other subagent
-//!   session with retained turns, such as a closed one: `open`, `name` (left
-//!   out for a one-off), `session_id`, the name of its folder in the session
-//!   store, `profile`, `state` (what the agent list says: `needs_approval`,
-//!   `has_question`, `needs_you`, `working`, `finished`, `failed`,
-//!   `stopped`, or `idle`; `unavailable` in a crash report while its worker
-//!   lock was busy),
-//!   `activity` (its host's work phase: `idle`, `running`,
-//!   `awaiting_approval`, `interrupted`, `finished`, `closing`, or `unknown`
-//!   when its host's registry has no entry for it), `last_outcome`
-//!   (`completed`, `failed`, `cancelled`, `interrupted`, `lost`, `none`
-//!   before its first work ends, or `unknown`), `last_reason` (masked), why
-//!   that work failed, `model`, `effort`, `title` (masked), `status`
-//!   (masked), its status row, such as a failed request that waits for the
-//!   user, `task` (masked), the start of its newest retained turn's prompt:
-//!   at most 240 bytes, without part of a secret that cut would split, and
-//!   left out when none of it is kept, and `task_bytes`, that prompt's whole
-//!   length,
-//!   `turns_retained`,
-//!   `turns_omitted`, and `tool_calls` {`retained`, `not_succeeded`}, its
-//!   calls in the tool-call window. A subagent that is not open has only
-//!   `open`, `session_id`, and the fields from `task` on. Masked text is cut
-//!   at 400 bytes; a cut `last_reason`, `title`, or `status` comes with
-//!   `<name>_bytes`, its whole masked length. A secret that a display cut
-//!   short and marked with `...` or `…` is masked too.
-//!   After each `subagent` comes a `subagent_turn` for each of its newest 8
-//!   retained turns, newest first: `session_id`, `source` with the
-//!   `subagent_id` that the turn's `tool_call`, `network_call`, and
-//!   `compaction_event` records carry, `outcome` (`running`, or how the turn
-//!   ended, such as `completed` or `failed`), `model`, `effort`,
-//!   `started_at`, and `duration_ms` once it ended.
-//! - `network`: `retained`, `ok`, `errors`, `avg_ms`, `min_ms`, `max_ms`;
-//!   `session` {`calls`, `ok`, `errors`, `total_ms`}, totals that the bounded
-//!   ring does not limit; `complete`, whether the ring holds every call, and
-//!   when it does not, `oldest_retained_at`; `turns_retained`,
-//!   `turns_evicted`. Then a `network_turn` per retained turn: `turn_id`,
-//!   `calls`, `errors`, `subagent_calls`, `total_ms`, `first_started_at`.
-//!   Then a `network_call` per retained call, oldest first: `at`, `model`,
-//!   `kind` (`gateway` for every model call, whatever its provider, or
-//!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
-//!   provider the call went to, `gateway`, `google`, `codex`, `grok`, or a
-//!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
-//!   `response_bytes`, `input_tokens`, `output_tokens`, `web_search_requests`
-//!   (web search calls
-//!   only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
-//!   the masked `gateway_error`, `gateway_schema`, and `request_shape`. A
-//!   gateway call that got a provider result also has `generation_id` (the
-//!   gateway's ID for the generation), `served_by` (the provider that served
-//!   it), and `effort` (the reasoning effort the request sent). The first two
-//!   are cut to 256 bytes and `effort` to 64; each is left out when unknown or
-//!   unsent. A call whose reply reported prompt cache use has
-//!   `cache_read_tokens` and `cache_write_tokens`, and a gateway call that
-//!   streamed reasoning, text, or a tool call's start has `first_output_ms`,
-//!   the time from its start to that output, even when it then failed or was
-//!   cancelled. Web search calls have none of the three.
-//!   The `network` record also has `kept_failures`, the failed calls kept
-//!   apart from the ring, at most 32, which later successful calls never
-//!   push out (0 when none failed); `session.errors` counts every failed
-//!   call. Then a `failed_network_call` per kept failure, oldest first, with
-//!   the `network_call` fields; the `network_call` problems come from these.
-//!   The `network` record also has `os_errors`, the network calls this
-//!   session that failed with an OS error code that Zig has no name for and
-//!   reports as `Unexpected`. Then an `os_error` per kept one, at most 16,
-//!   oldest first: `at`, `call` (`lookup`, `connect`, `read`, `write`,
-//!   `receive`, or `send`), and the code as `errno` and `errno_name`, such as
-//!   `EINVAL`, when the call left one; a `lookup` has none. A request that
-//!   failed with the error `Unexpected` in one of those calls has an
-//!   `os_error` near the time it ended.
-//! - `model_catalog`: `cache` {`state`, `entries`, `last_attempt_age_ms`, and
-//!   after a failure `failure`, `retryable`, `http_status`,
-//!   `anonymous_fallback`}; `selected_model` {`model`, `image_input`,
-//!   `vision`, `file_input`, `tool_use`, `context_window`}; `events`. Then a
-//!   `model_catalog_event` per event: `at`, `sequence`, `event`, `failed`,
-//!   `detail`, `truncated`. Catalog events are recorded even when `FX_TRACE`
-//!   is off.
-//!   The `model_catalog` record also has `kept_failures`, the failed events
-//!   kept apart from the ring, at most 32, which later events never push out
-//!   (0 when none failed), and `session_failures`, every failed event this
-//!   session. Then a `failed_model_catalog_event` per kept failure, oldest
-//!   first, with the `model_catalog_event` fields and the same `sequence`;
-//!   the `model_catalog` problems come from these.
-//! - `sign_in`: `events`, the events the bounded ring holds, at most 32;
-//!   `session_events`, every event this session; `kept_failures`, the failed
-//!   events kept apart from the ring, at most 32, which later successful
-//!   events never push out (a newer failure replaces the oldest);
-//!   `session_failures`, every failed event this session. Then a
-//!   `sign_in_event` per retained event, oldest first: `at`, `sequence`,
-//!   `event`, `failed`, `detail`, and `truncated`, whether the detail was cut
-//!   when recorded. Then a `failed_sign_in_event` per kept failure, oldest
-//!   first, with the same fields and `sequence`. `event` is `lock_wait`, a
-//!   wait for the fx login's `auth.lock` that every fx process sharing the
-//!   login takes (`outcome` `taken`, `given_up`, or the name of another lock
-//!   error, `waited_ms`, and for a failure `limit_ms`);
-//!   `refresh`, one refresh of the saved fx login (`mode`, then `outcome`
-//!   `rotated` or `saved_login_used` with `saved_expired` and `ms`,
-//!   `failed` with the `step` and `err` where it stopped and `ms`, or
-//!   `no_saved_login` with only the `step`, `lock` or `load`, that found no
-//!   login); `issuer`, its request to the issuer (`outcome` `rotated` with
-//!   `ms`, or `failed` with the `step` and `err` where it stopped, `ms`, and
-//!   `login_deleted`, whether fx deleted the saved login after the request
-//!   failed); or `prompt`, a prompt that stopped for its credential or went
-//!   on after a sign-in (`outcome`, then `screen` `main` or `subagent`:
-//!   `credential_failed` with `source`, `reason`, `retryable`, `err`, and
-//!   `notice` `shown` or `not_shown`, but no `turn_id`; `waits_for_sign_in`
-//!   with `turn_id`, when fx holds the prompt for a sign-in after a failed
-//!   credential or a failed or cancelled provider or team preparation; or
-//!   `resumed` with `turn_id` and `trigger`: `auth_completion` after a
-//!   sign-in, `submit` when Enter found the credential current, or `retry`
-//!   when Enter started a new refresh). A `detail` holds only these names,
-//!   counts, and durations, never a token or an account. Sign-in events are
-//!   recorded even when `FX_TRACE` is off.
-//! - `tool_calls`: `retained`, `outcomes` {`succeeded`, `rejected`,
-//!   `command_failed`, `tool_failed`, `runtime_failed`}, `total_ms`, `session`
-//!   {`calls`, `outcomes`, `total_ms`}, `complete`, `web_search_retained`,
-//!   `failed_retained`, the number of `failed_tool_call` records, and
-//!   `failed_complete`, whether they hold every call this session that did
-//!   not succeed.
-//!   Then a `tool_call` per retained local call, oldest first: `at`, `name`,
-//!   `outcome`, `duration_ms`, `source`, `cause` (only for a call that did not
-//!   succeed because an MCP server refused its parameters: which arguments it
-//!   rejected, masked), `args` (masked), `args_bytes`, `args_omitted_bytes`; a call that succeeded has `result_preview` (masked,
-//!   its first useful line, at most 180 bytes) and `result_bytes`, and any
-//!   other call has `result` (masked), `result_bytes`, and
-//!   `result_omitted_bytes`. A `web_fetch` call has no arguments or result.
-//!   A call has `call_id`, the provider's ID for it, which the call's records
-//!   in the session's `log.jsonl` also carry, when the provider gave one. A
-//!   call that did not succeed has `failure_kept` (true) when the trace also
-//!   has its `failed_tool_call` record.
-//!   Then a `web_search_call` per provider-run search: `status` (`ok`, `err`,
-//!   or `pending`).
-//!   Then a `failed_tool_call` per kept failure, oldest first: the newest 32
-//!   calls that did not succeed, which later successful calls do not remove.
-//!   Each has `at`, `name`, `outcome`, `duration_ms`, `source`, `cause`, and
-//!   `call_id` as a `tool_call` has them; `dir`, the folder the tool ran
-//!   against, where a shell call runs when its arguments name no `cwd`; for a
-//!   `shell` run whose command ran with the startup files the snapshot holds,
-//!   which means admission resolves it to the user environment of the login
-//!   shell, as for the default profile, `redefined`, the entries of the
-//!   `shell` record's `redefined` list that its arguments name, left out when
-//!   there are none;
-//!   and `args` and `result` (each masked), with `args_bytes` and
-//!   `result_bytes`. Each keeps up to 8 KiB of its value: a longer value keeps
-//!   its first bytes in `args` or `result` and its last bytes in `args_tail`
-//!   or `result_tail` (masked), and counts the bytes between them in
-//!   `args_omitted_bytes` or `result_omitted_bytes`. A `web_fetch` call has no
-//!   arguments or result.
-//! - `permissions`: `grants`; then a `permission_grant` per grant: `tool`,
-//!   `target` (masked). A crash report whose authority lock was busy writes
-//!   `status` (`unavailable`) and `reason` (`lock_busy`) in place of `grants`,
-//!   and no `permission_grant`.
-//! - `auto_reviews`: the auto-mode safety reviews this session. `reviews`
-//!   counts the reviews fx made or tried, `outcomes` {`clear`, `caution`,
-//!   `unavailable`, `held`, `error`} splits them, and `reused` counts the
-//!   holds fx reused from an earlier review in the same turn without a new
-//!   one; `held_retained`, `held_complete`, `recent_retained`,
-//!   `recent_complete`. Then a `held_auto_review` for each of the newest 32
-//!   reviews that did not clear, which cleared reviews never push out, and an
-//!   `auto_review` for each of the newest 64 reviews; a review can be in both
-//!   lists. Each, oldest first: `at`, `outcome`, `risk` (`low`, `medium`,
-//!   `high`, or `critical`, when the reviewer decided), `reason` (why no
-//!   decision came, or the error's name), `tool`, `origin` (`root` or
-//!   `subagent`), `reused`, `elapsed_ms` (left out for a reused hold),
-//!   `call_id`, `action_kind` (`command`, `shell_input`, `file_mutation`, or
-//!   `tool`; left out when no review started and the call's arguments stand
-//!   in for the action), `action` (masked; the first 240 bytes of the
-//!   command, file path, or tool arguments), `action_bytes`,
-//!   `action_omitted_bytes`, `rationale` (masked; the reviewer's, at most
-//!   1024 bytes), `rationale_bytes`, `rationale_omitted_bytes`. Reviews are
-//!   recorded even when `FX_TRACE` is off.
-//! - `git`: the workspace's git state, read through safe git within 3
-//!   seconds in all. A crash report writes only {`status`: `skipped`, `reason`:
-//!   `crash_report`} and runs no git. `refused`, why fx won't run git here; or `error`:
-//!   `timeout` when the 3 seconds passed (with `timeout_ms`), `signal` when
-//!   a signal ended a git command (with `signal`, its number), or why git
-//!   could not run. With `timeout` or `signal`, `unfinished` maps each field
-//!   git did not finish to `timeout` or `signal`; a git command still
-//!   running at the limit is ended with its process group, the commands
-//!   after it do not start, and the record keeps what finished. Then
-//!   `repository` (left out when unfinished), and in a repository `branch`
-//!   (left out when HEAD is detached or unborn) and these lists of git's
-//!   lines, each left out when git printed nothing, failed, or printed more
-//!   than 1 MiB: `status` (`git status --short --branch`, at most 60
-//!   lines), `commits` (the last 5, one line each), `staged` and `unstaged`
-//!   (`git diff --stat`, at most 30 lines each). A list that was cut has
-//!   `<name>_lines_omitted`.
-//! - `settings`: what the settings files and `FX_*` variables set, as
-//!   `fx config list --show-origin` prints it. `set`, `omitted` past the
-//!   first 200, `unknown_keys`; or `unreadable`, the file fx could not parse,
-//!   with `reason`; or `error`. Then a `setting` per setting, lowest
-//!   precedence first: `key`, `value` (masked, as `fx config list` prints
-//!   it), `origin` (`global`, `workspace`, `project`, `env`, or `default`),
-//!   `file` or `variable`, and `workspace` for a workspace override. Then an
-//!   `unknown_setting` per key fx does not know: `key`, `file`.
-//! - `skills`: `found`, `omitted` past the first 400, `load_problems`. Then
-//!   a `skill` per skill fx found: `name` (masked), `source`; then a
-//!   `skill_problem` per skill or skills folder fx could not load: `scope`
-//!   (`candidate` or `root`), `path` (masked), `source`, `cause`
-//!   (`invalid_metadata`, `linked_candidate_unavailable`, `unreadable`, or
-//!   `oversized`), and for invalid metadata `metadata`, what is wrong with it.
-//!   Every git line, setting key and value, skill name, and path is cut to
-//!   400 bytes; a cut one ends in ` ... (<n> bytes)` with its full size.
-//! - `runtime_context`: `term`, `term_program`, `lang` (each left out when
-//!   unset), `tmux`, `cmux`, `mcp_servers`; then an `mcp_server` per server:
-//!   `name`, `state`, `transport`, `tools`, `signed_in`, `needs_login`,
-//!   `error` (masked). A crash report does not wait for fx to read the saved
-//!   MCP logins, so before it has, `signed_in` is false for every server; the
-//!   `mcp_server` problems read the statuses the same way.
-//! - `mcp_sign_ins`: `retained`, `dropped`, and `capacity`: how MCP sign-ins
-//!   ended in this process, kept in a bounded ring that drops the oldest event
-//!   and counts it. Then an `mcp_sign_in_event` per retained event, oldest
-//!   first: `at`, `sequence`, `server`, `kind` (`signed_in`,
-//!   `signed_in_unchecked`, `sign_in_failed`, `needs_login`, or `not_saved`),
-//!   and `reason`, a fixed word: `none`, why a login is needed (`no_login`,
-//!   `login_refused`, `refresh_refused`, `more_scopes`), why a sign-in ended
-//!   without a token (`discovery`, `registration`, `response`, `mismatch`,
-//!   `redemption`, `cancelled`, `refused`, `insecure_endpoint`,
-//!   `internal_endpoint`, or `metadata_not_json`), or what fx itself did
-//!   (`browser_timeout`, `signed_out`, `config_changed`, `store_unreadable`,
-//!   or `store_write_failed`). These are recorded even when `FX_TRACE` is
-//!   off, and hold no text a server sent.
-//! - `shell`: how fx starts the agent's shell commands in the user's own
-//!   environment, and what the user's startup files change in them.
-//!   `login_shell`, the configured login shell, left out when unknown;
-//!   `runs`, the shell fx runs them with, which differs when fx does not
-//!   support the login shell; `start`, how a command starts: `snapshot_replay`
-//!   (restored from the snapshot of the startup files' aliases and
-//!   functions), `recapture` (the next command captures the startup files
-//!   again, since they changed or a reload was asked), `full_startup` (every
-//!   command reads the startup files, since the capture failed), `capturing`
-//!   (the first command is capturing them), `not_started` (no command yet),
-//!   or `unavailable`, with `start_error`; `start_command`, the shell's
-//!   command line before `-c`; `snapshot` {`state` (`empty`, `capturing`,
-//!   `ready`, or `failed`), then `failure` when it failed, else `dirty` and
-//!   `names`, the number of aliases and functions}; and, only when the
-//!   snapshot is ready, `redefined`, the common commands such as `ls` or
-//!   `cat` that the startup files redefine, a list of {`name`, `kind`
-//!   (`alias` or `function`), `alias_of` (masked), the first word an alias
-//!   runs, left out when it is not plain text}. Alias and function bodies are
-//!   never in the trace.
-//! - `renderer_state`: `layout`, `cursor`, `transcript`, `projection`,
-//!   `replaceable`, and `shadow_grid` with `visible_rows`, a list of {`row`,
-//!   `text` (masked, with the pieces of a secret that a wrap splits also
-//!   masked; all `[redacted]` past 1024 distinct secrets, and from the first
-//!   row that finds the piece compare budget spent onward)}; `shadow_grid` is
-//!   left out when fx has none.
-//! - `renderer_events`: `retained`, `capacity`, `overwritten_before`; then a
-//!   `renderer_event` per event: `at`, `sequence`, `kind`, `detail` (masked),
-//!   `truncated`. These are internal rendering decisions, not what the
-//!   terminal showed.
-//! - `transcript`: `entries` in the transcript and `emitted`; then a
-//!   `transcript_entry` per entry that has text: `at`, `kind` (`raw`, `user`,
-//!   `assistant`, `assistant_table`, `assistant_code_block`,
-//!   `assistant_thematic_rule`, or `semantic_notice`), and `text` (masked),
-//!   with ANSI escapes, blank lines, and banner lines removed. A command output
-//!   entry's rows are masked with the values of the output lines that fx keeps
-//!   for it, so a piece of a secret that a wrap split is masked. They read
-//!   `[redacted]` when fx no longer keeps the line, when it holds more than 1024
-//!   distinct secrets, or when the piece compare budget is spent while they are
-//!   masked.
-//! - `trace_log`, only when a debug trace log is set and not empty: `path`
-//!   (masked), `bytes` read from its end (at most 6 KiB), `older_lines_cut`,
-//!   `lines`; then a `trace_log_line` per line, at most 80: `text` (masked).
-//! - `end`: `records`, the number of records before it.
-//!
-//! ## Adding a record type
-//!
-//! Pick a snake_case `type`, add it to the list above, and write it in
-//! `build` with `begin`, the field helpers of `Records`, and `end`. A summary
-//! record whose counts are known only after its items are written collects
-//! them in a `Buffer` first, as `writeProblems` does.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -439,17 +48,11 @@ const output_limit_problems_shown: usize = 5;
 const trace_tail_bytes: usize = 6 * 1024;
 const trace_max_lines: usize = 80;
 
-/// Writes trace records, one JSON object per line. `begin` starts a record
-/// with its `type`, the field helpers add typed fields, and `end` finishes
-/// the line. Every string goes through `text` or `masked`, which make it valid
-/// UTF-8, because `std.json.Stringify` writes a byte slice that is not valid
-/// UTF-8 as an array of numbers instead of a string.
 const Records = struct {
     out: *std.Io.Writer,
     arena: std.mem.Allocator,
     json: std.json.Stringify,
     count: usize = 0,
-    /// The saved crash report that this trace includes, set by `writeLastCrash`.
     included_crash: ?IncludedCrash = null,
 
     fn init(out: *std.Io.Writer, arena: std.mem.Allocator) Records {
@@ -487,7 +90,6 @@ const Records = struct {
         try self.json.endArray();
     }
 
-    /// Starts an object inside an array.
     fn beginItem(self: *Records) !void {
         try self.json.beginObject();
     }
@@ -496,7 +98,6 @@ const Records = struct {
         try self.json.endObject();
     }
 
-    /// A string inside an array.
     fn itemText(self: *Records, value: []const u8) !void {
         try self.json.write(try validUtf8(self.arena, value));
     }
@@ -506,40 +107,32 @@ const Records = struct {
         try self.json.write(try validUtf8(self.arena, value));
     }
 
-    /// Text with obvious secrets replaced by `[redacted]`.
     fn masked(self: *Records, name: []const u8, value: []const u8) !void {
         try self.text(name, try text_utils.maskSecretsCutShort(self.arena, value));
     }
 
-    /// Text that is left out when it is empty.
     fn optionalText(self: *Records, name: []const u8, value: []const u8) !void {
         if (value.len > 0) try self.text(name, value);
     }
 
-    /// Masked text that is left out when it is empty.
     fn optionalMasked(self: *Records, name: []const u8, value: []const u8) !void {
         if (value.len > 0) try self.masked(name, value);
     }
 
-    /// A tool payload masked as `maskToolText` masks it.
     fn maskedTool(self: *Records, name: []const u8, value: []const u8) !void {
         try self.text(name, try maskToolText(self.arena, value));
     }
 
-    /// A masked tool payload that is left out when it is empty.
     fn optionalMaskedTool(self: *Records, name: []const u8, value: []const u8) !void {
         if (value.len > 0) try self.maskedTool(name, value);
     }
 
     fn number(self: *Records, name: []const u8, value: anytype) !void {
-        // Text goes through `text`, which makes it valid UTF-8.
         comptime std.debug.assert(@typeInfo(@TypeOf(value)) == .int or @typeInfo(@TypeOf(value)) == .comptime_int);
         try self.json.objectField(name);
         try self.json.write(value);
     }
 
-    /// A value that is already parsed JSON, written under `name` with the same
-    /// fields and values.
     fn parsedValue(self: *Records, name: []const u8, value: std.json.Value) !void {
         try self.json.objectField(name);
         try self.json.write(value);
@@ -550,33 +143,25 @@ const Records = struct {
         try self.json.write(value);
     }
 
-    /// A time as `<name>` (ISO 8601 UTC) and `<name>_ms`; nothing when it is
-    /// unknown or outside the years 1970 to 9999. A time can come from a file
-    /// on disk, such as the last-shutdown report, so it is checked here.
     fn time(self: *Records, comptime name: []const u8, ms: i64) !void {
-        // ISO 8601 writes a year past 9999 with more than four digits, and
-        // `formatUtc` overflows on a year past 65535.
         if (ms <= 0 or ms > local_time.max_timestamp_ms) return;
         var buf: [40]u8 = undefined;
         try self.text(name, try formatUtc(&buf, ms));
         try self.number(name ++ "_ms", ms);
     }
 
-    /// Writes the source of a call: the parent agent or a subagent.
     fn source(self: *Records, subagent_id: u64) !void {
         if (subagent_id == 0) return self.text("source", "parent");
         try self.text("source", "subagent");
         try self.number("subagent_id", subagent_id);
     }
 
-    /// Adds records that a `Buffer` collected.
     fn appendBuffer(self: *Records, buffer: *Buffer) !void {
         try self.out.writeAll(buffer.bytes.written());
         self.count += buffer.records.count;
     }
 };
 
-/// Records collected before the summary record that counts them.
 const Buffer = struct {
     bytes: std.Io.Writer.Allocating,
     records: Records,
@@ -613,41 +198,27 @@ pub fn formatUtc(buf: []u8, ms: i64) ![]const u8 {
     });
 }
 
-/// `ms` as a UTC clock time to the minute, such as `2026-11-18 01:42 UTC`. The
-/// time must be one that `formatUtc` accepts, so check it first.
 pub fn formatUtcMinute(buf: []u8, ms: i64) ![]const u8 {
     var iso_buf: [40]u8 = undefined;
     const iso = try formatUtc(&iso_buf, ms);
     return std.mem.print(buf, "{s} {s} UTC", .{ iso[0..10], iso[11..16] });
 }
 
-/// A saved crash report that a trace includes. A report is included only when it
-/// has a time, so the time is always here.
 pub const IncludedCrash = struct {
-    /// When the crash was saved, in Unix milliseconds.
     at_ms: i64,
 };
 
-/// A trace, and the saved crash report that it includes, if any.
 const BuiltTrace = struct {
-    /// The trace's JSON Lines bytes. The caller owns them.
     bytes: []u8,
-    /// The crash report that the trace includes as `last_crash`, or null.
     crash: ?IncludedCrash,
 };
 
-/// Returns the trace as JSONL bytes that the caller owns, with the crash report
-/// it includes, if any.
 pub fn build(app: anytype) !BuiltTrace {
     return buildReport(app, null);
 }
 
-/// Returns the trace as JSONL bytes that the caller owns. With `fatal`, the
-/// report also holds a `fatal_error` record right after the header, which
-/// names the error that ended the session.
 fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     const App = @TypeOf(app.*);
-    // Read once, so every age check in this trace uses the same time.
     const now_ms = io_mod.milliTimestamp();
     var arena_state = std.heap.ArenaAllocator.init(app.alloc);
     defer arena_state.deinit();
@@ -659,11 +230,9 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     const r = &records;
 
     const agent = agents.screenAgentOf(app);
-    // Only the UI loop thread writes the history; workers read copies, so this read needs no lock.
     const history = agent.session.agent.history.items;
     const permission_view = app_permission_runtime.Runtime(App).viewOf(app, agent);
     const permission_grants = try grantsForReport(app, agent, arena, fatal != null);
-    // Taken once, so the failed calls and the shell record agree.
     const shell_view = try arena.create(shell_snapshot.TraceView);
     shell_view.* = shell_snapshot.processOwner().traceView();
 
@@ -673,7 +242,6 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     try writeCurrentState(r, app, fatal != null);
     try writeProblems(r, app, fatal != null);
     try writeLastShutdownRead(r, app_lifecycle.readLastShutdownReport(arena));
-    // A crash report never embeds an older crash report, so the file cannot grow on each crash.
     if (fatal == null) try writeLastCrashRead(r, readLastCrashReport(arena), now_ms);
     try writeCompaction(r);
     try writeInterruptedTurn(r, history);
@@ -691,12 +259,9 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     try writeRuntimeContext(r, app, fatal != null);
     try writeMcpSignIns(r, app);
     try writeShell(r, shell_view, shell_resolver.configuredLoginShellInto(try arena.alloc(u8, std.Io.Dir.max_path_bytes)));
-    // Prepared first: masking the transcript collects the secrets the visible rows need.
     const notebook = &app.shell.notebook;
     const command_lines = try commandLines(arena, notebook);
     var secrets: text_utils.SecretValues = .{};
-    // One budget and one set of drop logs for the whole trace, shared by the
-    // transcript and the visible rows.
     var masking: PieceMasking = .{};
     const transcript = try prepareTranscript(r, notebook.entries.items, &command_lines, &secrets, &masking);
     try writeRendererState(r, app, &secrets, &masking);
@@ -709,8 +274,6 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     return .{ .bytes = try out.toOwnedSlice(), .crash = records.included_crash };
 }
 
-/// The trace log path a report names: only a path that a trace actually opened.
-/// A refused path is never reported, even when `FX_TRACE_LOG` names it.
 fn traceLogPath() ?[]const u8 {
     return debug_trace.activeLogPath();
 }
@@ -726,8 +289,6 @@ fn writeHeader(r: *Records, fx_version: []const u8, now_ms: i64) !void {
     try r.end();
 }
 
-/// The `fatal_error` record: the name of the error that ended the session and
-/// the same plain words fx shows for it.
 fn writeFatalError(r: *Records, err: anyerror) !void {
     var words: [128]u8 = undefined;
     try r.begin("fatal_error");
@@ -765,23 +326,16 @@ fn writeSummary(r: *Records, app: anytype, permission_mode: []const u8) !void {
     try r.end();
 }
 
-/// The worker's state for the report. A crash report reads it only while the
-/// worker lock is free, so the save never waits on a worker (`RULES.md` R2.3).
-/// Null means the state is unavailable.
 fn workerStateForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.mem.Allocator, crash_report: bool) ?worker_runtime.StateSnapshot {
     if (crash_report) return worker.trySnapshotState(alloc) catch null;
     return worker.snapshotState(alloc) catch null;
 }
 
-/// The worker's pending questions for the report, read the same way.
 fn pendingQuestionsForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.mem.Allocator, crash_report: bool) ?worker_runtime.PendingQuestionBatchSnapshot {
     if (crash_report) return worker.trySnapshotPendingQuestionBatch(alloc) catch null;
     return worker.snapshotPendingQuestionBatch(alloc) catch null;
 }
 
-/// Writes the `worker` and `pending_questions` objects of `current_state`. A
-/// crash report whose worker lock is busy writes `worker` as unavailable and
-/// leaves the questions out.
 fn writeWorkerState(r: *Records, worker: *worker_runtime.WorkerRuntime, crash_report: bool) !void {
     if (workerStateForReport(worker, r.arena, crash_report)) |state| {
         defer state.deinit(r.arena);
@@ -896,7 +450,6 @@ fn envTruthy(name: []const u8) bool {
         std.ascii.eqlIgnoreCase(trimmed, "on");
 }
 
-/// Writes the `auth` object of `current_state`.
 fn writeAuthState(r: *Records, app: anytype) !void {
     const App = @TypeOf(app.*);
     if (comptime !@hasField(App, "auth")) return;
@@ -913,9 +466,6 @@ fn writeProcess(r: *Records, crash_report: bool) !void {
     try r.beginObject("process");
     try r.number("pid", pid);
     if (countOpenFileDescriptors()) |fd_count| try r.number("open_fds", fd_count);
-    // A crash report saves while the terminal is still raw, and nothing bounds
-    // `ps`, so it runs no `ps` and records the memory as unavailable, the object
-    // with a `status` that `/trace` gives a section it cannot read.
     if (crash_report) {
         try r.beginObject("memory");
         try r.text("status", "unavailable");
@@ -926,8 +476,6 @@ fn writeProcess(r: *Records, crash_report: bool) !void {
     try r.endObject();
 }
 
-/// Writes `ps -o pid,ppid,rss,vsz,etime,stat` output as `memory`, or as
-/// `memory_lines` when it has another shape.
 fn writeProcessMemory(r: *Records, ps_output: []const u8) !void {
     const trimmed = std.mem.trim(u8, ps_output, " \t\r\n");
     if (trimmed.len == 0) return;
@@ -1013,7 +561,6 @@ fn processMemorySnapshot(alloc: std.mem.Allocator, pid: std.c.pid_t) ![]u8 {
     return result.stdout;
 }
 
-/// Writes the `problems` record and a `problem` record for each problem.
 noinline fn writeProblems(r: *Records, app: anytype, crash_report: bool) !void {
     const later = try Buffer.create(r.arena);
     const p = &later.records;
@@ -1040,7 +587,6 @@ fn beginProblem(p: *Records, comptime kind: []const u8) !void {
     try p.text("kind", kind);
 }
 
-/// A crash report whose worker lock is busy says so, in place of the active turn.
 fn writeWorkerUnavailableProblem(p: *Records) !void {
     try beginProblem(p, "worker_unavailable");
     try p.text("reason", "lock_busy");
@@ -1086,8 +632,6 @@ fn writeSessionTitleProblem(p: *Records, app: anytype) !void {
     try p.end();
 }
 
-/// The newest failed calls. They come from the kept failures, not the
-/// window, so later successful calls never remove them.
 fn writeNetworkProblems(p: *Records) !void {
     const calls = try p.arena.alloc(diagnostics.NetworkCall, diagnostics.failed_network_call_capacity);
     const count = diagnostics.snapshotFailedNetworkCalls(calls);
@@ -1105,7 +649,6 @@ fn writeNetworkProblems(p: *Records) !void {
     }
 }
 
-/// The newest OS errors behind network calls that failed as `Unexpected`.
 fn writeOsErrorProblems(p: *Records) !void {
     if (comptime !diagnostics.os_errors_kept) return;
     var notes: [diagnostics.os_error_capacity]diagnostics.OsError = undefined;
@@ -1126,8 +669,6 @@ fn writeOsErrorFields(r: *Records, note: diagnostics.OsError) !void {
     if (note.errnoName()) |name| try r.text("errno_name", try r.arena.print("E{s}", .{name}));
 }
 
-/// The newest failed calls come from the kept failures, not the window, so
-/// later successful calls never remove them.
 fn writeToolProblems(p: *Records) !void {
     const calls = try p.arena.alloc(diagnostics.FailedToolCall, diagnostics.failed_tool_call_capacity);
     const count = diagnostics.snapshotFailedToolCalls(calls);
@@ -1142,8 +683,6 @@ fn writeToolProblems(p: *Records) !void {
     }
 }
 
-/// The newest failed compaction events, from the kept failures rather than
-/// the window, so later events never remove them.
 fn writeCompactionProblems(p: *Records) !void {
     const events = try p.arena.alloc(diagnostics.CompactionEvent, diagnostics.failed_compaction_event_capacity);
     const count = diagnostics.snapshotFailedCompactionEvents(events);
@@ -1161,18 +700,12 @@ fn writeCompactionProblems(p: *Records) !void {
     }
 }
 
-/// The MCP servers' statuses for the report, or null with no MCP host. A
-/// crash report does not wait for the saved logins to be read, which can wait
-/// on the Keychain, so until they are read every server reads as not signed
-/// in (`RULES.md` R2.3). It reads none from an app without that read.
 fn mcpStatusesForReport(app: anytype, alloc: std.mem.Allocator, crash_report: bool) @TypeOf(app.mcpHostStatuses(alloc)) {
     if (!crash_report) return app.mcpHostStatuses(alloc);
     if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesNow")) return null;
     return app.mcpHostStatusesNow(alloc);
 }
 
-/// The MCP servers that need someone to act: down, retrying, missing a
-/// variable, or waiting for a login.
 fn writeMcpHostProblems(p: *Records, app: anytype, crash_report: bool) !void {
     if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatuses")) return;
     const statuses = (try mcpStatusesForReport(app, p.arena, crash_report)) orelse return;
@@ -1198,8 +731,6 @@ fn writeMcpHostProblems(p: *Records, app: anytype, crash_report: bool) !void {
 
 const McpIssue = enum { failed, retrying, missing_env, invalid_env, needs_login };
 
-/// Why `server` needs a login, as the newest sign-in event says it, or null
-/// when none is kept.
 fn signInReason(arena: std.mem.Allocator, app: anytype, server: []const u8) !?[]const u8 {
     if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostSignInEvents")) return null;
     const snap = try app.mcpHostSignInEvents(arena);
@@ -1207,10 +738,6 @@ fn signInReason(arena: std.mem.Allocator, app: anytype, server: []const u8) !?[]
     return event.reason.name();
 }
 
-/// Failed model-catalog loads, capability lookup misses, and image gate
-/// rejections, so an unverifiable capability is never reported as no problem.
-/// They come from the kept failures, so later catalog events never remove
-/// them.
 fn writeModelCatalogProblems(p: *Records) !void {
     var events: [diagnostics.failed_model_catalog_event_capacity]diagnostics.ModelCatalogEvent = undefined;
     const count = diagnostics.snapshotFailedModelCatalogEvents(&events);
@@ -1227,9 +754,6 @@ fn writeModelCatalogProblems(p: *Records) !void {
     }
 }
 
-/// The newest failed sign-in events: a refresh, an issuer request, or an
-/// `auth.lock` wait that failed, or a prompt that waits for a sign-in. They
-/// come from the kept failures, so later sign-in events never remove them.
 fn writeSignInProblems(p: *Records) !void {
     var events: [diagnostics.failed_sign_in_event_capacity]diagnostics.SignInEvent = undefined;
     const count = diagnostics.snapshotFailedSignInEvents(&events);
@@ -1245,9 +769,6 @@ fn writeSignInProblems(p: *Records) !void {
     }
 }
 
-/// The newest replies cut off at their output limit while they called tools.
-/// The provider answered each with a success, so the network problems never
-/// list them.
 fn writeOutputLimitProblems(p: *Records) !void {
     var stops: [diagnostics.output_limit_stop_capacity]diagnostics.OutputLimitStop = undefined;
     const count = diagnostics.snapshotOutputLimitStops(&stops);
@@ -1272,8 +793,6 @@ fn writeOutputLimitProblems(p: *Records) !void {
     }
 }
 
-/// Writes the last-shutdown section for a read of the saved report. A report
-/// that cannot be read as a regular file is `unreadable`.
 fn writeLastShutdownRead(r: *Records, read: io_mod.FileRead) !void {
     switch (read) {
         .bytes => |bytes| try writeLastShutdown(r, bytes),
@@ -1286,7 +805,6 @@ fn writeLastShutdownRead(r: *Records, read: io_mod.FileRead) !void {
     }
 }
 
-/// `contents` is the saved last-shutdown report, or null when there is none.
 fn writeLastShutdown(r: *Records, contents: ?[]const u8) !void {
     try r.begin("last_shutdown");
     const report = contents orelse {
@@ -1319,13 +837,8 @@ fn writeLastShutdown(r: *Records, contents: ?[]const u8) !void {
     try r.end();
 }
 
-/// The most bytes of the saved crash report that `readLastCrashReport` reads.
-/// A longer file reads as `too_large`.
 const last_crash_max_bytes = 16 * 1024 * 1024;
 
-/// The crash report that `writeCrashReport` saved, read for the /trace report.
-/// The bytes are allocated in `alloc`. A home folder that is not known reads as
-/// missing.
 fn readLastCrashReport(alloc: std.mem.Allocator) io_mod.FileRead {
     const home = io_mod.homeDir() orelse return .missing;
     const path = profile_paths.lastCrashReportPath(alloc, home) catch return .unreadable;
@@ -1333,14 +846,10 @@ fn readLastCrashReport(alloc: std.mem.Allocator) io_mod.FileRead {
     return readLastCrashReportAt(alloc, path);
 }
 
-/// Reads the crash report at `path`, as `readLastCrashReport` does.
 fn readLastCrashReportAt(alloc: std.mem.Allocator, path: []const u8) io_mod.FileRead {
     return io_mod.readRegularFile(alloc, path, last_crash_max_bytes);
 }
 
-/// Writes the last-crash section for a read of the saved report. A report that
-/// cannot be read as a regular file is `unreadable`; one over the cap is
-/// `too_large`; a missing one is `none`.
 fn writeLastCrashRead(r: *Records, read: io_mod.FileRead, now_ms: i64) !void {
     switch (read) {
         .bytes => |bytes| try writeLastCrash(r, bytes, now_ms),
@@ -1350,10 +859,6 @@ fn writeLastCrashRead(r: *Records, read: io_mod.FileRead, now_ms: i64) !void {
     }
 }
 
-/// `contents` is the saved crash report, or null when there is none. Its
-/// first two lines must be the `fx_trace` header and the `fatal_error` record.
-/// Every JSON object line is then embedded as a `last_crash_record`; other
-/// lines are counted as skipped.
 fn writeLastCrash(r: *Records, contents: ?[]const u8, now_ms: i64) !void {
     const report = contents orelse return writeLastCrashStatus(r, "none");
     var objects: std.ArrayList(std.json.Value) = .empty;
@@ -1381,7 +886,6 @@ fn writeLastCrash(r: *Records, contents: ?[]const u8, now_ms: i64) !void {
     const known_at_ms = knownTime(crash_at_ms);
     const check = checkCrashReport(crash_at_ms, now_ms);
     if (check != .current) {
-        // The report stays on disk, but `/trace` shows only its status and time.
         try r.begin("last_crash");
         try r.text("status", @tagName(check));
         if (known_at_ms) |ms| try r.time("at", ms);
@@ -1412,27 +916,16 @@ fn writeLastCrashStatus(r: *Records, status: []const u8) !void {
     try r.end();
 }
 
-/// How old a crash can be and still be shown in `/trace`: 24 hours.
 const crash_report_max_age_ms: i64 = 24 * 60 * 60 * 1000;
-/// How far a crash time may be ahead of the clock, for clock skew: 5 minutes.
 const crash_report_max_skew_ms: i64 = 5 * 60 * 1000;
 
-/// Whether `/trace` shows a saved crash report, and if not, the `status` that
-/// it shows in its place.
 const CrashReportCheck = enum {
-    /// Shown: the crash is at most `crash_report_max_age_ms` old, and at most
-    /// `crash_report_max_skew_ms` ahead of the clock.
     current,
-    /// The crash was more than `crash_report_max_age_ms` before now.
     stale,
-    /// The crash time is more than `crash_report_max_skew_ms` after now.
     future,
-    /// The report has no usable time.
     undated,
 };
 
-/// The one place that decides which saved crash reports `/trace` shows. Times
-/// outside the years 1970 to 9999 count as no time.
 fn checkCrashReport(crash_at_ms: ?i64, now_ms: i64) CrashReportCheck {
     const at_ms = knownTime(crash_at_ms) orelse return .undated;
     if (at_ms > now_ms + crash_report_max_skew_ms) return .future;
@@ -1440,30 +933,21 @@ fn checkCrashReport(crash_at_ms: ?i64, now_ms: i64) CrashReportCheck {
     return .current;
 }
 
-/// The time of a saved crash: the `fatal_error` line's `at_ms`. Null when the key
-/// is missing or its value is not a whole number. Both writers set `at` and
-/// `at_ms` together, so a report without `at_ms` has no time.
 fn crashTimeMs(crash: std.json.ObjectMap) ?i64 {
     const value = crash.get("at_ms") orelse return null;
     return if (value == .integer) value.integer else null;
 }
 
-/// `ms` when `formatUtc` can write it, or null when it is unknown or outside
-/// the years 1970 to 9999.
 fn knownTime(ms: ?i64) ?i64 {
     const value = ms orelse return null;
     if (value <= 0 or value > local_time.max_timestamp_ms) return null;
     return value;
 }
 
-/// Writes `object[key]` as the text field `name`, with obvious secrets masked.
 fn maskedTextField(r: *Records, name: []const u8, object: std.json.ObjectMap, key: []const u8) !void {
     if (object.get(key)) |value| if (value == .string) try r.masked(name, value.string);
 }
 
-/// The record as `/trace` shows it. The message of a `fatal_error` record is
-/// masked as the `last_crash` message is. The change is made on a copy, so the
-/// parsed record is not changed.
 fn shownRecord(arena: std.mem.Allocator, object: std.json.Value) !std.json.Value {
     const crash = recordOfType(object, "fatal_error") orelse return object;
     const message = crash.get("message") orelse return object;
@@ -1473,8 +957,6 @@ fn shownRecord(arena: std.mem.Allocator, object: std.json.Value) !std.json.Value
     return .{ .object = copy };
 }
 
-/// The line's JSON object, or null when the line is not one. Running out of
-/// memory is the only error.
 fn parseObjectLine(arena: std.mem.Allocator, line: []const u8) !?std.json.Value {
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -1483,7 +965,6 @@ fn parseObjectLine(arena: std.mem.Allocator, line: []const u8) !?std.json.Value 
     return if (value == .object) value else null;
 }
 
-/// The object of `value` when it is a record of `record_type`, else null.
 fn recordOfType(value: ?std.json.Value, record_type: []const u8) ?std.json.ObjectMap {
     const found = value orelse return null;
     if (found != .object) return null;
@@ -1492,13 +973,10 @@ fn recordOfType(value: ?std.json.Value, record_type: []const u8) ?std.json.Objec
     return found.object;
 }
 
-/// Writes `object[key]` as the text field `name` when it is a string.
 fn textField(r: *Records, name: []const u8, object: std.json.ObjectMap, key: []const u8) !void {
     if (object.get(key)) |value| if (value == .string) try r.text(name, value.string);
 }
 
-/// The always-on compaction decisions and failures, so a shared trace
-/// explains what compaction did even when FX_TRACE was off.
 fn writeCompaction(r: *Records) !void {
     const events = try r.arena.alloc(diagnostics.CompactionEvent, diagnostics.compaction_ring_capacity);
     const count = diagnostics.snapshotCompactionEvents(events);
@@ -1513,7 +991,6 @@ fn writeCompaction(r: *Records) !void {
     try r.number("failed", failed);
     try r.number("overwritten_before", if (count > 0) events[0].sequence -| 1 else 0);
     try r.number("kept_failures", kept_count);
-    // Read after the snapshot, so it is never less than `kept_failures`.
     try r.number("session_failures", diagnostics.compactionFailureCount());
     try r.end();
     for (events[0..count]) |*event| {
@@ -1536,9 +1013,6 @@ fn writeCompactionEventFields(r: *Records, event: *const diagnostics.CompactionE
     if (event.step_id != 0) try r.number("step_id", event.step_id);
     if (event.subagent_id != 0) try r.number("subagent_id", event.subagent_id);
     try r.boolean("failed", event.failed);
-    // A detail holds internal counters and names, and for a failed
-    // summary request the provider's error text, which was masked when
-    // it was recorded (src/core/compactor/trace.zig).
     if (event.detail_len > 0) try r.text("detail", try neutralized(r.arena, event.detail()));
     try r.boolean("truncated", event.truncated);
 }
@@ -1567,8 +1041,6 @@ fn writeInterruptedTurn(r: *Records, history: []const types.HistoryTurn) !void {
     try r.end();
 }
 
-/// The retained session title outcome, so a shared trace can explain why a
-/// session has no generated title even when FX_TRACE was off.
 fn writeSessionTitle(r: *Records, app: anytype) !void {
     const App = @TypeOf(app.*);
     if (comptime !agents.hasAgentField(App, "session_persistence")) return;
@@ -1606,34 +1078,19 @@ fn writeSessionTitle(r: *Records, app: anytype) !void {
     try r.end();
 }
 
-/// Turns written for one subagent, newest first.
 const subagent_turns_shown: usize = 8;
-/// Bytes kept of a subagent's masked title, status row, task, and failure
-/// reason.
 const subagent_text_max_bytes: usize = 400;
 
-/// What the subagent records read.
 const SubagentsInput = struct {
-    /// The app's subagents, in the order they started.
     rows: []const app_agents_runtime.TraceRow = &.{},
-    /// Their hosts' registry entries.
     registry: []const subagent_tool_host.Runtime.TraceChild = &.{},
-    /// Set when a host's registry could not be read.
     registry_error: ?anyerror = null,
-    /// Set in a crash report, which reads no registry.
     registry_skipped: bool = false,
-    /// The retained subagent turns, oldest first.
     turns: []const diagnostics.SubagentTurn = &.{},
     turns_total: u64 = 0,
-    /// The tool-call window, oldest first.
     calls: []const diagnostics.ToolCallMetric = &.{},
 };
 
-/// Each subagent with what the agent list and its host's registry say of
-/// it, and its newest turns, so the `subagent_id` of a tool or network call
-/// names one subagent. A crash report reads no host's registry: its locks
-/// guard a disk read that another thread can hold while the save waits
-/// (`RULES.md` R2.3).
 fn writeSubagents(r: *Records, app: anytype, crash_report: bool) !void {
     const App = @TypeOf(app.*);
     var input: SubagentsInput = .{};
@@ -1712,8 +1169,6 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
         try endSubagentRecord(r, input, row.id);
     }
 
-    // A session with retained turns and no open subagent, such as a closed
-    // one, listed once at its newest turn.
     var index = input.turns.len;
     while (index > 0) {
         index -= 1;
@@ -1727,9 +1182,6 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
     }
 }
 
-/// Ends subagent `session_id`'s record with its task, its retained turns,
-/// and its calls in the tool-call window, then writes its newest turns,
-/// newest first.
 fn endSubagentRecord(r: *Records, input: SubagentsInput, session_id: []const u8) !void {
     var retained: usize = 0;
     var index = input.turns.len;
@@ -1779,8 +1231,6 @@ fn endSubagentRecord(r: *Records, input: SubagentsInput, session_id: []const u8)
     }
 }
 
-/// Writes `value` masked and cut, with `<name>_bytes` when it was cut, or
-/// nothing when it is empty.
 fn writeSubagentText(r: *Records, comptime name: []const u8, value: []const u8) !void {
     if (value.len == 0) return;
     const masked = try text_utils.maskSecretsCutShort(r.arena, value);
@@ -1789,11 +1239,6 @@ fn writeSubagentText(r: *Records, comptime name: []const u8, value: []const u8) 
     if (kept.len < masked.len) try r.number(name ++ "_bytes", masked.len);
 }
 
-/// `value` with secrets masked, cut to `subagent_text_max_bytes` on a UTF-8
-/// boundary. Masking comes first, so this cut never splits a secret the mask
-/// would have found. A task comes already cut from the turn ring, which keeps
-/// no part of a secret its cut splits (`text_utils.secretSafePrefixLen`), so
-/// no part of a secret that cut shortened reaches the mask.
 fn maskedSubagentText(r: *Records, value: []const u8) ![]const u8 {
     return text_utils.utf8PrefixByBytes(try text_utils.maskSecretsCutShort(r.arena, value), subagent_text_max_bytes);
 }
@@ -1813,8 +1258,6 @@ fn findSubagentTurn(turns: []const diagnostics.SubagentTurn, subagent_id: u64) ?
     return null;
 }
 
-/// Whether a turn newer than `index` ran for `session_id`, so that session
-/// is listed already.
 fn sessionListedAfter(turns: []const diagnostics.SubagentTurn, index: usize, session_id: []const u8) bool {
     for (turns[index + 1 ..]) |*turn| if (std.mem.eql(u8, turn.sessionId(), session_id)) return true;
     return false;
@@ -1848,20 +1291,14 @@ fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall) !vo
     try r.optionalText("generation_id", call.generationId());
     try r.optionalText("served_by", call.servedBy());
     try r.optionalText("effort", call.effort());
-    // Gateway text comes from outside fx, so it is masked like tool output.
     try r.optionalMasked("gateway_error", call.gatewayErrorMessage());
     try r.optionalMasked("gateway_schema", call.gatewaySchemaDiagnostic());
     try r.optionalMasked("request_shape", call.gatewayRequestShape());
 }
 
-/// Session-wide totals, the per-turn rollup, and whether the bounded ring
-/// still holds every call, so a trace is never read as the whole session
-/// when the ring has dropped older calls.
 noinline fn writeNetwork(r: *Records) !void {
     const calls = try r.arena.alloc(diagnostics.NetworkCall, diagnostics.network_ring_capacity);
     const count = diagnostics.snapshotNetworkCalls(calls);
-    // Before the totals, so `session.errors` is never less than
-    // `kept_failures`.
     const kept = try r.arena.alloc(diagnostics.NetworkCall, diagnostics.failed_network_call_capacity);
     const kept_count = diagnostics.snapshotFailedNetworkCalls(kept);
     var ok_count: u64 = 0;
@@ -1932,9 +1369,6 @@ noinline fn writeNetwork(r: *Records) !void {
     }
 }
 
-/// Catalog cache state, the selected model's resolved capabilities, and the
-/// always-on catalog events, so a shared trace explains why an image or a
-/// capability-dependent feature was rejected.
 fn writeModelCatalog(r: *Records, app: anytype) !void {
     const App = @TypeOf(app.*);
     var events: [diagnostics.model_catalog_ring_capacity]diagnostics.ModelCatalogEvent = undefined;
@@ -1971,7 +1405,6 @@ fn writeModelCatalog(r: *Records, app: anytype) !void {
     }
     try r.number("events", count);
     try r.number("kept_failures", kept_count);
-    // Read after the snapshot, so it is never less than `kept_failures`.
     try r.number("session_failures", diagnostics.modelCatalogFailureCount());
     try r.end();
 
@@ -1987,8 +1420,6 @@ fn writeModelCatalog(r: *Records, app: anytype) !void {
     }
 }
 
-/// The always-on sign-in events and the failed ones kept apart from them, so
-/// a shared trace shows why a prompt waited for a sign-in without FX_TRACE.
 fn writeSignIn(r: *Records) !void {
     var events: [diagnostics.sign_in_ring_capacity]diagnostics.SignInEvent = undefined;
     const count = diagnostics.snapshotSignInEvents(&events);
@@ -1997,7 +1428,6 @@ fn writeSignIn(r: *Records) !void {
 
     try r.begin("sign_in");
     try r.number("events", count);
-    // Read after the snapshots, so neither is ever less than what they hold.
     try r.number("session_events", diagnostics.signInEventCount());
     try r.number("kept_failures", kept_count);
     try r.number("session_failures", diagnostics.signInFailureCount());
@@ -2072,7 +1502,6 @@ fn writeTraceTextNeutralized(writer: *std.Io.Writer, text: []const u8) !void {
     try writer.writeAll(text[written_through..]);
 }
 
-/// `text` with internal search tool names written as `web_search`.
 fn neutralized(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     try writeTraceTextNeutralized(&out.writer, text);
@@ -2087,8 +1516,6 @@ fn writeFailedToolCallFields(r: *Records, call: *const diagnostics.FailedToolCal
     try writeCallFields(r, call, call.result.head());
 }
 
-/// The fields of a window or a kept call. `result` is the start of its
-/// result, where an MCP refusal names its cause.
 fn writeCallFields(r: *Records, call: anytype, result: []const u8) !void {
     try r.time("at", call.started_at_ms);
     try r.text("name", traceToolDisplayName(call.name()));
@@ -2096,11 +1523,8 @@ fn writeCallFields(r: *Records, call: anytype, result: []const u8) !void {
     try r.number("duration_ms", call.duration_ms);
     try r.source(call.subagent_id);
     if (call.outcome != .succeeded) {
-        // Why an MCP server refused the call's parameters, so the call doesn't
-        // read as a limit or a crash. `invalidParamsCause` masks it.
         if (try mcp_tool_result.invalidParamsCause(r.arena, result)) |cause| try r.text("cause", cause);
     }
-    // The provider's ID, the `call_id` of the call's session-log records.
     try r.optionalText("call_id", call.callId());
 }
 
@@ -2239,8 +1663,6 @@ fn failureIsKept(failed: []const diagnostics.FailedToolCall, call: *const diagno
     return false;
 }
 
-/// A kept failure, whole up to its head and tail cuts. Unlike the window,
-/// later successful calls never push these out.
 fn writeFailedToolCall(
     r: *Records,
     call: *const diagnostics.FailedToolCall,
@@ -2249,7 +1671,6 @@ fn writeFailedToolCall(
     try r.begin("failed_tool_call");
     try writeFailedToolCallFields(r, call);
     try r.optionalText("dir", call.dir());
-    // Only a command that read the startup files ran their aliases.
     if (shell_view) |view| {
         if (call.reads_startup_files) try writeRedefinedWordsInCall(r, view, call);
     }
@@ -2258,8 +1679,6 @@ fn writeFailedToolCall(
     try r.end();
 }
 
-/// Lists the common commands a failed shell call used that the user's
-/// startup files redefine, such as `ls` running eza.
 fn writeRedefinedWordsInCall(
     r: *Records,
     view: *const shell_snapshot.TraceView,
@@ -2283,8 +1702,6 @@ fn writeRedefinedCommand(r: *Records, entry: *const shell_snapshot.RedefinedComm
     try r.endItem();
 }
 
-/// Whether `word` is a whole word of a tool call's JSON arguments. A JSON
-/// escape such as `\n` separates words, as the newline it stands for does.
 fn traceTextHasWord(text: []const u8, word: []const u8) bool {
     var index: usize = 0;
     while (index < text.len) {
@@ -2310,8 +1727,6 @@ fn isTraceWordSeparator(byte: u8) bool {
     };
 }
 
-/// Writes `<name>` (masked) and `<name>_bytes`, and for a value longer than
-/// the kept bytes, `<name>_omitted_bytes` and `<name>_tail` (masked).
 fn writeKeptText(r: *Records, comptime name: []const u8, kept: *const diagnostics.KeptText) !void {
     if (kept.total_bytes == 0) return;
     try r.maskedTool(name, kept.head());
@@ -2321,11 +1736,8 @@ fn writeKeptText(r: *Records, comptime name: []const u8, kept: *const diagnostic
     try r.optionalMaskedTool(name ++ "_tail", kept.tail());
 }
 
-/// Writes `<name>` (masked), `<name>_bytes`, and `<name>_omitted_bytes` when
-/// the ring kept only the first `body_len` of `total_bytes`.
 fn writeToolPayload(r: *Records, comptime name: []const u8, body: []const u8, body_len: u16, total_bytes: u32) !void {
     if (total_bytes == 0) return;
-    // The ring cuts at a byte count; a character it cut in two is left out.
     const kept = if (total_bytes > body_len) withoutCutCharacter(body) else body;
     const masked = try maskToolText(r.arena, std.mem.trim(u8, kept, " \t\r\n"));
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
@@ -2335,7 +1747,6 @@ fn writeToolPayload(r: *Records, comptime name: []const u8, body: []const u8, bo
     if (total_bytes > kept.len) try r.number(name ++ "_omitted_bytes", total_bytes - kept.len);
 }
 
-/// `text` without a UTF-8 sequence that a cut at its end left incomplete.
 fn withoutCutCharacter(text: []const u8) []const u8 {
     var start = text.len;
     var steps: usize = 0;
@@ -2349,9 +1760,6 @@ fn withoutCutCharacter(text: []const u8) []const u8 {
     return text;
 }
 
-/// A tool payload with its secrets masked, also the part of one after a line
-/// break, real or JSON-escaped (`trace tool payloads mask a secret that a line
-/// break splits`).
 fn maskToolText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return text_utils.maskSecretsCutShort(arena, try text_utils.maskSecretTailsAfterBreaks(arena, text));
 }
@@ -2376,19 +1784,12 @@ fn firstUsefulPreviewLine(text: []const u8) []const u8 {
     return text;
 }
 
-/// A copy of `agent`'s session approvals for the report, since a subagent's
-/// worker can add one while the report is built. A crash report copies them
-/// only while the authority lock is free, so the save never waits on it
-/// (`RULES.md` R2.3). Null means they are unavailable.
 fn grantsForReport(app: anytype, agent: anytype, arena: std.mem.Allocator, crash_report: bool) !?[]types.PermissionGrant {
     const Permission = app_permission_runtime.Runtime(@TypeOf(app.*));
     if (crash_report) return Permission.tryCopyGrants(app, agent, arena);
     return try Permission.copyGrants(app, agent, arena);
 }
 
-/// Writes the `permissions` record and a `permission_grant` per grant. Null
-/// grants, from a crash report whose authority lock was busy, are written as
-/// unavailable.
 fn writePermissions(r: *Records, grants: ?[]const types.PermissionGrant) !void {
     try r.begin("permissions");
     const listed = grants orelse {
@@ -2435,8 +1836,6 @@ fn writeAutoReviewRecords(
     try r.number("error", counts.@"error");
     try r.endObject();
     try r.number("held_retained", held.len);
-    // Every review that did not clear, reused holds included, reaches the
-    // held ring.
     try r.boolean("held_complete", total - counts.clear <= held.len);
     try r.number("recent_retained", recent.len);
     try r.boolean("recent_complete", total <= recent.len);
@@ -2462,8 +1861,6 @@ fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoReview) !vo
     try r.text("origin", @tagName(review.origin));
     try r.boolean("reused", review.reused);
     if (!review.reused) try r.number("elapsed_ms", review.elapsed_ms);
-    // Each send to the reviewer, so a held review shows each try, how long
-    // it took, and what failed it.
     const attempts = review.attempts();
     if (attempts.len > 0) {
         try r.beginArray("attempts");
@@ -2484,19 +1881,13 @@ fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoReview) !vo
     try writeToolPayload(r, "rationale", review.rationale(), review.rationale_len, review.rationale_total_bytes);
 }
 
-/// Bytes of one git line, setting key or value, skill name, or skill path
-/// the trace keeps.
 const setup_line_max_bytes: usize = 400;
 const git_status_max_lines: usize = 60;
 const git_stat_max_lines: usize = 30;
-/// How long `/trace`, which runs on the terminal's thread, waits for git in
-/// all.
 const git_budget_ms: u32 = 3_000;
 const settings_shown_max: usize = 200;
 const skills_shown_max: usize = 400;
 
-/// `text` with secrets masked, cut to `setup_line_max_bytes` on a UTF-8
-/// boundary, and ending in its full size when it was cut.
 fn setupLine(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     const masked = try text_utils.maskSecretsCutShort(arena, text);
     const kept = text_utils.utf8PrefixByBytes(masked, setup_line_max_bytes);
@@ -2505,15 +1896,12 @@ fn setupLine(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 }
 
 fn writeGit(r: *Records, workspace_root: []const u8, crash_report: bool) !void {
-    // A crash report runs no git: git may use its whole budget while the terminal
-    // is still raw, and the report is written before the terminal is released.
     if (crash_report) {
         try r.begin("git");
         try r.text("status", "skipped");
         try r.text("reason", "crash_report");
         return r.end();
     }
-    // The arena owns the parts.
     const parts = git_context.queryParts(r.arena, workspace_root, git_budget_ms) catch |err| {
         try r.begin("git");
         try r.text("error", @errorName(err));
@@ -2554,7 +1942,6 @@ fn writeGitParts(r: *Records, parts: git_context.Parts) !void {
     try r.end();
 }
 
-/// The `git` record's field for what a git query reports.
 fn gitPartField(part: git_context.Part) []const u8 {
     return switch (part) {
         .inside => "repository",
@@ -2566,8 +1953,6 @@ fn gitPartField(part: git_context.Part) []const u8 {
     };
 }
 
-/// Writes `<name>`, the first `max_lines` lines git printed, and
-/// `<name>_lines_omitted`; nothing when git printed nothing.
 fn writeGitLines(r: *Records, comptime name: []const u8, text: ?[]const u8, max_lines: usize) !void {
     const body = text orelse return;
     try r.beginArray(name);
@@ -2608,8 +1993,6 @@ fn writeSettingsFrom(r: *Records, paths: config_runtime.Paths, workspace_root: [
     try writeSettingRecords(r, loaded.entries.items, loaded.unknown, workspace_root);
 }
 
-/// The settings in `fx config list --show-origin` order, each value as that
-/// command prints it.
 fn writeSettingRecords(
     r: *Records,
     entries: []const settings_entries.Entry,
@@ -2713,8 +2096,6 @@ fn writeRuntimeContext(r: *Records, app: anytype, crash_report: bool) !void {
     }
 }
 
-/// The `mcp_sign_ins` record and its events: how this process's MCP sign-ins
-/// ended, from a ring that is kept whether or not `FX_TRACE` is on.
 fn writeMcpSignIns(r: *Records, app: anytype) !void {
     if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostSignInEvents")) return;
     const snap = try app.mcpHostSignInEvents(r.arena);
@@ -2734,12 +2115,8 @@ fn writeMcpSignIns(r: *Records, app: anytype) !void {
     }
 }
 
-/// How a `user` profile shell command starts, by the snapshot's state.
 const ShellStart = enum { snapshot_replay, recapture, full_startup, capturing, not_started };
 
-/// The `shell` record: how fx starts the agent's shell commands and what the
-/// user's startup files change in them, so a report can tell a shell setup
-/// from a bug.
 fn writeShell(r: *Records, view: *const shell_snapshot.TraceView, configured: ?[]const u8) !void {
     try r.begin("shell");
     if (configured) |path| try r.text("login_shell", path);
@@ -2772,7 +2149,6 @@ fn writeShell(r: *Records, view: *const shell_snapshot.TraceView, configured: ?[
         try r.number("names", view.names_total);
     }
     try r.endObject();
-    // Without a snapshot, which commands the startup files redefine is unknown.
     if (is_ready) {
         try r.beginArray("redefined");
         for (view.redefined()) |*entry| try writeRedefinedCommand(r, entry);
@@ -2783,9 +2159,7 @@ fn writeShell(r: *Records, view: *const shell_snapshot.TraceView, configured: ?[
 
 const ShellCommandLines = struct {
     path: []const u8,
-    /// A `user` profile command without a snapshot, up to its `-c`.
     full: []const u8,
-    /// A `user` profile command restored from the snapshot, up to its `-c`.
     replay: []const u8,
 };
 
@@ -2868,8 +2242,6 @@ noinline fn writeRendererState(
         try r.number("cursor_col", grid.cursor_col);
         try r.boolean("cursor_visible", grid.cursor_visible);
         try r.boolean("sync_active", grid.sync_active);
-        // The secrets on screen are whole in the transcript, so their values
-        // mask the pieces that a wrap leaves in a row.
         if (secrets.overflow) {
             masking.log(.visible_rows_overflow, "visible rows redacted: more than {d} secret values, so every row is [redacted]", .{text_utils.SecretValues.max_values});
         }
@@ -2877,7 +2249,6 @@ noinline fn writeRendererState(
         var row: u16 = 1;
         var budget_spent = false;
         while (row <= grid.rows) : (row += 1) {
-            // rowTextTrimmed appends with the grid's own allocator.
             var row_text: std.ArrayList(u8) = .empty;
             defer row_text.deinit(grid.alloc);
             try grid.rowTextTrimmed(row, &row_text);
@@ -2901,8 +2272,6 @@ noinline fn writeRendererState(
     try r.end();
 }
 
-/// Masks the pieces of one visible row with the trace's shared budget. Null when
-/// the budget is spent, so the row, and every row after it, reads `[redacted]`.
 fn maskVisibleRow(
     arena: std.mem.Allocator,
     text: []const u8,
@@ -2937,22 +2306,14 @@ noinline fn writeRendererEvents(r: *Records) !void {
     }
 }
 
-/// The `transcript_entry` records of a transcript, built before the
-/// `transcript` record that counts them is written. See `prepareTranscript`.
 const PreparedTranscript = struct { entries: usize, later: *Buffer };
 
-/// What one /trace drops while it masks secret pieces, and the compare budget
-/// that all of its pieces share. A drop is logged once per /trace and reason, at
-/// the first entry or row that hits it, so the log says what was lost without a
-/// line for every row.
 const PieceMasking = struct {
-    /// The bytes that `maskSecretPieces` may still compare across this trace.
     budget: usize = text_utils.max_piece_compare_bytes,
     logged: std.EnumSet(Drop) = .empty,
 
     const Drop = enum { no_line, own_values_overflow, budget_spent, visible_rows_overflow };
 
-    /// Writes `detail` to the trace log the first time `reason` happens.
     fn log(self: *PieceMasking, reason: Drop, comptime detail: []const u8, args: anytype) void {
         if (self.logged.contains(reason)) return;
         self.logged.insert(reason);
@@ -2960,14 +2321,8 @@ const PieceMasking = struct {
     }
 };
 
-/// The command output lines of each entry id, in the order fx shows them. See
-/// `commandLines`.
 const CommandLines = std.array_hash_map.Auto(u32, std.ArrayList([]const u8));
 
-/// The command output lines of the shown and folded blocks, by entry id. A
-/// command output entry holds only the rows fx wrapped its line into, so a
-/// secret that a wrap split is whole only in its line, and masking reads the
-/// lines from here. An entry can show more than one line.
 fn commandLines(arena: std.mem.Allocator, notebook: anytype) !CommandLines {
     var lines: CommandLines = .empty;
     for (notebook.command_output_blocks.items) |block| try addCommandLines(arena, &lines, block.lines.items);
@@ -2975,7 +2330,6 @@ fn commandLines(arena: std.mem.Allocator, notebook: anytype) !CommandLines {
     return lines;
 }
 
-/// Adds the lines that have an entry id to `lines`.
 fn addCommandLines(arena: std.mem.Allocator, lines: *CommandLines, block_lines: anytype) !void {
     for (block_lines) |line| {
         const id = line.entry_id orelse continue;
@@ -2983,16 +2337,12 @@ fn addCommandLines(arena: std.mem.Allocator, lines: *CommandLines, block_lines: 
     }
 }
 
-/// Appends `text` to the lines of entry `id`.
 fn putCommandLine(arena: std.mem.Allocator, lines: *CommandLines, id: u32, text: []const u8) !void {
     const slot = try lines.getOrPut(arena, id);
     if (!slot.found_existing) slot.value_ptr.* = .empty;
     try slot.value_ptr.append(arena, text);
 }
 
-/// Builds the `transcript_entry` records of `entries` into a buffer. Building
-/// them before `renderer_state` is written lets the walk that masks their text
-/// also collect the secret values that the visible rows need.
 noinline fn prepareTranscript(
     r: *Records,
     entries: anytype,
@@ -3005,8 +2355,6 @@ noinline fn prepareTranscript(
     return .{ .entries = entries.len, .later = later };
 }
 
-/// Writes the `transcript` record, then the entries that `prepareTranscript`
-/// built.
 noinline fn writeTranscript(r: *Records, transcript: PreparedTranscript) !void {
     try r.begin("transcript");
     try r.number("entries", transcript.entries);
@@ -3015,8 +2363,6 @@ noinline fn writeTranscript(r: *Records, transcript: PreparedTranscript) !void {
     try r.appendBuffer(transcript.later);
 }
 
-/// Writes the `transcript_entry` record of `entry`, when its text has any
-/// after filtering. The secret values that its text masks go in `secrets`.
 fn writeTranscriptEntry(
     r: *Records,
     entry: anytype,
@@ -3055,10 +2401,6 @@ fn writeTranscriptEntry(
     try r.end();
 }
 
-/// Each answered question and its answer as whole lines, not rows wrapped
-/// to a width: masking reads one line at a time, so a secret split across rows
-/// would leave its tail unmasked (`trace transcript masks whole secrets in
-/// answered questions of any length`).
 fn questionAnswersText(arena: std.mem.Allocator, answers: []const types.QuestionAnswer) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     for (answers, 1..) |answer, number| {
@@ -3067,7 +2409,6 @@ fn questionAnswersText(arena: std.mem.Allocator, answers: []const types.Question
     return out.written();
 }
 
-/// The text one transcript entry holds, before it is masked.
 fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
     return switch (entry) {
         .raw_bytes => |e| e.bytes,
@@ -3105,14 +2446,6 @@ fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
     };
 }
 
-/// The body of a command output entry, whose `rows` are the lines fx wrapped
-/// its output line into. The entry's own lines give the values that mask its
-/// rows, because a wrap can split a secret across rows and a line is the one
-/// place it is whole. Those lines also go into `secrets`, since the visible rows
-/// need every value. The entry reads `[redacted]` when fx no longer keeps its
-/// line, when the line holds more than `max_values` distinct secrets, or when
-/// the compare budget runs out while its rows are masked: its rows could hold a
-/// piece that no mask recognizes.
 fn commandOutputBody(
     arena: std.mem.Allocator,
     id: u32,
@@ -3127,7 +2460,6 @@ fn commandOutputBody(
     };
     var own: text_utils.SecretValues = .{};
     for (lines.items) |line| {
-        // Escape codes go first: a key right after one has a token byte before it, so findSecretSpan would not match it.
         const stripped = try stripAnsiEscapes(arena, line);
         try own.collect(arena, stripped);
         try secrets.collect(arena, stripped);
@@ -3144,13 +2476,6 @@ fn commandOutputBody(
     return body;
 }
 
-/// The body of an entry that is not command output. A line break in its text
-/// can split a key or token, and masking reads one line at a time, so the
-/// values also come from the text with those breaks taken out, and their
-/// pieces are masked in each line, as `commandOutputBody` masks wrapped rows
-/// (`trace transcript masks a secret that a line break splits`). The entry
-/// reads `[redacted]` when it holds more than `max_values` distinct secrets or
-/// the compare budget runs out while its lines are masked.
 fn entryBody(
     arena: std.mem.Allocator,
     id: u32,
@@ -3176,21 +2501,11 @@ fn entryBody(
     };
 }
 
-/// The values that mask the pieces of a command output entry's rows, and the
-/// budget and drop logs they are charged to.
 const RowPieces = struct {
     values: []const []const u8,
     masking: *PieceMasking,
 };
 
-/// The entry's lines without ANSI escapes, blank lines, or banner lines,
-/// with obvious secrets masked, joined by line breaks. The secret values that
-/// are masked are collected in `secrets`. When `pieces` is given, which is only
-/// for the rows of a command output entry, the pieces of its values are masked
-/// first: a wrap splits a secret, so only those rows can hold a piece of one.
-/// The pieces go first so that no `[redacted]` marker is ever split by a piece
-/// match. A piece mask that runs out of budget returns
-/// `error.SecretPieceBudgetSpent`.
 fn timelineText(
     arena: std.mem.Allocator,
     text: []const u8,
@@ -3251,9 +2566,6 @@ fn stripAnsiEscapes(alloc: std.mem.Allocator, input: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-/// Writes the end of the debug trace log at `path`; nothing when it cannot be
-/// read or is empty. The open refuses a FIFO before any read, so `/trace` never
-/// waits for a writer that is not there.
 fn writeTraceLog(r: *Records, path: []const u8) !void {
     var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch return;
     defer file.close(io_mod.getIo());
@@ -3267,9 +2579,6 @@ fn writeTraceLog(r: *Records, path: []const u8) !void {
     const n = file.readPositionalAll(io_mod.getIo(), buf, offset) catch return;
     if (n == 0) return;
 
-    // A read that starts after the file's start begins inside a line, which
-    // can hold the end of a secret without the start `maskSecrets` matches
-    // on, so that partial line is left out.
     var body = buf[0..n];
     if (offset > 0) body = if (std.mem.findScalar(u8, body, '\n')) |line_end| body[line_end + 1 ..] else body[0..0];
 
@@ -3302,8 +2611,6 @@ fn traceFilePermissions() std.Io.File.Permissions {
     };
 }
 
-/// Writes `contents` to a new private `fx-trace-<UTC time>-<random>.jsonl`
-/// in the temp folder and returns its path, which the caller owns.
 pub fn writeFile(alloc: std.mem.Allocator, contents: []const u8) ![]u8 {
     const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
     const trimmed = std.mem.trimEnd(u8, tmp_dir, "/");
@@ -3350,20 +2657,11 @@ pub fn writeFile(alloc: std.mem.Allocator, contents: []const u8) ![]u8 {
     return error.PathAlreadyExists;
 }
 
-/// A saved crash report: its absolute path, which the caller owns and frees with
-/// `app.alloc`, and whether the disk confirmed the save. `synced` is false when
-/// the report is in place but its folder could not be synced, so a power loss
-/// may lose it.
 pub const SavedCrashReport = struct {
     path: []u8,
     synced: bool,
 };
 
-/// Saves the crash report to `~/.fx/diagnostics/last-crash.jsonl`. The file holds
-/// the same private data as a `/trace` report, and fx overwrites it on each crash.
-/// A failed write is logged to the debug trace and returned as its error, so the
-/// caller can tell the person. A report too long for `/trace` to read is cut
-/// first, by `capCrashReportBytes`.
 pub fn writeCrashReport(app: anytype, err: anyerror) anyerror!SavedCrashReport {
     return writeCrashReportInner(app, err) catch |write_err| {
         debug_trace.logf("core", "crash report write failed err={s}", .{@errorName(write_err)});
@@ -3397,9 +2695,6 @@ fn writeCrashReportInner(app: anytype, err: anyerror) !SavedCrashReport {
     return .{ .path = path, .synced = synced };
 }
 
-/// Opens `name` under `parent` as a private folder, as `openOrCreateVerifiedPrivateDir`
-/// does. A link or a non-folder there returns `unsafe`, which names the folder
-/// that failed, so the person is told which path to fix.
 fn openCrashFolder(parent: *io_mod.VerifiedDir, name: []const u8, unsafe: anyerror) !io_mod.VerifiedDir {
     return io_mod.openOrCreateVerifiedPrivateDir(parent, name) catch |err| {
         if (err == error.DurablePathUnsafe) return unsafe;
@@ -3407,12 +2702,6 @@ fn openCrashFolder(parent: *io_mod.VerifiedDir, name: []const u8, unsafe: anyerr
     };
 }
 
-/// Replaces the saved crash report in `diagnostics_dir` and returns whether the
-/// disk confirmed it. A failure before the rename returns the error that stopped
-/// it, so the person sees its real cause (for example `NoSpaceLeft`), not the
-/// wrapper `DurableReplacePreRenameFailed`. A failure after the rename leaves the
-/// new report in place, so it counts as saved, but not synced. A link or a
-/// non-file at the report's path returns `CrashReportFileUnsafe`.
 fn replaceCrashReport(alloc: std.mem.Allocator, diagnostics_dir: *io_mod.VerifiedDir, report: []const u8, ops: io_mod.DurableOps) !bool {
     var cause: ?anyerror = null;
     var with_cause = ops;
@@ -3426,12 +2715,8 @@ fn replaceCrashReport(alloc: std.mem.Allocator, diagnostics_dir: *io_mod.Verifie
     return true;
 }
 
-/// The most bytes a `crash_report_truncated` record takes: its fixed text and
-/// four integers of at most 20 digits each.
 const crash_truncated_record_max_bytes: usize = 256;
 
-/// Which records of a crash report `capCrashReportBytes` may drop. The head and
-/// the end always stay.
 const CrashRecordKind = enum { head, end, transcript, trace_log, other };
 
 fn crashRecordKind(line: []const u8) CrashRecordKind {
@@ -3443,8 +2728,6 @@ fn crashRecordKind(line: []const u8) CrashRecordKind {
     return .other;
 }
 
-/// The `type` of a record line. `Records.begin` writes `type` first, so a line
-/// that does not start that way has none.
 fn recordTypeOf(line: []const u8) ?[]const u8 {
     const prefix = "{\"type\":\"";
     if (!std.mem.startsWith(u8, line, prefix)) return null;
@@ -3453,16 +2736,12 @@ fn recordTypeOf(line: []const u8) ?[]const u8 {
     return rest[0..name_end];
 }
 
-/// One record line of a crash report, without its newline.
 const CrashRecord = struct {
     line: []const u8,
     kind: CrashRecordKind,
     dropped: bool = false,
 };
 
-/// A crash report split for `capCrashReportBytes`. `head` and `end` are always
-/// kept; `middle` holds the records between them, in order. Each `*_bytes` counts
-/// its lines with their newlines, so sizes add up exactly.
 const CrashParts = struct {
     head: std.ArrayList([]const u8) = .empty,
     middle: std.ArrayList(CrashRecord) = .empty,
@@ -3490,7 +2769,6 @@ fn splitCrashReport(alloc: std.mem.Allocator, report: []const u8) !CrashParts {
                 parts.head_bytes += cost;
             },
             .end => {
-                // A second `end` is an ordinary record: `end` is the one the reader checks last.
                 if (parts.end == null) {
                     parts.end = line;
                     parts.end_bytes = cost;
@@ -3508,13 +2786,10 @@ fn splitCrashReport(alloc: std.mem.Allocator, report: []const u8) !CrashParts {
     return parts;
 }
 
-/// The cut state of a crash report: which middle records are dropped, and the
-/// size the report has with those drops and its `crash_report_truncated` record.
 const CrashCut = struct {
     parts: *CrashParts,
     original_bytes: usize,
     max_bytes: usize,
-    /// Bytes of the middle records that are not dropped.
     kept_middle_bytes: usize,
     dropped_transcript: usize = 0,
     dropped_other: usize = 0,
@@ -3529,7 +2804,6 @@ const CrashCut = struct {
     }
 
     fn fits(self: *const CrashCut) bool {
-        // The reader rejects a file of exactly `max_bytes`, so the report must be shorter.
         return self.size() < self.max_bytes;
     }
 
@@ -3548,18 +2822,10 @@ const CrashCut = struct {
     }
 };
 
-/// The `crash_report_truncated` record, with its newline. Its values are integers,
-/// so it is formatted here, not written through `Records`.
 fn crashTruncatedRecord(buf: []u8, limit_bytes: usize, original_bytes: usize, dropped_transcript: usize, dropped_other: usize) []const u8 {
-    // The fixed text and four integers of at most 20 digits fit `buf`.
     return std.mem.print(buf, "{{\"type\":\"crash_report_truncated\",\"limit_bytes\":{d},\"original_bytes\":{d},\"dropped_transcript_records\":{d},\"dropped_other_records\":{d}}}\n", .{ limit_bytes, original_bytes, dropped_transcript, dropped_other }) catch unreachable;
 }
 
-/// `report` cut to fit in `max_bytes`, which the caller frees. A report that is
-/// already shorter than `max_bytes` is returned as it is. The cut drops the
-/// oldest transcript records first, then the trace log, then the other records,
-/// oldest first, and writes a `crash_report_truncated` record in their place. If
-/// even that is too long, only the head records that fit are kept.
 fn capCrashReportBytes(alloc: std.mem.Allocator, report: []const u8, max_bytes: usize) ![]u8 {
     if (report.len < max_bytes) return alloc.dupe(u8, report);
 
@@ -3587,8 +2853,6 @@ fn writeCrashLine(w: *std.Io.Writer, line: []const u8) !void {
     try w.writeByte('\n');
 }
 
-/// The records that `capCrashReportBytes` keeps: the head, the middle that is not
-/// dropped, the notice, and the end.
 fn writeCutCrashReport(alloc: std.mem.Allocator, parts: *const CrashParts, cut: *const CrashCut) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -3603,8 +2867,6 @@ fn writeCutCrashReport(alloc: std.mem.Allocator, parts: *const CrashParts, cut: 
     return out.toOwnedSlice();
 }
 
-/// The head records that fit in `max_bytes`, in order. Used only when the head
-/// and the notice do not fit, so no notice is written.
 fn headOnlyCrashReport(alloc: std.mem.Allocator, parts: *const CrashParts, max_bytes: usize) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -3617,15 +2879,10 @@ fn headOnlyCrashReport(alloc: std.mem.Allocator, parts: *const CrashParts, max_b
     return out.toOwnedSlice();
 }
 
-// Tests read the records back the way a program would: each line on its own,
-// with std.json.
-
 const TestTrace = struct {
     arena: std.heap.ArenaAllocator,
     records: []const std.json.ObjectMap,
 
-    /// Parses `bytes` as records and checks each is one line holding one
-    /// JSON object whose first key is a string `type`.
     fn parse(bytes: []const u8) !TestTrace {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         errdefer arena.deinit();
@@ -3662,7 +2919,6 @@ const TestTrace = struct {
         return n;
     }
 
-    /// The `index`th record of a type; fails when there is none.
     fn nth(self: *const TestTrace, record_type: []const u8, index: usize) !std.json.ObjectMap {
         var seen: usize = 0;
         for (self.records) |record| {
@@ -3685,12 +2941,10 @@ fn fieldProblem(key: []const u8, err: anyerror) anyerror {
     return err;
 }
 
-/// Fails, naming the field, when `record` has `key`.
 fn expectAbsent(record: std.json.ObjectMap, key: []const u8) !void {
     if (record.get(key) != null) return fieldProblem(key, error.TestFieldPresent);
 }
 
-/// Fails, printing both, when `actual` does not start with `prefix`.
 fn expectStartsWith(actual: []const u8, prefix: []const u8) !void {
     if (std.mem.startsWith(u8, actual, prefix)) return;
     std.debug.print("trace test: expected a start of\n  {s}\nfound\n  {s}\n", .{ prefix, actual });
@@ -3703,7 +2957,6 @@ fn expectEndsWith(actual: []const u8, suffix: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
-/// Fails, printing where, when `needle` is in `haystack`.
 fn expectNotIn(haystack: []const u8, needle: []const u8) !void {
     const at = std.mem.find(u8, haystack, needle) orelse return;
     const from = at -| 160;
@@ -3735,7 +2988,6 @@ fn testObject(record: std.json.ObjectMap, key: []const u8) !std.json.ObjectMap {
     return value.object;
 }
 
-/// Writes records into memory for a test; `trace()` parses them.
 const TestWriter = struct {
     arena: std.heap.ArenaAllocator,
     out: std.Io.Writer.Allocating,
@@ -3870,8 +3122,6 @@ test "fatal error record names the error and the words fx shows" {
     try std.testing.expect((try testInt(record, "at_ms")) > 0);
 }
 
-// The crash report that `writeCrashReport` saves: a header, the fatal error,
-// and one record from the session.
 const crash_test_header =
     \\{"type":"fx_trace","format_version":1,"fx_version":"9.9.9","git_commit":"abc1234","written_at":"2023-11-14T22:13:20.000Z","written_at_ms":1700000000000,"notice":"private"}
     \\
@@ -3885,8 +3135,6 @@ const crash_test_renderer =
     \\
 ;
 
-/// The fixed clock for these tests: one hour after the crash in the fixtures, so
-/// they are current. Tests never read the real clock.
 const crash_test_now_ms: i64 = 1_700_000_000_123 + 60 * 60 * 1000;
 
 test "trace last crash record is none without a crash report" {
@@ -4029,7 +3277,6 @@ test "trace last crash record names the time of the crash it includes" {
     try writeLastCrash(&none.records, null, crash_test_now_ms);
     try std.testing.expect(none.records.included_crash == null);
 
-    // A crash saved without a usable time is not shown: its status says so.
     const untimed = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", -5, "panic", "no clock");
     const no_time = try TestWriter.create();
     defer no_time.destroy();
@@ -4256,8 +3503,6 @@ test "trace last crash read reports a file over the cap as too_large" {
     try std.testing.expectEqual(@as(usize, 0), trace.count("last_crash_record"));
 }
 
-/// A record line that is `total` bytes long: `prefix`, then `x` padding, then the
-/// closing `"}` and a newline.
 fn testRecordLine(arena: std.mem.Allocator, prefix: []const u8, total: usize) ![]u8 {
     var line: std.ArrayList(u8) = .empty;
     try line.appendSlice(arena, prefix);
@@ -4267,10 +3512,6 @@ fn testRecordLine(arena: std.mem.Allocator, prefix: []const u8, total: usize) ![
     return line.items;
 }
 
-/// A crash report in the order `buildReport` writes it: the header, the fatal
-/// error, the transcript summary, `entries` transcript entries of about
-/// `entry_bytes` each, `extra` (one record line, or empty), the trace log, and
-/// the end. The end's count is not checked by these tests.
 fn testCrashReport(arena: std.mem.Allocator, entries: usize, entry_bytes: usize, extra: []const u8) ![]u8 {
     var report: std.ArrayList(u8) = .empty;
     try report.appendSlice(arena, crash_test_header);
@@ -4321,7 +3562,6 @@ test "crash report cap drops the oldest transcript records and keeps the newest"
     defer trace.deinit();
     const kept = trace.count("transcript_entry");
     try std.testing.expect(kept > 0 and kept < 40);
-    // The summary is the first transcript record, so it goes with the oldest entries.
     try std.testing.expectEqual(@as(usize, 0), trace.count("transcript"));
     for (0..kept) |index| {
         const want = try a.print("e{d:0>4}", .{40 - kept + index});
@@ -4331,7 +3571,6 @@ test "crash report cap drops the oldest transcript records and keeps the newest"
     const notice = try trace.one("crash_report_truncated");
     try std.testing.expectEqual(@as(i64, 4096), try testInt(notice, "limit_bytes"));
     try std.testing.expectEqual(@as(i64, @intCast(report.len)), try testInt(notice, "original_bytes"));
-    // The summary and the 40 - kept oldest entries.
     try std.testing.expectEqual(@as(i64, @intCast(41 - kept)), try testInt(notice, "dropped_transcript_records"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(notice, "dropped_other_records"));
     try std.testing.expectEqualStrings("fx_trace", try testString(trace.records[0], "type"));
@@ -4354,7 +3593,6 @@ test "crash report cap drops the trace log and other records once transcript rec
     var trace = try TestTrace.parse(capped);
     defer trace.deinit();
     const notice = try trace.one("crash_report_truncated");
-    // The summary and the three entries; then the three trace log records and the renderer event.
     try std.testing.expectEqual(@as(i64, 4), try testInt(notice, "dropped_transcript_records"));
     try std.testing.expectEqual(@as(i64, 4), try testInt(notice, "dropped_other_records"));
     try std.testing.expectEqual(@as(usize, 0), trace.count("renderer_event"));
@@ -4381,7 +3619,6 @@ test "crash report cap keeps a crash that /trace reads back, where the full repo
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "capped-crash.jsonl", .data = capped });
     const full_path = try std.Io.Dir.path.join(a, &.{ dir, "full-crash.jsonl" });
     const capped_path = try std.Io.Dir.path.join(a, &.{ dir, "capped-crash.jsonl" });
-    // The uncut report is over the limit, so `/trace` reads it as too_large.
     try std.testing.expectEqual(std.meta.Tag(io_mod.FileRead).too_large, std.meta.activeTag(io_mod.readRegularFile(a, full_path, limit)));
 
     const w = try TestWriter.create();
@@ -4423,7 +3660,6 @@ test "crash report cap holds the limit and valid JSONL at every limit" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const report = try testCrashReport(arena.allocator(), 6, 120, "");
-    // A limit of 0 has no output that fits, so the sweep starts at 1.
     var limit: usize = 1;
     while (limit <= report.len + 1) : (limit += 1) {
         const capped = try capCrashReportBytes(std.testing.allocator, report, limit);
@@ -4629,7 +3865,6 @@ test "trace transcript keeps semantic table, code block, and thematic rule conte
 }
 
 test "trace transcript masks whole secrets in answered questions of any length" {
-    // Both secrets are longer than a report row, so a wrap would split them.
     const api_key = "sk-ant-api03-" ++ text_utils.repeat("A", 70) ++ "LEAKED_API_TAIL_987654321";
     const answers = [_]types.QuestionAnswer{
         .{ .question = "Paste the staging API key?", .answer = api_key },
@@ -4656,18 +3891,15 @@ test "trace transcript masks whole secrets in answered questions of any length" 
 }
 
 test "trace transcript masks a secret that a line break splits" {
-    // The person typed a line break inside each secret, so no line holds one whole.
     const api_head = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
     const api_tail = text_utils.repeat("B", 30) ++ "LEAKTAIL123";
     var typed = ("Here is the key " ++ api_head ++ "\n" ++ api_tail ++ " thanks").*;
-    // The same secrets on a line of their own, after a line that ends in a word.
     var own_line = ("Here is my key\n" ++ api_head ++ "\n" ++ api_tail ++ " thanks").*;
     var entries = [_]TestTranscriptEntry{
         .{ .user_turn = .{ .id = 1, .turn = .{ .text = &typed } } },
         .{ .raw_bytes = .{ .id = 2, .bytes = "Authorization: Bearer HEADPART1234567890\nLEAKBEARERTAIL987 done" } },
         .{ .user_turn = .{ .id = 3, .turn = .{ .text = &own_line } } },
         .{ .raw_bytes = .{ .id = 4, .bytes = "Use this header\nBearer HEADPART1234567890\nLEAKBEARERTAIL987 done" } },
-        // A notice draws its body's later lines indented.
         .{ .semantic_notice = .{
             .id = 5,
             .topic = "Key",
@@ -4675,16 +3907,13 @@ test "trace transcript masks a secret that a line break splits" {
             .body = "Saved key " ++ api_head ++ "\n" ++ api_tail ++ " ok",
             .visibility = .compact_and_full,
         } },
-        // A secret that starts the line after a whole one keeps its prefix.
         .{ .raw_bytes = .{ .id = 6, .bytes = "Two keys " ++ api_head ++ "\n  Bearer LEAKADJBEARER444TOKEN ok" } },
         .{ .raw_bytes = .{ .id = 7, .bytes = "Two keys " ++ api_head ++ "\n  API_KEY='LEAKQUOTED888PASS' ok" } },
         .{ .raw_bytes = .{ .id = 8, .bytes = api_head ++ "\nBearer HEADPART1234567890\nLEAKCHAIN555 end" } },
-        // A code block draws a rule before each line.
         .{ .assistant_code_block = .{ .id = 9, .block = .{
             .language = @constCast("sh"),
             .code = @constCast("token = " ++ api_head ++ "\n" ++ api_tail ++ "LEAKCODE\n"),
         } } },
-        // A token longer than a kilobyte, as an OIDC token can be.
         .{ .raw_bytes = .{ .id = 10, .bytes = "Authorization: Bearer " ++ text_utils.repeat("J", 1100) ++ "\nLEAKLONGJWT333 ok" } },
     };
     const w = try TestWriter.create();
@@ -4750,7 +3979,6 @@ test "trace command output entry keeps its rows and masks the pieces of a wrappe
     const token = "ghp_" ++ text_utils.repeat("A", 40);
     var command_lines: CommandLines = .empty;
     try putCommandLine(arena_state.allocator(), &command_lines, 5, token);
-    // The entry holds only the rows that fx wrapped the line into.
     var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
         .id = 5,
         .created_at_ms = 1_700_000_000_000,
@@ -4772,7 +4000,6 @@ test "trace command output entry keeps its rows and masks the pieces of a wrappe
 
 test "trace command output entry with rows and no kept line is written as redacted" {
     var command_lines: CommandLines = .empty;
-    // The rows may hold a piece of a secret, and no block keeps the whole line.
     var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
         .id = 6,
         .created_at_ms = 1_700_000_000_000,
@@ -4795,7 +4022,6 @@ test "trace command output entry with empty bytes writes no record and collects 
     const token = "ghp_" ++ text_utils.repeat("A", 40);
     var command_lines: CommandLines = .empty;
     try putCommandLine(arena_state.allocator(), &command_lines, 10, token);
-    // fx shows nothing for this entry, so its line is not output and not read.
     var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
         .id = 10,
         .created_at_ms = 1_700_000_000_000,
@@ -4813,8 +4039,6 @@ test "trace command output entry with empty bytes writes no record and collects 
     try std.testing.expectEqual(@as(usize, 0), secrets.values.items.len);
 }
 
-/// `count` lines, each a fake `ghp_` token with its own digits, to fill a secret
-/// set past a limit.
 fn fakeTokenLines(arena: std.mem.Allocator, count: usize) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (0..count) |index| {
@@ -4828,8 +4052,6 @@ test "trace command output entry keeps masking its rows when the shared secret v
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var secrets: text_utils.SecretValues = .{};
-    // Fill the shared set to its limit, so this entry's token overflows it. Only
-    // the entry's own overflow redacts it: its own line still masks its rows.
     try secrets.collect(arena, try fakeTokenLines(arena, text_utils.SecretValues.max_values));
     const token = "ghp_" ++ text_utils.repeat("A", 40);
     var command_lines: CommandLines = .empty;
@@ -4890,7 +4112,6 @@ test "trace command output entry is written as redacted once the piece compare b
     const w = try TestWriter.create();
     defer w.destroy();
     var secrets: text_utils.SecretValues = .{};
-    // A budget of one byte cannot pay for the first row's comparisons.
     var masking: PieceMasking = .{ .budget = 1 };
     try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
     var trace = try w.trace();
@@ -4909,7 +4130,6 @@ test "trace command output entry masks its rows with the values of every line it
     var command_lines: CommandLines = .empty;
     try putCommandLine(arena, &command_lines, 16, token);
     try putCommandLine(arena, &command_lines, 16, key);
-    // The token's rows come from its line, the key's from the second line.
     var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
         .id = 16,
         .created_at_ms = 1_700_000_000_000,
@@ -4934,7 +4154,6 @@ test "trace raw entry of another class keeps its own bytes" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var command_lines: CommandLines = .empty;
-    // A line with the same id must not replace the bytes of an entry of another class.
     try putCommandLine(arena_state.allocator(), &command_lines, 8, "other line");
     var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
         .id = 8,
@@ -4955,7 +4174,6 @@ test "trace raw entry of another class keeps its own bytes" {
 test "trace command lines keep every line of an entry in order and skip lines without one" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    // A fake notebook: `commandLines` takes any value with these fields.
     const Line = struct { text: []const u8, entry_id: ?u32 };
     const Block = struct { lines: struct { items: []const Line } };
     const Blocks = struct { items: []const Block };
@@ -4987,7 +4205,6 @@ test "trace command output rows mask a secret whose line has escape codes around
     const value = "Bearer " ++ text_utils.repeat("B", 30);
     var command_lines: CommandLines = .empty;
     try putCommandLine(arena_state.allocator(), &command_lines, 13, "\x1b[1m" ++ value ++ "\x1b[0m");
-    // The rows hold the wrapped pieces of the value: its first word, then its tail.
     var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
         .id = 13,
         .created_at_ms = 1_700_000_000_000,
@@ -5001,7 +4218,6 @@ test "trace command output rows mask a secret whose line has escape codes around
     try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
     var trace = try w.trace();
     defer trace.deinit();
-    // `Bearer` is a public prefix, so its row keeps it; the token's row is masked.
     try std.testing.expectEqualStrings("│ Bearer\n│ [redacted]", try testString(try trace.one("transcript_entry"), "text"));
     try std.testing.expectEqual(@as(usize, 2), secrets.values.items.len);
     try std.testing.expectEqualStrings(value, secrets.values.items[0]);
@@ -5011,7 +4227,6 @@ test "trace command output rows mask a secret whose line has escape codes around
 test "trace command output rows keep every redaction marker whole when a value starts like one" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    // The value is collected from the whole line, as an assignment.
     const value = "ed" ++ text_utils.repeat("C", 30);
     var command_lines: CommandLines = .empty;
     try putCommandLine(arena_state.allocator(), &command_lines, 12, "API_KEY=" ++ value);
@@ -5033,13 +4248,10 @@ test "trace command output rows keep every redaction marker whole when a value s
     try std.testing.expectEqualStrings("│ x [redacted] [redacted]\n│ [redacted]", text);
 }
 
-// A narrow table cell shows only the column minimum of a token per row, so the piece rule must reach that size.
 test "trace cell piece length reaches the narrowest table column" {
     try std.testing.expect(text_utils.min_secret_cell_piece_bytes <= transcript_blocks.table_min_column_width);
 }
 
-// A table's layout (boxed grid, borderless grid, or cards) depends on the
-// screen width, so the rows are checked at every width up to 120 columns.
 test "trace masks every piece of a secret that a table wraps, in every layout and width" {
     const alloc = std.testing.allocator;
     const random = "K3M8Q2W7Z5V1R6T4Y9U0P8L3J5H2G7F4D1S6";
@@ -5054,7 +4266,6 @@ test "trace masks every piece of a secret that a table wraps, in every layout an
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Each masked row that still shows four bytes of the token, with its width.
     var shown: std.ArrayList(u8) = .empty;
     for (sources) |source| {
         var table = try assistant_presentation.parseTablePayload(alloc, source);
@@ -5154,7 +4365,6 @@ test "trace compaction keeps a failure after later events fill the window" {
     try writeCompactionProblems(&w.records);
     var trace = try w.trace();
     defer trace.deinit();
-    // The window has moved past the failure; the kept failures hold it.
     const summary = try trace.one("compaction");
     try std.testing.expectEqual(@as(i64, diagnostics.compaction_ring_capacity), try testInt(summary, "retained"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "failed"));
@@ -5183,8 +4393,6 @@ test "trace failed compaction details keep whole characters past the ring's boun
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
-    // Two-byte characters past the ring's detail bound, so a byte cut lands
-    // inside one for one of the two details.
     const detail = text_utils.repeat("\xc3\xa9", 300);
     compactor.traceFailure(.{ .turn_id = 2 }, .summary_incomplete, "{s}", .{detail});
     compactor.traceFailure(.{ .turn_id = 2 }, .summary_incomplete, "x{s}", .{detail});
@@ -5201,12 +4409,10 @@ test "trace failed compaction details keep whole characters past the ring's boun
         for (0..2) |index| {
             const record = try trace.nth(record_type, index);
             const kept = try testString(record, "detail");
-            // Problems list the newest first.
             const with_x = (index == 1) != std.mem.eql(u8, record_type, "problem");
             const input: []const u8 = if (with_x) "x" ++ detail else detail;
             try std.testing.expect(kept.len < input.len);
             try std.testing.expect(std.mem.startsWith(u8, input, kept));
-            // A whole-character prefix of "é..." is even, of "xé..." odd.
             try std.testing.expectEqual(@as(usize, @intFromBool(with_x)), kept.len % 2);
             if (!std.mem.eql(u8, record_type, "problem")) try std.testing.expect(try testBool(record, "truncated"));
         }
@@ -5231,7 +4437,6 @@ test "trace sign-in records each lock wait and refresh, and keeps the failures a
     sign_in_trace.record(.issuer, true, "outcome=failed step=token err={s} ms={d} login_deleted=false", .{ "Timeout", 15_000 });
     sign_in_trace.record(.refresh, true, "mode=if_needed outcome=failed step=issuer err={s} ms={d}", .{ "Timeout", 19_200 });
     sign_in_trace.record(.prompt, true, "outcome=waits_for_sign_in screen=subagent turn_id={d}", .{5});
-    // Later events that succeed never push the failures out.
     for (0..diagnostics.sign_in_ring_capacity) |_| sign_in_trace.record(.lock_wait, false, "outcome=taken waited_ms={d}", .{0});
 
     const w = try TestWriter.create();
@@ -5254,7 +4459,6 @@ test "trace sign-in records each lock wait and refresh, and keeps the failures a
     try std.testing.expectEqual(@as(i64, 2), try testInt(issuer, "sequence"));
     try std.testing.expectEqualStrings("outcome=failed step=token err=Timeout ms=15000 login_deleted=false", try testString(issuer, "detail"));
 
-    // Problems list the newest failure first.
     try std.testing.expectEqual(@as(usize, sign_in_problems_shown), trace.count("problem"));
     const newest = try trace.nth("problem", 0);
     try std.testing.expectEqualStrings("sign_in", try testString(newest, "kind"));
@@ -5394,7 +4598,6 @@ test "trace model catalog keeps a failed load after later events fill the window
     try writeModelCatalogProblems(&w.records);
     var trace = try w.trace();
     defer trace.deinit();
-    // The window has moved past the failure; the kept failures hold it.
     const summary = try trace.one("model_catalog");
     try std.testing.expectEqual(@as(i64, diagnostics.model_catalog_ring_capacity), try testInt(summary, "events"));
     try std.testing.expectEqual(@as(i64, 1), try testInt(summary, "kept_failures"));
@@ -5550,7 +4753,6 @@ fn testSubagentTurn(subagent_id: u64, session_id: []const u8, outcome: []const u
     turn.model_len = "openai/gpt-5".len;
     @memcpy(turn.effort_buf[0.."high".len], "high");
     turn.effort_len = "high".len;
-    // A longer prompt goes through the ring's own cut (`testRingTurn`).
     std.debug.assert(prompt.len <= turn.prompt_buf.len);
     @memcpy(turn.prompt_buf[0..prompt.len], prompt);
     turn.prompt_len = @intCast(prompt.len);
@@ -5563,8 +4765,6 @@ fn testSubagentTurn(subagent_id: u64, session_id: []const u8, outcome: []const u
     return turn;
 }
 
-/// Subagent turn 1 of `session_id` with `prompt`, as the turn ring keeps
-/// it. Resets the trace's rings.
 fn testRingTurn(session_id: []const u8, prompt: []const u8) diagnostics.SubagentTurn {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -5654,7 +4854,6 @@ test "trace subagent records name each subagent with its registry state and turn
     try std.testing.expectEqual(@as(i64, 5), try testInt(summary, "turns_total"));
     try std.testing.expectEqualStrings("AccessDenied", try testString(summary, "registry_error"));
     try expectAbsent(summary, "unmatched_subagent_ids");
-    // Each subagent comes with its turns, newest first.
     const order = [_][]const u8{ "subagents", "subagent", "subagent_turn", "subagent_turn", "subagent", "subagent_turn", "subagent" };
     try std.testing.expectEqual(order.len, trace.records.len);
     for (order, trace.records) |want, record| try std.testing.expectEqualStrings(want, try testString(record, "type"));
@@ -5695,7 +4894,6 @@ test "trace subagent records name each subagent with its registry state and turn
     try std.testing.expectEqualStrings("completed", try testString(ended, "outcome"));
     try std.testing.expectEqual(@as(i64, 25), try testInt(ended, "duration_ms"));
 
-    // A closing subagent, its failure masked, and its status row.
     const ship_record = try trace.nth("subagent", 1);
     try std.testing.expectEqualStrings("needs_you", try testString(ship_record, "state"));
     try std.testing.expectEqualStrings("closing", try testString(ship_record, "activity"));
@@ -5706,7 +4904,6 @@ test "trace subagent records name each subagent with its registry state and turn
     try std.testing.expectEqualStrings("pin the\navatar", try testString(ship_record, "task"));
     try std.testing.expectEqual(@as(i64, 2), try testInt(try trace.nth("subagent_turn", 2), "subagent_id"));
 
-    // A one-off with no registry entry and no retained turn.
     const lost = try trace.nth("subagent", 2);
     try expectAbsent(lost, "name");
     try std.testing.expectEqualStrings("child-lost", try testString(lost, "session_id"));
@@ -5735,13 +4932,11 @@ test "trace subagent records list closed sessions and numbers with no retained t
     const summary = try trace.one("subagents");
     try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "open"));
     try std.testing.expectEqual(@as(i64, 11), try testInt(summary, "turns_retained"));
-    // Each number is listed once, in window order.
     const unmatched = summary.get("unmatched_subagent_ids").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), unmatched.len);
     try std.testing.expectEqual(@as(i64, 7), unmatched[0].integer);
     try std.testing.expectEqual(@as(i64, 4), unmatched[1].integer);
 
-    // Listed once, with its newest turns and the older ones counted.
     const gone = try trace.one("subagent");
     try std.testing.expect(!try testBool(gone, "open"));
     try std.testing.expectEqualStrings("child-gone", try testString(gone, "session_id"));
@@ -5773,13 +4968,10 @@ test "trace subagent text is cut on a character boundary and keeps control chara
     defer trace.deinit();
     try std.testing.expectEqual(trace.records.len, std.mem.count(u8, w.out.written(), "\n"));
     const record = try trace.one("subagent");
-    // 400 bytes would end inside an "é", so the cut leaves it out.
     try std.testing.expectEqualStrings(long_title[0..399], try testString(record, "title"));
     try std.testing.expectEqual(@as(i64, long_title.len), try testInt(record, "title_bytes"));
     try std.testing.expectEqualStrings(row.status, try testString(record, "status"));
     try expectAbsent(record, "status_bytes");
-    // The ring's cut at 240 bytes falls between two "é", and text that is
-    // not ASCII stays.
     try std.testing.expectEqualStrings(long_task[0..240], try testString(record, "task"));
     try std.testing.expectEqual(@as(i64, long_task.len), try testInt(record, "task_bytes"));
 }
@@ -5820,12 +5012,8 @@ test "trace subagent records read the turn ring and the tool-call window" {
     try std.testing.expectEqual(@as(i64, 1_700_000_000_000), try testInt(turn, "started_at_ms"));
 }
 
-/// Bytes of a prompt the turn ring keeps.
 const ring_prompt_bytes = @typeInfo(@FieldType(diagnostics.SubagentTurn, "prompt_buf")).array.len;
 
-/// A secret the leak checks plant, and the length of its fixed start: a
-/// record that shows that start and the next byte shows part of the secret.
-/// Each body is capitals and digits, which `subagentFiller` never writes.
 const PlantedSecret = struct { text: []const u8, fixed: usize };
 
 const planted_secrets = [_]PlantedSecret{
@@ -5833,12 +5021,9 @@ const planted_secrets = [_]PlantedSecret{
     .{ .text = "sk-" ++ text_utils.repeat("Q7Z3", 4), .fixed = "sk-".len },
     .{ .text = "AKIA" ++ text_utils.repeat("Q7Z3", 4), .fixed = "AKIA".len },
     .{ .text = "https://Q7Z3W9X2:V5T8R1N4Q7Z3@example.com", .fixed = "https://".len },
-    // A URL credential may hold raw UTF-8, here "ä", before its `@`.
     .{ .text = "https://ADMIN:P\u{e4}7Z3W9X2Q7Z3@example.com", .fixed = "https://".len },
 };
 
-/// Fails, naming the secret, when a string anywhere in `trace` shows the
-/// fixed start of a planted secret and the byte after it.
 fn expectNoPlantedSecret(trace: *const TestTrace) !void {
     for (trace.records) |record| try expectNoPlantedSecretIn(.{ .object = record });
 }
@@ -5855,9 +5040,6 @@ fn expectNoPlantedSecretIn(value: std.json.Value) anyerror!void {
     }
 }
 
-/// `len` bytes of filler made from `fuzzed`, repeated as needed: each byte
-/// below 0x80 becomes a lowercase letter, a space, or a symbol, so the filler
-/// never holds a capital or a digit, and the other bytes stay as they are.
 fn subagentFiller(arena: std.mem.Allocator, fuzzed: []const u8, len: usize) ![]u8 {
     const alphabet = "abcdefghijklmnopqrstuvwxyz -_.=:/@\"'\\\n\r\t\x00\x1b\x7f";
     const out = try arena.alloc(u8, len);
@@ -5868,19 +5050,12 @@ fn subagentFiller(arena: std.mem.Allocator, fuzzed: []const u8, len: usize) ![]u
     return out;
 }
 
-/// `filler` cut to put `secret` across byte `cut`, `inside` bytes of it
-/// before the cut, with `separator` on each side.
 fn plantAcross(arena: std.mem.Allocator, filler: []const u8, secret: []const u8, separator: []const u8, cut: usize, inside: usize) ![]u8 {
     return std.mem.concat(arena, u8, &.{ filler[0 .. cut - inside - separator.len], separator, secret, separator, filler[0..20] });
 }
 
-/// What the fuzz check puts on each side of a planted secret: a space, a
-/// line break, or CJK text with no space.
 const planted_separators = [_][]const u8{ " ", "\n", "\u{4e2d}\u{6587}" };
 
-/// The `task` a trace shows for one subagent turn whose prompt holds
-/// `secret` across the turn ring's cut, `inside` bytes of it before the cut.
-/// Fails when any record shows part of a planted secret.
 fn taskWithSecretAcrossCut(arena: std.mem.Allocator, secret: []const u8, inside: usize) ![]const u8 {
     const filler = text_utils.repeat("plan the work ", 20);
     const w = try TestWriter.create();
@@ -5910,8 +5085,6 @@ test "trace subagent task never shows part of a secret the ring's cut split" {
     }
     try std.testing.expectEqual(@as(usize, 0), leaks);
 
-    // The words before the secret stay; a secret that ends at the cut is
-    // kept whole and masked.
     const words = text_utils.repeat("plan the work ", 20);
     for (planted_secrets) |secret| {
         for (1..secret.text.len + 1) |inside| {
@@ -5927,8 +5100,6 @@ test "trace subagent task never shows part of a secret the ring's cut split" {
     }
 }
 
-/// The one `subagent` record a trace writes for `turn`, a turn with no
-/// open subagent.
 fn testTaskRecord(w: *TestWriter, turn: diagnostics.SubagentTurn) !struct { TestTrace, std.json.ObjectMap } {
     try writeSubagentRecords(&w.records, .{ .turns = &.{turn}, .turns_total = 1 });
     var trace = try w.trace();
@@ -5937,8 +5108,6 @@ fn testTaskRecord(w: *TestWriter, turn: diagnostics.SubagentTurn) !struct { Test
 }
 
 test "trace subagent task keeps a CJK prompt up to a character boundary" {
-    // "中" is three bytes and "𠀀" four, so the cut at 240 bytes falls
-    // inside a "中", and the prompt has no space at all.
     const prompt = text_utils.repeat("\u{4e2d}\u{20000}", 40);
     const w = try TestWriter.create();
     defer w.destroy();
@@ -5958,14 +5127,7 @@ test "trace subagent task is left out when the ring keeps none of the prompt" {
     try std.testing.expectEqual(@as(i64, prompt.len), try testInt(record, "task_bytes"));
 }
 
-/// Writes a subagent whose name, model, and effort are fuzzed filler, and
-/// whose task, title, status row, and failure reason hold each planted secret
-/// across the cut of the turn ring or of the trace. Checks that every record
-/// is one JSON line, that no record shows part of a secret, and what a reader
-/// gets back.
 fn checkSubagentText(fuzzed: []const u8) !void {
-    // Where each secret crosses the cut, and what is around it, follow
-    // from the input.
     var choices = std.Random.DefaultPrng.init(std.hash.Wyhash.hash(0, fuzzed));
     const choice = choices.random();
     for (planted_secrets) |secret| {
@@ -5987,7 +5149,6 @@ fn checkSubagentText(fuzzed: []const u8) !void {
         row.model = name;
         row.effort = name;
         const turn = testRingTurn("child-fuzz", prompt);
-        // The ring keeps a start of the prompt that fits.
         try std.testing.expect(std.mem.startsWith(u8, prompt, turn.prompt()));
         try std.testing.expect(turn.prompt().len <= ring_prompt_bytes);
         try writeSubagentRecords(&w.records, .{ .rows = &.{row}, .registry = &registry, .turns = &.{turn}, .turns_total = 1 });
@@ -6015,7 +5176,6 @@ fn checkSubagentText(fuzzed: []const u8) !void {
         }
         const task = text_utils.utf8PrefixByBytes(try text_utils.maskSecretsCutShort(ta, turn.prompt()), subagent_text_max_bytes);
         if (task.len == 0) {
-            // The ring kept nothing, such as a first word that holds a URL.
             try expectAbsent(record, "task");
         } else {
             try std.testing.expectEqualStrings(try text_utils.dupeValidUtf8(ta, task), try testString(record, "task"));
@@ -6054,7 +5214,6 @@ test "trace tool calls name why an MCP server refused the parameters" {
     const refusal = "MCP protocol error -32602: validating /properties/limit: type: \"40\" has type \"string\", want \"number\"";
     const fixtures = [_]struct { outcome: diagnostics.ToolCallOutcome, result: []const u8 }{
         .{ .outcome = .tool_failed, .result = refusal },
-        // Another failure, and a success with the same text, have no cause.
         .{ .outcome = .tool_failed, .result = "connection closed" },
         .{ .outcome = .succeeded, .result = refusal },
     };
@@ -6079,7 +5238,6 @@ test "trace tool calls name why an MCP server refused the parameters" {
     try std.testing.expectEqualStrings(cause, try testString(try trace.nth("tool_call", 0), "cause"));
     try std.testing.expect((try trace.nth("tool_call", 1)).get("cause") == null);
     try std.testing.expect((try trace.nth("tool_call", 2)).get("cause") == null);
-    // The two failures are problems, and only the refused call's names a cause.
     try std.testing.expectEqual(@as(usize, 2), trace.count("problem"));
     var causes: usize = 0;
     for (0..2) |index| {
@@ -6108,8 +5266,6 @@ test "trace tool calls keep outcomes and mask obvious secrets" {
         .{ .name = "read_file", .outcome = .tool_failed, .args = "{}", .result = "missing" },
         .{ .name = "run_command", .outcome = .runtime_failed, .args = "{\"command\":\"AI_GATEWAY_API_KEY=abcdefghijklmnop zig build\"}", .result = "failed with PASSWORD=abcdefghijklmnop", .subagent_id = 3 },
     };
-    // Each call started `index + 1` seconds ago, so its duration in whole
-    // seconds is known while the clock runs.
     for (fixtures, 0..) |fixture, index| {
         diagnostics.recordToolCallResult(.{
             .name = fixture.name,
@@ -6163,7 +5319,6 @@ test "trace tool calls keep outcomes and mask obvious secrets" {
     try std.testing.expectEqualStrings("failed with PASSWORD=[redacted]", try testString(failed, "result"));
     try expectAbsent(failed, "result_preview");
 
-    // Problems list the four failures, newest first.
     try std.testing.expectEqual(@as(usize, 4), trace.count("problem"));
     const newest = try trace.nth("problem", 0);
     try std.testing.expectEqualStrings("tool_call", try testString(newest, "kind"));
@@ -6206,7 +5361,6 @@ test "trace successful tool calls keep only a short result preview" {
 test "trace tool payloads mask a secret that a line break splits" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
-    // JSON text writes each line break as the two characters `\n`.
     var asked: diagnostics.ToolCallMetric = .{ .started_at_ms = 3000, .duration_ms = 1, .outcome = .succeeded };
     asked.setName("ask_user_question");
     asked.setResult("[{\"question\":\"Paste it?\",\"answer\":\"sk-ant-api03-" ++ text_utils.repeat("A", 40) ++
@@ -6217,8 +5371,6 @@ test "trace tool payloads mask a secret that a line break splits" {
     shell.setArgs("{\"command\":\"curl -H 'Authorization: Bearer HEADPART1234567890\\nLIVEQARGS2233' x\"}");
     shell.setResult("ok");
     diagnostics.recordToolCall(shell);
-    // A secret that starts the line after a whole one keeps its prefix, and a
-    // token longer than a kilobyte is still read whole.
     const key = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
     for ([_][]const u8{
         "{\"command\":\"true '" ++ key ++ "\\n  Bearer LIVEQREGSECOND9999'\"}",
@@ -6250,8 +5402,6 @@ test "trace tool payloads cut at the ring's bound keep whole characters" {
     defer diagnostics.resetForTest();
     const exact: [tool_args_max_bytes]u8 = @splat('a');
     const over: [tool_args_max_bytes + 1]u8 = @splat('b');
-    // 1199 bytes of 'c', then a three-byte character that the ring's bound
-    // falls inside of, so the ring leaves the whole character out.
     const cut = text_utils.repeat("c", tool_args_max_bytes - 1) ++ "\xe2\x94\x80";
     for ([_][]const u8{ &exact, &over, cut }) |args| {
         diagnostics.recordToolCallResult(.{
@@ -6466,8 +5616,6 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     try std.testing.expectEqual(@as(i64, 7_000), try testInt(second, "cache_read_tokens"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(second, "cache_write_tokens"));
     try std.testing.expectEqual(@as(i64, 6), try testInt(second, "first_output_ms"));
-    // A call whose reply reported no cache use and streamed nothing leaves
-    // the three fields out.
     try expectAbsent(first, "cache_read_tokens");
     try expectAbsent(first, "cache_write_tokens");
     try expectAbsent(first, "first_output_ms");
@@ -6519,7 +5667,6 @@ test "trace network names the OS error behind a call that failed as Unexpected" 
     try expectAbsent(lookup, "errno");
     try expectAbsent(lookup, "errno_name");
 
-    // Newest first, like the other problems.
     try std.testing.expectEqual(@as(usize, 2), trace.count("problem"));
     const newest = try trace.nth("problem", 0);
     try std.testing.expectEqualStrings("os_error", try testString(newest, "kind"));
@@ -6559,7 +5706,6 @@ test "trace network calls name their provider and keep the gateway kind" {
     const third = try trace.nth("network_call", 2);
     try std.testing.expectEqualStrings("web_search", try testString(third, "kind"));
     try expectAbsent(third, "provider");
-    // The kept failure and its problem carry the same field.
     try std.testing.expectEqualStrings("google", try testString(try trace.one("failed_network_call"), "provider"));
     const problem_call = try testObject(try trace.one("problem"), "call");
     try std.testing.expectEqualStrings("google", try testString(problem_call, "provider"));
@@ -6583,7 +5729,6 @@ test "trace network keeps a failed call after later calls fill the window" {
     try writeNetworkProblems(&w.records);
     var trace = try w.trace();
     defer trace.deinit();
-    // The window has moved past the failure; the kept failures hold it.
     const summary = try trace.one("network");
     try std.testing.expectEqual(@as(i64, diagnostics.network_ring_capacity), try testInt(summary, "retained"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "errors"));
@@ -6604,7 +5749,6 @@ test "trace network keeps a failed call after later calls fill the window" {
         try std.testing.expectEqualStrings("parent", try testString(call, "source"));
         try std.testing.expectEqual(@as(i64, 503), try testInt(call, "status"));
         try std.testing.expectEqual(@as(i64, 4), try testInt(call, "turn_id"));
-        // Gateway text stays masked in the kept copy.
         try std.testing.expectEqualStrings("upstream unavailable AI_GATEWAY_API_KEY=[redacted]", try testString(call, "gateway_error"));
     }
     try std.testing.expectEqualStrings("network_call", try testString(try trace.one("problem"), "kind"));
@@ -6616,7 +5760,6 @@ test "trace problems list the newest kept failures the windows no longer hold" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
-    // Five failures of each kind, then enough successes to fill every window.
     const failures = 5;
     for (0..failures) |index| {
         var call: diagnostics.NetworkCall = .{ .started_at_ms = 1_000, .status = 500, .step_id = index + 1 };
@@ -6641,7 +5784,6 @@ test "trace problems list the newest kept failures the windows no longer hold" {
     defer trace.deinit();
     const shown = network_problems_shown + compaction_problems_shown + model_catalog_problems_shown;
     try std.testing.expectEqual(shown, trace.count("problem"));
-    // Each kind lists its newest first.
     var at: usize = 0;
     for (0..network_problems_shown) |index| {
         const problem = try trace.nth("problem", at + index);
@@ -6671,7 +5813,6 @@ test "trace problems list the newest kept failures the windows no longer hold" {
 test "trace problems list replies cut off at their output limit and what fx did next" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
-    // A cut reply's network call succeeded, so it is no network problem.
     diagnostics.recordNetworkCall(.{ .started_at_ms = 1_000, .status = 200 });
     diagnostics.recordOutputLimitStop(.{
         .model = "google/gemini-4-neon",
@@ -6708,7 +5849,6 @@ test "trace problems list replies cut off at their output limit and what fx did 
     var trace = try w.trace();
     defer trace.deinit();
     try std.testing.expectEqual(@as(usize, 2), trace.count("problem"));
-    // The newest first.
     const ended = try trace.nth("problem", 0);
     try std.testing.expectEqualStrings("output_limit", try testString(ended, "kind"));
     try std.testing.expectEqualStrings("ended_turn", try testString(ended, "action"));
@@ -6735,8 +5875,6 @@ test "trace failures count the session's failures past what is kept" {
     const StubApp = struct {};
     var stub: StubApp = .{};
 
-    // One failure more than each kept list holds; the oldest is the one
-    // dropped.
     for (0..diagnostics.failed_network_call_capacity + 1) |index| {
         diagnostics.recordNetworkCall(.{ .started_at_ms = 1_000, .status = 502, .step_id = index + 1 });
     }
@@ -6809,7 +5947,6 @@ test "trace says when no failure was kept" {
 test "trace network section reports session totals and window coverage" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
-    // More calls than the ring holds, so coverage must admit the eviction.
     var i: u64 = 0;
     while (i < diagnostics.network_ring_capacity + 2) : (i += 1) {
         var call: diagnostics.NetworkCall = .{
@@ -6876,8 +6013,6 @@ test "trace network section states complete coverage when nothing was evicted" {
 test "trace tool section reports session totals and window coverage" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
-    // The first call fails the way a tool does; the later ones push it out of
-    // the window.
     diagnostics.recordToolCallResult(.{
         .name = "shell",
         .arguments_json = "{}",
@@ -6908,7 +6043,6 @@ test "trace tool section reports session totals and window coverage" {
     try std.testing.expectEqual(@as(i64, total - 1), try testInt(session_outcomes, "succeeded"));
     try std.testing.expectEqual(@as(i64, 1), try testInt(session_outcomes, "rejected"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(session_outcomes, "runtime_failed"));
-    // The session total counts the failure the window no longer holds.
     const failed_ms = try testInt(try trace.one("failed_tool_call"), "duration_ms");
     try std.testing.expect(failed_ms >= 50);
     try std.testing.expectEqual(@as(i64, (total - 1) * 50) + failed_ms, try testInt(session, "total_ms"));
@@ -6945,8 +6079,6 @@ fn recordTraceTestCall(
     });
 }
 
-/// A failed shell run that `tool_runtime` resolved to the user's startup
-/// files, as it records one.
 fn recordTraceTestRun(call_id: []const u8, arguments_json: []const u8, model_output: []const u8) void {
     diagnostics.recordToolCallResult(.{
         .name = "shell",
@@ -6970,7 +6102,6 @@ fn traceTestShellView(state: []const u8) shell_snapshot.TraceView {
     return view;
 }
 
-/// A record's `redefined` list as `<name> <kind>[ <alias_of>];` entries.
 fn testRedefined(arena: std.mem.Allocator, record: std.json.ObjectMap) ![]const u8 {
     const value = record.get("redefined") orelse return fieldProblem("redefined", error.TestFieldMissing);
     if (value != .array) return fieldProblem("redefined", error.TestFieldNotArray);
@@ -6988,7 +6119,6 @@ test "trace keeps a failed call whole in its own record after the window moves o
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
-    // Longer than the kept 8 KiB, so the record keeps its head and its tail.
     const output = try std.mem.concat(alloc, u8, &.{ "no such dir \x1b[31mred\x1b[0m \xff\n", text_utils.repeat("z", 9000), "\nOUTPUT_TAIL_MARKER" });
     defer alloc.free(output);
     recordTraceTestRun(
@@ -7005,7 +6135,6 @@ test "trace keeps a failed call whole in its own record after the window moves o
     var trace = try w.trace();
     defer trace.deinit();
     try expectNotIn(w.out.written(), "abcdefghijklmnop");
-    // JSON escapes the terminal escape, so no line holds an ESC byte.
     try expectNotIn(w.out.written(), "\x1b");
 
     const summary = try trace.one("tool_calls");
@@ -7020,7 +6149,6 @@ test "trace keeps a failed call whole in its own record after the window moves o
     try std.testing.expectEqualStrings("parent", try testString(failed, "source"));
     try std.testing.expectEqualStrings("call_failed", try testString(failed, "call_id"));
     try std.testing.expectEqualStrings("/Users/example/project", try testString(failed, "dir"));
-    // `cat` follows a JSON `\n` escape, which separates words.
     try std.testing.expectEqualStrings("cat function;ls alias eza;", try testRedefined(trace.arena.allocator(), failed));
     const args = try testString(failed, "args");
     try std.testing.expect(std.mem.find(u8, args, "ls -d missing") != null);
@@ -7028,8 +6156,6 @@ test "trace keeps a failed call whole in its own record after the window moves o
     try expectAbsent(failed, "args_omitted_bytes");
     try expectAbsent(failed, "args_tail");
     try expectStartsWith(try testString(failed, "result"), "no such dir \x1b[31mred\x1b[0m \\xff\nzzz");
-    // The tail starts inside the one long run of `z`, and a tail holds no
-    // part of a run its start splits, so it begins at the last line.
     const kept_bytes = @typeInfo(@FieldType(diagnostics.KeptText, "buf")).array.len;
     const result_tail = try testString(failed, "result_tail");
     try std.testing.expectEqualStrings("\nOUTPUT_TAIL_MARKER", result_tail);
@@ -7039,7 +6165,6 @@ test "trace keeps a failed call whole in its own record after the window moves o
         try testInt(failed, "result_omitted_bytes"),
     );
 
-    // The window has moved past the failed call.
     try std.testing.expectEqual(diagnostics.tool_call_ring_capacity, trace.count("tool_call"));
     for (0..diagnostics.tool_call_ring_capacity) |index| {
         const call = try trace.nth("tool_call", index);
@@ -7071,7 +6196,6 @@ test "trace marks a window call whose failure is kept" {
     try std.testing.expectEqualStrings("call_missing", try testString(kept, "call_id"));
     try std.testing.expectEqualStrings("{\"path\":\"missing.txt\"}", try testString(kept, "args"));
     try std.testing.expectEqualStrings("not found", try testString(kept, "result"));
-    // Without a shell view, a failure names no redefined commands.
     try expectAbsent(kept, "redefined");
 }
 
@@ -7080,9 +6204,6 @@ test "trace names redefined commands only for a failed call recorded as reading 
     defer diagnostics.resetForTest();
 
     recordTraceTestRun("call_user", "{\"action\":\"run\",\"command\":\"ls -d missing .\"}", "exit 1");
-    // `tool_runtime` records these as reading no startup files: a clean
-    // profile, a clean start, and an interact call, which runs no command.
-    // Each names `ls` all the same.
     recordTraceTestCall("shell", .command_failed, "call_clean", "{\"action\":\"run\",\"command\":\"ls -d missing .\",\"profile\":\"clean\"}", "exit 1");
     recordTraceTestCall(
         "shell",
@@ -7139,7 +6260,6 @@ test "trace problems list a failure the window no longer holds" {
 
 test "trace shell record says how commands start and what startup files redefine" {
     var ready = traceTestShellView("ready");
-    // An alias's first word can hold a secret, so `alias_of` is masked.
     const secret_target = "AI_GATEWAY_API_KEY=abcdefghijklmnop";
     ready.redefined_buf[2] = .{ .name = "curl", .kind = .alias };
     @memcpy(ready.redefined_buf[2].target_buf[0..secret_target.len], secret_target);
@@ -7190,7 +6310,6 @@ test "trace shell record says how commands start and what startup files redefine
     try std.testing.expectEqualStrings("failed", try testString(bash_snapshot, "state"));
     try std.testing.expectEqualStrings("the login shell exited before reporting its state", try testString(bash_snapshot, "failure"));
     try expectAbsent(bash_snapshot, "dirty");
-    // Without a snapshot, which commands are redefined is unknown.
     try expectAbsent(bash, "redefined");
 
     const fish = try trace.nth("shell", 2);
@@ -7211,7 +6330,6 @@ test "trace last shutdown reads a report or says why it cannot" {
         .{ .contents = "[1,2]", .status = "unreadable" },
         .{ .contents = "\"text\"", .status = "unreadable" },
         .{ .contents = "{\"total_ms\":\"slow\",\"recorded_at_ms\":null,\"stages\":{\"name\":1}}", .status = "recorded" },
-        // A time past year 9999 is left out instead of stopping fx.
         .{ .contents = "{\"recorded_at_ms\":9000000000000000000}", .status = "recorded" },
         .{ .contents = "{\"recorded_at_ms\":-9000000000000000000}", .status = "recorded" },
     };
@@ -7532,7 +6650,6 @@ test "trace auto reviews keep holds and recent reviews with their action and rat
     const w = try TestWriter.create();
     defer w.destroy();
     try writeAutoReviewRecords(&w.records, .{ .reviews = 70, .reused = 1, .clear = 68, .caution = 1, .unavailable = 1 }, &recent, &held);
-    // Neither the secret nor the escape byte in the rationale reaches the file.
     try expectNotIn(w.out.written(), "sk-live-0123456789abcdef0123456789");
     try expectNotIn(w.out.written(), "\x1b");
 
@@ -7547,8 +6664,6 @@ test "trace auto reviews keep holds and recent reviews with their action and rat
     try std.testing.expectEqual(@as(i64, 1), try testInt(outcomes, "unavailable"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(outcomes, "held"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(outcomes, "error"));
-    // The 3 reviews that did not clear are all held; the 4 recent ones are
-    // not all 71.
     try std.testing.expectEqual(@as(i64, 3), try testInt(summary, "held_retained"));
     try std.testing.expect(try testBool(summary, "held_complete"));
     try std.testing.expectEqual(@as(i64, 4), try testInt(summary, "recent_retained"));
@@ -7593,7 +6708,6 @@ test "trace auto reviews keep holds and recent reviews with their action and rat
     try expectAbsent(ok, "risk");
     try std.testing.expectEqualStrings("call_ok", try testString(ok, "call_id"));
     try std.testing.expectEqualStrings("ls", try testString(ok, "action"));
-    // A recent review that did not clear carries its detail too.
     try std.testing.expectEqualStrings("call_held", try testString(try trace.nth("auto_review", 1), "call_id"));
     try std.testing.expectEqual(@as(i64, 300), try testInt(try trace.nth("auto_review", 1), "action_bytes"));
 }
@@ -7635,7 +6749,6 @@ test "a review record lists each send to the reviewer" {
     try std.testing.expectEqualStrings("timed_out", try testString(items[0].object, "result"));
     try std.testing.expectEqual(@as(i64, 30_001), try testInt(items[0].object, "elapsed_ms"));
     try std.testing.expectEqualStrings("Timeout", try testString(items[0].object, "error"));
-    // The reviewer error name of each failed send.
     try std.testing.expectEqualStrings("ConnectionSetupTimedOut", try testString(items[1].object, "error"));
     try std.testing.expectEqual(@as(i64, 503), try testInt(items[2].object, "http_status"));
     try expectAbsent(items[2].object, "error");
@@ -7643,7 +6756,6 @@ test "a review record lists each send to the reviewer" {
     try expectAbsent(items[3].object, "error");
     try expectAbsent(items[3].object, "http_status");
     try std.testing.expectEqual(@as(i64, 2), try testInt(retried, "attempts_omitted"));
-    // A review with no recorded sends writes no list.
     const plain = try trace.nth("auto_review", 1);
     try std.testing.expect(plain.get("attempts") == null);
     try expectAbsent(plain, "attempts_omitted");
@@ -7671,8 +6783,6 @@ test "trace git record lists git's lines, masks them, and caps long output" {
     try status.writer.writeAll("## main...origin/main [ahead 1]\n M src/a.zig\n?? token=sk-live-0123456789abcdef0123456789\n");
     var index: usize = 0;
     while (index < git_status_max_lines) : (index += 1) try status.writer.print("?? file-{d}.txt\r\n", .{index});
-    // 9 ASCII bytes and then 2-byte characters, so the cut at 400 bytes
-    // falls inside one.
     const long_branch = "feature/x" ++ text_utils.repeat("\xc3\xa9", 250);
     const parts: git_context.Parts = .{
         .in_git_repo = true,
@@ -7750,8 +6860,6 @@ test "trace git record says what git did not finish by the limit or because of a
     try std.testing.expectEqualStrings("signal", try testString(try testObject(ended, "unfinished"), "status"));
     try std.testing.expectEqualStrings("main", try testString(ended, "branch"));
 
-    // Safe git's own checks ran out of time, so nothing about the folder is
-    // known, not even whether it is a repository.
     const unknown = try trace.nth("git", 2);
     try std.testing.expectEqualStrings("timeout", try testString(unknown, "error"));
     const unknown_parts = try testObject(unknown, "unfinished");
@@ -7877,7 +6985,6 @@ test "trace skills records list each skill with its source and each load problem
     const review = try trace.nth("skill", 0);
     try std.testing.expectEqualStrings("review", try testString(review, "name"));
     try std.testing.expectEqualStrings(skill_runtime.skillSourceLabel(.global_fx), try testString(review, "source"));
-    // The line break stays in the name and is escaped in the file.
     try std.testing.expectEqualStrings("probe\nskill", try testString(try trace.nth("skill", 1), "name"));
 
     const broken = try trace.nth("skill_problem", 0);
@@ -7906,9 +7013,6 @@ test "trace skills records cap the list of skills" {
     try std.testing.expectEqual(skills_shown_max, trace.count("skill"));
 }
 
-/// Records one review with `input` in every text field, writes it and git,
-/// setting, and skill records that hold `input`, and checks each record is
-/// one valid JSON line with its text bounded.
 fn checkReviewAndSetupRecords(input: []const u8) !void {
     diagnostics.resetSession();
     defer diagnostics.resetSession();
@@ -7941,7 +7045,6 @@ fn checkReviewAndSetupRecords(input: []const u8) !void {
     defer trace.deinit();
     try std.testing.expectEqual(@as(usize, if (outcome == .clear) 0 else 1), trace.count("held_auto_review"));
     const review = try trace.nth("auto_review", 0);
-    // An escaped byte is at most 4 bytes of text.
     try std.testing.expect((try testString(review, "call_id")).len <= 4 * 96);
     if (review.get("action")) |action| {
         try std.testing.expect(action.string.len <= 4 * 240);
@@ -7993,8 +7096,6 @@ test "trace log tail leaves out a line its read starts inside" {
     const cut_path = try alloc.print("{s}/cut.log", .{dir});
     defer alloc.free(cut_path);
 
-    // The read starts 20 bytes into this line, inside its token, and 77 whole
-    // lines follow it, under `trace_max_lines`, so every one is written.
     const token_line = "token ghp_" ++ text_utils.repeat("A", 36) ++ " end\n";
     const cut_inside = "token ghp_".len + 10;
     try std.testing.expect(cut_inside < token_line.len);
@@ -8007,7 +7108,6 @@ test "trace log tail leaves out a line its read starts inside" {
     var written: usize = 0;
     var line_index: usize = 0;
     while (written < after_bytes) : (line_index += 1) {
-        // Lines of 79 bytes and a newline, so 77 of them fit under the cap.
         var line: [80]u8 = undefined;
         @memset(&line, '.');
         _ = try std.mem.print(&line, "after line {d} ", .{line_index});
@@ -8030,7 +7130,6 @@ test "trace log tail leaves out a line its read starts inside" {
     const summary = try trace.one("trace_log");
     try std.testing.expectEqual(@as(i64, trace_tail_bytes), try testInt(summary, "bytes"));
     try std.testing.expect(try testBool(summary, "older_lines_cut"));
-    // The partial line is gone, and every whole line after it stays.
     try std.testing.expectEqual(@as(usize, 77), trace.count("trace_log_line"));
     for (0..trace.count("trace_log_line")) |index| {
         const line = try testString(try trace.nth("trace_log_line", index), "text");
@@ -8082,8 +7181,6 @@ test "trace log tail keeps the newest lines, masked, and skips logs it cannot re
     try expectNotIn(w.out.written(), "abcdefghijklmnop");
 }
 
-/// Seeded text made of pieces that stress JSON escaping, UTF-8 repair, and
-/// secret masking, with an occasional raw byte.
 fn randomTraceText(random: std.Random, buf: []u8) []const u8 {
     const pieces = [_][]const u8{
         "a",    " ",        "\"",           "\\",       "\n",         "\r",        "\t",               "\x00",     "\x1f",
@@ -8106,7 +7203,6 @@ fn randomTraceText(random: std.Random, buf: []u8) []const u8 {
 }
 
 test "trace text fields read back as the masked, valid UTF-8 text for seeded random input" {
-    // The seeds are fixed, so a failure replays; the failing seed is printed.
     const base_seed: u64 = 0x7472_6163_656a_736c;
     for (0..2000) |iteration| {
         const seed = base_seed +% iteration;
@@ -8120,7 +7216,6 @@ test "trace text fields read back as the masked, valid UTF-8 text for seeded ran
     }
 }
 
-/// Writes `input` through every string helper and checks what a reader gets.
 fn checkTextRoundTrip(input: []const u8) !void {
     const w = try TestWriter.create();
     defer w.destroy();
@@ -8177,10 +7272,7 @@ test "trace stays well formed with every ring full and a long transcript" {
     defer diagnostics.resetForTest();
     const hostile = "AI_GATEWAY_API_KEY=abcdefghijklmnop \"quoted\" \\ \xff\xc3 \u{2028}\n";
     const big = text_utils.repeat(hostile, 30);
-    // Compaction and catalog details hold internal values only and are not
-    // masked, so their text has no secret.
     const plain_big = text_utils.repeat("\"quoted\" \\ \xff\xc3 \u{2028}\n", 30);
-    // Two of every three calls fail, more than the failure ring holds.
     for (0..diagnostics.tool_call_ring_capacity + 1) |index| {
         diagnostics.recordToolCallResult(.{
             .name = "shell",
@@ -8204,8 +7296,6 @@ test "trace stays well formed with every ring full and a long transcript" {
     }
     for (0..diagnostics.render_ring_capacity + 1) |index| diagnostics.recordRenderEvent(.commit, "{d} {s}", .{ index, big });
     for (0..diagnostics.compaction_ring_capacity + 1) |index| compactor.traceFailure(.{ .turn_id = index + 1 }, .retention_exhausted, "{d} {s}", .{ index, plain_big });
-    // Each index comes first: the catalog ring folds identical events, and
-    // a detail is cut at its bound.
     for (0..diagnostics.model_catalog_ring_capacity + 1) |index| diagnostics.recordModelCatalogEvent(true, .lookup, "{d} {s}", .{ index, plain_big });
 
     const entry_count = 10_000;
@@ -8272,7 +7362,6 @@ test "trace stays well formed with every ring full and a long transcript" {
     try expectEndsWith(last_text, "\nred line");
 }
 
-/// The first `problem` record of `kind`, or null.
 fn problemOfKind(trace: *const TestTrace, kind: []const u8) ?std.json.ObjectMap {
     for (trace.records) |record| {
         if (!std.mem.eql(u8, record.get("type").?.string, "problem")) continue;
@@ -8373,8 +7462,6 @@ test "crash-mode MCP records do not wait for saved logins to be read, and /trace
             .{ .name = "remote", .state = .idle, .transport = .http, .tools = 0, .signed_in = false, .needs_login = false },
             .{ .name = "down", .state = .failed, .transport = .stdio, .tools = 0, .signed_in = false, .needs_login = false, .last_error = "it fell over" },
         },
-        /// Set once the saved logins are read, as the MCP host's owner sets
-        /// `credentials_restored`.
         credentials_restored: std.Io.Event = .unset,
         waiting_reads: std.atomic.Value(u32) = .init(0),
         immediate_reads: std.atomic.Value(u32) = .init(0),
@@ -8383,7 +7470,6 @@ test "crash-mode MCP records do not wait for saved logins to be read, and /trace
             return &self.main_agent;
         }
 
-        /// Waits for the saved logins, as `mcp_host.Runtime.statuses` does.
         pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) std.mem.Allocator.Error!?[]const Status {
             _ = self.waiting_reads.fetchAdd(1, .monotonic);
             self.credentials_restored.waitUncancelable(io_mod.getIo());
@@ -8435,7 +7521,6 @@ test "crash-mode MCP records do not wait for saved logins to be read, and /trace
     try std.testing.expectEqualStrings("failed", try testString(down, "issue"));
     try std.testing.expectEqualStrings("down", try testString(down, "name"));
 
-    // `/trace` waits for the saved logins, so `signed_in` is settled.
     const traced = try TestWriter.create();
     defer traced.destroy();
     try writeProblems(&traced.records, &app, false);
@@ -8455,7 +7540,6 @@ test "MCP records build for an app with only the status read that waits, and a c
         last_error: ?[]const u8 = null,
         missing: ?[]const u8 = null,
     };
-    // A `/trace`-only stub: it has no `mcpHostStatusesNow`.
     const StubApp = struct {
         statuses: []const Status,
         reads: usize = 0,
@@ -8479,7 +7563,6 @@ test "MCP records build for an app with only the status read that waits, and a c
     try std.testing.expectEqualStrings("failed", try testString(try trace.one("problem"), "issue"));
     try std.testing.expectEqual(@as(usize, 2), stub.reads);
 
-    // A crash report never calls the read that waits, so it lists no server.
     const crashed = try TestWriter.create();
     defer crashed.destroy();
     try writeRuntimeContext(&crashed.records, &stub, true);
@@ -8531,7 +7614,6 @@ test "trace log path for a report never falls back to a refused FX_TRACE_LOG" {
     try env.put("FX_TRACE_LOG", fifo);
     io_mod.setEnvironMap(&env);
 
-    // Configuring refuses the FIFO without blocking, so no file sink is active.
     try debug_trace.configureForTest(alloc, fifo);
     try std.testing.expectEqual(@as(?[]const u8, null), debug_trace.activeLogPath());
     try std.testing.expectEqual(@as(?[]const u8, null), traceLogPath());

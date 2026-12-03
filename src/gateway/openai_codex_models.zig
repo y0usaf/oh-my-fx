@@ -20,8 +20,6 @@ const default_models_endpoint = "https://chatgpt.com/backend-api/codex/models";
 const e2e_models_endpoint_env = "FX_TEST_OPENAI_CODEX_MODELS_URL";
 
 pub const reviewer_model = "gpt-5.6-luna";
-/// Title generation tracks the smallest catalog-backed fast model
-/// independently of the permission reviewer so either can move alone.
 pub const title_model = "gpt-5.6-luna";
 
 pub const model_catalog_provider = model_catalog.Provider{
@@ -115,8 +113,6 @@ fn fetchCatalogForProvider(
     return catalogFromBody(alloc, response.body);
 }
 
-/// Parses a successful Codex models response. A catalog without the permission
-/// reviewer's model is malformed. The result owns its catalog.
 pub fn catalogFromBody(alloc: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!model_catalog.ProviderResult {
     var catalog = parseCatalog(alloc, body) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -215,7 +211,6 @@ const FetchOperation = struct {
     }
 };
 
-/// The models endpoint, with the Codex client version when given. Caller owns it.
 pub fn modelsUrl(alloc: std.mem.Allocator, version: ?[]const u8) ![]u8 {
     const base = io_mod.getenv(e2e_models_endpoint_env) orelse default_models_endpoint;
     if (io_mod.getenv(e2e_models_endpoint_env) != null and !gateway_client.isLoopbackHttpUrl(base)) {
@@ -379,7 +374,6 @@ test "a Codex catalog fetch stops at once when cancelled during a lookup that ha
     var stuck = stuck_lookup_testing.StuckLookups.install();
     defer {
         stuck.release();
-        // A job that is still open fails the test's leak check.
         gateway_client.waitForOwnClientOpenJobs() catch {};
         stuck.deinit();
     }
@@ -413,9 +407,6 @@ const codex_test_access: credentials.CatalogAccess = .{ .authenticated = .{
 const codex_answer_head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
 const codex_reviewer_body = "{\"models\":[{\"slug\":\"" ++ reviewer_model ++ "\",\"visibility\":\"list\",\"supported_in_api\":true}]}";
 
-/// Fetches the Codex catalog through the public provider, from a loopback
-/// server that sends `answer` or from a closed port when `answer` is null. The
-/// result must be a failure with `category` and `retryable`.
 fn expectCodexCatalogFailure(answer: ?[]const u8, category: model_catalog.FailureCategory, retryable: bool) !void {
     const alloc = std.testing.allocator;
     var server: ?raw_answer_testing.AnswerServer = null;

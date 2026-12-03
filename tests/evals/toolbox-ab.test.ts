@@ -124,9 +124,6 @@ describe("toolbox A/B helpers", () => {
   });
 });
 
-// Live: FX_TOOLBOX_AB_BASELINE_BIN and FX_TOOLBOX_AB_CANDIDATE_BIN name two fx
-// builds, FX_TOOLBOX_AB_MODELS a comma-separated list of models. The added
-// task needs tmux. Billed calls.
 const live =
   !!process.env.FX_TOOLBOX_AB_BASELINE_BIN && !!process.env.FX_TOOLBOX_AB_CANDIDATE_BIN && !!process.env.FX_TOOLBOX_AB_MODELS;
 

@@ -1,23 +1,3 @@
-// Code to spec: runs the built fx and has TLC check that a subagent's row and
-// its place in the agent list change together, against tests/tla/agents_menu/
-// spec/TraceRowOrder.tla (the rules of RowOrder.tla, read from the frames fx
-// draws).
-//
-// Each run starts one fx with held subagents under the first instance, opens
-// the agent list, and lets the subagents finish one at a time in a seeded
-// order. While one finishes it reads the list as fast as tmux answers and
-// keeps every frame that differs from the one before: each subagent row's
-// state, the order of the rows, and the order the driver let them finish in.
-// A subagent that shows idle must already be placed by its newest reply, and
-// no row moves in a frame that changes no row's state.
-//
-// Usage:
-//   bun tests/tla/drivers/agents_menu/row-order.ts [--seed 1] [--runs 3] [--subs alpha,beta,gamma]
-//       [--watch-ms 2500] [--quiet-ms 600]
-//
-// FX_BIN picks the binary. The seed of every run is printed; `--seed S --runs 1`
-// replays one. TLC's log, TraceRowData.tla, and each run's frame log stay in
-// the printed folder.
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { artifacts } from "../lib/context";
@@ -47,7 +27,6 @@ function shuffled<T>(items: T[], random: () => number): T[] {
   return out;
 }
 
-/// The subagent rows of the open list as a frame, or null while it is not open.
 function frameOf(escapes: string, rank: Record<string, number>): Frame | null {
   const plain = escapes.replace(/\x1b\[[0-9;]*m/g, "");
   if (!plain.includes(LIST_HINT)) return null;

@@ -1,12 +1,3 @@
-//! Personal keyboard shortcuts: the chord grammar, the profile's shortcut map,
-//! and the rule that says whether a model preset may be applied.
-//!
-//! Outside code imports only this file. The folder imports only the standard
-//! library, shared basics, and model configuration. It never imports the
-//! settings store, the UI, `main.zig`, or the app runtime. The profile reader
-//! (`core/config/profile_shortcuts.zig`) and the app glue
-//! (`core/app/personal_shortcut_runtime.zig`) stay outside for those reasons.
-
 const chord = @import("chord.zig");
 const shortcut_map = @import("shortcut_map.zig");
 const check = @import("check.zig");

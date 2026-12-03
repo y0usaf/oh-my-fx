@@ -8,8 +8,6 @@ pub const WalkResult = struct {
     end_col: u16,
 };
 
-/// Walks visual rows without capping the result to the viewport. Under
-/// DECAWM-OFF, glyphs wrap only when they exceed the right margin.
 pub fn walkText(start_row: u32, start_col: u16, bytes: []const u8, cols: u16) WalkResult {
     if (bytes.len == 0 or cols == 0) return .{ .end_row = start_row, .end_col = start_col };
 
@@ -19,8 +17,6 @@ pub fn walkText(start_row: u32, start_col: u16, bytes: []const u8, cols: u16) Wa
     while (i < bytes.len) {
         const ch = bytes[i];
 
-        // A run of printable ASCII is one cell per byte: advance it a row at
-        // a time with the wrap rule below.
         if (ch >= 0x20 and ch <= 0x7e) {
             const end = asciiRunEnd(bytes, i);
             if (end > i) {
@@ -79,9 +75,6 @@ pub fn walkText(start_row: u32, start_col: u16, bytes: []const u8, cols: u16) Wa
     return .{ .end_row = row, .end_col = col };
 }
 
-/// The end of the run of printable ASCII that starts at `start`. A rune after
-/// the run may join its last byte into one cluster, so that byte is left out
-/// and goes the slow way.
 fn asciiRunEnd(bytes: []const u8, start: usize) usize {
     var end = start + 1;
     while (end < bytes.len and bytes[end] >= 0x20 and bytes[end] <= 0x7e) end += 1;
@@ -89,8 +82,6 @@ fn asciiRunEnd(bytes: []const u8, start: usize) usize {
     return end;
 }
 
-/// Advances the cursor over `cells` one-cell glyphs, a row at a time, with
-/// `walkText`'s wrap rule.
 fn advanceCells(row: *u32, col: *u16, cells: usize, cols: u16) void {
     var remaining = cells;
     while (remaining > 0) {
@@ -105,16 +96,11 @@ fn advanceCells(row: *u32, col: *u16, cells: usize, cols: u16) void {
     }
 }
 
-// Transcript rows can carry SGR + OSC-8 + other escape sequences (image
-// badges, the user-message bar). ANSI-aware walking skips escape bytes so
-// terminal position tracking stays correct whether a row is plain text or styled.
 pub fn nextCursorColForLine(line: []const u8, cols: u16) u16 {
     if (cols == 0) return 1;
     return @min(cols, walkText(1, 1, line, cols).end_col);
 }
 
-/// Returns the byte offset of visual row `skip_rows + 1` using the same
-/// ANSI-aware wrapping rules as `visualRowsForLine`.
 pub fn skipVisualRowsInLine(text: []const u8, cols: u16, skip_rows: u16) usize {
     if (skip_rows == 0 or cols == 0 or text.len == 0) return 0;
 
@@ -322,7 +308,6 @@ test "walkText cols=0 is a noop on row/col" {
     try std.testing.expectEqual(@as(u16, 3), r.end_col);
 }
 
-/// The walk before ASCII runs were batched, kept as the oracle for `walkText`.
 fn walkTextByteWise(start_row: u32, start_col: u16, bytes: []const u8, cols: u16) WalkResult {
     if (bytes.len == 0 or cols == 0) return .{ .end_row = start_row, .end_col = start_col };
     var row: u32 = start_row;
@@ -377,17 +362,13 @@ test "walkText batches ASCII runs exactly like the byte-wise walk" {
     const alloc = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x7c1d);
     const random = prng.random();
-    // ASCII runs, controls, complete and unterminated escapes, and runes
-    // that join a preceding ASCII byte into one cluster.
     const pieces = [_][]const u8{
         "a",                                "abc ",                      "0123456789",     " ",                         "\t",
         "\n",                               "\r",                        "\r\n",           "\x1b[1m",                   "\x1b[38;5;81m",
         "\x1b[0m",                          "\x1b]8;;https://e.x\x1b\\", "\x1b]8;;\x07",   "\x1b[",                     "\x1b]0;title",
         "\x1b",                             "\xc3\xa9",                  "e\xcc\x81",      "\xe7\x95\x8c",              "\xf0\x9f\x91\x8d",
         "\xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd", "\xe2\x9d\xa4\xef\xb8\x8f",  "a\xe2\x80\x8db", "\x7f",                      "\x01",
-        "\xff",                             "\x80",                      "~",
-        // An ASCII base that a following rune turns into a wide cluster.
-                     "1\xef\xb8\x8f\xe2\x83\xa3", "#\xef\xb8\x8f",
+        "\xff",                             "\x80",                      "~",              "1\xef\xb8\x8f\xe2\x83\xa3", "#\xef\xb8\x8f",
         "*\xe2\x83\xa3",                    "9\xef\xb8\x8f",
     };
     var text: std.ArrayList(u8) = .empty;

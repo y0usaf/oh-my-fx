@@ -16,8 +16,6 @@ fn backslashIndexBeforeCursor(input: []const u8, cursor: usize) ?usize {
     return index;
 }
 
-/// Borrows the Core state changed by one composer line-continuation edit.
-/// The containing input runtime retains ownership of every pointer and allocation.
 pub const State = struct {
     edit: *editor_state.State,
     history: *edit_history.State,

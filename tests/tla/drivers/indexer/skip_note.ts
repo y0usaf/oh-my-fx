@@ -1,31 +1,3 @@
-// Runs the built fx along tests/tla/indexer/SkipNote.tla and has TLC check
-// every glob_files and grep_files result it observes (SkipNoteTrace.tla).
-//
-// Each case builds a folder from a layout, in or out of a git repository, and
-// runs one `fx ask` against a local fake gateway whose model calls glob_files
-// and grep_files on the workspace and on every folder of the layout. A reuse
-// case first waits until the folder's stamps are older than the indexer's
-// reuse margin, then launches the TUI in tmux with the same HOME so its file
-// index saves the @-completion snapshot. fx's trace log says which searches
-// reused the snapshot. The driver records each result's files and note, and
-// TLC replays them through SkipNoteRules.tla.
-//
-// --self-check also replays them under Bug = "today" (fx before the note) and
-// "unsaved" (a snapshot without the skipped list), which must reject them.
-// --faults adds snapshots cut short, readable by others, or marked with the
-// older v3 format, a snapshot save the file system refuses
-// (../lib/path-fault.c), an unreadable skipped folder, and TUI kills at seeded
-// times while it scans and saves, both for a first save and for a refresh
-// after an edit. --stress N adds a folder of N packages with build/, dist/ and
-// node_modules/ each, searched fresh and from the snapshot.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/indexer/skip_note.ts
-//   bun tests/tla/drivers/indexer/skip_note.ts --self-check --faults
-//   bun tests/tla/drivers/indexer/skip_note.ts --random 30 --seed 7 --stress 2000
-//
-// Exit codes: 0 every result accepted (and the self-check rejected), 1 a result
-// the model cannot produce, 2 a toolchain or harness failure.
 import { createHash } from "node:crypto";
 import {
   chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
@@ -44,11 +16,8 @@ type Case = {
   repo: boolean;
   reuse: boolean;
   fault: Fault;
-  // For "killed": milliseconds after the TUI starts, and whether it refreshes
-  // a snapshot saved before an edit.
   killAfterMs?: number;
   refresh?: boolean;
-  // Searches limited to these roots; every folder when absent.
   roots?: string[];
 };
 type Search = { tool: "glob_files" | "grep_files"; root: string };
@@ -69,8 +38,6 @@ type Observation = {
 type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 
 const MODEL = "openai/gpt-5";
-// The names fx skips outside a repository (src/main.zig ignored_list_entries),
-// without .git, which every scan drops whatever the mode.
 const SKIP = [".zig-cache", "zig-out", "node_modules", ".next", "dist", "build", "coverage"];
 const NOTE = /^\.\.\. skipped (\d+) entr(?:y|ies) named (.+) outside a git repository; pass path to search one$/;
 const tlaDir = join(TLA_ROOT, "indexer");
@@ -93,7 +60,6 @@ const options = {
   kills: option("--kills", 6),
 };
 
-// mulberry32: a small seeded generator, so a failing random layout replays.
 function generator(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -106,9 +72,7 @@ function generator(seed: number) {
 }
 
 const FIXED: Layout[] = [
-  // The issue's folder.
   { name: "issue", files: ["src/app.py", "build/config.py", "dist/old.py", "coverage/c.py"] },
-  // Nested and hidden skips, a skip inside a skipped folder, and a file named build.
   {
     name: "nested",
     files: [
@@ -116,7 +80,6 @@ const FIXED: Layout[] = [
       ".next/cache.js", ".cache/dist/x.js", "node_modules/pkg/index.js", "zig-out/bin/tool",
     ],
   },
-  // Nothing to skip.
   { name: "clean", files: ["src/a.py", "lib/b.py", "lib/deep/c.py"] },
 ];
 
@@ -128,11 +91,9 @@ function randomLayout(random: () => number, index: number): Layout {
   for (let n = 0; n < count; n++) {
     const depth = 1 + Math.floor(random() * 3);
     const parts = Array.from({ length: depth }, () => pick(names));
-    // Now and then a file takes a skipped name itself.
     parts.push(random() < 0.15 ? pick(["build", "dist", "coverage"]) : `f${n}.txt`);
     files.add(parts.join("/"));
   }
-  // A path can't be both a file and a folder.
   const list = [...files].sort();
   const folders = new Set(list.flatMap((file) => prefixes(file)));
   return { name: `random${index}`, files: list.filter((file) => !folders.has(file)) };
@@ -176,7 +137,6 @@ function cases(): Case[] {
       list.push({ id: `fault-${fault}`, layout: nested, repo: false, reuse: true, fault });
     }
     list.push({ id: "fault-unreadable", layout: issue, repo: false, reuse: false, fault: "unreadable", roots: ["", "src"] });
-    // Big enough that the TUI's scan and save take a while.
     const big = stressLayout(400);
     const kills = generator(options.seed + 1000);
     for (let k = 0; k < options.kills; k++) {
@@ -194,15 +154,11 @@ function cases(): Case[] {
   return list;
 }
 
-// tool_files.pathContainsHiddenDirectoryComponent.
 function hiddenFolderIn(path: string): boolean {
   const parts = path.split("/");
   return parts.slice(0, -1).some((part) => part.length > 1 && part.startsWith("."));
 }
 
-// Whether the tool keeps hidden folders: glob_files when its root has a hidden
-// folder (shouldIncludeHidden), grep_files inside a repository
-// (include_hidden_in_repository).
 function keepsHidden(search: Search, repo: boolean): boolean {
   return search.tool === "glob_files" ? hiddenFolderIn(search.root === "" ? "." : search.root) : repo;
 }
@@ -248,7 +204,6 @@ async function waitFor(check: () => boolean, timeoutMs: number): Promise<boolean
 }
 
 let pathFault: string | null = null;
-// ../lib/path-fault.c, built once per run.
 function pathFaultLibrary(out: string): string {
   if (pathFault) return pathFault;
   const library = join(out, "path-fault.dylib");
@@ -258,8 +213,6 @@ function pathFaultLibrary(out: string): string {
   return (pathFault = library);
 }
 
-// The magic and digest framing of src/core/indexer/snapshot.zig: the first
-// line, then a SHA-256 of the payload.
 function remarkSnapshot(path: string, magic: string) {
   const bytes = readFileSync(path);
   const end = bytes.indexOf(0x0a) + 1;
@@ -280,8 +233,6 @@ function writeLayout(workspace: string, layout: Layout) {
 
 type Env = Record<string, string>;
 
-// The fx process under a tmux pane, once it has started: the wrappers tmux
-// runs first are not fx, and killing one would not crash it.
 async function startedFxPid(tui: any): Promise<number> {
   const until = Date.now() + 20_000;
   while (Date.now() < until) {
@@ -302,11 +253,7 @@ async function launchTui(helpers: any, workspace: string, env: Env) {
   return await helpers.TmuxSession.create({ cmd: shellQuote(binary), cwd: workspace, env, isolated: true, width: 100, height: 30, startupWaitMs: 0 });
 }
 
-// Saves the snapshot through the TUI's file index, applying the case's fault,
-// and returns what is on disk afterwards.
 async function saveSnapshot(helpers: any, c: Case, root: string, workspace: string, home: string, env: Env, out: string): Promise<Snapshot> {
-  // A stamp is reusable only when it is older than the scan's start by the
-  // granularity margin (src/core/indexer/tree.zig, 2 s).
   await sleep(2300);
   let tuiEnv = env;
   let record = "";
@@ -321,7 +268,6 @@ async function saveSnapshot(helpers: any, c: Case, root: string, workspace: stri
     };
   }
   if (c.fault === "killed" && c.refresh) {
-    // A whole snapshot first, then an edit, then the refresh that gets killed.
     const first = await launchTui(helpers, workspace, env);
     const saved = await waitFor(() => snapshotFiles(home).length > 0, 20_000);
     await first.kill();
@@ -337,7 +283,6 @@ async function saveSnapshot(helpers: any, c: Case, root: string, workspace: stri
     if (c.fault === "killed") {
       const pid = await startedFxPid(tui);
       await sleep(c.killAfterMs ?? 0);
-      // SIGKILL, as in a crash, not the hangup tmux sends when it closes.
       process.kill(pid, "SIGKILL");
     } else if (c.fault === "refused") {
       const reached = await waitFor(() => existsSync(record) && readFileSync(record, "utf8").length > 0, 20_000);
@@ -368,7 +313,6 @@ async function saveSnapshot(helpers: any, c: Case, root: string, workspace: stri
 }
 
 async function runCase(helpers: any, c: Case, scratch: string, out: string): Promise<{ observations: Observation[]; error?: string; evidence: object }> {
-  // Real paths: ../lib/path-fault.c compares them, and /tmp is a link on macOS.
   const root = realpathSync(mkdtempSync(join(scratch, `${c.id}-`)));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -438,7 +382,6 @@ async function runCase(helpers: any, c: Case, scratch: string, out: string): Pro
     const maxRss = child.resourceUsage()?.maxRSS ?? null;
     const evidence = { exit, seconds, max_rss_bytes: maxRss, requests: gateway.requests.length, searches: searches.length, snapshot, temps };
     if (exit !== 0) return { observations: [], error: `fx ask exited ${exit}: ${stderr.slice(-400)} ${stdout.slice(-200)}`, evidence };
-    // One request per search plus the final answer, or the run proves nothing.
     if (gateway.requests.length !== searches.length + 1) return { observations: [], error: `gateway counted ${gateway.requests.length} requests, expected ${searches.length + 1}`, evidence };
     const last = JSON.parse(gateway.requests.at(-1)!.body) as { prompt: Array<{ content: unknown }> };
     const parts = last.prompt.flatMap((message) => (Array.isArray(message.content) ? message.content : [])) as Array<Record<string, any>>;
@@ -468,7 +411,6 @@ async function runCase(helpers: any, c: Case, scratch: string, out: string): Pro
         output,
       });
     }
-    // A plain reuse case that never reused proves nothing about reuse.
     if (c.reuse && c.fault === "none" && snapshot === "v4" && !observations[0]!.reused) {
       return { observations: [], error: "the workspace search did not reuse the saved snapshot", evidence };
     }
@@ -547,7 +489,6 @@ async function runTrace(observations: Observation[], layouts: Map<string, { repo
   return { verdict: "TOOL_ERROR", dir };
 }
 
-// The first observation the model cannot produce: the shortest rejected prefix.
 async function firstMismatch(observations: Observation[], layouts: Map<string, { repo: boolean; layout: Layout }>, parent: string): Promise<Observation | null> {
   let low = 1;
   let high = observations.length;

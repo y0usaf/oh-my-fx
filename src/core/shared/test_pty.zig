@@ -1,7 +1,3 @@
-//! A pseudo-terminal for tests that need a real terminal descriptor, such as
-//! hang-up, raw mode, and prompt tests in the terminal app, the CLI, and
-//! sign-in.
-
 const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("io.zig");

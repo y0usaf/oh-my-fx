@@ -3,7 +3,6 @@ const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const approval_decision = @import("../permissions/approval_decision.zig");
 
-/// Describes a mouse-wheel direction after terminal input has been decoded by UI.
 pub const MouseWheel = enum {
     up,
     down,
@@ -46,7 +45,6 @@ pub const MoveIntent = struct {
     extend_selection: bool = false,
 };
 
-/// Layout-independent edit intent after UI translates a control sequence.
 pub const ShortcutAction = union(enum) {
     move: MoveIntent,
     select_all,
@@ -67,7 +65,6 @@ pub const ShortcutAction = union(enum) {
     insert_newline,
 };
 
-/// Typed result of UI-owned terminal escape decoding.
 pub const Action = union(enum) {
     cursor_up,
     cursor_down,
@@ -90,11 +87,7 @@ pub const Action = union(enum) {
     toggle_permission_mode,
     open_all_sessions,
     open_model_catalog,
-    /// Ctrl+T: moves the current model to its next reasoning effort: from
-    /// `default` through each level it lists, then back to `default`.
     cycle_effort,
-    /// Ctrl+X: opens the agent list whatever the composer holds, or goes
-    /// back from it while it is open.
     open_agent_list,
     insert_newline,
     paste_start,
@@ -105,9 +98,6 @@ pub const Action = union(enum) {
     ignore,
 };
 
-/// Raw terminal input after UI has attached its layout-independent composer
-/// fallback. Core still routes the byte through higher-priority product
-/// surfaces before using the fallback.
 pub const RawTerminalInput = struct {
     byte: u8,
     composer_shortcut: ?ShortcutAction = null,
@@ -115,8 +105,6 @@ pub const RawTerminalInput = struct {
     question_action: ?question_prompt.Action = null,
 };
 
-/// A decoded terminal action plus the state captured when its leading Escape
-/// byte arrived. Core uses that state to preserve cancellation semantics.
 pub const DecodedTerminalAction = struct {
     action: Action,
     composer_shortcut: ?ShortcutAction = null,
@@ -125,14 +113,12 @@ pub const DecodedTerminalAction = struct {
     cancel_pending: bool = false,
 };
 
-/// The typed UI-to-Core terminal input boundary.
 pub const TerminalInputEvent = union(enum) {
     paste_byte: u8,
     raw: RawTerminalInput,
     action: DecodedTerminalAction,
 };
 
-/// Core-owned facts sampled before UI advances its terminal decoder.
 pub const TerminalDecodeContext = struct {
     now_ms: i64,
     paste_active: bool,
@@ -140,13 +126,8 @@ pub const TerminalDecodeContext = struct {
     question_freeform_selected: bool = false,
 };
 
-/// One terminal byte produces at most one event. When a decoded action must be
-/// followed by the current byte, replay waits until Core routes that action so
-/// admission and cancellation context are captured at the original boundary.
 pub const TerminalInputIngress = struct {
     event: ?TerminalInputEvent = null,
-    /// The chord this report names, set only with the event it came with. The
-    /// event itself is unchanged, so an unassigned chord behaves as before.
     chord: ?shortcut_rules.Chord = null,
     interrupts_pending_text: bool = false,
     replay_byte_after_routing: ?u8 = null,

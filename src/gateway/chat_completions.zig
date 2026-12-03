@@ -24,16 +24,11 @@ const anthropic_messages = @import("anthropic_messages_protocol.zig");
 const request_fragment = @import("../core/config/request_fragment.zig");
 const Allocator = std.mem.Allocator;
 
-/// Every callback borrows the immutable definition from the owning profile runtime.
 pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
     const context: *anyopaque = @ptrCast(@constCast(definition));
     return .{
-        // The image fallback asks the connection's own vision model, so it
-        // is on only when the settings name one.
         .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model, .declares_effort_levels = true },
         .title_model = definition.title_model,
-        // Each protocol sends signed or encrypted reasoning back, so a model
-        // that binds it does here too.
         .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol), .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm, .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic },
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
@@ -41,9 +36,6 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
     };
 }
 
-/// The models the definition declares, and the server's own when its
-/// settings turn `fetch_models` on. Borrows the definition, which must
-/// outlive the provider.
 fn model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
     const context: *anyopaque = @ptrCast(@constCast(definition));
     return .{
@@ -55,9 +47,6 @@ fn model_catalog_provider(definition: *const definitions.Definition) catalog.Pro
     };
 }
 
-/// The models the definition declares, with no request of its own: for a
-/// host that owns the network and refuses `fetch_models`. Borrows the
-/// definition, which must outlive the provider.
 pub fn declared_model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
     const context: *anyopaque = @ptrCast(@constCast(definition));
     return .{ .context = context, .fetch_fn = fetch_declared_catalog, .lookup_capabilities_fn = lookup_capabilities, .provider_id = bound_identity(definition) };
@@ -77,8 +66,6 @@ fn build(raw: ?*anyopaque, alloc: Allocator, request: streams.RequestData) ![]u8
     return build_for(definition_at(raw), alloc, request);
 }
 
-/// The request body for `definition`, omitting replay parts recorded for
-/// another endpoint. Caller owns the result.
 pub fn build_for(definition: *const definitions.Definition, alloc: Allocator, request: streams.RequestData) ![]u8 {
     const identity = bound_identity(definition);
     if (debug_trace.isScopeEnabled("gateway")) {
@@ -116,7 +103,6 @@ pub fn build_for(definition: *const definitions.Definition, alloc: Allocator, re
     };
 }
 
-/// How a connection's protocol reads a successful streamed reply.
 fn consumer(protocol: definitions.Protocol) transport.ConsumeFn {
     return switch (protocol) {
         .@"openai-chat-completions" => consume,
@@ -125,7 +111,6 @@ fn consumer(protocol: definitions.Protocol) transport.ConsumeFn {
     };
 }
 
-/// Which replay parts a connection's protocol keeps for a later request.
 fn replay_projection(protocol: definitions.Protocol) *const fn (Allocator, ?types.ProviderReplay, []const types.ToolCall, bool, bool) anyerror!?types.ProviderReplay {
     return switch (protocol) {
         .@"openai-chat-completions" => project_replay,
@@ -134,15 +119,12 @@ fn replay_projection(protocol: definitions.Protocol) *const fn (Allocator, ?type
     };
 }
 
-/// Whether the model's settings, its own or `model_defaults`, declare at
-/// least one effort level: the settings' word that the model reasons.
 fn declares_efforts(metadata: ?definitions.ModelMetadata) bool {
     const known = metadata orelse return false;
     const levels = known.reasoning_efforts orelse return false;
     return levels.len != 0;
 }
 
-/// The request fields of the level `effort` names, when the model declares it.
 fn effort_fields(metadata: ?definitions.ModelMetadata, effort: ?types.ReasoningEffort) ?request_fragment.Fragment {
     const known = metadata orelse return null;
     const chosen = effort orelse return null;
@@ -168,7 +150,6 @@ test "chat completions adapter binds replay to endpoint authority and wires proj
     defer changed_registry.deinit(alloc);
     const definition = registry.get("local").?;
     const adapter = bundle(definition).agent_stream.?;
-    // A custom connection names models its own way; the model, not the protocol, says who made it.
     try std.testing.expect(adapter.fromOpenAIOrAnthropic("claude-opus-4-6"));
     try std.testing.expect(adapter.fromOpenAIOrAnthropic("openai/gpt-6.1-sol"));
     try std.testing.expect(!adapter.fromOpenAIOrAnthropic("local-model"));
@@ -205,23 +186,18 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: streams.ModelRequest) !st
     return transport.send(alloc, definition, request, payload, consumer(definition.protocol));
 }
 
-/// Parses a successful streamed Chat Completions reply from `reader`,
-/// telling `progress` about each event when it is set.
 pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) !streams.Result {
     var limits: codec.Limits = .{};
     if (request.content_capture_limit) |limit| limits.content_bytes = @min(limit, limits.content_bytes);
     return codec.consume_stream(alloc, reader, request.data(), limits, request.events, request.cancel_flag, progress);
 }
 
-/// The same for an Anthropic Messages reply.
 fn consume_messages(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) !streams.Result {
     var limits: anthropic_messages.Limits = .{};
     if (request.content_capture_limit) |limit| limits.content_bytes = @min(limit, limits.content_bytes);
     return anthropic_messages.consume_stream(alloc, reader, request.data(), limits, request.events, request.cancel_flag, progress);
 }
 
-/// The returned entry borrows its strings and lists no effort levels;
-/// fetch_catalog replaces the strings with owned copies and adds the levels.
 fn metadata_entry(metadata: definitions.ModelMetadata) catalog.ModelCatalogEntry {
     const vision = metadata.supports_vision orelse false;
     return .{
@@ -229,8 +205,6 @@ fn metadata_entry(metadata: definitions.ModelMetadata) catalog.ModelCatalogEntry
         .model_type = @constCast("language"),
         .has_reasoning = if (metadata.reasoning_efforts) |levels| levels.len > 0 else false,
         .has_tool_use = metadata.supports_tool_use orelse false,
-        // Chat completions sends images as inline base64 content parts, so
-        // vision support implies file input through the same path.
         .has_vision = vision,
         .has_file_input = vision,
         .context_window = metadata.context_window orelse 0,
@@ -238,11 +212,9 @@ fn metadata_entry(metadata: definitions.ModelMetadata) catalog.ModelCatalogEntry
     };
 }
 
-/// The levels a model's settings declare, in their order.
 fn effort_options(metadata: definitions.ModelMetadata) model_capabilities.ReasoningEffortOptions {
     var options: model_capabilities.ReasoningEffortOptions = .{};
     for (metadata.reasoning_efforts orelse return options) |level| {
-        // The settings parser already holds names to this rule and count.
         options.values[options.len] = types.ReasoningEffort.parse(level.name) orelse continue;
         options.len += 1;
     }
@@ -272,10 +244,7 @@ fn fetch_declared_catalog(raw: ?*anyopaque, alloc: Allocator, input: catalog.Fet
 }
 
 const LoadedModels = struct {
-    /// Owned entries: the declared models in the settings' order, then
-    /// the ones only the server lists, in its order.
     entries: std.ArrayList(catalog.ModelCatalogEntry),
-    /// Why the server's list is missing, when fx asked for it.
     failure: ?transport.ModelsFailure = null,
 };
 
@@ -288,10 +257,6 @@ fn declared_entries(definition: *const definitions.Definition, alloc: Allocator)
     return entries;
 }
 
-/// The declared models, with the server's after them when the settings turn
-/// `fetch_models` on. A model only the server lists takes `model_defaults`.
-/// A failed request leaves the declared models
-/// (`tests/tla/configured_provider/ConfiguredCatalog.tla` FallbackIsDeclared).
 fn load_models(definition: *const definitions.Definition, alloc: Allocator, cancel_flag: ?*std.atomic.Value(bool)) Allocator.Error!LoadedModels {
     var entries = try declared_entries(definition, alloc);
     errdefer catalog.freeModelCatalog(alloc, &entries);
@@ -313,7 +278,6 @@ fn load_models(definition: *const definitions.Definition, alloc: Allocator, canc
     return .{ .entries = entries };
 }
 
-/// Adds `metadata` to `entries` as an entry that owns its strings and levels.
 fn append_entry(alloc: Allocator, entries: *std.ArrayList(catalog.ModelCatalogEntry), metadata: definitions.ModelMetadata) Allocator.Error!void {
     var entry = metadata_entry(metadata);
     entry.id = try alloc.dupe(u8, entry.id);
@@ -409,15 +373,8 @@ fn review(raw: ?*anyopaque, alloc: Allocator, input: classifier.ProviderInput, r
     return classifier.Reviewer.withTransportModel(.{ .context = &state, .build_fn = build_review, .send_fn = send_review }, input.cancel_flag, classifier.Reviewer.default_timeout_ms, state.definition.reviewer_model orelse request.review_turn.model).review(alloc, request);
 }
 fn build_review(raw: *anyopaque, alloc: Allocator, model: []const u8, _: []const u8, instructions: []const types.ChatMessage, messages: []const types.ChatMessage, follow_up: []const types.ChatMessage, target_id: []const u8, deadline: std.Io.Clock.Timestamp, cancel: *std.atomic.Value(bool)) ![]u8 {
-    // This reviewer does not read stored answers, so it never gets read turns.
     if (follow_up.len > 0) return error.ReadTurnsUnsupported;
     const state: *Review = @ptrCast(@alignCast(raw));
-    // A thinking endpoint such as DeepSeek's refuses an earlier assistant tool
-    // call without its reasoning_content, or restores the reasoning from the
-    // call ID, and the reviewer must never see that reasoning. So the pending
-    // call stays out of the request; the instruction carries the exact action
-    // and its call ID as text (`tests/tla/auto_classifier/ReviewPacket.tla`
-    // ReviewNeverRejected, NoReasoningToReviewer).
     const context = try review_messages.pendingToolReviewContext(alloc, messages, target_id, deadline, cancel);
     debug_trace.logf("permission", "event=auto_review_pending_call_omitted reason=chat_completions_text_only target_call_id={s}", .{target_id});
     const output_limit = if (state.definition.metadata_for(model)) |metadata| @min(metadata.max_output_tokens orelse 2048, 2048) else 2048;
@@ -443,10 +400,6 @@ test "chat completions review request sends only the instruction and the user co
     try std.testing.expect(std.mem.find(u8, body, "\"role\":\"system\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"role\":\"user\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"permission_decision\"") != null);
-    // A thinking endpoint such as DeepSeek's refuses an assistant tool call
-    // without its reasoning, or restores that reasoning from the call ID, so
-    // neither the call nor its ID goes out natively. The ID stays only as text
-    // in the instruction, and the call's arguments not at all.
     try std.testing.expect(std.mem.find(u8, body, "\"role\":\"assistant\"") == null);
     try std.testing.expect(std.mem.find(u8, body, "\"role\":\"tool\"") == null);
     try std.testing.expect(std.mem.find(u8, body, "\"tool_calls\"") == null);
@@ -466,8 +419,6 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
     var delivery: streams.DeliveryCertainty = .init();
     var evidence: streams.AttemptEvidence = .{};
     var event_context: u8 = 0;
-    // This stream does not come from `provider_set.Set.select`, so it names
-    // the connection for the trace itself, as `select` does.
     var review_stream = bundle(state.definition).agent_stream.?;
     review_stream.trace_name = state.definition.id;
     const sent = gateway_step.streamModelCompletion(review_stream, alloc, .{
@@ -490,8 +441,6 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
     return reviewSendOutcome(alloc, sent, cancel.load(.seq_cst));
 }
 
-/// How a review send ends, from what its stream returned and whether the
-/// review was cancelled by then. It takes ownership of `sent`.
 fn reviewSendOutcome(alloc: Allocator, sent: anyerror!streams.Result, cancelled: bool) !classifier.TransportOutcome {
     var result = sent catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -508,8 +457,6 @@ fn reviewSendOutcome(alloc: Allocator, sent: anyerror!streams.Result, cancelled:
         result.deinit(alloc);
         return .{ .failed = failure };
     }
-    // A review the output limit cut off holds no decision, and the same
-    // review would be cut off again, so it stays unavailable.
     if (result.completed.completion.finish_reason == .length) {
         result.deinit(alloc);
         return .{ .failed = .{ .kind = .rejected, .error_name = "output_limit" } };
@@ -537,12 +484,9 @@ test "a custom connection's review send ends like the other reviewers' sends" {
         kind: ?classifier.TransportFailure.Kind = null,
     }{
         .{ .sent = error.Cancelled, .outcome = .cancelled },
-        // The proxy tunnel spells a cancel `Canceled` (`typesafe_permission_reviewer.zig`).
         .{ .sent = error.Canceled, .outcome = .cancelled },
-        // An Esc that lands while the send fails is a cancel, never a failure the person is asked about.
         .{ .sent = error.ProxyAuthenticationRequired, .cancelled = true, .outcome = .cancelled },
         .{ .sent = finished(.tool_calls), .cancelled = true, .outcome = .cancelled },
-        // A filter refuses the same review again (`tests/tla/auto_classifier/ReviewWait.tla` NoRetryAfterPermanent).
         .{ .sent = finished(.content_filter), .outcome = .failed, .kind = .content_filter },
         .{ .sent = finished(.provider_error), .outcome = .failed, .kind = .server },
         .{ .sent = finished(.length), .outcome = .failed, .kind = .rejected },

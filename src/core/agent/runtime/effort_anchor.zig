@@ -1,11 +1,3 @@
-//! The reasoning effort of a session's requests for a model that takes effort
-//! changes as messages. Every request names the session's first effort: a
-//! change of the request's own effort drops the whole prompt cache. A turn
-//! that asks for another one sends an update right before its message, and
-//! saves that decision, so every later request sends the turn the same way
-//! (D106, `tests/tla/prompt_context/PromptCache.tla` "effort",
-//! `tests/tla/compaction/ProviderCompaction.tla` RunsAsAsked).
-
 const std = @import("std");
 const types = @import("../../shared/types.zig");
 const compactor = @import("../../compactor/compactor.zig");
@@ -14,11 +6,6 @@ const session = @import("../../session/session.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The first effort a turn of `history` saved. A provider block's saved
-/// anchor takes its place, since the turns before the block are gone from the
-/// history. fx's own summary, or a block without an anchor, clears it: the
-/// request after it starts a new prefix. Null when none applies, so the
-/// current turn's effort is the anchor. Reads summaries into `arena`.
 pub fn sessionAnchor(arena: Allocator, history: []const types.HistoryTurn) Allocator.Error!?types.ReasoningEffort {
     var anchor: ?types.ReasoningEffort = null;
     for (history, 0..) |turn, index| {
@@ -37,26 +24,16 @@ pub fn sessionAnchor(arena: Allocator, history: []const types.HistoryTurn) Alloc
 }
 
 pub const Decision = struct {
-    /// The effort every request names: the session's first.
     anchor: types.ReasoningEffort,
-    /// The update right before the turn's message, or null for none.
     update: ?types.ReasoningEffort,
 };
 
-/// What a turn that asks for `asked` sends after `history`, for a model that
-/// lists `listed`. The model runs at the request's own effort plus the
-/// updates sent after the newest checkpoint: measured live, a provider's
-/// block does not keep the effort the turns it replaced had set. Reads
-/// summaries into `arena`.
 pub fn decide(arena: Allocator, history: []const types.HistoryTurn, listed: []const types.ReasoningEffort, asked: types.ReasoningEffort) Allocator.Error!Decision {
     const anchor = (try sessionAnchor(arena, history)) orelse asked;
     const runs_at = lastUpdate(history, listed) orelse model_capabilities.requestEffort(listed, anchor);
     return .{ .anchor = anchor, .update = model_capabilities.effortUpdate(listed, runs_at, asked) };
 }
 
-/// The newest update a turn after the newest checkpoint saved, of those the
-/// model lists: the request writer leaves out any other, and every request
-/// leaves out a resume a later one replaced.
 fn lastUpdate(history: []const types.HistoryTurn, listed: []const types.ReasoningEffort) ?types.ReasoningEffort {
     var update: ?types.ReasoningEffort = null;
     for (history, 0..) |turn, index| {
@@ -76,15 +53,11 @@ fn lastUpdate(history: []const types.HistoryTurn, listed: []const types.Reasonin
     return update;
 }
 
-/// What `history` saved for its requests to send: the anchor, when it names
-/// an effort, and the number of saved updates after the newest checkpoint.
 pub const SavedState = struct {
     anchor: ?types.ReasoningEffort,
     updates: usize,
 };
 
-/// Null when `history` saved neither an anchor nor an update. Reads summaries
-/// into `arena`.
 pub fn savedState(arena: Allocator, history: []const types.HistoryTurn) Allocator.Error!?SavedState {
     const anchor = try sessionAnchor(arena, history);
     const named = if (anchor != null and !anchor.?.isDefault()) anchor else null;
@@ -145,7 +118,6 @@ const block_with_bad_anchor = "fx-compactor-v1\n{\"provider\":{\"provider\":\"ga
 
 test "the anchor is the first effort a turn saved, not a later one" {
     try expectAnchor("high", &.{ turnAt(effort("high")), turnAt(effort("low")), turnAt(null), turnAt(effort("medium")) });
-    // A turn on another model saved none; the first that saved one counts.
     try expectAnchor("low", &.{ turnAt(null), turnAt(effort("low")), turnAt(effort("high")) });
     try expectAnchor("auto", &.{ turnAt(.auto), turnAt(effort("high")) });
     try expectAnchor(null, &.{ turnAt(null), turnAt(null) });
@@ -187,7 +159,6 @@ test "a session's first turn is its anchor and sends no update" {
 }
 
 test "(a) after a block, a new turn decides against the anchor and the kept turns' saved updates, not the replaced turns" {
-    // The replaced turns set low; the kept turns asked low and sent nothing.
     try expectDecision("high", "low", &.{ summaryTurn(block_anchor_high), turnSent(effort("low"), null), turnSent(effort("low"), null) }, effort("low"));
 }
 
@@ -197,14 +168,12 @@ test "(b) a kept turn's own update counts, so a new turn asking for it sends non
 
 test "(c) a new turn after a block that asks for the anchor sends none" {
     try expectDecision("high", null, &.{ summaryTurn(block_anchor_high), turnSent(effort("low"), null) }, effort("high"));
-    // An update before the block counts no more.
     try expectDecision("high", null, &.{ turnSent(effort("high"), null), turnSent(effort("low"), effort("low")), summaryTurn(block_anchor_high) }, effort("high"));
 }
 
 test "(d) after an older block without an anchor, or fx's own summary, the anchor starts again from the turns after it" {
     try expectDecision("low", "xhigh", &.{ summaryTurn(block_without_anchor), turnSent(effort("low"), null) }, effort("xhigh"));
     try expectDecision("low", null, &.{ turnSent(effort("high"), null), turnSent(effort("low"), effort("low")), summaryTurn("Turn 1\nIn between: none"), turnSent(effort("low"), null) }, effort("low"));
-    // Only updates after fx's summary count, and the turn that follows it alone is the anchor.
     try expectDecision("medium", null, &.{ turnSent(effort("high"), null), turnSent(effort("low"), effort("low")), summaryTurn("Turn 1\nIn between: none") }, effort("medium"));
 }
 
@@ -215,17 +184,14 @@ test "the saved effort state is the named anchor and the updates after the newes
     const state = (try savedState(arena, &.{ turnSent(effort("high"), null), turnSent(effort("low"), effort("low")), turnSent(.auto, effort("medium")) })).?;
     try std.testing.expectEqualStrings("high", state.anchor.?.label());
     try std.testing.expectEqual(@as(usize, 2), state.updates);
-    // A session that ran only at the default saved nothing to send.
     try std.testing.expect(try savedState(arena, &.{ turnSent(.auto, null), turnSent(.auto, null) }) == null);
     try std.testing.expect(try savedState(arena, &.{}) == null);
-    // Updates before fx's summary are gone with the turns it replaced.
     const after_summary = (try savedState(arena, &.{ turnSent(.auto, null), turnSent(effort("low"), effort("low")), summaryTurn("Turn 1\nIn between: none"), turnSent(.auto, effort("medium")) })).?;
     try std.testing.expect(after_summary.anchor == null);
     try std.testing.expectEqual(@as(usize, 1), after_summary.updates);
 }
 
 test "a saved update the model does not list counts as not sent" {
-    // xhigh is not listed by this model, so the writer left it out and the model stayed at the anchor.
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const without_xhigh = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high") };
@@ -241,19 +207,16 @@ test "a resume a later one replaced is never sent, so its update counts as not s
         .user = .{ .text = @constCast("question") },
         .execution = .{ .turn_effort = effort("high") },
     } };
-    // The first resume asked medium and sent an update, then stopped before it ran anything.
     const replaced: types.HistoryTurn = .{ .interrupted = .{
         .user = .{ .text = resume_text },
         .execution = .{ .turn_effort = effort("medium"), .effort_update = effort("medium") },
     } };
-    // The next resume left it out of its request and sent no update.
     const next_resume: types.HistoryTurn = .{ .assistant = .{
         .user = .{ .text = resume_text },
         .assistant = @constCast("answer"),
         .execution = .{ .turn_effort = effort("high") },
     } };
     try expectDecision("high", "medium", &.{ stopped, replaced, next_resume }, effort("medium"));
-    // Without the later resume it was sent, and it counts.
     try expectDecision("high", null, &.{ stopped, replaced }, effort("medium"));
 }
 
@@ -261,13 +224,10 @@ test "after a block that keeps a turn with its own update, a new turn decides ag
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Turns 1 to 4 asked high; turn 5 asked low and sent it; turn 6 asked low.
     const before = [_]types.HistoryTurn{
         turnSent(effort("high"), null),         turnSent(effort("high"), null), turnSent(effort("high"), null), turnSent(effort("high"), null),
         turnSent(effort("low"), effort("low")), turnSent(effort("low"), null),
     };
-    // The history a compaction leaves, built as every host builds it: the
-    // block first, then the kept turns 5 and 6.
     const history = try session.prepareCompactedHistory(arena, &before, .{
         .summary = @constCast(block_anchor_high),
         .removed_turn_count = 4,
@@ -275,8 +235,6 @@ test "after a block that keeps a turn with its own update, a new turn decides ag
     }, .{ .turns = 4 });
     try expectDecision("high", "high", history, effort("high"));
     try std.testing.expect(history[0] == .compacted_summary);
-    // The request sends the block first and turn 5's update after it, in the
-    // order `decide` read them.
     var messages: std.ArrayList(types.ChatMessage) = .empty;
     try session.appendActiveContextHistoryChatMessages(arena, &messages, history, 0);
     var update_at: ?usize = null;

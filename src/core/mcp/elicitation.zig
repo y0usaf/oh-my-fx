@@ -68,8 +68,6 @@ pub const HostClassification = enum {
     non_ascii,
 };
 
-/// Pure, deliberately conservative host warning. Punycode labels and any
-/// non-ASCII hostname are shown with a warning; no network lookup is needed.
 pub fn classifyHost(host: []const u8) HostClassification {
     var label_start: usize = 0;
     while (label_start <= host.len) {
@@ -109,8 +107,6 @@ pub const Capabilities = packed struct {
     }
 };
 
-/// ACP deliberately has no empty-object form fallback. A mode is supported
-/// only when its property exists and is not JSON null.
 pub fn parseAcpCapabilities(client_capabilities: std.json.Value) Capabilities {
     if (client_capabilities != .object) return .{};
     const elicitation = client_capabilities.object.get("elicitation") orelse return .{};
@@ -123,8 +119,6 @@ pub fn parseAcpCapabilities(client_capabilities: std.json.Value) Capabilities {
     };
 }
 
-/// Modern MCP retains its compatibility rule: an empty elicitation capability
-/// supports form mode. Explicit mode members otherwise use presence/non-null.
 fn parseModernMcpCapabilities(client_capabilities: std.json.Value) Capabilities {
     if (client_capabilities != .object) return .{};
     const elicitation = client_capabilities.object.get("elicitation") orelse return .{};
@@ -211,8 +205,6 @@ pub const Transition = union(enum) {
     reject: Rejection,
 };
 
-/// Pure exactly-once decision. The effectful owner performs the state mutation
-/// only after this returns `.consume` while holding its own short-lived lock.
 pub fn decideTransition(
     state: RequestState,
     expected: Binding,
@@ -333,9 +325,6 @@ const AcpProjectionScope = union(enum) {
     request: AcpRequestId,
 };
 
-/// Projects a validated modern MCP request onto ACP's distinct direct-request
-/// wire. ACP requires an explicit mode, excludes MCP's `$schema` and
-/// compatibility-only `enumNames`, and owns its own URL elicitation id.
 pub fn projectToAcpCreateParams(
     alloc: Allocator,
     request: Request,
@@ -580,8 +569,6 @@ fn parseMode(wire: Wire, mode: ?std.json.Value) Mode {
     return .unknown;
 }
 
-/// The host to show for `url`, by the rule the engine shares (`mcp.elicitation_url`): `InvalidUrl` for a URL fx cannot
-/// read, `InsecureUrl` for one it will not open.
 fn classifyUrl(alloc: Allocator, url: []const u8, limits: Limits) Error![]u8 {
     if (url.len == 0 or url.len > limits.max_string_bytes) return error.InvalidUrl;
     switch (mcp.elicitation_url.classify(url)) {
@@ -1065,16 +1052,12 @@ pub fn validateResponse(
     return action;
 }
 
-/// Produces the smallest response safe to place on the originating MCP wire.
-/// In particular, ignored ACP fields and content attached to decline/cancel or
-/// URL consent are never forwarded to the MCP server.
 pub fn canonicalResponse(
     alloc: Allocator,
     request: Request,
     response_json: []const u8,
     limits: Limits,
 ) Error![]u8 {
-    // validateResponse already refused a response nested past the server limit.
     const action = try validateResponse(alloc, request, response_json, limits);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, response_json, .{
         .parse_numbers = false,
@@ -1126,9 +1109,6 @@ fn validateFormContent(
     }
 }
 
-/// Validates one already-encoded field value without exposing it in an error.
-/// UI adapters use this before advancing to the next field so constraint
-/// failures can be reported while the value remains confined to the adapter.
 pub fn validateFieldJson(
     alloc: Allocator,
     field: Field,
@@ -1365,10 +1345,6 @@ fn validFormat(format: Format, value: []const u8) bool {
     };
 }
 
-/// A URI that `std.Uri` reads, whatever its scheme, and whose authority, when it has one, is not a bracketed host that
-/// the parser reads wrongly (`url_authority.bracketedAuthorityIsBad`). A scheme without `//` after it has no authority,
-/// so a `://` further on, in a `mailto:` query for one, is no authority. A space or a control character, which `std.Uri`
-/// keeps, is refused, as the other MCP URL checks refuse it (`url_authority.hasSpaceOrControl`).
 fn validUri(value: []const u8) bool {
     if (url_authority.hasSpaceOrControl(value)) return false;
     _ = std.Uri.parse(value) catch return false;
@@ -1758,7 +1734,6 @@ test "a uri field takes a URI of any scheme and refuses a bracketed authority th
             return err;
         };
     }
-    // What the rule leaves alone keeps the answer std.Uri gives it.
     for (url_authority.good_forms) |url| {
         std.testing.expectEqual((std.Uri.parse(url) catch null) != null, validFormat(.uri, url)) catch |err| {
             std.debug.print("url {s}\n", .{url});
@@ -1768,7 +1743,6 @@ test "a uri field takes a URI of any scheme and refuses a bracketed authority th
     const taken = [_][]const u8{
         "https://example.test/x",                     "https://[::1]:8443/x", "http://[fe80::1]/x", "ftp://example.test/x", "ftp://[::1]/x",
         "mailto:user@example.test",                   "urn:isbn:0451450523",  "tel:+15555550100",   "file:///x",            "custom+scheme://example.test/x",
-        // A `://` after a scheme that has no authority is text of the URI, not an authority.
         "mailto:user@example.test?next=https://[]/x",
     };
     for (taken) |url| {
@@ -1802,7 +1776,6 @@ test "a uri field refuses a space or a control character, as an answer and as a 
             return err;
         };
     }
-    // A percent escape is not a space.
     try std.testing.expect(validFormat(.uri, "https://example.test/my%20path"));
 
     const alloc = std.testing.allocator;
@@ -1831,7 +1804,6 @@ test "a uri value with a broken bracketed host is refused as a typed answer, as 
     const taken = "{\"action\":\"accept\",\"content\":{\"u\":\"http://[::1]:8080/x\"}}";
     const action = try validateResponse(alloc, request, taken, .{});
     try std.testing.expectEqual(Action.accept, action);
-    // A default the field would refuse as an answer makes the form invalid, as any other format does.
     const with_default = "{\"type\":\"object\",\"properties\":{\"u\":{\"type\":\"string\",\"format\":\"uri\",\"default\":\"https://[]/x\"}}}";
     try std.testing.expectError(error.InvalidResponse, parseFormSchema(alloc, .modern_mcp, with_default, .{}));
 }
@@ -2143,9 +2115,6 @@ test "every saved input of the mcp_elicitation fuzz target starts with the lengt
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_elicitation);
 }
 
-// A server's JSON is written again by `std.json.Stringify`, which holds 256 levels in a safe build, so a
-// form nested past 128 levels is refused (`src/core/mcp/server_json_depth.zig`).
-
 const depth_testing = @import("server_json_depth_testing.zig");
 
 fn expectFormRefused(params: []const u8) !void {
@@ -2171,7 +2140,6 @@ test "a form nested one level past the limit through _meta is refused whatever i
 
 test "a form nested 300 levels deep through _meta is refused and never reaches the ACP projection" {
     const alloc = std.testing.allocator;
-    // The ACP projection would abort on 257 levels or more, so the check must refuse such a form first.
     for ([_]usize{ 257, 300, 2000 }) |depth| {
         const params = try depth_testing.elicitationMeta(alloc, depth, .objects);
         defer alloc.free(params);
@@ -2210,7 +2178,6 @@ test "a requested schema nested past the limit is refused as nested too deep" {
 
 test "a requested schema nested 300 levels deep is refused and does not abort" {
     const alloc = std.testing.allocator;
-    // Writing the schema again would abort at 257 levels or more, so the check must refuse such a schema first.
     for ([_]usize{ 2000, 300, 258 }) |depth| {
         const params = try depth_testing.elicitationSchema(alloc, depth, .objects);
         defer alloc.free(params);

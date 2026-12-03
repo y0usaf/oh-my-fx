@@ -1,16 +1,3 @@
-//! MCP sign-outs whose server did not confirm the revocation, kept so that fx
-//! can revoke their tokens later (`auth/pending_revocation.zig`).
-//!
-//! A logout keeps what each revocation it sends needs before it removes the
-//! saved login, next to the credential store that held it: in the Keychain
-//! when the store is there, else in `mcp-revocations.json` in the profile
-//! folder. It forgets it once the server answers with a 2xx. What stays
-//! kept is sent again here, as the engine's `Auth.signOut` sends it (RFC
-//! 7009), by `fx mcp login` and `fx mcp logout` and on a worker at each TUI
-//! start. The endpoint is checked again with the engine's own rule
-//! (`discovery.fetchable`), so a record changed on disk can't send a token
-//! where its server's sign-in could not.
-
 const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -28,17 +15,8 @@ const wire = mcp.wire;
 pub const Tokens = pending_revocation.Tokens;
 pub const RetryOutcome = pending_revocation.RetryOutcome;
 
-/// Room for `oauth.basicAuthorization`'s work on a kept client id and
-/// secret: each at most `pending_revocation` field size, three bytes per
-/// byte escaped, in a writer that grows by doubling, then base64. Under
-/// 128 KiB.
 const authorization_scratch_bytes: usize = 160 * 1024;
 
-/// What a sign-out of `saved`, a credential the engine wrote (`Auth.save`)
-/// for the server at `server_url`, revokes: its refresh token when it has
-/// one, else its access token. Null when it revokes nothing: the credential
-/// can't be read, names no client, or has no revocation endpoint that the
-/// server's discovery may reach. The slices are in `arena` or in `saved`.
 pub fn tokensOf(arena: Allocator, saved: []const u8, server_url: []const u8) Allocator.Error!?Tokens {
     const names = [_][]const u8{ "access", "refresh", "revocation_endpoint", "client_id", "client_secret", "method" };
     var raw: [names.len]?[]const u8 = undefined;
@@ -68,27 +46,18 @@ fn nonEmpty(value: ?[]const u8) ?[]const u8 {
     return if (v.len == 0) null else v;
 }
 
-/// Where `store`'s logins keep their sign-outs: in the Keychain when it is
-/// there, else in a private file in the profile folder of its home.
 fn placeOf(store: credentials.Store) pending_revocation.Place {
     return pending_revocation.mcpPlace(store.home, store.backend == .keychain);
 }
 
-/// Keeps a sign-out of one of `store`'s logins before its revocation is sent.
-/// Returns whether it was kept; the debug trace says why when it wasn't.
 pub fn keep(alloc: Allocator, store: credentials.Store, tokens: Tokens) bool {
     return pending_revocation.keepIn(alloc, placeOf(store), tokens);
 }
 
-/// Forgets a kept sign-out once its server confirmed the revocation.
 pub fn forget(alloc: Allocator, store: credentials.Store, token: []const u8) void {
     pending_revocation.forgetIn(alloc, placeOf(store), token);
 }
 
-/// Revokes every sign-out kept for the logins saved under `home`, oldest
-/// first (`pending_revocation.retry`). With none kept, it reads neither the
-/// Keychain nor which store is in use, so a start pays only for two file
-/// checks.
 pub fn retry(alloc: Allocator, home: []const u8, transport: oauth_transport.Provider, before: ?auth_oauth.BeforeRevocation) RetryOutcome {
     if (!pending_revocation.mcpMayHaveKept(home)) return .{};
     const store = credentials.Store.detect(alloc, home);
@@ -100,8 +69,6 @@ fn revokeKept(context: *const anyopaque, alloc: Allocator, tokens: Tokens) anyer
     return revoke(alloc, transport.*, tokens);
 }
 
-/// Sends one kept sign-out's revocation. `error.KeptSignOutUnusable` means
-/// it can never be sent, and the retry drops it.
 fn revoke(alloc: Allocator, transport: oauth_transport.Provider, tokens: Tokens) !void {
     const method = std.meta.stringToEnum(oauth.Method, tokens.client_auth) orelse return error.KeptSignOutUnusable;
     const hint_known = std.mem.eql(u8, tokens.token_type_hint, "refresh_token") or std.mem.eql(u8, tokens.token_type_hint, "access_token");
@@ -118,9 +85,6 @@ fn revoke(alloc: Allocator, transport: oauth_transport.Provider, tokens: Tokens)
         body.deinit();
     }
     oauth.writeTokenRequest(&body.writer, .{ .revoke = .{ .token = tokens.refresh_token, .hint = tokens.token_type_hint } }, "", client) catch return error.OutOfMemory;
-    // `basicAuthorization` leaves its scratch to an arena, as the engine's
-    // flow arena takes it. This one is zeroed after, since the scratch and
-    // the header hold the client secret.
     const scratch = try alloc.alloc(u8, authorization_scratch_bytes);
     defer secret.zeroAndFree(alloc, scratch);
     var fixed: std.heap.FixedBufferAllocator = .init(scratch);
@@ -138,16 +102,10 @@ fn revoke(alloc: Allocator, transport: oauth_transport.Provider, tokens: Tokens)
     }
 }
 
-/// Whether the server confirmed the revocation: any 2xx, as the logout itself
-/// takes it (RFC 7009 section 2.2), or `accepted` from a transport that
-/// gives no status.
 fn confirmed(response: oauth_transport.Response) bool {
     if (response.status == 0) return response.disposition == .accepted;
     return response.status >= 200 and response.status < 300;
 }
-
-// ---------------------------------------------------------------------------
-// Tests
 
 const testing = std.testing;
 
@@ -181,22 +139,15 @@ test "a saved credential with nothing to revoke, or an endpoint its server may n
     defer arena.deinit();
     const a = arena.allocator();
     const server = "https://mcp.example.com/mcp";
-    // No revocation endpoint: the server takes none.
     try testing.expect(try tokensOf(a, savedCredential("\"refresh\":\"rt\",\"revocation_endpoint\":null,\"client_id\":\"cid\",\"method\":\"none\""), server) == null);
-    // One the engine refuses to contact for this server.
     try testing.expect(try tokensOf(a, savedCredential("\"refresh\":\"rt\",\"revocation_endpoint\":\"https://169.254.169.254/revoke\",\"client_id\":\"cid\",\"method\":\"none\""), server) == null);
-    // No client, or an unknown way to authenticate it.
     try testing.expect(try tokensOf(a, savedCredential("\"refresh\":\"rt\",\"revocation_endpoint\":\"https://auth.example.com/revoke\",\"method\":\"none\""), server) == null);
     try testing.expect(try tokensOf(a, savedCredential("\"refresh\":\"rt\",\"revocation_endpoint\":\"https://auth.example.com/revoke\",\"client_id\":\"cid\",\"method\":\"magic\""), server) == null);
-    // Not a credential at all.
     try testing.expect(try tokensOf(a, "not json", server) == null);
 }
 
-/// A transport that records the one request it gets and answers with
-/// `accept`.
 const FakeTransport = struct {
     accept: bool = true,
-    /// The HTTP status to give, 0 for none.
     status: u16 = 0,
     url: ?[]u8 = null,
     payload: ?[]u8 = null,
@@ -259,7 +210,6 @@ test "any 2xx confirms a kept revocation, as it confirms the logout's own" {
         .client_auth = "none",
         .server_url = "https://mcp.example.com/mcp",
     };
-    // The transport calls only a 200 accepted, but the status says 204.
     for ([_]u16{ 200, 204, 299 }) |status| {
         var fake: FakeTransport = .{ .accept = status == 200, .status = status };
         defer fake.deinit();
@@ -270,7 +220,6 @@ test "any 2xx confirms a kept revocation, as it confirms the logout's own" {
         defer fake.deinit();
         try testing.expectError(error.RevocationRefused, revoke(testing.allocator, fake.provider(), tokens));
     }
-    // A transport without a status is taken at its word.
     var bare: FakeTransport = .{ .accept = true };
     defer bare.deinit();
     try revoke(testing.allocator, bare.provider(), tokens);

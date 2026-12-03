@@ -126,7 +126,6 @@ await waitFor(
   "gateway response",
   () => `commits=${commits}, fetches=${fetchCalls}, output=${JSON.stringify(first.capture.text().slice(-1000))}`,
 );
-// A one-request turn commits twice: the save before its model request, then the whole turn.
 await waitFor(
   () => commits === 2,
   "completed-turn session commit",
@@ -145,9 +144,6 @@ if (!restoredBeforeInput.includes("ZXQJ")) {
 if (fetchCalls !== 1) throw new Error("restore triggered an unexpected gateway request");
 await exit(second.runtime, "second terminal");
 
-// A snapshot published libfx 0.0.13 saved, before v1 sessions were removed
-// (D63): its bytes load unchanged, the conversation replays, and the next
-// turn sends the model the restored history.
 const saved = JSON.parse(await readFile(resolve(scriptDir, "fixtures/libfx-0.0.13-term-session.json"), "utf8"));
 if (saved.libfx !== "0.0.13") throw new Error(`the fixture names libfx ${saved.libfx}`);
 records.clear();
@@ -161,7 +157,6 @@ const sentBefore = requestBodies.length;
 const commitsBefore = commits;
 restored.runtime.write("what did I ask you to remember\r");
 await waitFor(
-  // The same two commits as the first turn: the save before its request, then the whole turn.
   () => requestBodies.length === sentBefore + 1 && commits === commitsBefore + 2,
   "the restored session's next turn",
   () => `commits=${commits}, fetches=${fetchCalls}, output=${JSON.stringify(restored.capture.text().slice(-1000))}`,

@@ -1,10 +1,3 @@
-// Connects runs of the real fx binary to TLC. The observations of one
-// profile's run become ShellSessionObserved.tla, and
-// tests/tla/session/ShellSessionTrace.tla replays them through ShellSession's
-// own actions. ACCEPTED needs TLC's exit 12 on the NotAllMatched sentinel
-// with every observation matched. A finished search is REJECTED; then the
-// longest prefix the model can produce names the first observation it
-// cannot. Strict verdicts: missing or unreadable evidence is never accepted.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runTlc, sha256File, sha256Text, TLA_ROOT, writeJson } from "../lib/tlc";
@@ -13,20 +6,12 @@ export type Op =
   | "launch" | "launch_resume" | "launch_no_store" | "begin" | "end" | "status"
   | "new" | "clear" | "resume" | "fork" | "quit" | "crash";
 
-/// One step of a run, with what fx showed and saved after it. Every field
-/// comes from fx's own output and files; one the step does not show is
-/// "none", 0 or false, as ShellSession's `Obs` leaves it.
 export interface Observation {
   op: Op;
-  /// The session the step opened (wiring trace) or `/status` named.
   id: string;
-  /// The prompt a fork was made before, counted from 1.
   point: number;
-  /// What `/status` said.
   saved: boolean;
-  /// The session the exit line named.
   handoff: string;
-  /// Each saved session's id and the turns its log holds.
   disk: Record<string, number>;
 }
 
@@ -61,7 +46,6 @@ function observationValue(o: Observation): string {
     `handoff |-> ${str(o.handoff)}, disk |-> ${disk.ids}, turns |-> ${disk.turns}]`;
 }
 
-/// The ids a run named, and the most turns any log held.
 function constants(observations: Observation[]): { ids: string[]; maxTurns: number } {
   const ids = new Set<string>();
   let maxTurns = 1;
@@ -109,7 +93,6 @@ async function replay(observations: Observation[], dir: string): Promise<Verdict
   return "TOOL_ERROR";
 }
 
-/// Replays `observations` through the model. `dir` receives every TLC run.
 export async function checkTrace(observations: Observation[], dir: string): Promise<TraceResult> {
   const hashes = {
     ...Object.fromEntries(SPECS.map((name) => [name, sha256File(join(SPEC_DIR, name))])),
@@ -122,8 +105,6 @@ export async function checkTrace(observations: Observation[], dir: string): Prom
     if (whole !== "REJECTED") {
       return { verdict: whole, length, matched: whole === "ACCEPTED" ? length : 0, detail: `TLC work in ${dir}`, hashes };
     }
-    // A prefix of a behavior is a behavior, so the longest one accepted is
-    // found by bisection.
     let good = 0, bad = length;
     while (bad - good > 1) {
       const mid = Math.floor((good + bad) / 2);

@@ -1,6 +1,3 @@
-//! The host fx gives the hooks engine on native builds: real processes, the
-//! clock, and debug trace lines.
-
 const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const process = @import("process.zig");
@@ -8,11 +5,8 @@ const live_groups = @import("live_groups.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 
-/// Fills `hooks.Host` with fx's process runner, clock, and trace lines.
 pub const NativeHost = struct {
-    /// The environment hooks start from; null means fx's own. Tests set it.
     base_env: ?*const std.process.Environ.Map = null,
-    /// The runtime whose hooks this host runs. `Runtime.init` sets it, and `Runtime.deinit` stops only its groups.
     owner: live_groups.Owner = 0,
 
     pub fn host(self: *NativeHost) hooks.Host {

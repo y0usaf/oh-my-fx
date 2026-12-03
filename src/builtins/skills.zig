@@ -13,9 +13,6 @@ const Allocator = std.mem.Allocator;
 
 const RootSpec = skill_contract.RootSpec;
 
-/// Roots scanned at the workspace root and each ancestor directory below
-/// home, in precedence order. `.fx/skills` and `skills/` belong to the product;
-/// the rest are compatibility roots for other agent installs.
 const workspace_roots = [_]RootSpec{
     .{ .source = .workspace_fx, .path = ".fx/skills" },
     .{ .source = .workspace_shared, .path = "skills" },
@@ -26,7 +23,6 @@ const workspace_roots = [_]RootSpec{
     .{ .source = .workspace_claw, .path = ".claw/skills" },
 };
 
-/// Home-relative compatibility roots scanned after the managed install root.
 const global_roots = [_]RootSpec{
     .{ .source = .global_opencode, .path = ".config/opencode/skills" },
     .{ .source = .global_codex, .path = ".codex/skills" },
@@ -2250,9 +2246,6 @@ const CopyRacer = struct {
     }
 };
 
-/// Copies `src_path` into `dst_dir` from several threads at once, one file
-/// each. Every thread is joined before this returns, and the first error any
-/// thread got is returned.
 fn copyFileRace(alloc: Allocator, src_path: []const u8, dst_dir: []const u8) !void {
     var dst_paths: [copy_race_threads][]u8 = undefined;
     var made: usize = 0;

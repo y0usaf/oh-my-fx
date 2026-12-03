@@ -22,19 +22,10 @@ pub const StructuredResponseFormat = struct {
 
 const pending_tool_review_result_text = "Tool call has not executed; it is pending permission review.";
 
-/// Marks a system message as the end of a cacheable prefix. AI Gateway passes
-/// it to the provider alongside its own `caching: "auto"` markers; Anthropic
-/// accepts at most four markers per request, and fx adds at most two.
 const anthropic_cache_breakpoint = ",\"providerOptions\":{\"anthropic\":{\"cacheControl\":{\"type\":\"ephemeral\"}}}";
 
-/// The same mark for OpenAI GPT-5.6 and later: an explicit breakpoint beside
-/// the implicit one. A request makes at most four cache writes, the implicit
-/// breakpoint takes one, and fx adds at most two.
 const openai_cache_breakpoint = ",\"providerOptions\":{\"openai\":{\"promptCacheBreakpoint\":{\"mode\":\"explicit\"}}}";
 
-/// The same mark for Amazon Nova, as a Bedrock cache point. Nova caches only
-/// behind an explicit point: its implicit caching is not billed or reported as
-/// cache reads. A request takes at most four, and fx adds at most two.
 const bedrock_cache_breakpoint = ",\"providerOptions\":{\"bedrock\":{\"cachePoint\":{\"type\":\"default\"}}}";
 
 pub fn roleName(role: ChatRole) []const u8 {
@@ -201,8 +192,6 @@ pub fn buildGatewayRequiredToolRequestBodyWithMaxOutputTokens(
     return buildGatewayRequestBodyWithSettings(alloc, tools_json, messages, .{}, "required", max_output_tokens);
 }
 
-/// `follow_up` holds the reviewer's own read turns. They follow the placeholder
-/// results for the pending call, and the whole history must still validate.
 pub fn buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
     alloc: std.mem.Allocator,
     tools_json: []const u8,
@@ -249,8 +238,6 @@ pub fn buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
     );
 }
 
-/// Returns an owned message slice that closes the pending tool call. Message
-/// contents remain borrowed from `messages`.
 pub fn expandPendingToolReviewMessages(
     alloc: std.mem.Allocator,
     messages: []const ChatMessage,
@@ -285,10 +272,6 @@ pub fn expandPendingToolReviewMessages(
     return expanded;
 }
 
-/// Returns the review messages without the pending assistant call, after the
-/// checks `expandPendingToolReviewMessages` runs. The result borrows
-/// `messages`. The exact action and its call ID still reach the reviewer as
-/// text in the review instruction.
 pub fn pendingToolReviewContext(
     alloc: std.mem.Allocator,
     messages: []const ChatMessage,
@@ -339,10 +322,6 @@ pub const BuildBudget = struct {
     }
 };
 
-/// Writes the leading system messages as one, in order and joined by a blank
-/// line, for a model that takes a single system message. Returns how many
-/// messages it wrote, 0 when the prompt starts with another role. Such a model
-/// takes no cache markers, so none is lost.
 fn writeJoinedLeadingSystem(alloc: std.mem.Allocator, writer: *std.Io.Writer, messages: []const ChatMessage) !usize {
     var end: usize = 0;
     while (end < messages.len and messages[end].role == .system and !messages[end].context_note) end += 1;
@@ -376,7 +355,6 @@ fn buildGatewayRequestBodyValidated(
     var saw_conversation = false;
     for (messages) |message| {
         if (message.role == .system) {
-            // Only a context note follows the conversation's start (D93).
             if (saw_conversation and !message.context_note) return error.InvalidGatewayHistory;
         } else {
             saw_conversation = true;
@@ -395,10 +373,6 @@ fn buildGatewayRequestBodyValidated(
         const message = messages[i];
         if (budget) |active| try active.check();
         if (i > 0) try out.writer.writeByte(',');
-        // Each turn decided its update once, from saved data, so every
-        // request prints it the same way; a value the model does not list is
-        // left out, as the turn-start decision leaves it out
-        // (`model_capabilities.EffortUpdates.sends`).
         if (options.effort_updates) |*updates| if (message.effort_update) |*update| {
             if (updates.sends(update.*)) {
                 try writeEffortUpdate(&out.writer, update);
@@ -424,9 +398,6 @@ fn buildGatewayRequestBodyValidated(
             budget,
             verified_images,
             &ids,
-            // A marker belongs only to a request that asks the Gateway to
-            // cache; helpers on provider defaults send none. A context note
-            // never carries one.
             if (options.prompt_caching and !message.context_note) options.cache_markers else .none,
         );
         if (budget) |active| try active.check();
@@ -457,17 +428,12 @@ fn buildGatewayRequestBodyValidated(
     return try out.toOwnedSlice();
 }
 
-/// An effort change as the AI SDK takes it without touching the cached
-/// prefix: an empty system message with no cache marker, right before the
-/// turn's own message. Two are never adjacent: each precedes a user message.
 fn writeEffortUpdate(writer: *std.Io.Writer, effort: *const types.ReasoningEffort) !void {
     try writer.writeAll("{\"role\":\"system\",\"content\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEffortUpdate\":");
     try text_utils.writeJsonCompact(effort.label(), writer);
     try writer.writeAll("}}}");
 }
 
-/// Returns a new request body with the provider-visible user agent added.
-/// The caller retains ownership of `body` and owns the returned slice.
 pub fn withRequestUserAgent(
     alloc: std.mem.Allocator,
     body: []const u8,
@@ -809,11 +775,6 @@ fn write_tool_result_group(
 
 const tool_image_followup_text = "Attached image(s) from the tool result.";
 
-// Retained tool images ride in a user message following the contiguous tool
-// run: user-position file parts are the one image position every gateway
-// provider route renders as vision input, while tool-result-position images
-// are ignored by several routes (and the legacy "image-data" part type was
-// removed from the gateway spec). Writes nothing when the run has no images.
 fn write_tool_image_user_message(writer: *std.Io.Writer, results: []const ChatMessage, budget: ?BuildBudget) !void {
     var has_images = false;
     for (results) |result| {
@@ -829,8 +790,6 @@ fn write_tool_image_user_message(writer: *std.Io.Writer, results: []const ChatMe
     try text_utils.writeJsonCompact(tool_image_followup_text, writer);
     try writer.writeByte('}');
     for (results) |result| {
-        // Mirror the tool-result gate: images from permission-denied results
-        // never leave the process.
         const failed = if (result.tool_result_status) |status| status == .failure else false;
         if (failed and tool_result_errors.toolPermissionDenialReason(result.content orelse "") != null) continue;
         const memory = result.tool_result_memory orelse continue;
@@ -859,10 +818,6 @@ fn write_tool_result_part(scratch_alloc: std.mem.Allocator, writer: *std.Io.Writ
     const denied = failed and tool_result_errors.toolPermissionDenialReason(content) != null;
     const tool_images = if (message.tool_result_memory) |memory| memory.tool_images else &.{};
     if (tool_images.len > 0 and !denied) {
-        // Retained tool images are delivered in a follow-up user message (see
-        // write_tool_image_user_message). Tool-result-position image parts are
-        // ignored by several gateway provider routes, so only the text
-        // acknowledgment stays here.
         try writer.writeAll(",\"output\":{\"type\":\"content\",\"value\":[");
         const text = if (failed) try scratch_alloc.print("Tool error: {s}", .{content}) else content;
         defer if (failed) scratch_alloc.free(text);
@@ -1007,8 +962,6 @@ fn writeReplayMetadata(writer: *std.Io.Writer, metadata: ?std.json.Value) !void 
     try text_utils.writeJsonCompact(value, writer);
 }
 
-/// Borrows unchanged replay, otherwise uses the caller's request arena. Selects
-/// metadata for the assistant unit after core splits a provider-executed reply.
 pub fn selectReplayParts(
     arena: std.mem.Allocator,
     replay: ?types.ProviderReplay,
@@ -1031,8 +984,6 @@ pub fn selectReplayParts(
         if (part != .object) return error.InvalidProviderState;
         const kind = part.object.get("type") orelse return error.InvalidProviderState;
         if (kind != .string) return error.InvalidProviderState;
-        // A custom part is a whole provider item, such as a compaction
-        // block, and goes wherever its message goes.
         const keep = if (std.mem.eql(u8, kind.string, "custom")) true else if (std.mem.eql(u8, kind.string, "text")) include_text else if (std.mem.eql(u8, kind.string, "reasoning")) include_reasoning else if (std.mem.eql(u8, kind.string, "tool-call")) blk: {
             const id = part.object.get("toolCallId") orelse return error.InvalidProviderState;
             if (id != .string) return error.InvalidProviderState;
@@ -1068,10 +1019,6 @@ test "split provider completion retains metadata with each canonical assistant u
     try std.testing.expectEqualStrings("text", prompt[2].object.get("content").?.array.items[0].object.get("providerOptions").?.object.get("openai").?.object.get("itemId").?.string);
 }
 
-/// The parts hold one provider compaction block and nothing else: an
-/// Anthropic text part marked `compaction` with its signature, or an OpenAI
-/// `openai.compaction` item with its ID. Anything else, such as a reply that
-/// answered instead of compacting, is not a block.
 pub fn holdsCompactionBlock(alloc: std.mem.Allocator, parts_json: []const u8) bool {
     if (parts_json.len > types.ProviderReplay.max_bytes) return false;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1131,9 +1078,6 @@ test "every saved input of the provider_compaction_block fuzz target starts with
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_compaction_block);
 }
 
-/// A reply fx takes for a block goes back to its provider as that block,
-/// with the identity the provider gave it, or fx refuses the parts as it
-/// refuses any bad replay: never a request without the block.
 fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1247,8 +1191,6 @@ fn writeReplayContent(
             try writeReplayMetadata(writer, metadata);
             try writer.writeByte('}');
         } else if (std.mem.eql(u8, kind.string, "custom")) {
-            // A provider item with no text of its own, such as OpenAI's
-            // compaction block, sent back as it came.
             const custom_kind = part.object.get("kind") orelse return error.InvalidProviderState;
             if (custom_kind != .string or metadata == null) return error.InvalidProviderState;
             try writer.writeAll("{\"type\":\"custom\",\"kind\":");
@@ -1281,7 +1223,6 @@ fn writeReplayContent(
     try writer.writeByte(']');
 }
 
-/// Separator-joined messages replay as their own text, without the separator.
 fn separatesReplayText(content: []const u8, text_end: usize, offset: usize) bool {
     return text_end > 0 and offset > text_end and
         std.mem.eql(u8, content[text_end..offset], types.ProviderReplay.message_separator);
@@ -1755,10 +1696,8 @@ test "Gateway request replays separated messages as their own text" {
     try std.testing.expectEqualStrings("final_answer", parts[1].object.get("providerOptions").?.object.get("openai").?.object.get("phase").?.string);
 
     for ([_]struct { content: []const u8, parts_json: []const u8 }{
-        // Only the exact separator may sit between replayed spans.
         .{ .content = "Checking.\nDone.", .parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":9},{\"type\":\"text\",\"offset\":10,\"length\":5}]" },
         .{ .content = "Checking.xxDone.", .parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":9},{\"type\":\"text\",\"offset\":11,\"length\":5}]" },
-        // A separator never precedes the first message.
         .{ .content = "\n\nDone.", .parts_json = "[{\"type\":\"text\",\"offset\":2,\"length\":5}]" },
     }) |case| {
         const invalid = [_]ChatMessage{.{ .role = .assistant, .content = case.content, .provider_replay = .{
@@ -1853,8 +1792,6 @@ test "buildGatewayRequestBodyWithOptions sends max effort unchanged" {
     try std.testing.expectEqualStrings("max", parsed.value.object.get("reasoning").?.string);
 }
 
-/// `body` with an effort update for `label` right before the user message
-/// whose text is `user_text`. Caller owns the result.
 fn withEffortUpdateBefore(alloc: std.mem.Allocator, body: []const u8, user_text: []const u8, label: []const u8) ![]u8 {
     const user = try alloc.print("{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"", .{user_text});
     defer alloc.free(user);
@@ -1868,7 +1805,6 @@ test "a request prints each turn's saved update right before its message, and no
     const alloc = std.testing.allocator;
     const effort = types.ReasoningEffort.literal;
     const listed = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high"), effort("xhigh") };
-    // Turns 2 and 4 saved an update; turns 1 and 3 saved none.
     const messages = [_]ChatMessage{
         .{ .role = .system, .content = "instructions", .cache_breakpoint = true },
         .{ .role = .user, .content = "q1" },
@@ -1888,8 +1824,6 @@ test "a request prints each turn's saved update right before its message, and no
     const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, with_updates, .auto);
     defer alloc.free(body);
 
-    // Byte for byte the request without updates, with each saved update
-    // right before its turn's message; fx's cache marker stays where it was.
     const turn_two = try withEffortUpdateBefore(alloc, plain, "q2", "low");
     defer alloc.free(turn_two);
     const expected = try withEffortUpdateBefore(alloc, turn_two, "q4", "medium");
@@ -1907,7 +1841,6 @@ test "a request without effort updates prints none, whatever its turns saved" {
         .{ .role = .assistant, .content = "a1" },
         .{ .role = .user, .content = "q2", .effort_update = effort("low") },
     };
-    // A Claude model or GPT-5.5: the request's own effort is the current one.
     const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .reasoning = effort("low") }, .auto);
     defer alloc.free(body);
     try std.testing.expect(std.mem.find(u8, body, "reasoningEffortUpdate") == null);
@@ -1918,7 +1851,6 @@ test "a request without effort updates prints none, whatever its turns saved" {
 test "a saved update the current model does not list is left out" {
     const alloc = std.testing.allocator;
     const effort = types.ReasoningEffort.literal;
-    // Another GPT-6 model with no medium: the provider would reject it.
     const listed = [_]types.ReasoningEffort{ effort("low"), effort("high") };
     const messages = [_]ChatMessage{
         .{ .role = .user, .content = "q1", .effort_update = effort("medium") },
@@ -2067,7 +1999,6 @@ test "pending tool review puts the reviewer's read turns after the placeholder r
     try std.testing.expect(read_call < read_result);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "read-result-marker"));
 
-    // A read result without its call breaks the history, so the review fails closed.
     const orphan_result = [_]ChatMessage{read_turns[1]};
     try std.testing.expectError(
         error.InvalidGatewayHistory,
@@ -2382,7 +2313,6 @@ test "a model that takes one system message gets the leading instructions joined
         for (prompt) |entry| systems += @intFromBool(std.mem.eql(u8, entry.object.get("role").?.string, "system"));
         try std.testing.expectEqual(@as(usize, if (single) 1 else 3), systems);
         if (single) {
-            // The stable text comes first, so the cached prefix still holds.
             try std.testing.expectEqualStrings("stable base\n\nturn context", prompt[0].object.get("content").?.string);
             try std.testing.expectEqualStrings("user", prompt[1].object.get("role").?.string);
             try std.testing.expectEqual(@as(usize, 4), prompt.len);
@@ -2397,7 +2327,6 @@ test "Gateway request marks flagged system messages in the requested syntax only
         .{ .role = .system, .content = "workspace rules" },
         .{ .role = .system, .content = "stable end", .cache_breakpoint = true },
         .{ .role = .system, .content = "turn context" },
-        // Only system instructions carry markers; a flag elsewhere is ignored.
         .{ .role = .user, .content = "hello", .cache_breakpoint = true },
     };
 
@@ -2413,7 +2342,6 @@ test "Gateway request marks flagged system messages in the requested syntax only
             try std.testing.expectEqual(marked, options != null);
             if (options) |value| {
                 try std.testing.expectEqual(@as(usize, 1), value.object.count());
-                // A marker in the wrong syntax fails here, not on a null unwrap.
                 const marker, const field, const key, const expected = switch (markers) {
                     .anthropic => .{ "anthropic", "cacheControl", "type", "ephemeral" },
                     .openai => .{ "openai", "promptCacheBreakpoint", "mode", "explicit" },
@@ -2429,7 +2357,6 @@ test "Gateway request marks flagged system messages in the requested syntax only
         try std.testing.expectEqualStrings("auto", parsed.value.object.get("providerOptions").?.object.get("gateway").?.object.get("caching").?.string);
     }
 
-    // No syntax, or no caching request, writes no marker in any syntax.
     for ([_]model_capabilities.ResolvedProviderOptions{
         .{ .prompt_caching = true },
         .{ .cache_markers = .anthropic },
@@ -2616,7 +2543,6 @@ fn check_grouped_request_allocations(alloc: std.mem.Allocator) !void {
         .{ .role = .tool, .tool_call_id = "b", .tool_name = "read_file", .content = "second" },
     };
     const body = buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .prompt_caching = true }, .auto) catch |err| switch (err) {
-        // The allocation checker expects OOM; this writer has no other failure source.
         error.WriteFailed => return error.OutOfMemory,
         else => return err,
     };

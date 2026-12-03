@@ -128,7 +128,6 @@ pub fn descriptorDevice(handle: std.Io.File.Handle) FileIdentityError!u64 {
             while (true) {
                 var native = std.mem.zeroes(std.c.Stat);
                 switch (std.c.errno(std.c.fstat(handle, &native))) {
-                    // Darwin's dev_t is a signed i32 (devfs reports negative values), so widen its bits.
                     .SUCCESS => break :blk @as(u32, @bitCast(native.dev)),
                     .INTR => {},
                     .NOMEM => return error.SystemResources,
@@ -182,7 +181,6 @@ pub fn directoryEntryDevice(
                     &native,
                     std.c.AT.SYMLINK_NOFOLLOW,
                 ))) {
-                    // Darwin's dev_t is a signed i32 (devfs reports negative values), so widen its bits.
                     .SUCCESS => break :blk @as(u32, @bitCast(native.dev)),
                     .INTR => {},
                     .NOMEM => return error.SystemResources,
@@ -226,8 +224,6 @@ pub fn resolveWorkspaceOrExternalPath(
     );
 }
 
-/// Resolves decoded filename bytes without trimming or unescaping them.
-/// The returned path is owned by `arena`; root and containment policy are unchanged.
 pub fn resolve_workspace_or_external_literal_path(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
@@ -236,7 +232,6 @@ pub fn resolve_workspace_or_external_literal_path(
     return resolve_workspace_or_external_literal_path_with_home(arena, workspace_root, path, io_mod.homeDir());
 }
 
-/// Same literal policy with captured HOME bytes. The caller owns the result.
 pub fn resolve_workspace_or_external_literal_path_with_home(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
@@ -398,7 +393,6 @@ fn resolveBoundedFileTargetInput(
             .external_intent = true,
         },
         .home_relative => |relative| blk: {
-            // homeDir returns only an absolute path.
             const home = io_mod.homeDir() orelse return error.HomeNotSet;
             break :blk .{
                 .absolute = try normalizeBaseRelativePathInto(scratch, home, relative),
@@ -1162,9 +1156,6 @@ pub fn pathInside(root: []const u8, candidate: []const u8) bool {
     return candidate.len > root.len and candidate[root.len] == std.Io.Dir.path.sep;
 }
 
-/// The model-visible form of `path`: relative to `workspace_root` when it lies
-/// inside it, so worktrees of one repository render the same prompt text, and
-/// unchanged otherwise. Borrows `path`; returns "." for the root itself.
 pub fn workspaceRelative(workspace_root: []const u8, path: []const u8) []const u8 {
     if (workspace_root.len <= 1 or !std.Io.Dir.path.isAbsolute(workspace_root)) return path;
     if (!pathInside(workspace_root, path)) return path;
@@ -1331,7 +1322,6 @@ test "bounded resolver expands ~ under an absolute HOME and refuses a relative o
     try std.testing.expectEqualStrings(expected, resolved.canonical_target_path);
     try std.testing.expect(resolved.anchor_is_external);
 
-    // homeDir treats a relative HOME as unset, so `~` has no home to expand.
     try environ.put("HOME", "relative/home");
     try std.testing.expectError(error.HomeNotSet, resolveFileMutationTargetBounded(
         workspace,

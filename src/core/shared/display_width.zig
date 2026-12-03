@@ -76,9 +76,6 @@ const rgi_build = blk: {
         orig_edge_cp_ids[edge_index] = found.?;
     }
 
-    // Bottom-up DAFSA minimization: children always have higher indices than
-    // their parent, so iterating in reverse assigns every child's canonical ID
-    // before its parent is hashed.
     const hash_cap = 1024;
     var hash_slots: [hash_cap]?u16 = @splat(null);
     var node_map: [orig_nodes.len]u8 = undefined;
@@ -185,8 +182,6 @@ pub noinline fn visibleWidth(text: []const u8) usize {
     return width;
 }
 
-// Same as visibleWidth, but skips over ANSI escape sequences so callers can
-// measure the rendered cell width of text that already contains styling.
 pub noinline fn visibleWidthIgnoringAnsi(text: []const u8) usize {
     var width: usize = 0;
     var i: usize = 0;
@@ -202,8 +197,6 @@ pub noinline fn visibleWidthIgnoringAnsi(text: []const u8) usize {
     return width;
 }
 
-// Returns the first variant whose visible width fits max_width, falling back
-// to the last (shortest) variant so callers always get something to clip.
 pub noinline fn widestFitting(variants: []const []const u8, max_width: usize) []const u8 {
     std.debug.assert(variants.len > 0);
     for (variants) |variant| {
@@ -226,9 +219,6 @@ pub noinline fn prefixByWidth(text: []const u8, max_width: usize) []const u8 {
     return text[0..i];
 }
 
-// Same as prefixByWidth, but skips ANSI escape sequences so callers can clip
-// text that already carries styling bytes without the escape sequences eating
-// into the width budget.
 pub noinline fn prefixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
     if (max_width == 0) return "";
 
@@ -262,9 +252,6 @@ pub noinline fn suffixByWidth(text: []const u8, max_width: usize) []const u8 {
     return text[i..];
 }
 
-// Same as suffixByWidth, but ANSI-aware. Walks forward so escape sequences
-// stay attached to the visible rune that follows them; splitting an OSC-8
-// open/close pair would leak a dangling hyperlink into the terminal.
 pub noinline fn suffixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
     if (max_width == 0) return text[text.len..];
 
@@ -335,14 +322,10 @@ noinline fn runeWidth(codepoint: u21) usize {
     return 1;
 }
 
-/// Returns whether width `w` at one-based `col` exceeds `cols` under DECAWM-OFF.
-/// Requires non-zero inputs and widens arithmetic to avoid `u16` overflow.
 pub fn shouldWrapAt(col: u16, w: u16, cols: u16) bool {
     return @as(u32, col) + @as(u32, w) - 1 > @as(u32, cols);
 }
 
-/// Returns the next fixed eight-column tab stop, clamped to the right margin.
-/// Columns are one-based. Callers must provide non-zero `col` and `cols`.
 pub fn nextTabStopColumn(col: u16, cols: u16) u16 {
     std.debug.assert(col > 0);
     std.debug.assert(cols > 0);
@@ -353,11 +336,6 @@ pub fn nextTabStopColumn(col: u16, cols: u16) u16 {
     return @intCast(@min(next_stop, @as(u32, cols)));
 }
 
-/// Decodes `sequence` as exactly one UTF-8 scalar value. Unlike the
-/// deprecated `std.unicode.utf8Decode`, any input that is not one complete
-/// well-formed sequence returns `error.InvalidUtf8`: a lone non-ASCII byte
-/// no longer decodes as itself, and a lead byte that disagrees with the
-/// slice length no longer reaches the fixed-length decoders' assertions.
 pub fn decodeUtf8Sequence(sequence: []const u8) error{InvalidUtf8}!u21 {
     if (sequence.len == 0) return error.InvalidUtf8;
     const len = std.unicode.utf8ByteSequenceLength(sequence[0]) catch return error.InvalidUtf8;
@@ -383,13 +361,6 @@ pub noinline fn decodeNextRune(text: []const u8, index: usize) DecodedRune {
     return .{ .len = len, .codepoint = codepoint };
 }
 
-/// The index right after the escape sequence that starts at `index`: a CSI
-/// sequence through its final byte, an OSC string through its BEL or ST, an
-/// escape with intermediate bytes, such as ESC ( B, through its final byte or
-/// up to a byte that can end no escape, and any other escape through the byte
-/// after it, unless that byte is 0x80 or more: then the escape is only the
-/// ESC, and the character after it is left for the caller. A sequence the
-/// text cuts off runs to the end of the text.
 pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
     if (index >= text.len or text[index] != 0x1b) return index;
     if (index + 1 >= text.len) return text.len;
@@ -419,13 +390,9 @@ pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
         return text.len;
     }
 
-    // A byte of 0x80 or more is a character's lead byte, never a two-byte
-    // escape's final byte, so the escape ends at its ESC.
     return if (kind < 0x80) @min(index + 2, text.len) else index + 1;
 }
 
-/// An escape sequence is ESC, then any intermediate bytes, then one final
-/// byte (ECMA-35), as in ESC ( B.
 pub fn isEscapeIntermediate(byte: u8) bool {
     return byte >= 0x20 and byte <= 0x2f;
 }
@@ -455,7 +422,6 @@ pub noinline fn wrapCutIgnoringAnsi(text: []const u8, max_width: usize) []const 
     var last_space: ?usize = null;
     var index: usize = 0;
     while (index < prefix.len) {
-        // A space inside an escape, such as an OSC 8 URL, is not a break.
         if (prefix[index] == 0x1b) {
             index = ansiSequenceEnd(prefix, index);
             continue;
@@ -498,11 +464,6 @@ fn isZeroWidthContinuation(codepoint: u21) bool {
         (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
 }
 
-/// True when the code point at `index` joins the one before it into one
-/// shown character, so a word piece that ends at `index` is not finished:
-/// a zero-width mark, a ZWJ sequence, a kana voiced mark, a conjoining
-/// Hangul vowel or final, or the second half of a flag. A run of flags may
-/// count as joined when it is not, which only holds a flag back longer.
 pub fn joinsPrevious(text: []const u8, index: usize) bool {
     if (index == 0 or index >= text.len) return false;
     const next = decodeNextRune(text, index).codepoint;
@@ -664,8 +625,6 @@ test "decodeUtf8Sequence decodes one sequence and rejects malformed input" {
     try std.testing.expectError(error.InvalidUtf8, decodeUtf8Sequence("\xc0\x80"));
     try std.testing.expectError(error.InvalidUtf8, decodeUtf8Sequence("\xed\xa0\x80"));
     try std.testing.expectError(error.InvalidUtf8, decodeUtf8Sequence("😀a"));
-    // A lead byte that disagrees with the slice length, as when a caller
-    // walks back over continuation bytes in malformed text.
     try std.testing.expectError(error.InvalidUtf8, decodeUtf8Sequence("\xe4\x80"));
     try std.testing.expectError(error.InvalidUtf8, decodeUtf8Sequence("\x80\x80\x80\x80"));
 }
@@ -695,8 +654,6 @@ test "shouldWrapAt is strictly overflow-based" {
     try std.testing.expect(shouldWrapAt(10, 2, 10));
     try std.testing.expect(!shouldWrapAt(1, 1, 1));
 
-    // Start at c = 2 so c - 1 stays >= 1; cols = 0 is excluded by the
-    // helper precondition and guarded by current callers.
     var c: u16 = 2;
     while (c <= 256) : (c += 1) {
         try std.testing.expect(!shouldWrapAt(c, 1, c));
@@ -717,8 +674,6 @@ test "nextTabStopColumn uses absolute stops and clamps safely" {
 }
 
 test "prefixByWidthIgnoringAnsi keeps opening OSC-8 attached to visible bytes" {
-    // OSC-8 open does not consume any visible cells; the first two bytes of
-    // the hyperlink body do. Budget of 2 keeps the open + 2 cells.
     const text = "\x1b]8;;file:///x\x1b\\ab\x1b]8;;\x1b\\";
     const out = prefixByWidthIgnoringAnsi(text, 2);
     try std.testing.expectEqual(@as(usize, 2), visibleWidthIgnoringAnsi(out));
@@ -802,8 +757,6 @@ test "ansiSequenceEnd preserves current CSI OSC and ESC boundaries" {
 }
 
 test "ansiSequenceEnd ends a bare ESC before a multi-byte character at the ESC" {
-    // A byte of 0x80 or more is a character's lead byte, never the final byte
-    // of a two-byte escape, so the character after the ESC stays whole.
     try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\xd0\xaf", 0));
     try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\xe2\x82\xac", 0));
     try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\xf0\x9f\x98\x80", 0));
@@ -812,7 +765,6 @@ test "ansiSequenceEnd ends a bare ESC before a multi-byte character at the ESC" 
 }
 
 test "ansiSequenceEnd skips an escape with intermediate bytes through its final byte" {
-    // `tput sgr0` writes ESC ( B before ESC [ m.
     try std.testing.expectEqual(@as(usize, 3), ansiSequenceEnd("\x1b(B\x1b[m", 0));
     try std.testing.expectEqual(@as(usize, 3), ansiSequenceEnd("\x1b)0", 0));
     try std.testing.expectEqual(@as(usize, 3), ansiSequenceEnd("\x1b#8", 0));
@@ -820,11 +772,9 @@ test "ansiSequenceEnd skips an escape with intermediate bytes through its final 
     try std.testing.expectEqual(@as(usize, 3), ansiSequenceEnd("\x1b F", 0));
     try std.testing.expectEqual(@as(usize, 4), ansiSequenceEnd("\x1b$(B", 0));
 
-    // One the text cuts off runs to its end.
     try std.testing.expectEqual(@as(usize, 2), ansiSequenceEnd("\x1b(", 0));
     try std.testing.expectEqual(@as(usize, 3), ansiSequenceEnd("\x1b$(", 0));
 
-    // A byte that ends no escape is not part of it.
     try std.testing.expectEqual(@as(usize, 2), ansiSequenceEnd("\x1b(\nB", 0));
     try std.testing.expectEqual(@as(usize, 2), ansiSequenceEnd("\x1b(\x1b[m", 0));
 

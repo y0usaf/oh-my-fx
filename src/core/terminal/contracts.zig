@@ -105,8 +105,6 @@ pub const AttentionState = struct {
     }
 };
 
-/// Cancels only the caller's attention or write lease. It never changes the
-/// terminal lifecycle.
 pub fn cancel_attention(state: AttentionState, actor: ActorRole) AttentionState {
     var next = state;
     switch (actor) {
@@ -295,11 +293,6 @@ pub const StartRequest = struct {
     timeout_ms: ?u64 = null,
     dimensions: ?Dimensions = null,
     persistence: ?StartPersistence = null,
-    /// A caller that indexes the terminal itself sets this. The registry
-    /// then keeps the id hidden from the other calls of the process after
-    /// `start` returns, and the caller ends that with `Runtime.endStart`
-    /// once it has indexed the terminal. A start that fails leaves nothing
-    /// to end.
     retain_in_flight: bool = false,
 };
 
@@ -544,8 +537,6 @@ fn validate_optional_authority_claim(claim: ?AuthorityClaim) error{
     if (claim) |value| try value.validate();
 }
 
-/// Owned semantic request. The caller frees every copied external value with
-/// `deinit` using the allocator passed to `init`.
 pub const OwnedActionRequest = struct {
     value: ActionRequest,
 
@@ -1121,8 +1112,6 @@ pub const RenderCell = struct {
 pub const max_render_cells: usize =
     max_render_snapshot_bytes / @sizeOf(RenderCell);
 
-/// Immutable row-major cell-grid projection. The producer retains ownership
-/// of `cells` and each cell's UTF-8 `text`.
 pub const RenderSnapshot = struct {
     dimensions: Dimensions,
     cursor: RenderCursor,
@@ -1204,8 +1193,6 @@ pub const RenderSnapshot = struct {
     }
 };
 
-/// Owned immutable snapshot copy. The caller frees it with `deinit` using the
-/// allocator passed to `init`.
 pub const OwnedRenderSnapshot = struct {
     dimensions: Dimensions,
     cursor: RenderCursor,
@@ -1774,11 +1761,6 @@ pub const StructuredError = struct {
         if (self.session_id) |session_id| try validate_session_id(session_id);
     }
 
-    /// Whether the terminal client refused the request because it already
-    /// ran all the requests it allows at once, so the same request can run
-    /// again later. The host also reports its own store and monitor limits
-    /// as `capacity_exceeded`, but not retryable, and other retryable
-    /// failures, such as a lost session, do not go away on a retry.
     pub fn isBusyRefusal(self: StructuredError) bool {
         return self.code == .capacity_exceeded and self.retryable;
     }
@@ -2074,8 +2056,6 @@ pub const OwnedSuccessResult = union(enum) {
     }
 };
 
-/// Owned semantic result. The caller frees every copied external value with
-/// `deinit` using the allocator passed to `init`.
 pub const OwnedResult = union(enum) {
     success: OwnedSuccessResult,
     failure: StructuredError,
@@ -2263,9 +2243,7 @@ fn deinit_success_result(alloc: Allocator, result: *OwnedSuccessResult) void {
 
 test "only a retryable capacity failure is a busy refusal" {
     try std.testing.expect((StructuredError{ .action = .signal, .code = .capacity_exceeded, .retryable = true }).isBusyRefusal());
-    // The host's own store or monitor limit.
     try std.testing.expect(!(StructuredError{ .action = .wait, .code = .capacity_exceeded }).isBusyRefusal());
-    // A lost host session is retryable for a wait, but not busy.
     try std.testing.expect(!(StructuredError{ .action = .wait, .code = .session_lost, .retryable = true }).isBusyRefusal());
     try std.testing.expect(!(StructuredError{ .action = .close, .code = .session_not_found }).isBusyRefusal());
 }

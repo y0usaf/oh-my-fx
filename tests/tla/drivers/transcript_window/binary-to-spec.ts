@@ -1,25 +1,3 @@
-// Binary to spec: drives the built fx binary through three compaction cycles
-// (the transcript window is always on), resizes the terminal, walks Ctrl+O
-// over every cycle, quits, resumes in a new process, and walks Ctrl+O again. It reads the steps the binary traced (the `transcript_window` scope),
-// replays each window's events through the harness around the core, checks
-// that every effect the binary traced is the one the core returns, and has TLC
-// check the traces against TranscriptWindow (TraceTranscriptWindow.tla).
-//
-// The harness stages check the core alone. This one checks the shell around
-// it in the real binary (src/ui/transcript/transcript_window_shell.zig): which
-// events the runtime derives from its entries, in what order, at which sync
-// points, and that it runs the core it ships. It also checks what the user
-// sees: Ctrl+O shows every prompt once and in order, live and after resume,
-// and the resumed main screen holds only the newest cycle.
-//
-// Entry ids are renumbered per window so the model's Ids stay small. A
-// `resumed` step (the window restarting from the log: a new process, or a
-// /resume) is replayed as the model's Resumed: the log's blocks the window has
-// not seen are added as finished and saved, the harness crashes and resumes,
-// and the resume it derives must be the one the binary traced. Only the
-// binary's own steps are checked against its traced effects.
-//
-// Run alone: bun binary-to-spec.ts [--bin PATH]
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,7 +8,6 @@ import { SETS, runTrace, type Step } from "./code-to-spec.ts";
 import { buildHarness, checkTlc, specFiles, toTla, type CheckedTlc, type Config, type Effect, type Event } from "./lib.ts";
 
 const TIMEOUT = 30_000;
-/// The shell's core config (transcript_window_shell.zig).
 const SHELL_CONFIG = { window: 256, read_step: 64, slice: 64 };
 const PROMPTS = [
   ["Earlier visible request: release region is ap-southeast-2. Briefly acknowledge receipt only. CYCLE0_A", "CYCLE0_B"],
@@ -41,7 +18,6 @@ const ORDER = ["CYCLE0_A", "CYCLE0_B", "CYCLE1_A", "CYCLE1_B", "CYCLE2_A", "CYCL
 
 export type TracedWindow = { saved: boolean; steps: { event: string; effect: string }[] };
 
-/// The windows a trace log holds, each from its `window_enabled` line.
 export function parseTrace(text: string): TracedWindow[] {
   const windows: TracedWindow[] = [];
   for (const line of text.split("\n")) {
@@ -56,7 +32,6 @@ export function parseTrace(text: string): TracedWindow[] {
   return windows;
 }
 
-/// A traced event as the harness takes it, with ids renumbered by `ids`.
 export function eventOf(text: string, ids: Map<string, number>): Event {
   const [name, ...args] = text.split(":");
   const id = () => {
@@ -85,7 +60,6 @@ export function eventOf(text: string, ids: Map<string, number>): Event {
   }
 }
 
-/// An effect in the form the shell traces it (`describeEffect`).
 export function effectText(out: Effect[]): string {
   if (out.length === 0) return "none";
   const effect = out[0]!;
@@ -137,7 +111,6 @@ function promptOrder(pages: string[]): string[] {
   return seen;
 }
 
-/// Runs the scenario on the binary and returns its trace log and what it showed.
 async function runScenario(bin: string, dir: string) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-transcript-window-")));
   const home = join(root, "home");
@@ -163,7 +136,6 @@ async function runScenario(bin: string, dir: string) {
   const shown: Record<string, string[]> = {};
   let session: TmuxSession | null = null;
   try {
-    // Its own tmux server, so nothing else on the machine can end the run.
     session = await TmuxSession.create({ cmd: bin, cwd: workspace, env, width: 100, height: 30, isolated: true, stderrPath: join(dir, "fx-live.stderr") });
     await session.waitForComposer(TIMEOUT);
     let compactions = 0;
@@ -182,8 +154,6 @@ async function runScenario(bin: string, dir: string) {
       await session.waitForPane((pane) => !/Compacting|Stopping compaction/.test(pane), TIMEOUT);
       await session.waitForComposer(TIMEOUT);
     }
-    // A resize clears the screen and scrollback and replays the entire current
-    // session across compactions.
     await session.resizeWindow(80, 30);
     await session.resizeWindow(100, 30);
     await session.waitForComposer(TIMEOUT);
@@ -210,7 +180,6 @@ async function runScenario(bin: string, dir: string) {
 
 export type BinaryToSpecResult = {
   windows: number;
-  /// Windows that restarted from the log (`resumed`), replayed as a crash and resume.
   resumed: number;
   steps: number;
   rejected: number;
@@ -253,8 +222,6 @@ export async function binaryToSpec(options: { bin: string; dir: string }): Promi
     saved = window.saved;
     const ids = new Map<string, number>();
     const config: Config = { ...SHELL_CONFIG, saved: window.saved };
-    // The harness steps, and for each traced step the recorded state that
-    // shows its effect (a resume records the crash and then the resume).
     const steps: Step[] = [];
     const shownAt: number[] = [];
     let recorded = 0;
@@ -283,7 +250,6 @@ export async function binaryToSpec(options: { bin: string; dir: string }): Promi
       recorded += 1;
       shownAt.push(recorded);
     }
-    // Synthetic ids are renumbered after the binary's.
     for (const { event } of steps) {
       if (event.event === "block_finished" && (event.id as number) > 1_000_000) event.id = ids.size + ((event.id as number) - 1_000_000);
     }
@@ -316,7 +282,6 @@ export async function binaryToSpec(options: { bin: string; dir: string }): Promi
     .replace(/Step = \d+/, `Step = ${SHELL_CONFIG.read_step}`)
     .replace(/Slice = \d+/, `Slice = ${SHELL_CONFIG.slice}`)
     .replace(/Saved = (TRUE|FALSE)/, `Saved = ${saved ? "TRUE" : "FALSE"}`);
-  // The runs were recorded with None = 100,000; the model's None is MaxSeq + 1.
   const none = maxSeq + 1;
   const data = [
     "---- MODULE TraceData ----",

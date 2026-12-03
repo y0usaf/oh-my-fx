@@ -35,8 +35,6 @@ from scripts.pgso.toolchain import Toolchain
 
 
 MINIMUM_SAMPLES = 50
-# A p95 over this many samples rests on its 50 slowest, so a few slow moments
-# of a shared runner cannot decide it.
 TAIL_SAMPLES = 1_000
 MINIMUM_ROUNDS = 10
 MAX_RUNS_PER_ROUND = 10
@@ -118,8 +116,6 @@ BENCHMARK_PLANS = (
         training_argvs=((),),
         workloads=(Workload("ui-activity", ()),),
         microbenchmark=True,
-        # A run takes about 50 ms, so 1,000 cost little. With 50, three slow
-        # moments of a macOS runner set its p95.
         minimum_samples=TAIL_SAMPLES,
     ),
     BenchmarkPlan(
@@ -128,8 +124,6 @@ BENCHMARK_PLANS = (
         function_prefixes=(
             "core.output.diff.",
             "core.permissions.approval_prompt.",
-            # The review rows spend most of their time measuring and encoding
-            # text, so the shared text helpers carry this workload's counts.
             "core.shared.display_width.",
             "core.shared.text_utils.",
             "ui.approval_screen.",
@@ -155,7 +149,6 @@ BENCHMARK_PLANS = (
 
 
 def heavy_workload_samples(name: str) -> int:
-    """Samples of each artifact that the heavy workload `name` measures."""
     for plan in BENCHMARK_PLANS:
         if any(workload.name == name for workload in plan.workloads):
             return plan.minimum_samples
@@ -236,9 +229,6 @@ class MeasurementResult:
     errors: tuple[str, ...]
     comparison: Comparison | None
     passed: bool
-    # The failed comparison from the first attempt, when the speed comparison
-    # was measured a second time. This result's own fields describe the second
-    # attempt, which decides.
     first_attempt: Comparison | None = None
 
 
@@ -425,12 +415,6 @@ def compare_samples(
 
 
 def _round_runs(samples: int) -> tuple[int, ...]:
-    """Runs of each artifact per round, `samples` in all.
-
-    Each round runs one artifact's block and then the other's, in an order
-    that alternates, so a short burst of runner noise lands on both artifacts
-    and no block is longer than MAX_RUNS_PER_ROUND.
-    """
     rounds = max(MINIMUM_ROUNDS, math.ceil(samples / MAX_RUNS_PER_ROUND))
     per_round, extra = divmod(samples, rounds)
     return tuple(per_round + (index < extra) for index in range(rounds))
@@ -554,14 +538,6 @@ def _measure_with_one_retry(
     measure: Callable[[pathlib.Path], MeasurementResult],
     logs: pathlib.Path,
 ) -> MeasurementResult:
-    """Measure into `logs`, and again into `logs/retry` if only the speed comparison failed.
-
-    Shared CI runners have slow moments, and a few of them can push one
-    attempt's p95 past the limit while its median is faster. A real
-    regression fails the second attempt too, so the second attempt decides,
-    and the failed comparison stays in its result as `first_attempt`. A
-    result without a comparison, because a command failed, is final.
-    """
     first = measure(logs)
     if first.passed or first.comparison is None:
         return first
@@ -1043,14 +1019,6 @@ def measure_startup(
 
 
 def _fresh_copy(binary: pathlib.Path, directory: pathlib.Path) -> pathlib.Path:
-    """A byte-identical copy of `binary` written into `directory` now.
-
-    On Linux a binary whose pages the kernel read back from disk can start 10
-    to 15 percent slower than one written moments ago, with the same page
-    faults. The artifacts were written hours apart and the candidate was run
-    in between, so measuring them in place compares their page-cache state.
-    Copying both just before measuring gives them the same state.
-    """
     directory.mkdir(parents=True, exist_ok=True)
     copy = directory / binary.name
     shutil.copyfile(binary, copy)
@@ -1089,10 +1057,6 @@ def _measure_microbenchmark(
     candidate_samples: list[float] = []
     for round_index, runs in enumerate(_round_runs(samples)):
         export_path = logs / f"round-{round_index}-samples.json"
-        # The benchmark reports why it failed, such as a timing breach, on
-        # its own stdout and stderr. Pass them through so the round log keeps
-        # them; they are two short lines on success. Hyperfine rejects
-        # `--show-output` with `--style`, so use the equivalent `--output`.
         benchmark_argv: list[str] = [
             str(hyperfine_binary),
             "--shell=none",

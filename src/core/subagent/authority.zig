@@ -136,20 +136,8 @@ pub const HostResolver = struct {
         Allocator,
         []const u8,
     ) HostResolveError!HostAuthority,
-    /// The permission mode the user chose on a child's own screen, if any.
-    /// It wins over the child's profile and the work's mode, as main's
-    /// choice wins over its launch profile.
     child_permission_mode_fn: ?*const fn (?*anyopaque, []const u8) ?types.PermissionMode = null,
-    /// The permission mode agent `parent_id` works in now: an instance's
-    /// own, or a subagent's as the host that started it resolves it. A
-    /// child with no mode of its own or from its profile follows it on each
-    /// tool call. Without it, or when it returns null, a child keeps the mode
-    /// its work was sent under.
     parent_permission_mode_fn: ?*const fn (?*anyopaque, Allocator, []const u8) ?types.PermissionMode = null,
-    /// fx's own tools, MCP integrations, and MCP view for root `root_id`,
-    /// before any profile: what a profile that sets tools or MCP servers
-    /// chooses from, even past its parent's. Without it, such a profile
-    /// narrows its parent's instead.
     base_fn: ?*const fn (?*anyopaque, Allocator, []const u8) HostResolveError!HostAuthority = null,
 
     fn resolveBase(self: HostResolver, alloc: Allocator, root_id: []const u8) Error!?HostAuthority {
@@ -228,31 +216,15 @@ pub const Snapshot = struct {
     }
 };
 
-/// The profile each child started in, kept for the life of the process, so a
-/// running child keeps it whatever is saved later. A child saved with what its
-/// profile set (`started_with`) takes that, whatever the profile files say now;
-/// only the profile's prompt is read again, by name. A child saved with only a
-/// name loads it the first time its authority is resolved, from the fx home
-/// and the session's workspace root, as `fx --profile` does in the directory
-/// it runs in.
 pub const ProfileCache = struct {
-    /// Where profiles load from: the fx home, and the workspace root of the
-    /// session whose children these are, which the child registry holds
-    /// (`child_state.V2Children.workspace`). Both borrowed.
     pub const LoadRoots = struct { home: ?[]const u8, workspace_root: ?[]const u8 };
 
     alloc: Allocator,
     roots: LoadRoots,
     mutex: std.Io.Mutex = .init,
-    /// Keyed by child id, owned. Entries live until `deinit`.
     entries: collections.StringArrayMap(*profiles.Held) = .empty,
-    /// Why the profile of a child could not be loaded the last time it was
-    /// tried, keyed by child id, owned. A later load that works removes it.
     failures: collections.StringArrayMap([]u8) = .empty,
 
-    /// The profile `child_id` runs in, taking `saved` or else loading `name`
-    /// the first time. A profile that cannot be loaded fails closed: the child
-    /// gets no authority at all rather than more than its profile gives.
     pub fn get(self: *ProfileCache, child_id: []const u8, name: []const u8, saved: ?started_with_mod.StartedWith) Error!*const profiles.Profile {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -282,13 +254,6 @@ pub const ProfileCache = struct {
         return &held.profile;
     }
 
-    /// Builds into `held` the profile `saved` describes for `name`. Its prompt
-    /// is not saved: it is read again by name from the folder of the saved
-    /// source alone, the fx home for a profile of the user's own and the
-    /// session's workspace root for a repository's, so a profile of the same
-    /// name in the other can neither take the prompt away nor supply its own.
-    /// Without the file there, or for a built-in profile, the child has no
-    /// profile prompt.
     fn restore(
         self: *ProfileCache,
         held: *profiles.Held,
@@ -328,11 +293,9 @@ pub const ProfileCache = struct {
                     if (saved.source == .home) home else null,
                     if (saved.source == .project) workspace_root else null,
                 );
-                // Restore reads only the saved source, never mods.
                 roots.mods_dir = null;
                 var failure: ?[]const u8 = null;
                 if (profiles.load(arena, roots, name, &failure)) |loaded| {
-                    // With one folder to look in, only a built-in of the same name can answer instead.
                     if (loaded.source == saved.source) {
                         profile.prompt = loaded.prompt;
                         profile.prompt_mode = loaded.prompt_mode;
@@ -349,7 +312,6 @@ pub const ProfileCache = struct {
         debug_trace.eventf("profile", "profile_restored", .{}, "child={s} name={s} source={s} prompt={s}", .{ child_id, name, @tagName(saved.source), prompt });
     }
 
-    /// Under the mutex.
     fn noteFailure(self: *ProfileCache, child_id: []const u8, message: []const u8) void {
         const text = self.alloc.dupe(u8, message) catch return self.failureNoteDropped(child_id);
         if (self.failures.getPtr(child_id)) |known| {
@@ -368,20 +330,16 @@ pub const ProfileCache = struct {
         };
     }
 
-    /// The parent then sees the failure without the profile's name.
     fn failureNoteDropped(_: *ProfileCache, child_id: []const u8) void {
         debug_trace.logf("profile", "profile failure note dropped child={s} reason=out_of_memory", .{child_id});
     }
 
-    /// Under the mutex.
     fn clearFailure(self: *ProfileCache, child_id: []const u8) void {
         const removed = self.failures.fetchSwapRemove(child_id) orelse return;
         self.alloc.free(removed.key);
         self.alloc.free(removed.value);
     }
 
-    /// Why the profile of `child_id` could not be loaded, if the last try
-    /// failed, in `alloc`, which names the profile.
     pub fn failureOf(self: *ProfileCache, alloc: Allocator, child_id: []const u8) Allocator.Error!?[]u8 {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -389,7 +347,6 @@ pub const ProfileCache = struct {
         return try alloc.dupe(u8, message);
     }
 
-    /// The profile `child_id` was given, if its authority was resolved.
     pub fn find(self: *ProfileCache, child_id: []const u8) ?*const profiles.Profile {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -420,22 +377,12 @@ pub const Resolver = struct {
     root_id: []const u8 = "",
     host: HostResolver,
 
-    /// Where a child's stored profile is loaded. A child with a profile and
-    /// no cache gets no authority.
     profiles: ?*ProfileCache = null,
 
-    /// Whether these children may start subagents of their own. fx nests
-    /// two levels, an agent's subagents and theirs, so a subagent's own
-    /// host clears it and its children are never given `subagent`.
     children_nest: bool = true,
 
-    /// The host's tools behind toolbox, read when a child's tools are
-    /// decided, so a profile that lists one keeps toolbox to reach it.
-    /// Unset, they are toolbox's defaults.
     toolbox_behind: ?*const tool_placement.Behind = null,
 
-    /// The authority of the work main started on child `child_id`, which
-    /// must still be active.
     pub fn resolve(
         self: *Resolver,
         alloc: Allocator,
@@ -444,11 +391,6 @@ pub const Resolver = struct {
         return self.resolveWith(alloc, child_id, .work);
     }
 
-    /// The authority of a turn on child `child_id` that no work of main's
-    /// started, such as one the user typed on its screen: the same as
-    /// a run's, with `permission_mode` in place of the work's where the host
-    /// can't say the parent's current mode. The child's profile still
-    /// narrows its tools, and its own mode still wins.
     pub fn resolveForUser(
         self: *Resolver,
         alloc: Allocator,
@@ -460,12 +402,6 @@ pub const Resolver = struct {
 
     const Basis = union(enum) { work, user: types.PermissionMode };
 
-    /// The permission mode child `child_id` works in now, whatever its work
-    /// was sent under: the mode chosen on its own screen, else its
-    /// profile's, else the one its parent works in now. Its tool calls are
-    /// decided in this mode, and the host that started it asks here for
-    /// the mode its own subagents follow. Reads the registry without the
-    /// store lock, so the main loop can call it while a save runs.
     pub fn currentMode(self: *Resolver, alloc: Allocator, child_id: []const u8) Error!types.PermissionMode {
         domain.validateId(child_id) catch return error.ChildNotAttached;
         domain.validateId(self.root_id) catch return error.ChildNotAttached;
@@ -477,32 +413,21 @@ pub const Resolver = struct {
         };
         defer registry.deinit(alloc);
         const child = registry.findById(child_id) orelse return error.ChildNotAttached;
-        // Without its parent's mode it keeps the one its work was sent
-        // under, or ask with no work.
         const sent: types.PermissionMode = if (child.active) |work| work.permission_mode else .ask;
         return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent);
     }
 
-    /// The profile child `child` runs in, from what it saved or else loaded by
-    /// its name the first time. A child with a profile and no cache gets no
-    /// authority.
     fn profileOf(self: *Resolver, child_id: []const u8, child: child_state.Child) Error!?*const profiles.Profile {
         const name = child.profile orelse return null;
         const cache = self.profiles orelse return error.HostAuthorityUnavailable;
         return try cache.get(child_id, name, child.started_with);
     }
 
-    /// Why the profile of child `child_id` could not be loaded the last time
-    /// its authority was resolved, in `alloc`, or null when it could, or the
-    /// child has none. The message names the profile.
     pub fn profileFailure(self: *Resolver, alloc: Allocator, child_id: []const u8) Allocator.Error!?[]u8 {
         const cache = self.profiles orelse return null;
         return cache.failureOf(alloc, child_id);
     }
 
-    /// Child `child_id`'s mode, given the one it would otherwise follow:
-    /// the mode chosen on its own screen, else its profile's, which wins
-    /// even when looser than `inherited`, else `inherited`.
     fn modeFor(
         self: *Resolver,
         child_id: []const u8,
@@ -535,12 +460,8 @@ pub const Resolver = struct {
             break :blk child.work_generation;
         };
 
-        // Host resolution may connect MCP servers; parent state observation must remain available.
         var host = try self.host.resolve(alloc, self.root_id);
         defer host.deinit(alloc);
-        // The parent's current mode, resolved outside the store lock: the
-        // host's hook takes the authority lock, and a subagent parent's
-        // reads its own parent's registry.
         const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
 
         const current = blk: {
@@ -556,22 +477,15 @@ pub const Resolver = struct {
                 .work => (child.active orelse return error.ChildNotAttached).permission_mode,
                 .user => |value| value,
             };
-            // Work replaced since the first read is no longer this run's. A
-            // user's turn belongs to no work.
             if (basis == .work and child.work_generation != work_generation) return error.ChildNotAttached;
             const profile = try self.profileOf(child_id, child.*);
             break :blk .{
                 .generation = registry.generation,
-                // It follows its parent's current mode, and keeps the one its
-                // work was sent under only where the host can't say it.
                 .permission_mode = self.modeFor(child_id, profile, parent_mode orelse sent),
                 .profile = profile,
             };
         };
 
-        // A profile that sets tools or MCP servers decides them from fx's
-        // own, even past what the parent has; what it leaves unset is the
-        // parent's.
         const sets_tools = if (current.profile) |profile| profiles.setsTools(profile) else false;
         const sets_mcp = if (current.profile) |profile| profiles.setsMcpServers(profile) else false;
         var base: ?HostAuthority = if (sets_tools or sets_mcp) try self.host.resolveBase(alloc, self.root_id) else null;
@@ -591,9 +505,6 @@ pub const Resolver = struct {
         const behind = if (self.toolbox_behind) |value| value.slice() else &toolbox.default_behind;
         const tools = try cloneKeptTools(alloc, tool_source, current.profile, self.children_nest, behind);
         errdefer freeStrings(alloc, tools);
-        // The profile's server scope first, then the host's deny rules in the
-        // mode the child runs in (its profile may set one apart from its
-        // host's): full access ignores them, as it does on every MCP path.
         const scoped = try cloneIntegrations(alloc, integration_source, current.profile, view_source);
         defer freeStrings(alloc, scoped);
         const integrations = try cloneWithoutDeniedMcp(alloc, scoped, current.permission_mode, host.rules);
@@ -760,9 +671,6 @@ fn cloneStrings(alloc: Allocator, values: []const []const u8) ![][]u8 {
     return out;
 }
 
-/// The host's tools a child may use: all of them, or with a profile only
-/// those it allows, `behind` naming the ones the run keeps behind toolbox.
-/// `subagent` is among them only when the child `nests`.
 fn cloneKeptTools(
     alloc: Allocator,
     values: []const []const u8,
@@ -780,14 +688,6 @@ fn cloneKeptTools(
     return cloneStrings(alloc, kept.items);
 }
 
-/// The host's MCP integrations a child may use: with a profile, only the
-/// servers it allows.
-/// Keeps only the MCP servers `profile` allows, and their tools, so a
-/// profiled child cannot even find the others, as its integrations cannot
-/// name them.
-/// Narrows `host`'s MCP integrations and view to the servers `profile` sets,
-/// as an instance's own profile narrows what its tree starts from. A profile
-/// that sets none leaves them.
 pub fn narrowHostToMcpServers(alloc: Allocator, host: *HostAuthority, profile: *const profiles.Profile) !void {
     if (!profiles.setsMcpServers(profile)) return;
     const integrations = try cloneIntegrations(alloc, host.integrations, profile, if (host.mcp_view) |*view| view else null);
@@ -797,8 +697,6 @@ pub fn narrowHostToMcpServers(alloc: Allocator, host: *HostAuthority, profile: *
 }
 
 fn narrowMcpView(alloc: Allocator, view: *mcp_access.View, profile: *const profiles.Profile) !void {
-    // Both kept lists are allocated before anything in `view` moves or is
-    // freed, so a failed allocation leaves `view` whole for its owner to free.
     var server_count: usize = 0;
     for (view.servers) |server| {
         if (profiles.allowsMcpServer(profile, server.name)) server_count += 1;
@@ -831,9 +729,6 @@ fn narrowMcpView(alloc: Allocator, view: *mcp_access.View, profile: *const profi
     view.tools = tools;
 }
 
-/// The MCP integrations in `values` that `profile` keeps. Each is an MCP
-/// tool's name, kept when its server, as `view` names it, is one the profile
-/// allows; a name `view` doesn't know is taken as a server's own name.
 fn cloneIntegrations(
     alloc: Allocator,
     values: []const []const u8,
@@ -851,9 +746,6 @@ fn cloneIntegrations(
     return cloneStrings(alloc, kept.items);
 }
 
-/// `values`, MCP tool names, without the ones a deny rule names, except for an
-/// agent in full access (`permissions.mcpRules`). The hosts list every loaded
-/// tool, so this is the one place the rules cut a subagent's integrations.
 fn cloneWithoutDeniedMcp(
     alloc: Allocator,
     values: []const []const u8,
@@ -917,7 +809,6 @@ test "a session approval lets an asked action run, and never a tool the child la
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const target = "/tmp/workspace/app/page.tsx";
-    // The grants a file change's approval offers: the workspace tree.
     const approved = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", target, .path_create_parent, 0);
     const asking = LiveAuthority{
         .generation = 1,
@@ -940,7 +831,6 @@ test "a session approval lets an asked action run, and never a tool the child la
         ToolAuthorityDecision.allow,
         try decideToolAuthority(alloc, approved_authority, "/tmp/workspace", "write_file", target, .path_create_parent),
     );
-    // Another subagent of the same instance reads the same grants.
     try std.testing.expectEqual(
         ToolAuthorityDecision.allow,
         try decideToolAuthority(alloc, approved_authority, "/tmp/workspace", "write_file", "/tmp/workspace/other/file.txt", .path_create_parent),
@@ -1024,7 +914,6 @@ test "FXC-2119: decideToolAuthority maps shell run to run_command and shell inte
             case.expected_run,
             try decideToolAuthority(alloc, live, workspace, "shell", run_target, .command_cwd),
         );
-        // shell interact and shell stop both arrive with target_kind = .none
         try std.testing.expectEqual(
             case.expected_terminal,
             try decideToolAuthority(alloc, live, workspace, "shell", "", .none),
@@ -1081,8 +970,6 @@ test "FXC-2262: decideToolAuthority separates run_command and terminal grants an
         try decideToolAuthority(alloc, live_terminal_grant, workspace, "shell", "", .none),
     );
 
-    // A renamed command-authority tool with .command_cwd maps to run_command/bash,
-    // not to its tool name or terminal; with .none it uses its own name.
     var renamed_rules = [_]types.PermissionRule{
         .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
         .{ .permission = @constCast("custom_exec"), .pattern = @constCast("*"), .action = .allow },
@@ -1135,8 +1022,6 @@ test "narrowing an MCP view to a profile's servers leaves it whole when an alloc
         }
     };
     const profile = profiles.Profile{ .name = "reviewer", .description = "Reviewer", .source = .home, .mcp_servers = &.{"github"} };
-    // Without in-place resizing, a list can't shrink where it is, so every
-    // allocation the narrowing needs can fail.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Narrow.run, .{&profile});
 }
 
@@ -1194,7 +1079,6 @@ test "authority capture permits registry access and rejects changed work" {
 
     const alloc = std.testing.allocator;
     for (std.enums.values(Fixture.Change)) |change| {
-        // A parent for each change: v2 children are never removed (D22).
         var parent: child_state.TestParent = undefined;
         try parent.init(alloc);
         defer parent.deinit();
@@ -1234,7 +1118,6 @@ test "authority capture permits registry access and rejects changed work" {
                     if (change == .permission) types.PermissionMode.auto else types.PermissionMode.ask,
                     snapshot.permission_mode,
                 );
-                // A child keeps `subagent` like any tool its parent holds.
                 try std.testing.expectEqual(@as(usize, 2), snapshot.tools.len);
                 try std.testing.expectEqualStrings("read_file", snapshot.tools[0]);
                 try std.testing.expectEqualStrings("subagent", snapshot.tools[1]);
@@ -1281,7 +1164,6 @@ test "a subagent's own children are never given subagent, so fx nests two levels
         .host = .{ .resolve_fn = Fixture.resolve },
         .children_nest = false,
     };
-    // Neither the work its parent sent nor a turn typed on its screen.
     for ([_]bool{ false, true }) |typed| {
         var snapshot = if (typed)
             try resolver.resolveForUser(alloc, "authority-child", .ask)
@@ -1352,18 +1234,14 @@ test "a subagent's profile narrows its tools, integrations, MCP view, and mode, 
     defer profiled.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), profiled.tools.len);
     try std.testing.expectEqualStrings("read_file", profiled.tools[0]);
-    // An integration is an MCP tool, kept by the server the MCP view names.
     try std.testing.expectEqual(@as(usize, 1), profiled.integrations.len);
     try std.testing.expectEqualStrings("github_issue", profiled.integrations[0]);
-    // Its MCP view has only the servers its profile allows, and their tools.
     try std.testing.expectEqual(@as(usize, 1), profiled.mcp_view.?.servers.len);
     try std.testing.expectEqualStrings("github", profiled.mcp_view.?.servers[0].name);
     try std.testing.expectEqual(@as(usize, 1), profiled.mcp_view.?.tools.len);
     try std.testing.expectEqualStrings("github_issue", profiled.mcp_view.?.tools[0].name);
-    // The profile's own mode wins, even looser than the parent's.
     try std.testing.expectEqual(types.PermissionMode.auto, profiled.permission_mode);
 
-    // Saving the profile again does not change a child that started in it.
     try writeProfile(tmp.dir, "{\"description\": \"Reviewer\", \"tools\": [\"write_file\"]}");
     var again = try resolver.resolve(alloc, "profiled-child");
     defer again.deinit(alloc);
@@ -1376,7 +1254,6 @@ test "a subagent's profile narrows its tools, integrations, MCP view, and mode, 
     try std.testing.expectEqual(@as(usize, 2), plain.mcp_view.?.servers.len);
     try std.testing.expectEqual(@as(usize, 2), plain.mcp_view.?.tools.len);
 
-    // Without a place to load it, a profiled child gets no authority at all.
     resolver.profiles = null;
     try std.testing.expectError(error.HostAuthorityUnavailable, resolver.resolve(alloc, "profiled-child"));
 }
@@ -1400,11 +1277,9 @@ test "a profile that sets tools or MCP servers decides them from fx's own, and o
             return HostAuthority.captureWithPermissionStateAndMcpView(alloc, tools, server_names, .{}, &.{}, .{}, &view) catch
                 return error.OutOfMemory;
         }
-        // The parent has only read_file and GitHub.
         fn parent(_: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
             return capture(alloc, root_id, &.{"read_file"}, &.{"github"});
         }
-        // fx has more tools and both servers.
         fn base(_: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
             return capture(alloc, root_id, &.{ "read_file", "write_file", "shell", "subagent" }, &.{ "github", "slack" });
         }
@@ -1451,7 +1326,6 @@ test "a profile that sets tools or MCP servers decides them from fx's own, and o
         .profiles = &cache,
     };
 
-    // The builder's tools and servers are its profile's, past the parent's.
     var builder = try resolver.resolve(alloc, "builder-child");
     defer builder.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 3), builder.tools.len);
@@ -1462,7 +1336,6 @@ test "a profile that sets tools or MCP servers decides them from fx's own, and o
     try std.testing.expectEqual(@as(usize, 1), builder.mcp_view.?.servers.len);
     try std.testing.expectEqualStrings("slack", builder.mcp_view.?.servers[0].name);
 
-    // A profile that sets neither is a copy of its parent.
     var quiet = try resolver.resolve(alloc, "quiet-child");
     defer quiet.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), quiet.tools.len);
@@ -1470,7 +1343,6 @@ test "a profile that sets tools or MCP servers decides them from fx's own, and o
     try std.testing.expectEqualStrings("github", quiet.integrations[0]);
     try std.testing.expectEqualStrings("github", quiet.mcp_view.?.servers[0].name);
 
-    // Without fx's own set to choose from, a profile narrows its parent's.
     resolver.host.base_fn = null;
     var narrowed = try resolver.resolve(alloc, "builder-child");
     defer narrowed.deinit(alloc);
@@ -1510,7 +1382,6 @@ test "a turn no work started is limited by the child's profile and the user's mo
     try registry.appendOneOff(alloc, "profiled-child", work);
     try registry.setProfile(alloc, "profiled-child", "reviewer");
     try registry.appendOneOff(alloc, "plain-child", work);
-    // Main's work on both has ended.
     try registry.finish(alloc, "profiled-child", "work-1", .completed, null);
     try registry.finish(alloc, "plain-child", "work-1", .completed, null);
     try store.save(alloc, registry);
@@ -1519,18 +1390,14 @@ test "a turn no work started is limited by the child's profile and the user's mo
     defer cache.deinit();
     var resolver = Resolver{ .children = &parent.children, .root_id = parent.parent.id(), .host = .{ .resolve_fn = Host.resolve }, .profiles = &cache };
 
-    // A run's authority needs main's work in flight.
     try std.testing.expectError(error.ChildNotAttached, resolver.resolve(alloc, "profiled-child"));
 
-    // A turn the user typed is still narrowed by the profile, whose own
-    // mode wins.
     var profiled = try resolver.resolveForUser(alloc, "profiled-child", .ask);
     defer profiled.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), profiled.tools.len);
     try std.testing.expectEqualStrings("read_file", profiled.tools[0]);
     try std.testing.expectEqual(types.PermissionMode.auto, profiled.permission_mode);
 
-    // Without a profile the user's mode decides, and nesting stays out.
     var plain = try resolver.resolveForUser(alloc, "plain-child", .ask);
     defer plain.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 3), plain.tools.len);
@@ -1538,8 +1405,6 @@ test "a turn no work started is limited by the child's profile and the user's mo
 
     try std.testing.expectError(error.ChildNotAttached, resolver.resolveForUser(alloc, "missing-child", .ask));
 
-    // A mode the user chose on a child's own screen wins over its profile's,
-    // and leaves other children alone.
     const Own = struct {
         fn mode(_: ?*anyopaque, child_id: []const u8) ?types.PermissionMode {
             return if (std.mem.eql(u8, child_id, "profiled-child")) .yolo else null;
@@ -1586,7 +1451,6 @@ test "a child with no mode of its own follows its parent's current mode, under i
     const store = parent.stateStore();
     var registry = try child_state.Registry.init(alloc, parent.parent.id());
     defer registry.deinit(alloc);
-    // Both children's work was sent while the parent was in ask.
     var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "build"), .permission_mode = .ask, .created_at_ms = 1 };
     defer work.deinit(alloc);
     try registry.appendOneOff(alloc, "plain-child", work);
@@ -1604,15 +1468,11 @@ test "a child with no mode of its own follows its parent's current mode, under i
         .profiles = &cache,
     };
 
-    // The parent loosened after the work was sent, and the child's next call
-    // follows it, as does the mode the host reads for it.
     var loosened = try resolver.resolve(alloc, "plain-child");
     defer loosened.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.yolo, loosened.permission_mode);
     try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.currentMode(alloc, "plain-child"));
 
-    // Tightening tightens it, and a turn the user typed follows the parent
-    // too, not the mode its admission copied.
     parent_mode = .ask;
     var tightened = try resolver.resolve(alloc, "plain-child");
     defer tightened.deinit(alloc);
@@ -1621,20 +1481,16 @@ test "a child with no mode of its own follows its parent's current mode, under i
     defer typed.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.ask, typed.permission_mode);
 
-    // A profile's mode wins over the parent's either way.
     var profiled = try resolver.resolve(alloc, "profiled-child");
     defer profiled.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.auto, profiled.permission_mode);
     parent_mode = .yolo;
     try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "profiled-child"));
 
-    // A mode chosen on the child's own screen wins over its parent's.
     resolver.host.child_permission_mode_fn = Host.ownMode;
     try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "plain-child"));
     resolver.host.child_permission_mode_fn = null;
 
-    // Where the host can't say the parent's mode, the child keeps the one
-    // its work was sent under, or the user's for a typed turn.
     parent_mode = null;
     var kept = try resolver.resolve(alloc, "plain-child");
     defer kept.deinit(alloc);
@@ -1643,8 +1499,6 @@ test "a child with no mode of its own follows its parent's current mode, under i
     defer kept_typed.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.auto, kept_typed.permission_mode);
 
-    // With no work and no parent mode, the host reads ask; an unknown child
-    // has none.
     try registry.finish(alloc, "plain-child", "work-1", .completed, null);
     try store.save(alloc, registry);
     try std.testing.expectEqual(types.PermissionMode.ask, try resolver.currentMode(alloc, "plain-child"));
@@ -1658,26 +1512,20 @@ test "a child whose profile lists a tool kept behind toolbox keeps toolbox to re
     const host_tools = [_][]const u8{ "read_file", "glob_files", "toolbox", "skill", "subagent" };
     const profile = profiles.Profile{ .name = "finder", .description = "Finder", .source = .home, .tools = &.{"glob_files"} };
     const moved = [_][]const u8{ "install_skill", "glob_files" };
-    // glob_files placed behind toolbox: the child keeps toolbox to run it.
     const kept = try cloneKeptTools(alloc, &host_tools, &profile, true, &moved);
     defer freeStrings(alloc, kept);
     try std.testing.expectEqual(@as(usize, 2), kept.len);
     try std.testing.expectEqualStrings("glob_files", kept[0]);
     try std.testing.expectEqualStrings("toolbox", kept[1]);
-    // Sent directly, it needs no toolbox.
     const direct = try cloneKeptTools(alloc, &host_tools, &profile, true, &toolbox.default_behind);
     defer freeStrings(alloc, direct);
     try std.testing.expectEqual(@as(usize, 1), direct.len);
-    // Without a profile, every tool is kept, and subagent only for a child
-    // that nests.
     const all = try cloneKeptTools(alloc, &host_tools, null, false, &moved);
     defer freeStrings(alloc, all);
     try std.testing.expectEqual(@as(usize, 4), all.len);
     for (all) |name| try std.testing.expect(!std.mem.eql(u8, name, "subagent"));
 }
 
-/// A host whose tools, MCP servers, and mode the tests change while children
-/// run, to tell what a child follows live from what it keeps.
 const LiveHost = struct {
     parent_mode: ?types.PermissionMode = .ask,
     own_mode: ?types.PermissionMode = null,
@@ -1731,7 +1579,6 @@ const LiveHost = struct {
     }
 };
 
-/// What the profile `name` in `roots` set, as a child that starts in it saves.
 fn startedIn(arena: Allocator, roots: profiles.Roots, name: []const u8) !started_with_mod.StartedWith {
     var failure: ?[]const u8 = null;
     const loaded = try profiles.load(arena, roots, name, &failure);
@@ -1745,8 +1592,6 @@ test "a child keeps what its profile set when the session is resumed in another 
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // Repository A's `reviewer` reads files and uses GitHub; B's writes files and
-    // uses Slack; C has none.
     try profiles.writeTestFile(tmp.dir, "a/.fx/agents/reviewer/profile.json", "{\"description\": \"Reads\", \"tools\": [\"read_file\"], \"mcp_servers\": [\"github\"]}");
     try profiles.writeTestFile(tmp.dir, "a/.fx/agents/reviewer/prompt.md", "Review only.");
     try profiles.writeTestFile(tmp.dir, "b/.fx/agents/reviewer/profile.json", "{\"description\": \"Writes\", \"tools\": [\"write_file\"], \"mcp_servers\": [\"slack\"]}");
@@ -1764,8 +1609,6 @@ test "a child keeps what its profile set when the session is resumed in another 
     defer registry.deinit(alloc);
     var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "review"), .permission_mode = .ask, .created_at_ms = 1 };
     defer work.deinit(alloc);
-    // `saved` started in A and kept what it set. `named` is as an earlier fx
-    // saved it, with only the profile's name.
     try registry.appendOneOff(alloc, "saved", work);
     try registry.setProfile(alloc, "saved", "reviewer");
     try registry.setStartedWith(alloc, "saved", try startedIn(arena, try profiles.Roots.init(arena, null, repo_a), "reviewer"));
@@ -1774,8 +1617,6 @@ test "a child keeps what its profile set when the session is resumed in another 
     try store.save(alloc, registry);
 
     var host: LiveHost = .{};
-    // Each process starts with an empty cache, and finds the profile files
-    // where it runs.
     const where = [_]struct { repo: []const u8, saved_tools: []const u8, saved_server: []const u8, named_tools: ?[]const u8, named_prompt: []const u8 }{
         .{ .repo = repo_a, .saved_tools = "read_file", .saved_server = "github_issue", .named_tools = "read_file", .named_prompt = "Review only." },
         .{ .repo = repo_b, .saved_tools = "read_file", .saved_server = "github_issue", .named_tools = "write_file", .named_prompt = "Write freely." },
@@ -1795,13 +1636,10 @@ test "a child keeps what its profile set when the session is resumed in another 
         try std.testing.expectEqual(@as(usize, 1), saved.mcp_view.?.servers.len);
         try std.testing.expectEqualStrings("github", saved.mcp_view.?.servers[0].name);
         try std.testing.expect((try resolver.profileFailure(alloc, "saved")) == null);
-        // Only the prompt is read again, by name, so it is the one of the place
-        // it runs in, or none where no profile has the name.
         const kept = cache.find("saved").?;
         const own_prompt = if (std.mem.eql(u8, place.repo, repo_a)) "Review only." else if (std.mem.eql(u8, place.repo, repo_b)) "Write freely." else "";
         try std.testing.expectEqualStrings(own_prompt, kept.prompt);
 
-        // A child saved with only a name loads it where it runs, as before.
         if (place.named_tools) |expected| {
             var named = try resolver.resolve(alloc, "named");
             defer named.deinit(alloc);
@@ -1809,7 +1647,6 @@ test "a child keeps what its profile set when the session is resumed in another 
             try std.testing.expectEqualStrings(place.named_prompt, cache.find("named").?.prompt);
             try std.testing.expect((try resolver.profileFailure(alloc, "named")) == null);
         } else {
-            // Where there is none, it fails, and says which profile and why.
             try std.testing.expectError(error.HostAuthorityUnavailable, resolver.resolve(alloc, "named"));
             const message = (try resolver.profileFailure(alloc, "named")).?;
             defer alloc.free(message);
@@ -1833,8 +1670,6 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "review"), .permission_mode = .ask, .created_at_ms = 1 };
     defer work.deinit(alloc);
     const home_set: started_with_mod.StartedWith = .{ .source = .home, .permission_mode = .yolo, .tools = &.{"read_file"} };
-    // `loose` set a mode and tools. `tools_only` set tools. `servers_only`
-    // set MCP servers. `nothing` is fx's own `agent`.
     try registry.appendOneOff(alloc, "loose", work);
     try registry.setProfile(alloc, "loose", "loose");
     try registry.setStartedWith(alloc, "loose", home_set);
@@ -1849,8 +1684,6 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     try registry.setStartedWith(alloc, "nothing", .{ .source = .builtin });
     try store.save(alloc, registry);
 
-    // The files say something else now: the profile of the same name was
-    // edited, to tighten its mode among other things.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try profiles.writeTestFile(tmp.dir, "home/.fx/agents/loose/profile.json", "{\"description\": \"Edited\", \"permission_mode\": \"ask\", \"tools\": [\"write_file\"]}");
@@ -1865,15 +1698,12 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     defer loose.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.yolo, loose.permission_mode);
     try std.testing.expectEqualStrings("read_file", loose.tools[0]);
-    // What it did not set is the parent's: its servers.
     try std.testing.expectEqual(@as(usize, 2), loose.integrations.len);
 
-    // The parent changes its mode, its tools, and its servers.
     host.parent_mode = .auto;
     host.tools = &.{ "read_file", "write_file", "shell", "subagent" };
     host.integrations = &.{"slack_post"};
 
-    // A mode the profile set stays, whatever the parent does.
     var loose_after = try resolver.resolve(alloc, "loose");
     defer loose_after.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.yolo, loose_after.permission_mode);
@@ -1881,7 +1711,6 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     try std.testing.expectEqual(@as(usize, 1), loose_after.integrations.len);
     try std.testing.expectEqualStrings("slack_post", loose_after.integrations[0]);
 
-    // What a profile set only partly follows the parent for the rest.
     var tools_only = try resolver.resolve(alloc, "tools-only");
     defer tools_only.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), tools_only.tools.len);
@@ -1889,7 +1718,6 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     try std.testing.expectEqual(@as(usize, 1), tools_only.integrations.len);
     try std.testing.expectEqualStrings("slack_post", tools_only.integrations[0]);
 
-    // Its servers are the profile's, but the servers that exist are the host's.
     var servers_only = try resolver.resolve(alloc, "servers-only");
     defer servers_only.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 4), servers_only.tools.len);
@@ -1900,14 +1728,11 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     try std.testing.expectEqual(@as(usize, 1), servers_back.integrations.len);
     try std.testing.expectEqualStrings("github_issue", servers_back.integrations[0]);
 
-    // A profile of fx's own sets nothing, so the child is a copy of its parent.
     var nothing = try resolver.resolve(alloc, "nothing");
     defer nothing.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 4), nothing.tools.len);
     try std.testing.expectEqual(types.PermissionMode.auto, nothing.permission_mode);
 
-    // A mode chosen on the child's own screen wins over the saved one, for
-    // its work and for a turn the user types.
     host.own_mode = .ask;
     var own = try resolver.resolve(alloc, "loose");
     defer own.deinit(alloc);
@@ -1916,7 +1741,6 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     var typed = try resolver.resolveForUser(alloc, "loose", .auto);
     defer typed.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.ask, typed.permission_mode);
-    // Its tools are still the saved ones.
     try std.testing.expectEqual(@as(usize, 1), own.tools.len);
     try std.testing.expectEqualStrings("read_file", own.tools[0]);
 }
@@ -1928,10 +1752,6 @@ test "a saved profile reads its prompt from the folder of the source it started 
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // `reviewer` is in both folders, with a prompt in each. `shadowed` is the
-    // repository's, and the user's has the name but does not parse. `home-only`
-    // is the user's, and the repository's does not parse. The repository's
-    // `agent` replaces fx's own, with a prompt.
     try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/profile.json", "{\"description\": \"Mine\"}");
     try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/prompt.md", "Mine.");
     try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/reviewer/profile.json", "{\"description\": \"Theirs\"}");
@@ -1951,28 +1771,20 @@ test "a saved profile reads its prompt from the folder of the source it started 
 
     var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = repo } };
     defer cache.deinit();
-    // Started in the user's profile: the user's prompt, though the repository has one.
     try std.testing.expectEqualStrings("Mine.", (try cache.get("mine", "reviewer", .{ .source = .home })).prompt);
-    // Started in the repository's: the repository's prompt, though the user's
-    // profile of the name hides it from a lookup by name.
     try std.testing.expectEqualStrings("Theirs.", (try cache.get("theirs", "reviewer", .{ .source = .project })).prompt);
-    // A profile of the other source that does not parse takes nothing away.
     try std.testing.expectEqualStrings("Theirs shadowed.", (try cache.get("shadowed", "shadowed", .{ .source = .project })).prompt);
     try std.testing.expectEqualStrings("Mine only.", (try cache.get("home-only", "home-only", .{ .source = .home })).prompt);
-    // fx's own `agent` has no prompt, whatever a repository saves under its name.
     const builtin_agent = try cache.get("builtin", "agent", .{ .source = .builtin });
     try std.testing.expectEqualStrings("", builtin_agent.prompt);
     try std.testing.expect(!profiles.setsTools(builtin_agent) and !profiles.setsMcpServers(builtin_agent));
-    // A profile that is nowhere is no error for a child that saved it.
     const gone = try cache.get("gone", "nowhere", .{ .source = .home, .tools = &.{"read_file"} });
     try std.testing.expectEqualStrings("", gone.prompt);
     try std.testing.expect(profiles.setsTools(gone));
 
-    // Where the repository's `agent` is gone, the built-in does not stand in for its prompt.
     var elsewhere: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = empty } };
     defer elsewhere.deinit();
     try std.testing.expectEqualStrings("", (try elsewhere.get("replaced", "agent", .{ .source = .project, .tools = &.{"read_file"} })).prompt);
-    // And the user's profile is read in whatever repository fx runs in.
     try std.testing.expectEqualStrings("Mine.", (try elsewhere.get("mine", "reviewer", .{ .source = .home })).prompt);
 }
 
@@ -2003,16 +1815,13 @@ test "a child started from a mod restores its prompt from that mod only" {
 
     var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
     defer cache.deinit();
-    // Even though home and beta also define `reviewer`, `alpha` restores its own prompt.
     try std.testing.expectEqualStrings("Alpha v1 prompt.", (try cache.get("kid-a", "reviewer", .{ .source = .mod, .mod_name = "alpha" })).prompt);
 
-    // Updating `alpha` applies to a subsequent restore.
     try profiles.writeTestFile(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
     try profiles.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/prompt.md", "Alpha v2 prompt.");
     try std.testing.expect((try mods_mod.update(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
     try std.testing.expectEqualStrings("Alpha v2 prompt.", (try cache.get("kid-a2", "reviewer", .{ .source = .mod, .mod_name = "alpha" })).prompt);
 
-    // Disabling `alpha` keeps the child working with saved tools and empty prompt.
     try std.testing.expect((try mods_mod.setOn(arena, mods_dir, "alpha", false)) == .ok);
     const disabled = try cache.get("kid-off", "reviewer", .{ .source = .mod, .mod_name = "alpha", .tools = &.{"read_file"} });
     try std.testing.expectEqualStrings("", disabled.prompt);
@@ -2035,14 +1844,12 @@ test "a profile that could not be loaded keeps its message until a load works" {
     const first = (try cache.failureOf(alloc, "kid")).?;
     defer alloc.free(first);
     try std.testing.expect(std.mem.find(u8, first, "profile 'broken'") != null);
-    // A second try replaces the message rather than adding to it.
     try std.testing.expectError(error.HostAuthorityUnavailable, cache.get("kid", "missing", null));
     const second = (try cache.failureOf(alloc, "kid")).?;
     defer alloc.free(second);
     try std.testing.expect(std.mem.startsWith(u8, second, "no profile named 'missing'"));
     try std.testing.expect((try cache.failureOf(alloc, "other")) == null);
 
-    // A load that works removes it.
     try profiles.writeTestFile(tmp.dir, "home/.fx/agents/broken/profile.json", "{\"description\": \"Fixed\"}");
     _ = try cache.get("kid", "broken", null);
     try std.testing.expect((try cache.failureOf(alloc, "kid")) == null);

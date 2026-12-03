@@ -42,10 +42,6 @@ const sessionJsonPath = paths.sessionJsonPath;
 pub const validateSessionId = paths.validateSessionId;
 pub const generateSessionId = paths.generateSessionId;
 
-/// The process's temporary folder for captured prompt images, made on first
-/// use. The turn keeps the bytes (D44), and a saved session saves them as
-/// its blob (D89), which requests name instead of a copy here. The caller
-/// frees the result; `temp_dir` keeps the folder's path.
 pub fn imageSnapshotTempDir(alloc: Allocator, temp_dir: *?[]u8) ![]u8 {
     if (temp_dir.* == null) temp_dir.* = try image_attachments.createTempSnapshotDir(alloc);
     return alloc.dupe(u8, temp_dir.*.?);
@@ -78,14 +74,12 @@ pub const session_list_max_limit: usize = 100;
 const automatic_legacy_max_bytes = store_types.automatic_legacy_max_bytes;
 const StoreContext = store_types.StoreContext;
 
-/// Borrows its store's directory handles. The caller owns each returned candidate.
 pub const CandidateIterator = struct {
     store: Store,
     entries: ?std.Io.Dir.Iterator,
     mode: DiscoveryMode = .read_only_list,
     skipped_invalid: usize = 0,
 
-    /// Returns an owned ID; callers sharing an iterator must serialize advancement.
     pub fn nextId(
         self: *CandidateIterator,
         alloc: Allocator,
@@ -132,12 +126,7 @@ pub const Store = struct {
     home_dir: []u8,
     workspace_root: []u8,
     canonical_root: session_log.Root,
-    // How many sessions one resume page yields before flagging `has_more`.
-    // Carried on the value so it propagates through the by-value page chain;
-    // the UI sets it from the visible screen height.
 
-    /// Narrow, copyable view of this store for the discovery/migration helpers,
-    /// so they depend on `StoreContext` instead of the full facade.
     fn ctx(self: Store) StoreContext {
         return .{
             .sessions_dir = self.sessions_dir,
@@ -147,7 +136,6 @@ pub const Store = struct {
         };
     }
 
-    /// Read-only store with an injected home directory (tests / non-HOME callers).
     pub fn initReadOnlyFromHome(
         alloc: Allocator,
         home_dir: []const u8,
@@ -156,8 +144,6 @@ pub const Store = struct {
         return initWithHome(alloc, home_dir, workspace_root, false);
     }
 
-    /// Frees store path strings.
-    /// Frees the store path strings and the canonical root.
     pub fn deinit(self: *Store, alloc: Allocator) void {
         self.canonical_root.deinit(alloc);
         alloc.free(self.sessions_dir);
@@ -166,8 +152,6 @@ pub const Store = struct {
         self.* = undefined;
     }
 
-    /// Returns an owned ID, or null when this workspace has no remembered selection.
-    /// Reading never creates profile state or enumerates sessions.
     pub fn readRememberedSessionId(self: Store, alloc: Allocator) !?[]u8 {
         var directory = (try self.openRememberedDirectory(false)) orelse return null;
         defer directory.close();
@@ -177,8 +161,6 @@ pub const Store = struct {
         return try readRememberedSessionFile(alloc, &file);
     }
 
-    /// Opens the remembered selection read-only, never through a link. A link or
-    /// other non-regular file is an invalid selection, refused without a wait.
     fn openRememberedFile(dir: std.Io.Dir, name: []const u8) !?std.Io.File {
         return io_mod.openExistingReadOnlyRegularFile(dir, name, .no_follow) catch |err| switch (err) {
             error.FileNotFound => return null,
@@ -189,7 +171,6 @@ pub const Store = struct {
 
     fn readRememberedSessionFile(alloc: Allocator, file: *std.Io.File) ![]u8 {
         const stat = try file.stat(io_mod.getIo());
-        // An atomic replacement can unlink the valid version already opened here.
         if (stat.kind != .file or stat.nlink > 1 or stat.permissions.toMode() & 0o777 != 0o600 or stat.size > 256) {
             return error.InvalidRememberedSession;
         }
@@ -233,7 +214,6 @@ pub const Store = struct {
         return .{ .dir = directory };
     }
 
-    /// Loads a session's full durable state read-only. Caller owns the state.
     pub fn loadReadOnly(
         self: Store,
         alloc: Allocator,
@@ -246,9 +226,6 @@ pub const Store = struct {
         return state;
     }
 
-    /// Reads the child identity a legacy session records in its first event,
-    /// for a session discovery classified as legacy. The event is read only
-    /// within a small fixed bound, so listing never scans a log.
     pub fn loadListedLegacyChildIdentity(
         self: Store,
         alloc: Allocator,
@@ -257,8 +234,6 @@ pub const Store = struct {
         return self.canonical_root.loadListedLegacyChildIdentity(alloc, session_id);
     }
 
-    /// Opens verified read-only storage restricted to subagent control files.
-    /// The caller has already classified the session; no history is replayed.
     pub fn openListedSubagentControlReadOnly(
         self: Store,
         alloc: Allocator,
@@ -271,8 +246,6 @@ pub const Store = struct {
         return session_child_store.SessionChildCapability.initLegacySubagentControl(alloc, session_dir.dir, display);
     }
 
-    /// Loads a session's summary, state, and storage format read-only, handling
-    /// both schema-v3 and legacy snapshots. Caller owns the returned detail.
     pub fn loadReadOnlyDetail(
         self: Store,
         alloc: Allocator,
@@ -348,9 +321,6 @@ pub const Store = struct {
         };
     }
 
-    /// Listing's read of one session: a schema-v3 session whose projection is
-    /// stale, missing, or unreadable is summarized from its committed log. The
-    /// caller owns the candidate. No directory handle escapes this read.
     pub fn readOnlyCandidate(
         self: Store,
         alloc: Allocator,
@@ -367,8 +337,6 @@ pub const Store = struct {
         else
             classifyReadOnlyCandidate(alloc, &dir, session_id);
         var candidate = classified catch |err| switch (err) {
-            // A missing or undecodable manifest; every other failure is
-            // reported, not recovered.
             error.SessionNotFound, error.InvalidSessionFormat => (try discovery.recoverSchemaV3Candidate(alloc, &dir, session_id, cancelled)) orelse return err,
             else => return err,
         };
@@ -377,8 +345,6 @@ pub const Store = struct {
         return candidate;
     }
 
-    /// Summarizes a legacy session behind an interrupted upgrade fence from
-    /// its stable snapshot, for listing only. The caller owns the candidate.
     pub fn readOnlyFencedLegacyCandidate(
         self: Store,
         alloc: Allocator,
@@ -454,8 +420,6 @@ pub const Store = struct {
         const schema = try session_json.parseLegacySchemaVersion(alloc, bytes);
         var state = try legacyToDurableState(self.ctx(), alloc, &legacy);
         errdefer state.deinit(alloc);
-        // The oldest format saved some images without an id; number them as
-        // v1's resume did (D69).
         _ = try session.repair_legacy_zero_image_ids(alloc, state.history);
         try resolveSessionSnapshotLocators(
             alloc,
@@ -471,19 +435,12 @@ pub const Store = struct {
         };
     }
 
-    /// A damaged session's recoverable part (`recoverableState`).
     pub const Recoverable = struct {
         state: session_codec.DurableSessionState,
-        /// The current format's last valid frame; null for schema 3.
         boundary: ?session_log.ConversationRecoveryBoundary,
         title: ?[]u8,
     };
 
-    /// What `fx session recover` keeps of a damaged session, read from its
-    /// folder `dir`, which the caller holds locked: its state up to the last
-    /// frame v1 validates, or a schema-3 session's manifest boundary (D64).
-    /// `error.SessionRecoveryNotNeeded` when nothing is damaged. Caller owns
-    /// the result.
     pub fn recoverableState(
         self: Store,
         alloc: Allocator,
@@ -973,7 +930,6 @@ const TempStore = struct {
 };
 
 fn initTempStore(alloc: Allocator, tmp: *std.testing.TmpDir) !TempStore {
-    // The read-only store only sees a sessions folder that already exists.
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/sessions");
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");

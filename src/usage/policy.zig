@@ -1,35 +1,21 @@
-//! When `/usage` fetches, and what one fetch asks for. Pure; mirrors
-//! `FloorClear`, `Open`, `Manual`, `Timer` and `StartFetch` in the
-//! LeanUsage TLA+ model (`tests/tla/usage/LeanUsage.tla`).
-
 const std = @import("std");
 const report = @import("report.zig");
 
-/// The least time before opening `/usage` or the timer fetches again, after a
-/// fetch starts or fails. `Ctrl+R` is never held by it.
 pub const floor_ms: i64 = 60 * std.time.ms_per_s;
-/// The refresh period while the dashboard stays open.
 pub const timer_ms: i64 = 15 * std.time.ms_per_min;
 
 pub const Trigger = enum {
-    /// Enter on `/usage`.
     open,
-    /// `Ctrl+R` with the dashboard open: fetches whenever none is in flight.
     manual,
-    /// The periodic refresh with the dashboard open.
     timer,
 };
 
-/// What one process knows about its own fetches.
 pub const State = struct {
     in_flight: bool = false,
     last_start_ms: ?i64 = null,
     failed_at_ms: ?i64 = null,
 };
 
-/// Whether `n` ms have passed since `t`. A clock that now reads earlier than
-/// `t` was corrected backward; waiting for it to catch up would hold every
-/// fetch for as long as the correction, so that counts as passed.
 fn since(t: ?i64, n: i64, now_ms: i64) bool {
     const at = t orelse return true;
     return now_ms < at or now_ms - at >= n;
@@ -41,8 +27,6 @@ fn floorClear(state: State, now_ms: i64) bool {
         since(state.failed_at_ms, floor_ms, now_ms);
 }
 
-/// Whether `trigger` starts a fetch now. `open` is whether the dashboard is
-/// on screen; `.open` is the moment it opens.
 pub fn due(trigger: Trigger, open: bool, state: State, now_ms: i64) bool {
     return switch (trigger) {
         .open => floorClear(state, now_ms),
@@ -52,9 +36,6 @@ pub fn due(trigger: Trigger, open: bool, state: State, now_ms: i64) bool {
     };
 }
 
-/// The requests of one fetch. Today is always read. The finished days of the
-/// 7d window and of the calendar month are read only when the cache lacks
-/// today's copy of them, so finished days cost at most one read per UTC day.
 pub const Plan = struct {
     day: i64,
     finished: bool,
@@ -64,12 +45,10 @@ pub const Plan = struct {
         return .{ self.day, self.day };
     }
 
-    /// The six finished days before today.
     pub fn weekRange(self: Plan) [2]i64 {
         return .{ self.day - 6, self.day - 1 };
     }
 
-    /// The 1st of this month through yesterday, or null on the 1st.
     pub fn monthRange(self: Plan) ?[2]i64 {
         const first = report.monthStart(self.day);
         if (first == self.day) return null;
@@ -77,8 +56,6 @@ pub const Plan = struct {
     }
 };
 
-/// A provider plan (Codex, Grok) is read whole on every fetch: no finished
-/// days and no budget.
 pub fn plan(scope: report.Scope, cached_finished_day: ?i64, now_ms: i64) Plan {
     const day = report.utcDay(now_ms);
     return .{
@@ -87,9 +64,6 @@ pub fn plan(scope: report.Scope, cached_finished_day: ?i64, now_ms: i64) Plan {
         .budget = scope == .member,
     };
 }
-
-// ---------------------------------------------------------------------------
-// Tests
 
 const testing = std.testing;
 
@@ -131,7 +105,7 @@ test "the timer fires every 15 minutes while open, never while closed" {
 }
 
 test "finished days are read once per UTC day" {
-    const now: i64 = 1_791_676_800_000 + 3 * std.time.ms_per_hour; // 2026-10-11 03:00 UTC
+    const now: i64 = 1_791_676_800_000 + 3 * std.time.ms_per_hour;
     const today = report.utcDay(now);
     const first = plan(.member, null, now);
     try testing.expect(first.finished and first.budget);

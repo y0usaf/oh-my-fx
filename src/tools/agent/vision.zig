@@ -24,7 +24,6 @@ pub fn decode(
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
 }
 
-/// What to change, so a model that repeats a rejected call learns why.
 fn requestFix(err: vision_contracts.VisionRequestError) []const u8 {
     return switch (err) {
         error.InvalidVisionJson, error.InvalidVisionRequest => "Send focus and exactly one of paths or image_ids, each a list.",

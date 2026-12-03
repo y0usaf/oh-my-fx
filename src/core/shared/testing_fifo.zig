@@ -1,18 +1,11 @@
-//! Helpers for tests that open a FIFO, so that a regression fails instead of hanging.
-
 const std = @import("std");
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
-/// Creates a FIFO at `path`.
 pub fn makeFifo(path: [*:0]const u8) !void {
     if (mkfifo(path, 0o600) != 0) return error.MkfifoFailed;
 }
 
-/// Opens a FIFO for writing once a bound has passed, so a test that reads it cannot hang.
-/// The writer opens without waiting, so it succeeds only when a reader is already blocked on
-/// the FIFO, which releases that reader. `fired` reports that the code under test did not
-/// return within the bound.
 pub const WriterGuard = struct {
     const bound_ms = 2000;
 
@@ -44,9 +37,6 @@ pub const WriterGuard = struct {
     }
 };
 
-/// Opens the read end of a FIFO once a bound has passed. A writer that blocks in open() waits for a
-/// reader, so this releases it. `WriterGuard` cannot do that, because its own open never waits. The read
-/// end stays open until `finish`, so a write that follows the release cannot raise SIGPIPE.
 pub const ReaderGuard = struct {
     const bound_ms = 2000;
 

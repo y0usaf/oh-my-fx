@@ -1,4 +1,3 @@
-"""Distributed PGSO qualification primitives."""
 
 from __future__ import annotations
 
@@ -502,7 +501,6 @@ def shard_startup_scenarios(
     platform_scenarios: Sequence[str],
     assigned: Sequence[str],
 ) -> tuple[str, ...]:
-    """The platform's startup scenarios that this training shard runs."""
     return tuple(name for name in platform_scenarios if name in assigned)
 
 
@@ -512,11 +510,6 @@ def collect_startup_profiles(
     expected_names: Sequence[str],
     destination: pathlib.Path,
 ) -> dict[str, str]:
-    """Copy each startup scenario's profile from the training shard that ran it.
-
-    Every expected scenario must come from exactly one shard and match the
-    hash that shard recorded. Returns each profile's SHA-256 by scenario name.
-    """
     found: dict[str, tuple[pathlib.Path, str]] = {}
     for manifest_path, document in zip(manifest_paths, documents, strict=True):
         recorded = _mapping(
@@ -943,8 +936,6 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         paths.startup_profiles,
     )
 
-    # Linux links the candidate by replaying the seed control's link, which
-    # names the seed's C runtime and libc by path and checks their hashes.
     control_link = seed_paths.logs / "control-link.json"
     if control_link.is_file():
         shutil.copy2(control_link, paths.logs / control_link.name)
@@ -955,9 +946,6 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         paths,
     )
 
-    # Zig 0.17 can number anonymous symbols differently on another runner, so
-    # rebuilding the same commit is not byte-identical. Profile the seed's
-    # verified bitcode, which the training profiles were collected from.
     shutil.copy2(seed_paths.bitcode, paths.bitcode)
     _require_hash(paths.bitcode, identity.bitcode_sha256, "candidate bitcode")
     startup_exemption = None

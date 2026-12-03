@@ -253,7 +253,6 @@ describe("failed edit hints", () => {
   const SECRET = "FX_E2E_SECRET_VALUE";
   const CONTENT = `[default]\naws_secret_access_key = ${SECRET}\n`;
 
-  /** Runs one edit_file with a wrong old_string on a file in the external folder, and returns the tool results the model gets next. */
   async function failedEditResult(permission: (folder: string) => Record<string, unknown>) {
     const root = createIsolatedRoot("fx-edit-hints-");
     try {

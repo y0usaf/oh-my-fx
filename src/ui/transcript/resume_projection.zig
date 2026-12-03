@@ -13,8 +13,6 @@ const question_resolution = @import("../render_engine/question_resolution.zig");
 const Allocator = std.mem.Allocator;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 
-/// Owned, detached presentation state for one resume. All effectful artifact,
-/// background, and policy decisions are resolved before values enter here.
 pub const ResumeProjection = struct {
     runtime: TranscriptRuntime,
     alloc: Allocator,
@@ -39,8 +37,6 @@ pub const ResumeProjection = struct {
         };
     }
 
-    /// Start a detached projection with the source runtime's presentation
-    /// policy but none of its conversation content.
     pub fn initEmpty(
         alloc: Allocator,
         source: *TranscriptRuntime,
@@ -177,7 +173,6 @@ pub const ResumeProjection = struct {
         } });
     }
 
-    /// Copies `answers`; the caller keeps its own.
     pub fn appendQuestionAnswers(self: *ResumeProjection, answers: []const types.QuestionAnswer) !u32 {
         const owned = try question_resolution.dupeAnswers(self.alloc, answers);
         errdefer question_resolution.freeAnswers(self.alloc, owned);
@@ -381,8 +376,6 @@ pub const ResumeProjection = struct {
         return self.finalizeForPresentation(false);
     }
 
-    /// A live projection may end at a valid command-output prefix. Keep that
-    /// block open so later output and its terminal event can continue it.
     pub fn finalizeLivePresentation(self: *ResumeProjection) !void {
         return self.finalizeForPresentation(true);
     }
@@ -484,10 +477,6 @@ pub const ResumeProjection = struct {
         self.runtime.deinit(self.alloc);
     }
 
-    /// Transfers a replayed older cycle into a standalone runtime for Ctrl+O,
-    /// which pages over its entries: no main-screen source is prepared, so a
-    /// large cycle costs its replay only. The caller owns the returned runtime
-    /// and must deinitialize it with the same allocator.
     pub fn intoArchivedRuntime(self: *ResumeProjection) !TranscriptRuntime {
         std.debug.assert(!self.finalized);
         std.debug.assert(!self.consumed);
@@ -497,9 +486,6 @@ pub const ResumeProjection = struct {
         return self.runtime;
     }
 
-    /// Transfers a finalized detached projection into a standalone transcript
-    /// runtime. The caller owns the returned runtime and must deinitialize it
-    /// with the same allocator.
     pub fn intoRuntime(self: *ResumeProjection) TranscriptRuntime {
         std.debug.assert(self.finalized);
         std.debug.assert(!self.consumed);
@@ -516,9 +502,6 @@ pub const ResumeProjection = struct {
         return self.runtime;
     }
 
-    /// Transfers the full-diff sidecars that belong to the detached
-    /// presentation. The caller owns the returned entries and must deinitialize
-    /// each entry and the list with `std.heap.c_allocator`.
     pub fn takePendingDiffs(
         self: *ResumeProjection,
     ) std.ArrayList(diff.DiffEntry) {
@@ -560,7 +543,6 @@ test "resume projection finalizes the complete flow and keeps every entry" {
 
     try std.testing.expect(std.mem.find(u8, projection.publication_source.?.bytes, "historical marker 0") != null);
     try std.testing.expect(std.mem.find(u8, projection.publication_source.?.bytes, "historical marker 11") != null);
-    // The resumed cycle is held whole: the notice and the twelve lines.
     try std.testing.expectEqual(@as(usize, 13), projection.runtime.notebook.entries.items.len);
 }
 
@@ -587,8 +569,6 @@ test "resume projection hands Ctrl+O an older cycle whole, without a screen sour
     }
     var archived = try projection.intoArchivedRuntime();
     defer archived.deinit(alloc);
-    // Every entry of the cycle, and nothing rendered for a screen that never
-    // shows it.
     try std.testing.expectEqual(@as(usize, 12), archived.notebook.entries.items.len);
     try std.testing.expect(projection.publication_source == null);
     try std.testing.expectEqual(@as(usize, 0), archived.notebook.transcript.items.len);

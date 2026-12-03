@@ -1,8 +1,3 @@
-// fx takes the login shell from the passwd entry (getpwuid_r in
-// src/core/terminal/shell_resolver.zig), not from $SHELL, so a run cannot pick
-// it. Loaded with DYLD_INSERT_LIBRARIES, this makes getpwuid_r report the shell
-// that FX_TLA_LOGIN_SHELL names, and changes nothing else. macOS only, like
-// ../lib/path-fault.c.
 #include <pwd.h>
 #include <stdlib.h>
 #include <sys/types.h>

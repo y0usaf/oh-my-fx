@@ -1,17 +1,3 @@
-// WireDepth: a real `fx ask` against tests/e2e/fixtures/mcp-legacy-stdio.mjs, a
-// 2025-11-25 stdio server whose tool result, or one tool of its tool list, is nested to
-// a chosen depth. One run per entry point, site and depth, at 127, 128 and 129 levels
-// (the limit and its two sides), 255, 256 and 257 (the writers' stack of 256), and 2000
-// (the engine hands the host a tool up to 2,581 levels deep). The verdict each run records is what the
-// model got, or the process did: the result reached the model or the tool was listed
-// (accepted), the call ended with the depth limit's words or the tool was dropped
-// (refused), or fx aborted (crashed). All the runs are one trace, checked against
-// tests/tla/mcp/WireDepth.tla twice: with the limit of 128 it must be ACCEPTED, and the
-// model of the host before the limit (Limit = the engine's own) must REJECT it, so the
-// check can tell the two apart. The form entry point has no run here: the MRTR reader
-// refuses a form deeper than 32 levels before the form check sees it
-// (src/core/mcp/mrtr.zig), so no run through fx reaches that check. Only the Zig tests in
-// src/core/mcp/elicitation.zig cover it.
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -33,7 +19,6 @@ const cases: Case[] = [
   ...["tool_meta", "tool_icons"].flatMap((site) => depths.map((depth) => ({ entry: "tool" as const, site, depth }))),
 ];
 
-/** What the model's last request holds for each tool call, by call id. */
 function toolResults(body: string): Record<string, string> {
   const found: Record<string, string> = {};
   const walk = (value: unknown): void => {
@@ -110,11 +95,9 @@ async function run(c: Case, index: number): Promise<TraceRecord> {
 }
 
 let memo: Promise<TraceRecord[]> | undefined;
-/** One run per case, once for all the tests. */
 function observe(): Promise<TraceRecord[]> {
   memo ??= (async () => {
     const records: TraceRecord[] = [];
-    // FX_WIRE_DEPTH_ONLY=<text> runs only the cases whose site holds it, to look at one.
     const only = process.env.FX_WIRE_DEPTH_ONLY;
     for (const [i, c] of cases.entries()) if (!only || c.site.includes(only)) records.push(await run(c, i));
     save(join(artifacts, "wire-depth-records.json"), records);

@@ -1,10 +1,3 @@
-"""Checks the job rules of the workflows in .github/workflows.
-
-Every job that runs steps, in every workflow, sets `timeout-minutes`, so a
-hung step stops long before GitHub's 6-hour default. In ci.yml, each job that
-downloads the `fx-linux-x86_64` build runs on the same runner image as the
-`build` job that makes it, because that fx links the image's glibc.
-"""
 
 from __future__ import annotations
 
@@ -27,8 +20,6 @@ FX_BUILD = "fx-linux-x86_64"
 
 
 def downloads_fx_build(job: str) -> bool:
-    """Whether a step of `job` names the fx build, as an artifact name or a
-    download pattern, quoted or not, with or without a trailing comment."""
     for key, value in re.findall(r"(?m)^[ \t]+(name|pattern):[ \t]*(.+?)[ \t]*$", job):
         value = re.sub(r"[ \t]+#.*$", "", value).strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
@@ -51,15 +42,11 @@ def problems(workflow: str) -> list[str]:
 
 
 def unlimited_jobs(workflow: str) -> list[str]:
-    """Every job of `workflow` that runs steps and has no time limit. A job
-    that calls a reusable workflow takes no `timeout-minutes`; its own
-    workflow's jobs carry the limits."""
     found = []
     for name, job in workflow_jobs(workflow).items():
         if job_key(job, "uses") is not None:
             continue
         limit = job_key(job, "timeout-minutes")
-        # isdigit() alone also accepts digits such as "²" or "١٠".
         if limit is None or not (limit.isascii() and limit.isdigit()) or int(limit) < 1:
             found.append(name)
     return found
@@ -128,9 +115,6 @@ class CiJobLimitTests(unittest.TestCase):
                     unlimited_jobs(workflow)
 
     def test_the_time_limit_rule_lives_in_one_place(self) -> None:
-        # problems() takes its time limits from unlimited_jobs(), so a check
-        # of its own cannot come back with another rule: it would let a "²"
-        # limit raise, or flag a reusable workflow call.
         workflow = (
             "on:\n  pull_request:\njobs:\n"
             "  build:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n    steps:\n      - run: make\n"
@@ -145,8 +129,6 @@ class CiJobLimitTests(unittest.TestCase):
         self.assertEqual(["run"], unlimited_jobs(workflow))
 
     def test_reading_a_job_for_the_fx_build_is_linear_on_blank_lines(self) -> None:
-        # An indent that may cross lines retries every later blank line from
-        # each line start, which is quadratic: seconds at this size.
         job = "    steps:\n" + " \n" * 40_000 + "      - uses: actions/download-artifact@v4\n        with:\n          name: fx-linux-x86_64\n"
         start = time.perf_counter()
         self.assertTrue(downloads_fx_build(job))

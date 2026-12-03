@@ -26,7 +26,6 @@ fn selectUsesKeychain(os_tag: std.Target.Os.Tag, keychain_disabled: bool) bool {
 pub const keychain_label = "macOS Keychain";
 const profile_label = "profile file";
 
-/// Names the store that `save` writes to, for the success line.
 pub fn backendLabel() []const u8 {
     return selectBackendLabel(usesKeychain());
 }
@@ -35,9 +34,6 @@ fn selectBackendLabel(uses_keychain: bool) []const u8 {
     return if (uses_keychain) keychain_label else profile_label;
 }
 
-/// Lets the Keychain prompt for the key in its own process, so fx never holds
-/// it. Returns false, without prompting, where `save` writes the profile file;
-/// the caller then reads the key itself.
 pub fn storeInteractive() host.SecretStoreWriteError!bool {
     if (comptime host_target.is_wasm) return false;
     if (!usesKeychain()) return false;
@@ -53,7 +49,6 @@ pub fn presence() host.SecretStorePresence {
     return presenceInProfile();
 }
 
-/// Caller owns the returned slice and must zero and free it with `secret.zeroAndFree`.
 pub fn load(alloc: Allocator) host.SecretStoreLoadError!?[]u8 {
     if (comptime host_target.is_wasm) return null;
     if (usesKeychain()) {
@@ -68,8 +63,6 @@ pub fn load(alloc: Allocator) host.SecretStoreLoadError!?[]u8 {
 
 pub fn save(alloc: Allocator, value: []const u8) host.SecretStoreWriteError!void {
     if (comptime host_target.is_wasm) return error.StoredKeyWriteFailed;
-    // A pasted key often carries a newline or spaces; loads trim the same way,
-    // so a key that is only whitespace would save but never load.
     const key = std.mem.trim(u8, value, " \t\r\n");
     if (key.len == 0 or key.len > max_key_file_bytes) return error.StoredKeyWriteFailed;
     if (usesKeychain()) {
@@ -335,7 +328,6 @@ test "gemini key save trims the key and refuses an empty or whitespace-only valu
     try std.testing.expectError(error.StoredKeyWriteFailed, save(alloc, "   "));
     try std.testing.expectError(error.StoredKeyWriteFailed, save(alloc, "\n\n"));
 
-    // A refused paste keeps the key that was already saved.
     const read_back = (try load(alloc)) orelse return error.TestUnexpectedMissingGeminiKey;
     defer secret.zeroAndFree(alloc, read_back);
     try std.testing.expectEqualStrings("hand-edited-gemini-key", read_back);
@@ -354,7 +346,6 @@ test "gemini key backend label names the store that keeps the key" {
 }
 
 test "gemini key interactive store prompts only where save uses the Keychain" {
-    // Test builds never use the Keychain, so this returns before any prompt.
     try std.testing.expect(!(try storeInteractive()));
 }
 
@@ -367,7 +358,6 @@ test "gemini key presence treats whitespace-only and newline-only files as missi
     const env = try TestEnv.install(alloc, home);
     defer env.deinit();
 
-    // `save` refuses these values, so write the file as a hand edit would.
     for ([_][]const u8{ "\n\n", "  \t \r\n " }) |blank| {
         try storeInProfile(alloc, blank);
         try std.testing.expectEqual(host.SecretStorePresence.missing, presence());

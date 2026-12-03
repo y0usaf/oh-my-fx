@@ -60,72 +60,47 @@ pub const Settings = struct {
     yolo_acknowledged: ?bool = null,
     max_agent_steps: ?usize = null,
     max_tool_result_bytes: ?usize = null,
-    /// Share of usable input, 10 to 80 percent, at which automatic
-    /// compaction starts. Profile-only.
     auto_compact_percent: ?u8 = null,
     context_limits: context_limits.Overrides = .{},
-    /// Where built-in tools are offered, by tool. Profile-only.
     tool_placement: tool_placement.Overrides = .{},
-    /// Personal key shortcuts, heap-owned and freed in deinit. Profile-only;
-    /// null when the profile sets none, so an unset profile costs one pointer.
     shortcuts: ?*shortcut_rules.Map = null,
-    /// The `shortcuts` entry that failed to parse, such as `shortcuts.ctrl+2.model`,
-    /// owned. The rest of the profile still loads; the detailed loader reports it.
     shortcut_problem: ?[]u8 = null,
     first_call_tool_choice: ?types.ToolChoice = null,
     context: ?bool = null,
     fast_mode: ?bool = null,
     ultrafast_mode: ?bool = null,
     fast_mode_model_bound: ?bool = null,
-    /// Owned gateway provider slugs in preference order; null leaves routing
-    /// to the gateway. Freed in deinit.
     provider_order: ?[][]const u8 = null,
     provider_strict: ?bool = null,
     slash_menu_categories: ?bool = null,
     collapse_tool_calls: ?bool = null,
     auto_upgrade: ?bool = null,
-    /// Whether fx adds its resume command to Rex. Profile-only.
     rex_resume_rule: ?bool = null,
     update_channel: ?update_target.Channel = null,
     theme: ?[]const u8 = null,
     prompt_history_enabled: ?bool = null,
     experimental_hooks: ?bool = null,
     effort: ?types.ReasoningEffort = null,
-    /// Optional review-model override for automatic permission review. Owned by
-    /// this Settings; freed in deinit. Null keeps the provider's default.
     review_model: ?[]const u8 = null,
-    /// Vercel team slug the remote runner copies a repository into, owned. Null
-    /// leaves the team to the Vercel CLI. Profile-only.
     sandbox_team: ?[]const u8 = null,
-    /// Vercel project name the remote runner copies a repository into, owned.
-    /// Null uses `fx-sandbox`. Profile-only.
     sandbox_project: ?[]const u8 = null,
     statusline_context: ?bool = null,
     statusline_session: ?bool = null,
     statusline_workspace: ?bool = null,
     session_titles: ?bool = null,
-    /// Ping a waiting Claude conversation's prompt cache so it stays alive.
     cache_warming: ?bool = null,
-    /// Name the Rex session after the chat's title. Profile-only.
     rex_session_rename: ?bool = null,
-    /// Fill the background behind sent messages. Profile-only.
     message_background: ?bool = null,
     notification_turn_end: ?bool = null,
     notification_attention_required: ?bool = null,
     notification_max: ?bool = null,
-    /// `experimental.workspace_capture`, profile-only.
     experimental_workspace_capture: ?bool = null,
-    /// `experimental.sandbox_execution`, profile-only.
     experimental_sandbox_execution: ?bool = null,
-    /// `experimental.monitor`, profile-only: offer the monitor tool.
     experimental_monitor: ?bool = null,
     permission_rules: types.PermissionRuleSet = .{},
     has_permission_rules: bool = false,
-    /// Owned absolute directories whose contents symlinked skills may resolve
-    /// into. Profile-only; a later layer replaces the whole list. Freed in deinit.
     skill_symlink_authorities: ?[][]u8 = null,
 
-    /// Hands a parse problem to the caller, who then owns its key.
     fn takeShortcutProblem(self: *Settings) ?[]u8 {
         const key = self.shortcut_problem;
         self.shortcut_problem = null;
@@ -291,12 +266,10 @@ pub const ConfigDiagnostic = struct {
         return self.cause != .legacy_workspace_preferences and self.note() == null;
     }
 
-    /// Whether `note()` is a warning that a setting or variable was ignored, not a plain note.
     pub fn isWarning(self: ConfigDiagnostic) bool {
         return self.cause == .refused_gateway_base_url;
     }
 
-    /// A one-line note for the user instead of a configuration issue.
     pub fn note(self: ConfigDiagnostic) ?[]const u8 {
         return switch (self.cause) {
             .private_state_permissions_tightened => profile_paths.displayText("Other users could write to ~/.fx, so fx took that access away. " ++
@@ -350,7 +323,6 @@ pub fn writeDiagnosticMetadata(writer: *std.Io.Writer, diagnostic: ConfigDiagnos
     }
 }
 
-/// Upper bound on profile `skill_symlink_authorities` entries.
 const max_skill_symlink_authorities: usize = 32;
 
 pub const DetailedSettings = struct {
@@ -358,7 +330,6 @@ pub const DetailedSettings = struct {
     diagnostics: []ConfigDiagnostic = &.{},
     model_source: ?ModelSource = null,
     sources: ConfigSources = .{},
-    /// Process-only override; null leaves the profile preference in effect.
     ultrafast_mode_env_override: ?bool = null,
     permission_sources: PermissionSourceViews = .{},
     prompt_history_store_allowed: bool = true,
@@ -392,7 +363,6 @@ pub fn providerEnvOverride() ?[]const u8 {
     return raw;
 }
 
-/// Trimmed FX_MODEL, or null when unset or blank. Borrows process environment storage.
 pub fn modelEnvOverride() ?[]const u8 {
     const raw = io_mod.getenv("FX_MODEL") orelse return null;
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
@@ -405,11 +375,6 @@ pub const ModelSelectionError = error{
     ConfiguredModelNotSelected,
 };
 
-/// Chooses the provider and the model it persists as its preference. A saved
-/// model wins. Gateway falls back to `default_model`, and Google to its fixed
-/// default; `run_model` (--model or FX_MODEL) wins over the Google default for
-/// this run. Codex, Grok, and custom connections have no default and accept
-/// `run_model` only. The result borrows from its arguments.
 pub fn selectProviderModel(
     default_model: []const u8,
     settings: *const Settings,
@@ -427,8 +392,6 @@ pub fn selectProviderModel(
     return .{ .provider = provider, .model = model };
 }
 
-/// What fx says about a provider name that isn't built in and isn't defined
-/// under "providers". `fx provider` and `fx ask --provider` both print it.
 pub fn unknownProviderMessage(alloc: Allocator, name: []const u8) ![]u8 {
     return alloc.print(
         "unknown provider {s}; expected " ++ provider_catalog.provider_name_list ++ ", or a name under \"providers\" in {s}",
@@ -436,7 +399,6 @@ pub fn unknownProviderMessage(alloc: Allocator, name: []const u8) ![]u8 {
     );
 }
 
-/// User-facing guidance for a `ModelSelectionError`, or null for any other error.
 pub fn modelNotSelectedMessage(err: anyerror) ?[]const u8 {
     const for_this_run = "or set a model for this run with --model or FX_MODEL";
     return switch (err) {
@@ -454,7 +416,6 @@ fn resolve_provider_selection(settings: *Settings) !void {
     if (settings.provider) |provider| settings.provider = try provider.bind(settings.providers orelse .{});
 }
 
-/// Reads profile-global and enabled-mod connection definitions. Caller owns the registry.
 pub fn loadConfiguredProviders(alloc: Allocator) !configured_provider.Registry {
     var paths = try discoverPaths(alloc, ".");
     defer paths.deinit(alloc);
@@ -487,10 +448,6 @@ fn modsDirFromPaths(alloc: Allocator, paths: Paths) !?[]u8 {
     return null;
 }
 
-/// Merges profile `settings.json` providers (first, winning on clashes) with
-/// enabled mod providers (in mod name order, dropping any name defined by two
-/// or more mods) into one bounded registry (`RULES.md` R1.8). Consumes
-/// `settings_providers` on success and frees it on error.
 fn mergeProfileAndModProviders(
     alloc: Allocator,
     settings_providers: ?configured_provider.Registry,
@@ -502,10 +459,6 @@ fn mergeProfileAndModProviders(
     errdefer if (settings_reg) |*reg| reg.deinit(alloc);
 
     const root_path = mods_root_path orelse return settings_reg;
-    // The merged registry keeps the settings definitions as they are, so they
-    // must live in the arena it takes over. A registry without an arena owns
-    // nothing and must be empty; a view's definitions would point into memory
-    // that another registry frees.
     std.debug.assert(settings_reg == null or settings_reg.?.arena != null or settings_reg.?.definitions.len == 0);
 
     var fresh_arena: ?*std.heap.ArenaAllocator = if (settings_reg != null and settings_reg.?.arena != null)
@@ -571,7 +524,6 @@ fn mergeProfileAndModProviders(
             continue;
         }
 
-        // Check if another enabled mod also defines `id`.
         var seen_earlier = false;
         for (entries[0..idx]) |earlier| {
             if (std.mem.eql(u8, earlier.definition.id, id)) {
@@ -664,10 +616,6 @@ fn formatModClashDiagnostic(
     return out.toOwnedSlice();
 }
 
-/// What to do when a saved session's custom connection changed or was
-/// removed after the session was saved (`model_provider.ProviderId.bind`).
-/// Its history may go only to that connection, so nothing is sent
-/// (`tests/tla/configured_provider/ConfiguredResume.tla`).
 pub fn sessionConnectionNotice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.ConfiguredProviderChanged => profile_paths.displayText("This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session."),
@@ -676,11 +624,6 @@ pub fn sessionConnectionNotice(err: anyerror) ?[]const u8 {
     };
 }
 
-/// fx's words for an error a custom connection's settings caused: the file,
-/// the setting's path, and what to do, the header whose environment variable
-/// cannot be sent, or a saved session's changed or removed connection. Null
-/// for any other error, and when the settings no longer show it. Reads the
-/// settings again, so call it only on a failure. Caller owns the message.
 pub fn configuredProviderMessage(alloc: Allocator, err: anyerror) Allocator.Error!?[]u8 {
     if (sessionConnectionNotice(err)) |notice| return try alloc.dupe(u8, notice);
     if (configured_provider.failure_advice(err)) |advice| {
@@ -702,8 +645,6 @@ pub fn configuredProviderMessage(alloc: Allocator, err: anyerror) Allocator.Erro
 
 const ProviderRefusal = struct { err: anyerror };
 
-/// The error the profile's providers fail to parse with, leaving in `at` where
-/// the refused setting is; null when they parse or cannot be read.
 fn refusedProviderSetting(alloc: Allocator, at: *configured_provider.FailurePath) Allocator.Error!?ProviderRefusal {
     var paths = discoverPaths(alloc, ".") catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
     defer paths.deinit(alloc);
@@ -722,10 +663,6 @@ fn refusedProviderSetting(alloc: Allocator, at: *configured_provider.FailurePath
     return null;
 }
 
-/// Names each header whose environment variable cannot be sent, by the rule
-/// the transport applies (`configured_provider.header_value`), with its
-/// connection: the error doesn't say which connection's request failed, so
-/// a message about one header must not stand for another's.
 fn headerVariableMessage(alloc: Allocator) Allocator.Error!?[]u8 {
     var registry = loadConfiguredProviders(alloc) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
     defer registry.deinit(alloc);
@@ -760,8 +697,6 @@ const max_listed_headers = 3;
 const max_command_program_display_bytes: usize = 128;
 const max_command_failure_display_bytes: usize = 300;
 
-/// Names each `.command` connection whose last helper run failed, with its
-/// program (`argv[0]` only, never later arguments) and terminal-safe message.
 fn commandAuthFailureMessage(alloc: Allocator) Allocator.Error!?[]u8 {
     var registry = loadConfiguredProviders(alloc) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
     defer registry.deinit(alloc);
@@ -810,7 +745,6 @@ fn commandAuthFailureMessage(alloc: Allocator) Allocator.Error!?[]u8 {
     return try alloc.print("{d} sign-in commands failed: {s} ({d} more). Run each yourself to sign in, or fix auth.command in {s}", .{ count, listed.items, unlisted, settings_path });
 }
 
-/// Why a header's variable can't be sent; with `fix`, also what to do.
 fn headerProblem(state: configured_provider.HeaderValue, fix: bool) []const u8 {
     return switch (state) {
         .usable => "which can be sent",
@@ -1161,7 +1095,6 @@ fn loadMergedSettingsDetailedWithOptionalHome(
     };
 }
 
-/// The startup warning for a refused `FX_GATEWAY_BASE_URL`, or null when the variable is unset or accepted.
 fn refusedGatewayBaseUrlWarning(alloc: Allocator) error{OutOfMemory}!?[]u8 {
     const value = io_mod.getenv(gateway_base_url.env_name);
     return switch (gateway_base_url.decide(value)) {
@@ -1176,14 +1109,10 @@ const ParsedAdditionalDirectories = struct {
 };
 
 pub const ProviderOrderParse = union(enum) {
-    /// Owned slice; null when the input held no slugs. Caller frees each slug
-    /// and the slice.
     ok: ?[][]const u8,
     invalid,
 };
 
-/// Parses a comma-separated gateway provider list ("azure, anthropic") into
-/// validated, deduplicated slugs. Caller owns the returned memory.
 pub fn parseProviderOrderList(alloc: Allocator, raw: []const u8) ProviderOrderParse {
     const result = parseProviderOrderListInner(alloc, raw) catch return .invalid;
     return .{ .ok = result };
@@ -1214,16 +1143,12 @@ fn parseProviderOrderListInner(alloc: Allocator, raw: []const u8) !?[][]const u8
 
 pub const UltrafastModeEnvError = error{InvalidUltrafastMode};
 
-/// Reads the process-only paid lane override using the repository's standard
-/// environment-boolean vocabulary. A malformed value cannot widen cost.
 pub fn ultrafastModeEnvOverride() UltrafastModeEnvError!?bool {
     const raw = io_mod.getenv("FX_ULTRAFAST") orelse return null;
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     return parseEnvBool(trimmed) orelse error.InvalidUltrafastMode;
 }
 
-/// The env-var booleans: `1`, `true`, `on`, or `yes`, and `0`, `false`, `off`,
-/// or `no`, in any case.
 pub fn parseEnvBool(raw: []const u8) ?bool {
     if (std.ascii.eqlIgnoreCase(raw, "1") or std.ascii.eqlIgnoreCase(raw, "true") or
         std.ascii.eqlIgnoreCase(raw, "on") or std.ascii.eqlIgnoreCase(raw, "yes")) return true;
@@ -1323,15 +1248,6 @@ fn appendIgnoredProjectProfileSettingDiagnostics(
     }
 }
 
-/// The profile layer parse is atomic: one malformed field discards every
-/// field, including provider routing. When that happens, re-parse only the
-/// provider routing triple (connections, selection, per-provider models)
-/// through the same layer-scoped parser so a broken sibling (for example a
-/// mistyped effort) cannot silently drop the configured connection and fall
-/// back to Gateway. The layer scope is identical to normal parsing, so
-/// workspace override provider definitions stay ignored here too. Returns
-/// true when the layer declared routing that is now installed; errors when
-/// the routing fields themselves are broken.
 fn salvageProviderRouting(alloc: Allocator, settings: *Settings, sources: *ConfigSources, value: std.json.Value, layer: SettingsLayer, source: ConfigSource) error{ OutOfMemory, InvalidProviderRouting }!bool {
     var routing_only: std.json.ObjectMap = .empty;
     defer routing_only.deinit(alloc);
@@ -1605,7 +1521,6 @@ pub fn attemptUserPreferences(
     return attemptUserPreferencesInHome(alloc, home, patch);
 }
 
-/// Like attemptUserPreferences, for hosts that run with their own home.
 pub fn attemptUserPreferencesInHome(
     alloc: Allocator,
     home: []const u8,
@@ -1633,7 +1548,6 @@ pub fn attemptProjectMcpMutation(
     return attemptProjectMcpMutationInHome(alloc, home, workspace_root, action);
 }
 
-/// Like attemptProjectMcpMutation, for callers and tests with an explicit home.
 fn attemptProjectMcpMutationInHome(
     alloc: Allocator,
     home: []const u8,
@@ -1804,8 +1718,6 @@ fn loadProfileSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
 
         try mergeProfileSettingsFromValue(&settings, alloc, parsed.value, paths.workspace_root);
     }
-    // Callers read only the sandbox keys, so the provider is left unbound: binding
-    // it needs the mods' connections, and a failed bind must not refuse remote runs.
     return settings;
 }
 
@@ -1941,21 +1853,11 @@ fn readOptionalFile(alloc: Allocator, path: []const u8) !?[]u8 {
     return try io_mod.readFileToEnd(alloc, &file, max_settings_bytes + 1);
 }
 
-/// One `--config key=value` for a single run, with the value already checked
-/// and in settings-file form. The key is dotted, such as `status_line.context`.
 pub const SettingOverride = struct {
     key: []const u8,
     value: std.json.Value,
 };
 
-/// Applies one run's `--config` values as the top settings layer, above every
-/// settings file. Flags and FX_* variables are resolved later, so they still
-/// win, as they do over the files. A later override for a key replaces an
-/// earlier one. Nothing is saved.
-/// The `FX_*` overrides the loader applies to merged settings:
-/// `FX_PROVIDER_ORDER`, `FX_PROVIDER_STRICT`, and `FX_REVIEW_MODEL`. They beat
-/// every settings layer, including `fx ask --config`, so
-/// `applySettingOverrides` runs them again after its merge.
 pub fn applyEnvSettingOverrides(alloc: Allocator, settings: *Settings) !void {
     if (io_mod.getenv("FX_PROVIDER_ORDER")) |order_override| {
         switch (parseProviderOrderList(alloc, order_override)) {
@@ -2012,13 +1914,9 @@ pub fn applySettingOverrides(alloc: Allocator, settings: *Settings, overrides: [
     var incoming = try parseSettingsValueForLayer(alloc, .{ .object = root }, .profile, true);
     defer incoming.deinit(alloc);
     try mergeSettings(settings, &incoming, alloc);
-    // Like git's GIT_* variables over -c, an FX_* override still wins.
     try applyEnvSettingOverrides(alloc, settings);
 }
 
-/// Reads and parses one settings file for inspection, such as `fx doctor`'s
-/// unknown-key check, with the same size limit as loading. Null when the file
-/// is absent. Caller deinits the result, which owns all of its strings.
 pub fn readSettingsFileJson(alloc: Allocator, path: []const u8) !?std.json.Parsed(std.json.Value) {
     const bytes = try readOptionalFile(alloc, path) orelse return null;
     defer alloc.free(bytes);
@@ -2446,8 +2344,6 @@ fn parseProfileOnlyFields(
         }
     }
 
-    // `status_line` and `sound` are read as they are saved. A value that isn't
-    // an object is ignored, as fx ignores any key it doesn't use.
     if (root.object.get("status_line")) |value| {
         if (value != .object) {
             debug_trace.logf("config", "ignoring status_line: not an object", .{});
@@ -2500,7 +2396,6 @@ fn parseProfileOnlyFields(
                 if (value != .bool) return error.InvalidExperimentalSandboxExecutionType;
                 settings.experimental_sandbox_execution = value.bool;
             }
-            // The browser build has no monitor tool, so it reads no such setting.
             if (comptime !host_target.is_wasm) {
                 if (experimental_value.object.get("monitor")) |value| {
                     if (value != .bool) return error.InvalidExperimentalMonitorType;
@@ -2518,9 +2413,6 @@ fn parseProfileOnlyFields(
     }
 }
 
-/// Parses `skill_symlink_authorities` into caller-owned path copies. Every
-/// entry must be an absolute path without `..` components so a typo cannot
-/// silently widen or narrow the directories skills may resolve into.
 fn parseSkillSymlinkAuthorities(alloc: Allocator, value: std.json.Value) ![][]u8 {
     if (value != .array) return error.InvalidSkillSymlinkAuthorities;
     const items = value.array.items;
@@ -2556,8 +2448,6 @@ fn pathHasDotDotComponent(path: []const u8) bool {
 
 const max_shortcut_problem_bytes = 48;
 
-/// Parses the profile's `shortcuts`. A bad entry leaves the map unset and
-/// records the field that failed; the rest of the profile still loads.
 fn parseShortcutsSetting(alloc: Allocator, settings: *Settings, value: std.json.Value) !void {
     var problem: shortcut_rules.Problem = .{};
     shortcut_rules.validateJsonObjectChecked(value, &problem, builtin_commands.shortcutMayBind) catch {
@@ -2570,9 +2460,6 @@ fn parseShortcutsSetting(alloc: Allocator, settings: *Settings, value: std.json.
     settings.shortcuts = stored;
 }
 
-/// `shortcuts`, `shortcuts.<chord>`, or `shortcuts.<chord>.<field>`, with the
-/// user's text bounded and made printable so it can't write control bytes. A
-/// reserved chord or a refused command adds its reason after `; `.
 fn shortcutProblemKey(alloc: Allocator, problem: shortcut_rules.Problem) ![]u8 {
     var chord_buffer: [max_shortcut_problem_bytes]u8 = undefined;
     var field_buffer: [max_shortcut_problem_bytes]u8 = undefined;
@@ -2597,7 +2484,6 @@ fn parseProjectSafeFields(settings: *Settings, alloc: Allocator, root: std.json.
     if (root.object.get("provider_order")) |order_value| {
         if (order_value != .array) return error.InvalidProviderOrderType;
         const items = order_value.array.items;
-        // An empty array explicitly clears an inherited routing list.
         if (items.len > settings_store.max_provider_order_entries) {
             return error.InvalidProviderOrderValue;
         }
@@ -3127,8 +3013,6 @@ test "provider routing settings merge across layers with project defaults" {
     try std.testing.expectEqualStrings("vertex", order[0]);
     try std.testing.expectEqual(false, settings.provider_strict.?);
 
-    // Project defaults fill in only when neither the profile nor the workspace
-    // sets routing, so this case needs its own home without profile values.
     var project_settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, project_only_root);
     defer project_settings.deinit(std.testing.allocator);
 
@@ -3206,7 +3090,6 @@ test "parseProviderOrderList validates trims and deduplicates slugs" {
     try std.testing.expectEqualStrings("azure", order[0]);
     try std.testing.expectEqualStrings("bedrock", order[2]);
 
-    // Mixed-case gateway slugs like vertexAnthropic are valid.
     const mixed = parseProviderOrderList(alloc, "vertexAnthropic,claudeaws");
     const mixed_order = switch (mixed) {
         .ok => |maybe| maybe orelse return error.TestExpectedEqual,
@@ -3506,7 +3389,6 @@ test "skill_symlink_authorities is profile-only and workspace overrides replace 
     try std.testing.expectEqual(@as(usize, 1), workspace_paths.len);
     try std.testing.expectEqualStrings("/opt/workspace-skills", workspace_paths[0]);
 
-    // A committed project file must never grant filesystem authority.
     var project_only = try loadMergedSettingsFromHome(alloc, home_root, project_only_root);
     defer project_only.deinit(alloc);
     const project_only_paths = project_only.skill_symlink_authorities.?;
@@ -3827,7 +3709,6 @@ test "loadProfileSettings reads the sandbox keys when the profile's provider com
 
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    // `my-connection` has no definition in settings.json, as when a mod installs it.
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"provider\":\"my-connection\",\"sandbox_team\":\"acme\"}");
 
     const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx");
@@ -3852,7 +3733,6 @@ test "old renamed groups are not read; status_line and sound are" {
     try std.testing.expect(both.notification_max.?);
     try std.testing.expect(both.notification_turn_end == null);
 
-    // A current group that isn't an object is ignored, as any unused value is.
     var stray = try parseSettingsJson(alloc, "{\"sound\":false,\"status_line\":7,\"notifications\":{\"max\":true}}");
     defer stray.deinit(alloc);
     try std.testing.expect(stray.notification_max == null);
@@ -4672,7 +4552,6 @@ test "a bad experimental setting fails the profile layer" {
         parseSettingsValueForLayer(alloc, wrong_group.value, .profile, false),
     );
 
-    // The layer load reports it the way it reports any malformed field.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
@@ -5126,8 +5005,6 @@ test "full model provenance table drops process override bookkeeping without fai
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings("m0", result.settings.models.get(model_provider.parse("p0").?).?);
-    // The 36th provenance entry was dropped, so the diagnostic reads as the
-    // default rather than failing the whole settings load.
     try std.testing.expectEqual(ConfigSource.compiled_default, result.model_source.?);
 }
 
@@ -5150,8 +5027,6 @@ test "provider routing stays fail-closed only when provider fields are broken" {
     var result = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
     defer result.deinit(std.testing.allocator);
 
-    // Unrelated malformed fields downgrade to diagnostics; the valid provider
-    // routing triple (connection, selection, model) survives.
     try std.testing.expect(result.settings.provider.? == .configured);
     try std.testing.expectEqualStrings("local", result.settings.provider.?.label());
     try std.testing.expectEqualStrings("local-model", result.settings.models.get(model_provider.parse("local").?).?);
@@ -5205,9 +5080,6 @@ test "workspace provider definitions stay ignored when a sibling workspace field
     var result = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
     defer result.deinit(std.testing.allocator);
 
-    // Recovery follows the same layer scope as normal parsing: workspace
-    // override provider definitions are ignored, so the global connection
-    // survives the malformed sibling field.
     try std.testing.expect(result.settings.provider.? == .configured);
     try std.testing.expectEqualStrings("local", result.settings.provider.?.label());
     try std.testing.expectEqualStrings("http://localhost:11434/v1", result.settings.providers.?.get("local").?.base_url);
@@ -5324,7 +5196,6 @@ test "detailed settings remove loose write access, load, and note it once" {
     const tightened = try root_dir.statFile(io_mod.getIo(), "settings.json", .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o644), tightened.permissions.toMode() & 0o777);
 
-    // Nothing is loose any more, so the next start says nothing.
     var again = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
     defer again.deinit(std.testing.allocator);
     try std.testing.expect(again.settings.permission_mode == .auto);
@@ -5629,7 +5500,6 @@ test "selectProviderModel chooses only its provider-scoped model" {
     try std.testing.expectEqual(model_provider.ProviderId.grok, grok.provider);
     try std.testing.expectEqualStrings("grok-model", grok.model);
 
-    // A launch --provider override selects that provider and its saved model.
     try gateway_settings.models.putCopy(std.testing.allocator, .grok, "grok-model");
     const overridden = try selectProviderModel("default/model", &gateway_settings, .grok, null);
     try std.testing.expectEqual(model_provider.ProviderId.grok, overridden.provider);
@@ -5643,7 +5513,6 @@ test "selectProviderModel chooses only its provider-scoped model" {
 }
 
 test "selectProviderModel accepts the run model when the provider has none saved" {
-    // FX_PROVIDER=codex FX_MODEL=... in a profile that never saved a Codex model.
     const missing_codex = Settings{ .provider = .codex };
     const env_codex = try selectProviderModel("default/model", &missing_codex, null, "gpt-env");
     try std.testing.expectEqual(model_provider.ProviderId.codex, env_codex.provider);
@@ -5653,26 +5522,22 @@ test "selectProviderModel accepts the run model when the provider has none saved
     const env_grok = try selectProviderModel("default/model", &missing_grok, null, "grok-env");
     try std.testing.expectEqualStrings("grok-env", env_grok.model);
 
-    // FX_PROVIDER=local names a custom connection, which has no default either.
     const missing_local = Settings{ .provider = model_provider.parse("local").? };
     try std.testing.expectError(error.ConfiguredModelNotSelected, selectProviderModel("default/model", &missing_local, null, null));
     const env_local = try selectProviderModel("default/model", &missing_local, null, "local-env");
     try std.testing.expectEqualStrings("local-env", env_local.model);
 
-    // --provider codex with FX_MODEL from a Gateway-only profile.
     const gateway_only = Settings{ .provider = .gateway };
     const launched = try selectProviderModel("default/model", &gateway_only, .codex, "gpt-env");
     try std.testing.expectEqual(model_provider.ProviderId.codex, launched.provider);
     try std.testing.expectEqualStrings("gpt-env", launched.model);
 
-    // A saved model remains the persisted preference; FX_MODEL applies on top of it later.
     var saved_codex = Settings{ .provider = .codex };
     defer saved_codex.deinit(std.testing.allocator);
     try saved_codex.models.putCopy(std.testing.allocator, .codex, "gpt-saved");
     const saved = try selectProviderModel("default/model", &saved_codex, null, "gpt-env");
     try std.testing.expectEqualStrings("gpt-saved", saved.model);
 
-    // Gateway keeps its compiled default as the persisted preference.
     const gateway = try selectProviderModel("default/model", &gateway_only, null, "gpt-env");
     try std.testing.expectEqualStrings("default/model", gateway.model);
 }
@@ -5792,7 +5657,6 @@ test "FX_ULTRAFAST overrides the profile and diagnoses malformed values" {
     try std.testing.expect(diagnosed);
 }
 
-/// Whether `parseSettingsValueForLayer` accepts `json` as a whole file.
 fn settingsTextAcceptedForTest(layer: SettingsLayer, json: []const u8) !bool {
     const alloc = std.testing.allocator;
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
@@ -5815,11 +5679,7 @@ fn expectSettingForTest(layer: SettingsLayer, name: []const u8, value_json: []co
 test "the settings list gives the types, values, and bounds the settings parser accepts" {
     const alloc = std.testing.allocator;
     for (settings_keys.keys) |key| {
-        // fx reads these elsewhere or not at all: one workspace's own keys,
-        // the workspace map, retired keys, and `$schema`, which editors read.
         if (key.workspace_only or key.kind == .workspaces or key.where == .retired or key.where == .editor) continue;
-        // A bad `shortcuts` value is reported and skipped, not refused: the
-        // shortcut tests check that, so the whole-file refusal below doesn't apply.
         if (key.kind == .shortcuts) continue;
         const layer: SettingsLayer = if (key.where == .project_safe) .project else .profile;
         const wrong = switch (key.kind) {
@@ -5830,8 +5690,6 @@ test "the settings list gives the types, values, and bounds the settings parser 
         };
         defer alloc.free(wrong);
         try expectSettingForTest(layer, key.name, wrong, false);
-        // And a value of the listed kind is accepted, so a key listed as the
-        // wrong kind fails one of the two.
         if (key.kind != .refused) {
             const right = switch (key.kind) {
                 .boolean => try alloc.dupe(u8, "true"),
@@ -5845,11 +5703,8 @@ test "the settings list gives the types, values, and bounds the settings parser 
             defer alloc.free(right);
             try expectSettingForTest(layer, key.name, right, true);
         }
-        // A project file that sets a profile key is ignored, not refused.
         if (key.where == .profile) try expectSettingForTest(.project, key.name, wrong, true);
 
-        // A map's values are checked by its own tests; a plain string key
-        // takes each listed value as its whole value.
         if (key.kind == .string) for (key.values()) |value| {
             const json = try alloc.print("\"{s}\"", .{value});
             defer alloc.free(json);
@@ -5916,11 +5771,9 @@ test "experimental.monitor is read from the profile only and stays off by defaul
     var on = try parseSettingsJson(alloc, "{\"experimental\":{\"monitor\":true}}");
     defer on.deinit(alloc);
     try std.testing.expect(on.experimental_monitor.?);
-    // A repository's committed .fx.json can never turn it on.
     var project = try parseSettingsJsonForLayer(alloc, "{\"experimental\":{\"monitor\":true}}", .project);
     defer project.deinit(alloc);
     try std.testing.expectEqual(@as(?bool, null), project.experimental_monitor);
-    // A value of another type is refused, as for every other switch.
     try std.testing.expectError(error.InvalidExperimentalMonitorType, parseSettingsJson(alloc, "{\"experimental\":{\"monitor\":\"yes\"}}"));
 }
 
@@ -5932,11 +5785,9 @@ test "experimental.sandbox_execution is read from the profile only and stays off
     var on = try parseSettingsJson(alloc, "{\"experimental\":{\"sandbox_execution\":true}}");
     defer on.deinit(alloc);
     try std.testing.expect(on.experimental_sandbox_execution.?);
-    // A repository's committed .fx.json can never turn it on.
     var project = try parseSettingsJsonForLayer(alloc, "{\"experimental\":{\"sandbox_execution\":true}}", .project);
     defer project.deinit(alloc);
     try std.testing.expectEqual(@as(?bool, null), project.experimental_sandbox_execution);
-    // A value of another type is refused, as for every other switch.
     try std.testing.expectError(error.InvalidExperimentalSandboxExecutionType, parseSettingsJson(alloc, "{\"experimental\":{\"sandbox_execution\":\"yes\"}}"));
 }
 
@@ -5948,11 +5799,9 @@ test "experimental.workspace_capture is read from the profile only and stays off
     var on = try parseSettingsJson(alloc, "{\"experimental\":{\"workspace_capture\":true}}");
     defer on.deinit(alloc);
     try std.testing.expect(on.experimental_workspace_capture.?);
-    // A repository's committed .fx.json can never turn it on.
     var project = try parseSettingsJsonForLayer(alloc, "{\"experimental\":{\"workspace_capture\":true}}", .project);
     defer project.deinit(alloc);
     try std.testing.expectEqual(@as(?bool, null), project.experimental_workspace_capture);
-    // A value of another type is refused, as for every other switch.
     try std.testing.expectError(error.InvalidExperimentalWorkspaceCaptureType, parseSettingsJson(alloc, "{\"experimental\":{\"workspace_capture\":\"yes\"}}"));
 }
 
@@ -6129,7 +5978,6 @@ test "mods merge with settings: settings win, two-mod clash drops both, off/brok
         "{\"providers\":{\"winner\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://settings.example.com/v1\",\"auth\":{\"type\":\"none\"}}}}",
     );
 
-    // Mod `mod-win` clashes with settings on `winner` and also provides `from-rel`, `from-bare`, `from-abs`.
     try installFixtureMod(alloc, &tmp, mods_root, "mod-win",
         \\{"name":"mod-win","version":"1",
         \\ "providers":{
@@ -6140,7 +5988,6 @@ test "mods merge with settings: settings win, two-mod clash drops both, off/brok
         \\ }}
     );
 
-    // Two mods defining `clash`: neither loads it, diagnostic names both.
     try installFixtureMod(alloc, &tmp, mods_root, "clash-a",
         \\{"name":"clash-a","version":"1","providers":{"clash":{"protocol":"openai-chat-completions","base_url":"https://a.example.com/v1","auth":{"type":"none"}}}}
     );
@@ -6148,13 +5995,11 @@ test "mods merge with settings: settings win, two-mod clash drops both, off/brok
         \\{"name":"clash-b","version":"1","providers":{"clash":{"protocol":"openai-chat-completions","base_url":"https://b.example.com/v1","auth":{"type":"none"}}}}
     );
 
-    // Disabled mod contributes nothing and produces no diagnostic.
     try installFixtureMod(alloc, &tmp, mods_root, "off-mod",
         \\{"name":"off-mod","version":"1","providers":{"off-prov":{"protocol":"openai-chat-completions","base_url":"https://off.example.com/v1","auth":{"type":"none"}}}}
     );
     try std.testing.expectEqual(mods.Outcome.ok, try mods.setOn(alloc, mods_root, "off-mod", false));
 
-    // Broken mod (dangling link) and escaping `..` mod contribute nothing and yield diagnostics naming them.
     var mods_dir = try tmp.dir.openDir(io_mod.getIo(), "home/.fx/mods", .{});
     defer mods_dir.close(io_mod.getIo());
     try mods_dir.symLink(io_mod.getIo(), ".store/dangling-0000000000000001", "broken-mod", .{ .is_directory = true });
@@ -6276,7 +6121,6 @@ test "merged settings and mod providers stay bounded by max_providers" {
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace_root);
 
-    // 31 providers in settings + 2 in mods -> total capped at 32, second mod provider skipped with diagnostic.
     var settings_buf: std.Io.Writer.Allocating = .init(alloc);
     defer settings_buf.deinit();
     try settings_buf.writer.writeAll("{\"providers\":{");

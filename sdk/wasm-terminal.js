@@ -1,4 +1,3 @@
-// The fx terminal on WebAssembly.
 import { instantiate } from "./wasm-runtime.js";
 
 export async function createFxTerminal(options) {
@@ -61,7 +60,6 @@ export async function createFxTerminal(options) {
     unsubscribeKeyData = options.terminal.onKeyData?.(forwardData);
     unsubscribeResize = options.terminal.onResize(signalResize);
   } catch (error) {
-    // The rejected factory never transfers this promise to a caller.
     interactive.catch(() => {});
     releaseSubscriptions();
     runtime.abort();

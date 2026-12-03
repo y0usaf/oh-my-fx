@@ -142,9 +142,6 @@ def poll_process_gone(pid: int, deadline_s: float = CHILD_DEATH_DEADLINE_S) -> b
     signaled = wait_for_exit_signal(pid, deadline)
     if signaled is False:
         return False
-    # Exit signals (socket EOF, pidfd, kqueue NOTE_EXIT) fire before PID 1 reaps a
-    # reparented non-child zombie, and POSIX provides no reap signal for non-children;
-    # bound the post-exit zombie-reap check against `deadline`.
     while True:
         try:
             os.kill(pid, 0)
@@ -162,8 +159,6 @@ def write_fake_fx_script(
     foreign_record: pathlib.Path | None = None,
 ) -> None:
     ts = "0" if zero_timestamps else "10"
-    # With foreign_record, the fake fx makes a foreign /tmp folder while run_one runs
-    # and writes its path there, so the test can check and remove it.
     foreign = ""
     if foreign_record is not None:
         foreign = (
@@ -344,7 +339,6 @@ class McpToolsReadyTests(unittest.TestCase):
             def await_grandchild_then_communicate(proc_self, input=None, timeout=None):
                 nonlocal grandchild_conn, target_proc_ref, started, drain_finished
                 if target_proc_ref is None and timeout is not None:
-                    # Keep only a weakref so the wrapper never extends Popen's lifetime past run_one().
                     target_proc_ref = weakref.ref(proc_self)
                     conn, _ = ready_srv.accept()
                     grandchild_conn = conn
@@ -498,7 +492,6 @@ class McpToolsReadyTests(unittest.TestCase):
             def await_setsid_then_communicate(proc_self, input=None, timeout=None):
                 nonlocal target_proc_ref, started, drain_finished
                 if target_proc_ref is None and timeout is not None:
-                    # Keep only a weakref so gc.collect() inside catch_warnings collects any leaked pipe.
                     target_proc_ref = weakref.ref(proc_self)
                     conn, _ = ready_srv.accept()
                     try:

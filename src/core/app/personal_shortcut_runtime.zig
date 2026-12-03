@@ -8,16 +8,11 @@ const io_mod = @import("../shared/io.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const session_commands = @import("../session/session_commands.zig");
 
-/// The personal shortcut map held by the app, and the profile stamp it was
-/// read at. Input and render only read `map`; `reloadAfterTurn` replaces it.
 pub const State = struct {
     map: shortcut_rules.Map = .{},
     stamp: ?profile_shortcuts.Stamp = null,
 };
 
-/// Applies one turn-end read. Only a real absence clears the map; an invalid
-/// profile keeps the last good map and records the stamp, so the same broken
-/// bytes are not parsed again until the profile changes.
 pub fn reconcile(state: *State, stamp: ?profile_shortcuts.Stamp, load: profile_shortcuts.Load) void {
     switch (load) {
         .absent => state.map.clear(),
@@ -26,10 +21,6 @@ pub fn reconcile(state: *State, stamp: ?profile_shortcuts.Stamp, load: profile_s
     state.stamp = stamp;
 }
 
-/// The one-line transcript notice for a profile edit that did not apply. It
-/// names the failing chord when the parser found one. `active` is how many
-/// shortcuts the app keeps; the notice says they stay active only when there
-/// are some.
 pub fn formatInvalidNotice(writer: *std.Io.Writer, invalid: profile_shortcuts.Invalid, active: usize) !void {
     const outcome: []const u8 = if (active == 0) "no shortcuts are active" else "your previous shortcuts stay active";
     if (invalid.chord().len == 0) {
@@ -116,15 +107,11 @@ test "reconcile clears only on a real absence and keeps the last good map" {
     try std.testing.expectEqual(@as(?profile_shortcuts.Stamp, null), state.stamp);
 }
 
-/// Applies a saved `select_model` preset to the agent on screen, and reloads
-/// the profile's shortcut map after a turn.
 pub fn Runtime(comptime App: type) type {
     const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
     const Commands = session_commands.Commands(App);
 
     return struct {
-        /// Validates the preset, then applies it through the picker's path.
-        /// A refused preset leaves the model, effort, speed, and draft as they were.
         pub fn applyPreset(app: *App, agent: *AppAgent, preset: *const shortcut_rules.Preset) !void {
             const model = preset.model();
             const facts: shortcut_rules.PresetFacts = .{
@@ -143,10 +130,6 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// Runs at a turn's end, never on a key or a frame. One stat decides
-        /// whether the profile changed; only a changed profile is read, and only
-        /// its `shortcuts` key. An unreadable or malformed profile keeps the last
-        /// good map and is retried at the next turn end. Only a real absence clears it.
         pub fn reloadAfterTurn(app: *App) void {
             if (comptime !@hasField(App, "personal_shortcuts")) return;
             const home_dir = io_mod.homeDir() orelse return;
@@ -159,7 +142,6 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("shortcuts", "reload kept last map stage=read err={s}", .{@errorName(err)});
                 return;
             };
-            // A changed profile is read once, so an invalid edit is announced once.
             switch (load) {
                 .invalid => |invalid| {
                     debug_trace.logf("shortcuts", "reload kept last map reason=invalid_profile", .{});
@@ -172,9 +154,6 @@ pub fn Runtime(comptime App: type) type {
             reconcile(&app.personal_shortcuts, stamp, load);
         }
 
-        /// The loaded catalog must hold the id exactly. A ranked search or a
-        /// UI-filtered list can truncate or hide it, so it is not a membership
-        /// check. Without a loaded catalog, no model is known to exist.
         fn modelInCatalog(app: *App, model: []const u8) bool {
             if (comptime !@hasField(App, "model_cache")) return false;
             if (comptime !@hasDecl(@TypeOf(app.model_cache), "catalogModelCompletion")) return false;

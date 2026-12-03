@@ -9,8 +9,6 @@ const Controls = struct {
     release_path: []const u8,
 };
 
-// Only tests set these controls, such as `tests/e2e/acp.test.ts`, so the
-// libfx artifacts leave them out.
 pub fn pauseAfterTerminalWrite() void {
     pauseAt(terminalControls(), "terminal_response_written");
 }
@@ -22,8 +20,6 @@ pub fn pauseBeforePermissionInsert() void {
 pub fn noteReapBeforeJoin() void {
     if (comptime build_options.libfx) return;
     const control = terminalControls() orelse permissionControls() orelse return;
-    // The marker only tells a test that the reap came first, and nothing
-    // waits here, so fx goes on when it cannot be written.
     hold_marker.write(control.reap_ready_path, "reap_before_join") catch {};
 }
 

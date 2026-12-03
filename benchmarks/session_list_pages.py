@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Time one full ACP session/list listing, every page, for one or more fx binaries.
-
-The script builds a made-up profile: --v2 sessions that the first binary converts to v2, then --v1 sessions that stay v1. For each round it runs `fx acp` for each binary in turn, sends initialize and then session/list with each nextCursor until none is left, and times only the listing. CPU time (user and system) is the whole child process, read with wait4 after its stdin closes, so it includes startup and initialize. The made-up profile has no `.resume-catalog`, so every v1 read classifies each folder in full. A listing that changes the folder counts fails the run.
-
-Usage:
-  python3 benchmarks/session_list_pages.py --binary /path/to/base/fx --binary /path/to/head/fx
-  python3 benchmarks/session_list_pages.py --binary ./zig-out/bin/fx --rounds 5 --json samples.json
-"""
 
 from __future__ import annotations
 
@@ -40,9 +32,7 @@ PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
 INITIALIZE_ID = 1
 FIRST_LIST_ID = 2
-# No model call happens in a listing, so this placeholder never reaches a provider; never a real key.
 NO_MODEL_API_KEY = "fx-benchmark-no-model-calls"
-# A closed loopback port: a stray request fails here and cannot leave the machine.
 NO_MODEL_GATEWAY_URL = "http://127.0.0.1:9"
 INITIALIZE_PARAMS = {
     "protocolVersion": 1,
@@ -51,7 +41,7 @@ INITIALIZE_PARAMS = {
 
 
 class BenchmarkError(Exception):
-    """A failure that stops the run and is printed to stderr."""
+    pass
 
 
 def count_at_least(minimum: int):
@@ -130,7 +120,6 @@ def write_session(sessions_root: Path, index: int) -> None:
     for name in COPIED_FIXTURE_FILES:
         write_private_file(folder / name, (FIXTURE_DIR / name).read_bytes())
     write_private_file(folder / "session.lock", b"")
-    # Gives events.jsonl the session's update time, so the copy's mtime matches its record.
     stamp_ns = stamp_ms * NS_PER_MS
     os.utime(folder / "events.jsonl", ns=(stamp_ns, stamp_ns))
 
@@ -199,7 +188,6 @@ def request(proc: subprocess.Popen, request_id: int, method: str, params: dict) 
             raise BenchmarkError(f"fx acp wrote a line that is not JSON: {line[:200]!r}") from error
         if not isinstance(reply, dict):
             continue
-        # A reply with a null id can only answer a request the server could not read.
         if "error" in reply and reply.get("id") in (request_id, None):
             raise BenchmarkError(f"{method} returned an error: {json.dumps(reply['error'])}")
         if reply.get("id") == request_id:
@@ -234,7 +222,6 @@ def time_listing(binary: str, work: Path, env: dict[str, str], log_path: Path) -
         pages, sessions = list_every_page(proc)
         wall_s = time.perf_counter() - started
         proc.stdin.close()
-        # wait4 instead of Popen.wait, so the child's own rusage comes back.
         _, status, usage = os.wait4(proc.pid, 0)
     except BaseException:
         proc.kill()
@@ -265,7 +252,6 @@ def run_benchmark(args: argparse.Namespace, binaries: list[str], work: Path) -> 
     samples = []
     for round_number in range(1, args.rounds + 1):
         order = list(enumerate(binaries))
-        # Reverse on odd 0-based rounds, so the same binary never always runs first.
         if (round_number - 1) % 2 == 1:
             order.reverse()
         for index, binary in order:

@@ -123,14 +123,9 @@ pub const Command = union(enum) {
 const ResumeInvocation = struct {
     args: []const [:0]const u8,
     top_level_alias: bool = false,
-    /// Set for `fx resume`, which only the upgrade relaunch may still use: an
-    /// older fx that installs this version restarts it with
-    /// `fx resume <id> --upgrade-relaunch`.
     legacy_command: bool = false,
 };
 
-/// Prefix of the removed `--resume-<id>` alias, matched only to explain the
-/// replacement.
 const resume_id_alias_prefix = "--resume-";
 pub const upgrade_relaunch_arg = "--upgrade-relaunch";
 
@@ -143,8 +138,6 @@ pub const UpgradeRelaunch = struct {
     }
 };
 
-// `-r` is the short form of `--resume`. Given no value, either one opens the
-// session picker; given `last` or an ID, it resumes that session.
 const resume_short_flag = "-r";
 const resume_inline_prefix = "--resume=";
 
@@ -153,8 +146,6 @@ pub const ResumeTarget = union(enum) {
     pick,
     last,
     id: []u8,
-    /// A session's folder, a value that starts with `/`. It becomes `id`
-    /// before the launch runs (`resolveResumeFolder`).
     folder: []u8,
 
     pub fn deinit(self: *ResumeTarget, alloc: Allocator) void {
@@ -168,7 +159,6 @@ pub const ResumeTarget = union(enum) {
 
 pub const LaunchModifiers = struct {
     context_limit_overrides: []config_runtime.context_limits.Override = &.{},
-    /// `--tool-placement <tool>=<toolbox|direct>`, in order; never saved.
     tool_placement_overrides: []config_runtime.tool_placement.Override = &.{},
     additional_directories: [][]u8 = &.{},
     saved_directories_suppressed: bool = false,
@@ -179,13 +169,9 @@ pub const LaunchModifiers = struct {
     ultrafast_override: ?bool = null,
     provider_order_override: ?[][]const u8 = null,
     provider_strict_override: ?bool = null,
-    /// `--permission-mode` and its shortcuts; never saved.
     permission_override: ?types.PermissionMode = null,
 
-    /// `--profile <name>`: the agent profile main runs in. Owned.
     profile_name: ?[]u8 = null,
-    /// `--instances <n>`: how many fx instances the host opens at startup,
-    /// each with its own session.
     instances: ?usize = null,
 
     pub fn deinit(self: *LaunchModifiers, alloc: Allocator) void {
@@ -223,8 +209,6 @@ fn freeProviderOrderOverride(alloc: Allocator, order: []const []const u8) void {
     if (order.len > 0) alloc.free(order);
 }
 
-/// Parses one `--provider-order` value, replacing any earlier occurrence.
-/// The returned slice is owned by `alloc`.
 fn parseProviderOrderFlag(alloc: Allocator, raw: []const u8, previous: ?[][]const u8) ![][]const u8 {
     const parsed: [][]const u8 = switch (config_runtime.parseProviderOrderList(alloc, raw)) {
         .ok => |maybe| maybe orelse return error.InvalidProviderOrderValue,
@@ -238,11 +222,7 @@ pub const InteractiveLaunch = struct {
     requested_resume: ?ResumeTarget = null,
     upgrade_relaunch: ?UpgradeRelaunch = null,
     modifiers: LaunchModifiers = .{},
-    /// Why the session the launch resumes could not be converted from v1
-    /// (D61), for the message the launch exits with. Owned.
     resume_refusal: ?[]u8 = null,
-    /// `fx "<prompt>"`: sent once the session's first frame is on screen.
-    /// Owned by the allocator that parsed the launch.
     initial_prompt: ?[]u8 = null,
 
     pub fn deinit(self: *InteractiveLaunch, alloc: Allocator) void {
@@ -262,7 +242,6 @@ pub const RunResult = union(enum) {
     handled_exit: u8,
 };
 
-/// Result for a command line fx can't accept; see `output_contracts.usage_exit_code`.
 const usage_failure: RunResult = .{ .handled_exit = output_contracts.usage_exit_code };
 
 const version_usage = "usage: fx --version\n";
@@ -270,8 +249,6 @@ const version_usage = "usage: fx --version\n";
 pub const Config = struct {
     version: []const u8 = "",
     revision: []const u8 = "",
-    /// The build's number on main, or 0 when unknown
-    /// (`update_target.CurrentBuild.build`).
     build_number: u32 = 0,
     build_channel: update_target.Channel = .stable,
     auth_mode: credentials.AuthMode = .local,
@@ -318,14 +295,12 @@ fn parseLoginProvider(rest: []const [:0]const u8) !?model_provider.ProviderId {
 
 const LoginArgs = struct {
     provider: ?model_provider.ProviderId = null,
-    /// Paste an AI Gateway or Gemini API key instead of signing in through the browser.
     api_key: bool = false,
 };
 
 const LoginFlag = enum { api_key };
 const login_flag_ids = cli_flags.idTable(LoginFlag, &builtin_commands.login_options);
 
-/// `fx login [<provider>] [--api-key]`, in either order.
 fn parseLoginArgs(rest: []const [:0]const u8) error{ InvalidLoginProviderArgs, ApiKeyNeedsVercelOrGoogle }!LoginArgs {
     var parsed: LoginArgs = .{};
     var provider_arg: ?[]const u8 = null;
@@ -347,10 +322,6 @@ fn parseLoginArgs(rest: []const [:0]const u8) error{ InvalidLoginProviderArgs, A
     return parsed;
 }
 
-/// The provider `fx login` signs in to. With none named, fx asks in a terminal,
-/// as `/login` does in the TUI. `--api-key`, pipes, and scripts keep Vercel,
-/// so a run with no terminal never waits on the question (R5.2). Null when
-/// the person leaves the question without a choice.
 fn loginProvider(alloc: Allocator, deps: RunDeps, args: LoginArgs) !?model_provider.ProviderId {
     if (args.provider) |provider| return provider;
     if (args.api_key) return .gateway;
@@ -381,7 +352,6 @@ const LogoutArgs = struct {
 const LogoutFlag = enum { disconnect };
 const logout_flag_ids = cli_flags.idTable(LogoutFlag, &builtin_commands.google_logout_options);
 
-/// `fx logout [<provider>] [--disconnect]`, in either order.
 fn parseLogoutArgs(rest: []const [:0]const u8) error{ InvalidLogoutArgs, DisconnectNeedsGoogle }!LogoutArgs {
     var parsed: LogoutArgs = .{};
     var provider_arg: ?[]const u8 = null;
@@ -425,9 +395,7 @@ const SessionListOptions = struct {
     scope: session_store.SessionListScope = .current_workspace,
     limit: usize = session_store.session_list_default_limit,
     continuation: ?session_store.ResumableSessionContinuation = null,
-    /// `--live`: only the sessions an fx process has open now.
     live: bool = false,
-    /// The first paging flag given, which `--live` refuses.
     paging_flag: ?[]const u8 = null,
 };
 
@@ -457,7 +425,6 @@ const SessionDetailTarget = union(enum) {
 const SessionDetailOptions = struct {
     format: output_contracts.OutputFormat = .text,
     target: ?SessionDetailTarget = null,
-    /// `--tail`: only the last this many turns.
     tail: ?usize = null,
 
     fn deinit(self: *SessionDetailOptions, alloc: Allocator) void {
@@ -506,11 +473,8 @@ const WorkflowOptions = struct {
     }
 };
 
-/// An agent-run flag given a value it can't take, such as `--effort lots`.
 const BadAgentValue = struct { flag: []const u8, value: []const u8 };
 
-/// Applies one agent-run flag `match` from `docs`, noting a value the flag
-/// can't take in `bad`.
 fn applyAgentFlag(
     alloc: Allocator,
     agent: *agent_run_flags.Overrides,
@@ -567,9 +531,7 @@ const RunDeps = struct {
     load_catalog_startup_state_with_auth_mode: LoadCatalogStartupStateWithAuthModeFn = startup_state.loadCatalogStartupStateWithAuthMode,
     load_startup_status_with_auth_mode: LoadStartupStatusWithAuthModeFn = startup_state.loadStartupStatusWithAuthMode,
     load_hook_settings: LoadHookSettingsFn = config_runtime.loadMergedSettingsDetailed,
-    /// The hooks `fx status` shows. Tests stand in for it, so no test reads a real profile.
     status_hooks: StatusHooksFn = hook_verbs.statusHooks,
-    /// The hooks `fx doctor` checks. Tests stand in for it, so no test reads a real profile.
     summarize_hooks: doctor_runtime.HookSummaryFn = hook_verbs.loadSummary,
     environ_map: EnvironMapFn = environMapDefault,
     read_masked_key: ReadMaskedKeyFn = readMaskedKeyDefault,
@@ -586,8 +548,6 @@ fn stdoutIsTerminal(deps: RunDeps) bool {
 const GlobalLaunchArgs = struct {
     remaining: []const [:0]const u8,
     modifiers: LaunchModifiers = .{},
-    /// The one positional argument of `fx [flags] "<prompt>" [flags]`, borrowed
-    /// from the arguments. Only set by `parseLaunchFlags(.around_prompt)`.
     prompt: ?[]const u8 = null,
 
     fn deinit(self: *GlobalLaunchArgs, alloc: Allocator) void {
@@ -628,21 +588,12 @@ const LaunchFlag = enum {
 
 const launch_flag_ids = cli_flags.idTable(LaunchFlag, &builtin_commands.launch_options);
 
-/// Reads the global flags before a command or an interactive launch. When a
-/// flag repeats or conflicts, the last one wins. A malformed flag returns
-/// `error.InvalidFlag`; `launchFlagFailure` describes it.
-/// How `--model`, `--fast`, `--ultrafast`, and `--effort` reach the first turn
-/// is modeled in `tests/tla/cli/LaunchSelection.tla`.
 fn parseGlobalLaunchArgs(alloc: Allocator, args: []const [:0]const u8) !GlobalLaunchArgs {
     return parseLaunchFlags(alloc, args, .before_command);
 }
 
 const LaunchFlagMode = enum {
-    /// `fx [flags] <command> ...`: stop at the first argument that isn't a
-    /// launch flag, since it and everything after belong to the command.
     before_command,
-    /// `fx [flags] "<prompt>" [flags]`: launch flags anywhere, and exactly one
-    /// positional argument, the first prompt.
     around_prompt,
 };
 
@@ -669,7 +620,6 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
         .around_prompt => .init(&builtin_commands.launch_options, args),
     };
     while (try parser.next()) |item| {
-        // Prefix mode stops at positionals, so only the prompt mode sees one.
         const match = switch (item) {
             .option => |option| option,
             .positional => |positional| {
@@ -741,21 +691,14 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
     return .{ .remaining = args[parser.index..], .modifiers = modifiers, .prompt = prompt };
 }
 
-/// Returns the command that follows the supported global launch modifiers.
-/// Startup uses this same surface to select the full runtime configuration
-/// before the allocating parser runs.
 pub fn commandAfterGlobalLaunchArgs(args: []const [:0]const u8) ?[]const u8 {
     const remaining = argsAfterGlobalLaunchArgs(args);
     return if (remaining.len > 0) remaining[0] else null;
 }
 
-/// Why the global flags in `args` failed to parse, or null when they parse.
-/// A flag after a first prompt, as in `fx "fix it" --jsno`, is past the
-/// launch prefix, so the whole line is checked as well.
 fn launchFlagFailure(args: []const [:0]const u8) ?cli_flags.Failure {
     var parser: cli_flags.Parser = .initPrefix(&builtin_commands.launch_options, args);
     while (parser.next() catch return parser.failure) |_| {}
-    // Flags may also follow a resume word and its target, as in `fx -c --model x`.
     const rest = args[parser.index..];
     if (rest.len > 0 and isResumeWord(rest[0])) {
         return cli_flags.firstFailure(&builtin_commands.launch_options, rest[resumeHeadLen(rest, true)..]);
@@ -763,7 +706,6 @@ fn launchFlagFailure(args: []const [:0]const u8) ?cli_flags.Failure {
     return cli_flags.firstFailure(&builtin_commands.launch_options, args);
 }
 
-/// Every flag plain `fx` reads, so an unknown one can get a suggestion.
 const launch_suggestion_options = builtin_commands.launch_options ++ [_]command_specs.OptionDoc{
     .{ .flag = "--help", .description = "" },
     .{ .flag = "--version", .description = "" },
@@ -771,8 +713,6 @@ const launch_suggestion_options = builtin_commands.launch_options ++ [_]command_
     .{ .flag = "--resume", .description = "" },
 };
 
-/// The unknown flag that follows the launch flags in `args`, with the
-/// nearest flag `fx` knows. Slices borrow from `args`.
 fn unknownLaunchFlagFailure(args: []const [:0]const u8) ?cli_flags.Failure {
     const remaining = argsAfterGlobalLaunchArgs(args);
     if (remaining.len == 0) return null;
@@ -780,8 +720,6 @@ fn unknownLaunchFlagFailure(args: []const [:0]const u8) ?cli_flags.Failure {
         .{ .unknown = .{ .flag = remaining[0], .suggestion = null } };
 }
 
-/// Writes the line for a first argument that plain `fx` can't take as a
-/// command, a flag, or a prompt.
 fn writeLaunchWordProblem(
     writer: *std.Io.Writer,
     command_catalog: CommandCatalog,
@@ -809,7 +747,6 @@ fn writeLaunchWordProblem(
         },
         error.EmptyLaunchPrompt => try writer.writeAll("fx: the prompt is empty\n"),
         error.UnquotedPrompt => {
-            // The shell split the prompt into words; show them quoted.
             try writer.writeAll("fx: put the prompt in quotes: fx \"");
             var parser: cli_flags.Parser = .init(&builtin_commands.launch_options, args);
             var first = true;
@@ -827,7 +764,6 @@ fn writeLaunchWordProblem(
     }
 }
 
-/// The prompt given with `-p` or `--print`, for the `fx ask` hint.
 fn printFlagPrompt(remaining: []const [:0]const u8) ?[]const u8 {
     if (remaining.len == 0) return null;
     if (std.mem.startsWith(u8, remaining[0], "--print=")) {
@@ -844,9 +780,6 @@ pub fn argsAfterGlobalLaunchArgs(args: []const [:0]const u8) []const [:0]const u
     return args[parser.index..];
 }
 
-/// Whether `args` start the interactive app. This is the decision that
-/// `parseInteractiveLaunch` makes: no words, or a launch command, but not a help
-/// request. It allocates nothing, so it can run before the launch is parsed.
 pub fn isInteractiveInvocation(command_catalog: CommandCatalog, args: []const [:0]const u8) bool {
     const effective_args = argsAfterGlobalLaunchArgs(args);
     if (effective_args.len == 0) return true;
@@ -953,8 +886,6 @@ pub const InteractiveLaunchParseResult = union(enum) {
     noninteractive: NonInteractiveLaunch,
 };
 
-/// Parses the shared interactive launch language without dispatching commands.
-/// Returned launch values own their allocations and must be deinitialized.
 pub fn parseInteractiveLaunch(
     alloc: Allocator,
     args: []const [:0]const u8,
@@ -1000,10 +931,6 @@ pub fn parseInteractiveLaunch(
             const head_len = if (has_upgrade_relaunch) resume_line.len else resumeHeadLen(resume_line, invocation.top_level_alias);
             var prompt: ?[]const u8 = null;
             if (resume_line.len > head_len) {
-                // Launch flags may follow the resume word and its target, as in
-                // `fx -c --model x` or `fx session resume last --fast`. They're
-                // read together with the flags before the resume word, so the
-                // last one still wins.
                 const before = args[0 .. args.len - effective_args.len];
                 const after = resume_line[head_len..];
                 const line = try alloc.alloc([:0]const u8, before.len + after.len);
@@ -1011,11 +938,7 @@ pub fn parseInteractiveLaunch(
                 @memcpy(line[0..before.len], before);
                 @memcpy(line[before.len..], after);
                 var launch = parseLaunchFlags(alloc, line, .around_prompt) catch |err| {
-                    // A second word after the target is a malformed resume,
-                    // not an unquoted prompt.
                     if (err == error.UnquotedPrompt) return error.InvalidResumeArgs;
-                    // A removed resume spelling, such as `--id`, keeps its own
-                    // hint instead of reading as an unknown launch flag.
                     if (err == error.InvalidFlag) {
                         if (parseResumeArgs(alloc, resume_line, invocation.top_level_alias)) |parsed_target| {
                             var unused = parsed_target;
@@ -1024,8 +947,6 @@ pub fn parseInteractiveLaunch(
                     }
                     return err;
                 };
-                // `fx -c` and `fx -r` take a first prompt; `fx session resume`
-                // doesn't.
                 if (launch.prompt != null and !invocation.top_level_alias) {
                     launch.deinit(alloc);
                     return error.InvalidResumeArgs;
@@ -1061,8 +982,6 @@ pub fn parseInteractiveLaunch(
             .command_typo => return error.UnknownCommandTypo,
             .removed_setup => return error.RemovedSetupCommand,
             .prompt => {
-                // Read the whole line again so launch flags may also follow
-                // the prompt, as in `fx "fix the bug" --model x`.
                 var with_prompt = try parseLaunchFlags(alloc, args, .around_prompt);
                 errdefer with_prompt.deinit(alloc);
                 var initial_prompt: ?[]u8 = null;
@@ -1086,13 +1005,6 @@ pub fn parseInteractiveLaunch(
     } };
 }
 
-/// How many leading words of a resume line name what to resume: the resume
-/// word, when `has_resume_word` (`-c`, `-r`, `--resume`), and its target.
-/// `-c`, `--continue`, and `--resume=<id>` carry their target. `-r` and
-/// `--resume` take the next word as theirs unless it's a long flag, because
-/// a session ID can start with a single dash; `fx session resume` does the
-/// same with its first word. Every word after these is a launch flag or, for
-/// the resume flags, the first prompt.
 fn resumeHeadLen(line: []const [:0]const u8, has_resume_word: bool) usize {
     var len: usize = 0;
     if (has_resume_word) {
@@ -1112,24 +1024,17 @@ fn isResumeWord(word: []const u8) bool {
 }
 
 const LaunchWord = enum {
-    /// Handled by command dispatch, such as `--version`.
     command_line,
-    /// `-p` or `--print`, the one-shot flag of other agents.
     print_flag,
     unknown_flag,
-    /// A near miss for a command name, such as `stauts`, or a flag name
-    /// typed without its dashes, such as `version`.
     command_typo,
-    /// `fx setup`, a removed spelling that names its replacement.
     removed_setup,
     prompt,
 };
 
-/// Decides what plain `fx` does with a first argument that isn't a command.
 const removed_setup_word = "setup";
 
 fn classifyLaunchWord(command_catalog: CommandCatalog, word: []const u8) LaunchWord {
-    // `fx -- "-x"` lets a prompt start with a dash.
     if (std.mem.eql(u8, word, "--")) return .prompt;
     if (std.mem.eql(u8, word, removed_setup_word)) return .removed_setup;
     if (word.len > 0 and word[0] == '-') {
@@ -1146,12 +1051,7 @@ fn isPrintFlag(arg: []const u8) bool {
         std.mem.startsWith(u8, arg, "--print=");
 }
 
-/// The command or flag a mistyped first word most likely meant, such as
-/// `status` for `stauts` or `--version` for `version`. Words of four letters
-/// or fewer allow one edit and longer words two, so a short prompt such as
-/// `add` isn't taken for a typo of `acp`.
 fn launchWordSuggestion(command_catalog: CommandCatalog, word: []const u8) ?[]const u8 {
-    // Flag names people type without their dashes.
     const bare_flags = [_]struct { word: []const u8, flag: []const u8 }{
         .{ .word = "version", .flag = "--version" },
         .{ .word = "continue", .flag = "--continue" },
@@ -1159,11 +1059,8 @@ fn launchWordSuggestion(command_catalog: CommandCatalog, word: []const u8) ?[]co
     for (bare_flags) |entry| {
         if (std.mem.eql(u8, word, entry.word)) return entry.flag;
     }
-    // Four letters or fewer get one edit, so a prompt word such as `add` isn't
-    // taken for a mistyped command.
     var nearest: cli_flags.Nearest = .{ .word = word, .max_edits = if (word.len <= 4) 1 else 2 };
     for (command_catalog.specs) |spec| {
-        // `fx resume` is removed; its typos shouldn't point back to it.
         if (spec.kind == .@"resume") continue;
         const names = [_][]const []const u8{ &.{spec.token}, spec.aliases };
         for (names) |group| for (group) |name| {
@@ -1174,14 +1071,10 @@ fn launchWordSuggestion(command_catalog: CommandCatalog, word: []const u8) ?[]co
     return nearest.best;
 }
 
-/// Detects `fx <subcommand> --help` / `-h` and returns the subcommand kind so the
-/// caller can render command-specific help. Top-level `fx --help`/`fx help` are
-/// handled separately and intentionally excluded here.
 fn topLevelHelpRequest(command_catalog: CommandCatalog, args: []const [:0]const u8) ?TopLevelKind {
     if (args.len < 2) return null;
     const kind = command_specs.topLevelKindFromToken(command_catalog, args[0]) orelse return null;
     if (kind == .help) return null;
-    // `fx resume` was removed, so its help request gets the removal hint.
     if (kind == .@"resume" and std.mem.eql(u8, args[0], "resume")) return null;
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return kind;
@@ -1189,11 +1082,6 @@ fn topLevelHelpRequest(command_catalog: CommandCatalog, args: []const [:0]const 
     return null;
 }
 
-/// Runs the command `args` name. A command that ends because fx couldn't
-/// write its own output, stdout or stderr, returns `error.OutputWriteFailed`
-/// in place of the `error.WriteFailed` a failed write gives, which on its own
-/// reads as a dropped connection, and one whose output reader went away, as
-/// `head` does, returns `error.OutputReaderGone`.
 pub fn runIfRequested(alloc: Allocator, args: []const [:0]const u8, cfg: Config) !RunResult {
     var output: OwnOutput = .{};
     return runIfRequestedWithDeps(alloc, args, cfg, .{ .stdout_ctx = &output, .stderr_ctx = &output }) catch |err| {
@@ -1201,8 +1089,6 @@ pub fn runIfRequested(alloc: Allocator, args: []const [:0]const u8, cfg: Config)
     };
 }
 
-/// Whether a write to fx's own stdout or stderr failed during a command, or
-/// found its reader gone.
 const OwnOutput = struct {
     failed: std.atomic.Value(bool) = .init(false),
     reader_gone: std.atomic.Value(bool) = .init(false),
@@ -1216,7 +1102,6 @@ const OwnOutput = struct {
         }
     }
 
-    /// The error the command reports for `err`.
     fn commandError(self: *const OwnOutput, err: anyerror) anyerror {
         if (err != error.WriteFailed and err != error.BrokenPipe) return err;
         if (self.reader_gone.load(.acquire)) {
@@ -1231,7 +1116,6 @@ const OwnOutput = struct {
 
 test "a command that ends because fx couldn't write its output reports that write" {
     var output: OwnOutput = .{};
-    // A failed write elsewhere, such as to the network, keeps its name.
     try std.testing.expectEqual(@as(anyerror, error.WriteFailed), output.commandError(error.WriteFailed));
     OwnOutput.noteFailure(&output, error.WriteFailed);
     try std.testing.expectEqual(@as(anyerror, error.OutputWriteFailed), output.commandError(error.WriteFailed));
@@ -1241,7 +1125,6 @@ test "a command that ends because fx couldn't write its output reports that writ
 test "a command whose output reader went away reports that, however the write failed" {
     var output: OwnOutput = .{};
     OwnOutput.noteFailure(&output, error.BrokenPipe);
-    // A writer that only reports `WriteFailed`, such as `DepsWriter`, too.
     try std.testing.expectEqual(@as(anyerror, error.OutputReaderGone), output.commandError(error.WriteFailed));
     try std.testing.expectEqual(@as(anyerror, error.OutputReaderGone), output.commandError(error.BrokenPipe));
     try std.testing.expectEqual(@as(anyerror, error.NoSpaceLeft), output.commandError(error.NoSpaceLeft));
@@ -1468,9 +1351,6 @@ fn activateProviderSelection(
     };
 }
 
-/// `FX_TRACE` and `FX_TRACE_LOG` keep a trace for the auth commands, such as
-/// why a sign-in starts on the first team, and for `fx acp`, such as the frames
-/// it refuses. Without a working directory the command goes on without one.
 fn configureCommandTrace(alloc: Allocator) void {
     const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return;
     defer alloc.free(workspace_root);
@@ -1533,8 +1413,6 @@ fn activateProviderSelectionFallible(
                 const detail = try config_runtime.unknownProviderMessage(alloc, target.label());
                 defer alloc.free(detail);
                 try writeProviderActivationError(alloc, deps, caller, detail);
-                // A name fx doesn't know is a bad argument, so the caller
-                // exits as a usage error.
                 return error.UnknownConfiguredProvider;
             },
             error.ConfiguredProviderChanged, error.ConfiguredProviderRemoved => return err,
@@ -1572,8 +1450,6 @@ fn activateProviderSelectionFallible(
 
     const previous_provider: model_provider.ProviderId = settings.provider orelse .gateway;
     const already_selected = previous_provider.eql(target);
-    // A selected provider without a persisted model still needs one chosen
-    // below; FX_MODEL only covers a single run, so it does not count here.
     const has_persisted_model = if (config_runtime.selectProviderModel(cfg.default_model, &settings, target, null)) |_| true else |_| false;
     if (caller == .provider_command and already_selected and has_persisted_model and
         (cfg.auth_mode == .host_managed or prepared_credential != null))
@@ -1737,7 +1613,6 @@ fn activateProviderSelectionFallible(
                         credits_task.cancel.store(true, .seq_cst);
                         break;
                     }
-                    // Poll the concurrent credits task until it finishes or hits the wait budget (RULES.md R2.3).
                     io_mod.sleep(team_credits_poll_ms * std.time.ns_per_ms);
                 }
                 const finished_in_time = credits_task.done.load(.acquire);
@@ -1899,7 +1774,6 @@ fn runNonInteractiveWithDeps(
         return .handled_success;
     }
 
-    // The MCP verbs print their own help, and pass `-h` after `--` to the server.
     if (topLevelHelpRequest(cfg.command_catalog, effective_args)) |kind| if (kind != .mcp) {
         const text = try command_specs.renderTopLevelCommandHelp(alloc, cfg.command_catalog, kind);
         defer alloc.free(text);
@@ -1933,8 +1807,6 @@ fn runNonInteractiveWithDeps(
                 },
             };
             defer acp_opts.deinit(alloc);
-            // `--log-file` wins over FX_TRACE, FX_TRACE_LOG and FX_TRACE_STDERR:
-            // the server opens it, and the trace can be set up only once.
             if (acp_opts.log_file == null) configureCommandTrace(alloc);
             try cfg.acp_runner.run(alloc, .{
                 .auth_mode = cfg.auth_mode,
@@ -2003,7 +1875,6 @@ fn runNonInteractiveWithDeps(
             if (login_provider == .google) {
                 return runGooglePlanLogin(alloc, cfg, deps);
             }
-            // Preserve the original `fx login` behavior for scripts and users.
             runProviderLogin(alloc, cfg, login_provider) catch |err| {
                 if (isTerminalOrOutputGone(err)) return err;
                 try writeProviderLoginFailure(alloc, deps, login_provider, .provider_login, err);
@@ -2059,7 +1930,6 @@ fn runNonInteractiveWithDeps(
                 return .handled_success;
             }
             configureCommandTrace(alloc);
-            // Preserve the original `fx logout` behavior for scripts and users.
             const login_provider = logout_args.provider orelse .gateway;
             if (login_provider == .codex) {
                 const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.codex };
@@ -2270,7 +2140,6 @@ fn runNonInteractiveWithDeps(
             const fx_home = try profile_paths.activeRoot(alloc, io_mod.homeDir());
             defer if (fx_home) |path| alloc.free(path);
             snapshot.fx_home = fx_home;
-            // The hooks line reads the same files `fx hook list` reads. Its strings live until this command returns.
             var hooks_arena = std.heap.ArenaAllocator.init(alloc);
             defer hooks_arena.deinit();
             snapshot.hooks = deps.status_hooks(hooks_arena.allocator(), startup.experimental_hooks, io_mod.homeDir(), startup.workspace_root);
@@ -2891,8 +2760,6 @@ fn runGithubWorkflow(
     return .handled_success;
 }
 
-/// Parses the draft from the completed final response only, so text the model
-/// wrote before a tool call never becomes the title or body.
 fn draftFromRun(alloc: Allocator, run_result: cli_ask.PromptRunResult) !github_publish.Draft {
     return github_publish.parseDraft(alloc, run_result.final_source);
 }
@@ -2905,8 +2772,6 @@ fn writeStderr(deps: RunDeps, text: []const u8) !void {
     try deps.write_stderr(deps.stderr_ctx, text);
 }
 
-/// Reads and stores an AI Gateway API key. `command` names the command in
-/// failure messages, such as `fx login`.
 fn runPasteSetup(
     alloc: Allocator,
     secret_store: host.SecretStore,
@@ -3068,8 +2933,6 @@ fn promptYesNoConsentRetry(deps: RunDeps) !bool {
 }
 
 fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
-    // A closed stderr pipe ends the command as an output reader gone (exit 141). Only this prompt
-    // needs BrokenPipe here, so isTerminalOrOutputGone stays as its other callers expect.
     writeStderr(deps, "Retry sign-in and ask for permission again? [y/N] ") catch |err| {
         if (isTerminalOrOutputGone(err) or err == error.BrokenPipe) return err;
         return false;
@@ -3092,8 +2955,6 @@ fn storeGeminiInteractiveDefault(_: ?*anyopaque) host.SecretStoreWriteError!bool
     return gemini_api_key.storeInteractive();
 }
 
-/// Reads a Gemini API key with the same choice as the AI Gateway paste: the
-/// Keychain prompt when it stores the key, otherwise the hidden input here.
 fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bool {
     if (!try deps.setup_terminal_available(deps.setup_ctx)) {
         try writePasteFailure(alloc, deps, command, "an interactive terminal is required to paste an API key");
@@ -3179,9 +3040,6 @@ fn runGoogleLogout(alloc: Allocator, cfg: Config, deps: RunDeps, disconnect: boo
     return .handled_success;
 }
 
-/// Whether stdin and stderr are terminals a key can be pasted into. A
-/// terminal that hung up is an error, so the command ends quietly instead of
-/// saying it needs a terminal.
 fn setupTerminalAvailableDefault(_: ?*anyopaque) error{TerminalHungUp}!bool {
     terminal_hangup.requireTerminals(std.posix.STDIN_FILENO, std.posix.STDERR_FILENO) catch |err| switch (err) {
         error.NotATerminal => return false,
@@ -3217,9 +3075,6 @@ fn readMaskedKeyDefault(
         switch (byte[0]) {
             '\r', '\n' => {
                 if (input.items.len == 0) continue;
-                // toOwnedSlice shrinks through realloc, which may move the buffer
-                // and free the original without zeroing it. Copy out and wipe the
-                // source so no unzeroed key is left behind in freed memory.
                 const owned = try alloc.dupe(u8, input.items);
                 secret.zeroAndFree(alloc, input.allocatedSlice());
                 input = .empty;
@@ -3304,7 +3159,6 @@ fn writeConfigDiagnostics(
         var notice_writer: std.Io.Writer.Allocating = .init(alloc);
         defer notice_writer.deinit();
         if (note) |text| {
-            // The same label `fx ask` and the TUI give this diagnostic.
             const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
             try notice_writer.writer.print("fx: {s}: {s}", .{ label, text });
         } else {
@@ -3468,7 +3322,6 @@ fn writeFdAll(fd: std.posix.fd_t, text: []const u8) !void {
     while (remaining.len > 0) {
         const written = std.c.write(fd, remaining.ptr, remaining.len);
         if (written <= 0) {
-            // Preserve PIPE and IO so callers separate pipe closes and terminal hang-ups from generic write errors.
             if (written < 0) switch (std.posix.errno(written)) {
                 .PIPE => return error.BrokenPipe,
                 .IO => return error.InputOutput,
@@ -3500,10 +3353,6 @@ fn localMcpView(
     };
 }
 
-/// `fx hook`: runs the verbs in `hook_verbs.zig`, the same code the TUI's `/hook` runs. The settings and
-/// the workspace are read only when a verb runs. A usage error, and fx's own agent asking for a refused
-/// trust change, read nothing. A settings file that does not parse is ignored with its diagnostic, as
-/// `fx status` ignores it: hooks stay off and the verb still runs.
 fn runTopLevelHook(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunResult {
     _ = cfg;
     const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
@@ -3513,8 +3362,6 @@ fn runTopLevelHook(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, de
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
     defer alloc.free(workspace_root);
     debug_trace.configureFromEnv(alloc, workspace_root);
-    // The same loader and the same `experimental.hooks` value `fx status` reads. Unlike the startup state
-    // loader, it has no guard for a rejected profile, so a malformed file is a diagnostic, not a failure.
     var detailed = deps.load_hook_settings(alloc, workspace_root) catch |err| {
         try writeStderrLine(alloc, deps, "fx hook: could not read settings: {s}\n", @errorName(err));
         return .handled_failure;
@@ -3524,7 +3371,6 @@ fn runTopLevelHook(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, de
     return printHookRun(alloc, deps, rest, detailed.settings.experimental_hooks orelse false, workspace_root, agent_is_fx);
 }
 
-/// Runs the verbs with buffered output, then writes that output to the terminal.
 fn printHookRun(
     alloc: Allocator,
     deps: RunDeps,
@@ -3537,8 +3383,6 @@ fn printHookRun(
     defer stdout_text.deinit();
     var stderr_text: std.Io.Writer.Allocating = .init(alloc);
     defer stderr_text.deinit();
-    // A signal ends the hook group too (R3.9). Only this command-line path installs the handlers: the TUI runs the same
-    // verbs on its job thread, and a handler there would replace the TUI's own signal closer (R2.5).
     const code = blk: {
         hooks_host.installExitSignals(&hooks_host.surface_exit_signals);
         defer hooks_host.restoreExitSignals(&hooks_host.surface_exit_signals);
@@ -3644,7 +3488,6 @@ fn runModVerbs(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !Run
     var err_buffer: [512]u8 = undefined;
     var out: DepsWriter = .init(deps, .stdout, &out_buffer);
     var err: DepsWriter = .init(deps, .stderr, &err_buffer);
-    // An error message after stdout hung up would show after the hang-up.
     err.quiet_after = &out;
     const code = mod_verbs.run(.{
         .gpa = alloc,
@@ -3654,7 +3497,6 @@ fn runModVerbs(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !Run
         .home = home,
         .err_hung_up = .{ .ctx = &err, .check = DepsWriter.hungUpProbe },
     }, args);
-    // A stream that hung up ends the command as a hang-up, whatever the verb reported.
     if (out.hungUp() or err.hungUp()) return error.TerminalHungUp;
     return switch (code) {
         0 => .handled_success,
@@ -3663,7 +3505,6 @@ fn runModVerbs(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !Run
     };
 }
 
-/// `fx mcp`: the verbs `/mcp` shares.
 fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunResult {
     const home = io_mod.homeDir() orelse {
         try writeStderr(deps, "fx mcp: " ++ io_mod.no_home_dir_reason ++ "\n");
@@ -3671,7 +3512,6 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
     };
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
     defer alloc.free(workspace_root);
-    // `FX_TRACE` and `FX_TRACE_LOG` keep a trace here, as in the shell.
     debug_trace.configureFromEnv(alloc, workspace_root);
     const args = try alloc.alloc([]const u8, rest.len);
     defer alloc.free(args);
@@ -3680,7 +3520,6 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
     var err_buffer: [512]u8 = undefined;
     var out: DepsWriter = .init(deps, .stdout, &out_buffer);
     var err: DepsWriter = .init(deps, .stderr, &err_buffer);
-    // An error message after stdout hung up would show after the hang-up.
     err.quiet_after = &out;
     var hosts: CliMcpHosts = .{ .alloc = alloc, .cfg = cfg, .workspace_root = workspace_root };
     const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.mcp_kept };
@@ -3694,7 +3533,6 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
         .hosts = .{ .context = &hosts, .get = CliMcpHosts.get, .release = CliMcpHosts.release, .changed = CliMcpHosts.changed },
         .kept_sign_outs = .{ .transport = cfg.gateway_provider.oauth_transport, .notice = wait_line.notice() },
     }, args);
-    // A stream that hung up ends the command as a hang-up, whatever the verb reported.
     if (out.hungUp() or err.hungUp()) return error.TerminalHungUp;
     return switch (code) {
         0 => .handled_success,
@@ -3703,7 +3541,6 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
     };
 }
 
-/// A host made for one `fx mcp` command.
 const CliMcpHosts = struct {
     alloc: Allocator,
     cfg: Config,
@@ -3715,8 +3552,6 @@ const CliMcpHosts = struct {
         return load(self.alloc, self.workspace_root, self.cfg.tool_set.registry, .{ .notify = notify });
     }
 
-    /// `fx mcp` exits after its one command, so nothing waits for the
-    /// servers; a logout already waited for its revocation.
     fn release(_: *anyopaque, _: *mcp_host.Host) void {
         mcp_host.signalServersForExit();
     }
@@ -3724,26 +3559,18 @@ const CliMcpHosts = struct {
     fn changed(_: *anyopaque) void {}
 };
 
-/// Streams through `deps`, so `login` shows its address while it waits.
 const DepsWriter = struct {
     deps: RunDeps,
     stream: enum { stdout, stderr },
     interface: std.Io.Writer,
-    /// The error the stream failed with, which `std.Io.Writer` cannot carry.
     failure: ?anyerror = null,
-    /// The stream whose hang-up ends the command: once it hung up, this one
-    /// drops what it is given, so nothing shows after the hang-up
-    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     quiet_after: ?*const DepsWriter = null,
 
-    /// Whether the stream failed because its terminal hung up, which the caller
-    /// ends quietly, as `commandFailure` does.
     fn hungUp(self: *const DepsWriter) bool {
         const failure = self.failure orelse return false;
         return failure == error.TerminalHungUp;
     }
 
-    /// `hungUp` as a `verbs.HangUpProbe` check, for a verb that asks about this stream.
     fn hungUpProbe(ctx: *const anyopaque) bool {
         const self: *const DepsWriter = @ptrCast(@alignCast(ctx));
         return self.hungUp();
@@ -3944,9 +3771,6 @@ fn writeUsageOrJsonError(
     }
 }
 
-/// The options a command's parser reads through `cli_flags`, so a usage
-/// error can say which flag was wrong. Commands with their own parser are
-/// absent.
 fn parsedOptions(kind: TopLevelKind) ?[]const command_specs.OptionDoc {
     return switch (kind) {
         .status, .models, .permissions, .credits => &builtin_commands.json_only_options,
@@ -3967,7 +3791,6 @@ fn parsedOptions(kind: TopLevelKind) ?[]const command_specs.OptionDoc {
     };
 }
 
-/// Writes `fx <command>: <problem>` when `flagProblem` finds one.
 fn writeFlagFailure(alloc: Allocator, deps: RunDeps, kind: TopLevelKind, args: anytype) !void {
     const problem = try flagProblem(alloc, kind, args) orelse return;
     defer alloc.free(problem);
@@ -3976,13 +3799,8 @@ fn writeFlagFailure(alloc: Allocator, deps: RunDeps, kind: TopLevelKind, args: a
     try writeStderr(deps, "\n");
 }
 
-/// What is wrong with the flags in `args`: a malformed flag, or a value
-/// outside the range its placeholder names, such as `--limit <1-100>`.
-/// Null when the flags are fine. The caller frees the result.
 fn flagProblem(alloc: Allocator, kind: TopLevelKind, args: anytype) !?[]u8 {
     const docs = parsedOptions(kind) orelse return null;
-    // `fx session` and `fx config` read operands that may start with a dash,
-    // such as an ID or `-5`; report what their parsers hit.
     const parser: cli_flags.Parser = switch (kind) {
         .session, .config => .initDashOperands(docs, args),
         else => .init(docs, args),
@@ -4118,8 +3936,6 @@ fn workflowLanguagePlaceholder() types.ConversationLanguage {
     return types.ConversationLanguage.default();
 }
 
-/// The session modes `fx status` reports, so a client can show the mode
-/// choice before an ACP session exists. Null for a registry without modes.
 fn statusModes(registry: mode_registry.Registry, permission_mode: types.PermissionMode) ?output_contracts.StatusSnapshot.SessionModes {
     if (registry.modes.len == 0) return null;
     return .{ .current = registry.startingModeId(permission_mode), .all = registry.modes };
@@ -4173,9 +3989,6 @@ fn permissionRulesForSnapshot(alloc: Allocator, active_rules: anytype) !types.Pe
     return .{ .rules = rules };
 }
 
-/// One detail per id when the provider described its models, by the same capability merge a
-/// session uses for its effort and speed options; Ultrafast follows `model_capabilities.ultrafastSupported`. Empty when
-/// there are no entries. Names borrow from `entries`. Caller frees the returned slice.
 fn modelDetails(
     alloc: Allocator,
     ids: []const []const u8,
@@ -4203,8 +4016,6 @@ fn modelDetails(
     return details;
 }
 
-/// What `fx models` says when it could not load the catalog. A connection fx
-/// could not make is named as one. The caller owns the text.
 fn modelListFailureMessage(alloc: Allocator, failure: model_catalog.Failure, provider: model_provider.ProviderId) Allocator.Error![]u8 {
     if (failure.category == .transport) {
         return alloc.print(
@@ -4269,10 +4080,6 @@ fn writeJsonCommandFailureCode(
     try writeJsonLine(deps, json);
 }
 
-/// How `fx sessions` prints for a person: in color and fitted to the window
-/// when it writes to a terminal that takes color, with ages counted from
-/// now. A pipe, `NO_COLOR`, or `TERM=dumb` gets plain text with whole titles,
-/// and output a test captures is plain, so it reads the same everywhere.
 fn sessionListStyle(deps: RunDeps) output_contracts.ListStyle {
     const styled = deps.write_stdout == &writeRealStdout and
         terminal_env.stdoutIsTerminal() and
@@ -4363,7 +4170,6 @@ fn writeSessionFork(
     return .handled_success;
 }
 
-/// `fx sessions` on v2: the page v1 shows, from the v2 catalog.
 fn runSessionList(alloc: Allocator, deps: RunDeps, opts: SessionListOptions) !RunResult {
     var store = session_adapter.Store.openFromEnv(alloc) catch |err| {
         try writeLookupFailure(alloc, deps, "sessions", session_adapter.commandError(err), opts.format);
@@ -4384,9 +4190,6 @@ fn runSessionList(alloc: Allocator, deps: RunDeps, opts: SessionListOptions) !Ru
     return writeSessionList(alloc, deps, page, opts);
 }
 
-/// `fx sessions --live`: the sessions an fx process has open now, with
-/// their subagents (`session_adapter.listLive`). Reads every session in the
-/// scope and writes none.
 fn runLiveSessionList(alloc: Allocator, deps: RunDeps, opts: SessionListOptions) !RunResult {
     var store = session_adapter.Store.openFromEnv(alloc) catch |err| {
         try writeLookupFailure(alloc, deps, "sessions", session_adapter.commandError(err), opts.format);
@@ -4414,8 +4217,6 @@ fn runLiveSessionList(alloc: Allocator, deps: RunDeps, opts: SessionListOptions)
     return .handled_success;
 }
 
-/// `--live` with `--limit` or `--cursor`: it lists every live session at
-/// once, so it has no pages.
 fn writeLivePagingError(
     alloc: Allocator,
     command_catalog: CommandCatalog,
@@ -4453,10 +4254,7 @@ test "sessions convert reads its flags through the shared parser" {
     try std.testing.expectError(error.InvalidLocalSurfaceArgs, parseSessionConvertArgs(&.{"extra"}));
 }
 
-/// `fx sessions convert`: converts every v1 session v2 does not hold yet,
-/// and fails when it skipped any (D61).
 fn runSessionConvert(alloc: Allocator, deps: RunDeps, format: output_contracts.OutputFormat) !RunResult {
-    // Each conversion is traced (`[convert]`), as an open's is.
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
     defer alloc.free(workspace_root);
     debug_trace.configureFromEnv(alloc, workspace_root);
@@ -4503,9 +4301,6 @@ fn runSessionConvert(alloc: Allocator, deps: RunDeps, format: output_contracts.O
     return if (skipped.len == 0) .handled_success else .handled_failure;
 }
 
-/// `fx session last|{id}|{id}/{agent}` on v2, read without the session's
-/// lock (D37). `last` alone is a summary; with `--tail` it is the newest
-/// session's last turns.
 fn runSessionDetail(
     alloc: Allocator,
     deps: RunDeps,
@@ -4567,7 +4362,6 @@ fn writeRootDetail(
     return writeSessionDetail(alloc, deps, resumed.state, format, tail, null);
 }
 
-/// `fx session {id}/{agent}`: a subagent by the names its parents gave it.
 fn writeAgentDetail(
     alloc: Allocator,
     deps: RunDeps,
@@ -4598,8 +4392,6 @@ fn writeAgentDetail(
     return writeSessionDetail(alloc, deps, resumed.state, format, tail, target);
 }
 
-/// `text` is an agent address no subagent can have: says which part is at
-/// fault and why.
 fn writeAgentAddressInvalid(
     alloc: Allocator,
     deps: RunDeps,
@@ -4614,8 +4406,6 @@ fn writeAgentAddressInvalid(
     try writeStderrLine(alloc, deps, "fx session: {s}\n", message.written());
 }
 
-/// No subagent of `parent` goes by `name`: says so, with the names its
-/// subagents do go by.
 fn writeAgentMissing(
     alloc: Allocator,
     deps: RunDeps,
@@ -4640,7 +4430,6 @@ fn writeAgentMissing(
     try writeStderrLine(alloc, deps, "fx session: {s}\n", message.written());
 }
 
-/// `fx session recover` on v2 (D15): a copy up to the last good turn.
 fn runSessionRecovery(alloc: Allocator, deps: RunDeps, recovery: SessionRecoveryOptions) !RunResult {
     var store = session_adapter.Store.openFromEnv(alloc) catch |err| {
         try writeLookupFailure(alloc, deps, "session", session_adapter.commandError(err), recovery.format);
@@ -4649,7 +4438,6 @@ fn runSessionRecovery(alloc: Allocator, deps: RunDeps, recovery: SessionRecovery
     defer store.deinit(alloc);
     var recovered = session_adapter.recover(&store, alloc, recovery.session_id) catch |err| {
         const failure = session_adapter.commandError(err);
-        // A v1 folder others can write: the reason names it and its fix (D61).
         if (failure == error.DurablePathUnsafe and store.problem.len > 0) {
             try writeRecoveryUnsafe(alloc, deps, recovery.session_id, store.problem.text(), recovery.format);
             return .handled_failure;
@@ -4674,7 +4462,6 @@ fn runSessionRecovery(alloc: Allocator, deps: RunDeps, recovery: SessionRecovery
     return writeSessionRecovery(alloc, deps, result, recovery.format);
 }
 
-/// `reason` names a v1 folder others can write, and its fix (D61).
 fn writeRecoveryUnsafe(
     alloc: Allocator,
     deps: RunDeps,
@@ -4688,9 +4475,6 @@ fn writeRecoveryUnsafe(
     try writeSessionReasonLine(alloc, deps, message);
 }
 
-/// `fx session fork <last|id>` (D5): copies a saved or live root session up
-/// to its last finished turn. The result borrows the source id and the fork,
-/// which this function frees.
 fn runSessionFork(alloc: Allocator, deps: RunDeps, fork: SessionForkOptions) !RunResult {
     var store = session_adapter.Store.openFromEnv(alloc) catch |err| {
         try writeLookupFailure(alloc, deps, "session", session_adapter.commandError(err), fork.format);
@@ -4714,9 +4498,6 @@ fn runSessionFork(alloc: Allocator, deps: RunDeps, fork: SessionForkOptions) !Ru
     }, fork.format);
 }
 
-/// The saved session `fork` copies: the id given, or the newest one in this
-/// workspace for `last`. Null after a lookup failure has been written. Caller
-/// owns the id.
 fn resolveForkSource(
     alloc: Allocator,
     deps: RunDeps,
@@ -4815,8 +4596,6 @@ fn writeLookupFailure(
     }
 }
 
-/// `reason` names the file and the problem of a v1 session v1's reader
-/// refuses (D78), and is empty otherwise.
 fn writeSessionDetailFailure(
     alloc: Allocator,
     deps: RunDeps,
@@ -4837,7 +4616,6 @@ fn writeSessionDetailFailure(
             "session {s} uses an unsupported session version",
             .{session_id},
         ),
-        // A v1 folder others can write: the reason names it and its fix (D61).
         error.DurablePathUnsafe => if (reason.len > 0) try alloc.print(
             "session {s} can't be read safely: {s}",
             .{ session_id, reason },
@@ -4863,9 +4641,6 @@ fn writeSessionDetailFailure(
     try writeSessionReasonLine(alloc, deps, message);
 }
 
-/// `message` can name a file in a v1 session's folder, which may hold any
-/// bytes, so its line shows them as text (R4.6). JSON keeps the name as it
-/// is: its encoder escapes the bytes below U+0020, and a reader decodes it.
 fn writeSessionReasonLine(alloc: Allocator, deps: RunDeps, message: []const u8) !void {
     const line = try alloc.print("fx session: {f}\n", .{text_utils.terminalSafeTextLine(message)});
     defer alloc.free(line);
@@ -5123,8 +4898,6 @@ fn writeWorkspaceModifierUsage(deps: RunDeps) !void {
     );
 }
 
-/// For an agent-run flag before a command, says where it goes, as in
-/// `fx: put agent-run flags after the command, as in fx ask --model <id>`.
 fn writeModelModifierUsage(alloc: Allocator, deps: RunDeps, command: Command, modifiers: LaunchModifiers) !void {
     const example = firstAgentRunFlag(modifiers);
     const routing = modifiers.provider_order_override != null or modifiers.provider_strict_override != null;
@@ -5132,7 +4905,6 @@ fn writeModelModifierUsage(alloc: Allocator, deps: RunDeps, command: Command, mo
         .ask => "ask",
         .pr => "pr",
         .issue => "issue",
-        // ACP sessions don't apply gateway provider routing.
         .acp => if (routing) null else "acp",
         else => null,
     };
@@ -5144,7 +4916,6 @@ fn writeModelModifierUsage(alloc: Allocator, deps: RunDeps, command: Command, mo
     try writeStderr(deps, message);
 }
 
-/// The documented spelling of the first agent-run flag set before a command.
 fn firstAgentRunFlag(modifiers: LaunchModifiers) []const u8 {
     if (modifiers.permission_override != null) return "--permission-mode <mode>";
     if (modifiers.provider_override != null) return "--provider <name>";
@@ -5219,7 +4990,6 @@ test "ACP arguments take the agent-run flags and a log file" {
     try std.testing.expectError(error.InvalidAgentRunValue, parseAcpArgs(alloc, &.{ "--effort", "high effort" }, &bad));
     try std.testing.expectEqualStrings("--effort", bad.?.flag);
     try std.testing.expectEqualStrings("high effort", bad.?.value);
-    // ACP sessions don't apply gateway provider routing, so the flag isn't offered.
     try std.testing.expectError(error.InvalidAcpArgs, parseAcpArgs(alloc, &.{ "--provider-order", "a" }, &bad));
 }
 
@@ -5232,15 +5002,12 @@ test "pr and issue take the agent-run flags before their context" {
     try std.testing.expectEqualStrings("m", opts.agent.model.?);
     try std.testing.expectEqual(@as(usize, 2), opts.agent.provider_order.?.len);
     try std.testing.expect(opts.create);
-    // Flags after the context are part of it.
     try std.testing.expectEqualStrings("fix the --model x", opts.context);
 
     try std.testing.expectError(error.InvalidAgentRunValue, parseWorkflowArgs(alloc, &.{ "--permission-mode", "sometimes" }, &bad));
     try std.testing.expectEqualStrings("--permission-mode", bad.?.flag);
 }
 
-/// Prints the settings `fx config list` or `fx config get` asks for. `get` of a
-/// key that isn't set prints nothing and fails, as `git config get` does.
 fn runConfigSchema(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !RunResult {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -5269,9 +5036,6 @@ fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Opti
     };
     defer loaded.deinit(alloc);
 
-    // list shows what each file sets, as git config --list does. get without a
-    // scope reports the value a run uses, defaults included, so it reads the
-    // settings the runtime resolves.
     var resolved_arena: std.heap.ArenaAllocator = .init(alloc);
     defer resolved_arena.deinit();
     const shown: []const settings_entries.Entry = if (opts.scope == .all and opts.key != null)
@@ -5303,8 +5067,6 @@ fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Opti
         }
     }
 
-    // Like git config --get, a key with no value prints nothing and exits 1;
-    // JSON names the key, so a script can tell why.
     if (opts.format == .json and opts.key != null and entries.len == 0) {
         const message = try alloc.print("{s} isn't set", .{opts.key.?});
         defer alloc.free(message);
@@ -5317,8 +5079,6 @@ fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Opti
     return if (opts.key != null and entries.len == 0) .handled_failure else .handled_success;
 }
 
-/// The entries `fx config get` looks a key up in without a scope: each value
-/// as a run resolves it, through the same `resolveSettings` the session uses.
 fn resolvedConfigEntries(
     alloc: Allocator,
     arena: Allocator,
@@ -5330,8 +5090,6 @@ fn resolvedConfigEntries(
 ) ![]settings_entries.Entry {
     var detailed = try config_runtime.loadMergedSettingsDetailed(alloc, workspace_root);
     defer detailed.deinit(alloc);
-    // The same warnings fx status prints, such as a profile fx rejects, which
-    // explain a value shown as the default.
     if (format == .text) try writeConfigDiagnostics(alloc, deps, detailed.diagnostics);
     var state = startup_state.StartupState{ .agent_step_limit = cfg.default_agent_step_limit };
     defer state.deinit(alloc);
@@ -5339,7 +5097,6 @@ fn resolvedConfigEntries(
     try startup_state.resolveSettings(alloc, &state, &detailed);
     const selection = try config_runtime.selectProviderModel(cfg.default_model, &detailed.settings, null, config_runtime.modelEnvOverride());
     const entries = try cli_config.effectiveEntries(arena, &state, selection.provider, set);
-    // Values borrow from `state`, which is freed on return.
     for (entries) |*entry| entry.value = try dupeJsonValue(arena, entry.value);
     return entries;
 }
@@ -5359,8 +5116,6 @@ fn dupeJsonValue(arena: Allocator, value: std.json.Value) !std.json.Value {
 
 const workspace_write_message = "preferences apply to every workspace, so set and unset don't take --workspace";
 
-/// Saves what `fx config set` or `fx config unset` asks for to the profile's
-/// top level and prints one line naming the key, the value, and the file.
 fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !RunResult {
     var problem: cli_config.WriteProblem = .none;
     const planned = cli_config.change(opts, &problem) catch |err| {
@@ -5441,36 +5196,24 @@ fn parseDoctorArgs(args: []const [:0]const u8) !DoctorOptions {
     return options;
 }
 
-/// The network and process checks `fx doctor` started, until `wait` stops
-/// and joins them. Probes are allocated with `std.heap.c_allocator` and left
-/// to the process exit, which follows the report.
 const DoctorProbes = struct {
     deadline: i64,
-    /// The limit `deadline` ends, in milliseconds.
     limit_ms: i64,
     catalog: ?*doctor_probes.CatalogProbe = null,
-    /// The MCP server checks first, then gh.
     processes: std.ArrayList(*doctor_probes.ProcessProbe) = .empty,
     server_children: usize = 0,
-    /// The MCP server checks, which `wait` starts from as slots free.
     servers: doctor_probes.ServerChecks = .{},
     gh: ?*doctor_probes.ProcessProbe = null,
     waiters: std.Io.Group = .init,
     mcp_statuses: []const mcp_runtime.Status = &.{},
     mcp_checked: bool = false,
 
-    /// Starts the provider, MCP server, and gh checks. Whatever it started
-    /// before an error is still in `self`, for `wait` to stop.
     fn start(self: *DoctorProbes, cfg: Config, deps: RunDeps, snapshot: *const doctor_runtime.Snapshot, workspace_root: []const u8) !void {
         const probe_alloc = std.heap.c_allocator;
-        // An expired login is reported as it is: doctor never refreshes it. A
-        // configured provider's model list comes from its settings, with no
-        // request, so asking it would confirm nothing.
         if (snapshot.auth.missingHelp(.cli) == null and !snapshot.auth.expired and snapshot.model.len > 0 and snapshot.provider != .configured) {
             try self.startCatalog(cfg, deps, snapshot.model);
         }
         if (cfg.load_mcp_host) |load| {
-            // A config doctor cannot load is already a check of its own.
             const doctor_host = load(probe_alloc, workspace_root, cfg.tool_set.registry, .{}) catch |err| blk: {
                 debug_trace.logf("doctor", "MCP server checks skipped: host failed to load err={s}", .{@errorName(err)});
                 break :blk null;
@@ -5483,15 +5226,11 @@ const DoctorProbes = struct {
                 self.mcp_checked = true;
             }
         }
-        // gh matters only to fx pr and fx issue, which need a repository; outside
-        // one, doctor does not run it, so gh writes nothing on its behalf. Unit
-        // tests run inside this repository and must not reach GitHub.
         if (snapshot.in_git_repository and !builtin.is_test) {
             self.gh = try doctor_probes.startGh(probe_alloc, &self.waiters, &self.processes);
         }
     }
 
-    /// Starts the provider catalog request, when the provider has a catalog.
     fn startCatalog(self: *DoctorProbes, cfg: Config, deps: RunDeps, model: []const u8) !void {
         const probe_alloc = std.heap.c_allocator;
         const startup = try probe_alloc.create(startup_state.StartupState);
@@ -5499,7 +5238,6 @@ const DoctorProbes = struct {
             deps.load_catalog_startup_state_with_auth_mode(probe_alloc, cfg.secret_store, cfg.default_model, cfg.default_agent_step_limit, cfg.auth_mode, null, null)
         else
             deps.load_startup_state(probe_alloc, cfg.gateway_provider.oauth_transport, cfg.secret_store, cfg.default_model, cfg.default_agent_step_limit)) catch |err| {
-            // Startup itself refuses this setup, and the config check says why.
             debug_trace.logf("doctor", "provider check skipped: startup state failed err={s}", .{@errorName(err)});
             return;
         };
@@ -5517,14 +5255,10 @@ const DoctorProbes = struct {
         self.catalog = probe;
     }
 
-    /// Waits for the checks until the deadline, then stops and joins them.
-    /// The ending signal that stopped the checks, if one did.
     fn wait(self: *DoctorProbes) ?std.posix.SIG {
         return doctor_probes.wait(self.deadline, self.catalog, self.processes.items, &self.waiters, &self.servers);
     }
 
-    /// One line on a terminal's stderr while doctor waits on its network
-    /// checks, so a slow one does not look like a hang.
     fn writeWaitNotice(self: *const DoctorProbes, alloc: Allocator, progress: *DoctorProgress, provider: model_provider.ProviderId, deadline_ms: i64) !void {
         if (!progress.enabled) return;
         var servers: usize = 0;
@@ -5541,7 +5275,6 @@ const DoctorProbes = struct {
         progress.line(notice);
     }
 
-    /// The probe check lines, and what doctor found for each MCP server.
     fn checks(
         self: *const DoctorProbes,
         alloc: Allocator,
@@ -5557,9 +5290,6 @@ const DoctorProbes = struct {
     }
 };
 
-/// The line `fx logout` writes to a terminal's stderr while it waits for the
-/// provider to revoke the login, so a slow provider does not look like a hang.
-/// Like doctor's wait notice, pipes and unit tests never get it.
 const LogoutWaitLine = struct {
     deps: RunDeps,
     text: []const u8,
@@ -5568,12 +5298,8 @@ const LogoutWaitLine = struct {
     const codex = std.fmt.comptimePrint("revoking the Codex login at OpenAI (up to {d} s)...\n", .{request_s});
     const grok = std.fmt.comptimePrint("revoking the Grok login at xAI (up to {d} s)...\n", .{request_s});
     const google = std.fmt.comptimePrint("disconnecting your Google Account (up to {d} s)...\n", .{request_s});
-    /// The fx login asks for its issuer's endpoints, then revokes two tokens
-    /// (`login_flow.revokeLoggedOutSession`), each request with its own limit.
     const fx_login = std.fmt.comptimePrint("revoking the fx login at Vercel (up to {d} s)...\n", .{3 * request_s});
 
-    /// Before a retry of sign-outs that earlier logouts kept
-    /// (`pending_revocation.retry`), which sends one sign-out after another.
     const codex_kept = std.fmt.comptimePrint("revoking earlier Codex sign-outs at OpenAI (up to {d} s each)...\n", .{request_s});
     const grok_kept = std.fmt.comptimePrint("revoking earlier Grok sign-outs at xAI (up to {d} s each)...\n", .{request_s});
     const google_kept = std.fmt.comptimePrint("revoking earlier Google sign-outs (up to {d} s each)...\n", .{request_s});
@@ -5593,9 +5319,6 @@ const LogoutWaitLine = struct {
     }
 };
 
-/// Revokes the provider's sign-outs that earlier logouts kept because it did
-/// not confirm them (`pending_revocation`). A refused retry keeps them for the
-/// next one and prints nothing: the logout that kept them already warned.
 fn retryKeptSignOuts(alloc: Allocator, cfg: Config, deps: RunDeps, provider: model_provider.ProviderId) void {
     const transport = cfg.gateway_provider.oauth_transport;
     switch (provider) {
@@ -5619,15 +5342,10 @@ fn retryKeptSignOuts(alloc: Allocator, cfg: Config, deps: RunDeps, provider: mod
     }
 }
 
-/// Whether doctor's stderr is a terminal, for its wait notice.
 fn stderrIsTerminal() bool {
     return std.Io.File.stderr().isTty(io_mod.getIo()) catch false;
 }
 
-/// The local checks with the probe checks after them. The provider's answer
-/// replaces the local auth line, which only saw a credential; a credential
-/// the provider was asked about and never answered for is not confirmed.
-/// `unconfirmed` holds that line's detail, which the caller frees.
 fn mergeDoctorChecks(
     alloc: Allocator,
     local: []const doctor_runtime.Check,
@@ -5652,8 +5370,6 @@ fn mergeDoctorChecks(
     try out.appendSlice(alloc, probe_checks);
 }
 
-/// `fx doctor`: the local checks, then the provider, MCP, and gh checks
-/// under one deadline (`doctor_probes.zig`). Exits 1 when a check fails.
 fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) !RunResult {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
     defer alloc.free(workspace_root);
@@ -5663,7 +5379,6 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
         .erase = !terminal_env.dumbTerminal(),
     };
     if (progress.enabled) progress.columns = terminal_env.stderrColumns();
-    // Never leaves a progress line above the report, or above an error.
     defer progress.clear();
     if (progress.erase) progress.line("checking fx setup...\n");
     var mcp_inspection = try cfg.inspect_mcp_local_config(alloc, workspace_root);
@@ -5705,10 +5420,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
         .progress = .{ .context = &progress, .report = DoctorProgress.sessions },
         .limit_ms = if (opts.deep) null else deadline_ms,
     };
-    // Plain doctor checks the sessions while the network checks run, within
-    // their deadline. `--deep` has no limit, so it checks them after.
     const state_result: anyerror!void = if (opts.deep) {} else doctor_runtime.appendStateChecks(&state_checks, alloc, state_options);
-    // Runs on every path, so nothing doctor started outlives it.
     if (probes.wait()) |sig| doctor_probes.endBySignal(sig);
     try started;
     try state_result;
@@ -5749,13 +5461,8 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     return if (failed) .handled_failure else .handled_success;
 }
 
-/// Stops doctor's session check at its deadline, or when an ending signal
-/// reached doctor while its handler was in place. Each time it is asked, it
-/// also starts the queued MCP server checks a free slot allows, as `wait`
-/// does, so the session check costs them none of the limit.
 const DoctorSessionStop = struct {
     deadline: ?i64,
-    /// Null once `wait` has stopped the probes, as for `--deep`.
     probes: ?*DoctorProbes,
 
     fn requested(context: *anyopaque) bool {
@@ -5767,25 +5474,14 @@ const DoctorSessionStop = struct {
     }
 };
 
-/// What doctor is doing, on a terminal's stderr while it works: whole lines,
-/// then one line it rewrites in place. `clear` erases them all, so the
-/// report starts on a clean screen. Each line is cut to fit one row, since
-/// `clear` erases one row per line. Pipes and unit tests get none of it, and
-/// a `TERM=dumb` terminal, which cannot move the cursor, gets only the whole
-/// lines, which stay.
 const DoctorProgress = struct {
     deps: RunDeps,
     enabled: bool,
     erase: bool,
-    /// The terminal's width, when known. The lines are ASCII, so a byte is
-    /// a column.
     columns: ?usize = null,
-    /// Whole lines written since the last `clear`.
     lines: usize = 0,
-    /// Whether the cursor is at the end of a line `rewrite` wrote.
     open_line: bool = false,
 
-    /// `text` ends with a newline.
     fn line(self: *DoctorProgress, text: []const u8) void {
         if (!self.enabled) return;
         self.closeOpenLine();
@@ -5801,7 +5497,6 @@ const DoctorProgress = struct {
         self.open_line = true;
     }
 
-    /// `text` cut short of the last column, so it never wraps.
     fn fit(self: *const DoctorProgress, text: []const u8) []const u8 {
         const columns = self.columns orelse return text;
         return text[0..@min(text.len, columns -| 1)];
@@ -5851,8 +5546,6 @@ fn writeDoctorReport(alloc: Allocator, deps: RunDeps, snapshot: output_contracts
 const UpgradeFlag = enum { channel, json };
 const upgrade_flag_ids = cli_flags.idTable(UpgradeFlag, &builtin_commands.upgrade_options);
 
-/// On a `--channel` value that names no channel, sets `rejected_channel` to it,
-/// borrowed from `args`.
 fn parseUpgradeArgs(args: []const [:0]const u8, rejected_channel: *?[]const u8) !UpgradeOptions {
     var options = UpgradeOptions{};
     var parser: cli_flags.Parser = .init(&builtin_commands.upgrade_options, args);
@@ -5869,8 +5562,6 @@ fn parseUpgradeArgs(args: []const [:0]const u8, rejected_channel: *?[]const u8) 
     return options;
 }
 
-/// The line `fx upgrade --channel` prints after saving, so the user knows the
-/// channel persists and where. Caller owns the result.
 fn channelSavedLine(
     alloc: Allocator,
     channel: update_target.Channel,
@@ -5885,8 +5576,6 @@ fn channelSavedLine(
 const SessionListFlag = enum { live, all, limit, cursor, json };
 const session_list_flag_ids = cli_flags.idTable(SessionListFlag, &builtin_commands.sessions_options);
 
-/// The `sessions` arguments that name the list action. `fx sessions` lists by
-/// default, and `fx sessions ls` names the same action.
 fn sessionListArgs(rest: []const [:0]const u8) []const [:0]const u8 {
     if (rest.len > 0 and std.mem.eql(u8, rest[0], "ls")) return rest[1..];
     return rest;
@@ -6005,7 +5694,6 @@ fn parseWorkspaceArgs(args: []const [:0]const u8) !WorkspaceOptions {
     var options = WorkspaceOptions{};
     var parser: cli_flags.Parser = .init(&builtin_commands.workspace_options, args);
     while (parser.next() catch return error.InvalidWorkspaceArgs) |item| switch (item) {
-        // `--json` is the only flag.
         .option => options.format = .json,
         .positional => |arg| {
             if (positional_len >= positional.len) return error.InvalidWorkspaceArgs;
@@ -6040,19 +5728,12 @@ fn parseWorkspaceArgs(args: []const [:0]const u8) !WorkspaceOptions {
 const SessionFlag = enum { id, tail, json };
 const session_flag_ids = cli_flags.idTable(SessionFlag, &builtin_commands.session_options);
 
-/// The most turns `fx session --tail` takes, as its placeholder says.
 const session_tail_max = 1000;
 
-/// The flags and the one target shared by `fx session` and
-/// `fx session recover`. A repeated `--id` keeps its last value; two
-/// targets, or a positional target with `--id`, are an error.
 const SessionTargetArgs = struct {
     format: output_contracts.OutputFormat = .text,
-    /// Trimmed and non-empty; null when no target was given.
     target: ?[]const u8 = null,
-    /// The target came from `--id`, so `last` is a literal ID.
     exact_id: bool = false,
-    /// `--tail`, from 1 to `session_tail_max`; only `fx session` takes it.
     tail: ?usize = null,
 };
 
@@ -6104,7 +5785,6 @@ fn parseSessionRecoveryArgs(
     args: []const [:0]const u8,
 ) !SessionRecoveryOptions {
     const parsed = parseSessionTargetArgs(args) catch return error.InvalidSessionRecoveryArgs;
-    // A recovery copies the whole session; it shows no turns to tail.
     if (parsed.tail != null) return error.InvalidSessionRecoveryArgs;
     const target = parsed.target orelse return error.InvalidSessionRecoveryArgs;
     return .{
@@ -6118,7 +5798,6 @@ fn parseSessionForkArgs(
     args: []const [:0]const u8,
 ) !SessionForkOptions {
     const parsed = parseSessionTargetArgs(args) catch return error.InvalidSessionForkArgs;
-    // A fork copies up to a turn boundary; it shows no turns to tail.
     if (parsed.tail != null) return error.InvalidSessionForkArgs;
     const target = parsed.target orelse return error.InvalidSessionForkArgs;
     return .{
@@ -6163,9 +5842,6 @@ fn parseResumeArgs(
     return resumeValueTarget(alloc, args[0]);
 }
 
-/// The session a resume value names: `last`, a session's folder (a value
-/// that starts with `/`), or an exact ID. `--resume`, `-r`, and
-/// `session resume` all read their value here.
 fn resumeValueTarget(alloc: Allocator, value: []const u8) !ResumeTarget {
     const trimmed = std.mem.trim(u8, value, " \t\r\n");
     if (trimmed.len == 0) return error.InvalidResumeArgs;
@@ -6174,9 +5850,6 @@ fn resumeValueTarget(alloc: Allocator, value: []const u8) !ResumeTarget {
     return .{ .id = try alloc.dupe(u8, trimmed) };
 }
 
-/// Replaces a `--resume <folder>` target with the ID of the session the
-/// folder names. A folder that names no session in this profile is returned
-/// instead, and the target stays as it was.
 pub fn resolveResumeFolder(alloc: Allocator, target: *ResumeTarget) !?[]const u8 {
     const folder = switch (target.*) {
         .folder => |value| value,
@@ -6191,7 +5864,6 @@ pub fn resolveResumeFolder(alloc: Allocator, target: *ResumeTarget) !?[]const u8
     return null;
 }
 
-/// The hint for a removed spelling, such as `fx resume`, or null for any other error.
 fn removedSpellingHint(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.RemovedResumeLast => "fx: --resume-last was removed; use fx --resume last\n",
@@ -6205,15 +5877,12 @@ fn removedSpellingHint(err: anyerror) ?[]const u8 {
 }
 
 const WorkflowFlag = enum { permission_mode, ask, auto, full_access, yolo, provider, model, effort, fast, no_fast, ultrafast, no_ultrafast, provider_order, provider_strict, no_provider_strict, create };
-// `fx issue` documents the same flags as `fx pr`.
 const workflow_flag_ids = cli_flags.idTable(WorkflowFlag, &builtin_commands.pr_options);
 
-/// Reads `--auto` and `--create`, then joins the rest into the context.
 fn parseWorkflowArgs(alloc: Allocator, args: []const [:0]const u8, bad: *?BadAgentValue) !WorkflowOptions {
     var opts: WorkflowOptions = .{};
     errdefer opts.agent.deinit(alloc);
     var parser: cli_flags.Parser = .initPrefix(&builtin_commands.pr_options, args);
-    // Prefix mode stops at positionals, so every item is an option.
     while (parser.next() catch return error.InvalidWorkflowArgs) |item| {
         const id = workflow_flag_ids[item.option.index].?;
         if (agent_run_flags.fromId(id)) |flag| {
@@ -6225,10 +5894,6 @@ fn parseWorkflowArgs(alloc: Allocator, args: []const [:0]const u8, bad: *?BadAge
             else => unreachable,
         }
     }
-    // Context starts at the first argument that isn't a flag. A dash word
-    // there is a flag this command doesn't take, such as a typo, not
-    // context: context that starts with a dash follows `--`. Words after the
-    // context starts are all context.
     var context_start = parser.index;
     if (context_start < args.len) {
         const arg = args[context_start];
@@ -6487,7 +6152,6 @@ test "--instances takes a whole number of at least 1" {
         &.{@constCast("--instances=")},
     };
     for (invalid) |args| try std.testing.expectError(error.InvalidInstancesValue, parseGlobalLaunchArgs(std.testing.allocator, args));
-    // A bare `--instances` is the shared parser's missing value.
     try std.testing.expectError(error.InvalidFlag, parseGlobalLaunchArgs(std.testing.allocator, &.{@constCast("--instances")}));
     try std.testing.expectEqualStrings("--instances", launchFlagFailure(&.{@constCast("--instances")}).?.missing_value);
     try std.testing.expectEqualStrings("--instances takes a whole number of at least 1", globalLaunchErrorMessage(error.InvalidInstancesValue).?);
@@ -7383,8 +7047,6 @@ test "runIfRequested help writes top-level help" {
     try std.testing.expectEqualStrings("", capture.stderr.written());
 }
 
-// `builtins/mcp.zig` "fx mcp approve saves the approval of a project server"
-// checks what approving saves.
 test "top-level MCP approve runs without interactive startup" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7409,7 +7071,6 @@ test "top-level MCP approve runs without interactive startup" {
         testConfig(),
         deps,
     );
-    // The test config loads no host, so there is no project server to approve.
     try std.testing.expectEqual(RunResult.handled_failure, result);
     try std.testing.expectEqualStrings("", capture.stdout.written());
     try std.testing.expectEqualStrings("No project server named fixture in .mcp.json.\n", capture.stderr.written());
@@ -8364,7 +8025,6 @@ test "runIfRequested takes one argument that isn't a command as the first prompt
     }{
         .{ .args = &.{@constCast("wat")}, .prompt = "wat" },
         .{ .args = &.{@constCast("fix the login bug")}, .prompt = "fix the login bug" },
-        // Short words stay prompts rather than typos of short commands.
         .{ .args = &.{@constCast("add")}, .prompt = "add" },
         .{ .args = &.{ @constCast("--model"), @constCast("a"), @constCast("fix it") }, .prompt = "fix it", .model = "a" },
         .{ .args = &.{ @constCast("fix it"), @constCast("--model=b") }, .prompt = "fix it", .model = "b" },
@@ -8423,8 +8083,6 @@ test "runIfRequested takes a first prompt after a resume target" {
         try std.testing.expectEqualStrings("", capture.stderr.written());
     }
 
-    // A second word after the prompt is a usage error. Launch flags may
-    // follow the target or the prompt; another test covers them.
     const rejected = [_][]const [:0]const u8{
         &.{ @constCast("-r"), @constCast("a"), @constCast("b"), @constCast("c") },
         &.{ @constCast("-c"), @constCast("fix it"), @constCast("again") },
@@ -8618,7 +8276,6 @@ test "runIfRequested models json describes each model from its catalog entry" {
 
     const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ @constCast("models"), @constCast("--json") }, cfg, deps);
     try std.testing.expectEqual(RunResult.handled_success, result);
-    // The entry has the Ultrafast tier, but fx sends Ultrafast only to `openai/` models, so it is not offered.
     try std.testing.expectEqualStrings(
         "{\"kind\":\"models\",\"count\":1,\"shown_count\":1,\"more_count\":0,\"private_models_hidden\":false," ++
             "\"ids\":[\"private/blue-hornbill\"],\"models\":[{\"id\":\"private/blue-hornbill\",\"name\":\"Blue Hornbill\"," ++
@@ -8660,7 +8317,6 @@ test "modelDetails lets the catalog entry decide and keeps Ultrafast to the Gate
     defer std.testing.allocator.free(codex);
     try std.testing.expect(!codex[0].ultrafast);
 
-    // fx sends Ultrafast only to `openai/` models, so another catalog entry with the tier does not offer it.
     const off_route_entries = [_]model_catalog.ModelCatalogEntry{.{
         .id = @constCast("partner/gpt-6-astra"),
         .model_type = @constCast("language"),
@@ -8821,7 +8477,6 @@ test "status and doctor inspect MCP configuration once per command" {
         cfg,
         doctor_capture.deps(),
     );
-    // The broken MCP config is a failed check, so doctor exits 1.
     try std.testing.expectEqual(RunResult.handled_failure, doctor_result);
     try std.testing.expectEqual(@as(usize, 1), mcp_local_inspection_calls_for_test);
     try std.testing.expectEqual(
@@ -9132,7 +8787,6 @@ fn stubLoadStartupStateWithoutCredentials(
     return state;
 }
 
-/// Test stand-ins for the hook reads: the default test deps report nothing read, so no test reads a real profile.
 fn statusHooksNotChecked(_: Allocator, _: bool, _: ?[]const u8, _: []const u8) output_contracts.HooksStatus {
     return .not_checked;
 }
@@ -9185,7 +8839,6 @@ fn failingStartupState(
 const ModelFetchProbe = struct {
     const Outcome = enum {
         success,
-        /// Succeeds with the catalog entry behind the id, as the Gateway does.
         described,
         failure,
         cancelled,
@@ -9485,7 +9138,6 @@ fn readMaskedKeyHangup(_: ?*anyopaque, _: Allocator, _: WriteFn, _: ?*anyopaque)
 }
 
 test "FXC-2126: MaskedKeyRawMode.enableFds returns TerminalHungUp when pty master closes" {
-    // macOS keeps a closed pty a terminal until the read, so this pre-enable race exists only on Linux.
     if (comptime builtin.target.os.tag != .linux or !builtin.link_libc) return error.SkipZigTest;
     const pty = try openTestPtyPair();
     defer _ = std.c.close(pty.slave);

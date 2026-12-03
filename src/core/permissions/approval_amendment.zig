@@ -156,9 +156,6 @@ pub const State = struct {
         cursor: *usize,
     };
 
-    /// Single mapping from an amendable choice (0 = allow, 2 = deny) to the
-    /// draft and cursor it owns. Every edit path dispatches through here so
-    /// the two choices cannot drift.
     fn slotForChoice(self: *State, choice: u8) ?Slot {
         return switch (choice) {
             0 => .{ .draft = &self.yes_draft, .cursor = &self.yes_cursor },

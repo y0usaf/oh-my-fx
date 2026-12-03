@@ -13,7 +13,6 @@ UNKNOWN = "0123456789abcdef0123456789abcdef01234567"
 
 
 class DevChannelForwardTests(unittest.TestCase):
-    """main: base -> older -> newer -> head. side: base -> side, never merged."""
 
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()

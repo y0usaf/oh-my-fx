@@ -1,8 +1,3 @@
-//! Renders one complete Markdown text the way the transcript renders an
-//! assistant reply: the same inline styles, lists, tables, code panels, and
-//! rules, wrapped to a width. Surfaces outside the transcript, such as the
-//! question prompt, use it so Markdown looks the same wherever it shows.
-
 const std = @import("std");
 const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -12,8 +7,6 @@ const transcript_blocks = @import("transcript_blocks.zig");
 const Allocator = std.mem.Allocator;
 const TranscriptEntry = transcript_blocks.TranscriptEntry;
 
-/// Collects what the Markdown processor emits as the entries the transcript
-/// would hold for the same reply.
 const Collector = struct {
     alloc: Allocator,
     entries: std.ArrayList(TranscriptEntry) = .empty,
@@ -27,8 +20,6 @@ const Collector = struct {
         return @intCast(self.entries.items.len + 1);
     }
 
-    /// Moves the text rendered so far into the reply's current text entry,
-    /// or starts one after a table, code block, or rule.
     fn flushText(self: *Collector, out: *std.ArrayList(u8)) !void {
         if (out.items.len == 0) return;
         if (self.entries.items.len > 0) {
@@ -49,8 +40,6 @@ const Collector = struct {
         out.clearRetainingCapacity();
     }
 
-    // Each deliver function owns its payload only when it returns without an
-    // error, which is the processor's contract.
     fn deliverTable(
         raw: *anyopaque,
         table: assistant_presentation.TablePayload,
@@ -78,11 +67,6 @@ const Collector = struct {
     }
 };
 
-/// Renders `markdown` as rows no wider than `cols`, joined by line breaks,
-/// with no blank row before the first or after the last. Text rows start
-/// after the transcript's gutter (`gutterWidth`), and each row closes the
-/// styles and links it opens, so a caller can show any subset of the rows.
-/// The caller owns the returned slice.
 pub fn renderRows(
     alloc: Allocator,
     markdown: []const u8,
@@ -123,12 +107,10 @@ pub fn renderRows(
     return alloc.dupe(u8, trimBlankEdgeRows(rendered));
 }
 
-/// How far text rows are indented in `renderRows` output of this width.
 pub fn gutterWidth(cols: u16) u16 {
     return assistant_wrap.gutterWidth(cols);
 }
 
-/// `rendered` without the blank rows at its start and end.
 fn trimBlankEdgeRows(rendered: []const u8) []const u8 {
     var start: usize = 0;
     while (start < rendered.len) {
@@ -145,7 +127,6 @@ fn trimBlankEdgeRows(rendered: []const u8) []const u8 {
     return rendered[start..end];
 }
 
-/// True when `row` draws nothing: only spaces and escape sequences.
 pub fn isBlankRow(row: []const u8) bool {
     var index: usize = 0;
     while (index < row.len) {
@@ -201,7 +182,6 @@ test "markdown document renders blocks as the transcript does and fits every wid
     inline for (.{ "• ", "online", "every tenant", "fx", "migrate", "Downtime", "┌", "──────" }) |shown| {
         try std.testing.expect(std.mem.find(u8, rows, shown) != null);
     }
-    // No Markdown syntax is left as text.
     inline for (.{ "**", "`", "|---|", "\n- ", "\n---" }) |syntax| {
         try std.testing.expect(std.mem.find(u8, rows, syntax) == null);
     }

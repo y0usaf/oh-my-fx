@@ -16,10 +16,6 @@ const openSessionFile = authority_module.openSessionFile;
 const validateWorkspaceRoot = paths.validateWorkspaceRoot;
 const StoreContext = types.StoreContext;
 
-// The read path for v1's legacy and schema-3 formats, which the converter
-// and salvage use. No release is set for its removal (D65), and nothing
-// writes these formats.
-
 pub const LegacyStoredSession = struct {
     id: []u8,
     workspace_root: ?[]u8 = null,
@@ -31,7 +27,6 @@ pub const LegacyStoredSession = struct {
     total_output_tokens: u64 = 0,
     total_web_search_requests: u64 = 0,
 
-    /// Frees owned session fields and history turns.
     pub fn deinit(self: *LegacyStoredSession, alloc: Allocator) void {
         if (self.id.len > 0) alloc.free(self.id);
         if (self.workspace_root) |wr| alloc.free(wr);
@@ -40,9 +35,6 @@ pub const LegacyStoredSession = struct {
     }
 };
 
-/// Reads one valid schema-v3 committed prefix and converts it directly to the
-/// current conversation format. The v3 log is an import source only; none of
-/// its watermark, checkpoint, or replacement writers run.
 pub const SchemaV3Import = struct {
     state: session_codec.DurableSessionState,
     source_bytes: u64,
@@ -60,8 +52,6 @@ pub const SchemaV3Import = struct {
     }
 };
 
-/// Reads the schema-v3 watermark's committed prefix. The manifest is only a
-/// derived projection and may lag an acknowledged commit or be absent.
 pub fn loadSchemaV3ReadOnly(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -129,10 +119,6 @@ pub fn loadSchemaV3ReadOnly(
     };
 }
 
-/// Converts a parsed legacy session into a validated `DurableSessionState`,
-/// resolving the origin/current workspace roots and merging preferences from
-/// the requested or preserved workspace. Consumes `legacy` (transfers its
-/// owned id/history into the returned state).
 pub fn legacyToDurableState(
     ctx: StoreContext,
     alloc: Allocator,

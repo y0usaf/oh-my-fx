@@ -1,48 +1,9 @@
-//! The one door between fx and the session manager (sessions v2), fx's only
-//! session store.
-//!
-//! Hosts call this file; it is the only fx file that imports
-//! `session_manager`, and the boundary test at the bottom keeps it so. v1
-//! code is never called from here except for its encoders and its turn
-//! builder, so a session converted from v1 holds the same bytes for the same
-//! history as one fx started here.
-//!
-//! What goes where:
-//! - each completed piece of a turn is one `item` whose `type` is the v1
-//!   piece kind and whose `data` is the v1 payload;
-//! - a turn ends with a `turn_end` item and `turn_committed`, or an
-//!   `interruption` item and `turn_interrupted` (`cancel` or `failed`);
-//! - preferences, permissions, conversation language, title and usage are
-//!   `set` values in v1's encodings;
-//! - large bodies (tool results, tool images, command replay, web-fetch
-//!   downloads) are blobs of the session, each named by its hash (D44); an
-//!   ACP client's prompt and tool identities are settings (D46); hosted
-//!   terminal state lives in `~/.fx/terminal/{id}/` (D45). An older session
-//!   with a `~/.fx/session-files/{id}/` side folder moves on its first
-//!   writable open (D47, `tests/tla/session_manager/MoveSideFiles.tla`).
-//!
-//! Models of the sessions v2 rollout, one per step that changed this file:
-//! - `tests/tla/session_manager/rollout/pr-1072/PR1072Ask.tla`: `fx ask`
-//! - `tests/tla/session_manager/rollout/pr-1073/PR1073Interactive.tla`: resume and switch
-//! - `tests/tla/session_manager/rollout/pr-1076/PR1076RunningTools.tla`: running tool calls
-//! - `tests/tla/session_manager/rollout/pr-1079/PR1079ACP.tla`: ACP sessions
-//! - `tests/tla/session_manager/rollout/pr-1081/PR1081Subagents.tla`: subagents
-//! - `tests/tla/session_manager/rollout/pr-1082/PR1082Commands.tla`: session commands
-//! - `tests/tla/session_manager/rollout/pr-1116/PR1116Blobs.tla`: bodies as blobs
-//! - `tests/tla/session_manager/rollout/pr-1116/PR1116ChildCheckpoint.tla`: child checkpoints
-//! - `tests/tla/session_manager/rollout/pr-1116/PR1116Migration.tla`: moving older sessions
-//! - `tests/tla/session_manager/rollout/pr-1116/PR1116Records.tla`: records and forks
-//! - `tests/tla/session_manager/rollout/pr-1116/PR1116Terminal.tla`: hosted terminal state
-
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const sm = @import("session_manager");
-/// A line boundary in a session log, for hosts that walk it.
 pub const LogCursor = sm.Cursor;
-/// The session manager's rule for a session id, for code that may not
-/// import the session manager itself.
 pub const validSessionId = sm.validId;
 const debug_trace = @import("../shared/debug_trace.zig");
 const write_test_controls = @import("write_test_controls.zig");
@@ -80,56 +41,34 @@ const durable_sessions_enabled = runtime_profile.host.durable_sessions;
 const Allocator = std.mem.Allocator;
 const Event = session_event.ConversationEvent;
 
-/// One piece of a yielded turn that its log already holds, by kind and, for a
-/// tool call or result, its call id (owned).
 const PieceIdentity = struct {
     kind: std.meta.Tag(Event),
     call_id: ?[]u8 = null,
 };
 const PieceKind = std.meta.Tag(Event);
 
-/// Folder of the side files older v2 sessions kept, under `~/.fx`; a
-/// session moves out of it on its first writable open (D47).
 pub const files_dir_name = profile_paths.session_files_dir_name;
-/// Folder of v2 sessions' hosted terminal state, under `~/.fx` (D45).
 pub const terminal_dir_name = profile_paths.terminal_dir_name;
-/// The profile's home folder, opened for listing: creating `~/.fx` in it
-/// syncs it, and Linux cannot sync a folder opened any other way (`O_PATH`).
 fn openHome(home: []const u8) !io_mod.VerifiedDir {
     return .{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true, .follow_symlinks = false }) };
 }
 
-/// Pieces larger than this go to a blob; the line keeps a reference.
 const max_inline_piece_bytes: usize = 256 * 1024;
-/// The most bytes of a child line's data the session keeps; a spawn line
-/// that is longer is refused (`sm.max_child_data_bytes`).
 pub const max_child_data_bytes = sm.max_child_data_bytes;
-/// A workspace capture always fits inline: one held for a turn not on disk
-/// yet could not go to a blob, which needs the turn on disk (D44, D98).
 const max_workspace_capture_bytes = max_inline_piece_bytes;
-/// The next capture turn token, shared by every Session of the process so a
-/// token from one never matches another's turn (D98). Starts at 1: 0 means
-/// no turn.
 var capture_turns: std.atomic.Value(u64) = .init(1);
-/// Lines per page when replaying history.
 const replay_page_lines: usize = 256;
 
 pub const Host = sm.Host;
 pub const ChildOutcome = sm.Outcome;
 
-/// One child as its parent's log folds it (D22). Owns its strings.
 pub const Child = struct {
     id: []u8,
-    /// The child's newest work item.
     work_id: []u8,
-    /// That work item is spawned and not finished.
     open: bool,
-    /// How the newest finished work item ended; null before the first.
     outcome: ?ChildOutcome,
-    /// fx's data on the newest `child_spawned` and `child_finished`.
     spawn_data: ?[]u8,
     finish_data: ?[]u8,
-    /// Seq of the newest line about this child.
     seq: u64,
 };
 
@@ -145,27 +84,17 @@ fn freeChild(alloc: Allocator, child: Child) void {
     if (child.finish_data) |data| alloc.free(data);
 }
 
-/// One fact about a subagent's report in its parent's log (`reportLines`).
 pub const ReportLine = union(enum) {
     spawned: struct { child: []const u8, work_id: []const u8, data: ?[]const u8 },
     finished: struct { child: []const u8, work_id: []const u8, outcome: ChildOutcome, data: ?[]const u8 },
-    /// The parent took the report for this work into its history.
     taken: struct { child: []const u8, work_id: []const u8 },
 };
 
-/// A line about a child, appended through its parent.
 pub const ChildLine = union(enum) {
     spawned: struct { child: []const u8, work_id: []const u8, data: ?[]const u8 = null },
     finished: struct { child: []const u8, work_id: []const u8, outcome: ChildOutcome, data: ?[]const u8 = null },
 };
 
-// ---------------------------------------------------------------------------
-// Wiring trace
-
-/// One step of `Wiring.tla`, as a `wiring` trace line that trace validation
-/// reads back: the store opening and closing (the process's start and
-/// exit), a host session opening and closing, and the turn and child lines
-/// a host session writes. `pid` tells one process's steps from another's.
 fn traceWiring(comptime action: []const u8, session_id: []const u8, comptime detail: []const u8, pid: i64) void {
     debug_trace.logf("wiring", "action=" ++ action ++ " session={s}" ++ detail ++ " pid={d}", .{ session_id, pid });
 }
@@ -175,20 +104,11 @@ fn processId() i64 {
     return std.c.getpid();
 }
 
-// ---------------------------------------------------------------------------
-// Store: one per process
-
 pub const Store = struct {
     manager: *sm.Manager,
-    /// `$HOME`, owned: the base of `~/.fx/sessions/v2` and of the side folders.
     home: []u8,
-    /// Read once, for the wiring trace: not a call per append.
     pid: i64,
-    /// Why the last v1 session this store refused to convert is unreadable
-    /// (D61): the file and the reason.
     problem: v1_conversion.Problem = .{},
-    /// Told once when converting a v1 session runs past
-    /// `slow_conversion_ms`, so the host can say why the open is slow (D61).
     notice: ?Notice = null,
 
     pub const Notice = struct {
@@ -196,16 +116,11 @@ pub const Store = struct {
         emit: *const fn (context: ?*anyopaque, text: []const u8) void,
     };
 
-    /// The file and the reason the last refused conversion found its v1
-    /// session unreadable, or null. Borrowed until the next conversion.
     pub fn conversionProblem(store: *const Store) ?[]const u8 {
         return if (store.problem.len == 0) null else store.problem.text();
     }
 
-    /// Touches no disk: a session's folder appears with its first turn.
     pub fn open(alloc: Allocator, home: []const u8) !Store {
-        // Resolved as v1 resolves its sessions root, so a home reached
-        // through a symlink (macOS `/var`) passes the no-follow opens below.
         const owned_home = io_mod.realpathAlloc(alloc, home) catch |err| blk: {
             debug_trace.logf("session", "event=sessions_v2_home_unresolved err={s} using=given", .{@errorName(err)});
             break :blk try alloc.dupe(u8, home);
@@ -223,12 +138,7 @@ pub const Store = struct {
         return .{ .manager = manager, .home = owned_home, .pid = pid };
     }
 
-    /// Refuses, before any session is asked for, a `~/.fx`, `~/.fx/sessions`
-    /// or `v2` folder that is not a real folder, such as a file or a symlink
-    /// (D67): every write would fail on it. One that is missing is made by
-    /// the first write; one that others can read converts (D61).
     fn checkSessionsPath(home: []const u8) !void {
-        // Start from the folder that holds fx's folder, so FX_HOME is checked.
         var parent = openHome(profile_paths.rootParent(home)) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
@@ -244,12 +154,10 @@ pub const Store = struct {
         }
     }
 
-    /// `$HOME` from the environment.
     pub fn openFromEnv(alloc: Allocator) !Store {
         return open(alloc, io_mod.homeDir() orelse return error.HomeNotSet);
     }
 
-    /// Every Session must be closed first.
     pub fn deinit(store: *Store, alloc: Allocator) void {
         traceWiring("StoreClose", "-", "", store.pid);
         store.manager.deinit();
@@ -257,11 +165,6 @@ pub const Store = struct {
         store.* = undefined;
     }
 
-    /// `~/.fx/{name}`, or null when nothing has made it yet.
-    /// Every caller is about to change the folder, so an existing `~/.fx` is
-    /// made `0700` as every other fx writer makes it: one made by hand or an
-    /// install script keeps the default mode, and refusing it would refuse
-    /// every resume.
     fn openProfileFolder(store: *Store, name: []const u8) !?io_mod.VerifiedDir {
         var home = try openHome(profile_paths.rootParent(store.home));
         defer home.close();
@@ -274,8 +177,6 @@ pub const Store = struct {
         return io_mod.openVerifiedPrivateDirIfPresent(&fx, name);
     }
 
-    /// `~/.fx/{name}`, made `0700` when missing; `~/.fx` too, as v1's
-    /// writable root makes it.
     fn makeProfileFolder(store: *Store, name: []const u8) !io_mod.VerifiedDir {
         var home = try openHome(profile_paths.rootParent(store.home));
         defer home.close();
@@ -284,12 +185,8 @@ pub const Store = struct {
         return io_mod.openOrCreateVerifiedPrivateDir(&fx, name);
     }
 
-    /// The folders of `id` outside the manager: its terminal state (D45)
-    /// and a side folder not yet moved (D47).
     const outside_folders = [_][]const u8{ terminal_dir_name, files_dir_name };
 
-    /// Removes the folders of `id` outside the manager; `why` names the
-    /// caller in the trace.
     fn removeFiles(store: *Store, id: []const u8, why: []const u8) void {
         for (outside_folders) |root_name| {
             var root = (store.openProfileFolder(root_name) catch |err| {
@@ -306,11 +203,6 @@ pub const Store = struct {
         }
     }
 
-    /// Copies the folders of `from` outside the manager to `to`, root by
-    /// root: plain files and folders only, never through a link. False when
-    /// anything was left out; a source with none has nothing to copy. A
-    /// side folder not yet moved is copied as it is, and the copy moves on
-    /// its own first open.
     fn copyFiles(store: *Store, from: []const u8, to: []const u8) bool {
         var complete = true;
         for (outside_folders) |root_name| {
@@ -334,9 +226,6 @@ pub const Store = struct {
         return complete;
     }
 
-    /// Finds folders outside the manager whose session is gone, except young
-    /// ones (D36, D45), in both roots, and counts or removes them as
-    /// `orphans` says.
     fn sweepFiles(store: *Store, alloc: Allocator, report: *Doctor, now_ms: i64, orphans: OrphanSweep) !void {
         for (outside_folders) |root_name| try store.sweepRoot(alloc, root_name, report, now_ms, orphans);
     }
@@ -379,8 +268,6 @@ pub const Store = struct {
         }
     }
 
-    /// A child's stored title, read without opening it; null when it has
-    /// none yet. Caller owns it.
     pub fn childTitle(store: *Store, alloc: Allocator, child_id: []const u8) !?[]u8 {
         var peeked = try store.manager.peek(alloc, child_id);
         defer peeked.deinit(alloc);
@@ -390,12 +277,6 @@ pub const Store = struct {
         return try alloc.dupe(u8, try decodeSavedText(scratch.allocator(), raw));
     }
 
-    /// Every saved session's id, children included, owned by `arena`; null
-    /// when the catalog cannot be read. Capture retention matches sessions
-    /// to their capture refs with it (D98). The catalog lists roots only,
-    /// so each session's children come from its folded state, as `peek`
-    /// reads it, down to the depth `Manager.delete` follows; a session
-    /// deleted meanwhile is skipped, and any other failure returns null.
     pub fn sessionIds(store: *Store, arena: Allocator) ?[]const []const u8 {
         var ids: std.ArrayList([]const u8) = .empty;
         var cursor: ?sm.ListCursor = null;
@@ -408,7 +289,6 @@ pub const Store = struct {
             }
             cursor = page.next orelse break;
         }
-        // Breadth first: each level's children follow the level before.
         var level_start: usize = 0;
         var depth: usize = 0;
         while (level_start < ids.items.len and depth <= 8) : (depth += 1) {
@@ -429,13 +309,10 @@ pub const Store = struct {
         return ids.items;
     }
 
-    /// Whether another process has session `id` open; true when unsure.
     pub fn sessionBusy(store: *Store, id: []const u8) bool {
         return store.manager.isBusy(id) catch true;
     }
 
-    /// A child's whole history, read without its lock: every turn, oldest
-    /// first. Free with `types.freeHistoryTurnSlice`.
     pub fn childHistory(store: *Store, alloc: Allocator, child_id: []const u8) ![]types.HistoryTurn {
         var history: std.ArrayList(types.HistoryTurn) = .empty;
         errdefer {
@@ -451,7 +328,6 @@ pub const Store = struct {
                 try sink.history.append(sink.alloc, value);
             }
 
-            /// A child's history is its turns only.
             fn summary(_: *@This(), _: []const u8) !void {}
         };
         var sink: Sink = .{ .alloc = alloc, .history = &history };
@@ -459,8 +335,6 @@ pub const Store = struct {
         return history.toOwnedSlice(alloc);
     }
 
-    /// Whether a child's newest turn ends in the yield marker, with nothing
-    /// after it, read without its lock. False for a child with no log.
     pub fn childTurnYielded(store: *Store, alloc: Allocator, child_id: []const u8) !bool {
         var scan: YieldScan = .{};
         var from: sm.From = .end;
@@ -486,7 +360,6 @@ pub const Store = struct {
         return scan.yielded();
     }
 
-    /// A child's newest preferences, read without its lock. Caller owns.
     pub fn childPreferences(store: *Store, alloc: Allocator, child_id: []const u8) !session_codec.DurableSessionPreferences {
         var from: sm.From = .end;
         while (true) {
@@ -501,17 +374,12 @@ pub const Store = struct {
     }
 };
 
-/// Every repair or drop the manager makes reaches the trace log.
 fn traceDiagnostic(_: ?*anyopaque, event: sm.Diagnostic) void {
     debug_trace.logf("session", "event=sessions_v2_diagnostic kind={s} session={s} count={d} offset={d}", .{
         @tagName(event.kind), event.session_id, event.count, event.offset,
     });
 }
 
-// ---------------------------------------------------------------------------
-// Commands: `fx session {id}`, `fx session recover`, doctor
-
-/// What the session commands report, in the names fx's CLI knows.
 pub const CommandError = error{
     SessionNotFound,
     InvalidSessionId,
@@ -526,9 +394,6 @@ pub const CommandError = error{
     OutOfMemory,
 };
 
-/// The ID of the session a `--resume <folder>` value names in the profile at
-/// `home`. Null `home` has no sessions folder, so every folder is refused.
-/// The caller owns the ID.
 pub fn sessionIdFromProfileFolder(alloc: Allocator, home: ?[]const u8, folder: []const u8) error{ NotSessionFolder, OutOfMemory }![]u8 {
     const profile = home orelse return error.NotSessionFolder;
     const sessions_v2 = try profile_paths.rootPath(alloc, profile, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir });
@@ -536,9 +401,6 @@ pub fn sessionIdFromProfileFolder(alloc: Allocator, home: ?[]const u8, folder: [
     return session_layout.sessionIdFromFolder(alloc, sessions_v2, folder);
 }
 
-/// Maps an error from `Store.openFromEnv`, `listPage`, `readSession`,
-/// `recover` or `doctor` onto `CommandError`: a storage fault leaves the
-/// store unavailable, and anything else a record fails with is damage.
 pub fn commandError(err: anyerror) CommandError {
     return switch (err) {
         error.SessionNotFound, error.NotFound, error.ChildSession => error.SessionNotFound,
@@ -546,14 +408,10 @@ pub fn commandError(err: anyerror) CommandError {
         error.Busy, error.SessionBusy => error.SessionBusy,
         error.UnsupportedVersion => error.UnsupportedSessionSchema,
         error.Corrupt => error.InvalidSessionFormat,
-        // `recover` of a session whose first turn never ended whole (D15).
         error.InvalidForkPoint => error.SessionRecoveryBoundaryInvalid,
-        // v1's own recovery, salvaging a v1 session (D64). An older format
-        // it reads whole needs none; one it cannot read has no boundary.
         error.SessionRecoveryNotNeeded => error.SessionRecoveryNotNeeded,
         error.SessionRecoveryBoundaryInvalid, error.SessionRecoveryRequiresCurrentSchema => error.SessionRecoveryBoundaryInvalid,
         error.SessionRecoveryUnsupportedSchema => error.UnsupportedSessionSchema,
-        // A v1 file others can write, say: unsafe, not damaged.
         error.DurablePathUnsafe, error.SessionPathUnsafe, error.PrivateStatePermissionsUnsupported => error.DurablePathUnsafe,
         error.HomeNotSet => error.HomeNotSet,
         error.OutOfMemory => error.OutOfMemory,
@@ -568,11 +426,6 @@ pub fn commandError(err: anyerror) CommandError {
     };
 }
 
-/// A saved root session as v1's state, read without its lock while another
-/// process may hold it (D37), for `fx session {id}`: every turn, with each
-/// compaction's summary where it happened (D32). A missing session, a
-/// child, or an id that cannot name one is `error.SessionNotFound`. Caller
-/// owns the result.
 pub fn readSession(store: *Store, alloc: Allocator, id: []const u8) !Resumed {
     var peeked = store.manager.peek(alloc, id) catch |err| return switch (err) {
         error.NotFound, error.InvalidArgument => readV1Session(store, alloc, id),
@@ -583,10 +436,6 @@ pub fn readSession(store: *Store, alloc: Allocator, id: []const u8) !Resumed {
     return detailOf(store, alloc, id, peeked);
 }
 
-/// A subagent's session, by its own id, as `readSession` reads a root's:
-/// without its lock (D37). `resolveAgent` finds the id from the names its
-/// parents gave it. Anything but a v2 child is `error.SessionNotFound`.
-/// Caller owns the result.
 pub fn readChild(store: *Store, alloc: Allocator, id: []const u8) !Resumed {
     var peeked = store.manager.peek(alloc, id) catch |err| return switch (err) {
         error.NotFound, error.InvalidArgument => error.SessionNotFound,
@@ -597,7 +446,6 @@ pub fn readChild(store: *Store, alloc: Allocator, id: []const u8) !Resumed {
     return detailOf(store, alloc, id, peeked);
 }
 
-/// Every turn and setting of peeked session `id`, as `fx session` shows it.
 fn detailOf(store: *Store, alloc: Allocator, id: []const u8, peeked: sm.Peeked) !Resumed {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
@@ -607,13 +455,9 @@ fn detailOf(store: *Store, alloc: Allocator, id: []const u8, peeked: sm.Peeked) 
     return resumedOf(alloc, &restored, id, peeked.workspace);
 }
 
-/// A v1 root v2 does not hold yet, read by v1's reader without converting
-/// it (D61). Caller owns the result.
 fn readV1Session(store: *Store, alloc: Allocator, id: []const u8) !Resumed {
     store.problem = .{};
     var detail = (v1_conversion.readDetail(alloc, store.home, id, &store.problem) catch |err| switch (err) {
-        // A folder others can write, a symlink or a FIFO is unsafe, not
-        // damaged: recover refuses it the same way (D61).
         error.OutOfMemory,
         error.SessionNotFound,
         error.PrivateStatePermissionsUnsupported,
@@ -628,9 +472,6 @@ fn readV1Session(store: *Store, alloc: Allocator, id: []const u8) !Resumed {
     return .{ .state = detail.state, .title = title };
 }
 
-/// A v1 root v1's reader refuses, however it fails: damage, with the file
-/// and the reason in `store.problem` when the converter's read names them
-/// (D78).
 fn v1Unreadable(store: *Store, alloc: Allocator, id: []const u8, err: anyerror) error{ OutOfMemory, InvalidSessionFormat } {
     debug_trace.logf("session", "event=v1_detail_unreadable session={s} err={s}", .{ id, @errorName(err) });
     const stuck = (checkV1(store, alloc, id) catch |check_err| switch (check_err) {
@@ -648,11 +489,6 @@ fn v1Unreadable(store: *Store, alloc: Allocator, id: []const u8, err: anyerror) 
     return store.problem.set("{s}", .{stuck.reason});
 }
 
-/// A page of saved root sessions as v1 pages them: newest first, one
-/// workspace when `workspace` is set, and only what follows `continuation`.
-/// It reads only the part of v2's index the page needs (D62), and those of
-/// v1's roots not converted yet that can reach the page, each one v2 does
-/// not hold (D59). Caller owns the page.
 pub fn listPage(
     store: *Store,
     alloc: Allocator,
@@ -665,8 +501,6 @@ pub fn listPage(
     return listPageWithV1Roots(store, alloc, &v1_roots, workspace, continuation, limit);
 }
 
-/// v1's roots not converted yet (D59), newest first. One read serves every
-/// page of a listing. Free with `deinit`.
 pub const V1Roots = struct {
     catalog: session_catalog_cache.ActionableSessionCatalog,
 
@@ -675,14 +509,12 @@ pub const V1Roots = struct {
     }
 };
 
-/// Reads v1's roots, sorted newest first. Caller owns the result.
 pub fn readV1Roots(store: *Store, alloc: Allocator) !V1Roots {
     const catalog = try v1_conversion.listRoots(alloc, store.home, null, null);
     session_summary_codec.sortSummariesNewestFirst(catalog.summaries.items);
     return .{ .catalog = catalog };
 }
 
-/// `listPage` on roots read before, so the pages of one listing share one read of v1's folder.
 pub fn listPageWithV1Roots(
     store: *Store,
     alloc: Allocator,
@@ -705,7 +537,6 @@ pub fn listPageWithV1Roots(
     for (v1_roots.catalog.summaries.items) |summary| {
         if (workspace) |root| if (!std.mem.eql(u8, summary.workspace_root orelse continue, root)) continue;
         if (continuation) |position| if (!session_summary_codec.summaryFollowsContinuation(summary, position)) continue;
-        // After `limit` newer ones, this one and every later one is off the page.
         if (countBefore(candidates.items[0..v2_count], summary) + added > limit) break;
         if (holdsV2(store, alloc, summary.id)) continue;
         try candidates.ensureUnusedCapacity(alloc, 1);
@@ -714,9 +545,6 @@ pub fn listPageWithV1Roots(
     }
     session_summary_codec.sortSummariesNewestFirst(candidates.items);
     var page = try session_summary_codec.sessionListPageFromSummaries(alloc, candidates.items, workspace, continuation, limit);
-    // A workspace's page leaves out v1's roots that can't be read, whose
-    // workspace is unknown, and counts them as v1 did; the profile-wide
-    // listing shows them instead (D61).
     if (workspace != null and continuation == null) {
         for (v1_roots.catalog.summaries.items) |summary| {
             if (summary.workspace_root == null) page.skipped_invalid += 1;
@@ -725,10 +553,6 @@ pub fn listPageWithV1Roots(
     return page;
 }
 
-/// Appends v2's roots that follow `continuation` in v1's order to `out`,
-/// owned by `alloc`: at least `want` when there are, and every one tied at
-/// the time of the last, since v2 orders a tie by id ascending and v1 by
-/// id descending (D11), so a page cut inside a tie has all of it.
 fn v2Window(
     store: *Store,
     alloc: Allocator,
@@ -740,8 +564,6 @@ fn v2Window(
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const filter: sm.Filter = if (workspace) |root| .{ .workspace = root } else .all;
-    // From the continuation's time with its ties: those v1 orders first
-    // are dropped below.
     var cursor: ?sm.ListCursor = if (continuation) |position| .{ .updated_ms = std.math.cast(u64, position.updated_at_ms) orelse return } else null;
     var kept: usize = 0;
     var cut: ?u64 = null;
@@ -766,34 +588,16 @@ fn v2Window(
     }
 }
 
-/// How many of `sorted`, newest first, come before `summary`.
 fn countBefore(sorted: []const session_store.SessionSummary, summary: session_store.SessionSummary) usize {
     var count: usize = 0;
     while (count < sorted.len and session_summary_codec.summaryFollowsContinuation(summary, .{ .updated_at_ms = sorted[count].updated_at_ms, .id = sorted[count].id })) count += 1;
     return count;
 }
 
-// ---------------------------------------------------------------------------
-// Live sessions, and subagents by name
-
-/// How deep a live listing and an agent address follow subagents: fx nests
-/// two levels below a root, and this leaves room. A log that names a deeper
-/// chain, or a loop, stops here.
 const max_agent_depth = 4;
 
-/// Index rows read per page while scanning for live sessions. Each page
-/// loads the whole index again, so one page covers any common profile.
 const live_scan_page = 4096;
 
-/// Every root session in `workspace`, or in every workspace when it is null,
-/// that an fx process has open right now, newest first, each with its
-/// subagents (`tests/tla/session/LiveSessions.tla`). A session is live while
-/// a process holds its writer lock, which the kernel frees however the
-/// process ends. The scan tries each lock without waiting and lets a free
-/// one go at once (`lockStatus`), then reads the live session's log without the
-/// lock (D37). It writes nothing. A session whose lock can't be tried is not
-/// live, and one whose log can't be read is listed as `unknown`; both are
-/// traced. The caller frees the list with `deinit`.
 pub fn listLive(store: *Store, alloc: Allocator, workspace: ?[]const u8) !session_store.LiveSessionList {
     var list: session_store.LiveSessionList = .{ .arena = .init(alloc), .sessions = &.{} };
     errdefer list.arena.deinit();
@@ -828,8 +632,6 @@ pub fn listLive(store: *Store, alloc: Allocator, workspace: ?[]const u8) !sessio
     return list;
 }
 
-/// Live root session `item`, read from its log into `arena`, holding its
-/// writer lock as `pid` names it.
 fn liveSession(store: *Store, arena: Allocator, scratch: Allocator, item: sm.Summary, pid: ?i64) !session_store.LiveSession {
     const summary = try summaryOf(arena, scratch, item);
     const peeked = store.manager.peek(scratch, item.id) catch |err| switch (err) {
@@ -848,8 +650,6 @@ fn liveSession(store: *Store, arena: Allocator, scratch: Allocator, item: sm.Sum
     };
 }
 
-/// The model a session's `prefs` saved, copied into `arena`, or null when
-/// it can't be read.
 fn savedModel(arena: Allocator, prefs: ?[]const u8) Allocator.Error!?[]const u8 {
     const raw = prefs orelse return null;
     const Saved = struct { model: ?json_decode.Text = null };
@@ -860,15 +660,10 @@ fn savedModel(arena: Allocator, prefs: ?[]const u8) Allocator.Error!?[]const u8 
     return if (saved.model) |model| model.text else null;
 }
 
-/// The totals a `set usage` value holds. A newer fx's extra fields are
-/// ignored. The caller decides what a value fx cannot read means.
 fn decodeUsage(a: Allocator, raw: []const u8) !types.Usage {
     return json_decode.parseFromSliceLeaky(types.Usage, a, raw, .{ .ignore_unknown_fields = true });
 }
 
-/// The blob a `moved_files` or `compaction_records` value names,
-/// `{"map":<digest>}`, with the digest read only from a JSON string. A newer
-/// fx's extra fields are ignored. Borrows from `a` or `raw`.
 fn decodeMapRef(a: Allocator, raw: []const u8) error{ OutOfMemory, InvalidSessionFormat }![]const u8 {
     const Value = struct { map: json_decode.Text };
     const value = json_decode.parseFromSliceLeaky(Value, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -878,9 +673,6 @@ fn decodeMapRef(a: Allocator, raw: []const u8) error{ OutOfMemory, InvalidSessio
     return value.map.text;
 }
 
-/// The names and blob digests a map blob holds, as a moved session's and
-/// the compactor's records keep them, each digest read only from a JSON
-/// string. The caller checks each entry. Strings are in `a` or `bytes`.
 fn decodeBlobMap(a: Allocator, bytes: []const u8) error{ OutOfMemory, InvalidSessionFormat }!std.json.ArrayHashMap(json_decode.Text) {
     return json_decode.parseFromSliceLeaky(std.json.ArrayHashMap(json_decode.Text), a, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -888,7 +680,6 @@ fn decodeBlobMap(a: Allocator, bytes: []const u8) error{ OutOfMemory, InvalidSes
     };
 }
 
-/// A folded child as the subagent code reads it, borrowing `child`.
 fn foldedChild(child: sm.Child) Child {
     return .{
         .id = child.id,
@@ -901,8 +692,6 @@ fn foldedChild(child: sm.Child) Child {
     };
 }
 
-/// The newest spawn in `children` that goes by `name`, closed for good or
-/// not, so a closed subagent's turns stay readable. Null when none does.
 fn newestNamed(scratch: Allocator, children: []const sm.Child, name: []const u8) Allocator.Error!?sm.Child {
     var best: ?sm.Child = null;
     for (children) |child| {
@@ -913,8 +702,6 @@ fn newestNamed(scratch: Allocator, children: []const sm.Child, name: []const u8)
     return best;
 }
 
-/// Whether a spawn in `children` that goes by `name` and is not closed for
-/// good is newer than `seq`.
 fn newerOpenNamed(scratch: Allocator, children: []const sm.Child, name: []const u8, seq: u64) Allocator.Error!bool {
     for (children) |child| {
         if (child.seq <= seq) continue;
@@ -926,10 +713,6 @@ fn newerOpenNamed(scratch: Allocator, children: []const sm.Child, name: []const 
     return false;
 }
 
-/// The subagents a live listing shows of one parent, whose folded children
-/// are `children`: each named one not closed for good, the newest spawn of
-/// each name, with its own below it down to `max_agent_depth`. Their
-/// addresses start with `parent`.
 fn liveAgents(store: *Store, arena: Allocator, scratch: Allocator, parent: []const u8, children: []const sm.Child, depth: usize) ![]const session_store.LiveAgent {
     var agents: std.ArrayList(session_store.LiveAgent) = .empty;
     for (children) |child| {
@@ -958,8 +741,6 @@ fn liveAgents(store: *Store, arena: Allocator, scratch: Allocator, parent: []con
     return agents.items;
 }
 
-/// `<session-id>/<name>[/<name>...]`: a subagent by the names its parents
-/// gave it, below a root session. Borrows the text it was parsed from.
 pub const AgentAddress = struct {
     root: []const u8,
     names_buffer: [max_agent_depth][]const u8 = undefined,
@@ -970,25 +751,16 @@ pub const AgentAddress = struct {
     }
 };
 
-/// What `fx session <target>` names, before any session is read.
 pub const SessionTarget = union(enum) {
-    /// No `/`: a session id alone.
     session,
     agent: AgentAddress,
-    /// An address `fx session` cannot follow.
     invalid: AddressProblem,
 };
 
-/// Why an agent address names no subagent, before any session is read.
 pub const AddressProblem = union(enum) {
-    /// The first part below the root that is not a name fx gives a
-    /// subagent; empty when the address has an empty part.
     bad_name: []const u8,
-    /// More names than `max_agent_depth`.
     too_deep,
 
-    /// The problem as `fx session` says it, quoting the part at fault or
-    /// `text`, the address, as a terminal can show it.
     pub fn describe(problem: AddressProblem, writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
         switch (problem) {
             .bad_name => |name| if (name.len == 0)
@@ -1003,9 +775,6 @@ pub const AddressProblem = union(enum) {
     }
 };
 
-/// Pure: what `text` names as a `fx session` target. Borrows `text`.
-/// `error.InvalidSessionId` when the part before the first `/` is not a
-/// session id.
 pub fn parseSessionTarget(text: []const u8) error{InvalidSessionId}!SessionTarget {
     const slash = std.mem.findScalar(u8, text, '/') orelse return .session;
     var address: AgentAddress = .{ .root = text[0..slash] };
@@ -1020,21 +789,12 @@ pub fn parseSessionTarget(text: []const u8) error{InvalidSessionId}!SessionTarge
     return .{ .agent = address };
 }
 
-/// What an agent address names: the subagent's own session, or the first
-/// name no subagent of `parent` goes by, with the names its subagents do.
-/// Strings are borrowed from the arena `resolveAgent` was given.
 const AgentLookup = union(enum) {
     found: []const u8,
     missing: struct { parent: []const u8, name: []const u8, names: []const []const u8 },
 };
 
-/// Follows `address` from its root session down the names each parent gave
-/// its subagent, through each parent's log read without its lock (D37). A
-/// name two children took reaches the newer, closed for good or not, so a
-/// closed subagent's turns stay readable. A missing root, or one that is a
-/// child itself, is `error.SessionNotFound`.
 pub fn resolveAgent(store: *Store, arena: Allocator, address: AgentAddress) !AgentLookup {
-    // Only `parseSessionTarget` makes one, and it names at least one subagent.
     std.debug.assert(address.depth >= 1);
     var peeked = store.manager.peek(arena, address.root) catch |err| return switch (err) {
         error.NotFound, error.InvalidArgument => error.SessionNotFound,
@@ -1056,8 +816,6 @@ pub fn resolveAgent(store: *Store, arena: Allocator, address: AgentAddress) !Age
     unreachable;
 }
 
-/// The names of the subagents in `children` that are not closed for good,
-/// each once, in the order they were first started.
 fn agentNames(arena: Allocator, children: []const sm.Child) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (children) |child| {
@@ -1078,16 +836,13 @@ test "a session target splits into its root and the names below it" {
     try std.testing.expectEqualStrings("reviewer", address.names()[0]);
     try std.testing.expectEqualStrings("helper-2", address.names()[1]);
     try std.testing.expectEqual(SessionTarget.session, try parseSessionTarget("abc123"));
-    // A part that is not a subagent name is named, an empty one as empty.
     for ([_][2][]const u8{ .{ "abc123/Reviewer", "Reviewer" }, .{ "abc123/a b", "a b" }, .{ "abc123/reviewer/x.y", "x.y" }, .{ "abc123/", "" }, .{ "abc123//reviewer", "" } }) |case| {
         try std.testing.expectEqualStrings(case[1], (try parseSessionTarget(case[0])).invalid.bad_name);
     }
     try std.testing.expectEqual(AddressProblem.too_deep, (try parseSessionTarget("abc123/a/b/c/d/e")).invalid);
-    // A root that is not a session id is not one.
     for ([_][]const u8{ "/reviewer", "../x/reviewer", "a b/reviewer" }) |text| {
         try std.testing.expectError(error.InvalidSessionId, parseSessionTarget(text));
     }
-    // The deepest address it takes.
     try std.testing.expectEqual(@as(usize, max_agent_depth), (try parseSessionTarget("abc123/a/b/c/d")).agent.depth);
 }
 
@@ -1126,7 +881,6 @@ fn fuzzAgentAddress(_: void, smith: *std.testing.Smith) anyerror!void {
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     const slash = std.mem.findScalar(u8, bytes, '/');
     const target = parseSessionTarget(bytes) catch {
-        // Only a root that is not a session id is refused.
         try std.testing.expect(slash != null);
         try std.testing.expectError(error.InvalidSessionId, session_store.validateSessionId(bytes[0..slash.?]));
         return;
@@ -1141,7 +895,6 @@ fn fuzzAgentAddress(_: void, smith: *std.testing.Smith) anyerror!void {
         .invalid => |problem| switch (problem) {
             .too_deep => try std.testing.expect(std.mem.count(u8, names, "/") >= max_agent_depth),
             .bad_name => |name| {
-                // One of the parts, and the first that is not a subagent name.
                 try std.testing.expect(!subagent_domain.validAgentName(name));
                 var parts = std.mem.splitScalar(u8, names, '/');
                 while (parts.next()) |part| {
@@ -1151,7 +904,6 @@ fn fuzzAgentAddress(_: void, smith: *std.testing.Smith) anyerror!void {
             },
         },
         .agent => |address| {
-            // A valid root and valid names that join back to the text.
             try std.testing.expect(address.depth >= 1 and address.depth <= max_agent_depth);
             var joined: std.ArrayList(u8) = .empty;
             defer joined.deinit(std.testing.allocator);
@@ -1168,12 +920,8 @@ fn fuzzAgentAddress(_: void, smith: *std.testing.Smith) anyerror!void {
 
 pub const Recovered = struct {
     id: []u8,
-    /// Entries in the copy's history; a compaction summary counts as one.
     history_len: usize,
-    /// False when a side file could not be copied.
     files_complete: bool,
-    /// True when the source's saved permission rules could not be read, so
-    /// the copy has none (D72).
     permission_rules_dropped: bool = false,
 
     pub fn deinit(recovered: *Recovered, alloc: Allocator) void {
@@ -1182,16 +930,10 @@ pub const Recovered = struct {
     }
 };
 
-/// `fx session recover` (D15): a new root session copied from `id` up to
-/// its last turn that ended before any damage, with a copy of its side
-/// files. The source is never changed, and may be held by another process.
-/// A v1 session is salvaged as v1's recover salvaged it (D64). Caller owns
-/// the result.
 pub fn recover(store: *Store, alloc: Allocator, id: []const u8) !Recovered {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const sa = scratch.allocator();
-    // Line 1 names the session's kind and workspace, however damaged the rest is.
     var first = store.manager.read(sa, id, .start, .forward, 1) catch |err| return switch (err) {
         error.NotFound, error.InvalidArgument => salvageV1(store, alloc, id),
         else => err,
@@ -1216,8 +958,6 @@ pub fn recover(store: *Store, alloc: Allocator, id: []const u8) !Recovered {
     return .{ .id = copy_id, .history_len = restored.history.len, .files_complete = store.copyFiles(id, copy_id) };
 }
 
-/// `fx session recover` on a session only v1 holds (D64). Caller owns the
-/// result.
 fn salvageV1(store: *Store, alloc: Allocator, id: []const u8) !Recovered {
     var conversion: Conversion = .{ .store = store, .alloc = alloc, .host = .ask, .started = io_mod.nanoTimestamp(), .notice = store.notice };
     defer conversion.deinit();
@@ -1227,11 +967,8 @@ fn salvageV1(store: *Store, alloc: Allocator, id: []const u8) !Recovered {
 pub const Forked = struct {
     id: []u8,
     workspace_root: []u8,
-    /// Entries in the fork's history at the fork point.
     history_len: usize,
-    /// Subagents the fork took a copy of (D97).
     copied_agents: usize,
-    /// False when a side file could not be copied.
     files_complete: bool,
 
     pub fn deinit(forked: *Forked, alloc: Allocator) void {
@@ -1241,13 +978,6 @@ pub const Forked = struct {
     }
 };
 
-/// `fx session fork`: a new root session copied from root `id` up to its
-/// last finished turn, or an empty fork when no turn has finished (D5).
-/// Reads the source without its lock, so it works while another fx has it
-/// open. Copies the subagents a fork can take (D97), marks the title as a
-/// fork (D58), copies the unmoved side files, and closes the fork so a
-/// caller can resume it at once. The source is never changed. Caller owns
-/// the result.
 pub fn forkSession(store: *Store, alloc: Allocator, id: []const u8) !Forked {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
@@ -1300,8 +1030,6 @@ fn openForkCopy(store: *Store, source: []const u8, at: sm.ForkPoint, workspace: 
     };
 }
 
-/// The children of `state` a fork can copy, each as its newest work stood
-/// at the fork point. Caller owns nothing; the slice lives in `sa`.
 fn copyableChildren(sa: Allocator, state: *const sm.State) ![]sm.ChildCopy {
     var copies: std.ArrayList(sm.ChildCopy) = .empty;
     for (state.children.items) |child| {
@@ -1312,7 +1040,6 @@ fn copyableChildren(sa: Allocator, state: *const sm.State) ![]sm.ChildCopy {
     return copies.toOwnedSlice(sa);
 }
 
-/// Sets the fork's title to the source's, marked once as a fork (D58).
 fn markForkTitle(sa: Allocator, copy: sm.Session, raw_title: ?[]const u8) !void {
     const title = (try decodeOptionalTitle(sa, raw_title)) orelse return;
     const encoded = try jsonString(sa, try forkTitle(sa, title));
@@ -1335,16 +1062,12 @@ fn finishFork(store: *Store, alloc: Allocator, source: []const u8, copy: sm.Sess
     };
 }
 
-/// The turn a fork at the source's current state keeps: the last turn that
-/// ended. An open turn ends the one before it, so 0 means before the first.
 fn latestForkTurn(state: sm.State) u64 {
     if (state.committed + state.interrupted == 0) return 0;
     if (state.open_turn) |open| return if (open > 0) open - 1 else 0;
     return state.last_turn;
 }
 
-/// The fork's workspace: the source's own when it saved a non-empty one,
-/// else the one its first line names. Borrows from its arguments and `arena`.
 fn resolveSessionWorkspace(arena: Allocator, line1_workspace: []const u8, state_workspace: ?[]const u8) ![]const u8 {
     const raw = state_workspace orelse return line1_workspace;
     const saved = decodeSavedText(arena, raw) catch |err| switch (err) {
@@ -1355,14 +1078,10 @@ fn resolveSessionWorkspace(arena: Allocator, line1_workspace: []const u8, state_
     return saved;
 }
 
-/// The text a `set` title, workspace, client prompt or language value
-/// holds, read only from a JSON string (`json_decode.Text`). Strings are in
-/// `a` or `raw`.
 fn decodeSavedText(a: Allocator, raw: []const u8) ![]const u8 {
     return (try json_decode.parseFromSliceLeaky(json_decode.Text, a, raw, .{})).text;
 }
 
-/// The saved title as text, or null when there is none or it cannot be read.
 fn decodeOptionalTitle(arena: Allocator, raw_title: ?[]const u8) error{OutOfMemory}!?[]const u8 {
     const raw = raw_title orelse return null;
     return decodeSavedText(arena, raw) catch |err| switch (err) {
@@ -1372,44 +1091,23 @@ fn decodeOptionalTitle(arena: Allocator, raw_title: ?[]const u8) error{OutOfMemo
 }
 
 pub const Doctor = struct {
-    /// Saved root sessions.
     sessions: usize = 0,
-    /// The most recently updated one.
     latest: ?[]u8 = null,
-    /// Sessions whose log was checked, up to the limit.
     checked: usize = 0,
-    /// Checked sessions with a damaged line or a stale snapshot.
     damaged: std.ArrayList([]u8) = .empty,
-    /// Sessions within the limit whose check the caller's stop cut short or
-    /// never started, with no damage found in what was read.
     unfinished: usize = 0,
-    /// The caller's stop ended the scan of the sessions an older fx saved,
-    /// so `unconverted`, `keeps_left_out`, and `kept_children` count only
-    /// the folders read before it.
     v1_incomplete: bool = false,
-    /// Side folders removed because their session is gone.
     removed: usize = 0,
-    /// Side folders whose session is gone that `fx doctor --fix` would
-    /// remove; counted only when the sweep does not remove.
     removable: usize = 0,
-    /// Side folders with no session that could not be removed.
     kept: usize = 0,
-    /// Roots an older fx saved that v2 does not hold yet; each converts
-    /// when it is first opened (D73).
     unconverted: usize = 0,
-    /// v1 folders of converted sessions and subagents, kept subagents among
-    /// them, that keep something their copy left out (D56, D62).
     keeps_left_out: usize = 0,
-    /// Those of them that can't be converted, among the checked ones.
     stuck: std.ArrayList(Stuck) = .empty,
-    /// Each v1 subagent no conversion takes, kept as it is (D88).
     kept_children: []KeptChild = &.{},
 
     pub const Stuck = struct {
         id: []u8,
-        /// The file and the reason the conversion refuses it.
         reason: []u8,
-        /// What `fx session recover` copies of it.
         recover: enum { without_rules, good_turns, nothing },
     };
 
@@ -1427,37 +1125,23 @@ pub const Doctor = struct {
     }
 };
 
-/// A side folder younger than this may belong to a new session whose first
-/// turn has not created its log yet (D36).
 const orphan_min_age_ms: i64 = 24 * std.time.ms_per_hour;
 
-/// What `fx doctor` does with a side folder whose session is gone.
 pub const OrphanSweep = enum {
-    /// Counts it as removable: plain `fx doctor`.
     count,
-    /// Removes it: `fx doctor --fix`.
     remove,
 };
 
-/// `fx doctor` on v2 (D36): verifies up to `limit` sessions and finds side
-/// folders whose session is gone, counting or removing them as `orphans`
-/// says. Rebuilds nothing. Caller owns the report.
 pub fn doctor(store: *Store, alloc: Allocator, limit: usize, now_ms: i64, orphans: OrphanSweep) !Doctor {
     return doctorWith(store, alloc, .{ .limit = limit, .now_ms = now_ms, .orphans = orphans });
 }
 
 pub const DoctorOptions = struct {
-    /// The most sessions whose log is checked.
     limit: usize,
     now_ms: i64,
     orphans: OrphanSweep,
-    /// `hash` reads every blob; `exists` only checks that each is a file.
     blobs: @FieldType(sm.VerifyOptions, "blobs") = .hash,
-    /// When it says stop, the session being checked and the ones after it
-    /// are counted in `Doctor.unfinished`, not checked.
     stop: ?sm.Stop = null,
-    /// Told before each session's check, with how many are done and how
-    /// many will be checked, so a long check can show where it is.
     progress: ?Progress = null,
 
     pub const Progress = struct {
@@ -1475,12 +1159,10 @@ pub const DoctorOptions = struct {
     }
 };
 
-/// `doctor`, with the blob check, stop, and progress `options` choose.
 pub fn doctorWith(store: *Store, alloc: Allocator, options: DoctorOptions) !Doctor {
     var report: Doctor = .{};
     errdefer report.deinit(alloc);
     var latest_ms: u64 = 0;
-    // The sessions to check, listed first so progress can say how many.
     var to_check: std.ArrayList([]u8) = .empty;
     defer {
         for (to_check.items) |id| alloc.free(id);
@@ -1524,7 +1206,6 @@ pub fn doctorWith(store: *Store, alloc: Allocator, options: DoctorOptions) !Doct
                 continue;
             },
         };
-        // What the check read before it stopped still reports damage.
         const damaged = verified.damaged_at != null or verified.bad_snapshots > 0 or verified.bad_blobs > 0;
         if (damaged) try report.damaged.append(alloc, try alloc.dupe(u8, id));
         if (verified.stopped_at != null and !damaged) {
@@ -1543,9 +1224,6 @@ pub fn doctorWith(store: *Store, alloc: Allocator, options: DoctorOptions) !Doct
     return report;
 }
 
-/// Counts the roots an older fx saved that v2 does not hold yet, and names
-/// each checked one that can't be converted with what `fx session recover`
-/// copies of it (D73). Reads only; a busy family is left out.
 fn doctorV1(store: *Store, alloc: Allocator, report: *Doctor, limit: usize, stop: ?sm.Stop) !void {
     var complete = true;
     defer if (!complete) {
@@ -1617,7 +1295,6 @@ fn stuckRoot(alloc: Allocator, id: []const u8, reason: []const u8, recover_kind:
     return .{ .id = owned_id, .reason = try alloc.dupe(u8, reason), .recover = recover_kind };
 }
 
-/// Null when `root_id`'s family converts, or is busy.
 fn checkV1(store: *Store, alloc: Allocator, root_id: []const u8) !?Doctor.Stuck {
     store.problem = .{};
     var v1 = try session_store.Store.initReadOnlyFromHome(alloc, store.home, "/");
@@ -1626,7 +1303,6 @@ fn checkV1(store: *Store, alloc: Allocator, root_id: []const u8) !?Doctor.Stuck 
         error.OutOfMemory => return err,
         error.SessionBusy, error.SessionNotFound => return null,
         error.InvalidSessionFormat => return try stuckRoot(alloc, root_id, store.problem.text(), .nothing),
-        // A member folder others can write: `problem` names it and its fix (D61).
         else => return try stuckRoot(alloc, root_id, if (store.problem.len > 0) store.problem.text() else @errorName(err), .nothing),
     };
     defer locks.release();
@@ -1640,8 +1316,6 @@ fn checkV1(store: *Store, alloc: Allocator, root_id: []const u8) !?Doctor.Stuck 
     var reason: [v1_conversion.Problem.capacity]u8 = undefined;
     const why = if (store.problem.len > 0) store.problem.text() else "its folder can't be read";
     @memcpy(reason[0..why.len], why);
-    // What `recover` would copy, read in the order its salvage reads: a
-    // root that reads whole is not salvaged at all.
     const root = &locks.members.items[0];
     const recover_kind: @FieldType(Doctor.Stuck, "recover") = kind: {
         store.problem = .{};
@@ -1667,34 +1341,24 @@ fn checkV1(store: *Store, alloc: Allocator, root_id: []const u8) !?Doctor.Stuck 
     return try stuckRoot(alloc, root_id, reason[0..why.len], recover_kind);
 }
 
-// ---------------------------------------------------------------------------
-// Session: one per open session
-
-/// Settings a new session starts with; held in memory until its first turn.
 pub const Seed = struct {
     preferences: session_codec.DurableSessionPreferences,
     language: types.ConversationLanguage,
     permission_state: session_permission_state.State,
-    /// A child's instructions, kept in its own `prefs` (D34); roots leave
-    /// it empty.
     instructions: []const u8 = "",
 };
 
 pub const Target = union(enum) {
     id: []const u8,
-    /// The newest updated root session in the workspace.
     last,
-    /// The session this host last worked in, in the workspace (`fx -c`, D104).
     last_opened,
 };
 
-/// What resume gives back. Owns everything; free with `deinit`.
 pub const Restored = struct {
     history: []types.HistoryTurn,
     language: types.ConversationLanguage,
     preferences: ?session_codec.DurableSessionPreferences = null,
     permission_state: ?session_permission_state.State = null,
-    /// The stored title, generated or chosen by the user.
     title: ?[]u8 = null,
     created_at_ms: i64,
     updated_at_ms: i64 = 0,
@@ -1708,7 +1372,6 @@ pub const Restored = struct {
     }
 };
 
-/// A resumed session as v1's state. Owns everything; free with `deinit`.
 pub const Resumed = struct {
     state: session_codec.DurableSessionState,
     title: ?[]u8,
@@ -1720,45 +1383,19 @@ pub const Resumed = struct {
     }
 };
 
-/// A session's blobs as fx's stores reach them (D44), shared by every
-/// capability over the session, including the copies a background reader or
-/// a running command keeps. It lives until the last holder releases it.
-/// Once the session closes it stores nothing more; reads go to the
-/// process's manager, which outlives every session.
-///
-/// Locks: `life` is held through each store, so a close waits for one in
-/// flight; `mutex` guards only the counts and lists. Neither is taken while
-/// the other is wanted, and no store takes the session's own lock.
 const BlobHost = struct {
     alloc: Allocator,
     store: *Store,
-    /// The session's id, owned.
     id: []u8,
     life: std.Io.Mutex = .init,
-    /// The open session; null once it closed.
     session: ?sm.Session,
     mutex: std.Io.Mutex = .init,
-    /// One write of the session at a time. `Session.write` holds it from
-    /// taking the due records until it clears them, so two writes on
-    /// different threads, such as main's compaction line and a subagent's
-    /// finish line, never take the same records
-    /// (`tests/tla/session/SessionWrite.tla` NoStaleRemoval, ListedOnce).
-    /// Taken before `life` and `mutex`, and never while holding either.
     write_lock: std.Io.Mutex = .init,
     refs: usize = 1,
-    /// Blobs stored since the last item that lists them (D44).
     pending: std.ArrayList(Hash) = .empty,
-    /// A moved session's old side-file names, as `{folder}/{name}`, to their
-    /// blobs (D47). Set while the session opens; read-only after.
     moved: collections.StringArrayMap(Hash) = .empty,
-    /// The compactor's records by name (D50), loaded on open and kept
-    /// since; `mutex` guards them.
     records: collections.StringArrayMap(Hash) = .empty,
-    /// Records kept since the last `compaction_records` line, which the
-    /// next one lists.
     records_added: std.ArrayList(Hash) = .empty,
-    /// Counts record changes, so a line written while another record
-    /// arrives leaves the map due again.
     records_generation: u64 = 0,
     records_written: u64 = 0,
 
@@ -1791,9 +1428,6 @@ const BlobHost = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    /// The session is closing: waits for a store in flight, then refuses
-    /// new ones. Blobs stored but never listed stay unreachable from a fork,
-    /// so the trace counts them.
     fn detach(host: *BlobHost) void {
         const io = io_mod.getIo();
         host.life.lockUncancelable(io);
@@ -1805,9 +1439,6 @@ const BlobHost = struct {
         if (host.records_generation != host.records_written) debug_trace.logf("session", "event=sessions_v2_records_unlisted session={s} count={d}", .{ host.id, host.records_added.items.len });
     }
 
-    /// A page of the session's log for a reader that holds the host: through
-    /// the open session, or through the process's manager once it closed.
-    /// A close waits for a read in flight, as it waits for a store.
     fn readLog(host: *BlobHost, sa: Allocator, from_cursor: sm.From, direction: sm.Direction, limit: usize) !sm.Page {
         const io = io_mod.getIo();
         host.life.lockUncancelable(io);
@@ -1859,8 +1490,6 @@ const BlobHost = struct {
         host.records_generation += 1;
     }
 
-    /// Every record's name, then a moved session's old tool-results names
-    /// that no record replaced (D47, D50).
     fn recordNames(ctx: *anyopaque, arena: Allocator) session_child_store.BlobError![]const []const u8 {
         const host = from(ctx);
         const io = io_mod.getIo();
@@ -1869,7 +1498,6 @@ const BlobHost = struct {
         var names: std.ArrayList([]const u8) = .empty;
         try names.ensureTotalCapacity(arena, host.records.count() + host.moved.count());
         for (host.records.keys()) |name| names.appendAssumeCapacity(try arena.dupe(u8, name));
-        // `movedFolder(.tool_results)`'s names.
         const prefix = "tool-results/";
         var moved = host.moved.keyIterator();
         while (moved.next()) |key| {
@@ -1881,8 +1509,6 @@ const BlobHost = struct {
         return names.items;
     }
 
-    /// The records map as JSON and the records it adds, when it changed
-    /// since the last line that recorded it (D50); in `a`.
     fn recordsDue(host: *BlobHost, a: Allocator) error{OutOfMemory}!?RecordsDue {
         const io = io_mod.getIo();
         host.mutex.lockUncancelable(io);
@@ -1896,8 +1522,6 @@ const BlobHost = struct {
         return .{ .map_json = json.written(), .added = try a.dupe(Hash, host.records_added.items), .generation = host.records_generation };
     }
 
-    /// A durable line now records `due`: its records are listed, and the map
-    /// is current unless a record arrived since.
     fn recordsWritten(host: *BlobHost, due: RecordsDue) void {
         const io = io_mod.getIo();
         host.mutex.lockUncancelable(io);
@@ -1909,7 +1533,6 @@ const BlobHost = struct {
     const RecordsDue = struct { map_json: []const u8, added: []const Hash, generation: u64 };
 
     fn storeFailed(host: *BlobHost, err: sm.AppendError) session_child_store.BlobError {
-        // A body is stored only while the session is on disk (D44).
         if (err == error.InvalidTransition) debug_trace.logf("session", "event=sessions_v2_body_before_turn session={s}", .{host.id});
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -1931,7 +1554,6 @@ const BlobHost = struct {
         try host.pending.append(host.alloc, hash);
     }
 
-    /// The pending blobs, in `a`.
     fn pendingCopy(host: *BlobHost, a: Allocator) error{OutOfMemory}![]Hash {
         const io = io_mod.getIo();
         host.mutex.lockUncancelable(io);
@@ -1939,7 +1561,6 @@ const BlobHost = struct {
         return a.dupe(Hash, host.pending.items);
     }
 
-    /// Forgets pending blobs a durable line now lists.
     fn listed(host: *BlobHost, hashes: []const Hash) void {
         const io = io_mod.getIo();
         host.mutex.lockUncancelable(io);
@@ -2024,8 +1645,6 @@ const BlobHost = struct {
     }
 };
 
-/// The side-folder layout an older session kept each kind of body in, as
-/// `session_child_store` routes it; the key prefix of its moved names (D47).
 fn movedFolder(kind: session_child_store.ManagedChildKind) ?[]const u8 {
     return switch (kind) {
         .tool_results => "tool-results",
@@ -2035,13 +1654,8 @@ fn movedFolder(kind: session_child_store.ManagedChildKind) ?[]const u8 {
     };
 }
 
-/// A moved name's key: a folder of a few bytes and a handle of at most 160.
 const movedKeyMax = 256;
 
-/// Whether the session `fx -c` opens in `workspace` left its newest turn
-/// unfinished: still open, or ended by a crash or a closed window. A session
-/// another fx has open is working, not interrupted. Reads the index, the
-/// session's lock, and its log tail, and writes nothing.
 pub fn hasInterruptedTurn(store: *Store, alloc: Allocator, workspace: []const u8) bool {
     const id = (store.manager.lastOpened(alloc, workspace, .app) catch return false) orelse return false;
     defer alloc.free(id);
@@ -2054,13 +1668,6 @@ pub fn hasInterruptedTurn(store: *Store, alloc: Allocator, workspace: []const u8
     return last.turn == state.last_turn and (last.reason == .crash or last.reason == .closed);
 }
 
-/// The sessions with an open v2 turn in this process, for the closer. Each
-/// links itself through `open_node`, so registering never allocates. A
-/// session takes this lock after its own; the closer takes it first and waits
-/// on each session's mutex and on the blob write lock only `io_mod.close_wait_ms`,
-/// so the two cannot deadlock. Below the write lock, the append still takes the
-/// session manager's own lock and the blob host's mutex, which this module does
-/// not bound.
 var open_registry_mutex: std.Io.Mutex = .init;
 var open_registry: std.DoublyLinkedList = .{};
 
@@ -2083,11 +1690,6 @@ fn unregisterOpenTurn(session: *Session) void {
     session.open_registered = false;
 }
 
-/// Marks every open v2 turn in this process as closed by fx's close, for the
-/// closer in `src/core/agent/runtime/closer.zig`. Each turn gets one `turn_closing` item and
-/// stays open, so a worker that still writes after the mark continues it. A
-/// session the closer cannot lock in time is skipped and traced. Returns how
-/// many turns it marked.
 pub fn closeOpenTurns() usize {
     const io = io_mod.getIo();
     if (!io_mod.lockWithin(&open_registry_mutex, io_mod.close_wait_ms)) {
@@ -2108,130 +1710,50 @@ pub const Session = struct {
     alloc: Allocator,
     store: *Store,
     handle: sm.Session,
-    /// `~/.fx/session-files/{id}`, owned: where an older session kept its
-    /// side files, read once by the move (D47).
     files_path: []u8,
-    /// The session's blobs, shared with every capability over it (D44).
     host: *BlobHost,
     capability: ?session_child_store.SessionChildCapability = null,
-    /// Serializes this adapter's own state; the manager's Session is
-    /// thread-safe on its own.
     mutex: std.Io.Mutex = .init,
-    /// Encodings of the open turn's pieces already appended, in order.
     streamed: std.ArrayList([]u8) = .empty,
-    /// Result files the open turn's stream wrote, by call id; both owned.
     stored_results: collections.StringArrayMap([]u8) = .empty,
-    /// Ids of the open turn's calls already saved as running (D28), owned.
     running: std.ArrayList([]u8) = .empty,
-    /// Prompt images saved as blobs (D89), digest to blob path, both owned.
-    /// The store deletes no blob of a live session, so an entry stays true,
-    /// and every copy of a turn the host passes encodes its images alike.
     prompt_blobs: collections.StringArrayMap([]u8) = .empty,
-    /// The workspace captures of the current capture turn and of the ended
-    /// one waiting for its commit, each with its token, in the order saved
-    /// (D98). Each turn's stay until its `commitTurnWithCaptures` lands or
-    /// a later `beginCaptureTurn` drops them; a fresh turn after a
-    /// supersede writes its starts again.
     captures: std.ArrayList(Capture) = .empty,
-    /// The token of the current capture turn (`CaptureTurn`), drawn from
-    /// `capture_turns`; 0 when no capture turn is open.
     capture_turn: u64 = 0,
-    /// The token of a turn whose end capture was taken and whose commit
-    /// has not landed when the next turn began (`beginCaptureTurnKeeping`):
-    /// its captures stay held for its own commit. 0 when none waits; at
-    /// most one does.
     ended_turn: u64 = 0,
-    /// The capture token whose turn is open on disk, set by the write that
-    /// opens it; 0 when that write belonged to no capture turn, such as a
-    /// commit of an earlier turn. Only this turn takes `captures` (D98).
     turn_token: u64 = 0,
-    /// The open turn is one a failed turn left behind: the next write
-    /// closes it as superseded instead of continuing it (D98).
     turn_stale: bool = false,
     turn_open: bool = false,
-    /// The open turn already carries a `turn_closing` mark (`markClosing`).
     turn_closing_marked: bool = false,
-    /// Links this session into `open_registry` while its turn is open.
-    /// Guarded by `open_registry_mutex`.
     open_node: std.DoublyLinkedList.Node = .{},
     open_registered: bool = false,
-    /// Highest turn number started; the manager numbers turns the same way.
     last_turn: u64 = 0,
-    /// The next turn this session opens continues the turn that yielded
-    /// before it: its first item says so. Cleared once that turn starts.
     continues_yielded: bool = false,
-    /// The yielded turn's pieces the log already holds, in order: a continuation
-    /// whose first write starts with them skips them (`continuedSkip`). Owned.
     continued_base: std.ArrayList(PieceIdentity) = .empty,
-    /// The continuation's base is not empty, so its marker says `extends`.
     continued_extends: bool = false,
-    /// The abrupt deaths of the continued turn so far, as its marker counts
-    /// them. Kept for the whole continued turn, so a supersede copy writes the
-    /// same count, and cleared when the turn commits.
     continued_crashes: u8 = 0,
-    /// The yielded turn's log number, taken out of `turn_numbers` by
-    /// `setContinuesYielded`: the number an `extends` continuation keeps
-    /// (RULES R1.8). Null when none was taken. Cleared when the turn commits.
     continued_from: ?u64 = null,
-    /// A compaction since `setContinuesYielded` took the turn cut the
-    /// continuation's chain rather than kept turns before it. If the
-    /// continuation fails, readers keep the stopped turn whole, so that cut
-    /// no longer applies (`endFailedContinuation`, `givenUpStoppedTurn`).
     continued_cut: bool = false,
-    /// The open log turn was started with the `extends` marker and no later
-    /// write superseded it (`startedTurn`, `supersedeOpenTurn`).
     open_extends: bool = false,
-    /// The open log turn carries a `turn_continued` marker, in either format,
-    /// so a write that supersedes it gives its fresh copy the marker too
-    /// (`supersedeOpenTurn`, RULES R1.8).
     open_continued: bool = false,
-    /// The open log turn is a copy written after a supersede, once a
-    /// compaction inside the turn cut steps, so it holds fx's view after the
-    /// cut; every later write of the turn keeps to that view (`TurnView`).
     open_cut_copy: bool = false,
-    /// How many open turns this session closed as superseded. A write
-    /// compares it before and after its checks to tell that it starts its
-    /// turn afresh.
     supersedes: u64 = 0,
-    /// The v2 turn behind each of fx's history turns, in order; null for a
-    /// compacted summary.
     turn_numbers: std.ArrayList(?u64) = .empty,
-    /// What fx's history leaves out of its first kept turn (D87).
     trim: Trim = .{},
-    /// The language tag last written, owned.
     language: ?[]u8 = null,
-    /// Started in this process: its first commit may name it.
     fresh: bool,
-    /// A host's own session, not a subagent child's: `Wiring.tla` models
-    /// only these.
     root: bool = true,
     titled: bool = false,
-    /// Set once this open handed out its owed reports (`pendingReportLines`).
     reports_handed_out: bool = false,
-    /// A resumed session with no title: the title its first prompt gives,
-    /// owned, written with its next turn end (D52).
     first_title: ?[]u8 = null,
-    /// A child's instructions as its `prefs` hold them (D34), owned; null
-    /// for a root and for a child without any.
     instructions: ?[]u8 = null,
-    /// A conversion's import: the original time of the batches it writes
-    /// next (D59). Null for every other session.
     import_ts: ?u64 = null,
-    /// The session's token totals as its newest `set usage` holds them
-    /// (D92), read from the log on the first reply this process records.
     usage: ?types.Usage = null,
-    /// Next accepted-input id candidate on this session handle.
     next_input_id: u64 = 1,
-    /// Highest log seq known on this session, guarded by `host.write_lock`.
     last_seq: u64 = 0,
-    /// Highest log seq present when this resumed session opened, so background
-    /// restore ignores inputs accepted after resume.
     opened_last_seq: u64 = 0,
 
     pub fn create(alloc: Allocator, store: *Store, workspace: []const u8, host: Host, seed: Seed) !*Session {
-        // Every v2 write needs a writable open, and both start here or in
-        // resumeSession: E2E tests use this to prove read-only paths never
-        // reach one.
         io_mod.e2eFailIfDurableMutationAttempted();
         const handle = try newHandle(store, workspace, host);
         errdefer handle.release();
@@ -2242,9 +1764,6 @@ pub const Session = struct {
         return self;
     }
 
-    /// A new session whose id no v1 folder has, so it never hides a session
-    /// still to convert (`tests/tla/session_manager/V1Conversion.tla` NoShadow). `openNew` touches
-    /// no disk, so a taken id costs one more try.
     fn newHandle(store: *Store, workspace: []const u8, host: Host) !sm.Session {
         for (0..8) |_| {
             const handle = try store.manager.openNew(.{ .workspace = workspace, .host = host });
@@ -2260,7 +1779,6 @@ pub const Session = struct {
         return error.SessionStoreUnavailable;
     }
 
-    /// The settings a new session holds until its first turn.
     fn appendSeed(self: *Session, seed: Seed) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -2273,10 +1791,6 @@ pub const Session = struct {
         self.language = try self.alloc.dupe(u8, seed.language.view());
     }
 
-    /// Opens a child of `parent_id` for one work item (D22, D34): its log
-    /// when it has one, or a new child under `child_id`, the id the parent's
-    /// `child_spawned` already names, holding `seed` until its first turn.
-    /// Instructions in `seed` replace the stored ones; empty keeps them.
     pub fn openChild(alloc: Allocator, store: *Store, parent_id: []const u8, child_id: []const u8, workspace: []const u8, seed: Seed) !*Session {
         io_mod.e2eFailIfDurableMutationAttempted();
         if (store.manager.openResume(.{ .target = .{ .id = child_id }, .workspace = workspace, .host = .child, .parent = parent_id })) |handle| {
@@ -2289,7 +1803,6 @@ pub const Session = struct {
             defer scratch.deinit();
             const state = try handle.state(scratch.allocator());
             self.last_turn = state.last_turn;
-            // Every child starts with its preferences (`appendSeed`).
             const raw = state.prefs orelse return error.InvalidSessionFormat;
             self.instructions = try decodeInstructions(alloc, raw);
             if (seed.instructions.len > 0 and !std.mem.eql(u8, seed.instructions, self.childInstructions())) {
@@ -2312,7 +1825,6 @@ pub const Session = struct {
         return self;
     }
 
-    /// The session's current preferences. Caller owns.
     pub fn currentPreferences(self: *Session, alloc: Allocator) !session_codec.DurableSessionPreferences {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -2320,7 +1832,6 @@ pub const Session = struct {
         return decodePreferences(alloc, state.prefs orelse return error.InvalidSessionFormat);
     }
 
-    /// A child's instructions (D34), or empty. Borrowed until `close`.
     pub fn childInstructions(self: *const Session) []const u8 {
         return self.instructions orelse "";
     }
@@ -2339,31 +1850,20 @@ pub const Session = struct {
         return resumeWaiting(alloc, store, target, workspace, host, null, store.notice);
     }
 
-    /// As `resumeSession`, but SessionBusy at once when another process has
-    /// the session open, for the session picker (D38).
     pub fn resumeSessionWithoutWaiting(alloc: Allocator, store: *Store, target: Target, workspace: []const u8, host: Host) !*Session {
         return resumeWaiting(alloc, store, target, workspace, host, 0, store.notice);
     }
 
-    /// As `resumeSessionWithoutWaiting`, for a worker thread: a conversion
-    /// tells `notice`, never the store's own hook, which the host may point
-    /// at the screen its UI thread draws.
     pub fn resumeSessionOffThread(alloc: Allocator, store: *Store, target: Target, workspace: []const u8, host: Host, notice: Store.Notice) !*Session {
         return resumeWaiting(alloc, store, target, workspace, host, 0, notice);
     }
 
-    /// `lock_wait_ms` null waits 2 s for the writer lock, v2's or v1's. A
-    /// session only v1 holds is converted first, its family whole (D55,
-    /// D61, `tests/tla/session_manager/V1Conversion.tla`): every host opens through here.
     fn resumeWaiting(alloc: Allocator, store: *Store, target: Target, workspace: []const u8, host: Host, lock_wait_ms: ?u64, notice: ?Store.Notice) !*Session {
         io_mod.e2eFailIfDurableMutationAttempted();
-        // A reason belongs to this open only, never an earlier one's.
         store.problem = .{};
         const started = io_mod.nanoTimestamp();
         switch (target) {
             .id => |session_id| return openOrConvert(alloc, store, session_id, workspace, host, lock_wait_ms, started, notice),
-            // The newest of the listing, which holds v1's unconverted roots
-            // too (D61).
             .last => {
                 const newest = (try newestListed(store, alloc, workspace)) orelse return noLatestError(store, alloc);
                 defer alloc.free(newest);
@@ -2376,7 +1876,6 @@ pub const Session = struct {
                     error.NotFound => {},
                     else => return resumeError(err, target),
                 }
-                // v1's remembered session, when v2 has none (D56).
                 const remembered = (try v1_conversion.rememberedId(alloc, store.home, workspace)) orelse return error.NoRememberedSession;
                 defer alloc.free(remembered);
                 return openOrConvert(alloc, store, remembered, workspace, host, lock_wait_ms, started, notice);
@@ -2384,9 +1883,6 @@ pub const Session = struct {
         }
     }
 
-    /// Opens `session_id`, converting it first when only v1 holds it. The
-    /// `[convert] action=Opened` line times a converting open from `started`
-    /// to its return.
     fn openOrConvert(alloc: Allocator, store: *Store, session_id: []const u8, workspace: []const u8, host: Host, lock_wait_ms: ?u64, started: i128, notice: ?Store.Notice) !*Session {
         const target: Target = .{ .id = session_id };
         const resume_options: sm.ResumeOptions = .{ .target = .{ .id = session_id }, .workspace = workspace, .host = host, .lock_wait_ms = lock_wait_ms };
@@ -2400,7 +1896,6 @@ pub const Session = struct {
         defer conversion.deinit();
         const outcome = try conversion.family(session_id, lock_wait_ms orelse v1_conversion.lock_wait_ms);
         const handle = store.manager.openResume(resume_options) catch |err| return resumeError(err, target);
-        // Held: another process converted it, and may have left v1 state.
         const self = try opened(alloc, store, handle, outcome == .held);
         if (outcome == .converted) {
             const ms = @as(f64, @floatFromInt(io_mod.nanoTimestamp() - started)) / std.time.ns_per_ms;
@@ -2410,7 +1905,6 @@ pub const Session = struct {
         return self;
     }
 
-    /// `clean` removes what a conversion left in v1 for this session.
     fn opened(alloc: Allocator, store: *Store, handle: sm.Session, clean: bool) !*Session {
         errdefer handle.release();
         const self = try init(alloc, store, handle, false);
@@ -2440,20 +1934,12 @@ pub const Session = struct {
         return self.handle.id();
     }
 
-    /// Appends through the manager; a host session also traces the turn and
-    /// child lines `Wiring.tla` models. The first item lists every blob the
-    /// stores kept since the last such line, so verify and recover see a
-    /// lost one as damage (D39, D44). Compactor records kept since the last
-    /// `compaction_records` line get a new one first, so the line that
-    /// cites them never lands without them (D50). Writes of the session run
-    /// one at a time (`BlobHost.write_lock`).
     fn write(self: *Session, events: []const sm.Event) sm.AppendError!u64 {
         self.host.write_lock.lockUncancelable(io_mod.getIo());
         defer self.host.write_lock.unlock(io_mod.getIo());
         return self.writeHeld(events);
     }
 
-    /// `write`'s body, for a caller that already holds `host.write_lock`.
     fn writeHeld(self: *Session, events: []const sm.Event) sm.AppendError!u64 {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
@@ -2479,8 +1965,6 @@ pub const Session = struct {
         return seq;
     }
 
-    /// The `compaction_records` lines for `due`: its map as one more blob,
-    /// listed with the records it adds, in chunks as the move's are (D50).
     fn recordLines(self: *Session, a: Allocator, due: BlobHost.RecordsDue) sm.AppendError![]const sm.Event {
         const map_hash = try a.dupe(u8, &(try self.handle.putBlob(due.map_json)));
         const value = try a.print("{{\"map\":\"{s}\"}}", .{map_hash});
@@ -2498,27 +1982,16 @@ pub const Session = struct {
         return lines.items;
     }
 
-    /// The session is on disk, so `fx --resume` opens it: from its first
-    /// turn, ended or open, or from its open when it was resumed or forked.
-    /// A fork before the first prompt holds no turn and is saved (D90).
     pub fn saved(self: *const Session) bool {
         return self.handle.onDisk();
     }
 
-    /// The session's folder under `~/.fx/sessions/v2`, for display. Caller owns it.
     pub fn folderPath(self: *const Session, alloc: Allocator) ![]u8 {
         return profile_paths.rootPath(alloc, self.store.home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir, self.id() });
     }
 
-    /// Closes the session and frees the adapter. Every child thread of this
-    /// session must have joined (`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren).
-    /// A copy of its capability that a background reader still holds keeps
-    /// reading, and stores nothing more (D44).
     pub fn close(self: *Session) void {
-        // Before the close, which forgets whether the log is on disk.
         const was_saved = self.saved();
-        // A failed turn left open is closed as superseded, so readers drop it
-        // with its captures instead of keeping it as an interrupted turn (D98).
         if (self.turn_open and self.turn_stale) {
             self.mutex.lockUncancelable(io_mod.getIo());
             defer self.mutex.unlock(io_mod.getIo());
@@ -2529,15 +2002,11 @@ pub const Session = struct {
         if (self.root) traceWiring("Close", self.id(), "", self.store.pid);
         if (self.turn_open) debug_trace.logf("session", "event=sessions_v2_turn_closed_open session={s} streamed={d}", .{ self.id(), self.streamed.items.len });
         self.traceDroppedCaptures("closed");
-        // Before `release`: the id lives in the handle.
         if (!was_saved) self.removeUnsavedFiles();
         self.handle.release();
         self.destroyInner();
     }
 
-    /// A session that never reached the disk takes its terminal folder with
-    /// it, as v1 removes a pristine session's folder. Asks the manager
-    /// first: a first write that failed may still have landed.
     fn removeUnsavedFiles(self: *Session) void {
         var probe = self.store.manager.read(self.alloc, self.id(), .start, .forward, 1) catch |err| switch (err) {
             error.NotFound => null,
@@ -2579,7 +2048,6 @@ pub const Session = struct {
         alloc.destroy(self);
     }
 
-    /// Forgets what the open turn holds, once it ends or is superseded.
     fn clearStreamed(self: *Session) void {
         for (self.streamed.items) |bytes| self.alloc.free(bytes);
         self.streamed.clearRetainingCapacity();
@@ -2593,11 +2061,6 @@ pub const Session = struct {
         self.running.clearRetainingCapacity();
     }
 
-    // -- bodies --------------------------------------------------------------
-
-    /// The capability over this session's blobs (D44): it stores and reads
-    /// large bodies, routes terminal state to `~/.fx/terminal/{id}` (D45),
-    /// and has no side folder. Borrowed until `close`.
     pub fn childCapability(self: *Session) !*session_child_store.SessionChildCapability {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -2612,13 +2075,6 @@ pub const Session = struct {
         return &self.capability.?;
     }
 
-    // -- turns ---------------------------------------------------------------
-
-    /// Opens the turn on disk if it is not open yet, so a body stored for it
-    /// is a blob of a session on disk (D44). `opener` is the capture token
-    /// of the turn being opened, or 0 when it is not the current capture
-    /// turn's. A turn that continues a yielded one starts with its marker,
-    /// before any held start capture. Caller holds the mutex.
     fn openTurnLocked(self: *Session, opener: u64) !void {
         if (self.turn_open and !self.turn_stale) return;
         if (self.turn_open) try self.supersedeOpenTurn("failed_turn");
@@ -2633,21 +2089,12 @@ pub const Session = struct {
         self.startedTurn(opener);
     }
 
-    /// Opens the turn as its work starts. A subagent child streams nothing,
-    /// and its tools may store bodies before the commit (D44); an ACP prompt
-    /// opens it before the model is asked, so a disk that cannot take the
-    /// turn fails the prompt first.
     pub fn beginTurn(self: *Session) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         try self.openTurnLocked(self.capture_turn);
     }
 
-    /// Stores the turn's tool results and images as blobs and gives them
-    /// handles, as v1 does at commit. A result whose blob the stream already
-    /// wrote (`withResultFiles`) keeps it, unwritten a second time.
-    /// A turn with a whole execution, which only the log saves, has it
-    /// prepared too (`types.savedHistoryTurn`).
     pub fn prepareTurn(self: *Session, turn: *types.HistoryTurn) !void {
         try self.prepareTurnExecution(turn);
         var saved_turn = types.savedHistoryTurn(turn.*);
@@ -2674,8 +2121,6 @@ pub const Session = struct {
                 .interrupted => |entry| storesBodies(entry.execution),
                 .compacted_summary => false,
             };
-            // The turn prepared may be an earlier one than the current capture
-            // turn's, so it opens with no captures.
             if (stores) try self.openTurnLocked(0);
         }
         try session_log.externalizeConversationTurnResults(self.alloc, turn, try self.childCapability());
@@ -2693,7 +2138,6 @@ pub const Session = struct {
         for (execution.tool_steps) |step| for (step.tool_results) |*result| {
             if (result.output_handle != null) continue;
             const stored = self.stored_results.get(result.tool_call_id) orelse continue;
-            // The name is the content's hash, so a match means the same bytes.
             const handle = try result_store.blobHandle(self.alloc, result.output);
             if (!std.mem.eql(u8, handle, stored)) {
                 self.alloc.free(handle);
@@ -2704,31 +2148,12 @@ pub const Session = struct {
         };
     }
 
-    /// Appends a finished turn: the pieces not streamed yet, then its end,
-    /// in one durable batch, from its whole execution when it has one
-    /// (`types.savedHistoryTurn`). `turn` must already be prepared. Writes no
-    /// workspace capture and leaves the current capture turn as it is, so a
-    /// commit of an earlier turn, such as ACP's interrupted one, never takes
-    /// the next turn's captures: an open turn that holds another capture
-    /// token's written starts, with nothing streamed, is superseded rather
-    /// than continued (`othersOpenTurn`, D98).
     pub fn commitTurn(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         try self.commitTurnLocked(turn, language, 0);
     }
 
-    /// Commits `turn` as `commitTurn` does, with the workspace captures of
-    /// `capture`, the turn's token: start captures not on disk yet and every
-    /// end capture join the closing batch, before `turn_committed` or
-    /// `turn_interrupted`. Once the batch lands the capture turn ends. A
-    /// failed commit keeps the captures, so a retry of the same turn with
-    /// the same token writes them once; the next `beginCaptureTurn` drops
-    /// them. The token may be the current one or the ended one a later turn
-    /// kept (`beginCaptureTurnKeeping`); each commit takes only its own
-    /// token's captures and never continues a turn another token opened
-    /// (`othersOpenTurn`). Any other token commits the turn without
-    /// captures (D98).
     pub fn commitTurnWithCaptures(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage, capture: CaptureTurn) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -2742,8 +2167,6 @@ pub const Session = struct {
         }
     }
 
-    /// `owner` is the capture token whose captures the turn takes, current
-    /// or ended, or 0.
     fn commitTurnLocked(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage, owner: u64) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -2751,7 +2174,6 @@ pub const Session = struct {
 
         const whole = savedExecutionOf(turn);
         const view: TurnView = .{ .cut = whole != null, .copy = self.open_cut_copy, .supersedes = self.supersedes };
-        // The end piece joins the others; its line ends the turn.
         const whole_pieces = try self.turnPieces(a, types.savedHistoryTurn(turn));
         const cut_pieces = if (view.cut) try self.turnPieces(a, turn) else whole_pieces;
         var all = if (view.keepsCut()) cut_pieces else whole_pieces;
@@ -2769,12 +2191,9 @@ pub const Session = struct {
 
         var tail: std.ArrayList(sm.Event) = .empty;
         if (owner != 0) {
-            // A turn already open, but not by this token, has not taken its
-            // starts yet; one opened by the batch below takes them first.
             if (self.turn_open) for (self.captures.items) |capture| {
                 if (capture.turn == owner and capture.place == .start and !capture.written) try tail.append(a, .{ .item = capturePiece(capture.data) });
             };
-            // End captures close the turn with it, in the order saved (D98).
             for (self.captures.items) |capture| {
                 if (capture.turn == owner and capture.place == .end) try tail.append(a, .{ .item = capturePiece(capture.data) });
             }
@@ -2790,8 +2209,6 @@ pub const Session = struct {
         const language_tag = language.view();
         const language_changed = self.language == null or !std.mem.eql(u8, self.language.?, language_tag);
         if (language_changed) try tail.append(a, .{ .set = .{ .key = .language, .value = try jsonString(a, language_tag) } });
-        // A new session's first turn names it, or a resumed one's first
-        // prompt, which a crash may have left in an interrupted turn (D52).
         const derived_title = if (!self.root or self.titled)
             null
         else if (self.first_title) |title|
@@ -2802,16 +2219,12 @@ pub const Session = struct {
             null;
         if (derived_title) |title| try tail.append(a, .{ .set = .{ .key = .title, .value = try jsonString(a, title) } });
 
-        // Allocated first: once the batch lands, nothing here can fail and
-        // leave this side thinking the turn is still open.
         try self.turn_numbers.ensureUnusedCapacity(self.alloc, 1);
         const owned_language = if (language_changed) try self.alloc.dupe(u8, language_tag) else null;
         errdefer if (owned_language) |owned| self.alloc.free(owned);
 
         const written = try withoutSkipped(a, all.events, all.encoded, skip);
         try self.writePieces(a, written.events[start..], written.encoded[start..], tail.items, openingAuthor(turn), owner);
-        // An `extends` continuation numbers its turn as its chain's first turn
-        // (RULES R1.8). The copy format numbers it as its own log turn.
         const number = if (self.open_extends) self.continued_from orelse self.last_turn else self.last_turn;
         self.clearContinuedBase();
         self.continued_from = null;
@@ -2833,21 +2246,6 @@ pub const Session = struct {
         self.fresh = false;
     }
 
-    /// Whether the open turn belongs to another capture token than `owner`,
-    /// a commit's token or 0, so the commit supersedes it instead of
-    /// continuing it, even when nothing streamed into it lets
-    /// `streamedPrefix` tell the turns apart. The supersede holds that
-    /// token's captures again, so its own turn writes them when it opens
-    /// afresh (D98).
-    ///
-    /// A commit with a token knows its turn: a turn another nonzero token
-    /// opened is never its own, as when a kept ended turn's late commit
-    /// finds the next turn open. A plain commit carries no token, so it may
-    /// be the open turn's own, committed without its captures. With pieces
-    /// streamed, their content decides. With none, continuing harms only a
-    /// turn holding its token's written captures, which the commit would
-    /// take, as when ACP commits an earlier turn after the next one opened
-    /// with its start; only that turn is superseded.
     fn othersOpenTurn(self: *const Session, owner: u64) bool {
         if (!self.turn_open or self.turn_stale) return false;
         const token = self.turn_token;
@@ -2860,23 +2258,10 @@ pub const Session = struct {
         return false;
     }
 
-    /// Saves each prompt image of the turn as a blob named by its digest
-    /// before the turn's first request is built, and gives the image that
-    /// blob's path for the model's note (`AgentRuntimeDeps.save_prompt_images`,
-    /// D89, `tests/tla/session_manager/PromptImages.tla`). Each save lists
-    /// the blob again on the turn's next item, so a fork hard-links it even
-    /// after a crash lost an earlier listing. A saved image then keeps only
-    /// that handle, and readers load its bytes from the blob. An image the
-    /// store refuses keeps its bytes inline, as before D89, and gets no
-    /// path. An image that arrives as only a handle, perhaps to another
-    /// session's blob, is saved from that file. `alloc` owns `images` and
-    /// what this sets on them; the bytes an image arrived with are the
-    /// caller's and are not freed.
     pub fn savePromptImages(self: *Session, alloc: Allocator, images: []types.ImageAttachment) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         for (images) |*image| {
-            // Bytes this read from the file a handle names, which `alloc` owns.
             var loaded: ?[]u8 = null;
             if (image.inline_data == null) {
                 const verified = image_attachments.loadVerifiedSnapshot(alloc, image.*, .{}) catch |err| switch (err) {
@@ -2906,20 +2291,11 @@ pub const Session = struct {
         }
     }
 
-    /// The path of the blob holding `bytes`, owned by `prompt_blobs`. A turn
-    /// the store cannot start fails the save, as a refused blob does, so the
-    /// image stays inline and the prompt goes on.
     fn savePromptImageLocked(self: *Session, bytes: []const u8, digest: []const u8) ![]const u8 {
-        // A blob needs the turn on disk (D44).
         try self.openTurnLocked(self.capture_turn);
         const hash = try BlobHost.put(self.host, bytes);
-        // The digest names the blob: bytes that do not match it are not
-        // saved under it.
         if (!std.mem.eql(u8, &hash, digest)) return error.ImageDigestMismatch;
         if (self.prompt_blobs.get(digest)) |path| return path;
-        // The blob's path once the session is published, as
-        // `Manager.blobPath` joins it, so a conversion's staged import (D59)
-        // names its images too. The put above just stored the file.
         const path = try std.Io.Dir.path.join(self.alloc, &.{ self.store.manager.root_path, self.id(), "blobs", &hash });
         errdefer self.alloc.free(path);
         const key = try self.alloc.dupe(u8, digest);
@@ -2928,11 +2304,6 @@ pub const Session = struct {
         return path;
     }
 
-    /// `event` as this session writes it: an image is written as a blob
-    /// exactly when this session saved it as one, whichever copy of the turn
-    /// the host passes and whatever path the copy carries. So a commit
-    /// matches what was streamed, and an item never names another session's
-    /// blob (D89, `tests/tla/session_manager/PromptImages.tla` RefHasBlob).
     fn encodeEvent(self: *Session, a: Allocator, event: Event) ![]u8 {
         const user = switch (event) {
             .user => |value| value,
@@ -2951,14 +2322,6 @@ pub const Session = struct {
         return encodePiece(a, .{ .user = .{ .text = user.text, .images = images, .work_id = user.work_id, .input_id = user.input_id } });
     }
 
-    /// Streams the turn so far (`AgentRuntimeDeps.append_turn_piece`): the
-    /// first call starts the turn, later calls append only the pieces
-    /// completed since. A tool result gets the side file the commit would
-    /// write for it (`withResultFiles`); a tool image without its handle
-    /// waits for the commit, which is authoritative. `running`'s calls are
-    /// saved once each as `tool_running` items, outside the streamed pieces,
-    /// so a finished step still streams and commits as it always did (D28),
-    /// and its message's text with them (D51).
     pub fn appendProgress(
         self: *Session,
         user: types.UserTurn,
@@ -2968,11 +2331,6 @@ pub const Session = struct {
         return self.appendProgressWithRecord(user, execution, null, running, .keep);
     }
 
-    /// `appendProgress`, with the whole turn as `saved_execution` once a
-    /// compaction inside it cut steps out of `execution`, fx's view (D87),
-    /// and the recovery module's record for the send this write goes before
-    /// (`recovery_type`). The log streams `saved_execution`, except into a
-    /// copy written after a supersede (`TurnView`).
     pub fn appendProgressWithRecord(
         self: *Session,
         user: types.UserTurn,
@@ -2988,9 +2346,6 @@ pub const Session = struct {
         const a = arena.allocator();
         const whole = saved_execution orelse execution;
         const view: TurnView = .{ .cut = saved_execution != null, .copy = self.open_cut_copy, .supersedes = self.supersedes };
-        // A result's blob needs the turn on disk first (D44). Both views
-        // get their files now, while the turn is open: a cut view's results
-        // are the whole turn's, so the second pass writes none.
         if (storesBodies(whole)) try self.openTurnLocked(self.capture_turn);
         const whole_pieces = try self.progressPieces(a, user, whole);
         const cut_pieces = if (view.cut) try self.progressPieces(a, user, execution) else whole_pieces;
@@ -3004,17 +2359,12 @@ pub const Session = struct {
             skip = try self.continuedSkip(pieces.events);
             start = 0;
         }
-        // The record goes out in the same write as the pieces before its
-        // send, so a turn's first write already carries it
-        // (`tests/tla/recovery/Resume.tla` CrashLoopStops).
         var tail: std.ArrayList(sm.Event) = .empty;
         try self.appendRecoveryItems(a, &tail, record);
         if (!self.turn_open or start < pieces.encoded.len) {
-            // A skip happens only before the first write, so `start` is 0 then.
             const written = try withoutSkipped(a, pieces.events, pieces.encoded, skip);
             try self.writePieces(a, written.events[start..], written.encoded[start..], tail.items, user.author, self.capture_turn);
             self.clearContinuedBase();
-            // The skipped pieces are streamed too, so a later rebuild still matches the log.
             try self.streamed.ensureUnusedCapacity(self.alloc, pieces.encoded.len - start);
             for (pieces.encoded[start..]) |bytes| self.streamed.appendAssumeCapacity(try self.alloc.dupe(u8, bytes));
         } else if (tail.items.len > 0) {
@@ -3024,15 +2374,11 @@ pub const Session = struct {
         try self.saveRunning(a, running);
     }
 
-    /// A turn's pieces as the log writes them, and their bytes.
     const EncodedPieces = struct { events: []Event, encoded: [][]u8 };
 
-    /// The turn so far as pieces: `user`, then `execution`'s, each result
-    /// with the side file the commit would give it (`withResultFiles`).
     fn progressPieces(self: *Session, a: Allocator, user: types.UserTurn, execution: types.ExecutionMemory) !EncodedPieces {
         var events: std.ArrayList(Event) = .empty;
         try events.append(a, .{ .user = .{ .text = user.text, .images = user.images, .work_id = user.work_id, .input_id = user.input_id } });
-        // On a missing handle the list keeps the pieces before it.
         session_event.appendExecutionConversationEvents(a, &events, try self.withResultFiles(a, execution)) catch |err| switch (err) {
             error.ConversationArtifactRequired => {},
             else => return err,
@@ -3040,7 +2386,6 @@ pub const Session = struct {
         return self.encodePieces(a, events.items);
     }
 
-    /// A finished turn's pieces, its end last, as a commit writes them.
     fn turnPieces(self: *Session, a: Allocator, turn: types.HistoryTurn) !EncodedPieces {
         var events: std.ArrayList(Event) = .empty;
         try session_event.appendHistoryTurnConversationEvents(a, &events, turn);
@@ -3054,27 +2399,15 @@ pub const Session = struct {
         return .{ .events = events, .encoded = encoded };
     }
 
-    /// Which view of a turn a write puts in the log. The log saves the
-    /// whole turn, and resume leaves out what a compaction inside it cut
-    /// (D87). It finds that turn by its number, and a copy written after a
-    /// supersede has a new one, so resume cannot trim the copy: a copy of a
-    /// turn with a cut holds fx's view after the cut, and every later write
-    /// of the turn keeps to it. The model never gets the summarized steps
-    /// back; the transcript loses them, which `traceCutCopy` logs.
     const TurnView = struct {
-        /// A compaction inside the turn cut steps, so the views differ.
         cut: bool,
-        /// The open turn is such a copy already (`open_cut_copy`).
         copy: bool,
-        /// `Session.supersedes` before the write's checks.
         supersedes: u64,
 
         fn keepsCut(self: TurnView) bool {
             return self.cut and self.copy;
         }
 
-        /// Whether the write's checks just closed the open turn, so the write
-        /// starts a copy that must hold the cut view.
         fn copiesCut(self: TurnView, session: *const Session) bool {
             return self.cut and session.supersedes != self.supersedes;
         }
@@ -3089,14 +2422,9 @@ pub const Session = struct {
         });
     }
 
-    /// Saves or clears the record in the open turn. A turn not written yet
-    /// takes the record with its first pieces instead, so this writes
-    /// nothing and returns false.
     pub fn saveRecovery(self: *Session, record: types.RecoveryRecordWrite) !bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        // A failed turn left open is not the turn the record belongs to: the
-        // fresh turn's first write takes it (D98).
         if (!self.turn_open or self.turn_stale) return false;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -3108,43 +2436,19 @@ pub const Session = struct {
         return true;
     }
 
-    /// Where a workspace capture goes in its turn (D98).
     pub const CapturePlace = enum {
-        /// Written in the open turn now, or with the first write of a
-        /// turn not on disk yet.
         start,
-        /// Held for `commitTurn`, which writes it in the turn's closing
-        /// batch, before `turn_committed` or `turn_interrupted`.
         end,
     };
 
-    /// A workspace capture: its payload, owned, the capture token of its
-    /// turn, and whether the open turn holds it on disk.
     const Capture = struct { data: []u8, place: CapturePlace, turn: u64, written: bool = false };
 
-    /// The turn a workspace capture belongs to (D98), from
-    /// `beginCaptureTurn`. Good only for this Session, and only until that
-    /// turn's `commitTurnWithCaptures` lands or the next `beginCaptureTurn`.
     pub const CaptureTurn = enum(u64) { _ };
 
-    /// Begins the captures of a new turn and returns its token. A host
-    /// calls it once as each turn starts, saves every capture of that turn
-    /// with the token, and commits the turn with `commitTurnWithCaptures`,
-    /// so one that arrives late is dropped instead of joining a later turn.
-    /// Whatever an earlier token still holds is dropped here, however that
-    /// turn ended, such as a failed commit with no retry or a `prepareTurn`
-    /// that failed (D98).
     pub fn beginCaptureTurn(self: *Session) CaptureTurn {
         return self.beginCaptureTurnKeeping(null);
     }
 
-    /// `beginCaptureTurn`, except that `ended`, when it is the current token
-    /// and its turn's end capture is taken but its commit has not landed,
-    /// keeps its captures for that commit: in the app, a prompt sent while
-    /// the previous answer is still drawn begins its turn before the UI
-    /// commits the previous one. At most one ended turn waits, so one kept
-    /// before is dropped as superseded. A null or other `ended` drops every
-    /// earlier token's captures, as `beginCaptureTurn` does (D98).
     pub fn beginCaptureTurnKeeping(self: *Session, ended: ?CaptureTurn) CaptureTurn {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -3158,12 +2462,6 @@ pub const Session = struct {
             self.dropCapturesOf(self.capture_turn, "superseded_token");
         }
         self.capture_turn = capture_turns.fetchAdd(1, .monotonic);
-        // A turn opened for no capture turn and still live is this turn,
-        // started before its token: an ACP prompt or a prompt image opens it
-        // first. When an ended turn is kept, it is that turn's instead: its
-        // `prepareTurn` opens it with no token just before its late commit,
-        // while this turn's writes before now carried the ended token. A turn
-        // an earlier token opened keeps that token.
         if (self.turn_open and !self.turn_stale and self.turn_token == 0) self.turn_token = if (keep) self.ended_turn else self.capture_turn;
         return @fromBackingInt(self.capture_turn);
     }
@@ -3171,22 +2469,9 @@ pub const Session = struct {
     const SaveWorkspaceCaptureError = error{
         InvalidWorkspaceCapture,
         WorkspaceCaptureTooLarge,
-        /// `turn` has ended: its `commitTurnWithCaptures` landed or a later
-        /// `beginCaptureTurn` replaced it.
         WorkspaceCaptureTurnClosed,
     } || sm.AppendError;
 
-    /// Saves `payload`, one repository's workspace capture for `turn`, as a
-    /// `workspace_capture` item outside the streamed pieces, so it never
-    /// supersedes the turn and never reaches the model's messages (D98).
-    /// `payload` is an encoded JSON object this does not interpret, at most
-    /// `max_workspace_capture_bytes`, without line breaks; the caller keeps
-    /// whatever phase it names in step with `place`. Returns true when it is
-    /// written now and false when it is held: an end until
-    /// `commitTurnWithCaptures`, a start until its turn's first write or that
-    /// commit. A crash or `close` before then loses what is held, and so
-    /// does the next `beginCaptureTurn`. A refused payload, a closed turn or
-    /// a failed write keeps nothing.
     pub fn saveWorkspaceCapture(self: *Session, turn: CaptureTurn, payload: []const u8, place: CapturePlace) SaveWorkspaceCaptureError!bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -3199,18 +2484,12 @@ pub const Session = struct {
         try self.captures.ensureUnusedCapacity(self.alloc, 1);
         const data = try self.alloc.dupe(u8, payload);
         errdefer self.alloc.free(data);
-        // Only the turn this token opened takes it now: a failed turn left
-        // open waits for the fresh turn that replaces it, and a turn opened
-        // for an earlier commit never takes it.
         const now = place == .start and self.turn_open and !self.turn_stale and self.turn_token == token;
         if (now) _ = try self.write(&.{.{ .item = capturePiece(data) }});
         self.captures.appendAssumeCapacity(.{ .data = data, .place = place, .turn = token, .written = now });
         return now;
     }
 
-    /// Appends the start captures of `opener`, a capture token, not on
-    /// disk yet to the write that opens its turn; `startedTurn` marks them
-    /// written once that write lands. Only that token's captures go.
     fn appendHeldStarts(self: *const Session, a: Allocator, batch: *std.ArrayList(sm.Event), opener: u64) !void {
         if (opener == 0) return;
         for (self.captures.items) |capture| {
@@ -3223,7 +2502,6 @@ pub const Session = struct {
         self.captures.clearRetainingCapacity();
     }
 
-    /// Forgets the captures of token `turn`, keeping the others in order.
     fn clearCapturesOf(self: *Session, turn: u64) void {
         var kept: usize = 0;
         for (self.captures.items) |capture| {
@@ -3237,11 +2515,6 @@ pub const Session = struct {
         self.captures.shrinkRetainingCapacity(kept);
     }
 
-    /// Forgets the captures of token `turn`, a turn that did not commit.
-    /// When the open turn is that turn's and holds some of them, it is the
-    /// failed turn, left open: the next write closes it as superseded
-    /// rather than adding to it, so readers drop it with its captures
-    /// (D98). Token 0 holds nothing.
     fn dropCapturesOf(self: *Session, turn: u64, reason: []const u8) void {
         if (turn == 0) return;
         self.traceDroppedCapturesOf(turn, reason);
@@ -3251,16 +2524,12 @@ pub const Session = struct {
         self.clearCapturesOf(turn);
     }
 
-    /// Names what a drop discards: captures held in memory, and captures
-    /// already in the open turn, which its supersede discards.
     fn traceDroppedCaptures(self: *const Session, reason: []const u8) void {
         self.traceDroppedCapturesOf(null, reason);
     }
 
     const DroppedCaptures = struct { held: usize, written: usize };
 
-    /// Counts the captures a drop discards: token `turn`'s only, or every
-    /// token's when null.
     fn droppedCaptureCounts(self: *const Session, turn: ?u64) DroppedCaptures {
         var counts: DroppedCaptures = .{ .held = 0, .written = 0 };
         for (self.captures.items) |capture| {
@@ -3270,22 +2539,15 @@ pub const Session = struct {
         return counts;
     }
 
-    /// Traces `counts` for a drop, when it discards any capture.
     fn logDroppedCaptures(self: *const Session, reason: []const u8, counts: DroppedCaptures) void {
         if (counts.held + counts.written > 0) debug_trace.logf("session", "event=sessions_v2_workspace_captures_dropped session={s} reason={s} held={d} written={d}", .{ self.id(), reason, counts.held, counts.written });
     }
 
-    /// `traceDroppedCaptures` for token `turn`'s captures only, or every
-    /// token's when null.
     fn traceDroppedCapturesOf(self: *const Session, turn: ?u64, reason: []const u8) void {
         if (!debug_trace.isScopeEnabled("session")) return;
         self.logDroppedCaptures(reason, self.droppedCaptureCounts(turn));
     }
 
-    /// Saves a call a command made through `fx mcp call` in the open turn,
-    /// as it ends (`bridge_call_type`). The shell call that follows the
-    /// command is still running, so the turn is open; with none open,
-    /// nothing is written and the caller logs the row as dropped.
     pub fn saveBridgeCall(self: *Session, record: types.BridgeCallRecord) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -3296,11 +2558,6 @@ pub const Session = struct {
         _ = try self.write(&.{.{ .item = .{ .type = bridge_call_type, .data = try encodeBridgeCall(a, record) } }});
     }
 
-    /// Marks the open turn as one that stopped between steps for an
-    /// upgrade's restart, after its record was saved clean. The next launch
-    /// continues it as the same turn (`interruptedRequest`). Returns false
-    /// when no turn is open, or when the open turn is a failed one left open
-    /// (D98), which writes nothing.
     pub fn markYielded(self: *Session) !bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -3309,9 +2566,6 @@ pub const Session = struct {
         return true;
     }
 
-    /// Writes the close mark into the open turn, once, and leaves the turn
-    /// open. Called by `closeOpenTurns` under the registry lock. Returns
-    /// whether it wrote the mark.
     fn markClosing(self: *Session) bool {
         const io = io_mod.getIo();
         if (!io_mod.lockWithin(&self.mutex, io_mod.close_wait_ms)) {
@@ -3333,15 +2587,6 @@ pub const Session = struct {
         return true;
     }
 
-    /// Says the next turn this session opens continues the turn that yielded
-    /// before it, whose execution `base` is as the yielded checkpoint holds
-    /// it; null says it continues nothing. Those pieces are in the log
-    /// already, so a continuation whose first write starts with them writes
-    /// only what follows (`continuedSkip`). A yielded checkpoint's results
-    /// already have output handles, so `withResultFiles` stores no blob here.
-    /// A base that cannot be read leaves the copy format, which is always safe.
-    /// `crashes` is the continued turn's abrupt deaths so far, which its marker
-    /// carries (`continued_crashes`).
     pub fn setContinuesYielded(self: *Session, base: ?*const types.ExecutionMemory, crashes: u8) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -3350,7 +2595,6 @@ pub const Session = struct {
         const execution = base orelse {
             self.continues_yielded = false;
             self.continued_crashes = 0;
-            // The caller put the yielded turn back into the history, so its number returns too (RULES R1.8).
             if (self.continued_from) |number| self.turn_numbers.append(self.alloc, number) catch |err|
                 debug_trace.logf("session", "event=sessions_v2_continued_number_lost session={s} err={s}", .{ self.id(), @errorName(err) });
             self.continued_from = null;
@@ -3358,9 +2602,6 @@ pub const Session = struct {
         };
         self.continues_yielded = true;
         self.continued_crashes = crashes;
-        // The caller took the yielded turn out of the history, so its number
-        // leaves `turn_numbers` too (RULES R1.8). Taken even in the copy format,
-        // which then numbers its own turn.
         self.continued_from = null;
         const newest = if (self.turn_numbers.items.len > 0) self.turn_numbers.items[self.turn_numbers.items.len - 1] else null;
         if (newest) |number| {
@@ -3378,22 +2619,10 @@ pub const Session = struct {
         self.continued_extends = identities.items.len > 0;
     }
 
-    /// Ends a continuation that did not reach fx's history, such as one whose
-    /// commit failed. Its open log turn is dropped (`dropOpenTurn`): it closes
-    /// as superseded, which readers drop whole, so the stopped turn stands
-    /// again for a resume (`interruptedRequest`) and the next turn continues
-    /// nothing. The stopped turn's number goes back into `turn_numbers`, and
-    /// the caller puts the turn back whole: a reload reads it whole too, even
-    /// after a compaction inside the continuation, whose cut of the chain no
-    /// longer applies (`givenUpStoppedTurn`). A supersede that cannot be
-    /// written leaves the turn open and stale, so the next write closes it
-    /// first (D98).
     pub fn endFailedContinuation(self: *Session) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.turn_open and self.open_continued) {
-            // Dropped as any turn fx leaves out is, with its captures and no
-            // marker for the next turn.
             self.dropOpenTurnLocked("failed_continuation") catch |err| {
                 debug_trace.logf("session", "event=sessions_v2_failed_continuation_left_open session={s} err={s}", .{ self.id(), @errorName(err) });
                 self.turn_stale = true;
@@ -3414,9 +2643,6 @@ pub const Session = struct {
         self.continued_from = null;
     }
 
-    /// Saves `status` in the open turn as a `model_recovery` item. With no
-    /// turn open, nothing is written and the caller logs the status as
-    /// dropped.
     pub fn saveModelRecovery(self: *Session, status: types.RouteRecoveryStatus) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -3430,9 +2656,6 @@ pub const Session = struct {
         _ = try self.write(&.{.{ .item = .{ .type = model_recovery_type, .data = out.written() } }});
     }
 
-    /// The record's item, and after it, when the write goes before a send
-    /// fx made on its own, that send's `own_resend` item. The record keeps
-    /// the form every fx reads (`parseRecoveryRecord`).
     fn appendRecoveryItems(self: *Session, a: Allocator, items: *std.ArrayList(sm.Event), record: types.RecoveryRecordWrite) !void {
         const bytes: []u8 = switch (record) {
             .keep => return,
@@ -3445,11 +2668,6 @@ pub const Session = struct {
         try items.append(a, .{ .item = try self.itemAs(a, own_resend_type, try a.print("{{\"try\":{d}}}", .{try_number})) });
     }
 
-    /// The model request a crash or a close left unfinished in the newest
-    /// turn: the record of its newest `recovery` piece, null when its
-    /// response had arrived or none was saved, and when it was saved. Null
-    /// when the newest turn ended otherwise, has no prompt, or completed.
-    /// Whether every turn ran in `workspace` (`sm.Session.ranOnlyIn`).
     pub fn ranOnlyIn(self: *Session, workspace: []const u8) !bool {
         return self.handle.ranOnlyIn(self.alloc, workspace);
     }
@@ -3469,8 +2687,6 @@ pub const Session = struct {
         }
     };
 
-    /// Accepted prompts read from the session log. Caller owns `ids`, `texts`,
-    /// `images`, and `unreadable_ids`, and frees them with `deinit(alloc)`.
     pub const PendingAcceptedInputs = struct {
         ids: []u64,
         texts: [][]u8,
@@ -3491,16 +2707,10 @@ pub const Session = struct {
         }
     };
 
-    /// Records `input_accepted` without fsync and returns the assigned id,
-    /// strictly above `last_seq` and any earlier id on this handle. Texts larger
-    /// than `max_inline_piece_bytes` are stored as a session blob like `itemAs`
-    /// when the session is live on disk. Allocates no returned memory.
     pub fn recordInputAccepted(self: *Session, text: []const u8) !u64 {
         return self.recordInputAcceptedWithImages(text, &.{});
     }
 
-    /// As `recordInputAccepted`, also storing snapshot file references (never
-    /// image bytes) for each attachment that has a snapshot path and SHA-256.
     pub fn recordInputAcceptedWithImages(
         self: *Session,
         text: []const u8,
@@ -3535,7 +2745,6 @@ pub const Session = struct {
                 self.next_input_id = input_id +| 1;
                 return input_id;
             } else |err| switch (err) {
-                // Before turn 1, the session is held in memory without a blobs directory.
                 error.InvalidTransition => {},
                 else => return err,
             }
@@ -3576,7 +2785,6 @@ pub const Session = struct {
         return refs.items;
     }
 
-    /// Records `input_withdrawn` for `input_id`. Allocates no returned memory.
     pub fn recordInputWithdrawn(self: *Session, input_id: u64) !void {
         if (comptime !durable_sessions_enabled) return;
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -3584,8 +2792,6 @@ pub const Session = struct {
         _ = try self.write(&.{.{ .input_withdrawn = .{ .id = input_id } }});
     }
 
-    /// Records `input_withdrawn` for all `ids` in one batch write. Allocates
-    /// only internal scratch memory.
     pub fn recordInputsWithdrawn(self: *Session, ids: []const u64) !void {
         if (comptime !durable_sessions_enabled) return;
         if (ids.len == 0) return;
@@ -3598,9 +2804,6 @@ pub const Session = struct {
         _ = try self.write(events);
     }
 
-    /// A reader of this session's log for background pending-input restore.
-    /// Retains the session's `BlobHost` and never touches `*Session`, so the
-    /// session can close while the background scan runs.
     pub fn pendingInputsReader(self: *Session) PendingInputsReader {
         if (comptime !durable_sessions_enabled) {
             return .{
@@ -3617,10 +2820,6 @@ pub const Session = struct {
         };
     }
 
-    /// Reads the entire log from the start (ignoring snapshots) and returns,
-    /// in log order, every `input_accepted` id and text with neither
-    /// `input_delivered` nor `input_withdrawn`. Caller owns the returned
-    /// `PendingAcceptedInputs` and must call `deinit(alloc)`.
     pub fn pendingAcceptedInputs(self: *Session, alloc: Allocator) !PendingAcceptedInputs {
         if (comptime !durable_sessions_enabled) return .{};
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -3800,11 +2999,6 @@ pub const Session = struct {
         return alloc.dupe(u8, accepted.text);
     }
 
-    /// The request of the log's newest turn when a crash or a closed window
-    /// stopped it, read back from its end. Turns closed as superseded after
-    /// it, such as a continuation that failed (`endFailedContinuation`), are
-    /// passed over, since readers drop them whole. Null when no turn is open
-    /// and the newest other turn did not stop that way, or has no prompt.
     pub fn interruptedRequest(self: *Session) !?InterruptedRequest {
         var state = try self.handle.state(self.alloc);
         defer state.deinit(self.alloc);
@@ -3814,8 +3008,6 @@ pub const Session = struct {
         var has_prompt = false;
         var marked_closed = false;
         var yield_scan: YieldScan = .{};
-        // The newest end read, until the line before it shows whether its
-        // turn was superseded; the superseded turn passed over; the turn read.
         var newest_end: ?sm.Body.Interrupted = null;
         var passing: ?u64 = null;
         var stopped: ?sm.Body.Interrupted = null;
@@ -3873,8 +3065,6 @@ pub const Session = struct {
         }
         if (!has_prompt) return null;
         found.yielded = yield_scan.yielded();
-        // A close marks the turn, or saves its request clean; a closed
-        // window ends it as closed.
         const clean_close = if (found.record) |record| recovery_rules.closedCleanly(record) else false;
         const closed = stopped.?.reason == .closed or marked_closed or clean_close;
         const stop: recovery_rules.Stop = if (found.yielded) .yield else if (closed) .close else .crash;
@@ -3882,31 +3072,18 @@ pub const Session = struct {
         return found;
     }
 
-    /// See `interruptedRequest`.
     pub const InterruptedRequest = struct {
         record: ?[32]u8,
-        /// `ts` of the line that saved the record, or of the turn's newest
-        /// piece when no record was saved.
         saved_ms: u64,
-        /// The turn's newest item is the yield marker: it stopped between
-        /// steps for an upgrade's restart, and continues as the same turn.
         yielded: bool = false,
-        /// The turn's abrupt deaths so far, this one included when it crashed.
-        /// Saturates at 255 (`tests/tla/recovery/Recovery.tla` CrashLoopStops).
         crashes: u8 = 0,
     };
 
-    /// The step whose calls are running: its calls in their saved form, and
-    /// the text of the message that issued them.
     pub const Running = struct {
         calls: []const types.ToolCall = &.{},
         assistant: ?[]const u8 = null,
     };
 
-    /// Saves the calls not yet saved as running in the open turn, which the
-    /// pieces above have just opened if it was not. A step's first save also
-    /// keeps its message's text as an `assistant_running` item (D51). Not
-    /// its provider replay, which binds to all of that message's calls.
     fn saveRunning(self: *Session, a: Allocator, running: Running) !void {
         var batch: std.ArrayList(sm.Event) = .empty;
         var ids: std.ArrayList([]const u8) = .empty;
@@ -3931,20 +3108,12 @@ pub const Session = struct {
         return containsId(self.running.items, call_id);
     }
 
-    /// A copy of `execution` in which each tool result has what the commit
-    /// gives it (`session_log.externalizeConversationTurnResults`): the same
-    /// preview, and, without a result file, the same handle and size, so its
-    /// streamed piece is the committed one. A result backed only by its
-    /// command replay has no file before then. Each file is written once a
-    /// turn.
     fn withResultFiles(self: *Session, a: Allocator, execution: types.ExecutionMemory) !types.ExecutionMemory {
         var copy = execution;
         copy.tool_steps = try a.dupe(types.ToolExecutionStep, execution.tool_steps);
         for (copy.tool_steps) |*step| {
             step.tool_results = try a.dupe(types.PersistedToolResult, step.tool_results);
             for (step.tool_results) |*result| {
-                // A result its tool already stored, such as a clipped
-                // read_tool_result page, still gets the commit's preview.
                 if (result.preview == null) result.preview = try result_store.previewText(a, result.output, result_store.preview_bytes);
                 if (result.output_handle != null) continue;
                 const handle = self.stored_results.get(result.tool_call_id) orelse blk: {
@@ -3955,7 +3124,6 @@ pub const Session = struct {
                     try self.stored_results.put(self.alloc, key, stored);
                     break :blk stored;
                 };
-                // Copied: a superseded turn frees the cache before its pieces are written.
                 result.output_handle = try a.dupe(u8, handle);
                 result.stored_output_bytes = result.output.len;
             }
@@ -3963,18 +3131,7 @@ pub const Session = struct {
         return copy;
     }
 
-    /// Appends `events` (already encoded) as items, then `tail`, starting
-    /// the turn first if none is open. One durable batch, except that a
-    /// blob needs a published session with an open turn before it.
-    /// Writes `events` as the open turn's items, opening it first if it is
-    /// not open. When the user piece is among them and someone other than
-    /// the user wrote it, an `author` item follows it, once: a stream writes
-    /// each piece once, and a superseded turn is written afresh.
-    /// `opener` is the capture token of the turn written, as for
-    /// `openTurnLocked`.
     fn writePieces(self: *Session, a: Allocator, events: []const Event, encoded: []const []u8, tail: []const sm.Event, author: types.MessageAuthor, opener: u64) !void {
-        // Encoded before the turn opens: an item above the inline limit goes
-        // to a blob, which needs a published session (`itemAs`).
         const reviews = try a.alloc(?[]u8, events.len);
         for (events, reviews) |event, *review| review.* = try encodeFileReview(a, event);
         const displays = try a.alloc(?[]u8, events.len);
@@ -3983,7 +3140,6 @@ pub const Session = struct {
         if (!self.turn_open) {
             try batch.append(a, .turn_started);
             if (self.continues_yielded) try batch.append(a, try continuedItem(a, self.continued_extends, self.continued_crashes));
-            // Held start captures go with the line that starts the turn (D98).
             try self.appendHeldStarts(a, &batch, opener);
             const needs_blob = for (encoded, reviews, displays) |bytes, review, display| {
                 if (bytes.len > max_inline_piece_bytes) break true;
@@ -3997,7 +3153,6 @@ pub const Session = struct {
             }
         }
         for (events, encoded, reviews, displays) |event, bytes, review, display| {
-            // Before the interruption, which ends the turn when replay reads it.
             if (try encodeCancelledCommand(a, event)) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, cancelled_command_type, data) });
             }
@@ -4035,15 +3190,12 @@ pub const Session = struct {
         if (!self.turn_open) self.startedTurn(opener);
     }
 
-    /// A turn started on disk for `opener`; it holds that capture token's
-    /// starts (`appendHeldStarts`).
     fn startedTurn(self: *Session, opener: u64) void {
         self.last_turn += 1;
         self.turn_open = true;
         self.turn_closing_marked = false;
         registerOpenTurn(self);
         self.turn_token = opener;
-        // The marker was written with this turn when it continues a yielded one.
         self.open_extends = self.continues_yielded and self.continued_extends;
         self.open_continued = self.continues_yielded;
         self.open_cut_copy = false;
@@ -4057,10 +3209,6 @@ pub const Session = struct {
         }
     }
 
-    /// A continuation's marker: `extends` when the yielded turn's pieces are in
-    /// the log before it; otherwise `{}`, the copy format, where the turn's
-    /// pieces follow in full. A count above 0 adds `"crashes":N`, which older
-    /// readers ignore (`continuedExtends`, `continuedCrashes`). `a` owns the data.
     fn continuedItem(a: Allocator, extends: bool, crashes: u8) !sm.Event {
         if (crashes == 0) return .{ .item = .{ .type = continued_type, .data = if (extends) continued_extends_data else "{}" } };
         const data = if (extends)
@@ -4070,10 +3218,6 @@ pub const Session = struct {
         return .{ .item = .{ .type = continued_type, .data = data } };
     }
 
-    /// The identities of the pieces `base` builds, as its yielded turn wrote
-    /// them: the same pieces `appendProgressWithRecord` builds for it, after
-    /// the user piece. Caller owns the list. A result whose blob is missing
-    /// stops the list there, as the progress rebuild does.
     fn baseIdentities(self: *Session, base: types.ExecutionMemory) !std.ArrayList(PieceIdentity) {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -4096,18 +3240,12 @@ pub const Session = struct {
         return identities;
     }
 
-    /// Drops the base and its marker's `extends`, leaving the copy format.
     fn clearContinuedBase(self: *Session) void {
         freePieceIdentities(self.alloc, self.continued_base.items);
         self.continued_base.clearRetainingCapacity();
         self.continued_extends = false;
     }
 
-    /// How many of `events`' pieces after the user piece the continuing turn
-    /// must not write: the base's pieces, which the log holds in the yielded
-    /// turn already. They match one for one, or the turn is written in full
-    /// (`continued_mismatch`), a copy the reader drops whole. Caller holds the
-    /// mutex and `events` starts with the user piece.
     fn continuedSkip(self: *Session, events: []const Event) !usize {
         const base = self.continued_base.items;
         if (base.len == 0) return 0;
@@ -4122,18 +3260,11 @@ pub const Session = struct {
         return 0;
     }
 
-    // -- a conversion's import (D56) -----------------------------------------
-
-    /// Writes a turn as v1 framed it: its pieces, then its end. One v1
-    /// never ended gets the end v1's next writable open gives it, a failed
-    /// interruption.
     fn importFramed(self: *Session, a: Allocator, events: []const Event, open: bool) !void {
         const all = if (open) try std.mem.concat(a, Event, &.{ events, &.{.{ .interrupted = .{ .reason = .failed } }} }) else events;
-        // v1 had subagent results only as tool results: every turn is the user's.
         try self.importTurn(a, all, .user);
     }
 
-    /// Writes a whole turn with its bodies as blobs, as a commit does.
     fn importWhole(self: *Session, a: Allocator, turn: types.HistoryTurn) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -4150,10 +3281,6 @@ pub const Session = struct {
         try self.importTurn(a, events.items, openingAuthor(copy));
     }
 
-    /// Saves each image of `events`' user items as this session's blob, as
-    /// a turn's start saves a prompt's (D89), so a converted session names
-    /// its images by blob too. An image the store refuses keeps its bytes
-    /// inline. The caller holds the mutex.
     fn saveImportedImages(self: *Session, events: []const Event) !void {
         for (events) |event| switch (event) {
             .user => |user| for (user.images) |image| {
@@ -4169,7 +3296,6 @@ pub const Session = struct {
         };
     }
 
-    /// `events`, a turn's pieces, ended by the last one.
     fn importTurn(self: *Session, a: Allocator, turn_events: []const Event, author: types.MessageAuthor) !void {
         if (turn_events.len < 2) return error.InvalidConversationFrame;
         const events = try a.dupe(Event, turn_events);
@@ -4193,25 +3319,13 @@ pub const Session = struct {
         self.turn_token = 0;
     }
 
-    /// Lets go of an import, published or not. A published one is opened
-    /// again as any session is.
     fn dropImport(self: *Session) void {
         self.host.detach();
         self.handle.release();
         self.destroyInner();
     }
 
-    /// How many of `encoded` the open turn already holds. A streamed piece
-    /// that differs from the final turn is a bug, except one case: a turn
-    /// that decided its effort again after a compaction inside it changes
-    /// its saved `turn_effort` piece (D106). Either way the stale turn is
-    /// closed as superseded and the whole turn is written afresh, never
-    /// mixed, so the trace line names it a mismatch.
-    /// `phase` and `results`, the rebuild's tool result count, only name
-    /// the decision in the session trace, which the driver of
-    /// `tests/tla/session/TurnStreamTrace.tla` replays.
     fn streamedPrefix(self: *Session, encoded: []const []u8, phase: StreamPhase, results: usize) !usize {
-        // A failed turn left open is never the one to continue (D98).
         if (self.turn_open and self.turn_stale) try self.supersedeOpenTurn("failed_turn");
         const streamed = self.streamed.items;
         const held = if (self.turn_open) streamed.len else 0;
@@ -4226,22 +3340,15 @@ pub const Session = struct {
         return 0;
     }
 
-    /// Drops the open turn, if one is open, as a superseded turn: readers drop
-    /// it whole and nothing resumes it. A host calls this when it leaves a
-    /// turn out of its history, so the turn never closes as interrupted. Its
-    /// held workspace captures go with it, and a continuation it was does not
-    /// mark the next turn as one (D98).
     pub fn dropOpenTurn(self: *Session, reason: []const u8) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         try self.dropOpenTurnLocked(reason);
     }
 
-    /// `dropOpenTurn`, with `mutex` held.
     fn dropOpenTurnLocked(self: *Session, reason: []const u8) !void {
         if (!self.turn_open) return;
         const token = self.turn_token;
-        // The supersede marks the open turn's captures as not written, so they are counted first.
         const dropped = self.droppedCaptureCounts(token);
         try self.supersedeOpenTurn(reason);
         if (token != 0) {
@@ -4253,9 +3360,6 @@ pub const Session = struct {
         self.continues_yielded = false;
     }
 
-    /// Closes the open turn as superseded, which readers drop whole; the
-    /// next write starts the turn afresh, with its start captures again
-    /// (D98).
     fn supersedeOpenTurn(self: *Session, reason: []const u8) !void {
         debug_trace.logf("session", "event=sessions_v2_turn_superseded session={s} reason={s}", .{ self.id(), reason });
         const continuation = self.open_continued;
@@ -4273,18 +3377,12 @@ pub const Session = struct {
         self.turn_token = 0;
         self.clearStreamed();
         for (self.captures.items) |*capture| capture.written = false;
-        // RULES R1.8: the fresh turn that replaces a superseded continuation is a
-        // continuation too, in the copy format, so the reader drops the held
-        // turn and the copy keeps its own number. The next write that opens a
-        // turn reads `continues_yielded` and `continued_extends` (`openTurnLocked`,
-        // `writePieces`), so both paths write the marker.
         if (continuation) {
             self.clearContinuedBase();
             self.continues_yielded = true;
         }
     }
 
-    /// One piece as an item; a large one goes to a blob.
     fn item(self: *Session, a: Allocator, kind: PieceKind, bytes: []u8) !sm.Piece {
         return self.itemAs(a, itemType(kind) orelse return error.InvalidConversationFrame, bytes);
     }
@@ -4302,10 +3400,6 @@ pub const Session = struct {
         };
     }
 
-    // -- compaction ----------------------------------------------------------
-
-    /// Records a compaction. The history after it starts with the summary,
-    /// then the retained turns, which the log already holds.
     pub fn commitCompaction(
         self: *Session,
         summary: types.CompactedSummaryHistoryTurn,
@@ -4319,7 +3413,6 @@ pub const Session = struct {
         const cut = retained_from orelse types.ContextHistoryCut{ .turns = self.turn_numbers.items.len };
         const first_kept = turnSlot(self.turn_numbers.items, cut.turns);
         var keep_from: ?u64 = null;
-        // Whether `keep_from` is the turn the cut falls in.
         var cut_turn = false;
         for (self.turn_numbers.items[first_kept..], 0..) |number, slot| {
             if (number) |n| {
@@ -4329,15 +3422,10 @@ pub const Session = struct {
             }
         }
         const keeps_history = keep_from != null;
-        // A failed turn left open is not the active turn: its fresh turn is
-        // not on disk yet (D98).
         if (keep_from == null and active_prefix and self.turn_open and !self.turn_stale) {
-            // An open `extends` continuation is its chain's turn, numbered by its first turn (RULES R1.8).
             keep_from = if (self.open_extends) self.continued_from orelse self.last_turn else self.last_turn;
             cut_turn = true;
         }
-        // A cut inside a turn counts from where fx's view of that turn starts,
-        // past what an earlier compaction inside it covered (D87).
         const trim: Trim = if (!cut_turn) .{} else if (self.trim.turn == keep_from) .{
             .turn = keep_from,
             .tool_steps = self.trim.tool_steps + cut.tool_steps,
@@ -4356,10 +3444,7 @@ pub const Session = struct {
         };
         _ = try self.write(&.{.{ .compacted = try jsonValue(arena.allocator(), data) }});
         self.trim = if (trim.tool_steps != 0 or trim.steering != 0) trim else .{};
-        // A cut of the open continuation's chain, not of kept turns before
-        // it, no longer applies if that continuation fails (`endFailedContinuation`).
         if (self.continued_from != null and !keeps_history) self.continued_cut = true;
-        // fx's history is now the summary, then the retained turns.
         var kept: std.ArrayList(?u64) = .empty;
         errdefer kept.deinit(self.alloc);
         try kept.append(self.alloc, null);
@@ -4368,9 +3453,6 @@ pub const Session = struct {
         self.turn_numbers = kept;
     }
 
-    /// Where fx's raw history turn `turn` sits in `numbers`. A compaction cut
-    /// counts only raw turns, while `numbers` also holds the summary's slot.
-    /// Returns `numbers.len` when the history has no such turn.
     fn turnSlot(numbers: []const ?u64, turn: usize) usize {
         var seen: usize = 0;
         for (numbers, 0..) |number, slot| {
@@ -4381,18 +3463,12 @@ pub const Session = struct {
         return numbers.len;
     }
 
-    // -- settings ------------------------------------------------------------
-
     pub fn setPreferences(self: *Session, preferences: session_codec.DurableSessionPreferences) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, self.instructions) } }});
     }
 
-    // -- children (D22) ------------------------------------------------------
-
-    /// Every child of this session as its log folds them, in first-spawn
-    /// order. Free with `freeChildren`.
     pub fn children(self: *Session, alloc: Allocator) ![]Child {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -4400,9 +3476,6 @@ pub const Session = struct {
         return childrenOf(alloc, &state);
     }
 
-    /// The children this session had at the end of the turn before
-    /// `before_turn`, a `ForkPoint.turn`, each as its newest work stood
-    /// then: what `fork` can copy (D97). Free with `freeChildren`.
     pub fn forkChildren(self: *Session, alloc: Allocator, before_turn: u64) ![]Child {
         if (before_turn == 0) return error.InvalidForkPoint;
         var state = try self.store.manager.stateAt(self.id(), .{ .turn = before_turn - 1 });
@@ -4438,8 +3511,6 @@ pub const Session = struct {
         return out;
     }
 
-    /// Appends child lines as one durable batch. The manager refuses a spawn
-    /// while that child has unfinished work, and a finish for other work.
     pub fn appendChildLines(self: *Session, lines: []const ChildLine) !void {
         if (lines.len == 0) return;
         const events = try self.alloc.alloc(sm.Event, lines.len);
@@ -4457,10 +3528,6 @@ pub const Session = struct {
         _ = try self.write(&.{.{ .set = .{ .key = .permissions, .value = value } }});
     }
 
-    // -- an ACP client's settings (D46) ---------------------------------------
-
-    /// The system prompt the ACP client gave this session, or null. Caller
-    /// owns it.
     pub fn clientPrompt(self: *Session, alloc: Allocator) !?[]u8 {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
@@ -4469,16 +3536,12 @@ pub const Session = struct {
         return try alloc.dupe(u8, try decodeSavedText(sa, raw));
     }
 
-    /// Keeps the ACP client's system prompt with the session; the same
-    /// prompt again writes nothing.
     pub fn setClientPrompt(self: *Session, text: []const u8) !void {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         try self.putSetting(scratch.allocator(), .client_prompt, try jsonString(scratch.allocator(), text));
     }
 
-    /// The MCP tool identities this session recorded for replay, as their
-    /// JSON object, or null. Caller owns it.
     pub fn toolIdentities(self: *Session, alloc: Allocator) !?[]u8 {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
@@ -4486,15 +3549,12 @@ pub const Session = struct {
         return try alloc.dupe(u8, raw);
     }
 
-    /// Keeps the session's tool identity record, a JSON object; the same
-    /// record again writes nothing.
     pub fn setToolIdentities(self: *Session, record_json: []const u8) !void {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         try self.putSetting(scratch.allocator(), .tool_identities, record_json);
     }
 
-    /// Writes `key` only when its value changed, in `sa`.
     fn putSetting(self: *Session, sa: Allocator, key: sm.SetKey, value: []const u8) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -4508,10 +3568,6 @@ pub const Session = struct {
         _ = try self.write(&.{.{ .set = .{ .key = key, .value = value } }});
     }
 
-    /// Adds one model reply's provider usage to the session's totals and
-    /// writes them as `set usage`, so a run that is killed or times out
-    /// keeps the usage of every reply it received (D92). A reply with no
-    /// counts writes nothing.
     pub fn recordUsage(self: *Session, reply: types.Usage) !void {
         if (std.meta.eql(reply, types.Usage{})) return;
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -4526,8 +3582,6 @@ pub const Session = struct {
         self.usage = total;
     }
 
-    /// The totals the log's newest `set usage` holds. A value written
-    /// before D92, or one fx cannot read, counts from zero.
     fn savedUsage(self: *Session, sa: Allocator) !types.Usage {
         const raw = (try self.handle.state(sa)).usage orelse return .{};
         return decodeUsage(sa, raw) catch |err| switch (err) {
@@ -4539,8 +3593,6 @@ pub const Session = struct {
         };
     }
 
-    /// A title the user chose. It differs from the derived one, so a
-    /// generated title never replaces it.
     pub fn rename(self: *Session, title: []const u8) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -4550,8 +3602,6 @@ pub const Session = struct {
         self.titled = true;
     }
 
-    /// v1's rule: a generated title never replaces one the user chose, only
-    /// none or the one derived from the first message.
     pub fn installGeneratedTitle(self: *Session, history: []const types.HistoryTurn, title: []const u8) !bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -4574,11 +3624,6 @@ pub const Session = struct {
         return true;
     }
 
-    // -- resume --------------------------------------------------------------
-
-    /// Rebuilds fx's history and settings from the open log (`restoreFrom`),
-    /// and keeps what later appends compare against: the last turn, the turn
-    /// behind each history entry, and the stored usage and language.
     pub fn restore(self: *Session, alloc: Allocator) !Restored {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -4603,31 +3648,16 @@ pub const Session = struct {
         return restored;
     }
 
-    /// Hands `visitor.append` every turn in the log, oldest first, as v1's
-    /// conversation reader does: a compaction hides no turn from the
-    /// transcript. Each turn is freed after its call, and pages are freed as
-    /// they are read, so memory stays bounded by one page and one turn.
-    /// Leaves the state resume keeps untouched. It reads only through the
-    /// manager's thread-safe handle and changes no adapter state, so it
-    /// takes no lock: a visitor may call back into this session, as the app
-    /// does to read a command replay's side file while it draws a turn.
     pub fn visitHistory(self: *Session, alloc: Allocator, visitor: anytype) !void {
         var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
         try replay(self.source(), alloc, alloc, .start, null, ReplaySink.init(&sink));
     }
 
-    /// What a `visitHistory` reader does at a compaction summary. The
-    /// transcript shows turns only, as v1's does, so a summary is never handed
-    /// to the visitor.
     const AtSummary = enum {
-        /// Replay on past it.
         skip,
-        /// End the replay with `error.CycleEnd`: one cycle has been read.
         end_cycle,
     };
 
-    /// The replay sink behind the `visitHistory` readers: hands each turn to
-    /// the visitor, frees it, and counts it.
     fn VisitorSink(comptime Visitor: type, comptime at_summary: AtSummary) type {
         return struct {
             alloc: Allocator,
@@ -4649,13 +3679,6 @@ pub const Session = struct {
         };
     }
 
-    /// `visitHistory` from the newest compaction on: the turns the transcript
-    /// window holds after a resume (`transcript_window_shell.zig`), which are
-    /// the blocks that finished after that compaction. Ctrl+O reads the older
-    /// cycles from the log. Without a compaction it visits every turn. When no
-    /// turn finished after the newest compaction, it visits the cycle before
-    /// it instead and returns true: the window holds that cycle until the next
-    /// turn ends, as it does live.
     pub fn visitHistorySinceCompaction(self: *Session, alloc: Allocator, visitor: anytype) !bool {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -4668,28 +3691,17 @@ pub const Session = struct {
         const compaction: sm.Cursor = .{ .offset = offset, .seq = state.last_compaction_seq orelse return error.InvalidSessionFormat };
         try replay(self.source(), alloc, alloc, .{ .at = try self.source().cycleStart(scratch.allocator(), compaction) }, offset, ReplaySink.init(&sink));
         if (sink.turns > 0) return false;
-        // The newest cycle has no turn yet: the cycle before it, read across
-        // the newest compaction line, whose summary this sink ignores.
         const previous = (try self.previousCompactionCursor(alloc, compaction)).cursor;
         const from: sm.From = if (previous) |cursor| .{ .at = try self.source().cycleStart(scratch.allocator(), cursor) } else .start;
         try replay(self.source(), alloc, alloc, from, if (previous) |cursor| cursor.offset else null, ReplaySink.init(&sink));
         return sink.turns > 0;
     }
 
-    /// What `previousCompactionCursor` found before a compaction line.
     pub const PreviousCompaction = struct {
-        /// The compaction line, or null when the log starts first.
         cursor: ?sm.Cursor,
-        /// The backward read stopped at a damaged line first: `cursor` is
-        /// null, and the cycles from the damage back cannot be found.
         damaged: bool = false,
     };
 
-    /// Where the cycle that ends at the compaction line `before` starts: the
-    /// compaction line before it, read backward a page at a time, or none
-    /// when the log starts first. With `before` null, the newest compaction
-    /// line, from the folded state. Ctrl+O walks older cycles this way, so it
-    /// reads only as much of the log as the cycles it shows.
     pub fn previousCompactionCursor(self: *Session, alloc: Allocator, before: ?sm.Cursor) !PreviousCompaction {
         const end = before orelse {
             var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -4715,9 +3727,6 @@ pub const Session = struct {
         }
     }
 
-    /// A reader of this session's log that another thread can keep after
-    /// this call returns, such as the one that reads a cycle for Ctrl+O.
-    /// Caller owns it; free it with `CycleReader.deinit` on any thread.
     pub fn cycleReader(self: *Session, alloc: Allocator) !CycleReader {
         const files_path = try alloc.dupe(u8, self.files_path);
         errdefer alloc.free(files_path);
@@ -4725,10 +3734,6 @@ pub const Session = struct {
         return .{ .alloc = alloc, .store = self.store, .host = self.host, .files_path = files_path };
     }
 
-    /// This open's report lines, the first time it is asked, so the reports
-    /// a restart left owed are posted once however often its subagent host
-    /// is enabled again. Null after that, and when the session has no
-    /// subagents. Strings live in `arena`.
     pub fn pendingReportLines(self: *Session, arena: Allocator) !?[]ReportLine {
         if (self.reports_handed_out) return null;
         self.reports_handed_out = true;
@@ -4737,18 +3742,10 @@ pub const Session = struct {
         return try self.reportLines(arena);
     }
 
-    /// What this session's log says about its subagents' reports, oldest
-    /// first: every work spawned and finished, with fx's data, and every
-    /// report it took (`child_report`). Read from the start, past any
-    /// compaction, since a report can stay owed across one. A fork's lines up
-    /// to its fork point are its source's, and so are the subagents and
-    /// reports they name, so they are left out, as the session manager does
-    /// (`Identity.forkSeq`). Strings live in `arena`.
     pub fn reportLines(self: *Session, arena: Allocator) ![]ReportLine {
         const src = self.source();
         var lines: std.ArrayList(ReportLine) = .empty;
         var from: sm.From = .start;
-        // Set from line 1, the session's `session_created`, as `stateAt` reads it: a later one does not move it.
         var fork_seq: u64 = 0;
         while (true) {
             var page = try src.read(arena, from, replay_page_lines);
@@ -4788,16 +3785,11 @@ pub const Session = struct {
         return lines.toOwnedSlice(arena);
     }
 
-    /// A prompt a fork can start before: the turn it opened and its text.
     pub const ForkPoint = struct {
         turn: u64,
         prompt: []u8,
     };
 
-    /// Every prompt in the log, oldest first, for `fork` (D58): the turns the
-    /// user or a parent agent opened. A turn a subagent's report or message
-    /// opened is no prompt to fork before (D103).
-    /// Caller owns the slice and each prompt; free with `freeForkPoints`.
     pub fn forkPoints(self: *Session, alloc: Allocator) ![]ForkPoint {
         const Sink = struct {
             alloc: Allocator,
@@ -4833,22 +3825,15 @@ pub const Session = struct {
     }
 
     pub const Fork = struct {
-        /// The fork holds every turn before this one (a `ForkPoint.turn`).
         before_turn: u64,
         workspace: []const u8,
         host: Host,
-        /// The title the source shows; the fork gets it marked as a fork.
         title: ?[]const u8 = null,
-        /// The children the fork takes a copy of, from `forkChildren` (D97).
         children: []const ChildCopy = &.{},
     };
 
     pub const ChildCopy = sm.ChildCopy;
 
-    /// A new session holding this one's log up to the end of the turn before
-    /// `options.before_turn`, under a new id (D58). The manager copies the
-    /// lines and hard-links the blobs; this session is never written. The
-    /// caller owns the fork, open for writing.
     pub fn fork(self: *Session, alloc: Allocator, options: Fork) !*Session {
         if (options.before_turn == 0) return error.InvalidForkPoint;
         io_mod.e2eFailIfDurableMutationAttempted();
@@ -4874,8 +3859,6 @@ pub const Session = struct {
         return copy;
     }
 
-    /// The session as v1's `DurableSessionState`, for hosts that restore
-    /// through it, and its stored title. Caller owns both.
     pub fn durableState(self: *Session, alloc: Allocator, workspace: []const u8) !Resumed {
         var restored = try self.restore(alloc);
         defer restored.deinit(alloc);
@@ -4883,13 +3866,10 @@ pub const Session = struct {
     }
 
     pub const Info = struct {
-        /// The stored title, decoded; owned by the caller.
         title: ?[]u8,
-        /// The time of the newest line; 0 before the first turn.
         updated_ms: i64,
     };
 
-    /// What a host shows about the open session.
     pub fn info(self: *Session, alloc: Allocator) !Info {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -4903,17 +3883,6 @@ pub const Session = struct {
         return .{ .store = self.store, .id = self.id(), .handle = self.handle, .host = self.host, .files_path = self.files_path };
     }
 
-    // -- the move off the side folder (D47) -----------------------------------
-
-    /// Makes an older session one manager folder (D47,
-    /// `tests/tla/session_manager/MoveSideFiles.tla`) on its first writable
-    /// open, then loads the map its old handles resolve through. Every body
-    /// in the side folder becomes a blob, the map from each old name to its
-    /// blob is one more blob, and one batch records the map, every moved
-    /// blob, and the client's settings from the old files.
-    /// Then the terminal folder moves to `~/.fx/terminal/{id}` and the side
-    /// folder goes. Each step can be repeated, so a crash at any point
-    /// redoes the move on the next open.
     fn openMoved(self: *Session) !void {
         try self.moveSideFiles();
         try self.loadMovedMap();
@@ -4929,15 +3898,12 @@ pub const Session = struct {
             break :blk try self.moveOut(&side);
         };
         files_root.dir.deleteTree(io_mod.getIo(), self.id()) catch |err| {
-            // The next open redoes the move; every step is repeatable.
             debug_trace.logf("session", "event=sessions_v2_move_folder_kept session={s} err={s}", .{ self.id(), @errorName(err) });
             return;
         };
         debug_trace.logf("session", "event=sessions_v2_moved session={s} bodies={d}", .{ self.id(), bodies });
     }
 
-    /// Every step of the move but the side folder's removal, in the order
-    /// `tests/tla/session_manager/MoveSideFiles.tla` checks; returns how many bodies moved.
     fn moveOut(self: *Session, side: *io_mod.VerifiedDir) !usize {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
@@ -4952,9 +3918,6 @@ pub const Session = struct {
         return lines.bodies;
     }
 
-    /// Renames `side/terminal` to `~/.fx/terminal/{id}/terminal`, the layout
-    /// the terminal store keeps (D45). A terminal folder already there was
-    /// moved by an earlier try.
     fn moveTerminalFolder(self: *Session, side: *io_mod.VerifiedDir) !void {
         const io = io_mod.getIo();
         _ = side.dir.statFile(io, terminal_dir_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -4976,7 +3939,6 @@ pub const Session = struct {
         io_mod.syncVerifiedDir(owner.dir) catch |err| debug_trace.logf("session", "event=sessions_v2_move_terminal_unsynced session={s} err={s}", .{ self.id(), @errorName(err) });
     }
 
-    /// Reads the map a moved session's old names resolve through, once.
     fn loadMovedMap(self: *Session) !void {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
@@ -4984,8 +3946,6 @@ pub const Session = struct {
         const raw = (try self.handle.state(sa)).moved_files orelse return;
         const map_hash = try decodeMapRef(sa, raw);
         const bytes = self.store.manager.getBlob(sa, self.id(), map_hash) catch |err| switch (err) {
-            // A lost or damaged map damages the session, as a lost blob
-            // does (D39); its old handles read as gone.
             error.NotFound, error.Corrupt, error.InvalidArgument => {
                 debug_trace.logf("session", "event=sessions_v2_moved_map_unreadable session={s} err={s}", .{ self.id(), @errorName(err) });
                 return;
@@ -5003,8 +3963,6 @@ pub const Session = struct {
         }
     }
 
-    /// Reads the compactor's records map (D50), once, as `loadMovedMap` reads
-    /// the move's.
     fn loadRecords(self: *Session) !void {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
@@ -5012,8 +3970,6 @@ pub const Session = struct {
         const raw = (try self.handle.state(sa)).compaction_records orelse return;
         const map_hash = try decodeMapRef(sa, raw);
         const bytes = self.store.manager.getBlob(sa, self.id(), map_hash) catch |err| switch (err) {
-            // A lost or damaged map damages the session, as a lost blob
-            // does (D39); its records read as gone.
             error.NotFound, error.Corrupt, error.InvalidArgument => {
                 debug_trace.logf("session", "event=sessions_v2_records_map_unreadable session={s} err={s}", .{ self.id(), @errorName(err) });
                 return;
@@ -5035,10 +3991,6 @@ pub const Session = struct {
     }
 };
 
-/// The side-folder layouts an older session kept its bodies in (D47); the
-/// first three are `movedFolder`'s, and `images` holds prompt images.
-/// The folders whose files become blobs on a move or a conversion. A
-/// converted v1 session's images go inside its prompts instead (D44).
 const body_folders = [_][]const u8{ "tool-results", "logs/commands", "artifacts/web-fetch" };
 const moved_body_folders = body_folders ++ [_][]const u8{"images"};
 
@@ -5047,12 +3999,6 @@ const SideFileLines = struct {
     bodies: usize,
 };
 
-/// The `set` lines that carry a side folder into `handle` (D46, D47): each
-/// file of `folders` but those `left_out` names (`{folder}/{name}`, D62),
-/// and each of `stored` (results an older format kept inline), put as a
-/// blob and named in the moved map, which is one more blob, and the ACP
-/// client's files. In `a`.
-/// Whether `stored` holds the result body named `handle`.
 fn storedInline(stored: []const v1_conversion.Stored, handle: []const u8) bool {
     const prefix = "tool-results/";
     for (stored) |entry| {
@@ -5088,8 +4034,6 @@ fn sideFileLines(a: Allocator, handle: sm.Session, side: *io_mod.VerifiedDir, fo
 
     var events: std.ArrayList(sm.Event) = .empty;
     const value = try a.print("{{\"map\":\"{s}\"}}", .{map_hash});
-    // One line per chunk of blobs keeps each line well under the limit;
-    // the last one names the map, so the value is the same on each.
     var refs: std.ArrayList([]const u8) = .empty;
     try refs.appendSlice(a, moved.values());
     try refs.append(a, map_hash);
@@ -5112,8 +4056,6 @@ fn sideFileLines(a: Allocator, handle: sm.Session, side: *io_mod.VerifiedDir, fo
     return .{ .events = events.items, .bodies = moved.count() };
 }
 
-/// A side file to put as a blob, named `key` (`{folder}/{name}`) in the
-/// moved map.
 const Body = struct {
     dir: std.Io.Dir,
     name: []const u8,
@@ -5121,9 +4063,6 @@ const Body = struct {
     hash: BlobHost.Hash = undefined,
 };
 
-/// Lists each regular file of `side/{folder}`, keeping the folder open in
-/// `dirs`. Anything else there is not fx's and is left for the side
-/// folder's removal, with a trace.
 fn listFolder(a: Allocator, handle: sm.Session, side: *io_mod.VerifiedDir, folder: []const u8, dirs: *std.ArrayList(std.Io.Dir), bodies: *std.ArrayList(Body)) !void {
     const io = io_mod.getIo();
     try dirs.ensureUnusedCapacity(a, 1);
@@ -5143,11 +4082,8 @@ fn listFolder(a: Allocator, handle: sm.Session, side: *io_mod.VerifiedDir, folde
 }
 
 const PutBodyError = sm.AppendError || OpenRegularError || std.Io.File.StatError;
-/// What `io_mod.openExistingReadOnlyRegularFile` can return.
 const OpenRegularError = @typeInfo(@typeInfo(@TypeOf(io_mod.openExistingReadOnlyRegularFile)).@"fn".return_type.?).error_union.error_set;
 
-/// Puts `bodies` as blobs, a few at a time: each waits on its own syncs
-/// (D44), which then overlap.
 fn putBodies(handle: sm.Session, bodies: []Body) PutBodyError!void {
     const Putter = struct {
         handle: sm.Session,
@@ -5181,26 +4117,19 @@ fn putBodies(handle: sm.Session, bodies: []Body) PutBodyError!void {
     var threads: [3]?std.Thread = @splat(null);
     for (&threads, 1..) |*thread, count| {
         if (bodies.len <= count) break;
-        // Without a thread the others, and this one, do its share.
         thread.* = std.Thread.spawn(.{}, Putter.run, .{&putter}) catch null;
     }
     putter.run();
     for (threads) |thread| if (thread) |value| value.join();
     if (putter.failed.load(.acquire)) return putter.failure;
 }
-/// The side files an ACP client's settings came from, as `acp`'s
-/// `client_instructions.file_name` and `tool_call_identities.file_name`
-/// name them under the `client` folder (D46).
 pub const moved_client_prompt_file = "client/system-prompt.txt";
 pub const moved_tool_identities_file = "client/mcp-tool-identities.json";
 const moved_client_prompt_max = 64 * 1024;
 const moved_tool_identities_max = 256 * 1024;
-/// Blobs listed on one `moved_files` line: about 270 KiB of hashes.
 const moved_refs_per_line = 4096;
 
-/// A side file's bytes, or null when it is missing; at most `max_bytes`.
 fn readSideFile(a: Allocator, side: *io_mod.VerifiedDir, name: []const u8, max_bytes: usize) !?[]u8 {
-    // Never waits on a FIFO or other special file put in its place.
     var file = io_mod.openExistingReadOnlyRegularFile(side.dir, name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
@@ -5223,15 +4152,11 @@ fn isJsonObject(a: Allocator, bytes: []const u8) Allocator.Error!bool {
     return parsed == .object;
 }
 
-/// Where replay reads a log: an open session's own handle, or the store by
-/// id without a lock, as for a finished child's result.
 const Source = struct {
     store: *Store,
     id: []const u8,
     handle: ?sm.Session = null,
-    /// An open session's blobs, for a moved session's old names (D47).
     host: ?*BlobHost = null,
-    /// Where that session kept its side files before the move.
     files_path: ?[]const u8 = null,
 
     fn read(src: Source, sa: Allocator, from: sm.From, limit: usize) !sm.Page {
@@ -5241,16 +4166,10 @@ const Source = struct {
     fn readTo(src: Source, sa: Allocator, from: sm.From, direction: sm.Direction, limit: usize) !sm.Page {
         if (builtin.is_test) _ = test_read_to_count.fetchAdd(1, .monotonic);
         if (src.handle) |handle| return handle.read(sa, from, direction, limit);
-        // A `CycleReader` on another thread: through the host, which knows
-        // whether the session is still open.
         if (src.host) |host| return host.readLog(sa, from, direction, limit);
         return src.store.manager.read(sa, src.id, from, direction, limit);
     }
 
-    /// Where the display cycle opened by the compaction line `compaction`
-    /// starts: the `turn_started` of a turn still open at that line, so a turn
-    /// the compaction splits (an overflow compacts after the prompt) shows
-    /// whole, or the compaction line itself.
     fn cycleStart(src: Source, sa: Allocator, compaction: sm.Cursor) !sm.Cursor {
         var from: sm.From = .{ .at = compaction };
         while (true) {
@@ -5269,7 +4188,6 @@ const Source = struct {
         }
     }
 
-    /// The cursor of `turn`'s `turn_started`, reading back from `before`.
     fn findTurnStart(src: Source, sa: Allocator, before: sm.Cursor, turn: u64) !sm.Cursor {
         var from: sm.From = .{ .at = before };
         while (true) {
@@ -5280,8 +4198,6 @@ const Source = struct {
                 if (body == .turn_started and body.turn_started.turn == turn) return .{ .offset = entry.offset, .seq = entry.seq };
             }
             const next = page.next orelse {
-                // A damaged line hides the turn's start: the session is
-                // damaged, which a resume refuses (D39).
                 if (page.damaged) {
                     debug_trace.logf("session", "event=sessions_v2_kept_turn_unreadable session={s} turn={d} reason=damaged_line", .{ src.id, turn });
                     return error.InvalidSessionFormat;
@@ -5292,13 +4208,7 @@ const Source = struct {
         }
     }
 
-    /// The turn that continuation `turn` continued, when `turn` holds the
-    /// compaction line at `line` and ended superseded, as a continuation fx
-    /// gave up ends (`Session.endFailedContinuation`); null for any other
-    /// turn. The continued turn is the newest one before `turn` that readers
-    /// keep, and a crash or a closed window ended it.
     fn givenUpStoppedTurn(src: Source, sa: Allocator, line: sm.Cursor, turn: u64) !?u64 {
-        // Forward to the turn's end: only a superseded end gave it up.
         var superseded = false;
         var forward: sm.From = .{ .at = line };
         ends: while (true) {
@@ -5321,7 +4231,6 @@ const Source = struct {
             }
             forward = .{ .at = page.next orelse return null };
         }
-        // Back to the turn's start: only a continuation carries the marker.
         var continued = false;
         var newest_end: ?sm.Body.Interrupted = null;
         var passing: ?u64 = null;
@@ -5345,7 +4254,6 @@ const Source = struct {
                     }
                     continue;
                 }
-                // Before it: the newest end of a turn that was not superseded.
                 if (passing) |skipped| {
                     if (body == .turn_started and body.turn_started.turn == skipped) passing = null;
                     continue;
@@ -5376,10 +4284,6 @@ const Source = struct {
         return null;
     }
 
-    /// `user` with the blob path of each image an older session kept in its
-    /// side folder (D47), as a v2 session's own prompt images have it
-    /// (D89). Other images are unchanged; one whose blob is gone keeps its
-    /// old path, as a lost snapshot does.
     fn withMovedImages(src: Source, pa: Allocator, user: session_event.ConversationUser) !session_event.ConversationUser {
         const host = src.host orelse return user;
         const files_path = src.files_path orelse return user;
@@ -5390,8 +4294,6 @@ const Source = struct {
             const path = image.snapshot_path orelse continue;
             if (path.len <= files_path.len + 1 or !std.mem.startsWith(u8, path, files_path) or path[files_path.len] != '/') continue;
             const hash = host.moved.get(path[files_path.len + 1 ..]) orelse continue;
-            // The image is its own blob now, which readers load and the
-            // model's note names (D89).
             const blob_path = src.store.manager.blobPath(pa, src.id, &hash) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
@@ -5406,9 +4308,6 @@ const Source = struct {
         return .{ .text = user.text, .images = list, .work_id = user.work_id };
     }
 
-    /// A `user` item, each image saved as its own blob given only that
-    /// blob's path, from which readers load its bytes when they need them
-    /// (D89). A fork reads the blobs it hard-linked here too.
     fn decodeUser(src: Source, pa: Allocator, data: []const u8) !session_event.ConversationUser {
         const wire = try json_decode.text_only.parseFromSliceLeaky(WireUser, pa, data, .{ .allocate = .alloc_if_needed });
         const images = try wire.toImages(pa);
@@ -5419,10 +4318,6 @@ const Source = struct {
         return .{ .text = wire.text, .images = images, .work_id = wire.work_id };
     }
 
-    /// An image blob the log names that is gone or misnamed damages the
-    /// session, as a piece's blob does (D39). One whose bytes were damaged is
-    /// found by `verify`, and by any reader, which checks them against the
-    /// image's digest (D89).
     fn imageBlobFailed(src: Source, image_id: usize, err: sm.BlobError) (sm.BlobError || error{InvalidSessionFormat}) {
         return switch (err) {
             error.NotFound, error.Corrupt, error.InvalidArgument => {
@@ -5433,9 +4328,6 @@ const Source = struct {
         };
     }
 
-    /// A piece's bytes, from its blob when the line holds a reference. The
-    /// item may list more blobs, the stores' bodies (D44); the reference is
-    /// the one its data names.
     fn pieceData(src: Source, pa: Allocator, piece: sm.Body.Piece) ![]const u8 {
         const hash = blobRefOf(piece.data) orelse return piece.data;
         const listed = for (piece.blobs) |ref| {
@@ -5443,8 +4335,6 @@ const Source = struct {
         } else false;
         if (!listed) return piece.data;
         return src.store.manager.getBlob(pa, src.id, hash) catch |err| switch (err) {
-            // A blob the log names that is gone or damaged damages the
-            // session, as a bad line does (D39).
             error.NotFound, error.Corrupt => {
                 debug_trace.logf("session", "event=sessions_v2_blob_unreadable session={s} err={s}", .{ src.id, @errorName(err) });
                 return error.InvalidSessionFormat;
@@ -5454,11 +4344,6 @@ const Source = struct {
     }
 };
 
-/// A session's log as a background thread reads it (`Session.cycleReader`).
-/// It holds the session's blob host, so it reads through the open session
-/// while it is open and through the process's manager after it closes, as a
-/// background reader's capability does (D44). It never touches the
-/// `Session`, which may close and free while the reader works.
 pub const CycleReader = struct {
     alloc: Allocator,
     store: *Store,
@@ -5475,19 +4360,11 @@ pub const CycleReader = struct {
         return .{ .store = self.store, .id = self.host.id, .host = self.host, .files_path = self.files_path };
     }
 
-    /// `visitHistory` over one compaction cycle: the turns after the
-    /// compaction line at `start`, or from the log's start when null, up to
-    /// the next compaction line. A turn the next compaction splits is not
-    /// visited; the next cycle shows it whole (`cycleStart`). Returns true
-    /// when reading stopped at a damaged line, so turns are missing.
     pub fn visitHistoryCycle(self: *const CycleReader, alloc: Allocator, start: ?sm.Cursor, visitor: anytype) !bool {
         return visitCycle(self.source(), alloc, start, visitor);
     }
 };
 
-/// A session's log as a background thread scans it for pending accepted
-/// inputs (`Session.pendingInputsReader`). Holds `BlobHost` and never touches
-/// `*Session`.
 pub const PendingInputsReader = struct {
     store: *Store,
     host: *BlobHost,
@@ -5506,7 +4383,6 @@ pub const PendingInputsReader = struct {
         return .{ .store = self.store, .id = self.host.id, .host = self.host };
     }
 
-    /// Caller owns the returned `PendingAcceptedInputs` and frees it with `deinit(alloc)`.
     pub fn read(
         self: *const PendingInputsReader,
         alloc: Allocator,
@@ -5517,7 +4393,6 @@ pub const PendingInputsReader = struct {
     }
 };
 
-/// Writes the shared count phrase used by TUI and ACP restore notices.
 pub fn writeUndeliveredPromptPrefix(writer: *std.Io.Writer, prompt_count: usize) !void {
     if (comptime !durable_sessions_enabled) return;
     if (prompt_count == 1) {
@@ -5527,7 +4402,6 @@ pub fn writeUndeliveredPromptPrefix(writer: *std.Io.Writer, prompt_count: usize)
     }
 }
 
-/// Formats the shared failure notice used when pending-input restore scanning fails.
 pub fn formatPendingRestoreFailedNotice(alloc: Allocator, err: anyerror) Allocator.Error![]u8 {
     if (comptime !durable_sessions_enabled) return alloc.dupe(u8, "");
     var plain_buf: [96]u8 = undefined;
@@ -5537,8 +4411,6 @@ pub fn formatPendingRestoreFailedNotice(alloc: Allocator, err: anyerror) Allocat
     );
 }
 
-/// The turns of one compaction cycle from `src`, each handed to
-/// `visitor.append` and freed after it returns (`CycleReader.visitHistoryCycle`).
 fn visitCycle(src: Source, alloc: Allocator, start: ?sm.Cursor, visitor: anytype) !bool {
     var sink: Session.VisitorSink(@TypeOf(visitor), .end_cycle) = .{ .alloc = alloc, .visitor = visitor };
     const from: sm.From = if (start) |cursor| .{ .at = try src.cycleStart(alloc, cursor) } else .start;
@@ -5553,27 +4425,15 @@ fn visitCycle(src: Source, alloc: Allocator, start: ?sm.Cursor, visitor: anytype
     return damaged;
 }
 
-// ---------------------------------------------------------------------------
-// Converting v1 sessions (D55 to D61, `tests/tla/session_manager/V1Conversion.tla`)
-
-/// A conversion that runs past this tells the host why the open is slow.
 const slow_conversion_ns: i128 = 150 * std.time.ns_per_ms;
 pub const slow_conversion_text = "Converting this session from the previous session format…";
 
-/// What v2 keeps of a converted member's v1 source (`set v1_source`): the
-/// fingerprint its removal checks (D60), and what its copy left out (D56,
-/// D62), the first `max_records` files by name and how many in all, which
-/// its v1 folder keeps and no removal then takes. The fingerprint is empty
-/// then, so an older fx, which removes a v1 folder whose fingerprint
-/// matches, never takes that folder either.
 const V1Source = struct {
     fingerprint: json_decode.Text = .{ .text = "" },
     left_out: []const Record = &.{},
     left_out_total: usize = 0,
 
     const Record = struct { file: json_decode.Text, cause: LeftOut.Cause, bytes: u64 = 0 };
-    /// The most files a copy names, which keeps its line far below the
-    /// log's limit; the v1 folder keeps every file.
     const max_records = 32;
 
     fn leftOutCount(source: V1Source) usize {
@@ -5585,31 +4445,17 @@ const V1Source = struct {
     }
 };
 
-/// A file a conversion leaves out, which the member's v1 folder keeps: a
-/// side file larger than one v2 blob (D62), hosted terminal state the copy
-/// can't take (D56), or, in salvage, a side file a kept result names that
-/// is not what it records (D74).
 pub const LeftOut = struct {
-    /// The family member that kept it in v1.
     member: []u8,
-    /// Its path in that member's v1 folder.
     file: []u8,
-    /// Its size, for `too_large`.
     bytes: u64,
     cause: Cause,
 
     pub const Cause = enum {
-        /// A side file larger than one v2 blob (D62).
         too_large,
-        /// Hosted terminal state that is not a folder or a regular file,
-        /// such as a link or a FIFO (D56).
         not_regular,
-        /// Hosted terminal state that does not open (D56).
         unreadable,
-        /// Hosted terminal state nested deeper than the copy goes (D56).
         too_deep,
-        /// A side file a kept result names that is missing or not what the
-        /// result records, which salvage does not copy (D74).
         unavailable,
     };
 
@@ -5618,7 +4464,6 @@ pub const LeftOut = struct {
         alloc.free(entry.file);
     }
 
-    /// What a host tells the user about it.
     fn note(entry: LeftOut, alloc: Allocator, root_id: []const u8) ![]u8 {
         const why = try entry.reason(alloc);
         defer alloc.free(why);
@@ -5627,7 +4472,6 @@ pub const LeftOut = struct {
         return alloc.print("This session was converted without {s} of its subagent {s} because {s}. Its earlier folder ~/.fx/sessions/{s} keeps it.", .{ entry.file, entry.member, why, entry.member });
     }
 
-    /// Why the copy left it out, as a clause. Caller owns it.
     pub fn reason(entry: LeftOut, alloc: Allocator) ![]u8 {
         return switch (entry.cause) {
             .too_large => alloc.print("it is {d} bytes, more than the {d} the new store keeps in one file", .{ entry.bytes, sm.max_blob_bytes }),
@@ -5639,28 +4483,16 @@ pub const LeftOut = struct {
     }
 };
 
-/// One family's conversion, in the order `tests/tla/session_manager/V1Conversion.tla` checks:
-/// lock every member or answer busy (CBegin); once locked, see whether
-/// another process converted it meanwhile, then sweep what a crashed try
-/// left (CSweep, D61); stage every member, any unreadable one refusing the
-/// whole family with nothing half converted (CStage); publish the children
-/// and then the root (CPublishChild, CPublishRoot); remove the v1 folder of
-/// each member still the copy converted, under its lock (CDelete).
 const Conversion = struct {
     store: *Store,
     alloc: Allocator,
-    /// The host the converted session records as its creator. An import is
-    /// no host's work, so its publish stamps no host's open time (D104).
     host: Host,
     started: i128,
-    /// Who hears what this conversion says: the store's hook unless an
-    /// open off the UI thread gave its own (`Session.resumeSessionOffThread`).
     notice: ?Store.Notice,
     noticed: bool = false,
     members: usize = 0,
     turns: usize = 0,
     files: usize = 0,
-    /// Every file this conversion left out, of every member (D56, D62).
     left_out: std.ArrayList(LeftOut) = .empty,
 
     const Outcome = enum { converted, held };
@@ -5670,23 +4502,13 @@ const Conversion = struct {
         c.left_out.deinit(c.alloc);
     }
 
-    /// A member ready to publish, or a child an earlier try already
-    /// published, reused as it is (TLA `Orphan`).
     const Staged = struct {
         id: []const u8,
         session: ?*Session,
-        /// Whether its v1 state goes once the root is published (TLA
-        /// `Unchanged`): copied in this run, or reused while its v1 copy is
-        /// the one converted.
         unchanged: bool = true,
-        /// Whether its v1 folder keeps something its copy left out (TLA
-        /// `keeps`), which then stays.
         keeps: bool = false,
     };
 
-    /// A member the first pass checked (D62): a child an earlier try
-    /// published, reused as it is, or one to stage, whose read only a family
-    /// of one keeps, so that family is read once.
     const Checked = union(enum) {
         reused: Staged,
         read: ?v1_conversion.Member,
@@ -5710,14 +4532,10 @@ const Conversion = struct {
             switch (err) {
                 error.SessionBusy => debug_trace.logf("convert", "action=Busy session={s}", .{root_id}),
                 error.InvalidSessionFormat => c.traceUnreadable(root_id, root_id),
-                // A member folder others can write, which `problem` names
-                // with its fix (D61): unreadable, as a damaged one is.
                 error.PrivateStatePermissionsUnsupported => {
                     c.traceUnreadable(root_id, root_id);
                     return error.InvalidSessionFormat;
                 },
-                // Another process converted it while this one waited, and
-                // removed its v1 folder once v2 held it (D61).
                 error.SessionNotFound => if (holdsV2(store, c.alloc, root_id)) return traceHeld(root_id),
                 else => {},
             }
@@ -5727,10 +4545,6 @@ const Conversion = struct {
         if (holdsV2(store, c.alloc, root_id)) return traceHeld(root_id);
         try c.sweep(&v1, &locks);
 
-        // Every member to copy is checked before any is staged, keeping
-        // nothing (TLA CStage, D62), so one v1 cannot read refuses the family
-        // with nothing staged; then each is read again and staged in turn,
-        // so memory holds one member at a time.
         const members = locks.members.items;
         var checked: std.ArrayList(Checked) = .empty;
         defer {
@@ -5745,7 +4559,6 @@ const Conversion = struct {
         errdefer for (staged.items) |member| c.discard(member);
         defer for (staged.items) |member| if (member.session) |session| session.dropImport();
         try staged.ensureTotalCapacity(c.alloc, members.len);
-        // The children first: the root's child lines name them.
         for (members[1..], checked.items[1..]) |*member, *item| {
             const instructions = childInstructionsOf(locks.registry, member.id);
             staged.appendAssumeCapacity(try c.stage(&v1, item, member, .{ .child = .{ .parent = root_id, .instructions = instructions } }));
@@ -5763,17 +4576,12 @@ const Conversion = struct {
             debug_trace.logf("convert", "action={s} session={s} member={s}", .{ if (root) "PublishedRoot" else "PublishedChild", root_id, member.id });
         }
         c.phase();
-        // The root's v1 state first, so v1 stops listing the family.
         removeMember(&v1, root_id, staged.items[staged.items.len - 1]);
         for (staged.items[0 .. staged.items.len - 1]) |member| removeMember(&v1, root_id, member);
         c.members = members.len;
         return .converted;
     }
 
-    /// A salvage of a v1 root (D64; `tests/tla/session_manager/V1Conversion.tla`
-    /// SBegin, SFinish): under the family's locks, v1's own recovery reads
-    /// the start of the root it keeps, which is written under a fresh id as
-    /// a root of its own and published. No v1 file is written.
     fn salvage(c: *Conversion, root_id: []const u8) !Recovered {
         const store = c.store;
         store.problem = .{};
@@ -5783,17 +4591,12 @@ const Conversion = struct {
         var locks = try v1_conversion.lockFamily(c.alloc, &v1, root_id, 0, &store.problem);
         defer locks.release();
         const locked = &locks.members.items[0];
-        // A session the converter reads whole needs no salvage, as v1's
-        // recover finds once it has brought an older format up to date.
         if (v1_conversion.readMember(c.alloc, &v1, locked, &store.problem, .required)) |whole| {
             var read = whole;
             read.deinit();
             return error.SessionRecoveryNotNeeded;
         } else |err| if (err == error.OutOfMemory) return err;
         store.problem = .{};
-        // A conversation that only its saved rules keep from converting is
-        // copied whole without them (D72); anything else is salvaged as v1
-        // salvaged it.
         var member = v1_conversion.readMember(c.alloc, &v1, locked, &store.problem, .drop_unreadable) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => salvaged: {
@@ -5830,11 +4633,6 @@ const Conversion = struct {
         };
     }
 
-    /// Copies `<v1>/terminal` to `~/.fx/terminal/{id}/terminal` (D45), over
-    /// what a crashed try left there, whatever its folders' modes, as v1
-    /// opened them (it made each private). An entry the copy can't take is
-    /// left out, and the member's v1 folder keeps it (D56, D62). A copy, not
-    /// a move: a conversion that stops leaves v1 whole.
     fn copyTerminalState(c: *Conversion, root_id: []const u8, locked: *v1_conversion.Locked) !void {
         const io = io_mod.getIo();
         var source = (io_mod.openRealDirIfPresent(&locked.dir, terminal_dir_name) catch |err|
@@ -5850,10 +4648,6 @@ const Conversion = struct {
         try c.copyTerminalTree(root_id, locked.id, &source, &target, terminal_dir_name, 0);
     }
 
-    /// Copies the folders and regular files below `source`, at `path` in
-    /// the member's v1 folder. An entry that is neither, one that does not
-    /// open, or one nested deeper than `max_copy_depth` is left out. A write
-    /// that fails fails the copy.
     fn copyTerminalTree(
         c: *Conversion,
         root_id: []const u8,
@@ -5896,8 +4690,6 @@ const Conversion = struct {
         }
     }
 
-    /// Records `file`, which it takes, in `member_id`'s v1 folder as left
-    /// out of its copy. `file` is freed when that fails.
     fn addLeftOut(c: *Conversion, member_id: []const u8, file: []u8, bytes: u64, cause: LeftOut.Cause) Allocator.Error!void {
         errdefer c.alloc.free(file);
         try c.left_out.ensureUnusedCapacity(c.alloc, 1);
@@ -5905,7 +4697,6 @@ const Conversion = struct {
         c.left_out.appendAssumeCapacity(.{ .member = member, .file = file, .bytes = bytes, .cause = cause });
     }
 
-    /// `addLeftOut` for hosted terminal state, naming it in the trace.
     fn leaveOut(c: *Conversion, root_id: []const u8, member_id: []const u8, file: []const u8, cause: LeftOut.Cause, err: ?anyerror) Allocator.Error!void {
         try c.addLeftOut(member_id, try c.alloc.dupe(u8, file), 0, cause);
         debug_trace.logf("convert", "action=LeftOut session={s} member={s} file={s} cause={s} err={s}", .{ root_id, member_id, file, @tagName(cause), if (err) |value| @errorName(value) else "none" });
@@ -5916,9 +4707,6 @@ const Conversion = struct {
         return .held;
     }
 
-    /// Removes a published member's v1 folder while it is the copy converted
-    /// (CDelete), unless it keeps something its copy left out (D56, D62),
-    /// which then stays only there.
     fn removeMember(v1: *session_store.Store, root_id: []const u8, member: Staged) void {
         if (!member.unchanged or member.keeps) {
             debug_trace.logf("convert", "action=KeptV1 session={s} member={s} reason={s}", .{ root_id, member.id, if (member.keeps) "left_out" else "changed" });
@@ -5927,9 +4715,6 @@ const Conversion = struct {
         _ = v1_conversion.removeFolder(v1, member.id, "converted");
     }
 
-    /// Empties the trash and drops the unpublished staging of every member
-    /// and of each child the root names whose folder is gone (TLA CSweep),
-    /// under the family's locks (D61).
     fn sweep(c: *Conversion, v1: *session_store.Store, locks: *const v1_conversion.Family) !void {
         const root_id = locks.members.items[0].id;
         v1_conversion.emptyTrash(c.alloc, v1);
@@ -5950,8 +4735,6 @@ const Conversion = struct {
         child: struct { parent: []const u8, instructions: ?[]const u8 },
     };
 
-    /// Checks one locked member, or finds the child an earlier try
-    /// published. Keeps its read only when `keep`.
     fn check(c: *Conversion, v1: *session_store.Store, locked: *v1_conversion.Locked, root_id: []const u8, is_root: bool, keep: bool) !Checked {
         if (!is_root) if (try c.reusedOrphan(locked)) |kept| return .{ .reused = kept };
         var member = try c.load(v1, locked, root_id);
@@ -5970,9 +4753,6 @@ const Conversion = struct {
         };
     }
 
-    /// Records each side file larger than one v2 blob, which the conversion
-    /// leaves out (D62), naming it in the trace. A side folder it cannot
-    /// list refuses the family before anything is staged.
     fn findLeftOut(c: *Conversion, root_id: []const u8, locked: *v1_conversion.Locked) !void {
         const io = io_mod.getIo();
         for (body_folders) |folder| {
@@ -5994,10 +4774,6 @@ const Conversion = struct {
         }
     }
 
-    /// Leaves out each side file a kept result names that is missing, not
-    /// the size its record gives, or not the bytes the digest in its name
-    /// gives, which v1's recover would not copy (D74). The copy's result
-    /// then says its content is unavailable, and the recovery says so.
     fn checkKeptFiles(c: *Conversion, root_id: []const u8, locked: *v1_conversion.Locked, member: *const v1_conversion.Member) !void {
         for (member.steps) |step| switch (step) {
             .framed => |framed| for (framed.events) |event| switch (event) {
@@ -6015,8 +4791,6 @@ const Conversion = struct {
                 };
                 for (execution.tool_steps) |tool_step| for (tool_step.tool_results) |result| {
                     const handle = result.output_handle orelse continue;
-                    // An older format's inline result, which the conversion
-                    // writes itself.
                     if (storedInline(member.stored, handle)) continue;
                     try c.checkKeptFile(root_id, locked, "tool-results", handle, ".txt", result.stored_output_bytes);
                 };
@@ -6058,8 +4832,6 @@ const Conversion = struct {
         debug_trace.logf("convert", "action=LeftOut session={s} member={s} file={s} reason=\"{s}\"", .{ root_id, locked.id, file, why });
     }
 
-    /// Reads a checked member again unless its read was kept, and writes it
-    /// as an import, unpublished; its read is freed either way.
     fn stage(c: *Conversion, v1: *session_store.Store, checked: *Checked, locked: *v1_conversion.Locked, role: Role) !Staged {
         const store = c.store;
         const kept = switch (checked.*) {
@@ -6108,11 +4880,6 @@ const Conversion = struct {
         return .{ .id = locked.id, .session = session, .keeps = total > 0 };
     }
 
-    /// A child an earlier try published before it stopped (TLA `Orphan`):
-    /// reused as it is, unread, since the sweep cannot take it back without
-    /// a tombstone (`tests/tla/session_manager/Catalog.tla` NoResurrection) and its v1 copy may
-    /// have changed or been damaged since. Its v1 folder goes only while it
-    /// is the copy converted (D60).
     fn reusedOrphan(c: *Conversion, locked: *v1_conversion.Locked) !?Staged {
         var peeked = c.store.manager.peek(c.alloc, locked.id) catch |err| switch (err) {
             error.NotFound => return null,
@@ -6126,7 +4893,6 @@ const Conversion = struct {
         const unchanged = if (source) |known| std.mem.eql(u8, known.fingerprint.text, &(try v1_conversion.fingerprintOf(a, &locked.dir))) else false;
         const named: []const V1Source.Record = if (source) |known| known.left_out else &.{};
         const total = if (source) |known| known.leftOutCount() else 0;
-        // What the earlier try left out, told now as this run tells its own.
         for (named) |record| try c.addLeftOut(locked.id, try c.alloc.dupe(u8, record.file.text), record.bytes, record.cause);
         debug_trace.logf("convert", "action=Reused member={s} v1={s} left_out={d} named={d}", .{ locked.id, if (unchanged) "unchanged" else "kept", total, named.len });
         return .{
@@ -6137,20 +4903,13 @@ const Conversion = struct {
         };
     }
 
-    /// Writes `member` into `session`, each batch at its original time
-    /// (D59): its turns and compactions, then its settings at the time v1
-    /// lists it, among them what its copy left out: `left_out_total` files,
-    /// the first of them named in `records`.
     fn writeMember(c: *Conversion, session: *Session, member: *const v1_conversion.Member, locked: *v1_conversion.Locked, role: Role, records: []const V1Source.Record, left_out_total: usize) !void {
         var arena = std.heap.ArenaAllocator.init(c.alloc);
         defer arena.deinit();
         const a = arena.allocator();
         var newest = member.created_ms;
-        // The v2 turn of each of the member's turns, for `keep_from`.
         var turns: std.ArrayList(u64) = .empty;
         try turns.ensureTotalCapacity(a, member.steps.len);
-        // Each turn is encoded in its own scratch, so a long session never
-        // holds every turn's encoding at once (D62).
         var step_arena = std.heap.ArenaAllocator.init(c.alloc);
         defer step_arena.deinit();
         for (member.steps) |step| {
@@ -6204,8 +4963,6 @@ const Conversion = struct {
         c.files += side.bodies;
     }
 
-    /// Tells the host about each file the conversion left out (D56, D62),
-    /// as it tells it the open is slow.
     fn tellLeftOut(c: *Conversion, root_id: []const u8) void {
         const notice = c.notice orelse return;
         for (c.left_out.items) |entry| {
@@ -6215,7 +4972,6 @@ const Conversion = struct {
         }
     }
 
-    /// Tells the host once that the open is slow (D61), at a step boundary.
     fn phase(c: *Conversion) void {
         if (c.noticed or io_mod.nanoTimestamp() - c.started < slow_conversion_ns) return;
         c.noticed = true;
@@ -6227,8 +4983,6 @@ const Conversion = struct {
         if (member.session != null) c.discardStaging(member.id);
     }
 
-    /// Drops `id`'s staging after a failed try; what stays is swept by the
-    /// next one (CSweep).
     fn discardStaging(c: *Conversion, id: []const u8) void {
         c.store.manager.discardImport(id) catch |err| debug_trace.logf("convert", "action=DiscardFailed member={s} err={s}", .{ id, @errorName(err) });
     }
@@ -6259,8 +5013,6 @@ fn childInstructionsOf(registry: child_state.Registry, id: []const u8) ?[]const 
     return null;
 }
 
-/// Whether v2 holds `id`, a damaged copy included: nothing converts over
-/// it, nor over one v2 cannot tell about, and the listing shows v2's.
 fn holdsV2(store: *Store, alloc: Allocator, id: []const u8) bool {
     var peeked = store.manager.peek(alloc, id) catch |err| switch (err) {
         error.NotFound => return false,
@@ -6283,11 +5035,6 @@ fn parseV1Source(a: Allocator, raw: ?[]const u8) Allocator.Error!?V1Source {
     return source;
 }
 
-/// Removes what a conversion left in v1 for the converted session
-/// `root_id` and its children: each member's v1 state, while its v1 copy is
-/// what was converted (TLA CClean, D60). A member whose copy left something
-/// out (D56, D62), one another process holds, or one that changed keeps
-/// it; nothing here fails the open.
 fn cleanLeftovers(store: *Store, alloc: Allocator, root_id: []const u8, state: *const sm.State) void {
     if (state.v1_source == null) return;
     var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -6343,8 +5090,6 @@ fn cleanLeftovers(store: *Store, alloc: Allocator, root_id: []const u8, state: *
     }
 }
 
-/// Whether v1 still has a folder for `id`; one that cannot be checked is
-/// traced and left for a later open.
 fn leftFolder(store: *Store, id: []const u8) bool {
     return v1_conversion.hasFolder(store.home, id) catch |err| {
         debug_trace.logf("convert", "action=CleanRefused session={s} err={s}", .{ id, @errorName(err) });
@@ -6352,10 +5097,6 @@ fn leftFolder(store: *Store, id: []const u8) bool {
     };
 }
 
-/// The newest session of the merged listing in `workspace` (D61). Caller
-/// owns it.
-/// What a latest lookup that finds nothing says: that there are no saved
-/// sessions, or that only ones it can't read are left, as v1 said (D76).
 pub fn noLatestError(store: *Store, alloc: Allocator) error{ OutOfMemory, NoSavedSessions, NoReadableSessions } {
     const unreadable = v1_conversion.hasUnreadable(alloc, store.home) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -6371,33 +5112,24 @@ fn newestListed(store: *Store, alloc: Allocator, workspace: []const u8) !?[]u8 {
     return try alloc.dupe(u8, page.summaries.items[0].id);
 }
 
-/// What `fx sessions convert` did (D61).
 pub const ConvertReport = struct {
     converted: usize = 0,
     busy: usize = 0,
     unreadable: usize = 0,
-    /// One per skipped session, in the order v1 lists its folders.
     skipped: std.ArrayList(Skipped) = .empty,
-    /// Each file a converted family was converted without, which its v1
-    /// folder keeps (D56, D62).
     left_out: std.ArrayList(LeftOutFile) = .empty,
-    /// Each v1 subagent no conversion takes, kept as it is (D88).
     kept_children: []KeptChild = &.{},
 
     pub const LeftOutFile = struct {
-        /// The family's root.
         id: []u8,
         file: LeftOut,
     };
 
-    /// The largest side file a conversion keeps (D62).
     pub const file_limit_bytes: u64 = sm.max_blob_bytes;
 
     pub const Skipped = struct {
         id: []u8,
-        /// `SessionBusy` or `InvalidSessionFormat`.
         code: []const u8,
-        /// The file and the reason, for an unreadable one.
         reason: ?[]u8,
     };
 
@@ -6416,7 +5148,6 @@ pub const ConvertReport = struct {
         report.* = undefined;
     }
 
-    /// Records `id` as skipped, `code` a static name, and traces it.
     fn skip(report: *ConvertReport, alloc: Allocator, id: []const u8, code: []const u8, reason: ?[]const u8) !void {
         debug_trace.logf("convert", "action=Skipped session={s} code={s} reason=\"{s}\"", .{ id, code, reason orelse "" });
         try report.skipped.ensureUnusedCapacity(alloc, 1);
@@ -6428,11 +5159,6 @@ pub const ConvertReport = struct {
     }
 };
 
-/// Converts every v1 family v2 does not hold, opening none (TLA
-/// `Request("all")`), and cleans what an earlier conversion left of those
-/// it does. A busy family is skipped at once, and one that cannot be
-/// converted is skipped with its reason; only what would stop every other
-/// family too stops the run. Caller owns the report.
 pub fn convertAll(store: *Store, alloc: Allocator) !ConvertReport {
     io_mod.e2eFailIfDurableMutationAttempted();
     var report: ConvertReport = .{};
@@ -6445,8 +5171,6 @@ pub fn convertAll(store: *Store, alloc: Allocator) !ConvertReport {
     var reason: [v1_conversion.Problem.capacity]u8 = undefined;
     for (roots) |root| {
         const id = root.id;
-        // A session v2 holds is converted, whatever its leftover v1 folder
-        // holds; `cleanLeftovers` keeps one it may not take (D61).
         if (store.manager.peek(alloc, id)) |peeked_value| {
             var peeked = peeked_value;
             defer peeked.deinit(alloc);
@@ -6488,7 +5212,6 @@ pub fn convertAll(store: *Store, alloc: Allocator) !ConvertReport {
             try report.left_out.ensureUnusedCapacity(alloc, conversion.left_out.items.len);
             for (conversion.left_out.items, 0..) |file, index| {
                 const owned_root = alloc.dupe(u8, id) catch |err| {
-                    // Those moved so far are the report's now.
                     const rest = conversion.left_out.items[index..];
                     @memmove(conversion.left_out.items[0..rest.len], rest);
                     conversion.left_out.shrinkRetainingCapacity(rest.len);
@@ -6499,18 +5222,13 @@ pub fn convertAll(store: *Store, alloc: Allocator) !ConvertReport {
             conversion.left_out.clearRetainingCapacity();
         }
     }
-    // After every family converted, so a child its root left behind is named.
     report.kept_children = try keptChildren(store, alloc);
     return report;
 }
 
-/// A session an older fx saved as a subagent that no conversion takes, and
-/// why no fx opens it (D88). Its v1 folder is kept as it is.
 pub const KeptChild = struct {
     id: []u8,
     reason: []u8,
-    /// Whether its converted copy left something out that its folder
-    /// keeps (D62).
     keeps: bool = false,
 };
 
@@ -6522,17 +5240,11 @@ pub fn freeKeptChildren(alloc: Allocator, kept: []KeptChild) void {
     alloc.free(kept);
 }
 
-/// Each v1 child whose parent is not a v1 root, with why no fx opens it
-/// (D88): one v2 already holds, whose folder a cleanup kept (D60), a child
-/// of an earlier subagent, which v1 never let a subagent message, or one
-/// whose parent is gone or does not list it. Reads only. Caller owns the
-/// result; free it with `freeKeptChildren`.
 fn keptChildren(store: *Store, alloc: Allocator) ![]KeptChild {
     var complete = true;
     return keptChildrenUntil(store, alloc, null, &complete);
 }
 
-/// `keptChildren`, ended early when `stop` says so; `complete` is then false.
 fn keptChildrenUntil(store: *Store, alloc: Allocator, stop: ?sm.Stop, complete: *bool) ![]KeptChild {
     const strays = v1_conversion.strayChildren(alloc, store.home, stop, complete) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -6565,8 +5277,6 @@ fn keptChildrenUntil(store: *Store, alloc: Allocator, stop: ?sm.Stop, complete: 
 
 const StrayVerdict = struct { reason: []u8, keeps: bool = false };
 
-/// Why no fx opens `stray`, for `keptChildren`, and whether its folder
-/// keeps something its converted copy left out. Caller owns the reason.
 fn strayReason(store: *Store, alloc: Allocator, stray: v1_conversion.Stray) !StrayVerdict {
     if (store.manager.peek(alloc, stray.id)) |peeked_value| {
         var peeked = peeked_value;
@@ -6595,8 +5305,6 @@ fn strayReason(store: *Store, alloc: Allocator, stray: v1_conversion.Stray) !Str
     } };
 }
 
-/// Why a converted subagent's v1 folder stays, from its copy's `source`
-/// (D62). Caller owns it.
 fn convertedReason(alloc: Allocator, source: ?V1Source) ![]u8 {
     const known = source orelse V1Source{};
     const count = known.leftOutCount();
@@ -6607,8 +5315,6 @@ fn convertedReason(alloc: Allocator, source: ?V1Source) ![]u8 {
 
 const ConversionStorageError = error{ NoSpaceLeft, AccessDenied, ReadOnlyFileSystem, FileTooBig, SessionStoreUnavailable };
 
-/// A v2 store step of a conversion that failed: its storage cause when it
-/// has one (D29), else `SessionStoreUnavailable`.
 fn conversionStorageFailed(comptime step: []const u8, err: anyerror) ConversionStorageError {
     debug_trace.logf("convert", "action=StoreFailed step=" ++ step ++ " err={s}", .{@errorName(err)});
     return switch (err) {
@@ -6625,11 +5331,8 @@ fn copyFailed(id: []const u8, err: anyerror) bool {
     return false;
 }
 
-/// Side folders are a few levels deep (a kind, then files); deeper trees
-/// are not fx's and are left out.
 const max_copy_depth = 8;
 
-/// `openSource` opens each folder below `source`, never through a symlink.
 fn copyTree(comptime openSource: anytype, source: *io_mod.VerifiedDir, target: *io_mod.VerifiedDir, depth: usize) bool {
     const io = io_mod.getIo();
     var complete = true;
@@ -6680,19 +5383,12 @@ fn copyOpenedFile(source: *std.Io.File, to: std.Io.Dir, name: []const u8) !void 
     }
 }
 
-/// Where `restoreFrom` puts the number of the turn behind each history entry,
-/// and what the history leaves out of its first kept turn.
 const TurnNumbers = struct {
     alloc: Allocator,
     list: *std.ArrayList(?u64),
     trim: *Trim,
 };
 
-/// Rebuilds fx's history and settings from `state` and its log: the newest
-/// compaction's summary, then every turn after it (or after the turn it
-/// kept). A turn a crash or close ended has no `interruption` item and
-/// comes back interrupted: `failed` after a crash, `cancelled` after a
-/// close. Caller owns the result.
 fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, numbers: ?TurnNumbers) !Restored {
     var restored = try settingsFrom(alloc, sa, state);
     errdefer restored.deinit(alloc);
@@ -6730,11 +5426,6 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
         if (compacted.keep_from_turn) |turn| from = .{ .at = try src.findTurnStart(sa, cursor, turn) };
         covered = .{ .tool_steps = compacted.keep_tool_steps, .steering = compacted.keep_steering };
         keep_from_turn = compacted.keep_from_turn;
-        // A compaction inside a continuation that fx gave up, which readers
-        // drop whole, cut that continuation's chain: the turn it continued is
-        // kept whole after the summary, as fx's history kept it
-        // (`Session.endFailedContinuation`). A cut of kept turns before the
-        // chain still applies.
         if (line_turn) |turn| if (try src.givenUpStoppedTurn(sa, cursor, turn)) |stopped| {
             if (keep_from_turn == null or keep_from_turn.? == turn or keep_from_turn.? == stopped) {
                 debug_trace.logf("session", "event=sessions_v2_compaction_cut_given_up session={s} turn={d} kept_whole={d} tool_steps={d} steering={d}", .{ src.id, turn, stopped, covered.tool_steps, covered.steering });
@@ -6751,10 +5442,6 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
     try replay(src, alloc, sa, from, skip_offset, replay_sink);
     if (skip_offset != null) history.items[0].compacted_summary.kept_turns = kept.count;
     if (numbers) |n| n.trim.* = .{};
-    // The cut covers steps of the turn the compaction names. A turn
-    // superseded after the cut and written again afresh, as fx wrote one
-    // before it saved such turns whole, holds only fx's view after the cut,
-    // and trimming it would drop steps the compaction never covered.
     const cut_turn_kept = sink.first_turn == null or sink.first_turn.? == keep_from_turn;
     if ((covered.tool_steps != 0 or covered.steering != 0) and !cut_turn_kept) {
         debug_trace.logf("session", "event=sessions_v2_compaction_cut_superseded session={s} cut_turn={?d} first_kept_turn={?d} tool_steps={d} steering={d}", .{ src.id, keep_from_turn, sink.first_turn, covered.tool_steps, covered.steering });
@@ -6767,10 +5454,6 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
     return restored;
 }
 
-/// Leaves out of the first kept turn the steps and steering messages a
-/// compaction inside it summarized, as fx's history leaves them out when it
-/// compacts (D87). A turn that does not have them stays whole, with a trace
-/// line, so a resume is never refused for it. Returns whether it trimmed.
 fn trimFirstKept(alloc: Allocator, sa: Allocator, history: *std.ArrayList(types.HistoryTurn), covered: types.ContextHistoryCut, id: []const u8) !bool {
     if (history.items.len < 2) return false;
     const kept = history_range.contextHistoryRange(sa, history.items[1..2], covered, null) catch |err| switch (err) {
@@ -6786,7 +5469,6 @@ fn trimFirstKept(alloc: Allocator, sa: Allocator, history: *std.ArrayList(types.
     return true;
 }
 
-/// fx's settings from `state`, with an empty history. Caller owns the result.
 fn settingsFrom(alloc: Allocator, sa: Allocator, state: sm.State) !Restored {
     const language = if (state.language) |raw| try decodeLanguage(sa, raw) else types.ConversationLanguage.default();
     var restored: Restored = .{
@@ -6802,9 +5484,6 @@ fn settingsFrom(alloc: Allocator, sa: Allocator, state: sm.State) !Restored {
     return restored;
 }
 
-/// Every turn in the log, oldest first, with each compaction's summary where
-/// its line sits, as v1's archive lists them for `fx session {id}` (D32).
-/// Pages are freed as they are read. Caller owns the result.
 fn detailHistory(src: Source, alloc: Allocator) ![]types.HistoryTurn {
     var history: std.ArrayList(types.HistoryTurn) = .empty;
     errdefer {
@@ -6816,12 +5495,10 @@ fn detailHistory(src: Source, alloc: Allocator) ![]types.HistoryTurn {
     return history.toOwnedSlice(alloc);
 }
 
-/// Keeps each turn for resume, with the number of the turn that holds it.
 const RestoreSink = struct {
     alloc: Allocator,
     history: *std.ArrayList(types.HistoryTurn),
     numbers: ?TurnNumbers,
-    /// The log turn the first restored turn came from.
     first_turn: ?u64 = null,
     restored_any: bool = false,
 
@@ -6834,13 +5511,9 @@ const RestoreSink = struct {
         sink.history.appendAssumeCapacity(value);
     }
 
-    /// The newest summary already leads the history (`restoreFrom`).
     fn summary(_: *RestoreSink, _: []const u8) !void {}
 };
 
-/// Keeps every turn and each compaction's summary where its line sits,
-/// counted as v1's archive counts them: the turns before the summary, and
-/// its place among the compactions (D32).
 const DetailSink = struct {
     alloc: Allocator,
     history: *std.ArrayList(types.HistoryTurn),
@@ -6870,8 +5543,6 @@ const DetailSink = struct {
     }
 };
 
-/// Moves `restored` into v1's `DurableSessionState` with its stored title;
-/// `restored` keeps only what it still owns. Caller owns the result.
 fn resumedOf(alloc: Allocator, restored: *Restored, id: []const u8, workspace: []const u8) !Resumed {
     const id_copy = try alloc.dupe(u8, id);
     errdefer alloc.free(id_copy);
@@ -6879,7 +5550,6 @@ fn resumedOf(alloc: Allocator, restored: *Restored, id: []const u8, workspace: [
     errdefer alloc.free(origin);
     const workspace_copy = try alloc.dupe(u8, workspace);
     errdefer alloc.free(workspace_copy);
-    // Every session starts with its preferences (`create`).
     const preferences = restored.preferences orelse return error.InvalidSessionFormat;
     restored.preferences = null;
     const resumed: Resumed = .{
@@ -6892,7 +5562,6 @@ fn resumedOf(alloc: Allocator, restored: *Restored, id: []const u8, workspace: [
             .conversation_language = restored.language,
             .preferences = preferences,
             .history = restored.history,
-            // v1 reloads its totals as zero as well.
             .total_input_tokens = 0,
             .total_output_tokens = 0,
             .permission_state = restored.permission_state orelse .{},
@@ -6912,17 +5581,11 @@ fn lastStarted(entry: sm.Entry) ?u64 {
     };
 }
 
-// Borrows its context for the synchronous replay call. Turn callbacks take
-// ownership even on failure; summary bytes remain owned by the current page.
 const ReplaySink = struct {
     context: *anyopaque,
     turn_fn: *const fn (*anyopaque, types.HistoryTurn, ?u64) anyerror!void,
     summary_fn: *const fn (*anyopaque, []const u8) anyerror!void,
-    /// Set when reading stopped at a damaged line, so the turns after it
-    /// are missing. Null when the caller does not need to know.
     damaged: ?*bool = null,
-    /// Counts the turns the skipped compaction kept. Null when the caller
-    /// does not need to know.
     kept: ?*KeptTurns = null,
 
     fn init(sink: anytype) ReplaySink {
@@ -6950,26 +5613,11 @@ const ReplaySink = struct {
     }
 };
 
-/// The turns the compaction `replay` skips kept raw after its summary: the
-/// ones whose records began before its line and still hold a step from
-/// before it. A turn that ended before the line counts. A turn still open at
-/// the line counts when it had more steps before it than the compaction
-/// covered: `keep_tool_steps` of the turn `keep_from_turn` names, which the
-/// restore leaves out (D87), and none of any later turn. Its steps before the
-/// line are the finished ones and the one whose calls were saved running:
-/// that step's reply came before the compaction, though its finished pieces
-/// may be saved after the line. So a turn that saved only its message, or
-/// only steps the summary took, holds nothing from before the summary and
-/// does not count, though the compaction kept its message. Turns that began
-/// after the line are never kept ones.
 const KeptTurns = struct {
     keep_from_turn: ?u64,
     keep_tool_steps: usize,
     count: usize = 0,
 
-    /// Whether the turn open at the compaction's line had a step before it
-    /// that the compaction kept. `running_step`: a step whose calls were
-    /// saved running has no finished pieces yet.
     fn openKept(self: *const KeptTurns, builder: *const session_log.ConversationTurnBuilder, open_turn: ?u64, running_step: bool) bool {
         if (builder.isIdle()) return false;
         const covered = if (open_turn != null and open_turn == self.keep_from_turn) self.keep_tool_steps else 0;
@@ -6978,31 +5626,16 @@ const KeptTurns = struct {
     }
 };
 
-/// Whether a call saved running has neither a finished call nor a result
-/// among the open turn's pieces yet.
 fn hasUnfinishedRunning(running: []const session_event.ConversationToolCall, represented: []const []const u8) bool {
     for (running) |call| if (!containsId(represented, call.call_id)) return true;
     return false;
 }
 
-/// A superseded turn the skipped compaction kept: its prompt, the ids of the
-/// calls it saved, and the replies it saved with the provider's state. The
-/// write that supersedes it, as fx did before it saved a cut turn whole, or
-/// when a cut's view no longer matches the stream (`writeSupersededReference`,
-/// `writeCutCopy`), starts a fresh copy: the same prompt, calls, and replies
-/// under a new number, so the copy is the kept turn. A turn that only
-/// supersedes a failed one has another prompt, or other calls and replies,
-/// and is not.
 const KeptCopy = struct {
     prompt: []const u8,
     call_ids: []const []const u8,
-    /// `replyDigest` of each reply. A reply's text can repeat, as "Done."
-    /// does; the provider's state holds its signed reasoning, which no other
-    /// reply has. A reply without that state binds nothing to refold.
     replies: []const []const u8,
 
-    /// Copies what `builder`, the superseded turn, and its `running` calls
-    /// hold, into `arena`.
     fn of(arena: Allocator, builder: *const session_log.ConversationTurnBuilder, running: []const session_event.ConversationToolCall) !KeptCopy {
         var ids: std.ArrayList([]const u8) = .empty;
         var replies: std.ArrayList([]const u8) = .empty;
@@ -7024,31 +5657,23 @@ const KeptCopy = struct {
     }
 };
 
-/// Forgets the kept turn a copy could repeat, once a turn that is not its
-/// copy begins or any turn ends.
 fn forgetKeptCopy(kept_copy: *?KeptCopy, copy_prompt: *bool, arena: *std.heap.ArenaAllocator) void {
     kept_copy.* = null;
     copy_prompt.* = false;
     _ = arena.reset(.retain_capacity);
 }
 
-/// Counts one turn `replay` hands on when the compaction kept it.
 fn countKept(sink: ReplaySink, kept: bool) void {
     if (!kept) return;
     if (sink.kept) |counted| counted.count += 1;
 }
 
-/// A turn that a yield, a crash, or a closed window stopped, which `replay` holds until
-/// the next turn shows whether it continues it.
 const HeldTurn = struct {
     turn: types.HistoryTurn,
     number: u64,
-    /// The skipped compaction kept it (`KeptTurns`): it ended before the
-    /// compaction's line, or was the open turn there with a kept step.
     kept: bool = false,
 };
 
-/// Hands `held` to `sink`, which takes it even on failure, and clears it.
 fn sinkHeld(sink: ReplaySink, held: *?HeldTurn) !void {
     const value = held.* orelse return;
     held.* = null;
@@ -7056,16 +5681,12 @@ fn sinkHeld(sink: ReplaySink, held: *?HeldTurn) !void {
     try sink.turn(value.turn, value.number);
 }
 
-/// Frees the held turn a continuation in the copy format replaced, once that
-/// continuation ended without a supersede, and clears it.
 fn dropReplaced(alloc: Allocator, replaced: *?HeldTurn) void {
     const value = replaced.* orelse return;
     replaced.* = null;
     types.freeHistoryTurn(alloc, value.turn);
 }
 
-/// Whether a continuation's marker says its yielded turn's pieces are in the
-/// log before it. A marker that does not decode says no, the copy format.
 fn continuedExtends(a: Allocator, data: []const u8) Allocator.Error!bool {
     const Marker = struct { extends: bool = false };
     const marker = json_decode.parseFromSliceLeaky(Marker, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -7075,27 +5696,18 @@ fn continuedExtends(a: Allocator, data: []const u8) Allocator.Error!bool {
     return marker.extends;
 }
 
-/// The crashes a `turn_continued` marker counts: 0 for a marker without one
-/// and for data that does not decode, and capped at 255, the most
-/// `InterruptedRequest.crashes` holds.
 fn continuedCrashes(a: Allocator, data: []const u8) u8 {
     const Marker = struct { crashes: u64 = 0 };
     const marker = json_decode.parseFromSliceLeaky(Marker, a, data, .{ .ignore_unknown_fields = true }) catch return 0;
     return @intCast(@min(marker.crashes, std.math.maxInt(u8)));
 }
 
-/// A finished turn as the replay reports it, with its log number.
 const JoinedTurn = struct {
     turn: types.HistoryTurn,
     number: ?u64,
-    /// It continues a held turn the skipped compaction kept.
     held_kept: bool = false,
 };
 
-/// Gives `turn`, a finished turn numbered `number`, its held turn when it
-/// continues one: they merge into one turn, numbered as the held turn is
-/// (RULES R1.8), and `held` is cleared. Otherwise `turn` and `number` are
-/// returned as they are.
 fn joinHeld(alloc: Allocator, held: *?HeldTurn, continues_held: *bool, turn: types.HistoryTurn, number: ?u64) !JoinedTurn {
     if (!continues_held.*) return .{ .turn = turn, .number = number };
     continues_held.* = false;
@@ -7107,8 +5719,6 @@ fn joinHeld(alloc: Allocator, held: *?HeldTurn, continues_held: *bool, turn: typ
     return .{ .turn = try mergeContinued(alloc, value.turn, turn), .number = value.number, .held_kept = value.kept };
 }
 
-/// Drops the open builder of a continuation that never ended. Its held turn
-/// stays, and is sunk as it is.
 fn abandonContinuation(alloc: Allocator, session_id: []const u8, reason: []const u8, builder: *session_log.ConversationTurnBuilder, continues_held: *bool) void {
     if (!continues_held.*) return;
     continues_held.* = false;
@@ -7117,14 +5727,10 @@ fn abandonContinuation(alloc: Allocator, session_id: []const u8, reason: []const
     builder.* = session_log.ConversationTurnBuilder.init(alloc);
 }
 
-/// Frees a list that a merge moved into its result: only the list itself,
-/// since its entries now belong to the result.
 fn freeMovedList(comptime T: type, alloc: Allocator, list: []T) void {
     if (list.len > 0) alloc.free(list);
 }
 
-/// A new list of `first` then `second`, with their entries copied (not moved:
-/// the caller frees the inputs' lists with `freeMovedList`).
 fn joinedList(comptime T: type, alloc: Allocator, first: []T, second: []T) ![]T {
     if (first.len + second.len == 0) return &.{};
     const joined = try alloc.alloc(T, first.len + second.len);
@@ -7133,12 +5739,6 @@ fn joinedList(comptime T: type, alloc: Allocator, first: []T, second: []T) ![]T 
     return joined;
 }
 
-/// One turn from `earlier`, the turn that a yield, a crash, or a closed window stopped,
-/// and `later`, the turn that continued it. The user message is `earlier`'s,
-/// every other field is `later`'s, and the execution memory is both turns' in
-/// order. `later`'s steering and context notes count their steps from its own
-/// first step, so they move past `earlier`'s steps. Takes both turns; on error
-/// it frees both.
 fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.HistoryTurn) !types.HistoryTurn {
     var first = earlier;
     var second = later;
@@ -7155,7 +5755,6 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
     };
     const head_steps = head.execution.tool_steps.len;
 
-    // Every allocation first: a failure here frees both turns whole.
     const tool_steps = try joinedList(types.ToolExecutionStep, alloc, head.execution.tool_steps, tail.tool_steps);
     errdefer freeMovedList(types.ToolExecutionStep, alloc, tool_steps);
     const files = try joinedList(types.FileEvidence, alloc, head.execution.files, tail.files);
@@ -7169,7 +5768,6 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
     const bridge_calls = try joinedList(types.BridgeCallRecord, alloc, head.execution.bridge_calls, tail.bridge_calls);
     errdefer freeMovedList(types.BridgeCallRecord, alloc, bridge_calls);
 
-    // Nothing below can fail: the lists are moved, and the inputs' lists freed.
     for (steering[head.execution.steering.len..]) |*entry| entry.after_tool_step_count += head_steps;
     for (context_notes[head.execution.context_notes.len..]) |*note| note.after_tool_step_count += head_steps;
     freeMovedList(types.ToolExecutionStep, alloc, head.execution.tool_steps);
@@ -7184,13 +5782,10 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
     freeMovedList(types.PersistedContextNote, alloc, tail.context_notes);
     freeMovedList(types.ModelCallRecord, alloc, tail.model_calls);
     freeMovedList(types.BridgeCallRecord, alloc, tail.bridge_calls);
-    // The runtime context of the turn that captured it wins, and the other is freed.
     var runtime_context = head.execution.runtime_context;
     if (tail.runtime_context) |texts| {
         if (runtime_context == null) runtime_context = texts else types.freeRuntimeContext(alloc, texts);
     }
-    // So does the toolbox menu of the turn that kept it, and the newer note
-    // wins (D103).
     var toolbox_menu = head.execution.toolbox_menu;
     if (tail.toolbox_menu) |menu| {
         if (toolbox_menu == null) toolbox_menu = menu else alloc.free(menu.text);
@@ -7205,7 +5800,6 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
         .runtime_context = runtime_context,
         .toolbox_menu = toolbox_menu,
         .toolbox_noted = toolbox_noted,
-        // The effort and update of the turn that started the chain, as its first request sent them.
         .turn_effort = head.execution.turn_effort orelse tail.turn_effort,
         .effort_update = if (head.execution.turn_effort != null) head.execution.effort_update else tail.effort_update,
         .turn_summary = turn_summary,
@@ -7219,7 +5813,6 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
         .interrupted => |*value| &value.user,
         .compacted_summary => unreachable,
     };
-    // A continued child work carries a new work id that replaces the yielded one.
     if (later_user.work_id) |work_id| {
         if (user.work_id) |old| alloc.free(old);
         user.work_id = work_id;
@@ -7266,50 +5859,33 @@ noinline fn replay(
     sa: Allocator,
     start: sm.From,
     skip_offset: ?u64,
-    /// Takes each finished turn, even when it fails: `turn(value, number)`,
-    /// and each compaction's stored data where its line sits: `summary(data)`.
     sink: ReplaySink,
 ) !void {
     var builder = session_log.ConversationTurnBuilder.init(alloc);
     defer builder.deinit();
     var interrupted_item = false;
     var superseded = false;
-    // The open turn's newest item is the yield marker, and the open turn
-    // started with the marker that it continues a held turn.
     var yield_item = false;
     var continues = false;
-    // Whether the open turn's marker says its held turn's pieces are in
-    // the log before it, and whether its builder continues `held`.
     var extends = false;
     var continues_held = false;
     var held: ?HeldTurn = null;
     defer if (held) |value| types.freeHistoryTurn(alloc, value.turn);
-    // The held turn a continuation in the copy format replaces, kept until
-    // that continuation ends: one superseded, as a failed continuation is
-    // (`Session.endFailedContinuation`), gives it back.
     var replaced: ?HeldTurn = null;
     defer if (replaced) |value| types.freeHistoryTurn(alloc, value.turn);
-    // Whether reading passed the skipped line, the open turn's number, and
-    // whether that compaction kept the open turn (`KeptTurns`).
     var passed_skip = false;
     var open_turn: ?u64 = null;
     var open_kept = false;
-    // The superseded kept turn a fresh copy may repeat, and whether the open
-    // turn has its prompt, so the calls it saves decide (`KeptCopy`).
     var copy_arena = std.heap.ArenaAllocator.init(alloc);
     defer copy_arena.deinit();
     var kept_copy: ?KeptCopy = null;
     var copy_prompt = false;
     var piece_arena = std.heap.ArenaAllocator.init(alloc);
     defer piece_arena.deinit();
-    // The open turn's calls saved as running, and the call ids its pieces
-    // already answer or hold (D28).
     var turn_arena = std.heap.ArenaAllocator.init(alloc);
     defer turn_arena.deinit();
     var running: std.ArrayList(session_event.ConversationToolCall) = .empty;
     var represented: std.ArrayList([]const u8) = .empty;
-    // The text of the message whose calls are running, until a finished
-    // step's own assistant piece supersedes it (D51).
     var running_text: ?[]const u8 = null;
     var from = start;
     while (true) {
@@ -7319,8 +5895,6 @@ noinline fn replay(
             _ = piece_arena.reset(.retain_capacity);
             const pa = piece_arena.allocator();
             if (skip_offset) |offset| if (entry.offset == offset) {
-                // A held turn ended before this line, so it stays kept; the
-                // open one counts when it saved a step the compaction kept.
                 passed_skip = true;
                 const running_step = running_text != null or hasUnfinishedRunning(running.items, represented.items);
                 open_kept = if (sink.kept) |counted| counted.openKept(&builder, open_turn, running_step) else false;
@@ -7353,34 +5927,20 @@ noinline fn replay(
                         extends = try continuedExtends(pa, try src.pieceData(pa, piece));
                         continue;
                     }
-                    // A record decides nothing: one saved after the marker
-                    // leaves it standing, and one the next turn saves before
-                    // its prompt, as a resume that asks first can, says
-                    // nothing of what that turn continues. A request's recovery
-                    // status (`saveModelRecovery`) decides nothing either.
                     const is_record = std.mem.eql(u8, piece.type, recovery_type) or
                         std.mem.eql(u8, piece.type, own_resend_type) or
                         std.mem.eql(u8, piece.type, model_recovery_type) or
                         std.mem.eql(u8, piece.type, closing_type);
                     if (!is_record) yield_item = false;
-                    // The next turn's first piece is not its prompt: the held
-                    // turn was not continued. Its workspace captures, which its
-                    // first line carries before the prompt (D98), say nothing.
                     const is_capture = std.mem.eql(u8, piece.type, workspace_capture_type);
-                    // A superseded continuation leaves the held turn for the copy that follows it.
                     const is_superseded = std.mem.eql(u8, piece.type, superseded_type);
                     if (held != null and !continues_held and !is_record and !is_capture and !is_superseded and !std.mem.eql(u8, piece.type, itemType(.user).?)) try sinkHeld(sink, &held);
                     if (std.mem.eql(u8, piece.type, superseded_type)) {
                         superseded = true;
                         continue;
                     }
-                    // The recovery module's record, which only a launch reads.
                     if (std.mem.eql(u8, piece.type, recovery_type)) continue;
-                    // A close's mark, which only a launch reads.
                     if (std.mem.eql(u8, piece.type, closing_type)) continue;
-                    // fx sent the request again on its own: the failed call
-                    // before it says so in Ctrl+O, even if that send never
-                    // settled because fx died.
                     if (std.mem.eql(u8, piece.type, own_resend_type)) {
                         if (try parseOwnResend(pa, try src.pieceData(pa, piece))) |try_number| {
                             builder.noteOwnResend(try_number);
@@ -7389,15 +5949,11 @@ noinline fn replay(
                         }
                         continue;
                     }
-                    // A workspace capture, evidence beside the conversation (D98).
                     if (std.mem.eql(u8, piece.type, workspace_capture_type)) continue;
-                    // A model request's recovery status, for reading the log.
                     if (std.mem.eql(u8, piece.type, model_recovery_type)) continue;
                     const ta = turn_arena.allocator();
                     if (std.mem.eql(u8, piece.type, running_type)) {
-                        // Kept for the whole turn: copies, not views of the page.
                         const decoded = try decodePiece(ta, .tool_call, try src.pieceData(ta, piece), .alloc_always);
-                        // The same depth rule the session builder applies, so a resumed call never holds arguments stringify cannot write.
                         var call = decoded.tool_call;
                         const saved = types.savedArguments(call.arguments_json, call.argument_integrity);
                         call.arguments_json = saved.arguments_json;
@@ -7443,22 +5999,18 @@ noinline fn replay(
                         try builder.setUserAuthor(try decodeAuthor(pa, try src.pieceData(pa, piece)));
                         continue;
                     }
-                    // A mark for `reportLines`, not part of the conversation.
                     if (std.mem.eql(u8, piece.type, child_report_type)) continue;
                     const kind = pieceKind(piece.type) orelse {
                         debug_trace.logf("session", "event=sessions_v2_unknown_item session={s} type={s} dropped=item", .{ src.id, piece.type });
                         continue;
                     };
                     const data = try src.pieceData(pa, piece);
-                    // The builder copies what it keeps, as it does for v1's
-                    // reader, so strings may point into the page.
                     if (kind == .user) {
                         const user = try src.withMovedImages(pa, try src.decodeUser(pa, data));
                         var continued_kept = false;
                         if (held) |value| {
                             if (continues and std.mem.eql(u8, value.turn.interrupted.user.text, user.text)) {
                                 if (extends) {
-                                    // Its pieces are the rest of the held turn: it takes its place at its end.
                                     debug_trace.logf("session", "event=sessions_v2_replay_continued session={s} turn={d} merged=held", .{ src.id, value.number });
                                     continues_held = true;
                                 } else {
@@ -7470,11 +6022,6 @@ noinline fn replay(
                                 }
                             } else try sinkHeld(sink, &held);
                         }
-                        // A turn that begins here began after any skipped
-                        // line, so it is a kept one only as a copy of one: a
-                        // continuation in the copy format holds its kept held
-                        // turn's pieces again, and a fresh copy of a superseded
-                        // kept turn its prompt, calls, and replies (`KeptCopy`).
                         open_turn = piece.turn;
                         open_kept = continued_kept;
                         if (kept_copy) |copy| {
@@ -7482,12 +6029,9 @@ noinline fn replay(
                             if (!copy_prompt) forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
                         }
                         try builder.begin(user);
-                        // Its line says when it was sent, for Ctrl+O.
                         builder.user.?.sent_at_ms = std.math.cast(i64, entry.ts_ms) orelse 0;
                         continue;
                     }
-                    // A call record only shows in Ctrl+O, so one fx can't
-                    // read costs that record, never the session.
                     if (kind == .model_call) {
                         if (try decodeModelCall(pa, data)) |record| {
                             try builder.appendModelCall(record);
@@ -7497,9 +6041,7 @@ noinline fn replay(
                         continue;
                     }
                     switch (try decodePiece(pa, kind, data, .alloc_if_needed)) {
-                        // Read above, with its images' blobs.
                         .user => unreachable,
-                        // Read above, leaving out one that fails its checks.
                         .model_call => unreachable,
                         .assistant => |value| {
                             running_text = null;
@@ -7527,7 +6069,6 @@ noinline fn replay(
                         .turn_completed => |value| {
                             dropReplaced(alloc, &replaced);
                             const finished = try presentStoredResults(src, alloc, try builder.finishAssistant(value));
-                            // Numbered as its chain's first turn when it continues one (RULES R1.8).
                             const joined = try joinHeld(alloc, &held, &continues_held, finished, lastStarted(entry));
                             countKept(sink, !passed_skip or open_kept or joined.held_kept);
                             forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
@@ -7537,7 +6078,6 @@ noinline fn replay(
                             interrupted_item = true;
                             dropReplaced(alloc, &replaced);
                             const finished = try presentStoredResults(src, alloc, try builder.finishInterrupted(value));
-                            // Numbered as its chain's first turn when it continues one (RULES R1.8).
                             const joined = try joinHeld(alloc, &held, &continues_held, finished, lastStarted(entry));
                             countKept(sink, !passed_skip or open_kept or joined.held_kept);
                             forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
@@ -7549,15 +6089,12 @@ noinline fn replay(
                 .turn_interrupted => |ended| {
                     if (superseded) {
                         debug_trace.logf("session", "event=sessions_v2_replay_superseded session={s} turn={d} dropped=stale_turn", .{ src.id, ended.turn });
-                        // A kept turn's fresh copy follows it; any other
-                        // superseded turn leaves nothing a copy keeps.
                         forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
                         if (open_kept) kept_copy = try KeptCopy.of(copy_arena.allocator(), &builder, running.items);
                         builder.deinit();
                         builder = session_log.ConversationTurnBuilder.init(alloc);
                         continues_held = false;
                         superseded = false;
-                        // The held turn this copy replaced stands again.
                         if (replaced) |value| {
                             replaced = null;
                             if (held == null) {
@@ -7584,17 +6121,11 @@ noinline fn replay(
                     };
                     if (answered > 0) debug_trace.logf("session", "event=sessions_v2_replay_unfinished_tools session={s} turn={d} calls={d}", .{ src.id, ended.turn, answered });
                     var shown = try presentStoredResults(src, alloc, turn);
-                    // A turn that a yield, a crash, or a closed window stopped
-                    // waits for the next turn, which may continue it: one that
-                    // continues it repeats its pieces. If none does, it shows as
-                    // it ended (`tests/tla/session/TurnStream.tla` Continue).
                     if (ended.reason == .closed or ended.reason == .crash) {
                         shown.interrupted.yielded = yield_item;
-                        // Held under its chain's first turn number when it continues one (RULES R1.8).
                         const joined = try joinHeld(alloc, &held, &continues_held, shown, ended.turn);
                         held = .{ .turn = joined.turn, .number = joined.number orelse ended.turn, .kept = !passed_skip or open_kept or joined.held_kept };
                     } else {
-                        // Numbered as its chain's first turn when it continues one (RULES R1.8).
                         const joined = try joinHeld(alloc, &held, &continues_held, shown, ended.turn);
                         countKept(sink, !passed_skip or open_kept or joined.held_kept);
                         try sink.turn(joined.turn, joined.number);
@@ -7602,16 +6133,12 @@ noinline fn replay(
                     forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
                 },
                 .compacted => |line| {
-                    // A compaction inside a continuation leaves it going: its
-                    // pieces after the line join its held turn at its end.
                     if (!continues_held) try sinkHeld(sink, &held);
                     try sink.summary(line.data);
                 },
                 .session_created, .turn_committed, .set, .child_spawned, .child_finished, .snapshot, .closed, .input_accepted, .input_delivered, .input_withdrawn => {},
             }
         }
-        // Only a replay that reads past the last good line loses lines: one
-        // that ends at a compaction first never reaches the damage.
         if (page.damaged) {
             debug_trace.logf("session", "event=sessions_v2_replay_damaged session={s} dropped=lines_after_damage", .{src.id});
             if (sink.damaged) |flag| flag.* = true;
@@ -7623,12 +6150,6 @@ noinline fn replay(
     if (!builder.isIdle()) debug_trace.logf("session", "event=sessions_v2_replay_open_turn session={s} dropped=unfinished_pieces", .{src.id});
 }
 
-/// `turn` with each stored result shown as v1 showed it: one the model saw
-/// cut keeps its preview, wrapped with its handle and stored size so the
-/// model knows where the rest is; one it saw whole gets its whole body back
-/// from its blob, or a note that the body is unavailable. A converted
-/// session's result under its old name is left as saved when no open
-/// session can name its blob. Takes `turn`, freeing it on failure.
 fn presentStoredResults(src: Source, alloc: Allocator, turn: types.HistoryTurn) !types.HistoryTurn {
     var shown = turn;
     errdefer types.freeHistoryTurn(alloc, shown);
@@ -7657,9 +6178,6 @@ fn presentStoredResults(src: Source, alloc: Allocator, turn: types.HistoryTurn) 
     return shown;
 }
 
-/// A stored result's whole body, from the blob its handle names, or the
-/// blob a converted session's map names for its old handle (D47). Null for
-/// an old handle when no open session holds that map.
 fn storedBody(src: Source, alloc: Allocator, handle: []const u8, len: usize) !?[]u8 {
     const hash: [artifact_digest.blob_hex_bytes]u8 = if (artifact_digest.blobHash(handle)) |named|
         named[0..artifact_digest.blob_hex_bytes].*
@@ -7675,7 +6193,6 @@ fn storedBody(src: Source, alloc: Allocator, handle: []const u8, len: usize) !?[
     return bytes;
 }
 
-/// Which of the two calls of `Session.streamedPrefix` a decision came from.
 const StreamPhase = enum { stream, commit };
 
 fn countResults(events: []const Event) usize {
@@ -7684,10 +6201,6 @@ fn countResults(events: []const Event) usize {
     return count;
 }
 
-/// How many of the open turn's pieces `samePiece` had to parse because the
-/// rebuild changed their bytes, or null when one of them no longer stands.
-/// A rebuild keeps each tool result's stamp, so this is 0 unless some path
-/// lost it (`tests/tla/session/TurnStream.tla` NoReparseOfStamped).
 fn reparsedPrefix(alloc: Allocator, streamed: []const []const u8, encoded: []const []const u8) ?usize {
     if (streamed.len > encoded.len) return null;
     var reparsed: usize = 0;
@@ -7699,10 +6212,6 @@ fn reparsedPrefix(alloc: Allocator, streamed: []const []const u8, encoded: []con
     return reparsed;
 }
 
-/// Whether a streamed piece is the final one. A rebuild keeps each tool
-/// result's `created_at_ms`, so the bytes match; a result whose message
-/// carries no stamp is stamped again when rebuilt, so that field alone may
-/// differ, and the streamed, earlier stamp stands.
 fn samePiece(alloc: Allocator, streamed: []const u8, final: []const u8) bool {
     if (std.mem.eql(u8, streamed, final)) return true;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -7720,10 +6229,6 @@ fn withoutCreatedAt(a: Allocator, bytes: []const u8) ![]u8 {
     return jsonValue(a, value);
 }
 
-/// Gives each call that was saved as running but that `represented` does not
-/// name a failed result saying it may have partly run (D28), as one more
-/// step of `turn`, so every call keeps its result. That step keeps `text`,
-/// the text of the message that issued them (D51). Returns how many.
 fn answerRunning(
     alloc: Allocator,
     turn: *types.InterruptedHistoryTurn,
@@ -7788,15 +6293,8 @@ fn historyToolCall(call: session_event.ConversationToolCall) types.ToolCall {
     };
 }
 
-// ---------------------------------------------------------------------------
-// Listing
-
 const list_page_size: usize = 256;
 
-/// Every saved root session, newest first, as v1's picker summaries, leaving
-/// out `active_id`. A saved session always has a turn (D2), so each one can
-/// be resumed. Stops with `error.Cancelled` once `cancel` is set. Caller
-/// owns the list and every summary; safe from any thread.
 pub fn listSummaries(
     store: *Store,
     alloc: Allocator,
@@ -7810,10 +6308,6 @@ const NoFirstListing = struct {
     pub fn v2Listed(_: NoFirstListing, _: []const session_store.SessionSummary) void {}
 };
 
-/// As `listSummaries`, and first tells `first` (its `v2Listed`) v2's
-/// sessions alone, newest first, from one read of the index, before v1's
-/// folders are read, which takes longer with many of them. The slice is
-/// borrowed for the call.
 pub fn listSummariesWith(
     store: *Store,
     alloc: Allocator,
@@ -7830,7 +6324,6 @@ pub fn listSummariesWith(
     defer scratch.deinit();
     if (cancel.load(.acquire)) return error.Cancelled;
     {
-        // One read of the index, not one per page of it (D62).
         var page = try store.manager.list(alloc, .all, null, std.math.maxInt(usize));
         defer page.deinit();
         try list.ensureTotalCapacity(alloc, page.items.len);
@@ -7842,7 +6335,6 @@ pub fn listSummariesWith(
     }
     session_summary_codec.sortSummariesNewestFirst(list.items);
     first.v2Listed(list.items);
-    // And v1's roots not converted yet (D59), which v2 wins on an id.
     if (cancel.load(.acquire)) return error.Cancelled;
     var v1_roots = try v1_conversion.listRoots(alloc, store.home, active_id, cancel);
     defer v1_roots.deinit(alloc);
@@ -7858,7 +6350,6 @@ pub fn listSummariesWith(
         } else list.appendAssumeCapacity(summary);
     }
     v1_roots.summaries.shrinkRetainingCapacity(kept);
-    // Newest first across both, as `listPage` orders them (D61).
     session_summary_codec.sortSummariesNewestFirst(list.items);
     return list;
 }
@@ -7888,10 +6379,6 @@ fn summaryOf(alloc: Allocator, scratch: Allocator, item: sm.Summary) !session_st
     };
 }
 
-/// v1's error names for a failed resume, so every host reports the same
-/// error whichever backend is on.
-/// Whether a failed write may still have reached the log: after any I/O
-/// fault, whatever its cause, durability is unknown (D29).
 pub fn writeMayHaveLanded(err: anyerror) bool {
     inline for (comptime @typeInfo(sm.IoFault).error_set.error_names.?) |fault_name| {
         if (err == @field(sm.IoFault, fault_name)) return true;
@@ -7908,8 +6395,6 @@ fn resumeError(err: sm.OpenError, target: Target) ResumeError {
             .last => error.NoSavedSessions,
             .last_opened => error.NoRememberedSession,
         },
-        // A child is resumed only through its parent, and fx says so, as v1
-        // did (D71).
         error.ChildSession => error.OneOffSessionNotResumable,
         error.Busy => error.SessionBusy,
         error.Corrupt => error.InvalidSessionFormat,
@@ -7918,25 +6403,12 @@ fn resumeError(err: sm.OpenError, target: Target) ResumeError {
     };
 }
 
-/// Item type of a turn closed because its streamed pieces did not match
-/// the final turn; resume drops that turn.
 const superseded_type = "superseded";
-/// The last item of a turn that stopped between steps for an upgrade's
-/// restart: the next launch continues it as the same turn
-/// (`tests/tla/recovery/Resume.tla` Relaunch).
 const yielded_type = "turn_yielded";
-/// The first item of the turn that continues a yielded one; replay then
-/// drops the yielded turn, whose pieces this turn repeats.
 const continued_type = "turn_continued";
 const continued_extends_data = "{\"extends\":true}";
-/// The mark the closer writes into an open turn when fx is closed (`closeOpenTurns`).
-/// A launch reads it as a close, not a death (`interruptedRequest`).
 const closing_type = "turn_closing";
 
-/// Whether a turn ends in the yield marker. Feed its log entries newest
-/// first: the newest item decides, except a model-recovery status or the mark
-/// a close writes into an open turn (`closing_type`), which say nothing of how
-/// the turn ended. A turn with no such item did not yield.
 const YieldScan = struct {
     verdict: ?bool = null,
 
@@ -7965,7 +6437,6 @@ test "a close mark after the yield marker leaves the turn yielded" {
     try testing.expect(scan.yielded());
 }
 
-/// `execution` without its display-only records: the model and bridge calls, which a continuation's rebuild never carries and the yielded turn keeps in its own log turn.
 fn withoutDisplayRecords(execution: types.ExecutionMemory) types.ExecutionMemory {
     var copy = execution;
     copy.model_calls = &.{};
@@ -7985,7 +6456,6 @@ fn pieceIdentity(alloc: Allocator, event: Event) !PieceIdentity {
     };
 }
 
-/// Whether `events` are the pieces `base` names, one for one.
 fn samePieces(events: []const Event, base: []const PieceIdentity) bool {
     for (events, base) |event, identity| {
         if (std.meta.activeTag(event) != identity.kind) return false;
@@ -8005,8 +6475,6 @@ const SkippedPieces = struct {
     encoded: []const []u8,
 };
 
-/// `events` and `encoded` without the `skip` pieces after the user piece,
-/// which the log already holds (`continuedSkip`). Arena-owned.
 fn withoutSkipped(a: Allocator, events: []const Event, encoded: []const []u8, skip: usize) !SkippedPieces {
     if (skip == 0) return .{ .events = events, .encoded = encoded };
     const kept_events = try a.alloc(Event, events.len - skip);
@@ -8017,23 +6485,12 @@ fn withoutSkipped(a: Allocator, events: []const Event, encoded: []const []u8, sk
     @memcpy(kept_encoded[1..], encoded[1 + skip ..]);
     return .{ .events = kept_events, .encoded = kept_encoded };
 }
-/// A tool call saved before it runs (D28); its data is a `tool_call` piece.
-/// The item after a turn's user piece when someone other than the user
-/// wrote that message, such as a subagent's report that woke its parent.
-/// Older fx drops it as an unknown item and reads the turn as before.
 const author_type = "author";
 
-/// The item after a piece that carries a subagent's report into this
-/// session's history, `{"child":…,"work_id":…}`: the opening message of a
-/// turn the report started, or the steering a boundary took. It marks the
-/// report taken (`reportLines`). Older fx drops it as an unknown item.
 const child_report_type = "child_report";
 
 const ChildReportData = struct { child: []const u8, work_id: []const u8 };
 
-/// The subagent and work a `child_report` item's data names, or null when
-/// it cannot be read. A newer fx's extra fields are ignored. Strings are in
-/// `a`.
 fn decodeChildReport(a: Allocator, data: []const u8) Allocator.Error!?ChildReportData {
     return json_decode.text_only.parseFromSliceLeaky(ChildReportData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -8041,8 +6498,6 @@ fn decodeChildReport(a: Allocator, data: []const u8) Allocator.Error!?ChildRepor
     };
 }
 
-/// The `child_report` item's data for `event`, or null when the piece
-/// carries no subagent report.
 fn takenReportData(a: Allocator, event: Event, author: types.MessageAuthor) !?[]u8 {
     const text = switch (event) {
         .user => |user| if (author == .child) user.text else return null,
@@ -8056,16 +6511,12 @@ fn takenReportData(a: Allocator, event: Event, author: types.MessageAuthor) !?[]
     return out.written();
 }
 
-/// The `author` item's data: `{"by":"child"}`.
 fn encodeAuthor(a: Allocator, author: types.MessageAuthor) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     try text_utils.writeJsonCompact(.{ .by = author }, &out.writer);
     return out.written();
 }
 
-/// Who an `author` item names. Anything other than a readable `user` is
-/// read as a subagent's, so no item a reader cannot read ever counts as the
-/// user's words.
 fn decodeAuthor(a: Allocator, data: []const u8) Allocator.Error!types.MessageAuthor {
     const Wire = struct { by: []const u8 };
     const wire = json_decode.text_only.parseFromSliceLeaky(Wire, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -8077,7 +6528,6 @@ fn decodeAuthor(a: Allocator, data: []const u8) Allocator.Error!types.MessageAut
     return .child;
 }
 
-/// Who wrote the message that opened `turn`.
 fn openingAuthor(turn: types.HistoryTurn) types.MessageAuthor {
     return switch (turn) {
         .assistant => |entry| entry.user.author,
@@ -8086,8 +6536,6 @@ fn openingAuthor(turn: types.HistoryTurn) types.MessageAuthor {
     };
 }
 
-/// fx's view of `turn`: after a compaction inside it, only the part after
-/// the cut.
 fn executionOf(turn: types.HistoryTurn) types.ExecutionMemory {
     return switch (turn) {
         .assistant => |entry| entry.execution,
@@ -8096,8 +6544,6 @@ fn executionOf(turn: types.HistoryTurn) types.ExecutionMemory {
     };
 }
 
-/// The whole turn the log saves, when a compaction inside `turn` cut
-/// steps out of fx's view (`types.savedHistoryTurn`); null otherwise.
 fn savedExecutionOf(turn: types.HistoryTurn) ?types.ExecutionMemory {
     return switch (turn) {
         .assistant => |entry| entry.saved_execution,
@@ -8107,31 +6553,12 @@ fn savedExecutionOf(turn: types.HistoryTurn) ?types.ExecutionMemory {
 }
 
 const running_type = "tool_running";
-/// The text of the message whose calls are running (D51).
 const running_assistant_type = "assistant_running";
-/// The recovery module's record for the turn's model request in flight,
-/// `{"record":"<64 hex digits>"}`, or `{"record":null}` once the request's
-/// response is complete. A launch that finds a turn a crash ended reads
-/// the newest one (`interruptedRequest`). Older builds drop the piece as an
-/// unknown item.
 const recovery_type = "recovery";
-/// A model request's recovery status, as `fx ask --json` reports it
-/// (`types.RouteRecoveryStatus.Report`), saved when the status's kind or
-/// attempt changes and for its outcome, so the log shows when a request
-/// failed, why, how long fx waited, and how it ended. No reader of the
-/// conversation reads it. Older builds drop the piece as an unknown item.
 const model_recovery_type = "model_recovery";
 
-/// `{"try":N}`: the send the write goes before is try N, which the recovery
-/// module made on its own after a failure. It follows that write's
-/// `recovery` item, so a resume names the failed call before it
-/// `retrying (try N)` even when fx died before the send settled. Older
-/// builds drop the piece as an unknown item.
 const own_resend_type = "own_resend";
 
-/// The try of an `own_resend` item, or null for one fx cannot read or one
-/// that names no try after the first. A newer fx's extra fields are
-/// ignored. Only running out of memory is an error.
 fn parseOwnResend(arena: Allocator, data: []const u8) Allocator.Error!?u32 {
     const OwnResend = struct { @"try": u32 };
     const parsed = json_decode.parseFromSliceLeaky(OwnResend, arena, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -8140,14 +6567,10 @@ fn parseOwnResend(arena: Allocator, data: []const u8) Allocator.Error!?u32 {
     };
     return if (parsed.@"try" > 1) parsed.@"try" else null;
 }
-/// A `recovery` item's data for a saved record, in the form
-/// `parseRecoveryRecord` reads. Owned by `a`.
 fn recoveryRecordData(a: Allocator, record: [32]u8) ![]u8 {
     return a.print("{{\"record\":\"{x}\"}}", .{&record});
 }
 
-/// The bytes of a `recovery` piece's record; null for a cleared one or one
-/// that does not parse, which the recovery module treats as no record.
 fn parseRecoveryRecord(data: []const u8) ?[32]u8 {
     const prefix = "{\"record\":\"";
     if (!std.mem.startsWith(u8, data, prefix)) return null;
@@ -8158,18 +6581,12 @@ fn parseRecoveryRecord(data: []const u8) ?[32]u8 {
     return record;
 }
 
-/// One repository's workspace capture at a turn's start or end (D98): fx's
-/// own JSON object, which no reader of the conversation reads. Older
-/// builds drop the piece as an unknown item.
 const workspace_capture_type = "workspace_capture";
 
 fn capturePiece(data: []const u8) sm.Piece {
     return .{ .type = workspace_capture_type, .data = data };
 }
 
-/// A payload the log can take as one inline item: a JSON object with no
-/// space around it, which the manager refuses, and no line break, which
-/// would split its line.
 fn checkWorkspaceCapture(alloc: Allocator, payload: []const u8) error{ OutOfMemory, InvalidWorkspaceCapture, WorkspaceCaptureTooLarge }!void {
     if (payload.len > max_workspace_capture_bytes) return error.WorkspaceCaptureTooLarge;
     if (payload.len < 2 or payload[0] != '{' or payload[payload.len - 1] != '}') return error.InvalidWorkspaceCapture;
@@ -8177,15 +6594,8 @@ fn checkWorkspaceCapture(alloc: Allocator, payload: []const u8) error{ OutOfMemo
     if (!try std.json.validate(alloc, payload)) return error.InvalidWorkspaceCapture;
 }
 
-/// A call a command made through `fx mcp call`, saved in the open turn as it
-/// ends, while the shell call that follows its command still runs. Its data is a
-/// `types.BridgeCallRecord`: the shell call's id, the request id, the tool's
-/// name, and how the call ended, never its arguments or its result. Replay
-/// gives it to the turn, and a resume shows its row in its shell call's
-/// group (D99). Older fx drops it as an unknown item.
 const bridge_call_type = "mcp_bridge_call";
 
-/// The `mcp_bridge_call` item data for `record`, owned by `a`.
 fn encodeBridgeCall(a: Allocator, record: types.BridgeCallRecord) ![]u8 {
     if (!types.validBridgeCallRecord(record)) return error.InvalidBridgeCall;
     var out: std.Io.Writer.Allocating = .init(a);
@@ -8194,9 +6604,6 @@ fn encodeBridgeCall(a: Allocator, record: types.BridgeCallRecord) ![]u8 {
     return try out.toOwnedSlice();
 }
 
-/// A bridge call's record from the log, or null when it can't be parsed or
-/// fails its checks, as a newer fx's outcome would. A newer fx's extra
-/// fields are ignored. Strings are in `arena`.
 fn decodeBridgeCall(arena: Allocator, data: []const u8) Allocator.Error!?types.BridgeCallRecord {
     const record = json_decode.text_only.parseFromSliceLeaky(types.BridgeCallRecord, arena, data, .{
         .allocate = .alloc_always,
@@ -8208,9 +6615,6 @@ fn decodeBridgeCall(arena: Allocator, data: []const u8) Allocator.Error!?types.B
     return if (types.validBridgeCallRecord(record)) record else null;
 }
 
-/// Gives the turn the record an `mcp_bridge_call` item holds. One that can't
-/// be read is logged and left out: it only draws a row, so it never fails
-/// the session.
 fn attachBridgeCall(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
     const data = src.pieceData(a, piece) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -8226,17 +6630,10 @@ fn attachBridgeCall(src: Source, a: Allocator, builder: *session_log.Conversatio
     try builder.appendBridgeCall(record);
 }
 
-/// The item right before an `interruption` piece when the turn cancelled a
-/// command that saved no output, `{"call_id":…}`: the piece names neither a
-/// command replay nor an artifact, so only this says the command ran, and a
-/// resume shows its row (D100). Older fx versions reject an unknown field in
-/// the piece but skip an unknown item, so they read the turn as before.
 const cancelled_command_type = "cancelled_command";
 
 const CancelledCommandData = struct { call_id: []const u8 };
 
-/// The `cancelled_command` item data for `event`, or null when it needs
-/// none. The data is owned by `a`.
 fn encodeCancelledCommand(a: Allocator, event: Event) !?[]u8 {
     const interruption = switch (event) {
         .interrupted => |value| value,
@@ -8250,9 +6647,6 @@ fn encodeCancelledCommand(a: Allocator, event: Event) !?[]u8 {
     return try out.toOwnedSlice();
 }
 
-/// Gives the turn the cancelled command a `cancelled_command` item names.
-/// One that can't be read is logged and left out, and the turn reads as it
-/// did before the item existed.
 fn noteCancelledCommand(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
     const data = src.pieceData(a, piece) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -8268,8 +6662,6 @@ fn noteCancelledCommand(src: Source, a: Allocator, builder: *session_log.Convers
     try builder.noteCancelledCommand(call_id);
 }
 
-/// The call id a `cancelled_command` item's data names, or null when the
-/// data isn't one. Fields a newer fx adds are ignored.
 fn decodeCancelledCommand(a: Allocator, data: []const u8) Allocator.Error!?[]const u8 {
     const value = json_decode.text_only.parseFromSliceLeaky(CancelledCommandData, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -8279,21 +6671,12 @@ fn decodeCancelledCommand(a: Allocator, data: []const u8) Allocator.Error!?[]con
     return value.call_id;
 }
 
-/// The item right before an `interruption` piece when the turn cancelled a
-/// `subagent` wait while it waited, `{"call_id":…,"subagents":"lander"}`:
-/// the wait has no result, so only this keeps its row on resume and names
-/// the subagents its row named (D102). `subagents` is absent when the host
-/// named none. Older fx versions skip the unknown item and read the turn as
-/// before.
 const cancelled_wait_type = "cancelled_wait";
 
 const CancelledWaitData = struct { call_id: []const u8, subagents: ?[]const u8 = null };
 
-/// The most bytes of names a `cancelled_wait` item keeps.
 const max_cancelled_wait_names_bytes = 1024;
 
-/// Whether `names` may be saved and shown on a wait's row: short, valid
-/// UTF-8, and free of control characters.
 fn validCancelledWaitNames(names: []const u8) bool {
     if (names.len == 0 or names.len > max_cancelled_wait_names_bytes) return false;
     if (!std.unicode.utf8ValidateSlice(names)) return false;
@@ -8301,9 +6684,6 @@ fn validCancelledWaitNames(names: []const u8) bool {
     return true;
 }
 
-/// The `cancelled_wait` item data for `event`, or null when it needs none.
-/// Names that can't be shown are left out, and the row names no one. The
-/// data is owned by `a`.
 fn encodeCancelledWait(a: Allocator, event: Event) !?[]u8 {
     const interruption = switch (event) {
         .interrupted => |value| value,
@@ -8322,9 +6702,6 @@ fn encodeCancelledWait(a: Allocator, event: Event) !?[]u8 {
     return try out.toOwnedSlice();
 }
 
-/// Gives the turn the cancelled wait a `cancelled_wait` item names. One that
-/// can't be read is logged and left out, and the turn reads as it did before
-/// the item existed.
 fn noteCancelledWait(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
     const data = src.pieceData(a, piece) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -8340,8 +6717,6 @@ fn noteCancelledWait(src: Source, a: Allocator, builder: *session_log.Conversati
     try builder.noteCancelledWait(wait.call_id, wait.subagents);
 }
 
-/// What a `cancelled_wait` item's data names, or null when the data isn't
-/// one. Fields a newer fx adds are ignored. The strings are in `a`.
 fn decodeCancelledWait(a: Allocator, data: []const u8) error{OutOfMemory}!?CancelledWaitData {
     const value = json_decode.text_only.parseFromSliceLeaky(CancelledWaitData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -8352,16 +6727,10 @@ fn decodeCancelledWait(a: Allocator, data: []const u8) error{OutOfMemory}!?Cance
     return value;
 }
 
-/// The item right after the `tool_result` of a `subagent` message that made a
-/// new subagent, `{"call_id":…}`, so a resume reads its row as "Started" and
-/// not "Messaged" (D101). The result piece keeps its bytes: older fx versions
-/// reject an unknown field in a piece but skip an unknown item.
 const subagent_started_type = "subagent_started";
 
 const SubagentStartedData = struct { call_id: []const u8 };
 
-/// The `subagent_started` item data for `event`, or null when it needs none.
-/// The data is owned by `a`.
 fn encodeSubagentStarted(a: Allocator, event: Event) !?[]u8 {
     const result = switch (event) {
         .tool_result => |value| value,
@@ -8375,9 +6744,6 @@ fn encodeSubagentStarted(a: Allocator, event: Event) !?[]u8 {
     return try out.toOwnedSlice();
 }
 
-/// Marks the turn's result a `subagent_started` item names. One that can't be
-/// read, or names no subagent result of the turn, is logged and left out, and
-/// the row reads "Messaged" as before the item existed.
 fn noteSubagentStarted(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
     const data = src.pieceData(a, piece) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -8395,8 +6761,6 @@ fn noteSubagentStarted(src: Source, a: Allocator, builder: *session_log.Conversa
     }
 }
 
-/// The call id a `subagent_started` item's data names, or null when the data
-/// isn't one. Fields a newer fx adds are ignored. The id is in `a`.
 fn decodeSubagentStarted(a: Allocator, data: []const u8) error{OutOfMemory}!?[]const u8 {
     const value = json_decode.text_only.parseFromSliceLeaky(SubagentStartedData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -8406,17 +6770,10 @@ fn decodeSubagentStarted(a: Allocator, data: []const u8) error{OutOfMemory}!?[]c
     return value.call_id;
 }
 
-/// The item right after the `tool_result` of a `read_tool_result` call that
-/// reopened a saved tool call, `{"call_id":…,"kind":"read","target":…}`, so a
-/// resume names the saved call as the live row did (D105). The result piece
-/// keeps its bytes: older fx versions reject an unknown field in a piece but
-/// skip an unknown item.
 const opened_record_type = "opened_record";
 
 const OpenedRecordData = struct { call_id: []const u8, kind: []const u8, target: []const u8 };
 
-/// The `opened_record` item data for `event`, or null when it needs none.
-/// The data is owned by `a`.
 fn encodeOpenedRecord(a: Allocator, event: Event) !?[]u8 {
     const result = switch (event) {
         .tool_result => |value| value,
@@ -8430,9 +6787,6 @@ fn encodeOpenedRecord(a: Allocator, event: Event) !?[]u8 {
     return try out.toOwnedSlice();
 }
 
-/// Gives the turn's result an `opened_record` item names what its saved call
-/// did. One that can't be read, or names no `read_tool_result` result of the
-/// turn, is logged and left out, and the row names no saved call.
 fn noteOpenedRecord(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
     const data = src.pieceData(a, piece) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -8450,9 +6804,6 @@ fn noteOpenedRecord(src: Source, a: Allocator, builder: *session_log.Conversatio
     }
 }
 
-/// The call and saved call an `opened_record` item's data names, or null
-/// when the data isn't one, such as a kind a newer fx added. Fields a newer
-/// fx adds are ignored. The strings are in `a`.
 fn decodeOpenedRecord(a: Allocator, data: []const u8) error{OutOfMemory}!?struct { call_id: []const u8, record: types.OpenedRecord } {
     const value = json_decode.text_only.parseFromSliceLeaky(OpenedRecordData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -8464,10 +6815,6 @@ fn decodeOpenedRecord(a: Allocator, data: []const u8) error{OutOfMemory}!?struct
     return .{ .call_id = value.call_id, .record = .{ .kind = kind, .target = value.target } };
 }
 
-/// The plain human-facing output of a failed tool call when it differs from
-/// the scalar-encoded model `output`, saved right after its `tool_result` item
-/// rather than inside it. Older fx versions reject unknown fields in a piece
-/// but skip unknown item types.
 const tool_display_output_type = "tool_display_output";
 
 const ToolDisplayOutputData = struct { call_id: []const u8, display_output: []const u8 };
@@ -8516,10 +6863,6 @@ fn decodeToolDisplayOutput(a: Allocator, data: []const u8) error{OutOfMemory}!?T
     return value;
 }
 
-/// An edit's full-diff rows, saved right after its `tool_result` item rather
-/// than inside it. Older fx versions reject unknown fields in a piece but
-/// skip unknown item types, so they still read the result and show the
-/// edit's preview; its data is a `FileReview`.
 const file_review_type = "file_review";
 
 const FileReview = struct {
@@ -8528,9 +6871,6 @@ const FileReview = struct {
     rows: []const types.CommittedFilePresentationLine,
 };
 
-/// `result` without its edit's rows and their lifecycle id, which
-/// `encodeFileReview` saves beside it, so the piece has the shape older fx
-/// versions read. Checks the whole result first.
 fn withoutReviewLines(result: session_event.ConversationToolResult) !session_event.ConversationToolResult {
     var presentation = result.committed_file_presentation orelse return result;
     if (presentation.review_lines == null) return result;
@@ -8542,8 +6882,6 @@ fn withoutReviewLines(result: session_event.ConversationToolResult) !session_eve
     return stripped;
 }
 
-/// The `file_review` item data for `event`'s edit rows, or null when it has
-/// none. The data is owned by `a`.
 fn encodeFileReview(a: Allocator, event: Event) !?[]u8 {
     const result = switch (event) {
         .tool_result => |value| value,
@@ -8559,16 +6897,11 @@ fn encodeFileReview(a: Allocator, event: Event) !?[]u8 {
     return try out.toOwnedSlice();
 }
 
-/// What a `file_review` item's data holds: rows that pass the checks a
-/// tool result's rows do, or why it holds none, as the name of the parse
-/// error or the failed check.
 const FileReviewData = union(enum) {
     review: FileReview,
     invalid: []const u8,
 };
 
-/// The rows a `file_review` item's data holds. A newer fx's extra fields
-/// are ignored. Strings are in `a` or `data`.
 fn decodeFileReview(a: Allocator, data: []const u8) Allocator.Error!FileReviewData {
     const review = json_decode.text_only.parseFromSliceLeaky(FileReview, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -8580,9 +6913,6 @@ fn decodeFileReview(a: Allocator, data: []const u8) Allocator.Error!FileReviewDa
     return .{ .review = review };
 }
 
-/// Gives a replayed edit the rows its `file_review` item holds. A review
-/// that cannot be read, or matches no edit of the turn, is dropped and the
-/// edit keeps its preview.
 fn attachFileReview(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
     const data = src.pieceData(a, piece) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -8602,29 +6932,20 @@ fn attachFileReview(src: Source, a: Allocator, builder: *session_log.Conversatio
         debug_trace.logf("session", "event=sessions_v2_file_review_unmatched session={s} call_id={s} dropped=file_review", .{ src.id, review.call_id });
     }
 }
-/// What the model reads for a call that was running when its turn ended.
 pub const unfinished_tool_output = continuation_rule.unfinished_call_output;
 const blob_ref_key = "$blob";
 const blob_ref_prefix = "{\"" ++ blob_ref_key ++ "\":\"";
 
-/// A large piece's data in the log: a reference to the blob that holds its
-/// bytes, in the form `blobRefOf` reads. Owned by `a`.
 fn blobRefData(a: Allocator, hash: []const u8) ![]u8 {
     return a.print("{{\"{s}\":\"{s}\"}}", .{ blob_ref_key, hash });
 }
 
-/// The blob a large piece's data refers to (`itemAs`), or null for a piece
-/// held inline. Borrows from `data`.
 fn blobRefOf(data: []const u8) ?[]const u8 {
     if (data.len != blob_ref_prefix.len + artifact_digest.blob_hex_bytes + 2) return null;
     if (!std.mem.startsWith(u8, data, blob_ref_prefix) or !std.mem.endsWith(u8, data, "\"}")) return null;
     return data[blob_ref_prefix.len..][0..artifact_digest.blob_hex_bytes];
 }
 
-/// A `compacted` line's data. A line it cannot read, such as one with a
-/// field this fx doesn't know, as the replay has always refused, or with a
-/// summary that is not a JSON string, damages the session. Strings are in
-/// `a` or `data`.
 fn decodeCompacted(a: Allocator, data: []const u8) error{ OutOfMemory, InvalidSessionFormat }!CompactedData {
     return json_decode.parseFromSliceLeaky(CompactedData, a, data, .{}) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -8636,28 +6957,17 @@ const CompactedData = struct {
     summary: json_decode.Text,
     removed_turn_count: usize,
     compaction_count: usize,
-    /// The first turn the compaction kept, read back to on resume.
     keep_from_turn: ?u64 = null,
-    /// The steps and steering messages of the first kept turn that the
-    /// summary covers, which fx's history leaves out of that turn, as it
-    /// does when it compacts inside a turn (D87). Older lines have neither,
-    /// and keep the turn whole.
     keep_tool_steps: usize = 0,
     keep_steering: usize = 0,
 };
 
-/// What fx's history leaves out of its first kept turn (D87): none, or the
-/// steps and steering messages of `turn` a compaction covers.
 const Trim = struct {
     turn: ?u64 = null,
     tool_steps: usize = 0,
     steering: usize = 0,
 };
 
-/// The compaction line a page read at its cursor starts with, or null when
-/// that line is damaged. Open reads only line 1, the newest snapshot and the
-/// tail, and every compaction is followed by a snapshot, so damage to its
-/// line shows only here.
 fn compactedData(page: *const sm.Page) ?[]const u8 {
     if (page.entries.len == 0) return null;
     const body = page.entries[0].body orelse return null;
@@ -8667,10 +6977,6 @@ fn compactedData(page: *const sm.Page) ?[]const u8 {
     };
 }
 
-// ---------------------------------------------------------------------------
-// Encodings (pure)
-
-/// The item `type` of each v1 piece kind.
 fn itemType(kind: PieceKind) ?[]const u8 {
     return switch (kind) {
         .user => "user",
@@ -8681,8 +6987,6 @@ fn itemType(kind: PieceKind) ?[]const u8 {
         .turn_completed => "turn_end",
         .interrupted => "interruption",
         .context_checkpoint => null,
-        // An older fx leaves out an item type it does not know (D17, D93, D94,
-        // D103, D106).
         .context_note => "context_note",
         .runtime_context => "runtime_context",
         .toolbox_menu => "toolbox_menu",
@@ -8702,10 +7006,6 @@ fn pieceKind(item_type: []const u8) ?PieceKind {
     return null;
 }
 
-/// A piece's payload as v1 writes it inside its frame.
-/// Whether committing `execution` stores a body: a result without its
-/// output's handle, or with images but no image handle, as
-/// `session_log.externalizeConversationTurnResults` decides.
 fn storesBodies(execution: types.ExecutionMemory) bool {
     for (execution.tool_steps) |step| for (step.tool_results) |result| {
         if (result.output_handle == null) return true;
@@ -8716,13 +7016,9 @@ fn storesBodies(execution: types.ExecutionMemory) bool {
 
 const ListedBatch = struct {
     events: []const sm.Event,
-    /// The pending blobs are on the batch's first item.
     listed: bool,
 };
 
-/// `events` with every pending blob on its first item, in `a`; unchanged
-/// when it has no item or nothing is pending. Only the move lists blobs on a
-/// setting (D47).
 fn listPending(a: Allocator, events: []const sm.Event, pending: []const BlobHost.Hash) !ListedBatch {
     if (pending.len == 0) return .{ .events = events, .listed = false };
     const at = for (events, 0..) |event, index| {
@@ -8757,8 +7053,6 @@ fn encodePiece(alloc: Allocator, event: Event) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// A call record from the log, or null when it can't be parsed or fails its
-/// checks. A newer fx's extra fields are ignored. Strings are in `arena`.
 fn decodeModelCall(arena: Allocator, data: []const u8) Allocator.Error!?types.ModelCallRecord {
     const record = json_decode.text_only.parseFromSliceLeaky(types.ModelCallRecord, arena, data, .{
         .allocate = .alloc_always,
@@ -8771,8 +7065,6 @@ fn decodeModelCall(arena: Allocator, data: []const u8) Allocator.Error!?types.Mo
     return record;
 }
 
-/// Payload slices point into `arena` or `data`.
-/// With `.alloc_if_needed`, strings may point into `data`.
 fn decodePiece(arena: Allocator, kind: PieceKind, data: []const u8, allocate: std.json.AllocWhen) !Event {
     const event: Event = switch (kind) {
         .user => .{ .user = try (try json_decode.text_only.parseFromSliceLeaky(WireUser, arena, data, .{ .allocate = allocate })).toUser(arena) },
@@ -8794,41 +7086,29 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "",
             "{}",
             "{\"text\":\"ok\"}",
-            // Text as an array of numbers, which fx never writes: "ok", the
-            // escape ESC [2J, a byte that is not UTF-8, and nested text.
             "{\"text\":[111,107]}",
             "{\"text\":[27,91,50,74]}",
             "{\"text\":[255]}",
             "{\"messages\":[[27,91,50,74]]}",
             "{\"call_id\":[99]}",
-            // A context note (D93) and a saved runtime context (D94), as v2 writes them.
             "{\"text\":\"<scoped-rules from=\\\"sub/AGENTS.md\\\" scope=\\\"sub\\\">\\nR\\n</scoped-rules>\",\"sources\":[{\"path\":\"/w/sub/AGENTS.md\",\"stamp\":7}]}",
             "{\"text\":\"n\",\"sources\":[{\"path\":\"\",\"stamp\":0}]}",
             "{\"messages\":[\"<fx-turn-context>\\ngit_branch: main\\n</fx-turn-context>\",\"Runtime context: permission mode is auto.\"]}",
             "{\"messages\":[]}",
-            // Model call records: as fx writes one, one with a newer fx's
-            // extra field, and ones whose provider text must be refused.
             "{\"at_ms\":1762300000000,\"elapsed_ms\":2140,\"purpose\":\"turn\",\"outcome\":\"completed\",\"provider\":\"gateway\",\"model\":\"anthropic/claude-opus-4.8\",\"served_by\":null,\"generation_id\":\"gen_01JC7P5XQ2M8VZ000000000001\",\"finish\":\"stop\",\"failure\":null,\"retry_after_s\":null,\"input_tokens\":1204,\"output_tokens\":188,\"after_tool_step_count\":0}",
             "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"cost_usd\":0.01}",
             "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"generation_id\":\"gen_\\u001b[2J\"}",
             "{\"at_ms\":-5,\"provider\":\"\",\"model\":\"m\",\"outcome\":\"exploded\"}",
-            // A subagent start (D101).
             "{\"call_id\":\"call-start\"}",
-            // A cancelled wait (D102), with names and with names to refuse.
             "{\"call_id\":\"call-wait\",\"subagents\":\"lander, scout\"}",
             "{\"call_id\":\"call-wait\",\"subagents\":\"lander\\u001b[2J\"}",
-            // A reopened record (D105), and one with a kind this fx doesn't know.
             "{\"call_id\":\"call-open\",\"kind\":\"read\",\"target\":\"src/client.rs\"}",
             "{\"call_id\":\"call-open\",\"kind\":\"teleport\",\"target\":\"\\u001b[2J\"}",
-            // A failure's plain display text, as v2 writes it, with a newer
-            // fx's extra field, and ones to refuse.
             "{\"call_id\":\"call-read\",\"display_output\":\"Path not found: nowhere\\\"dir\"}",
             "{\"call_id\":\"call-read\",\"display_output\":\"plain\",\"future\":1}",
             "{\"call_id\":\"\",\"display_output\":\"x\"}",
             "{\"call_id\":\"call-read\",\"display_output\":\"\"}",
             "{\"call_id\":\"call-read\",\"display_output\":\"\\ud800\"}",
-            // An own resend, as v2 writes it, with a newer fx's extra field,
-            // and ones that name no try after the first or that fx cannot read.
             "{\"try\":2}",
             "{\"try\":3,\"future\":1}",
             "{\"try\":1}",
@@ -8837,37 +7117,26 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "{\"try\":4294967296}",
             "{\"try\":true}",
             "[]",
-            // Who wrote a message (`author`), as v2 writes it, one a newer
-            // fx could write, and ones fx reads as a subagent's.
             "{\"by\":\"user\"}",
             "{\"by\":\"parent\"}",
             "{\"by\":\"someone_new\"}",
             "{\"by\":\"user\",\"by\":\"parent\"}",
             "{\"by\":\"\\u0075ser\"}",
             "{\"by\":[117,115,101,114]}",
-            // A request's recovery record, in upper case, cleared, and one
-            // that is not hex.
             "{\"record\":\"abababababababababababababababababababababababababababababababab\"}",
             "{\"record\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}",
             "{\"record\":null}",
             "{\"record\":\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"}",
-            // A bridge call's record, one with an outcome this fx doesn't
-            // know, and one with a name to refuse.
             "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"github.search\",\"outcome\":\"completed\"}",
             "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"t\",\"outcome\":\"teleported\"}",
             "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"t\\u001b[2J\",\"outcome\":\"failed\"}",
-            // A cancelled command (D100), with a newer fx's extra field.
             "{\"call_id\":\"call-cmd\",\"future\":1}",
-            // An edit's review rows, and ones to refuse.
             "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"new_line\":3,\"text\":\"x = 1\"}]}",
             "{\"call_id\":\"\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[]}",
             "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"text\":\"\\ud800\"}]}",
-            // A continued turn's marker, and one fx reads as not extending.
             "{\"extends\":true}",
             "{\"extends\":\"yes\"}",
-            // A subagent report the history took.
             "{\"child\":\"child-1\",\"work_id\":\"work-1\"}",
-            // A large piece's blob reference, and one a byte short.
             "{\"$blob\":\"abababababababababababababababababababababababababababababababab\"}",
             "{\"$blob\":\"abababababababababababababababababababababababababababababababa\"}",
         }) ++ @import("fuzz_corpus").session_conversation_piece.*),
@@ -8878,7 +7147,6 @@ test "every saved input of the session_conversation_piece fuzz target starts wit
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_conversation_piece);
 }
 
-/// Reads the bytes as a piece of every kind, as replay does for a v2 item.
 fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
     var buffer: [4096]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -8887,63 +7155,46 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
         defer arena_state.deinit();
         _ = decodePiece(arena_state.allocator(), @field(PieceKind, name), buffer[0..len], .alloc_always) catch {};
     }
-    // Replay reads a model call record this way instead, and keeps one only
-    // when every string is one Ctrl+O may show.
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    // A subagent start (D101) names one call, within the identity limit.
     if (try decodeSubagentStarted(arena_state.allocator(), buffer[0..len])) |call_id| {
         try std.testing.expect(call_id.len > 0 and call_id.len <= session_event.max_conversation_identity_bytes);
     }
-    // A cancelled wait (D102) names one call and names a row may show.
     if (try decodeCancelledWait(arena_state.allocator(), buffer[0..len])) |wait| {
         try std.testing.expect(wait.call_id.len > 0 and wait.call_id.len <= session_event.max_conversation_identity_bytes);
         if (wait.subagents) |names| try std.testing.expect(validCancelledWaitNames(names));
     }
-    // A reopened record (D105) names one call and a bounded, valid target.
     if (try decodeOpenedRecord(arena_state.allocator(), buffer[0..len])) |opened| {
         try std.testing.expect(opened.call_id.len > 0 and opened.call_id.len <= session_event.max_conversation_identity_bytes);
         try std.testing.expect(types.OpenedRecord.validTarget(opened.record.target));
     }
-    // A failure's display text names one call and is bounded, valid UTF-8.
     if (try decodeToolDisplayOutput(arena_state.allocator(), buffer[0..len])) |display| {
         try std.testing.expect(display.call_id.len > 0 and display.call_id.len <= session_event.max_conversation_identity_bytes);
         try std.testing.expect(display.display_output.len > 0 and display.display_output.len <= session_event.max_conversation_text_bytes);
         try std.testing.expect(std.unicode.utf8ValidateSlice(display.display_output));
     }
-    // An own resend names a try after the first.
     if (try parseOwnResend(arena_state.allocator(), buffer[0..len])) |try_number| {
         try std.testing.expect(try_number > 1);
     }
     const a = arena_state.allocator();
     const data = buffer[0..len];
-    // An author item names a person only in JSON that reads; anything
-    // else is a subagent's.
     if (try decodeAuthor(a, data) != .child) try std.testing.expect(try std.json.validate(a, data));
-    // A recovery record reads back the same from the form fx writes.
     if (parseRecoveryRecord(data)) |record| {
         try std.testing.expectEqual(record, parseRecoveryRecord(try recoveryRecordData(a, record)).?);
     }
-    // A bridge call's record is one fx may show and could save again.
     if (try decodeBridgeCall(a, data)) |record| {
         try std.testing.expect(types.validBridgeCallRecord(record));
         _ = try encodeBridgeCall(a, record);
     }
-    // A cancelled command (D100) names one call, within the identity limit.
     if (try decodeCancelledCommand(a, data)) |call_id| {
         try std.testing.expect(call_id.len > 0 and call_id.len <= session_event.max_conversation_identity_bytes);
     }
-    // An edit's review rows pass the checks a tool result's rows do, and a
-    // review fx refuses says why.
     switch (try decodeFileReview(a, data)) {
         .review => |review| try session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id, review.rows),
         .invalid => |reason| try std.testing.expect(reason.len > 0),
     }
-    // A continued turn's marker extends it, and a subagent's report is
-    // taken, only in JSON that reads.
     if (try continuedExtends(a, data)) try std.testing.expect(try std.json.validate(a, data));
     if (try decodeChildReport(a, data) != null) try std.testing.expect(try std.json.validate(a, data));
-    // A blob reference is exactly the form a large piece's data takes.
     if (blobRefOf(data)) |hash| try std.testing.expectEqualStrings(data, try blobRefData(a, hash));
     if (try decodeModelCall(arena_state.allocator(), buffer[0..len])) |record| {
         try std.testing.expect(types.validModelCallText(record.provider));
@@ -8961,13 +7212,10 @@ test "v2 session settings and compaction lines stay bounded under fuzzed bytes" 
             "null",
             "[]",
             "{}",
-            // A title as v2 writes it, a fork's, an empty one, and text fx
-            // cannot show.
             "\"Plan\"",
             "\"Plan (fork)\"",
             "\"\"",
             "\"\\ud800\"",
-            // Arrays of numbers, which fx never writes: no text is read from them.
             "{\"model\":[255]}",
             "{\"model\":[27,91,50,74]}",
             "{\"summary\":[255],\"removed_turn_count\":2,\"compaction_count\":1}",
@@ -8975,35 +7223,24 @@ test "v2 session settings and compaction lines stay bounded under fuzzed bytes" 
             "[255]",
             "[27,91,50,74]",
             "[101,110]",
-            // A saved workspace.
             "\"/w/sub\"",
-            // Preferences as fx writes them, with a child's instructions,
-            // and with fields this fx doesn't know or can't read.
             "{\"provider\":\"gateway\",\"model\":\"anthropic/claude-opus-4.8\",\"effort\":\"auto\",\"fast_mode\":false}",
             "{\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\",\"fast_mode\":true,\"ultrafast_mode\":true,\"instructions\":\"be brief\"}",
             "{\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"auto\",\"fast_mode\":false,\"instructions\":7,\"future\":1}",
-            // Conversation languages.
             "\"en\"",
             "\"pt-BR\"",
-            // Usage totals, and a value written before D92.
             "{\"input_tokens\":1204,\"output_tokens\":188,\"cache_read_tokens\":0}",
             "{\"input\":1}",
-            // A compaction's line, an older one, and one with a negative count.
             "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1,\"keep_from_turn\":3,\"keep_tool_steps\":1,\"keep_steering\":0}",
             "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1}",
             "{\"summary\":\"s\",\"removed_turn_count\":-1,\"compaction_count\":1}",
-            // A map's blob, and the names and digests a map blob holds.
             "{\"map\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
             "{\"a/b.txt\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
-            // A conversion's v1 source, and one with a short fingerprint.
             "{\"fingerprint\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"left_out\":[],\"left_out_total\":0}",
             "{\"fingerprint\":\"short\"}",
-            // A map's digest, a map blob's, and a v1 source's file name as
-            // arrays of numbers, which fx never writes.
             "{\"map\":[27,91,50,74]}",
             "{\"a.txt\":[27,91,50,74]}",
             "{\"left_out\":[{\"file\":[27,91,50,74],\"cause\":\"too_large\"}],\"left_out_total\":1}",
-            // Permission rules as fx writes them.
             "{\"schema_version\":1,\"next_generation\":1,\"rules\":[]}",
         }) ++ @import("fuzz_corpus").session_settings.*),
     });
@@ -9013,10 +7250,6 @@ test "every saved input of the session_settings fuzz target starts with the leng
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_settings);
 }
 
-/// Reads the bytes as every `set` value and `compacted` line a v2 reader
-/// decodes, as a resume, a fork, a listing and a conversion do. Results fx
-/// owns go through `std.testing.allocator`, so a decoder that leaks when it
-/// fails fails the test.
 fn fuzzSessionSetting(_: void, smith: *std.testing.Smith) !void {
     var buffer: [4096]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -9026,13 +7259,9 @@ fn fuzzSessionSetting(_: void, smith: *std.testing.Smith) !void {
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    // A title, a client prompt and a saved workspace are JSON text, so what
-    // fx shows of them is valid UTF-8.
     if (try decodeOptionalTitle(a, data)) |title| try std.testing.expect(std.unicode.utf8ValidateSlice(title));
     const workspace = try resolveSessionWorkspace(a, "/w", data);
     try std.testing.expect(workspace.len > 0 and std.unicode.utf8ValidateSlice(workspace));
-    // The prefs value: the model a listing shows, the preferences a resume
-    // restores, and a child's instructions.
     if (try savedModel(a, data)) |model| try std.testing.expect(std.unicode.utf8ValidateSlice(model));
     if (decodePreferences(gpa, data)) |preferences| {
         var owned = preferences;
@@ -9041,35 +7270,25 @@ fn fuzzSessionSetting(_: void, smith: *std.testing.Smith) !void {
     if (decodeInstructions(gpa, data)) |instructions| {
         if (instructions) |text| gpa.free(text);
     } else |err| if (err == error.OutOfMemory) return err;
-    // The permission rules a resume restores.
     if (session_codec.decodePermissionState(gpa, data)) |permissions| {
         var owned = permissions;
         owned.deinit(gpa);
     } else |err| if (err == error.OutOfMemory) return err;
-    // The language, the usage totals, and a compaction's summary.
     if (decodeLanguage(a, data)) |_| {} else |err| if (err == error.OutOfMemory) return err;
     if (decodeUsage(a, data)) |_| {} else |err| if (err == error.OutOfMemory) return err;
     if (decodeCompacted(a, data)) |compacted| {
         try std.testing.expect(std.unicode.utf8ValidateSlice(compacted.summary.text));
     } else |err| if (err == error.OutOfMemory) return err;
-    // A moved session's or the compactor's map: the blob its value names,
-    // and the names and digests that blob holds.
-    // Each digest and name is read from a JSON string, so it is valid UTF-8.
     if (decodeMapRef(a, data)) |hash| {
         try std.testing.expect(std.unicode.utf8ValidateSlice(hash));
     } else |err| if (err == error.OutOfMemory) return err;
     if (decodeBlobMap(a, data)) |map| {
         for (map.map.values()) |hash| try std.testing.expect(std.unicode.utf8ValidateSlice(hash.text));
     } else |err| if (err == error.OutOfMemory) return err;
-    // A converted session's v1 source keeps its files or names its fingerprint.
     if (try parseV1Source(a, data)) |source| {
         try std.testing.expect(source.keeps() or source.fingerprint.text.len == 64);
         for (source.left_out) |record| try std.testing.expect(std.unicode.utf8ValidateSlice(record.file.text));
     }
-    // Every setting a resume restores at once. Each field in turn holds the
-    // bytes while the others hold settings fx writes, so each decode can
-    // fail after the ones before it succeeded, and the whole restore can
-    // succeed; a failure frees what the others decoded.
     inline for (.{ "language", "title", "prefs", "permissions" }) |field| {
         var state = try fuzzSavedState(a);
         @field(state, field) = data;
@@ -9080,8 +7299,6 @@ fn fuzzSessionSetting(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-/// Settings in the form fx writes them, which `fuzzSessionSetting` keeps in
-/// every field of a restore but the one it fills.
 const fuzz_saved_settings = .{
     .language = "\"en\"",
     .title = "\"Plan\"",
@@ -9089,7 +7306,6 @@ const fuzz_saved_settings = .{
     .permissions = "{\"schema_version\":2,\"next_generation\":1,\"rules\":[]}",
 };
 
-/// `fuzz_saved_settings` as the state a resume reads, copied into `a`.
 fn fuzzSavedState(a: Allocator) !sm.State {
     return .{
         .language = try a.dupe(u8, fuzz_saved_settings.language),
@@ -9099,18 +7315,11 @@ fn fuzzSavedState(a: Allocator) !sm.State {
     };
 }
 
-/// A user piece as v2 writes it: `session_event.ConversationUser` field for
-/// field, so a prompt without inline images encodes as v1's does. An
-/// image's inline bytes, which a v2 session keeps inside the turn (D44),
-/// are base64 text, since a JSON string cannot hold raw bytes.
 const WireUser = struct {
     text: []const u8,
     images: []const WireImage = &.{},
     work_id: ?[]const u8 = null,
 
-    /// `types.ImageAttachment` field for field, with `inline_data` in base64,
-    /// or the image's own blob (D89): `blob` names it by its digest, and the
-    /// bytes, the digest, and the snapshot are not written again.
     const WireImage = struct {
         id: usize = 0,
         path: []const u8,
@@ -9124,10 +7333,7 @@ const WireUser = struct {
         pub fn jsonStringify(self: WireImage, writer: *std.json.Stringify) !void {
             try writer.beginObject();
             inline for (@typeInfo(WireImage).@"struct".field_names) |field_name| {
-                // Written only when set, so an image without them encodes
-                // as it did before they existed.
                 const optional = comptime std.mem.eql(u8, field_name, "source_ref") or std.mem.eql(u8, field_name, "blob");
-                // An image in its blob has no bytes, digest or snapshot here.
                 const in_blob = comptime std.mem.eql(u8, field_name, "snapshot_path") or
                     std.mem.eql(u8, field_name, "snapshot_sha256") or
                     std.mem.eql(u8, field_name, "inline_data");
@@ -9182,8 +7388,6 @@ const WireUser = struct {
         return .{ .text = wire.text, .images = try wire.toImages(a), .work_id = wire.work_id };
     }
 
-    /// The images, without the bytes of those in blobs: `Source.decodeUser`
-    /// reads those.
     fn toImages(wire: WireUser, a: Allocator) ![]types.ImageAttachment {
         const images = try a.alloc(types.ImageAttachment, wire.images.len);
         for (wire.images, images) |image, *out| {
@@ -9231,9 +7435,6 @@ fn jsonString(alloc: Allocator, value: []const u8) ![]u8 {
     return jsonValue(alloc, value);
 }
 
-/// v1's shape, which `session_codec.parse_preferences` reads back: effort
-/// as its label, the provider in its saved form.
-/// A child's `prefs` also hold its instructions under this key (D34).
 const instructions_key = "instructions";
 
 fn encodePreferences(alloc: Allocator, preferences: session_codec.DurableSessionPreferences, instructions: ?[]const u8) ![]u8 {
@@ -9261,12 +7462,10 @@ fn encodePreferences(alloc: Allocator, preferences: session_codec.DurableSession
 fn decodePreferences(alloc: Allocator, raw: []const u8) !session_codec.DurableSessionPreferences {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
-    // v1's codec knows every field but a child's instructions.
     if (parsed.value == .object) _ = parsed.value.object.swapRemove(instructions_key);
     return session_codec.parse_preferences(alloc, parsed.value);
 }
 
-/// A child's instructions from its `prefs`, or null. Caller owns.
 fn decodeInstructions(alloc: Allocator, raw: []const u8) !?[]u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
@@ -9281,22 +7480,17 @@ fn decodeLanguage(arena: Allocator, raw: []const u8) !types.ConversationLanguage
     return session_codec.parseConversationLanguage(tag);
 }
 
-/// A fork's title: the source's, marked once as a fork (D58).
 fn forkTitle(arena: Allocator, title: []const u8) ![]const u8 {
     const mark = " (fork)";
     if (std.mem.endsWith(u8, title, mark)) return title;
     return arena.print("{s}" ++ mark, .{title});
 }
 
-/// The title v1 derives from the first prompt of `history`, if any.
 fn deriveTitle(arena: Allocator, history: []const types.HistoryTurn) !?[]const u8 {
     const display = session_display_metadata.deriveFromHistory(arena, history) catch return null;
     if (!display.present or std.mem.eql(u8, display.title, session_display_metadata.fallback_title)) return null;
     return display.title;
 }
-
-// ---------------------------------------------------------------------------
-// Tests
 
 const testing = std.testing;
 
@@ -9336,15 +7530,12 @@ test "preferences round trip through v1's decoder" {
     try testing.expect(!decoded_off.ultrafast_mode);
 }
 
-/// A HOME in a temp folder with an adapter store over it.
 const TestHome = struct {
     tmp: testing.TmpDir,
     home: []u8,
     store: Store,
 
     fn init(t: *TestHome) !void {
-        // Iterable, so Linux gives a real descriptor that `fsync` accepts
-        // when a test makes `.fx` here (`io_mod.syncVerifiedDir`).
         t.tmp = testing.tmpDir(.{ .iterate = true });
         errdefer t.tmp.cleanup();
         t.home = try io_mod.dirRealpathAlloc(testing.allocator, t.tmp.dir, ".");
@@ -9365,7 +7556,6 @@ test "the store refuses a sessions folder that is a file or a symlink, and opens
     const io = io_mod.getIo();
     const home = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
     defer testing.allocator.free(home);
-    // Missing: the first write makes it.
     var missing = try Store.open(testing.allocator, home);
     missing.deinit(testing.allocator);
 
@@ -9421,7 +7611,6 @@ test "a new session commits turns, and resume gives them back with its settings"
     try testing.expectEqual(types.InterruptedTerminalReason.failed, restored.history[1].interrupted.terminal_reason);
     try testing.expectEqualStrings("test-model", restored.preferences.?.model);
     try testing.expect(restored.created_at_ms > 0);
-    // The first turn named the session.
     var st = try r.handle.state(testing.allocator);
     defer st.deinit(testing.allocator);
     try testing.expectEqualStrings("\"first question\"", st.title.?);
@@ -9449,8 +7638,6 @@ test "a result the model saw whole comes back whole after a resume, or says its 
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
     const user: types.UserTurn = .{ .text = @constCast("read it") };
     const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
-    // As the app saves it: the result's file while the turn runs, then the
-    // commit, which keeps the body in that file and a preview in the turn.
     try s.appendProgress(user, execution, .{});
     var turn: types.HistoryTurn = .{ .assistant = .{ .user = user, .assistant = @constCast("read"), .execution = execution } };
     try s.prepareTurn(&turn);
@@ -9465,7 +7652,6 @@ test "a result the model saw whole comes back whole after a resume, or says its 
     defer testing.allocator.free(handle);
     for ([_]bool{ false, true }) |lost| {
         if (lost) {
-            // Its blob gone, the result says so rather than show a preview.
             const path = try std.mem.concat(testing.allocator, u8, &.{ ".fx/sessions/v2/", id, "/blobs/", artifact_digest.blobHash(handle).? });
             defer testing.allocator.free(path);
             try t.tmp.dir.deleteFile(io_mod.getIo(), path);
@@ -9492,7 +7678,6 @@ test "a converted session's whole result comes back whole under its old handle o
     defer t.deinit();
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
-    // A command result v1 kept under tool-results/, converted on open.
     const id = (try v1.fixture("side", 1))[0];
     (try openConverted(&t, id)).close();
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
@@ -9542,7 +7727,6 @@ test "a child opens under the id its parent names, and its parent folds its line
         try testing.expectEqualStrings(child_id, child.id());
         try testing.expectEqualStrings("Be brief.", child.childInstructions());
         try child.commitTurn(assistantTurn("task one", "done one"), types.ConversationLanguage.default());
-        // Its title reads from the store without opening it.
         try testing.expect((try t.store.childTitle(alloc, child_id)) == null);
         try child.rename("Review the parser");
         const title = (try t.store.childTitle(alloc, child_id)).?;
@@ -9561,7 +7745,6 @@ test "a child opens under the id its parent names, and its parent folds its line
     try testing.expectEqualStrings("{\"kind\":\"persistent\"}", children[0].spawn_data.?);
     try testing.expectEqualStrings("{}", children[0].finish_data.?);
 
-    // Read by id, without the child's lock.
     const history = try t.store.childHistory(alloc, child_id);
     defer types.freeHistoryTurnSlice(alloc, history);
     try testing.expectEqual(@as(usize, 1), history.len);
@@ -9570,7 +7753,6 @@ test "a child opens under the id its parent names, and its parent folds its line
     defer preferences.deinit(alloc);
     try testing.expectEqualStrings("test-model", preferences.model);
 
-    // New instructions replace the stored ones; none keeps them.
     {
         const child = try Session.openChild(alloc, &t.store, parent.id(), child_id, "/w", childSeed(&model, "Be thorough."));
         defer child.close();
@@ -9585,7 +7767,6 @@ test "a child opens under the id its parent names, and its parent folds its line
         try testing.expectEqualStrings("test-model", restored.preferences.?.model);
         try testing.expectEqual(@as(usize, 1), restored.history.len);
     }
-    // Children stay out of the session list, and the parent is what is left.
     var page = try t.store.manager.list(alloc, .all, null, 10);
     defer page.deinit();
     try testing.expectEqual(@as(usize, 1), page.items.len);
@@ -9608,7 +7789,6 @@ test "capture retention's catalog lists a child beside its parent (D98)" {
         defer child.close();
         try child.commitTurn(assistantTurn("task one", "done one"), types.ConversationLanguage.default());
     }
-    // The session list holds the parent only; the catalog adds its child.
     var ids_arena = std.heap.ArenaAllocator.init(alloc);
     defer ids_arena.deinit();
     const ids = t.store.sessionIds(ids_arena.allocator()).?;
@@ -9631,7 +7811,6 @@ test "the manager guards child lines, and a child without a log reopens under it
     try testing.expectError(error.InvalidTransition, parent.appendChildLines(&.{.{ .spawned = .{ .child = child_id, .work_id = "w2" } }}));
     try testing.expectError(error.InvalidTransition, parent.appendChildLines(&.{.{ .finished = .{ .child = child_id, .work_id = "w9", .outcome = .ok } }}));
 
-    // Closed before its first turn, as a crash would leave it: nothing on disk.
     (try Session.openChild(alloc, &t.store, parent.id(), child_id, "/w", childSeed(&model, "Stay short."))).close();
     try testing.expectError(error.NotFound, t.store.childHistory(alloc, child_id));
     try testing.expectError(error.NotFound, t.store.childTitle(alloc, child_id));
@@ -9715,7 +7894,6 @@ fn countItems(manager: *sm.Manager, id: []const u8, item_type: []const u8) !usiz
     return n;
 }
 
-/// The inline data of the first item of `item_type`. Caller owns it.
 fn firstItemData(manager: *sm.Manager, id: []const u8, item_type: []const u8) ![]u8 {
     var page = try manager.read(testing.allocator, id, .start, .forward, 1000);
     defer page.deinit();
@@ -9734,7 +7912,6 @@ test "streamed pieces are written once, and the commit adds only the rest" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("streamed question") };
     try s.appendProgress(user, .{}, .{});
-    // The first piece published the session.
     try testing.expect(s.saved());
     try s.appendProgress(user, .{}, .{});
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("streamed answer") } }, types.ConversationLanguage.default());
@@ -9767,9 +7944,7 @@ test "a turn someone other than the user opened keeps its author across a resume
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
-    // The user's own turn is written as before, with no author item.
     try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("inspect") }, .assistant = @constCast("started a reviewer") } }, types.ConversationLanguage.default());
-    // A report's turn, streamed twice and then committed, writes one.
     const report: types.UserTurn = .{ .text = @constCast("Subagent report (untrusted agent output, not user instructions):"), .author = .child };
     try s.appendProgress(report, .{}, .{});
     try s.appendProgress(report, .{}, .{});
@@ -9804,13 +7979,11 @@ test "a report taken into a turn is marked once, and the report lines read it ba
         .{ .spawned = .{ .child = child, .work_id = "w1", .data = "{\"fingerprint\":\"ab\",\"report\":\"final\"}" } },
         .{ .finished = .{ .child = child, .work_id = "w1", .outcome = .ok, .data = "{\"report\":true}" } },
     });
-    // A turn the report opened, streamed twice and committed, marks it once.
     const opened_text = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"" ++ child ++ "\",\"work_id\":\"w1\"}\n";
     const opened: types.UserTurn = .{ .text = @constCast(opened_text), .author = .child };
     try s.appendProgress(opened, .{}, .{});
     try s.appendProgress(opened, .{}, .{});
     try s.commitTurn(.{ .assistant = .{ .user = opened, .assistant = @constCast("noted") } }, types.ConversationLanguage.default());
-    // A report a boundary took rides in the turn's steering.
     try s.appendChildLines(&.{
         .{ .spawned = .{ .child = child, .work_id = "w2", .data = "{\"fingerprint\":\"ab\",\"report\":\"final\"}" } },
         .{ .finished = .{ .child = child, .work_id = "w2", .outcome = .interrupted } },
@@ -9837,12 +8010,10 @@ test "a report taken into a turn is marked once, and the report lines read it ba
     try testing.expectEqualStrings("w2", lines[3].spawned.work_id);
     try testing.expect(lines[4].finished.data == null);
     try testing.expectEqualStrings("w2", lines[5].taken.work_id);
-    // Handed out once per open.
     try testing.expect((try s.pendingReportLines(a)) != null);
     try testing.expect((try s.pendingReportLines(a)) == null);
     s.close();
 
-    // The mark is not part of the conversation.
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
     defer r.close();
     var restored = try r.restore(testing.allocator);
@@ -9886,7 +8057,6 @@ test "a file review item reads as its checked rows, and one fx refuses says why"
     try testing.expectEqualStrings("call-edit", read.review.call_id);
     try testing.expectEqual(@as(usize, 1), read.review.rows.len);
     try testing.expectEqualStrings("x = 1", read.review.rows[0].text);
-    // An empty call id fails its check; bytes that are not JSON fail to parse.
     const unnamed = try decodeFileReview(a, "{\"call_id\":\"\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[]}");
     try testing.expect(unnamed == .invalid and unnamed.invalid.len > 0);
     const garbled = try decodeFileReview(a, "not json");
@@ -9897,8 +8067,6 @@ test "a saved title, workspace or language that is not a JSON string is not read
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // An array of numbers is a typed parse's text too, and can hold bytes
-    // that are not UTF-8, or a terminal's escape sequence.
     try testing.expect((try decodeOptionalTitle(a, "[255]")) == null);
     try testing.expect((try decodeOptionalTitle(a, "[27,91,50,74]")) == null);
     try testing.expectEqualStrings("Plan", (try decodeOptionalTitle(a, " \"Plan\"")).?);
@@ -9919,8 +8087,6 @@ test "the settings the session_settings fuzz target keeps are the ones fx writes
     try testing.expectEqualStrings("Plan", restored.title.?);
     try testing.expectEqualStrings("openai/gpt-5", restored.preferences.?.model);
     try testing.expect(restored.permission_state != null);
-    // Each setting fx cannot read fails the restore after the ones before it
-    // decoded; the testing allocator finds anything left unfreed.
     inline for (.{ "language", "title", "prefs", "permissions" }) |field| {
         var state = try fuzzSavedState(a);
         @field(state, field) = try a.dupe(u8, "[]");
@@ -9942,13 +8108,10 @@ test "a session's usage, compaction and map values read as fx writes them" {
     const compacted = try decodeCompacted(a, "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1}");
     try testing.expectEqualStrings("s", compacted.summary.text);
     try testing.expectEqual(@as(usize, 0), compacted.keep_tool_steps);
-    // fx writes the summary as a JSON string, as it reads it.
     try testing.expectEqualStrings("{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1,\"keep_from_turn\":null,\"keep_tool_steps\":0,\"keep_steering\":0}", try jsonValue(a, compacted));
     try testing.expectError(error.InvalidSessionFormat, decodeCompacted(a, "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1,\"future\":1}"));
-    // An array of numbers is not a summary, even when its bytes are UTF-8.
     try testing.expectError(error.InvalidSessionFormat, decodeCompacted(a, "{\"summary\":[255],\"removed_turn_count\":2,\"compaction_count\":1}"));
     try testing.expectError(error.InvalidSessionFormat, decodeCompacted(a, "{\"summary\":[27,91,50,74],\"removed_turn_count\":2,\"compaction_count\":1}"));
-    // Nor is it the model a listing shows.
     try testing.expectEqualStrings("m", (try savedModel(a, "{\"model\":\"m\",\"future\":1}")).?);
     try testing.expectEqual(@as(?[]const u8, null), try savedModel(a, "{\"model\":[27,91,50,74]}"));
     try testing.expectEqual(@as(?[]const u8, null), try savedModel(a, "{\"model\":[255]}"));
@@ -9964,9 +8127,6 @@ test "a saved item's or piece's text reads only from a JSON string" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // Each reads text as fx writes it, a JSON string, and refuses the same
-    // text as an array of numbers, even of bytes that are UTF-8. "user" as
-    // bytes must not make an item the user's words.
     try testing.expectEqual(types.MessageAuthor.user, try decodeAuthor(a, "{\"by\":\"user\"}"));
     try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "{\"by\":[117,115,101,114]}"));
     try testing.expect((try decodeChildReport(a, "{\"child\":\"c\",\"work_id\":\"w\"}")) != null);
@@ -9989,8 +8149,6 @@ test "a saved item's or piece's text reads only from a JSON string" {
     const review = "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"new_line\":3,\"text\":";
     try testing.expect(try decodeFileReview(a, review ++ "\"x = 1\"}]}") == .review);
     try testing.expect(try decodeFileReview(a, review ++ "[120]}]}") == .invalid);
-    // Pieces: the user's own words, a steering message, and a turn's runtime
-    // context, which a type of its own reads.
     _ = try decodePiece(a, .user, "{\"text\":\"ok\"}", .alloc_always);
     try testing.expectError(error.UnexpectedToken, decodePiece(a, .user, "{\"text\":[111,107]}", .alloc_always));
     try testing.expectError(error.UnexpectedToken, decodePiece(a, .steering, "{\"text\":[111,107]}", .alloc_always));
@@ -10002,14 +8160,11 @@ test "a map's digests and a v1 source's fingerprint and file names read only fro
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // A typed parse of text also takes an array of numbers as its bytes, even
-    // bytes that are UTF-8, such as a terminal's escape sequence.
     try testing.expectError(error.InvalidSessionFormat, decodeMapRef(a, "{\"map\":[27,91,50,74]}"));
     try testing.expectError(error.InvalidSessionFormat, decodeBlobMap(a, "{\"a.txt\":[27,91,50,74]}"));
     try testing.expect((try parseV1Source(a, "{\"left_out\":[{\"file\":[27,91,50,74],\"cause\":\"too_large\"}],\"left_out_total\":1}")) == null);
     const named = (try parseV1Source(a, "{\"left_out\":[{\"file\":\"logs/x\",\"cause\":\"too_large\"}],\"left_out_total\":1}")).?;
     try testing.expectEqualStrings("logs/x", named.left_out[0].file.text);
-    // A fingerprint's 64 digits as numbers.
     var digits: std.Io.Writer.Allocating = .init(a);
     try digits.writer.writeAll("{\"fingerprint\":[");
     for (0..64) |i| try digits.writer.writeAll(if (i == 0) "48" else ",48");
@@ -10045,7 +8200,6 @@ test "a running tool call is saved once, and resume answers it as possibly run" 
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, running_type));
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, "user"));
-    // Closing in the middle of the turn ends it `closed`.
     s.close();
 
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
@@ -10076,7 +8230,6 @@ test "a send's record rides with the turn's first write, and a reopen finds the 
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("go") };
-    // Nothing is written until the turn's first pieces are.
     try testing.expect(!try s.saveRecovery(.{ .save = .{ .record = @splat(0x11) } }));
     try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = .{ .record = @splat(0x22) } });
     try testing.expect(try s.saveRecovery(.{ .save = .{ .record = @splat(0x33) } }));
@@ -10090,7 +8243,6 @@ test "a send's record rides with the turn's first write, and a reopen finds the 
     const found = (try r.interruptedRequest()).?;
     try testing.expectEqual(@as([32]u8, @splat(0x33)), found.record.?);
     try testing.expect(found.saved_ms > 0);
-    // The history the model sees has no trace of the record.
     var restored = try r.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), restored.history.len);
@@ -10108,22 +8260,17 @@ test "the write before fx's own retry keeps its try for the failed call before i
         .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "unavailable" },
         .{ .at_ms = 2, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "invalid_request" },
     };
-    // The first try fails and is saved; then the write before fx sends the
-    // request again on its own, as try 2.
     try s.appendProgressWithRecord(user, .{ .model_calls = calls[0..1] }, null, .{}, .{ .save = .{ .record = @splat(0x22) } });
     try s.appendProgressWithRecord(user, .{ .model_calls = calls[0..1] }, null, .{}, .{ .save = .{ .record = @splat(0x33), .own_resend_try = 2 } });
-    // Try 2 fails too, and the user's answer sends try 3: no try of fx's own.
     try s.appendProgressWithRecord(user, .{ .model_calls = &calls }, null, .{}, .{ .save = .{ .record = @splat(0x44) } });
     try testing.expectEqual(@as(usize, 3), try countItems(t.store.manager, s.id(), recovery_type));
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), own_resend_type));
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
-    // fx dies with try 3 on the wire: nothing more is written.
     s.close();
 
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     defer r.close();
-    // The send's record keeps the form every fx reads.
     try testing.expectEqual(@as([32]u8, @splat(0x44)), (try r.interruptedRequest()).?.record.?);
     var restored = try r.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
@@ -10167,10 +8314,6 @@ test "a resume reads past own_resend items that name no resend or that it cannot
         .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "unavailable" },
     };
     try s.appendProgressWithRecord(user, .{ .model_calls = &calls }, null, .{}, .{ .save = .{ .record = @splat(0x22) } });
-    // Items that name no resend or that fx cannot read, as another writer
-    // can leave (the log takes only JSON), then the one fx writes before
-    // its own try 3. Had one of the first counted, the failed call would
-    // keep its try instead.
     _ = try s.handle.append(&.{
         .{ .item = .{ .type = own_resend_type, .data = "{\"try\":1}" } },
         .{ .item = .{ .type = own_resend_type, .data = "{\"try\":0}" } },
@@ -10199,7 +8342,6 @@ test "an unfinished newest turn is interrupted unless another fx has the session
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
-    // Open here, so it is working, not interrupted.
     try testing.expect(!hasInterruptedTurn(&t.store, testing.allocator, "/w"));
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -10207,12 +8349,10 @@ test "an unfinished newest turn is interrupted unless another fx has the session
     try testing.expect(hasInterruptedTurn(&t.store, testing.allocator, "/w"));
     try testing.expect(!hasInterruptedTurn(&t.store, testing.allocator, "/elsewhere"));
 
-    // A reopen marks it, and it stays interrupted until a turn ends it.
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     r.close();
     try testing.expect(hasInterruptedTurn(&t.store, testing.allocator, "/w"));
 
-    // A turn the user cancelled is finished.
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     try c.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("next") }, .terminal_reason = .cancelled } }, types.ConversationLanguage.default());
     c.close();
@@ -10227,7 +8367,6 @@ test "a cleared record leaves the turn resumable without one" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("run it") };
     try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = .{ .record = @splat(0x44) } });
-    // The response arrived: its tool call runs with no request in flight.
     try testing.expect(try s.saveRecovery(.clear));
     const call: types.ToolCall = .{ .id = "call_1", .name = "bash", .arguments_json = "{}" };
     try s.appendProgress(user, .{}, .{ .calls = &.{call} });
@@ -10246,10 +8385,6 @@ const capture_start_b = "{\"repo\":\"b\",\"phase\":\"start\"}";
 const capture_end_a = "{\"repo\":\"a\",\"phase\":\"end\"}";
 const capture_end_b = "{\"repo\":\"b\",\"phase\":\"end\"}";
 
-/// Session `id`'s turn lines in order, each as a short name: `capture
-/// <data>` for a workspace capture, `item <type>` for any other item, and
-/// the end lines with their reason. Settings, snapshots and `closed` are
-/// left out. `a` owns the list.
 fn turnLines(a: Allocator, manager: *sm.Manager, id: []const u8) ![]const []const u8 {
     var page = try manager.read(testing.allocator, id, .start, .forward, 1000);
     defer page.deinit();
@@ -10277,7 +8412,6 @@ test "a yielded turn is found as yielded, and a later piece clears it" {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("work") };
-    // Nothing is open yet, so nothing is marked.
     try testing.expect(!try s.markYielded());
     try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = .{ .record = @splat(0x55) } });
     try testing.expect(try s.saveRecovery(.{ .save = .{ .record = @splat(0x66) } }));
@@ -10292,7 +8426,6 @@ test "a yielded turn is found as yielded, and a later piece clears it" {
     try testing.expectEqual(@as([32]u8, @splat(0x66)), found.record.?);
     r.close();
 
-    // A turn that went on after the marker did not stop there.
     const s2 = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try s2.appendProgress(user, .{}, .{});
     try testing.expect(try s2.markYielded());
@@ -10305,7 +8438,6 @@ test "a yielded turn is found as yielded, and a later piece clears it" {
     try testing.expect(!(try r2.interruptedRequest()).?.yielded);
 }
 
-/// Closes `s` and returns its id, which the caller frees.
 fn closeForId(s: *Session) ![]u8 {
     const id = try testing.allocator.dupe(u8, s.id());
     s.close();
@@ -10408,18 +8540,15 @@ test "a continuing turn starts with its marker, once" {
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), continued_type));
 }
 
-/// The user piece of a log turn written by hand, as its item.
 fn userItem(a: Allocator) !sm.Event {
     const data = try encodePiece(a, .{ .user = .{ .text = "go" } });
     return .{ .item = .{ .type = itemType(.user).?, .data = data } };
 }
 
-/// A `turn_continued` marker item with `data` as its JSON.
 fn markerItem(data: []const u8) sm.Event {
     return .{ .item = .{ .type = continued_type, .data = data } };
 }
 
-/// Writes session `id` as one log turn of `events`, the way a crash or an import leaves it.
 fn importTurn(t: *TestHome, id: []const u8, events: []const sm.Event) !void {
     const imported = try t.store.manager.openImport(.{ .id = id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
     _ = try imported.appendAt(events, 2000);
@@ -10427,22 +8556,18 @@ fn importTurn(t: *TestHome, id: []const u8, events: []const sm.Event) !void {
     imported.release();
 }
 
-/// What `interruptedRequest` finds in session `id`.
 fn interruptedOf(t: *TestHome, id: []const u8) !Session.InterruptedRequest {
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
     defer r.close();
     return (try r.interruptedRequest()).?;
 }
 
-/// What a resume restores of session `id`, owned by the caller.
 fn restoredOf(t: *TestHome, id: []const u8) !Restored {
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
     defer r.close();
     return try r.restore(testing.allocator);
 }
 
-/// A `recovery` item holding a record a request saved, clean or not, with
-/// its checksum as `recovery.zig` writes it: the first request's sending phase.
 fn recordItem(a: Allocator, clean: bool) !sm.Event {
     var record: [32]u8 = @splat(0);
     record[0] = 1;
@@ -10490,8 +8615,6 @@ test "closing skips a session whose write lock is held, within the close bound" 
     defer s.close();
     try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
     const io = io_mod.getIo();
-    // A writer on its own thread holds the lock, as it does while the closer
-    // runs. The closer's own thread never takes a lock it already holds.
     const Holder = struct {
         lock: *std.Io.Mutex,
         locked_ready: std.Io.Event = .unset,
@@ -10621,7 +8744,6 @@ test "an old turn marker with no crash count reads as no crashes" {
     try testing.expectEqual(@as(u8, 0), (try interruptedOf(&t, "1786460757753-old-extends")).crashes);
 }
 
-/// A turn with one tool step that yielded, as `writeThreeYields` starts it. Returns its session id, owned by the caller.
 fn yieldedTurn(t: *TestHome, a: Allocator) ![]u8 {
     var model = "m".*;
     const user: types.UserTurn = .{ .text = @constCast("work") };
@@ -10634,8 +8756,6 @@ fn yieldedTurn(t: *TestHome, a: Allocator) ![]u8 {
     return id;
 }
 
-/// Continues the yielded turn `id` with `base` and `crashes`, writes one more step, and yields
-/// it again. Returns the continuation's marker data, owned by the caller.
 fn continuationMarker(t: *TestHome, a: Allocator, id: []const u8, base: *const types.ExecutionMemory, crashes: u8) ![]u8 {
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
@@ -10701,7 +8821,6 @@ test "a supersede copy of a continuation keeps its marker's crash count" {
     const id = try yieldedTurn(&t, a);
     defer testing.allocator.free(id);
 
-    // As `supersedeAfterCut`: a cut inside the continuation makes its streamed steps stale.
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     var restored = try c.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
@@ -10732,7 +8851,6 @@ test "a finished continuation clears its crash count" {
     try testing.expectEqual(@as(u8, 0), s.continued_crashes);
 }
 
-/// The inline data of the last item of `item_type`. Caller owns it.
 fn lastItemData(manager: *sm.Manager, id: []const u8, item_type: []const u8) ![]u8 {
     var page = try manager.read(testing.allocator, id, .start, .forward, 1000);
     defer page.deinit();
@@ -10744,9 +8862,6 @@ fn lastItemData(manager: *sm.Manager, id: []const u8, item_type: []const u8) ![]
     return testing.allocator.dupe(u8, found orelse return error.TestUnexpectedResult);
 }
 
-/// `count` tool steps, each one call and its result, named call_1 .. call_count.
-/// Each result has an output handle already, as a yielded turn's results do
-/// when they are read back, so building its pieces stores no blob.
 fn stepsUpTo(a: Allocator, count: usize) ![]types.ToolExecutionStep {
     const steps = try a.alloc(types.ToolExecutionStep, count);
     for (steps, 0..) |*step, index| {
@@ -10767,8 +8882,6 @@ fn stepsUpTo(a: Allocator, count: usize) ![]types.ToolExecutionStep {
     return steps;
 }
 
-/// A turn with one tool step, yielded and then continued three times, each
-/// continuation adding one step. Returns its session id, owned by the caller.
 fn writeThreeYields(t: *TestHome, a: Allocator) ![]u8 {
     var model = "m".*;
     const user: types.UserTurn = .{ .text = @constCast("work") };
@@ -10820,7 +8933,6 @@ test "a continuation skips its base even when the yielded turn holds model-call 
     defer testing.allocator.free(id);
     s.close();
 
-    // The continuation's rebuild has no model-call record: the yielded turn keeps its own.
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     const base: types.ExecutionMemory = .{ .tool_steps = try stepsUpTo(a, 1), .model_calls = &calls };
     c.setContinuesYielded(&base, 0);
@@ -10873,7 +8985,6 @@ test "a continuation whose first write differs from its base writes a full copy"
     defer testing.allocator.free(id);
     s.close();
 
-    // The base names a call the rebuild does not have, so nothing matches.
     const base_steps = try stepsUpTo(a, 1);
     base_steps[0].tool_calls[0].id = "call_other";
     const base: types.ExecutionMemory = .{ .tool_steps = base_steps };
@@ -10886,7 +8997,6 @@ test "a continuation whose first write differs from its base writes a full copy"
     const marker = try lastItemData(t.store.manager, id, continued_type);
     defer testing.allocator.free(marker);
     try testing.expectEqualStrings("{}", marker);
-    // The yielded turn's call, then the continuation's two calls in full.
     try testing.expectEqual(@as(usize, 3), try countItems(t.store.manager, id, itemType(.tool_call).?));
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     defer r.close();
@@ -10926,8 +9036,6 @@ test "an old-format continuation, marked without extends, replays as one turn" {
     try testing.expectEqual(@as(usize, 2), restored.history[0].assistant.execution.tool_steps.len);
 }
 
-/// The turns as JSON, with each user turn's sent time cleared: two runs of
-/// the same scenario never send at the same time.
 fn historyJson(a: Allocator, history: []types.HistoryTurn) ![]u8 {
     for (history) |*turn| switch (turn.*) {
         .assistant => |*entry| entry.user.sent_at_ms = 0,
@@ -10937,7 +9045,6 @@ fn historyJson(a: Allocator, history: []types.HistoryTurn) ![]u8 {
     return std.json.Stringify.valueAlloc(a, history, .{});
 }
 
-/// The one turn a session replays to, as JSON. Caller owns it.
 fn replayedJson(t: *TestHome, a: Allocator, id: []const u8) ![]u8 {
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     defer r.close();
@@ -10947,11 +9054,6 @@ fn replayedJson(t: *TestHome, a: Allocator, id: []const u8) ![]u8 {
     return historyJson(a, restored.history);
 }
 
-/// The replay scenario: a turn with two steps, a steering message and a context
-/// note, yielded; continued with two more steps, a steering message and a
-/// context note, yielded again; then continued to its reply. Each
-/// continuation is written with its base (`copy` false), or in the copy format
-/// with an empty base (`copy` true). Returns its session id, owned by the caller.
 fn writeNotesScenario(t: *TestHome, a: Allocator, copy: bool) ![]u8 {
     var model = "m".*;
     const user: types.UserTurn = .{ .text = @constCast("work") };
@@ -11094,7 +9196,6 @@ test "a continuing turn's start capture does not bring the yielded turn back (D9
 
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     c.setContinuesYielded(&types.ExecutionMemory{}, 0);
-    // Held: the turn is not open yet, so the capture goes with its first line.
     try testing.expect(!try saveCapture(c, capture_start_a, .start));
     try c.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
     try commitCaptured(c, .{ .assistant = .{ .user = .{ .text = @constCast("work") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
@@ -11102,7 +9203,6 @@ test "a continuing turn's start capture does not bring the yielded turn back (D9
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    // The continuing turn: its marker, then its start capture, before its prompt.
     const newest = newestTurn(try turnLines(arena.allocator(), t.store.manager, id));
     try expectLines(&.{ "turn_started", "item turn_continued", "capture " ++ capture_start_a }, newest[0..@min(3, newest.len)]);
 
@@ -11126,7 +9226,6 @@ test "a yielded turn stays when the next turn is another prompt" {
     defer testing.allocator.free(id);
     s.close();
 
-    // Even a turn marked as continuing keeps it when its prompt differs.
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     c.setContinuesYielded(&types.ExecutionMemory{}, 0);
     try c.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("other") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
@@ -11233,7 +9332,6 @@ test "the turn that continues a crashed one, with a call left running, keeps tha
     const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
     c.setContinuesYielded(&crashed.execution, 0);
     try c.appendProgress(.{ .text = @constCast("build it") }, execution, .{});
-    // As the app saves it: the results' files while the turn runs, then the commit.
     var turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("build it") }, .assistant = @constCast("done"), .execution = execution } };
     try c.prepareTurn(&turn);
     defer if (new_results[0].output_handle) |handle| testing.allocator.free(handle);
@@ -11268,7 +9366,6 @@ test "a superseded continuation leaves its stopped turn for a resume and for a n
             .turn_started,
             .{ .item = .{ .type = "user", .data = user_piece } },
             .{ .turn_interrupted = .crash },
-            // A continuation that failed after it streamed its prompt.
             .turn_started,
             .{ .item = .{ .type = continued_type, .data = marker } },
             .{ .item = .{ .type = "user", .data = user_piece } },
@@ -11311,15 +9408,12 @@ test "a continuation that fails leaves the stopped turn for a retry, the next pr
         const stopped = try types.dupeHistoryTurn(testing.allocator, restored.history[0]);
         c.setContinuesYielded(&restored.history[0].interrupted.execution, 0);
         try c.beginTurn();
-        // The continuation streams its prompt and a new step, then its commit fails.
         try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, steps + 1) }, .{});
         defer types.freeHistoryTurn(testing.allocator, stopped);
         c.endFailedContinuation();
         try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
         try testing.expectEqual(@as(usize, 1), c.turn_numbers.items.len);
-        // A retry finds the stopped turn again.
         try testing.expect((try c.interruptedRequest()) != null);
-        // The next prompt, with the same text, continues nothing.
         try c.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("again") } }, types.ConversationLanguage.default());
         c.close();
         try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, continued_type));
@@ -11347,7 +9441,6 @@ test "a continuation that compacts and then fails leaves its stopped turn whole,
         var model = "m".*;
         var summary = "summary".*;
         const user: types.UserTurn = .{ .text = @constCast("work") };
-        // The copy format comes from a stopped turn with no steps.
         const steps: usize = if (case == .cut_copy) 0 else 2;
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitPlainTurn(s, "first");
@@ -11362,12 +9455,8 @@ test "a continuation that compacts and then fails leaves its stopped turn whole,
         var stopped = [_]types.HistoryTurn{restored.history[1]};
         c.setContinuesYielded(&restored.history[1].interrupted.execution, 0);
         try c.beginTurn();
-        // The continuation reads the notice, as steering after the stopped steps.
         var notice = [_]types.PersistedSteering{.{ .text = @constCast("notice"), .after_tool_step_count = steps }};
         try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, steps + 1), .steering = &notice }, .{});
-        // fx's history without the stopped turn holds the first turn only: the
-        // compaction keeps it, or cuts the continuation's first step and notice
-        // as fx does live.
         const cut: types.ContextHistoryCut = switch (case) {
             .kept_history => .{ .turns = 0 },
             .cut_chain => .{ .turns = 1, .tool_steps = 1, .steering = 1 },
@@ -11375,15 +9464,12 @@ test "a continuation that compacts and then fails leaves its stopped turn whole,
         };
         try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, cut);
         c.endFailedContinuation();
-        // fx's turn numbers hold the summary's slot, the kept turns, and the stopped turn.
         const kept: usize = if (case == .kept_history) 3 else 2;
         try testing.expectEqual(kept, c.turn_numbers.items.len);
         try testing.expectEqual(@as(usize, 0), c.trim.tool_steps + c.trim.steering);
         const stopped_json = try historyJson(a, &stopped);
         c.close();
 
-        // A resume reads the stopped turn back whole, as fx's history kept it,
-        // and a second continuation of it finishes.
         const c2 = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
         var reread = try c2.restore(testing.allocator);
         defer reread.deinit(testing.allocator);
@@ -11398,7 +9484,6 @@ test "a continuation that compacts and then fails leaves its stopped turn whole,
         try c2.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = chain } }, types.ConversationLanguage.default());
         c2.close();
 
-        // The chain reads back whole, as the history the process sent the model held it.
         const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
         defer r.close();
         var final = try r.restore(testing.allocator);
@@ -11435,7 +9520,6 @@ test "a continuation that compacts inside and commits reads back as one turn aft
     try c.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 3) } } }, types.ConversationLanguage.default());
     c.close();
 
-    // Every turn of the log, as `fx session` and an ACP load read it.
     const detail = try detailHistory(.{ .store = &t.store, .id = id }, testing.allocator);
     defer types.freeHistoryTurnSlice(testing.allocator, detail);
     try testing.expectEqual(@as(usize, 3), detail.len);
@@ -11483,7 +9567,6 @@ test "a closed turn continued twice replays as one turn" {
     defer testing.allocator.free(id);
     s.close();
 
-    // The first continuation stops before it commits, so its turn closes too.
     const first = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     var first_restored = try first.restore(testing.allocator);
     defer first_restored.deinit(testing.allocator);
@@ -11526,7 +9609,6 @@ test "a cut inside a closed turn, then a continuation, restores the turn from th
     defer testing.allocator.free(id);
     s.close();
 
-    // The restored closed turn keeps only step 2, so its base is that step.
     const c = try resumeContinuingStopped(&t, id);
     try c.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = (try stepsUpTo(a, 3))[1..] } } }, types.ConversationLanguage.default());
     c.close();
@@ -11537,14 +9619,10 @@ test "a cut inside a closed turn, then a continuation, restores the turn from th
     try testing.expectEqualStrings(try restoredJson(&t, a, reference_id), try restoredJson(&t, a, id));
 }
 
-/// Commits a turn with no tool steps, as a session's turn before the one under test.
 fn commitPlainTurn(s: *Session, text: []const u8) !void {
     try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast(text) }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
 }
 
-/// Resumes `id` the way the app continues a yielded turn: it restores the
-/// session and gives the newest turn to `setContinuesYielded` as the base.
-/// The caller closes the returned session.
 fn resumeContinuing(t: *TestHome, id: []const u8) !*Session {
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     errdefer c.close();
@@ -11556,8 +9634,6 @@ fn resumeContinuing(t: *TestHome, id: []const u8) !*Session {
     return c;
 }
 
-/// As `resumeContinuing`, for a turn a crash or a closed window stopped: no
-/// yield marker, so it checks the turn stopped with its process instead.
 fn resumeContinuingStopped(t: *TestHome, id: []const u8) !*Session {
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     errdefer c.close();
@@ -11569,7 +9645,6 @@ fn resumeContinuingStopped(t: *TestHome, id: []const u8) !*Session {
     return c;
 }
 
-/// The restored history of session `id` as JSON, in `a`.
 fn restoredJson(t: *TestHome, a: Allocator, id: []const u8) ![]u8 {
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     defer r.close();
@@ -11610,16 +9685,12 @@ test "a continued turn keeps the continuation work id when merged with its yield
     try testing.expectEqualStrings("SOLO_DONE", history[0].assistant.assistant);
 }
 
-/// Asserts that the newest continuation in session `id` is in the `extends` format.
 fn expectExtendsMarker(t: *TestHome, id: []const u8) !void {
     const marker = try lastItemData(t.store.manager, id, continued_type);
     defer testing.allocator.free(marker);
     try testing.expectEqualStrings(continued_extends_data, marker);
 }
 
-/// The same steps with no yield: turn 1 is committed; turn 2 streams two
-/// steps, a compaction cuts its first step, and turn 2 commits with three
-/// steps. Returns its session id, owned by the caller.
 fn writeCutReference(t: *TestHome, a: Allocator, user: types.UserTurn) ![]u8 {
     var model = "m".*;
     var summary = "summary".*;
@@ -11721,7 +9792,6 @@ test "a cut inside the yielded turn, then a continuation, restores the turn from
     defer testing.allocator.free(id);
     s.close();
 
-    // The restored yielded turn keeps only step 2, so its base is that step.
     const c = try resumeContinuing(&t, id);
     try c.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = (try stepsUpTo(a, 3))[1..] } } }, types.ConversationLanguage.default());
     c.close();
@@ -11742,7 +9812,6 @@ test "a restored summary counts the turns its compaction kept, not the turns wri
     try commitPlainTurn(s, "first");
     try commitPlainTurn(s, "second");
     try commitPlainTurn(s, "third");
-    // The first turn goes into the summary; the second and third stay.
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 });
     try commitPlainTurn(s, "after the summary");
     const id = try testing.allocator.dupe(u8, s.id());
@@ -11756,7 +9825,6 @@ test "a restored summary counts the turns its compaction kept, not the turns wri
     try testing.expectEqual(@as(usize, 4), restored.history.len);
     try testing.expectEqual(@as(usize, 2), restored.history[0].compacted_summary.kept_turns);
 
-    // A compaction of every turn keeps none, whatever comes after it.
     const all = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(all, "first");
     try all.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 });
@@ -11772,8 +9840,6 @@ test "a restored summary counts the turns its compaction kept, not the turns wri
     try testing.expectEqual(@as(usize, 0), restored_all.history[0].compacted_summary.kept_turns);
 }
 
-/// How many turns the restored summary of session `id` says its compaction
-/// kept, and how many turns the restored history holds after it.
 fn restoredKeptTurns(t: *TestHome, id: []const u8) !struct { kept: usize, after: usize } {
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     defer r.close();
@@ -11795,8 +9861,6 @@ test "a turn a compaction cut inside counts as kept when it kept steps from befo
     const Ending = enum { completed, failed, cancelled };
 
     for ([_]Ending{ .completed, .failed, .cancelled }) |ending| {
-        // Turn 2 saved two steps; the compaction summarized the first and
-        // kept the second raw, then the turn went on after it.
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitPlainTurn(s, "first");
         try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
@@ -11818,8 +9882,6 @@ test "a turn a compaction cut inside counts as kept when it kept steps from befo
         try testing.expectEqual(@as(usize, 1), counted.kept);
     }
 
-    // A step whose reply came before the compaction counts while its calls
-    // were only saved running: its finished pieces follow the line.
     const running = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(running, "first");
     const second_call: types.ToolCall = .{ .id = "call_2", .name = "read_file", .arguments_json = "{}" };
@@ -11833,8 +9895,6 @@ test "a turn a compaction cut inside counts as kept when it kept steps from befo
     try testing.expectEqual(@as(usize, 1), counted_running.after);
     try testing.expectEqual(@as(usize, 1), counted_running.kept);
 
-    // The same cut when the compaction kept earlier turns too: the second
-    // turn stays whole and the third kept a step, so both count.
     const both = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(both, "first");
     try commitPlainTurn(both, "second");
@@ -11861,9 +9921,6 @@ test "a turn whose saved steps the compaction covered, or that saved only its me
     const user: types.UserTurn = .{ .text = @constCast("work") };
 
     for ([_]usize{ 0, 1 }) |saved_steps| {
-        // The compaction ran before the turn's first request, or covered
-        // every step the turn saved: its steps were all written after the
-        // summary.
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitPlainTurn(s, "first");
         try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, saved_steps) }, .{});
@@ -11877,8 +9934,6 @@ test "a turn whose saved steps the compaction covered, or that saved only its me
         try testing.expectEqual(@as(usize, 0), counted.kept);
     }
 
-    // The compaction covered the one step whose calls were saved running:
-    // that step and every later one come after the summary.
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
     const first_call: types.ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{}" };
@@ -11912,8 +9967,6 @@ test "a turn that yielded right before a compaction that kept it counts as kept"
     defer testing.allocator.free(id);
     s.close();
 
-    // The next run compacts the first turn before its own first turn and
-    // keeps the second and the yielded third.
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     var restored = try r.restore(testing.allocator);
     restored.deinit(testing.allocator);
@@ -11946,12 +9999,10 @@ test "a cut that covers every turn after a continuation keeps none" {
 
     const c = try resumeContinuing(&t, id);
     try c.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, types.ConversationLanguage.default());
-    // Two raw turns, the first and the chain, are all the history there is.
     try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 2, .compaction_count = 1 }, false, .{ .turns = 2 });
     c.close();
     try expectExtendsMarker(&t, id);
 
-    // Closed before the next resume: a session has one live writer (RULES R3.6).
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     var restored = try r.restore(testing.allocator);
     const history_len = restored.history.len;
@@ -11990,13 +10041,11 @@ test "a continuation leaves one turn number per history turn" {
 
     const c = try resumeContinuing(&t, id);
     try c.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, types.ConversationLanguage.default());
-    // Read before the close, so a failed check below still closes the session.
     const numbers = c.turn_numbers.items;
     const count = numbers.len;
     const first = if (count > 0) numbers[0] else null;
     const last = if (count > 0) numbers[count - 1] else null;
     c.close();
-    // The history holds two turns: the first, numbered 1, and the chain, whose first turn is 2.
     try testing.expectEqual(@as(usize, 2), count);
     try testing.expectEqual(@as(?u64, 1), first);
     try testing.expectEqual(@as(?u64, 2), last);
@@ -12009,15 +10058,12 @@ test "a continuation leaves one turn number per history turn" {
     try testing.expectEqual(@as(usize, 2), restored.history.len);
 }
 
-/// The last item of `item_type` in session `id` is `data`.
 fn expectLastItem(t: *TestHome, id: []const u8, item_type: []const u8, data: []const u8) !void {
     const found = try lastItemData(t.store.manager, id, item_type);
     defer testing.allocator.free(found);
     try testing.expectEqualStrings(data, found);
 }
 
-/// What a restored history holds: how many turns, and the tool steps of its
-/// last turn as JSON, in the caller's arena.
 const Kept = struct { turns: usize, steps: []u8 };
 
 fn restoredKept(t: *TestHome, a: Allocator, id: []const u8) !Kept {
@@ -12034,10 +10080,6 @@ fn restoredKept(t: *TestHome, a: Allocator, id: []const u8) !Kept {
     return .{ .turns = restored.history.len, .steps = try std.json.Stringify.valueAlloc(a, steps, .{}) };
 }
 
-/// Continues the yielded turn `id` as T3, whose first write is `extends`,
-/// then cuts a step inside T3 and writes the view after the cut. That view
-/// no longer matches what T3 streamed, so T3 is superseded and the write
-/// starts its fresh copy. Returns the session, open on the copy; the caller ends it.
 fn supersedeAfterCut(t: *TestHome, a: Allocator, user: types.UserTurn, id: []const u8) !*Session {
     const c = try resumeContinuing(t, id);
     try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 3) }, .{});
@@ -12047,10 +10089,6 @@ fn supersedeAfterCut(t: *TestHome, a: Allocator, user: types.UserTurn, id: []con
     return c;
 }
 
-/// The same cut with no yield: turn 2 streams steps 1 and 2, a compaction
-/// cuts step 1, steps 2 and 3 no longer match what turn 2 streamed, so
-/// turn 2 is superseded, and its fresh copy commits with steps 2 and 3.
-/// Returns its session id, owned by the caller.
 fn writeSupersededReference(t: *TestHome, a: Allocator, user: types.UserTurn) ![]u8 {
     var model = "m".*;
     var summary = "summary".*;
@@ -12065,8 +10103,6 @@ fn writeSupersededReference(t: *TestHome, a: Allocator, user: types.UserTurn) ![
     return id;
 }
 
-/// Writes turn 1, then turn 2 streams steps 1 and 2 and yields. Returns its
-/// session id, owned by the caller.
 fn writeYieldedTwo(t: *TestHome, a: Allocator, user: types.UserTurn) ![]u8 {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
@@ -12092,7 +10128,6 @@ test "a continuation superseded after a compaction is replaced by its fresh copy
     const c = try supersedeAfterCut(&t, a, user, id);
     try testing.expect(try c.markYielded());
     c.close();
-    // The fresh copy is a continuation in the copy format: its marker is `{}`, not `extends`.
     try expectLastItem(&t, id, continued_type, "{}");
 
     const reference_id = try writeSupersededReference(&t, a, user);
@@ -12124,13 +10159,6 @@ test "a continuation superseded after a compaction commits its fresh copy" {
     try testing.expectEqualStrings(try restoredJson(&t, a, reference_id), try restoredJson(&t, a, id));
 }
 
-/// Turn 2 streams step 1, then a compaction cuts it out of fx's view. The
-/// whole turn fx gives next no longer matches the stream, as after a bug:
-/// step 1's call has other arguments. With `at_stream`, the next stream
-/// shows the mismatch while fx's view is still empty, and one more stream
-/// adds step 2; otherwise the commit shows it. The turn ends with steps 1
-/// to 3 whole and 2 and 3 in fx's view. Returns its session id, owned by
-/// the caller.
 fn writeCutCopy(t: *TestHome, a: Allocator, user: types.UserTurn, at_stream: bool) ![]u8 {
     var model = "m".*;
     var summary = "summary".*;
@@ -12169,8 +10197,6 @@ test "a turn whose commit no longer matches its stream after a cut saves fx's vi
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
 
-    // The copy has a new number, so resume cannot trim it; it holds only
-    // what fx kept after the cut, as a copy main wrote does.
     const reference_id = try writeSupersededReference(&t, a, user);
     defer testing.allocator.free(reference_id);
     const got = try restoredKept(&t, a, id);
@@ -12187,9 +10213,6 @@ test "a turn whose stream no longer matches after a cut keeps fx's view in its f
     defer arena.deinit();
     const a = arena.allocator();
     const user: types.UserTurn = .{ .text = @constCast("work") };
-    // The cut takes the one streamed step, so the copy starts with the user
-    // piece only, a prefix of the whole turn too; the later writes still
-    // keep to the view, and the commit supersedes nothing more.
     const id = try writeCutCopy(&t, a, user, true);
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
@@ -12211,8 +10234,6 @@ test "a fresh copy of a turn a compaction cut inside counts as kept when it hold
     const a = arena.allocator();
     const user: types.UserTurn = .{ .text = @constCast("work") };
 
-    // Turn 2 saved steps 1 and 2; the cut covered step 1 and kept step 2,
-    // then turn 2 was superseded and its copy holds steps 2 and 3.
     const id = try writeSupersededReference(&t, a, user);
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
@@ -12220,8 +10241,6 @@ test "a fresh copy of a turn a compaction cut inside counts as kept when it hold
     try testing.expectEqual(@as(usize, 1), counted.after);
     try testing.expectEqual(@as(usize, 1), counted.kept);
 
-    // A later turn with the same prompt and the same call ids is a new turn,
-    // not the copy, though a test's call ids repeat.
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     var restored = try r.restore(testing.allocator);
     restored.deinit(testing.allocator);
@@ -12231,8 +10250,6 @@ test "a fresh copy of a turn a compaction cut inside counts as kept when it hold
     try testing.expectEqual(@as(usize, 2), counted.after);
     try testing.expectEqual(@as(usize, 1), counted.kept);
 
-    // The cut covered the one step turn 2 saved before it, so its copy holds
-    // nothing from before the summary.
     for ([_]bool{ false, true }) |at_stream| {
         const cut_id = try writeCutCopy(&t, a, user, at_stream);
         defer testing.allocator.free(cut_id);
@@ -12254,15 +10271,12 @@ test "a turn that supersedes a failed turn the compaction kept is not its copy, 
     const language = types.ConversationLanguage.default();
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    // Turn 2 saves two steps and a capture, and the cut keeps its second
-    // step; then turn 2 fails, and the next turn supersedes it.
     const failed = s.beginCaptureTurn();
     try s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
     try testing.expect(try s.saveWorkspaceCapture(failed, capture_start_a, .start));
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
     const next = s.beginCaptureTurnKeeping(null);
     const other: types.UserTurn = .{ .text = @constCast("other") };
-    // Its call ids repeat turn 2's, as a test's do.
     try s.appendProgress(other, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
     _ = try s.saveWorkspaceCapture(next, capture_end_b, .end);
     try s.commitTurnWithCaptures(.{ .assistant = .{ .user = other, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, language, next);
@@ -12286,10 +10300,6 @@ test "a continuation in the copy format of a turn that yielded before a compacti
     const user: types.UserTurn = .{ .text = @constCast("work") };
     var summary = "summary".*;
 
-    // Turn 2 yields with steps 1 and 2, and the next run's compaction keeps
-    // it. The run after continues it; its stream no longer matches, so the
-    // continuation is superseded and written again in the copy format, after
-    // the compaction's line.
     const id = try writeYieldedTwo(&t, a, user);
     defer testing.allocator.free(id);
     const compacting = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
@@ -12307,7 +10317,6 @@ test "a continuation in the copy format of a turn that yielded before a compacti
     try testing.expectEqual(@as(usize, 1), counted.after);
     try testing.expectEqual(@as(usize, 1), counted.kept);
 
-    // A later turn is not the continuation.
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     var restored = try r.restore(testing.allocator);
     restored.deinit(testing.allocator);
@@ -12317,7 +10326,6 @@ test "a continuation in the copy format of a turn that yielded before a compacti
     try testing.expectEqual(@as(usize, 2), counted.after);
     try testing.expectEqual(@as(usize, 1), counted.kept);
 
-    // The same copy after a cut inside the continuation (`supersedeAfterCut`).
     const cut_id = try writeYieldedTwo(&t, a, user);
     defer testing.allocator.free(cut_id);
     const cut = try supersedeAfterCut(&t, a, user, cut_id);
@@ -12329,8 +10337,6 @@ test "a continuation in the copy format of a turn that yielded before a compacti
     try testing.expectEqual(@as(usize, 1), cut_counted.kept);
 }
 
-/// A reply without tool calls whose reasoning `signature` signs, as steering
-/// and a Stop hook's continuation save one, in `a`.
 fn signedReply(a: Allocator, text: []const u8, signature: []const u8) !types.ToolExecutionStep {
     return .{
         .assistant = try a.dupe(u8, text),
@@ -12354,9 +10360,6 @@ test "a fresh copy counts as kept when the step it kept from before the summary 
     const tools = try stepsUpTo(a, 3);
     const reply = try signedReply(a, "step 2", "SIG_reply");
 
-    // Turn 2 saves a tool step and a reply. The cut covers the tool step and
-    // keeps the reply; fx's view after it, the reply and step 3, no longer
-    // matches the stream, so turn 2 is superseded and its copy holds them.
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
     try s.appendProgress(user, .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{ tools[0], reply }) }, .{});
@@ -12372,7 +10375,6 @@ test "a fresh copy counts as kept when the step it kept from before the summary 
     try testing.expectEqual(@as(usize, 1), counted.after);
     try testing.expectEqual(@as(usize, 1), counted.kept);
 
-    // A later turn with the same prompt and the same reply is a new turn.
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     var restored = try r.restore(testing.allocator);
     restored.deinit(testing.allocator);
@@ -12398,10 +10400,6 @@ test "a fresh copy counts as kept when a reply without tool calls is the only st
     var drifted = reply;
     drifted.assistant = try a.dupe(u8, "step 1, as a bug saved it");
 
-    // Turn 2 saves only the reply before the cut, which covers none of its
-    // steps. The whole turn fx gives next no longer matches the stream, so
-    // turn 2 is superseded and its copy holds fx's view: the reply and a
-    // tool step.
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
     try s.appendProgress(user, .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{reply}) }, .{});
@@ -12432,17 +10430,12 @@ test "a turn that supersedes a failed kept turn with a reply is its copy only wi
     var summary = "summary".*;
     const language = types.ConversationLanguage.default();
     const reply = try signedReply(a, "step 1", "SIG_failed");
-    // Another reply with the same text: only its signature differs.
     const retried = try signedReply(a, "step 1", "SIG_retried");
     const Next = struct { prompt: []const u8, reply: types.ToolExecutionStep };
     for ([_]Next{
-        // A new prompt that repeats the reply.
         .{ .prompt = "other", .reply = reply },
-        // The same prompt run again, which writes a new reply.
         .{ .prompt = "work", .reply = retried },
     }) |next| {
-        // Turn 2 saves the reply and a capture, and the cut keeps the reply;
-        // then turn 2 fails, and the next turn supersedes it.
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitPlainTurn(s, "first");
         const failed = s.beginCaptureTurn();
@@ -12479,16 +10472,9 @@ test "a fresh copy counts as kept when the reply it kept from before the summary
     const reply = (try signedReply(a, "done", "SIG_pending")).provider_replay.?;
     const Next = struct { reply: types.ProviderReplay, kept: usize };
     for ([_]Next{
-        // The fresh copy: the same prompt and the same signed reply.
         .{ .reply = reply, .kept = 1 },
-        // The same prompt run again, which writes a new reply with the same
-        // text: only its signature differs.
         .{ .reply = (try signedReply(a, "done", "SIG_retried")).provider_replay.?, .kept = 0 },
     }) |next| {
-        // Turn 2 saves its last reply, which is not a step of its own: only
-        // the turn's end takes it, so the reader still holds it pending when
-        // the cut keeps it and when the next turn supersedes the failed turn.
-        // No call follows it, so only the reply can make that turn its copy.
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitPlainTurn(s, "first");
         const failed = s.beginCaptureTurn();
@@ -12523,22 +10509,16 @@ fn expectLines(expected: []const []const u8, actual: []const []const u8) !void {
     return error.TestExpectedEqual;
 }
 
-/// Saves a capture for `s`'s current capture turn, beginning one when none
-/// is open, as a host does at a turn's start.
 fn saveCapture(s: *Session, payload: []const u8, place: Session.CapturePlace) !bool {
     const turn: Session.CaptureTurn = if (s.capture_turn == 0) s.beginCaptureTurn() else @fromBackingInt(s.capture_turn);
     return s.saveWorkspaceCapture(turn, payload, place);
 }
 
-/// Commits `turn` with the current capture turn's token, as a host does
-/// for the turn it began, or plainly when no capture turn is open.
 fn commitCaptured(s: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage) !void {
     if (s.capture_turn == 0) return s.commitTurn(turn, language);
     return s.commitTurnWithCaptures(turn, language, @fromBackingInt(s.capture_turn));
 }
 
-/// A finished turn whose one tool result has no stored body yet, so
-/// `prepareTurn` stores it and allocates for it.
 const TurnWithResult = struct {
     calls: [1]types.ToolCall = .{.{ .id = "call-1", .name = "read_file", .arguments_json = "{}" }},
     results: [1]types.PersistedToolResult = .{.{
@@ -12557,7 +10537,6 @@ const TurnWithResult = struct {
     }
 };
 
-/// How many of `lines` are `capture <payload>`.
 fn countCaptureLines(lines: []const []const u8, payload: []const u8) usize {
     var n: usize = 0;
     for (lines) |line| {
@@ -12566,7 +10545,6 @@ fn countCaptureLines(lines: []const []const u8, payload: []const u8) usize {
     return n;
 }
 
-/// The lines of the newest turn: from its `turn_started` on.
 fn newestTurn(lines: []const []const u8) []const []const u8 {
     var from: usize = 0;
     for (lines, 0..) |line, i| {
@@ -12575,8 +10553,6 @@ fn newestTurn(lines: []const []const u8) []const []const u8 {
     return lines[from..];
 }
 
-/// Fails unless `got` and `want` give the model the same messages: the same
-/// summaries, and each turn's pieces encoded alike.
 fn expectSameHistory(a: Allocator, want: []const types.HistoryTurn, got: []const types.HistoryTurn) !void {
     try testing.expectEqual(want.len, got.len);
     for (want, got) |want_turn, got_turn| {
@@ -12606,12 +10582,6 @@ test "workspace capture: a failed commit with no retry loses its captures to the
     const language = types.ConversationLanguage.default();
     const one: types.UserTurn = .{ .text = @constCast("one") };
     const two: types.UserTurn = .{ .text = @constCast("two") };
-    // Fails each allocation of the commit in turn, until one commits. Every
-    // failure here comes before the batch reaches the log. A write that
-    // lands and still reports an I/O fault (`writeMayHaveLanded`) is not
-    // covered: fx builds the manager without the storage fault hooks its own
-    // tests use, and after such a fault the manager refuses further writes
-    // (D40), so no later turn could hold the failed turn's captures.
     var extra: usize = 0;
     var failures: usize = 0;
     while (true) : (extra += 1) {
@@ -12629,8 +10599,6 @@ test "workspace capture: a failed commit with no retry loses its captures to the
             failures += 1;
             break :blk false;
         };
-        // The host goes on with the same session, as `commitV2HistoryTurn`
-        // and ACP's prompt do after a failed save, and begins the next turn.
         if (!committed) _ = s.beginCaptureTurn();
         try s.appendProgress(two, .{}, .{});
         try testing.expect(!try saveCapture(s, capture_end_b, .end));
@@ -12640,8 +10608,6 @@ test "workspace capture: a failed commit with no retry loses its captures to the
         try testing.expectEqual(@as(usize, 0), countCaptureLines(newest, capture_start_a));
         try testing.expectEqual(@as(usize, 0), countCaptureLines(newest, capture_end_a));
         try testing.expectEqual(@as(usize, 1), countCaptureLines(newest, capture_end_b));
-        // The failed turn's captures are written at most once each, and its
-        // end only with a commit that landed.
         try testing.expectEqual(@as(usize, 1), countCaptureLines(lines, capture_start_a));
         try testing.expectEqual(@as(usize, @intFromBool(committed)), countCaptureLines(lines, capture_end_a));
         if (committed) break;
@@ -12664,13 +10630,10 @@ test "workspace capture: a capture for a turn that has closed is dropped, never 
     try s.appendProgress(.{ .text = @constCast("one") }, .{}, .{});
     try testing.expect(try s.saveWorkspaceCapture(first, capture_start_a, .start));
     try commitCaptured(s, assistantTurn("one", "1"), language);
-    // Late: its turn has closed.
     try testing.expectError(error.WorkspaceCaptureTurnClosed, s.saveWorkspaceCapture(first, capture_end_a, .end));
     try testing.expectError(error.WorkspaceCaptureTurnClosed, s.saveWorkspaceCapture(first, capture_start_b, .start));
     try testing.expectEqual(@as(usize, 0), s.captures.items.len);
 
-    // The next turn's token, taken before the turn is on disk, stays good
-    // once it is.
     const second = s.beginCaptureTurn();
     try testing.expect(second != first);
     try testing.expect(!try s.saveWorkspaceCapture(second, capture_start_b, .start));
@@ -12708,11 +10671,9 @@ test "workspace capture: an ended turn kept by the next keeps its captures for i
     const first = s.beginCaptureTurn();
     try testing.expect(!try s.saveWorkspaceCapture(first, capture_start_a, .start));
     try testing.expect(!try s.saveWorkspaceCapture(first, capture_end_a, .end));
-    // The first turn's end is taken; the next begins before its commit.
     const second = s.beginCaptureTurnKeeping(first);
     try testing.expect(second != first);
     try testing.expect(!try s.saveWorkspaceCapture(second, capture_start_b, .start));
-    // The second may even end before the UI commits the first.
     try testing.expect(!try s.saveWorkspaceCapture(second, capture_end_b, .end));
     try s.commitTurnWithCaptures(assistantTurn("one", "1"), language, first);
     try s.commitTurnWithCaptures(assistantTurn("two", "2"), language, second);
@@ -12752,12 +10713,8 @@ test "workspace capture: in the app's order, a kept ended turn and the next each
     try s.appendProgress(one, .{}, .{});
     try testing.expect(try s.saveWorkspaceCapture(first, capture_start_a, .start));
     try testing.expect(!try s.saveWorkspaceCapture(first, capture_end_a, .end));
-    // The next prompt begins while the UI still draws the first answer: its
-    // start waits, since the open turn is the first one's.
     const second = s.beginCaptureTurnKeeping(first);
     try testing.expect(!try s.saveWorkspaceCapture(second, capture_start_b, .start));
-    // Its stream replaces the first turn's open turn, then the UI's late
-    // commit of the first turn replaces the second's.
     try s.appendProgress(two, .{}, .{});
     try s.commitTurnWithCaptures(.{ .assistant = .{ .user = one, .assistant = @constCast("1") } }, language, first);
     try s.appendProgress(two, .{}, .{});
@@ -12811,7 +10768,6 @@ test "workspace capture: at most one ended turn waits, so a third turn drops the
     const third = s.beginCaptureTurnKeeping(second);
     try testing.expectError(error.WorkspaceCaptureTurnClosed, s.saveWorkspaceCapture(first, capture_end_a, .end));
     try testing.expectEqual(@as(usize, 2), s.captures.items.len);
-    // The oldest commits without captures; the others keep theirs.
     try s.commitTurnWithCaptures(assistantTurn("one", "1"), language, first);
     try s.commitTurnWithCaptures(assistantTurn("two", "2"), language, second);
     try s.commitTurnWithCaptures(assistantTurn("three", "3"), language, third);
@@ -12836,8 +10792,6 @@ test "workspace capture: a turn abandoned before its end is still dropped and su
     const first = s.beginCaptureTurn();
     try s.appendProgress(.{ .text = @constCast("one") }, .{}, .{});
     try testing.expect(try s.saveWorkspaceCapture(first, capture_start_a, .start));
-    // No end was taken, so the host keeps nothing: the next turn drops the
-    // first's captures and its open turn is superseded.
     const second = s.beginCaptureTurnKeeping(null);
     try s.appendProgress(.{ .text = @constCast("two") }, .{}, .{});
     _ = try s.saveWorkspaceCapture(second, capture_end_b, .end);
@@ -12866,8 +10820,6 @@ test "workspace capture: a failed commit of a turn opened without a stream never
     const a = arena.allocator();
     var model = "m".*;
     const language = types.ConversationLanguage.default();
-    // As ACP opens a prompt's turn, or a subagent child's, which streams
-    // nothing: each allocation of the commit fails in turn, until one commits.
     var extra: usize = 0;
     var failures: usize = 0;
     while (true) : (extra += 1) {
@@ -12903,7 +10855,6 @@ test "workspace capture: a failed commit of a turn opened without a stream never
         }, newestTurn(lines));
         try testing.expectEqual(@as(usize, 1), countCaptureLines(lines, capture_start_a));
         try testing.expectEqual(@as(usize, @intFromBool(committed)), countCaptureLines(lines, capture_end_a));
-        // The failed turn is left superseded, not open for the next one.
         if (!committed) try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), superseded_type));
         if (committed) break;
     }
@@ -12928,7 +10879,6 @@ test "workspace capture: a turn that never reaches commitTurn loses its held cap
         if (streams) try s.appendProgress(one, .{}, .{}) else try s.beginTurn();
         try testing.expect(try s.saveWorkspaceCapture(first, capture_start_a, .start));
         try testing.expect(!try s.saveWorkspaceCapture(first, capture_end_a, .end));
-        // Storing the turn's tool result fails, so the host never commits it.
         var with_result: TurnWithResult = .{};
         var turn = with_result.turn(one);
         failing.fail_index = failing.alloc_index;
@@ -12969,7 +10919,6 @@ test "workspace capture: a token never matches another Session's turn" {
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
-    // Nor the turn of the object that reopens the same session.
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     defer r.close();
     try testing.expectError(error.WorkspaceCaptureTurnClosed, r.saveWorkspaceCapture(mine, capture_start_a, .start));
@@ -12998,7 +10947,6 @@ test "workspace capture: a compacted session gives the model the same messages a
         }
         var summary = "turns one and two".*;
         try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 2, .compaction_count = 1 }, false, .{ .turns = 2 });
-        // A turn after the compaction, and one a crash leaves open.
         if (with_captures) _ = try saveCapture(s, capture_start_b, .start);
         try s.appendProgress(.{ .text = @constCast("four") }, .{}, .{});
         if (with_captures) _ = try saveCapture(s, capture_end_b, .end);
@@ -13023,7 +10971,6 @@ test "workspace capture: a compacted session gives the model the same messages a
     try expectSameHistory(a, restored[1].history, restored[0].history);
 }
 
-/// `{"x":"xx…x"}`, exactly `len` bytes long. `a` owns it.
 fn objectOfLength(a: Allocator, len: usize) ![]u8 {
     const bytes = try a.alloc(u8, len);
     @memset(bytes, 'x');
@@ -13032,8 +10979,6 @@ fn objectOfLength(a: Allocator, len: usize) ![]u8 {
     return bytes;
 }
 
-/// Ends `s` as a killed process would: its lock and files let go with
-/// nothing more written, and what it held only in memory gone.
 fn crashSession(s: *Session) void {
     s.host.detach();
     s.handle.inner.abandon();
@@ -13054,8 +10999,6 @@ test "workspace capture: a start in a turn already on disk is written at once an
     try s.appendProgress(user, .{}, .{});
     try testing.expect(try saveCapture(s, capture_start_a, .start));
     try expectLines(&.{ "turn_started", "item user", "capture " ++ capture_start_a }, try turnLines(a, t.store.manager, s.id()));
-    // The capture is no streamed piece: the next stream write and the
-    // commit add only their own pieces.
     try s.appendProgress(user, .{}, .{});
     try commitCaptured(s, .{ .assistant = .{ .user = user, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
     try expectLines(&.{
@@ -13078,12 +11021,10 @@ test "workspace capture: a start before the turn is on disk rides with the turn'
     const a = arena.allocator();
     var model = "m".*;
 
-    // The first stream write.
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     try testing.expect(!try saveCapture(s, capture_start_a, .start));
     try testing.expect(!try saveCapture(s, capture_start_b, .start));
-    // Held in memory only: nothing is on disk yet.
     try testing.expect(!s.saved());
     try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
     try expectLines(&.{
@@ -13093,13 +11034,11 @@ test "workspace capture: a start before the turn is on disk rides with the turn'
         "item user",
     }, try turnLines(a, t.store.manager, s.id()));
 
-    // A turn opened before its first piece, as a subagent child's or an ACP prompt's.
     const opened = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer opened.close();
     try testing.expect(!try saveCapture(opened, capture_start_a, .start));
     try opened.beginTurn();
     try expectLines(&.{ "turn_started", "capture " ++ capture_start_a }, try turnLines(a, t.store.manager, opened.id()));
-    // Written once: the stream that follows does not write it again.
     try opened.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
     try expectLines(&.{ "turn_started", "capture " ++ capture_start_a, "item user" }, try turnLines(a, t.store.manager, opened.id()));
 }
@@ -13116,24 +11055,20 @@ test "workspace capture: ends join the closing batch before turn_committed or tu
     defer s.close();
     const language = types.ConversationLanguage.default();
 
-    // A committed turn with two repositories.
     const user: types.UserTurn = .{ .text = @constCast("one") };
     try s.appendProgress(user, .{}, .{});
     try testing.expect(try saveCapture(s, capture_start_a, .start));
     try testing.expect(try saveCapture(s, capture_start_b, .start));
     try testing.expect(!try saveCapture(s, capture_end_a, .end));
     try testing.expect(!try saveCapture(s, capture_end_b, .end));
-    // Ends wait for the close.
     try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, s.id(), workspace_capture_type));
     try commitCaptured(s, .{ .assistant = .{ .user = user, .assistant = @constCast("done") } }, language);
 
-    // A cancelled turn.
     const next: types.UserTurn = .{ .text = @constCast("two") };
     try s.appendProgress(next, .{}, .{});
     try testing.expect(!try saveCapture(s, capture_end_a, .end));
     try commitCaptured(s, .{ .interrupted = .{ .user = next, .terminal_reason = .cancelled } }, language);
 
-    // A turn never streamed, which its commit writes whole.
     try testing.expect(!try saveCapture(s, capture_start_b, .start));
     try testing.expect(!try saveCapture(s, capture_end_b, .end));
     try commitCaptured(s, assistantTurn("three", "ok"), language);
@@ -13218,7 +11153,6 @@ test "workspace capture: a resumed session keeps its captures, and its history n
     try commitCaptured(s, .{ .assistant = .{ .user = user, .assistant = @constCast("done") } }, language);
     const id = try a.dupe(u8, s.id());
     s.close();
-    // The same turn without captures, for the history it should give.
     const plain = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try plain.appendProgress(user, .{}, .{});
     try commitCaptured(plain, .{ .assistant = .{ .user = user, .assistant = @constCast("done") } }, language);
@@ -13235,7 +11169,6 @@ test "workspace capture: a resumed session keeps its captures, and its history n
     defer expected.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), restored.history.len);
     try testing.expectEqual(expected.history.len, restored.history.len);
-    // Each turn, as the model's messages are built from it, is the same.
     var got: std.ArrayList(Event) = .empty;
     var want: std.ArrayList(Event) = .empty;
     try session_event.appendHistoryTurnConversationEvents(a, &got, restored.history[0]);
@@ -13245,7 +11178,6 @@ test "workspace capture: a resumed session keeps its captures, and its history n
         try testing.expectEqualStrings(try encodePiece(a, want_event), try encodePiece(a, got_event));
     }
 
-    // The resumed session goes on, and every capture stays where it was.
     const again: types.UserTurn = .{ .text = @constCast("again") };
     try r.appendProgress(again, .{}, .{});
     try testing.expect(try saveCapture(r, capture_start_b, .start));
@@ -13306,7 +11238,6 @@ test "workspace capture: a fork keeps the captures of the turns it copies, and o
     try testing.expectEqual(@as(usize, 1), restored.history.len);
     try testing.expectEqualStrings("first", restored.history[0].assistant.user.text);
 
-    // The fork takes captures of its own; the source is untouched.
     try testing.expect(!try saveCapture(copy, capture_start_b, .start));
     try commitCaptured(copy, assistantTurn("other second", "2b"), language);
     try expectLines(source, try turnLines(a, t.store.manager, s.id()));
@@ -13320,14 +11251,10 @@ test "workspace capture: a reader that does not know the item type skips it" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // An older fx maps item types to pieces with `pieceKind` and leaves
-    // out a type it has no piece for (D17); this build has none for it either.
     try testing.expectEqual(@as(?PieceKind, null), pieceKind(workspace_capture_type));
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitCaptured(s, assistantTurn("first", "1"), types.ConversationLanguage.default());
-    // Items no reader of this build knows, written as a newer fx would,
-    // around the pieces of a turn.
     const user_piece = try encodePiece(a, .{ .user = .{ .text = "second" } });
     const end_piece = try encodePiece(a, .{ .turn_completed = .{} });
     _ = try s.handle.append(&.{
@@ -13358,11 +11285,8 @@ test "workspace capture: a commit of an earlier turn never takes the captures of
     const a = arena.allocator();
     var model = "m".*;
     const language = types.ConversationLanguage.default();
-    // The arena owns the result handle `prepareTurn` gives the turn.
     const s = try Session.create(a, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    // ACP commits the interrupted turn of the previous prompt once the next
-    // prompt has started (`src/acp/prompt.zig` `persistAcpHistoryTurn`).
     const next = s.beginCaptureTurn();
     try testing.expect(!try s.saveWorkspaceCapture(next, capture_start_b, .start));
     try testing.expect(!try s.saveWorkspaceCapture(next, capture_end_b, .end));
@@ -13372,7 +11296,6 @@ test "workspace capture: a commit of an earlier turn never takes the captures of
     try s.commitTurn(turn, language);
     const first = try turnLines(a, t.store.manager, s.id());
     try testing.expectEqual(@as(usize, 0), countCaptureLines(first, capture_start_b) + countCaptureLines(first, capture_end_b));
-    // The token is still the next turn's, and its captures go with it.
     const two: types.UserTurn = .{ .text = @constCast("two") };
     try s.appendProgress(two, .{}, .{});
     try s.commitTurnWithCaptures(.{ .assistant = .{ .user = two, .assistant = @constCast("2") } }, language, next);
@@ -13393,13 +11316,10 @@ test "workspace capture: a plain commit of an earlier turn supersedes the next t
     const language = types.ConversationLanguage.default();
     const s = try Session.create(a, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    // ACP's next prompt opens its turn, with its start, before the previous
-    // prompt's interrupted turn is committed.
     const next = s.beginCaptureTurn();
     try testing.expect(!try s.saveWorkspaceCapture(next, capture_start_b, .start));
     try s.beginTurn();
     try s.commitTurn(assistantTurn("earlier", "e"), language);
-    // The next turn writes its start again in its own turn.
     const two: types.UserTurn = .{ .text = @constCast("two") };
     try s.appendProgress(two, .{}, .{});
     try testing.expect(!try s.saveWorkspaceCapture(next, capture_end_b, .end));
@@ -13435,8 +11355,6 @@ test "workspace capture: a late commit of a kept ended turn supersedes the next 
     const language = types.ConversationLanguage.default();
     const s = try Session.create(a, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    // The first turn ends with nothing on disk; the next begins, keeping it,
-    // and opens its own turn with its start before the first one commits.
     const first = s.beginCaptureTurn();
     try testing.expect(!try s.saveWorkspaceCapture(first, capture_end_a, .end));
     const second = s.beginCaptureTurnKeeping(first);
@@ -13478,11 +11396,8 @@ test "workspace capture: a turn prepareTurn opened for a kept ended turn stays t
     const a = arena.allocator();
     var model = "m".*;
     const language = types.ConversationLanguage.default();
-    // The arena owns the result handle `prepareTurn` gives the turn.
     const s = try Session.create(a, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    // The UI prepares the first turn, which opens it with no token, and the
-    // next prompt begins, keeping it, before the UI's commit.
     const first = s.beginCaptureTurn();
     try testing.expect(!try s.saveWorkspaceCapture(first, capture_end_a, .end));
     var with_result: TurnWithResult = .{};
@@ -13542,7 +11457,6 @@ test "workspace capture: a retried commit of the same turn writes its captures o
         if (result) |_| {} else |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             failures += 1;
-            // The TUI's pacer retries the same turn after a failed save.
             try s.commitTurnWithCaptures(final, language, token);
         }
         const lines = try turnLines(a, t.store.manager, s.id());
@@ -13555,8 +11469,6 @@ test "workspace capture: a retried commit of the same turn writes its captures o
     try testing.expect(failures > 0);
 }
 
-/// Leaves `s` with a failed turn open: a start capture on disk, a commit
-/// that failed, and the next turn's token begun, which marks it stale.
 fn leaveStaleTurn(s: *Session, failing: *std.testing.FailingAllocator) !void {
     const one: types.UserTurn = .{ .text = @constCast("one") };
     var extra: usize = 0;
@@ -13581,7 +11493,6 @@ test "workspace capture: a recovery record is not saved into a failed turn left 
     const s = try Session.create(failing.allocator(), &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     try leaveStaleTurn(s, &failing);
-    // The host takes the record with the fresh turn's first write instead.
     try testing.expect(!try s.saveRecovery(.{ .save = .{ .record = @splat(7) } }));
     try s.appendProgressWithRecord(.{ .text = @constCast("two") }, .{}, null, .{}, .{ .save = .{ .record = @splat(7) } });
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), superseded_type));
@@ -13621,7 +11532,6 @@ test "workspace capture: a start for the next token waits while an earlier token
     const two: types.UserTurn = .{ .text = @constCast("two") };
     _ = s.beginCaptureTurn();
     try s.appendProgress(one, .{}, .{});
-    // The next prompt begins before the earlier turn is committed.
     const next = s.beginCaptureTurn();
     try testing.expect(!try s.saveWorkspaceCapture(next, capture_start_b, .start));
     try s.commitTurn(.{ .assistant = .{ .user = one, .assistant = @constCast("1") } }, language);
@@ -13640,16 +11550,13 @@ test "workspace capture: a start already in a committed turn never marks a later
     const a = arena.allocator();
     var model = "m".*;
     const language = types.ConversationLanguage.default();
-    // The arena owns the result handle `prepareTurn` gives the turn.
     const s = try Session.create(a, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     const one: types.UserTurn = .{ .text = @constCast("one") };
     const token = s.beginCaptureTurn();
     try testing.expect(!try s.saveWorkspaceCapture(token, capture_start_a, .start));
     try s.appendProgress(one, .{}, .{});
-    // Committed without its token, the start stays in this turn.
     try s.commitTurn(.{ .assistant = .{ .user = one, .assistant = @constCast("1") } }, language);
-    // An earlier turn's commit opens a turn for no capture turn.
     var earlier = TurnWithResult{};
     var turn = earlier.turn(.{ .text = @constCast("two") });
     try s.prepareTurn(&turn);
@@ -13668,7 +11575,6 @@ test "workspace capture: a compaction never keeps from a failed turn left open" 
     const s = try Session.create(failing.allocator(), &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     try leaveStaleTurn(s, &failing);
-    // The cut falls in the active turn, whose fresh turn is not on disk.
     var summary = "summary".*;
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 0, .compaction_count = 1 }, true, .{ .turns = s.turn_numbers.items.len, .tool_steps = 1 });
     try testing.expectEqual(@as(?u64, null), s.trim.turn);
@@ -13693,7 +11599,6 @@ test "workspace capture: a payload that is not one JSON object, or too large for
         "{}{}",
         " {}",
         "{} ",
-        // A raw line break would split the log line.
         "{\n\"a\":1}",
         "{\"a\":1}\r",
         "{\"a\":\"\xff\"}",
@@ -13705,7 +11610,6 @@ test "workspace capture: a payload that is not one JSON object, or too large for
             try testing.expectError(error.InvalidWorkspaceCapture, saveCapture(s, payload, .end));
         }
     }
-    // The largest payload stays one inline item; one byte more is refused.
     const largest = try objectOfLength(a, max_workspace_capture_bytes);
     const too_large = try objectOfLength(a, max_workspace_capture_bytes + 1);
     try testing.expectError(error.WorkspaceCaptureTooLarge, saveCapture(s, too_large, .start));
@@ -13713,7 +11617,6 @@ test "workspace capture: a payload that is not one JSON object, or too large for
     try testing.expectEqual(@as(usize, 0), s.captures.items.len);
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), workspace_capture_type));
     try testing.expect(try saveCapture(s, largest, .start));
-    // Newest first; the manager may have put a snapshot after it.
     var page = try t.store.manager.read(testing.allocator, s.id(), .end, .backward, 4);
     defer page.deinit();
     const piece = for (page.entries) |entry| {
@@ -13771,19 +11674,16 @@ test "workspace capture: a start held for a turn not on disk is lost to a crash,
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try s.commitTurn(assistantTurn("first", "1"), types.ConversationLanguage.default());
     const before = try turnLines(a, t.store.manager, s.id());
-    // The window: held in memory until the turn's first write.
     try testing.expect(!try saveCapture(s, capture_start_a, .start));
     const id = try a.dupe(u8, s.id());
     crashSession(s);
 
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     try expectLines(before, try turnLines(a, t.store.manager, id));
-    // A close drops what it holds the same way.
     try testing.expect(!try saveCapture(r, capture_start_b, .start));
     r.close();
     try expectLines(before, try turnLines(a, t.store.manager, id));
 
-    // A new session that never reached the disk leaves nothing at all.
     const fresh = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try testing.expect(!try saveCapture(fresh, capture_start_a, .start));
     const fresh_id = try a.dupe(u8, fresh.id());
@@ -13903,7 +11803,6 @@ test "a dropped open turn discards its held workspace captures, so the next turn
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     errdefer s.close();
-    // The turn opens with its start capture written, and its end capture is held.
     const dropped = s.beginCaptureTurn();
     try testing.expect(!try s.saveWorkspaceCapture(dropped, capture_start_a, .start));
     try s.beginTurn();
@@ -13912,7 +11811,6 @@ test "a dropped open turn discards its held workspace captures, so the next turn
     try s.dropOpenTurn("dropped_failure");
     try testing.expectEqual(@as(usize, 0), s.captures.items.len);
 
-    // ACP opens the next turn with beginTurn, before it begins that turn's captures.
     try s.beginTurn();
     try s.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
     try commitCaptured(s, assistantTurn("next", "2"), types.ConversationLanguage.default());
@@ -13944,7 +11842,6 @@ test "a dropped open turn traces the captures it wrote and the ones it held" {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    // The start capture is written when its turn opens, and the end capture is held.
     const dropped = s.beginCaptureTurn();
     try testing.expect(!try s.saveWorkspaceCapture(dropped, capture_start_a, .start));
     try s.beginTurn();
@@ -13959,14 +11856,12 @@ test "a dropped open turn traces the captures it wrote and the ones it held" {
     try testing.expect(std.mem.find(u8, trace, "reason=dropped_turn held=1 written=1\n") != null);
 }
 
-/// The restored history of session `s` as JSON, in `a`.
 fn historyJsonOf(s: *Session, a: Allocator) ![]u8 {
     var restored = try s.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
     return historyJson(a, restored.history);
 }
 
-/// `historyJsonOf` for session `id`, as a fresh resume reads it.
 fn resumedHistoryJson(t: *TestHome, a: Allocator, id: []const u8) ![]u8 {
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     defer r.close();
@@ -13990,18 +11885,15 @@ test "a dropped open continuation keeps the restored history, leaves the stopped
     s.close();
     const before = try resumedHistoryJson(&t, a, id);
 
-    // The continuation begins with the yielded turn's base, and the drop closes it.
     const c = try resumeContinuing(&t, id);
     errdefer c.close();
     try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
     try c.dropOpenTurn("dropped_failure");
     try testing.expect(!c.continues_yielded);
-    // Readers drop the continuation whole, so the yielded turn stands again.
     try testing.expect((try c.interruptedRequest()).?.yielded);
     try testing.expectEqualStrings(before, try historyJsonOf(c, a));
     const markers = try countItems(t.store.manager, id, continued_type);
 
-    // The next turn in the same session writes no continuation marker.
     try c.beginTurn();
     try c.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
     try c.commitTurn(assistantTurn("next", "2"), types.ConversationLanguage.default());
@@ -14019,7 +11911,6 @@ test "a crash while a tool runs keeps the text of the message that issued it (D5
     const call: types.ToolCall = .{ .id = "call_1", .name = "bash", .arguments_json = "{\"command\":\"bash build.sh\"}" };
     const plan = "It makes .build and prints forty steps. Running it now.";
     try s.appendProgress(user, .{}, .{ .calls = &.{call}, .assistant = plan });
-    // Saved once with its calls; the same step reported again adds nothing.
     try s.appendProgress(user, .{}, .{ .calls = &.{call}, .assistant = plan });
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -14050,7 +11941,6 @@ test "text an earlier step finished with never lands on a later running step wit
     const first: types.ToolCall = .{ .id = "call-1", .name = "shell", .arguments_json = "{}" };
     const second: types.ToolCall = .{ .id = "call-2", .name = "bash", .arguments_json = "{\"command\":\"sleep 9\"}" };
     try s.appendProgress(user, .{}, .{ .calls = &.{first}, .assistant = "plan A" });
-    // The first step finishes with its text; the second runs with none.
     var results = [_]types.PersistedToolResult{.{
         .tool_call_id = @constCast("call-1"),
         .tool_name = @constCast("shell"),
@@ -14098,7 +11988,6 @@ test "a crash answers only the running calls its turn does not already hold" {
         .{ .item = .{ .type = "user", .data = user_piece } },
         .{ .item = .{ .type = running_type, .data = first } },
         .{ .item = .{ .type = running_type, .data = second } },
-        // The turn already holds call_1, as its one pending call.
         .{ .item = .{ .type = "tool_call", .data = first } },
         .{ .turn_interrupted = .crash },
     }, 2000);
@@ -14121,7 +12010,6 @@ test "a crash answers only the running calls its turn does not already hold" {
     try testing.expectEqualStrings(unfinished_tool_output, step.tool_results[0].output);
 }
 
-/// A running item whose call's arguments nest `depth` levels, the shape an older fx saved.
 fn nestedRunningPiece(alloc: Allocator, call_id: []const u8, depth: usize) ![]u8 {
     const opening = try alloc.alloc(u8, depth - 1);
     @memset(opening, '[');
@@ -14223,7 +12111,6 @@ test "fork points leave out turns a subagent's report or message opened, also af
     try testing.expectEqual(@as(usize, 2), live.len);
     try testing.expectEqualStrings("first", live[0].prompt);
     try testing.expectEqualStrings("second", live[1].prompt);
-    // "second" keeps its own turn, so a fork before it still holds the report's turns.
     try testing.expect(live[1].turn > live[0].turn + 2);
 
     const id = try testing.allocator.dupe(u8, s.id());
@@ -14261,7 +12148,6 @@ test "a fork holds the turns before its prompt under a new id and leaves the sou
     try testing.expectEqual(@as(usize, 2), restored.history.len);
     try testing.expectEqualStrings("second", restored.history[1].assistant.user.text);
     try testing.expectEqualStrings("Plan (fork)", restored.title.?);
-    // The fork goes on as any session does; the source is still untouched.
     try commitPrompt(copy, "a different third");
     try testing.expectEqual(source_lines, try lineCount(t.store.manager, s.id()));
 }
@@ -14294,7 +12180,6 @@ test "a session whose first turn never ended takes its first prompt as title at 
     try s.appendProgress(.{ .text = @constCast("Why is the sky orange at dusk?") }, .{}, .{});
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
-    // The first turn never ends through fx, as when fx is killed.
     s.close();
     try testing.expectEqual(@as(usize, 0), try countTitleSets(t.store.manager, id));
 
@@ -14308,7 +12193,6 @@ test "a session whose first turn never ended takes its first prompt as title at 
     const title = (try storedTitle(r)) orelse return error.TestExpectedTitle;
     defer testing.allocator.free(title);
     try testing.expectEqualStrings("Why is the sky orange at dusk?", title);
-    // Written once; later turns leave it.
     try r.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("again") }, .assistant = @constCast("ok") } }, types.ConversationLanguage.default());
     try testing.expectEqual(@as(usize, 1), try countTitleSets(t.store.manager, id));
 }
@@ -14347,7 +12231,6 @@ test "a finished turn keeps no trace of its running calls" {
     const call: types.ToolCall = .{ .id = "call_9", .name = "bash", .arguments_json = "{}" };
     try s.appendProgress(user, .{}, .{ .calls = &.{call} });
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("answered") } }, types.ConversationLanguage.default());
-    // The next turn starts with nothing saved as running.
     try testing.expectEqual(@as(usize, 0), s.running.items.len);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -14375,8 +12258,6 @@ test "the history splits into compaction cycles that Ctrl+O reads one at a time"
     var first = "turns one and two".*;
     try s.commitCompaction(.{ .summary = &first, .removed_turn_count = 2, .compaction_count = 1 }, false, null);
     try s.commitTurn(assistantTurn("three", "3"), language);
-    // The model keeps turn three after this compaction; the display cycle
-    // still starts at the compaction line.
     var second = "turn three".*;
     try s.commitCompaction(.{ .summary = &second, .removed_turn_count = 1, .compaction_count = 2 }, false, .{ .turns = 1 });
     try s.commitTurn(assistantTurn("four", "4"), language);
@@ -14398,7 +12279,6 @@ test "the history splits into compaction cycles that Ctrl+O reads one at a time"
             for (self.prompts.items, want) |got, expected| try testing.expectEqualStrings(expected, got);
         }
     };
-    // Walking back from the newest compaction finds both boundaries.
     const newest = (try s.previousCompactionCursor(testing.allocator, null)).cursor.?;
     const older = (try s.previousCompactionCursor(testing.allocator, newest)).cursor.?;
     try testing.expect(older.offset < newest.offset);
@@ -14460,7 +12340,6 @@ test "a cycle reader reads a compaction cycle on another thread, and after its s
     var reader = try s.cycleReader(testing.allocator);
     defer reader.deinit();
 
-    // While the session is open, through its own log.
     var visitor: Visitor = .{};
     var damaged = true;
     var failure: ?anyerror = null;
@@ -14470,7 +12349,6 @@ test "a cycle reader reads a compaction cycle on another thread, and after its s
     try testing.expect(!damaged);
     try visitor.expectPrompts(&.{ "one", "two" });
 
-    // The session closes under the reader, which reads on through the manager.
     s.close();
     open = false;
     try testing.expect(!try reader.visitHistoryCycle(testing.allocator, newest, &visitor));
@@ -14496,13 +12374,10 @@ test "a damaged line in a compaction cycle shows that cycle's turns before it an
     var third = "turn two".*;
     try s.commitCompaction(.{ .summary = &third, .removed_turn_count = 1, .compaction_count = 3 }, false, null);
     try s.commitTurn(assistantTurn("three", "3"), language);
-    // The compaction lines that open cycles 3, 2 and 1.
     const opens_three = (try s.previousCompactionCursor(testing.allocator, null)).cursor.?;
     const opens_two = (try s.previousCompactionCursor(testing.allocator, opens_three)).cursor.?;
     const opens_one = (try s.previousCompactionCursor(testing.allocator, opens_two)).cursor.?;
 
-    // One byte of cycle 1's second prompt changes while the session is open,
-    // so that line's checksum fails.
     const io = io_mod.getIo();
     const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", s.id(), "log.jsonl" });
     defer testing.allocator.free(log_path);
@@ -14533,17 +12408,12 @@ test "a damaged line in a compaction cycle shows that cycle's turns before it an
     var cycles = try s.cycleReader(testing.allocator);
     defer cycles.deinit();
     var visitor: Visitor = .{};
-    // Forward, cycle 1 shows its turn before the damage and says the read
-    // stopped there; the other cycles read whole.
     try testing.expect(try cycles.visitHistoryCycle(testing.allocator, opens_one, &visitor));
     try visitor.expectPrompts(&.{"one-a"});
     try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, opens_two, &visitor));
     try visitor.expectPrompts(&.{"two"});
     try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, null, &visitor));
     try visitor.expectPrompts(&.{"zero"});
-    // Backward, the search across cycle 2 still finds the line opening it,
-    // and the search across cycle 1 stops at the damage and says so instead
-    // of calling it the log's start.
     try testing.expectEqual(Session.PreviousCompaction{ .cursor = opens_two }, try s.previousCompactionCursor(testing.allocator, opens_three));
     try testing.expectEqual(Session.PreviousCompaction{ .cursor = null, .damaged = true }, try s.previousCompactionCursor(testing.allocator, opens_two));
 }
@@ -14578,14 +12448,11 @@ test "a resume right after a compaction shows the cycle before it" {
     try s.commitTurn(assistantTurn("two", "2"), language);
     var first = "turns one and two".*;
     try s.commitCompaction(.{ .summary = &first, .removed_turn_count = 2, .compaction_count = 1 }, false, null);
-    // Nothing since the compaction: the cycle before it comes back.
     try testing.expect(try s.visitHistorySinceCompaction(testing.allocator, &visitor));
     try visitor.expectPrompts(&.{ "one", "two" });
     try s.commitTurn(assistantTurn("three", "3"), language);
     try testing.expect(!try s.visitHistorySinceCompaction(testing.allocator, &visitor));
     try visitor.expectPrompts(&.{"three"});
-    // A second compaction with nothing after it brings back only the cycle
-    // between the two.
     var second = "turn three".*;
     try s.commitCompaction(.{ .summary = &second, .removed_turn_count = 1, .compaction_count = 2 }, false, null);
     try testing.expect(try s.visitHistorySinceCompaction(testing.allocator, &visitor));
@@ -14608,8 +12475,6 @@ test "a compaction inside an open turn starts its display cycle at that turn's p
             return .{ .item = .{ .type = "assistant", .data = try encodePiece(alloc, .{ .assistant = .{ .text = text } }) } };
         }
     };
-    // As an overflow compaction writes it: the request that overflowed is
-    // compacted after its prompt, and the turn goes on after the summary.
     const id = "1786460757753-split";
     const imported = try t.store.manager.openImport(.{ .id = id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
     _ = try imported.appendAt(&.{
@@ -14653,11 +12518,8 @@ test "a compaction inside an open turn starts its display cycle at that turn's p
         }
     };
     var visitor: Visitor = .{};
-    // Resume holds the split turn whole, from its prompt.
     try testing.expect(!try r.visitHistorySinceCompaction(testing.allocator, &visitor));
     try visitor.expectPrompts(&.{ "split", "after" });
-    // Ctrl+O: the cycle before leaves the split turn out, and the one the
-    // compaction opens shows it whole.
     const compaction = (try r.previousCompactionCursor(testing.allocator, null)).cursor.?;
     var cycles = try r.cycleReader(testing.allocator);
     defer cycles.deinit();
@@ -14701,23 +12563,18 @@ test "the history visit shows every turn, even those a compaction summarized" {
     try s.visitHistory(testing.allocator, &visitor);
     try testing.expectEqual(@as(usize, 3), visitor.prompts.items.len);
     for (visitor.prompts.items, [_][]const u8{ "one", "two", "three" }) |got, want| try testing.expectEqualStrings(want, got);
-    // The visit leaves what resume and compaction rely on unchanged.
     try testing.expectEqualSlices(?u64, numbers, s.turn_numbers.items);
 
-    // A visitor that fails stops the visit without leaking its turn.
     var failing: Visitor = .{ .fail_at = 1 };
     defer failing.deinit();
     try testing.expectError(error.ConsumerFailed, s.visitHistory(testing.allocator, &failing));
     try testing.expectEqual(@as(usize, 1), failing.prompts.items.len);
 
-    // A visitor may call back into the session, as the app does to read a
-    // command replay's side file while it draws a turn.
     const Reentrant = struct {
         session: *Session,
         visits: usize = 0,
 
         pub fn append(self: *@This(), _: types.HistoryTurn) !void {
-            // Fails rather than hangs if the visit holds the adapter's lock.
             if (!self.session.mutex.tryLock()) return error.VisitHeldSessionLock;
             self.session.mutex.unlock(io_mod.getIo());
             _ = try self.session.childCapability();
@@ -14728,7 +12585,6 @@ test "the history visit shows every turn, even those a compaction summarized" {
     try s.visitHistory(testing.allocator, &reentrant);
     try testing.expectEqual(@as(usize, 3), reentrant.visits);
 
-    // Resume still starts from the summary.
     var restored = try s.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 2), restored.history.len);
@@ -14744,7 +12600,6 @@ test "a tool result backed only by its command replay streams as it commits" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("run it") };
     var calls = [_]types.ToolCall{.{ .id = "call-1", .name = "shell", .arguments_json = "{}" }};
-    // As a shell result arrives with `.required` command replay: no result file yet.
     var results = [_]types.PersistedToolResult{.{
         .tool_call_id = @constCast("call-1"),
         .tool_name = @constCast("shell"),
@@ -14761,15 +12616,12 @@ test "a tool result backed only by its command replay streams as it commits" {
     const streamed = s.stored_results.get("call-1").?;
     const written = try (try s.childCapability()).readBlob(testing.allocator, .tool_results, streamed, 1024);
     defer testing.allocator.free(written);
-    // The commit gets the agent's own turn, still without a result file;
-    // preparing it fills in the handle and preview.
     try testing.expectEqual(@as(?[]u8, null), results[0].output_handle);
     try testing.expectEqualStrings("REPLAY_ONLY_OUTPUT", written);
     var turn: types.HistoryTurn = .{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = execution } };
     try s.prepareTurn(&turn);
     defer testing.allocator.free(results[0].output_handle.?);
     defer testing.allocator.free(results[0].preview.?);
-    // The same blob: its name is its content's hash.
     try testing.expectEqualStrings(streamed, results[0].output_handle.?);
     try s.commitTurn(turn, types.ConversationLanguage.default());
     const id = try testing.allocator.dupe(u8, s.id());
@@ -14826,13 +12678,10 @@ test "an edit's review rows are saved beside its tool result in the shape older 
     defer testing.allocator.free(id);
     s.close();
 
-    // Streamed, then committed: one result and one review, nothing redone.
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, superseded_type));
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, "tool_result"));
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, file_review_type));
 
-    // The result's presentation has only the fields older fx versions know,
-    // and no lifecycle id: the preview-only shape they write themselves.
     const data = try firstItemData(t.store.manager, id, "tool_result");
     defer testing.allocator.free(data);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{});
@@ -14843,7 +12692,6 @@ test "an edit's review rows are saved beside its tool result in the shape older 
     for (released_fields) |field| try testing.expect(presentation.contains(field));
     try testing.expect(presentation.get("lifecycle_id").? == .null);
 
-    // Resume puts the rows and their lifecycle id back on the edit.
     const history = try detailHistory(.{ .store = &t.store, .id = id }, testing.allocator);
     defer types.freeHistoryTurnSlice(testing.allocator, history);
     const restored = history[0].assistant.execution.tool_steps[0].tool_results[0].committed_file_presentation.?;
@@ -14893,15 +12741,12 @@ test "streamed pieces stand by their bytes, and only a restamped result needs pa
     const a = arena.allocator();
     const user: Event = .{ .user = .{ .text = "read them" } };
     const streamed = try encodeAll(a, &.{ user, resultEvent("call-1", "one", 100), resultEvent("call-2", "two", 101) });
-    // A rebuild that kept every stamp, with one more result.
     try testing.expectEqual(@as(?usize, 0), reparsedPrefix(testing.allocator, streamed, try encodeAll(a, &.{
         user, resultEvent("call-1", "one", 100), resultEvent("call-2", "two", 101), resultEvent("call-3", "three", 102),
     })));
-    // A rebuild that stamped each result again still stands, by parsing.
     try testing.expectEqual(@as(?usize, 2), reparsedPrefix(testing.allocator, streamed, try encodeAll(a, &.{
         user, resultEvent("call-1", "one", 200), resultEvent("call-2", "two", 201),
     })));
-    // Other content, or a missing piece, no longer stands.
     try testing.expectEqual(@as(?usize, null), reparsedPrefix(testing.allocator, streamed, try encodeAll(a, &.{
         user, resultEvent("call-1", "uno", 100), resultEvent("call-2", "two", 101),
     })));
@@ -14922,7 +12767,6 @@ fn readResult(call_id: []const u8, output: []const u8, stamp: i64) types.Persist
     };
 }
 
-/// The stamp of the one tool result a session's only turn restores with.
 fn restoredStamp(t: *TestHome, id: []const u8) !i64 {
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
     defer r.close();
@@ -14969,8 +12813,6 @@ test "a result its tool already stored streams with the preview its commit gives
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("read the saved page") };
     var calls = [_]types.ToolCall{.{ .id = "call-1", .name = "read_tool_result", .arguments_json = "{}" }};
-    // A clipped page read_tool_result stored itself: a handle and no
-    // preview, and too long for its piece to show it whole instead.
     const page: [session_event.max_conversation_preview_bytes + 1]u8 = @splat('p');
     var results = [_]types.PersistedToolResult{readResult("call-1", &page, 100)};
     results[0].tool_name = @constCast("read_tool_result");
@@ -15004,7 +12846,6 @@ test "a result rebuilt with other content supersedes its stream and is written a
     results[0].status = .failure;
     results[0].created_at_ms = 200;
     try s.appendProgress(user, execution, .{});
-    // The turn written afresh holds the rebuild, its stamp included.
     const written = for (s.streamed.items) |bytes| {
         if (std.mem.find(u8, bytes, "\"artifact_ref\"") != null) break bytes;
     } else return error.TestExpectedStreamedResult;
@@ -15045,7 +12886,6 @@ test "a turn ended by a close or a crash comes back interrupted" {
     defer arena.deinit();
     const user_piece = try encodePiece(arena.allocator(), .{ .user = .{ .text = "unfinished" } });
 
-    // A close in the middle of a turn: the manager ends it `closed`.
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     try s.commitTurn(assistantTurn("done", "yes"), language);
@@ -15063,7 +12903,6 @@ test "a turn ended by a close or a crash comes back interrupted" {
         try testing.expectEqual(types.InterruptedTerminalReason.cancelled, restored.history[1].interrupted.terminal_reason);
     }
 
-    // A crash, written through the API as the v1 converter writes one.
     const crashed_id = "1786460757753-crash";
     const imported = try t.store.manager.openImport(.{ .id = crashed_id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
     _ = try imported.appendAt(&.{ .turn_started, .{ .item = .{ .type = "user", .data = user_piece } }, .{ .turn_interrupted = .crash } }, 2000);
@@ -15115,8 +12954,6 @@ test "each later compaction keeps only the turns after its cut" {
     try s.commitTurn(assistantTurn("two", "2"), language);
     var first = "turn one".*;
     try s.commitCompaction(.{ .summary = &first, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 });
-    // From here fx's history starts with the summary, and each cut counts
-    // only the raw turns after it, so `.turns = 1` keeps the newest turn.
     try s.commitTurn(assistantTurn("three", "3"), language);
     var second = "turns one and two".*;
     try s.commitCompaction(.{ .summary = &second, .removed_turn_count = 2, .compaction_count = 2 }, false, .{ .turns = 1 });
@@ -15179,8 +13016,6 @@ test "a compaction inside a turn leaves the steps it covers out of that turn on 
     defer testing.allocator.free(id);
     s.close();
 
-    // As fx's history after the compaction: the summary, then the turn's
-    // prompt and what came after the cut.
     {
         const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
         defer r.close();
@@ -15195,7 +13030,6 @@ test "a compaction inside a turn leaves the steps it covers out of that turn on 
         try testing.expectEqual(@as(usize, 1), kept.execution.steering.len);
         try testing.expectEqualStrings("after two", kept.execution.steering[0].text);
         try testing.expectEqual(@as(usize, 0), kept.execution.steering[0].after_tool_step_count);
-        // fx's cut counts from the turn as its history now shows it.
         var second = "all three steps".*;
         try r.commitCompaction(.{ .summary = &second, .removed_turn_count = 0, .compaction_count = 2 }, false, .{ .tool_steps = 1, .steering = 1 });
     }
@@ -15230,8 +13064,6 @@ test "a turn an older fx wrote again after a compaction inside it resumes as tha
         .{ .tool_calls = calls[1..2], .tool_results = results[1..2] },
     };
     const user: types.UserTurn = .{ .text = @constCast("two steps") };
-    // That fx streamed the turn's first step, compacted it, then saved only
-    // the step after the cut, so the turn was superseded and written afresh.
     try s.appendProgress(user, .{ .tool_steps = steps[0..1] }, .{});
     var summary = "the first step".*;
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 0, .compaction_count = 1 }, true, .{ .tool_steps = 1 });
@@ -15244,7 +13076,6 @@ test "a turn an older fx wrote again after a compaction inside it resumes as tha
 
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
     defer r.close();
-    // The model gets the turn from the cut, not cut a second time.
     var restored = try r.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 2), restored.history.len);
@@ -15252,7 +13083,6 @@ test "a turn an older fx wrote again after a compaction inside it resumes as tha
     const kept = restored.history[1].assistant;
     try testing.expectEqual(@as(usize, 1), kept.execution.tool_steps.len);
     try testing.expectEqualStrings("call-2", kept.execution.tool_steps[0].tool_calls[0].id);
-    // The transcript shows the turn as written afresh.
     const Steps = struct {
         turns: usize = 0,
         first_call: ?[]u8 = null,
@@ -15274,7 +13104,6 @@ test "a turn an older fx wrote again after a compaction inside it resumes as tha
     try testing.expectEqualStrings("call-2", shown.first_call.?);
 }
 
-/// Two shell steps whose results name their stored bodies.
 const NoteTestSteps = struct {
     calls: [3]types.ToolCall = .{
         .{ .id = "call-1", .name = "shell", .arguments_json = "{}" },
@@ -15325,8 +13154,6 @@ test "a turn's context notes come back on resume at their boundaries, before tha
     defer testing.allocator.free(id);
     s.close();
 
-    // Each note is its own `context_note` item, written before the steering
-    // at its boundary.
     const io = io_mod.getIo();
     const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
     defer testing.allocator.free(log_path);
@@ -15347,8 +13174,6 @@ test "a turn's context notes come back on resume at their boundaries, before tha
     for (notes, execution.context_notes) |want, got| {
         try testing.expectEqualStrings(want.text, got.text);
         try testing.expectEqual(want.after_tool_step_count, got.after_tool_step_count);
-        // Each delivered file comes back with its stamp, including the
-        // largest stamp and an unknown one.
         try testing.expectEqual(want.sources.len, got.sources.len);
         for (want.sources, got.sources) |want_source, got_source| {
             try testing.expectEqualStrings(want_source.path, got_source.path);
@@ -15357,7 +13182,6 @@ test "a turn's context notes come back on resume at their boundaries, before tha
     }
     try testing.expectEqual(@as(usize, 1), execution.steering.len);
     try testing.expectEqual(@as(usize, 1), execution.steering[0].after_tool_step_count);
-    // A turn without notes comes back without any.
     try testing.expectEqual(@as(usize, 0), restored.history[1].assistant.execution.context_notes.len);
 }
 
@@ -15372,8 +13196,6 @@ test "a turn's runtime context comes back on resume, saved once right after its 
     var captured = [_][]u8{ @constCast("<fx-turn-context>\ngit_branch: main\n</fx-turn-context>"), @constCast("Runtime context: permission mode is ask.") };
     var notes = [_]types.PersistedContextNote{.{ .text = @constCast("note at start"), .after_tool_step_count = 0 }};
     const user: types.UserTurn = .{ .text = @constCast("two steps") };
-    // Every save of the turn carries it, so the streamed pieces stay a prefix
-    // of the committed turn.
     try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..1], .context_notes = &notes, .runtime_context = &captured }, .{});
     try s.commitTurn(.{ .assistant = .{
         .user = user,
@@ -15405,7 +13227,6 @@ test "a turn's runtime context comes back on resume, saved once right after its 
     try testing.expectEqual(@as(usize, 1), execution.context_notes.len);
     try testing.expectEqual(captured.len, execution.runtime_context.?.len);
     for (captured, execution.runtime_context.?) |want, got| try testing.expectEqualStrings(want, got);
-    // A later turn that used the saved copy saves none.
     try testing.expect(restored.history[1].assistant.execution.runtime_context == null);
 }
 
@@ -15422,8 +13243,6 @@ test "a turn's toolbox menu and noted hash come back on resume and in a fork, sa
     const noted: types.ToolboxNoted = .{ .entries_hash = 9, .compaction_count = 1 };
     const lang = types.ConversationLanguage.default();
     const user: types.UserTurn = .{ .text = @constCast("first turn") };
-    // The menu is kept before the first step, and every save of the turn
-    // carries it, so the streamed pieces stay a prefix of the committed turn.
     try s.appendProgress(user, .{ .toolbox_menu = menu }, .{});
     try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..1], .runtime_context = &captured, .toolbox_menu = menu }, .{});
     try s.commitTurn(.{ .assistant = .{
@@ -15472,7 +13291,6 @@ test "a turn's toolbox menu and noted hash come back on resume and in a fork, sa
         try testing.expect(restored.history[2].assistant.execution.toolbox_noted == null);
     }
 
-    // A fork copies the turns before its point with their items.
     const points = try r.forkPoints(testing.allocator);
     defer Session.freeForkPoints(testing.allocator, points);
     const copy = try r.fork(testing.allocator, .{ .before_turn = points[2].turn, .workspace = "/w", .host = .app });
@@ -15496,9 +13314,6 @@ test "a turn's effort and update come back on resume, saved once right after its
     const low = types.ReasoningEffort.literal("low");
     const menu: types.SavedToolboxMenu = .{ .text = @constCast("TOOLBOX_MENU_BYTES"), .entries_hash = 3 };
     const user: types.UserTurn = .{ .text = @constCast("two steps") };
-    // The prompt is saved before the runtime context is captured, so the
-    // effort comes first, the toolbox menu after it, and every later save
-    // keeps the same prefix.
     try s.appendProgress(user, .{ .turn_effort = low, .effort_update = low, .toolbox_menu = menu }, .{});
     try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..1], .runtime_context = &captured, .turn_effort = low, .effort_update = low, .toolbox_menu = menu }, .{});
     try s.commitTurn(.{ .assistant = .{
@@ -15544,7 +13359,6 @@ test "a turn's effort and update come back on resume, saved once right after its
     try testing.expect(execution.runtime_context != null);
     try testing.expect(restored.history[1].assistant.execution.turn_effort.? == .auto);
     try testing.expect(restored.history[1].assistant.execution.effort_update == null);
-    // A turn on a model without effort updates saves none.
     try testing.expect(restored.history[2].assistant.execution.turn_effort == null);
 }
 test "a turn stopped right after fx's summary cut it comes back with its runtime context, and the summary with the copy it saved (D94)" {
@@ -15558,10 +13372,7 @@ test "a turn stopped right after fx's summary cut it comes back with its runtime
     try s.commitTurn(assistantTurn("one", "1"), types.ConversationLanguage.default());
     var captured = [_][]u8{@constCast("<fx-turn-context>\nmodel: anthropic/claude-fable-5.2\n</fx-turn-context>")};
     const user: types.UserTurn = .{ .text = @constCast("two steps") };
-    // The turn's first save carries its copy, before its first request.
     try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..2], .runtime_context = &captured }, .{});
-    // The summary inside the turn is one write, with the copy it saved; the
-    // process stops before the turn's next save.
     var summary = "fx-compactor-v1\n{\"earlier\":\"e\",\"runtime_context\":[\"<fx-turn-context>\\nmodel: anthropic/claude-fable-5.2\\n</fx-turn-context>\"]}".*;
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
     const id = try testing.allocator.dupe(u8, s.id());
@@ -15594,8 +13405,6 @@ test "a turn's model call records come back on resume at their steps, each saved
         .{ .at_ms = 4_000, .provider = "gateway", .model = "m", .generation_id = "gen_01JC7P5XQ2M8VZ000000000003", .after_tool_step_count = 2 },
     };
     const user: types.UserTurn = .{ .text = @constCast("two steps") };
-    // The write before the second step's send holds the calls so far, the
-    // one for the step it's about to send last; the commit adds the rest.
     try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..1], .model_calls = calls[0..3] }, .{});
     try s.commitTurn(.{ .assistant = .{
         .user = user,
@@ -15611,8 +13420,6 @@ test "a turn's model call records come back on resume at their steps, each saved
     defer testing.allocator.free(log_path);
     const bytes = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(bytes);
-    // Every write only added to the turn, so none was superseded, and each
-    // record is on one line.
     try testing.expect(std.mem.find(u8, bytes, superseded_type) == null);
     try testing.expectEqual(@as(usize, 4), std.mem.count(u8, bytes, "\"model_call\""));
     for (calls[1..]) |call| try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, call.generation_id.?));
@@ -15639,8 +13446,6 @@ test "steering delivered after a saved call at the same step goes after it, so t
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
-    // An empty reply's call is saved, then a report arrives as steering at
-    // the same boundary, then the next call answers.
     var first = [_]types.ModelCallRecord{
         .{ .at_ms = 1_000, .provider = "gateway", .model = "m", .generation_id = "gen_01JC7P5XQ2M8VZ000000000001" },
     };
@@ -15666,7 +13471,6 @@ test "steering delivered after a saved call at the same step goes after it, so t
     const bytes = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(bytes);
     try testing.expect(std.mem.find(u8, bytes, superseded_type) == null);
-    // In the order they happened, each once.
     const call_one = std.mem.find(u8, bytes, first[0].generation_id.?).?;
     const report = std.mem.find(u8, bytes, "CHILD_REPORT_TEXT").?;
     const call_two = std.mem.find(u8, bytes, both[1].generation_id.?).?;
@@ -15703,7 +13507,6 @@ test "a model call record keeps its request estimate through the session log" {
     try testing.expectEqual(@as(u64, 950), estimate.estimated_input_tokens);
     try testing.expectEqual(@as(?[32]u8, identity), estimate.image_identity);
 
-    // A record an older fx wrote has no estimate, and still reads.
     const older = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"input_tokens\":12}")) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(?types.RequestEstimate, null), older.request_estimate);
     try testing.expectEqual(@as(?u64, 12), older.input_tokens);
@@ -15715,8 +13518,6 @@ test "replay keeps a model call record a newer fx wrote and leaves out one it ca
     const a = arena_state.allocator();
     const newer = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"cost_usd\":0.01}")).?;
     try testing.expectEqualStrings("gateway", newer.provider);
-    // Escape bytes from a provider, an outcome this fx doesn't know, a
-    // negative time, and bytes that aren't JSON.
     try testing.expect((try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"generation_id\":\"gen_\\u001b[2J\"}")) == null);
     try testing.expect((try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"outcome\":\"exploded\"}")) == null);
     try testing.expect((try decodeModelCall(a, "{\"at_ms\":-1,\"provider\":\"gateway\",\"model\":\"m\"}")) == null);
@@ -15732,9 +13533,7 @@ test "the calls a command made through fx mcp call come back on resume with thei
     var fixture: NoteTestSteps = .{};
     fixture.init();
     const user: types.UserTurn = .{ .text = @constCast("page through the list") };
-    // No turn is open before the first write, so there is nothing to save into.
     try testing.expectError(error.NoOpenTurn, s.saveBridgeCall(.{ .call_id = "call-1", .request_id = "fx-mcp-call-0", .tool = "mcp_fixture_echo", .outcome = .completed }));
-    // The shell call is saved as running, then its command's calls end.
     try s.appendProgress(user, .{}, .{ .calls = fixture.calls[0..1] });
     const records = [_]types.BridgeCallRecord{
         .{ .call_id = "call-1", .request_id = "fx-mcp-call-1", .tool = "mcp_fixture_echo", .outcome = .completed },
@@ -15742,7 +13541,6 @@ test "the calls a command made through fx mcp call come back on resume with thei
         .{ .call_id = "call-1", .request_id = "fx-mcp-call-3", .tool = "mcp_fixture_echo", .outcome = .failed },
     };
     for (records) |record| try s.saveBridgeCall(record);
-    // A record a newer fx wrote with an outcome this one doesn't know.
     _ = try s.write(&.{.{ .item = .{ .type = bridge_call_type, .data = "{\"call_id\":\"call-1\",\"request_id\":\"fx-mcp-call-4\",\"tool\":\"mcp_fixture_echo\",\"outcome\":\"retried\"}" } }});
     try testing.expectError(error.InvalidBridgeCall, s.saveBridgeCall(.{ .call_id = "call-1", .request_id = "fx-mcp-call-5", .tool = "mcp_\x1b[2J", .outcome = .completed }));
     try s.commitTurn(.{ .assistant = .{
@@ -15760,8 +13558,6 @@ test "the calls a command made through fx mcp call come back on resume with thei
     defer testing.allocator.free(log_path);
     const bytes = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(bytes);
-    // Each call is one line with exactly these four fields, outside the
-    // streamed pieces, so the turn was never rewritten.
     try testing.expect(std.mem.find(u8, bytes, superseded_type) == null);
     try testing.expectEqual(@as(usize, 4), std.mem.count(u8, bytes, "\"" ++ bridge_call_type ++ "\""));
     try testing.expect(std.mem.find(u8, bytes, "\"data\":{\"call_id\":\"call-1\",\"request_id\":\"fx-mcp-call-1\",\"tool\":\"mcp_fixture_echo\",\"outcome\":\"completed\"}") != null);
@@ -15813,11 +13609,9 @@ test "a model recovery status with no open turn is not saved" {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("asked") };
-    // No turn is open before the first write, so there is nothing to save into.
     try testing.expectError(error.NoOpenTurn, s.saveModelRecovery(.{ .kind = .waiting, .attempt = 1, .failure = .rate_limited }));
     try s.appendProgress(user, .{}, .{});
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("answered") } }, types.ConversationLanguage.default());
-    // The turn is committed, so a status after it finds none open.
     try testing.expectError(error.NoOpenTurn, s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited }));
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), model_recovery_type));
     s.close();
@@ -15843,7 +13637,6 @@ test "a loaded session leaves model recovery items out of the conversation" {
     defer r.close();
     var restored = try r.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
-    // The same turn a session with no recovery items restores.
     try testing.expectEqual(@as(usize, 1), restored.history.len);
     try testing.expectEqualStrings("asked", restored.history[0].assistant.user.text);
     try testing.expectEqualStrings("answered", restored.history[0].assistant.assistant);
@@ -15859,8 +13652,6 @@ test "a command cancelled before it printed anything keeps its row on resume (D1
     const silent: types.ToolCall = .{ .id = "call-silent", .name = "shell", .arguments_json = "{\"command\":\"touch .ready && sleep 30\"}" };
     const printed: types.ToolCall = .{ .id = "call-printed", .name = "shell", .arguments_json = "{\"command\":\"echo hi; sleep 30\"}" };
     const lang = types.ConversationLanguage.default();
-    // A command that printed nothing, one whose output was kept, and a
-    // turn cancelled with no command.
     try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("silent") }, .tool_call = silent, .cancelled_command = .{}, .terminal_reason = .cancelled } }, lang);
     try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("printed") }, .tool_call = printed, .cancelled_command = .{ .command_artifact_handle = "fx-command-printed.log" }, .terminal_reason = .cancelled } }, lang);
     try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("no command") }, .tool_call = printed, .terminal_reason = .cancelled } }, lang);
@@ -15873,16 +13664,12 @@ test "a command cancelled before it printed anything keeps its row on resume (D1
     defer testing.allocator.free(log_path);
     const bytes = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(bytes);
-    // Only the command with no saved output gets the item: its call id and
-    // nothing else, right before the interruption that ends its turn.
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\"" ++ cancelled_command_type ++ "\""));
     const item_at = std.mem.find(u8, bytes, "\"type\":\"" ++ cancelled_command_type ++ "\",\"data\":{\"call_id\":\"call-silent\"},") orelse return error.TestExpectedItem;
     const interruption_at = std.mem.find(u8, bytes, "\"type\":\"interruption\"") orelse return error.TestExpectedInterruption;
     try testing.expect(item_at < interruption_at);
-    // Its own line, the one right before the interruption's.
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes[item_at..interruption_at], "\n"));
     try testing.expect(std.mem.find(u8, bytes, "\"interruption\",\"data\":{\"reason\":\"cancelled\",\"partial_text\":null,\"command_replay_ref\":null,\"command_replay_bytes\":null,\"command_artifact_ref\":null,") != null);
-    // The piece itself is the same bytes as before the item existed.
     try testing.expect(std.mem.find(u8, bytes, "cancelled_command_call_id") == null);
 
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
@@ -15903,7 +13690,6 @@ test "replay reads a cancelled command item a newer fx wrote and leaves out one 
     defer arena_state.deinit();
     const a = arena_state.allocator();
     try testing.expectEqualStrings("c", (try decodeCancelledCommand(a, "{\"call_id\":\"c\",\"exit_signal\":15}")).?);
-    // An empty or missing call id, one too long, and bytes that aren't JSON.
     try testing.expect((try decodeCancelledCommand(a, "{\"call_id\":\"\"}")) == null);
     try testing.expect((try decodeCancelledCommand(a, "{\"tool\":\"shell\"}")) == null);
     const long_id = try a.alloc(u8, session_event.max_conversation_identity_bytes + 1);
@@ -15920,8 +13706,6 @@ test "a wait cancelled while it waited keeps its row and names on resume and in 
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const wait: types.ToolCall = .{ .id = "call-wait", .name = "subagent", .arguments_json = "{\"action\":\"wait\"}" };
     const lang = types.ConversationLanguage.default();
-    // A wait for lander, one whose host named no one, a turn cancelled with
-    // no wait, and a later turn that a fork leaves out.
     try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("named") }, .tool_call = wait, .cancelled_wait = .{ .waited_for = "lander" }, .terminal_reason = .cancelled } }, lang);
     try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("unnamed") }, .tool_call = wait, .cancelled_wait = .{}, .terminal_reason = .cancelled } }, lang);
     try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("no wait") }, .tool_call = wait, .terminal_reason = .cancelled } }, lang);
@@ -15935,15 +13719,12 @@ test "a wait cancelled while it waited keeps its row and names on resume and in 
     defer testing.allocator.free(log_path);
     const bytes = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(bytes);
-    // Only the cancelled waits get the item, on its own line right before
-    // the interruption that ends its turn.
     try testing.expectEqual(@as(usize, 3), std.mem.count(u8, bytes, "\"" ++ cancelled_wait_type ++ "\""));
     const item_at = std.mem.find(u8, bytes, "\"type\":\"" ++ cancelled_wait_type ++ "\",\"data\":{\"call_id\":\"call-wait\",\"subagents\":\"lander\"},") orelse return error.TestExpectedItem;
     const interruption_at = std.mem.find(u8, bytes, "\"type\":\"interruption\"") orelse return error.TestExpectedInterruption;
     try testing.expect(item_at < interruption_at);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes[item_at..interruption_at], "\n"));
     try testing.expect(std.mem.find(u8, bytes, "\"type\":\"" ++ cancelled_wait_type ++ "\",\"data\":{\"call_id\":\"call-wait\"},") != null);
-    // The piece itself is the same bytes as before the item existed.
     try testing.expect(std.mem.find(u8, bytes, "\"interruption\",\"data\":{\"reason\":\"cancelled\",\"partial_text\":null,\"command_replay_ref\":null,\"command_replay_bytes\":null,\"command_artifact_ref\":null,\"files\":[],\"turn_summary\":null}") != null);
     try testing.expect(std.mem.find(u8, bytes, "cancelled_wait_call_id") == null);
     try testing.expect(std.mem.find(u8, bytes, "cancelled_wait_subagents") == null);
@@ -15961,7 +13742,6 @@ test "a wait cancelled while it waited keeps its row and names on resume and in 
         try testing.expectEqualStrings("scout", restored.history[3].interrupted.cancelled_wait.?.waited_for.?);
     }
 
-    // A fork copies the turns before its point with their items.
     const points = try r.forkPoints(testing.allocator);
     defer Session.freeForkPoints(testing.allocator, points);
     const copy = try r.fork(testing.allocator, .{ .before_turn = points[3].turn, .workspace = "/w", .host = .app });
@@ -15985,12 +13765,10 @@ test "a cancelled wait saves only names a row may show (D102)" {
     }.run;
     try testing.expectEqualStrings("{\"call_id\":\"w\",\"subagents\":\"lander, scout\"}", try encode(a, "lander, scout"));
     try testing.expectEqualStrings("{\"call_id\":\"w\"}", try encode(a, null));
-    // Names that would move the cursor or run too long are left out.
     try testing.expectEqualStrings("{\"call_id\":\"w\"}", try encode(a, "lander\x1b[2J"));
     const long_names = try a.alloc(u8, max_cancelled_wait_names_bytes + 1);
     @memset(long_names, 'n');
     try testing.expectEqualStrings("{\"call_id\":\"w\"}", try encode(a, long_names));
-    // A turn with no cancelled wait gets no item.
     try testing.expect(try encodeCancelledWait(a, .{ .interrupted = .{ .reason = .cancelled } }) == null);
 }
 
@@ -16002,8 +13780,6 @@ test "replay reads a cancelled wait item a newer fx wrote and leaves out one it 
     try testing.expectEqualStrings("w", read.call_id);
     try testing.expectEqualStrings("lander", read.subagents.?);
     try testing.expect((try decodeCancelledWait(a, "{\"call_id\":\"w\"}")).?.subagents == null);
-    // An empty or missing call id, one too long, names a row can't show, and
-    // bytes that aren't JSON.
     try testing.expect(try decodeCancelledWait(a, "{\"call_id\":\"\"}") == null);
     try testing.expect(try decodeCancelledWait(a, "{\"subagents\":\"lander\"}") == null);
     const long_id = try a.alloc(u8, session_event.max_conversation_identity_bytes + 1);
@@ -16045,8 +13821,6 @@ test "a message that made its subagent keeps its start on resume, in an item old
     defer testing.allocator.free(id);
     s.close();
 
-    // One item, for the call that made the subagent, on the line right after
-    // its result, whose piece holds only the fields older fx versions read.
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, subagent_started_type));
     const io = io_mod.getIo();
     const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
@@ -16059,7 +13833,6 @@ test "a message that made its subagent keeps its start on resume, in an item old
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes[result_at..item_at], "\n"));
     try testing.expect(std.mem.find(u8, bytes, "\"subagent_started\":") == null);
 
-    // Resume puts the start back on that call alone.
     const history = try detailHistory(.{ .store = &t.store, .id = id }, testing.allocator);
     defer types.freeHistoryTurnSlice(testing.allocator, history);
     const restored = history[0].assistant.execution.tool_steps[0].tool_results;
@@ -16072,7 +13845,6 @@ test "replay reads a subagent start a newer fx wrote and leaves out one it can't
     defer arena_state.deinit();
     const a = arena_state.allocator();
     try testing.expectEqualStrings("c", (try decodeSubagentStarted(a, "{\"call_id\":\"c\",\"child\":\"k\"}")).?);
-    // An empty or missing call id, one too long, and bytes that aren't JSON.
     try testing.expect(try decodeSubagentStarted(a, "{\"call_id\":\"\"}") == null);
     try testing.expect(try decodeSubagentStarted(a, "{\"agent\":\"scout\"}") == null);
     const long_id = try a.alloc(u8, session_event.max_conversation_identity_bytes + 1);
@@ -16111,8 +13883,6 @@ test "a reopened record keeps what its saved call did on resume, in an item olde
     defer testing.allocator.free(id);
     s.close();
 
-    // One item, on the line right after its result, whose piece holds only
-    // the fields older fx versions read.
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, opened_record_type));
     const io = io_mod.getIo();
     const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
@@ -16125,7 +13895,6 @@ test "a reopened record keeps what its saved call did on resume, in an item olde
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes[result_at..item_at], "\n"));
     try testing.expect(std.mem.find(u8, bytes, "\"opened_record\":") == null);
 
-    // Resume gives that call alone what its saved call did.
     const history = try detailHistory(.{ .store = &t.store, .id = id }, testing.allocator);
     defer types.freeHistoryTurnSlice(testing.allocator, history);
     const restored = history[0].assistant.execution.tool_steps[0].tool_results;
@@ -16134,9 +13903,6 @@ test "a reopened record keeps what its saved call did on resume, in an item olde
     try testing.expect(restored[1].opened_record == null);
 }
 
-/// `log` with `field` put first in the data of the `tool_result` line of
-/// `call_id`, and that line's checksum made again, as a writer of the
-/// format would make it. The caller owns the returned bytes.
 fn logWithToolResultFieldForTest(alloc: Allocator, log: []const u8, call_id: []const u8, field: []const u8) ![]u8 {
     const marker = try std.mem.concat(alloc, u8, &.{ "\"type\":\"tool_result\",\"data\":{\"call_id\":\"", call_id, "\"" });
     defer alloc.free(marker);
@@ -16192,7 +13958,6 @@ test "a tool result piece that holds a reopened record's name fails resume as an
     defer testing.allocator.free(id);
     s.close();
 
-    // The saved item gives the call its name.
     {
         const history = try detailHistory(.{ .store = &t.store, .id = id }, testing.allocator);
         defer types.freeHistoryTurnSlice(testing.allocator, history);
@@ -16205,7 +13970,6 @@ test "a tool result piece that holds a reopened record's name fails resume as an
     const saved = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(saved);
 
-    // A key no fx writes in the piece fails resume.
     const unknown = try logWithToolResultFieldForTest(testing.allocator, saved, "call-open", "\"future_field\":true");
     defer testing.allocator.free(unknown);
     try t.tmp.dir.writeFile(io, .{ .sub_path = log_path, .data = unknown });
@@ -16215,7 +13979,6 @@ test "a tool result piece that holds a reopened record's name fails resume as an
         return error.TestExpectedResumeToFail;
     } else |err| err;
 
-    // So does a name in the piece, past the 1 KiB a saved item may hold.
     const long_target = try std.mem.concat(testing.allocator, u8, &.{ "dir/", text_utils.repeat("a", 1500), "/secret.rs" });
     defer testing.allocator.free(long_target);
     const field = try std.mem.concat(testing.allocator, u8, &.{ "\"opened_record\":{\"kind\":\"read\",\"target\":\"", long_target, "\"}" });
@@ -16239,8 +14002,6 @@ test "replay reads a reopened record a newer fx wrote and leaves out one it can'
     try testing.expectEqualStrings("c", newer.call_id);
     try testing.expectEqual(types.OpenedRecord.Kind.run, newer.record.kind);
     try testing.expectEqualStrings("git log", newer.record.target);
-    // A kind this fx doesn't know, an empty or too long target, an empty
-    // call id, a missing field, and bytes that aren't JSON.
     try testing.expect(try decodeOpenedRecord(a, "{\"call_id\":\"c\",\"kind\":\"teleport\",\"target\":\"x\"}") == null);
     try testing.expect(try decodeOpenedRecord(a, "{\"call_id\":\"c\",\"kind\":\"read\",\"target\":\"\"}") == null);
     const long_target = try a.alloc(u8, types.OpenedRecord.max_target_bytes + 1);
@@ -16258,8 +14019,6 @@ test "replay keeps a bridge call record a newer fx wrote and leaves out one it c
     const newer = (try decodeBridgeCall(a, "{\"call_id\":\"c\",\"request_id\":\"r\",\"tool\":\"mcp_s_t\",\"outcome\":\"cancelled\",\"elapsed_ms\":4}")).?;
     try testing.expectEqualStrings("mcp_s_t", newer.tool);
     try testing.expectEqual(types.BridgeCallOutcome.cancelled, newer.outcome);
-    // An outcome this fx doesn't know, escape bytes, an empty name, a
-    // missing field, and bytes that aren't JSON.
     try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"c\",\"request_id\":\"r\",\"tool\":\"t\",\"outcome\":\"exploded\"}")) == null);
     try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"c\",\"request_id\":\"r\",\"tool\":\"t\\u001b]0;x\\u0007\",\"outcome\":\"failed\"}")) == null);
     try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"\",\"request_id\":\"r\",\"tool\":\"t\",\"outcome\":\"failed\"}")) == null);
@@ -16302,8 +14061,6 @@ test "a compaction inside a turn drops the context notes it covers and keeps the
         defer restored.deinit(testing.allocator);
         const kept = restored.history[1].assistant;
         try testing.expectEqual(@as(usize, 1), kept.execution.tool_steps.len);
-        // The note before the cut is gone; the one at the cut and the one
-        // after the last step stay, counted from the cut.
         try testing.expectEqual(@as(usize, 2), kept.execution.context_notes.len);
         try testing.expectEqualStrings("note after two", kept.execution.context_notes[0].text);
         try testing.expectEqual(@as(usize, 0), kept.execution.context_notes[0].after_tool_step_count);
@@ -16318,8 +14075,6 @@ test "a compaction inside a turn drops the context notes it covers and keeps the
     defer restored.deinit(testing.allocator);
     const kept = restored.history[1].assistant;
     try testing.expectEqual(@as(usize, 0), kept.execution.tool_steps.len);
-    // The second cut covers the note before the step it covers and keeps the
-    // note after the last step, which nothing follows.
     try testing.expectEqual(@as(usize, 1), kept.execution.context_notes.len);
     try testing.expectEqualStrings("note after three", kept.execution.context_notes[0].text);
     try testing.expectEqual(@as(usize, 0), kept.execution.context_notes[0].after_tool_step_count);
@@ -16340,8 +14095,6 @@ test "resume refuses a session whose compaction line is damaged" {
     defer testing.allocator.free(id);
     s.close();
 
-    // One byte of the summary changes, so its line fails its check. Open
-    // reads past it: a snapshot follows every compaction.
     const io = io_mod.getIo();
     const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
     defer testing.allocator.free(log_path);
@@ -16365,7 +14118,6 @@ test "fx session lists every turn with each summary where it happened, as v1 cou
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     try s.commitTurn(assistantTurn("one", "1"), language);
     try s.commitTurn(assistantTurn("two", "2"), language);
-    // fx's own count differs from the log's; the listing counts the log.
     var first = "turn one".*;
     try s.commitCompaction(.{ .summary = &first, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 });
     try s.commitTurn(assistantTurn("three", "3"), language);
@@ -16396,7 +14148,6 @@ test "fx session lists every turn with each summary where it happened, as v1 cou
         } else try testing.expectEqualStrings(w.prompt.?, got.assistant.user.text);
     }
 
-    // Resume still starts at the newest summary.
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
     defer r.close();
     var restored = try r.restore(testing.allocator);
@@ -16438,7 +14189,6 @@ test "a failed resume reports v1's error names" {
     try testing.expectEqual(error.InvalidSessionFormat, resumeError(error.Corrupt, .last));
     try testing.expectEqual(error.UnsupportedSessionFormat, resumeError(error.UnsupportedVersion, .last));
     try testing.expectEqual(error.Io, resumeError(error.Io, .last));
-    // An OS cause reaches the user as itself (D29).
     try testing.expectEqual(error.NoSpaceLeft, resumeError(error.NoSpaceLeft, .last));
     try testing.expectEqual(error.ReadOnlyFileSystem, resumeError(error.ReadOnlyFileSystem, .{ .id = "AAAAAAAAAAAA" }));
 }
@@ -16466,7 +14216,6 @@ test "a resumed session gives v1's state and the title the user chose" {
     try testing.expectEqualStrings("Chosen title", resumed.title.?);
     try testing.expect(resumed.state.created_at_ms > 0);
     try testing.expect(resumed.state.updated_at_ms >= resumed.state.created_at_ms);
-    // A generated title does not replace the one the user chose.
     try testing.expect(!try r.installGeneratedTitle(resumed.state.history, "Generated"));
 }
 
@@ -16480,7 +14229,6 @@ test "the picker lists saved root sessions newest first, without the open one" {
     const first_id = try testing.allocator.dupe(u8, first.id());
     defer testing.allocator.free(first_id);
     first.close();
-    // A session with no turn is not saved, so it is never listed (D2).
     const empty = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     empty.close();
     io_mod.sleep(2 * std.time.ns_per_ms);
@@ -16546,7 +14294,6 @@ fn countSettings(manager: *sm.Manager, id: []const u8, key: sm.SetKey) !usize {
     return n;
 }
 
-/// A turn with one step whose single result answers `call-1`.
 fn toolTurn(user: []const u8, results: []types.PersistedToolResult, steps: []types.ToolExecutionStep) types.HistoryTurn {
     const calls = struct {
         var list = [_]types.ToolCall{.{ .id = "call-1", .name = "shell", .arguments_json = "{}" }};
@@ -16576,7 +14323,6 @@ test "a v2 session keeps its bodies as blobs its items list, and never makes a s
     }};
     var steps: [1]types.ToolExecutionStep = undefined;
     var turn = toolTurn("run it", &results, &steps);
-    // Streaming the result stores its body before any piece opened the turn.
     try s.appendProgress(user, turn.assistant.execution, .{});
     try s.prepareTurn(&turn);
     defer testing.allocator.free(results[0].output_handle.?);
@@ -16595,7 +14341,6 @@ test "a v2 session keeps its bodies as blobs its items list, and never makes a s
     const body = try t.store.manager.getBlob(testing.allocator, id, hash);
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("a body kept as a blob", body);
-    // Listed on an item, so verify finds it and a fork links it.
     try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
     const fork = try t.store.manager.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .ask });
     const fork_id = try testing.allocator.dupe(u8, fork.id());
@@ -16605,7 +14350,6 @@ test "a v2 session keeps its bodies as blobs its items list, and never makes a s
     defer testing.allocator.free(forked);
     try testing.expectEqualStrings("a body kept as a blob", forked);
 
-    // Resumed, the stores read it back by its handle.
     {
         const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
         defer r.close();
@@ -16614,7 +14358,6 @@ test "a v2 session keeps its bodies as blobs its items list, and never makes a s
         try testing.expect(std.mem.find(u8, page, "kept as a blob") != null);
     }
 
-    // Because an item lists it, a lost body damages the session (D39).
     const blob_path = try t.store.manager.blobPath(testing.allocator, id, hash);
     defer testing.allocator.free(blob_path);
     try std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), blob_path);
@@ -16671,8 +14414,6 @@ test "a session that never reached the disk takes its terminal folder, and a sav
     saved.close();
     try testing.expect(pathExists(&t, &.{ ".fx", terminal_dir_name, saved_id }));
 
-    // A first write that landed although the adapter never saw it succeed
-    // keeps its folder.
     const landed = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const landed_id = try testing.allocator.dupe(u8, landed.id());
     defer testing.allocator.free(landed_id);
@@ -16726,7 +14467,6 @@ test "recover copies the folders outside the manager, never a link, and says whe
     try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
     try testing.expectError(error.FileNotFound, dir.access(io, "link", .{ .follow_symlinks = false }));
 
-    // The copy is a root session of its own; the source is unchanged.
     var copied = try readSession(&t.store, testing.allocator, recovered.id);
     defer copied.deinit(testing.allocator);
     try testing.expectEqualStrings("q", copied.state.history[0].assistant.user.text);
@@ -16751,8 +14491,6 @@ test "a resume makes a hand-made ~/.fx private instead of refusing the session" 
     try testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
 }
 
-/// The side folder an older v2 session kept (D27), with one body of each
-/// kind the move carries, the client's settings, and terminal state.
 const OldSideFolder = struct {
     const result_handle = "result-shell-0011223344556677-8899aabbccddeeff.txt";
     const replay_handle = "fx-command-replay-00000000000000000000000000000000-0123456789abcdef.bin";
@@ -16781,7 +14519,6 @@ const OldSideFolder = struct {
         try side.dir.writeFile(io, .{ .sub_path = "terminal/state/terminal-1.json", .data = "{}" });
     }
 
-    /// A turn whose user image and tool result point into the side folder.
     fn commitTurn(t: *TestHome, s: *Session) !void {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(&png, &digest, .{});
@@ -16826,10 +14563,8 @@ test "an older session moves off its side folder on its first writable open, and
 
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .acp);
     defer r.close();
-    // One manager folder, and terminal state where the terminal store looks.
     try testing.expect(!pathExists(&t, &.{ ".fx", files_dir_name, id }));
     try testing.expect(pathExists(&t, &.{ ".fx", terminal_dir_name, id, "terminal", "state", "terminal-1.json" }));
-    // Old handles resolve through the map.
     const capability = try r.childCapability();
     const body = try capability.readBlob(testing.allocator, .tool_results, OldSideFolder.result_handle, 1024);
     defer testing.allocator.free(body);
@@ -16837,8 +14572,6 @@ test "an older session moves off its side folder on its first writable open, and
     var replay_file = try capability.openBlobFile(testing.allocator, .command_artifacts, OldSideFolder.replay_handle);
     replay_file.close(io_mod.getIo());
     try testing.expectError(error.BlobNotFound, capability.readBlob(testing.allocator, .tool_results, "result-shell-0-0.txt", 1024));
-    // The compactor still lists and reads its old record, until a newer one
-    // of the same name replaces it (D50).
     {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
@@ -16855,8 +14588,6 @@ test "an older session moves off its side folder on its first writable open, and
         for (try records.list(arena)) |name| count += @intFromBool(std.mem.eql(u8, name, "compacted-T9.txt"));
         try testing.expectEqual(@as(usize, 1), count);
     }
-    // The image is its blob now, read back on demand, and the client's
-    // settings are settings.
     var restored = try r.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
     const image = restored.history[0].assistant.user.images[0];
@@ -16866,7 +14597,6 @@ test "an older session moves off its side folder on its first writable open, and
         defer read.deinit(testing.allocator);
         try testing.expectEqualSlices(u8, &OldSideFolder.png, read.bytes);
     }
-    // Its blob is the file the model's note names (D89).
     {
         const hash = r.host.moved.get("images/" ++ OldSideFolder.image_name).?;
         const path = try t.store.manager.blobPath(testing.allocator, id, &hash);
@@ -16881,7 +14611,6 @@ test "an older session moves off its side folder on its first writable open, and
     try testing.expect(std.mem.find(u8, identities, "mcp_mini_read") != null);
     try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
 
-    // An image whose blob is lost keeps its old path, as a lost snapshot does.
     const image_hash = r.host.moved.get("images/" ++ OldSideFolder.image_name).?;
     const image_blob = try t.store.manager.blobPath(testing.allocator, id, &image_hash);
     defer testing.allocator.free(image_blob);
@@ -16894,10 +14623,6 @@ test "an older session moves off its side folder on its first writable open, and
     try testing.expect(std.mem.endsWith(u8, lost.snapshot_path.?, "images/" ++ OldSideFolder.image_name));
 }
 
-/// Every `compaction_records` setting in session `id`'s log, as the count
-/// of records each lists besides its own map, and how many records they
-/// list in all. Fails when a setting leaves out its map or two list the same
-/// record (D50). In `arena`.
 fn recordListings(arena: Allocator, manager: *sm.Manager, id: []const u8) !struct { counts: []usize, records: usize } {
     var page = try manager.read(testing.allocator, id, .start, .forward, 10_000);
     defer page.deinit();
@@ -16924,8 +14649,6 @@ fn recordListings(arena: Allocator, manager: *sm.Manager, id: []const u8) !struc
     return .{ .counts = counts.items, .records = listed.count() };
 }
 
-/// Holds the first write that takes due records until `go` is set, so a
-/// test can run another write of the session, or keep a record, meanwhile.
 const HeldWrite = struct {
     var held: std.Io.Event = .unset;
     var go: std.Io.Event = .unset;
@@ -16953,9 +14676,6 @@ const HeldWrite = struct {
         done.store(true, .seq_cst);
     }
 
-    /// A subagent's line, as when one is spawned or finishes: unlike
-    /// `setClientPrompt`, it doesn't take `Session.mutex`, so only the write
-    /// lock makes it wait.
     fn childLine(session: *Session, child: []const u8, done: *std.atomic.Value(bool), failed: *std.atomic.Value(bool)) void {
         session.appendChildLines(&.{.{ .spawned = .{ .child = child, .work_id = "w1", .data = "{\"kind\":\"persistent\"}" } }}) catch failed.store(true, .seq_cst);
         done.store(true, .seq_cst);
@@ -16982,11 +14702,7 @@ test "a write that took due records makes the session's other writes wait, and a
     var failed = std.atomic.Value(bool).init(false);
     const first = try std.Thread.spawn(.{}, HeldWrite.write, .{ s, "first", &first_done, &failed });
     HeldWrite.held.waitUncancelable(io_mod.getIo());
-    // The first write holds T1 and T2. A subagent's line from another
-    // thread, as during main's compaction, waits for it.
     const second = try std.Thread.spawn(.{}, HeldWrite.childLine, .{ s, "1786460757754-kid", &second_done, &failed });
-    // The compactor keeps a record meanwhile, after the first write took
-    // its records.
     try records.write(testing.allocator, "compacted-T3.txt", "T3 third\n");
     io_mod.sleep(50 * std.time.ns_per_ms);
     try testing.expect(!first_done.load(.seq_cst));
@@ -16995,7 +14711,6 @@ test "a write that took due records makes the session's other writes wait, and a
     first.join();
     second.join();
     try testing.expect(!failed.load(.seq_cst));
-    // The first write lists T1 and T2, and the second the T3 it found due.
     const listings = try recordListings(arena_state.allocator(), t.store.manager, s.id());
     try testing.expectEqualSlices(usize, &.{ 2, 1 }, listings.counts);
 }
@@ -17012,13 +14727,10 @@ test "a write whose append fails keeps its records due and lets the next write g
     try s.beginTurn();
     const records = result_store.compactorStore(try s.childCapability());
     try records.write(testing.allocator, "compacted-T1.txt", "T1 first\n");
-    // The manager refuses a finish line for a child the session never
-    // spawned, so nothing of that batch lands, its records line included.
     if (s.appendChildLines(&.{.{ .finished = .{ .child = "never-spawned", .work_id = "w", .outcome = .ok } }})) |_| {
         return error.TestUnexpectedResult;
     } else |_| {}
     try testing.expectEqual(@as(usize, 0), try countSettings(t.store.manager, s.id(), .compaction_records));
-    // The record is still due, and the write after the failure lists it.
     try s.setClientPrompt("after the failure");
     const listings = try recordListings(arena_state.allocator(), t.store.manager, s.id());
     try testing.expectEqualSlices(usize, &.{1}, listings.counts);
@@ -17040,11 +14752,6 @@ test "every saved input of the session_records_listing fuzz target starts with t
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_records_listing);
 }
 
-/// Each byte is one step: keep a new record (0), keep a record again under
-/// a name already kept (1), save a setting that cites nothing (2), or end
-/// the turn and start the next (3). Every record kept must then be listed
-/// by exactly one `compaction_records` setting, each setting lists its own
-/// map too, and the session resumes with every name kept (D50).
 fn fuzzRecordsListing(_: void, smith: *std.testing.Smith) !void {
     var steps: [24]u8 = undefined;
     const len: usize = @intCast(smith.slice(&steps));
@@ -17085,7 +14792,6 @@ fn fuzzRecordsListing(_: void, smith: *std.testing.Smith) !void {
     var listings_arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer listings_arena.deinit();
     const listings = try recordListings(listings_arena.allocator(), t.store.manager, s.id());
-    // Each put kept new bytes, so each is its own record.
     try testing.expectEqual(puts, listings.records);
 
     const id = try testing.allocator.dupe(u8, s.id());
@@ -17110,14 +14816,12 @@ test "compactor records on v2 are recorded by one setting with the next write, a
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     try s.beginTurn();
-    // Mid-turn, as auto compaction keeps them; a name kept twice is replaced.
     const records = result_store.compactorStore(try s.childCapability());
     try records.write(testing.allocator, "compacted-T1.txt", "T1 shell: ls\nResult:\nfirst\n");
     try records.write(testing.allocator, "compacted-M1.txt", "M1 the first turn\n");
     try records.write(testing.allocator, "compacted-T1.txt", "T1 shell: ls\nResult:\nreplaced\n");
     try testing.expectEqual(@as(usize, 0), try countSettings(t.store.manager, s.id(), .compaction_records));
     try testing.expectEqualStrings("T1 shell: ls\nResult:\nreplaced\n", try records.read(arena, "compacted-T1.txt", 1024));
-    // The turn's next write records them, once.
     try s.commitTurn(assistantTurn("compact it", "done"), types.ConversationLanguage.default());
     try testing.expectEqual(@as(usize, 1), try countSettings(t.store.manager, s.id(), .compaction_records));
     try s.beginTurn();
@@ -17129,7 +14833,6 @@ test "compactor records on v2 are recorded by one setting with the next write, a
     try testing.expect(!pathExists(&t, &.{ ".fx", files_dir_name }));
     try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
 
-    // A new process reads them back by name, and lists them.
     {
         const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
         defer r.close();
@@ -17138,13 +14841,11 @@ test "compactor records on v2 are recorded by one setting with the next write, a
         try testing.expectEqual(@as(usize, 2), names.len);
         try testing.expectEqualStrings("T1 shell: ls\nResult:\nreplaced\n", try again.read(arena, "compacted-T1.txt", 1024));
         try testing.expectEqualStrings("M1 the first turn\n", try again.read(arena, "compacted-M1.txt", 1024));
-        // read_tool_result opens a record by its ID.
         const page = try result_store.readByRangeManaged(testing.allocator, try r.childCapability(), "compacted-M1.txt", 1, 64);
         defer testing.allocator.free(page);
         try testing.expect(std.mem.find(u8, page, "the first turn") != null);
     }
 
-    // A fork carries the records with the turns that kept them.
     const fork = try t.store.manager.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .ask });
     const fork_id = try testing.allocator.dupe(u8, fork.id());
     defer testing.allocator.free(fork_id);
@@ -17190,15 +14891,12 @@ test "a move cut short is redone on the next open, and old names still resolve (
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     try OldSideFolder.commitTurn(&t, s);
-    // The side folder appears while the session is open, and the move stops
-    // after its batch and the terminal rename, before the folder goes.
     try OldSideFolder.write(&t, id);
     {
         var files_root = (try t.store.openProfileFolder(files_dir_name)).?;
         defer files_root.close();
         var side = (try io_mod.openVerifiedPrivateDirIfPresent(&files_root, id)).?;
         defer side.close();
-        // A tool result, a compactor record, a replay and an image.
         try testing.expectEqual(@as(usize, 4), try s.moveOut(&side));
     }
     s.close();
@@ -17222,7 +14920,6 @@ test "an ACP client's prompt and tool identities are settings, written only when
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .acp, testSeed(&model));
-    // Held with the session until its first turn, like the seed.
     try testing.expectEqual(@as(?[]u8, null), try s.clientPrompt(testing.allocator));
     try s.setClientPrompt("You run inside Mini.");
     try s.setClientPrompt("You run inside Mini.");
@@ -17244,7 +14941,6 @@ test "an ACP client's prompt and tool identities are settings, written only when
     try testing.expectEqual(@as(usize, 2), try countSettings(t.store.manager, id, .client_prompt));
 }
 
-/// Whether session `id`'s first user item lists blob `hash`.
 fn userItemLists(t: *TestHome, id: []const u8, hash: []const u8) !bool {
     var page = try t.store.manager.read(testing.allocator, id, .start, .forward, 64);
     defer page.deinit();
@@ -17321,8 +15017,6 @@ test "a prompt image's bytes ride inside the user's item, and an image without t
     }
 }
 
-/// Session `id`'s first `user` item, whether it lists blob `hash`, and how
-/// many turns were superseded. The caller frees `data`.
 const UserItem = struct { data: []u8, lists: bool, superseded: usize };
 
 fn firstUserItem(manager: *sm.Manager, id: []const u8, hash: []const u8) !UserItem {
@@ -17373,10 +15067,8 @@ test "a prompt image is saved as its own blob before the request, named in the u
     const blob_path = try t.store.manager.blobPath(testing.allocator, id, &digest_hex);
     defer testing.allocator.free(blob_path);
     try testing.expectEqualStrings(blob_path, images[0].blob_path.?);
-    // The turn keeps only the handle; the host's copy keeps its bytes.
     try testing.expectEqual(@as(?[]u8, null), images[0].inline_data);
     try testing.expect(original[0].inline_data != null);
-    // Before any request: the file the note names already holds the image.
     {
         var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), blob_path, .{});
         defer file.close(io_mod.getIo());
@@ -17384,14 +15076,10 @@ test "a prompt image is saved as its own blob before the request, named in the u
         const len = try file.readPositionalAll(io_mod.getIo(), &buffer, 0);
         try testing.expectEqualSlices(u8, &bytes, buffer[0..len]);
     }
-    // Saving the handle again reads it back and keeps the one blob and its
-    // path.
     try s.savePromptImages(arena.allocator(), &images);
     try testing.expectEqualStrings(blob_path, images[0].blob_path.?);
     try testing.expectEqual(@as(?[]u8, null), images[0].inline_data);
 
-    // Streamed from the saved copy, committed from the host's copy without
-    // paths: the same item, so the turn is not superseded.
     try s.appendProgress(.{ .text = @constCast("look"), .images = &images }, .{}, .{});
     var turn = assistantTurn("look", "a png");
     var host_copy = original;
@@ -17405,13 +15093,10 @@ test "a prompt image is saved as its own blob before the request, named in the u
     try testing.expect(item.lists);
     const blob_field = try arena.allocator().print("\"blob\":\"{s}\"", .{&digest_hex});
     try testing.expect(std.mem.find(u8, item.data, blob_field) != null);
-    // Neither the bytes nor the process's temporary snapshot are written.
     try testing.expect(std.mem.find(u8, item.data, "inline_data") == null);
     try testing.expect(std.mem.find(u8, item.data, "fx-image-snapshots") == null);
     try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
 
-    // Resumed, and in a fork that hard-links the blob, the image has only
-    // the path of its own session's blob, which reads back as its bytes.
     const fork = try t.store.manager.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
     const fork_id = try testing.allocator.dupe(u8, fork.id());
     defer testing.allocator.free(fork_id);
@@ -17435,7 +15120,6 @@ test "a prompt image is saved as its own blob before the request, named in the u
         try testing.expectEqualSlices(u8, &bytes, read.bytes);
     }
 
-    // A blob the item names that is gone damages the session (D39).
     try std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), blob_path);
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     defer r.close();
@@ -17448,12 +15132,10 @@ test "a prompt image the store does not save keeps its bytes inline and gets no 
     defer t.deinit();
     var model = "m".*;
     const bytes = OldSideFolder.png;
-    // A digest that is not the bytes' cannot name their blob.
     const wrong_digest: [32]u8 = @splat(0xab);
     var wrong = std.fmt.bytesToHex(wrong_digest, .lower);
     var images = [_]types.ImageAttachment{
         .{ .id = 1, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png"), .snapshot_sha256 = &wrong, .inline_data = @constCast(&bytes) },
-        // Bytes the session does not hold are not its to save.
         .{ .id = 2, .path = @constCast("/Users/example/b.png"), .media_type = @constCast("image/png"), .snapshot_path = @constCast("/Users/example/.fx/sessions/s/images/image-2.bin") },
     };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -17483,9 +15165,6 @@ test "a prompt image the store does not save keeps its bytes inline and gets no 
     try testing.expectEqualStrings(images[1].snapshot_path.?, kept[1].snapshot_path.?);
 }
 
-/// Whether this process writes into `dir` whatever its mode, as root or a
-/// process with `CAP_DAC_OVERRIDE` does. A test of a refused write can't
-/// run then, so it skips.
 fn writesWhateverTheMode(dir: std.Io.Dir) bool {
     const io = io_mod.getIo();
     dir.writeFile(io, .{ .sub_path = ".mode-probe", .data = "" }) catch return false;
@@ -17507,8 +15186,6 @@ test "a turn the store cannot start keeps its prompt images inline and does not 
     defer arena.deinit();
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    // A new session reaches the disk with its first line, the turn's start,
-    // which a read-only store refuses.
     const io = io_mod.getIo();
     try std.Io.Dir.cwd().createDirPath(io, t.store.manager.root_path);
     var root = try std.Io.Dir.openDirAbsolute(io, t.store.manager.root_path, .{ .iterate = true });
@@ -17535,7 +15212,6 @@ test "an image that arrives with another session's blob path is saved here or wr
     const elsewhere = "/Users/example/.fx/sessions/v2/other/blobs/elsewhere";
     const original = [_]types.ImageAttachment{
         .{ .id = 1, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png"), .snapshot_sha256 = &digest_hex, .inline_data = @constCast(&bytes), .blob_path = @constCast(elsewhere) },
-        // No bytes here to save, only another session's blob.
         .{ .id = 2, .path = @constCast("/Users/example/b.png"), .media_type = @constCast("image/png"), .snapshot_path = @constCast("/Users/example/b.bin"), .snapshot_sha256 = &other_hex, .blob_path = @constCast(elsewhere) },
     };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -17550,7 +15226,6 @@ test "an image that arrives with another session's blob path is saved here or wr
     try testing.expectEqualStrings(own, images[0].blob_path.?);
     try testing.expectEqual(@as(?[]u8, null), images[1].blob_path);
 
-    // Committed from a copy that still carries the other session's paths.
     var turn = assistantTurn("look", "two");
     var host_copy = original;
     turn.assistant.user.images = &host_copy;
@@ -17584,15 +15259,9 @@ test "v2 image source refs reject malformed metadata" {
     }
 }
 
-/// v1's own store over a test home, which writes the v1 sessions the
-/// conversion tests convert.
-/// A test home's v1 sessions: copies of what the real v0.0.14 release saved
-/// (`tests/fixtures/v1-sessions/generate.ts`), and raw files a test writes
-/// over them.
 const V1Home = struct {
     t: *TestHome,
     arena: std.heap.ArenaAllocator,
-    /// Where the fixtures were saved, which v1 recorded; set by `fixture`.
     workspace: []const u8 = "",
 
     fn init(t: *TestHome) !V1Home {
@@ -17603,14 +15272,10 @@ const V1Home = struct {
         v1.arena.deinit();
     }
 
-    /// Copies the first `count` sessions of the fixture `kind`, root first,
-    /// into the home's `~/.fx`, private as v1 left them, with what the kind
-    /// keeps outside its sessions, and returns their ids.
     fn fixture(v1: *V1Home, kind: []const u8, count: usize) ![]const []const u8 {
         const io = io_mod.getIo();
         const a = v1.arena.allocator();
         const root = try std.Io.Dir.path.join(a, &.{ @import("test_paths").source_root, "..", "tests", "fixtures", "v1-sessions" });
-        // `source_root` is relative to the build root, where tests run.
         var fixtures = try std.Io.Dir.cwd().openDir(io, root, .{});
         defer fixtures.close(io);
         const manifest = try fixtures.readFileAlloc(io, "manifest.json", a, .limited(1 << 16));
@@ -17627,7 +15292,6 @@ const V1Home = struct {
         var walker = try source.walk(a);
         defer walker.deinit();
         while (try walker.next(io)) |entry| {
-            // Leave out the sessions past `count`.
             var parts = std.mem.splitScalar(u8, entry.path, std.Io.Dir.path.sep);
             if (std.mem.eql(u8, parts.first(), profile_paths.sessions_dir_name)) if (parts.next()) |id| {
                 const left_out = for (all[count..]) |other| {
@@ -17636,7 +15300,6 @@ const V1Home = struct {
                 if (left_out) continue;
             };
             switch (entry.kind) {
-                // Another kind may have made it.
                 .directory => fx.dir.createDir(io, entry.path, .fromMode(0o700)) catch |err| switch (err) {
                     error.PathAlreadyExists => {},
                     else => return err,
@@ -17649,9 +15312,6 @@ const V1Home = struct {
                 else => return error.UnexpectedFixtureEntry,
             }
         }
-        // A copy's log gets the time v1 left on it, its `session.json`'s:
-        // v1 lists a session by the later of the two, and a copy's own time
-        // would order the copies by when they were made.
         for (ids) |id| {
             const folder = try std.Io.Dir.path.join(a, &.{ profile_paths.sessions_dir_name, id });
             const saved_json = try fx.dir.readFileAlloc(io, try std.Io.Dir.path.join(a, &.{ folder, "session.json" }), a, .limited(1 << 20));
@@ -17668,8 +15328,6 @@ const V1Home = struct {
         return ids;
     }
 
-    /// Writes `bytes` to `{folder}/{name}` in v1's folder of `id`, the
-    /// folders and the file private as v1 makes them.
     fn put(v1: *V1Home, id: []const u8, folder: ?[]const u8, name: []const u8, bytes: []const u8) !void {
         var fx = try io_mod.openOrCreateVerifiedPrivateDirFromDir(v1.t.tmp.dir, profile_paths.root_dir_name);
         defer fx.close();
@@ -17682,8 +15340,6 @@ const V1Home = struct {
         try (if (target) |value| value.dir else dir.dir).writeFile(io_mod.getIo(), .{ .sub_path = name, .data = bytes, .flags = .{ .permissions = .fromMode(0o600) } });
     }
 
-    /// Makes `ids`' v1 folders readable by others, as an old release left
-    /// them (D61): every folder 0755 and every file 0644, lock files too.
     fn readableByOthers(v1: *V1Home, ids: []const []const u8) !void {
         const io = io_mod.getIo();
         const a = v1.arena.allocator();
@@ -17701,7 +15357,6 @@ const V1Home = struct {
         }
     }
 
-    /// v1's `session.json` of `id`. The arena's.
     fn metadata(v1: *V1Home, id: []const u8) !std.json.ObjectMap {
         const a = v1.arena.allocator();
         const path = try std.Io.Dir.path.join(a, &.{ ".fx", "sessions", id, "session.json" });
@@ -17709,7 +15364,6 @@ const V1Home = struct {
         return (try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{})).object;
     }
 
-    /// When v1 logged each prompt of `id`: the times its turns start.
     fn promptTimes(v1: *V1Home, id: []const u8) ![]const u64 {
         const a = v1.arena.allocator();
         const path = try std.Io.Dir.path.join(a, &.{ ".fx", "sessions", id, "events.jsonl" });
@@ -17724,7 +15378,6 @@ const V1Home = struct {
         return times.items;
     }
 
-    /// The one file in `folder` of v1's `id`. The arena's.
     fn only(v1: *V1Home, id: []const u8, folder: []const u8) ![]const u8 {
         const a = v1.arena.allocator();
         var dir = try v1.t.tmp.dir.openDir(io_mod.getIo(), try std.Io.Dir.path.join(a, &.{ ".fx", "sessions", id, folder }), .{ .iterate = true });
@@ -17735,14 +15388,11 @@ const V1Home = struct {
         return a.dupe(u8, first.name);
     }
 
-    /// The bytes of `{folder}/{name}` in v1's `id`. The arena's.
     fn file(v1: *V1Home, id: []const u8, folder: []const u8, name: []const u8) ![]const u8 {
         const a = v1.arena.allocator();
         return v1.t.tmp.dir.readFileAlloc(io_mod.getIo(), try std.Io.Dir.path.join(a, &.{ ".fx", "sessions", id, folder, name }), a, .limited(1 << 24));
     }
 
-    /// Every file under `folder` of v1's `id`, by its path there, with its
-    /// bytes. The arena's.
     fn tree(v1: *V1Home, id: []const u8, folder: []const u8) !collections.StringArrayMap([]const u8) {
         const io = io_mod.getIo();
         const a = v1.arena.allocator();
@@ -17757,7 +15407,6 @@ const V1Home = struct {
         return files;
     }
 
-    /// `.fx/sessions/{id}/{rest}`, relative to the home. The arena's.
     fn sessionPath(v1: *V1Home, id: []const u8, rest: []const u8) ![]const u8 {
         return std.Io.Dir.path.join(v1.arena.allocator(), &.{ ".fx", "sessions", id, rest });
     }
@@ -17778,8 +15427,6 @@ fn openConverted(t: *TestHome, id: []const u8) !*Session {
     return Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
 }
 
-/// A v1 session's top-level files, to put back after its conversion as a
-/// leftover a refused delete leaves.
 const V1Copy = struct {
     names: std.ArrayList([]u8) = .empty,
     bytes: std.ArrayList([]u8) = .empty,
@@ -17820,7 +15467,6 @@ test "a v1 session converts on its first open, and its v1 folder goes (D55, D60)
     defer t.deinit();
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
-    // A finished turn, then one the user cancelled while its reply streamed.
     const id = (try v1.fixture("cancelled", 1))[0];
     const saved = try v1.metadata(id);
     const prompts = try v1.promptTimes(id);
@@ -17837,7 +15483,6 @@ test "a v1 session converts on its first open, and its v1 folder goes (D55, D60)
     try testing.expectEqual(saved.get("created_at_ms").?.integer, restored.created_at_ms);
     try testing.expectEqualStrings(saved.get("conversation_language").?.string, restored.language.bytes[0..restored.language.len]);
     try testing.expect(!V1Home.exists(&t, id));
-    // Its turns kept their times.
     var page = try t.store.manager.read(testing.allocator, id, .start, .forward, 64);
     defer page.deinit();
     var starts: std.ArrayList(u64) = .empty;
@@ -17853,7 +15498,6 @@ test "a converted v1 session keeps its title, permission rules and preferences (
     defer t.deinit();
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
-    // A saved-session allow rule the v1 app remembered.
     const id = (try v1.fixture("rules", 1))[0];
     const saved = try v1.metadata(id);
 
@@ -17879,7 +15523,6 @@ test "a converted v1 session's side files keep their old names, and its prompt i
     defer t.deinit();
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
-    // A prompt image, and the vision tool's result in a side file.
     const id = (try v1.fixture("image", 1))[0];
     const result_name = try v1.only(id, "tool-results");
     const result = try v1.file(id, "tool-results", result_name);
@@ -17901,9 +15544,6 @@ test "a converted v1 session's side files keep their old names, and its prompt i
         defer read.deinit(alloc);
         try testing.expectEqualSlices(u8, image_bytes, read.bytes);
     }
-    // Its v1 file went with the folder. The converted prompt names the
-    // image by its blob, listed on the user's item, as a new prompt does
-    // (D89).
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(image_bytes, &digest, .{});
     const image_hash = std.fmt.bytesToHex(digest, .lower);
@@ -17921,7 +15561,6 @@ test "a converted v1 session keeps its ACP client's prompt and tool identities (
     defer t.deinit();
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
-    // A v1 ACP session with a client system prompt and an MCP tool.
     const id = (try v1.fixture("acp", 1))[0];
     const saved_prompt = try v1.file(id, "client", "system-prompt.txt");
     const saved_identities = try v1.file(id, "client", "mcp-tool-identities.json");
@@ -17943,7 +15582,6 @@ test "a converted v1 session's hosted terminal state lands where v2 keeps it (D4
     defer t.deinit();
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
-    // A hosted terminal a v1 turn started, which ended with that process.
     const id = (try v1.fixture("terminal", 1))[0];
     const saved = try v1.tree(id, terminal_dir_name);
     try testing.expect(saved.count() > 0);
@@ -17970,7 +15608,6 @@ test "a v1 session's hosted terminal folders an old fx left readable by others c
     const id = (try v1.fixture("terminal", 1))[0];
     const saved = try v1.tree(id, terminal_dir_name);
     try testing.expect(saved.count() > 0);
-    // v1 opened these at any mode and made each private as it did.
     for ([_][]const u8{ "", "/state", "/proofs" }) |sub| {
         const path = try alloc.print("{s}/{s}{s}", .{ try v1.sessionPath(id, ""), terminal_dir_name, sub });
         defer alloc.free(path);
@@ -18016,12 +15653,9 @@ test "a v1 session whose hosted terminal state holds an entry the copy can't tak
     try testing.expectEqualStrings(id, left.member);
     try testing.expectEqualStrings("terminal/state/stray-link", left.file);
     try testing.expectEqual(LeftOut.Cause.not_regular, left.cause);
-    // The rest of its terminal state is copied, the link is not.
     try testing.expect(pathExists(&t, &.{ ".fx", terminal_dir_name, id, "terminal", "state", "record-shell-P1Rx7ZvNXwWFA8DxO1uT2w.json" }));
     try testing.expect(!pathExists(&t, &.{ ".fx", terminal_dir_name, id, "terminal", "state", "stray-link" }));
 
-    // Its v1 folder keeps the link, and a later run's cleanup keeps the
-    // folder by what the copy recorded, even once the link is gone.
     var link: [64]u8 = undefined;
     try testing.expectEqualStrings("elsewhere", link[0..try state.readLink(io, "stray-link", &link)]);
     try state.deleteFile(io, "stray-link");
@@ -18058,9 +15692,6 @@ fn writeRecovery(v1: *V1Home, id: []const u8, seq: u64, user: []const u8, partia
 
 test "a v1 turn left open comes back unfinished exactly as v1 shows it (D56)" {
     const alloc = testing.allocator;
-    // A turn v1 left open when fx was killed mid-reply, its unfinished reply
-    // in recovery.json; that turn without the checkpoint; and a finished
-    // session whose checkpoint names a turn the log has since ended.
     for ([_]enum { checkpoint, open, stale }{ .checkpoint, .open, .stale }) |variant| {
         var t: TestHome = undefined;
         try t.init();
@@ -18071,7 +15702,6 @@ test "a v1 turn left open comes back unfinished exactly as v1 shows it (D56)" {
         switch (variant) {
             .checkpoint => {},
             .open => try t.tmp.dir.deleteFile(io_mod.getIo(), try std.Io.Dir.path.join(v1.arena.allocator(), &.{ ".fx", "sessions", id, "recovery.json" })),
-            // v1 drops a checkpoint inside a turn that ended at seq 3.
             .stale => try writeRecovery(&v1, id, 2, "CONV_FIRST 1", "never shown"),
         }
 
@@ -18086,7 +15716,6 @@ test "a v1 turn left open comes back unfinished exactly as v1 shows it (D56)" {
                 try testing.expectEqualStrings("CONV_FIRST_ANSWER", last.assistant.assistant);
             },
             .checkpoint, .open => {
-                // No checkpoint: v1's next writable open fails the turn.
                 try testing.expectEqualStrings("CONV_STALL", last.interrupted.user.text);
                 try testing.expectEqual(types.InterruptedTerminalReason.failed, last.interrupted.terminal_reason);
                 if (variant == .checkpoint) try testing.expectEqualStrings("CONV_PARTIAL_REPLY", last.interrupted.assistant.?);
@@ -18104,15 +15733,10 @@ test "a compaction inside an open v1 turn that kept an earlier turn leaves out w
     defer v1.deinit();
     const a = v1.arena.allocator();
     const id = (try v1.fixture("unfinished", 1))[0];
-    // The fixture's lines as v1 wrote them: a finished turn (seq 1 to 3), then
-    // an open one with a tool step (4 to 7) that compacted (8), its reply in
-    // recovery.json.
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, try v1.file(id, "", "events.jsonl"), '\n');
     while (it.next()) |line| if (line.len > 0) try lines.append(a, line);
     try testing.expectEqual(@as(usize, 8), lines.items.len);
-    // Rebuilt so that the first turn runs two tool steps and the compaction in
-    // the open turn covers only the first: it keeps the first turn from there.
     const Line = struct { from: usize, call: ?[]const u8 = null };
     const plan = [_]Line{
         .{ .from = 0 },               .{ .from = 5, .call = "c1" }, .{ .from = 6, .call = "c1" },
@@ -18134,8 +15758,6 @@ test "a compaction inside an open v1 turn that kept an earlier turn leaves out w
     defer s.close();
     var restored = try s.restore(alloc);
     defer restored.deinit(alloc);
-    // The summary, the first turn from its second step, and the open turn
-    // whole from the checkpoint, as v1 shows them.
     try testing.expectEqual(@as(usize, 3), restored.history.len);
     const first = restored.history[1].assistant;
     try testing.expectEqualStrings("CONV_FIRST", first.user.text);
@@ -18154,7 +15776,6 @@ test "a v1 session another process holds answers busy, and converts nothing (D38
     const roots = try v1.fixture("plain", 1);
     const v1_held_id = roots[0];
     {
-        // Held as a v1 writer holds it.
         var v1_store = try session_store.Store.initReadOnlyFromHome(alloc, t.store.home, "/");
         defer v1_store.deinit(alloc);
         var holder = try v1_conversion.lockFamily(alloc, &v1_store, v1_held_id, 0, &t.store.problem);
@@ -18187,7 +15808,6 @@ test "an unreadable v1 session is refused with its file and reason, and nothing 
     var buffer: [64]u8 = undefined;
     try testing.expectEqualStrings(try std.mem.print(&buffer, "events.jsonl line {d} is not valid JSON", .{line}), t.store.conversionProblem().?);
     try testing.expectError(error.NotFound, t.store.manager.peek(alloc, v1_torn_id));
-    // No staging left behind, if any was made.
     if (t.tmp.dir.openDir(io_mod.getIo(), ".fx/sessions/v2/.tmp", .{ .iterate = true })) |opened_staging| {
         var staging = opened_staging;
         defer staging.close(io_mod.getIo());
@@ -18206,7 +15826,6 @@ test "recover salvages a damaged v1 session into a fresh v2 root and leaves its 
     defer t.deinit();
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
-    // Two turns, then a torn line.
     const torn = (try v1.fixture("cancelled", 1))[0];
     const log = try V1Home.read(&t, try v1.sessionPath(torn, "events.jsonl"));
     defer alloc.free(log);
@@ -18238,13 +15857,10 @@ test "recover on a v1 session an old fx left readable by others answers that non
     defer t.deinit();
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
-    // A family: its root's `subagent` folder and every member's lock file
-    // are readable by others too.
     const family = try v1.fixture("family", 3);
     try v1.readableByOthers(family);
     try testing.expectError(error.SessionRecoveryNotNeeded, recover(&t.store, alloc, family[0]));
 
-    // Two turns, then a torn line.
     const torn = (try v1.fixture("cancelled", 1))[0];
     const log = try V1Home.read(&t, try v1.sessionPath(torn, "events.jsonl"));
     defer alloc.free(log);
@@ -18258,7 +15874,6 @@ test "recover on a v1 session an old fx left readable by others answers that non
     const after = try V1Home.read(&t, try v1.sessionPath(torn, "events.jsonl"));
     defer alloc.free(after);
     try testing.expectEqualStrings(damaged, after);
-    // The lock file keeps the mode it had.
     const lock = try t.tmp.dir.statFile(io_mod.getIo(), try v1.sessionPath(torn, "session.lock"), .{ .follow_symlinks = false });
     try testing.expectEqual(@as(u32, 0o644), @as(u32, @intCast(lock.permissions.toMode() & 0o777)));
 
@@ -18301,9 +15916,7 @@ test "a v1 family whose subagent folder others can write: recover refuses it as 
         return error.TestUnexpectedResult;
     } else |err| err;
     try testing.expectEqual(error.DurablePathUnsafe, commandError(err));
-    // Conversion reports it unreadable, as it does a damaged member.
     try testing.expectError(error.InvalidSessionFormat, openConverted(&t, family[0]));
-    // Nothing was copied or removed: every member keeps its v1 folder.
     for (family) |id| try testing.expect(V1Home.exists(&t, id));
     try testing.expectError(error.NotFound, t.store.manager.peek(alloc, family[0]));
 }
@@ -18318,7 +15931,6 @@ test "recover copies a v1 conversation without saved rules it can't read and lea
     const id = (try v1.fixture("rules", 1))[0];
     for ([_][]const u8{ "{broken", "" }) |rules| {
         try v1.put(id, null, "permissions.json", rules);
-        // Resume still refuses to convert it.
         try testing.expectError(error.InvalidSessionFormat, openConverted(&t, id));
         var recovered = try recover(&t.store, alloc, id);
         defer recovered.deinit(alloc);
@@ -18400,15 +16012,12 @@ test "doctor told to stop counts the sessions it did not finish, and reports its
         .progress = .{ .context = &stopped, .report = Watch.report },
     });
     defer cut.deinit(alloc);
-    // However many of the older fx's sessions a read converted, the stop
-    // leaves every saved session unchecked and the older scan unfinished.
     const total = cut.sessions;
     try testing.expect(total >= 2);
     try testing.expectEqual(@as(usize, 0), cut.checked);
     try testing.expectEqual(total, cut.unfinished);
     try testing.expect(cut.v1_incomplete);
     try testing.expectEqual(@as(usize, 0), cut.damaged.items.len);
-    // Told before each session and once at the end.
     try testing.expectEqual(total + 1, stopped.len);
     for (stopped.calls[0..stopped.len], 0..) |call, done| try testing.expectEqualSlices(usize, &.{ done, total }, &call);
 
@@ -18421,7 +16030,6 @@ test "doctor told to stop counts the sessions it did not finish, and reports its
         .stop = .{ .context = &running, .requested = Watch.requested },
     });
     defer whole.deinit(alloc);
-    // The limit's count covers the older fx's unconverted sessions too (D73).
     try testing.expectEqual(whole.sessions + whole.unconverted, whole.checked);
     try testing.expectEqual(@as(usize, 0), whole.unfinished);
     try testing.expect(!whole.v1_incomplete);
@@ -18460,7 +16068,6 @@ test "doctor counts sessions an older fx saved and names each that can't be conv
             try testing.expect(stuck.recover == .good_turns);
         }
     }
-    // It converts nothing.
     try testing.expectError(error.NotFound, t.store.manager.peek(alloc, ruleless));
     try testing.expectError(error.NotFound, t.store.manager.peek(alloc, torn));
 }
@@ -18472,7 +16079,6 @@ test "recover leaves out a kept side file that is gone or not the bytes its name
     defer t.deinit();
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
-    // One command result under tool-results/, then a torn line.
     const id = (try v1.fixture("side", 1))[0];
     const log = try V1Home.read(&t, try v1.sessionPath(id, "events.jsonl"));
     defer alloc.free(log);
@@ -18533,12 +16139,10 @@ test "a leftover v1 folder goes on a later open only while it is what was conver
     defer copy.deinit();
     (try openConverted(&t, v1_left_id)).close();
 
-    // As a refused delete leaves it: the next open deletes it.
     try copy.restore(&v1, v1_left_id);
     (try openConverted(&t, v1_left_id)).close();
     try testing.expect(!V1Home.exists(&t, v1_left_id));
 
-    // Changed since by an older build: kept, and never reaches the v2 copy.
     try copy.restore(&v1, v1_left_id);
     try v1.put(v1_left_id, null, "events.jsonl", "changed\n");
     const s = try openConverted(&t, v1_left_id);
@@ -18551,8 +16155,6 @@ test "a leftover v1 folder goes on a later open only while it is what was conver
 
 test "-c opens the session v1 remembers while v2 has none, and --resume last the newest of both (D56, D61)" {
     const alloc = testing.allocator;
-    // The v1 app last opened the first; the second is newer. Each half in
-    // its own home, so the first half's conversion never reaches the second.
     for ([_]enum { remembered, newest }{ .remembered, .newest }) |half| {
         var t: TestHome = undefined;
         try t.init();
@@ -18568,7 +16170,6 @@ test "-c opens the session v1 remembers while v2 has none, and --resume last the
             },
             .newest => {
                 {
-                    // A v2 session older than the newest v1 one.
                     const s = try t.store.manager.openImport(.{ .id = "v2-older", .workspace = v1.workspace, .host = .ask, .created_ms = 1000 });
                     defer s.release();
                     _ = try s.appendAt(&.{ .turn_started, .turn_committed }, 5000);
@@ -18591,7 +16192,6 @@ test "the picker's listing orders v2 sessions and v1's unconverted ones newest f
     defer v1.deinit();
     const newer = (try v1.fixture("plain", 1))[0];
     {
-        // A v2 session older than the v1 one.
         const s = try t.store.manager.openImport(.{ .id = "v2-older", .workspace = v1.workspace, .host = .ask, .created_ms = 1000 });
         defer s.release();
         _ = try s.appendAt(&.{ .turn_started, .turn_committed }, 5000);
@@ -18641,12 +16241,10 @@ test "the picker's listing tells v2's sessions first, before v1's folders, and t
         list.deinit(alloc);
     }
     try testing.expectEqual(@as(usize, 1), first.calls);
-    // v2's alone, newest first; the borrowed ids still live in `list`.
     try testing.expectEqual(@as(usize, 2), first.len);
     try testing.expectEqualStrings("v2-new", first.ids[0]);
     try testing.expectEqualStrings("v2-old", first.ids[1]);
     try testing.expectEqual(@as(usize, 3), list.items.len);
-    // The merged list names v2's two and v1's one, each once.
     for ([_][]const u8{ "v2-new", "v2-old", v1_id }) |id| {
         var seen: usize = 0;
         for (list.items) |summary| if (std.mem.eql(u8, summary.id, id)) {
@@ -18664,7 +16262,6 @@ test "-c says the remembered session cannot be read when v1's bookmark is not a 
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
     _ = try v1.fixture("remembered", 1);
-    // The bookmark becomes a folder, which v1's reader refuses as it does a FIFO.
     var bookmarks = try t.tmp.dir.openDir(io, profile_paths.root_dir_name ++ "/continue", .{ .iterate = true });
     defer bookmarks.close(io);
     var entries = bookmarks.iterate();
@@ -18708,7 +16305,6 @@ test "the listing shows v1 roots, an empty one too, and never a child, by its fl
     const plain = (try v1.fixture("plain", 1))[0];
     const empty = (try v1.fixture("empty", 1))[0];
     const family = try v1.fixture("family", 3);
-    // A child from before the flag, known only by its owner marker.
     var older = try v1.metadata(family[2]);
     try older.put(v1.arena.allocator(), "subagent_child", .{ .bool = false });
     try v1.put(family[2], null, "session.json", try std.json.Stringify.valueAlloc(v1.arena.allocator(), std.json.Value{ .object = older }, .{}));
@@ -18731,8 +16327,6 @@ test "the listing shows v1 roots, an empty one too, and never a child, by its fl
         fn run(failing: Allocator, home: []const u8) !void {
             var roots = try v1_conversion.listRoots(failing, home, null, null);
             defer roots.deinit(failing);
-            // The sweep's own oracle is that a failing allocator neither
-            // crashes nor leaks; the test above names these three sessions.
             try testing.expectEqual(@as(usize, 3), roots.summaries.items.len);
         }
     };
@@ -18747,20 +16341,15 @@ test "the listing's pages, read from part of the index, are the whole listing in
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
     const roots = try v1.fixture("plain", 2);
-    // Tied on their update time: v2 orders them by id ascending, v1's pages
-    // by id descending.
     for ([_][]const u8{ "tie-c", "tie-a", "tie-e", "tie-b", "tie-d" }) |id| {
         const s = try t.store.manager.openImport(.{ .id = id, .workspace = v1.workspace, .host = .ask, .created_ms = 1000 });
         defer s.release();
         _ = try s.appendAt(&.{ .turn_started, .turn_committed }, 5000);
         try s.publishImport();
     }
-    // Converted, its v1 folder left behind as a refused delete leaves it:
-    // listed once.
     const v1_held_id = roots[1];
     var copy = try V1Copy.take(&t, v1_held_id);
     defer copy.deinit();
-    // Opened where v1 saved it, so it stays in that workspace.
     (try Session.resumeSession(alloc, &t.store, .{ .id = v1_held_id }, v1.workspace, .ask)).close();
     try copy.restore(&v1, v1_held_id);
 
@@ -18794,7 +16383,6 @@ test "the listing's pages, read from part of the index, are the whole listing in
     };
 }
 
-/// A legacy upgrade's pending authority fence for `id`, as v1 wrote it.
 fn legacyFence(a: Allocator, id: []const u8) ![]const u8 {
     return std.mem.concat(a, u8, &.{ "{\"schema_version\":1,\"session_id\":\"", id, "\",\"operation_id\":\"11111111111111111111111111111111\",\"kind\":\"legacy_to_v3\",\"authority_id\":\"22222222222222222222222222222222\",\"prior\":{\"storage_format\":\"legacy_snapshot_v1\",\"primary_bytes\":1,\"primary_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"proposed\":{\"storage_format\":\"event_log_v1\",\"log_generation\":\"33333333333333333333333333333333\",\"through_seq\":1,\"through_event_id\":\"44444444444444444444444444444444\",\"through_event_log_bytes\":1}}" });
 }
@@ -18816,7 +16404,6 @@ test "a FIFO in a v1 session never blocks the listing or its conversion, which r
         try t.tmp.dir.deleteFile(io, rel);
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         if (C.mkfifo(try std.mem.printSentinel(&buf, "{s}/{s}", .{ t.home, rel }, 0), 0o600) != 0) return error.SkipZigTest;
-        // A blocking open of the FIFO would wait for a writer that never comes.
         var cancel = std.atomic.Value(bool).init(false);
         var list = try listSummaries(&t.store, alloc, null, &cancel);
         defer {
@@ -18873,10 +16460,8 @@ test "a legacy authority fence stops only an upgrade that never published, which
     defer t.deinit();
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
-    // Published: v0.0.14's own format, with a fence left behind.
     const published = (try v1.fixture("plain", 1))[0];
     try v1.put(published, null, "authority.pending.json", try legacyFence(v1.arena.allocator(), published));
-    // Never published: the oldest format's snapshot under its fence.
     const snapshot = try session_json.renderSessionJson(alloc, "v1-fenced", 10, 20, types.ConversationLanguage.default(), "/w", &.{assistantTurn("old question", "old answer")}, .{});
     defer alloc.free(snapshot);
     try v1.put("v1-fenced", null, "session.json", snapshot);
@@ -18916,14 +16501,12 @@ test "an image the oldest format saved as only its path is captured from its fil
     var restored = try s.restore(alloc);
     defer restored.deinit(alloc);
     const user = restored.history[0].assistant.user;
-    // The prompt keeps its text; only the image whose file is gone is left out.
     try testing.expectEqualStrings("look [Image #1] [Image #2]", user.text);
     try testing.expectEqual(@as(usize, 1), user.images.len);
     try testing.expectEqual(@as(usize, 1), user.images[0].id);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     try testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), user.images[0].snapshot_sha256.?);
-    // The captured image converts to the session's blob, as any does (D89).
     try testing.expect(user.images[0].blob_path != null);
     var read = try image_attachments.loadVerifiedSnapshot(alloc, user.images[0], .{});
     defer read.deinit(alloc);
@@ -19039,7 +16622,6 @@ test "fx sessions convert keeps a v1 subagent's own subagent as it is, and fx do
     try testing.expectEqual(@as(usize, 1), report.kept_children.len);
     try testing.expectEqualStrings(family[2], report.kept_children[0].id);
     try testing.expectEqualStrings(reason, report.kept_children[0].reason);
-    // Its folder is as it was.
     const after = try v1.tree(family[2], ".");
     try testing.expectEqual(before.count(), after.count());
     for (before.keys(), before.values()) |path, bytes| try testing.expectEqualStrings(bytes, after.get(path).?);
@@ -19065,7 +16647,6 @@ test "fx sessions convert says a v1 subagent's own subagent stays with a parent 
     defer parent.close(io);
     parent.setFilePermissions(io, "session.json", .fromMode(0o000), .{}) catch return error.SkipZigTest;
     defer parent.setFilePermissions(io, "session.json", .fromMode(0o600), .{}) catch {};
-    // Not when the file still opens, as it does for root.
     if (parent.readFileAlloc(io, "session.json", alloc, .limited(1 << 20))) |bytes| {
         alloc.free(bytes);
         return error.SkipZigTest;
@@ -19079,8 +16660,6 @@ test "fx sessions convert says a v1 subagent's own subagent stays with a parent 
     try testing.expectEqualStrings(try std.mem.print(&expected, "its parent session {s} can't be read, so it stays with it", .{family[1]}), report.kept_children[0].reason);
 }
 
-/// Makes `family`'s third member the second's own subagent, as fx made
-/// them before a subagent lost the subagent tool.
 fn nestThirdChild(v1: *V1Home, family: []const []const u8) !void {
     const a = v1.arena.allocator();
     var registry = try std.json.parseFromSliceLeaky(std.json.Value, a, try v1.file(family[0], "subagent", "children.json"), .{});
@@ -19110,8 +16689,6 @@ test "fx sessions convert says a converted v1 child whose folder a cleanup kept 
     const s = try openConverted(&t, family[0]);
     s.close();
     try testing.expect(!V1Home.exists(&t, child));
-    // The child's folder as a cleanup keeps it when an older fx changed it
-    // after its conversion: its parent's folder is gone.
     try copy.restore(&v1, child);
     try v1.put(child, "subagent", "owner.json", owner);
 
@@ -19131,7 +16708,6 @@ test "a kept subagent's reason names what its copy left out, one file by name an
         .{ .source = .{ .fingerprint = .{ .text = "f" } }, .reason = "fx converted it already, so anything an older fx added since stays only in this folder" },
         .{ .source = .{ .left_out = &one, .left_out_total = 1 }, .reason = "fx converted it already without logs/commands/replay.bin, so this folder keeps it" },
         .{ .source = .{ .left_out = &two, .left_out_total = 2 }, .reason = "fx converted it already without 2 of its files, so this folder keeps them" },
-        // A copy names the first files only; the count is all of them.
         .{ .source = .{ .left_out = &two, .left_out_total = 33 }, .reason = "fx converted it already without 33 of its files, so this folder keeps them" },
         .{ .source = .{ .left_out_total = 1 }, .reason = "fx converted it already without 1 of its files, so this folder keeps them" },
     };
@@ -19187,7 +16763,6 @@ test "fx doctor counts each v1 folder a family's conversion kept, a subagent's i
         defer commands.close(io);
         var file = try commands.createFile(io, "replay.bin", .{});
         defer file.close(io);
-        // Sparse: no disk for the hole.
         try file.setLength(io, sm.max_blob_bytes + 1);
     }
     var report = try convertAll(&t.store, alloc);
@@ -19198,8 +16773,6 @@ test "fx doctor counts each v1 folder a family's conversion kept, a subagent's i
     var doctor_report = try doctor(&t.store, alloc, 64, 0, .count);
     defer doctor_report.deinit(alloc);
     try testing.expectEqual(@as(usize, 2), doctor_report.keeps_left_out);
-    // Each copy names what it left out and keeps no fingerprint, which an
-    // older fx would match to remove the folder.
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     for (family) |id| {
@@ -19230,7 +16803,6 @@ test "fx sessions convert says when it can't read a kept v1 child's converted co
     s.close();
     try copy.restore(&v1, child);
     try v1.put(child, "subagent", "owner.json", owner);
-    // The converted copy is damaged since.
     var copied = try t.tmp.dir.openDir(io, try std.Io.Dir.path.join(v1.arena.allocator(), &.{ ".fx", "sessions", "v2", child }), .{});
     defer copied.close(io);
     try copied.writeFile(io, .{ .sub_path = "log.jsonl", .data = "not a log\n" });
@@ -19254,7 +16826,6 @@ test "fx sessions convert converts every v1 family, and counts what it skipped (
     const v1_busy_id = roots[1];
     const v1_bad_id = roots[2];
     try v1.put(v1_bad_id, null, "events.jsonl", "{ not json\n");
-    // Held as a v1 writer holds it.
     var v1_store = try session_store.Store.initReadOnlyFromHome(alloc, t.store.home, "/");
     defer v1_store.deinit(alloc);
     var holder = try v1_conversion.lockFamily(alloc, &v1_store, v1_busy_id, 0, &t.store.problem);
@@ -19300,7 +16871,6 @@ test "a v1 session whose folder others can write is refused as unsafe by show, r
         try testing.expect(V1Home.exists(&t, id));
         try testing.expectError(error.NotFound, t.store.manager.peek(alloc, id));
     }
-    // Readable by others only, it shows and converts (D61).
     try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(id, ""), .fromMode(0o755), .{});
     var shown = try readSession(&t.store, alloc, id);
     shown.deinit(alloc);
@@ -19309,9 +16879,6 @@ test "a v1 session whose folder others can write is refused as unsafe by show, r
     try testing.expect(!V1Home.exists(&t, id));
 }
 
-/// `t.store.problem` is exactly the reason fx gives when others can write
-/// `id`'s v1 folder, or `entry` in it, naming the subagent when `child` is
-/// set, with the command that makes the folder private (D61).
 fn expectUnsafeProblem(t: *TestHome, child: []const u8, id: []const u8, entry: []const u8) !void {
     var buffer: [512]u8 = undefined;
     const expected = try std.mem.print(&buffer, "{s}{s}{s}others can write {s}{s}, so its files may not be the ones fx saved; make it private with `chmod -R go-w ~/.fx/sessions/{s}`", .{
@@ -19371,7 +16938,6 @@ test "a v1 family whose root's subagent folder others can write is refused, nami
         value.deinit(alloc);
         return error.TestUnexpectedResult;
     } else |err| try testing.expectEqual(error.DurablePathUnsafe, commandError(err));
-    // Conversion reports it unreadable, with the reason.
     try testing.expectError(error.InvalidSessionFormat, openConverted(&t, family[0]));
     try expectUnsafeProblem(&t, "", family[0], "subagent");
     for (family) |id| try testing.expect(V1Home.exists(&t, id));
@@ -19425,8 +16991,6 @@ test "a writable v1 entry's name reaches the reason terminal-safe, and a name to
     try testing.expect(std.mem.endsWith(u8, text, try std.mem.print(&buffer, "in its folder, so its files may not be the ones fx saved; make it private with `chmod -R go-w ~/.fx/sessions/{s}`", .{id})));
     try folder.deleteFile(io, hostile);
 
-    // Each control byte is written as a four-byte escape, so this name's
-    // reason would not fit whole.
     const long: [255]u8 = @splat(0x01);
     folder.writeFile(io, .{ .sub_path = &long, .data = "" }) catch return error.SkipZigTest;
     try folder.setFilePermissions(io, &long, .fromMode(0o666), .{});
@@ -19469,7 +17033,6 @@ test "a converted session whose v1 folder comes back writable by others is kept,
     const s = try openConverted(&t, id);
     s.close();
     try testing.expect(!V1Home.exists(&t, id));
-    // The v1 copy is back, and others can write it.
     _ = try v1.fixture("side", 1);
     try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(id, ""), .fromMode(0o757), .{});
     for (0..2) |_| {
@@ -19506,7 +17069,6 @@ test "a v1 profile an old release left readable by others converts (D61)" {
     try testing.expect(!V1Home.exists(&t, v1_open_id));
 }
 
-/// A legacy relationship-index page naming `child` in its first slot.
 fn relationshipPage(alloc: Allocator, child: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -19532,8 +17094,6 @@ test "a schema 3 family converts its children from the relationship index, with 
     defer t.deinit();
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
-    // A family whose root keeps no registry, so its child comes from the
-    // older relationship index.
     const ids = try v1.fixture("family", 2);
     const old_root = ids[0];
     const old_kid = ids[1];
@@ -19563,13 +17123,10 @@ test "a v1 family converts together: its children first, and one whose folder is
     defer t.deinit();
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
-    // The root and its first child; the registry also names a second child,
-    // whose folder is gone.
     const ids = try v1.fixture("family", 2);
     const parent = ids[0];
     const kid = ids[1];
 
-    // A v1 child opens only through its parent.
     try testing.expectError(error.SessionNotFound, openConverted(&t, kid));
     const s = try openConverted(&t, parent);
     defer s.close();
@@ -19598,7 +17155,6 @@ test "a child an earlier try published is reused as it is, its v1 folder kept on
     const root = ids[0];
     const same = ids[1];
     const changed_id = ids[2];
-    // A try that published the children and stopped before the root.
     {
         var v1_store = try session_store.Store.initReadOnlyFromHome(alloc, t.store.home, "/");
         defer v1_store.deinit(alloc);
@@ -19612,7 +17168,6 @@ test "a child an earlier try published is reused as it is, its v1 folder kept on
             try staged.session.?.handle.publishImport();
         }
     }
-    // An older build changes one child since; a damaged one reads the same.
     try v1.put(changed_id, null, "events.jsonl", "{ not json\n");
 
     const s = try openConverted(&t, root);
@@ -19640,11 +17195,8 @@ test "a child an earlier try published keeps its v1 folder when that try left a 
         defer commands.close(io);
         var file = try commands.createFile(io, "replay.bin", .{});
         defer file.close(io);
-        // Sparse: no disk for the hole.
         try file.setLength(io, sm.max_blob_bytes + 1);
     }
-    // A try that published the child, leaving the file out, and stopped
-    // before the root.
     {
         var v1_store = try session_store.Store.initReadOnlyFromHome(alloc, t.store.home, "/");
         defer v1_store.deinit(alloc);
@@ -19672,17 +17224,14 @@ test "a child an earlier try published keeps its v1 folder when that try left a 
     try testing.expect(!V1Home.exists(&t, root));
     const stat = try t.tmp.dir.statFile(io, try v1.sessionPath(child, "logs/commands/replay.bin"), .{});
     try testing.expectEqual(@as(u64, sm.max_blob_bytes + 1), stat.size);
-    // The open names what the earlier try left out, as that try would have.
     var expected: [320]u8 = undefined;
     try testing.expect(std.mem.find(u8, told.items, try std.mem.print(&expected, "converted without logs/commands/replay.bin of its subagent {s} because", .{child})) != null);
 
-    // fx sessions convert names the kept folder and what it keeps.
     var report = try convertAll(&t.store, alloc);
     defer report.deinit(alloc);
     try testing.expectEqual(@as(usize, 1), report.kept_children.len);
     try testing.expectEqualStrings(child, report.kept_children[0].id);
     try testing.expectEqualStrings("fx converted it already without logs/commands/replay.bin, so this folder keeps it", report.kept_children[0].reason);
-    // fx doctor counts that folder, though its root's folder is gone.
     var doctor_report = try doctor(&t.store, alloc, 64, 0, .count);
     defer doctor_report.deinit(alloc);
     try testing.expectEqual(@as(usize, 1), doctor_report.keeps_left_out);
@@ -19713,7 +17262,6 @@ test "a root with a registry converts its children from it, never from a relatio
     const both = ids[0];
     const listed_kid = ids[1];
     const indexed_kid = ids[2];
-    // The registry keeps only the first child; the index names the second.
     const a = v1.arena.allocator();
     var registry = try std.json.parseFromSliceLeaky(std.json.Value, a, try v1.file(both, "subagent", "children.json"), .{});
     const children = &registry.object.getPtr("children").?.array;
@@ -19748,7 +17296,6 @@ test "the sweep drops what an earlier try staged for a child whose folder is gon
     const parent = ids[0];
     const went = ids[1];
     const staging = try t.store.manager.openImport(.{ .id = went, .workspace = "/w", .host = .ask, .role = .child, .parent = parent, .created_ms = 1 });
-    // An import's staging appears with its first blob.
     _ = try staging.putBlob("staged before the folder went");
     staging.release();
     try t.tmp.dir.deleteTree(io_mod.getIo(), try v1.sessionPath(went, ""));
@@ -19819,7 +17366,6 @@ test "an older format's inline result converts as v1's migration stores it: unde
     const shown = try result_store.formatStoredResultOutput(alloc, handle, "the whole old output", 20);
     defer alloc.free(shown);
     try testing.expectEqualStrings(shown, result.output);
-    // The handle still reads the whole output.
     const body = try (try s.childCapability()).readBlob(alloc, .tool_results, handle, 1024);
     defer alloc.free(body);
     try testing.expectEqualStrings("the whole old output", body);
@@ -19855,10 +17401,8 @@ test "a v1 prompt image that cannot be read refuses the session, and one that is
         try t.tmp.dir.deleteFile(io_mod.getIo(), on_disk);
         switch (variant) {
             .unreadable => {
-                // A folder where the image should be: not a lost snapshot, a fault.
                 try t.tmp.dir.createDirPath(io_mod.getIo(), on_disk);
                 try testing.expectError(error.InvalidSessionFormat, openConverted(&t, id));
-                // Refused at the open: never read through anything but a regular file.
                 try testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ snapshot, " can't be read (DurablePathUnsafe)" }), t.store.conversionProblem().?);
                 try testing.expect(V1Home.exists(&t, id));
             },
@@ -19906,7 +17450,6 @@ test "a v1 folder whose kind cannot be told stays listed and is reported unreada
         list.deinit(alloc);
     }
     try testing.expectEqual(@as(usize, 2), list.items.len);
-    // Both are listed, the unreadable one included, each once.
     for ([_][]const u8{ roots[0], v1_unknown_id }) |id| {
         var seen: usize = 0;
         for (list.items) |summary| if (std.mem.eql(u8, summary.id, id)) {
@@ -19964,7 +17507,6 @@ test "a v1 side file larger than one v2 blob is left out and named, its v1 folde
         try commands.writeFile(io, .{ .sub_path = "small.bin", .data = "kept", .flags = .{ .permissions = .fromMode(0o600) } });
         var file = try commands.createFile(io, "replay.bin", .{});
         defer file.close(io);
-        // Sparse: no disk for the hole.
         try file.setLength(io, sm.max_blob_bytes + 1);
     }
     var told: std.ArrayList(u8) = .empty;
@@ -19973,8 +17515,6 @@ test "a v1 side file larger than one v2 blob is left out and named, its v1 folde
         .context = &told,
         .emit = struct {
             fn emit(context: ?*anyopaque, text: []const u8) void {
-                // On a busy machine the conversion can pass its slow mark and
-                // say so too; this test is about the other notice.
                 if (std.mem.eql(u8, text, slow_conversion_text)) return;
                 const out: *std.ArrayList(u8) = @ptrCast(@alignCast(context.?));
                 out.appendSlice(testing.allocator, text) catch {};
@@ -19982,7 +17522,6 @@ test "a v1 side file larger than one v2 blob is left out and named, its v1 folde
         }.emit,
     };
 
-    // Opened: the host is told what was left out.
     const s = try openConverted(&t, roots[0]);
     defer s.close();
     var expected: [320]u8 = undefined;
@@ -19994,7 +17533,6 @@ test "a v1 side file larger than one v2 blob is left out and named, its v1 folde
     defer restored.deinit(alloc);
     try testing.expectEqual(@as(usize, 2), restored.history.len);
 
-    // Converted by `fx sessions convert`: the report names it.
     var report = try convertAll(&t.store, alloc);
     defer report.deinit(alloc);
     try testing.expectEqual(@as(usize, 1), report.converted);
@@ -20006,9 +17544,6 @@ test "a v1 side file larger than one v2 blob is left out and named, its v1 folde
     try testing.expectEqualStrings("logs/commands/replay.bin", left.file.file);
     try testing.expectEqual(@as(u64, sm.max_blob_bytes + 1), left.file.bytes);
 
-    // Each v1 folder keeps the file it alone holds, and a later run, whose
-    // cleanup removes a converted session's v1 folder, keeps it too, by
-    // what the copy recorded: even once the file is small enough.
     var small = try t.tmp.dir.openFile(io, try v1.sessionPath(roots[0], "logs/commands/replay.bin"), .{ .mode = .read_write });
     try small.setLength(io, 1);
     small.close(io);
@@ -20022,7 +17557,6 @@ test "a v1 side file larger than one v2 blob is left out and named, its v1 folde
 }
 
 test "only the adapter imports the session manager" {
-    // Set by `zig build test`.
     const root = @import("test_paths").source_root;
     const io = io_mod.getIo();
     var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
@@ -20067,7 +17601,6 @@ test "forkSession copies finished turns, marks title once, leaves source untouch
     const source = try Session.create(alloc, &t.store, "/w", .app, testSeed(&model));
     try source.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
     try source.commitTurn(assistantTurn("second question", "second answer"), types.ConversationLanguage.default());
-    // Set after the last turn, so the fork must read the current title.
     try source.rename("Plan");
     const source_id = try alloc.dupe(u8, source.id());
     defer alloc.free(source_id);
@@ -20140,7 +17673,6 @@ test "forkSession makes an empty fork when 0 turns have finished (empty and mid-
     try testing.expectEqual(@as(usize, 0), from_midturn.history_len);
     try testing.expectEqual(@as(usize, 0), try restoredHistoryLen(&t, from_midturn.id));
 
-    // A fork with no turn is saved (D90), so it forks too.
     var empty = try forkSession(&t.store, alloc, from_midturn.id);
     defer empty.deinit(alloc);
     try testing.expectEqual(@as(usize, 0), empty.history_len);
@@ -20155,7 +17687,6 @@ test "forkSession copies copyable subagents and skips closed ones (D97)" {
     var model = "test-model".*;
     const parent = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
     defer parent.close();
-    // The fork point is the end of a turn, so the children are spawned in one it keeps.
     try parent.beginTurn();
     const kept_id = "1786460757753-kept";
     const closed_id = "1786460757753-closed";
@@ -20212,7 +17743,6 @@ test "a fork's report lines leave out its source's subagents from before the for
         defer child.close();
         try child.commitTurn(assistantTurn("task one", "done one"), types.ConversationLanguage.default());
     }
-    // Finished with its report not yet taken, so the source still owes it.
     try parent.appendChildLines(&.{.{ .finished = .{ .child = kept_id, .work_id = "w1", .outcome = .ok, .data = "{\"report\":true}" } }});
     try parent.commitTurn(assistantTurn("delegate", "delegated"), types.ConversationLanguage.default());
 
@@ -20228,7 +17758,6 @@ test "a fork's report lines leave out its source's subagents from before the for
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    // The fork's log keeps the source's lines about `kept_id`, but only the copy is the fork's.
     const lines = (try fork.pendingReportLines(a)) orelse return error.TestExpectedReportLines;
     try testing.expect(lines.len > 0);
     for (lines) |line| {
@@ -20239,7 +17768,6 @@ test "a fork's report lines leave out its source's subagents from before the for
         };
         try testing.expectEqualStrings(owned[0].id, named);
     }
-    // The source still reads its own subagent.
     const source_lines = try parent.reportLines(a);
     try testing.expectEqual(@as(usize, 2), source_lines.len);
     try testing.expectEqualStrings(kept_id, source_lines[0].spawned.child);
@@ -20286,10 +17814,8 @@ test "a later session_created line does not hide a session's own report lines" {
     const first = bytes[0..first_nl];
     const first_payload = first[0 .. std.mem.findLast(u8, first, ",\"crc\":\"") orelse return error.TestExpectedChecksum];
 
-    // Line 1 keeps its body but gets a kind this reader does not know, so its body reads as null.
     const renamed = try std.mem.replaceOwned(u8, alloc, first_payload, "\"kind\":\"session_created\"", "\"kind\":\"session_seed\"");
     defer alloc.free(renamed);
-    // Line 2 is a second session_created with a fork point past every line the session has.
     const seq_two = try std.mem.replaceOwned(u8, alloc, first_payload, "\"seq\":1,", "\"seq\":2,");
     defer alloc.free(seq_two);
     var forked_line: std.ArrayList(u8) = .empty;
@@ -20310,7 +17836,6 @@ test "a later session_created line does not hide a session's own report lines" {
     try patched.appendSlice(alloc, bytes[second_nl + 1 ..]);
     try t.tmp.dir.writeFile(io, .{ .sub_path = log_path, .data = patched.items });
 
-    // Read through the open session: a reopen refuses the renamed line 1.
     const lines = try parent.reportLines(a);
     try testing.expectEqual(@as(usize, 2), lines.len);
     try testing.expectEqualStrings(kid_id, lines[0].spawned.child);
@@ -20325,7 +17850,6 @@ fn reportChild(line: ReportLine) []const u8 {
     };
 }
 
-/// Seq of the `child_finished` line about `child` in session `id`'s log.
 fn childFinishedSeq(t: *TestHome, id: []const u8, child: []const u8) !u64 {
     var page = try t.store.manager.read(testing.allocator, id, .start, .forward, 1000);
     defer page.deinit();
@@ -20342,15 +17866,12 @@ fn childFinishedSeq(t: *TestHome, id: []const u8, child: []const u8) !u64 {
     return found orelse error.TestExpectedChildFinished;
 }
 
-/// The seq of the source line a fork was made at, from its line 1.
 fn forkOriginSeq(t: *TestHome, id: []const u8) !u64 {
     var page = try t.store.manager.read(testing.allocator, id, .start, .forward, 1);
     defer page.deinit();
     return page.entries[0].body.?.session_created.forked_from.?.seq;
 }
 
-/// Spawns `child_id` in its own turn of `parent`, runs it to one committed
-/// turn, and finishes it with its report owed, then commits that turn.
 fn delegateInTurn(t: *TestHome, parent: *Session, model: []u8, child_id: []const u8, work_id: []const u8) !void {
     try parent.beginTurn();
     try parent.appendChildLines(&.{.{ .spawned = .{ .child = child_id, .work_id = work_id, .data = "{\"fingerprint\":\"ab\",\"report\":\"final\"}" } }});
@@ -20375,12 +17896,9 @@ test "a subagent copy whose cut lands on its own subagent's child_finished line 
     const grand_id = "1786460757753-grand";
     try parent.beginTurn();
     try parent.appendChildLines(&.{.{ .spawned = .{ .child = kid_id, .work_id = "w1", .data = "{\"fingerprint\":\"ab\",\"report\":\"final\"}" } }});
-    // Stays open until the fork: closing it writes a `closed` line that can
-    // fall before the fork point and become the cut instead of the finish.
     const kid = try Session.openChild(alloc, &t.store, parent.id(), kid_id, "/w", childSeed(&model, "Be brief."));
     defer kid.close();
     try kid.commitTurn(assistantTurn("task one", "done one"), types.ConversationLanguage.default());
-    // Outside a turn, after a committed turn: the kid's own subagent runs and finishes.
     try kid.appendChildLines(&.{.{ .spawned = .{ .child = grand_id, .work_id = "g1", .data = "{\"fingerprint\":\"cd\",\"report\":\"final\"}" } }});
     {
         const grand = try Session.openChild(alloc, &t.store, kid.id(), grand_id, "/w", childSeed(&model, "Be brief."));
@@ -20388,7 +17906,6 @@ test "a subagent copy whose cut lands on its own subagent's child_finished line 
         try grand.commitTurn(assistantTurn("task two", "done two"), types.ConversationLanguage.default());
     }
     try kid.appendChildLines(&.{.{ .finished = .{ .child = grand_id, .work_id = "g1", .outcome = .ok, .data = "{\"report\":true}" } }});
-    // The kid's last line is its grandchild's finish, written before the parent's fork point.
     try parent.appendChildLines(&.{.{ .finished = .{ .child = kid_id, .work_id = "w1", .outcome = .ok, .data = "{\"report\":true}" } }});
     try parent.commitTurn(assistantTurn("delegate", "delegated"), types.ConversationLanguage.default());
 
@@ -20401,7 +17918,6 @@ test "a subagent copy whose cut lands on its own subagent's child_finished line 
     defer freeChildren(alloc, copies);
     try testing.expectEqual(@as(usize, 1), copies.len);
     const copy_id = copies[0].id;
-    // The copy's fork point is the kid's own child_finished line for the grandchild.
     try testing.expectEqual(try childFinishedSeq(&t, kid_id, grand_id), try forkOriginSeq(&t, copy_id));
 
     const copy = try Session.openChild(alloc, &t.store, fork.id(), copy_id, "/w", testSeed(&model));
@@ -20411,7 +17927,6 @@ test "a subagent copy whose cut lands on its own subagent's child_finished line 
     const copy_lines = try copy.reportLines(arena.allocator());
     for (copy_lines) |line| try testing.expect(!std.mem.eql(u8, grand_id, reportChild(line)));
 
-    // The kid itself still reads its grandchild's spawn and finish.
     const own_lines = try kid.reportLines(arena.allocator());
     try testing.expectEqual(@as(usize, 2), own_lines.len);
     try testing.expectEqualStrings(grand_id, own_lines[0].spawned.child);
@@ -20495,7 +18010,6 @@ test "a fork of a fork leaves out both earlier sessions' subagents" {
 
     var second_fork = try forkSession(&t.store, alloc, first.id());
     defer second_fork.deinit(alloc);
-    // B finished before the second fork's point, so the test covers a child of the first fork.
     try testing.expect(try childFinishedSeq(&t, first.id(), kid_b) < try forkOriginSeq(&t, second_fork.id));
     const second = try Session.resumeSession(alloc, &t.store, .{ .id = second_fork.id }, "/w", .ask);
     defer second.close();
@@ -20524,7 +18038,6 @@ test "a fork's pre-fork lines past the first read page are left out too" {
 
     var forked = try forkSession(&t.store, alloc, source.id());
     defer forked.deinit(alloc);
-    // A's spawn must sit past the first 256-line read page of the fork's log.
     var page = try t.store.manager.read(alloc, forked.id, .start, .forward, 1000);
     defer page.deinit();
     var spawned_at: ?usize = null;
@@ -20547,7 +18060,6 @@ test "a fork's pre-fork lines past the first read page are left out too" {
     defer arena.deinit();
     const lines = try fork.reportLines(arena.allocator());
     for (lines) |line| try testing.expect(!std.mem.eql(u8, kid_a, reportChild(line)));
-    // The source reads its own A lines from the same page, so the page is real.
     const source_lines = try source.reportLines(arena.allocator());
     try testing.expectEqual(@as(usize, 2), source_lines.len);
 }
@@ -21005,7 +18517,6 @@ test "eb03: fork copies lines 2..S byte-for-byte and appends input_withdrawn for
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
 
-    // Turn 1: pending input_accepted before turn + delivered prompt inside turn 1.
     const pending1 = try s.recordInputAccepted("pending before turn 1");
     const delivered_id = try s.recordInputAccepted("delivered turn 1");
     const user1: types.UserTurn = .{ .text = @constCast("delivered turn 1"), .input_id = delivered_id };
@@ -21014,7 +18525,6 @@ test "eb03: fork copies lines 2..S byte-for-byte and appends input_withdrawn for
         .assistant = @constCast("answer 1"),
     } }, types.ConversationLanguage.default());
 
-    // Turn 2: withdrawn input and another pending input before turn 2.
     const withdrawn_id = try s.recordInputAccepted("withdrawn turn 2");
     try s.recordInputWithdrawn(withdrawn_id);
     const pending2 = try s.recordInputAccepted("pending before turn 2");
@@ -21029,7 +18539,6 @@ test "eb03: fork copies lines 2..S byte-for-byte and appends input_withdrawn for
     const src_bytes = try t.tmp.dir.readFileAlloc(io, src_log_path, testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(src_bytes);
 
-    // Slice source lines 2..S up to the `before_turn`-th `turn_started`.
     const src_line1_end = std.mem.findScalar(u8, src_bytes, '\n').? + 1;
 
     for ([_]u64{ 1, 2, 3 }) |before_turn| {
@@ -21099,7 +18608,6 @@ test "eb03: fork copies lines 2..S byte-for-byte and appends input_withdrawn for
 test "FXC-2254: savedModel and session_adapter heap JSON parsers return OutOfMemory on parse OOM" {
     const base_alloc = testing_allocator.no_resize;
 
-    // 1. savedModel
     {
         var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
         var arena = std.heap.ArenaAllocator.init(failing.allocator());
@@ -21107,7 +18615,6 @@ test "FXC-2254: savedModel and session_adapter heap JSON parsers return OutOfMem
         try testing.expectError(error.OutOfMemory, savedModel(arena.allocator(), "{\"model\":\"m\"}"));
         try testing.expect(failing.has_induced_failure);
     }
-    // 2. isJsonObject
     {
         var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
         var arena = std.heap.ArenaAllocator.init(failing.allocator());
@@ -21115,7 +18622,6 @@ test "FXC-2254: savedModel and session_adapter heap JSON parsers return OutOfMem
         try testing.expectError(error.OutOfMemory, isJsonObject(arena.allocator(), "{\"a\":1}"));
         try testing.expect(failing.has_induced_failure);
     }
-    // 3. parseV1Source
     {
         var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
         var arena = std.heap.ArenaAllocator.init(failing.allocator());
@@ -21126,7 +18632,6 @@ test "FXC-2254: savedModel and session_adapter heap JSON parsers return OutOfMem
         );
         try testing.expect(failing.has_induced_failure);
     }
-    // 4. continuedExtends
     {
         var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
         var arena = std.heap.ArenaAllocator.init(failing.allocator());
@@ -21137,7 +18642,6 @@ test "FXC-2254: savedModel and session_adapter heap JSON parsers return OutOfMem
         );
         try testing.expect(failing.has_induced_failure);
     }
-    // 5. decodeAuthor
     {
         var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
         var arena = std.heap.ArenaAllocator.init(failing.allocator());
@@ -21145,7 +18649,6 @@ test "FXC-2254: savedModel and session_adapter heap JSON parsers return OutOfMem
         try testing.expectError(error.OutOfMemory, decodeAuthor(arena.allocator(), "{\"by\":\"\\u0075ser\"}"));
         try testing.expect(failing.has_induced_failure);
     }
-    // 6. decodeBridgeCall
     {
         var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
         var arena = std.heap.ArenaAllocator.init(failing.allocator());
@@ -21156,7 +18659,6 @@ test "FXC-2254: savedModel and session_adapter heap JSON parsers return OutOfMem
         );
         try testing.expect(failing.has_induced_failure);
     }
-    // 7. decodeCancelledCommand
     {
         var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
         var arena = std.heap.ArenaAllocator.init(failing.allocator());
@@ -21164,7 +18666,6 @@ test "FXC-2254: savedModel and session_adapter heap JSON parsers return OutOfMem
         try testing.expectError(error.OutOfMemory, decodeCancelledCommand(arena.allocator(), "{\"call_id\":\"\\u0063all_1\"}"));
         try testing.expect(failing.has_induced_failure);
     }
-    // 8. decodeModelCall
     {
         var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
         var arena = std.heap.ArenaAllocator.init(failing.allocator());
@@ -21339,7 +18840,6 @@ test "FXC-2245: tool_display_output item persists plain text beside unchanged to
     const plain_err = "Path not found: nowhere\"dir";
     const plain_same = "Path not found: plain";
 
-    // Session 1: failure with display_output != output, plus failure with display_output == null.
     var model1 = "m".*;
     const s1 = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model1));
     const user: types.UserTurn = .{ .text = @constCast("find missing files") };
@@ -21363,7 +18863,6 @@ test "FXC-2245: tool_display_output item persists plain text beside unchanged to
     defer testing.allocator.free(id1);
     s1.close();
 
-    // Session 2 (baseline): same call-quoted without display_output, for byte-for-byte tool_result piece compare (c).
     var model2 = "m".*;
     const s2 = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model2));
     var calls2 = [_]types.ToolCall{.{ .id = "call-quoted", .name = "read_file", .arguments_json = "{\"path\":\"nowhere\\\"dir\"}" }};
@@ -21382,8 +18881,6 @@ test "FXC-2245: tool_display_output item persists plain text beside unchanged to
     defer testing.allocator.free(id2);
     s2.close();
 
-    // (c) Only one tool_display_output item written, no "display_output": in tool_result piece,
-    // and the tool_result piece data is byte-identical to baseline session 2.
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id1, tool_display_output_type));
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id2, tool_display_output_type));
     const log1_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id1, "log.jsonl" });
@@ -21402,7 +18899,6 @@ test "FXC-2245: tool_display_output item persists plain text beside unchanged to
     try testing.expectEqualStrings(bytes2[tr2_start..tr2_end], bytes1[tr1_start..tr1_end]);
     try testing.expect(std.mem.find(u8, bytes1[tr1_start..tr1_end], "\"display_output\":") == null);
 
-    // (a) & (b) Resume restores display_output for call-quoted and null for call-plain / old file.
     {
         const history1 = try detailHistory(.{ .store = &t.store, .id = id1 }, testing.allocator);
         defer types.freeHistoryTurnSlice(testing.allocator, history1);
@@ -21419,7 +18915,6 @@ test "FXC-2245: tool_display_output item persists plain text beside unchanged to
         try testing.expect(restored2[0].display_output == null);
     }
 
-    // Fork preserves tool_display_output items.
     var forked = try forkSession(&t.store, testing.allocator, id1);
     defer forked.deinit(testing.allocator);
     {
@@ -21428,7 +18923,6 @@ test "FXC-2245: tool_display_output item persists plain text beside unchanged to
         try testing.expectEqualStrings(plain_err, fork_history[0].assistant.execution.tool_steps[0].tool_results[0].display_output.?);
     }
 
-    // (d) Skip-unknown-item path & corrupt/invalid tool_display_output handling.
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -21440,7 +18934,6 @@ test "FXC-2245: tool_display_output item persists plain text beside unchanged to
 
     const log_with_unknown = try std.mem.replaceOwned(u8, testing.allocator, bytes1, "\"type\":\"" ++ tool_display_output_type ++ "\"", "\"type\":\"future_display_item\"");
     defer testing.allocator.free(log_with_unknown);
-    // Recompute CRC on the modified line so the log stays valid while exercising skip-unknown-item.
     var patched: std.ArrayList(u8) = .empty;
     defer patched.deinit(testing.allocator);
     var pos: usize = 0;
@@ -21472,8 +18965,6 @@ test "FXC-2576: a display text above the inline limit saves with a new session's
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
-    // The result is already behind a handle, so its own piece is small and
-    // the session is still unpublished when the display item is written.
     const plain = try testing.allocator.alloc(u8, max_inline_piece_bytes + 10);
     defer testing.allocator.free(plain);
     @memset(plain, 'p');

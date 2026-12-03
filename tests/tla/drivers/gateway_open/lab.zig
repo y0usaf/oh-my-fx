@@ -1,15 +1,3 @@
-//! Drives the connection-open hand-off (`src/core/shared/open_job.zig`) for the
-//! TLA+ driver in this folder. It reads one JSON operation per line from the
-//! file named by its first argument and writes one JSON result per operation
-//! to the file named by its second.
-//!
-//! The lab plays both sides the way `src/gateway/client.zig` does and knows
-//! nothing about the model: the job's lookup and connect return when the
-//! driver says, the job's watch stops a connect once the request walked
-//! away, the job then publishes and closes a late connection and frees its
-//! client when told to, and the waiting request polls with Esc as the driver
-//! set it and frees the client once it is done with what it took. After
-//! every operation it reports what each side holds.
 const std = @import("std");
 const open_job = @import("open_job");
 
@@ -39,7 +27,6 @@ const Lab = struct {
     client: enum { live, freed } = .live,
     cancelled: bool = false,
 
-    /// Closes the connection, if one is open, and frees the client.
     fn closeAndFree(lab: *Lab) void {
         if (lab.conn == .open) lab.conn = .closed;
         lab.client = .freed;
@@ -64,7 +51,6 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         if (lab.job != .connect) result.@"error" = "no connect to finish";
         lab.job = .finished;
     } else if (is(op.op, "job_watch")) {
-        // A lookup cannot be stopped; a connect ends, closing its socket.
         if (lab.job == .connect and lab.handoff.abandoned()) {
             lab.job = .finished;
             lab.conn = .closed;
@@ -112,7 +98,6 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    // driver.ts always passes the operations file and the results file.
     if (args.len != 3) return error.ExpectedOpsAndResultsPaths;
     const input = try std.Io.Dir.cwd().readFileAlloc(io, args[1], arena, .limited(1 << 30));
     var file = try std.Io.Dir.cwd().createFile(io, args[2], .{});

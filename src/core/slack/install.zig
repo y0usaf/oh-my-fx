@@ -51,7 +51,6 @@ const Installation = struct {
     refresh_expires_at_ms: ?i64,
 };
 
-// The caller supplies an arena; the returned snapshot borrows its allocations.
 pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, opener: host.UrlOpener) !output.SlackSnapshot {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SlackInstallationUnsupported;
     const origin = io.getenv("FX_TEST_SLACK_ORIGIN") orelse "https://fx.sh";
@@ -71,7 +70,6 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         if (!std.mem.eql(u8, value.bridge_origin, origin)) return error.SlackInstallationOriginMismatch;
     }
     if (action == .refresh and previous == null) return error.SlackInstallationMissing;
-    // Checked before the config request, so a hung-up terminal ends the install with no request.
     if (action == .install) try failIfTerminalsHungUp();
     const config_url = try alloc.print("{s}/api/slack/install/config", .{origin});
     const config = (try json_decode.parseFromSlice(Config, alloc, try request(alloc, transport, .get, config_url, null, null), .{ .allocate = .alloc_always })).value;
@@ -105,7 +103,6 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         var state_buf: [43]u8 = undefined;
         const state = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(&state_buf, &entropy);
         const start_url = try alloc.print("{s}/api/slack/install?state={s}&challenge={s}&port={d}", .{ origin, state, challenge, listener.socket.address.getPort() });
-        // Checked before the message, so a hung-up terminal ends quietly with no output and no browser.
         try failIfTerminalsHungUp();
         try writeProgress("Authorize the workspace installation in your browser. Keep fx running.\n");
         if (io.getenv("FX_NO_OPEN_BROWSER") != null or !try opener.open(alloc, start_url)) {
@@ -149,9 +146,6 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
     return snapshot(action, record);
 }
 
-/// Writes a prompt to stderr, which carries it because `--json` owns stdout. A
-/// terminal that hung up ends the run, and so does a closed reader, as the
-/// `login` writes do (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
 fn writeProgress(text: []const u8) !void {
     std.Io.File.stderr().writeStreamingAll(io.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
@@ -160,9 +154,6 @@ fn writeProgress(text: []const u8) !void {
     };
 }
 
-/// Ends the browser wait when stdin, stdout, or stderr is a terminal that hung
-/// up. stdin and stdout are checked as `login` checks them; stderr is checked
-/// too, because the prompt goes there.
 fn failIfTerminalsHungUp() error{TerminalHungUp}!void {
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     if (terminal_hangup.terminalHungUp(std.posix.STDERR_FILENO)) return error.TerminalHungUp;

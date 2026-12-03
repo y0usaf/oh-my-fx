@@ -1,22 +1,3 @@
-// Host contract:
-// - one field, `notebook`, holding the transcript content the store edits:
-//   transcript, entries, next_entry_id, last_rendered_cols,
-//   transcript_cache_origin_untrimmed, max_transcript_bytes,
-//   folded_command_blocks, command_output_blocks, command_output_display,
-//   tool_details, full_transcript_content_revision, pending_resume_source,
-//   replaceable_last_line, replaceable_start, transcript_release
-// - methods: assertCanMutateTranscript, advanceCursor, invalidateTranscriptAnchor,
-//   recomputeCursorFromTranscript, writeTranscriptBytes,
-//   writeTranscriptClassified, transcriptWrapCols, resetTranscriptViewport,
-//   resetPaintedTranscriptView, adoptTranscriptView, adoptCommittedTranscriptView,
-//   transcriptCursorRow, transcriptCursorCol, replaceableRow, setReplaceableRow,
-//   committedTranscriptFlow, committedPublicationLimit, commandOutputRender
-// - screen state (layout, cursor, viewport, painted rows, replaceable row,
-//   commit anchor, render styles, the Ctrl+O view, tool-call collapsing, and
-//   the paint band) is reached only through these methods, never as fields.
-//   The one exception is requestTranscriptPaint's fallback for hosts without
-//   markTranscriptContentDirty, which sets transcript_band_dirty itself.
-
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -45,7 +26,6 @@ const ToolDetailRecord = transcript_blocks.ToolDetailRecord;
 const TranscriptEntry = transcript_blocks.TranscriptEntry;
 const SkillTokenSpan = input_visual_layout.SkillTokenSpan;
 
-/// The host's wrap width, or 80 columns before the first layout is known.
 fn wrapCols(self: anytype) u16 {
     const cols = self.transcriptWrapCols();
     return if (cols > 0) cols else 80;
@@ -61,8 +41,6 @@ pub const LifecycleEntryUpdate = struct {
     bytes: []const u8,
 };
 
-/// True when `Shell` keeps its transcript content in a `notebook` field that
-/// has `name`.
 fn hasNotebookField(comptime Shell: type, comptime name: []const u8) bool {
     if (!@hasField(Shell, "notebook")) return false;
     return @hasField(@FieldType(Shell, "notebook"), name);
@@ -135,9 +113,6 @@ fn reconcileTranscriptAnchorAfterSourceChangeUsingSource(
     }
 }
 
-/// Preserve an already committed prefix while an owner-level detached build
-/// replaces the transcript state. The complete source is used only for
-/// reconciliation; retained entries remain authoritative after publication.
 pub fn reconcileDetachedInstallSource(
     self: anytype,
     source: []const u8,
@@ -564,9 +539,6 @@ fn refreshReplaceableStateAfterEntriesRebuild(self: anytype) void {
     }
 }
 
-/// Every entry in plain mode, as `transcript_blocks.renderEntriesToBytes`
-/// renders them, resuming after the frozen prefix when it is still valid.
-/// The caller owns the returned bytes.
 pub fn renderPlainEntries(self: anytype, alloc: Allocator, cols: u16) ![]u8 {
     const styles = self.command_output_render.styles;
     const plan = source_preparation.planFrozenPrefix(self, .plain, &.{}, cols);
@@ -636,10 +608,6 @@ pub fn rebuildTranscriptCacheAfterStructuredRewrite(
     );
 }
 
-/// Removes command state no entry refers to any more (the folded and command
-/// output blocks of removed entries) and coalesces pruned command ranges; when
-/// anything changed, refreshes what depends on them. The transcript window
-/// decides which entries are held; this keeps the rest consistent.
 pub fn pruneOrphanedCommandState(self: anytype, alloc: Allocator) !void {
     _ = try pruneOrphanedCommandStateAndReport(self, alloc);
 }
@@ -689,10 +657,6 @@ fn statusGeometryUnchanged(cols: u16, previous: []const u8, next: []const u8) bo
     return next_lines.next() == null;
 }
 
-/// Removes the entries the transcript window dropped (`transcript_window_shell.zig`),
-/// with the same cleanup the byte-cap retention runs after it prunes. Ids no
-/// longer present are skipped; a pinned entry is never removed.
-/// With a `transcript_commit_state`, the drop runs on a copy and commits only when every step succeeds, so a failed allocation leaves the transcript and its entries as they were.
 pub fn dropEntriesAtomic(self: anytype, alloc: Allocator, ids: []const u32) !bool {
     if (ids.len == 0) return false;
     if (comptime @hasField(@TypeOf(self.*), "transcript_commit_state")) {
@@ -705,8 +669,6 @@ pub fn dropEntriesAtomic(self: anytype, alloc: Allocator, ids: []const u32) !boo
     return dropEntries(self, alloc, ids);
 }
 
-/// Drops in place, so a failed allocation can leave the runtime half changed.
-/// Outside `dropEntriesAtomic`, call it only when the caller discards the runtime on failure.
 pub fn dropEntries(self: anytype, alloc: Allocator, ids: []const u32) !bool {
     var entry_ids: EntryIdSet = .empty;
     defer entry_ids.deinit(alloc);
@@ -776,7 +738,6 @@ pub fn clearTranscript(self: anytype, alloc: Allocator) void {
         if (self.transcript_window) |*window| window.reset(alloc);
         if (comptime @hasDecl(@TypeOf(self.*), "discardTranscriptArchive")) self.discardTranscriptArchive();
     }
-    // This call frees every entry, so the hold ends here, with or without a window.
     if (comptime @hasField(@TypeOf(self.*), "unpainted_resume_hold")) self.unpainted_resume_hold = false;
     for (self.notebook.folded_command_blocks.items) |*block| block.deinit(alloc);
     self.notebook.folded_command_blocks.clearRetainingCapacity();
@@ -801,8 +762,6 @@ pub fn resetVisualEpoch(self: anytype, alloc: Allocator, welcome: []const u8) !v
     errdefer replacement_entries.deinit(alloc);
     try replacement_entries.ensureTotalCapacity(alloc, self.notebook.entries.items.len + 1);
 
-    // Staging borrows retained payloads until publication; only the new welcome
-    // belongs to this scope on failure.
     const welcome_copy = try alloc.dupe(u8, welcome);
     errdefer alloc.free(welcome_copy);
     var replaced_welcome = false;
@@ -971,17 +930,6 @@ pub fn appendSemanticNoticeAtomic(
     return appendSemanticNoticeAtomicPinned(self, alloc, notice, false);
 }
 
-/// Appends a notice that shows only in the full transcript, such as a model
-/// call's line. fx writes a turn's cancellation line as the person presses
-/// Esc, and a line of that turn can come after it, as the line of a call
-/// that settled as the turn stopped does (`SemanticNotice.of_stopped_turn`).
-/// Such a line goes just above the cancellation line, even when a command
-/// wrote notices after it as the turn stopped: every line of a stopped turn
-/// shows above its end, as a resume shows them. Any other notice, such as a
-/// later command's, stays after it
-/// (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved,
-/// NoticeAfterEnd). A notice shown only in the full transcript draws nothing
-/// inline, so no row the terminal holds moves.
 fn appendFullOnlyNoticeAtomic(
     self: anytype,
     alloc: Allocator,
@@ -1019,9 +967,6 @@ fn appendFullOnlyNoticeAtomic(
     return entry_id;
 }
 
-/// The index of the stopped turn's cancellation line, which a line of that
-/// turn goes above: the newest entry that is not a notice, when it is that
-/// line. A notice after it came after the turn ended, as a command's does.
 fn stoppedTurnEnd(entries: []const TranscriptEntry) ?usize {
     var index = entries.len;
     while (index > 0) {
@@ -1036,9 +981,6 @@ fn isTurnCancellation(entry: TranscriptEntry) bool {
     return entry == .raw_bytes and entry.raw_bytes.class == .turn_cancellation;
 }
 
-/// Appends a semantic notice the producer intends to replace in place later.
-/// The entry carries a pending-replacement pin; replaceSemanticNoticeAtomic
-/// requires that pin, and the finished replacement clears it.
 pub fn appendReplaceableSemanticNoticeAtomic(
     self: anytype,
     alloc: Allocator,
@@ -1104,9 +1046,6 @@ pub fn replaceSemanticNoticeAtomic(
     var shadow = try cloneMutationState(self, alloc);
     defer shadow.deinit(alloc);
     const entry_index = semanticNoticeIndex(&shadow, entry_id) orelse return false;
-    // In-place replacement requires the producer-owned pin, mirroring the
-    // raw-bytes lifecycle pin: an unpinned notice is immutable history and
-    // may already be released into terminal scrollback.
     if (!shadow.notebook.entries.items[entry_index].semantic_notice.pending_replacement) {
         return error.MissingNoticeReplacementPin;
     }
@@ -1666,8 +1605,6 @@ fn replacePinnedToolStatusFast(
     replacement_owned = false;
     alloc.free(old_bytes);
     if (!previous_origin_untrimmed or start != 0) {
-        // Recorded entries retain their authoritative source beyond the
-        // capped cache, so a capped rewrite stays in the same visual epoch.
         reconcileTranscriptAnchorAfterSourceChangeUsingSource(
             self,
             rendered,
@@ -1689,13 +1626,8 @@ fn cloneRecordedMutationState(self: anytype, alloc: Allocator) !@TypeOf(self.*) 
     return shadow;
 }
 
-/// Clone the transcript-owned presentation state for a detached, fallible
-/// build. The caller owns the returned runtime and must deinitialize it with
-/// the same allocator unless its state is consumed by an owner-level install.
 pub fn cloneDetachedPresentationState(self: anytype, alloc: Allocator) !@TypeOf(self.*) {
     var detached = try cloneRecordedMutationState(self, alloc);
-    // A detached build can outlive this runtime or become a standalone one,
-    // so it keeps its own frozen prefix.
     if (comptime @hasField(@TypeOf(self.*), "frozen_prefix_source")) detached.frozen_prefix_source = null;
     return detached;
 }
@@ -1774,10 +1706,6 @@ fn commitAuthoritativeRecordedMutationStateFromEntry(
     );
 }
 
-/// Commits like `commitAuthoritativeRecordedMutationStateFromEntry`. When
-/// `kept` is set and the commit neither trimmed nor rebased the published
-/// prefix, the caller receives ownership of the source prepared for the
-/// committed entries instead of it being discarded.
 fn commitAuthoritativeRecordedMutationStateKeepingSource(
     self: anytype,
     shadow: anytype,
@@ -1832,8 +1760,6 @@ fn commitMutationStateWithReconciliationSource(
         shadow.render_requests.hasReason(.transcript)
     else
         shadow.transcript_band_dirty;
-    // A shadow commit swaps only the notebook, so the shown tail is dropped
-    // here when the commit appends an entry. Replacements keep it.
     if (shadow.notebook.entries.items.len > self.notebook.entries.items.len) clearAssistantTail(self, alloc);
     std.mem.swap(@TypeOf(self.notebook.entries), &self.notebook.entries, &shadow.notebook.entries);
     std.mem.swap(@TypeOf(self.notebook.tool_details), &self.notebook.tool_details, &shadow.notebook.tool_details);
@@ -2239,8 +2165,6 @@ test "a snapshot copy of a reopened record's detail leaks nothing when a later c
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, cloneReopenedDetailForSnapshot, .{});
 }
 
-/// Copies a reopened record's detail that also holds the names a trimmed
-/// result keeps, so the copies after the saved call's name can each fail.
 fn cloneReopenedDetailForSnapshot(alloc: Allocator) !void {
     var copy = try cloneToolDetailForSnapshot(alloc, .{
         .entry_id = 4,
@@ -2508,9 +2432,6 @@ pub fn updateRawBytesEntry(
     var committed = false;
     errdefer if (!committed) alloc.free(new_dup);
 
-    // Swap the pointer so renderEntriesToBytes sees the new content.
-    // The paired errdefer restores the pointer on any later failure so
-    // the entry keeps owning `old_bytes` (still alive until commit).
     const old_bytes = self.notebook.entries.items[idx].raw_bytes.bytes;
     self.notebook.entries.items[idx].raw_bytes.bytes = new_dup;
     errdefer if (!committed) {
@@ -2527,7 +2448,6 @@ pub fn updateRawBytesEntry(
     try ensurePaintReservation(self, alloc);
     try rebuildTranscriptFromRendered(self, alloc, new_buffer, "updateRawBytesEntry");
 
-    // Commit: entry now owns new_dup; old_bytes is unreferenced.
     alloc.free(old_bytes);
     committed = true;
 
@@ -2621,8 +2541,6 @@ pub fn writeUserPromptCard(
     );
     if (committed_source) |source| {
         if (comptime reuses_source) {
-            // The frame that shows the card can reuse this source instead of
-            // rendering every entry again.
             self.adoptCommittedTranscriptSource(alloc, source, revision_before);
         } else {
             var unused = source;
@@ -2695,8 +2613,6 @@ pub fn appendAssistantTurnEntry(self: anytype, alloc: Allocator) !u32 {
     return entry_id;
 }
 
-/// Changes the runtime in place, so a failed allocation can leave the transcript
-/// showing an entry the notebook no longer holds. Only `appendAssistantBlockAtomic` calls it.
 fn appendAssistantBlockInPlace(
     self: anytype,
     alloc: Allocator,
@@ -2716,8 +2632,6 @@ fn appendAssistantBlockInPlace(
     return entry_id;
 }
 
-/// With a `transcript_commit_state`, appends on a copy and commits only when every step succeeds,
-/// so a failed allocation leaves the transcript and its entries as they were. The caller keeps the payload on error.
 fn appendAssistantBlockAtomic(
     self: anytype,
     alloc: Allocator,
@@ -2730,7 +2644,6 @@ fn appendAssistantBlockAtomic(
         defer shadow.deinit(alloc);
         const id = try appendAssistantBlockInPlace(&shadow, alloc, entry, rebuild_reason);
         errdefer {
-            // The caller still owns the payload when the commit fails, so the copy must drop the entry before it is freed.
             _ = shadow.notebook.entries.pop();
         }
         try commitAuthoritativeRecordedMutationState(self, &shadow, alloc, commit_reason, .preserve_same_epoch);
@@ -2739,7 +2652,6 @@ fn appendAssistantBlockAtomic(
     return appendAssistantBlockInPlace(self, alloc, entry, rebuild_reason);
 }
 
-/// Takes ownership of `table` only when it returns successfully.
 pub fn appendAssistantTableOwned(
     self: anytype,
     alloc: Allocator,
@@ -2753,7 +2665,6 @@ pub fn appendAssistantTableOwned(
     return appendAssistantBlockAtomic(self, alloc, entry, "assistant_table_append", "append_assistant_table");
 }
 
-/// Takes ownership of `block` only when it returns successfully.
 pub fn appendAssistantCodeBlockOwned(
     self: anytype,
     alloc: Allocator,
@@ -2775,7 +2686,6 @@ pub fn appendAssistantThematicRule(self: anytype, alloc: Allocator) !u32 {
     return appendAssistantBlockAtomic(self, alloc, entry, "assistant_rule_append", "append_assistant_thematic_rule");
 }
 
-/// Copies `answers`; the caller keeps its own.
 pub fn appendQuestionAnswers(self: anytype, alloc: Allocator, answers: []const types.QuestionAnswer) !u32 {
     const owned = try question_resolution.dupeAnswers(alloc, answers);
     errdefer question_resolution.freeAnswers(alloc, owned);
@@ -2806,34 +2716,26 @@ pub fn tailAssistantSegments(self: anytype) ?*AssistantTurnSegments {
     };
 }
 
-/// Entry id of every tail entry. A committed entry never has it, so a cache
-/// keyed by entry id cannot hold a tail block as a committed one.
 pub const tail_entry_id: u32 = std.math.maxInt(u32);
 
-/// Replaces the assistant tail with `entries`. Takes ownership of `entries`.
 pub fn setAssistantTail(self: anytype, alloc: Allocator, entries: []TranscriptEntry) void {
     freeAssistantTail(self, alloc);
     self.assistant_tail = .fromOwnedSlice(entries);
     requestTranscriptPaint(self);
 }
 
-/// Drops the assistant tail, as a committed append or a cancel does.
 pub fn clearAssistantTail(self: anytype, alloc: Allocator) void {
     if (self.assistant_tail.items.len == 0) return;
     freeAssistantTail(self, alloc);
     requestTranscriptPaint(self);
 }
 
-/// Frees the assistant tail without a paint request.
 pub fn freeAssistantTail(self: anytype, alloc: Allocator) void {
     for (self.assistant_tail.items) |*entry| entry.deinit(alloc);
     self.assistant_tail.deinit(alloc);
     self.assistant_tail = .empty;
 }
 
-/// Freezes the shown tail into committed entries, as it was drawn, when a turn
-/// is cancelled. Text joins the trailing assistant turn; other tail entries
-/// become entries of their own. The tail is empty afterwards.
 pub fn freezeAssistantTail(self: anytype, alloc: Allocator, reason: []const u8) !void {
     if (self.assistant_tail.items.len == 0) return;
     const tail_count = self.assistant_tail.items.len;
@@ -2911,8 +2813,6 @@ fn rebuildTranscriptForEntries(self: anytype, alloc: Allocator, rebuild_reason: 
     try pruneOrphanedCommandState(self, alloc);
 }
 
-/// Copies `events` into tail entries. Text becomes the same entry kind as
-/// committed text, so it continues the trailing assistant turn.
 pub fn tailEntriesFromEvents(alloc: Allocator, events: []const assistant_presentation.Event) ![]TranscriptEntry {
     var entries: std.ArrayList(TranscriptEntry) = .empty;
     errdefer {
@@ -3096,7 +2996,6 @@ fn checkRewritePublicationContinuation(command: bool, retire: bool) !void {
             .activity_kind = .command,
             .arguments_json = "{\"command\":\"printf committed\"}",
         } });
-        // Core names the call right after it starts; until then it has no row.
         _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Running printf committed" } });
         try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, id, .stdout, "COMMITTED_RAW\n", true);
     } else {
@@ -3224,8 +3123,6 @@ fn rebaseTranscriptRewrite(self: anytype, next: anytype, alloc: Allocator, check
     var before = (try self.prepareCommittedRetentionSourceInterruptible(alloc, checkpoint)) orelse return false;
     defer before.deinit(alloc);
 
-    // Project only surviving committed entries. An empty intersection must not
-    // fall back to the new mutation's cache and admit unpainted append bytes.
     try build_checkpoint.poll(checkpoint);
     var retained = try cloneMutationState(next, alloc);
     defer retained.deinit(alloc);
@@ -3256,11 +3153,6 @@ fn rebaseTranscriptRewrite(self: anytype, next: anytype, alloc: Allocator, check
     for (self.notebook.entries.items, 0..) |entry, index| {
         if (committed_texts.getPtr(entry.id())) |text| text.index = index;
     }
-    // A notice the inline transcript never draws, such as a model call's
-    // full-detail line, has no committed lines but is kept anyway. It adds no
-    // bytes, and without it this copy's finished turns differ from the live
-    // transcript's, so preparing the copy would evict the live frozen prefix
-    // and the next frame would render every entry again.
     for (next.notebook.entries.items) |entry| {
         if (entry == .semantic_notice and !transcript_blocks.isEntryVisibleInCompactPresentation(entry)) {
             try previous_ids.put(alloc, entry.id(), {});
@@ -3269,8 +3161,6 @@ fn rebaseTranscriptRewrite(self: anytype, next: anytype, alloc: Allocator, check
     compactEntriesToRetainedSet(&retained, alloc, &previous_ids);
     for (retained.notebook.entries.items) |*entry| {
         try build_checkpoint.consume(checkpoint, entryRetainedBytes(entry.*));
-        // Lifecycle status replaces an existing presentation. Other raw entries
-        // may have grown since the last frame and must retain its byte extent.
         if (entry.* == .raw_bytes and entry.raw_bytes.class != .tool_status) {
             const committed = committed_texts.get(entry.id()) orelse continue;
             const old_index = committed.index orelse continue;
@@ -3393,8 +3283,6 @@ pub fn retintEntriesForTheme(
                     assistant.segments.text = .fromOwnedSlice(replacement);
                 }
             },
-            // Cells hold inline code and links drawn in the theme of the
-            // moment the table finished.
             .assistant_table => |*assistant| for (assistant.table.rows) |row| {
                 for (row.cells) |*cell| {
                     if (try theme_retint.rewrite(alloc, cell.*, tokens)) |replacement| {
@@ -3403,7 +3291,6 @@ pub fn retintEntriesForTheme(
                     }
                 }
             },
-            // Drawn from their source when painted, in the active theme.
             .semantic_notice, .user_turn, .assistant_code_block, .assistant_thematic_rule, .question_answers => {},
         }
     }
@@ -3421,10 +3308,6 @@ pub fn retintEntriesForTheme(
     );
 }
 
-/// Draws the transcript again from its entries in the active styles, after a
-/// change that keeps every entry but changes how entries draw, such as a new
-/// terminal background or the `message_background` setting. Committed rows
-/// are kept as drawn bytes, so they change only through this rebuild.
 pub fn redrawEntriesInActiveStyles(self: anytype, alloc: Allocator) !void {
     try self.assertCanMutateTranscript();
     var shadow = try cloneMutationState(self, alloc);
@@ -3463,11 +3346,6 @@ pub fn appendReplaceableTranscriptLine(self: anytype, alloc: Allocator, metrics:
     debug_trace.logf("replace", "append start_row={d} text_bytes={d} transcript_len_before={d} cols={d}", .{ start_row, text.len, self.notebook.transcript.items.len, self.transcriptWrapCols() });
 
     const entry_id = try appendReplaceableTranscriptLineSilent(self, alloc, text);
-    // Buffer-only — no terminal emit here, so no natural scroll
-    // to track. `advanceCursor` still updates the host's cursor
-    // (row capped, and column) for between-tick heuristics
-    // in `main.zig`; the paint pass owns the authoritative cursor
-    // state after the next render.
     _ = self.advanceCursor(text);
     self.setReplaceableRow(start_row);
     requestTranscriptPaint(self);
@@ -3516,11 +3394,6 @@ pub fn appendReplaceableTranscriptLineSilent(self: anytype, alloc: Allocator, te
     self.notebook.replaceable_start = self.notebook.transcript.items.len - appended;
     self.notebook.replaceable_last_line = true;
 
-    // Mirror the replaceable line into the entries list as its own
-    // raw_bytes entry. Subsequent replaces target this trailing
-    // entry via `replaceTrailingTranscriptLineSilent` so spinners
-    // stay a single entry rather than accumulating historical
-    // ticks in the entries list.
     const dup = try alloc.dupe(u8, text);
     var handed_off = false;
     errdefer if (!handed_off) alloc.free(dup);
@@ -3552,10 +3425,6 @@ pub fn replaceTrailingTranscriptLineSilent(self: anytype, alloc: Allocator, text
         &self.notebook.replaceable_start,
     );
 
-    // Mirror: while replaceable is active, the trailing raw_bytes
-    // entry represents the replaceable content. Swap its bytes in
-    // place so the entry count stays stable across ticks and the
-    // spinner remains a single logical entry.
     if (self.notebook.entries.items.len > 0) {
         const tail = &self.notebook.entries.items[self.notebook.entries.items.len - 1];
         if (tail.* == .raw_bytes) {

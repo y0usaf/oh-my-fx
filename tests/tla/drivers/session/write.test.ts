@@ -1,19 +1,3 @@
-// Runs the real fx binary along tests/tla/session/SessionWrite.tla: main's
-// turn grows until fx compacts it, and its subagents finish before the
-// compaction, while fx waits for the compaction's notes (the compactor has
-// kept its records by then, so a subagent's finish line takes them), during
-// the compaction's write of main's session, or after it. The session's write
-// control (src/core/session/write_test_controls.zig) holds every write that
-// took due compactor records, so the driver lets the held writes go one at a
-// time, in the order a walk names, and waits for each one's batch to land
-// before the next. It records what fx did, from fx's own files only: each
-// hold marker and the records count it holds, each batch in main's log that
-// lists records and whose line it carries, and whether fx died. TLC then
-// replays the walk through the model with one write at a time
-// (SessionWriteTrace.tla). Planted changes to a kept walk must be rejected.
-//
-//   FX_TLA_WRITE_STRESS  subagents in the stress walk (default 12)
-//   FX_TLA_REPEAT        how many times each walk runs (default 1)
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,17 +18,11 @@ type Writer = "main" | "child" | "any";
 type Observation = { op: "take" | "land" | "crash"; writer: Writer; count: number };
 type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 
-/// When the subagents finish: before main's compaction, while fx waits for
-/// the compaction's notes, while the compaction's write holds the records,
-/// or once that write has landed.
 type When = "before" | "compacting" | "during" | "after";
 type Walk = { label: string; children: number; when: When; order: "first" | "last" };
 
 const str = (value: string) => JSON.stringify(value);
 
-/// The model's writers: main, and one subagent for each write of a
-/// subagent the walk shows. A subagent whose writes take and list no records
-/// is only hidden steps, so leaving it out keeps the search small.
 function writersOf(observations: Observation[]): string[] {
   const shown = (op: Observation["op"]) => observations.filter((o) => o.op === op && o.writer !== "main").length;
   const children = Math.max(shown("take"), shown("land"));
@@ -92,8 +70,6 @@ async function replay(observations: Observation[], dir: string): Promise<Verdict
   return "TOOL_ERROR";
 }
 
-/// The walk's verdict, and the first observation no behavior of the model
-/// reaches when it is rejected.
 async function checkTrace(observations: Observation[], dir: string) {
   if (observations.length === 0) return { verdict: "TOOL_ERROR" as Verdict, firstMismatch: null };
   const verdict = await replay(observations, join(dir, "whole"));
@@ -110,8 +86,6 @@ function isSummaryRequest(raw: string): boolean {
   return raw.includes(NOTES_AFTER_CONVERSATION) || JSON.parse(raw).tools.length === 0;
 }
 
-/// The batches in main's log that list records, in log order: how many
-/// records each lists, and whose line follows them.
 function recordBatches(log: string): Array<{ writer: Writer; count: number }> {
   const lines = parseCompleteJsonlLines(log);
   const batches: Array<{ writer: Writer; count: number }> = [];
@@ -132,9 +106,6 @@ function recordBatches(log: string): Array<{ writer: Writer; count: number }> {
   return batches;
 }
 
-/// `text` without the runtime context updates fx adds to a message. Main's
-/// update lists its subagents with their tasks, which must not route main's
-/// request as a subagent's.
 function withoutContextUpdates(text: string): string {
   return text.replace(/<fx-context-update>[\s\S]*?<\/fx-context-update>/g, "");
 }
@@ -158,7 +129,6 @@ async function until(done: () => boolean, ms: number) {
   return done();
 }
 
-/// Runs one walk of real fx and records what it did.
 async function runWalk(walk: Walk, dir: string) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-tla-session-write-${walk.label}-`)));
   const home = join(root, "home");
@@ -180,7 +150,6 @@ async function runWalk(walk: Walk, dir: string) {
     if (isSummaryRequest(raw)) {
       summaries++;
       if (walk.when !== "compacting" || summaries > 1) return helpers.fakeGatewayFinalText(notesText);
-      // The records are kept; the subagents finish while the notes wait.
       finishChildren();
       return notes.response;
     }
@@ -191,8 +160,6 @@ async function runWalk(walk: Walk, dir: string) {
       const index = Number(child[1]) - 1;
       return walk.when === "before" ? helpers.fakeGatewayFinalText(`WRITE_CHILD_DONE c${index + 1}`) : helds[index]!.response;
     }
-    // A report that arrives while main's turn runs joins that turn, so main
-    // keeps reading until its compaction; later reports start their own turns.
     if (latest?.includes(REPORT_HEADER) && summaries > 0) return helpers.fakeGatewayFinalText("WRITE_REPORT_SEEN");
     mainSteps++;
     if (summaries > 0 || mainSteps > 14) return helpers.fakeGatewayFinalText("WRITE_MAIN_DONE");
@@ -231,8 +198,6 @@ async function runWalk(walk: Walk, dir: string) {
   let seenMarkers = 0;
   let seenBatches = 0;
   let mainLanded = false;
-  // Each new marker is a take; a write is held from its marker until the
-  // driver releases it.
   const takeNewMarkers = () => {
     while (existsSync(`${heldMarker}.${seenMarkers + 1}`)) {
       seenMarkers++;
@@ -259,23 +224,18 @@ async function runWalk(walk: Walk, dir: string) {
     await until(() => exited || existsSync(`${heldMarker}.1`), 60_000);
     takeNewMarkers();
     if (walk.when === "compacting") {
-      // A subagent's finish line holds the records the compactor kept; it
-      // lands first, and the compaction's line finds none due.
       for (let n = 1; n <= seenMarkers; n += 1) await releaseWrite(n);
       notesAnswered = true;
       notes.release(notesText);
     }
     if (walk.when === "during") {
       finishChildren();
-      // Give the subagents' finish lines time to reach main's session; a
-      // write that took the same records would write its own marker now.
       await until(() => exited, 1_500);
       takeNewMarkers();
     }
     const held = Array.from({ length: walk.when === "compacting" ? 0 : seenMarkers }, (_, i) => i + 1);
     for (const n of walk.order === "last" ? held.reverse() : held) await releaseWrite(n);
     if (walk.when === "after") finishChildren();
-    // Any later write that takes records is held too; let each go.
     while (!exited) {
       await until(() => exited || existsSync(`${heldMarker}.${seenMarkers + 1}`), 200);
       const before = seenMarkers;
@@ -318,8 +278,6 @@ for (const walk of walks) {
       mkdirSync(dir, { recursive: true });
       const result = await runWalk(walk, dir);
       expect(result.summaries).toBeGreaterThan(0);
-      // The write that took the records landed them: the compaction's, or
-      // a subagent's finish line while the notes waited.
       const by: Writer = walk.when === "compacting" ? "child" : "main";
       expect(result.observations.some((o) => o.op === "take" && o.writer === by && o.count > 0)).toBe(true);
       expect(result.observations.some((o) => o.op === "land" && o.writer === by && o.count > 0)).toBe(true);
@@ -338,7 +296,6 @@ test("the trace check rejects planted changes to a walk", async () => {
   const kept: Observation[] = [{ op: "take", writer: "main", count: 3 }, { op: "land", writer: "main", count: 3 }];
   expect((await checkTrace(kept, join(dir, "kept"))).verdict).toBe("ACCEPTED");
   const planted: Record<string, Observation[]> = {
-    // A subagent's write takes the records the compaction's write holds.
     "second-take": [kept[0]!, { op: "take", writer: "child", count: 3 }, kept[1]!],
     "crash": [...kept, { op: "crash", writer: "any", count: 0 }],
     "more-listed": [kept[0]!, { op: "land", writer: "main", count: 4 }],

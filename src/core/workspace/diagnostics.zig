@@ -1,9 +1,3 @@
-//! Local diagnostic collection used by `/trace`.
-//!
-//! This is intentionally separate from `debug_trace.zig`: trace is an opt-in,
-//! low-level event log, while diagnostics are small in-memory summaries that
-//! make the user-initiated trace report useful without requiring tracing.
-
 const network_metrics = @import("network_metrics.zig");
 const tool_call_metrics = @import("tool_call_metrics.zig");
 const subagent_turn_metrics = @import("subagent_turn_metrics.zig");
@@ -57,13 +51,10 @@ pub const OutputLimitRecord = output_limit_metrics.Record;
 pub const OutputLimitAction = output_limit_metrics.Action;
 pub const output_limit_stop_capacity = output_limit_metrics.ring_capacity;
 
-/// Records a reply cut off at its output limit, and what fx did next, so
-/// `/trace` lists it as a problem without FX_TRACE.
 pub fn recordOutputLimitStop(stop: OutputLimitRecord) void {
     output_limit_metrics.record(stop);
 }
 
-/// Copies the newest kept output-limit stops, oldest first.
 pub fn snapshotOutputLimitStops(out: []OutputLimitStop) usize {
     return output_limit_metrics.snapshot(out);
 }
@@ -74,13 +65,10 @@ pub fn snapshotCompactionEvents(out: []CompactionEvent) usize {
 
 pub const failed_compaction_event_capacity = compactor.trace_failure_capacity;
 
-/// Copies the kept failed compaction events, oldest first. Later events never
-/// remove them; only newer failures and a session reset do.
 pub fn snapshotFailedCompactionEvents(out: []CompactionEvent) usize {
     return compactor.snapshotTraceFailures(out);
 }
 
-/// Failed compaction events this session, including any no longer kept.
 pub fn compactionFailureCount() u64 {
     return compactor.traceFailureCount();
 }
@@ -103,8 +91,6 @@ pub fn snapshotNetworkCalls(out: []NetworkCall) usize {
 
 pub const failed_network_call_capacity = network_metrics.failure_ring_capacity;
 
-/// Copies the kept failed network calls, oldest first. Later successful calls
-/// never remove them; only newer failures and a session reset do.
 pub fn snapshotFailedNetworkCalls(out: []NetworkCall) usize {
     return network_metrics.snapshotFailures(out);
 }
@@ -115,16 +101,12 @@ pub fn networkLifetimeStats() NetworkLifetimeStats {
 
 pub const OsError = os_errors.Note;
 pub const os_error_capacity = os_errors.capacity;
-/// False where no OS error is ever kept, such as the wasm builds.
 pub const os_errors_kept = os_errors.supported;
 
-/// Copies the kept OS errors behind network `error.Unexpected` results,
-/// oldest first.
 pub fn snapshotOsErrors(out: []OsError) usize {
     return os_errors.snapshot(io_mod.getIo(), out);
 }
 
-/// OS errors noted this session, including any no longer kept.
 pub fn osErrorCount() u64 {
     return os_errors.count(io_mod.getIo());
 }
@@ -133,19 +115,14 @@ pub fn snapshotNetworkTurnRollups(out: []NetworkTurnRollup) usize {
     return network_metrics.snapshotTurnRollups(out);
 }
 
-/// Records an auto-mode safety review, or a hold reused from one, so
-/// `/trace` can say what the reviewer decided without FX_TRACE.
 pub fn recordAutoReview(review: AutoReviewRecord) void {
     auto_review_metrics.record(review);
 }
 
-/// Copies the newest reviews, oldest first.
 pub fn snapshotAutoReviews(out: []AutoReview) usize {
     return auto_review_metrics.snapshotRecent(out);
 }
 
-/// Copies the newest reviews that did not clear, oldest first. Cleared
-/// reviews never push them out.
 pub fn snapshotHeldAutoReviews(out: []AutoReview) usize {
     return auto_review_metrics.snapshotHeld(out);
 }
@@ -158,8 +135,6 @@ pub fn recordToolCall(call: ToolCallMetric) void {
     tool_call_metrics.record(call);
 }
 
-/// Records a model-catalog load, capability lookup, or image gate outcome so
-/// the /trace report can explain capability rejections without FX_TRACE.
 pub fn recordModelCatalogEvent(failed: bool, kind: model_catalog_metrics.Kind, comptime fmt: []const u8, args: anytype) void {
     model_catalog_metrics.record(kind, failed, fmt, args);
 }
@@ -170,35 +145,26 @@ pub fn snapshotModelCatalogEvents(out: []ModelCatalogEvent) usize {
 
 pub const failed_model_catalog_event_capacity = model_catalog_metrics.failure_ring_capacity;
 
-/// Copies the kept failed model catalog events, oldest first. Later events
-/// never remove them; only newer failures and a session reset do.
 pub fn snapshotFailedModelCatalogEvents(out: []ModelCatalogEvent) usize {
     return model_catalog_metrics.snapshotFailures(out);
 }
 
-/// Failed model catalog events this session, including any no longer kept.
 pub fn modelCatalogFailureCount() u64 {
     return model_catalog_metrics.failureCount();
 }
 
-/// Copies the newest sign-in events, oldest first: `auth.lock` waits, login
-/// refreshes, issuer requests, and prompts that stopped for a credential.
 pub fn snapshotSignInEvents(out: []SignInEvent) usize {
     return sign_in_trace.snapshot(out);
 }
 
-/// Copies the kept failed sign-in events, oldest first. Later events never
-/// remove them; only newer failures and a session reset do.
 pub fn snapshotFailedSignInEvents(out: []SignInEvent) usize {
     return sign_in_trace.snapshotFailures(out);
 }
 
-/// Sign-in events this session, including any no longer kept.
 pub fn signInEventCount() u64 {
     return sign_in_trace.total();
 }
 
-/// Failed sign-in events this session, including any no longer kept.
 pub fn signInFailureCount() u64 {
     return sign_in_trace.failureCount();
 }
@@ -211,8 +177,6 @@ pub fn snapshotToolCalls(out: []ToolCallMetric) usize {
     return tool_call_metrics.snapshot(out);
 }
 
-/// Copies the kept failed tool calls, oldest first. Later successful calls
-/// never remove them; only newer failures and a session reset do.
 pub fn snapshotFailedToolCalls(out: []FailedToolCall) usize {
     return tool_call_metrics.snapshotFailures(out);
 }
@@ -221,23 +185,18 @@ pub fn toolCallLifetimeStats() ToolCallLifetimeStats {
     return tool_call_metrics.lifetimeStats();
 }
 
-/// Records a subagent turn as it starts, so `/trace` can say which subagent
-/// a `subagent_id` belongs to.
 pub fn recordSubagentTurnStart(start: SubagentTurnStart) void {
     subagent_turn_metrics.recordStart(start);
 }
 
-/// Records how subagent turn `subagent_id` ended.
 pub fn recordSubagentTurnEnd(subagent_id: u64, outcome: []const u8) void {
     subagent_turn_metrics.recordEnd(subagent_id, outcome, io_mod.milliTimestamp());
 }
 
-/// Copies the kept subagent turns, oldest first.
 pub fn snapshotSubagentTurns(out: []SubagentTurn) usize {
     return subagent_turn_metrics.snapshot(out);
 }
 
-/// Subagent turns started this session, including ones no longer kept.
 pub fn subagentTurnTotal() u64 {
     return subagent_turn_metrics.totalTurns();
 }

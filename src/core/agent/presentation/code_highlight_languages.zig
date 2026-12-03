@@ -31,22 +31,11 @@ pub const Profile = struct {
     line_comments: []const u8 = "",
     block_comment: ?*const BlockComment = null,
     quotes: []const u8 = &.{},
-    /// Characters colored as operator runs in the keyword color.
     operators: []const u8 = &.{},
-    /// `$name`-style variables take the keyword color.
     dollar_vars: bool = false,
-    /// A dash at a word boundary opens a flag token (`-n`, `--json`) in the
-    /// number color.
     dash_flags: bool = false,
-    /// The first word of each command (after start, a pipe or logical
-    /// operator, `;`, `&`, `$(`, or a control keyword) takes the keyword
-    /// color. Mirrors how the bash grammar scopes command words vs arguments.
     command_words: bool = false,
-    /// When false, bare number arguments stay plain and only file
-    /// descriptors glued to a redirect take the number color.
     bare_numbers: bool = true,
-    /// Diff patches paint line-wise (+/-, hunks, file headers) instead of
-    /// running the tokenizer.
     diff_lines: bool = false,
     keywords: []const u8 = "",
     literals: []const u8 = "",
@@ -127,7 +116,6 @@ const profiles = [_]Profile{
         .label = "sh",
         .aliases = &packWords(.{ "sh", "bash", "zsh", "shell", "shellscript" }),
         .line_comments = &packWords(.{"#"}),
-        // Backticks are code, not strings, in shell.
         .quotes = double_single_quotes,
         .operators = "&|;<>*",
         .dollar_vars = true,
@@ -411,7 +399,6 @@ const profiles = [_]Profile{
         .keywords = &packWords(.{ "server", "location", "listen", "root", "proxy_pass", "set", "return", "rewrite", "if", "error_page", "access_log", "include", "upstream", "worker_processes", "events", "http" }),
     },
     .{
-        // Inline code spans color as strings; prose numbers stay plain.
         .label = "markdown",
         .aliases = &packWords(.{ "md", "markdown", "mdx" }),
         .block_comment = &.{ .start = "<!--", .end = "-->" },
@@ -419,7 +406,6 @@ const profiles = [_]Profile{
         .bare_numbers = false,
     },
     .{
-        // Explicit opt-out of highlighting; kept byte-identical.
         .label = "text",
         .aliases = &packWords(.{ "text", "txt", "plain", "plaintext" }),
         .bare_numbers = false,
@@ -584,7 +570,6 @@ test "supported code fence labels resolve case insensitively" {
     };
     for (cases) |case| try std.testing.expectEqualStrings(case.profile, resolve(case.label).?.label);
     try std.testing.expect(resolve("") == null);
-    // text resolves to a deliberate plain profile; rendering stays byte-identical.
     try std.testing.expectEqualStrings("text", resolve("text").?.label);
 }
 

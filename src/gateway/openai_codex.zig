@@ -44,8 +44,6 @@ pub const agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamCompletion,
     .build_request_fn = buildRequestForProvider,
     .project_replay_fn = responses_protocol.selectReplayParts,
-    // Codex sends its replies' encrypted reasoning back, and GPT-6 and later
-    // keep it only after the exact messages it was written after.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
 };
@@ -57,10 +55,6 @@ fn validateModel(model: []const u8) !void {
     }
 }
 
-/// The capabilities every Codex provider bundle declares, in the CLI and in
-/// libfx. `buildRequest` never writes an output limit, so a resend that only
-/// raises the limit would repeat the request. The Codex models catalog lists
-/// every model the account can use, so it checks subagent overrides.
 pub const bundle_capabilities: provider_set.Bundle.Capabilities = .{
     .sends_output_limit = false,
     .authoritative_model_catalog = true,
@@ -97,7 +91,6 @@ pub fn buildRequest(
     try writer.writeAll("{\"model\":");
     try text_utils.writeJsonCompact(request.model, writer);
     try writer.writeAll(",\"store\":false,\"stream\":true,\"input\":[");
-    // The stable prompt leads `input`, so later requests share its bytes as a cached prefix.
     try writer.writeAll("{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":");
     try text_utils.writeJsonCompact(instructions.written(), writer);
     try writer.writeAll("}]}");
@@ -105,7 +98,6 @@ pub fn buildRequest(
     try writer.writeByte(',');
     const items_start = out.written().len;
     try writeResponsesInput(writer, std.heap.c_allocator, projected orelse request.messages, request.verified_images, budget);
-    // No message wrote an item, so drop the separator: JSON has no trailing comma.
     if (out.written().len == items_start) out.shrinkRetainingCapacity(developer_end);
     try writer.writeByte(']');
 
@@ -113,8 +105,6 @@ pub fn buildRequest(
     try writer.writeAll(",\"tool_choice\":");
     try text_utils.writeJsonCompact(request.tool_choice.label(), writer);
     try writer.writeAll(",\"parallel_tool_calls\":true,\"include\":[\"reasoning.encrypted_content\"]");
-    // Codex exposes Fast mode as its priority service tier for supported
-    // ChatGPT subscription models.
     if (request.provider_options.fast) try writer.writeAll(",\"service_tier\":\"priority\"");
 
     try writer.writeAll(",\"text\":{\"verbosity\":\"low\"");
@@ -136,8 +126,6 @@ pub fn buildRequest(
         try text_utils.writeJsonCompact(label, writer);
         try writer.writeAll(",\"summary\":\"auto\"}");
     }
-    // The ChatGPT Codex endpoint chooses the model's output limit and rejects
-    // the public Responses API max_output_tokens parameter.
     try writer.writeByte('}');
     return out.toOwnedSlice();
 }
@@ -215,15 +203,11 @@ const PreparedStreamOperation = struct {
     }
 };
 
-/// True for the credentials a Codex request may use: a ChatGPT subscription,
-/// or a host that authorizes the request itself.
 pub fn acceptsCredential(lease: stream_provider.CredentialLease) bool {
     const source = lease.credentialSource() orelse return false;
     return source == .chatgpt_subscription or source == .host_managed;
 }
 
-/// The Responses endpoint, or a loopback test endpoint from the environment.
-/// Borrowed; static or environment-owned.
 pub fn responsesEndpoint() error{InvalidE2EOpenAICodexEndpoint}![]const u8 {
     const override = io_mod.getenv(e2e_endpoint_env) orelse return endpoint;
     if (!gateway_client.isLoopbackHttpUrl(override)) return error.InvalidE2EOpenAICodexEndpoint;
@@ -232,8 +216,6 @@ pub fn responsesEndpoint() error{InvalidE2EOpenAICodexEndpoint}![]const u8 {
 
 pub const max_extra_headers = 6;
 
-/// Writes the Codex headers other than authorization and content type into
-/// `buf` and returns the used prefix. Values are borrowed from the arguments.
 pub fn extraHeaders(
     buf: *[max_extra_headers]std.http.Header,
     account_id: ?[]const u8,
@@ -270,8 +252,6 @@ pub const RequestAuthHeaders = struct {
     }
 };
 
-/// Authorization for a direct ChatGPT credential; empty for a host-managed one,
-/// whose host adds its own. The caller owns the result.
 pub fn requestAuthHeaders(alloc: Allocator, auth: stream_provider.CredentialLease) !RequestAuthHeaders {
     return switch (auth) {
         .host_managed => .{},
@@ -342,8 +322,6 @@ pub fn streamPrepared(
     var response = http_request.receiveHead(&.{}) catch |err| return watch.failure(err);
     if (watch.commitHead()) |err| return err;
     if (response.head.status != .ok) {
-        // Read before the body, whose reads reuse the buffer the head's
-        // header bytes live in.
         const retry_after = gateway_client.retryAfterSeconds(response.head);
         var transfer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer);
@@ -356,8 +334,6 @@ pub fn streamPrepared(
             .failed = .{
                 .kind = kind,
                 .http_status = response.head.status,
-                // The body can quote the token this request sent, and the detail
-                // reaches the transcript and the trace.
                 .detail = try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()),
                 .retry_after_seconds = retry_after,
                 .ownership = .owned,
@@ -374,8 +350,6 @@ pub fn streamPrepared(
     return result;
 }
 
-/// Parses one successful Codex event stream into a completion with its
-/// subscription usage. The result owns the completion.
 pub fn completeFromStream(
     alloc: Allocator,
     request: stream_provider.ModelRequest,
@@ -831,7 +805,6 @@ test "OpenAI Codex SSE maps text reasoning tools and usage" {
         content: std.ArrayList(u8) = .empty,
         reasoning: std.ArrayList(u8) = .empty,
         saw_read_file: bool = false,
-        /// A chunk that could not be kept; the test reports it.
         append_error: ?std.mem.Allocator.Error = null,
 
         fn contentChunk(raw: *anyopaque, chunk: []const u8) void {
@@ -1051,8 +1024,6 @@ fn fuzzResponsesChunkedStream(_: void, smith: *std.testing.Smith) !void {
     var arguments: stream_fuzz.Text = .{};
     try arguments.generate(arena, smith, "{\"path\":\"", "\"}", true);
 
-    // Each output item has its own index. Its closing `output_item.done`
-    // event is optional, and when sent it repeats the complete text.
     var wire_buffer: std.Io.Writer.Allocating = .init(arena);
     const wire = &wire_buffer.writer;
     var index: usize = 0;

@@ -1,10 +1,3 @@
-//! Codex (ChatGPT plan) usage: the request paths and the parsers for
-//! `GET chatgpt.com/backend-api/wham/usage` (limits and credits),
-//! `wham/profiles/me` (token activity) and
-//! `wham/usage/daily-token-usage-breakdown` (usage by model and surface).
-//! Pure; the caller owns all I/O. A ChatGPT plan is rate-limited rather than
-//! billed, so its usage is tokens, shares of usage and limit windows.
-
 const std = @import("std");
 const report = @import("report.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
@@ -15,23 +8,18 @@ pub const path = "/backend-api/wham/usage";
 pub const profile_path = "/backend-api/wham/profiles/me";
 pub const breakdown_path = "/backend-api/wham/usage/daily-token-usage-breakdown";
 
-/// Largest response body accepted.
 pub const max_body_bytes: usize = 256 * 1024;
 const max_limits: usize = 16;
 const max_text_bytes: usize = 64;
-/// Daily buckets kept: enough for a calendar month and a week.
 const max_days: usize = 62;
-/// Model and speed pairs, or surfaces, kept per day and tallied per period.
 pub const max_shares: usize = 32;
 
-/// One limit window: how much of it is used and when it starts over.
 pub const Window = struct {
     used_percent: f64,
     window_seconds: i64,
     resets_at_ms: ?i64 = null,
 };
 
-/// A named limit with up to two windows (Codex: about 5 hours and a week).
 pub const Limit = struct {
     name: []const u8,
     reached: bool = false,
@@ -42,19 +30,14 @@ pub const Limit = struct {
 pub const Credits = struct {
     has_credits: bool,
     unlimited: bool,
-    /// The balance as ChatGPT reports it, when it reports one.
     balance: ?[]const u8 = null,
 };
 
-/// Tokens on one UTC day.
 pub const Day = struct {
-    /// Days since the Unix epoch.
     day: i64,
     tokens: u64,
 };
 
-/// The account's Codex activity. ChatGPT computes it once a day (`as_of_day`)
-/// and may leave out any number.
 pub const Profile = struct {
     name: ?[]const u8 = null,
     as_of_day: ?i64 = null,
@@ -67,11 +50,8 @@ pub const Profile = struct {
     fast_mode_percent: ?f64 = null,
     reasoning: ?[]const u8 = null,
     reasoning_percent: ?f64 = null,
-    /// The most recent daily buckets, oldest first.
     days: []const Day = &.{},
 
-    /// Tokens from `first_day` through `last_day`; null without daily data
-    /// or when ChatGPT's stats end before `first_day`.
     pub fn tokensBetween(self: Profile, first_day: i64, last_day: i64) ?u64 {
         if (self.days.len == 0) return null;
         if (self.as_of_day) |as_of| if (as_of < first_day) return null;
@@ -102,44 +82,32 @@ pub const Profile = struct {
     }
 };
 
-/// One model at one speed (`standard`, `fast`) on one day.
 pub const ModelValue = struct {
     model: []const u8,
     speed: []const u8,
     value: f64,
 };
 
-/// Usage from one surface (the CLI, the desktop app, ...) on one day.
 pub const SurfaceValue = struct {
     surface: []const u8,
     value: f64,
 };
 
 pub const BreakdownDay = struct {
-    /// Days since the Unix epoch.
     day: i64,
     models: []const ModelValue = &.{},
     surfaces: []const SurfaceValue = &.{},
 };
 
-/// A model's or surface's share of a period's usage.
 pub const Share = struct {
     name: []const u8,
-    /// For models: `standard` or `fast`. Empty for surfaces.
     speed: []const u8 = "",
     percent: f64,
 };
 
-/// Daily usage by model and by surface. ChatGPT reports relative values:
-/// the days in one response share a scale on which the busiest is 100,
-/// weighted the way credits count (fast mode counts more). Only shares
-/// within one response mean anything, so shares are all this offers.
 pub const Breakdown = struct {
-    /// Oldest first.
     days: []const BreakdownDay = &.{},
 
-    /// Each model and speed's share from `first_day` through `last_day`,
-    /// largest first; empty when nothing was used.
     pub fn modelShares(self: Breakdown, first_day: i64, last_day: i64, out: *[max_shares]Share) []Share {
         var n: usize = 0;
         for (self.days) |d| {
@@ -149,7 +117,6 @@ pub const Breakdown = struct {
         return finish(out[0..n]);
     }
 
-    /// Each surface's share under its readable name, largest first.
     pub fn surfaceShares(self: Breakdown, first_day: i64, last_day: i64, out: *[max_shares]Share) []Share {
         var n: usize = 0;
         for (self.days) |d| {
@@ -206,8 +173,6 @@ fn tally(out: *[max_shares]Share, n: usize, name: []const u8, speed: []const u8,
     return n + 1;
 }
 
-/// Turns tallies into percentages of their total, drops zeros, and sorts
-/// largest first, then by name and speed so ties keep their order.
 fn finish(shares: []Share) []Share {
     var total: f64 = 0;
     for (shares) |s| total += s.percent;
@@ -229,14 +194,11 @@ fn finish(shares: []Share) []Share {
     return shares[0..n];
 }
 
-/// `33.5%`, or `<0.1%` for a sliver that would round to zero.
 pub fn formatShare(buf: *[8]u8, percent: f64) []const u8 {
     if (percent > 0 and percent < 0.05) return "<0.1%";
     return std.mem.print(buf, "{d:.1}%", .{percent}) catch "-";
 }
 
-/// A readable name for one of ChatGPT's surface keys; work and personal
-/// variants share one name, so their usage adds up.
 pub fn surfaceLabel(key: []const u8) []const u8 {
     const names = [_]struct { []const u8, []const u8 }{
         .{ "desktop_app", "desktop app" },
@@ -252,7 +214,6 @@ pub fn surfaceLabel(key: []const u8) []const u8 {
     return key;
 }
 
-/// `<breakdown_path>?start_date=YYYY-MM-DD`: `first_day` through today.
 pub fn breakdownPath(buf: []u8, first_day: i64) error{ NoSpaceLeft, YearOutOfRange }![]const u8 {
     if (first_day > report.last_formattable_day) return error.YearOutOfRange;
     const epoch: std.time.epoch.EpochDay = .{ .day = @intCast(@max(first_day, 0)) };
@@ -268,22 +229,17 @@ pub fn breakdownPath(buf: []u8, first_day: i64) error{ NoSpaceLeft, YearOutOfRan
 
 pub const Usage = struct {
     plan: []const u8,
-    /// The Codex limit first, then code review, then any others.
     limits: []const Limit = &.{},
     credits: ?Credits = null,
     spend_limit_reached: bool = false,
-    /// Token activity, when `wham/profiles/me` answered.
     profile: ?Profile = null,
-    /// Usage by model and surface, when the breakdown answered.
     breakdown: ?Breakdown = null,
 
-    /// Whether any limit has a window to show.
     pub fn hasWindows(self: Usage) bool {
         for (self.limits) |limit| if (limit.primary != null or limit.secondary != null) return true;
         return false;
     }
 
-    /// A deep copy into `alloc`.
     pub fn clone(self: Usage, alloc: Allocator) Allocator.Error!Usage {
         const limits = try alloc.alloc(Limit, self.limits.len);
         for (limits, self.limits) |*to, from| {
@@ -304,7 +260,6 @@ pub const Usage = struct {
         };
     }
 
-    /// Whether every field is in range, for data read back from disk.
     pub fn valid(self: Usage) bool {
         if (self.plan.len == 0 or self.plan.len > max_text_bytes or self.limits.len > max_limits) return false;
         for (self.limits) |limit| {
@@ -320,7 +275,6 @@ pub const Usage = struct {
     }
 };
 
-/// Usage and the arena that owns its strings.
 pub const Owned = struct {
     arena: std.heap.ArenaAllocator,
     usage: Usage,
@@ -332,9 +286,6 @@ pub const Owned = struct {
 
 pub const ParseError = error{ InvalidResponse, OutOfMemory };
 
-/// Parses a `wham/usage` body. `now_ms` turns `reset_after_seconds` into a
-/// time when `reset_at` is missing. Caller owns the result, which copies
-/// every string, so `body` may be freed right after.
 pub fn parse(gpa: Allocator, body: []const u8, now_ms: i64) ParseError!Owned {
     if (body.len > max_body_bytes) return error.InvalidResponse;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -394,7 +345,6 @@ pub fn parse(gpa: Allocator, body: []const u8, now_ms: i64) ParseError!Owned {
     return .{ .arena = arena, .usage = usage };
 }
 
-/// A `RateLimitStatusDetails` object, or null when absent.
 fn limitOf(value: ?std.json.Value, name: []const u8, now_ms: i64) ParseError!?Limit {
     const v = value orelse return null;
     if (v == .null) return null;
@@ -425,7 +375,6 @@ fn windowOf(value: ?std.json.Value, now_ms: i64) ParseError!?Window {
     return .{ .used_percent = used, .window_seconds = @intFromFloat(seconds), .resets_at_ms = resets_at_ms };
 }
 
-/// A profile and the arena that owns its strings.
 pub const ProfileOwned = struct {
     arena: std.heap.ArenaAllocator,
     profile: Profile,
@@ -435,8 +384,6 @@ pub const ProfileOwned = struct {
     }
 };
 
-/// Parses a `wham/profiles/me` body. Caller owns the result, which copies
-/// every string, so `body` may be freed right after.
 pub fn parseProfile(gpa: Allocator, body: []const u8) ParseError!ProfileOwned {
     if (body.len > max_profile_bytes) return error.InvalidResponse;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -497,7 +444,6 @@ pub fn parseProfile(gpa: Allocator, body: []const u8) ParseError!ProfileOwned {
     return .{ .arena = arena, .profile = profile };
 }
 
-/// A breakdown and the arena that owns its strings.
 pub const BreakdownOwned = struct {
     arena: std.heap.ArenaAllocator,
     breakdown: Breakdown,
@@ -507,8 +453,6 @@ pub const BreakdownOwned = struct {
     }
 };
 
-/// Parses a `daily-token-usage-breakdown` body, keeping the newest days.
-/// Caller owns the result, which copies every string.
 pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwned {
     if (body.len > max_profile_bytes) return error.InvalidResponse;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -573,10 +517,8 @@ pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwne
     return .{ .arena = arena, .breakdown = breakdown };
 }
 
-/// The profile grows with daily buckets; a year is about 20 KB.
 const max_profile_bytes: usize = 1024 * 1024;
 
-/// `YYYY-MM-DD` as days since the Unix epoch.
 fn dayOf(date: []const u8) ?i64 {
     if (date.len != 10 or date[4] != '-' or date[7] != '-') return null;
     const y = std.fmt.parseInt(i64, date[0..4], 10) catch return null;
@@ -586,7 +528,6 @@ fn dayOf(date: []const u8) ?i64 {
     return report.civilDay(y, m, d);
 }
 
-/// A whole non-negative count, or null when absent.
 fn count(value: ?std.json.Value) ParseError!?u64 {
     const v = value orelse return null;
     const f: f64 = switch (v) {
@@ -599,7 +540,6 @@ fn count(value: ?std.json.Value) ParseError!?u64 {
     return @intFromFloat(f);
 }
 
-/// A percentage from 0 to 100, or null when absent.
 fn share(value: ?std.json.Value) ParseError!?f64 {
     const v = value orelse return null;
     if (v == .null) return null;
@@ -608,7 +548,6 @@ fn share(value: ?std.json.Value) ParseError!?f64 {
     return f;
 }
 
-/// Short text, or null when absent, empty or too long to show.
 fn optionalText(value: ?std.json.Value) ParseError!?[]const u8 {
     const v = value orelse return null;
     return switch (v) {
@@ -632,7 +571,6 @@ fn flag(value: ?std.json.Value) ParseError!bool {
     };
 }
 
-/// A finite, non-negative number below a trillion.
 fn number(value: std.json.Value) ParseError!f64 {
     const f: f64 = switch (value) {
         .integer => |i| @floatFromInt(i),
@@ -643,14 +581,10 @@ fn number(value: std.json.Value) ParseError!f64 {
     return f;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-
 const testing = std.testing;
 const now: i64 = 1_791_752_000_000;
 
 test "a business plan without limit windows and with unlimited credits" {
-    // The live response for a ChatGPT business plan, trimmed of account ids.
     const body =
         \\{"plan_type":"business","rate_limit":null,"code_review_rate_limit":null,
         \\ "additional_rate_limits":null,
@@ -694,7 +628,6 @@ test "a plan with 5-hour and weekly windows, code review and an extra limit" {
     try testing.expectEqual(@as(f64, 42), u.limits[0].primary.?.used_percent);
     try testing.expectEqual(@as(i64, 18000), u.limits[0].primary.?.window_seconds);
     try testing.expectEqual(@as(?i64, 1_791_759_980_000), u.limits[0].primary.?.resets_at_ms);
-    // No reset_at: computed from reset_after_seconds.
     try testing.expectEqual(@as(?i64, now + 300_000_000), u.limits[0].secondary.?.resets_at_ms);
     try testing.expectEqualStrings("code review", u.limits[1].name);
     try testing.expect(u.limits[1].reached);
@@ -702,7 +635,6 @@ test "a plan with 5-hour and weekly windows, code review and an extra limit" {
     try testing.expectEqualStrings("12.40", u.credits.?.balance.?);
     try testing.expect(u.spend_limit_reached and u.hasWindows());
 
-    // A deep copy survives the original.
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const copy = try u.clone(arena.allocator());
@@ -710,7 +642,6 @@ test "a plan with 5-hour and weekly windows, code review and an extra limit" {
 }
 
 test "the profile gives lifetime stats and daily tokens" {
-    // The live shape for a business account, trimmed.
     const body =
         \\{"profile":{"username":"samdoe12345","display_name":"samdoe","profile_picture_url":"https://x"},
         \\ "stats":{"lifetime_tokens":315686778511,"peak_daily_tokens":11594630891,"current_streak_days":132,
@@ -735,13 +666,11 @@ test "the profile gives lifetime stats and daily tokens" {
     try testing.expectEqual(@as(?u64, 11374), p.chats);
     try testing.expectEqualStrings("xhigh", p.reasoning.?);
     try testing.expectEqual(@as(?i64, 20737), p.as_of_day);
-    // Sorted oldest first, whatever order ChatGPT sends.
     try testing.expectEqual(@as(i64, 20726), p.days[0].day);
     const today: i64 = 20737;
     try testing.expectEqual(@as(?u64, 39877412), p.tokensBetween(today, today));
     try testing.expectEqual(@as(?u64, 39877412 + 52293426), p.tokensBetween(today - 6, today));
     try testing.expectEqual(@as(?u64, 39877412 + 52293426 + 1000), p.tokensBetween(20727, today));
-    // A day past ChatGPT's stats is unknown, not zero.
     try testing.expectEqual(@as(?u64, null), p.tokensBetween(today + 1, today + 1));
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -785,7 +714,6 @@ test "a malformed profile is rejected" {
 }
 
 test "the breakdown gives each model's and surface's share of a period" {
-    // The live shape, trimmed: ChatGPT sends every surface, most of them 0.
     const body =
         \\{"data":[
         \\ {"date":"2026-10-11","product_surface_usage_values":{"cli":7.0,"desktop_app":10.0,"vscode":0.0,"work_web":1.0,"web":2.0},
@@ -798,7 +726,6 @@ test "the breakdown gives each model's and surface's share of a period" {
     var owned = try parseBreakdown(testing.allocator, body);
     defer owned.deinit();
     const b = owned.breakdown;
-    // Oldest first; zero entries are dropped.
     try testing.expectEqual(@as(i64, 20736), b.days[0].day);
     try testing.expectEqual(@as(usize, 3), b.days[1].models.len);
     try testing.expectEqual(@as(usize, 4), b.days[1].surfaces.len);
@@ -818,7 +745,6 @@ test "the breakdown gives each model's and surface's share of a period" {
     try testing.expectApproxEqAbs(@as(f64, 7.5), both[3].percent, 1e-9);
     try testing.expectEqual(@as(usize, 0), b.modelShares(20738, 20740, &buf).len);
 
-    // Surfaces get readable names, and work and personal web add up.
     const surfaces = b.surfaceShares(20737, 20737, &buf);
     try testing.expectEqual(@as(usize, 3), surfaces.len);
     try testing.expectEqualStrings("desktop app", surfaces[0].name);
@@ -840,7 +766,7 @@ test "the breakdown gives each model's and surface's share of a period" {
 
 test "breakdownPath formats 9999-12-31 and refuses the day after instead of panicking" {
     var buf: [160]u8 = undefined;
-    const last_day = 2_932_896; // 9999-12-31
+    const last_day = 2_932_896;
     try testing.expectEqualStrings(
         "/backend-api/wham/usage/daily-token-usage-breakdown?start_date=9999-12-31",
         try breakdownPath(&buf, last_day),

@@ -1,6 +1,3 @@
-//! Scripted JSONL mode for `flight-recorder-lab` (`tests/tla/drivers/flight_recorder/trace.test.ts`).
-//! Reads JSONL actions from stdin and prints one JSONL observation per action to stdout.
-
 const std = @import("std");
 const testing = std.testing;
 const fr = @import("flight_recorder.zig");
@@ -48,7 +45,6 @@ const SegObservation = struct {
     dropped: u64,
 };
 
-/// The eviction summary, reported once when any segment was evicted.
 const GapObservation = struct {
     name: []const u8,
     segments: u64,
@@ -183,7 +179,6 @@ fn burstWorkerMain(ctx: BurstCtx) void {
             @atomicStore(u64, slot, i, .release);
         }
         if (ctx.delay_us > 0) {
-            // Pacing only: --delay-us spaces out the emits, and a cancelled sleep just emits sooner.
             ctx.io.sleep(.fromNanoseconds(@as(i96, ctx.delay_us) * 1000), .awake) catch {};
         }
     }
@@ -300,7 +295,6 @@ fn executeScriptAction(session: *ScriptSession, action: ScriptAction) ?[]const u
                 .started_counter = &started_counter,
                 .signal_after_started = action.signal_after_started,
             }}) catch |err| {
-                // The workers already started must finish before the progress map closes.
                 for (threads[0..spawned]) |t| t.join();
                 return @errorName(err);
             };
@@ -344,7 +338,6 @@ fn scanScriptFolder(
     var it = session.dir.iterate();
     while (try it.next(session.io)) |entry| {
         if (fr.segment.parseSegmentName(entry.name)) |meta| {
-            // A segment the summary counts is not live, even while its file remains.
             if (summary.skips(meta.instance, meta.index)) continue;
             if (fr.segment.regularFileStat(session.dir, session.io, entry.name, entry.kind) == null) continue;
             const bytes = try fr.segment.readFileBounded(session.gpa, session.dir, session.io, entry.name, fr.segment.max_file_bytes);
@@ -509,7 +502,6 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
 test "a burst whose payload cannot hold its header is refused, not run" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    // The session closes its own handle, so it gets a second one and `tmp` closes the first.
     var session: ScriptSession = .{
         .gpa = testing.allocator,
         .io = testing.io,

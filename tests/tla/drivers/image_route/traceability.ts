@@ -1,17 +1,3 @@
-// The traceability check: design/DESIGN.md must account for every review
-// question, every rule, and every law, and each enforcement entry must name
-// something that exists.
-//
-// Enforcement entries are backticked tokens in the last column of the rule
-// and law tables under "## Enforcement":
-//   inv:Name        an invariant defined in ImageRoute.tla and listed in MCImageRoute.cfg
-//   prop:Name       a property defined in ImageRoute.tla and listed in MCImageRoute.cfg
-//   trace:Name      a check TraceImageRoute.cfg lists, run on traces of the real core
-//   mutation:ID     a planted bug in mutations.json
-//   zig:path#name   a `test "name"` block in that Zig file
-//   e2e:path#name, sdk:path#name   a test whose source contains that name
-//   driver:name     a driver stage: spec-to-code, code-to-spec, or binary-to-spec
-//   review:text     how a check that cannot be automated is enforced instead
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT } from "../lib/tlc.ts";
@@ -94,7 +80,6 @@ export function checkTraceability(designPath = join(MODEL_DIR, "design", "DESIGN
   };
   const tokens = (cell: string | undefined) => [...(cell ?? "").matchAll(/`([a-z]+:[^`]+)`/g)].map((m) => m[1]!);
 
-  // Every review question is answered or listed as not applicable.
   const answers = section(design, "Questions");
   const answered = new Set([...answers.matchAll(/^- Q(\d+)\b/gm)].map((m) => Number(m[1])));
   const notApplicable = /^Not applicable:(.*)$/m.exec(answers)?.[1] ?? "";
@@ -105,7 +90,6 @@ export function checkTraceability(designPath = join(MODEL_DIR, "design", "DESIGN
   }
 
   const enforcement = section(design, "Enforcement");
-  // Every rule has one row with a status; an applicable one names its checks.
   const ruleRows = rows(enforcement, "R");
   for (let r = 1; r <= 11; r += 1) {
     const matches = ruleRows.filter((row) => row[0] === `R${r}`);
@@ -118,7 +102,6 @@ export function checkTraceability(designPath = join(MODEL_DIR, "design", "DESIGN
     for (const token of found) checkToken(`R${r}`, token);
   }
 
-  // Every law the design states has a row, enforced by the model or a test.
   const lawIds = [...section(design, "Laws").matchAll(/^- \*\*(L\d+)\b/gm)].map((m) => m[1]!);
   if (lawIds.length === 0) problems.push("the Laws section states no laws");
   const lawRows = rows(enforcement, "L");
@@ -131,7 +114,6 @@ export function checkTraceability(designPath = join(MODEL_DIR, "design", "DESIGN
   }
   for (const row of lawRows) if (!lawIds.includes(row[0]!)) problems.push(`${row[0]} has an enforcement row but is not stated under Laws`);
 
-  // Every check the model runs belongs to a rule or a law.
   for (const name of [...model.invariants, ...model.properties]) {
     if (name !== "TypeOK" && !referenced.has(name)) problems.push(`MCImageRoute.cfg checks ${name}, which no rule or law names`);
   }

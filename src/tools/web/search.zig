@@ -53,10 +53,6 @@ fn backendFailure(alloc: Allocator, err: anyerror) tool_dispatch.DispatchError!t
     }) };
 }
 
-/// A search that cannot run because `configure` refused a value over its cap
-/// says which value and which cap, instead of leaving the provider to send
-/// nothing of it (`src/core/tooling/web_search_runtime.zig` "a refused
-/// configured value fails the search before the provider runs").
 fn configuredValueMessage(alloc: Allocator, err: anyerror) !?[]u8 {
     const RefusedValue = struct { what: []const u8, cap: usize };
     const refused: RefusedValue = switch (err) {

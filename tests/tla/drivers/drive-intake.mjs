@@ -1,24 +1,4 @@
 #!/usr/bin/env bun
-// Drives real libfx along paths of the TLC state graph of PromptIntake.tla,
-// and checks after every step that the code is in a state the model allows.
-//
-//   bun tests/tla/drivers/drive-intake.mjs [--walks N] [--seed S] [--durability memory|world]
-//     [--harness fx|scripted] [--backend native|wasm]
-//
-// Each walk opens one agent and one session object, which makes the prompts
-// the walk chooses: text, or a prompt with an image to prepare: base64 data
-// whose write to the session's image store waits until the driver lets it
-// land or fail. Every log write
-// of a prompt, or of a prompt's cancel, waits until the driver lets it land
-// or fail. With the fx harness each turn runs on a real fx engine, whose
-// model request the driver holds until it ends the turn; with the scripted
-// harness a turn is a stand-in the driver ends. After each step the driver
-// waits until the code is quiet, reads back what it shows, and moves to the
-// model states that show the same. Every stored prompt must name its image,
-// already in the image store with the caller's bytes; and every model
-// request must carry its prompt's image unchanged.
-//
-// `tests/tla/sdk/check.sh` writes graphs/intake.dot from PromptIntake-drive.cfg.
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -45,8 +25,6 @@ const here = fileURLToPath(new URL(".", import.meta.url));
 const addon = resolve(here, "../../../zig-out/lib/libfx.node");
 const wasm = harnessKind === "fx" && backend === "wasm" ? await readFile(resolve(here, "../../../zig-out/bin/fx-core.wasm")) : undefined;
 const { appWorldAt, closeAppWorlds } = durabilityKind === "world" ? await import("../../../sdk/tests/app-world.mjs") : {};
-// How long the code must show nothing new before a step has settled. An fx
-// engine takes a moment to open, and a World's stream a moment to read.
 const quietMs = (harnessKind === "fx" ? 200 : 60) + (durabilityKind === "world" ? 350 : 0);
 const stepTimeoutMs = 10_000;
 const encoder = new TextEncoder();
@@ -68,19 +46,12 @@ const deferred = () => {
   promise.catch(() => {});
   return { promise, resolve: resolveIt, reject: rejectIt };
 };
-// A PNG the kernel accepts, followed by bytes that name the walk and prompt,
-// so each prompt's image is its own.
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII=", "base64");
 const imageOf = (walk, i) => new Uint8Array(Buffer.concat([png, Buffer.from(`walk-${walk}-prompt-${i}`.padEnd(24, "."))]));
 
 const nameOf = async (bytes) => Buffer.from(await crypto.subtle.digest("SHA-256", bytes)).toString("hex");
-// An image's stream on a World, as libfx names it.
 const imageStreamSuffix = (name) => `_user_${Buffer.from(`libfx-image-${name}`).toString("base64url")}`;
 
-// A durability whose log writes of prompts and their cancels wait for the
-// driver, which lets each land or fail, as do the image writes it is told to
-// hold (`holdImage`). `images` has the bytes of every image write that
-// landed, by name. Works on memory() and on a World.
 function heldInputs(durability) {
   const held = new Map();
   const landed = [];
@@ -118,7 +89,6 @@ function heldInputs(durability) {
     held,
     landed,
     images,
-    // The next write of the image named `name` waits for `settleImage`.
     holdImage(name) {
       const gate = {};
       gate.promise = new Promise((go) => { gate.go = go; });
@@ -167,7 +137,6 @@ function heldInputs(durability) {
     ...durability,
     async world() {
       const world = await durability.world();
-      // An image write is a write of its stream; the driver knows its name.
       const streams = new Proxy(world.streams, {
         get(target, key) {
           if (key !== "write") return bound(target, key);
@@ -183,7 +152,6 @@ function heldInputs(durability) {
           if (key !== "create") return bound(target, key);
           return async (runId, event, params) => {
             if (event?.eventType !== "step_created" || event.eventData?.stepName !== "fx.log") return target.create(runId, event, params);
-            // What the World stores, read back as the log reads it.
             const entry = JSON.parse(decoder.decode(event.eventData.input));
             return through(entry, () => target.create(runId, event, params));
           };
@@ -193,12 +161,7 @@ function heldInputs(durability) {
     },
   }, control];
 }
-// The names of the walk's images, so a World's stream writes can be told
-// apart from its other streams'.
 const pendingNames = new Set();
-
-// ---------------------------------------------------------------------------
-// The code under test: one agent, one session object.
 
 const vision = "intake/vision";
 const usage = { inputTokens: { total: 1 }, outputTokens: { total: 1 } };
@@ -227,8 +190,6 @@ async function harness(walk, n) {
   let made = 0;
   let closed = false;
   let closing = null;
-  // Each turn's image as the model or the stand-in turn received it; a text
-  // prompt's turn receives none.
   const received = (i, image) => {
     if (kinds[i] === "text") {
       if (image !== undefined) problems.push(`text prompt ${i}'s turn received an image`);
@@ -251,7 +212,6 @@ async function harness(walk, n) {
       model: vision,
       durability,
       async fetch(input, init) {
-        // The WebAssembly host passes a Request, the native one a URL and init.
         const request = input instanceof Request ? input : new Request(input, init);
         if (request.method === "GET") return Response.json({ object: "list", data: [{ id: vision, type: "language", tags: ["vision", "file-input"] }] });
         const prompt = JSON.parse(await request.text()).prompt;
@@ -316,7 +276,6 @@ async function harness(walk, n) {
         kinds[i] = act.kind;
         early[i] = act.early;
         const blocks = [{ type: "text", text: `prompt-${i}` }];
-        // An image prompt's image write is held until the driver lets it go.
         if (act.kind === "image") {
           blocks.push({ type: "image", data: expected[i], mimeType: "image/png" });
           pendingNames.add(names[i]);
@@ -347,7 +306,6 @@ async function harness(walk, n) {
       case "Close": {
         closed = true;
         closing = agent.close();
-        // A closed agent's session object takes no more prompts.
         try {
           session.prompt("after close");
           problems.push("prompt() after close did not throw");
@@ -371,8 +329,6 @@ async function harness(walk, n) {
     for (const entry of stored) {
       const i = promptNumber(entry.input?.[0]?.text);
       const image = entry.input?.[1];
-      // What the log holds is JSON. An image prompt names its image, which
-      // the image store already holds, with the caller's original bytes.
       if (!isDeepStrictEqual(JSON.parse(JSON.stringify(entry)), entry)) problems.push(`prompt ${i}'s entry is not JSON`);
       if (kinds[i] === "text") {
         if (entry.input?.length !== 1) problems.push(`text prompt ${i} stored ${JSON.stringify(entry.input).slice(0, 120)}`);
@@ -389,7 +345,6 @@ async function harness(walk, n) {
       else if (order.includes(i)) ph.push("stored");
       else if (writes.held.has(`prompt:p${i}`)) ph.push("sending");
       else if (acc[i] === "rejected") ph.push(/is closed/.test(accError[i]?.message ?? "") ? "refused" : "failed");
-      // Accepted, yet neither stored nor on its way: an abort withdrew it.
       else if (acc[i] === "resolved") ph.push("withdrawn");
       else ph.push("preparing");
     }
@@ -406,7 +361,6 @@ async function harness(walk, n) {
     };
   }
 
-  // Waits until the code shows nothing new for quietMs.
   async function settle() {
     let last = JSON.stringify(observe());
     let since = Date.now();
@@ -432,9 +386,6 @@ async function harness(walk, n) {
   return { perform, settle, close, problems };
 }
 
-// ---------------------------------------------------------------------------
-// Walks.
-
 const random = () => {
   seed = (seed * 1103515245 + 12345) % 2147483648;
   return seed / 2147483648;
@@ -456,11 +407,8 @@ const { steps, covered, totalEdges } = await walkGraph({
   nameOf: (act) => act.name,
   sameAct: (a, b) => a.name === b.name && a.p === b.p && a.kind === b.kind && a.early === b.early,
   label: (act) => `${act.name}(${act.p}${act.name === "Make" ? `,${act.kind}${act.early ? ",early" : ""}` : ""})`,
-  // Closing ends what a walk can do, so it comes late more often than not.
   choose: (pool) => (pool.length > 1 && random() < 0.75 ? pool.filter((item) => item.act.name !== "Close") : pool),
   open: (walk) => harness(walk, n),
 });
 if (!process.exitCode) console.log(`ok intake: ${walks} walks, ${steps} steps matched the model; ${covered} of ${totalEdges} edges covered (${harnessKind}, ${durabilityKind}${harnessKind === "fx" ? `, ${backend}` : ""})`);
-// A walk that ended with prompts stored after close leaves the memory
-// queue retrying with nobody listening; nothing more runs.
 process.exit(process.exitCode ?? 0);

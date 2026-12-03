@@ -1,7 +1,3 @@
-//! A configured OpenAI-compatible provider's requests sent through a host
-//! transport, for runtimes such as libfx whose network access belongs to the
-//! host. The request, the declared models and the reply parsing are the CLI's
-//! own; only the HTTP client differs. The host adds the API key, if any.
 const std = @import("std");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
@@ -15,20 +11,14 @@ const Allocator = std.mem.Allocator;
 
 pub const Context = struct {
     transport: host_stream.Transport,
-    /// The one provider this runtime may use. Owned; free with `deinit`.
     registry: definitions.Registry,
 
-    /// Parses `json`, a settings-style providers object that must define
-    /// exactly one provider and give it no credentials of its own.
     pub fn init(alloc: Allocator, transport: host_stream.Transport, json: []const u8) !Context {
         var registry = try definitions.Registry.parse_json(alloc, json);
         errdefer registry.deinit(alloc);
         if (registry.definitions.len != 1 or registry.definitions[0].auth != .none) {
             return error.InvalidConfiguredProvider;
         }
-        // The host owns the network: the engine cannot read the host's
-        // environment for a header, ask the server for its model list on a
-        // connection of its own, or bound the host's fetch.
         const only = registry.definitions[0];
         if (only.protocol != .@"openai-chat-completions" or only.headers.len != 0 or only.fetch_models or !std.meta.eql(only.timeouts, definitions.Timeouts{})) {
             return error.InvalidConfiguredProvider;
@@ -45,9 +35,6 @@ pub const Context = struct {
     }
 };
 
-/// A `provider_set.Set.configured_fn` for a `*Context`. `definition` is the
-/// engine's copy of a configured provider; a provider other than the context's
-/// own gets an empty bundle, so its requests fail instead of reaching this host.
 pub fn bundle(raw: ?*anyopaque, definition: *const definitions.Definition) provider_set.Bundle {
     const context: *Context = @ptrCast(@alignCast(raw orelse return .{}));
     const own = context.definition();
@@ -75,7 +62,6 @@ fn buildRequest(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.Req
 fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
     if (host_stream.deadlineExpired(request.deadline)) return error.Timeout;
     if (request.cancel_flag.load(.seq_cst)) return stream_provider.failResult(error.Cancelled);
-    // The engine never holds this provider's key; the host adds it.
     if (request.credential.credentialSource() != .host_managed) {
         return stream_provider.failResult(error.ConfiguredProviderCredentialRequired);
     }
@@ -201,7 +187,6 @@ test "host chat completions serves only its own provider and lists the declared 
     var context = try Context.init(alloc, fake.transport(), test_provider);
     defer context.deinit(alloc);
 
-    // The engine parses its own copy of the same settings.
     var same = try definitions.Registry.parse_json(alloc, test_provider);
     defer same.deinit(alloc);
     const served = bundle(&context, &same.definitions[0]);

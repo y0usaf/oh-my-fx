@@ -1,36 +1,22 @@
-//! Gitignore pattern lists and exclusion decisions, ported from git's dir.c:
-//! line parsing (BOM, CRLF, comments, escaped trailing spaces), negation,
-//! directory-only patterns, basename versus anchored matching (including
-//! git's literal-prefix split), and last-match precedence across sources.
-
 const std = @import("std");
 const wildmatch = @import("wildmatch.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Largest pattern file read, per source.
 pub const max_pattern_file_bytes: usize = 1024 * 1024;
 
 const Pattern = struct {
-    /// Pattern bytes without a leading `!` or a trailing `/`; escapes kept.
     text: []const u8,
-    /// Length of the leading part free of glob characters (git's
-    /// `nowildcardlen`), never more than `text.len`.
     literal_len: usize,
     negative: bool,
     must_be_dir: bool,
-    /// No slash in `text`: the pattern matches a basename at any depth.
     basename_only: bool,
 };
 
 pub const PatternList = struct {
-    /// Directory the list belongs to, relative to the worktree root, ending
-    /// in `/`; empty for root-level sources such as `info/exclude`.
     base: []const u8,
     patterns: []const Pattern,
 
-    /// Parses gitignore `contents` for the directory `base` (relative, empty
-    /// or ending in `/`). All memory belongs to `arena`.
     pub fn parse(arena: Allocator, base: []const u8, contents: []const u8) Allocator.Error!PatternList {
         std.debug.assert(base.len == 0 or base[base.len - 1] == '/');
         var patterns: std.ArrayList(Pattern) = .empty;
@@ -60,7 +46,6 @@ pub const PatternList = struct {
     }
 };
 
-/// git's trim_trailing_spaces: drops unescaped trailing spaces (not tabs).
 fn trimTrailingSpaces(line: []const u8) []const u8 {
     var last_space: ?usize = null;
     var i: usize = 0;
@@ -80,7 +65,6 @@ fn trimTrailingSpaces(line: []const u8) []const u8 {
     return if (last_space) |cut| line[0..cut] else line;
 }
 
-/// git's parse_path_pattern. Returns null for a pattern that can never match.
 fn parsePattern(line: []const u8) ?Pattern {
     var text = line;
     var negative = false;
@@ -111,19 +95,11 @@ fn literalLength(text: []const u8) usize {
 }
 
 pub const Decision = enum {
-    /// No pattern matched.
     none,
     excluded,
-    /// The last matching pattern was a negation.
     included,
 };
 
-/// Returns the decision of the last pattern that matches `path` (relative to
-/// the worktree root, no leading or trailing slash). `lists` run from lowest
-/// to highest precedence: the global excludes file, then `info/exclude`,
-/// then `.gitignore` files from the root down. Lists whose `base` does not
-/// contain `path` are skipped. This decides `path` alone; callers walking a
-/// tree stop at excluded directories, as git does.
 pub fn decide(lists: []const *const PatternList, path: []const u8, is_dir: bool, fold_case: bool) Decision {
     const basename = if (std.mem.findScalarLast(u8, path, '/')) |slash| path[slash + 1 ..] else path;
     var result: Decision = .none;
@@ -143,8 +119,6 @@ pub fn decide(lists: []const *const PatternList, path: []const u8, is_dir: bool,
     return result;
 }
 
-/// Reports whether `path` is excluded, including through an excluded
-/// ancestor directory, which git never looks inside.
 pub fn isPathExcluded(lists: []const *const PatternList, path: []const u8, is_dir: bool, fold_case: bool) bool {
     var i: usize = 0;
     while (std.mem.findScalarPos(u8, path, i, '/')) |slash| : (i = slash + 1) {
@@ -153,15 +127,11 @@ pub fn isPathExcluded(lists: []const *const PatternList, path: []const u8, is_di
     return decide(lists, path, is_dir, fold_case) == .excluded;
 }
 
-/// git's match_basename. Basenames contain no slash, so WM_PATHNAME is moot.
 fn matchBasename(pattern: *const Pattern, basename: []const u8, fold_case: bool) bool {
     if (pattern.literal_len == pattern.text.len) return eqlFold(pattern.text, basename, fold_case);
     return wildmatch.match(pattern.text, basename, .{ .casefold = fold_case });
 }
 
-/// git's match_pathname, keeping its literal-prefix split: the literal head
-/// is compared directly and only the remainder goes through wildmatch, so a
-/// remainder that starts with `**` is treated as a leading `**`.
 fn matchPathname(pattern: *const Pattern, path: []const u8, base: []const u8, fold_case: bool) bool {
     var text = pattern.text;
     var literal_len = pattern.literal_len;
@@ -169,7 +139,6 @@ fn matchPathname(pattern: *const Pattern, path: []const u8, base: []const u8, fo
         text = text[1..];
         literal_len -|= 1;
     }
-    // `base` ends in `/`, or is empty; `decide` already checked the prefix.
     var name = path[base.len..];
     if (literal_len > 0) {
         if (literal_len > name.len) return false;
@@ -256,9 +225,7 @@ test "gitignore precedence: deeper lists win, negation re-includes, excluded par
     try std.testing.expectEqual(Decision.excluded, decide(&lists, "x.tmp", false, false));
     try std.testing.expectEqual(Decision.included, decide(&lists, "important.out", false, false));
     try std.testing.expectEqual(Decision.excluded, decide(&lists, "sub/only-here", false, false));
-    // A sub list never applies to the directory that holds it.
     try std.testing.expectEqual(Decision.none, decide(&lists, "only-here", false, false));
-    // Re-including a file inside an excluded directory does not work in git.
     const reinclude = try testList(arena, "", "logs/\n!logs/keep.txt\n");
     const reinclude_lists = [_]*const PatternList{reinclude};
     try std.testing.expect(isPathExcluded(&reinclude_lists, "logs/keep.txt", false, false));
@@ -284,9 +251,6 @@ test "gitignore keeps git's literal-prefix split before double asterisks" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Literal head `a`, remainder `**/b` matched as a leading `**/`, so the
-    // pattern crosses a slash that a plain wildmatch of `a**/b` would not.
-    // Verified against git 2.50: both paths below are ignored.
     const root = try testList(arena, "", "a**/b\nfoo/**\n");
     const lists = [_]*const PatternList{root};
     try std.testing.expectEqual(Decision.excluded, decide(&lists, "a/x/b", false, false));

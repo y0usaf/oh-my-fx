@@ -5,7 +5,6 @@ import { join, resolve } from "node:path";
 import { onlySessionId } from "./saved-sessions";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 
-// The shared tmux helper imports eval helpers; do not load repository dotenv files.
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAKE_GATEWAY_MODEL, TmuxSession, shellQuote, fakeGatewaySse, startFakeGateway, tmuxAvailable,
   turnSettled,
@@ -14,14 +13,11 @@ const { FAKE_GATEWAY_MODEL, TmuxSession, shellQuote, fakeGatewaySse, startFakeGa
 
 const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
 const TIMEOUT = 30_000;
-// The hint row Ctrl+O shows at the bottom; it also says Ctrl+O is open.
 const HINT = "esc close · pgup/pgdn scroll";
-// Ctrl+O names a model without its provider: openai/gpt-5 reads gpt-5.
 const MODEL = FAKE_GATEWAY_MODEL.slice(FAKE_GATEWAY_MODEL.lastIndexOf("/") + 1);
 
 type Session = Awaited<ReturnType<typeof TmuxSession.create>>;
 
-/// A gen ID in the AI Gateway's form: gen_ and 26 Crockford base-32 characters.
 function genId(n: number): string {
   return `gen_01JC7P5XQ2M8VZ${String(n).padStart(12, "0")}`;
 }
@@ -47,7 +43,6 @@ function shellStep(text: string, id: string, command: string, input: number, out
   ]);
 }
 
-/// A step that only calls a tool: no text before the call.
 function toolOnlyStep(id: string, command: string, gen: string): Response {
   return fakeGatewaySse([
     { type: "tool-call", toolCallId: id, toolName: "shell", input: { request: { action: "run", command } } },
@@ -55,7 +50,6 @@ function toolOnlyStep(id: string, command: string, gen: string): Response {
   ]);
 }
 
-/// A reply whose provider sends no gen ID.
 function anonymousReply(text: string): Response {
   return fakeGatewaySse([
     { type: "text-delta", id: "answer_1", delta: text },
@@ -63,7 +57,6 @@ function anonymousReply(text: string): Response {
   ]);
 }
 
-/// A reply that streams `text` and then stays open until the client goes.
 function stalledReply(text: string): Response {
   const encoder = new TextEncoder();
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -133,7 +126,6 @@ async function ask(session: Session, prompt: string, answer: string) {
   await session.waitForPane((pane) => pane.includes(answer) && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
 }
 
-/// Opens Ctrl+O and returns its rows; the hint is the last one.
 async function fullDetail(session: Session): Promise<string[]> {
   await session.sendHexBytes(["0f"]);
   await session.waitForText("esc close", TIMEOUT);
@@ -141,7 +133,6 @@ async function fullDetail(session: Session): Promise<string[]> {
   return pane.split("\n").map((row) => row.trimEnd());
 }
 
-/// The index of the first row at or after `from` that contains every part.
 function rowOf(rows: string[], from: number, ...parts: string[]): number {
   for (let index = from; index < rows.length; index += 1) {
     if (parts.every((part) => rows[index].includes(part))) return index;
@@ -149,7 +140,6 @@ function rowOf(rows: string[], from: number, ...parts: string[]): number {
   return -1;
 }
 
-/// Each part must be on a row below the one before it.
 function expectInOrder(rows: string[], steps: string[][]) {
   let at = -1;
   for (const parts of steps) {
@@ -159,16 +149,12 @@ function expectInOrder(rows: string[], steps: string[][]) {
   }
 }
 
-/// The rows of a turn's calls, its kept text, and its end, in order, with
-/// their times left out.
 function turnEndRows(rows: string[]): string[] {
   return rows
     .filter((row) => / · (retrying \(try|recovered on try)|Error · |KEPT_BLOCKED_PART|▪ Cancelled/.test(row))
     .map((row) => row.replace(/\d\d:\d\d:\d\d/, "T").trim());
 }
 
-/// No block headers, rails, tree marks or group lines anywhere. A mark opens
-/// only a tool's own line, at the left edge.
 function expectNoClutter(rows: string[]) {
   const text = rows.join("\n");
   for (const row of rows) {
@@ -181,24 +167,20 @@ function expectNoClutter(rows: string[]) {
   expect(text).not.toContain("full detail · ctrl+o close");
 }
 
-/// The seconds of the day a `[Mon D ]HH:MM:SS` time row shows.
 function secondsOf(row: string): number {
   const match = row.match(/(\d{2}):(\d{2}):(\d{2})\s*$/);
   if (!match) throw new Error(`no time in ${JSON.stringify(row)}`);
   return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
 }
 
-/// The time row under each prompt, in order.
 function promptTimes(rows: string[]): string[] {
   return rows.flatMap((row, index) => (row.startsWith("┃ ") && index + 1 < rows.length ? [rows[index + 1]!] : []));
 }
 
-/// Two prompts, the first with a tool step: everything for each in order.
 function expectTwoTurns(rows: string[]) {
   expectNoClutter(rows);
   const first = rowOf(rows, 0, "┃ List the folder");
   expect(first).toBeGreaterThanOrEqual(0);
-  // The time the prompt was sent, on the row under it.
   expect(rows[first + 1]).toMatch(/^\s+([A-Z][a-z]{2} \d{1,2} )?\d{2}:\d{2}:\d{2}$/);
   expectInOrder(rows, [
     ["┃ List the folder"],
@@ -215,7 +197,6 @@ function expectTwoTurns(rows: string[]) {
     [MODEL, "in 260", "out 5", genId(3)],
     ["Turn ·"],
   ]);
-  // No gen ID shows anywhere else, such as pinned at the top.
   for (const n of [1, 2, 3]) expect(rows.filter((row) => row.includes(genId(n)))).toHaveLength(1);
 }
 
@@ -234,8 +215,6 @@ describe("Ctrl+O full detail", () => {
       const live = await fullDetail(session);
       expectTwoTurns(live);
 
-      // The same details, in the same places, after quitting and resuming,
-      // and each prompt keeps the time it was sent.
       await session.kill();
       session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       const resumed = await fullDetail(session);
@@ -267,7 +246,6 @@ describe("Ctrl+O full detail", () => {
       await session.waitForPane(() => opened, TIMEOUT);
       const live = await fullDetail(session);
       await session.kill();
-      // The resume comes well after the prompt, so its time can't pass for it.
       await Bun.sleep(3_000);
       session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       const resumed = await fullDetail(session);
@@ -296,7 +274,6 @@ describe("Ctrl+O full detail", () => {
         [MODEL, "in 90", "out 4", "recovered on try 2", genId(7)],
         ["Turn ·"],
       ]);
-      // fx sent it again on its own, so the failure is no final error.
       expect(rows.some((row) => row.includes("Error ·"))).toBe(false);
     } finally {
       await session?.kill();
@@ -306,10 +283,8 @@ describe("Ctrl+O full detail", () => {
 
   test.skipIf(!tmuxAvailable())("a blocked reply and a cut-off reply show as tries fx sent again, and only the call that answered recovered, live and after a resume", async () => {
     const blocked = fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
-    // Some text, then the stream ends without its finish.
     const cutOff = fakeGatewaySse([{ type: "text-delta", id: "answer_1", delta: "CUT_OFF_PART" }]);
     const env = setup([blocked, cutOff, textReply("Recovered answer.", 90, 4, genId(9))]);
-    // The rows each call shows: its failure and next try, or the try that worked.
     const callRows = (rows: string[]) => rows.filter((row) => / · (retrying \(try|recovered on try)|Error · /.test(row)).map((row) => row.replace(/\d\d:\d\d:\d\d/, "T"));
     let session: Session | undefined;
     try {
@@ -360,7 +335,6 @@ describe("Ctrl+O full detail", () => {
       const deadline = Date.now() + TIMEOUT;
       while (!retrySent && Date.now() < deadline) await Bun.sleep(25);
       expect(retrySent).toBe(true);
-      // Live, while try 2 is on the wire.
       const live = await fullDetail(session);
       const liveRetry = live.filter((row) => retryRow.test(row));
       expect(liveRetry).toHaveLength(1);
@@ -370,7 +344,6 @@ describe("Ctrl+O full detail", () => {
       session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       await session.waitForPane((pane) => pane.includes("Answered after the crash.") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
       const resumed = await fullDetail(session);
-      // The same row, at the same time, and the resumed try that answered.
       expect(resumed.filter((row) => retryRow.test(row))).toEqual(liveRetry);
       expect(resumed.filter((row) => row === hintRow)).toHaveLength(1);
       expect(resumed.some((row) => row.includes("Error ·"))).toBe(false);
@@ -419,7 +392,6 @@ describe("Ctrl+O full detail", () => {
       session = await start(shellQuote(binary), env.workspace, env.env);
       await session.sendText("Block me four times");
       await session.waitForText("press Esc and rephrase", TIMEOUT);
-      // At fx's question, one Esc ends the turn.
       await session.sendKeys("Escape");
       await session.waitForText("What can fx do differently?", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
@@ -446,8 +418,6 @@ describe("Ctrl+O full detail", () => {
       headers: { "content-type": "application/json", "retry-after": "20" },
     });
     const env = setup([unavailable]);
-    // A skill with an empty name: `/skills` skips it with a warning that
-    // shows only in Ctrl+O.
     const skill = join(env.workspace, ".fx", "skills", "broken-skill");
     mkdirSync(skill, { recursive: true });
     writeFileSync(join(skill, "SKILL.md"), "---\nname: \"\"\n---\nbody\n");
@@ -464,8 +434,6 @@ describe("Ctrl+O full detail", () => {
       await session.sendKeys("Escape");
       await session.waitForComposer(TIMEOUT);
       const live = await fullDetail(session);
-      // The stopped turn's failed call stays above its end; the command's
-      // warning came after the turn, so it shows after it.
       expectInOrder(live, [["┃ Wait, then stop"], ["Error ·", "unavailable"], ["▪ Cancelled"], ["skill discovery warning"]]);
     } finally {
       await session?.kill();
@@ -512,7 +480,6 @@ describe("Ctrl+O full detail", () => {
   }, 120_000);
 
   test.skipIf(!tmuxAvailable())("a call stopped with Esc shows as cancelled after the text it wrote, live and after a resume", async () => {
-    // A whole paragraph, so it shows before the stop.
     const env = setup([stalledReply("PARTIAL_ANSWER_BEFORE_ESC\n\n")]);
     let session: Session | undefined;
     try {
@@ -569,11 +536,9 @@ describe("Ctrl+O full detail", () => {
       const last = rows.findIndex((row) => row.startsWith("  Turn · "));
       expect(first, rows.join("\n")).toBeGreaterThanOrEqual(0);
       expect(last, rows.join("\n")).toBeGreaterThan(first);
-      // Below the turn's totals only blank rows, then the hint.
       const hint = rows.indexOf("  esc close · pgup/pgdn scroll");
       expect(hint, rows.join("\n")).toBeGreaterThan(last);
       expect(rows.slice(last + 1, hint).every((row) => row.trim() === "")).toBe(true);
-      // Times and durations change from run to run; everything else is exact.
       const normalized = rows.slice(first, last + 1).map((row) =>
         row
           .replace(/\b[A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2}\b/g, "<date>")
@@ -607,7 +572,6 @@ describe("Ctrl+O full detail", () => {
   }, 120_000);
 
   test.skipIf(!tmuxAvailable())("a configured chat-completions provider's response id is the call's ID, live and after a resume", async () => {
-    // The chunk id a chat-completions provider streams names the response.
     const reply = (body: any) => {
       const chunks = [
         { id: "chatcmpl-FDX42", model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: "LOCAL_PROVIDER_REPLY" }, finish_reason: null }] },
@@ -646,7 +610,6 @@ describe("Ctrl+O full detail", () => {
     try {
       session = await start(shellQuote(binary), env.workspace, env.env, 120, 90);
       await session.sendText("Run the six steps");
-      // Open and close Ctrl+O over and over while the steps' calls settle.
       for (let round = 0; round < 200; round += 1) {
         await session.sendHexBytes(["0f"]);
         await Bun.sleep(30);

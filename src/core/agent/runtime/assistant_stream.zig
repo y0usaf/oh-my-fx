@@ -53,22 +53,13 @@ const test_tool_registry = tool_dispatch.Registry{ .tools = test_tools[0..] };
 
 pub const SemanticPresentationSink = struct {
     ctx: *anyopaque,
-    /// Takes ownership of `table` only when it returns successfully.
     table: *const fn (ctx: *anyopaque, table: TablePayload) anyerror!void,
-    /// Takes ownership of `block` only when it returns successfully.
     code_block: *const fn (ctx: *anyopaque, block: CodeBlockPayload) anyerror!void,
     thematic_rule: *const fn (ctx: *anyopaque) anyerror!void,
-    /// Takes ownership of `events` only when it returns successfully. `alloc`
-    /// is the allocator that made them. Null when the sink shows no tail, so
-    /// the stream builds no preview for it.
     assistant_tail: ?*const fn (ctx: *anyopaque, alloc: Allocator, events: []assistant_presentation.Event) anyerror!void,
-    /// True when the sink's consumer paces revealed text word by word.
     paced_steps: bool = false,
 };
 
-/// The tool calls a reply started, every tool alike, kept without allocation
-/// so a reply cut off at its output limit can tell which calls it never
-/// finished. Starts past `capacity` are counted, not kept.
 pub const StreamedToolStarts = struct {
     pub const capacity = 64;
     const max_name_bytes = 64;
@@ -104,7 +95,6 @@ pub const StreamedToolStarts = struct {
 
     pub const Unfinished = struct {
         count: usize = 0,
-        /// Borrowed from the record until the next `clear`.
         first_tool: ?[]const u8 = null,
     };
 
@@ -114,8 +104,6 @@ pub const StreamedToolStarts = struct {
         return hash(provisional_id) == start.id_hash;
     }
 
-    /// The starts that none of `calls` finished, by id or by the id the
-    /// stream first gave the call.
     pub fn unfinished(self: *const StreamedToolStarts, calls: []const ToolCall) Unfinished {
         var result: Unfinished = .{};
         starts: for (self.starts[0..self.kept]) |*start| {
@@ -128,10 +116,6 @@ pub const StreamedToolStarts = struct {
         return result;
     }
 
-    /// Whether another call started after `call` did: the stream moved on,
-    /// so `call` was whole before the reply was cut. The call that started
-    /// last, and a call the record never saw start, may be the one the limit
-    /// stopped.
     pub fn startedBefore(self: *const StreamedToolStarts, call: ToolCall) bool {
         for (self.starts[0..self.kept], 0..) |start, index| {
             if (isCall(start, call)) return index + 1 < self.kept;
@@ -154,7 +138,6 @@ test "streamed tool starts tell which calls a cut reply never finished" {
     try std.testing.expectEqual(@as(usize, 1), unfinished.count);
     try std.testing.expectEqualStrings("edit_file", unfinished.first_tool.?);
     try std.testing.expectEqual(@as(usize, 3), starts.unfinished(&.{}).count);
-    // Only a call another call started after is known to be whole.
     try std.testing.expect(starts.startedBefore(finished[0]));
     try std.testing.expect(!starts.startedBefore(finished[1]));
     try std.testing.expect(!starts.startedBefore(.{ .id = "never_started", .name = "read_file", .arguments_json = "{}" }));
@@ -174,8 +157,6 @@ pub const StreamChunkContext = struct {
     saw_tool_start: bool = false,
     tool_starts: StreamedToolStarts = .{},
     saw_provider_tool_start: bool = false,
-    /// A started tool may run at the provider and does more than read, so a
-    /// failed attempt cannot run it again without checking.
     saw_unrepeatable_provider_tool_start: bool = false,
     saw_visible_text_after_tool_start: bool = false,
     last_byte_was_newline: bool = false,
@@ -183,9 +164,6 @@ pub const StreamChunkContext = struct {
     first_model_output_at_ms: ?i64 = null,
     markdown: assistant_presentation.MarkdownProcessor = .{},
     raw_text: std.ArrayList(u8) = .empty,
-    /// Every streamed byte counts as progress for the stall detector: text,
-    /// reasoning, and tool-input chunks alike. A turn composing one large
-    /// tool call must not read as zero progress.
     streamed_output_bytes: usize = 0,
     interrupted_source: std.ArrayList(u8) = .empty,
     response_started: bool = false,
@@ -205,13 +183,8 @@ pub const StreamChunkContext = struct {
     staged_words_since_preview: usize = 0,
     staged_preview_cap_traced: bool = false,
     paced_tail_fallback_traced: bool = false,
-    /// The tail last sent to the sink, to skip a send when nothing changed.
     sent_tail: std.ArrayList(assistant_presentation.Event) = .empty,
-    /// Set when committed text or a block went out after the last tail. The
-    /// consumer clears its tail on a commit, so an open tail equal to
-    /// `sent_tail` must be sent again.
     committed_since_tail: bool = false,
-    /// Tail previews this stream has rendered. A test reads it to see that a sink with no tail builds none.
     tail_previews_built: usize = 0,
 
     fn markModelOutput(self: *StreamChunkContext) void {
@@ -278,9 +251,6 @@ pub const StreamChunkContext = struct {
         self.response_started = true;
     }
 
-    /// The turn now holds the text a cut-off attempt wrote, before steering
-    /// that joined, so a later cancel or failure of the step does not add
-    /// that text to the turn again.
     pub fn forgetInterruptedSource(self: *StreamChunkContext) void {
         self.interrupted_source.clearRetainingCapacity();
     }
@@ -386,9 +356,6 @@ pub const StreamChunkContext = struct {
             !self.response_language_accepted;
     }
 
-    /// Restores durable partial source before a restarted turn sends anything.
-    /// The next attempt retains it as interruption evidence and starts fresh.
-    /// Surfaces that already show the preview do not emit it again here.
     pub fn restoreRecoverySource(
         self: *StreamChunkContext,
         source: []const u8,
@@ -462,8 +429,6 @@ pub fn onStreamToolInputChunk(ctx: *anyopaque, chunk: []const u8) void {
     }
 }
 
-/// A streamed tool call's arguments so far, by its id: a subagent call's row
-/// names its subagent as soon as they hold the name.
 pub fn onStreamToolInputProgress(ctx: *anyopaque, tool_id: []const u8, arguments: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     stream_ctx.provisional_statuses.observeArguments(
@@ -514,9 +479,6 @@ pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []cons
     }
     publishTurnPhase(stream_ctx, .running);
     switch (preflight) {
-        // Published last: the flush above can push the response's trailing
-        // newline, and any text landing after the notice reopens the response
-        // row.
         .ineligible => {},
         .eligible => |metadata| stream_ctx.provisional_statuses.publish(
             stream_ctx.hooks,
@@ -892,8 +854,6 @@ fn deliverStagedTailSnapshot(
     try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
 }
 
-/// Whether the consumer already shows `tail`. A commit since the last send
-/// cleared the consumer's tail, so a non-empty tail is not shown then.
 fn tailAlreadyShown(stream_ctx: *const StreamChunkContext, tail: []const assistant_presentation.Event) bool {
     if (stream_ctx.committed_since_tail and tail.len > 0) return false;
     return eventSlicesEqual(tail, stream_ctx.sent_tail.items);
@@ -980,7 +940,6 @@ pub fn flushAssistantStream(stream_ctx: *StreamChunkContext) !void {
     try sendAssistantTail(stream_ctx);
 }
 
-/// Ends the tail of this stream. The empty tail replaces the last one sent.
 pub fn finishAssistantTail(stream_ctx: *StreamChunkContext) !void {
     if (comptime !assistant_presentation.builds_previews) return;
     const sink = stream_ctx.semantic_presentation orelse return;
@@ -989,8 +948,6 @@ pub fn finishAssistantTail(stream_ctx: *StreamChunkContext) !void {
     try deliverAssistantTail(sink, stream_ctx, empty);
 }
 
-/// Sends the rendered tail when it differs from the one sent last. A sink
-/// with no tail consumer gets no preview built.
 fn sendAssistantTail(stream_ctx: *StreamChunkContext) !void {
     if (comptime !assistant_presentation.builds_previews) return;
     const sink = stream_ctx.semantic_presentation orelse return;
@@ -1004,8 +961,6 @@ fn sendAssistantTail(stream_ctx: *StreamChunkContext) !void {
     try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
 }
 
-/// Hands `events` to the sink and keeps a copy to compare the next tail with.
-/// A failed send keeps the last tail sent, and the sink never gets the events.
 fn deliverAssistantTail(
     sink: SemanticPresentationSink,
     stream_ctx: *StreamChunkContext,
@@ -1102,10 +1057,6 @@ pub fn emitProviderLengthNotice(hooks: *const AgentRuntimeDeps, disposition: typ
     try hooks.pushWarningNotice("The response hit the provider's length limit and may be incomplete.");
 }
 
-/// Shows a cut reply's text, then `blocker`, which says why the turn stopped,
-/// and returns the turn's final text: `earlier`, the parts of an answer that
-/// earlier cut replies wrote and that were already shown, then the reply's
-/// text, then `blocker`.
 pub fn finishLengthLimitedToolCallCompletion(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -1170,9 +1121,6 @@ pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) 
         };
     }
 
-    // Trim inside the writer, so the one owned slice is the result: no slice
-    // borrows the writer's buffer across toOwnedSlice, and no second
-    // allocation can fail after the writer gave its buffer away.
     out.shrinkRetainingCapacity(std.mem.trimEnd(u8, out.written(), " \t\r\n").len);
     return out.toOwnedSlice();
 }
@@ -2065,8 +2013,6 @@ test "streamed tool start flushes presentation before separator and lifecycle" {
             try std.testing.expectEqual(StreamTraceEntry{ .progress = 1 }, capture.trace.items[4]);
         } else {
             try std.testing.expectEqual(@as(usize, 0), capture.lifecycle_events.items.len);
-            // The working phase lands after the separator: text arriving after
-            // it would hand the activity row back to the response.
             try std.testing.expectEqual(@as(usize, 3), capture.trace.items.len);
             try std.testing.expectEqual(StreamTraceEntry{ .text = 0 }, capture.trace.items[0]);
             try std.testing.expectEqual(StreamTraceEntry{ .text = 1 }, capture.trace.items[1]);
@@ -2729,8 +2675,6 @@ test "FXC-2434: normalizeAssistantTextForDisplay returns OutOfMemory on allocati
 }
 
 test "FXC-2470: normalizeAssistantTextForDisplay keeps its text when the writer's buffer moves and trailing space is left after stripped markdown" {
-    // no_resize makes toOwnedSlice move the buffer, so text read from the old
-    // buffer after the move would be freed memory.
     for ([_][2][]const u8{
         .{ "Hello *", "Hello" },
         .{ "123456789012345 *", "123456789012345" },
@@ -2869,7 +2813,6 @@ test "publishAssistantChunkResolved emits word-step tails when tail sink is pres
     };
     defer stream_ctx.deinit();
 
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
     try streamAssistantChunk(&stream_ctx, "one two three ");
     try std.testing.expectEqual(@as(usize, 3), tail_calls);
 }
@@ -2893,7 +2836,6 @@ const StagedTailCapture = struct {
             .text => |text| try self.last_text.appendSlice(self.alloc, text),
             else => {},
         };
-        // Freed only on success: on an error the events stay the stream's.
         assistant_presentation.freeEventSlice(a, events);
     }
 
@@ -2934,8 +2876,6 @@ test "staged language gate streams provisional tails without committing before a
     };
     defer stream_ctx.deinit();
 
-    // Below 5-byte probe threshold: stays staged and emits provisional tail without .assistant_rendered.
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
     try streamAssistantChunk(&stream_ctx, "  hi ");
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
@@ -2966,7 +2906,6 @@ test "assistant stream probe accepts a Latin reply whose probe cut falls inside 
     };
     defer stream_ctx.deinit();
 
-    // 4094 Latin bytes, then a 3-byte dash that ends at byte 4096: the probe limit falls inside the dash.
     var reply: [4097]u8 = undefined;
     @memset(reply[0..4094], 'a');
     @memcpy(reply[4094..], "—");
@@ -2976,7 +2915,6 @@ test "assistant stream probe accepts a Latin reply whose probe cut falls inside 
 
 test "accepting staged language gate commits identical output and replaces provisional tail" {
     const alloc = std.testing.allocator;
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
     const chunks = [_][]const u8{ "\n  **bold", " word**\n", "next " };
 
     var baseline_cap = StreamCapture{};
@@ -3102,7 +3040,6 @@ test "response_language_hold_until_completion streams word-by-word provisional t
     };
     defer stream_ctx.deinit();
 
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
     try streamAssistantChunk(&stream_ctx, "alpha beta\ngamma ");
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
     try std.testing.expectEqual(@as(usize, 3), tail_cap.calls);
@@ -3133,7 +3070,6 @@ test "English-gated first chunk accepted immediately emits word-step tails for a
     };
     defer stream_ctx.deinit();
 
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
     try streamAssistantChunk(
         &stream_ctx,
         "one two three four five six seven eight nine ten eleven twelve ",
@@ -3182,7 +3118,6 @@ test "staged language gate throttles previews past byte cap, traces once, and ac
     };
     defer stream_ctx.deinit();
 
-    // 50-byte line (10 words); 81 lines = 4050 bytes (< staged_tail_preview_cap_bytes).
     const line = "word word word word word word word word word word\n";
     var all_input: std.ArrayList(u8) = .empty;
     defer all_input.deinit(alloc);
@@ -3194,13 +3129,11 @@ test "staged language gate throttles previews past byte cap, traces once, and ac
     try std.testing.expectEqual(@as(usize, 810), tail_cap.calls);
     try std.testing.expect(!stream_ctx.staged_preview_cap_traced);
 
-    // Line 82's 10th word pushes staged_out to 4100 >= 4096 and starts throttling.
     try streamAssistantChunk(&stream_ctx, line);
     try all_input.appendSlice(alloc, line);
     try std.testing.expect(stream_ctx.staged_preview_cap_traced);
     try std.testing.expectEqual(@as(usize, 819), tail_cap.calls);
 
-    // 31 more words complete 32 words past cap (2 * staged_tail_preview_stride_words).
     const two_stride_tail =
         "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16\n" ++
         "w17 w18 w19 w20 w21 w22 w23 w24 w25 w26 w27 w28 w29 w30 w31\n";
@@ -3208,21 +3141,18 @@ test "staged language gate throttles previews past byte cap, traces once, and ac
     try all_input.appendSlice(alloc, two_stride_tail);
     try std.testing.expectEqual(@as(usize, 821), tail_cap.calls);
 
-    // 5 trailing unshown words (< stride): no preview emitted yet, stays unshown until accept.
     const unshown_tail = "tail1 tail2 tail3 tail4 tail5 ";
     try streamAssistantChunk(&stream_ctx, unshown_tail);
     try all_input.appendSlice(alloc, unshown_tail);
     try std.testing.expectEqual(@as(usize, 821), tail_cap.calls);
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
 
-    // Trace fired exactly once across all throttled words.
     var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
     defer trace_file.close(std.testing.io);
     const trace_bytes = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
     defer alloc.free(trace_bytes);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace_bytes, "staged tail preview throttled"));
 
-    // Accept flushes shown prefix one-shot (1 tail reset) + 5 unshown words word-split (5 tails).
     const calls_before_accept = tail_cap.calls;
     try stream_ctx.accept_staged_response_language();
     try std.testing.expectEqual(calls_before_accept + 6, tail_cap.calls);
@@ -3283,7 +3213,6 @@ test "sink with paced_steps false keeps one-shot tail emission per chunk" {
     };
     defer stream_ctx.deinit();
 
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
     try streamAssistantChunk(&stream_ctx, "one two three four ");
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
     try std.testing.expectEqualStrings("one two three four", tail_cap.last_text.items);
@@ -3318,7 +3247,6 @@ test "paced sink caps a 200-word chunk to at most max_word_steps_per_chunk tails
         if (idx > 0) try big_chunk.append(alloc, ' ');
         try big_chunk.print(alloc, "w{d:0>3}", .{idx});
     }
-    // A final blank ends the last word, which an open line holds back until then (FXC-2779).
     try big_chunk.append(alloc, ' ');
 
     try streamAssistantChunk(&stream_ctx, big_chunk.items);
@@ -3450,7 +3378,6 @@ test "sendAssistantTail skips duplicate non-empty provisional tail by value" {
     };
     defer stream_ctx.deinit();
 
-    // A closed bold and a blank make the open line's words whole, so it shows (FXC-2779).
     try streamAssistantChunk(&stream_ctx, "**hello** ");
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
     try std.testing.expect(stream_ctx.sent_tail.items.len > 0);

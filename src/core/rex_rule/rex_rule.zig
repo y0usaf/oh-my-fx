@@ -1,5 +1,3 @@
-//! Front door of the Rex resume rule.
-
 pub const plan = @import("plan.zig");
 pub const records = @import("records.zig");
 pub const apply = @import("apply.zig");

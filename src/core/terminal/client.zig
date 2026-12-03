@@ -1,12 +1,3 @@
-//! In-process owner of the `tty=true` terminals one fx process starts.
-//!
-//! Requests are admitted without I/O, then run on worker threads against a
-//! native session registry and durable profile store that are created on the
-//! first request. Terminals belong to this process instance: exit paths call
-//! `closeOwnedTerminals` (or `deinit`), which ends every one of them with no
-//! prompt, and a crash leaves them to the kernel PTY hangup and the launcher's
-//! stdin watchdog. Nothing here outlives the process.
-
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
@@ -30,8 +21,6 @@ const Allocator = std.mem.Allocator;
 const max_active_requests: usize = 32;
 const queue_capacity: usize = 16;
 const outcome_capacity: usize = 32;
-// macOS GUI apps commonly inherit 256 descriptors, below what the 64-session
-// terminal budget needs.
 const desired_file_descriptor_limit: u64 = 1024;
 
 pub const AdmissionError =
@@ -49,9 +38,7 @@ pub const AdmissionError =
 pub const CompletionKind = enum {
     response,
     cancelled,
-    /// The operation failed before it produced a result.
     disconnected,
-    /// This process cannot run terminals, for example without `HOME`.
     unavailable,
 };
 
@@ -63,7 +50,6 @@ const OwnedResponse = struct {
 pub const Completion = struct {
     kind: CompletionKind,
     correlation_id: ?contracts.CorrelationId = null,
-    /// Present only for `.response`, and owned by the completion.
     response: ?OwnedResponse = null,
 
     pub fn deinit(self: *Completion) void {
@@ -168,8 +154,6 @@ const CompletionSink = struct {
     }
 };
 
-/// Correlations that are queued, running, or holding an untaken completion.
-/// Bounded by `outcome_capacity` so every one of them has a completion slot.
 const PendingRequests = struct {
     values: [outcome_capacity]?contracts.CorrelationId = @splat(null),
 
@@ -217,8 +201,6 @@ const PendingRequests = struct {
     }
 };
 
-/// Mutations that share one session's write ownership run in admission order.
-/// Every issued ticket must be completed exactly once.
 const OrderedMutations = struct {
     mutex: std.Io.Mutex = .init,
     changed: std.Io.Condition = .init,
@@ -253,8 +235,6 @@ const OrderedMutations = struct {
     }
 };
 
-/// The durable store and session registry this process runs terminals with.
-/// Heap-pinned: the registry borrows `store` and `owner_identity`.
 const Backend = struct {
     store: terminal_store.ProfileStore,
     registry: native_session.Registry,
@@ -265,8 +245,6 @@ const Backend = struct {
 pub const Runtime = struct {
     process_provider: process_provider_mod.Provider =
         process_provider_mod.unavailable_provider,
-    /// Profile home for the durable store. Null reads `HOME` when the first
-    /// request runs; tests point it at a temporary directory.
     profile_home: ?[]const u8 = null,
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
@@ -282,14 +260,9 @@ pub const Runtime = struct {
     next_correlation_value: u64 = 1,
     projection: ui_projection.Store = .{},
     ordered: OrderedMutations = .{},
-    /// Guards `backend` and `backend_closed`. Never held with `mutex`.
     backend_mutex: std.Io.Mutex = .init,
     backend: ?*Backend = null,
-    /// Set once the owned terminals have been ended for exit; no backend is
-    /// opened after that.
     backend_closed: bool = false,
-    /// Whether every backend thread finished during the exit close, which
-    /// freeing the backend requires.
     backend_drained: bool = true,
 
     pub fn nextCorrelationId(self: *Runtime) contracts.CorrelationId {
@@ -310,8 +283,6 @@ pub const Runtime = struct {
         return .{ .process_provider = process_provider };
     }
 
-    /// Takes ownership of a copy of `request`. `alloc` must be thread-safe
-    /// and outlive the runtime; the first admission fixes it.
     pub fn admit(
         self: *Runtime,
         alloc: Allocator,
@@ -418,10 +389,6 @@ pub const Runtime = struct {
         return self.projection.clear(alloc);
     }
 
-    /// Ends the in-flight mark that a start with `retain_in_flight` left on
-    /// `session_id`, once its caller has indexed the terminal or given up.
-    /// The backend mutex is held only to read the backend, which `deinit`
-    /// alone frees, so no lock is held while the store takes its own.
     pub fn endStart(self: *Runtime, session_id: []const u8) void {
         const zio = io_mod.getIo();
         self.backend_mutex.lockUncancelable(zio);
@@ -430,10 +397,6 @@ pub const Runtime = struct {
         if (backend) |value| value.store.end_start(session_id);
     }
 
-    /// Ends every terminal this runtime started, with no prompt, and refuses
-    /// later requests. Running requests are cancelled. For process-exit paths
-    /// that skip `deinit`; idempotent, and bounded by the registry's exit
-    /// grace and join limits.
     pub fn closeOwnedTerminals(self: *Runtime) void {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
@@ -454,7 +417,6 @@ pub const Runtime = struct {
         self.backend_drained = backend.registry.closeAllForExit();
     }
 
-    /// Whether any owned TTY terminal session is still starting or running.
     pub fn hasRunningSession(self: *Runtime) bool {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
@@ -469,9 +431,6 @@ pub const Runtime = struct {
         return false;
     }
 
-    /// Waits until `timeout_ms` for backend threads that the exit close left
-    /// draining, so a test can free the backend. fx's own exit never waits
-    /// past its budget, and keeps such a backend allocated instead.
     pub fn joinExitDrainForTest(self: *Runtime, timeout_ms: i64) void {
         const zio = io_mod.getIo();
         self.backend_mutex.lockUncancelable(zio);
@@ -513,8 +472,6 @@ pub const Runtime = struct {
                 backend.store.deinit();
                 alloc.destroy(backend);
             } else {
-                // Backend threads still read the registry, so it stays
-                // allocated until the process exits.
                 debug_trace.logf(
                     "terminal_client",
                     "terminal backend left allocated: threads still draining",
@@ -526,8 +483,6 @@ pub const Runtime = struct {
     }
 
     noinline fn resetDrainedState(self: *Runtime) void {
-        // The drain above already nulls every owned slot. Reset only the
-        // observable metadata so teardown does not copy the full runtime.
         self.process_provider = process_provider_mod.unavailable_provider;
         self.profile_home = null;
         self.mutex = .init;
@@ -587,9 +542,6 @@ pub const Runtime = struct {
         std.debug.assert(self.live_correlations.remove(correlation_id));
     }
 
-    /// Publishes a worker's completion and frees the worker and its intent.
-    /// It frees them before the broadcast that lets `deinit` finish, so a
-    /// detached worker never touches the allocator after its runtime stopped.
     fn finishActive(
         self: *Runtime,
         worker: *RequestWorker,
@@ -634,8 +586,6 @@ pub const Runtime = struct {
         return null;
     }
 
-    /// Opens the store and registry on the first request. Fails after the
-    /// owned terminals were ended for exit, so none can start later.
     fn openBackend(self: *Runtime) !*Backend {
         const zio = io_mod.getIo();
         self.backend_mutex.lockUncancelable(zio);
@@ -686,7 +636,6 @@ pub const Runtime = struct {
 
 fn ignoreLiveWork(_: ?*anyopaque, _: bool) void {}
 
-/// Test builds only: runs with the lock free, after a worker registers a request and before its thread starts. Set by "a cancel that lands right after the worker takes a request is not lost".
 var test_after_take: if (builtin.is_test) ?*const fn (runtime: *Runtime, correlation_id: contracts.CorrelationId) void else void = if (builtin.is_test) null else {};
 
 fn workerMain(runtime: *Runtime) void {
@@ -699,8 +648,6 @@ fn workerMain(runtime: *Runtime) void {
             .started => |started| started,
         };
         if (builtin.is_test) if (test_after_take) |hook| hook(runtime, worker.intent.correlation_id);
-        // Tickets are issued here, in admission order, before any worker of
-        // a later request can run.
         if (operation.requiresOrderedMutation(worker.intent.request.value)) {
             worker.ordered_ticket = runtime.ordered.issue();
         }
@@ -728,7 +675,6 @@ const RequestWorker = struct {
 
     fn run(self: *RequestWorker) void {
         const completion = self.complete(self.runtime.alloc.?);
-        // This frees the worker, so nothing here may use it afterwards.
         self.runtime.finishActive(self, completion);
     }
 
@@ -793,10 +739,6 @@ fn execute(
     };
 }
 
-/// Force-closes the terminal a cancelled start created. The caller only
-/// learns `.cancelled`, never the session id, so without this the command
-/// would run unseen until fx exits. Only `start` creates a session; every
-/// other action works on one its caller already holds.
 fn closeCancelledStart(
     alloc: Allocator,
     backend: *Backend,
@@ -815,7 +757,6 @@ fn closeCancelledStart(
         },
         .failure => return,
     };
-    // The caller only learns `.cancelled`, so nobody else ends the mark.
     defer if (start.retain_in_flight) backend.store.end_start(session_id);
     var close_request: contracts.ActionRequest = .{ .close = .{
         .session_id = session_id,
@@ -828,7 +769,6 @@ fn closeCancelledStart(
         },
     } };
     operation.attachProcessOwner(&close_request, backend.process_owner);
-    // The start's own flag is set, so the close gets a fresh one.
     const not_cancelled: std.atomic.Value(bool) = .init(false);
     var closed = execute(alloc, backend, close_request, &not_cancelled) catch |err| {
         debug_trace.logf(
@@ -853,8 +793,6 @@ fn closeCancelledStart(
     }
 }
 
-/// Clears the cancelled actor's attention and lease on the session, so a
-/// cancelled request leaves no durable claim behind.
 fn persistCancellation(backend: *Backend, request: contracts.ActionRequest) void {
     const claim = operation.claim(request) orelse return;
     const session_id = operation.authoritySessionId(request) orelse return;
@@ -873,11 +811,6 @@ const Taken = union(enum) {
     started: *RequestWorker,
 };
 
-/// Waits for work, then takes the next request and registers its worker in
-/// one hold of `runtime.mutex`. `cancel` therefore finds the request in the
-/// queue or the active table at every moment the lock is free. `spare` is the
-/// worker allocated before the hold, or null if that allocation failed. It
-/// is freed when it is not registered.
 fn takeAndRegister(runtime: *Runtime, spare: ?*RequestWorker) Taken {
     const alloc = runtime.alloc.?;
     const zio = io_mod.getIo();
@@ -900,8 +833,6 @@ fn takeAndRegister(runtime: *Runtime, spare: ?*RequestWorker) Taken {
     return finishUnstartedLocked(runtime, intent, "no free worker slot");
 }
 
-/// Ends a request that got no worker. It runs under `runtime.mutex`, so the
-/// request never leaves the queue without a completion while the lock is free.
 fn finishUnstartedLocked(runtime: *Runtime, intent_value: Intent, reason: []const u8) Taken {
     var intent = intent_value;
     const correlation_id = intent.correlation_id;
@@ -920,9 +851,6 @@ fn finishUnstartedLocked(runtime: *Runtime, intent_value: Intent, reason: []cons
 
 var file_descriptor_budget_checked: std.atomic.Value(bool) = .init(false);
 
-/// Raises the soft descriptor limit once per process, before the first
-/// terminal start, so the PTY and pipe descriptors of a full session budget
-/// fit under limits as low as 256.
 fn ensureFileDescriptorBudget() void {
     if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return;
     if (file_descriptor_budget_checked.swap(true, .acq_rel)) return;
@@ -1080,8 +1008,6 @@ test "runtime correlation stays reserved until its completion is taken" {
         admitTestIntent(&runtime, 23),
     );
 
-    // Finishing frees the worker and its intent; the testing allocator
-    // reports a leak or a double free if it doesn't free them exactly once.
     const worker = try std.testing.allocator.create(RequestWorker);
     try std.testing.expectEqual(
         Taken{ .started = worker },
@@ -1165,8 +1091,6 @@ test "lazy runtime opens no store registry or worker before first admission" {
     try std.testing.expect(runtime.thread == null);
     try std.testing.expect(runtime.backend == null);
     try std.testing.expectEqual(@as(usize, 0), runtime.queue.len);
-    // Ending terminals before any request opened a backend does no I/O, and
-    // the runtime then refuses to open one.
     runtime.closeOwnedTerminals();
     try std.testing.expect(runtime.backend_closed);
     try std.testing.expect(runtime.backend == null);
@@ -1200,8 +1124,6 @@ test "ordered mutations run in ticket order" {
     try std.testing.expectEqual(@as(u64, 2), ordered.serving_ticket);
 }
 
-/// Drives one real terminal through the in-process runtime. The launcher is
-/// the installed fx binary that `zig build test` provides.
 const LiveTerminalFixture = struct {
     const owner_session_id = "terminal-client-owner";
     const action_executor = @import("action_executor.zig");
@@ -1241,9 +1163,6 @@ const LiveTerminalFixture = struct {
     }
 
     fn deinit(fixture: *LiveTerminalFixture) void {
-        // Under load a backend can drain after the exit budget, and the
-        // runtime then keeps it allocated on purpose. The test process lives
-        // on, so wait for it here and free it.
         fixture.runtime.closeOwnedTerminals();
         fixture.runtime.joinExitDrainForTest(10_000);
         fixture.runtime.deinit();
@@ -1263,12 +1182,10 @@ const LiveTerminalFixture = struct {
         }, request);
     }
 
-    /// Starts `command` in a clean bash and returns its owned session id.
     fn start(fixture: *LiveTerminalFixture, command: []const u8) ![]u8 {
         return fixture.startInShell("/bin/bash", command);
     }
 
-    /// Starts `command` in a clean `shell_path` and returns its owned session id.
     fn startInShell(
         fixture: *LiveTerminalFixture,
         shell_path: []const u8,
@@ -1313,8 +1230,6 @@ const LiveTerminalFixture = struct {
         });
     }
 
-    /// Waits for the single terminal record a start writes and returns its
-    /// owned session id, for starts whose result the test never sees.
     fn waitForOnlyRecordedSession(
         fixture: *LiveTerminalFixture,
         timeout_ms: i64,
@@ -1385,7 +1300,6 @@ const LiveTerminalFixture = struct {
         };
     }
 
-    /// Waits until the terminal output contains `pattern`.
     fn waitForMatch(
         fixture: *LiveTerminalFixture,
         session_id: []const u8,
@@ -1424,7 +1338,6 @@ const LiveTerminalFixture = struct {
         if (written.view() != .success) return error.TestTerminalWriteFailed;
     }
 
-    /// The pid recorded for a terminal's shell, read from its durable record.
     fn shellPid(fixture: *LiveTerminalFixture, session_id: []const u8) !std.posix.pid_t {
         const alloc = std.testing.allocator;
         const name = try alloc.print("record-{s}.json", .{session_id});
@@ -1490,18 +1403,11 @@ fn processGoneWithin(pid: std.posix.pid_t, timeout_ms: i64) bool {
     return processGone(pid);
 }
 
-/// A named pipe that a terminal's command writes one byte to when it starts,
-/// so a test can wait on the command itself. The test holds both ends open:
-/// the command's open never blocks, and a hang-up cannot pass for the byte on
-/// either OS.
 const LaunchSignal = struct {
     const fifo_c = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };
 
-    /// The pipe's name in its folder. The command runs in that folder, so it
-    /// names the pipe relative to its working directory, and no path, which
-    /// may hold any character, goes into a shell command.
     const name = "launched";
 
     read_fd: std.posix.fd_t,
@@ -1523,7 +1429,6 @@ const LaunchSignal = struct {
         _ = std.c.close(signal.read_fd);
     }
 
-    /// Blocks until the command's byte arrives, for at most `timeout_ms`.
     fn wait(signal: *LaunchSignal, timeout_ms: i32) !void {
         var fds = [_]std.posix.pollfd{.{ .fd = signal.read_fd, .events = std.posix.POLL.IN, .revents = 0 }};
         if ((try std.posix.poll(&fds, timeout_ms)) == 0) return error.TestLaunchSignalTimedOut;
@@ -1567,9 +1472,6 @@ test "in-process registry starts writes to and stops a real terminal" {
     };
     try std.testing.expect(std.mem.find(u8, output, "GOT:hello") != null);
 
-    // A second terminal is stopped by signal and close, as shell.stop does.
-    // The marker proves the command is running, so the signal cannot land
-    // inside the launcher's startup handshake.
     const sleeper = try fixture.start("printf 'SLEEP%s\\n' ING; sleep 30");
     defer alloc.free(sleeper);
     try fixture.waitForMatch(sleeper, "SLEEPING");
@@ -1605,10 +1507,6 @@ test "cancelling a start after its terminal launched closes that terminal" {
     defer fixture.deinit();
     const alloc = std.testing.allocator;
 
-    // The record file appears before the session can be found, so waiting on
-    // the session as soon as the record exists can miss it. The command's own
-    // byte comes after the session is registered, launched and its pid is
-    // recorded.
     var launched: LaunchSignal = undefined;
     try launched.init(fixture.home);
     defer launched.deinit();
@@ -1616,8 +1514,6 @@ test "cancelling a start after its terminal launched closes that terminal" {
 
     try fixture.preparePersistence();
     const correlation_id = fixture.runtime.nextCorrelationId();
-    // The start waits for an exit that never comes on its own, so the
-    // cancel lands after the terminal launched and before the result.
     try fixture.runtime.admit(alloc, correlation_id, .{ .start = .{
         .cwd = fixture.home,
         .command = command,
@@ -1638,7 +1534,6 @@ test "cancelling a start after its terminal launched closes that terminal" {
     defer completion.deinit();
     try std.testing.expectEqual(CompletionKind.cancelled, completion.kind);
 
-    // The caller never learned the session id, so nothing else can end it.
     try std.testing.expect(processGoneWithin(pid, 2_000));
     try std.testing.expectEqual(
         contracts.Lifecycle.closed,
@@ -1661,8 +1556,6 @@ test "a cancel that lands right after the worker takes a request is not lost" {
     test_after_take = &CancelOnTake.cancelOnTake;
     defer test_after_take = null;
 
-    // A screen read starts no terminal, so the test depends only on the cancel
-    // and the completion.
     const correlation_id = fixture.runtime.nextCorrelationId();
     try fixture.runtime.admit(std.testing.allocator, correlation_id, .{ .screen = .{
         .session_id = "terminal-1",
@@ -1698,8 +1591,6 @@ fn finishAndTakeCancelled(runtime: *Runtime, worker: *RequestWorker) !void {
     try std.testing.expectEqual(CompletionKind.cancelled, completion.kind);
 }
 
-/// Ends every request still running, so `runtime.deinit` does not wait on a
-/// test that failed early.
 fn finishEveryActive(runtime: *Runtime) void {
     for (runtime.active) |entry| {
         const worker = entry orelse continue;
@@ -1723,7 +1614,6 @@ test "a request whose worker allocation fails ends disconnected, and the next re
     defer finishEveryActive(&runtime);
     try admitTestIntent(&runtime, 31);
 
-    // workerMain passes null when its spare allocation fails.
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     const spare = failing.allocator().create(RequestWorker) catch null;
     try std.testing.expectEqual(Taken{ .unstarted = {} }, takeAndRegister(&runtime, spare));
@@ -1746,9 +1636,6 @@ test "a full worker table refuses one more request, and the next request runs on
     defer runtime.deinit();
     defer finishEveryActive(&runtime);
 
-    // Every running request holds a correlation until its completion is taken,
-    // and the correlation table has as many entries as there are worker slots.
-    // So a request that would need a free slot is refused at admission first.
     var running: [max_active_requests]*RequestWorker = undefined;
     for (&running, 0..) |*worker, index| {
         const correlation_id: u64 = 100 + index;
@@ -1767,15 +1654,8 @@ test "a full worker table refuses one more request, and the next request runs on
     for (running[1..]) |worker| try finishAndTakeCancelled(&runtime, worker);
 }
 
-/// The command of a terminal that stays idle until the fixture ends it. It
-/// writes its byte to the launch signal once it runs, and `exec` leaves no
-/// child behind.
 const idle_signalling_command = "printf x > ./" ++ LaunchSignal.name ++ "; exec sleep 30";
 
-/// A start request for a terminal that stays idle until the fixture ends it.
-/// A test that ends with the fixture waits for the launch signal first, so
-/// the exit close never comes while the shell is still starting, where it
-/// waits out its whole grace.
 fn idleStart(fixture: *LiveTerminalFixture, retain_in_flight: bool) contracts.ActionRequest {
     return .{ .start = .{
         .cwd = fixture.home,
@@ -1811,7 +1691,6 @@ test "start in flight: a start keeps its mark for a caller that asks, until the 
             .failure => return error.TestTerminalStartFailed,
         };
         const store = &fixture.runtime.backend.?.store;
-        // A caller that did not ask finds the id already visible.
         try std.testing.expectEqual(retain, store.is_starting(session_id));
         fixture.runtime.endStart(session_id);
         try std.testing.expect(!store.is_starting(session_id));
@@ -1850,7 +1729,6 @@ test "start in flight: a cancelled start ends the mark it kept" {
     var completion = try fixture.awaitCompletion(correlation_id, 15_000);
     defer completion.deinit();
     try std.testing.expectEqual(CompletionKind.cancelled, completion.kind);
-    // The caller only learned `.cancelled`, so nobody else can end the mark.
     try std.testing.expect(!store.is_starting(session_id));
 }
 
@@ -1925,7 +1803,6 @@ test "closing owned terminals for exit leaves no orphan and records them ended" 
 
     const started = io_mod.milliTimestamp();
     fixture.runtime.closeOwnedTerminals();
-    // Hangup, grace and kill stay inside the exit budget.
     try std.testing.expect(io_mod.milliTimestamp() - started < 1_500);
     try std.testing.expect(processGoneWithin(pid, 1_000));
     try std.testing.expectEqual(
@@ -1933,7 +1810,6 @@ test "closing owned terminals for exit leaves no orphan and records them ended" 
         try fixture.recordedLifecycle(session_id),
     );
 
-    // Nothing starts after exit began.
     var refused = try fixture.run(.{ .screen = .{
         .session_id = session_id,
         .authority = fixture.claim(),
@@ -1942,9 +1818,6 @@ test "closing owned terminals for exit leaves no orphan and records them ended" 
     try std.testing.expect(refused.view() == .failure);
 }
 
-/// A named pipe the exit close writes one byte to, so a terminal's command can
-/// wait for it with `read -r _ < ./go`. The test holds both ends open, as
-/// `LaunchSignal` does, so the command's open never blocks.
 const GoSignal = struct {
     const name = "go";
 
@@ -1974,10 +1847,6 @@ const GoSignal = struct {
 
 const real_process_provider = @import("../../tools/shell/process_provider.zig").provider;
 
-/// A named pipe that a process holds open for writing. The test reads the end
-/// of the pipe to learn that the process is gone: its files close when it
-/// dies, so no wait on a clock or a process state is needed. A terminal's late
-/// child holds it as its standard output and writes one byte when it starts.
 const LifeSignal = struct {
     const late_child = "alive";
     const daemon = "daemon-alive";
@@ -1996,7 +1865,6 @@ const LifeSignal = struct {
         _ = std.c.close(signal.read_fd);
     }
 
-    /// Blocks until the child's byte arrives, for at most `timeout_ms`.
     fn waitStarted(signal: *LifeSignal, timeout_ms: i32) !void {
         var fds = [_]std.posix.pollfd{.{ .fd = signal.read_fd, .events = std.posix.POLL.IN, .revents = 0 }};
         if ((try std.posix.poll(&fds, timeout_ms)) == 0) return error.TestLifeSignalTimedOut;
@@ -2004,7 +1872,6 @@ const LifeSignal = struct {
         if ((try std.posix.read(signal.read_fd, &byte)) != 1) return error.TestLifeSignalFailed;
     }
 
-    /// Blocks until the process is gone, for at most `timeout_ms`.
     fn waitGone(signal: *LifeSignal, timeout_ms: i32) !void {
         if (!try readableOrAtEnd(signal.read_fd, timeout_ms)) return error.TestProcessStillRuns;
         var byte: [1]u8 = undefined;
@@ -2012,9 +1879,6 @@ const LifeSignal = struct {
     }
 };
 
-/// Whether `fd`, the read end of a named pipe, holds data or has reached its
-/// end within `timeout_ms`. On macOS only `select` says that the last writer
-/// of a named pipe has gone; `poll` and `kqueue` stay silent.
 fn readableOrAtEnd(fd: std.posix.fd_t, timeout_ms: i32) !bool {
     if (comptime builtin.target.os.tag != .macos) {
         var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -2040,7 +1904,6 @@ fn readableOrAtEnd(fd: std.posix.fd_t, timeout_ms: i32) !bool {
     };
     var ready: c_int = undefined;
     while (true) {
-        // select leaves the set unspecified after it fails, so each try builds it again.
         var read_set: system.FdSet = .{ .bits = @splat(0) };
         read_set.bits[index] = bit;
         ready = system.select(fd + 1, &read_set, null, null, &timeout);
@@ -2056,8 +1919,6 @@ test "readableOrAtEnd rejects an fd outside the select set on macOS" {
     try std.testing.expectError(error.TestFdOutsideSelectRange, readableOrAtEnd(-1, 0));
 }
 
-/// A process a test started, with the identity it had, so the test ends it by
-/// pid only while it is still that process.
 const TestProcess = struct {
     pid: std.posix.pid_t,
     token: ?process_identity.ProcessInstanceToken,
@@ -2085,7 +1946,6 @@ const TestProcess = struct {
         ) == .matched;
     }
 
-    /// Whether it still runs. A zombie, which only waits to be reaped, does not.
     fn isRunning(process: TestProcess) bool {
         if (!process.isSame()) return false;
         return process_tree.processIsAlive(std.testing.allocator, process.pid) catch true;
@@ -2093,13 +1953,10 @@ const TestProcess = struct {
 
     fn end(process: TestProcess) void {
         if (!process.isRunning()) return;
-        // Cleanup: it may have ended between the check and the signal.
         std.posix.kill(process.pid, std.posix.SIG.KILL) catch {};
     }
 };
 
-/// What the host does with a terminal's launcher, as `native_session.zig`
-/// reports it. A test arms it before it starts the one terminal it watches.
 const LauncherWatch = struct {
     var pid: std.atomic.Value(std.posix.pid_t) = .init(0);
     var kept: std.atomic.Value(usize) = .init(0);
@@ -2143,9 +2000,6 @@ const LauncherWatch = struct {
         }
     }
 
-    /// Blocks until `event` is set, for at most `timeout_ms`. A wait that ends
-    /// early without the event is not a timeout: `Event.waitTimeout` reports a
-    /// spurious wake-up as one.
     fn waitFor(event: *std.Io.Event, timeout_ms: i64) !void {
         const deadline = io_mod.milliTimestamp() + timeout_ms;
         while (!event.isSet()) {
@@ -2162,22 +2016,14 @@ const LauncherWatch = struct {
     }
 };
 
-/// What a late-fork test holds while the exit close runs: the pipe that lets
-/// the terminal's command go on once the close has recorded its process tree,
-/// the pipes that command answers on once it has started its late child, and
-/// the launcher that the close reported.
 const ExitGate = struct {
     var go: ?*GoSignal = null;
     var forked: ?*LaunchSignal = null;
     var alive: ?*LifeSignal = null;
     var session_id: [128]u8 = undefined;
     var session_id_len: usize = 0;
-    /// The first error a hook met, which the test returns.
     var failure: ?anyerror = null;
     var launcher: ?TestProcess = null;
-    /// Holds the close before it ends the terminal's session until the host
-    /// has decided what to do with the ended launcher, so the close cannot run
-    /// first and hide whether the launcher was kept for it.
     var wait_for_launcher_decision = false;
 
     fn arm(
@@ -2238,22 +2084,12 @@ const ExitGate = struct {
     }
 };
 
-/// The late child starts after the exit close recorded the process tree, so
-/// the record misses it: the command waits for `go`, starts the child in its
-/// own process group with the `alive` pipe as its output, detaches it from the
-/// shell's job table, and tells the close that it did. The child still holds
-/// the terminal as its input and error output.
 const late_fork_command = "read -r _ < ./" ++ GoSignal.name ++
     "; ( printf x; exec sleep 30 ) > ./" ++ LifeSignal.late_child ++
     " & echo $! > ./late.pid; disown; printf x > ./" ++ LaunchSignal.name ++
     "; exec sleep 60";
 const launched_byte = "printf x > ./" ++ LaunchSignal.name ++ "; ";
 
-/// The late child no tree kill can reach: `late.py` forks it and exits at once,
-/// so its parent is gone and no process of the recorded tree or the shell's
-/// lineage leads to it. It leads its own process group, ignores the hangup,
-/// and holds the terminal as its input and error output. Only the sweep of the
-/// terminal's session can end it. It says that it started on the `alive` pipe.
 const orphaned_late_command = "read -r _ < ./" ++ GoSignal.name ++
     "; python3 ./late.py ./" ++ LifeSignal.late_child ++
     "; printf x > ./" ++ LaunchSignal.name ++ "; exec sleep 60";
@@ -2299,14 +2135,8 @@ test "closing owned terminals for exit ends an orphaned late child when the term
     try expectExitEndsLateChild(.ends_first, .orphaned);
 }
 
-/// Where the terminal's output ends relative to the late child. macOS ends it
-/// when the shell exits, while the late child still holds the PTY, and Linux
-/// only when the PTY has no holder left. `ends_first` has Linux do what macOS
-/// does.
 const OutputEnds = enum { drains_first, ends_first };
 
-/// `forked`: the shell starts it in its own process group, and a tree kill
-/// that reads the tree again can find it. `orphaned`: no tree kill can.
 const LateChild = enum { forked, orphaned };
 
 fn expectExitEndsLateChild(output: OutputEnds, late_child: LateChild) !void {
@@ -2343,14 +2173,11 @@ fn expectExitEndsLateChild(output: OutputEnds, late_child: LateChild) !void {
     ExitGate.wait_for_launcher_decision = output == .ends_first;
 
     fixture.runtime.closeOwnedTerminals();
-    // The hook ran after the shell's tree was recorded and waited for the child.
     if (ExitGate.failure) |err| return err;
     const late = TestProcess.init(try readPid(&fixture, "late.pid"));
-    // Past the failed assertions, so the test never leaves its child behind.
     defer late.end();
     if (!fixture.runtime.backend_drained) return error.TestBackendNotDrained;
     try alive.waitGone(2_000);
-    // The host collected the launcher once, after the close ended its session.
     try std.testing.expectEqual(@as(usize, 1), LauncherWatch.collected.load(.acquire));
     if (process_tree.exitedChildIsUncollected(LauncherWatch.pid.load(.acquire))) {
         return error.TestLauncherNotCollected;
@@ -2388,7 +2215,6 @@ test "closing a terminal collects the launcher that was kept for its session" {
     defer fixture.deinit();
     const alloc = std.testing.allocator;
 
-    // The terminal's output ends before its last process does, as on macOS.
     native_session.test_end_before_drain = true;
     defer native_session.test_end_before_drain = false;
     LauncherWatch.arm();
@@ -2399,7 +2225,6 @@ test "closing a terminal collects the launcher that was kept for its session" {
     var launched: LaunchSignal = undefined;
     try launched.init(fixture.home);
     defer launched.deinit();
-    // A process the shell started stays in its session after the shell ends.
     const session_id = try fixture.start("sleep 30 & echo $! > ./late.pid; disown; printf x > ./" ++
         LaunchSignal.name ++ "; read -r _ < ./" ++ GoSignal.name ++ "; exit 0");
     defer alloc.free(session_id);
@@ -2413,7 +2238,6 @@ test "closing a terminal collects the launcher that was kept for its session" {
     try std.testing.expect(process_tree.exitedChildIsUncollected(launcher_pid));
     try std.testing.expectEqual(@as(usize, 0), LauncherWatch.collected.load(.acquire));
 
-    // The last process of the session ends, and closing the terminal collects the launcher.
     late.end();
     var closed = try fixture.run(.{ .close = .{
         .session_id = session_id,
@@ -2432,10 +2256,6 @@ test "closing owned terminals for exit ends a launcher that still waits to relea
     defer fixture.deinit();
     const alloc = std.testing.allocator;
 
-    // The shell has told the launcher that its command starts, and the host
-    // never releases it. The hangup ends the shell, and the launcher waits
-    // for a release that cannot come until it closes the PTY, which the
-    // backend waits for.
     native_session.test_hold_release = true;
     defer native_session.test_hold_release = false;
     const session_id = try fixture.start("sleep 30");
@@ -2459,10 +2279,6 @@ test "a terminal whose shell and helper both end while its release is held repor
 
 const EndedProcesses = enum { shell_only, whole_group };
 
-/// The shell has told the launcher that its command starts, and the host
-/// never releases it. The shell ends (the whole group, as a hangup of the
-/// terminal ends it, takes the helper that told the launcher with it), and
-/// the launcher must report that end, not a failed start.
 fn expectEndsWhileReleaseIsHeld(ended: EndedProcesses) !void {
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
@@ -2476,7 +2292,6 @@ fn expectEndsWhileReleaseIsHeld(ended: EndedProcesses) !void {
     const shell = TestProcess.init(try fixture.shellPid(session_id));
     defer shell.end();
 
-    // The shell leads its own process group, so its pid names the group.
     const target = switch (ended) {
         .shell_only => shell.pid,
         .whole_group => try testing_pid.group(shell.pid),
@@ -2494,7 +2309,6 @@ test "closing owned terminals for exit leaves a setsid program and another runti
     defer fixture.deinit();
     const alloc = std.testing.allocator;
 
-    // A terminal of another runtime, as a second fx process owns its own.
     var sibling: LiveTerminalFixture = undefined;
     try sibling.init();
     defer sibling.deinit();
@@ -2504,8 +2318,6 @@ test "closing owned terminals for exit leaves a setsid program and another runti
     const sibling_shell = TestProcess.init(try sibling.shellPid(sibling_id));
     defer sibling_shell.end();
 
-    // The daemon leaves the terminal's session before the late child starts,
-    // and closes its terminal files, so only the late child holds the PTY.
     try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "daemon.py", .data =
         \\import os, signal, sys
         \\ready_r, ready_w = os.pipe()
@@ -2535,7 +2347,6 @@ test "closing owned terminals for exit leaves a setsid program and another runti
     defer daemon_life.deinit();
     const session_id = try fixture.start("python3 ./daemon.py " ++ LifeSignal.daemon ++ "; " ++ launched_byte ++ late_fork_command);
     defer alloc.free(session_id);
-    // The first byte says the daemon has left, and the second the late child has started.
     try forked.wait(15_000);
     const daemon = TestProcess.init(try readPid(&fixture, "daemon.pid"));
     defer daemon.end();
@@ -2550,7 +2361,6 @@ test "closing owned terminals for exit leaves a setsid program and another runti
     try alive.waitGone(2_000);
     try std.testing.expect(daemon.isRunning());
     try std.testing.expect(sibling_shell.isRunning());
-    // The test leaves nothing running: the daemon is gone when it returns.
     daemon.end();
     try daemon_life.waitGone(5_000);
 }

@@ -1,21 +1,3 @@
-// Runtime driver: runs the real `fx acp` binary through plans of sessions,
-// turns, session/list, and session/status on one connection, and asks TLC
-// whether each run is a behavior of tests/tla/acp/AcpSessionState.tla.
-//
-//   bun tests/tla/drivers/acp/session_state/driver.ts                 # after zig build
-//   bun tests/tla/drivers/acp/session_state/driver.ts --model rules   # the baseline
-//
-// The sh.fx rules have not landed in src/acp/ yet. --model today (the
-// default) checks fx's ACP path now, and every plan must match it.
-// --model rules checks the sh.fx rules against the same build, and each plan
-// must fail it. The change that lands the rules makes rules the default.
-//
-// A peer step runs session/list in a second fx acp on the same home, which
-// reads the session index the first process writes.
-// The client lists sh.fx/sessionState and sh.fx/listChanges at initialize,
-// which today's fx ignores. The fake Gateway holds each model reply until the
-// driver ends it, so a list or status request arrives while the turn runs.
-// No model calls.
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary, worktree } from "../../lib/context";
@@ -23,17 +5,15 @@ import { Acp, Fixture, waitFor } from "../prompt_delivery/harness";
 import { outDir, sha256File, sha256Text, tlcToolchain, writeJson } from "./tlc";
 import { type Bounds, type Observation, type StatusAnswer, validate } from "./trace";
 
-// ------------------------------------------------------------------ plans --
-
 type Step =
-  | { op: "new"; s: string }          // session/new
-  | { op: "prompt"; s: string }       // session/prompt, held at its first model reply
-  | { op: "end"; s: string }          // the held reply ends, and the turn ends
-  | { op: "cancel"; s: string }       // session/cancel
-  | { op: "close"; s: string }        // session/close
-  | { op: "list"; f: "A" | "*" }      // session/list of the workspace, or of every folder
-  | { op: "status"; s: string }       // session/status
-  | { op: "peer"; f: "A" | "*" };     // session/list of a second fx process on the same home
+  | { op: "new"; s: string }
+  | { op: "prompt"; s: string }
+  | { op: "end"; s: string }
+  | { op: "cancel"; s: string }
+  | { op: "close"; s: string }
+  | { op: "list"; f: "A" | "*" }
+  | { op: "status"; s: string }
+  | { op: "peer"; f: "A" | "*" };
 type Plan = { name: string; steps: Step[] };
 
 const PLANS: Plan[] = [
@@ -69,13 +49,11 @@ function statusOf(response: any): StatusAnswer {
   return { kind: "ok", status: String(result.status ?? "none"), state: String(result._meta?.["sh.fx/state"] ?? "none") };
 }
 
-// ------------------------------------------------------------------ runs --
-
 async function runPlan(plan: Plan, dir: string) {
   mkdirSync(dir, { recursive: true });
   const fixture = new Fixture(binary);
   const observations: Observation[] = [];
-  const ids = new Map<string, string>();     // model name -> sessionId
+  const ids = new Map<string, string>();
   const prompts = new Map<string, Promise<any>>();
   let holdIndex = 0;
   let error: string | null = null;
@@ -84,7 +62,6 @@ async function runPlan(plan: Plan, dir: string) {
     act, s: "none", stop: "none", f: "none", refused: false, rows: {},
     answer: { kind: "none", status: "none", state: "none" }, states: 0, hints: 0, ...extra,
   });
-  /// After fx answers, every notification it wrote before the answer has arrived.
   const sync = () => {
     const methods = fixture.acp!.notifications.map((n) => n.method);
     observations.push(base("sync", {
@@ -93,7 +70,6 @@ async function runPlan(plan: Plan, dir: string) {
     }));
   };
   const nameOf = (sessionId: string) => [...ids.entries()].find(([, id]) => id === sessionId)?.[0];
-  /// The session/list rows of this run's sessions: "absent" when a session isn't listed.
   const rowsOf = (response: any): Record<string, string> => {
     const rows: Record<string, string> = Object.fromEntries([...ids.keys()].map((name) => [name, "absent"]));
     for (const row of response?.result?.sessions ?? []) {
@@ -168,9 +144,6 @@ async function runPlan(plan: Plan, dir: string) {
   return { observations, processes: fixture.processes, error, sessions: [...ids.keys()] };
 }
 
-// ---------------------------------------------------------------- controls --
-
-/// Changes the latest list or status observation, so the run stops matching.
 function tamper(observations: Observation[]): Observation[] | null {
   const copy: Observation[] = structuredClone(observations);
   for (let index = copy.length - 1; index >= 0; index -= 1) {
@@ -186,8 +159,6 @@ function tamper(observations: Observation[]): Observation[] | null {
   }
   return null;
 }
-
-// -------------------------------------------------------------------- main --
 
 function argValue(name: string): string | undefined {
   const index = process.argv.indexOf(name);
@@ -229,7 +200,6 @@ async function main() {
     console.log(`${plan.name}: ${verdict} (${run.observations.length} steps)${run.error ? ` ${run.error}` : where}`);
   }
 
-  // Controls show the checker separates runs the model allows from runs it doesn't.
   const controls = [];
   controls.push({ name: "empty-trace", expect: "TOOL_ERROR", got: (await validate([], join(reportDir, "controls", "empty-trace"), { rules, sessions: ["s1"], maxTurns: 0 })).verdict });
   const firstAccepted = results.find((result) => result.verdict === "ACCEPTED");

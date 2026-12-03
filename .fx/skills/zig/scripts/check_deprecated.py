@@ -1,35 +1,14 @@
 #!/usr/bin/env python3
-"""Report Zig code that Zig 0.17.x deprecates, removed, or silently changed.
-
-usage: check_deprecated.py [--review] [--strict] [PATH ...]   (default PATH: .)
-
-Each finding prints `path:line: [kind] old -> replacement`.
-  deprecated  still compiles on 0.17, scheduled for removal
-  removed     does not compile on 0.17
-  review      read the call site: 0.17 changed its meaning, or the name is
-              deprecated or removed only on a std type, and a scan of text
-              cannot see the receiver's type (such as `.getLast()` or `.Debug`).
-              Counted always, listed only with --review (use it when migrating).
-Exit status is 1 when any deprecated or removed finding exists, or any
-finding at all with --strict, and 2 when a given path could not be read.
-Directories are searched for .zig files; symbolic links and files that are
-not regular files are skipped there. Comments and string literals are ignored.
-Top-level aliases such as `const mem = std.mem;` are resolved, unless the file
-declares the same name again.
-Reads files only; no network access and no code execution.
-"""
 import os
 import re
 import sys
 
-# Running a script must leave no __pycache__ next to it in the user's tree.
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from zig_source import (  # noqa: E402
     ASCII_RENAMES, MEM_RENAMES, START, Lines, aliases, code_mask, display, read_source, zig_files,
 )
 
-# (module, regex for the member, replacement, kind)
 MODULE_RULES = [
     *(("std.mem", re.escape(old), f"std.mem.{new}", "deprecated") for old, new in MEM_RENAMES.items()),
     *(("std.ascii", re.escape(old), f"std.ascii.{new}", "removed") for old, new in ASCII_RENAMES.items()),
@@ -83,14 +62,9 @@ SYNTAX_RULES = [
     (r"@intFromEnum\s*\(", "@intFromEnum", "@backingInt", "deprecated"),
     (r"@enumFromInt\s*\(", "@enumFromInt", "@fromBackingInt (result type inferred; argument must be the exact backing type)", "deprecated"),
     (r"@cImport\s*\(", "@cImport", "translate-c package (see build-system reference)", "removed"),
-    # Only after a string or array literal: `**u8` after `]` or `)` is a type.
     (r"(?:\"|\})\s*\*\*\s*[\w(]", "** array repetition", "@splat for arrays, a comptime loop for repeated strings", "removed"),
     (r"\berrdefer\s*\|", "errdefer capture", "split into an inner function and handle the error in the caller", "removed"),
-    # zig fmt writes the removed value syntax as `void{}` and a void function body as `void {}`.
     (r"(?<![\w.!])void\{\s*\}", "void{}", "{}", "removed"),
-    # From here on, review: the match names no std declaration, so code that
-    # declares its own i0, enum tag, or method of that name also matches.
-    # Only in type positions, so a variable named i0 is not reported.
     (r"(?:(?<=[:\]*?!])\s*|@as\(\s*)i0\b", "i0", "u0", "review"),
     (r"\.Release(?:Safe|Fast|Small)\b", "Debug/ReleaseSafe/ReleaseFast/ReleaseSmall tag", ".debug / .safe / .fast / .small", "review"),
     (r"\.getLast(?:OrNull)?\s*\(\s*\)", "ArrayList.getLast/getLastOrNull", "last() (optional) or last().?", "review"),
@@ -98,8 +72,6 @@ SYNTAX_RULES = [
     (r"\.sendMany\s*\(", "Io.net sendMany", "sendManyTimeout(..., .none)", "review"),
     (r"\.(?:initEmpty|initFull)\s*\(\s*\)", "bit set / EnumSet initEmpty()/initFull()", ".empty / .full", "review"),
 ]
-# Reported only when the second pattern follows in code on the same line.
-# Review: the tag may belong to the code's own enum.
 SAME_LINE_RULES = [
     (r"\.(?:internal|link_once)\b", r"linkage", "internal/link_once linkage", "do not @export, or use .weak", "review"),
     (r"\.Debug\b", r"optimize|mode|Optimize", "Debug/ReleaseSafe/ReleaseFast/ReleaseSmall tag", ".debug / .safe / .fast / .small", "review"),
@@ -166,7 +138,6 @@ def findings(text):
             if f:
                 out.append(f)
     for pat, after, old, new, kind in SAME_LINE_RULES:
-        # The last start of `after` on each line, found in one pass.
         last_after = {}
         for m in re.finditer(after, text):
             if mask[m.start()]:

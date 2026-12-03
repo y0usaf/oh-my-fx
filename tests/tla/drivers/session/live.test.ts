@@ -1,20 +1,3 @@
-// Runs the real fx binary along tests/tla/session/LiveSessions.tla. `fx ask`
-// processes open saved sessions, hold a turn, start a named subagent, finish,
-// and are killed, while `fx sessions --live --all --json` scans between their
-// steps. The driver records each step it took and each scan's output, and
-// TLC replays the whole run through the model (LiveSessionsTrace.tla): every
-// listing must be the one the model's state gives at that point. A planted
-// change to a kept run must be rejected, and an empty run is no evidence.
-//
-// Two checks need no model. Scans in a tight loop while other fx processes
-// resume the same sessions never make one of those opens fail, and a scan
-// killed partway leaves no lock held: the next scan lists nothing and every
-// session opens again.
-//
-//   FX_TLA_WALKS        random walks (default 2) of FX_TLA_STEPS steps
-//                       (default 14), from FX_TLA_SEED (default 1)
-//   FX_TLA_RACE_ROUNDS  resumes raced against scans (default 12)
-//   FX_TLA_KILLS        scans killed partway (default 12)
 import { expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -36,9 +19,6 @@ type Slot = (typeof SLOTS)[number];
 type Op = "open" | "acquire" | "begin" | "end" | "spawn" | "finish" | "exit" | "crash" | "scan_start" | "scan_end";
 type Listed = { id: Slot; working: boolean; agents: { name: string; st: string }[] };
 type Observation = { op: Op; p: string; s: string; n: string; listed: Listed[] };
-
-// ---------------------------------------------------------------------------
-// TLC
 
 const SPEC_DIR = join(TLA_ROOT, "session");
 const SPECS = ["LiveSessions.tla", "LiveSessionsTrace.tla"];
@@ -100,9 +80,6 @@ async function replay(observations: Observation[], dir: string): Promise<Verdict
   return "TOOL_ERROR";
 }
 
-/// Replays `observations` through the model; on a rejection, finds the first
-/// step the model cannot take by bisection, since a prefix of a behavior is a
-/// behavior.
 async function checkTrace(observations: Observation[], dir: string) {
   const hashes = {
     ...Object.fromEntries(SPECS.map((name) => [name, sha256File(join(SPEC_DIR, name))])),
@@ -129,10 +106,6 @@ async function checkTrace(observations: Observation[], dir: string) {
   return result;
 }
 
-// ---------------------------------------------------------------------------
-// One profile, its fake gateway, and the fx processes on it
-
-/// The newest user text of a Gateway request, which says whose turn it is.
 function latestUser(body: string): string {
   const prompt: any[] = JSON.parse(body).prompt ?? [];
   const user = prompt.filter((message) => message.role === "user").at(-1);
@@ -148,7 +121,6 @@ class Profile {
   readonly root = mkdtempSync(join(tmpdir(), "fx-tla-live-"));
   readonly home = realpathSync((mkdirSync(join(this.root, "home")), join(this.root, "home")));
   readonly workspace = realpathSync((mkdirSync(join(this.root, "workspace")), join(this.root, "workspace")));
-  /// Requests the gateway holds, by the tag in their prompt, until released.
   private readonly held = new Map<string, (response: Response) => void>();
   readonly gateway = startDynamicFakeGateway(async (body: string) => {
     if (isReport(body)) return fakeGatewayFinalText("LIVE_DRIVER_REPORT_READ");
@@ -193,7 +165,6 @@ class Profile {
     return parseCompleteJsonlLines(readFileSync(join(this.store(), id, "log.jsonl"), "utf8"));
   }
 
-  /// The log once every fx that wrote it exited 0 on its own: a torn last line is a bug.
   endedLog(id: string): any[] {
     return parseEndedJsonlLines(readFileSync(join(this.store(), id, "log.jsonl"), "utf8"));
   }
@@ -241,13 +212,8 @@ async function until(check: () => boolean, what: string, ms = 30_000) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// The walk
-
 type Holder = { slot: Slot; tag: string; delegating: boolean; process: ReturnType<Profile["ask"]> };
 
-/// What the driver did, and nothing it expects fx to show: which process
-/// holds which session, and the real id behind each of the model's sessions.
 class Walk {
   readonly observations: Observation[] = [];
   readonly holders = new Map<Proc, Holder>();
@@ -270,8 +236,6 @@ class Walk {
     return SLOTS.filter((slot) => !held.has(slot));
   }
 
-  /// Process `p` opens `slot`, new or saved, and holds a turn; with
-  /// `delegate` that turn starts the subagent, ends, and leaves it working.
   async hold(p: Proc, slot: Slot, delegate: boolean) {
     const tag = `t${++this.tags}`;
     const role = delegate ? "delegate" : "main";
@@ -305,8 +269,6 @@ class Walk {
     this.note("crash", p);
   }
 
-  /// The held turn, or the held subagent and the report turn it starts,
-  /// finishes, and the process exits.
   async release(p: Proc) {
     const holder = this.holders.get(p)!;
     if (holder.delegating) {
@@ -327,7 +289,6 @@ class Walk {
     const listed = (await this.profile.live()).sessions.map((entry: any): Listed => {
       if (entry.state !== "working" && entry.state !== "idle") throw new Error(`state ${entry.state} for ${entry.id}`);
       const slot = this.slotOf(entry.id);
-      // A scan runs between steps, so the process holding a listed session is always in `holders`.
       const holder = [...this.holders.values()].find((candidate) => candidate.slot === slot);
       if (!holder) throw new Error(`fx listed ${entry.id} at ${slot}, but no process holds ${slot}`);
       if (entry.pid !== holder.process.child.pid) throw new Error(`fx listed pid ${entry.pid} for ${slot}, but ${holder.tag} runs as pid ${holder.process.child.pid}`);
@@ -341,7 +302,6 @@ class Walk {
     this.note("scan_end", "none", "none", "none", listed);
   }
 
-  /// Every step the walk could take next.
   choices(): Array<() => Promise<void>> {
     const out: Array<() => Promise<void>> = [() => this.scan()];
     for (const p of PROCS) {
@@ -371,8 +331,6 @@ function rng(seed: number) {
   };
 }
 
-/// The scripted walk: each action of the model, a crash that leaves a turn
-/// and a subagent's work open, a resume that repairs them, and scans between.
 async function scripted(walk: Walk) {
   await walk.scan();
   await walk.hold("p1", "s1", false);
@@ -405,7 +363,6 @@ test("the scripted walk is a behavior of LiveSessions, and a changed run is not"
   writeJson(join(artifacts, "scripted.json"), walk.observations);
   const ops = new Set(walk.observations.map((o) => o.op));
   for (const op of ["open", "acquire", "begin", "end", "spawn", "finish", "exit", "crash", "scan_start", "scan_end"]) expect(ops.has(op as Op)).toBe(true);
-  // The walk saw a working subagent of an idle session, and that subagent idle after a resume.
   expect(walk.observations.some((o) => o.listed.some((e) => !e.working && e.agents.some((a) => a.st === "working")))).toBe(true);
   expect(walk.observations.some((o) => o.listed.some((e) => e.agents.some((a) => a.st === "idle")))).toBe(true);
 
@@ -413,17 +370,13 @@ test("the scripted walk is a behavior of LiveSessions, and a changed run is not"
   expect(kept.detail).toBeDefined();
   expect(kept.verdict).toBe("ACCEPTED");
 
-  // A listing that shows the subagent of a crashed and resumed session still
-  // working, as if crash repair had not run, is not a behavior.
   const planted = structuredClone(walk.observations);
   const target = planted.find((o) => o.listed.some((e) => e.agents.some((a) => a.st === "idle")))!;
   for (const entry of target.listed) for (const agent of entry.agents) agent.st = "working";
   expect((await checkTrace(planted, join(artifacts, "planted-child"))).verdict).toBe("REJECTED");
-  // Nor is a listing that misses a held session.
   const missing = structuredClone(walk.observations);
   missing.find((o) => o.listed.length > 0)!.listed.pop();
   expect((await checkTrace(missing, join(artifacts, "planted-missing"))).verdict).toBe("REJECTED");
-  // Nor is a crashed session that is still listed.
   const stale = structuredClone(walk.observations);
   const crashAt = stale.findIndex((o) => o.op === "crash");
   const before = stale.slice(0, crashAt).filter((o) => o.op === "scan_end").at(-1)!;
@@ -507,7 +460,6 @@ test("a scan killed partway leaves no lock held", async () => {
   const kills = Number(process.env.FX_TLA_KILLS ?? "12");
   const profile = new Profile();
   try {
-    // Enough saved sessions that a scan takes a while to probe them all.
     for (let batch = 0; batch < 15; batch += 1) {
       const asks = Array.from({ length: 8 }, (_, index) => profile.ask([`A kill question ${batch}-${index}.`]));
       expect(await Promise.all(asks.map((one) => one.exited))).toEqual(Array(8).fill(0));
@@ -519,7 +471,6 @@ test("a scan killed partway leaves no lock held", async () => {
       await Bun.sleep(Math.floor(random() * 20));
       scan.kill("SIGKILL");
       if ((await scan.exited) !== 0) killed += 1;
-      // Nothing is held: no session reads as live, and each opens at once.
       expect((await profile.live()).sessions).toEqual([]);
     }
     const ids = profile.roots();

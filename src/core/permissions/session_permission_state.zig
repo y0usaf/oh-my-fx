@@ -177,7 +177,6 @@ fn writeIdentityField(writer: *std.Io.Writer, value: []const u8) !void {
     try writer.writeAll(value);
 }
 
-/// Returns a command key whose canonical bytes belong to `alloc`.
 pub fn commandKeyV2(
     alloc: Allocator,
     command: []const u8,
@@ -259,8 +258,6 @@ fn ruleIdLessThan(_: void, left: Rule, right: Rule) bool {
     return left.id.value < right.id.value;
 }
 
-/// Projects provenance-bearing schema-1 command rules into schema 2.
-/// Schema-2 input is cloned unchanged so repeated migration is idempotent.
 pub fn migrateV1ToV2(alloc: Allocator, state: State) !State {
     if (state.version == schema_version) {
         try validateSchema(state, schema_version);

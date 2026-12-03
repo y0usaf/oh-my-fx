@@ -18,10 +18,6 @@ export const CANONICAL_BUILTIN_NAMES = [
   "toolbox",
 ] as const;
 
-// The built-in tools fx sends by default, in order. The rest of the registry
-// is reached through toolbox: skills and install_skill from its menu. The
-// names capability_search, mcp_select_tool, and skill stay in the canonical
-// list above so fx text naming those removed tools is still caught.
 export const DEFAULT_SERIALIZED_BUILTIN_NAMES = [
   "read_file",
   "glob_files",
@@ -38,8 +34,6 @@ export const DEFAULT_SERIALIZED_BUILTIN_NAMES = [
   "vision",
 ] as const;
 
-// What a request that sends toolbox can reach through it, so fx text naming
-// them refers to something available.
 export const TOOLBOX_REACHABLE_NAMES = ["install_skill", "skill"] as const;
 
 export const READ_ONLY_SERIALIZED_TOOL_NAMES = [
@@ -63,8 +57,6 @@ export const AUTO_EXA_SERIALIZED_TOOL_NAMES = DEFAULT_SERIALIZED_BUILTIN_NAMES.m
   (name) => (name === "web_search" ? "exa_search" : name),
 );
 
-// Durable-only tools are capability-gated on a writable session. Process-local
-// shell actions remain available without a session store.
 export const AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES =
   AUTO_EXA_SERIALIZED_TOOL_NAMES.filter((name) =>
     name !== "subagent"

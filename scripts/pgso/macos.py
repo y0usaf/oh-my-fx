@@ -1,8 +1,3 @@
-"""The macOS arm64 PGSO platform: Apple's tools, Mach-O links, and checks.
-
-The shared pipeline reaches this module through `Toolchain.platform`; see
-scripts/pgso/platforms.py for the functions every platform provides.
-"""
 from __future__ import annotations
 
 import dataclasses
@@ -33,11 +28,8 @@ TARGET = "aarch64-macos"
 DISPLAY_NAME = "macOS arm64"
 HOST_ARCH = "arm64"
 LIBLLVM_NAME = "libLLVM.dylib"
-# Candidates have measured up to 8.260 MiB, and the 0.250 MiB preferred headroom needs a ceiling of at least 8.510 MiB.
 SIZE_CEILING_MIB = 8.750
-# The ordinary control build already records everything the links reuse.
 CONTROL_BUILD_FLAGS: tuple[str, ...] = ()
-# Apple ld's dead-code stripping for `zig cc` links.
 ZIG_CC_LINK_FLAGS = ("-Wl,-dead_strip",)
 STARTUP_SCENARIOS: tuple[str, ...] = ()
 
@@ -63,7 +55,6 @@ class Tools:
 
 
 def check_host() -> str:
-    """The host architecture, after checking the host can build and run the target."""
     if platform.system() != "Darwin":
         raise PgsoError("PGSO requires a Darwin host")
     host_arch = platform.machine()
@@ -74,8 +65,6 @@ def check_host() -> str:
 
 def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
     output = _capture((str(zig), "env"), "Zig environment")
-    # Every part stays on its line: an indent or a path that may cross lines
-    # retries the later lines from each line start, which is quadratic.
     matches = re.findall(r'^[ \t]*\.lib_dir = ("(?:[^"\\\n]|\\.)*"),[ \t]*$', output, re.MULTILINE)
     if len(matches) != 1:
         raise PgsoError("Zig environment must contain one lib_dir")
@@ -93,8 +82,6 @@ def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
         settings = json.loads((sdk / "SDKSettings.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise PgsoError("could not read Zig Darwin SDK settings") from error
-    # Zig 0.17.1's stub names the version `Version`, the key its linker reads;
-    # 0.17.0's named it `MinimalDisplayName`.
     version = settings.get("Version") if isinstance(settings, dict) else None
     if not isinstance(version, str) or re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version) is None:
         raise PgsoError("invalid Zig Darwin SDK version")
@@ -102,7 +89,6 @@ def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
 
 
 def discover_tools(zig_path: pathlib.Path, clang: pathlib.Path) -> tuple[Tools, pathlib.Path]:
-    """Apple's linker, signing, and inspection tools, and the LLVM profile runtime."""
     strip = _resolve_executable("strip", "strip")
     codesign = _resolve_executable("codesign", "codesign")
     otool = _resolve_executable("otool", "otool")
@@ -216,8 +202,6 @@ def instrumented_link_argv(
         "-isysroot",
         str(toolchain.tools.sdk),
         "-Wl,-dead_strip",
-        # The map names the function at each address of the stripped
-        # binary, for its crash reports.
         f"-Wl,-map,{paths.logs / 'instrumented-link.map'}",
         *PROFILE_SECTION_ALIGNMENTS,
         str(paths.instrumented_object),
@@ -260,8 +244,6 @@ _STUB_TARGET_LIST = re.compile(r"(targets:\s*)\[([^\]]*)\]")
 
 
 def apple_ld_system_stub(text: str) -> str:
-    # Zig 0.17's macOS 27 stub lists arm64e.x1 targets, which the Xcode 16.4
-    # linker rejects as an unknown architecture. An arm64 link never uses them.
     def drop_arm64e_x1(match: re.Match[str]) -> str:
         targets = [target.strip() for target in match.group(2).split(",")]
         kept = [t for t in targets if t and not t.startswith("arm64e.x1-")]
@@ -299,7 +281,6 @@ def temporal_candidate_link_argv(
         "_main",
         "-no_deduplicate",
         "-no_function_starts",
-        # fx builds without unwind tables; newer ld otherwise emits ~160 KB.
         "-no_compact_unwind",
         "-order_file",
         str(paths.logs / "candidate-order.txt"),
@@ -536,8 +517,6 @@ def validate_temporal_link_map(
 
 def validate_profile_section_alignment(load_commands: str) -> None:
     for section in PROFILE_SECTIONS:
-        # The section's own block runs to the next sectname. Its name and its
-        # align field each sit on one line, as otool prints them.
         pattern = re.compile(
             rf"^[ \t]*sectname[ \t]+{re.escape(section)}[ \t]*$"
             rf"(?:(?!sectname).)*?^[ \t]*align[ \t]+2\^14[ \t]+\(16384\)[ \t]*$",
@@ -637,7 +616,6 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     if result.stdout:
         raise PgsoError("unexpected temporal linker stdout")
     link_map = paths.logs / "candidate-link.map"
-    # Apple maps include opaque literal bytes outside the named text symbols.
     layout = validate_temporal_link_map(
         link_map.read_text(encoding="utf-8", errors="surrogateescape"),
         paths.profile_use_object, ordered,
@@ -683,8 +661,6 @@ _ARCHITECTURES = {"ARM64": "arm64", "X86_64": "x86_64"}
 
 
 def _parse_architecture(header: str) -> str:
-    # `otool -hv` prints the binary's path, then one `MH_MAGIC_64 <cputype>`
-    # row for each architecture; a thin 64-bit binary has exactly one.
     cputypes = re.findall(r"^[ \t]*MH_MAGIC_64[ \t]+(\S+)", header, re.MULTILINE)
     if len(cputypes) != 1 or cputypes[0] not in _ARCHITECTURES:
         raise PgsoError("could not parse candidate architecture")
@@ -692,7 +668,6 @@ def _parse_architecture(header: str) -> str:
 
 
 def _parse_minos(load_commands: str) -> str:
-    # minos and its version fill one whole line, as otool prints them.
     match = re.search(r"^[ \t]*minos[ \t]+(\d+(?:\.\d+)+)[ \t]*$", load_commands, re.MULTILINE)
     if match is None:
         raise PgsoError("could not parse minimum macOS version")
@@ -719,7 +694,6 @@ def parse_macos_link_contract(load_commands: str) -> MacosLinkContract:
             raise PgsoError(f"Mach-O requires exactly one {kind}")
         return blocks[0]
 
-    # A field and its value stay on one line, as otool prints them.
     def field(block: str, key: str, pattern: str) -> str:
         values = re.findall(rf"(?m)^[ \t]*{re.escape(key)}[ \t]+({pattern})[ \t]*$", block)
         if len(values) != 1:
@@ -813,8 +787,6 @@ def validate_candidate_metadata(
             "candidate minimum macOS version mismatch: "
             f"expected {expected_minos}, got {metadata.min_macos}"
         )
-    # `otool -L` prints the binary's path, then one `<path> (compatibility
-    # version ...)` row for each library it loads.
     loaded = re.findall(r"^[ \t]*(\S.*?) \(compatibility version ", metadata.dependencies, re.MULTILINE)
     if any(posixpath.basename(path).startswith("libclang_rt.profile") for path in loaded):
         raise PgsoError("candidate has an LLVM profile runtime dependency")
@@ -823,15 +795,12 @@ def validate_candidate_metadata(
     validate_macos_link_contract(parse_macos_link_contract(metadata.load_commands), expected_contract)
 
 
-# The platform functions the shared pipeline calls (scripts/pgso/platforms.py).
-
 
 def read_control_identity(
     toolchain: Toolchain,
     binary: pathlib.Path,
     log_path: pathlib.Path,
 ) -> dict[str, str]:
-    """The control's properties the candidate must match, as evidence fields."""
     return {"minimum_macos": read_macos_minos(toolchain, binary, log_path)}
 
 
@@ -889,11 +858,11 @@ def link_instrumented(
 
 
 def record_control_build(toolchain: Toolchain, result: CommandResult, paths: PipelinePaths) -> None:
-    """Nothing to record: the macOS links rebuild their own commands."""
+    pass
 
 
 def prepare_candidate_bitcode(toolchain: Toolchain, paths: PipelinePaths) -> None:
-    """The Apple link orders sections, so private functions need no symbol."""
+    pass
 
 
 def candidate_object_flags(paths: PipelinePaths) -> tuple[str, ...]:
@@ -913,12 +882,10 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 
 
 def public_api_flags(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
-    """The symbols the outlined-IR cleanup keeps external."""
     return ("-internalize-public-api-list=main,_mh_execute_header",)
 
 
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:
-    """Link, strip, and sign the candidate from `paths.profile_use_object`."""
     if paths.selector == "fx":
         _link_temporal_candidate(toolchain, paths)
     else:
@@ -971,7 +938,6 @@ def inspect_candidate(
     paths: PipelinePaths,
     control: Mapping[str, str],
 ) -> CandidateMetadata:
-    """The candidate's signature and Mach-O layout, checked against the control's."""
     run_checked(
         (
             str(toolchain.tools.codesign),

@@ -192,7 +192,6 @@ function rowHasBackgroundSgr(row: string): boolean {
   return /\x1b\[[0-9;:]*48[;:]/.test(row) || /\x1b\[(?:4[0-7]|10[0-7])m/.test(row);
 }
 
-// For each column of a captured row, whether it has a background color.
 function backgroundColumns(row: string, width: number): boolean[] {
   const filled: boolean[] = [];
   let background = false;
@@ -219,17 +218,12 @@ function backgroundColumns(row: string, width: number): boolean[] {
   return filled.slice(0, width);
 }
 
-// A sent message keeps its rail's column on the terminal background, and the
-// fill runs from the next column to the one before the right edge, leaving
-// the same one column there.
 function expectFilledAfterRail(row: string, width: number): void {
   expect(stripAnsi(row).startsWith("┃")).toBe(true);
   const filled = backgroundColumns(row, width);
   expect(filled[0]).toBe(false);
   expect(filled.slice(1, width - 1).every(Boolean)).toBe(true);
   expect(filled[width - 1]).toBe(false);
-  // The fill and the text end at the same column: no character sits in the
-  // column the fill leaves clear.
   expect([...stripAnsi(row).trimEnd()].length).toBeLessThan(width);
 }
 
@@ -286,8 +280,6 @@ async function setupMultilinePromptHistory(active: TmuxSession): Promise<void> {
   await active.sendKeys("M-Enter");
   await typeLiteral(active, "newer bottom");
   await active.sendKeys("Enter");
-  // Both replies say "history prompt complete", so the second reply is the one
-  // drawn after the newer prompt.
   await active.waitForPane((pane) => {
     const newerBottom = pane.lastIndexOf("newer bottom");
     return (
@@ -480,11 +472,8 @@ tmuxTest(
 tmuxTest(
   "typed sentences wrap by word and continuation rows never start with a space",
   async () => {
-    // 20 cols, prefix "┃ " = 18 content cells per row.
     const active = await startFx(20, 24);
 
-    // "wrapping" (8 cells) does not fit after "hello world " (12 cells),
-    // so it moves whole to the next row.
     await typeLiteral(active, "hello world wrapping here");
     let footer = await waitForActiveFooter(
       active,
@@ -495,11 +484,8 @@ tmuxTest(
     const second = rowContaining(rows, "wrapping here");
     expect(second.index).toBe(first.index + 1);
     expect(first.line).not.toContain("wrapp");
-    // Continuation row starts at the prefix column, not a space.
     expect(second.line.indexOf("wrapping here")).toBe(2);
 
-    // A space landing exactly at the margin hangs there: the row after it
-    // still starts at the word.
     await active.sendKeys("C-u");
     await typeLiteral(active, "abcdefghijklmnopqr st");
     footer = await waitForActiveFooter(
@@ -514,8 +500,6 @@ tmuxTest(
     expect(next.index).toBe(full.index + 1);
     expect(next.line.indexOf("st")).toBe(2);
 
-    // Words wider than a full row still split per character: row 0 fills
-    // all 18 content cells and the remainder continues on the next row.
     await active.sendKeys("C-u");
     await typeLiteral(active, "ab cdefghijklmnopqrstuvwxyz");
     footer = await waitForActiveFooter(
@@ -599,7 +583,6 @@ tmuxTest(
     grid = await active.capturePaneGrid();
     const first = rowContaining(grid, "aaaaaa");
     const wrapped = rowContaining(grid, "Y");
-    // "XY" is a word: it wraps whole instead of splitting after "X".
     expect(first.line).not.toContain("X");
     expect(wrapped.index).toBe(first.index + 1);
     expect(wrapped.line.indexOf("XY")).toBe(2);
@@ -803,24 +786,19 @@ tmuxTest(
   async () => {
     const active = await startFx(80, 24, true);
 
-    // Kitty reports keypad keys as dedicated codes: KP_1, KP_6, KP_DIVIDE,
-    // KP_SUBTRACT. Every one of them must reach the composer.
     await active.sendHexBytes(hexSeq("\x1b[57400u"));
     await active.sendHexBytes(hexSeq("\x1b[57405u"));
     await active.sendHexBytes(hexSeq("\x1b[57410u"));
     await active.sendHexBytes(hexSeq("\x1b[57412u"));
     await waitForActiveFooter(active, (footer) => footer === "┃ 16/-");
 
-    // Keypad Left moves the caret instead of dropping the key.
     await active.sendHexBytes(hexSeq("\x1b[57417u"));
     await typeLiteral(active, "9");
     await waitForActiveFooter(active, (footer) => footer === "┃ 16/9-");
 
-    // Keypad Delete deletes forward.
     await active.sendHexBytes(hexSeq("\x1b[57426u"));
     await waitForActiveFooter(active, (footer) => footer === "┃ 16/9");
 
-    // A keypad slash opens the slash menu when it is the first character.
     await active.sendKeys("C-u");
     await active.sendHexBytes(hexSeq("\x1b[57410u"));
     await active.waitForPane(
@@ -833,7 +811,6 @@ tmuxTest(
       READY_TIMEOUT,
     );
 
-    // Keypad Enter submits the message.
     await active.sendKeys("C-u");
     await typeLiteral(active, "zz-numpad-enter");
     await active.sendHexBytes(hexSeq("\x1b[57414u"));
@@ -853,14 +830,12 @@ tmuxTest(
   async () => {
     const active = await startFx(80, 24, true);
 
-    // A terminal left in keypad application mode reports `ESC O <byte>`.
-    await active.sendHexBytes(hexSeq("\x1bOp")); // KP_0
-    await active.sendHexBytes(hexSeq("\x1bOy")); // KP_9
-    await active.sendHexBytes(hexSeq("\x1bOo")); // KP_DIVIDE
-    await active.sendHexBytes(hexSeq("\x1bOm")); // KP_SUBTRACT
+    await active.sendHexBytes(hexSeq("\x1bOp"));
+    await active.sendHexBytes(hexSeq("\x1bOy"));
+    await active.sendHexBytes(hexSeq("\x1bOo"));
+    await active.sendHexBytes(hexSeq("\x1bOm"));
     await waitForActiveFooter(active, (footer) => footer === "┃ 09/-");
 
-    // Keypad Enter submits under the same encoding.
     await active.sendHexBytes(hexSeq("\x1bOM"));
     await active.waitForPane(
       (pane) => pane.includes("history prompt complete"),
@@ -951,8 +926,6 @@ tmuxTest(
     await typeLiteral(active, "browsed-draft");
     await waitForActiveFooter(active, (footer) => footer === "┃ browsed-draft");
 
-    // Up recalls the last prompt over the draft, and Ctrl+U clears it, so
-    // history browsing holds the draft behind an empty composer.
     await active.sendKeys("C-a");
     await active.sendKeys("Up");
     await waitForActiveFooter(active, (footer) => footer === "┃ zz-history");
@@ -964,7 +937,6 @@ tmuxTest(
     await active.sendHexBytes(["1b"]);
     await active.waitForPane((pane) => !pane.includes("esc again to clear"), READY_TIMEOUT);
 
-    // Down has no draft left to bring back, so only the typed Z shows.
     await active.sendKeys("Down");
     await typeLiteral(active, "Z");
     await waitForActiveFooter(active, (footer) => footer === "┃ Z");
@@ -992,8 +964,6 @@ tmuxTest(
         READY_TIMEOUT,
       );
       expect(pane.split(response)).toHaveLength(2);
-      // The full transcript opens with session, context, and network records,
-      // so the resumed history marker sits above the initial tail viewport.
       let top = pane;
       for (let page = 0; page < 20 && !top.includes("zz-history"); page += 1) {
         await active.sendHexBytes(["1b", "5b", "35", "7e"]);
@@ -1019,7 +989,6 @@ tmuxTest(
       expect(scrollback).not.toContain("zz-history");
     };
 
-    // Establish that the viewer has the response before clearing the display.
     await openRetainedTranscript();
     await active.sendKeys("C-o");
     await waitForActiveFooter(active, (footer) => footer === `┃ ${draft}`);
@@ -1070,17 +1039,14 @@ tmuxTest(
     const active = await startFx(80, 24, true, false, 1);
     await active.sendText("hello");
     await active.waitForReplyAndTurnEnd("history prompt complete", READY_TIMEOUT);
-    // A model call's line: its time, the model, then tokens and the gen ID.
     const callLine = /^  \d{2}:\d{2}:\d{2} · gpt-5 · .*in 3 · out 5 · /m;
 
-    // The records never appear in the inline transcript.
     const inline = await active.capturePane();
     expect(inline).not.toContain("session: provider:");
     expect(inline).not.toMatch(callLine);
 
     await active.sendKeys("C-o");
     await active.waitForText("esc close · pgup/pgdn scroll", READY_TIMEOUT);
-    // The session's assembly opens the full transcript.
     let top = await active.capturePane();
     for (let page = 0; page < 10 && !top.includes("session: provider:"); page += 1) {
       await active.sendKeys("PPage");
@@ -1090,7 +1056,6 @@ tmuxTest(
     expect(top).toContain("session: provider:");
     expect(top).toContain("system prompt: ready");
     expect(top).toContain("tools:");
-    // The request's line sits under the response it wrote.
     let view = top;
     for (let page = 0; page < 10 && !callLine.test(view); page += 1) {
       await active.sendKeys("NPage");
@@ -1275,9 +1240,6 @@ tmuxTest(
       expect(body).not.toContain(siblingRule);
       expect(body.indexOf(rootRule)).toBeLessThan(body.indexOf(nestedRule));
     };
-    // The folder's rules reach the model as a note on the first image turn's
-    // message, never in the instructions, so every request keeps the
-    // instructions the first one sent and the rules appear once.
     const instructionsOf = (body: string) =>
       (JSON.parse(body) as { prompt: Array<{ role: string; content: unknown }> }).prompt.filter(
         (message) => message.role === "system",
@@ -1628,8 +1590,6 @@ tmuxTest(
     expect(resized).toContain("[Image 2] second turn");
     expect(resized).not.toContain("[Image 1] second turn");
 
-    // The second request replays turn 1, so it carries both placeholders. What
-    // matters is that each turn's text is paired with its own image id.
     expect(localGateway.requests).toHaveLength(2);
     const firstBody = localGateway.requests[0]!.body;
     const secondBody = localGateway.requests[1]!.body;
@@ -1898,7 +1858,6 @@ async function changeMessageBackground(active: TmuxSession, key: "Left" | "Right
   const saved = "message background: saved";
   const notices = (await active.capturePane()).split(saved).length;
   await active.sendKeys(key);
-  // fx writes the file before it shows that it saved it.
   await active.waitForPane((pane) => pane.split(saved).length > notices, READY_TIMEOUT);
   expect(settingsValue("message_background")).toBe(key === "Right");
   await active.sendKeys("Escape");
@@ -1946,7 +1905,6 @@ tmuxTest(
     const user = request.findLast((message) => message.role === "user");
     expect(user?.content[0]?.text).toBe(submission);
 
-    // The message background is off by default: the rail only, as before.
     const transcript = await active.capturePaneEscapes();
     const first = rowWithVisiblePredicate(
       transcript,
@@ -1991,15 +1949,12 @@ tmuxTest(
         expectFilledAfterRail(rows[index]!, width);
         count += 1;
       }
-      // The prompt wraps at both widths.
       expect(count).toBeGreaterThan(1);
-      // The composer has no fill.
       const composer = rows.findLast((row) => isComposerLine(stripAnsi(row)));
       expect(composer).toBeDefined();
       expect(rowHasBackgroundSgr(composer!)).toBe(false);
     }
 
-    // A resumed session draws the saved prompt the same way.
     const env = {
       HOME: testHome!,
       AI_GATEWAY_API_KEY: "fake-message-background-key",
@@ -2062,8 +2017,6 @@ tmuxTest(
   60_000,
 );
 
-// The visible text of a sent prompt's rows, trailing spaces cut, from the row
-// that starts with `marker` to the row before the blank one after it.
 function wrappedPromptText(escapes: string, marker: string): string[] {
   const rows = escapes.split("\n").map((row) => stripAnsi(row).trimEnd());
   const start = rows.findIndex((row) => row.startsWith(`┃ ${marker}`));
@@ -2086,14 +2039,9 @@ for (const messageBackground of [false, true]) {
       );
       const c = (count: number) => "c".repeat(count);
       const b = (count: number) => "b".repeat(count);
-      // The text has the screen less the rail and its space, and with the
-      // fill one more column less, which the fill leaves clear at the right.
       const text80 = messageBackground ? 77 : 78;
       const text60 = messageBackground ? 57 : 58;
       const w = "W".repeat(text60);
-      // At 80 columns the first two lines each have a word that ends in the
-      // text's last column, then a space. At 60 columns the third line's word
-      // does.
       const lines = [`${c(text80)} end`, `EXACT ${b(text80 - 6)} tail`, `${w} next words here`];
       for (const [index, line] of lines.entries()) {
         if (index > 0) await active.sendKeys("M-Enter");
@@ -2105,9 +2053,6 @@ for (const messageBackground of [false, true]) {
       const at80 = [`┃ ${c(text80)}`, "┃ end", `┃ EXACT ${b(text80 - 6)}`, "┃ tail", `┃ ${w} next words here`];
       expect(wrappedPromptText(await active.capturePaneEscapes(), c(20))).toEqual(at80);
 
-      // At 60 columns the third line's word ends in the text's last column.
-      // The rows above it can scroll above the screen, so the check starts
-      // there.
       await active.resizeWindow(60, 24);
       await active.waitForPane(
         (pane) => pane.includes("WRAP_SPACE_REPLY_OK") && pane.split("\n").some((row) => row.trimEnd() === `┃ ${w}`),

@@ -1,10 +1,3 @@
-//! Rewrites text that fx already drew in one theme into another theme's
-//! colors, by escape bytes. A loaded theme gives each slot that its file sets
-//! its own escape, within the padding limits of `theme.parse`, so each of those
-//! slots maps to its own new color. Slots left to the builtin variant, and
-//! repeats past the limits, share an escape: the first slot that has it
-//! decides its new color.
-
 const std = @import("std");
 const shared_theme = @import("theme.zig");
 
@@ -18,8 +11,6 @@ pub const Token = struct {
 
 pub const max_tokens = shared_theme.style_slot_count;
 
-// The builtin themes share escapes between slots that change to different
-// colors, so their flips keep a hand-pinned map.
 const dark_to_light_builtin = [_]Token{
     .{ .from = "\x1b[1;38;5;255m", .to = "\x1b[1;38;5;235m" },
     .{ .from = "\x1b[38;5;255m", .to = "\x1b[38;5;235m" },
@@ -44,11 +35,6 @@ fn isBuiltin(theme: Theme) bool {
     return std.mem.eql(u8, theme.name, shared_theme.fx_dark.name) or std.mem.eql(u8, theme.name, shared_theme.fx_light.name);
 }
 
-/// The escape rewrite map from `from` to `to`, built in `buf` or pinned for a
-/// builtin-to-builtin flip. Empty when both themes have the same variant. Any
-/// custom theme involved gets a map pairing each slot's old escape with its
-/// new one, the first slot winning when slots share an escape, longest first
-/// so combined forms match before their fg-only equivalents.
 pub fn tokens(from: Theme, to: Theme, buf: *[max_tokens]Token) []const Token {
     if (from.light == to.light) return &.{};
     if (isBuiltin(from) and isBuiltin(to)) {
@@ -74,8 +60,6 @@ fn appendPair(buf: *[max_tokens]Token, n: usize, from: []const u8, to: []const u
 
 fn sortLongestFirst(map: []Token) void {
     if (map.len < 2) return;
-    // The list is bounded by the theme's slots; a local insertion sort avoids
-    // pulling a general block-sort implementation into this cold path.
     for (map[1..], 1..) |token, index| {
         var insert_at = index;
         while (insert_at > 0 and token.from.len > map[insert_at - 1].from.len) : (insert_at -= 1) {
@@ -85,9 +69,6 @@ fn sortLongestFirst(map: []Token) void {
     }
 }
 
-/// `bytes` with each escape of `map` rewritten in one left-to-right pass, so
-/// a rewritten escape is never rewritten again. Null when nothing matched.
-/// Caller owns the returned slice.
 pub fn rewrite(alloc: Allocator, bytes: []const u8, map: []const Token) !?[]u8 {
     if (map.len == 0) return null;
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -121,7 +102,6 @@ pub fn rewrite(alloc: Allocator, bytes: []const u8, map: []const Token) !?[]u8 {
     return try out.toOwnedSlice();
 }
 
-/// The escape `escape` maps to, or null when the map does not rewrite it.
 pub fn mapped(escape: []const u8, map: []const Token) ?[]const u8 {
     for (map) |token| {
         if (std.mem.eql(u8, token.from, escape)) return token.to;
@@ -154,7 +134,6 @@ test "slots that share a color in one loaded theme still map to their own colors
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    // As in many editor theme pairs: the light one shares colors the dark one keeps apart.
     const light = try shared_theme.parse(alloc,
         \\{ "type": "light", "name": "probe-light",
         \\  "colors": { "hint": "#141414", "red": "#BE1744", "diff_removed": "#BE1744" },
@@ -174,7 +153,6 @@ test "slots that share a color in one loaded theme still map to their own colors
     try std.testing.expectEqualStrings(dark.syntax.variable_style, mapped(light.syntax.variable_style, map).?);
     try std.testing.expectEqualStrings(dark.syntax.operator_style, mapped(light.syntax.operator_style, map).?);
 
-    // And back: every slot returns to its own light color.
     const back = tokens(dark, light, &buf);
     try std.testing.expectEqualStrings(light.diff_removed_style, mapped(dark.diff_removed_style, back).?);
     try std.testing.expectEqualStrings(light.syntax.operator_style, mapped(dark.syntax.operator_style, back).?);

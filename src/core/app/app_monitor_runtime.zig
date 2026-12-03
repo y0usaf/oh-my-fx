@@ -1,10 +1,3 @@
-//! The app's side of monitors (`src/core/monitor/`): once a second the main
-//! loop looks at each monitor's command, and when it printed something or
-//! ended and the monitor's pace allows, posts one event to the main agent as
-//! a message, the way a subagent's message arrives. An idle agent starts a
-//! turn; a busy one takes it at its next step. A quiet monitor costs a read
-//! of one counter, no model call.
-
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -20,9 +13,6 @@ pub fn Runtime(comptime App: type) type {
     return struct {
         const Session = app_session_runtime.Runtime(App);
 
-        /// Tells the agent which monitors a restart ended, once the session
-        /// that held them is open again: Ctrl+G and a crash leave the record
-        /// that a normal quit removes. fx starts none of them by itself.
         fn noteLeftRunning(app: *App) void {
             const home = io_mod.homeDir() orelse return;
             const id = Session.activeSessionId(&app.main_agent) orelse return;
@@ -31,14 +21,10 @@ pub fn Runtime(comptime App: type) type {
             const registry = &app.main_agent.monitors;
             const text = saved.note(registry.alloc, loaded.entries) catch return;
             registry.setRestartNote(text);
-            // The note is the record's last use: the monitors are not running,
-            // and the agent starts the ones it wants.
             saved.clear(app.alloc, home, id);
             debug_trace.logf("monitor", "event=restart_noted count={d}", .{loaded.entries.len});
         }
 
-        /// Removes the session's record after a quit the user chose, so the
-        /// next resume has nothing to restart.
         pub fn clearRecord(app: *App) void {
             const home = io_mod.homeDir() orelse return;
             const id = Session.activeSessionId(&app.main_agent) orelse return;
@@ -46,11 +32,8 @@ pub fn Runtime(comptime App: type) type {
             output_log.removeSession(app.alloc, home, id);
         }
 
-        /// Saves the record when the monitors changed, and posts the restart
-        /// note and the events that are due. Runs on the main loop each pass.
         pub fn tick(app: *App) void {
             tickMonitors(app);
-            // A monitor that started or ended changes the footer's count.
             if (app.main_agent.monitors.takeCountChange()) {
                 if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
             }
@@ -75,18 +58,12 @@ pub fn Runtime(comptime App: type) type {
             for (seen) |item| poll(app, agent, registry, item, now_ms);
         }
 
-        /// Follows the open session. The monitors of one that closed stop,
-        /// and one that opened, by launch, the picker, or `/resume`, gets the
-        /// note of the monitors a restart ended, if any.
         fn followOpenSession(app: *App, registry: *monitor.Registry) void {
             const followed = registry.followSession(Session.activeSessionId(&app.main_agent), app.main_agent.session_persistence.conversation) catch return;
             if (followed.departed) |departed| stopDeparted(app, registry, departed);
             if (followed.opened) noteLeftRunning(app);
         }
 
-        /// Stops the monitors of a session that is no longer open, in the
-        /// background so the loop never waits on a command, and removes that
-        /// session's record.
         fn stopDeparted(app: *App, registry: *monitor.Registry, departed: monitor.Registry.Departed) void {
             debug_trace.logf("monitor", "event=session_changed count={d}", .{departed.ids.len});
             if (departed.session) |session| {
@@ -99,7 +76,6 @@ pub fn Runtime(comptime App: type) type {
             const runtime = &app.main_agent.managed_executions;
             const ids = departed.ids;
             runtime.startBackground(stopAll, .{ runtime, registry.alloc, ids }) catch |err| {
-                // No thread to stop them on: stop them here, once.
                 debug_trace.logf("monitor", "event=stop_inline reason={s}", .{@errorName(err)});
                 stopAll(runtime, registry.alloc, ids);
             };
@@ -110,7 +86,6 @@ pub fn Runtime(comptime App: type) type {
             }, true) catch |err| debug_trace.logf("monitor", "event=notice_failed err={s}", .{@errorName(err)});
         }
 
-        /// Stops each command and frees `ids`. Runs on a background task.
         fn stopAll(runtime: *managed_execution.Runtime, alloc: std.mem.Allocator, ids: [][]u8) void {
             defer {
                 for (ids) |id| alloc.free(id);
@@ -168,7 +143,6 @@ pub fn Runtime(comptime App: type) type {
             const runtime = &agent.managed_executions;
             if (!item.ended) {
                 const state = runtime.stateFor(item.id) orelse {
-                    // Its entry is gone, so nothing is left to read or stop.
                     _ = registry.remove(item.id);
                     debug_trace.logf("monitor", "event=stop id={s} reason=entry_gone", .{item.id});
                     return;
@@ -176,9 +150,6 @@ pub fn Runtime(comptime App: type) type {
                 const ended = state != .running;
                 const waiting = runtime.pendingOutputBytesFor(item.id) orelse 0;
                 const due = event.due(now_ms, item.last_event_ms, ended, monitor.gapMs());
-                // Output is read each second, so the file keeps all of it and
-                // the entry's bounded buffer never drops any between events.
-                // The words of an event wait for its turn.
                 if (ended or waiting > 0 or (due and registry.hasPending(item.id))) {
                     read(app, agent, registry, item, now_ms, due);
                 }
@@ -186,17 +157,9 @@ pub fn Runtime(comptime App: type) type {
             flush(app, agent, registry, item.id, now_ms);
         }
 
-        /// Reads what the command printed and keeps all of it in the
-        /// monitor's file. When the monitor's pace allows an event, holds the
-        /// event made of the output since the last one; before that, keeps
-        /// the words for it. The agent gets held events in `flush`, when it
-        /// can take them.
         fn read(app: *App, agent: anytype, registry: *monitor.Registry, item: monitor.Seen, now_ms: i64, due: bool) void {
             const runtime = &agent.managed_executions;
-            // The agent may have stopped it since the loop listed it: its stop
-            // is the answer, so no end event follows.
             if (!registry.contains(item.id)) return;
-            // A busy or stopping command is looked at again next second.
             var prepared = runtime.wait(app.alloc, item.id, 0, null) catch |err| {
                 debug_trace.logf("monitor", "event=read_deferred id={s} reason={s}", .{ item.id, @errorName(err) });
                 return;
@@ -223,8 +186,6 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer if (pending) |bytes| app.alloc.free(bytes);
-            // The event's words: what was kept since the last event, then
-            // what this read took.
             var words = snapshot;
             var joined: ?[]u8 = null;
             defer if (joined) |bytes| app.alloc.free(bytes);
@@ -243,8 +204,6 @@ pub fn Runtime(comptime App: type) type {
             };
             defer app.alloc.free(text.body);
             const hash = event.textHash(text.body);
-            // The same words again are no news: the output is taken, the
-            // agent is not woken, and the monitor waits out the gap.
             if (running and item.last_hash == hash) {
                 registry.clearPending(item.id);
                 finishRead(app, runtime, item.id, prepared.reservation_id, snapshot.output_delta);
@@ -252,8 +211,6 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("monitor", "event=dropped id={s} reason=repeat bytes={d}", .{ item.id, text.body.len });
                 return;
             }
-            // Blank lines only: nothing to say, so take them off the entry
-            // instead of reading them again each second.
             if (running and text.body.len == 0) {
                 registry.clearPending(item.id);
                 finishRead(app, runtime, item.id, prepared.reservation_id, snapshot.output_delta);
@@ -270,10 +227,6 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("monitor", "event=held id={s} bytes={d} more_lines={d} dropped_before={d} ended={}", .{ item.id, text.body.len, text.more_lines, dropped orelse 0, !running });
         }
 
-        /// Posts the events a monitor holds as one message, when the agent can
-        /// take it: nothing of this monitor's waits in its queue, and it is not
-        /// stopping for fx's restart. Otherwise they stay held, the newest
-        /// twenty, and the file keeps everything.
         fn flush(app: *App, agent: anytype, registry: *monitor.Registry, id: []const u8, now_ms: i64) void {
             if (!registry.hasHeld(id)) return;
             if (agent.worker.yield_requested.load(.seq_cst)) return;
@@ -302,7 +255,6 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer app.alloc.free(framed);
-            // The place held above is spent by the post, whatever happens.
             app.postAgentMessage(agent, framed, .child, .message) catch |err| {
                 debug_trace.logf("monitor", "event=post_deferred id={s} reason={s}", .{ id, @errorName(err) });
                 registry.restoreHeld(id, batch);
@@ -317,7 +269,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// The monitor's label, copied. Caller frees it.
         fn labelOf(app: *App, registry: *monitor.Registry, id: []const u8) ?[]u8 {
             const seen = registry.seen(app.alloc) catch return null;
             defer {
@@ -330,8 +281,6 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// The path of the file that holds everything monitor `id` printed, or
-        /// null when the session or the profile folder is unknown.
         fn outputFile(app: *App, id: []const u8) ?[]u8 {
             const home = io_mod.homeDir() orelse return null;
             const session = Session.activeSessionId(&app.main_agent) orelse return null;
@@ -346,21 +295,16 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("monitor", "event=log_failed id={s} err={s}", .{ id, @errorName(err) });
         }
 
-        /// Gives a read's output back to the entry, so a later event carries it.
         fn cancelRead(runtime: *managed_execution.Runtime, id: []const u8, reservation_id: u64) void {
             runtime.cancelDelivery(id, reservation_id) catch |err|
                 debug_trace.logf("monitor", "event=cancel_failed id={s} err={s}", .{ id, @errorName(err) });
         }
 
-        /// Writes a read's output to the monitor's file, then takes it off
-        /// the entry. Only a read that is kept gets here, so the file never
-        /// holds a read twice.
         fn finishRead(app: *App, runtime: *managed_execution.Runtime, id: []const u8, reservation_id: u64, output: []const u8) void {
             logOutput(app, id, output);
             commitRead(runtime, id, reservation_id);
         }
 
-        /// Takes a read's output off the entry once the agent has it.
         fn commitRead(runtime: *managed_execution.Runtime, id: []const u8, reservation_id: u64) void {
             runtime.commitDelivery(id, reservation_id) catch |err|
                 debug_trace.logf("monitor", "event=commit_failed id={s} err={s}", .{ id, @errorName(err) });
@@ -368,8 +312,6 @@ pub fn Runtime(comptime App: type) type {
 
         const Text = struct { body: []u8, more_lines: usize };
 
-        /// The words of one event: the new output, and for the last event
-        /// how the command ended. Caller frees `body`.
         fn eventText(app: *App, snapshot: managed_execution.Snapshot) !Text {
             const composed = try event.compose(app.alloc, snapshot.output_delta);
             if (snapshot.state == .running) return .{ .body = composed.text, .more_lines = composed.more_lines };

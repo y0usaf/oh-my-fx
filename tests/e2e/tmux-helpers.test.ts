@@ -76,8 +76,6 @@ test("pane exit matching requires the expected observed status", () => {
 });
 
 test("only tmux's errors for a server that does not run count as a gone pane", () => {
-  // The messages tmux prints when the server was killed and when its socket
-  // was never made.
   expect(tmuxReportsServerGone("no server running on /tmp/tmux-1000/fx-e2e")).toBe(true);
   expect(tmuxReportsServerGone("error connecting to /tmp/tmux-1000/fx-e2e (No such file or directory)")).toBe(true);
   expect(tmuxReportsServerGone("error connecting to /tmp/tmux-1000/fx-e2e (Connection refused)")).toBe(true);
@@ -92,9 +90,7 @@ test("a pane's status reads tmux's answer, and a tmux error that is not a gone s
   const recorded = () => 7;
   expect(paneStatusFromTmux(target, { output: "%3:0:\n" }, recorded)).toEqual({ dead: false, status: null });
   expect(paneStatusFromTmux(target, { output: "%3:1:0\n" }, recorded)).toEqual({ dead: true, status: 0 });
-  // tmux marks the pane dead before it has the exit status.
   expect(paneStatusFromTmux(target, { output: "%3:1:\n" }, recorded)).toEqual({ dead: true, status: 7 });
-  // The session is gone and the server still runs.
   expect(paneStatusFromTmux(target, { output: "::\n" }, recorded)).toEqual({ dead: true, status: 7 });
   expect(paneStatusFromTmux(target, { error: "no server running on /tmp/tmux-1000/fx" }, recorded))
     .toEqual({ dead: true, status: 7 });
@@ -120,15 +116,10 @@ tmuxTest("a session that ended while its server still runs reads as dead with it
   }
 });
 
-// A wait that times out on an ended session says why its screen is empty: the
-// program's exit status and the last 2000 bytes of its stderr, cut by bytes.
 tmuxTest("every wait on an ended session names its exit status and the last 2000 bytes of its stderr", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-ended-note-"));
   const stderrPath = join(dir, "stderr.log");
   const payload = join(dir, "payload");
-  // 3000 bytes of three-byte characters and an 11-byte end, so the last 2000
-  // bytes start on a character: 663 of them, then the end. A cut by
-  // characters would keep all 1000 of them.
   writeFileSync(payload, "€".repeat(1000) + "X_TAIL_END\n");
   const expectedTail = "€".repeat(663) + "X_TAIL_END\n";
   const waits: Record<string, (session: TmuxSession) => Promise<unknown>> = {
@@ -160,8 +151,6 @@ tmuxTest("every wait on an ended session names its exit status and the last 2000
   }
 });
 
-// A live session, and a session whose dead pane tmux keeps, show their pane,
-// so their timeouts add no ended-session note.
 tmuxTest("a wait on a live session or a kept dead pane adds no ended-session note", async () => {
   const live = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0 });
   const kept = await TmuxSession.create({ cmd: "sh -c 'exit 5'", startupWaitMs: 0, remainOnExit: true });
@@ -183,14 +172,11 @@ tmuxTest("a wait on a live session or a kept dead pane adds no ended-session not
   }
 });
 
-// waitForCursor names an ended session in its timeout too, and a cursor read
-// that fails on a live session reaches the caller unchanged.
 tmuxTest("waitForCursor's timeout names an ended session, and a live session's read error passes through", async () => {
   const ended = await TmuxSession.create({ cmd: "sh -c 'exit 7'", startupWaitMs: 0 });
   const live = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0 });
   try {
     expect(await ended.waitForSessionEnd()).toBe(true);
-    // No time to read the cursor: the timeout itself must carry the note.
     const timeoutMessage = await ended.waitForCursor(() => false, 0).then(() => "", (err: Error) => err.message);
     expect(timeoutMessage).toContain("Timed out waiting for cursor predicate");
     expect(timeoutMessage).toContain("The tmux session has ended; its program's exit status: 7.");
@@ -221,8 +207,6 @@ test("launched process PID parsing requires one direct child", () => {
 
 tmuxTest("the launched process PID skips a shell that runs the pane command as a child", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-pane-shell-"));
-  // tmux starts the pane through its default shell. This one runs the
-  // command as a child instead of replacing itself, as bash does on Linux.
   const shell = join(dir, "child-shell");
   writeFileSync(shell, '#!/bin/sh\n/bin/sh -c "$2"\nexit $?\n', { mode: 0o755 });
   const savedShell = process.env.SHELL;
@@ -235,7 +219,6 @@ tmuxTest("the launched process PID skips a shell that runs the pane command as a
     else process.env.SHELL = savedShell;
   }
   try {
-    // The watcher starts the command just after the pane starts.
     let pid = 0;
     const deadline = Date.now() + 5_000;
     while (pid === 0) {
@@ -248,7 +231,6 @@ tmuxTest("the launched process PID skips a shell that runs the pane command as a
     }
     const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8" }).trim();
     expect(name.split("/").at(-1)).toBe("sleep");
-    // The pane's direct child is the watcher shell, not the command.
     const panePid = session.panePid();
     const paneChild = parseSingleChildPid(execFileSync("pgrep", ["-P", String(panePid)], { encoding: "utf8" }), panePid);
     expect(paneChild).not.toBe(pid);
@@ -264,7 +246,6 @@ tmuxTest("reading the remain-on-exit format throws when tmux has no such pane or
   const second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
   try {
     expect(first.remainOnExitFormat().length).toBeGreaterThan(0);
-    // The server still runs, and tmux exits 0 for a target it cannot find.
     await first.kill();
     expect(() => first.remainOnExitFormat()).toThrow(`tmux found no pane ${first.name}:0.0`);
     await second.kill();
@@ -298,7 +279,6 @@ tmuxTest("a test that times out does not leave its tmux server or pane process a
     ].join("\n"),
   );
   try {
-    // The child fails by design: its first test times out. Only its leftovers matter.
     spawnSync(process.execPath, ["test", join(dir, "timed-out.test.ts")], {
       cwd: import.meta.dir,
       encoding: "utf8",
@@ -492,9 +472,6 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
     expect(existsSync(resultPath)).toBe(true);
     const observed = JSON.parse(readFileSync(resultPath, "utf8"));
     expect(observed.AI_GATEWAY_API_KEY).toBe(explicitCredential);
-    // A key the test sets itself is kept; every other stale one is gone. The
-    // Token Pass check's credits URL is the harness's closed loopback port,
-    // never a stale one.
     expect(observed.FX_RECORD_INPUT).toBe(explicitRecordInput);
     expect(observed.FX_TEST_GATEWAY_CREDITS_URL).toBe(localCreditsEnv({}).FX_TEST_GATEWAY_CREDITS_URL);
     for (const key of DEFAULT_UNSET_ENV_KEYS) {
@@ -563,8 +540,6 @@ test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () 
   expect([...switches].filter((name) => !unset.has(name)).sort()).toEqual([]);
 });
 
-/// The phases of the `workspace_capture` items that the profile's sessions
-/// saved, from whole log lines only, so it can read a log fx still writes.
 function savedCapturePhases(home: string): string[] {
   if (!existsSync(storeRoot(home))) return [];
   return savedSessionIds(home).flatMap((id) => {
@@ -576,9 +551,6 @@ function savedCapturePhases(home: string): string[] {
   });
 }
 
-// fx reads its holds in release builds. A start capture that sees its hold
-// writes the marker, and a search that sees FX_TEST_GREP_RELEASE waits for a
-// file that never comes, so the reply after it never shows.
 tmuxFxTest("test holds in the tmux server's environment never reach fx", async () => {
   const socketName = `fx-held-env-${process.pid}-${Date.now().toString(36)}`;
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-held-env-")));
@@ -586,7 +558,6 @@ tmuxFxTest("test holds in the tmux server's environment never reach fx", async (
   const workspace = join(root, "workspace");
   const stderrPath = join(root, "fx.stderr");
   const captureHeld = join(root, "capture-held");
-  // A start capture that saw its hold goes on at once after its marker.
   const captureRelease = join(root, "capture-release");
   const grepRelease = join(root, "grep-release");
   mkdirSync(join(home, ".fx"), { recursive: true });
@@ -640,7 +611,6 @@ tmuxFxTest("test holds in the tmux server's environment never reach fx", async (
     await session.waitForComposer();
     await session.sendText("Find the needle.");
     const replied = await session.waitForText(HELD_ENV_REPLY, HELD_ENV_WAIT_MS).then(() => true, () => false);
-    // The saved start capture shows that the capture passed its hold point.
     await session.waitForPane(() => savedCapturePhases(home).includes("start"), HELD_ENV_WAIT_MS);
     expect(savedCapturePhases(home)).toContain("start");
 
@@ -754,9 +724,6 @@ tmuxTest("waitForReplyAndTurnEnd waits for the turn's end, not only the reply's 
       (pane) => pane.includes("REPLY_TEXT_DONE") && pane.includes("Generating ("),
       10_000,
     );
-    // The pane now shows the text and a live turn until the release file exists. A second
-    // capture means the helper's first check of that pane did not return, while a helper that
-    // checked only the text would return at the first one.
     const capture = session.capturePane.bind(session);
     let captures = 0;
     let secondCapture!: () => void;
@@ -846,7 +813,6 @@ tmuxTest("a tmux server the harness starts ignores the developer's tmux config",
       if (savedConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
       else process.env.XDG_CONFIG_HOME = savedConfigHome;
     }
-    // tmux's defaults, from a server that loads no config at all.
     execFileSync("tmux", ["-L", referenceSocket, "-f", "/dev/null", "new-session", "-d", "-s", "reference", "sleep 30"]);
     expect(serverState(socketName, session.name)).toEqual(serverState(referenceSocket, "reference"));
   } finally {
@@ -1085,8 +1051,6 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
   }
 });
 
-// Exact JS replica of `wrappedStaticActivityLabel` (`src/ui/transcript/shimmer_runtime.zig`)
-// + `fitStatusLabel` (`src/ui/footer/render_input.zig`) so narrow-pane wrap tests match real panes.
 function wrapCut(text: string, maxWidth: number): string {
   if (text.length <= maxWidth) return text;
   const prefix = text.slice(0, maxWidth);
@@ -1104,7 +1068,7 @@ function wrapStaticActivityRow(
   const maxRows = 3;
   let rendered = chosen;
   if (chosen.length > cols) {
-    const prefix = chosen.slice(0, 2); // "• " or "⚠ " (2 columns)
+    const prefix = chosen.slice(0, 2);
     const indent = "  ";
     let remaining = chosen.slice(2);
     const lines: string[] = [];
@@ -1316,8 +1280,6 @@ test("FXC-2117: parseCompleteJsonlLines ignores a half-written trailing JSONL li
 test("firstCompleteJsonlLine reads line 1 only once it is complete", () => {
   expect(firstCompleteJsonlLine("")).toBeNull();
   expect(firstCompleteJsonlLine('{"seq":1')).toBeNull();
-  // A blank CRLF line 1 yields null even when a record follows: the helper reads
-  // only line 1, and parseCompleteJsonlLines skips blank lines (today's rule).
   expect(firstCompleteJsonlLine<{ seq: number }>("\r\n{\"seq\":2}\n")).toBeNull();
   expect(firstCompleteJsonlLine<{ seq: number }>('{"seq":1}\n{"seq":2}\n')).toEqual({ seq: 1 });
   expect(firstCompleteJsonlLine<{ seq: number }>('{"seq":1}\n{"seq')).toEqual({ seq: 1 });
@@ -1526,7 +1488,6 @@ test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting
   });
 });
 
-// Connection names are `[A-Za-z][A-Za-z0-9_-]*`, 1 to 64 bytes (src/core/config/configured_provider.zig).
 const CAUSE_ROW_CONNECTION_NAMES = [1, 5, 9, 16, 17, 48, 57, 64].map((length) =>
   ("local-ollama_node" + "abcdefghij".repeat(5)).slice(0, length)
 );
@@ -1536,7 +1497,6 @@ const STEERING_BANNERS = [
   "",
   "\n\n┋ follow-up steer",
   "\n\n┋ follow-up steer that wraps\n┋ onto a second line…",
-  // No blank line before the banner, and a bare rail line.
   "\n┋ follow-up steer",
   "\n\n┋",
 ] as const;
@@ -1677,8 +1637,6 @@ tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_B
   const home = mkdtempSync(join(tmpdir(), "fx-default-cmd-home-"));
   const env = { FX_HOME: join(home, "profile") };
   const sessions: TmuxSession[] = [];
-  // The start command names its own session in the exit-status path, so the
-  // name is masked before the default launch and the explicit launch compare.
   const startCommand = (session: TmuxSession) =>
     execFileSync(
       "tmux",

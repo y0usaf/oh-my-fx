@@ -1,7 +1,3 @@
-// Bridge self-test. Real Zig traces from labs/trace_demo.zig plus hand-written
-// controls, all checked by real TLC against tests/tla/mcp/selftest/Selftest.tla.
-//
-//   bun test ./tests/tla/drivers/mcp/bridge.test.ts
 
 import { beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -107,9 +103,6 @@ describe("controls", () => {
   });
 });
 
-// The request model's grace for a refused line that names no request (Request.tla RefusedLine and
-// GraceExpired). The steps are written by hand, as the Table writes them: a refused line has id 0, or the
-// id of the request whose stream carried it (an SSE event).
 describe("request grace controls", () => {
   const REQUEST_SPEC_DIR = join(ROOT, "tests/tla/mcp");
   const step = (seq: number, event: string, from: string, to: string, data: Record<string, number | boolean | string>): string =>

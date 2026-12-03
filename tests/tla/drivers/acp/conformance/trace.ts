@@ -1,17 +1,9 @@
-// Shared pieces of the ACP conformance driver: an ACP stdio client that keeps
-// every raw stdout line, the byte classes tests/tla/acp/AcpCommandOutput.tla
-// uses, and TLC trace validation against the stop reason, config category,
-// and command output models in tests/tla/acp/.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { TLA_ROOT, runTlc, sha256Text, writeJson } from "../../lib/tlc";
 
 const SPEC_DIR = join(TLA_ROOT, "acp");
 
-// -------------------------------------------------------------- ACP client --
-
-/// One line fx wrote to stdout: the parsed message, and whether its bytes
-/// were valid UTF-8.
 export type Line = { message: any; valid: boolean };
 
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
@@ -94,9 +86,6 @@ export class Acp {
     (this.proc.stdin as any).flush?.();
   }
 
-  /// Sends a request and reads until the response to each id in `ids`, or to
-  /// the new request alone when `ids` is empty. Permission requests are
-  /// answered as cancelled.
   async call(method: string, params: Record<string, unknown>, timeoutMs = 30_000): Promise<any> {
     const id = this.nextId++;
     this.send(id, method, params);
@@ -107,7 +96,6 @@ export class Acp {
     return this.nextId++;
   }
 
-  /// Waits until `condition` holds, re-checking each time fx writes a line.
   async until(condition: () => boolean, what: string, timeoutMs = 30_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (!condition()) {
@@ -137,8 +125,6 @@ export class Acp {
     return found;
   }
 
-  /// Closes stdin and waits for fx. `killed` is true only when the 5-second
-  /// timeout SIGKILLed fx, so the log of a clean exit is complete, and a killed one may end torn.
   async close(): Promise<{ exit: number; stderr: string; killed: boolean }> {
     if (!this.closed) (this.proc.stdin as any).end();
     let killed = false;
@@ -152,9 +138,6 @@ export class Acp {
   }
 }
 
-// ----------------------------------------------------------- byte classes --
-
-/// The class AcpCommandOutput.tla gives each byte of command output.
 export function byteClass(byte: number): string {
   if (byte < 0x80) return "A";
   if (byte < 0xc0) return "C";
@@ -164,13 +147,10 @@ export function byteClass(byte: number): string {
   return "X";
 }
 
-/// Merges each run of ASCII into one A, as AcpCommandOutputTrace.tla does.
 export function collapse(classes: string[]): string[] {
   return classes.filter((value, index) => !(value === "A" && classes[index - 1] === "A"));
 }
 
-/// The classes of progress text as fx sent it: each \xNN escape is one E,
-/// and each character is its UTF-8 bytes' classes.
 export function textClasses(text: string): string[] {
   const classes: string[] = [];
   for (let index = 0; index < text.length;) {
@@ -187,16 +167,11 @@ export function textClasses(text: string): string[] {
   return collapse(classes);
 }
 
-// ---------------------------------------------------------------- TLC side --
-
 const tla = (value: string) => JSON.stringify(value);
 const tlaSeq = (values: string[]) => `<<${values.map(tla).join(", ")}>>`;
 
 export type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 
-/// `cause` is what the scenario does to end the turn. `history` is whether the
-/// next prompt's request held the turn's prompt, or unseen when the scenario
-/// sent no next prompt.
 export type StopObservation = {
   cause: string;
   response: "prompt" | "steering";
@@ -283,7 +258,6 @@ const MODELS = {
   },
 } as const;
 
-/// Asks TLC whether one observed run is a behavior of `model`'s spec.
 export async function validate(
   model: keyof typeof MODELS,
   observations: any,

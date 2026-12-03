@@ -10,7 +10,6 @@ pub const ModeSpec = mode_contract.ModeSpec;
 pub const ToolPolicy = mode_contract.ToolPolicy;
 pub const default_mode_id = "auto";
 
-/// The CLI's `/permissions` modes, in the order ACP lists them.
 pub const all = [_]ModeSpec{
     .{ .id = "auto", .name = "Auto", .description = "Check actions with an automatic safety review instead of asking", .permission_mode = .auto },
     .{ .id = "ask", .name = "Ask", .description = "Request permission before making any changes", .permission_mode = .ask },

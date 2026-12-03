@@ -5,9 +5,6 @@ import { runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { fakeGatewayFinalText, fakeGatewayToolCall, startFakeGateway } from "./tmux-helpers";
 
-// Sessions share a stdio MCP server through one owner process: one copy per
-// launch config, one owner per profile, and a project server per repo.
-
 const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
 const FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
@@ -19,7 +16,6 @@ type Root = {
   root: string;
   home: string;
   workspace: string;
-  /** The profile folder the owner's socket lives under. */
   fxHome: string;
   profile: string;
   wire: string;
@@ -41,10 +37,6 @@ afterEach(async () => {
   cleanupRoot = null;
 });
 
-/**
- * A root with its own profile. The folder sits under `/tmp` so the owner's
- * socket path stays inside a Unix address's limit on macOS too.
- */
 function createRoot(
   label: string,
   options: { shared?: boolean; callDelayMs?: number; mode?: string; profileServer?: boolean; listReply?: string } = {},
@@ -69,14 +61,12 @@ function createRoot(
             command: process.execPath,
             args: [FIXTURE],
             enabled: true,
-            // Only an opt-out is written; true is the default.
             ...(options.shared === false ? { shared: false } : {}),
             environment: {
               FX_MCP_WIRE_LOG: wire,
               FX_MCP_PID_PATH: pid,
               FX_MCP_CALL_DELAY_MS: String(options.callDelayMs ?? 0),
               FX_MCP_MODE: options.mode ?? "normal",
-              // The raw `"result":{...}` the server lists its tools with, when a test gives one.
               ...(options.listReply === undefined ? {} : { FX_MCP_LIST_REPLY: options.listReply }),
             },
           },
@@ -130,8 +120,6 @@ function readWire(path: string): WireEntry[] {
 }
 
 function serverPids(path: string): number[] {
-  // Every message a server logs names its process, so a list or a call shows
-  // which server ran it.
   return [...new Set(readWire(path).map((entry) => entry.pid))];
 }
 
@@ -139,7 +127,6 @@ function toolCalls(path: string): WireEntry[] {
   return readWire(path).filter((entry) => entry.message.method === "tools/call");
 }
 
-/** The text fx sent the model as one tool call's result. */
 function toolResultText(body: string, callId: string): string {
   const prompt = (JSON.parse(body) as { prompt: Array<{ content?: unknown }> }).prompt;
   const part = prompt
@@ -150,8 +137,6 @@ function toolResultText(body: string, callId: string): string {
 }
 
 function isRunning(pid: number): boolean {
-  // A killed process stays visible until its parent reaps it, so a running
-  // one must also have a state. `ps` names both.
   const out = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)]).stdout.toString().trim();
   return out.length > 0 && !out.startsWith("Z");
 }
@@ -160,22 +145,15 @@ async function waitFor(label: string, predicate: () => boolean, timeoutMs = 20_0
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
-    // Polls the state the predicate reads, bounded by the deadline.
     await Bun.sleep(25);
   }
   throw new Error(`timed out waiting for ${label}`);
 }
 
-/**
- * Whether a `ps` line is the owner of `fxHome`. The owner runs as
- * `fx --fx-internal-mcp-owner <fx_home>` and takes no later argument, so its line
- * ends with the flag and the whole path, which can hold spaces.
- */
 function isOwnerLineFor(line: string, fxHome: string): boolean {
   return line.trimEnd().endsWith(` ${OWNER_MARK} ${fxHome}`);
 }
 
-/** Every owner process for `fxHome`, by its arguments. */
 function ownerPids(fxHome: string): number[] {
   const listed = Bun.spawnSync(["ps", "-ww", "-eo", "pid,stat,args"]).stdout.toString();
   const found: number[] = [];
@@ -190,7 +168,6 @@ function ownerPids(fxHome: string): number[] {
   return found;
 }
 
-/** Collects every owner seen while `poll` runs, so an owner that exits counts too. */
 function watchOwners(fxHome: string) {
   const seen = new Set<number>();
   const poll = setInterval(() => {
@@ -215,7 +192,6 @@ async function expectExited(pids: Iterable<number>, timeoutMs = 5_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (unique.every((pid) => !isRunning(pid))) return;
-    // Polls each process's exit, bounded by the deadline.
     await Bun.sleep(25);
   }
   throw new Error(`processes did not exit: ${unique.filter(isRunning).join(", ")}`);
@@ -225,23 +201,18 @@ test("an owner line counts only for its own exact fx home", () => {
   const home = "/tmp/fx-mcp-shared-abc/.fx";
   expect(isOwnerLineFor(`  101 S    /x/fx ${OWNER_MARK} ${home}`, home)).toBe(true);
   expect(isOwnerLineFor(`  101 S    /x/fx ${OWNER_MARK} ${home}  `, home)).toBe(true);
-  // A sibling home that starts with the same path is another owner.
   expect(isOwnerLineFor(`  102 S    /x/fx ${OWNER_MARK} ${home}2`, home)).toBe(false);
   expect(isOwnerLineFor(`  103 S    /x/fx ${OWNER_MARK} ${home} 2`, home)).toBe(false);
-  // Both strings in another order, or the home with no owner flag, is not an owner.
   expect(isOwnerLineFor(`  104 S    /x/fx --cwd ${home} ${OWNER_MARK} /other/.fx`, home)).toBe(false);
   expect(isOwnerLineFor(`  105 S    /x/fx ask --fx-home ${home}`, home)).toBe(false);
 });
 
 describe("shared MCP servers", () => {
   test("two fx processes share one stdio server", async () => {
-    // A slow call keeps the first session's server busy while the second
-    // joins, so both calls run on it at once.
     const root = createRoot("pair", { callDelayMs: 2_000 });
     const owners = watchOwners(root.fxHome);
     const first = ask(root, gatewayFor("PAIR_FIRST_DONE"), "Call the shared MCP tool.");
     const second = ask(root, gatewayFor("PAIR_SECOND_DONE"), "Call the shared MCP tool too.");
-    // One server is up for both sessions, run by one owner.
     await waitFor("the server", () => serverPids(root.wire).length >= 1);
     const [serverPid] = serverPids(root.wire);
     cleanupPids.add(serverPid!);
@@ -257,27 +228,17 @@ describe("shared MCP servers", () => {
     expect(JSON.parse(two.stdout).output).toContain("PAIR_SECOND_DONE");
     const calls = toolCalls(root.wire);
     expect(calls).toHaveLength(2);
-    // Both sessions' calls ran on the one server.
     expect(new Set(calls.map((call) => call.pid)).size).toBe(1);
-    // One owner served both sessions. Two fx runs that start at the same
-    // moment may each start an owner, and the one that finds the lock taken
-    // exits at once: that is the startup race working, so the owner seen
-    // serving is the one asserted, and every owner seen exits below.
     expect(seenOwners).toContain(runningOwners[0]!);
     expect(runningOwners).toHaveLength(1);
-    // The server runs under the owner, and hears the same client a session's
-    // own copy sends: fx, with the version this binary prints. The 2026 first
-    // request carries it in its metadata; `initialize` is the legacy fallback.
     const version = (await runFx(["--version"])).stdout.trim();
     const discover = readWire(root.wire).find((entry) => entry.message.method === "server/discover");
     expect(discover?.message.params?._meta?.["io.modelcontextprotocol/clientInfo"]).toEqual({ name: "fx", version });
 
-    // Both sessions are gone: the server stops and the owner exits.
     await expectExited([serverPid!, ...seenOwners]);
   }, 120_000);
 
   test("a tool the host's reading refuses takes no name through the owner: the good tool of that name reaches the model and the server", async () => {
-    // The first `a` has an `inputSchema` of `{}`, which the engine of the owner keeps and the host's reading refuses.
     const meaningless = '{"name":"a","description":"the meaningless one","inputSchema":{}}';
     const good = '{"name":"a","description":"the good one","inputSchema":{"type":"object"}}';
     const root = createRoot("same-name", { callDelayMs: 2_000, listReply: `"result":{"resultType":"complete","tools":[${meaningless},${good}]}` });
@@ -292,7 +253,6 @@ describe("shared MCP servers", () => {
     await waitFor("the server", () => serverPids(root.wire).length >= 1);
     const [serverPid] = serverPids(root.wire);
     cleanupPids.add(serverPid!);
-    // The server runs under the owner, so the session read the list the owner sent.
     const runningOwners = ownerPids(root.fxHome);
     expect(runningOwners).toHaveLength(1);
     expect(parentOf(serverPid!)).toBe(runningOwners[0]!);
@@ -301,11 +261,9 @@ describe("shared MCP servers", () => {
     const seenOwners = owners.stop();
     expect(result.code, result.stderr || result.stdout).toBe(0);
     expect(JSON.parse(result.stdout).output).toContain("SAME_NAME_DONE");
-    // The model was shown the good tool and got its result.
     expect(gateway.requests[1]?.body ?? "").toContain("the good one");
     expect(gateway.requests[1]?.body ?? "").not.toContain("the meaningless one");
     expect(toolResultText(gateway.requests[2]?.body ?? "", "call_a")).toContain("MODERN_MCP_TOOL_RESULT");
-    // The server got the model's call, by the name `a`.
     expect(toolCalls(root.wire).map((entry) => (entry.message as { params?: { name?: string } }).params?.name)).toEqual(["a"]);
     await expectExited([serverPid!, ...seenOwners]);
   }, 120_000);
@@ -325,7 +283,6 @@ describe("shared MCP servers", () => {
     const seenOwners = owners.stop();
     expect(result.code, result.stderr || result.stdout).toBe(0);
     expect(JSON.parse(result.stdout).output).toContain("SAME_NAME_PRIVATE_DONE");
-    // No owner ran: the session's own engine read the list.
     expect(seenOwners).toEqual([]);
     expect(gateway.requests[1]?.body ?? "").toContain("the good one");
     expect(gateway.requests[1]?.body ?? "").not.toContain("the meaningless one");
@@ -349,8 +306,6 @@ describe("shared MCP servers", () => {
               env: {
                 FX_MCP_WIRE_LOG: root.wire,
                 FX_MCP_PID_PATH: root.pid,
-                // Slow enough that both copies are still running while their
-                // parents and start directories are read.
                 FX_MCP_CALL_DELAY_MS: "3000",
               },
             },
@@ -374,7 +329,6 @@ describe("shared MCP servers", () => {
       ask(root, alphaGateway, "Call the project MCP tool.", repos[0]),
       ask(root, betaGateway, "Call the project MCP tool.", repos[1]),
     ]);
-    // Each repo runs its own copy, both under the one owner.
     await waitFor("both servers", () => serverPids(root.wire).length >= 2);
     const pids = serverPids(root.wire);
     const runningOwners = ownerPids(root.fxHome);
@@ -390,10 +344,6 @@ describe("shared MCP servers", () => {
     for (const result of results) expect(result.code, result.stderr || result.stdout).toBe(0);
     expect(JSON.parse(results[0]!.stdout).output).toContain("REPOS_ALPHA_DONE");
     expect(JSON.parse(results[1]!.stdout).output).toContain("REPOS_BETA_DONE");
-    // The same launch config in two repos has two start directories, so two
-    // keys and two servers, both in the one owner. A cold start may race two
-    // owners and the loser exits at once, so the one serving is the one
-    // asserted, and every owner seen exits below.
     expect(seenOwners).toContain(runningOwners[0]!);
     expect(runningOwners).toHaveLength(1);
 
@@ -416,17 +366,14 @@ describe("shared MCP servers", () => {
     const calls = toolCalls(root.wire);
     expect(calls).toHaveLength(2);
     expect(new Set(calls.map((call) => call.pid)).size).toBe(2);
-    // Nothing opted in, so no owner was started at all.
     expect(seenOwners).toEqual([]);
     await expectExited(pids);
   }, 120_000);
 
   test("an owner killed during a call leaves that call lost and the next call working", async () => {
-    // The call never answers, so it is in flight when the owner dies.
     const root = createRoot("kill", { mode: "stall_operation" });
     const firstGateway = gatewayFor("KILLED_CALL_DONE");
     const first = ask(root, firstGateway, "Call the shared MCP tool.");
-    // The fixture lists its tools, then the call arrives and stalls.
     await waitFor("the stuck call", () => toolCalls(root.wire).length >= 1);
     const [serverPid] = serverPids(root.wire);
     cleanupPids.add(serverPid!);
@@ -443,7 +390,6 @@ describe("shared MCP servers", () => {
       "MCP server 'fixture' ended the call: the server went away. The tool may have run.",
     );
 
-    // The next call starts a new owner and a new server.
     const profile = JSON.parse(readFileSync(root.profile, "utf8"));
     profile.mcp.fixture.environment.FX_MCP_MODE = "normal";
     writeFileSync(root.profile, JSON.stringify(profile));
@@ -486,9 +432,6 @@ describe("shared MCP servers", () => {
   }, 120_000);
 });
 
-// The tests above start two copies of one fixture with one FX_MCP_PID_PATH.
-// Each copy must write its pid file whole without touching the other's temp
-// file, or one crashes on start and fx restarts it after a backoff.
 describe("stdio MCP fixtures that share one pid path", () => {
   const ROUNDS = 40;
   const errorLine = (stderr: string) => stderr.split("\n").find((line) => /error/i.test(line)) ?? stderr.trim();

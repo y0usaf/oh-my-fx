@@ -1,12 +1,4 @@
 #!/usr/bin/env bash
-# fx-indexer keeps native workspace discovery in src/core/indexer behind one
-# front door, indexer.zig. Code outside imports only that file. The indexer
-# imports only the standard library, its own files, and fx's shared io.zig and
-# debug_trace.zig, and it never starts a process: it reads repository metadata
-# as data, so a repository's configuration can never make it run a program.
-# @-completion and the glob and grep tools list files only through it, so
-# their production code, everything above each file's first test, never
-# starts a process either.
 
 set -euo pipefail
 
@@ -17,8 +9,6 @@ source scripts/zig-imports.sh
 
 folder="src/core/indexer"
 
-# src/unit_test_files.zig imports every file with tests for the unit test
-# shards; it is a generated, test-only list, not a dependency.
 zig_imports --untracked -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" > "$zig_imports_dir/outside"
 reaching_in=""
 while read_import; do

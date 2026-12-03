@@ -1,17 +1,3 @@
-// Loaded into fx with DYLD_INSERT_LIBRARIES by driver.ts in this folder. It
-// looks at every block the process gives back to libc and appends a line to
-// the file named by FX_SECRET_SCAN_RECORD for each block that still holds one
-// of the markers listed, one per line, in the file named by
-// FX_SECRET_SCAN_MARKERS:
-//
-//   free <bytes> <marker>   free() took the block back as it was
-//   move <bytes> <marker>   realloc() moved the block and took the old one back
-//
-// <marker> is the marker's line number, from 0. The markers come from a file
-// rather than the environment, so a copy fx makes of its environment never
-// holds one. It writes "loaded <pid>" when it starts, so the driver knows it
-// ran. macOS only: it replaces free and realloc through dyld's __interpose
-// section and sizes each block with malloc_size.
 #include <fcntl.h>
 #include <malloc/malloc.h>
 #include <stdio.h>
@@ -60,7 +46,6 @@ __attribute__((constructor)) static void start(void) {
     note("loaded", (size_t)marker_count, (long)getpid());
 }
 
-// The first marker the n bytes at p hold, or -1.
 static int find(const void *p, size_t n) {
     for (int i = 0; i < marker_count; i++) {
         if (n >= marker_lens[i] && memmem(p, n, markers[i], marker_lens[i])) return i;

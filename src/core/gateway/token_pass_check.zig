@@ -1,13 +1,3 @@
-//! Finds out whether the team of the AI Gateway credential has Token Pass.
-//! When a session starts, fx takes the answer it saved for the team, then
-//! asks the credits endpoint in the background, as `/credits` does, and
-//! saves the new answer. A team with Token Pass starts a new session on the
-//! Token Pass default model when nothing else chose the model. Without a
-//! saved answer, what depends on the answer waits up to
-//! `first_prompt_wait_ms` after the check starts: in the app and `fx ask`,
-//! the first prompt only when nothing already chose a model; in ACP, a new
-//! session when nothing chose a model and any prompt (so side calls, such as
-//! the title, know the team).
 const std = @import("std");
 const builtin = @import("builtin");
 const credentials = @import("../auth/credentials.zig");
@@ -26,21 +16,15 @@ const credits_lookup = @import("credits_lookup.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// How long after a check starts a new session or its first prompt waits
-/// for an answer fx has not saved before.
 pub const first_prompt_wait_ms: i64 = 2_000;
 
 const Identity = [token_pass.identity_len]u8;
 
-/// How the check names a credential's team: `asked` for this run, and
-/// `saved_as` for the saved answer, when fx keeps one for the credential.
 pub const Named = struct {
     asked: Identity,
     saved_as: ?Identity,
 };
 
-/// The name of the credential's team, or null when fx does not check it:
-/// a credential that is not for AI Gateway, or one a host manages.
 pub fn name(alloc: Allocator, source: credentials.Source, api_key: ?[]const u8, account: ?[]const u8, team: ?[]const u8) ?Named {
     var named: Named = .{ .asked = undefined, .saved_as = null };
     switch (source) {
@@ -70,14 +54,8 @@ pub fn name(alloc: Allocator, source: credentials.Source, api_key: ?[]const u8, 
     return named;
 }
 
-/// The longest OIDC token whose claims fx reads to name its team.
 const max_oidc_token_bytes: usize = 16 * 1024;
 
-/// The team and project a Vercel OIDC token names in its `owner_id` and
-/// `project_id` claims, joined by a zero byte, or null when the token is not
-/// a JWT with both. The claims stay the same as the token renews. fx uses
-/// them only to name the saved answer, so it does not check the signature.
-/// Caller owns the result.
 fn oidcSubject(alloc: Allocator, token: []const u8) ?[]u8 {
     if (token.len > max_oidc_token_bytes) return null;
     var wiping: secret.Wiping = .init(alloc);
@@ -94,8 +72,6 @@ fn claimString(claims: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return value.string;
 }
 
-/// What a credits reply says about the team's Token Pass, or null when it
-/// says nothing or the request failed.
 pub fn answerOf(snapshot: output_contracts.CreditsSnapshot) ?token_pass.Answer {
     if (snapshot.err_message != null) return null;
     if (snapshot.token_pass != null) return .has_pass;
@@ -103,35 +79,20 @@ pub fn answerOf(snapshot: output_contracts.CreditsSnapshot) ?token_pass.Answer {
     return null;
 }
 
-/// Whether a check may save the answer it gets, or only read the saved one.
 pub const SavedAnswerUse = enum { read_and_save, read_only };
 
-/// For `fx ask` and ACP: the answer saved for the team, refreshed by a
-/// credits check that runs while the session works. Without a saved answer,
-/// what depends on it waits for the check with `awaitAnswer`, as the first
-/// prompt in the app does.
 pub const Check = struct {
     lookup: credits_lookup.Lookup = .{},
     named: Named,
     home: ?[]const u8,
-    /// Whether a fresh answer is saved in `home`. A run that must leave no
-    /// durable state, such as `fx ask --no-save`, reads the saved answer only.
     use: SavedAnswerUse = .read_and_save,
     has_pass: bool = false,
-    /// Whether the credits check answered in this run.
     answered: bool = false,
     had_saved: bool = false,
-    /// On the awake clock.
     started_ms: ?i64 = null,
-    /// Guards the lookup and the answer after `begin`: ACP's prompt thread
-    /// waits for the answer while its reader takes it for other requests.
     mutex: std.Io.Mutex = .init,
-    /// The threads that wait on the lookup without the lock
-    /// (`awaitFinishUnlocked`).
     waiters: u32 = 0,
 
-    /// Starts from the saved answer and never waits. Runs before any other
-    /// thread uses the check.
     pub fn begin(
         self: *Check,
         alloc: Allocator,
@@ -143,8 +104,6 @@ pub const Check = struct {
         self.has_pass = saved == .has_pass;
         token_pass_team.publishAnswer(saved, false);
         if (comptime builtin.single_threaded) return;
-        // A login that is due for renewal has no token yet; the saved answer
-        // stands, and the next run asks.
         if (input.credential == null) {
             debug_trace.logf("token_pass", "check skipped reason=no_token saved={s}", .{answerLabel(saved)});
             return;
@@ -157,14 +116,9 @@ pub const Check = struct {
         debug_trace.logf("token_pass", "check started saved={s}", .{answerLabel(saved)});
     }
 
-    /// Waits while fx knows nothing of the team (`requestWaitMs`), or until
-    /// `cancel` is set. The lookup wakes the wait when it finishes, and
-    /// `wakeWaiter` once `cancel` is set.
     pub fn awaitAnswer(self: *Check, alloc: Allocator, cancel: ?*const std.atomic.Value(bool)) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        // Read before each look at the answer and the cancel flag, so a
-        // wake after the look ends the wait that follows it.
         var seen = self.lookup.wakeCount();
         var wait_ms = self.takeAnswerLocked(alloc);
         if (wait_ms == 0) return;
@@ -186,19 +140,12 @@ pub const Check = struct {
         if (self.lookup.task != null) debug_trace.logf("token_pass", "check wait ended without an answer wait_ms={d}", .{first_prompt_wait_ms});
     }
 
-    /// Ends a wait in `awaitAnswer` at once, so it looks at its cancel flag
-    /// again. Call it after setting that flag.
     pub fn wakeWaiter(self: *Check) void {
-        // The lock keeps the lookup's task, which the wait sleeps on, from
-        // being taken and freed meanwhile.
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         self.lookup.wake();
     }
 
-    /// Waits up to `wait_ms` for the lookup without the lock, so another
-    /// thread takes the answer meanwhile. The lookup's task, whose wake
-    /// count this waits on, stays until the wait ends (`waiters`).
     fn awaitFinishUnlocked(self: *Check, seen: u32, wait_ms: i64) std.Io.Cancelable!void {
         self.waiters += 1;
         self.mutex.unlock(io_mod.getIo());
@@ -233,8 +180,6 @@ pub const Check = struct {
     }
 
     fn pollLocked(self: *Check, alloc: Allocator) void {
-        // A waiter takes the answer once it wakes; taking it frees the task
-        // it waits on.
         if (self.waiters > 0) return;
         var result = self.lookup.take() orelse return;
         defer result.deinit();
@@ -245,15 +190,9 @@ pub const Check = struct {
             token_pass_team.publishAnswer(fresh, true);
             self.keepAnswer(alloc, fresh);
         }
-        // Logged once the answer is saved, so a reader of the trace finds
-        // the file current.
         debug_trace.logf("token_pass", "check answered answer={s}", .{answerLabel(answer)});
     }
 
-    /// Takes the catalog's Token Pass marks as the team's answer while AI
-    /// Gateway has given none in this run (`token_pass_team.catalogAnswers`),
-    /// and saves it when the check saves answers (`use`). Returns true when
-    /// it changed what fx knows.
     pub fn observeCatalog(self: *Check, alloc: Allocator) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -269,7 +208,6 @@ pub const Check = struct {
         return true;
     }
 
-    /// Saves `answer` for the team, unless the run saves nothing.
     fn keepAnswer(self: *const Check, alloc: Allocator, answer: token_pass.Answer) void {
         if (self.use == .read_only) return;
         const dir = self.home orelse return;
@@ -277,12 +215,9 @@ pub const Check = struct {
         saveAnswer(alloc, dir, &id, answer);
     }
 
-    /// Takes an answer that has arrived, then stops the check. `reason`
-    /// names why, for the trace, when the check had not answered.
     pub fn finish(self: *Check, alloc: Allocator, reason: []const u8) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        // The caller ends every thread that waits on the check first.
         std.debug.assert(self.waiters == 0);
         self.pollLocked(alloc);
         _ = self.observeCatalogLocked(alloc);
@@ -291,8 +226,6 @@ pub const Check = struct {
     }
 };
 
-/// The wait counts from the check's start, not from the request, so later
-/// requests never wait longer than the first.
 fn firstWaitLeftMs(started_ms: ?i64, now_ms: i64) i64 {
     const started = started_ms orelse return 0;
     return @max(0, started + first_prompt_wait_ms - now_ms);
@@ -308,58 +241,35 @@ pub fn answerLabel(answer: ?token_pass.Answer) []const u8 {
     return if (answer) |value| @tagName(value) else "none";
 }
 
-/// The interactive app's check: one at a time, once per credential and team.
 pub const State = struct {
     lookup: credits_lookup.Lookup = .{},
-    /// The credential and team the last check asked about.
     asked: ?Identity = null,
-    /// Where the running check's answer is saved, when fx keeps one.
     saved_as: ?Identity = null,
-    /// The latest answer for that team: the saved one, then the check's.
     answer: ?token_pass.Answer = null,
-    /// When the running check started, on the awake clock.
     started_ms: ?i64 = null,
-    /// Whether fx had a saved answer when the running check started.
     had_saved: bool = false,
-    /// Whether this run's start model is decided. Once the first check
-    /// answers or the first prompt goes out, fx no longer changes the model.
     start_settled: bool = false,
-    /// Whether AI Gateway or the catalog's marks answered for the team in
-    /// this run. A saved answer alone does not count.
     heard: bool = false,
-    /// Whether fx itself put the session on the Token Pass default.
     fx_moved_to_default: bool = false,
-    /// Whether this run's transcript says Token Pass is active.
     default_noted: bool = false,
-    /// Where `main_agent`'s own start model came from (`startup.model_source`).
     start_model_source: config_runtime.ModelSource = .compiled_default,
 
     pub fn deinit(self: *State) void {
         self.lookup.deinit();
     }
 
-    /// Ends this run's start-model decision: once the user chooses a model,
-    /// fx no longer changes it, whatever the check answers later.
     pub fn settle(self: *State, reason: []const u8) void {
-        // A model the user chose never gets the Token Pass line.
         self.fx_moved_to_default = false;
         if (self.start_settled) return;
         self.start_settled = true;
         debug_trace.logf("token_pass", "start model settled reason={s}", .{reason});
     }
 
-    /// Whether the transcript can now say Token Pass is active: fx moved the
-    /// session to the Token Pass default, the session still runs it, and an
-    /// answer from this run, not only a saved one, says the team has a pass
-    /// after the check has finished. Written once per run.
     pub fn shouldNoteDefault(self: *const State, check_running: bool, status_active: bool, model_is_default: bool) bool {
         return !self.default_noted and !check_running and self.heard and status_active and
             self.fx_moved_to_default and model_is_default;
     }
 
-    /// Whether the session's first prompt waits for the running check: only
-    /// while fx knows nothing of the team, from a saved answer or from AI
-    /// Gateway, such as a catalog that marks Token Pass models.
     pub fn holdsFirstPrompt(self: *const State, now_ms: i64) bool {
         if (self.start_settled or self.had_saved or self.answer != null) return false;
         return firstWaitLeftMs(self.started_ms, now_ms) > 0;
@@ -380,8 +290,6 @@ test "token pass check: a credential is named without its secret, and saved only
     try std.testing.expectEqualSlices(u8, &key.asked, &name(alloc, .stored_key, "vck_example", null, null).?.asked);
     try std.testing.expect(!std.mem.eql(u8, &key.asked, &name(alloc, .ai_gateway_api_key, "vck_other", null, null).?.asked));
 
-    // An OIDC token without the team and project claims is asked about for
-    // this run only.
     const opaque_token = name(alloc, .vercel_oidc_token, "oidc-token", null, "example-team").?;
     try std.testing.expect(opaque_token.saved_as == null);
     try std.testing.expect(name(alloc, .ai_gateway_api_key, null, null, null) == null);
@@ -414,7 +322,6 @@ test "token pass check: an OIDC token is saved under the team and project it nam
 
     const named = name(alloc, .vercel_oidc_token, first, null, null).?;
     try std.testing.expect(named.saved_as != null);
-    // A renewed token keeps its team's saved answer; another team has its own.
     try std.testing.expectEqualSlices(u8, &named.saved_as.?, &name(alloc, .vercel_oidc_token, renewed, null, null).?.saved_as.?);
     try std.testing.expect(!std.mem.eql(u8, &named.saved_as.?, &name(alloc, .vercel_oidc_token, other, null, null).?.saved_as.?));
     try std.testing.expect(name(alloc, .vercel_oidc_token, partial, null, null).?.saved_as == null);
@@ -441,7 +348,6 @@ test "token pass check: naming an OIDC token gives back no block that still hold
 
 test "token pass check: a credits reply answers only when it names Token Pass" {
     try std.testing.expectEqual(token_pass.Answer.has_pass, answerOf(.{ .token_pass = .{ .remaining = "12.00" } }).?);
-    // A balance the Gateway could not read still means an active Token Pass.
     try std.testing.expectEqual(token_pass.Answer.has_pass, answerOf(.{ .token_pass = .{} }).?);
     try std.testing.expectEqual(token_pass.Answer.no_pass, answerOf(.{ .no_token_pass = true }).?);
     try std.testing.expect(answerOf(.{ .balance = "4.00" }) == null);
@@ -455,8 +361,6 @@ test "token pass check: the first prompt waits only for an answer fx has not sav
     try std.testing.expect(!state.holdsFirstPrompt(1_000 + first_prompt_wait_ms));
     state.had_saved = true;
     try std.testing.expect(!state.holdsFirstPrompt(1_000));
-    // An answer from AI Gateway, such as a catalog's Token Pass marks, ends
-    // the wait too.
     state = .{ .started_ms = 1_000, .answer = .has_pass };
     try std.testing.expect(!state.holdsFirstPrompt(1_000));
     state = .{ .started_ms = 1_000, .start_settled = true };
@@ -469,21 +373,17 @@ test "token pass check: a request waits only while nothing is known of the team,
     const named: Named = .{ .asked = @splat(0), .saved_as = null };
     var check: Check = .{ .named = named, .home = null, .started_ms = 1_000 };
     try std.testing.expectEqual(first_prompt_wait_ms, check.requestWaitMs(true, 1_000));
-    // The wait counts from the check's start, not from the request.
     try std.testing.expectEqual(@as(i64, 1), check.requestWaitMs(true, 1_000 + first_prompt_wait_ms - 1));
     try std.testing.expectEqual(@as(i64, 0), check.requestWaitMs(true, 1_000 + first_prompt_wait_ms));
     try std.testing.expectEqual(@as(i64, 0), check.requestWaitMs(true, 1_000 + 2 * first_prompt_wait_ms));
-    // A check that ended, with or without an answer, holds nothing.
     try std.testing.expectEqual(@as(i64, 0), check.requestWaitMs(false, 1_000));
 
-    // A saved answer, this run's answer, or the catalog's marks end the wait.
     check = .{ .named = named, .home = null, .started_ms = 1_000, .had_saved = true };
     try std.testing.expectEqual(@as(i64, 0), check.requestWaitMs(true, 1_000));
     check = .{ .named = named, .home = null, .started_ms = 1_000, .answered = true };
     try std.testing.expectEqual(@as(i64, 0), check.requestWaitMs(true, 1_000));
     check = .{ .named = named, .home = null, .started_ms = 1_000, .has_pass = true };
     try std.testing.expectEqual(@as(i64, 0), check.requestWaitMs(true, 1_000));
-    // A check that never started holds nothing.
     check = .{ .named = named, .home = null };
     try std.testing.expectEqual(@as(i64, 0), check.requestWaitMs(true, 1_000));
 }
@@ -511,7 +411,6 @@ test "token pass check: a run that saves nothing takes the catalog's marks as th
         switch (use) {
             .read_only => {
                 try std.testing.expect(saved == null);
-                // Not even the profile folder.
                 try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), ".fx", .{}));
             },
             .read_and_save => try std.testing.expectEqual(token_pass.Answer.has_pass, saved.?),
@@ -520,7 +419,6 @@ test "token pass check: a run that saves nothing takes the catalog's marks as th
 }
 
 const HeldCredits = @import("credits_lookup_testing.zig").HeldCredits;
-/// How long a test waits for a released credits lookup to end.
 const test_lookup_limit_ms: i64 = 10_000;
 
 fn expectLookupDone(done: *std.Io.Event) !void {
@@ -530,7 +428,6 @@ fn expectLookupDone(done: *std.Io.Event) !void {
     const deadline = limit.toDeadline(zio);
     while (!done.isSet()) {
         done.waitTimeout(zio, deadline) catch |err| switch (err) {
-            // A spurious wakeup also ends the wait, before the deadline.
             error.Timeout => if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= test_lookup_limit_ms) {
                 return error.CreditsLookupDidNotFinish;
             },
@@ -563,8 +460,6 @@ test "token pass check: a run that saves nothing starts from the saved answer an
         var credits: HeldCredits = .{ .has_pass = true };
         var check: Check = .{ .named = named, .home = home, .use = use };
         check.begin(alloc, credits.provider(), .{ .credential = "credential", .tenant = "tenant" });
-        // A failed check below must not leave the lookup reading `credits`
-        // after this scope; a second `finish` does nothing.
         errdefer {
             credits.release();
             check.finish(alloc, "test_failed");
@@ -576,7 +471,6 @@ test "token pass check: a run that saves nothing starts from the saved answer an
         const lookup = check.lookup.task orelse return error.CreditsLookupNotStarted;
         try expectLookupDone(&lookup.done);
         check.finish(alloc, "test_finished");
-        // The check's answer counts for this run either way.
         try std.testing.expect(check.answered and check.has_pass);
         const after = try readSavedAnswers(alloc, tmp.dir);
         defer alloc.free(after);
@@ -588,30 +482,23 @@ test "token pass check: a run that saves nothing starts from the saved answer an
 }
 
 test "token pass check: the transcript says Token Pass is active only once it is known in this run" {
-    // fx moved the session to the Token Pass default, and this run's answer
-    // says the team has a pass.
     var state: State = .{ .heard = true, .fx_moved_to_default = true };
     try std.testing.expect(state.shouldNoteDefault(false, true, true));
 
-    // A saved answer alone, or a check still running, is not enough yet.
     state.heard = false;
     try std.testing.expect(!state.shouldNoteDefault(false, true, true));
     state.heard = true;
     try std.testing.expect(!state.shouldNoteDefault(true, true, true));
 
-    // No pass, or a session no longer on the Token Pass default.
     try std.testing.expect(!state.shouldNoteDefault(false, false, true));
     try std.testing.expect(!state.shouldNoteDefault(false, true, false));
 
-    // Once per run.
     state.default_noted = true;
     try std.testing.expect(!state.shouldNoteDefault(false, true, true));
 
-    // A model the user chose never gets the line.
     state = .{ .heard = true, .fx_moved_to_default = true };
     state.settle("model_choice");
     try std.testing.expect(!state.shouldNoteDefault(false, true, true));
-    // Even when the start model was already settled by the first prompt.
     state = .{ .heard = true, .fx_moved_to_default = true, .start_settled = true };
     state.settle("model_choice");
     try std.testing.expect(!state.shouldNoteDefault(false, true, true));

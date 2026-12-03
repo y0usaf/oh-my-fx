@@ -74,8 +74,6 @@ class Toolchain:
     clang: pathlib.Path
     libllvm: pathlib.Path
     ir_size: pathlib.Path
-    # The platform module that builds `target` (scripts/pgso/platforms.py),
-    # and its native tools.
     platform: Any
     tools: Any
     profile_runtime: pathlib.Path
@@ -91,7 +89,6 @@ class Toolchain:
         llvm_bin: str,
         target: str,
     ) -> "Toolchain":
-        # Platform modules import this one, so load the registry here.
         from scripts.pgso import platforms
 
         host = platforms.for_target(target)

@@ -1,29 +1,9 @@
 #!/usr/bin/env python3
-"""Rewrite Zig sources off the std APIs that Zig 0.17 deprecates or renamed.
-
-usage: migrate.py [--write] PATH...   (directories are searched for .zig files)
-
-Without --write it only reports what it would change. Only exact renames are
-automated: each rule maps an old std name to the declaration it forwards to in
-0.17, so behavior cannot change. Strings, multiline strings, character
-literals, and comments are never edited. Sites that need judgment are printed
-as NOTE lines and left alone.
-
-Afterwards run `zig fmt` with Zig 0.17 (it rewrites @intFromEnum and
-@enumFromInt), then check_deprecated.py for what remains: `**`, errdefer
-captures, copyForwards, allocators, and the other non-mechanical changes.
-Directories are searched for .zig files; symbolic links and files that are
-not regular files are skipped there, and a file is never written through a
-link. A file that cannot be read or is not UTF-8 is named, the run goes on
-with the others, and the exit status is 1.
-Reads and writes only the given files; no network access.
-"""
 import os
 import re
 import sys
 from collections import Counter
 
-# Running a script must leave no __pycache__ next to it in the user's tree.
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from zig_source import (  # noqa: E402
@@ -40,7 +20,6 @@ BUILTIN = '@import("builtin")'
 
 
 def first_arg(text, mask, open_paren):
-    """Return (arg_start, arg_end, comma_index) for the first call argument."""
     depth, i = 0, open_paren + 1
     while i < len(text):
         if mask[i]:
@@ -58,7 +37,6 @@ def first_arg(text, mask, open_paren):
 
 
 def migrate(path, text):
-    """Return (new_text, Counter of applied rules, list of NOTE strings)."""
     mask = code_mask(text)
     lines = Lines(text)
     edits, notes = [], []
@@ -94,7 +72,6 @@ def migrate(path, text):
                     add(m.start(), m.end(), prefix + "." + renames[old], module + "." + old)
 
     # @import("builtin") fields: os/cpu/abi/object_format move under target, and
-    # mode is optimize, whose old tags no longer work with == and !=.
     builtin_refs = [re.escape(b) for b in aliases(text, BUILTIN)] + [re.escape(BUILTIN)]
     ref = r"(?:" + START + r"(?:" + "|".join(builtin_refs[:-1]) + r")|" + builtin_refs[-1] + r")" if builtin_refs[:-1] else builtin_refs[-1]
     for field, new in BUILTIN_FIELDS.items():
@@ -114,13 +91,10 @@ def migrate(path, text):
         if dot not in compared and mask[m.start()] and all(mask[dot:m.end()]):
             notes.append(f"{path}:{line(m.start())}: builtin.mode is builtin.optimize; rename it and map old tags (.Debug -> .debug, .ReleaseSafe -> .safe, ...) by hand")
 
-    # Old optimize tags where the type is known to be std.lang.Optimize: the
-    # `.optimize` option field and comparisons with a variable named optimize.
     tags = "|".join(OPTIMIZE_TAGS)
     for m in re.finditer(r"((?<![\w])\.optimize\s*=\s*|" + START + r"optimize\s*(?:==|!=)\s*)\.(" + tags + r")\b", text):
         add(m.start(), m.end(), m.group(1) + "." + OPTIMIZE_TAGS[m.group(2)], "optimize tag")
 
-    # std.fmt.allocPrint(alloc, ...) -> alloc.print(...).
     for prefix in {"std.fmt"} | fmt_aliases:
         for m in re.finditer(START + re.escape(prefix) + r"\.(allocPrint(?:Sentinel)?)\b", text):
             if not all(mask[m.start():m.end()]):
@@ -142,14 +116,12 @@ def migrate(path, text):
                 continue
             receiver = alloc if SIMPLE_ALLOC.match(alloc) else f"({alloc})"
             method = "print" if m.group(1) == "allocPrint" else "printSentinel"
-            # Keep the layout after the comma: a newline stays, spaces go.
             k = comma + 1
             while k < len(text) and text[k] in " \t":
                 k += 1
             tail_start = k if (k < len(text) and text[k] != "\n") else comma + 1
             edits.append((m.start(), tail_start, f"{receiver}.{method}(", "std.fmt." + m.group(1)))
 
-    # Earliest start wins, then the longest match.
     edits.sort(key=lambda e: (e[0], -(e[1] - e[0])))
     kept, last_end = [], -1
     for e in edits:
@@ -163,7 +135,6 @@ def migrate(path, text):
     pieces.append(text[pos:])
     out = "".join(pieces)
 
-    # Drop file-level aliases that the edits left unused.
     for target in ("std.fmt", "std.fs"):
         for a in aliases(out, target):
             uses = len(re.findall(START + re.escape(a) + r"\b", out))

@@ -1,19 +1,3 @@
-//! `fx mcp call TOOL [JSON | -]`: runs one of the session's MCP tools from
-//! a command that fx's shell tool runs, through the session's bridge
-//! (`mcp_call_bridge.zig`). It prints just the tool's data on stdout, so
-//! the command can write it to a file or pipe it into `jq`, and only what
-//! the command prints reaches the model. When stdout is not a terminal, one
-//! stderr line describes the data (`shapeSummary`), so the agent can filter
-//! it without first inspecting it.
-//!
-//! The call meets the same permission rules, prompt, and review as a direct
-//! call of the tool by the agent that ran the command. It works while that
-//! command runs. When the shell call that started the command returns first,
-//! a call waits until a shell call follows the command with `interact`.
-//!
-//! `fx mcp call list SERVER`, `search QUERY`, and `help TOOL` print plain
-//! text about the tools that agent may use, so a command can find a tool and
-//! learn its arguments the same way.
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -29,21 +13,13 @@ const wire = @import("mcp_call_wire.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-/// What `fx mcp call` exits with.
 pub const exit = struct {
     pub const ok: u8 = 0;
-    /// The call failed, or the connection to fx was lost.
     pub const failed: u8 = 1;
-    /// A usage mistake, as for every `fx mcp` verb.
     pub const usage: u8 = 2;
-    /// No running fx shell command to reach: outside fx, after the command
-    /// ended, no shell call followed within 2 minutes, or another fx version.
     pub const unavailable: u8 = 3;
-    /// fx had no room for the call within its wait; nothing ran.
     pub const busy: u8 = 4;
-    /// Permission was not granted; nothing ran.
     pub const denied: u8 = 5;
-    /// The tool ran and returned an error.
     pub const tool_error: u8 = 6;
 };
 
@@ -54,19 +30,13 @@ pub const Reply = struct {
 
 pub const CallError = error{ MalformedReply, UnsupportedReply, ConnectionLost, OutOfMemory, FxBusy };
 
-/// What `fx mcp call` was asked: a tool to run, or a question about tools.
 pub const Command = union(enum) {
-    /// `arguments` is the JSON argument, `-` for stdin, or null for none.
     call: struct { tool: []const u8, arguments: ?[]const u8 },
-    /// A server's name.
     list: []const u8,
-    /// What to look for.
     search: []const u8,
-    /// A tool's name.
     help: []const u8,
 };
 
-/// Sends one request to the bridge at `socket_path` and reads its whole reply.
 pub fn call(
     arena: Allocator,
     io: std.Io,
@@ -88,7 +58,6 @@ pub fn call(
         error.ReadFailed => return error.ConnectionLost,
     }) orelse return error.ConnectionLost;
     const header = try wire.parseHeader(arena, line);
-    // A reply carries at most the bridge's result limit and a short message.
     if (header.bytes > capability_mod.max_result_bytes + 64 * 1024) return error.MalformedReply;
     const bytes = reader.interface.readAllocAll(arena, @intCast(header.bytes)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -97,15 +66,8 @@ pub fn call(
     return .{ .header = header, .bytes = bytes };
 }
 
-/// Whether a listen queue that is full refuses a new connection, as on macOS,
-/// rather than making it wait, as on Linux.
 const full_queue_refuses = builtin.target.os.tag.isDarwin();
 
-/// Connects to the bridge. A bridge with its most connections open lets new
-/// clients wait in its listen queue. Where a full queue refuses a connection,
-/// the client connects again, with a growing pause, for up to `wait_ms`, then
-/// fails with `error.FxBusy`. A refused connection sent nothing, so this
-/// never sends a request twice.
 fn connect(io: std.Io, address: *const std.Io.net.UnixAddress, wait_ms: u32) (std.Io.net.UnixAddress.ConnectError || error{FxBusy})!std.Io.net.Stream {
     if (comptime !full_queue_refuses) return address.connect(io);
     const started_ms = io_mod.awakeMilliTimestamp();
@@ -114,7 +76,6 @@ fn connect(io: std.Io, address: *const std.Io.net.UnixAddress, wait_ms: u32) (st
         return address.connect(io) catch |err| {
             if (err != error.ConnectionRefused) return err;
             if (io_mod.awakeMilliTimestamp() - started_ms >= wait_ms) return error.FxBusy;
-            // Nothing announces room in another process's listen queue, so it pauses.
             io_mod.sleep(pause_ms * std.time.ns_per_ms);
             pause_ms = @min(pause_ms * 2, 500);
             continue;
@@ -122,8 +83,6 @@ fn connect(io: std.Io, address: *const std.Io.net.UnixAddress, wait_ms: u32) (st
     }
 }
 
-/// Reads all of `file` as the arguments text. A read that fails or ends on a
-/// revoked terminal is a hang-up, not a read error or empty arguments.
 fn readStdinArguments(arena: Allocator, file: std.Io.File) ![]const u8 {
     var stdin_file = file;
     var reader_err: ?anyerror = null;
@@ -138,8 +97,6 @@ fn readStdinArguments(arena: Allocator, file: std.Io.File) ![]const u8 {
     return text;
 }
 
-/// The arguments object of a call: the JSON argument, stdin for `-`, or `{}`
-/// for none. Null after telling the user what is wrong with it.
 fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]const u8 {
     const arguments_json = blk: {
         const raw = arguments orelse break :blk "{}";
@@ -152,7 +109,6 @@ fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]con
             else => return e,
         };
     };
-    // Checked before the parse: the bridge refuses a deeper object, so the user learns why here and nothing is sent.
     if (json_depth.exceedsDepth(arguments_json, wire.max_arguments_depth)) {
         try err.print("fx mcp call: the arguments nest deeper than {d} levels.\n", .{wire.max_arguments_depth});
         return null;
@@ -267,7 +223,6 @@ test "FXC-2444: readStdinArguments reads a piped object and keeps the exact requ
     try std.testing.expectError(error.StreamTooLong, readStdinArguments(arena, over_file));
 }
 
-/// Runs `fx mcp call` and returns the exit code.
 pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Command) !u8 {
     const operation: wire.Operation = switch (command) {
         .call => |value| .{ .call = .{
@@ -302,14 +257,11 @@ pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Co
     return printReply(arena, io, out, err, operation, reply);
 }
 
-/// Shows the bridge's reply: the data on `out`, anything else on `err`.
-/// Returns the exit code.
 fn printReply(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, operation: wire.Operation, reply: Reply) !u8 {
     const tool = operation.subject();
     switch (reply.header.status) {
         .ok => {
             try out.writeAll(reply.bytes);
-            // A lookup's text is already meant to be read.
             if (operation == .call and !stdoutIsTerminal(io)) {
                 try err.print("fx mcp call: {s}\n", .{try shapeSummary(arena, reply.bytes)});
             }
@@ -338,27 +290,17 @@ fn printReply(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, operatio
     }
 }
 
-/// Whether this process's stdout is a terminal, where the data is already in
-/// view and needs no summary.
 fn stdoutIsTerminal(io: std.Io) bool {
     return std.Io.File.stdout().isTty(io) catch false;
 }
 
-/// The most a shape summary prints.
 const max_summary_chars = 1500;
-/// How deep a shape summary follows nested lists and objects.
 const max_shape_depth = 8;
-/// A text field repeated across a list's items shows its values when it has
-/// at most this many distinct ones, each no longer than `max_hint_value_bytes`.
 const max_hint_values = 8;
 const max_hint_value_bytes = 32;
 
-/// One line saying how big a result is and how it is shaped: types, keys,
-/// and counts. The only values it shows are those of short text fields that
-/// repeat across a list's items, such as a status. Allocates in `arena`.
 pub fn shapeSummary(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
     if (bytes.len == 0) return "wrote 0 bytes";
-    // Checked before the parse: a result this deep would cost a parse of every level, and its shape is not shown past the walk's cap anyway.
     if (json_depth.exceedsDepth(bytes, server_json_depth.max_server_json_depth)) {
         return arena.print("wrote {d} bytes, nested more than {d} levels deep", .{ bytes.len, server_json_depth.max_server_json_depth });
     }
@@ -369,7 +311,6 @@ pub fn shapeSummary(arena: Allocator, bytes: []const u8) Allocator.Error![]const
             return arena.print("wrote {d} bytes of text in {d} lines", .{ bytes.len, lines });
         },
     };
-    // A full buffer stops the walk, so a huge result costs no more than the line.
     var buffer: [max_summary_chars]u8 = undefined;
     var shape: Writer = .fixed(&buffer);
     const whole = if (describeShape(&shape, value, 0, &.{})) |_| true else |_| false;
@@ -378,7 +319,6 @@ pub fn shapeSummary(arena: Allocator, bytes: []const u8) Allocator.Error![]const
     return arena.print("wrote {d} bytes of JSON: {s}{s}", .{ bytes.len, text, if (whole) "" else "…" });
 }
 
-/// `siblings` holds the list `value` is the first item of, if any.
 fn describeShape(w: *Writer, value: std.json.Value, depth: u8, siblings: []const std.json.Value) Writer.Error!void {
     if (depth >= max_shape_depth) return w.writeAll("…");
     switch (value) {
@@ -407,7 +347,6 @@ fn describeShape(w: *Writer, value: std.json.Value, depth: u8, siblings: []const
                         try text_utils.writeJsonCompact(hint, w);
                     }
                 } else if (depth < 2) {
-                    // Two levels of fields, then names only, keeps the line short.
                     try w.writeAll(": ");
                     try describeShape(w, entry.value_ptr.*, depth + 1, &.{});
                 }
@@ -417,8 +356,6 @@ fn describeShape(w: *Writer, value: std.json.Value, depth: u8, siblings: []const
     }
 }
 
-/// Writes a field name as it is when it reads plainly, or as a JSON string
-/// when it holds control bytes or the summary's own punctuation.
 fn writeKey(w: *Writer, key: []const u8) Writer.Error!void {
     const plain = key.len > 0 and for (key) |byte| {
         if (byte < 0x20 or byte == 0x7f or std.mem.findScalar(u8, "\"\\,:{}[]|", byte) != null) break false;
@@ -427,9 +364,6 @@ fn writeKey(w: *Writer, key: []const u8) Writer.Error!void {
     return text_utils.writeJsonCompact(key, w);
 }
 
-/// The distinct values of `key` across `items` when every value is short text,
-/// there are few of them, and at least one repeats. Values that never repeat
-/// could be identifiers or free text, so they stay hidden.
 fn repeatedValues(items: []const std.json.Value, key: []const u8, out: *[max_hint_values][]const u8) ?[]const []const u8 {
     var distinct: usize = 0;
     var seen: usize = 0;
@@ -471,12 +405,6 @@ fn writeLine(w: *Writer, text: []const u8) !void {
     if (!std.mem.endsWith(u8, text, "\n")) try w.writeByte('\n');
 }
 
-/// `writeLine` for the text of a reply. It can be an MCP server's own, such as
-/// a JSON-RPC error's message. A person may read it on a terminal, and fx's
-/// shell tool hands it to the model as it is, so a control byte in it must
-/// show as text instead of acting. Line breaks and tabs stay, so the server's
-/// own lines read as it wrote them (a CRLF becomes a line feed); every other
-/// control byte, C1 control, and invalid UTF-8 byte becomes a visible escape.
 fn writeTerminalSafeLine(arena: Allocator, w: *Writer, text: []const u8) !void {
     var safe: std.ArrayList(u8) = .empty;
     try text_utils.appendTerminalSafeText(arena, &safe, text);
@@ -501,7 +429,6 @@ test "fx mcp call outside a shell call reports it is unavailable" {
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
     try std.testing.expect(std.mem.find(u8, err.written(), "no running fx shell call") != null);
     try std.testing.expectEqual(exit.usage, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .call = .{ .tool = "mcp_s_t", .arguments = "[1]" } }));
-    // A lookup outside a shell call is unavailable too.
     try std.testing.expectEqual(exit.unavailable, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .list = "linear" }));
 }
 
@@ -509,7 +436,6 @@ test "a tool error and a denial name the tool as visible escapes, not raw bytes"
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // The name is a word from the command line, so it can hold any byte.
     const asked: wire.Operation = .{ .call = .{ .tool = "mcp_s_\x1b]0;x\x07\x00t", .arguments_json = "{}" } };
     var out: std.Io.Writer.Allocating = .init(arena);
     var err: std.Io.Writer.Allocating = .init(arena);
@@ -530,11 +456,8 @@ test "a tool error and a denial name the tool as visible escapes, not raw bytes"
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
 }
 
-/// The replies whose text `printReply` writes to stderr.
 const text_statuses = [_]wire.Status{ .tool_error, .failed, .denied, .refused };
 
-/// What `printReply` writes to stderr for a reply of `status` whose text is
-/// `text`, after the words that status starts with. Allocates in `arena`.
 fn replyLines(arena: Allocator, status: wire.Status, text: []const u8) ![]const u8 {
     const asked: wire.Operation = .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } };
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -565,8 +488,6 @@ test "a reply's text keeps its lines and shows every other control byte as a vis
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // The text can be the MCP server's own, so it can hold any byte. The
-    // same table holds for every reply that carries text.
     const cases = [_]struct { name: []const u8, text: []const u8, shown: []const u8 }{
         .{ .name = "a plain line", .text = "Boom", .shown = "Boom\n" },
         .{
@@ -597,7 +518,6 @@ test "a reply's text keeps its lines and shows every other control byte as a vis
         .{ .name = "a cut sequence at the end", .text = "ok\xe2\x82", .shown = "ok\\xe2\\x82\n" },
         .{ .name = "an overlong sequence", .text = "\xc0\xaf", .shown = "\\xc0\\xaf\n" },
         .{ .name = "an encoded surrogate", .text = "\xed\xa0\x80", .shown = "\\xed\\xa0\\x80\n" },
-        // fx writes a name it escaped itself with a backslash, which stays.
         .{
             .name = "a name fx escaped stays",
             .text = "No MCP tool named mcp_s_\\x1b]0;x\\x07t is available.",
@@ -617,8 +537,6 @@ test "a reply's text keeps its lines and shows every other control byte as a vis
 test "a JSON-RPC error's message in a failed reply shows as visible escapes" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    // What the bridge sends for a server that answers tools/call with an
-    // error whose message holds a window title, a bell, and a clear screen.
     const shown = try replyLines(
         arena_state.allocator(),
         .failed,
@@ -670,10 +588,6 @@ test "every saved input of the mcp_call_error_text fuzz target starts with the l
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_call_error_text);
 }
 
-/// Whatever the bytes, the reply's text on stderr holds no control but line
-/// breaks and tabs, is valid UTF-8 with no C1 control, ends with one line
-/// break, and costs at most four bytes for each byte of the text. Text that
-/// is already safe prints as it is. The text's length picks the reply.
 fn fuzzReplyText(_: void, smith: *std.testing.Smith) !void {
     var buffer: [4096]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -724,7 +638,6 @@ test "a shape summary stays bounded on deep, wide, and odd input" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Within the 128-level limit, so the walk itself caps the summary at a few levels.
     const depth = 100;
     const deep = try arena.alloc(u8, depth * 2);
     @memset(deep[0..depth], '[');
@@ -750,7 +663,6 @@ test "a shape summary stays bounded on deep, wide, and odd input" {
     try std.testing.expect(std.mem.findScalar(u8, odd_summary, 0x1b) == null);
 }
 
-/// Arguments nested `levels` deep, as the user types them.
 fn nestedArguments(comptime levels: usize) []const u8 {
     return text_utils.repeat("{\"a\":", levels - 1) ++ "{}" ++ text_utils.repeat("}", levels - 1);
 }
@@ -796,30 +708,23 @@ test "a shape summary of a million nested arrays says so, parses nothing, and al
 test "where a full listen queue refuses a connection, the client connects again until there is room, or fails busy" {
     if (comptime !full_queue_refuses) return error.SkipZigTest;
     const io = std.testing.io;
-    // A short path: a socket path has at most 104 bytes on macOS.
     var suffix: [8]u8 = undefined;
     io.random(&suffix);
     const path = try std.testing.allocator.print("/tmp/fxmc-{s}.sock", .{std.fmt.bytesToHex(suffix, .lower)});
     defer std.testing.allocator.free(path);
-    // Ignored: the listener may not have made the file, and one left in /tmp does no harm.
     defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
     const address = try std.Io.net.UnixAddress.init(path);
     var listener = try address.listen(io, .{ .kernel_backlog = 1 });
     defer listener.deinit(io);
-    // Fill the queue with connections the listener never accepts.
     var queued: [8]?std.Io.net.Stream = @splat(null);
     defer for (queued) |stream| if (stream) |value| value.close(io);
     for (&queued) |*slot| slot.* = address.connect(io) catch break;
     try std.testing.expectError(error.ConnectionRefused, address.connect(io));
 
-    // Full for the whole wait: busy.
     try std.testing.expectError(error.FxBusy, connect(io, &address, 100));
 
-    // Room comes while it waits: it connects.
     const Accepter = struct {
         fn run(server: *std.Io.net.Server) void {
-            // Room comes only after the client was refused: the delay is the scenario,
-            // since nothing announces a refused connect.
             io_mod.sleep(150 * std.time.ns_per_ms);
             const stream = server.accept(std.testing.io) catch return;
             stream.close(std.testing.io);

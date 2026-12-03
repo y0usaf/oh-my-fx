@@ -60,13 +60,9 @@ const stateless_phrases = [_][]const u8{ "stored interactions", "previous_intera
 const per_user_quota_phrase = "not supported for per-user quota";
 const scope_message_phrase = "insufficient authentication scopes";
 const oauth_client_phrase = "oauth client is not authorized";
-// Right after a plan purchase, Google refuses the plan's own project until its
-// permission reaches the caller, and its message names this permission.
 const plan_setup_phrase = "serviceusage.services.use";
 const api_key_invalid_phrase = "API key not valid";
 
-/// Only the fields the classifier reads. String fields borrow from the body
-/// when they contain no escapes.
 const ErrorBody = struct {
     @"error": ?ErrorObject = null,
 };
@@ -93,9 +89,6 @@ const QuotaDimensions = struct {
     model: ?[]const u8 = null,
 };
 
-/// Classifies one Gemini API error reply. Never fails and never allocates.
-/// The `model` and `upgrade_url` slices borrow either `body` or static storage,
-/// so they live as long as `body`.
 pub fn classify(status: u16, body: []const u8, retry_after_header: ?[]const u8) Classification {
     var parse_buffer: [parse_buffer_bytes]u8 = undefined;
     const root = parseErrorBody(body, &parse_buffer) orelse ErrorBody{};
@@ -167,8 +160,6 @@ fn upgradeUrl(body: []const u8, message: []const u8) []const u8 {
     return if (isWithin(body, url)) url else google_ai_plans_url;
 }
 
-/// Returns null when the body is too large, nested too deeply, or does not
-/// match the schema. Those bodies are classified from the status alone.
 fn parseErrorBody(body: []const u8, buffer: []u8) ?ErrorBody {
     if (body.len > body_max_bytes or !nestingWithinLimit(body)) return null;
     var fixed = std.heap.FixedBufferAllocator.init(buffer);
@@ -205,8 +196,6 @@ fn nestingWithinLimit(body: []const u8) bool {
     return true;
 }
 
-/// Escaped strings are decoded into the parse buffer, which does not outlive
-/// classify, so only slices of `body` may be returned.
 fn isWithin(outer: []const u8, inner: []const u8) bool {
     const outer_start = @intFromPtr(outer.ptr);
     const inner_start = @intFromPtr(inner.ptr);
@@ -264,7 +253,6 @@ fn firstViolation(violations: []const QuotaViolation) ?QuotaViolation {
     return violations[0];
 }
 
-/// A missing or null quotaValue counts as zero, as in the Python classify_error.
 fn dailyQuotaIsZero(violation: QuotaViolation) bool {
     const value = violation.quotaValue orelse return true;
     return switch (value) {
@@ -300,7 +288,6 @@ const Run = struct { text: []const u8, end: usize };
 
 const DailyMessage = struct { model: ?[]const u8 };
 
-/// Matches `reached today's .*? limit(?: for (\S+))?`, ignoring case.
 fn matchDailyMessage(message: []const u8) ?DailyMessage {
     const start = findIgnoreCase(message, 0, daily_limit_start) orelse return null;
     const limit_at = findIgnoreCase(message, start + daily_limit_start.len, daily_limit_end) orelse return null;
@@ -312,8 +299,6 @@ fn matchDailyMessage(message: []const u8) ?DailyMessage {
 
 const SanitizedMessage = struct { model: ?[]const u8, limit_is_zero: bool };
 
-/// Matches `rate limit exceeded(?: for model (\S+))? \(limit: (\d+) (?:tokens|requests) per day\)`,
-/// ignoring case.
 fn matchSanitizedMessage(message: []const u8) ?SanitizedMessage {
     var start: usize = 0;
     while (findIgnoreCase(message, start, sanitized_start)) |found| {
@@ -335,7 +320,6 @@ fn sanitizedTail(message: []const u8, at: usize) ?SanitizedMessage {
     return .{ .model = null, .limit_is_zero = limit_is_zero };
 }
 
-/// Matches ` (limit: (\d+) (?:tokens|requests) per day)` and reports whether the number is zero.
 fn sanitizedQuotaAt(message: []const u8, at: usize) ?bool {
     if (!startsWithIgnoreCaseAt(message, at, sanitized_quota_prefix)) return null;
     const digits_start = at + sanitized_quota_prefix.len;
@@ -353,7 +337,6 @@ fn sanitizedQuotaAt(message: []const u8, at: usize) ?bool {
     return allZeroDigits(message[digits_start..digits_end]);
 }
 
-/// Matches `https://one\.google\.com/\S+` (case-sensitive), trimmed of trailing `.,)`.
 fn planUrlInMessage(message: []const u8) ?[]const u8 {
     var start: usize = 0;
     while (std.mem.findPos(u8, message, start, plan_url_prefix)) |found| {
@@ -365,8 +348,6 @@ fn planUrlInMessage(message: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Matches `(\d+(?:\.\d+)?)s` as whole seconds. A fraction rounds up so the
-/// wait is never shorter than Google asked.
 fn protoDurationSeconds(text: []const u8) ?u32 {
     if (text.len == 0 or text[text.len - 1] != 's') return null;
     const number = text[0 .. text.len - 1];

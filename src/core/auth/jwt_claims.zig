@@ -1,17 +1,9 @@
-//! Reads the claims of a JSON Web Token without checking its signature. fx
-//! reads claims only from a token it already holds, to schedule its renewal
-//! or to name what it belongs to; the issuer checks the signature when fx
-//! sends the token.
 const std = @import("std");
 const base64_decode = @import("../shared/base64_decode.zig");
 const secret = @import("secret.zig");
 
 pub const Error = error{ InvalidJwt, OutOfMemory };
 
-/// The claims of `token`, a JWT of exactly three dot-separated parts, as a
-/// JSON object. The claims are a credential's, so every copy is allocated
-/// through `wiping` and wiped when it is given back; `wiping` must outlive
-/// the result. Caller owns the result and calls `deinit`.
 pub fn parse(wiping: *secret.Wiping, token: []const u8) Error!std.json.Parsed(std.json.Value) {
     var parts = std.mem.splitScalar(u8, token, '.');
     _ = parts.next() orelse return error.InvalidJwt;

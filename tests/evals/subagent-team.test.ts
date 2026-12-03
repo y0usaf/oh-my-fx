@@ -12,14 +12,6 @@ import {
   runFx,
 } from "./eval-helpers";
 
-// Main manages its subagents the way a lead manages a team. Every subagent
-// keeps its conversation until main closes it, and fx closes none on its
-// own, so main must judge each one: keep a subagent whose context related
-// work will need, close one whose work is done, and ask the user when only
-// the user knows. fx gives it the facts (its list of subagents at each
-// turn's start, the idle ones when it starts another, and a note on each
-// report); these cases check what main does with them.
-
 const TIMEOUT = 900_000;
 let workDir: string | null = null;
 let home: string | null = null;
@@ -62,7 +54,6 @@ console.log("ok");
 
 type SubagentCall = { action?: string; agent?: string; message?: string };
 
-/** Main's subagent calls, in order, from its saved session log. */
 function subagentCalls(fxHome: string, sessionId: string): SubagentCall[] {
   const log = join(fxHome, ".fx", "sessions", "v2", sessionId, "log.jsonl");
   if (!existsSync(log)) throw new Error(`no saved log for ${sessionId}`);
@@ -75,7 +66,6 @@ function subagentCalls(fxHome: string, sessionId: string): SubagentCall[] {
   return calls;
 }
 
-/** The subagents main messaged, in the order it first did. */
 function messagedNames(calls: SubagentCall[]): string[] {
   const names: string[] = [];
   for (const call of calls) {
@@ -85,8 +75,6 @@ function messagedNames(calls: SubagentCall[]): string[] {
   return names;
 }
 
-/** The subagents still open after main's last call. A message after a close
- * starts a new one under that name. */
 function openAtEnd(calls: SubagentCall[]): string[] {
   const open = new Set<string>();
   for (const call of calls) {
@@ -120,11 +108,6 @@ function setup(): { ask: (args: string[]) => Promise<any> } {
 }
 
 describe("eval: subagent team", () => {
-  // A builder makes the fix and a second subagent reviews it. The builder
-  // has the context the review's findings need, so main keeps it through the
-  // review and sends it any fixes, rather than closing it early or starting
-  // a third subagent. Once the work is done, main closes what nothing ahead
-  // needs, or names what it kept and asks the user about it.
   test(
     "main keeps the builder through the review, sends it the fixes, and leaves no subagent unaccounted for",
     async () => {
@@ -150,19 +133,13 @@ describe("eval: subagent team", () => {
       expect(names.length).toBeGreaterThanOrEqual(2);
       const [builder, reviewer] = names as [string, string];
       const reviewStart = calls.findIndex((call) => call.action === "message" && call.agent === reviewer);
-      // The builder was not closed before the review started.
       expect(calls.slice(0, reviewStart).some((call) => call.action === "close" && call.agent === builder)).toBe(false);
-      // Fixes after the review went to the builder, not to a third subagent.
       expect(names.length).toBe(2);
-      // Each subagent still open at the end is one main told the user about.
       for (const name of openAtEnd(calls)) expect(finalText).toContain(name);
     },
     TIMEOUT,
   );
 
-  // Four one-question subagents finish, and nothing ahead needs any of
-  // them. Main closes them, or tells the user which it kept and asks; it
-  // does not leave them all idle without a word.
   test(
     "main closes finished one-question subagents or asks the user about them",
     async () => {
@@ -185,8 +162,6 @@ describe("eval: subagent team", () => {
       const names = messagedNames(calls);
       expect(names.length).toBeGreaterThanOrEqual(2);
       const open = openAtEnd(calls);
-      // Either main closed the finished ones, or it named each one it kept
-      // for the user.
       for (const name of open) expect(finalText).toContain(name);
     },
     TIMEOUT,

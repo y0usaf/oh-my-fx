@@ -38,7 +38,6 @@ pub const Config = struct {
     cancel_flag: ?*std.atomic.Value(bool),
     trace_ctx: debug_trace.TraceContext,
     output_limit: context_limits.Resolved,
-    /// The model that reads the images.
     model: []const u8 = image_provider.default_model,
 };
 
@@ -244,16 +243,12 @@ pub fn executeRequest(
     };
 }
 
-/// Outcome of one provider round trip for a single batch. Only `.parsed` owns memory.
 const BatchAttempt = union(enum) {
     parsed: vision_contracts.VisionResult,
     invalid_response,
     unavailable,
     output_limit_exceeded: vision_contracts.OutputLimit,
 
-    /// Only a structurally invalid successful response earns the single retry. An outage
-    /// and an over-limit response are terminal provider verdicts, and a parsed result is
-    /// already final even when its records report per-image failures.
     fn retryable(self: BatchAttempt) bool {
         return switch (self) {
             .invalid_response => true,
@@ -262,8 +257,6 @@ const BatchAttempt = union(enum) {
     }
 };
 
-/// Sends one batch of already-verified snapshots and classifies the response. Reuses the
-/// caller's verified bytes, so a retry never reopens a source path or re-authorizes.
 fn runBatchAttempt(
     alloc: Allocator,
     user_prompt: []const u8,

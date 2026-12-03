@@ -1,27 +1,3 @@
-// Runs the real fx binary along tests/tla/session/TurnStream.tla: one agent
-// turn of `fx ask` against a local gateway fixture, which answers each
-// request with the tool calls of the scenario's next step until it ends the
-// turn. fx's session trace names every stream and commit decision
-// (`sessions_v2_stream`), and the session log it leaves holds the live
-// turn's tool results and any superseded marker. TLC replays both through
-// the model as the adapter is designed now (TurnStreamTrace.tla), in which
-// a rebuild that changed nothing needs no parsing.
-//
-// The scenarios cover one result per step, parallel calls, failed calls,
-// output full of escapes and non-ASCII text, unchanged output, file writes
-// and edits, a turn that compacts in the middle, and a long turn
-// (FX_TLA_STRESS_STEPS, default 200). Every saved result's stamp must fall
-// between when the fixture sent its call and when fx wrote its line.
-// Random walks fuzz the binary along the model: FX_TLA_WALKS turns (default
-// 3) of FX_TLA_WALK_STEPS steps (default 10) from FX_TLA_SEED (default 1),
-// each step one to three calls of every kind above, and about one walk in
-// three with a window small enough to compact. Planted changes to a kept run
-// must be rejected, and a run without decisions is no evidence at all. With
-// FX_TLA_BASE_BIN set, the long turn and the compacting turn also run on that
-// binary, untraced: the report compares the CPU time both spent, and the
-// compacting turn must leave the same log on both. A base binary from before
-// the log saved the steps a cut summarized (D87) writes the turn again after
-// each cut, so its log has superseded markers and that check fails there.
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -39,18 +15,10 @@ const SEED = Number(process.env.FX_TLA_SEED ?? "1");
 
 type Call = { name: string; input: Record<string, unknown>; fails?: boolean };
 
-/// A turn the fixture plays: the tool calls it answers request `n` (from 1)
-/// with, or null to end the turn. `prepare` writes the files they read.
 type Scenario = {
   name: string;
   steps: number;
-  /// The model's context window. A small one makes fx compact mid-turn,
-  /// since the fixture reports a request's size as its input tokens.
   contextWindow?: number;
-  /// Past `steps`, the turn goes on until a request shrinks, which means fx
-  /// just compacted, and this many more steps follow it, up to `steps` more.
-  /// The final request then comes while the context is small, so no last cut
-  /// empties the live turn, however large each request is.
   settle?: number;
   prepare(workspace: string): void;
   step(n: number, workspace: string): Call[];
@@ -58,7 +26,6 @@ type Scenario = {
 
 const read = (path: string, fails = false): Call => ({ name: "read_file", input: { path }, fails });
 
-/// Text that encodes with every kind of JSON escape and multi-byte UTF-8.
 const TRICKY = [
   "quotes \" and \\backslashes\\ and /slashes/",
   "tab\tand\rreturn and \u0001 \u001f controls",
@@ -97,7 +64,6 @@ const scenarios: Scenario[] = [
     steps: 6,
     prepare(workspace) {
       writeFileSync(join(workspace, "tricky.txt"), TRICKY);
-      // Past the preview limit, so the piece holds no preview.
       writeFileSync(join(workspace, "large.txt"), `${TRICKY}\n`.repeat(4096));
     },
     step: (n) => [read(n % 2 === 0 ? "large.txt" : "tricky.txt")],
@@ -111,8 +77,6 @@ const scenarios: Scenario[] = [
     step: () => [read("same.txt")],
   },
   {
-    // A write or an edit is a committed file result, which enters the turn
-    // apart from every other tool result.
     name: "files",
     steps: 6,
     prepare(workspace) {
@@ -124,7 +88,6 @@ const scenarios: Scenario[] = [
   },
 ];
 
-/// Large reads against a small window, so fx compacts in the middle of the turn.
 const compaction: Scenario = {
   name: "compaction",
   steps: 80,
@@ -147,7 +110,6 @@ const stress: Scenario = {
   },
 };
 
-/// A small seeded generator, so a failing walk can be run again.
 function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -159,8 +121,6 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-/// Walk `walk` from `seed`: its whole plan is drawn up front, so each
-/// request's answer depends only on the request's number.
 function randomWalk(seed: number, walk: number): Scenario {
   const random = mulberry32(seed * 1000 + walk);
   const compacting = random() < 1 / 3;
@@ -193,18 +153,12 @@ function randomWalk(seed: number, walk: number): Scenario {
 type Run = {
   scenario: string;
   code: number;
-  /// fx was killed with SIGKILL (by the timer below, or by another sender), so its log may end torn. `proc.exited` gives
-  /// 128 plus the signal, never null, so the kill is read from `proc.signalCode`.
   killed: boolean;
   stdout: string;
   stderr: string;
   result: any;
-  /// Each call the fixture issued, and when it sent it.
   issued: Array<{ id: string; fails: boolean; at: number }>;
-  /// Summary requests the fixture answered.
   summaries: number;
-  /// At each model request: the decisions fx had traced and the calls the
-  /// fixture had issued, which bounds the results any decision can count.
   progress: Array<{ decisions: number; issued: number }>;
   trace: string;
   folder: string;
@@ -212,31 +166,24 @@ type Run = {
   wallMs: number;
 };
 
-/// A streamed model reply: `events`, then the finish that ends it.
 function sse(events: unknown[], reason: string, inputTokens = 3): Response {
   const all = [...events, { type: "finish", finishReason: { unified: reason, raw: reason }, usage: { inputTokens: { total: inputTokens }, outputTokens: { total: 5 } } }];
   const body = all.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n";
   return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
 }
 
-/// One `fx ask` turn of `scenario` on `bin`, in a fresh profile and
-/// workspace. `traced` turns on fx's session trace.
 async function runTurn(scenario: Scenario, bin: string, traced: boolean): Promise<Run> {
   const root = mkdtempSync(join(artifacts, `${scenario.name}-`));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace);
-  // Titles off: a title request would take a fixture answer.
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "gateway", model: MODEL, max_agent_steps: 0, session_titles: false }));
   scenario.prepare(workspace);
 
   const issued: Run["issued"] = [];
   let requests = 0;
   let summaries = 0;
-  // Each step's request grows the last; one that shrank followed a
-  // compaction. `sinceCut` counts the steps after the last such cut past
-  // `steps`, or is null until one comes.
   let lastTokens = 0;
   let sinceCut: number | null = null;
   const progress: Run["progress"] = [];
@@ -248,20 +195,13 @@ async function runTurn(scenario: Scenario, bin: string, traced: boolean): Promis
       if (request.method === "GET") {
         return Response.json({ object: "list", data: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: scenario.contextWindow ?? 1_000_000 }] });
       }
-      // fx writes each decision before its next request, so the trace so far
-      // holds every decision made before this one.
       if (traced) {
         const sofar = existsSync(tracePath) ? decisions(readFileSync(tracePath, "utf8")).length : 0;
         progress.push({ decisions: sofar, issued: issued.length });
       }
       const text = await request.text();
       const sent = JSON.parse(text);
-      // About four bytes a token, as a provider would count the request.
       const inputTokens = Math.ceil(text.length / 4);
-      // A compaction asks for a summary with no tools, or with the turn's
-      // tools kept for the cache and fx's note that the request is its own
-      // (`from_fx` in `src/core/compactor/ledger.zig`); it is not a step, and
-      // fx runs no call from its reply.
       const summaryAsked = text.includes("This request comes from fx, not from the user");
       if ((sent.tools?.length === 0 && sent.toolChoice?.type === "none") || summaryAsked) {
         summaries += 1;
@@ -274,7 +214,6 @@ async function runTurn(scenario: Scenario, bin: string, traced: boolean): Promis
       const more = requests <= scenario.steps ||
         (scenario.settle !== undefined && (sinceCut === null || sinceCut < scenario.settle) && requests <= 2 * scenario.steps);
       const calls = more ? scenario.step(requests, workspace) : [];
-      // Every rebuild then runs in a new millisecond, the costly case.
       await Bun.sleep(2);
       const at = Date.now();
       const events: unknown[] = calls.map((call, index) => {
@@ -315,7 +254,6 @@ async function runTurn(scenario: Scenario, bin: string, traced: boolean): Promis
   const wallMs = Math.round(performance.now() - started);
   const usage = proc.resourceUsage();
   server.stop(true);
-  // Microseconds of user and system time.
   const cpuMs = usage ? Math.round((Number(usage.cpuTime.user) + Number(usage.cpuTime.system)) / 1000) : -1;
   let result: any = null;
   try {
@@ -327,15 +265,10 @@ async function runTurn(scenario: Scenario, bin: string, traced: boolean): Promis
   return run;
 }
 
-/// What every turn must show, whatever the scenario: fx finished the turn,
-/// ran every call the fixture issued, and kept them all, once, in order.
 function expectFinishedTurn(run: Run) {
   expect(run.code).toBe(0);
   expect(run.stderr).not.toMatch(/panic|reached unreachable|Segmentation fault|error\(/);
   expect(run.result?.final_output).toBe(DONE);
-  // `fx ask --json` names no call ids, and lists a step's parallel calls in
-  // its own order, so its statuses are compared as counts; the log's order
-  // is checked by call id below.
   const calls = run.result?.tool_calls ?? [];
   expect(calls.length).toBe(run.issued.length);
   const failed = (list: boolean[]) => list.filter(Boolean).length;
@@ -347,8 +280,6 @@ function expectFinishedTurn(run: Run) {
   expectStampsAreMadeTimes(run);
 }
 
-/// Each saved result's stamp is a time fx made it: after the fixture sent
-/// its call, and before fx wrote the result's line.
 function expectStampsAreMadeTimes(run: Run) {
   const sent = new Map(run.issued.map((call) => [call.id, call.at]));
   const disk = diskTurn(run.folder, run.killed);
@@ -360,17 +291,12 @@ function expectStampsAreMadeTimes(run: Run) {
   });
 }
 
-/// What a turn's log holds, for comparing two binaries on the same turn.
 function logShape(run: Run) {
   const disk = diskTurn(run.folder, run.killed);
   const compacted = readFileSync(join(run.folder, "log.jsonl"), "utf8").split("\n").filter((line) => line.includes('"kind":"compacted"')).length;
   return { superseded: disk.superseded, calls: disk.calls, ended: disk.ended, compacted, summaries: run.summaries, tools: run.result?.tool_calls?.length, final: run.result?.final_output };
 }
 
-/// The run's decisions, then the session log fx left. fx sends a request
-/// only after every call issued before it has its result, so a decision made
-/// after a request counts at least those results (`least`), and at most the
-/// calls issued before the request that followed it (`arrived`).
 function observationsOf(run: Run): Observation[] {
   const decided = decisions(run.trace).map((decision, index) => ({
     ...decision,
@@ -459,12 +385,6 @@ test(`a ${STRESS_STEPS}-step turn is a behavior of TurnStream, and no rebuild re
   console.log(JSON.stringify(report));
 }, TIMEOUT);
 
-// A turn that compacts: a compaction takes results out of fx's view, not out
-// of the session log (D87). fx's own trace must show that every stream still
-// stood across the cuts and nothing was reparsed, and the turn must end with
-// every result in order and no superseded marker. TLC replays it too. With
-// FX_TLA_BASE_BIN set, that binary must leave the same log, which a binary
-// from before D87 does not (see the top of this file).
 test("a turn that compacts mid-turn keeps every result in its log, supersedes nothing, and never reparses", async () => {
   const run = await runTurn(compaction, binary, true);
   expectFinishedTurn(run);

@@ -48,8 +48,6 @@ function savedFileHashes(root: string): Record<string, string> {
   return hashes;
 }
 
-/// Why fx refuses v1 session `id` when others can write its folder, or
-/// `entry` in it, and the command that makes it private (D61).
 function othersCanWrite(id: string, entry = ""): string {
   return `others can write ${entry ? `${entry} in its folder` : "its folder"}, so its files may not be the ones fx saved; make it private with \`chmod -R go-w ~/.fx/sessions/${id}\``;
 }
@@ -125,8 +123,6 @@ async function continueSession(
 const LEGACY_TITLE = "Synthetic legacy recovery conversation";
 
 test("a session converts the same whatever its old replay cache holds", async () => {
-  // v0.0.14 kept a replay cache beside its log. The converter reads the log,
-  // so a damaged, missing or outdated cache changes nothing.
   const versionOffset = Buffer.byteLength("fx-history-cache\x1a\n");
   const faults: Record<string, (cache: string) => void> = {
     intact: () => {},
@@ -176,7 +172,6 @@ test("latest resume converts the newest session and leaves an unrelated pending 
     const resumed = await continueSession(fixture, gateway, "", true);
     expect(resumed.code).toBe(0);
     expect(withoutConversionNotice(resumed.stderr)).toBe("");
-    // The newest of the three, as v0.0.14 would have picked.
     expect(JSON.parse(resumed.stdout).session_id).toBe(ids[2]!);
     expect(gateway.requests.at(-1)?.body).toContain("CONV_FIRST 3");
     expect(readFileSync(join(orphan, "events.jsonl"), "utf8")).toBe("unidentified saved data\n");
@@ -230,8 +225,6 @@ test("conversation language survives an ordinary saved turn and resume", async (
   }
 }, TIMEOUT);
 
-/// Adds lines to the end of session `id`'s log, sealed as fx seals its
-/// own, as another writer could have saved them.
 function appendLines(home: string, id: string, extra: Record<string, unknown>[]) {
   const lines = readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8").split("\n").filter(Boolean)
     .map((text) => JSON.parse(text)).filter((line) => line.kind !== "snapshot");
@@ -243,12 +236,10 @@ function appendLines(home: string, id: string, extra: Record<string, unknown>[])
   });
 }
 
-/// Adds `set` lines for settings another writer saved.
 function appendSettings(home: string, id: string, settings: Record<string, unknown>) {
   appendLines(home, id, Object.entries(settings).map(([key, value]) => ({ kind: "set", key, value })));
 }
 
-/// The newest `set` value for `key` in session `id`'s log.
 function newestSetting(home: string, id: string, key: string): unknown {
   const sets = readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8").split("\n").filter(Boolean)
     .map((text) => JSON.parse(text)).filter((line) => line.kind === "set" && line.key === key);
@@ -263,7 +254,6 @@ test("a saved workspace that is a list of bytes leaves line 1's workspace in eff
     const seeded = await run(["ask", "--json", "hello"]);
     expect(seeded.code).toBe(0);
     const id = JSON.parse(seeded.stdout).session_id;
-    // Bytes that are not UTF-8, and a terminal's escape sequence.
     for (const bytes of [[255], [27, 91, 50, 74]]) {
       appendSettings(fixture.home, id, { workspace: bytes });
       const listed = await run(["sessions", "--all", "--json"]);
@@ -279,7 +269,6 @@ test("a saved workspace that is a list of bytes leaves line 1's workspace in eff
       const forked = await run(["session", "fork", id, "--json"]);
       expect(forked.signal).toBeNull();
       expect(forked.code).toBe(0);
-      // A resume writes the workspace again as text.
       const resumed = await run(["ask", "--json", "--resume", id, "again"]);
       expect(resumed.signal).toBeNull();
       expect(resumed.code).toBe(0);
@@ -293,7 +282,6 @@ test("a saved workspace that is a list of bytes leaves line 1's workspace in eff
 
 test("a saved title, language or client prompt that is a list of bytes is never read as text", async () => {
   for (const key of ["title", "language", "client_prompt"]) {
-    // Bytes that are not UTF-8, and a terminal's escape sequence.
     for (const bytes of [[255], [27, 91, 50, 74]]) {
       const fixture = createFixture("fx-saved-text-bytes-");
       const gateway = startFakeGateway([fakeGatewayFinalText("FIRST_ANSWER"), fakeGatewayFinalText("RESUMED_ANSWER")]);
@@ -303,8 +291,6 @@ test("a saved title, language or client prompt that is a list of bytes is never 
         expect(seeded.code).toBe(0);
         const id = JSON.parse(seeded.stdout).session_id;
         appendSettings(fixture.home, id, { [key]: bytes });
-        // Only an ACP client reads its own prompt; the other two make the
-        // record corrupt, and fx says so instead of showing the bytes.
         const readable = key === "client_prompt";
         const listed = await run(["sessions", "--all", "--json"]);
         expect(listed.signal).toBeNull();
@@ -341,8 +327,6 @@ test("a saved title, language or client prompt that is a list of bytes is never 
 }, TIMEOUT * 20);
 
 test("a saved compaction summary that is a list of bytes damages the session, and is never read as text", async () => {
-  // A summary as fx writes it, bytes that are not UTF-8, and a terminal's
-  // escape sequence, which is UTF-8.
   for (const summary of ["EARLIER_WORK_SUMMARY", [255], [27, 91, 50, 74]]) {
     const fixture = createFixture("fx-saved-summary-bytes-");
     const gateway = startFakeGateway([fakeGatewayFinalText("FIRST_ANSWER"), fakeGatewayFinalText("RESUMED_ANSWER")]);
@@ -367,7 +351,6 @@ test("a saved compaction summary that is a list of bytes damages the session, an
       expect(resumed.signal).toBeNull();
       expect(resumed.stderr).not.toContain("panic");
       expect(resumed.code).toBe(readable ? 0 : 1);
-      // The model reads the summary only when it is text.
       expect(gateway.requests).toHaveLength(readable ? 2 : 1);
       if (readable) expect(gateway.requests[1]!.body).toContain("EARLIER_WORK_SUMMARY");
     } finally {
@@ -378,9 +361,6 @@ test("a saved compaction summary that is a list of bytes damages the session, an
 }, TIMEOUT * 6);
 
 test("a saved piece whose text is a list of bytes damages the session, and is never read as text", async () => {
-  // The user's message as text, then as bytes: "ok" and a terminal's
-  // escape sequence. Then "ANS" in the answer and "m" in a runtime context
-  // message. All are UTF-8, but fx writes text only as JSON strings.
   const edits: Array<[string, Record<string, unknown>]> = [
     ["user", { text: "ok" }],
     ["user", { text: [111, 107] }],
@@ -417,7 +397,6 @@ test("a saved piece whose text is a list of bytes damages the session, and is ne
       expect(resumed.signal).toBeNull();
       expect(resumed.stderr).not.toContain("panic");
       expect(resumed.code).toBe(readable ? 0 : 1);
-      // The model reads the history only when its text is text.
       expect(gateway.requests).toHaveLength(readable ? 2 : 1);
       if (readable) expect(gateway.requests[1]!.body).toContain("FIRST_ANSWER");
     } finally {
@@ -428,7 +407,6 @@ test("a saved piece whose text is a list of bytes damages the session, and is ne
 }, TIMEOUT * 10);
 
 test("an author item that names the user as a list of bytes leaves the message a subagent's, which a safety review never trusts", async () => {
-  // "user" as fx writes it, then as bytes.
   for (const by of ["user", [117, 115, 101, 114]]) {
     const fixture = createFixture("fx-saved-author-bytes-");
     mkdirSync(join(fixture.home, ".fx"), { recursive: true });
@@ -451,7 +429,6 @@ test("an author item that names the user as a list of bytes leaves the message a
       const seeded = await run(["ask", "--json", "SAVED_OPENING_REQUEST"]);
       expect(seeded.code).toBe(0);
       const id = JSON.parse(seeded.stdout).session_id;
-      // The item after a turn's user piece names who wrote that message.
       let added = 0;
       rebuildLog(fixture.home, id, (line) => {
         if (line.kind !== "item" || line.type !== "user") return line;
@@ -463,7 +440,6 @@ test("an author item that names the user as a list of bytes leaves the message a
       expect(resumed.signal).toBeNull();
       expect(resumed.code).toBe(0);
       expect(existsSync(marker)).toBe(true);
-      // The review sees the earlier request only as the user's.
       expect(gateway.classifierRequests).toHaveLength(1);
       const review = gateway.classifierRequests[0]!.body;
       expect(review).toContain("check status");
@@ -476,8 +452,6 @@ test("an author item that names the user as a list of bytes leaves the message a
 }, TIMEOUT * 4);
 
 test("a v1 event whose text is a list of bytes damages the session, which stays as v1 saved it", async () => {
-  // The fixture's message as v1 wrote it, then as bytes: "ok" and a
-  // terminal's escape sequence.
   for (const text of [null, [111, 107], [27, 91, 50, 74]]) {
     const fixture = createFixture("fx-v1-event-bytes-");
     const gateway = startFakeGateway([fakeGatewayFinalText("RESUMED_ANSWER")]);
@@ -527,7 +501,6 @@ const LEGACY_GATEWAY_OPTIONS = {
   }],
 };
 
-// Entirely synthetic schema-v3 data: no copied sessions, credentials, or child markers.
 function createLegacySession(fixture: ReturnType<typeof createFixture>, version: 2 | 3 | 4) {
   const id = `synthetic-legacy-v${version}`;
   const source = join(fixture.home, ".fx", "sessions", id);
@@ -633,9 +606,6 @@ function legacyGatewayEnv(
   };
 }
 
-// What the converter saved for the synthetic legacy session: the committed
-// answer, the interrupted reply once with the tool call it recorded, and
-// nothing of the old route.
 async function expectLegacyConverted(home: string, id: string) {
   const history = (await savedSession(home, id)).history;
   expect(history[0]).toMatchObject({ kind: "assistant", assistant: LEGACY_ANSWER });
@@ -647,7 +617,6 @@ async function expectLegacyConverted(home: string, id: string) {
     id: LEGACY_TOOL_CALL_ID, name: "read_file",
     arguments_json: JSON.stringify({ path: "synthetic-recorded-read.txt" }), provider_result: null,
   }]);
-  // The exact retained bytes come back, but legacy completeness is not trusted.
   expect(steps[0].tool_results).toHaveLength(1);
   expect(steps[0].tool_results[0]).toMatchObject({
     tool_call_id: LEGACY_TOOL_CALL_ID, tool_name: "read_file", status: "success", truncated: true,
@@ -770,8 +739,6 @@ describe("session recovery", () => {
       expect(savedFileHashes(source)).toEqual(before);
       expect(readdirSync(join(fixture.home, ".fx", "sessions"))).toEqual([id!]);
       expect(gateway.requests).toHaveLength(0);
-      // A conversation that only its saved rules keep from converting is
-      // copied without them (D72), and v1's folder stays as it was.
       async function expectCopiedWithoutRules() {
         const damaged = savedFileHashes(source);
         const copied = await runFx(["session", "recover", id!, "--json"], {
@@ -804,8 +771,6 @@ describe("session recovery", () => {
     const gateway = startFakeGateway([fakeGatewayFinalText("READABLE_V1_CONTINUED")]);
     try {
       const ids = copyV1Fixture(fixture.home, "family", 3);
-      // An old release left every folder 0755 and every file 0644, its
-      // lock files and the root's subagent folder too (D61).
       const sessions = join(fixture.home, ".fx", "sessions");
       const readable = (path: string) => {
         if (lstatSync(path).isDirectory()) {
@@ -827,20 +792,17 @@ describe("session recovery", () => {
       expect(text.code).toBe(1);
       expect(text.stdout).toBe("");
       expect(text.stderr).toBe("fx session: recovery was refused because the session has a valid commit boundary; resume it normally\n");
-      // Nothing was copied, and the v1 folder keeps its files and modes.
       expect(savedFileHashes(source)).toEqual(before);
       expect(lstatSync(join(source, "session.lock")).mode & 0o777).toBe(0o644);
       expect(readdirSync(sessions).sort()).toEqual([...ids].sort());
       expect(gateway.requests).toHaveLength(0);
 
-      // Resuming it, as recover said to, converts the family.
       const continued = await continueSession(fixture, gateway, id);
       expect(continued.code).toBe(0);
       expect(withoutConversionNotice(continued.stderr)).toBe("");
       expect(JSON.parse(continued.stdout)).toMatchObject({ session_id: id, output: "READABLE_V1_CONTINUED" });
       expect(existsSync(source)).toBe(false);
 
-      // One with a saved tool result shows read only, and needs no recovery.
       const [side] = copyV1Fixture(fixture.home, "side");
       readable(join(sessions, side!));
       const shown = await runFx(["session", side!, "--json"], { cwd: fixture.workspace, env, timeoutMs: TIMEOUT });
@@ -866,7 +828,6 @@ describe("session recovery", () => {
       const before = savedFileHashes(source);
       const env = gatewayEnv(fixture, gateway);
       const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env, timeoutMs: TIMEOUT });
-      // Show and recover give the reason, with the folder and the fix.
       for (const [args, verb] of [[["session", id!], "read"], [["session", "recover", id!], "recovered"]] as const) {
         const message = `session ${id} can't be ${verb} safely: ${othersCanWrite(id!)}`;
         const text = await run([...args]);
@@ -877,7 +838,6 @@ describe("session recovery", () => {
         expect(json.code).toBe(1);
         expect(JSON.parse(json.stdout)).toMatchObject({ kind: "session", code: "DurablePathUnsafe", error: message });
       }
-      // In text mode fx ask says why once.
       const asked = await run(["ask", "--auto", "--resume", id!, "Continue after recovery."]);
       expect(asked.code).toBe(1);
       expect(withoutConversionNotice(asked.stderr)).toBe(`fx ask: the session can't be converted: ${othersCanWrite(id!)}\n`);
@@ -888,20 +848,16 @@ describe("session recovery", () => {
       expect(resumed.code).not.toBe(0);
       expect(resumed.stderr).toContain(othersCanWrite(id!));
       expect(gateway.requests).toHaveLength(0);
-      // The v1 folder stays as it was, and nothing was copied.
       expect(savedFileHashes(source)).toEqual(before);
       expect(lstatSync(source).mode & 0o777).toBe(0o757);
       expect(existsSync(storeRoot(fixture.home)) ? readdirSync(storeRoot(fixture.home)) : []).toEqual([]);
 
-      // Made readable by others only, it converts (D61).
       chmodSync(source, 0o755);
       const after = await continueSession(fixture, gateway, id!);
       expect(after.code).toBe(0);
       expect(JSON.parse(after.stdout)).toMatchObject({ session_id: id, output: "WRITABLE_V1_CONTINUED" });
       expect(existsSync(source)).toBe(false);
 
-      // Its v1 copy comes back, writable by others: v2 holds the session,
-      // so convert keeps the copy and reports nothing, run after run.
       copyV1Fixture(fixture.home, "side");
       chmodSync(source, 0o757);
       for (let run_ = 0; run_ < 2; run_ += 1) {
@@ -925,7 +881,6 @@ describe("session recovery", () => {
       const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env, timeoutMs: TIMEOUT });
       const sessions = join(fixture.home, ".fx", "sessions");
 
-      // A family whose subagent's folder others can write.
       const [root, child] = copyV1Fixture(fixture.home, "family", 3);
       const childFolder = join(sessions, child!);
       chmodSync(childFolder, 0o757);
@@ -942,7 +897,6 @@ describe("session recovery", () => {
       expect(existsSync(join(sessions, root!))).toBe(true);
       expect(existsSync(childFolder)).toBe(true);
 
-      // A session whose events file others can write.
       const [side] = copyV1Fixture(fixture.home, "side");
       const sideFolder = join(sessions, side!);
       chmodSync(join(sideFolder, "events.jsonl"), 0o646);
@@ -971,7 +925,6 @@ describe("session recovery", () => {
       const responses: Response[] = [];
       const gateway = startFakeGateway(responses);
       try {
-        // One saved command result, under tool-results/ and logs/commands/.
         const [id] = copyV1Fixture(fixture.home, "side");
         const source = join(fixture.home, ".fx", "sessions", id!);
         const eventPath = join(source, "events.jsonl");
@@ -1007,16 +960,12 @@ describe("session recovery", () => {
         expect(result.recovered_id).not.toBe(id);
         expect(gateway.requests).toHaveLength(0);
         expect(savedFileHashes(source)).toEqual(before);
-        // The copy keeps the title, the good turns and the newest summary, but
-        // not the damaged tail; an open turn the checkpoint saw ends
-        // interrupted.
         const text = savedText(fixture.home, result.recovered_id);
         expect(text).toContain(metadata.title);
         expect(text).toContain("Retain the completed command and its result.");
         expect(text).not.toContain("CORRUPT_TAIL_MUST_NOT_REPLAY");
         const history = (await savedSession(fixture.home, result.recovered_id)).history;
         expect(history.at(-1).kind === "interrupted").toBe(checkpointedTurn);
-        // Every side file comes along byte for byte.
         const blobs = join(sessionDir(fixture.home, result.recovered_id), "blobs");
         const copied = new Set(readdirSync(blobs).map((hash) => createHash("sha256").update(readFileSync(join(blobs, hash))).digest("hex")));
         for (const [path, digest] of Object.entries(before)) {
@@ -1036,7 +985,6 @@ describe("session recovery", () => {
         expect(continued.code).toBe(0);
         expect(JSON.parse(continued.stdout)).toMatchObject({ output: "RECOVERED_CONTINUATION_SAVED", tool_calls: [{ name: "read_tool_result", status: "success" }] });
         expect(gateway.requests).toHaveLength(2);
-        // Only the read ran; the saved command did not run again.
         const executionStarts = readFileSync(tracePath, "utf8").split("\n")
           .filter((line) => line.includes("[tool] event=execution_start "));
         expect(executionStarts).toHaveLength(1);
@@ -1079,8 +1027,6 @@ describe("session recovery", () => {
           cwd: fixture.workspace, env: gatewayEnv(fixture, gateway), timeoutMs: TIMEOUT,
         });
         if (!tail) {
-          // Nothing else is damaged, so the session converts as it is (D75):
-          // the summary covers the whole first turn, call and result alike.
           expect(recovered.code).toBe(1);
           expect(JSON.parse(recovered.stdout).code).toBe("SessionRecoveryNotNeeded");
           expect(savedFileHashes(source)).toEqual(before);
@@ -1088,8 +1034,6 @@ describe("session recovery", () => {
           const converted = await continueSession(fixture, gateway, id!);
           expect(converted.code).toBe(0);
           expect(JSON.parse(converted.stdout).output).toBe("CUT_CONTINUED");
-          // The model gets the summary, then the whole first turn: its call
-          // always with its result.
           const prompt = JSON.parse(gateway.requests[0]!.body).prompt.filter((message: any) => message.role !== "system");
           expect(JSON.stringify(prompt[0].content)).toContain("INVALID_SPLIT_CHECKPOINT");
           expect(prompt.slice(1).map((message: any) => message.role)).toEqual(["user", "assistant", "tool", "assistant", "user"]);
@@ -1099,7 +1043,6 @@ describe("session recovery", () => {
         expect(recovered.stderr).toBe("");
         const result = JSON.parse(recovered.stdout);
         expect(result.status).toBe("recovered");
-        // The copy is the turn before the checkpoint, which it leaves out.
         expect((await savedSession(fixture.home, result.recovered_id)).history_len).toBe(1);
         expect(savedText(fixture.home, result.recovered_id)).not.toContain("INVALID_SPLIT_CHECKPOINT");
         expect(savedFileHashes(source)).toEqual(before);
@@ -1142,8 +1085,6 @@ describe("session recovery", () => {
         const recovered = await runFx(["session", "recover", id!, "--json"], {
           cwd: fixture.workspace, env: gatewayEnv(fixture, gateway), timeoutMs: TIMEOUT,
         });
-        // The conversation is copied without that file, and recover says so
-        // with its partial-recovery exit (D74); v1 refused the whole recovery.
         expect(recovered.code).toBe(1);
         expect(recovered.stderr).toBe("");
         const result = JSON.parse(recovered.stdout);
@@ -1205,7 +1146,6 @@ describe("session recovery", () => {
         expect(savedFileHashes(source)).toEqual(before);
         const sessionRoot = join(fixture.home, ".fx", "sessions");
         expect(readdirSync(sessionRoot).filter((name) => existsSync(join(sessionRoot, name, "session.json")))).toEqual([id!]);
-        // No copy was published.
         expect(existsSync(storeRoot(fixture.home)) ? savedSessionIds(fixture.home) : []).toEqual([]);
         expect(gateway.requests).toHaveLength(0);
       } finally {
@@ -1244,7 +1184,6 @@ describe("session recovery", () => {
       await tui.waitForComposer(TIMEOUT);
       await tui.sendText("/resume");
       await tui.waitForText("CONV_FIRST", TIMEOUT);
-      // Listing it converts nothing.
       expect(readFileSync(eventsPath, "utf8")).toBe(checkpoint);
       await tui.sendKeys("Enter");
       await tui.waitForText("unfinished first request", TIMEOUT);
@@ -1343,12 +1282,8 @@ describe("session recovery", () => {
 
         const sessionsRoot = join(fixture.home, ".fx", "sessions");
         expect(readdirSync(sessionsRoot)).toEqual([legacy.id]);
-        // The new store's sessions: none until the legacy one converts, then
-        // only it, as no blank session is ever kept.
         const savedSessions = () => existsSync(storeRoot(fixture.home)) ? savedSessionIds(fixture.home) : [];
         const initialArgs = entry === "/resume" ? [] : entry === "-r" ? ["-r"] : ["--resume", legacy.id];
-        // `-c` opens the session the app last worked in, so it comes after the
-        // exact reopen's turn: the first open, with no turn, is not work (D104).
         for (const [index, args] of [initialArgs, ["--resume", legacy.id], ["-c"]].entries()) {
           const stderrPath = join(fixture.root, `legacy-${index}.stderr`);
           tui = await TmuxSession.create({
@@ -1358,7 +1293,6 @@ describe("session recovery", () => {
           if (index === 0 && entry !== "--resume id") {
             if (entry === "/resume") {
               await tui.waitForComposer(TIMEOUT);
-              // A fresh session saves nothing before its first turn.
               expect(savedSessions()).toEqual([]);
               await tui.sendText("/resume");
             }
@@ -1369,8 +1303,6 @@ describe("session recovery", () => {
           }
           await tui.waitForText(LEGACY_PARTIAL, TIMEOUT);
           await tui.waitForComposer(TIMEOUT);
-          // The opened session converted, and the untouched startup one was
-          // never saved.
           expect(savedSessions()).toEqual([legacy.id]);
           const scrollback = await tui.captureFullScrollbackEscapes();
           expect(scrollback).toContain(LEGACY_ANSWER);
@@ -1379,7 +1311,6 @@ describe("session recovery", () => {
           expect(gateway.requests).toHaveLength(Math.max(0, index - 1));
           expect(gateway.classifierRequests).toHaveLength(0);
 
-          // First close without a prompt; reopening must not resurrect recovery work.
           if (index > 0) {
             const reply = index === 1 ? "LEGACY_EXACT_REOPEN_SAVED" : "LEGACY_CONTINUE_SAVED";
             await tui.sendText(`Continue the migrated conversation after reopen ${index}.`);
@@ -1482,7 +1413,6 @@ describe("session recovery", () => {
         };
         const appended = JSON.stringify(event) + "\n";
         appendFileSync(eventsPath, appended);
-        // Leave the derived manifest stale; the committed watermark owns the replay boundary.
         writeFileSync(legacy.watermarkPath, JSON.stringify({
           ...watermark, through_seq: event.seq, through_event_id: event.event_id,
           through_event_log_bytes: Buffer.byteLength(events + appended),
@@ -1561,8 +1491,6 @@ describe("session recovery", () => {
         expect(result.killSent).toBe(false);
         expect(result.code).toBe(1);
         expect(result.elapsedMs).toBeLessThan(5_000);
-        // The unreadable session is skipped exactly as every listing skips it,
-        // and the error says unreadable sessions exist, as `fx session last` does.
         expect(result.stdout + result.stderr).toContain("NoReadableSessions");
         expect(gateway.requests).toHaveLength(0);
         expect(gateway.classifierRequests).toHaveLength(0);
@@ -1571,12 +1499,9 @@ describe("session recovery", () => {
         expect(fifoAfter.isFIFO()).toBe(true);
         expect([fifoAfter.ino, fifoAfter.size, fifoAfter.mtimeMs, fifoAfter.ctimeMs])
           .toEqual([fifoBefore.ino, fifoBefore.size, fifoBefore.mtimeMs, fifoBefore.ctimeMs]);
-        // Never hash/read the FIFO: retain the regular-file and directory evidence separately.
         for (const [path, digest] of Object.entries(before)) {
           expect(createHash("sha256").update(readFileSync(join(source, path))).digest("hex")).toBe(digest);
         }
-        // Only the new store's folder may appear beside the untouched session,
-        // and it holds no session.
         expect(readdirSync(join(fixture.home, ".fx", "sessions")).filter((name) => name !== "v2"))
           .toEqual([id]);
         expect(existsSync(storeRoot(fixture.home)) ? savedSessionIds(fixture.home) : []).toEqual([]);
@@ -1615,7 +1540,6 @@ describe("session recovery", () => {
       expect(gateway.requests).toHaveLength(1);
       expect(gateway.requests[0]!.body).toContain("CONV_FIRST_ANSWER");
       expect(gateway.requests[0]!.body).not.toContain("partial-tail");
-      // The torn line goes as v1's repair dropped it; the turn before stays.
       expect(savedText(fixture.home, sessionId)).not.toContain("partial-tail");
       expect((await savedSession(fixture.home, sessionId)).history_len).toBe(2);
     } finally {
@@ -1659,8 +1583,6 @@ describe("session recovery", () => {
         expect(withoutConversionNotice(resumed.stderr)).toBe("");
         expect(JSON.parse(resumed.stdout).output).toBe("UNFINISHED_TURN_RECOVERED");
         expect(gateway.requests).toHaveLength(1);
-        // The unanswered prompt stays, as an interrupted turn (D1, D77);
-        // v1 discarded it. A torn record after it goes.
         const history = (await savedSession(fixture.home, sessionId)).history;
         expect(history.map((turn: any) => turn.kind)).toEqual(["assistant", "interrupted", "assistant"]);
         expect(history[1].user.text).toBe("DANGLING_USER_MUST_NOT_REPLAY");
@@ -1702,7 +1624,6 @@ describe("session recovery", () => {
       );
       expect(detail.code).toBe(1);
       expect(detail.stderr).toBe("");
-      // The damage is named, and doctor says what can be done (D78).
       const failure = JSON.parse(detail.stdout);
       expect(failure.code).toBe("InvalidSessionFormat");
       expect(failure.error).toContain(`session ${sessionId} can't be read: `);
@@ -1718,7 +1639,5 @@ describe("session recovery", () => {
 
   const corruptHistoryTitle = "committed-history corruption (%s) fails closed without rewriting JSONL and points at doctor";
   test.each(["malformed", "oversized"] as const)(corruptHistoryTitle, failsClosedOnCorruptHistory, TIMEOUT);
-  // A mode that removes every permission does not stop root, or a user that
-  // holds CAP_DAC_OVERRIDE, from reading the file, so the case skips for them.
   test.skipIf(ignoresFileModes()).each(["unreadable"] as const)(corruptHistoryTitle, failsClosedOnCorruptHistory, TIMEOUT);
 });

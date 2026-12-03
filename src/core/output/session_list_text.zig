@@ -1,9 +1,3 @@
-//! The text `fx sessions` and `fx sessions --live` print for a person: one
-//! row per session in fixed columns, title first, then the session's
-//! status or turns, how long ago it changed, and its id. A live session's
-//! subagents follow it as a tree. `--json` is written elsewhere and keeps
-//! its fields.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const display_width = @import("../shared/display_width.zig");
@@ -14,18 +8,13 @@ const session_catalog = @import("../session/session_catalog.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const session_store = @import("../session/session_store.zig");
 
-/// How a list prints: color and width for a terminal, the clock ages count
-/// from, and the home folder that workspace paths show as `~`.
 pub const Style = struct {
-    /// ANSI color, only for a terminal that takes it.
     color: bool = false,
-    /// The width a row fits in, cutting long titles; null prints them whole.
     columns: ?usize = null,
     now_ms: i64 = 0,
     home: ?[]const u8 = null,
 };
 
-/// `fx sessions`: one page of saved sessions, newest first.
 pub const Saved = struct {
     sessions: []const session_store.SessionSummary,
     has_more: bool = false,
@@ -34,13 +23,9 @@ pub const Saved = struct {
     all_workspaces: bool = false,
 };
 
-/// Between two columns.
 const gap = "  ";
-/// A title column narrower than this cuts too much to read.
 const min_title_width = 20;
-/// The hint lines' labels end here.
 const hint_label_width = 18;
-/// Younger than this shows as "3d ago"; older shows its local date.
 const relative_age_limit_ms = 7 * std.time.ms_per_day;
 
 const Paint = enum { plain, bold, dim, green, yellow };
@@ -62,8 +47,6 @@ fn writePainted(writer: *std.Io.Writer, color: bool, paint: Paint, parts: []cons
     if (painted) try writer.writeAll("\x1b[0m");
 }
 
-/// One cell, already terminal-safe. A subagent's title cell carries its
-/// tree branches in `tree`, drawn dim before the name.
 const Cell = struct {
     text: []const u8 = "",
     paint: Paint = .plain,
@@ -80,7 +63,6 @@ const Cell = struct {
 
 const Row = struct {
     cells: []const Cell,
-    /// A blank line goes before the row.
     gap_before: bool = false,
 };
 
@@ -89,10 +71,6 @@ const Column = struct {
     right: bool = false,
 };
 
-/// `rows` under `columns`' heads, each column as wide as its widest cell.
-/// The first column is the title. When `style.columns` is set, it narrows,
-/// though not below `min_title_width`, so a row fits the window, and a
-/// longer title ends in "…". A row ends at its last cell with text.
 fn writeTable(writer: *std.Io.Writer, alloc: Allocator, style: Style, columns: []const Column, rows: []const Row) !void {
     const widths = try alloc.alloc(usize, columns.len);
     defer alloc.free(widths);
@@ -136,8 +114,6 @@ fn writeRow(writer: *std.Io.Writer, color: bool, columns: []const Column, widths
     try writer.writeByte('\n');
 }
 
-/// The title cell in `w` columns: its tree, then its text, cut with "…"
-/// when it is wider than the room the tree leaves.
 fn writeTitle(writer: *std.Io.Writer, color: bool, cell: Cell, w: usize, ends: bool) !void {
     try writePainted(writer, color, .dim, &.{cell.tree});
     const room = w -| display_width.visibleWidth(cell.tree);
@@ -170,8 +146,6 @@ fn safe(arena: Allocator, raw: []const u8) ![]const u8 {
     return (try text_utils.encodeTerminalSafe(arena, raw, std.math.maxInt(usize))).bytes;
 }
 
-/// How long ago `updated_ms` was, as the resume picker says it ("3m ago"),
-/// or its local date once it is a week old.
 fn age(arena: Allocator, updated_ms: i64, now_ms: i64) ![]const u8 {
     if (now_ms -| updated_ms < relative_age_limit_ms) {
         var buf: [32]u8 = undefined;
@@ -181,7 +155,6 @@ fn age(arena: Allocator, updated_ms: i64, now_ms: i64) ![]const u8 {
     return arena.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ reading.year, reading.month.numeric(), reading.day });
 }
 
-/// The session's workspace, with the home folder shown as `~`.
 fn workspace(arena: Allocator, summary: session_store.SessionSummary, home: ?[]const u8) ![]const u8 {
     const root = summary.workspace_root orelse summary.origin_workspace_root orelse return "";
     if (home) |dir| if (dir.len > 0 and std.mem.startsWith(u8, root, dir)) {
@@ -199,8 +172,6 @@ fn stateCell(state: session_store.LiveState) Cell {
     } };
 }
 
-/// Working sessions first, then ones whose log can't be read, then idle
-/// ones; the newest first in each.
 fn liveFirst(sessions: []const session_store.LiveSession, a: usize, b: usize) bool {
     const rank_a = stateRank(sessions[a].state);
     const rank_b = stateRank(sessions[b].state);
@@ -216,8 +187,6 @@ fn stateRank(state: session_store.LiveState) u2 {
     };
 }
 
-/// The model most sessions saved, the first in `order` on a tie; null when
-/// none saved one.
 fn commonModel(sessions: []const session_store.LiveSession, order: []const usize) ?[]const u8 {
     var best: ?[]const u8 = null;
     var best_count: usize = 0;
@@ -237,7 +206,6 @@ fn commonModel(sessions: []const session_store.LiveSession, order: []const usize
     return best;
 }
 
-/// `fx sessions --live`.
 pub fn writeLive(writer: *std.Io.Writer, alloc: Allocator, sessions: []const session_store.LiveSession, all_workspaces: bool, style: Style) !void {
     if (sessions.len == 0) {
         return writer.writeAll(if (all_workspaces) "No live sessions.\n" else "No live sessions in this workspace.\n");
@@ -316,8 +284,6 @@ pub fn writeLive(writer: *std.Io.Writer, alloc: Allocator, sessions: []const ses
     try writeHint(writer, arena, style.color, "Every field", if (all_workspaces) "fx sessions --live --all --json" else "fx sessions --live --json");
 }
 
-/// One row per subagent below its parent's, its branches drawn from
-/// `indent`. Names are agent names, which hold no control bytes.
 fn appendAgentRows(arena: Allocator, rows: *std.ArrayList(Row), agents: []const session_store.LiveAgent, indent: []const u8, column_count: usize) !void {
     for (agents, 0..) |agent, i| {
         const last = i + 1 == agents.len;
@@ -334,7 +300,6 @@ fn appendAgentRows(arena: Allocator, rows: *std.ArrayList(Row), agents: []const 
     }
 }
 
-/// `fx sessions`.
 pub fn writeSaved(writer: *std.Io.Writer, alloc: Allocator, list: Saved, style: Style) !void {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -388,8 +353,6 @@ fn writeSkipped(writer: *std.Io.Writer, arena: Allocator, color: bool, skipped: 
     )});
     try writer.writeByte('\n');
 }
-
-// Tests -----------------------------------------------------------------
 
 const testing = std.testing;
 const types = @import("../shared/types.zig");
@@ -491,9 +454,7 @@ test "a session list colors only when asked, and every row still lines up" {
     defer testing.allocator.free(colored);
     try testing.expect(std.mem.find(u8, colored, "\x1b[32mworking\x1b[0m") != null);
     try testing.expect(std.mem.find(u8, colored, "\x1b[2m└─ \x1b[0m\x1b[2mlead\x1b[0m") != null);
-    // The title's own escape stays escaped; only fx's codes are real.
     try testing.expect(std.mem.find(u8, colored, "Fix \\x1b[31mred") != null);
-    // Without the color codes, the colored text is the plain text.
     var stripped: std.ArrayList(u8) = .empty;
     defer stripped.deinit(testing.allocator);
     var i: usize = 0;
@@ -524,7 +485,6 @@ test "a title cuts with an ellipsis to fit a terminal, never below twenty column
     const narrow = try renderLive(&sessions, false, .{ .now_ms = test_now_ms, .columns = 10 });
     defer testing.allocator.free(narrow);
     try testing.expect(std.mem.find(u8, narrow, "A very long session…  working") != null);
-    // A pipe gets the whole title.
     const whole = try renderLive(&sessions, false, .{ .now_ms = test_now_ms });
     defer testing.allocator.free(whole);
     try testing.expect(std.mem.find(u8, whole, long ++ "  working") != null);
@@ -540,12 +500,10 @@ test "an age reads as the resume picker says it for a week, then as a local date
     try testing.expectEqualStrings("59m ago", try age(arena, test_now_ms - 59 * std.time.ms_per_min, test_now_ms));
     try testing.expectEqualStrings("23h ago", try age(arena, test_now_ms - 23 * std.time.ms_per_hour, test_now_ms));
     try testing.expectEqualStrings("6d ago", try age(arena, test_now_ms - 7 * day + 1, test_now_ms));
-    // 2027-01-08 08:00:00 UTC, a week before 1_800_000_000_000.
     try testing.expectEqualStrings("2027-01-08", try age(arena, test_now_ms - 7 * day, test_now_ms));
 
     local_time.test_zone = .{ .offset_s = -5 * 3600, .name = "EST" };
     defer local_time.test_zone = .utc;
-    // 04:30 UTC is still the day before five hours west.
     try testing.expectEqualStrings("2023-11-14", try age(arena, 1_700_022_600_000, test_now_ms));
 }
 
@@ -613,7 +571,6 @@ test "every row of a random session list lines up and holds no control bytes" {
         for (outputs) |text| {
             defer testing.allocator.free(text);
             try testing.expect(text_utils.isTerminalSafeText(text));
-            // Each id starts at the column its SESSION ID head starts at.
             var lines = std.mem.splitScalar(u8, text, '\n');
             var id_column: ?usize = null;
             while (lines.next()) |line| {

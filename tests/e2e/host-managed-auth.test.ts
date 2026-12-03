@@ -21,7 +21,6 @@ describe("host-managed authentication", () => {
   let server: ReturnType<typeof Bun.serve>;
   let baseUrl = "";
   let codexUnauthorizedResponses = 0;
-  // Replies the Codex and Grok fakes cut short before any text.
   let emptyLengthReplies = 0;
   const responseBodies: Array<{ path: string; body: string }> = [];
 
@@ -166,7 +165,6 @@ describe("host-managed authentication", () => {
       expect(result.stderr).toBe("");
       expect(result.stdout).toBe("Authentication is managed by the host.\n");
     }
-    // `fx setup` is removed: the host does not answer for it, and fx names its replacement.
     const setup = await runFx(["setup"], { cwd: workspace, env: childEnv });
     expect(setup.code).toBe(2);
     expect(setup.stdout).toBe("");
@@ -282,9 +280,6 @@ describe("host-managed authentication", () => {
       expect(asked.code).toBe(0);
       expect(sent[0]!.max_output_tokens).toBeUndefined();
       if (provider === "codex") {
-        // The Codex endpoint ignores fx's limit, so the request after the
-        // note asks for less reasoning instead, which the selected model
-        // offers.
         expect(sent).toHaveLength(2);
         expect(sent[1]!.max_output_tokens).toBeUndefined();
         expect(sent[0]!.reasoning?.effort).toBeUndefined();

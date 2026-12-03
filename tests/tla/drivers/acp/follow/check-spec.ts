@@ -1,11 +1,3 @@
-// Exhaustive TLC check of tests/tla/acp/AcpFollow.tla plus its planted bugs:
-// each mutant must violate the property it names, checked alone, which shows
-// that property catches that mistake. The rules have not landed in src/acp/
-// yet, and following needs a session open on two connections, which needs
-// the leader's socket, so there is no driver of fx here; the model's Today
-// configs, in tests/tla/acp/check.sh, show fx now.
-//
-//   bun tests/tla/drivers/acp/follow/check-spec.ts
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SPEC_DIR, outDir, runTlc, sha256File, tlcToolchain, writeJson } from "./tlc";
@@ -102,8 +94,6 @@ const MUTANTS: Mutant[] = [
 const SPEC_FILES = ["AcpFollow.tla", "MCAcpFollow.tla", "MCAcpFollow.cfg"];
 const ACTION_PROPERTIES = new Set(["JoinWorks", "KeepsFolder", "CloseOnlyDetaches"]);
 
-/// Checks a mutant against its target property alone, so a kill shows that
-/// property catches the mistake whichever one TLC would check first.
 function targetCfg(target: string): string {
   return [
     "CONSTANTS",

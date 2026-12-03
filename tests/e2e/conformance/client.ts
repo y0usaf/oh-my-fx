@@ -92,7 +92,6 @@ writeFileSync(
   }),
 );
 
-// A scripted model for one ask: a Response can be read only once.
 function gatewaySteps() {
   const steps = toolCalls.flatMap((call, index) => {
     const name = `mcp_conformance_${call.name}`;
@@ -115,10 +114,6 @@ function gatewaySteps() {
   return steps;
 }
 
-// fx signs in through the browser with fx mcp login. For the auth scenarios
-// this browser follows the authorization URL's redirects back to fx's
-// loopback callback, as a user approving it would. On Linux fx opens a
-// browser only when a display is set, so these scenarios also set DISPLAY.
 const authScenario = scenario.startsWith("auth/");
 const fakeBin = join(root, "bin");
 if (authScenario) {
@@ -166,7 +161,6 @@ async function runFx(args: string[], extraEnv: Record<string, string> = {}) {
   return { stdout, stderr, exitCode };
 }
 
-// Each ask gets its own scripted model.
 async function ask() {
   const gateway = startFakeGateway(gatewaySteps());
   try {
@@ -180,8 +174,6 @@ async function ask() {
       ],
       { FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
     );
-    // What fx told the model: a call ended because the server needs a
-    // login. The --json result carries only each call's status.
     const needsLogin = gateway.requests.some((r) => r.body.includes("needs a login"));
     return { ...result, needsLogin };
   } finally {
@@ -189,9 +181,6 @@ async function ask() {
   }
 }
 
-// A server that asks questions needs a client that can take them, and a
-// headless fx ask declares none: such scenarios run through fx acp, as an ACP
-// client that takes form questions and answers each with its defaults.
 const asksQuestions = scenario === "sep-2322-client-request-state";
 
 async function askOverAcp() {
@@ -238,7 +227,6 @@ async function askOverAcp() {
   })();
   try {
     await request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } });
-    // An ACP client names its session's servers.
     const created = await request("session/new", {
       cwd: workspace,
       mcpServers: [{ type: "http", name: "conformance", url: configuredServerUrl, headers: [] }],
@@ -259,7 +247,6 @@ async function askOverAcp() {
   }
 }
 
-// Each property's default, else a value its type allows.
 function formDefaults(schema: any): Record<string, unknown> {
   const content: Record<string, unknown> = {};
   for (const [key, property] of Object.entries<any>(schema?.properties ?? {})) {
@@ -275,8 +262,6 @@ function formDefaults(schema: any): Record<string, unknown> {
 try {
   if (authScenario) await runFx(["mcp", "login", "conformance"]);
   let result = asksQuestions ? await askOverAcp() : await ask();
-  // A server that asks for more scope at call time: sign in again once,
-  // then ask once more.
   if (authScenario && result.needsLogin) {
     await runFx(["mcp", "login", "conformance"]);
     result = await ask();
@@ -340,7 +325,6 @@ async function startLegacyProbeProxy(
             return;
           }
         } catch {
-          // Let the conformance server report malformed payloads.
         }
       }
 

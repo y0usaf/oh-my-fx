@@ -41,7 +41,6 @@ pub const SettingId = enum {
     rex_session_rename,
 };
 
-/// The ConfigChange source of an effort change, which the TUI and ACP both send.
 pub const effort_change_source = "effort";
 
 pub const Spec = struct {
@@ -369,9 +368,6 @@ fn staticOptionsFor(id: SettingId) []const []const u8 {
     };
 }
 
-/// The settings in the shown category, in catalog order, kept by
-/// `fuzzy_match.Filter`. A setting matches by its label or id, or by the
-/// words of its description and current value.
 const SettingMatches = struct {
     snapshot: Snapshot,
     category: Category,

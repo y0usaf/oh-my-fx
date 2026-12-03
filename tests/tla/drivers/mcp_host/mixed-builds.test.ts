@@ -1,10 +1,3 @@
-// MixedBuilds: real `fx mcp list --json`, `fx mcp login` (against the fake
-// HTTP server with fake OAuth) and `fx mcp logout` runs against a scratch
-// HOME (FX_DISABLE_KEYCHAIN=1, so the file backend), with an older build
-// beside it played by the harness: it writes credentials-v2.json as builds
-// from before version 2 of the document do, version 1 with only its own
-// login. Both documents are read back after each step, and the trace is
-// checked against MixedBuilds.tla through MixedBuildsTrace.tla.
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -12,7 +5,6 @@ import { artifacts, binary } from "../lib/context";
 import { cliLogin, credDir, fixture, fxEnv, olderStorePath, runFx, save, startFake, storePath, waitFor, writeProfile, type Fixture } from "./driver";
 import { checkTrace, type TraceRecord } from "./trace";
 
-/** An older build's document: version 1, holding only its own login, as it writes one. */
 function olderWrite(f: Fixture, url: string, access: string | null) {
   mkdirSync(credDir(f), { recursive: true, mode: 0o700 });
   const servers = access === null ? [] : [{ name: "web", url, credential: JSON.stringify({ access, refresh: `${access}-refresh`, expires_at_ms: null, token_endpoint: `${new URL(url).origin}/token`, revocation_endpoint: null, resource: url, client_id: "older", client_secret: null, method: "none" }) }];
@@ -26,7 +18,6 @@ function holdsWeb(path: string): boolean {
   return (JSON.parse(readFileSync(path, "utf8")).servers ?? []).some((s: { name: string }) => s.name === "web");
 }
 
-/** Both documents as the model sees them. */
 function observe(f: Fixture) {
   let v2kind = "absent";
   if (existsSync(olderStorePath(f))) v2kind = `v${JSON.parse(readFileSync(olderStorePath(f), "utf8")).version}`;
@@ -54,22 +45,18 @@ test("an older build beside this one: its login isn't taken, its writes never re
     return olderWrite(f, fake.url, access);
   };
   try {
-    // An older build signed in before the update.
     let olderText = olderWrite(f, fake.url, "older-1");
     expect(look()).toEqual({ v2kind: "v1", v2: true, v3: false });
 
-    // This build starts: the older login isn't taken, and nothing is written.
     const first = await run("get", ["mcp", "list", "--json"]);
     expect(first.code).toBe(0);
     expect(JSON.parse(first.stdout).servers[0].status).not.toBe("saved_login");
     expect(look()).toEqual({ v2kind: "v1", v2: true, v3: false });
     expect(bytes(olderStorePath(f))).toBe(olderText);
 
-    // The older build refreshes and saves its login, as version 1.
     olderText = older("save", "older-2");
     expect(look()).toEqual({ v2kind: "v1", v2: true, v3: false });
 
-    // This build signs in: its login goes to its own store only.
     records.push({ event: "run", data: { cmd: "signin" }, at: Date.now(), note: "fx mcp login --no-browser web" });
     const login = await cliLogin(binary, f);
     const url = await waitFor("the authorization URL", () => /\n\s+(http\S+)\n/.exec(login.out())?.[1], 30_000);
@@ -81,19 +68,15 @@ test("an older build beside this one: its login isn't taken, its writes never re
     expect(bytes(olderStorePath(f))).toBe(olderText);
     const signedIn = bytes(storePath(f));
 
-    // The older build's login ends, and it removes it as it does, whatever
-    // its store holds: this build's login is untouched.
     olderText = older("remove", null);
     expect(look()).toEqual({ v2kind: "v1", v2: false, v3: true });
     expect(bytes(storePath(f))).toBe(signedIn);
 
-    // A new host still finds this build's login.
     const again = await run("get", ["mcp", "list", "--json"]);
     expect(again.code).toBe(0);
     expect(JSON.parse(again.stdout).servers[0].status).toBe("saved_login");
     expect(look()).toEqual({ v2kind: "v1", v2: false, v3: true });
 
-    // Signing out empties this build's store, and leaves the older one alone.
     const out = await run("logout", ["mcp", "logout", "web"]);
     expect(out.stdout).toBe("Signed out of web here, but the login wasn't revoked at its server, so its tokens stay valid until they expire.\n");
     expect(look()).toEqual({ v2kind: "v1", v2: false, v3: false });

@@ -70,10 +70,8 @@ async function loadNativeCandidate(candidate) {
   if (candidate instanceof URL) {
     if (candidate.protocol === "") candidate = bundledAssetUrl(candidate);
     if (candidate.protocol === "file:" && candidate.pathname.endsWith(".node")) {
-      // Bundlers trace the asset URL; Node must load the native file at runtime.
       return Reflect.apply(nodeRequire, undefined, [fileURLToPath(candidate)]);
     }
-    // A module the caller names is its own file, which Node loads as is.
     const imported = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ candidate.href);
     return imported.default ?? imported;
   }
@@ -88,11 +86,6 @@ async function loadNativeCandidate(candidate) {
   return imported.default ?? imported;
 }
 
-// Each platform's addon ships in a package of its own, which libfx lists as
-// an optional dependency, so a package manager installs only the one for its
-// machine. The package's index.js names the addon with a literal
-// `new URL("./libfx.node", import.meta.url)`, so a bundler that bundles
-// libfx copies that one addon and traces it.
 const nativePackages = {
   "darwin-arm64": "@libfx/libfx-darwin-arm64",
   "darwin-x64": "@libfx/libfx-darwin-x64",
@@ -100,11 +93,6 @@ const nativePackages = {
   "linux-x64": "@libfx/libfx-linux-x64-gnu",
 };
 
-// Each specifier is a literal, so Node, Turbopack, and file tracers find the
-// installed package. A missing one fails here at run time, and inside `try`
-// it does not fail a Turbopack build. webpack folds the `typeof` test and
-// sees only a context over the platform packages that are installed, so it
-// does not warn about the ones that are missing.
 async function importNativePackage(name) {
   try {
     if (typeof __webpack_require__ === "function") {
@@ -124,8 +112,6 @@ async function importNativePackage(name) {
   return { error: new Error(`${name} is not a libfx native addon package`) };
 }
 
-// The path of the addon the platform package names, or the error that kept
-// the package from loading.
 async function defaultNativeCandidate(name) {
   const imported = await importNativePackage(name);
   if (imported.error) return imported;
@@ -196,8 +182,6 @@ async function discoverNativeBackend() {
   if (!nativePackage) {
     return { backend: null, error: null, failure: "unsupported" };
   }
-  // The package's index.js only names its addon, so a package that cannot be
-  // found is not installed or not part of the bundle.
   const { candidate, error: packageError } = await defaultNativeCandidate(nativePackage);
   if (packageError) {
     if (missingArtifact(packageError)) return { backend: null, error: null, probeError: packageError, failure: "missing", nativePackage };
@@ -394,7 +378,6 @@ function createNativeCoreRuntime(addon, options) {
       state.active = addon.coreFetchActive(core, state.handle);
       return;
     }
-    // One native lock observes consumption and retirement together.
     const disposition = addon.coreFetchDisposition(core, state.handle);
     if (disposition !== 0 && disposition !== 1 && disposition !== 2) {
       throw new Error(`invalid native fetch disposition ${disposition}`);
@@ -541,7 +524,6 @@ function createNativeCoreRuntime(addon, options) {
         if (action === "drain") beginDrain(fetchState);
         if (action === "abort") fetchState.controller.abort();
       } else {
-        // The core hands over JSON metadata and the raw request body separately.
         const fetchRequest = addon.takeCoreFetch(core);
         if (fetchRequest) void pumpFetch(JSON.parse(fetchRequest.request.toString("utf8")), fetchRequest.body);
       }
@@ -579,7 +561,6 @@ function createNativeCoreRuntime(addon, options) {
   readySocket.on("end", () => { drainReady(); if (!settled) finish(1); });
   readySocket.on("error", () => finish(1));
   readySocket.on("close", () => { if (!settled) finish(1); });
-  // Some runtimes defer descriptor adoption until connect().
   if (readySocket.pending) {
     try { readySocket.connect({ fd: readyFd }); } catch (error) { finish(1); throw error; }
   }
@@ -588,7 +569,6 @@ function createNativeCoreRuntime(addon, options) {
     exited,
     get error() { return outputError; },
     write(data) { addon.writeCore(core, Buffer.from(data)); },
-    // The addon copies attachment bytes before returning.
     writeAttachment(id, bytes) {
       addon.writeCoreAttachment(core, id, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
     },
@@ -658,22 +638,10 @@ async function createWithFallback(surface, nativeMethod, options) {
   return surface === "agent" ? wasmBackend.createWasmEngine(runtimeOptions) : wasmBackend.createWasmTerminal(runtimeOptions);
 }
 
-/**
- * One fx session on the native core, or on WebAssembly when the native
- * addon is unavailable, with no durability of its own. `createFxAgent`
- * runs durable sessions on these.
- */
 export async function createFxEngine(options = {}) {
   return createWithFallback("agent", "createCore", options);
 }
 
-// The durability a session gets when the caller names none: Vercel's World
-// on Vercel, otherwise files in the temporary directory. Each is its own
-// module, loaded only here: a bundler copies the file the URL names and
-// leaves the import itself to Node.
-// Agents created without a durability share one for each place sessions
-// live, as agents passed one durability do, so they can send each other's
-// prompts on.
 const environments = new Map();
 function environmentDurability() {
   const dir = process.env.VERCEL ? null : process.env.FX_SESSIONS_DIR || resolve(tmpdir(), "libfx", "sessions");
@@ -697,42 +665,24 @@ async function chooseEnvironmentDurability(dir) {
   return local({ dir });
 }
 
-/**
- * An agent whose sessions survive crashes, timeouts and redeployments. It
- * does no I/O until a session is used.
- */
 const createDurableFxAgent = createDurableAgentFactory({
   name: "createFxAgent",
   label: "fx agent",
   defaultDurability: environmentDurability,
-  // One durability per environment, so agents created without one share it.
   defaultShared: true,
   harness: fxHarness({
     createEngine: createFxEngine,
-    // An explicit key, then the durability's own credential, such as a
-    // Vercel deployment's OIDC token, then the one in the environment.
     defaultApiKey: async (durability) => process.env.AI_GATEWAY_API_KEY ||
       (await Promise.resolve(durability?.gatewayKey?.()).catch(() => undefined)) ||
       process.env.VERCEL_OIDC_TOKEN || undefined,
   }),
 });
 
-// How long a turn may run on after SIGTERM before it is cut off: half the
-// 500 ms a Vercel function gets, so the cut-off's writes fit in the rest.
 const sigtermHandOffMs = 250;
-// The agents that hand off on SIGTERM, each with its bound; one process
-// listener serves them all.
 const sigtermAgents = new Map();
 let sigtermHandingOff = false;
 
-/**
- * An agent whose sessions survive crashes, timeouts and redeployments. It
- * does no I/O until a session is used. On SIGTERM it hands its turns off
- * (`agent.handOff()`) before the process exits, unless `handOffOnSigterm` is
- * false.
- */
 export function createFxAgent(options = {}) {
-  // Options that are not an object get the factory's own error.
   if (!options || typeof options !== "object" || Array.isArray(options)) return createDurableFxAgent(options);
   const { handOffOnSigterm = true, ...agentOptions } = options;
   const within = sigtermBound(handOffOnSigterm);
@@ -741,7 +691,6 @@ export function createFxAgent(options = {}) {
   return agent;
 }
 
-// The bound `handOffOnSigterm` sets, in milliseconds, or null when it is off.
 function sigtermBound(option) {
   if (option === false) return null;
   if (option === true) return sigtermHandOffMs;
@@ -752,7 +701,6 @@ function sigtermBound(option) {
   return checkHandOffBound(within, "createFxAgent() handOffOnSigterm within");
 }
 
-// The agent hands off on SIGTERM until it closes.
 function watchSigterm(agent, within) {
   if (sigtermAgents.size === 0) process.on("SIGTERM", handOffAll);
   sigtermAgents.set(agent, within);
@@ -764,10 +712,6 @@ function watchSigterm(agent, within) {
   };
 }
 
-// Hands every agent off, then raises SIGTERM again, so the process ends as it
-// would have without libfx: a listener that let libfx go first, such as
-// signal-exit's, sees the signal once libfx no longer listens, and Node.js
-// exits when no listener is left. An app's own listener sees it again.
 async function handOffAll() {
   if (sigtermHandingOff) return;
   sigtermHandingOff = true;

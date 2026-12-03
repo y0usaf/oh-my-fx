@@ -46,8 +46,6 @@ fn isSubagentCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
     return tool.executor_kind == .subagent and tool.activity_kind == .subagent;
 }
 
-/// The subagent a subagent call goes to: `none` for a call that names none,
-/// such as a wait, and `unknown` when its arguments can't be read.
 const SubagentTarget = union(enum) { none, named: []const u8, many: []const []const u8, unknown };
 
 fn subagentTarget(arena: Allocator, call: ToolCall) SubagentTarget {
@@ -68,8 +66,6 @@ fn subagentTarget(arena: Allocator, call: ToolCall) SubagentTarget {
         }
         return .{ .many = agents };
     }
-    // An empty name is no name. A status or a wait reads an empty `agent` as
-    // none, and any other call with one is refused before it acts.
     const agent = request.agent orelse return .none;
     return if (agent.len == 0) .none else .{ .named = agent };
 }
@@ -89,11 +85,6 @@ fn appendUniqueNames(
     return true;
 }
 
-/// Leading subagent calls that may run together. Calls to one subagent run
-/// in the order written, so the group ends before a call to a subagent
-/// already in it, and a call whose subagent can't be read runs alone
-/// (`tests/tla/subagent/StopMessage.tla` StopRunsFirst). `alloc` holds the
-/// names only while the group is formed.
 fn parallelSubagentPrefixLen(alloc: Allocator, registry: tool_dispatch.Registry, calls: []const ToolCall) usize {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
@@ -111,8 +102,6 @@ fn parallelSubagentPrefixLen(alloc: Allocator, registry: tool_dispatch.Registry,
     return len;
 }
 
-/// Host tool calls that may run together, up to the first writer. A build
-/// without threads runs them one at a time.
 fn isConcurrentHostCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
     if (builtin.single_threaded) return false;
     if (call.provider_result != null) return false;
@@ -120,9 +109,6 @@ fn isConcurrentHostCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
     return tool.executor_kind == .host and tool.host_concurrent;
 }
 
-/// Each running host call holds one of the host's pending requests, which
-/// journal barriers and permission prompts share, so a group stays well
-/// below that limit. Later calls form the next group.
 const max_parallel_host_calls = 16;
 
 fn parallelHostPrefixLen(registry: tool_dispatch.Registry, calls: []const ToolCall) usize {
@@ -745,8 +731,6 @@ test "host calls run together until a writer, which runs alone" {
 
     const expected_first: LeadingGroup = if (builtin.single_threaded) .{} else .{ .kind = .host, .len = 2 };
     try std.testing.expectEqual(expected_first, leadingParallelGroup(std.testing.allocator, registry, &calls));
-    // The writer is a fence: no group includes it, and the call after it
-    // starts a new group.
     try std.testing.expectEqual(LeadingGroup{}, leadingParallelGroup(std.testing.allocator, registry, calls[2..]));
     const expected_last: LeadingGroup = if (builtin.single_threaded) .{} else .{ .kind = .host, .len = 1 };
     try std.testing.expectEqual(expected_last, leadingParallelGroup(std.testing.allocator, registry, calls[3..]));
@@ -800,12 +784,10 @@ test "a status or wait with an empty agent names no subagent, as one without the
     try std.testing.expect(subagentTarget(arena, toolCall("c", "subagent", status_empty)) == .none);
     try std.testing.expect(subagentTarget(arena, toolCall("c", "subagent", wait_empty)) == .none);
     try std.testing.expect(subagentTarget(arena, toolCall("c", "subagent", "{\"request\":{\"action\":\"status\"}}")) == .none);
-    // A name is still a name.
     switch (subagentTarget(arena, toolCall("c", "subagent", "{\"request\":{\"action\":\"status\",\"agent\":\"tester\"}}"))) {
         .named => |name| try std.testing.expectEqualStrings("tester", name),
         else => return error.TestExpectedNamed,
     }
-    // Two of them in one step run together, as two without the key do.
     const calls = [_]ToolCall{
         toolCall("c1", "subagent", status_empty),
         toolCall("c2", "subagent", wait_empty),
@@ -1137,10 +1119,7 @@ test "fuzzed subagent calls never run two calls to one subagent at once" {
             "\x00\x04\x00",
             "\x02\x02\x00\x04\x08\x0c\x00",
             "\x03\x00\x07\x04\x0b\x0f",
-            // Two waits that name an empty agent run together, as two that name none.
             "\x06\x06",
-            // Batch close with duplicate names: input 0x1b selects batch close,
-            // and 0x0a selects ["a2", "a2"] to hit the duplicate skip.
             "\x1b\x0a",
         }) ++ @import("fuzz_corpus").subagent_parallel_groups.*),
     });
@@ -1150,14 +1129,6 @@ test "every saved input of the subagent_parallel_groups fuzz target starts with 
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_parallel_groups);
 }
 
-/// Each byte is one call of a step. Its low two bits pick a message (0) or a
-/// stop (1) to agent `a0`..`a3` named by the next two bits, a wait (2) that
-/// names no agent, or an empty one when the third bit is set, or (3) one of:
-/// arguments that aren't JSON, a message to `a1` spelled with
-/// a JSON escape, a message to the parent, or a read_file call. The leading
-/// subagent group must stop before a call to an agent already in it, and a
-/// call whose agent can't be read runs alone, so calls to one subagent run
-/// in the order written (`tests/tla/subagent/StopMessage.tla` StopRunsFirst).
 fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
     const builtin_tools = @import("../../../builtins/tools.zig");
     const tools = [_]tool_dispatch.Tool{ builtin_tools.subagent, builtin_tools.read_file };
@@ -1184,9 +1155,6 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
                 2 => if (byte & 16 == 0)
                     .{ toolCall(id, "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"parent\",\"message\":\"m\"}}"), .{ .named = "parent" } }
                 else blk: {
-                    // Use the next input byte (or index-mixed bits) so all a0..a3
-                    // pairs and duplicates like input &.{ 0x1b, 0x0a } -> ["a2", "a2"]
-                    // are reachable without overlapping the case-selection bits.
                     const name_bits = if (index + 1 < input.len) input[index + 1] else byte +% @as(u8, @truncate(index *% 5));
                     const first = try arena.print("a{d}", .{name_bits & 3});
                     const second = try arena.print("a{d}", .{(name_bits >> 2) & 3});

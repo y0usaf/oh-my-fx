@@ -9,62 +9,40 @@ pub const Method = enum {
     post_json,
 };
 
-/// How long a request without its own deadline may take, in milliseconds,
-/// in the transport fx sends sign-in requests through (`builtins/gateway.zig`).
 pub const default_request_timeout_ms: i64 = 15_000;
 
 pub const Request = struct {
     method: Method,
     url: []const u8,
     payload: ?[]const u8 = null,
-    /// Optional preformatted Authorization value, borrowed for this request.
     authorization: ?[]const u8 = null,
-    /// Optional DPoP proof header value, borrowed for this request.
     dpop: ?[]const u8 = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     deadline: ?std.Io.Clock.Timestamp = null,
-    /// Overrides the transport's response size limit for a request whose
-    /// body is expected to be larger than an OAuth response.
     max_response_bytes: ?usize = null,
-    /// Set on a refresh's requests, from its token request until it saves the
-    /// new tokens. Once sent, `Cancellable` never cuts one off: an issuer
-    /// that rotates refresh tokens has retired the stored one by the time it
-    /// answers, so a dropped answer would sign out every fx process that
-    /// shares the sign-in. Only the request's deadline ends it.
     outlives_cancel: bool = false,
-    /// Set by a `Cancellable` with `cancel_until_sent` on a request that
-    /// `outlives_cancel`. The transport ends the request at a cancel only
-    /// until it starts to send.
     send_gate: ?*SendGate = null,
 };
 
-/// Decides, once, whether a cancel or the send of a refresh's request wins.
-/// A cancel claims the gate only while no send has started, and a send claims
-/// it only while no cancel has, so a request is never cut off after it starts
-/// to send, and never sent after its cancel won.
 pub const SendGate = struct {
     cancel_flag: *std.atomic.Value(bool),
     state: std.atomic.Value(State) = .init(.waiting),
 
     const State = enum(u8) { waiting, sending, cancelled };
 
-    /// Returns true when a set cancel flag ends the request before its send.
     pub fn cancelBeforeSend(self: *SendGate) bool {
         if (!self.cancel_flag.load(.seq_cst)) return false;
         return self.state.cmpxchgStrong(.waiting, .cancelled, .seq_cst, .seq_cst) == null;
     }
 
-    /// Called before the first byte of the request is written.
     pub fn beginSend(self: *SendGate) error{Cancelled}!void {
         if (self.state.cmpxchgStrong(.waiting, .sending, .seq_cst, .seq_cst) != null) return error.Cancelled;
     }
 
-    /// True once a cancel ended the request before its send.
     pub fn cancelled(self: *const SendGate) bool {
         return self.state.load(.seq_cst) == .cancelled;
     }
 
-    /// True once the request started to send.
     fn sent(self: *const SendGate) bool {
         return self.state.load(.seq_cst) == .sending;
     }
@@ -76,16 +54,10 @@ pub const Disposition = enum {
 };
 
 pub const Response = struct {
-    /// `accepted` only for a 200.
     disposition: Disposition,
-    /// Owned bytes allocated with the allocator passed to `Provider.execute`.
     body: []u8,
-    /// The HTTP status, or 0 when the transport doesn't say. A caller that
-    /// takes any 2xx, as an RFC 7009 revocation does, reads it.
     status: u16 = 0,
-    /// Optional `DPoP-Nonce` response header, owned by `Response`.
     dpop_nonce: ?[]u8 = null,
-    /// Optional `Date` response header, owned by `Response`.
     date_header: ?[]u8 = null,
 
     pub fn deinit(self: *Response, alloc: Allocator) void {
@@ -98,7 +70,6 @@ pub const Response = struct {
         };
     }
 
-    /// Transfers ownership of `body` to the caller.
     pub fn takeBody(self: *Response) []u8 {
         const body = self.body;
         self.body = &.{};
@@ -121,15 +92,6 @@ pub const Provider = struct {
     }
 };
 
-/// Sends every request through `inner` with `cancel_flag` set, so the owner
-/// of a background request can stop it. A request that `outlives_cancel` is
-/// not sent once cancelled, and runs to the end once sent. With
-/// `cancel_until_sent`, the cancel also ends such a request while it has not
-/// started to send (`SendGate`). Once one such request has started to send,
-/// the refresh's later ones, such as Grok's userinfo request, ignore the
-/// cancel too: the issuer has already retired the stored refresh token, so
-/// the refresh must run to its end and save the new one. It carries one
-/// refresh, so make one for each. Must outlive the requests it sends.
 pub const Cancellable = struct {
     inner: Provider,
     cancel_flag: *std.atomic.Value(bool),
@@ -191,12 +153,10 @@ test "cancellable transport adds its cancel flag to every request" {
     defer response.deinit(std.testing.allocator);
     try std.testing.expectEqual(&cancel, recorder.seen.?);
 
-    // A refresh's request runs without the flag, so a cancel never cuts it off.
     recorder.seen = &cancel;
     var refresh = try cancellable.provider().execute(std.testing.allocator, .{ .method = .post_form, .url = "https://issuer.test/token", .outlives_cancel = true });
     defer refresh.deinit(std.testing.allocator);
     try std.testing.expect(recorder.seen == null);
-    // Once cancelled, a refresh that has not sent is never sent.
     var next_refresh: Cancellable = .{
         .inner = .{ .context = &recorder, .execute_fn = Recorder.execute },
         .cancel_flag = &cancel,
@@ -212,8 +172,6 @@ test "a refresh stopped by a cancel before its send returns Cancelled" {
         cancel: *std.atomic.Value(bool),
         polls: usize = 0,
 
-        // Stands in for a lookup that hangs: it polls until a cancel arrives,
-        // and never sends.
         fn execute(raw: ?*anyopaque, _: Allocator, request: Request) !Response {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             const gate = request.send_gate orelse return error.TestUnexpectedResult;
@@ -275,10 +233,6 @@ test "a send gate lets a cancel win only before the send starts" {
     try std.testing.expect(!sent_first.cancelled());
 }
 
-/// Stands in for an issuer whose refresh sends two requests, as Grok's token
-/// and userinfo requests do. The cancel comes during the first request,
-/// before or after it starts to send. Like the real transport, a gate or a
-/// cancel flag on a request ends it at a cancel.
 const TwoRequestRefresh = struct {
     cancel: *std.atomic.Value(bool),
     cancel_before_send: bool = false,

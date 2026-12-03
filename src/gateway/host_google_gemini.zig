@@ -1,7 +1,3 @@
-//! Google Gemini model requests sent through a host transport, for runtimes
-//! such as libfx whose network access belongs to the host. The request and its
-//! parsing are the CLI's own; only the HTTP client differs. The host adds the
-//! Gemini API key header; only the API key route is supported today.
 const std = @import("std");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
@@ -18,7 +14,6 @@ pub const Context = struct {
     transport: host_stream.Transport,
 };
 
-/// The context must outlive every stream started through the provider.
 pub fn provider(context: *Context) stream_provider.Provider {
     return .{
         .context = context,
@@ -30,7 +25,6 @@ pub fn provider(context: *Context) stream_provider.Provider {
     };
 }
 
-/// Fixed Google catalog; needs no host fetch.
 pub const model_catalog_provider = google_gemini_models.fixed_model_catalog_provider;
 
 fn buildRequest(_: ?*anyopaque, alloc: Allocator, request: stream_provider.RequestData) anyerror![]u8 {
@@ -52,7 +46,6 @@ fn streamForRoute(
 ) anyerror!stream_provider.Result {
     if (host_stream.deadlineExpired(request.deadline)) return error.Timeout;
     if (request.cancel_flag.load(.seq_cst)) return stream_provider.failResult(error.Cancelled);
-    // The host transport contract carries only the API key route today.
     if (route != .api_key) {
         return stream_provider.failResult(error.GooglePlanRouteUnsupported);
     }

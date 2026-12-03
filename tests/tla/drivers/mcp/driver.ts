@@ -1,14 +1,3 @@
-// Bun driver for the MCP engine models in tests/tla/mcp/.
-//
-// Builds the binaries the selected scenarios need, runs each scenario with an
-// isolated HOME and MCPV2_TRACE, checks every expected trace through the
-// bridge, and keeps all evidence under <out>/<unit>/<case>/, where <out> is a
-// fresh folder under FX_TLA_OUT or the system temp folder.
-//
-// Usage: bun tests/tla/drivers/mcp/driver.ts [--unit S05] [--case name] [--repeat N] [--list]
-//
-// The binaries are labs built from labs/ against this checkout's src/mcp/.
-// Exit: 0 every case passed, 1 a case failed, 2 usage or tooling error.
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -21,7 +10,6 @@ import { REPO_ROOT, outDir } from "../lib/tlc";
 const ROOT = REPO_ROOT;
 const SCENARIO_DIR = join(import.meta.dir, "scenarios");
 
-/** Binaries the driver knows how to build, by name. */
 const BUILDABLE: { [name: string]: string } = {
   trace_demo: "tests/tla/drivers/mcp/labs/trace_demo.zig",
   request_lab: "tests/tla/drivers/mcp/labs/request_lab.zig",
@@ -71,7 +59,6 @@ function build(names: string[], binDir: string): { [name: string]: { path: strin
   return built;
 }
 
-/** SHA-256 over the sorted `<sha256>  <path>` lines of every Zig file in src/mcp/. */
 function treeHash(): string {
   const files = (readdirSync(join(ROOT, "src", "mcp"), { recursive: true }) as string[])
     .filter((name) => name.endsWith(".zig"))
@@ -184,7 +171,6 @@ async function main(): Promise<number> {
   const id = runId();
   const out = outDir("mcp");
   const needs = [...new Set(scenarios.flatMap((s) => s.needs))].sort();
-  // mkdtemp, not a name from the run id: the driver runs what it builds here.
   const binDir = mkdtempSync(join(tmpdir(), `mcpv2-bin-${id}-`));
   const built = build(needs, binDir);
   const environment = { runId: id, treeSha256: treeHash(), binaries: built, bun: Bun.version, args };

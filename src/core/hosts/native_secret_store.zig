@@ -9,8 +9,6 @@ const secret = @import("../auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Names the backend that answers on this platform so operators can tell where a
-/// stored key lives without knowing how the backend is selected.
 const backend_label = if (builtin.target.os.tag == .macos) "macOS Keychain" else "profile file";
 
 const max_key_file_bytes: usize = 8 * 1024;
@@ -27,13 +25,10 @@ pub const provider: host.SecretStore = .{
     .store_interactive_fn = storeInteractiveCallback,
 };
 
-/// The disable switch is named for the macOS backend, so its reader stays there.
 fn isDisabled() bool {
     return keychain.isDisabled();
 }
 
-/// Returns the stored key, or null when no key is stored. An error means the store
-/// could not be read, which callers must keep distinct from absence.
 fn load(alloc: Allocator) LoadError!?[]u8 {
     if (comptime builtin.target.os.tag == .macos) return loadFromKeychain(alloc);
     return loadFromProfile(alloc);
@@ -48,8 +43,6 @@ fn store(alloc: Allocator, value: []const u8) StoreError!void {
     return storeInProfile(alloc, value);
 }
 
-/// Let the platform credential store own terminal input when it supports a
-/// secure prompt, keeping plaintext out of the fx process.
 fn storeInteractive() StoreError!bool {
     if (comptime builtin.target.os.tag == .macos) {
         keychain.storeInteractive() catch |err| return writeFailed("keychain_interactive", err);
@@ -87,7 +80,6 @@ fn presenceInDir(fx_dir: std.Io.Dir) host.SecretStorePresence {
         .follow_symlinks = false,
     }) catch |err| return if (err == error.FileNotFound) .missing else .unavailable;
     if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) return .unavailable;
-    // The same limit `loadFromDir` reads to, so a key it refuses is not present.
     if (stat.size > max_key_file_bytes) return .unavailable;
     return if (stat.size == 0) .missing else .present;
 }
@@ -143,8 +135,6 @@ fn loadFromProfile(alloc: Allocator) LoadError!?[]u8 {
 }
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
-    // Opens only a regular file, so a FIFO or device there fails at once
-    // instead of blocking the open.
     var file = io_mod.openExistingReadOnlyRegularFile(fx_dir.*, profile_paths.api_key_file_name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => {
@@ -163,8 +153,6 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
         return error.StoredKeyInsecure;
     }
 
-    // `readFileToEnd` refuses a file of exactly its limit, so the limit is one
-    // past the longest key.
     const bytes = io_mod.readFileToEnd(alloc, &file, max_key_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -201,8 +189,6 @@ fn storeInProfile(alloc: Allocator, value: []const u8) StoreError!void {
     return storeInDir(alloc, &fx_dir, value);
 }
 
-/// `durableReplaceVerified` creates the file at 0600 and re-stats it after the rename,
-/// so the mode this store depends on is enforced rather than assumed.
 fn storeInDir(alloc: Allocator, fx_dir: *io_mod.VerifiedDir, value: []const u8) StoreError!void {
     io_mod.durableReplaceVerified(alloc, fx_dir, profile_paths.api_key_file_name, value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

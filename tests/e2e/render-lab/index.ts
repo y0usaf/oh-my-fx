@@ -1646,7 +1646,6 @@ function startLocalGatewayFixture(expectedPromptTail: string): LocalGatewayFixtu
     idleTimeout: 0,
     async fetch(request) {
       const url = new URL(request.url);
-      // Title generation side calls never count as scenario gateway traffic.
       if (request.method === "POST" && url.pathname === LOCAL_GATEWAY_CHAT_PATH) {
         const bodyPeek = await request.clone().text();
         if (bodyPeek.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
@@ -2079,24 +2078,17 @@ async function writeReplaySummary(manifest: RenderLabManifest): Promise<void> {
   }
 }
 
-/// The command that starts `shell` in a render-lab pane. A pane inherits the
-/// tmux server's environment, so `env` first drops every name TmuxSession
-/// drops, then sets `assignments`, which therefore keep their values.
 export function renderLabPaneCommand(shell: string, assignments: Record<string, string>): string {
   return [
     "env",
     ...DEFAULT_UNSET_ENV_KEYS.flatMap((key) => ["-u", key]),
     ...Object.entries(assignments).map(([key, value]) => `${key}=${shellQuote(value)}`),
     shellQuote(shell),
-    // The fixture owns ZDOTDIR, so runner-global startup files must not run.
     "-d",
     "-i",
   ].join(" ");
 }
 
-/// The tmux arguments that start a render-lab session running `command`. A
-/// server they start loads no config, so a developer's tmux.conf cannot
-/// change what render-lab records.
 export function renderLabSessionArgs(name: string, width: number, height: number, cwd: string, command: string): string[] {
   return [...TMUX_NO_CONFIG, "new-session", "-d", "-s", name, "-x", String(width), "-y", String(height), "-c", cwd, command];
 }

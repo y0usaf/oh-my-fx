@@ -3,8 +3,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const default_startup_timeout_ms: u32 = 30_000;
-/// How long a request may go without an answer or progress. Tools such as
-/// browser automation run for minutes without reporting progress.
 pub const default_operation_timeout_ms: u32 = 5 * 60_000;
 pub const default_elicitation_timeout_ms: u32 = 30 * 60_000;
 pub const default_restart_limit: u8 = 1;
@@ -157,24 +155,17 @@ pub fn validateJsonRpcResponseEnvelope(value: std.json.Value) !void {
     }
 }
 
-/// One configured MCP server. Owns every field; `deinit` releases them.
 pub const McpServerConfig = struct {
     name: []const u8,
     source: ConfigSource = .profile,
     scope: ConfigScope = .profile,
     mod_name: ?[]const u8 = null,
     required: bool = false,
-    /// Advertise this server's tool schemas on every model turn instead of
-    /// offering them through toolbox.
     always_loaded: bool = false,
-    /// Host-issued registration for a server the host serves over its own
-    /// connection. Such a server speaks modern MCP through the runtime's
-    /// message carrier; `url` is only a placeholder.
     acp_server_id: ?[]const u8 = null,
     transport: McpTransport = .stdio,
     command: ?[]const u8 = null,
     args: []const []const u8 = &.{},
-    /// Working directory for a stdio server; null inherits fx's own.
     cwd: ?[]const u8 = null,
     url: ?[]const u8 = null,
     env: []McpEnvVar = &.{},
@@ -184,9 +175,6 @@ pub const McpServerConfig = struct {
     auth: ?McpAuthConfig = null,
     allow_stored_credentials: bool = false,
     enabled: bool = true,
-    /// Run one copy of this stdio server for every fx session whose launch
-    /// config matches (`src/core/mcp_host/share_key.zig`); false keeps one
-    /// copy per session, as before (`tests/tla/mcp_host/SharedServers.tla`).
     shared: bool = true,
     workspace_admission: ?WorkspaceAdmission = null,
     startup_timeout_ms: u32 = default_startup_timeout_ms,

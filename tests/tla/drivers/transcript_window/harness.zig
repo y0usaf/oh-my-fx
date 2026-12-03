@@ -1,10 +1,3 @@
-//! Runs the real transcript window core over JSON lines for the TLA+ drivers.
-//!
-//! The first input line is the config: `{"config":{"window":2,"read_step":1,
-//! "slice":1,"saved":true}}`. The harness then prints the zero state, and one
-//! line per event after it: `abstract(state)`, the live ids in order, the
-//! step's effects, and the rejection, if any. A crash is the driver killing
-//! this process; a new one starts from the zero state and is sent `resumed`.
 
 const std = @import("std");
 const tw = @import("transcript_window");

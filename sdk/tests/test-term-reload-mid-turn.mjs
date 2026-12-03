@@ -35,7 +35,6 @@ function requestText(body) {
   return typeof body === "string" ? body : body ? decoder.decode(body) : "";
 }
 
-// A host store with opaque bytes and optimistic revisions, as sdk/AGENTS.md requires.
 function createStore(name, initial = new Map()) {
   const records = new Map();
   for (const [id, record] of initial) {
@@ -162,9 +161,6 @@ function reload(runtime) {
   runtime.abort();
 }
 
-// Answers every request with `reply`, except the one a barrier sent. That one
-// records how many requests came before it and the store's commit count when
-// it arrived: the save before the request has already been made by then.
 function recordingFetch(store, reply, label = "recording") {
   const headers = createHeaderTracker(store, label);
   const recorded = { bodies: [], pending: null, barrier: null, headers };
@@ -181,9 +177,6 @@ function recordingFetch(store, reply, label = "recording") {
   return recorded;
 }
 
-// Sends a follow-up prompt and waits for its request, its reply, and the
-// commit that ends its turn. Anything that would have been sent earlier is
-// already counted in the result, so no timer is needed to prove absence.
 async function sendBarrier(runtime, capture, recorded, store, label, commitsAfterReply) {
   recorded.pending = label;
   runtime.write(`BARRIER_${label} answer briefly\r`);
@@ -197,7 +190,6 @@ async function sendBarrier(runtime, capture, recorded, store, label, commitsAfte
   return recorded.barrier;
 }
 
-// The model request never answers, so the page reloads while the turn is still running.
 async function heldScenario() {
   const store1 = createStore("held-1");
   const firstHeaders = createHeaderTracker(store1, "held-1");
@@ -219,7 +211,6 @@ async function heldScenario() {
     () => `commits=${store1.commits}, output=${JSON.stringify(first.capture.text().slice(-1000))}`,
   );
   firstHeaders.assertOk(1);
-  // The save before the request is the turn's only commit until the turn ends.
   expectCount(commitsAtFetch, 1, "commits before the model request");
   const snapshot = store1.snapshot();
   reload(first.runtime);
@@ -230,7 +221,6 @@ async function heldScenario() {
   if (!second.capture.text().includes(MARKER)) {
     throw new Error(`the reloaded terminal did not show the prompt: ${JSON.stringify(second.capture.text().slice(-1000))}`);
   }
-  // The resumed turn: its save before the resent request, then its end commit.
   await waitFor(
     () => second.capture.text().includes("RESUMED_REPLY") && store2.commits === 2,
     "the resumed reply and its end commit",
@@ -238,7 +228,6 @@ async function heldScenario() {
   );
   const barrier2 = await sendBarrier(second.runtime, second.capture, resumed, store2, "HELD_TWO", 4);
   resumed.headers.assertOk(2);
-  // Only the resent request came before the barrier, and the resumed turn's two commits plus the barrier's save make three.
   expectCount(barrier2.before, 1, "requests before the follow-up prompt");
   expectCount(barrier2.commits, 3, "commits when the follow-up prompt's request arrived");
   if (!resumed.bodies[0].includes(MARKER) || !resumed.bodies[0].includes("Resuming from unexpected session interruption.")) {
@@ -256,14 +245,12 @@ async function heldScenario() {
   );
   const barrier3 = await sendBarrier(third.runtime, third.capture, last, store3, "HELD_THREE", 2);
   last.headers.assertOk(1);
-  // Nothing was sent when the last reload started, so the barrier's request is the first one.
   expectCount(barrier3.before, 0, "requests sent after the last reload before the follow-up prompt");
   expectCount(barrier3.commits, 1, "commits when the last reload's follow-up request arrived");
   reload(third.runtime);
   return { commitsAtFetch, barrier2, barrier3 };
 }
 
-// The control: the page reloads after the turn finished, so nothing resends.
 async function doneScenario() {
   const store1 = createStore("done-1");
   const first = recordingFetch(store1, "FIRST_REPLY", "done-1");
@@ -274,7 +261,6 @@ async function doneScenario() {
     "the finished turn's commits",
     () => `commits=${store1.commits}, output=${JSON.stringify(started.capture.text().slice(-1000))}`,
   );
-  // The turn's one request came before this barrier; its two commits and the barrier's save make three.
   const barrier1 = await sendBarrier(started.runtime, started.capture, first, store1, "DONE_ONE", 4);
   first.headers.assertOk(2);
   expectCount(barrier1.before, 1, "requests before the follow-up prompt of the finished turn");
@@ -290,7 +276,6 @@ async function doneScenario() {
   }
   const barrier2 = await sendBarrier(second.runtime, second.capture, reloaded, store2, "DONE_TWO", 2);
   reloaded.headers.assertOk(1);
-  // The reload sent nothing before the barrier's request.
   expectCount(barrier2.before, 0, "requests sent by the reload before the follow-up prompt");
   expectCount(barrier2.commits, 1, "commits when the control's follow-up request arrived");
   reload(second.runtime);
@@ -299,7 +284,6 @@ async function doneScenario() {
 
 const CUT_MODEL = "test/cut-model";
 const CUT_PROMPT = "CUT_PROMPT_MARKER read the notes";
-// The first step's output, which the compaction inside the turn summarizes.
 const FOLDED = "FOLDED_OUTPUT_5c1e";
 const HANDOFF = "Facts:\nF1: CUT_HANDOFF_3e7a: the user asked to read the notes.";
 
@@ -320,8 +304,6 @@ function shellCall(id, command) {
   });
 }
 
-// A summary request has no tools, or keeps them for the cache with fx's note
-// that the request is its own.
 function isSummaryRequest(text, body) {
   return (body.toolChoice?.type === "none" && body.tools?.length === 0) ||
     text.includes("This request comes from fx, not from the user") ||
@@ -337,17 +319,12 @@ function cutOptions() {
       permission: "allow-sandboxed",
       exec({ command }) {
         if (command !== "print-notes") throw new Error(`unexpected workspace command: ${command}`);
-        // Large enough that the compaction keeps none of it.
         return { stdout: `${FOLDED}\n${"a b c d e f g h i j k l m n o p\n".repeat(600)}`, stderr: "", exitCode: 0 };
       },
     },
   };
 }
 
-// A compaction inside the turn folds its first step into a summary, and the
-// page reloads while the request after the compaction is in flight. The
-// reload sends that request again from the saved checkpoint, which must hold
-// what fx kept after the cut: the folded step must not reach the model again.
 async function cutScenario() {
   const store1 = createStore("cut-1");
   const firstHeaders = createHeaderTracker(store1, "cut-1");

@@ -1,8 +1,3 @@
-// A custom provider for libfx agents: any server that speaks OpenAI Chat
-// Completions, such as a local model server or a router. The engine sends its
-// requests through the host's fetch without credentials; when the host has an
-// API key, this module adds it at the fetch edge, to that provider's chat URL
-// only. The key never enters the engine or a session's saved records.
 
 import { tokenString } from "./subscription.js";
 
@@ -11,7 +6,6 @@ const reservedNames = new Set(["gateway", "google", "codex", "grok"]);
 const namePattern = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const providerFields = new Set(["name", "baseUrl", "models", "modelDefaults", "titleModel", "visionModel"]);
-// libfx option names to the CLI's settings names, which the engine parses.
 const modelFields = {
   contextWindow: "context_window",
   maxOutputTokens: "max_output_tokens",
@@ -41,12 +35,9 @@ function chatUrlOf(baseUrl) {
   if (url.protocol !== "https:" && !(url.protocol === "http:" && loopbackHosts.has(url.hostname))) {
     throw new TypeError("provider.baseUrl must use https, or http on localhost");
   }
-  // The same form the fetch edge compares requests in.
   return `${url.origin}${url.pathname}`;
 }
 
-// The engine's limits (configured_provider.zig), checked here so both engines
-// report a mistake the same way.
 const maxModels = 256;
 const maxModelIdBytes = 1024;
 const maxLimit = 2 ** 32 - 1;
@@ -55,8 +46,6 @@ function validModelId(id) {
   return typeof id === "string" && id.length > 0 && id.trim() === id && !/[\u0000-\u001f\u007f]/.test(id) && encoder.encode(id).length <= maxModelIdBytes;
 }
 
-// One model's fields, or the provider's defaults for every model, in the
-// settings' names. `where` names it in a message.
 function modelEntry(model, where) {
   if (!isPlainObject(model)) throw new TypeError(`${where} must be an object`);
   const entry = {};
@@ -68,7 +57,6 @@ function modelEntry(model, where) {
     } else if (field === "outputLimitField") {
       if (!outputLimitFields.has(value)) throw new TypeError(`${where}.outputLimitField must be "max_tokens" or "max_completion_tokens"`);
     } else if (field === "request") {
-      // The engine refuses a field it writes itself, such as messages.
       if (!isPlainObject(value)) throw new TypeError(`${where}.request must be an object of request fields`);
     } else if (field === "reasoningEfforts") {
       if (!isPlainObject(value) || !Object.values(value).every(isPlainObject)) {
@@ -103,13 +91,6 @@ function helperModel(value, field) {
   return { [field === "titleModel" ? "title_model" : "vision_model"]: value };
 }
 
-/**
- * Checks a custom provider `{ name, baseUrl, models?, modelDefaults?,
- * titleModel?, visionModel? }` and returns its name,
- * the chat URL its key may go to, and the settings-style JSON the engine
- * parses. The engine applies the CLI's complete rules; these checks only catch
- * mistakes early with a clearer message.
- */
 export function customProviderDefinition(provider) {
   if (!isPlainObject(provider)) throw new TypeError("a custom provider must be an object { name, baseUrl, models? }");
   for (const field of Object.keys(provider)) {
@@ -123,7 +104,6 @@ export function customProviderDefinition(provider) {
   const definition = {
     protocol: "openai-chat-completions",
     base_url: baseUrl,
-    // The host adds the key, so the engine's copy has none.
     auth: { type: "none" },
     ...helperModel(titleModel, "titleModel"),
     ...helperModel(visionModel, "visionModel"),
@@ -133,12 +113,6 @@ export function customProviderDefinition(provider) {
   return { name, chatUrl, json: JSON.stringify({ [name]: definition }) };
 }
 
-/**
- * The custom provider's spec for `createSubscriptionAuthorizer()`: the host's
- * API key as a bearer token, on the provider's chat URL only. `sessionId()`
- * names the agent's session. A key has no refresh token, so it is never
- * refreshed, and a rejected request returns as it is.
- */
 export function customProviderSpec({ name, chatUrl }, sessionId) {
   return {
     provider: name,

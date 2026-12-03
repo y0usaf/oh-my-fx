@@ -220,14 +220,11 @@ test "a steer that joins before a step's first request does not spend the step" 
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "first output" } }};
-    // The tool's run sets the cancel and its result stands, so the cancel is
-    // seen at the top of step 2, before its request goes out.
     hooks.set_on_exec = &fixture.cancel_flag;
     const steering = [_][]const u8{"STEER_BEFORE_REQUEST"};
     hooks.immediate_steering_messages = &steering;
     hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
     var config = fixture.config();
-    // Step 2 is the last step: the steer joins its request and must not spend it.
     config.agent_step_limit = 2;
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
@@ -478,8 +475,6 @@ test "a tool's notice stays in a turn cancelled while the request after it is in
 
     try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
     try std.testing.expect(hooks.history_turns.items[0] == .interrupted);
-    // The cut-off request carried the notice after both results, so the saved
-    // turn keeps it there.
     const follow_completions = [_]FakeCompletion{.{ .content = "Carrying on." }};
     var follow_gateway = FakeGateway.init(alloc, &follow_completions);
     defer follow_gateway.deinit();
@@ -543,14 +538,12 @@ test "a tool's notice raised before a later call is cancelled stays in the inter
 test "a call that finishes as the user cancels keeps its result, and no model request follows it" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_done", "read_file", "{\"path\":\"a\"}")};
-    // The second completion is the request the cancelled turn must not make.
     const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "never asked for" } };
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    // The call returns its result, not marked cancelled, and the flag is set as it returns.
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "finished result" } }};
     hooks.cancel_on_execute = &fixture.cancel_flag;
 
@@ -703,7 +696,6 @@ test "processQueuedPrompt keeps the names a cancelled wait's row showed in inter
         .{ .call = toolCall("call_wait", "subagent", "{\"action\":\"wait\"}"), .target = "lander", .wait = true },
         .{ .call = toolCall("call_named", "subagent", "{\"action\":\"wait\",\"agent\":\"lander\"}"), .target = "lander, scout", .wait = true },
         .{ .call = toolCall("call_unnamed", "subagent", "{\"action\":\"wait\"}"), .target = null, .wait = true },
-        // A message or a read the user cancelled is no wait.
         .{ .call = toolCall("call_message", "subagent", "{\"action\":\"message\",\"agent\":\"lander\",\"message\":\"go\"}"), .target = "lander", .wait = false },
         .{ .call = toolCall("call_read", "read_file", "{\"path\":\"notes.md\"}"), .target = null, .wait = false },
     };
@@ -873,7 +865,6 @@ test "processQueuedPrompt retains cancelled command replay in interrupted histor
 
     try expectBodyContains(&follow_gateway, 0, "<turn_aborted>");
     try expectBodyContains(&follow_gateway, 0, session_runtime.aborted_tool_output);
-    // History replays the legacy exec as the shell run it maps to.
     try expectBodyContains(&follow_gateway, 0, "\"toolName\":\"shell\"");
     try expectBodyContains(&follow_gateway, 0, "\"toolCallId\":\"call_cancelled_command\"");
     try expectBodyNotContains(&follow_gateway, 0, "RESULT-ONLY-OUTPUT-SENTINEL");

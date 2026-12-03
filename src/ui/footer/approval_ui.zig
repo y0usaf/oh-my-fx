@@ -24,12 +24,8 @@ const file_approval_screen_hint = "1–3 choose now    ↑↓ options    tab ame
 const file_approval_navigation_screen_hint = "1–3 choose now    ↑↓ or tab options    wheel scroll    enter confirm    esc cancel";
 const file_approval_hint_compact = "1–3 choose now    enter confirm    esc cancel";
 const file_approval_hint_minimal = "enter confirm    esc cancel";
-// Ordered widest-first; every variant keeps the Enter/Esc controls so narrow
-// terminals never lose the submit and cancel instructions.
 const file_approval_hint_variants = [_][]const u8{ file_approval_hint, file_approval_hint_compact, file_approval_hint_minimal };
 const file_approval_navigation_hint_variants = [_][]const u8{ file_approval_navigation_hint, file_approval_hint_compact, file_approval_hint_minimal };
-// The scrollable ladder keeps the wheel-scroll notice as long as it fits; it
-// is the only cue that the review document scrolls.
 const file_approval_screen_hint_variants = [_][]const u8{
     file_approval_screen_hint,
     "1–3 choose now    ↑↓ options    wheel scroll    enter confirm    esc cancel",
@@ -49,8 +45,6 @@ pub const FileApprovalScreenRowKind = union(enum) {
     divider,
     header,
     question,
-    /// Why fx asks, such as a safety review that gave no decision. The screen
-    /// has this row only when the request carries an explanation.
     reason,
     choice: u8,
     hint,
@@ -61,8 +55,6 @@ pub const ComposedFileApprovalScreenRow = struct {
     complete: bool,
 };
 
-/// Reuses the footer's file-approval chrome in the alternate review screen.
-/// The caller owns `text`.
 pub fn composeFileApprovalScreenRow(
     alloc: Allocator,
     request: permission_request.FileApprovalRequest,
@@ -213,9 +205,6 @@ fn approvalActionRowStart(row_count: u16) u16 {
     return if (row_count >= interaction_state.approval_panel_rows_spacious) 4 else 3;
 }
 
-/// Shared measure/paint projection of an approval's wrapped command target.
-/// The panel row count and the painted rows must agree exactly, so both
-/// entry points derive from this single encoding and segmentation.
 const InlineCommandProjection = struct {
     encoded: ProjectedCommandText,
     rows: u16,
@@ -225,9 +214,6 @@ const InlineCommandProjection = struct {
     }
 };
 
-/// Terminal-safe command text for approval surfaces. LF is retained as a
-/// structural row boundary; every other control and invalid byte follows the
-/// shared terminal-safe encoding policy.
 pub const ProjectedCommandText = struct {
     bytes: []u8,
 
@@ -273,10 +259,6 @@ fn projectInlineCommand(
     };
 }
 
-/// Walks the wrapped segments of an encoded command at the panel's content
-/// width. Measurement and painting share this segmentation so the row count
-/// cannot drift from the painted rows. Both inline and alternate review
-/// prefer word boundaries and retain terminal-safe hard-cut fallback.
 pub const CommandSegmentIterator = struct {
     remaining: []const u8,
     content_width: usize,
@@ -1209,7 +1191,6 @@ fn appendFileApprovalChoiceLabel(
     writeFileApprovalChoiceLabel(&label.writer, request, choice_index) catch return error.OutOfMemory;
 }
 
-/// The file approval choice's label without the person's draft.
 fn writeFileApprovalChoiceLabel(
     w: *std.Io.Writer,
     request: permission_request.FileApprovalRequest,
@@ -1356,8 +1337,6 @@ fn composeFileApprovalReasonRow(
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     const text = explanation orelse return row;
-    // `appendTerminalSafeClipped` takes encoded text, as a preview's path
-    // is; an explanation is not encoded until here (R4.6).
     const encoded = try alloc.print("{f}", .{text_utils.terminalSafe(text)});
     defer alloc.free(encoded);
     var remaining: usize = width;
@@ -1724,7 +1703,6 @@ fn approvalChoiceLabel(approval: ApprovalProjection, choice: u8) []const u8 {
     return requestChoiceLabel(approval.request, choice);
 }
 
-/// The numbered label of `choice` before the person types an amendment.
 fn requestChoiceLabel(request: permission_request.PermissionRequest, choice: u8) []const u8 {
     if (request.confirmation_only) return switch (choice) {
         0 => "1. Confirm",
@@ -1747,28 +1725,19 @@ fn requestChoiceLabel(request: permission_request.PermissionRequest, choice: u8)
     };
 }
 
-/// The Program Status message for `request`: the action that waits for
-/// approval, with the prompt's choices.
 pub fn programStatusMessage(request: permission_request.PermissionRequest, message: *program_status.MessageBuilder) []const u8 {
     addProgramStatusChoices(request, message);
     return message.finish(null, request.label);
 }
 
-/// Adds `request`'s choices to a Program Status message as the prompt
-/// numbers them, without the person's draft, so the report does not change
-/// while they type.
 fn addProgramStatusChoices(request: permission_request.PermissionRequest, message: *program_status.MessageBuilder) void {
     const choice_count: u8 = if (request.confirmation_only) 2 else 3;
     for (0..choice_count) |index| {
         const choice: u8 = @intCast(index);
         if (request.file) |file| {
-            // Longer than the cap, so the message marks a cut label with "...".
             var buffer: [2 * program_status.max_choice_label_bytes]u8 = undefined;
             var label: std.Io.Writer = .fixed(&buffer);
             writeFileApprovalChoiceLabel(&label, file, choice) catch {
-                // A label longer than the buffer ends with "..." here, so the
-                // cut still shows when collapsed whitespace brings it under
-                // the cap.
                 const written = label.buffered();
                 const end = text_utils.utf8BackwardBoundary(written, written.len -| program_status.cut_marker.len);
                 @memcpy(buffer[end..][0..program_status.cut_marker.len], program_status.cut_marker);
@@ -1779,7 +1748,6 @@ fn addProgramStatusChoices(request: permission_request.PermissionRequest, messag
             continue;
         }
         const numbered = requestChoiceLabel(request, choice);
-        // The message numbers each choice itself.
         message.addChoice(if (std.mem.find(u8, numbered, ". ")) |end| numbered[end + 2 ..] else numbered, false);
     }
 }
@@ -1968,9 +1936,6 @@ fn approvalReasonLine(
 ) []const u8 {
     const dim = ui_render.dim_style;
     const r = ui_render.reset_style;
-    // An explanation is drawn as text: its controls show as escapes (R4.6).
-    // Escapes can make it longer than `buf`, so it is cut between whole
-    // escapes and keeps its start.
     if (explanation) |text| {
         const lead = std.mem.print(buf, "  {s}", .{dim}) catch return "";
         if (buf.len - lead.len < r.len) return "";
@@ -2141,8 +2106,6 @@ test "program status permission choices match the prompt's numbered choices" {
         .{ .label = "write_file …/external/a.txt", .file = .{ .kind = .write, .intent = .equality_disclosure, .preview = preview, .scope = .{ .external_tree = "…/external" } } },
         "write_file …/external/a.txt [1] Reveal once [2] Reveal + allow file changes under …/external for this session [3] Don't reveal",
     );
-    // A folder name longer than the label buffer is cut there with "...",
-    // which stays even when its whitespace collapses below the label cap.
     try expectProgramStatusChoices(
         .{ .label = "write_file /sp/a.txt", .file = .{ .kind = .write, .intent = .mutation, .preview = preview, .scope = .{ .external_tree = text_utils.repeat(" ", 290) ++ "dir" } } },
         "write_file /sp/a.txt [1] Apply once [2] Apply + allow file changes under ... [3] Don't apply",
@@ -2152,7 +2115,6 @@ test "program status permission choices match the prompt's numbered choices" {
         "write_file /sp/a.txt [1] Apply once [2] Apply + allow file changes under /sp/" ++ text_utils.repeat("é", 60) ++ "... [3] Don't apply",
     );
 
-    // The labels are the ones the prompt draws, without their numbers.
     const projection: ApprovalProjection = .{
         .request = .{ .label = "shell.run git push" },
         .choice_index = 0,
@@ -2348,11 +2310,9 @@ test "inline file approval stays answerable through footer work but not a pendin
     shell.footer_viewport.geometry = .{ .top = 1, .top_divider = 1, .input_base = 2, .bottom_divider = fileApprovalDesiredRows(preview), .hint = fileApprovalDesiredRows(preview) };
     try std.testing.expect(fileApprovalAffirmativeReady(&shell, prompt.projection().?));
 
-    // A status update, such as a new session title, repaints the footer.
     shell.render_requests.request(.footer);
     try std.testing.expect(fileApprovalAffirmativeReady(&shell, prompt.projection().?));
 
-    // A changed request or review asks for a modal frame and must paint first.
     shell.render_requests.request(.modal);
     try std.testing.expect(!fileApprovalAffirmativeReady(&shell, prompt.projection().?));
 }
@@ -2529,7 +2489,6 @@ test "approval panel shows control bytes in an explanation as text" {
 }
 
 test "approval panel keeps the start of an explanation whose escapes outgrow the row" {
-    // 200 control bytes encode to 800 bytes, past the 512-byte row buffer.
     var explanation: [227]u8 = undefined;
     const start = "Safety review unavailable: ";
     @memcpy(explanation[0..start.len], start);
@@ -2551,7 +2510,6 @@ test "approval panel keeps the start of an explanation whose escapes outgrow the
     try std.testing.expect(std.mem.find(u8, reason, start ++ "\\x1b\\x1b") != null);
     try std.testing.expect(std.mem.find(u8, reason, "\x1b\x1b") == null);
     try std.testing.expect(std.mem.endsWith(u8, reason, ui_render.reset_style));
-    // The cut falls between whole escapes.
     const shown = reason[0 .. reason.len - ui_render.reset_style.len];
     try std.testing.expect(std.mem.endsWith(u8, shown, "\\x1b"));
 }

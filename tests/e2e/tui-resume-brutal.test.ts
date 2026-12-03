@@ -250,7 +250,6 @@ async function seedRealSession(paths: Paths, config: Config): Promise<IndexedSum
       ),
     });
     await session.waitForComposer(TIMEOUT);
-    // The whole prompt, so the title fx derives from it is REAL_TITLE.
     await session.sendText(REAL_TITLE);
     await session.waitForPane((pane) =>
       stripAnsi(pane).includes(FINAL_MARKER) && hasEmptyComposer(pane),
@@ -267,8 +266,6 @@ async function seedRealSession(paths: Paths, config: Config): Promise<IndexedSum
   }
   expect(readFileSync(paths.stderr, "utf8")).toBe("");
 
-  // The real session's summary as the listing shows it, from its log; its
-  // title, derived from the first prompt, is REAL_TITLE.
   const sessionIds = rootSessionIds(paths.home);
   expect(sessionIds).toHaveLength(1);
   const lines = logLines(paths.home, sessionIds[0]!) as any[];
@@ -276,7 +273,6 @@ async function seedRealSession(paths: Paths, config: Config): Promise<IndexedSum
   return {
     id: sessionIds[0]!,
     created_at_ms: lines[0].ts,
-    // The listing's time is the newest turn or item line, not `closed` (D104).
     updated_at_ms: lines.findLast((line) => ["turn_started", "item", "turn_committed", "turn_interrupted"].includes(line.kind)).ts,
     workspace_root: created.workspace,
     origin_workspace_root: created.workspace,
@@ -516,7 +512,6 @@ async function runStress(config: Config): Promise<Paths> {
   let passed = false;
   let cacheBuildMs = 0;
   try {
-    // v1's listing cache: without it the listing reads every v1 session.
     const cachePath = join(paths.home, ".fx", "sessions", ".resume-catalog");
     rmSync(cachePath, { force: true });
     const buildStarted = performance.now();
@@ -530,8 +525,6 @@ async function runStress(config: Config): Promise<Paths> {
     await session.sendText("/resume");
     await waitForMenu(session, REAL_TITLE, "Current workspace");
     cacheBuildMs = performance.now() - buildStarted;
-    // The listing writes the rows it verified, so this cold one builds the
-    // cache the next listing answers from. It lands while the menu is open.
     const cacheDeadline = performance.now() + TIMEOUT * 4;
     while (!existsSync(cachePath) && performance.now() < cacheDeadline) {
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -639,7 +632,6 @@ async function runStress(config: Config): Promise<Paths> {
     };
     writeFileSync(paths.metrics, `${JSON.stringify(report, null, 2)}\n`);
 
-    // These are local regression alarms, not product-level latency contracts.
     expect(report.transitions.open.p95Ms).toBeLessThan(2_000);
     expect(report.transitions.scope.p95Ms).toBeLessThan(2_000);
     expect(report.transitions.page.p95Ms).toBeLessThan(5_000);
@@ -698,7 +690,6 @@ test.skipIf(!tmuxAvailable())(
     const paths = makePaths("cancel-partial");
     mkdirSync(paths.home, { recursive: true });
     mkdirSync(paths.workspace, { recursive: true });
-    // Many v1 sessions, so the scan cannot finish before the menu closes.
     const fixture = spawnSync(
       "python3",
       [
@@ -730,14 +721,9 @@ test.skipIf(!tmuxAvailable())(
       });
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/resume");
-      // Escape lands while the v1 folders are still being read: twenty
-      // thousand of them take about a second, and the menu opens first.
       await new Promise((resolve) => setTimeout(resolve, 500));
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
-      // The rows read before the stop are written as soon as the scan ends,
-      // which is at once. A scan that ignored the close is still running, and
-      // a slow end of the session is not what this test is about.
       const writeDeadline = performance.now() + 1_500;
       while (!existsSync(cachePath) && performance.now() < writeDeadline) {
         await new Promise((resolve) => setTimeout(resolve, 50));
@@ -748,12 +734,8 @@ test.skipIf(!tmuxAvailable())(
       if (session) await session.kill();
       gateway.stop();
     }
-    // The scan stopped, so the cache cannot hold every session; and the rows
-    // read before the stop were kept, so a later listing starts ahead.
     expect(existsSync(cachePath)).toBe(true);
     const rows = readFileSync(cachePath).readUInt32LE("fx-resume-catalog-v6\n".length + 32);
-    // The scan stopped before the end, which is what a closed menu must do,
-    // and the rows it did read are kept.
     expect(rows).toBeGreaterThan(0);
     expect(rows).toBeLessThan(20000);
     rmSync(paths.root, { recursive: true, force: true });

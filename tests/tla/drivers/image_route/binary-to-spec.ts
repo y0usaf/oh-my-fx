@@ -1,23 +1,3 @@
-// Binary to spec: drives the built fx binary through `fx ask` turns against a
-// fake gateway, records what each turn did, and has TLC check every turn
-// against ImageRoute (BinaryImageRoute.tla).
-//
-// The harness checks src/core/images/image_route.zig alone. This stage
-// checks the shell around it through the real binary: the request flags the
-// orchestrator computes from the session, the projections that attach or
-// withhold images, the vision tool, and the notices. A flag computed from
-// the wrong source, such as counting an earlier turn's image as one attached
-// now, passes every core check and fails here.
-//
-// Each session is one saved fx session with its own HOME, and each turn is
-// one `fx ask` process that sees one catalog view: listed with vision,
-// listed without it, missing the model, or down (its host refuses
-// connections, as an unreachable gateway does). The matrix runs every view
-// with and without an image attached now, after a turn that left an image
-// in the history and after none. The random sessions, seeded so a failure
-// replays, mix views and attachments over several turns.
-//
-// Run alone: bun binary-to-spec.ts [--bin PATH] [--seed N] [--sessions N]
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
@@ -26,16 +6,11 @@ import { REPO_ROOT, outDir } from "../lib/tlc.ts";
 import { checkTlc, seededRandom, specFiles, toTla, type CheckedTlc, type Request as RouteRequest, type View } from "./lib.ts";
 
 const MODEL = "moonshotai/kimi-k3";
-// The vision tool's model, listed so the fallback route can finish a turn.
 const VISION_MODEL = "google/gemini-2.5-flash";
 const IMAGE = join(REPO_ROOT, "tests", "e2e", "fixtures", "placeholder-logo.png");
 
-// What the binary prints, matched by stable prefixes of its own text.
 const UNKNOWN_NOTE = "was not sent with this request: fx could not confirm image input support";
 const DEAD_END_NOTE = "was not sent with this request: this model does not accept inline images";
-// Both catalog-down notices say it: the one for a catalog that answered with a
-// failure, and the one for a catalog fx could not connect to, which the "down"
-// view below is (`catalogDownNotice` in src/core/agent/runtime/orchestrator.zig).
 const CATALOG_DOWN_NOTICE = "aren't reaching the model";
 
 export type ViewName = "vision" | "no_vision" | "missing" | "down";
@@ -76,11 +51,6 @@ function sse(parts: object[], finish: string) {
   );
 }
 
-/// One fake gateway per session. The catalog answers with the current
-/// turn's view; model requests are recorded per turn and answered so every
-/// route can finish: a required vision call is made with the ids the request
-/// offers, its evidence request gets evidence for them, and anything else
-/// gets plain text.
 class FakeGateway {
   view: ViewName = "vision";
   requests: string[] = [];
@@ -126,7 +96,6 @@ class FakeGateway {
   }
 }
 
-/// An address nothing listens on, so connecting is refused at once.
 async function refusedBase(): Promise<string> {
   return await new Promise((resolve) => {
     const socket = createServer();
@@ -147,7 +116,6 @@ async function runSession(bin: string, dir: string, name: string, turns: Turn[],
   const gateway = new FakeGateway();
   const observations: Observation[] = [];
   let sessionId = "";
-  // Images earlier turns left in the session's history, by their base64.
   const earlier: string[] = [];
   try {
     for (const [index, turn] of turns.entries()) {
@@ -157,7 +125,6 @@ async function runSession(bin: string, dir: string, name: string, turns: Turn[],
       const args = ["ask", "--json", "--auto", "--no-color"];
       if (sessionId) args.push("--resume", sessionId);
       if (turn.attach) {
-        // A distinct image per turn, so a request body shows which ones it carries.
         const path = join(workspace, `turn-${index + 1}.png`);
         copyFileSync(IMAGE, path);
         writeFileSync(path, Buffer.concat([readFileSync(path), Buffer.from(`${name} turn ${index + 1}`)]));
@@ -184,7 +151,6 @@ async function runSession(bin: string, dir: string, name: string, turns: Turn[],
       let json: { session_id?: string; error?: string } = {};
       try { json = JSON.parse(stdout.trim().split("\n").at(-1) ?? "{}"); } catch { json = {}; }
 
-      // The flags the spec says the shell computes from this turn.
       const req: RouteRequest = {
         user_images: turn.attach,
         earlier_images: earlier.length > 0,
@@ -211,7 +177,6 @@ async function runSession(bin: string, dir: string, name: string, turns: Turn[],
         seen.earlier_note = body.includes(UNKNOWN_NOTE) ? "unknown" : body.includes(DEAD_END_NOTE) ? "dead_end" : "none";
       }
       observations.push({ session: name, turn: index + 1, view: VIEWS[turn.view], req, seen, exit, error });
-      // A turn that finished is saved, and its image stays in the history.
       if (exit === 0) {
         sessionId ||= json.session_id ?? "";
         if (turn.attach) earlier.push(imageData);
@@ -246,7 +211,6 @@ export function randomSessions(seed: number, count: number, maxTurns: number): {
     const length = 2 + Math.floor(random() * (maxTurns - 1));
     const turns: Turn[] = [];
     for (let t = 0; t < length; t += 1) {
-      // The down catalog is the reported case, so it comes up often.
       const roll = random();
       const view: ViewName = roll < 0.35 ? "down" : VIEW_NAMES[Math.floor(random() * 3)]!;
       turns.push({ view, attach: random() < 0.4 });
@@ -258,19 +222,14 @@ export function randomSessions(seed: number, count: number, maxTurns: number): {
 
 export type Mismatch = { observation: Observation; expected: string };
 export type BinaryToSpecResult = {
-  /// Every turn conforms. With `-continue`, TLC 2.19 still ends by saying
-  /// no error was found, so this reads the violations it reported instead.
   ok: boolean;
   sessions: number;
   turns: number;
   observationsPath: string;
   tlc: CheckedTlc;
-  /// The turns TLC found violating, the first only unless `all` was set.
   mismatches: Mismatch[];
 };
 
-/// The turns TLC reports violating BinaryConforms: for each error trace, its
-/// last state names the turn (`at`) and what the model expected.
 function mismatchesFrom(output: string, observations: Observation[]): Mismatch[] {
   const found: Mismatch[] = [];
   for (const chunk of output.split("Error: Invariant BinaryConforms is violated.").slice(1)) {
@@ -297,9 +256,6 @@ export async function binaryToSpec(options: { bin: string; dir: string; seed: nu
   return { ...checked, sessions: sessions.length, turns: observations.length, observationsPath };
 }
 
-/// Has TLC check `observations` against the model in `dir`. The binary
-/// stage runs it on what the binary did, and its self-check on doctored
-/// copies, which it must reject.
 export async function checkObservations(dir: string, observations: Observation[], all: boolean): Promise<{ ok: boolean; tlc: CheckedTlc; mismatches: Mismatch[] }> {
   const data = [
     "---- MODULE BinaryData ----",
@@ -321,9 +277,6 @@ export async function checkObservations(dir: string, observations: Observation[]
   return { ok, tlc, mismatches: mismatchesFrom(tlc.output, observations) };
 }
 
-/// Copies of `observations` with one turn misreported, each as a binary
-/// with a known bug would show it. The model must reject every one, or the
-/// binary stage could pass whatever the binary did.
 export function doctoredObservations(observations: Observation[]): { name: string; observations: Observation[] }[] {
   const doctor = (name: string, pick: (o: Observation) => boolean, change: (seen: Seen) => Seen) => {
     const index = observations.findIndex(pick);
@@ -361,7 +314,6 @@ if (import.meta.main) {
     seed: Number(flag("--seed") ?? process.env.FX_IMAGE_ROUTE_SEED ?? "20261022"),
     randomSessions: Number(flag("--sessions") ?? process.env.FX_IMAGE_ROUTE_BINARY_SESSIONS ?? "8"),
     maxTurns: 5,
-    // Standalone runs list every turn that disagrees, not just the first.
     all: true,
   });
   const { ok } = result;

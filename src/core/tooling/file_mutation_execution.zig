@@ -168,13 +168,8 @@ fn captureFullViewAfterCommit(
     };
 }
 
-/// A committed change's result for the model, such as "edited
-/// src/main.zig (120 bytes)": its verb, the file's path, and its size.
 const success_result_format = "{s} {s} ({d} bytes)";
 
-/// The path a committed change's result names (`success_result_format`):
-/// the file's path in the project, or its resolved path outside it, the same
-/// for every way the call named the file. Null for any other text.
 pub fn changedPathOfResult(output: []const u8) ?[]const u8 {
     const verb_end = for ([_][]const u8{ "edited ", "wrote " }) |verb| {
         if (std.mem.startsWith(u8, output, verb)) break verb.len;
@@ -336,11 +331,7 @@ fn fileMutationRejectionResult(
             else => "rejected",
         },
         .failure_kind = switch (rejection.reason) {
-            // The approved binding was invalidated or the commit was
-            // cancelled before its effect landed.
             .binding_mismatch, .traversal_changed, .staged_source_changed, .cancelled => .denied,
-            // Authorized work failed at the effect boundary; retry with a
-            // fresh preview.
             .stale_preimage, .io_failure => .apply,
         },
         .model_output = try out.toOwnedSlice(),
@@ -585,7 +576,6 @@ test "file executor kinds semantic failures preflight and missing authority deni
     const call_alloc = call_arena_state.allocator();
     const result_alloc = result_arena_state.allocator();
 
-    // The requested edit was already applied, so the content match fails.
     const call: ToolCall = .{
         .id = "kinds",
         .name = "edit_file",
@@ -628,14 +618,12 @@ test "file executor kinds semantic failures preflight and missing authority deni
     try std.testing.expectEqual(tool_contracts.ToolFailureKind.preflight, result.failure_kind);
     try std.testing.expect(std.mem.find(u8, result.model_output, "old_string not found in file") != null);
 
-    // The executed failure must not modify the file.
     var file = try tmp.dir.openFile(io_mod.getIo(), "workspace/strategy.ts", .{});
     defer file.close(io_mod.getIo());
     const unchanged = try io_mod.readFileToEnd(alloc, &file, 4096);
     defer alloc.free(unchanged);
     try std.testing.expectEqualStrings("export interface RacePlan {\n  laps: number;\n}\n", unchanged);
 
-    // A call without execution authority is denial-class.
     const no_authority = try execute(.{
         .call_allocator = call_alloc,
         .result_allocator = result_alloc,
@@ -706,7 +694,6 @@ test "1998_U3: prepared no-op rejects stale file bytes changed on disk after pre
     };
     try std.testing.expect(file_mutation_contract.preparedMutationIsNoop(prepared));
 
-    // Disk changes after preview: no-op must reject rather than falsely claiming "No changes".
     try tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = "workspace/noop.txt",
         .data = "changed-on-disk\n",
@@ -846,7 +833,6 @@ test "2090_U2: prepared no-op target replaced with FIFO returns stale without ha
             } }) catch |err| switch (err) {
                 error.Timeout => {
                     released.store(true, .seq_cst);
-                    // NONBLOCK: with no reader waiting, the open fails with ENXIO instead of blocking. Nothing to release.
                     const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(c_uint, 0));
                     if (fd >= 0) _ = std.c.close(fd);
                 },
@@ -897,7 +883,6 @@ test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with N
     defer {
         if (tmp.dir.openFile(io_mod.getIo(), "external/readonly.txt", .{})) |file| {
             defer file.close(io_mod.getIo());
-            // A failed chmod leaves a read-only file that the temp cleanup still deletes, since its folder is writable.
             file.setPermissions(io_mod.getIo(), .fromMode(0o644)) catch {};
         } else |_| {}
     }
@@ -942,7 +927,6 @@ test "2090_U6: prepared no-op target deleted or replaced with symlink rejects as
     const io_mod = @import("../shared/io.zig");
 
     const alloc = std.testing.allocator;
-    // Part A: deleted after preview
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -986,7 +970,6 @@ test "2090_U6: prepared no-op target deleted or replaced with symlink rejects as
         try std.testing.expect(std.mem.find(u8, result.model_output, "No changes") == null);
     }
 
-    // Part B: replaced with a symlink after preview
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

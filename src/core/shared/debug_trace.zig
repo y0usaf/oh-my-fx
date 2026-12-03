@@ -6,8 +6,6 @@ const profile_paths = @import("profile_paths.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Without it every entry point below does nothing, as in a build whose
-/// environment holds no `FX_TRACE*`, and the log's formatting is not built.
 const trace_compiled_in = build_options.trace_log;
 
 const State = struct {
@@ -749,8 +747,6 @@ fn writePackedTemplate(writer: *std.Io.Writer, tmpl: [*:0]const u8, words: [*]co
     }
 }
 
-// Keep generic trace wrappers small by centralizing line assembly here.
-// Failed lines accept remaining writes but emit nothing.
 const TraceLine = struct {
     out: std.Io.Writer.Allocating,
     failed: bool,
@@ -872,8 +868,6 @@ fn skipTerminalEscape(text: []const u8, start: usize) usize {
         return text.len;
     }
 
-    // An ESC before a multi-byte character drops only the ESC, so the character's lead byte stays with the rest of it
-    // (the same rule as `display_width.ansiSequenceEnd`).
     return if (introducer < 0x80) start + 2 else start + 1;
 }
 
@@ -1010,7 +1004,6 @@ pub fn configure(options: Options) !void {
             if (prepareTraceFile(zio, path)) |_| {
                 state.file_path = std.heap.c_allocator.dupe(u8, path) catch null;
             } else |err| {
-                // The file sink stays off, and the stderr sink below still starts.
                 refused = err;
             }
         }
@@ -1022,13 +1015,9 @@ pub fn configure(options: Options) !void {
         state.enabled = state.stderr_enabled or state.file_path != null;
         enabled_atomic.store(state.enabled, .release);
     }
-    // logf takes state_mutex itself, so it runs after the lock is released. It
-    // writes only when tracing is on, so a refusal with tracing off stays silent.
     if (refused) |err| logf("core", "trace log file refused err={s}", .{@errorName(err)});
 }
 
-/// Opens the trace file for appending and creates it when missing. It is refused
-/// unless it is a regular file, so a FIFO or a device never blocks startup.
 fn prepareTraceFile(zio: std.Io, path: []const u8) !void {
     try ensureParentDir(path);
     var file = try io_mod.openRegularFileForAppendAbsolute(path, .follow);
@@ -1036,12 +1025,9 @@ fn prepareTraceFile(zio: std.Io, path: []const u8) !void {
     rotateIfTooLargeFile(zio, file, default_log_max_bytes);
 }
 
-/// Truncates the open trace file once it passes `max_bytes`. The size is read and
-/// the file is cut through the same descriptor, so they cannot disagree.
 fn rotateIfTooLargeFile(zio: std.Io, file: std.Io.File, max_bytes: u64) void {
     const stat = file.stat(zio) catch return;
     if (stat.size <= max_bytes) return;
-    // A failed truncate keeps the old contents; logging goes on.
     file.setLength(zio, 0) catch {};
 }
 
@@ -1077,8 +1063,6 @@ fn writeLine(line: []const u8) void {
 }
 
 fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8) void {
-    // The open and the write are cancelation points that drop the line on `error.Canceled` and use up the cancel
-    // meant for the calling task; blocked, the cancel waits for the task's next cancelation point.
     const before = zio.swapCancelProtection(.blocked);
     defer _ = zio.swapCancelProtection(before);
     var file = io_mod.openRegularFileForAppendAbsolute(path, .follow) catch return;
@@ -1086,7 +1070,6 @@ fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8) void {
     file.lock(zio, .exclusive) catch return;
     defer file.unlock(zio);
     _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
-    // A failed write loses one trace line; the trace is best effort.
     file.writeStreamingAll(zio, line) catch {};
 }
 
@@ -1508,7 +1491,6 @@ test "trace log refuses a FIFO that has a reader open" {
     defer alloc.free(fifo);
     try mkfifoForTest(alloc, fifo);
 
-    // With a reader open, the write open succeeds and only the descriptor check refuses it.
     const reader_fd = try std.posix.openat(std.Io.Dir.cwd().handle, fifo, .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0);
     var reader: std.Io.File = .{ .handle = reader_fd, .flags = .{ .nonblocking = true } };
     defer reader.close(io_mod.getIo());
@@ -1575,13 +1557,10 @@ test "trace append refuses a FIFO that replaces the log after startup" {
     try tmp.dir.deleteFile(std.testing.io, "trace.log");
     try mkfifoForTest(alloc, path);
 
-    // Returns at once; a blocking open here would stall every thread that logs.
     logf("test", "lost", .{});
     try std.testing.expect(isEnabled());
 }
 
-/// Waits for the test's cancel, which is the only thing that ends the wait, then takes that cancel again and writes
-/// a trace line with it pending. The line must leave it for the task's own check.
 fn logWhileCancelRequested(io: std.Io) error{Canceled}!void {
     var never_set: std.Io.Event = .unset;
     never_set.wait(io) catch |err| switch (err) {
@@ -1591,7 +1570,7 @@ fn logWhileCancelRequested(io: std.Io) error{Canceled}!void {
             return io.checkCancel();
         },
     };
-    unreachable; // nothing sets `never_set`
+    unreachable;
 }
 
 test "a trace line is written and does not take the cancel that its task is waiting for" {
@@ -1609,7 +1588,6 @@ test "a trace line is written and does not take the cancel that its task is wait
     try configureForTest(alloc, path);
 
     var task = try io.concurrent(logWhileCancelRequested, .{io});
-    // A task that has not started yet meets the cancel at its first wait, so the order of the two needs no help.
     const result = task.cancel(io);
     try std.testing.expectError(error.Canceled, result);
 
@@ -1618,7 +1596,6 @@ test "a trace line is written and does not take the cancel that its task is wait
     try std.testing.expect(std.mem.find(u8, trace, "[test] written while a cancel is pending") != null);
 }
 
-/// The cancel protection that the task has after a trace line, when it had `before` ahead of it.
 fn protectionAfterLog(io: std.Io, before: std.Io.CancelProtection) std.Io.CancelProtection {
     const original = io.swapCancelProtection(before);
     defer _ = io.swapCancelProtection(original);
@@ -1648,8 +1625,6 @@ test "a trace line leaves the task's cancel protection as it found it" {
 
 const cancel_wait_limit_ms: i64 = 3000;
 const cancel_after_ms: i64 = 20;
-// A cancel that lands just as a trace write ends is still found by the task's next check, so a single round passes
-// on an unprotected logger now and then; five rounds make that pass negligible.
 const cancel_rounds = 5;
 
 fn logUntilCanceled(io: std.Io) error{ Canceled, NeverCanceled }!void {
@@ -1698,8 +1673,6 @@ const ParentDirRacer = struct {
     }
 };
 
-/// Runs `ensureParentDir(path)` on several threads at once. Every thread is
-/// joined before this returns, and the first error any thread got is returned.
 fn ensureParentDirRace(path: []const u8) !void {
     var go = std.atomic.Value(bool).init(false);
     var racers: [parent_dir_race_threads]ParentDirRacer = undefined;
@@ -1831,12 +1804,10 @@ test "packed trace templates match std.Io.Writer.print across every supported sp
     const Tagged = union(enum) { alpha: u8, beta: []const u8 };
     const NarrowErr = error{ Boom, Denied };
 
-    // Known first/last scopes and unknown inline scope (0x7f marker).
     try expectLogMatchesStdPrint(alloc, path, true, "session", "zero args steady state", .{});
     try expectLogMatchesStdPrint(alloc, path, true, "transcript.stream_new_turn", "last table scope", .{});
     try expectLogMatchesStdPrint(alloc, path, true, "custom_inline_scope", "inline scope header", .{});
 
-    // {s}: slice, mutable slice, sentinel slice, array pointer, empty slice, control bytes.
     var mut_buf = "mutable".*;
     const mut_slice: []u8 = &mut_buf;
     const z_slice: [:0]const u8 = "sentinel";
@@ -1846,7 +1817,6 @@ test "packed trace templates match std.Io.Writer.print across every supported sp
         @as([]const u8, "slice"), mut_slice, z_slice, "lit", empty_slice, ctrl_slice,
     });
 
-    // {d} unsigned widths and boundaries.
     try expectLogMatchesStdPrint(alloc, path, true, "core", "u1={d} u8={d} u16={d} u32={d} u64={d} usize={d}", .{
         @as(u1, 1),
         @as(u8, std.math.maxInt(u8)),
@@ -1856,7 +1826,6 @@ test "packed trace templates match std.Io.Writer.print across every supported sp
         @as(usize, 0),
     });
 
-    // {d} signed widths and min/max boundaries.
     try expectLogMatchesStdPrint(alloc, path, true, "core", "i8={d} i16={d} i32={d} i64min={d} i64max={d} isize={d}", .{
         @as(i8, std.math.minInt(i8)),
         @as(i16, std.math.minInt(i16)),
@@ -1866,7 +1835,6 @@ test "packed trace templates match std.Io.Writer.print across every supported sp
         @as(isize, -42),
     });
 
-    // {x}, {}, {t}, and escaped braces.
     const narrow_err: NarrowErr = error.Denied;
     const any_err: anyerror = error.OutOfMemory;
     const tagged_val: Tagged = .{ .beta = "ignored" };
@@ -1884,7 +1852,6 @@ test "packed trace templates match std.Io.Writer.print across every supported sp
         "ok",
     });
 
-    // Word-count dispatch coverage: 1, 2, 3, 4, 5, 6, 7, and 8+ words.
     try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w1={d}", .{@as(u64, 1)});
     try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w2={s}", .{@as([]const u8, "two")});
     try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w3={s} {d}", .{ @as([]const u8, "three"), @as(u64, 3) });
@@ -1894,7 +1861,6 @@ test "packed trace templates match std.Io.Writer.print across every supported sp
     try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w7={s} {s} {s} {d}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as([]const u8, "c"), @as(u64, 7) });
     try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w8={s} {s} {s} {s}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as([]const u8, "c"), @as([]const u8, "d") });
 
-    // Phrase-heavy real patterns and eventf across 0..6 and 8 words + empty fmt.
     const ctx: TraceContext = .{ .turn_id = 7, .step_id = 11, .subagent_id = 3 };
     try expectLogMatchesStdPrint(alloc, path, true, "session", "session={s} bytes={d} dropped reason={s} failed err={s}", .{
         @as([]const u8, "s-1"), @as(usize, 512), @as([]const u8, "cap"), @errorName(any_err),
@@ -1949,7 +1915,6 @@ test "rare trace specifiers and dynamic callers fall back cleanly and match std.
     try expectLogMatchesStdPrint(alloc, path, false, "core", "newline\nliteral", .{});
     try expectEventMatchesStdPrint(alloc, path, false, "tool", "rare_ev", .{ .turn_id = 2 }, "ms={d:.3}", .{@as(f64, 1.5)});
 
-    // Non-tuple (named) structs fall back cleanly and match std.Io.Writer.print.
     try expectLogMatchesStdPrint(alloc, path, false, "core", "n={d}", .{ .n = @as(u64, 7) });
     try expectLogMatchesStdPrint(alloc, path, false, "core", "label={[label]s} count={[count]d}", .{
         .label = @as([]const u8, "named"),
@@ -1957,7 +1922,6 @@ test "rare trace specifiers and dynamic callers fall back cleanly and match std.
     });
     try expectEventMatchesStdPrint(alloc, path, false, "tool", "named_ev", .{ .turn_id = 3 }, "n={d}", .{ .n = @as(u64, 9) });
 
-    // Dynamic scope and event entry points.
     var dyn_scope_buf = "dynamic_scope".*;
     const dyn_scope: []const u8 = &dyn_scope_buf;
     var dyn_event_buf = "dynamic_event".*;

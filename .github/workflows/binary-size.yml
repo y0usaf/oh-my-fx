@@ -2,16 +2,10 @@ name: Binary Size
 
 on:
   pull_request:
-  # A push to main measures the new main commit against the one before it on
-  # every target, and caches its binaries, so a pull request based on it
-  # builds only its own. Pull requests never save the cache: a pull request's
-  # cache is visible only to that pull request.
   push:
     branches: [main]
 
 concurrency:
-  # Each main commit has its own group, so a newer merge cannot cancel the
-  # build that pull requests based on an older commit restore.
   group: binary-size-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
@@ -26,14 +20,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Pull requests measure the Linux targets only. macOS runners are few,
-        # and the required macOS arm64 check waits for them, so the macOS
-        # targets are measured after the merge, on each push to main.
         os: ${{ fromJSON(github.event_name == 'push' && '["linux", "macos"]' || '["linux"]') }}
         arch: [x86_64, aarch64]
     env:
-      # A pull request compares to its base commit; a push to main compares
-      # the new main commit to the main commit before it.
       BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
       HEAD_SHA: ${{ github.sha }}
       TARGET: ${{ matrix.arch }}-${{ matrix.os }}
@@ -46,8 +35,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Each commit builds with the Zig version it pins, so the base differs
-      # from the head when a change moves the toolchain.
       - name: Read Zig versions
         id: zig-versions
         shell: bash
@@ -95,18 +82,12 @@ jobs:
           fi
           cat "$evidence_dir/head-sections.txt"
 
-      # These are release-style builds, and the Linux arm64 and macOS binaries
-      # run nowhere else on a pull request or a push to main.
       - name: Smoke test native binary
         env:
           AI_GATEWAY_API_KEY: ""
           VERCEL_OIDC_TOKEN: ""
         run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"
 
-      # The cache version covers the saved path, so the head binary is saved
-      # from the same folder that pull requests restore their base into. The
-      # restore or base build below replaces it, and the base is measured only
-      # after one of them succeeds.
       - name: Keep head binary for later pull requests
         if: github.event_name == 'push'
         shell: bash
@@ -136,8 +117,6 @@ jobs:
           version: ${{ steps.zig-versions.outputs.base }}
           use-cache: false
 
-      # A base that does not build, such as a broken main, gives no delta. It
-      # warns instead of failing, because the head is not at fault.
       - name: Build base binary
         id: base-build
         if: steps.base-cache.outputs.cache-hit != 'true'

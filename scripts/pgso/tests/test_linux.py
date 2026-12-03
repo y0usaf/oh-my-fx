@@ -15,8 +15,6 @@ from scripts.pgso.model import PgsoError, sha256_file, size_gate
 from scripts.pgso.pipeline import PipelinePaths
 from scripts.pgso.runner import CommandResult
 
-# `llvm-readelf --file-header --program-headers --wide` of a static musl fx
-# control, trimmed to the lines the layout reads.
 CONTROL_HEADERS = """ELF Header:
   Class:                             ELF64
   OS/ABI:                            UNIX - System V
@@ -39,8 +37,6 @@ CONTROL_SECTIONS = "  [ 1] .rodata PROGBITS\n  [ 2] .text PROGBITS\n"
 
 class LinuxPlatformTests(unittest.TestCase):
     def setUp(self) -> None:
-        # Zig's --verbose-link prints link paths without quotes, so a link input
-        # under a path with whitespace cannot be read back; keep the root free of it.
         parent = "/tmp" if any(c.isspace() for c in tempfile.gettempdir()) else None
         self.temporary_directory = tempfile.TemporaryDirectory(prefix="fx-pgso-linux-", dir=parent)
         self.root = pathlib.Path(self.temporary_directory.name)
@@ -88,7 +84,6 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertEqual(11.500, linux.X86_64.SIZE_CEILING_MIB)
 
     def test_each_ceiling_leaves_the_preferred_headroom_over_main_s_measured_candidate(self) -> None:
-        # main's candidates at d3f305044d, from the validate-only release run 46585558237.
         for name, size_bytes, ceiling_mib in (
             ("macOS arm64", 8_677_904, macos.SIZE_CEILING_MIB),
             ("Linux arm64", 8_984_864, linux.ARM64.SIZE_CEILING_MIB),
@@ -102,7 +97,6 @@ class LinuxPlatformTests(unittest.TestCase):
                 )
 
     def test_each_linux_ceiling_leaves_the_preferred_headroom_over_the_hooks_candidate(self) -> None:
-        # vercel-labs/fx#2146's candidates at 46bdc05012, the change that adds user hooks.
         for name, size_bytes, ceiling_mib in (
             ("Linux arm64", 8_282_912, linux.ARM64.SIZE_CEILING_MIB),
             ("Linux x86_64", 10_622_344, linux.X86_64.SIZE_CEILING_MIB),
@@ -139,8 +133,6 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertIsNone(linux.parse_elf_layout(headers, "", CONTROL_SECTIONS)["type"])
 
     def test_elf_layout_reading_is_linear_on_blank_lines(self) -> None:
-        # An indent that may cross lines retries every later blank line from
-        # each line start, which is quadratic: seconds at this size.
         start = time.perf_counter()
         layout = linux.parse_elf_layout(" \n" * 40_000 + CONTROL_HEADERS, "", CONTROL_SECTIONS)
         elapsed = time.perf_counter() - start
@@ -193,15 +185,12 @@ class LinuxPlatformTests(unittest.TestCase):
         ):
             with self.subTest(cnts=cnts, data=data), self.assertRaisesRegex(PgsoError, "lacks profile sections"):
                 self.link_instrumented_with_sections(table.format(cnts=cnts, data=data))
-        # A row with no name gives its type, which is no profile section.
         with self.assertRaisesRegex(PgsoError, "lacks profile sections"):
             self.link_instrumented_with_sections(table.format(cnts="               ", data="__llvm_prf_data"))
-        # A name that only mentions a section, outside the table, does not count.
         with self.assertRaisesRegex(PgsoError, "lacks profile sections"):
             self.link_instrumented_with_sections(
                 table.format(cnts=".text.1", data=".text.2") + "Key: __llvm_prf_cnts __llvm_prf_data\n"
             )
-        # The layout lists the profile sections by their whole names.
         layout = linux.parse_elf_layout(CONTROL_HEADERS, "", table.format(cnts="__llvm_prf_cnts_x", data=".data"))
         self.assertEqual(["__llvm_prf_cnts_x"], layout["profile_sections"])
 
@@ -468,7 +457,6 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertEqual((), linux.candidate_object_flags(benchmark))
 
     def test_only_x86_64_asks_for_the_cold_code_machine_outliner(self) -> None:
-        # AArch64 runs the machine outliner by default; x86_64 has to ask.
         outliner = "-enable-machine-outliner=conservative-pgo"
         fx_flags = ("-function-sections", "-data-sections", "--addrsig")
         benchmark = PipelinePaths.create(self.root / "bench", selector="ui_activity")
@@ -480,7 +468,6 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertEqual((), linux.ARM64.candidate_object_flags(benchmark))
 
     def test_discover_tools_reads_lld_readelf_and_the_profile_runtime_from_one_root(self) -> None:
-        # Tool discovery reads clang's own output, so spaces in the LLVM folder must survive.
         llvm = self.root / "llvm  22 release"
         root = llvm / "bin"
         root.mkdir(parents=True)
@@ -488,7 +475,6 @@ class LinuxPlatformTests(unittest.TestCase):
         runtime = resource / "lib" / linux.ARM64.PROFILE_RUNTIME_TRIPLE / "libclang_rt.profile.a"
         runtime.parent.mkdir(parents=True)
         runtime.write_bytes(b"archive")
-        # As in the LLVM release, ld.lld is a link to lld.
         (root / "lld").write_text("#!/bin/sh\n")
         (root / "lld").chmod(0o755)
         (root / "ld.lld").symlink_to("lld")
@@ -507,7 +493,6 @@ class LinuxPlatformTests(unittest.TestCase):
         )
         self.assertEqual("ld.lld", tools.ld_lld.name)
         self.assertEqual(runtime.resolve(), found)
-        # Each architecture reads only its own runtime.
         with self.assertRaisesRegex(PgsoError, "x86_64-unknown-linux-gnu"):
             linux.X86_64.discover_tools(self.root / "zig", clang)
         x86_runtime = resource / "lib" / linux.X86_64.PROFILE_RUNTIME_TRIPLE / "libclang_rt.profile.a"

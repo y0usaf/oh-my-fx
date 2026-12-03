@@ -13,9 +13,6 @@ on:
 permissions:
   contents: read
 
-# Every push to main starts Release, and check-version skips the pushes that
-# do not change the version. queue: max keeps up to 100 waiting runs in order,
-# so a later push can never replace a waiting version-bump run.
 concurrency:
   group: stable-release
   cancel-in-progress: false
@@ -31,7 +28,7 @@ jobs:
       publish: ${{ steps.check.outputs.publish }}
       version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
 
@@ -84,8 +81,6 @@ jobs:
     secrets:
       FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
     with:
-      # Keep release evidence long enough to serve as the main control for
-      # manual PGSO comparisons.
       evidence-retention-days: 90
       embed-google-client-secret: true
 
@@ -127,13 +122,13 @@ jobs:
       ARCH: ${{ matrix.arch }}
       ARCHIVE: fx-${{ matrix.name }}.tar.gz
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Require native host
         run: test "$(uname -m)" = "$ARCH"
 
       - name: Download eligible candidate
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ matrix.artifact-id }}
           merge-multiple: true
@@ -173,7 +168,7 @@ jobs:
           sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
 
       - name: Upload stable release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: fx-${{ matrix.name }}
           path: |
@@ -189,10 +184,10 @@ jobs:
     timeout-minutes: 120
     environment: apple-signing
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Setup Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: "0.17.1"
 
@@ -227,7 +222,7 @@ jobs:
           shasum -a 256 fx-macos-x86_64.tar.gz > fx-macos-x86_64.tar.gz.sha256
 
       - name: Upload artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: fx-macos-x86_64
           path: |
@@ -244,8 +239,6 @@ jobs:
     secrets:
       FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
     with:
-      # Keep release evidence long enough to serve as the main control for
-      # manual PGSO comparisons.
       evidence-retention-days: 90
       embed-google-client-secret: true
 
@@ -260,13 +253,13 @@ jobs:
       actions: read
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Require native arm64 host
         run: test "$(uname -m)" = arm64
 
       - name: Download eligible candidate
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ needs.build-macos-arm64.outputs.artifact-id }}
           merge-multiple: true
@@ -311,7 +304,7 @@ jobs:
 
       - name: Upload arm64 signing control
         if: github.event_name == 'workflow_dispatch' && inputs.validate_only
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: signing-control-macos-arm64
           path: ${{ runner.temp }}/fx-signing-control.tar.gz
@@ -328,7 +321,7 @@ jobs:
           shasum -a 256 fx-macos-aarch64.tar.gz > fx-macos-aarch64.tar.gz.sha256
 
       - name: Upload stable release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: fx-macos-aarch64
           path: |
@@ -345,13 +338,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Check pinned provider client versions
         run: scripts/check-provider-versions.sh
 
       - name: Download artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: fx-*
           merge-multiple: true
@@ -376,7 +369,7 @@ jobs:
           echo "Extracted release notes ($LINES lines)"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
           tag_name: ${{ needs.check-version.outputs.version }}
           body_path: ${{ runner.temp }}/release-notes.md

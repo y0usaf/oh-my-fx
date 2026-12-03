@@ -9,7 +9,6 @@ type Output = { item: Item; events: Event[] };
 const defaultUsage: Usage = { input: 12, output: 3 };
 const createdAt = 1794248476;
 
-// The stream ends with its last event: this protocol has no `[DONE]` line.
 function sse(events: Event[]) {
   const body = events.map((event, index) => `event: ${event.type}\ndata: ${JSON.stringify({ ...event, sequence_number: index })}\n\n`).join("");
   return new Response(body, { headers: { "content-type": "text/event-stream" } });
@@ -92,21 +91,15 @@ export function toolCompletion(model: string, name: string, args: unknown, callI
   return stream(model, [functionCall(name, args, callId, 0)]);
 }
 
-// Not backed by a capture: the recorded server's models do not reason. The
-// reasoning item and its summary events follow the public API reference.
 export function reasoningCompletion(model: string, reasoningText: string, text: string) {
   return stream(model, [reasoning(reasoningText, 0), message(text, 1)]);
 }
 
-// Not backed by a capture: no reply was recorded with the limit reached. The
-// `response.incomplete` event follows the public API reference.
 export function lengthCut(model: string) {
   const cut = response(model, "incomplete", { incomplete_details: { reason: "max_output_tokens" }, usage: usageOf(defaultUsage) });
   return sse([...opening(model), { type: "response.incomplete", response: cut }]);
 }
 
-// The recorded server sends this body on the Chat Completions path too, where a
-// 400 was also recorded. `api_error` for any other status is not backed by a capture.
 export function errorResponse(status: number, message: string) {
   const type = status === 400 ? "invalid_request_error" : status === 404 ? "not_found_error" : "api_error";
   return Response.json({ error: { message, type, param: null, code: null } }, { status });

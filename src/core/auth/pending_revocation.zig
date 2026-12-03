@@ -1,30 +1,3 @@
-//! Sign-outs that a provider did not confirm, kept so that fx can revoke
-//! their tokens later.
-//!
-//! A logout keeps the tokens here before it sends the revocation and forgets
-//! them once the provider confirms it, so a refused, unanswered, or
-//! interrupted revocation leaves them kept. The next `fx login` or
-//! `fx logout` for the same provider sends them again (`retry`), and so does
-//! every TUI start, on a worker. A sign-out kept longer than `max_age_ms` is
-//! dropped without a request.
-//!
-//! MCP logins keep theirs the same way, with what their revocation needs
-//! (`mcp_host/kept_sign_outs.zig`), and `fx mcp login` and `fx mcp logout`
-//! retry them.
-//!
-//! Codex and Grok keep theirs in a private file in the profile folder, next to
-//! their logins. The fx login keeps its in the macOS Keychain when its login is
-//! there, and MCP logins keep theirs where their credential store is
-//! (`mcpPlace`), each with a marker file that holds no token, so that a start
-//! with nothing kept reads no Keychain item; otherwise in a private profile
-//! file. Each source's record changes only under its own lock file, which is
-//! held for one read and one write but never across a request to the
-//! provider.
-//!
-//! The fx that sends a sign-out leases it for as long as that can take, so
-//! another fx's retry at the same time does not send it again. A lease whose
-//! process is gone, killed during the request, no longer holds it back.
-
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
@@ -65,44 +38,24 @@ pub const Source = enum {
 const Files = struct {
     record: []const u8,
     lock: []const u8,
-    /// Names the lock in debug trace lines.
     label: []const u8,
-    /// The marker file while the record is in the Keychain. Empty for a
-    /// source that never keeps it there.
     keychain_marker: []const u8 = "",
 };
 
-/// What a warning adds when a sign-out's tokens are kept to revoke later.
 pub const retry_later = "fx will try again later";
 
-/// How long a sign-out stays kept. Its tokens have most likely expired at the
-/// provider by then.
 pub const max_age_ms: i64 = 30 * std.time.ms_per_day;
-/// The most sign-outs kept for one source. Keeping one more drops the oldest.
 pub const max_entries: usize = 8;
-/// One sign-out always fits: its nine fields, each escaped six bytes for one
-/// at most, take under 220 KiB.
 pub const max_record_bytes: usize = 256 * 1024;
 const max_field_bytes: usize = 4 * 1024;
 const schema_version: i64 = 1;
-/// The lock is held for one read and one write, a Keychain call at most each,
-/// and its holder stamps it before each (`leased_lock`).
 const lock_wait_ms: i64 = native_keychain.keychain_call_ms + leased_lock.slack_ms;
 
-/// The tokens of one sign-out, and what sending its revocation again takes.
-/// Borrowed. A field its source does not use is empty.
 pub const Tokens = struct {
-    /// Identifies the sign-out. For an MCP login, the token its revocation
-    /// sends: the refresh token when it has one, else the access token.
     refresh_token: []const u8,
-    /// The fx login's access token and issuer, and the client id of the fx
-    /// login and of an MCP login.
     access_token: []const u8 = "",
     issuer: []const u8 = "",
     client_id: []const u8 = "",
-    /// An MCP login's revocation (`mcp_host/kept_sign_outs.zig`): the kind of
-    /// token `refresh_token` is, where it goes, how the client authenticates,
-    /// and the server signed in to, which decides the endpoints it may use.
     token_type_hint: []const u8 = "",
     revocation_endpoint: []const u8 = "",
     client_secret: []const u8 = "",
@@ -118,9 +71,7 @@ pub const Tokens = struct {
     }
 };
 
-/// Every field of `Tokens`, in the order a record writes them.
 const field_names = .{ "refresh_token", "access_token", "issuer", "client_id", "token_type_hint", "revocation_endpoint", "client_secret", "client_auth", "server_url" };
-/// The fields after `refresh_token`, which a record leaves out when empty.
 const optional_field_names = .{ "access_token", "issuer", "client_id", "token_type_hint", "revocation_endpoint", "client_secret", "client_auth", "server_url" };
 
 comptime {
@@ -128,21 +79,15 @@ comptime {
     std.debug.assert(optional_field_names.len + 1 == field_names.len);
 }
 
-/// The fx that is sending a sign-out now, until `until_ms` on the wall clock.
 const Lease = struct {
     pid: i64,
     until_ms: i64,
 
-    /// A lease for this process, for as long as sending one sign-out of
-    /// `source` can take.
     fn mine(source: Source, now_ms: i64) Lease {
         return .{ .pid = processId(), .until_ms = now_ms +| sendBudgetMs(source) };
     }
 };
 
-/// How long sending one sign-out can take: each of its requests within the
-/// transport's limit, plus the lock's slack. The fx login asks for its
-/// issuer's endpoints, then revokes two tokens (`login_flow.revokeTokens`).
 fn sendBudgetMs(source: Source) i64 {
     const requests: i64 = if (source == .fx_login) 3 else 1;
     return requests * oauth_transport.default_request_timeout_ms + leased_lock.slack_ms;
@@ -153,19 +98,14 @@ fn processId() i64 {
     return std.c.getpid();
 }
 
-/// A zombie, an fx that exited before its parent reaped it, counts as gone.
-/// A check that fails counts as alive, so the lease still ends at its time.
 fn processAlive(alloc: Allocator, pid: i64) bool {
     if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return false;
     if (pid <= 0 or pid > std.math.maxInt(std.posix.pid_t)) return false;
     return process_tree.processIsAlive(alloc, @intCast(pid)) catch true;
 }
 
-/// One kept sign-out. Every field is owned and zeroed when released; release
-/// it with `deinit`.
 const Entry = struct {
     saved_at_ms: i64,
-    /// The fields of `Tokens`, by the same names.
     refresh_token: []u8 = &.{},
     access_token: []u8 = &.{},
     issuer: []u8 = &.{},
@@ -175,7 +115,6 @@ const Entry = struct {
     client_secret: []u8 = &.{},
     client_auth: []u8 = &.{},
     server_url: []u8 = &.{},
-    /// Who is sending it now, when anyone is.
     lease: ?Lease = null,
 
     fn clone(self: Entry, alloc: Allocator) !Entry {
@@ -184,7 +123,6 @@ const Entry = struct {
         return copy;
     }
 
-    /// Whether a live fx, this one included, is sending it now.
     fn beingSent(self: Entry, alloc: Allocator, now_ms: i64) bool {
         const lease = self.lease orelse return false;
         return lease.until_ms > now_ms and processAlive(alloc, lease.pid);
@@ -192,7 +130,6 @@ const Entry = struct {
 
     fn init(alloc: Allocator, saved_at_ms: i64, tokens: Tokens) !Entry {
         var entry: Entry = .{ .saved_at_ms = saved_at_ms };
-        // A field not copied yet is empty, which `deinit` skips.
         errdefer entry.deinit(alloc);
         inline for (field_names) |name| {
             const value = @field(tokens, name);
@@ -213,7 +150,6 @@ const Entry = struct {
     }
 };
 
-/// The kept sign-outs of one source, oldest first.
 const List = struct {
     entries: std.ArrayList(Entry) = .empty,
 
@@ -235,9 +171,6 @@ const List = struct {
         removed.deinit(alloc);
     }
 
-    /// Drops every sign-out kept longer than `max_age_ms` and returns whether
-    /// the list changed. A saved time after `now_ms`, from a clock that was
-    /// set back, becomes `now_ms`, so that sign-out still expires.
     fn expire(self: *List, alloc: Allocator, source: Source, now_ms: i64) bool {
         var changed = false;
         var index: usize = 0;
@@ -259,9 +192,6 @@ const List = struct {
         return changed;
     }
 
-    /// Adds a sign-out unless its refresh token is already kept, with
-    /// `lease` when its sender is about to send it. Past `max_entries`,
-    /// drops the oldest.
     fn add(self: *List, alloc: Allocator, source: Source, tokens: Tokens, now_ms: i64, lease: ?Lease) !void {
         if (self.find(tokens.refresh_token)) |index| {
             if (lease != null) self.entries.items[index].lease = lease;
@@ -284,11 +214,8 @@ const List = struct {
     }
 };
 
-/// Reads a record that `stringify` wrote. A sign-out whose refresh token came
-/// earlier is skipped, and past `max_entries` the oldest are dropped.
 fn parse(alloc: Allocator, bytes: []const u8) !List {
     if (bytes.len > max_record_bytes) return error.InvalidKeptSignOuts;
-    // The parse's arena holds the tokens, so every block it gives back is wiped.
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -323,7 +250,6 @@ fn parse(alloc: Allocator, bytes: []const u8) !List {
     return list;
 }
 
-/// An optional integer field, 0 when it is absent.
 fn integerField(object: std.json.ObjectMap, name: []const u8) !i64 {
     const value = object.get(name) orelse return 0;
     if (value != .integer) return error.InvalidKeptSignOuts;
@@ -336,11 +262,7 @@ fn field(object: std.json.ObjectMap, name: []const u8, presence: enum { required
     return value.string;
 }
 
-/// The record's text. The caller owns it and releases it with
-/// `secret.zeroAndFree`.
 fn stringify(alloc: Allocator, list: List) ![]u8 {
-    // Every block the writer outgrows holds the tokens written so far. Its
-    // result comes straight from `alloc`.
     var wiping: secret.Wiping = .init(alloc);
     var out: std.Io.Writer.Allocating = .init(wiping.allocator());
     errdefer out.deinit();
@@ -365,8 +287,6 @@ fn stringify(alloc: Allocator, list: List) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// The record's text, after dropping the oldest sign-outs until it fits
-/// `max_record_bytes`. One sign-out always fits (`Tokens.valid`).
 fn fittedText(alloc: Allocator, source: Source, list: *List) ![]u8 {
     while (true) {
         const text = try stringify(alloc, list.*);
@@ -377,10 +297,8 @@ fn fittedText(alloc: Allocator, source: Source, list: *List) ![]u8 {
     }
 }
 
-/// Holds the fx login's record in the Keychain.
 const KeychainBackend = struct {
     context: ?*anyopaque = null,
-    /// Null when there is no item.
     load_fn: *const fn (?*anyopaque, Allocator) anyerror!?[]u8,
     store_fn: *const fn (?*anyopaque, []const u8) anyerror!void,
     delete_fn: *const fn (?*anyopaque, Allocator) anyerror!void,
@@ -407,7 +325,6 @@ fn nativeKeychainDelete(_: ?*anyopaque, alloc: Allocator) anyerror!void {
     _ = try native_keychain.deleteOAuthPendingRevocations(alloc);
 }
 
-/// MCP logins' record, in its own Keychain item.
 const mcp_keychain_backend: KeychainBackend = .{
     .load_fn = mcpKeychainLoad,
     .store_fn = mcpKeychainStore,
@@ -429,30 +346,20 @@ fn mcpKeychainDelete(_: ?*anyopaque, alloc: Allocator) anyerror!void {
     _ = try native_keychain.deleteMcpPendingRevocations(alloc);
 }
 
-/// Whether opening a record may create the profile folder.
 const Open = enum { existing, create };
 
-/// Where a source's record is.
 pub const Place = struct {
     source: Source,
-    /// Set for the fx login when its login is in the Keychain, and for MCP
-    /// logins when their credential store is.
     keychain: ?KeychainBackend = null,
-    /// The home folder whose profile folder holds the record; null for the
-    /// process's own.
     home: ?[]const u8 = null,
-    /// The folder that holds the profile folder, in place of `home`'s, set
-    /// by tests.
     parent: ?std.Io.Dir = null,
 
     pub fn of(source: Source) Place {
-        // libfx hosts keep logins themselves; the Keychain code is macOS-only.
         if (comptime host_target.is_wasm) return .{ .source = source };
         const in_keychain = source == .fx_login and oauth_session.storesInKeychain();
         return .{ .source = source, .keychain = if (in_keychain) native_keychain_backend else null };
     }
 
-    /// The profile folder, or null when there is none and `open` is `.existing`.
     fn openProfile(self: Place, open: Open) !?io_mod.VerifiedDir {
         if (comptime host_target.is_wasm) return null;
         var opened: ?std.Io.Dir = null;
@@ -473,8 +380,6 @@ pub const Place = struct {
         };
     }
 
-    /// Whether a record seems to exist, checked without the lock: a record
-    /// that another fx writes at the same time waits for the next retry.
     fn recordExists(self: Place) !bool {
         var fx_dir = (try self.openProfile(.existing)) orelse return false;
         defer fx_dir.close();
@@ -486,14 +391,11 @@ pub const Place = struct {
     }
 };
 
-/// A source's record, read and written under its lock.
 const Mutation = struct {
     place: Place,
     fx_dir: io_mod.VerifiedDir,
     lock: io_mod.TimedAdvisoryLock,
-    /// The lease's last stamp, on the awake clock.
     stamp_ms: i64,
-    /// Set by `load` when it dropped a record it could not read.
     dropped_unreadable: bool = false,
 
     fn begin(place: Place, open: Open) !?Mutation {
@@ -510,14 +412,10 @@ const Mutation = struct {
         self.* = undefined;
     }
 
-    /// Stamps the lease again before a Keychain call.
     fn restamp(self: *Mutation) void {
         self.stamp_ms = leased_lock.restamp(self.lock.file, "auth", self.place.source.files().label);
     }
 
-    /// The kept sign-outs. A record that is unsafe or does not parse can never
-    /// be revoked from, so it is dropped with a trace line; a record that
-    /// cannot be read now returns the error, so nothing overwrites it.
     fn load(self: *Mutation, alloc: Allocator) !List {
         const bytes = (self.readRecord(alloc) catch |err| switch (err) {
             error.InsecureKeptSignOuts, error.StreamTooLong => return self.dropUnreadable(err),
@@ -545,13 +443,10 @@ const Mutation = struct {
         defer current.file.close(io_mod.getIo());
         const stat = current.stat;
         if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) return error.InsecureKeptSignOuts;
-        // The read buffer grows and shrinks around the tokens. Its result
-        // comes straight from `alloc`.
         var wiping: secret.Wiping = .init(alloc);
         return try io_mod.readFileToEnd(wiping.allocator(), &current.file, max_record_bytes + 1);
     }
 
-    /// Writes `list`, or removes the record when it is empty.
     fn save(self: *Mutation, alloc: Allocator, list: *List) !void {
         if (list.entries.items.len == 0) return self.clear(alloc);
         const text = try fittedText(alloc, self.place.source, list);
@@ -586,16 +481,11 @@ const Mutation = struct {
     }
 };
 
-/// Where MCP logins keep their sign-outs: beside their credential store, in
-/// the profile folder under `home`, or in the Keychain when `keychain` says
-/// the store is there (`mcp_host/credentials.zig`). `home` is borrowed.
 pub fn mcpPlace(home: []const u8, keychain: bool) Place {
     if (comptime host_target.is_wasm) return .{ .source = .mcp, .home = home };
     return .{ .source = .mcp, .home = home, .keychain = if (keychain) mcp_keychain_backend else null };
 }
 
-/// Whether MCP logins may have sign-outs kept under `home`, in the Keychain
-/// or a file, checked by the file or marker alone, without the lock.
 pub fn mcpMayHaveKept(home: []const u8) bool {
     for ([_]bool{ false, true }) |keychain| {
         const exists = mcpPlace(home, keychain).recordExists() catch |err| blk: {
@@ -607,14 +497,10 @@ pub fn mcpMayHaveKept(home: []const u8) bool {
     return false;
 }
 
-/// Keeps a sign-out's tokens before its revocation is sent, leased to this
-/// process while it sends them. Returns whether they were kept; when they
-/// were not, the debug trace says why. Not for `.mcp`, which uses `keepIn`.
 pub fn keep(alloc: Allocator, source: Source, tokens: Tokens) bool {
     return keepIn(alloc, .of(source), tokens);
 }
 
-/// `keep`, at `place`.
 pub fn keepIn(alloc: Allocator, place: Place, tokens: Tokens) bool {
     const now_ms = io_mod.milliTimestamp();
     keepAt(alloc, place, tokens, now_ms, .mine(place.source, now_ms)) catch |err| {
@@ -635,15 +521,10 @@ fn keepAt(alloc: Allocator, place: Place, tokens: Tokens, now_ms: i64, lease: ?L
     try mutation.save(alloc, &list);
 }
 
-/// Forgets a kept sign-out once its provider confirmed the revocation, or
-/// when its login turned out not to be removed. A sign-out that cannot be
-/// forgotten stays kept, and a later retry revokes it again, which is
-/// harmless.
 pub fn forget(alloc: Allocator, source: Source, refresh_token: []const u8) void {
     forgetIn(alloc, .of(source), refresh_token);
 }
 
-/// `forget`, at `place`.
 pub fn forgetIn(alloc: Allocator, place: Place, refresh_token: []const u8) void {
     forgetAt(alloc, place, refresh_token) catch |err| {
         debug_trace.logf("auth", "kept sign-out not forgotten source={t} err={s}", .{ place.source, @errorName(err) });
@@ -659,9 +540,6 @@ fn forgetAt(alloc: Allocator, place: Place, refresh_token: []const u8) !void {
     try mutation.save(alloc, &list);
 }
 
-/// Whether a failed revocation could succeed later. One that never can, such
-/// as an issuer without a revocation endpoint, is not kept: a retry would only
-/// repeat the request.
 pub fn retryable(err: anyerror) bool {
     return switch (err) {
         error.RevocationEndpointMissing,
@@ -673,32 +551,20 @@ pub fn retryable(err: anyerror) bool {
     };
 }
 
-/// Revokes one kept sign-out at its provider. An error that is not
-/// `retryable`, such as `error.KeptSignOutUnusable`, means it can never be
-/// revoked, and `retry` drops it.
 pub const Revoker = struct {
     context: *const anyopaque,
     run: *const fn (context: *const anyopaque, alloc: Allocator, tokens: Tokens) anyerror!void,
 };
 
 pub const RetryOutcome = struct {
-    /// Sign-outs the provider confirmed.
     revoked: usize = 0,
-    /// A revocation failed; it and the ones after it stay kept.
     failed: bool = false,
 };
 
-/// Revokes every sign-out kept for `source`, oldest first, and forgets each
-/// one that its provider confirms. It leaves alone the ones another live fx
-/// is sending, and leases the rest while it sends them. A failure leaves the
-/// rest of that provider's sign-outs for the next retry, since it is likely
-/// down: for an MCP login, the rest of that server's, so the other servers'
-/// still go. Runs `before` once, before the first request.
 pub fn retry(alloc: Allocator, source: Source, revoker: Revoker, before: ?oauth.BeforeRevocation) RetryOutcome {
     return retryIn(alloc, .of(source), revoker, before);
 }
 
-/// `retry`, at `place`.
 pub fn retryIn(alloc: Allocator, place: Place, revoker: Revoker, before: ?oauth.BeforeRevocation) RetryOutcome {
     return retryAt(alloc, place, io_mod.milliTimestamp(), revoker, before) catch |err| {
         debug_trace.logf("auth", "kept sign-outs not retried source={t} err={s}", .{ place.source, @errorName(err) });
@@ -731,10 +597,6 @@ fn retryAt(alloc: Allocator, place: Place, now_ms: i64, revoker: Revoker, before
     var outcome: RetryOutcome = .{};
     if (kept.entries.items.len == 0) return outcome;
     if (before) |notice| notice.run(notice.context);
-    // The servers that failed this retry, by `server_url`: each one is likely
-    // down, so its later sign-outs wait for the next retry. Codex, Grok, and
-    // the fx login keep no server URL, so their first failure stops the
-    // retry; one MCP server that fails leaves the others to go on.
     var failed_servers: std.ArrayList([]const u8) = .empty;
     defer failed_servers.deinit(alloc);
     for (kept.entries.items) |entry| {
@@ -765,20 +627,14 @@ fn retryAt(alloc: Allocator, place: Place, now_ms: i64, revoker: Revoker, before
     return outcome;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-
 const testing = std.testing;
 const day_ms = std.time.ms_per_day;
-/// The fx login's marker file while its record is in the Keychain.
 const keychain_marker = Source.fx_login.files().keychain_marker;
 
 fn testPlace(tmp: *testing.TmpDir, source: Source) Place {
     return .{ .source = source, .parent = tmp.dir };
 }
 
-/// The refresh tokens kept at `place`, oldest first. The caller frees the
-/// outer slice and each token.
 fn keptTokens(alloc: Allocator, place: Place) ![][]u8 {
     var mutation = (try Mutation.begin(place, .existing)) orelse return &.{};
     defer mutation.deinit();
@@ -794,7 +650,6 @@ fn freeTokens(alloc: Allocator, tokens: [][]u8) void {
     alloc.free(tokens);
 }
 
-/// Checks the sign-outs kept at `place`, for the tests of this file and its callers.
 pub fn expectKept(place: Place, expected: []const []const u8) !void {
     const alloc = testing.allocator;
     const kept = try keptTokens(alloc, place);
@@ -803,8 +658,6 @@ pub fn expectKept(place: Place, expected: []const []const u8) !void {
     for (expected, kept) |want, got| try testing.expectEqualStrings(want, got);
 }
 
-/// A revoker that refuses the tokens in `refuse`, records the ones it was
-/// sent, and runs `during` once, before its first answer, as another fx can.
 const FakeRevoker = struct {
     refuse: []const []const u8 = &.{},
     unusable: []const []const u8 = &.{},
@@ -845,8 +698,6 @@ fn writeRecord(tmp: *testing.TmpDir, name: []const u8, bytes: []const u8, mode: 
     }
 }
 
-/// How many times `needle` occurs in the record file itself, before the
-/// parser drops duplicates or old sign-outs.
 fn countInRecord(tmp: *testing.TmpDir, name: []const u8, needle: []const u8) !usize {
     var fx_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, profile_paths.rootName());
     defer fx_dir.close();
@@ -900,7 +751,6 @@ test "a refused retry keeps the sign-out and the ones after it" {
     const outcome = try retryAt(testing.allocator, place, 4, fake.revoker(), null);
     try testing.expectEqual(@as(usize, 1), outcome.revoked);
     try testing.expect(outcome.failed);
-    // It stopped at the refusal: "c" was never sent.
     try testing.expectEqual(@as(usize, 2), fake.sent.items.len);
     try expectKept(place, &.{ "b", "c" });
 }
@@ -921,7 +771,6 @@ test "an MCP server that refuses keeps only its own sign-outs back, and the othe
     const outcome = try retryAt(testing.allocator, place, 5, fake.revoker(), null);
     try testing.expectEqual(@as(usize, 2), outcome.revoked);
     try testing.expect(outcome.failed);
-    // The refusing server got one request; its second sign-out waits.
     try testing.expectEqual(@as(usize, 3), fake.sent.items.len);
     try testing.expectEqualStrings("refused-1", fake.sent.items[0]);
     try testing.expectEqualStrings("works-1", fake.sent.items[1]);
@@ -953,7 +802,6 @@ test "a saved time after now, from a clock set back, still expires 30 days later
 
     var fake: FakeRevoker = .{ .refuse = &.{"future"} };
     defer fake.deinit();
-    // The clock reads 400 days now: the sign-out counts from here.
     _ = try retryAt(testing.allocator, place, 400 * day_ms, fake.revoker(), null);
     try expectKept(place, &.{"future"});
     _ = try retryAt(testing.allocator, place, 430 * day_ms + 1, fake.revoker(), null);
@@ -1006,7 +854,6 @@ test "an empty, cut off, other-version, oversized, or shared record is dropped a
         try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "chatgpt-revocations.json"));
     }
 
-    // A record past the limit is too long to read.
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const big = try testing.allocator.alloc(u8, max_record_bytes + 2);
@@ -1116,7 +963,6 @@ test "an MCP Keychain record has its own marker, apart from the fx login's" {
     try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "mcp-revocations.keychain"));
     try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, keychain_marker));
     try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "mcp-revocations.json"));
-    // The fx login's record, which is somewhere else, still reads as empty.
     var fake: FakeRevoker = .{};
     defer fake.deinit();
     _ = try retryAt(testing.allocator, testPlace(&tmp, .fx_login), 2, fake.revoker(), null);
@@ -1127,7 +973,6 @@ test "a sign-out a live fx is sending is left to it until its lease ends" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const place = testPlace(&tmp, .codex);
-    // This test's own process is the live sender.
     try keepAt(testing.allocator, place, .{ .refresh_token = "in-flight" }, 1_000, .{ .pid = processId(), .until_ms = 2_000 });
     var fake: FakeRevoker = .{};
     defer fake.deinit();
@@ -1143,7 +988,6 @@ test "a sign-out whose sender is gone is sent at once" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const place = testPlace(&tmp, .grok);
-    // No process has this ID: its fx was killed while it sent the sign-out.
     const gone: i64 = std.math.maxInt(i32);
     try keepAt(testing.allocator, place, .{ .refresh_token = "orphan" }, 1_000, .{ .pid = gone, .until_ms = 50_000 });
     var fake: FakeRevoker = .{};
@@ -1158,7 +1002,6 @@ test "a sign-out whose sender exited but is not reaped yet is sent at once" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const place = testPlace(&tmp, .codex);
-    // The child exits at once, and stays a zombie until it is waited for.
     var child = try std.process.spawn(testing.io, .{
         .argv = &.{ "/bin/sh", "-c", "exit 0" },
         .stdin = .ignore,
@@ -1182,7 +1025,6 @@ test "a retry leases what it sends, so a retry at the same time skips it" {
     defer tmp.cleanup();
     const place = testPlace(&tmp, .codex);
     try keepAt(testing.allocator, place, .{ .refresh_token = "once" }, 1, null);
-    // The provider refuses, so the sign-out stays kept with this retry's lease.
     var first: FakeRevoker = .{ .refuse = &.{"once"} };
     defer first.deinit();
     _ = try retryAt(testing.allocator, place, 10, first.revoker(), null);
@@ -1204,7 +1046,6 @@ test "a retry with nothing kept sends nothing and creates no file" {
         try testing.expectEqual(@as(usize, 0), outcome.revoked);
         try testing.expectEqual(@as(usize, 0), fake.sent.items.len);
     }
-    // There was no profile folder, and the retries made none.
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), profile_paths.rootName(), .{}));
 }
 
@@ -1217,8 +1058,6 @@ test "a sign-out another fx keeps during a retry survives the retry's removal" {
     defer tmp.cleanup();
     const place = testPlace(&tmp, .codex);
     try keepAt(testing.allocator, place, .{ .refresh_token = "first" }, 1, null);
-    // While the retry waits for the provider, another fx's logout keeps a
-    // new sign-out. The retry then forgets only the one it revoked.
     var fake: FakeRevoker = .{ .during = keepAnother, .place = place };
     defer fake.deinit();
     const outcome = try retryAt(testing.allocator, place, 6, fake.revoker(), null);
@@ -1226,7 +1065,6 @@ test "a sign-out another fx keeps during a retry survives the retry's removal" {
     try expectKept(place, &.{"added-meanwhile"});
 }
 
-/// An in-memory Keychain item for the fx login's record.
 const MemoryKeychain = struct {
     value: ?[]u8 = null,
     loads: usize = 0,
@@ -1300,7 +1138,6 @@ test "a record that cannot be written keeps nothing and leaves what is there" {
     defer tmp.cleanup();
     var fx_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, profile_paths.rootName());
     defer fx_dir.close();
-    // A folder where the record belongs can be neither read nor replaced.
     try fx_dir.dir.createDir(io_mod.getIo(), "chatgpt-revocations.json", .default_dir);
     if (keepAt(testing.allocator, testPlace(&tmp, .codex), .{ .refresh_token = "r" }, 1, null)) |_| return error.TestExpectedError else |_| {}
     const stat = try fx_dir.dir.statFile(io_mod.getIo(), "chatgpt-revocations.json", .{ .follow_symlinks = false });
@@ -1314,7 +1151,6 @@ test "kept sign-outs match a plain list model over random keep, forget, and expi
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const place = testPlace(&tmp, .grok);
-        // The model: refresh token and saved time, oldest first.
         var model: std.ArrayList(struct { token: u8, saved: i64 }) = .empty;
         defer model.deinit(testing.allocator);
         var now: i64 = 1000 * day_ms;
@@ -1344,7 +1180,6 @@ test "kept sign-outs match a plain list model over random keep, forget, and expi
                     }
                 },
                 else => {
-                    // A retry the provider refuses at once only expires.
                     var fake: FakeRevoker = .{ .refuse = &.{ "ka", "kb", "kc", "kd", "ke", "kf", "kg", "kh", "ki", "kj", "kk", "kl" } };
                     defer fake.deinit();
                     _ = try retryAt(testing.allocator, place, now, fake.revoker(), null);
@@ -1406,7 +1241,6 @@ test "the retry notice runs once and only when something is kept" {
 
 test "keeping and forgetting a sign-out gives back no block that still holds its tokens" {
     const testing_allocator = @import("../shared/testing_allocator.zig");
-    // A short token, and one long enough to outgrow a buffer that grows.
     var long: [1200]u8 = @splat('x');
     @memcpy(long[0.."SECRET_MARK".len], "SECRET_MARK");
     for ([_][]const u8{ "SECRET_MARK", &long }) |token| {
@@ -1415,7 +1249,6 @@ test "keeping and forgetting a sign-out gives back no block that still holds its
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         const alloc = scan.allocator();
         const place = testPlace(&tmp, .fx_login);
-        // Keeping writes the record; forgetting reads and parses it back.
         try keepAt(alloc, place, .{ .refresh_token = token, .access_token = token, .issuer = "https://vercel.com", .client_id = "cl_test" }, 1, null);
         try forgetAt(alloc, place, token);
         try expectKept(place, &.{});
@@ -1434,7 +1267,6 @@ fn fuzzRecord(_: void, smith: *testing.Smith) !void {
     defer list.deinit(alloc);
     try testing.expect(list.entries.items.len <= max_entries);
 
-    // What parses writes back the same.
     const text = try stringify(alloc, list);
     defer secret.zeroAndFree(alloc, text);
     var again = try parse(alloc, text);
@@ -1445,7 +1277,6 @@ fn fuzzRecord(_: void, smith: *testing.Smith) !void {
         inline for (field_names) |name| try testing.expectEqualStrings(@field(want, name), @field(got, name));
     }
 
-    // Any saved time expires without overflow, at any clock reading.
     for ([_]i64{ std.math.minInt(i64), 0, std.math.maxInt(i64) }) |now| {
         _ = again.expire(alloc, .codex, now);
     }

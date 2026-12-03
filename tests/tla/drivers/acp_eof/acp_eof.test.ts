@@ -1,11 +1,3 @@
-// Spec-to-code driver for tests/tla/acp_eof/AcpEof.tla (design-a.cfg, `fx acp`:
-// the end of input while a prompt runs closes fx).
-//
-// Runs TLC on design-a.cfg with `-dump dot,actionlabels graph`, extracts every
-// reachable close/cancel/outbound transition class from graph.dot, drives the
-// built `zig-out/bin/fx acp` binary along every reachable path using a fake
-// gateway and the FX_TEST_ACP_PERMISSION_* seam, and fails if any model
-// transition class is neither executed nor listed in OUT_OF_REACH.
 import { expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
@@ -230,8 +222,6 @@ const SCENARIO_FOR_KEY: Record<string, ScenarioId> = {
 };
 
 const OUT_OF_REACH: Record<string, string> = {
-  // libfx outbound kinds (host_tool, journal) only run in libfx hosts; native `fx acp` rejects libfx methods (`server.zig:1673`)
-  // and are pinned by `callHostTool` (`prompt.zig:923`), `flushJournal` (`prompt.zig:3335`), and `server.zig` unit tests.
   "BeginOutbound|close_reap|decided_to_ask|host_tool|none|->|close_reap|finished_cancelled|none|closed=false|cancel=true": "libfx host_tool only runs under libfx; pinned by callHostTool + server.zig unit tests",
   "BeginOutbound|close_reap|decided_to_ask|journal|none|->|close_reap|finished_cancelled|none|closed=false|cancel=true": "libfx journal only runs under libfx; pinned by flushJournal + server.zig unit tests",
   "BeginOutbound|eof_cancelling|decided_to_ask|host_tool|none|->|eof_cancelling|finished_cancelled|none|closed=false|cancel=true": "libfx host_tool + single-thread readLine->closeOutboundOnEof gap",
@@ -273,7 +263,6 @@ const OUT_OF_REACH: Record<string, string> = {
   "SessionCloseOrLoadStart|reading|waiting|journal|cancelled|->|close_reap|waiting|cancelled|closed=false|cancel=true": "libfx journal only runs under libfx",
   "SessionCloseOrLoadStart|reading|waiting|journal|open|->|close_reap|waiting|cancelled|closed=false|cancel=true": "libfx journal only runs under libfx",
 
-  // Transient single-thread / wakeup-window interleavings with no product seam (and no need for one):
   "BeginOutbound|eof_cancelling|decided_to_ask|permission|none|->|eof_cancelling|finished_cancelled|none|closed=false|cancel=true": "two-instruction window between readLine EOF and closeOutboundOnEof on the main thread",
   "CleanShutdown|reading|finished_cancelled|none|none|->|eof_cancelling|finished_cancelled|none|closed=false|cancel=true": "session/cancel already finished the prompt before EOF arrived (covered by eof_after_finished_cancelled)",
   "EofReadLoop|reading|decided_to_ask|permission|none|->|eof_cancelling|decided_to_ask|none|closed=false|cancel=true": "EOF arriving immediately after session/cancel while thread is still held",
@@ -372,8 +361,6 @@ async function runScenario(scenario: ScenarioId): Promise<void> {
       case "eof_decide_to_insert": {
         acp.send({ jsonrpc: "2.0", id: 10, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text: "ASK_FILE" }] } });
         await waitForFile(permissionReady);
-        // The end of input while the prompt runs closes fx at once: it never
-        // reaps the prompt, which holds before it asks.
         acp.endStdin();
         const exited = await acp.waitExit();
         releaseNow();
@@ -384,8 +371,6 @@ async function runScenario(scenario: ScenarioId): Promise<void> {
         break;
       }
       case "cancel_then_eof_decide_to_insert": {
-        // A prompt the client cancelled ends cancelled at the end of input:
-        // fx reaps it, and it never asks (AcpEof.tla CancelledNeverLeftOpen).
         acp.send({ jsonrpc: "2.0", id: 10, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text: "ASK_FILE" }] } });
         await waitForFile(permissionReady);
         acp.send({ jsonrpc: "2.0", id: 11, method: "session/cancel", params: { sessionId: sid } });

@@ -177,7 +177,6 @@ const finalAnswer = (text) => new Response(new ReadableStream({
   },
 }), { status: 200, headers: { "content-type": "text/event-stream" } });
 
-// Both hosts read Retry-After as native fx does: digits only, capped at int32.
 for (const [value, seconds] of [
   [null, -1], ["", -1], [" 5 ", 5], ["0", 0], ["-5", -1], ["+5", -1], ["5.0", -1],
   ["Wed, 21 Oct 2026 07:28:00 GMT", -1], ["99999999999", 0x7fffffff],
@@ -186,8 +185,6 @@ for (const [value, seconds] of [
   assert.equal(retryAfterSeconds(headers), seconds, `Retry-After ${JSON.stringify(value)}`);
 }
 
-// Both hosts pass a 503's Retry-After to fx, which waits that long rather
-// than its own one-second first step.
 const postedAt = [];
 const retryAfterAgent = await createFxEngine({
   backend,
@@ -217,8 +214,6 @@ try {
 }
 console.log(`${process.versions.bun ? "Bun" : "Node"} ${backend} Agent honored Retry-After`);
 
-// Cancel during a retry wait ends the turn at once and sends nothing more,
-// however long the wait was.
 let waitPosts = 0;
 let firstFailure;
 const failedOnce = new Promise((resolveFailed) => { firstFailure = resolveFailed; });

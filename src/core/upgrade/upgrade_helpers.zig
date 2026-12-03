@@ -17,32 +17,18 @@ const checksum_max_bytes: usize = 4096;
 const Channel = update_target.Channel;
 const Target = update_target.Target;
 
-/// How long a transfer may read nothing before it is stopped.
 const idle_timeout_ms: i64 = recv_timeout_sec * std.time.ms_per_s;
 
-/// The longest a test waits for a signal before it fails.
 const test_wait_seconds = 5;
 
-/// Stops a transfer that reads nothing for its idle timeout, by shutting down
-/// the socket it published in a `TransferInterrupt`. A socket receive timeout
-/// used to do this, but a blocking read that times out comes back as `EAGAIN`,
-/// which std reports as a programmer bug: a Debug build panics on it
-/// (RULES.md R3.1).
 const IdleWatch = struct {
     slot: ?*TransferInterrupt = null,
-    /// When the transfer last read something, or started, on the monotonic
-    /// clock: a wall clock that steps back would stall this wait, and one that
-    /// steps forward would stop an active transfer.
     last_ms: std.atomic.Value(i64) = .init(0),
     idle_ms: i64 = idle_timeout_ms,
     stopped: std.atomic.Value(bool) = .init(false),
-    /// Set once the watch shut the transfer's socket down. Its reads then end
-    /// with an end of stream, which is not an answer that finished: the
-    /// transfer must fail rather than keep the bytes it had.
     fired: std.atomic.Value(bool) = .init(false),
     future: ?std.Io.Future(@typeInfo(@TypeOf(run)).@"fn".return_type.?) = null,
 
-    /// How long one wait between checks lasts, so a stop is read promptly.
     const check_ms: u32 = 200;
 
     fn start(w: *IdleWatch, slot: ?*TransferInterrupt, idle: i64) void {
@@ -51,7 +37,6 @@ const IdleWatch = struct {
         w.future = io_mod.getIo().concurrent(run, .{w}) catch null;
     }
 
-    /// Says the transfer is still reading, so a slow answer is not stopped.
     fn touch(w: *IdleWatch) void {
         if (w.slot == null) return;
         w.last_ms.store(io_mod.awakeMilliTimestamp(), .release);
@@ -59,7 +44,6 @@ const IdleWatch = struct {
 
     fn stop(w: *IdleWatch) void {
         w.stopped.store(true, .release);
-        // The transfer has its answer; a cancel that does not land fails nothing.
         if (w.future) |*f| f.cancel(io_mod.getIo()) catch {};
         w.future = null;
     }
@@ -67,13 +51,10 @@ const IdleWatch = struct {
     fn run(w: *IdleWatch) std.Io.Cancelable!void {
         const io = io_mod.getIo();
         while (!w.stopped.load(.acquire)) {
-            // The wait between checks, so a stop is read within one of them.
             try io.sleep(.{ .nanoseconds = @as(i96, check_ms) * std.time.ns_per_ms }, .awake);
             if (w.stopped.load(.acquire)) return;
             if (io_mod.awakeMilliTimestamp() - w.last_ms.load(.monotonic) < w.idle_ms) continue;
             const slot = w.slot orelse return;
-            // A socket that is not published yet cannot be shut down, and one
-            // whose transfer just read something is no stall: keep watching.
             if (!slot.interruptMarking(&w.fired, &w.last_ms, w.idle_ms)) continue;
             return;
         }
@@ -177,9 +158,6 @@ fn fetchLatestVersion(alloc: Allocator, base_url: []const u8, control: TransferC
     return trimOwnedVersion(alloc, raw);
 }
 
-/// Takes ownership of `raw` and returns it without surrounding whitespace.
-/// The caller owns the result. `raw` is freed when the result is a new copy
-/// and when making that copy fails.
 fn trimOwnedVersion(alloc: Allocator, raw: []u8) ![]u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == raw.len) return raw;
@@ -213,10 +191,6 @@ pub fn cancelRequested(cancel: ?*const std.atomic.Value(bool)) bool {
     return if (cancel) |flag| flag.load(.acquire) else false;
 }
 
-/// Lets one thread interrupt another thread's blocking transfer read. The
-/// transfer publishes its socket before first use and clears it before the
-/// socket can be closed, both under the mutex, so interrupt() always acts on
-/// a live socket or none at all.
 pub const TransferInterrupt = struct {
     mutex: std.Io.Mutex = .init,
     handle: ?std.Io.net.Socket.Handle = null,
@@ -235,8 +209,6 @@ pub const TransferInterrupt = struct {
         self.handle = null;
     }
 
-    /// Shuts the socket down, and says whether there was one to shut: a
-    /// transfer that has not published its socket yet cannot be stopped.
     pub fn interrupt(self: *TransferInterrupt) bool {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
@@ -246,18 +218,12 @@ pub const TransferInterrupt = struct {
         return true;
     }
 
-    /// Shuts the socket down, and first marks `fired`: a read that the
-    /// shutdown wakes must see the mark, so the transfer fails rather than
-    /// reading the end of the stream as its answer.
     fn interruptMarking(self: *TransferInterrupt, fired: *std.atomic.Value(bool), last_ms: *std.atomic.Value(i64), idle_ms: i64) bool {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
         const handle = self.handle orelse return false;
-        // The wait is decided under this lock: a touch that lands after the
-        // check above but before the socket is published is seen here.
         if (io_mod.awakeMilliTimestamp() - last_ms.load(.acquire) < idle_ms) return false;
-        // Before the shutdown, so a reader it wakes cannot see the flag clear.
         fired.store(true, .release);
         zio.vtable.netShutdown(zio.userdata, handle, .both) catch {};
         return true;
@@ -273,9 +239,6 @@ fn controlCancelled(control: TransferControl) bool {
     return cancelRequested(control.cancel);
 }
 
-/// How a body read that a shutdown may have woken ends: the user's cancel
-/// first, because a shutdown is a cancel too and a byte already in hand is
-/// no answer, and the idle watch's mark second.
 const Stop = enum { none, cancelled, stalled };
 
 fn stopReason(control: TransferControl, idle_fired: bool) Stop {
@@ -284,8 +247,6 @@ fn stopReason(control: TransferControl, idle_fired: bool) Stop {
     return .none;
 }
 
-/// Registers the request socket with the interrupt slot; the matching clear
-/// runs before the request (and its connection) can be torn down.
 fn publishConnection(
     control: TransferControl,
     req: *std.http.Client.Request,
@@ -300,21 +261,14 @@ fn clearConnection(control: TransferControl) void {
     slot.clear();
 }
 
-/// A loopback test server whose thread accepts one connection, publishes it
-/// to `slot`, and reads from it until the slot's interrupt shuts it down.
 const InterruptedReadServer = struct {
     server: std.Io.net.Server = undefined,
     slot: TransferInterrupt = .{},
     serving: testing_listener.ServerThread = .{},
-    /// Set once the thread has published its connection to `slot`, just
-    /// before it reads.
     published: std.atomic.Value(bool) = .init(false),
     woke_ms: std.atomic.Value(i64) = .init(0),
-    /// Set once the read woke, so a test waits on it instead of a clock.
     woke: std.Io.Event = .unset,
 
-    /// Listens on a free loopback port and starts the thread. The server
-    /// must not move until `deinit` returns.
     fn start(self: *InterruptedReadServer) !void {
         const zio = io_mod.getIo();
         const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
@@ -327,7 +281,6 @@ const InterruptedReadServer = struct {
         try self.serving.stop(&self.server, limit_ms);
     }
 
-    /// Stops the thread if the test has not, then closes the listener.
     fn deinit(self: *InterruptedReadServer) void {
         self.stop(5_000) catch {};
         self.server.deinit(io_mod.getIo());
@@ -340,8 +293,6 @@ const InterruptedReadServer = struct {
     fn run(self: *InterruptedReadServer) void {
         defer self.serving.done.store(true, .seq_cst);
         const z = io_mod.getIo();
-        // A listener closed by `deinit` accepts nothing; the test has its
-        // result, and its own wait reports a connection that never came.
         const conn = (self.serving.accept(&self.server, z) catch return) orelse return;
         defer self.serving.close(z, conn);
         self.slot.publish(conn.socket.handle);
@@ -349,7 +300,6 @@ const InterruptedReadServer = struct {
         self.published.store(true, .seq_cst);
         var buf: [16]u8 = undefined;
         var stream_reader = conn.reader(z, &buf);
-        // Blocks until the interrupt shuts the socket down.
         _ = stream_reader.interface.takeByte() catch {};
         self.woke_ms.store(io_mod.milliTimestamp(), .release);
         self.woke.set(z);
@@ -364,8 +314,6 @@ test "transfer interrupt wakes a blocked socket read" {
     const client = try reader.connect();
     defer client.close(io_mod.getIo());
 
-    // Interrupt only once the thread holds the connection, so that the
-    // interrupt reaches its read.
     if (!testing_listener.waitFor(&reader.published, 5_000)) return error.TestConnectionNotPublished;
     const started_ms = io_mod.milliTimestamp();
     _ = reader.slot.interrupt();
@@ -374,7 +322,6 @@ test "transfer interrupt wakes a blocked socket read" {
     try std.testing.expect(woke_ms != 0);
     try std.testing.expect(woke_ms - started_ms < 2000);
 
-    // Interrupting an idle slot is a no-op.
     _ = reader.slot.interrupt();
 }
 
@@ -383,7 +330,6 @@ test "the interrupted read server stops when no client connects" {
     var reader: InterruptedReadServer = .{};
     try reader.start();
     defer reader.deinit();
-    // Stop it once its thread is waiting for the client that never comes.
     io_mod.sleep(50 * std.time.ns_per_ms);
     try reader.stop(5_000);
     try std.testing.expectEqual(@as(i64, 0), reader.woke_ms.load(.acquire));
@@ -399,7 +345,6 @@ test "the interrupted read server's stop fails within its limit when no interrup
     defer client.close(io_mod.getIo());
     if (!testing_listener.waitFor(&reader.published, 5_000)) return error.TestConnectionNotPublished;
 
-    // Nothing interrupts the read, so only the stop can end it.
     const io = io_mod.getIo();
     const started = std.Io.Clock.Timestamp.now(io, .awake);
     try std.testing.expectError(error.TestThreadStillWaiting, reader.stop(limit_ms));
@@ -409,17 +354,12 @@ test "the interrupted read server's stop fails within its limit when no interrup
     try std.testing.expect(reader.woke_ms.load(.acquire) != 0);
 }
 
-/// A body that ends before its Content-Length is cut short. A chunked body has
-/// no such length, and std already fails a chunked body that ends early.
 fn bodyCutShort(content_length: ?u64, chunked: bool, received: u64) bool {
     if (chunked) return false;
     const expected = content_length orelse return false;
     return received < expected;
 }
 
-/// Every encoding accepted while a head is read. A redirect head's body is
-/// never read, and the final answer's encoding is checked at the end of the
-/// redirect loop, so std must not refuse a redirect that names one.
 const any_encoding: @FieldType(std.http.Client.Request, "accept_encoding") = @splat(true);
 
 fn fetchTextBounded(
@@ -432,7 +372,6 @@ fn fetchTextBounded(
     return fetchTextWithin(client, alloc, url, max_bytes, control, idle_timeout_ms);
 }
 
-/// `fetchTextBounded`, waiting at most `idle_ms` for the next bytes.
 fn fetchTextWithin(
     client: *std.http.Client,
     alloc: Allocator,
@@ -441,8 +380,6 @@ fn fetchTextWithin(
     control: TransferControl,
     idle_ms: i64,
 ) ![]u8 {
-    // A caller that gives no slot still needs one to be stopped: this transfer
-    // has its own for as long as it runs.
     var local_interrupt: TransferInterrupt = .{};
     const active: TransferControl = .{
         .cancel = control.cancel,
@@ -472,8 +409,6 @@ fn fetchTextWithin(
     var chunk: [1024]u8 = undefined;
     while (true) {
         if (controlCancelled(active)) return error.Cancelled;
-        // One read per arrival: a slow answer still touches the watch, where
-        // a read that waited for a whole buffer of it would not.
         var bufs = [_][]u8{&chunk};
         const n = body_reader.readVec(&bufs) catch |err| switch (err) {
             error.EndOfStream => break,
@@ -482,9 +417,6 @@ fn fetchTextWithin(
                 return error.FetchFailed;
             },
         };
-        // The cancel is read first here too: a shutdown that woke this read
-        // may have been the user's, and a byte already in hand does not make
-        // the stall the answer.
         switch (stopReason(active, watch.fired.load(.acquire))) {
             .none => {},
             .cancelled => return error.Cancelled,
@@ -495,8 +427,6 @@ fn fetchTextWithin(
         if (n > max_bytes -| out.writer.buffered().len) return error.FetchFailed;
         out.writer.writeAll(chunk[0..n]) catch return error.FetchFailed;
     }
-    // A cancel shuts the socket down too, and its read ends the same way, so
-    // it is a cancel before the mark is read as a stall.
     switch (stopReason(active, watch.fired.load(.acquire))) {
         .none => {},
         .cancelled => return error.Cancelled,
@@ -513,38 +443,22 @@ pub const DownloadProgress = struct {
     update: *const fn (*anyopaque, u64, ?u64) void,
 };
 
-/// Request options for every upgrade transfer. Without keep-alive, a refused
-/// answer (a wrong status or a body over its limit) closes the connection;
-/// with it, `Request.deinit` would read the rest of the body first, up to the
-/// receive timeout when the server stalls.
 const upgrade_request_options: std.http.Client.RequestOptions = .{
     .headers = .{ .accept_encoding = .{ .override = "identity" } },
     .keep_alive = false,
-    // `getFollowingRedirects` follows them. std's own redirect reconnects
-    // with `client.connect`, which skips the HTTPS tunnel and the NO_PROXY
-    // and loopback rules of `net_proxy`.
     .redirect_behavior = .unhandled,
 };
 
-/// The most redirects one upgrade transfer follows, as many as std follows
-/// by default.
 const max_upgrade_redirects = 3;
 
-/// Room for the redirect locations of one transfer and the URLs resolved
-/// from them.
 const redirect_location_bytes = 8192;
 
 const GetError = error{ Failed, Cancelled, SslCertFileUnusable };
 
-/// How a request that never opened ends an upgrade transfer. A cancel the
-/// person made stays a cancel, so it stops the transfer at once instead of
-/// reading as a failed fetch (RULES.md R2.4).
 fn openFailure(err: anyerror) GetError {
     return if (err == error.Canceled) error.Cancelled else error.Failed;
 }
 
-/// The statuses fx follows, as std follows them. A 304 is not one, even with a
-/// `Location`: it says the answer did not change (RFC 9110 section 15.4.5).
 fn isRedirect(status: std.http.Status) bool {
     return switch (status) {
         .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => true,
@@ -552,13 +466,6 @@ fn isRedirect(status: std.http.Status) bool {
     };
 }
 
-/// Sends a GET for `url` in `req` and reads the answer's head, following up
-/// to `max_upgrade_redirects` redirects. Each hop is a new request opened with
-/// `net_proxy.open`, so it takes the proxy route of its own host, with the
-/// receive timeout set and its socket published to `control`. On success the
-/// caller owns `req.*`: it clears the published connection, then deinits the
-/// request. On error nothing is left open. `location_buf` holds the locations
-/// and must outlive `req`, whose URI points into it.
 fn getFollowingRedirects(
     client: *std.http.Client,
     url: []const u8,
@@ -578,33 +485,22 @@ fn getFollowingRedirects(
             else => error.Failed,
         };
         req.* = net_proxy.open(client, .GET, uri, upgrade_request_options) catch |err| {
-            // The socket is published only after the open returns, so a cancel
-            // during the connect shows only as a failed open. An open that
-            // fails for a reason other than a cancel is the user's cancel
-            // while the user is canceling.
             if (controlCancelled(control)) return error.Cancelled;
             return openFailure(err);
         };
         req.accept_encoding = any_encoding;
-        // Before the publish: a slow connect is not a stall, and a socket the
-        // watch could kill the moment it appears is no progress at all.
         watch.touch();
         publishConnection(control, req);
-        // A cancel that arrived before the head is read sends nothing.
         if (controlCancelled(control)) {
             abandon(control, req);
             return error.Cancelled;
         }
         const response = sendAndReceiveHead(req) catch {
             abandon(control, req);
-            // A cancel shuts the socket down, and its head read ends as a
-            // failure; it is still the user's cancel.
             if (controlCancelled(control)) return error.Cancelled;
             return error.Failed;
         };
         if (!isRedirect(response.head.status) or redirects == max_upgrade_redirects) {
-            // The callers read the bytes as sent, so an answer in another
-            // encoding is refused here rather than given to them.
             if (response.head.content_encoding != .identity) {
                 abandon(control, req);
                 return error.Failed;
@@ -612,8 +508,6 @@ fn getFollowingRedirects(
             return response;
         }
         const location = response.head.location orelse return response;
-        // The head lives in the connection's buffer, so the location is
-        // copied out before the request ends.
         const copied = location.len <= unused.len;
         if (copied) @memcpy(unused[0..location.len], location);
         clearConnection(control);
@@ -624,8 +518,6 @@ fn getFollowingRedirects(
     }
 }
 
-/// Ends a request whose answer is refused, and the cancel slot that names it,
-/// so the client's pool holds nothing of it.
 fn abandon(control: TransferControl, req: *std.http.Client.Request) void {
     clearConnection(control);
     req.deinit();
@@ -644,12 +536,8 @@ pub fn downloadFileStreamingWithProgress(client: *std.http.Client, url: []const 
     return downloadFileWithin(client, url, dest_path, progress, control, idle_timeout_ms);
 }
 
-/// `downloadFileStreamingWithProgress`, waiting at most `idle_ms` for the next
-/// bytes.
 fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []const u8, progress: ?DownloadProgress, control: TransferControl, idle_ms: i64) !void {
     if (controlCancelled(control)) return error.Cancelled;
-    // A caller that gives no slot still needs one to be stopped: this transfer
-    // has its own for as long as it runs.
     var local_interrupt: TransferInterrupt = .{};
     const active: TransferControl = .{
         .cancel = control.cancel,
@@ -684,8 +572,6 @@ fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []co
     var downloaded: u64 = 0;
     while (true) {
         if (controlCancelled(active)) return error.Cancelled;
-        // One read per arrival: a slow archive still touches the watch, where
-        // a read that waited for 64 KiB of it would not.
         var bufs = [_][]u8{&copy_buf};
         const n = body_reader.readVec(&bufs) catch |err| switch (err) {
             error.EndOfStream => break,
@@ -694,9 +580,6 @@ fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []co
                 return error.DownloadFailed;
             },
         };
-        // The cancel is read first here too: a shutdown that woke this read
-        // may have been the user's, and a byte already in hand does not make
-        // the stall the answer.
         switch (stopReason(active, watch.fired.load(.acquire))) {
             .none => {},
             .cancelled => return error.Cancelled,
@@ -709,8 +592,6 @@ fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []co
         if (progress) |p| p.update(p.ctx, downloaded, total);
     }
 
-    // A cancel shuts the socket down too, and its read ends the same way, so
-    // it is a cancel before the mark is read as a stall.
     switch (stopReason(active, watch.fired.load(.acquire))) {
         .none => {},
         .cancelled => return error.Cancelled,
@@ -893,9 +774,6 @@ fn fuzzChecksumHex(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [checksum_max_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     const hex = extractChecksumHex(bytes) orelse return;
-    // What comes back is part of the fetched text, before any space, and a
-    // value with no space is the first 64 bytes. verifyChecksum then accepts
-    // only an exact 64-byte match of the file's digest.
     try std.testing.expect(@intFromPtr(hex.ptr) >= @intFromPtr(bytes.ptr));
     const start = @intFromPtr(hex.ptr) - @intFromPtr(bytes.ptr);
     try std.testing.expect(start + hex.len <= bytes.len);
@@ -983,10 +861,7 @@ test "replaceBinary fallback copy keeps the new binary executable" {
     try writeTempFile(src_dir, "fx-new", "new");
     try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src/fx-new", std.Io.File.Permissions.fromMode(0o755), .{});
     try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", std.Io.File.Permissions.fromMode(0o555), .{});
-    // Cleanup needs fx-src writable again; if this fails, only the temp dir is left, and cleanup ignores that.
     defer tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
-    // Root and CAP_DAC_OVERRIDE write into fx-src whatever its mode, so the rename
-    // succeeds, the copy never runs, and this test has nothing to prove.
     if (tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "fx-src/mode-probe", .data = "" })) |_| {
         return error.SkipZigTest;
     } else |_| {}
@@ -999,7 +874,6 @@ test "replaceBinary fallback copy keeps the new binary executable" {
 
     try replaceBinary(alloc, new_path, target_path);
 
-    // The copy leaves the source in place; a rename would have moved it.
     _ = try src_dir.statFile(io_mod.getIo(), "fx-new", .{});
     const replaced = try tmp.dir.statFile(io_mod.getIo(), "fx-old", .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), replaced.permissions.toMode() & 0o777);
@@ -1025,16 +899,13 @@ test "replaceBinary keeps the target when the source is missing" {
     try std.testing.expectEqualStrings("old", kept);
 }
 
-/// Serves one raw HTTP answer to one connection on a loopback port, then closes it.
 const OneAnswerServer = struct {
     server: std.Io.net.Server = undefined,
     serving: testing_listener.ServerThread = .{},
     answer: []const u8 = "",
     head: [4096]u8 = undefined,
     head_len: usize = 0,
-    /// When set, the connection stays open after the answer for up to this long.
     hold_ms: ?u32 = null,
-    /// Set when the client closed a held connection before `hold_ms` passed.
     client_closed: std.atomic.Value(bool) = .init(false),
 
     fn start(self: *OneAnswerServer, answer: []const u8) !void {
@@ -1051,7 +922,6 @@ const OneAnswerServer = struct {
     }
 
     fn deinit(self: *OneAnswerServer) void {
-        // A server thread that does not stop in time fails no assertion; the test already has its result.
         self.serving.stop(&self.server, 5_000) catch {};
         self.server.deinit(io_mod.getIo());
     }
@@ -1069,9 +939,6 @@ const OneAnswerServer = struct {
         if (self.hold_ms) |limit_ms| self.holdOpen(conn, limit_ms);
     }
 
-    /// Keeps the connection open after the answer until the client closes
-    /// it or `limit_ms` passes, like a keep-alive server whose body is still
-    /// on its way.
     fn holdOpen(self: *OneAnswerServer, conn: std.Io.net.Stream, limit_ms: u32) void {
         const z = io_mod.getIo();
         const started = std.Io.Clock.Timestamp.now(z, .awake);
@@ -1084,7 +951,6 @@ const OneAnswerServer = struct {
             fds[0].revents = 0;
             const ready = std.posix.poll(&fds, @intCast(@as(i64, limit_ms) - waited_ms)) catch return;
             if (ready == 0) return;
-            // Readable: a byte or the end of the stream is waiting, so this does not block.
             _ = reader.interface.takeByte() catch |err| {
                 if (err == error.EndOfStream) self.client_closed.store(true, .seq_cst);
                 return;
@@ -1103,14 +969,12 @@ const OneAnswerServer = struct {
         return error.TestRequestTooLarge;
     }
 
-    /// Waits for the server thread to finish, then returns the request head it read.
     fn requestHead(self: *OneAnswerServer) ![]const u8 {
         try self.serving.stop(&self.server, 5_000);
         return self.head[0..self.head_len];
     }
 };
 
-/// The `accept-encoding` line of a request head, or empty when there is none.
 fn acceptEncodingLine(head: []const u8) []const u8 {
     const start = std.mem.find(u8, head, "\r\naccept-encoding: ") orelse return "";
     const line = head[start + 2 ..];
@@ -1134,8 +998,6 @@ test "upgrade check follows a redirect head that names an encoding, and refuses 
     defer version.deinit();
     const version_base = try version.url(alloc);
     defer alloc.free(version_base);
-    // A redirect whose head names gzip, as a CDN may: fx follows it, because
-    // it never reads that answer's body.
     const redirect = try alloc.print(
         "HTTP/1.1 302 Found\r\nLocation: {s}/latest.txt\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         .{version_base},
@@ -1152,7 +1014,6 @@ test "upgrade check follows a redirect head that names an encoding, and refuses 
     defer target.deinit(alloc);
     try std.testing.expectEqualStrings("0.4.10", target.version());
 
-    // The answer fx does read must be the bytes as sent.
     var encoded: OneAnswerServer = .{};
     try encoded.start("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 7\r\nConnection: close\r\n\r\n0.4.10\n");
     defer encoded.deinit();
@@ -1181,7 +1042,6 @@ test "upgrade check does not follow a 304 that names a location" {
     defer alloc.free(base);
 
     try std.testing.expectError(error.FetchFailed, fetchTarget(alloc, .stable, base, .{}));
-    // A 304 says the answer did not change, so nothing after it is asked.
     try std.testing.expectEqualStrings("", try target.requestHead());
 }
 
@@ -1199,8 +1059,6 @@ test "a watch stops a transfer that reads nothing after its idle timeout" {
     watch.start(&reader.slot, 300);
     defer watch.stop();
     const started = std.Io.Clock.Timestamp.now(zio, .awake);
-    // The watch shuts the socket down after 300 ms of no reading, which ends
-    // the server's read.
     reader.woke.waitTimeout(zio, .{ .duration = .{ .raw = .fromSeconds(test_wait_seconds), .clock = .awake } }) catch return error.TestWatchNeverFired;
     try std.testing.expect(started.untilNow(zio).raw.toMilliseconds() >= 300);
 }
@@ -1218,14 +1076,11 @@ test "a watch leaves a transfer that keeps reading alone" {
     var watch: IdleWatch = .{};
     watch.start(&reader.slot, 400);
     defer watch.stop();
-    // A transfer that reads something every 200 ms is never stopped, however
-    // long it takes.
     for (0..5) |_| {
         io_mod.sleep(200 * std.time.ns_per_ms);
         watch.touch();
     }
     try std.testing.expectEqual(@as(i64, 0), reader.woke_ms.load(.acquire));
-    // Once it reads nothing, the watch stops it.
     reader.woke.waitTimeout(zio, .{ .duration = .{ .raw = .fromSeconds(test_wait_seconds), .clock = .awake } }) catch return error.TestWatchNeverFired;
 }
 
@@ -1270,8 +1125,6 @@ test "upgrade download follows a redirect and saves the archive" {
     try std.testing.expectEqual(@as(usize, 500), saved.len);
 }
 
-/// A row of loopback servers, each redirecting to the next, whose last one
-/// answers the version: `redirects` hops, then the answer.
 const Chain = struct {
     alloc: Allocator,
     servers: []OneAnswerServer,
@@ -1280,18 +1133,14 @@ const Chain = struct {
 
     fn start(alloc: Allocator, redirects: usize) !Chain {
         const servers = try alloc.alloc(OneAnswerServer, redirects + 1);
-        // Both slices belong to the chain from here, and only `deinit` frees
-        // them, so a failure partway frees each one exactly once.
         const answers = alloc.alloc(?[]u8, redirects + 1) catch |err| {
             alloc.free(servers);
             return err;
         };
         for (servers) |*server| server.* = .{};
         for (answers) |*answer| answer.* = null;
-        // From here on the chain owns both slices, and deinit frees them.
         var chain: Chain = .{ .alloc = alloc, .servers = servers, .answers = answers };
         errdefer chain.deinit();
-        // From the last, so each redirect can name the next one's port.
         var index = servers.len;
         while (index > 0) {
             index -= 1;
@@ -1315,9 +1164,6 @@ const Chain = struct {
     }
 
     fn deinit(c: *Chain) void {
-        // The servers start from the last one down, so the started ones are
-        // the tail. Each is stopped before the text it answers with is freed:
-        // its thread reads that text.
         for (c.servers[c.servers.len - c.started ..]) |*server| server.deinit();
         for (c.answers) |answer| if (answer) |a| c.alloc.free(a);
         c.alloc.free(c.answers);
@@ -1332,7 +1178,6 @@ test "upgrade check follows three redirects and refuses a fourth" {
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
 
-    // Three redirects reach the version.
     var three = try Chain.start(alloc, max_upgrade_redirects);
     defer three.deinit();
     const three_url = try three.url(alloc);
@@ -1341,7 +1186,6 @@ test "upgrade check follows three redirects and refuses a fourth" {
     defer target.deinit(alloc);
     try std.testing.expectEqualStrings("0.4.10", target.version());
 
-    // One more is one too many.
     var four = try Chain.start(alloc, max_upgrade_redirects + 1);
     defer four.deinit();
     const four_url = try four.url(alloc);
@@ -1352,7 +1196,6 @@ test "upgrade check follows three redirects and refuses a fourth" {
 test "an upgrade check refuses a redirect that names no location, or one too long to keep" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    // Nothing says where the answer moved.
     var unnamed: OneAnswerServer = .{};
     try unnamed.start("HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     defer unnamed.deinit();
@@ -1360,7 +1203,6 @@ test "an upgrade check refuses a redirect that names no location, or one too lon
     defer alloc.free(unnamed_base);
     try std.testing.expectError(error.FetchFailed, fetchTarget(alloc, .stable, unnamed_base, .{}));
 
-    // A location longer than the room kept for a location and its URL.
     const long = try alloc.alloc(u8, redirect_location_bytes + 512);
     defer alloc.free(long);
     @memset(long, 'a');
@@ -1378,8 +1220,6 @@ test "an upgrade check refuses a redirect that names no location, or one too lon
     try std.testing.expectError(error.FetchFailed, fetchTarget(alloc, .stable, oversized_base, .{}));
 }
 
-/// A server that sends `head`, then a few bytes of body, and then nothing:
-/// a transfer that stalls with the socket still open.
 fn serveStalledBody(server: *Io.net.Server, head: []const u8, first: []const u8, answered: *std.Io.Event, released: *std.Io.Event, published: *std.atomic.Value(bool)) !void {
     const stream = try server.accept(std.testing.io);
     defer stream.close(std.testing.io);
@@ -1393,7 +1233,6 @@ fn serveStalledBody(server: *Io.net.Server, head: []const u8, first: []const u8,
     try w.interface.flush();
     answered.set(std.testing.io);
     published.store(true, .release);
-    // A cancel from the test's stop ends this wait; the test has its result.
     released.wait(std.testing.io) catch {};
 }
 
@@ -1414,7 +1253,6 @@ const StalledBody = struct {
     url_buffer: [64]u8 = undefined,
     url: []const u8 = "",
 
-    /// Set once the answer is on the wire.
     published: std.atomic.Value(bool) = .init(false),
 
     fn start(b: *StalledBody, head: []const u8, first_body: []const u8) !void {
@@ -1426,15 +1264,11 @@ const StalledBody = struct {
 
     fn stop(b: *StalledBody) void {
         b.released.set(std.testing.io);
-        // The test has its result; a server task that does not stop in time
-        // fails no assertion.
         if (b.serving) |*f| f.cancel(std.testing.io) catch {};
         b.server.deinit(std.testing.io);
     }
 };
 
-/// A server that answers a body of `chunk` bytes every `drip_ms` ms, `times`
-/// times: a transfer that keeps arriving slowly.
 const DripBody = struct {
     server: Io.net.Server,
     released: std.Io.Event = .unset,
@@ -1451,8 +1285,6 @@ const DripBody = struct {
 
     fn stop(b: *DripBody) void {
         b.released.set(std.testing.io);
-        // The test has its result; a server task that does not stop in time
-        // fails no assertion.
         if (b.serving) |*f| f.cancel(std.testing.io) catch {};
         b.server.deinit(std.testing.io);
     }
@@ -1469,19 +1301,13 @@ fn serveDripBody(server: *Io.net.Server, chunk: usize, drip_ms: u32, times: u32,
     try w.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{chunk * times});
     var body: [64]u8 = @splat('a');
     for (0..times) |_| {
-        // A client that already has its answer closes; that write failing is
-        // not this test's subject.
         w.interface.writeAll(body[0..@min(chunk, body.len)]) catch return;
         w.interface.flush() catch return;
-        // The drip's pace is the thing under test: it is slower than the
-        // idle limit, and keeps arriving faster than it.
         try std.testing.io.sleep(.fromMilliseconds(drip_ms), .awake);
         if (released.isSet()) return;
     }
 }
 
-/// A server that redirects to itself `redirects` times, waiting `delay_ms`
-/// before each answer, and then answers the version.
 const DelayedRedirect = struct {
     server: Io.net.Server,
     released: std.Io.Event = .unset,
@@ -1498,8 +1324,6 @@ const DelayedRedirect = struct {
 
     fn stop(r: *DelayedRedirect) void {
         r.released.set(std.testing.io);
-        // The test has its result; a server task that does not stop in time
-        // fails no assertion.
         if (r.serving) |*f| f.cancel(std.testing.io) catch {};
         r.server.deinit(std.testing.io);
     }
@@ -1512,8 +1336,6 @@ fn serveDelayedRedirect(server: *Io.net.Server, redirects: u32, delay_ms: u32, r
         var in: [2048]u8 = undefined;
         var r = stream.reader(std.testing.io, &in);
         readRequestHeadAll(&r.interface);
-        // The hop's delay is the thing under test: shorter than the idle
-        // limit, so a chain of them must still finish.
         try std.testing.io.sleep(.fromMilliseconds(delay_ms), .awake);
         if (released.isSet()) return;
         var out: [1024]u8 = undefined;
@@ -1527,8 +1349,6 @@ fn serveDelayedRedirect(server: *Io.net.Server, redirects: u32, delay_ms: u32, r
     }
 }
 
-/// Runs a fetch in its own task and waits for the stalled server's answer, so
-/// the test never races the request's head.
 fn fetchTextCall(client: *std.http.Client, alloc: Allocator, url: []const u8) anyerror![]u8 {
     return fetchTextWithin(client, alloc, url, 1024, .{}, 150);
 }
@@ -1539,7 +1359,6 @@ const DownloadCall = struct {
     dest: []const u8,
 };
 
-/// The same for a download, whose result is passed on.
 fn downloadCall(args: DownloadCall) anyerror!void {
     return downloadFileWithin(args.client, args.url, args.dest, null, .{}, 150);
 }
@@ -1560,13 +1379,10 @@ test "a slot whose transfer just read something is left alone" {
     const client = try reader.connect();
     defer client.close(io_mod.getIo());
     if (!testing_listener.waitFor(&reader.published, 5_000)) return error.TestConnectionNotPublished;
-    // A wait that started just now is no stall: the socket stays open and the
-    // transfer is not marked.
     var fired: std.atomic.Value(bool) = .init(false);
     var last_ms: std.atomic.Value(i64) = .init(io_mod.awakeMilliTimestamp());
     try std.testing.expect(!reader.slot.interruptMarking(&fired, &last_ms, 5_000));
     try std.testing.expect(!fired.load(.acquire));
-    // An empty slot stops nothing and marks nothing.
     var empty: TransferInterrupt = .{};
     try std.testing.expect(!empty.interrupt());
     try std.testing.expect(!fired.load(.acquire));
@@ -1590,7 +1406,6 @@ test "a download canceled while it reads answers as a cancel, too" {
     var slot: TransferInterrupt = .{};
     const control: TransferControl = .{ .cancel = &stopping, .interrupt = &slot };
     var task = try io_mod.getIo().concurrent(downloadCancelable, .{ &client, stalled.url, dest, control });
-    // A test that fails before the answer leaves nothing running on its stack.
     errdefer _ = task.cancel(io_mod.getIo()) catch {};
     try std.testing.expect(testing_listener.waitFor(&stalled.published, 5_000));
     stopping.store(true, .release);
@@ -1602,15 +1417,10 @@ fn downloadCancelable(client: *std.http.Client, url: []const u8, dest: []const u
     return downloadFileWithin(client, url, dest, null, control, 30_000);
 }
 
-/// A loopback listener that reads one byte of a TLS ClientHello, holds the
-/// connection until `released`, then closes it: a handshake that fails with a
-/// TLS error rather than a cancel.
 const HandshakeHangup = struct {
     server: std.Io.net.Server = undefined,
     serving: testing_listener.ServerThread = .{},
-    /// Set once the first byte of the hello has arrived.
     greeted: std.atomic.Value(bool) = .init(false),
-    /// Set by the test to end the connection.
     released: std.Io.Event = .unset,
     port_buffer: [8]u8 = undefined,
     port: []const u8 = "",
@@ -1626,8 +1436,6 @@ const HandshakeHangup = struct {
 
     fn deinit(self: *HandshakeHangup) void {
         self.released.set(io_mod.getIo());
-        // The test has its result; a server thread that does not stop in time
-        // fails no assertion.
         self.serving.stop(&self.server, 5_000) catch {};
         self.server.deinit(io_mod.getIo());
     }
@@ -1639,12 +1447,8 @@ const HandshakeHangup = struct {
         defer self.serving.close(z, conn);
         var buf: [1]u8 = undefined;
         var reader = conn.reader(z, &buf);
-        // A client that hangs up before a byte is no test failure: the test
-        // waits for `greeted`, and its own wait reports it.
         _ = reader.interface.takeByte() catch return;
         self.greeted.store(true, .seq_cst);
-        // Holds the half-read hello until the test ends it: `deinit` sets
-        // `released`, and the test has its result by then.
         self.released.wait(z) catch {};
     }
 };
@@ -1662,27 +1466,20 @@ test "a TLS handshake that hangs up while the user is canceling is a cancel" {
     const control: TransferControl = .{ .cancel = &stopping, .interrupt = &slot };
     var hop: HopCall = .{ .client = &client, .port = server.port, .control = control };
     var task = try io_mod.getIo().concurrent(hopTo, .{&hop});
-    // A test that fails before the answer lets the listener go and leaves
-    // nothing running against this stack.
     errdefer {
         server.released.set(io_mod.getIo());
         _ = task.cancel(io_mod.getIo()) catch {};
     }
-    // The hello is in; the user cancels; the handshake fails for the hang-up,
-    // which is no cancel of its own.
     try std.testing.expect(testing_listener.waitFor(&server.greeted, 5_000));
     stopping.store(true, .release);
     server.released.set(io_mod.getIo());
     try std.testing.expectError(error.Cancelled, task.await(io_mod.getIo()));
 
-    // The same hang-up for a transfer nobody is canceling is a failed fetch.
     var second_server: HandshakeHangup = .{};
     try second_server.start();
     defer second_server.deinit();
     var second_hop: HopCall = .{ .client = &client, .port = second_server.port, .control = .{} };
     var second_task = try io_mod.getIo().concurrent(hopTo, .{&second_hop});
-    // The same guard as the first: a test that fails before this answer
-    // leaves nothing running against this stack.
     errdefer {
         second_server.released.set(io_mod.getIo());
         _ = second_task.cancel(io_mod.getIo()) catch {};
@@ -1718,14 +1515,10 @@ test "a canceling transfer whose first hop fails ends as a cancel, and fails oth
     var watch: IdleWatch = .{};
     var location_buf: [redirect_location_bytes]u8 = undefined;
     var req: std.http.Client.Request = undefined;
-    // Each hop checks the cancel before it opens anything, so a cancel that is
-    // already set answers here, before any socket.
     try std.testing.expectError(
         error.Cancelled,
         getFollowingRedirects(&client, "ftp://example.test/latest.txt", &location_buf, control, &watch, &req),
     );
-    // A scheme the proxy reader refuses, for a transfer nobody is canceling,
-    // is a failed fetch.
     stopping.store(false, .release);
     try std.testing.expectError(
         error.Failed,
@@ -1740,9 +1533,7 @@ test "a cancel outranks the idle mark, whatever a read saw" {
     try std.testing.expectEqual(Stop.stalled, stopReason(control, true));
     stopping.store(true, .release);
     try std.testing.expectEqual(Stop.cancelled, stopReason(control, false));
-    // Both at once: the shutdown was the user's, so the answer is a cancel.
     try std.testing.expectEqual(Stop.cancelled, stopReason(control, true));
-    // No cancel and no mark is no stop; a mark alone is a stall.
     try std.testing.expectEqual(Stop.none, stopReason(.{}, false));
     try std.testing.expectEqual(Stop.stalled, stopReason(.{}, true));
 }
@@ -1755,14 +1546,10 @@ test "a transfer canceled while it reads answers as a cancel, not as a short ans
     defer stalled.stop();
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
-    // The shape `AutoUpgrade.requestStop` produces: the flag is set and the
-    // socket shut down under a blocked read.
     var stopping: std.atomic.Value(bool) = .init(false);
     var slot: TransferInterrupt = .{};
     const control: TransferControl = .{ .cancel = &stopping, .interrupt = &slot };
     var task = try io_mod.getIo().concurrent(fetchTextCancelable, .{ &client, alloc, stalled.url, control });
-    // A test that fails before the answer leaves nothing running on its stack,
-    // and a slice the transfer did return is freed rather than leaked.
     errdefer if (task.cancel(io_mod.getIo())) |text| alloc.free(text) else |_| {};
     try std.testing.expect(testing_listener.waitFor(&stalled.published, 5_000));
     stopping.store(true, .release);
@@ -1787,23 +1574,15 @@ fn chainPartWay(alloc: Allocator) !void {
 test "a transfer the caller left unguarded is still stopped when it stalls" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    // A close-delimited answer (no Content-Length) that sends part of its body
-    // and then nothing. `fx upgrade` passes no interrupt of its own, so this is
-    // the shape that used to hang forever.
     var stalled: StalledBody = undefined;
     try stalled.start("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", "0.4");
     defer stalled.stop();
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
-    // The call waits for the answer to arrive, so nothing here races its head.
     var task = try io_mod.getIo().concurrent(fetchTextCall, .{ &client, alloc, stalled.url });
-    // A test that fails before the answer leaves nothing running on its stack,
-    // and a slice the transfer did return is freed rather than leaked.
     errdefer if (task.cancel(io_mod.getIo())) |text| alloc.free(text) else |_| {};
-    // The answer is on the wire, so what follows is the stall, not the request.
     try std.testing.expect(testing_listener.waitFor(&stalled.published, 5_000));
-    // It fails, rather than a stall being read as the answer's end.
     try std.testing.expectError(error.FetchFailed, task.await(io_mod.getIo()));
     const waited_ms = started.untilNow(io_mod.getIo()).raw.toMilliseconds();
     try std.testing.expect(waited_ms < 3_000);
@@ -1825,9 +1604,7 @@ test "a download the caller left unguarded fails on a stalled body instead of sa
     defer client.deinit();
     const args: DownloadCall = .{ .client = &client, .url = stalled.url, .dest = dest };
     var task = try io_mod.getIo().concurrent(downloadCall, .{args});
-    // A test that fails before the answer leaves nothing running on its stack.
     errdefer _ = task.cancel(io_mod.getIo()) catch {};
-    // The answer is on the wire, so what follows is the stall, not the request.
     try std.testing.expect(testing_listener.waitFor(&stalled.published, 5_000));
     try std.testing.expectError(error.DownloadFailed, task.await(io_mod.getIo()));
 }
@@ -1835,9 +1612,6 @@ test "a download the caller left unguarded fails on a stalled body instead of sa
 test "a slow transfer that keeps arriving is not stopped by its idle watch" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    // 12 bytes every 300 ms under a 1 s idle limit: each arrival is a third of
-    // the limit, so only a read that ignored the arrivals would stop it, and a
-    // loaded runner has room to be late.
     var slow: DripBody = undefined;
     try slow.start(12, 300, 8);
     defer slow.stop();
@@ -1851,8 +1625,6 @@ test "a slow transfer that keeps arriving is not stopped by its idle watch" {
 test "a chain of slow redirects is not stopped by one idle limit" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    // Two hops, each answering after 300 ms, under a 1 s idle limit: the watch
-    // must count a new hop as progress, not as a stall.
     var slow_redirect: DelayedRedirect = undefined;
     try slow_redirect.start(2, 300);
     defer slow_redirect.stop();
@@ -1910,7 +1682,6 @@ test "upgrade check refuses a chunked latest.txt that ends before its last chunk
 test "upgrade check follows a redirect with the proxy rules of the redirect's own host" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    // A plain-HTTP proxy that would answer for any host it is asked for.
     var proxy_server: OneAnswerServer = .{};
     try proxy_server.start("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nproxied\n");
     defer proxy_server.deinit();
@@ -1929,7 +1700,6 @@ test "upgrade check follows a redirect with the proxy rules of the redirect's ow
     const url = try alloc.print("{s}/latest.txt", .{base});
     defer alloc.free(url);
 
-    // Both hosts are loopback, so both hops go direct past the client's proxy.
     var proxy: std.http.Client.Proxy = .{
         .protocol = .plain,
         .host = .{ .bytes = "127.0.0.1" },
@@ -1951,7 +1721,6 @@ test "upgrade check follows at most max_upgrade_redirects redirects" {
     var servers: [max_upgrade_redirects + 2]OneAnswerServer = @splat(.{});
     var answers: [servers.len]?[]u8 = @splat(null);
     defer for (answers) |answer| if (answer) |a| alloc.free(a);
-    // Started from the last, so each one can name the next one's port.
     var index = servers.len;
     while (index > 0) {
         index -= 1;
@@ -1968,12 +1737,9 @@ test "upgrade check follows at most max_upgrade_redirects redirects" {
 
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
-    // One redirect too many: the transfer stops on it instead of reaching the version.
     try std.testing.expectError(error.FetchFailed, fetchTextBounded(&client, alloc, url, 64, .{}));
 }
 
-/// Refused answers must close the connection at once: reading a body that is
-/// still on its way would wait for the server, up to the receive timeout.
 fn expectRefusedWithoutWaiting(answer: []const u8) !void {
     const alloc = std.testing.allocator;
     const hold_ms: u32 = 3_000;
@@ -2339,7 +2105,6 @@ test "a cancel while an upgrade loads its trusted roots is an upgrade cancel" {
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
-    // No one writes to this FIFO, so reading SSL_CERT_FILE waits until the cancel ends it.
     const cert_file = try std.Io.Dir.path.joinZ(alloc, &.{ root, "ca.pem" });
     defer alloc.free(cert_file);
     try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(cert_file.ptr, 0o600));
@@ -2351,7 +2116,6 @@ test "a cancel while an upgrade loads its trusted roots is an upgrade cancel" {
     var client: std.http.Client = .{ .allocator = alloc, .io = io };
     defer client.deinit();
 
-    // The roots load is the fetch's first wait, so the cancel always lands in it.
     var fetching = try io.concurrent(fetchTextBounded, .{ &client, alloc, "https://127.0.0.1:1/latest.txt", 64, TransferControl{} });
     try std.testing.expectError(error.Cancelled, fetching.cancel(io));
 }

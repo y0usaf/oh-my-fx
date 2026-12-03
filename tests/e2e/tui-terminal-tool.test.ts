@@ -147,8 +147,6 @@ function schemaFromRequest(body: string): Record<string, unknown> {
   return shell.inputSchema as Record<string, unknown>;
 }
 
-/// Every hosted terminal's record; their state lives under `~/.fx/terminal`
-/// (D45).
 function terminalRecords(home: string): Array<Record<string, unknown>> {
   const sessionsRoot = join(home, ".fx", "terminal");
   if (!existsSync(sessionsRoot)) return [];
@@ -184,7 +182,6 @@ function askEnv(
   };
 }
 
-/** Pids of processes whose command line contains `fragment`. */
 function processesMatching(fragment: string, options: { exact?: boolean } = {}): number[] {
   const listing = execFileSync("ps", ["-ww", "-axo", "pid=,command="], { encoding: "utf8" });
   return listing.split("\n").flatMap((line) => {
@@ -218,18 +215,15 @@ function terminalRecord(home: string, sessionId: string): Record<string, unknown
   return record;
 }
 
-/** The shell pid a record holds, or null while its terminal is still starting. */
 function pidOf(record: Record<string, unknown>): number | null {
   const pid = Number(record.pid);
   return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
-/** The shell pid in a terminal record, or null before its launcher reports it. */
 function recordedPid(home: string, sessionId: string): number | null {
   return pidOf(terminalRecord(home, sessionId));
 }
 
-/** A running handle can return before the launcher records the shell pid. */
 async function waitForRecordedPid(home: string, sessionId: string): Promise<number> {
   const started = Date.now();
   while (Date.now() - started < TIMEOUT) {
@@ -309,10 +303,6 @@ test.skipIf(!tmuxAvailable())(
     expect(interactResult).toContain('\\"state\\":\\"completed\\"');
     expect(interactResult).toContain("CAPTURED_DONE");
     const scrollback = await active.captureFullScrollback();
-    // The run returned before the command ended, and its session's input
-    // joins its row, which shows the launch command's steps in short form
-    // with the session's latest state.
-    // The check found the command ended, so the row says it ran.
     expect(scrollback).toContain("● Ran sleep, printf · 2 calls");
     expect(scrollback).not.toContain("Observed sleep, printf");
     expect(scrollback).not.toContain("Still running sleep, printf");
@@ -329,8 +319,6 @@ test.skipIf(!tmuxAvailable())(
   "a command check row keeps one verb while its command runs and after a resume",
   async () => {
     const fixture = createFixture("fx-shell-check-verb-");
-    // A here-document whose body has an apostrophe: folded onto one line, as
-    // the check's display holds it, the body no longer lexes.
     const command = [
       "python3 - <<'EOF'",
       "import time",
@@ -387,9 +375,6 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Start the script and check on it.");
 
-    // The check came back while the command runs on, and the turn goes on:
-    // the row still waits, and names the command by its short form. The
-    // third model request starts only after the check came back.
     const deadline = Date.now() + TIMEOUT;
     while (gateway.requests.length < 3 && Date.now() < deadline) await Bun.sleep(25);
     expect(gateway.requests).toHaveLength(3);
@@ -400,14 +385,12 @@ test.skipIf(!tmuxAvailable())(
     expect(running).not.toContain("Observed");
     expect(running).not.toContain("<<'EOF'");
 
-    // The turn ends with the command still running.
     releaseFinal();
     await session.waitForReplyAndTurnEnd("CHECK_VERB_DONE", TIMEOUT);
     await session.waitForText("● Waited for python3 · 2 calls", TIMEOUT);
     await session.sendText("/quit");
     await session.waitForText("CHECK_SHELL>", TIMEOUT);
 
-    // The resumed row says the same.
     const fxSessionIds = rootSessionIds(fixture.home);
     expect(fxSessionIds).toHaveLength(1);
     await session.sendText(`clear; ${shellQuote(FX_BIN)} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
@@ -438,8 +421,6 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayToolCall("shell_recheck_run", "shell", {
         request: { action: "run", command: "sleep 1; printf done", profile: "clean", yield_time_ms: 0 },
       }),
-      // The first check waits until the command ends; each later check
-      // finds it ended at once.
       check("shell_recheck_end", 10_000),
       ...Array.from({ length: rechecks }, (_, index) => check(`shell_recheck_${index}`, 1_000)),
       fakeGatewayFinalText("RECHECK_DONE"),
@@ -472,8 +453,6 @@ test.skipIf(!tmuxAvailable())(
     expect(toolResultEnvelope(gateway.requests[2]!.body, "shell_recheck_end")).toContain('\\"state\\":\\"completed\\"');
     await session.waitForText(`● Ran sleep, printf · ${rechecks + 2} calls ✓`, TIMEOUT);
 
-    // Every frame the terminal drew: once the row says the command ran, it
-    // never says it waits for it again while a later check runs.
     const replay = execFileSync(FX_BIN, ["replay", tapePath, "--frames"], {
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
@@ -559,9 +538,6 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const fixture = createFixture("fx-shell-force-stop-");
     const pidPath = join(fixture.workspace, "stubborn.pid");
-    // The redirect creates the file empty before printf writes, so the pid
-    // goes to a temporary file named for this shell that a rename puts in
-    // place whole.
     const pidTempPath = `${pidPath}.$$.tmp`;
     let sessionId = "";
     const gateway = startFakeGateway([
@@ -576,10 +552,6 @@ test.skipIf(!tmuxAvailable())(
       async (body) => {
         sessionId = findSessionId(JSON.parse(body)) ?? "";
         if (!sessionId) return new Response("missing session id", { status: 500 });
-        // The run returns before its shell starts. Stop only once the shell
-        // ignores TERM, so the stop must force it; a stop before the start is
-        // "a force stop that lands before its command starts reports it
-        // stopped" in src/core/execution/managed_execution.zig.
         await waitForFile(pidPath);
         return fakeGatewayToolCall("shell_stubborn_stop", "shell", {
           request: {
@@ -859,14 +831,9 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForReplyAndTurnEnd("WIDTH_FLOW_DONE", TIMEOUT);
     await Bun.sleep(300);
 
-    // The 126-column activity cap used to freeze these phrases with trailing
-    // marks; at 160 columns the full launch command fits and must render
-    // without an ellipsis for captured runs, tty runs, and session actions.
     const grid = await session.capturePaneGrid();
     const row = (prefix: string) =>
       grid.map((line) => line.trimEnd()).find((line) => line.startsWith(prefix));
-    // The run, the session's input, and its stop share one row with its
-    // latest state, so the row is the group's line.
     expect(row("● Stopped ")).toBe("● Stopped echo, sleep · 3 calls ✓");
     expect(row("├ Still running ")).toBeUndefined();
     expect(row("├ Observed ")).toBeUndefined();
@@ -932,18 +899,11 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForReplyAndTurnEnd("FULL_WIDTH_FLOW_DONE", TIMEOUT);
     await Bun.sleep(300);
 
-    // The main view shows the launch command's steps in short form. The
-    // run, the session's input, and its stop share one row, whose note stays.
     const mainRows = (await session.capturePaneGrid()).map((line) => line.trimEnd());
     const mainSession = mainRows.find((line) => line.startsWith("● Stopped "));
     expect(mainSession).toBe("● Stopped echo, sleep · 3 calls ✓");
     expect(mainRows.join("\n")).not.toContain("FULL_LAUNCH_TAIL");
 
-    // `interact` carries no command argument, so the Observed heading is the
-    // only place Ctrl-O can show the launch command. It must wrap instead of
-    // trailing. The heading opens with the tool's mark and ends at a blank
-    // row, an argument row ("    key: value") or the tool's time
-    // ("    12:00:00").
     const fullObservedHeading = (grid: string[]) => {
       const rows = grid.map((line) => line.trimEnd());
       const start = rows.findIndex((line) => line.startsWith("● Observed "));
@@ -977,8 +937,6 @@ test.skipIf(!tmuxAvailable())(
     expect(fullObservedHeading(grid), grid.join("\n")).toBe(expectedHeading);
     expect(grid.join("\n")).not.toContain("…");
 
-    // Closing Ctrl-O returns to the trailing main view and leaks none of the
-    // full-detail rows into scrollback.
     await session.sendKeys("C-o");
     await session.waitForPane((pane) => !pane.includes("esc close · pgup/pgdn scroll"), TIMEOUT);
     const scrollback = await session.captureFullScrollback();
@@ -1059,14 +1017,9 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("session resumed", TIMEOUT);
     await session.waitForStableComposer(TIMEOUT);
 
-    // The resumed transcript must rebuild full-width rows: the 120-column
-    // activity cap would leave trailing marks, and an unrecorded tty session
-    // would fall back to the raw session id.
     const grid = await session.capturePaneGrid();
     const row = (prefix: string) =>
       grid.map((line) => line.trimEnd()).find((line) => line.startsWith(prefix));
-    // The run, the session's input, and its stop share one row with its
-    // latest state, so the row is the group's line.
     expect(row("● Stopped ")).toBe("● Stopped echo, sleep · 3 calls ✓");
     expect(row("├ Still running ")).toBeUndefined();
     expect(row("├ Observed ")).toBeUndefined();
@@ -1253,8 +1206,6 @@ test("shell TTY timeout stops a nested interactive shell before its next command
   const pidFile = join(fixture.root, "nested-shell.pid");
   const marker = join(fixture.root, "after-timeout");
   const gateway = startFakeGateway([
-    // An interactive bash moves itself and its job out of the terminal's
-    // process group, so killing only that group leaves it to run `touch`.
     ttyRun(
       "shell_tty_tree_timeout_run",
       `bash --norc --noprofile -i -c 'printf %s $$ > ${pidFile}; sleep 3; touch ${marker}'`,
@@ -1310,7 +1261,6 @@ test.skipIf(!tmuxAvailable())(
     await first.sendText("/quit");
     expect(await first.waitForSessionEnd(TIMEOUT)).toBe(true);
 
-    // The terminal belonged to the fx process and ended with it, with no prompt.
     await waitUntilGone([shellPid, ...processesMatching("sleep 37.25")], 1_000);
     expect(terminalRecord(fixture.home, sessionId).lifecycle).toBe("lost");
     expectNoTerminalHostDaemon(fixture);
@@ -1323,7 +1273,6 @@ test.skipIf(!tmuxAvailable())(
     await resumed.sendText("Use the earlier managed TTY.");
     await resumed.waitForText("SHELL_TTY_RESUME_OK", TIMEOUT);
 
-    // Neither interact nor stop reattaches; both tell the agent to start anew.
     for (const [index, id] of [
       [3, "shell_tty_resume_interact"],
       [4, "shell_tty_resume_stop"],
@@ -1333,7 +1282,6 @@ test.skipIf(!tmuxAvailable())(
       expect(result).toContain("ended when the fx process that started it exited");
       expect(result).toContain("Start a new terminal");
     }
-    // The transcript shows why the terminal is gone.
     expect(await resumed.captureFullScrollback()).toContain("ended when fx exited");
     expect(terminalRecord(fixture.home, sessionId).lifecycle).toBe("lost");
     expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
@@ -1363,10 +1311,7 @@ test("fx ask exit ends its TTY terminal within one second", async () => {
   expect(JSON.parse(result.stdout).output).toBe("ASK_TTY_STARTED");
   expect(sessionId).toMatch(/^shell-[A-Za-z0-9_-]{22}$/);
 
-  // fx may exit before the launcher records the shell pid.
   const shellPid = recordedPid(fixture.home, sessionId);
-  // Match the exact command line of a duration nothing else uses, so other
-  // processes that merely mention it do not count.
   const sleepers = processesMatching("sleep 37.25", { exact: true });
   for (const pid of [...(shellPid === null ? [] : [shellPid]), ...sleepers]) {
     if (!processAlive(pid)) continue;
@@ -1449,7 +1394,6 @@ test.skipIf(!tmuxAvailable())(
     };
     expect(intrusion.tool_calls.map(({ status }) => status)).toEqual(["error", "error"]);
 
-    // The other process exited, but this terminal is still owned and running.
     await Bun.sleep(300);
     expect(processAlive(shellPid)).toBe(true);
     expect(terminalRecord(fixture.home, ownerTerminal).lifecycle).toBe("running");
@@ -1524,8 +1468,6 @@ test("the full terminal budget starts, refuses one more, and ends together at ex
 
   const records = terminalRecords(fixture.home);
   expect(records).toHaveLength(budget);
-  // A terminal still starting when fx exits has no shell pid yet; its
-  // command is still found by name below.
   const shellPids = records.flatMap((record) => pidOf(record) ?? []);
   await waitUntilGone(
     [...shellPids, ...processesMatching("sleep 45.75")],

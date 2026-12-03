@@ -1,19 +1,3 @@
-// Walks the connection-open hand-off (src/core/shared/open_job.zig) along its
-// model, tests/tla/gateway_open/OpenCancel.tla, with the design's constants.
-//
-// TLC writes the model's state graph. The driver walks every edge along a
-// shortest path from the initial state, then seeded random paths. Each model
-// step becomes an operation for lab.zig, which runs the real hand-off the
-// way src/gateway/client.zig uses it. After every step what each side holds
-// must match the model's next state.
-//
-// Usage (from the repository root):
-//   bun tests/tla/drivers/gateway_open/driver.ts
-//   bun tests/tla/drivers/gateway_open/driver.ts --self-check
-//   bun tests/tla/drivers/gateway_open/driver.ts --walks 500 --steps 12 --seed 7
-//
-// Exit codes: 0 every walk matched, 1 a mismatch (or a self-check that was
-// not rejected), 2 a toolchain or build failure.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
@@ -54,7 +38,6 @@ function fail(code: number, message: string): never {
   process.exit(code);
 }
 
-// mulberry32: small, seedable, and the same in every runtime.
 function rng(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -116,8 +99,6 @@ async function loadGraph(out: string): Promise<Graph> {
   return { states, next, init };
 }
 
-// The operation one model step becomes. The design's constants never take
-// the split read-and-write actions, which exist for the planted defects.
 function opFor(label: string): Op {
   switch (label) {
     case "Cancel": return { op: "cancel" };
@@ -131,11 +112,6 @@ function opFor(label: string): Op {
   }
 }
 
-// The real request polls every few milliseconds while it waits, and the
-// job's watch while its open runs, which the model leaves out as
-// stuttering. A poll in a state where the request still wants a running
-// open, or where the job's open cannot be stopped yet, must change nothing,
-// so the driver adds one there.
 const pollsWhileWaiting = (t: Model) => t.worker === "waiting" && !t.cancelled && t.state === "running";
 const watchesWhileOpening = (t: Model) => t.job === "lookup" || (t.job === "connect" && t.state !== "abandoned");
 
@@ -147,8 +123,6 @@ function opsFor(hop: Hop, graph: Graph): Op[] {
   return ops;
 }
 
-// One walk per edge: the shortest path from the initial state to the edge's
-// source, then the edge.
 function edgeWalks(graph: Graph): Walk[] {
   const parent = new Map<string, { from: string; label: string } | null>([[graph.init, null]]);
   const queue = [graph.init];
@@ -211,15 +185,12 @@ function runLab(bin: string, walks: Walk[], graph: Graph, out: string, name: str
 
 type Mismatch = { walk: number; step: number; path: string[]; field: string; model: unknown; real: unknown };
 
-// The refinement mapping: each lab field must equal the model variable of
-// the same name. `tamper` expects the job to keep a late connection open, to
-// prove the checks can fail.
 function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean) {
   const mismatches: Mismatch[] = [];
   const seen = new Map<string, number>();
   let r = 0;
   walks.forEach((walk, w) => {
-    r += 1; // the walk's reset
+    r += 1;
     let failed = false;
     walk.hops.forEach((hop, i) => {
       const own = results.slice(r, r + opsFor(hop, graph).length);
@@ -232,8 +203,6 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean) 
         failed = true;
         mismatches.push({ walk: w, step: i, path: walk.hops.slice(0, i + 1).map((x) => x.label), field, model, real });
       };
-      // The step, then any poll while waiting: each must leave the model's
-      // next state.
       for (const result of own) {
         if (result.error) expect("lab error", null, result.error);
         expect("worker", t.worker, result.state.worker);
@@ -278,7 +247,6 @@ for (const label of ["Cancel", "LookupReturns", "ConnectReturns", "JobStopConnec
 }
 
 if (options.selfCheck) {
-  // Planted defects in the hand-off, each one expression of open_job.zig.
   const source = readFileSync(module, "utf8");
   const mutants = [
     {

@@ -1,7 +1,3 @@
-//! Repository-relative paths that git records as given: no empty, `.` or `..`
-//! components, no leading or trailing slash, no NUL, and no `.git` component
-//! in any case. git applies further platform rules (HFS and NTFS variants of
-//! `.git`); callers that hand paths to git still check that git kept them.
 const std = @import("std");
 
 pub fn isValid(path: []const u8) bool {

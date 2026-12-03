@@ -1,11 +1,3 @@
-//! The one parser for fx's command-line flags. It reads arguments against a
-//! command's `OptionDoc` list, the same list the command's help is rendered
-//! from, so a flag can't be accepted without being documented.
-//!
-//! The parser only recognizes flags and splits off their values. Each command
-//! folds the matches in order, so when a flag repeats or conflicts with
-//! another, the last one wins, and each command validates its own values.
-
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
@@ -13,21 +5,15 @@ const text_utils = @import("../shared/text_utils.zig");
 
 const OptionDoc = command_specs.OptionDoc;
 
-/// The flag an option's help text starts with: `--model` in `--model <id>`.
 pub fn flagName(doc: OptionDoc) []const u8 {
     const end = std.mem.findScalar(u8, doc.flag, ' ') orelse doc.flag.len;
     return doc.flag[0..end];
 }
 
-/// Whether the option takes a value, which its help text names after the flag.
 pub fn takesValue(doc: OptionDoc) bool {
     return std.mem.findScalar(u8, doc.flag, ' ') != null;
 }
 
-/// Maps each entry of `docs` to the field of `Id` with the same name, where
-/// `--full-access` is `full_access`. The `--` entry and entries that document
-/// a positional argument, such as `add PATH`, map to null. Compilation fails
-/// when a flag has no field or a field has no flag.
 pub fn idTable(comptime Id: type, comptime docs: []const OptionDoc) [docs.len]?Id {
     comptime {
         @setEvalBranchQuota(100_000);
@@ -63,27 +49,21 @@ fn fieldName(comptime name: []const u8) []const u8 {
 }
 
 pub const Match = struct {
-    /// Index into the docs the parser was given.
     index: usize,
-    /// The option's value, when it takes one. Borrowed from the arguments.
     value: ?[]const u8 = null,
 };
 
 pub const Item = union(enum) {
     option: Match,
-    /// An argument that isn't a flag, including everything after `--`.
     positional: []const u8,
 };
 
-/// Why an argument was rejected. Slices borrow from the arguments and docs.
 pub const Failure = union(enum) {
     unknown: struct { flag: []const u8, suggestion: ?[]const u8 },
     missing_value: []const u8,
     unexpected_value: []const u8,
     removed: struct { flag: []const u8, replacement: []const u8 },
 
-    /// Writes one line without a newline, such as
-    /// `unknown flag --verbos (did you mean --verbose?)`.
     pub fn write(self: Failure, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
             .unknown => |unknown| {
@@ -102,15 +82,8 @@ pub const Parser = struct {
     args: []const [:0]const u8,
     index: usize = 0,
     options_ended: bool = false,
-    /// Stop at the first positional argument, `--`, or unknown flag instead
-    /// of failing, leaving `index` on it. The global flags before a command
-    /// use this, because whatever follows them belongs to the command.
     prefix: bool = false,
-    /// Return a single-dash word that names no option as a positional
-    /// instead of failing. Session IDs are base64url and can start with `-`,
-    /// so the commands that take one as an operand use this.
     dash_operands: bool = false,
-    /// Set when `next` returns `error.InvalidFlag`.
     failure: ?Failure = null,
 
     pub fn init(docs: []const OptionDoc, args: []const [:0]const u8) Parser {
@@ -125,9 +98,6 @@ pub const Parser = struct {
         return .{ .docs = docs, .args = args, .prefix = true };
     }
 
-    /// Returns the next option or positional argument, or null at the end.
-    /// A flag that takes a value reads `--flag=value` or the next argument,
-    /// even when that argument starts with `-`.
     pub fn next(self: *Parser) error{InvalidFlag}!?Item {
         while (self.index < self.args.len) {
             const arg = self.args[self.index];
@@ -179,11 +149,9 @@ pub const Parser = struct {
         return null;
     }
 
-    /// The documented flag closest to `name` within two edits, if any.
     fn closest(self: *const Parser, name: []const u8) ?[]const u8 {
         var nearest: Nearest = .{ .word = name };
         for (self.docs) |doc| {
-            // Never suggest a removed or a deprecated spelling.
             if (doc.replacement != null or doc.hidden) continue;
             const candidate = flagName(doc);
             if (std.mem.eql(u8, candidate, "--") or candidate[0] != '-') continue;
@@ -198,20 +166,16 @@ pub const Parser = struct {
     }
 };
 
-/// Why `args` fail to parse against `docs`, or null when they parse.
 pub fn firstFailure(docs: []const OptionDoc, args: []const [:0]const u8) ?Failure {
     return failureOf(.init(docs, args));
 }
 
-/// The failure `start` would hit, for a parser set up in a non-default mode.
 pub fn failureOf(start: Parser) ?Failure {
     var parser = start;
     while (parser.next() catch return parser.failure) |_| {}
     return null;
 }
 
-/// Whether `--json` appears as a real option in `start`, skipping option
-/// values and stopping at `--`.
 pub fn hasJsonFlag(start: Parser) bool {
     var parser = start;
     while (true) {
@@ -225,8 +189,6 @@ pub fn hasJsonFlag(start: Parser) bool {
     return false;
 }
 
-/// The whole numbers a flag takes when its placeholder names a range, such as
-/// `--limit <1-100>`; null for any other placeholder.
 pub fn valueRange(doc: OptionDoc) ?struct { min: u64, max: u64 } {
     const space = std.mem.findScalarLast(u8, doc.flag, ' ') orelse return null;
     const placeholder = doc.flag[space + 1 ..];
@@ -239,9 +201,6 @@ pub fn valueRange(doc: OptionDoc) ?struct { min: u64, max: u64 } {
     };
 }
 
-/// Writes the first value outside its flag's range, as
-/// `--limit takes a whole number from 1 to 100, not abc`. False when every
-/// value fits, or when the arguments don't parse.
 pub fn writeRangeFailure(w: *std.Io.Writer, start: Parser) std.Io.Writer.Error!bool {
     var parser = start;
     while (parser.next() catch return false) |item| switch (item) {
@@ -259,7 +218,6 @@ pub fn writeRangeFailure(w: *std.Io.Writer, start: Parser) std.Io.Writer.Error!b
     return false;
 }
 
-/// Levenshtein distance for names up to 64 bytes; null for longer names.
 fn editDistance(a: []const u8, b: []const u8) ?usize {
     const max = 64;
     if (a.len > max or b.len > max) return null;
@@ -277,9 +235,6 @@ fn editDistance(a: []const u8, b: []const u8) ?usize {
     return previous[b.len];
 }
 
-/// The candidate closest to a mistyped `word` among those offered so far, at
-/// most `max_edits` edits away. Every "did you mean" suggestion fx prints uses
-/// this rule; on a tie the first candidate offered wins.
 pub const Nearest = struct {
     word: []const u8,
     max_edits: usize = 2,
@@ -332,11 +287,6 @@ test "every saved input of the cli_flags fuzz target starts with the length of t
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").cli_flags);
 }
 
-/// The input splits at zero bytes into up to 16 arguments, which parse
-/// against `fx ask`'s options. The parser must stop on its own, return only
-/// documented options with values borrowed from the arguments, agree with
-/// `firstFailure`, give the same answer twice, and describe every failure,
-/// and every value outside a flag's range, in terminal-safe text.
 fn fuzzParserLaws(_: void, smith: *std.testing.Smith) !void {
     var input: [512]u8 = undefined;
     const len: usize = @intCast(smith.slice(&input));

@@ -14,22 +14,15 @@ pub fn close() void {
     fx_steering_close();
 }
 
-/// Whether the host asked the running turn to stop at its next safe point
-/// (`turn.yield()`): the web core reads no ACP message while a prompt runs.
 pub fn yieldRequested() bool {
     return fx_steering_yield() > 0;
 }
 
-/// The host's steering for the running turn: closed once the turn takes no
-/// more, as when the user cancels it, or how many steers wait for a boundary
-/// and whether one that cannot join the turn waits to run next.
 pub const State = union(enum) {
     closed,
     open: struct { queued: usize, handoff: bool },
 };
 
-/// The host reports -1 when closed, else twice the queued count, plus one
-/// for a pending handoff.
 pub fn state() State {
     const raw = fx_steering_state();
     if (raw < 0) return .closed;
@@ -37,15 +30,11 @@ pub fn state() State {
     return .{ .open = .{ .queued = value >> 1, .handoff = value & 1 == 1 } };
 }
 
-/// One steer the host handed over, with the input id a journaled session
-/// records it under.
 pub const Taken = struct {
     id: ?[]u8,
     text: []u8,
 };
 
-/// Drains host-owned libfx steering into allocator-owned entries. The host
-/// writes each as its id, a newline, then the text; an empty id means none.
 pub fn takeAll(alloc: Allocator) ![]Taken {
     const scratch = try alloc.alloc(u8, max_id_bytes + 1 + max_message_bytes);
     defer alloc.free(scratch);

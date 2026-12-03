@@ -1,8 +1,3 @@
-//! An agent's session state: its open session and store, the picker and
-//! fork menu over its sessions, and what its session commands have pending.
-//! The agents folder holds one per agent, so this file imports nothing from
-//! the screen; `src/core/app/app_session_runtime.zig` runs it.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
@@ -35,7 +30,6 @@ pub const BackgroundSessionPolicy = enum {
     stop_forget,
 };
 
-/// A save-failure notice in the transcript: its entry and the save's error.
 pub const WrittenSaveFailure = struct {
     entry_id: u32,
     failure: anyerror,
@@ -46,8 +40,6 @@ pub const LiveSessionWait = union(enum) {
     geometry: u64,
 };
 
-/// Where the picker's next page starts: an owned copy of the listing's
-/// continuation.
 const PickerContinuation = struct {
     updated_at_ms: i64,
     id: []u8,
@@ -146,8 +138,6 @@ pub const SessionPicker = struct {
         self.selection_failure = null;
         const count = self.navigationItemCount();
         if (count == 0) return true;
-        // Clamp at both ends instead of wrapping: at the top the selection
-        // stays on the first session, at the bottom on the last row.
         const current: i32 = @intCast(self.selected % count);
         var next = current + delta;
         if (next < 0) next = 0;
@@ -195,16 +185,10 @@ pub const SessionPicker = struct {
     }
 };
 
-/// `/fork`'s menu: the open session's prompts, oldest first (D58).
 pub const ForkMenu = struct {
     points: []const session_adapter.Session.ForkPoint = &.{},
     selected: usize = 0,
-    /// The first menu line shown. It starts past the end, which shows the
-    /// newest prompts, and moves only as far as keeps the selection whole.
     window_start: usize = std.math.maxInt(usize),
-    /// Once Enter chose a prompt where the session had subagents: those it
-    /// had there, while the menu asks whether the fork takes copies of the
-    /// ones it can (D97). Null while the prompts show.
     question: ?[]session_adapter.Child = null,
 
     pub fn active(self: *const ForkMenu) bool {
@@ -215,8 +199,6 @@ pub const ForkMenu = struct {
         return self.question != null;
     }
 
-    /// Moves the selection, stopping at the oldest and the newest prompt.
-    /// The question keeps the chosen prompt.
     pub fn move(self: *ForkMenu, delta: i32) void {
         if (self.points.len == 0 or self.asking()) return;
         const next = @as(i64, @intCast(self.selected)) + delta;
@@ -255,8 +237,6 @@ test "the fork menu's question keeps the chosen prompt, and closing frees it (D9
 
 pub const SessionPickerCatalogCache = struct {
     ready: bool = false,
-    /// False while it holds only v2's sessions, which a listing shows
-    /// before v1's folders are read: it is never fresh then.
     complete: bool = true,
     loaded_at_ns: i128 = 0,
     active_id: ?[]u8 = null,
@@ -290,8 +270,6 @@ pub const SessionPickerCatalogCache = struct {
         return self.installAt(source, active_id, io_mod.nanoTimestamp());
     }
 
-    /// Installs a listing's first part, v2's sessions alone, until the
-    /// whole listing replaces it.
     pub fn installFirstPart(
         self: *SessionPickerCatalogCache,
         source: *session_catalog_cache.ActionableSessionCatalog,
@@ -359,8 +337,6 @@ pub fn applySessionPickerCatalogPage(
     append: bool,
 ) !void {
     const workspace = if (picker.scope == .current_workspace) workspace_root else null;
-    // Pages hold only the sessions the search lists, so the search reaches
-    // the whole catalog and "Load more" appears only while matches remain.
     const query = picker.query();
     var selected_index: ?usize = null;
     var page_limit = limit;
@@ -456,25 +432,18 @@ pub const SessionPickerLoad = struct {
         }
     };
 
-    /// Where a listing comes from (D26).
     pub const Source = struct { store: *session_adapter.Store, workspace_root: []const u8 };
 
     pub const Task = struct {
         thread: ?std.Thread = null,
         done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        // Main-loop-owned; worker failures may also set cancel_requested.
         abandoned: bool = false,
         request: PageRequest,
         catalog: ?session_catalog_cache.ActionableSessionCatalog = null,
-        /// v2's sessions alone, newest first, which the worker sets before
-        /// it reads v1's folders, so the first rows show meanwhile. The
-        /// worker never touches it after `first_part_ready`.
         first_part: ?session_catalog_cache.ActionableSessionCatalog = null,
         first_part_ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        /// Main-loop-owned: `takeFirstPart` took it.
         first_part_taken: bool = false,
-        /// Shared with the app, which joins this thread before freeing it.
         store: *session_adapter.Store,
         failure: ?anyerror = null,
 
@@ -633,7 +602,6 @@ pub const SessionPickerLoad = struct {
         self.task = task;
     }
 
-    /// The running listing's first part, once the worker has it; taken once.
     pub fn takeFirstPart(self: *SessionPickerLoad) ?*Task {
         const task = self.task orelse return null;
         if (task.first_part_taken or !task.first_part_ready.load(.acquire)) return null;
@@ -658,7 +626,6 @@ pub const SessionPickerLoad = struct {
                 const alloc = std.heap.c_allocator;
                 var part: session_catalog_cache.ActionableSessionCatalog = .{};
                 part.summaries.ensureTotalCapacity(alloc, listed.len) catch |err| {
-                    // The rows then show with the whole listing.
                     debug_trace.logf("core", "session picker first part dropped err={s}", .{@errorName(err)});
                     return;
                 };
@@ -690,19 +657,9 @@ pub const SessionPickerLoad = struct {
     }
 };
 
-/// Opens the session the picker chose without the UI thread waiting on it
-/// (R2.1): a worker opens it, converting a v1 session first, decodes its
-/// state, and reads its newest compaction cycle; the UI thread replays that
-/// cycle into a detached transcript a slice per loop turn; the worker
-/// finalizes the transcript; the UI thread installs it all in one step.
-/// Until that step the open session stays as it was, so Esc drops the open
-/// whole (`tests/tla/session_picker/SessionOpen.tla`).
 pub const SessionPickerOpen = struct {
-    /// Which thread holds the task: the worker during `read` and
-    /// `finalize` until `done`, the UI thread otherwise.
     pub const Stage = enum { read, replay, finalize };
 
-    /// The session an open is for. Owns its strings.
     pub const Request = struct {
         session_id: []u8,
         workspace_root: []u8,
@@ -720,9 +677,6 @@ pub const SessionPickerOpen = struct {
         }
     };
 
-    /// The UI's replay, which the worker finalizes. The app owns its state
-    /// and frees it through `deinit_fn`; it imports the screen, which this
-    /// file does not.
     pub const Replay = struct {
         state: *anyopaque,
         finalize_fn: *const fn (*anyopaque) anyerror!void,
@@ -733,28 +687,16 @@ pub const SessionPickerOpen = struct {
         future: ?std.Io.Future(void) = null,
         done: std.atomic.Value(bool) = .init(false),
         cancel_requested: std.atomic.Value(bool) = .init(false),
-        /// UI thread only: Esc, a picker close, or quit gave the open up.
         abandoned: bool = false,
         stage: Stage = .read,
         request: Request,
-        /// Shared with the app, which awaits this task before freeing it.
         store: *session_adapter.Store,
-        /// What the read made; the task owns each until the install takes it.
         session: ?*session_adapter.Session = null,
         resumed: ?session_adapter.Resumed = null,
-        /// The newest compaction cycle's turns, oldest first, which the
-        /// screen holds after the resume (`Session.visitHistorySinceCompaction`).
         cycle: std.ArrayList(types.HistoryTurn) = .empty,
-        /// The cycle is the one before the newest compaction, which has no
-        /// turn yet.
         holds_previous_cycle: bool = false,
-        /// The session never ran in another workspace, so a saved call's
-        /// relative path names a file here.
         ran_only_here: bool = false,
         replay: ?Replay = null,
-        /// What the session's conversion said, such as a file it left out,
-        /// which the install shows in the opened session. The worker
-        /// appends; the UI thread reads only once the task is done.
         notices: std.ArrayList([]u8) = .empty,
         failure: ?anyerror = null,
         started_ns: i128,
@@ -797,9 +739,6 @@ pub const SessionPickerOpen = struct {
             if (self.cancelled()) return error.Cancelled;
             const id = self.request.session_id;
             const workspace = self.request.workspace_root;
-            // A session open in another fx shows as busy at once (D38). A
-            // conversion tells this task, never the store's hook, which
-            // writes to the screen the UI thread draws.
             const notice: session_adapter.Store.Notice = .{ .context = self, .emit = keepNotice };
             self.session = try session_adapter.Session.resumeSessionOffThread(alloc, self.store, .{ .id = id }, workspace, .app, notice);
             const session = self.session.?;
@@ -820,12 +759,9 @@ pub const SessionPickerOpen = struct {
             self.holds_previous_cycle = try session.visitHistorySinceCompaction(alloc, &visitor);
         }
 
-        /// Keeps a line the conversion says for the install. The line that
-        /// the open is slow is not kept: the row shows the open meanwhile.
         fn keepNotice(context: ?*anyopaque, text: []const u8) void {
             const self: *Task = @ptrCast(@alignCast(context.?));
             if (std.mem.eql(u8, text, session_adapter.slow_conversion_text)) return;
-            // It names files of the v1 folder, which is outside text (R4.6).
             const owned = text_utils.dupeTerminalSafeText(alloc, text) catch {
                 debug_trace.logf("session", "event=picker_open_notice_dropped reason=out_of_memory bytes={d}", .{text.len});
                 return;
@@ -836,28 +772,22 @@ pub const SessionPickerOpen = struct {
             };
         }
 
-        /// Shows `notice` each line the conversion said, on the UI thread at
-        /// the install, and frees them.
         pub fn showNotices(self: *Task, notice: session_adapter.Store.Notice) void {
             for (self.notices.items) |text| notice.emit(notice.context, text);
             self.clearNotices();
         }
 
-        /// Frees the lines the conversion said, once they are shown.
         pub fn clearNotices(self: *Task) void {
             for (self.notices.items) |text| alloc.free(text);
             self.notices.clearAndFree(alloc);
         }
 
-        /// Takes the session; the caller closes it.
         pub fn takeSession(self: *Task) *session_adapter.Session {
             const session = self.session.?;
             self.session = null;
             return session;
         }
 
-        /// Frees the task and all it still owns. Closing the session gives
-        /// its writer lock back (R3.9).
         pub fn destroy(self: *Task) void {
             std.debug.assert(self.future == null);
             if (self.notices.items.len > 0) {
@@ -879,8 +809,6 @@ pub const SessionPickerOpen = struct {
             self.future = null;
         }
 
-        /// Runs the current stage on the worker; without threads, here. On
-        /// a failed spawn the task is done, with the failure.
         fn launch(self: *Task) !void {
             self.done.store(false, .release);
             if (comptime builtin.single_threaded or host_target.is_wasm) {
@@ -895,16 +823,11 @@ pub const SessionPickerOpen = struct {
         }
     };
 
-    /// What Enter does to the open in flight. Pure, for the planning tests.
     const EnterPlan = enum { start, queue, ignore };
 
-    /// What the UI does with a task its worker finished. Pure.
     pub const DonePlan = enum { drop, fail, replay, install };
 
     task: ?*Task = null,
-    /// An open Enter asked for while an abandoned one still ran: it starts
-    /// once that one is freed, so the process never opens a session twice
-    /// at once (R3.6).
     pending: ?Request = null,
 
     fn planEnter(task_running: bool, task_abandoned: bool, pending: bool) EnterPlan {
@@ -923,7 +846,6 @@ pub const SessionPickerOpen = struct {
         };
     }
 
-    /// The session the picker shows as opening, or null.
     pub fn openingId(self: *const SessionPickerOpen) ?[]const u8 {
         if (self.pending) |request| return request.session_id;
         const task = self.task orelse return null;
@@ -934,21 +856,12 @@ pub const SessionPickerOpen = struct {
         return self.task != null or self.pending != null;
     }
 
-    /// Whether a theme change waits: the UI replays, or the worker
-    /// finalizes, a transcript in the current theme, and the finalize
-    /// reads the theme (`tests/tla/session_picker/SessionOpen.tla`
-    /// NoWorkerReadsAppState). An abandoned open never installs, so it
-    /// holds the theme only while its finalize runs: its instance may be
-    /// hidden, where no poll frees it (ThemeNotWedged).
     pub fn holdsTheme(self: *const SessionPickerOpen) bool {
         const task = self.task orelse return false;
         if (task.abandoned) return task.stage == .finalize and !task.done.load(.acquire);
         return task.stage != .read;
     }
 
-    /// Starts opening `request`, or queues it behind an abandoned open.
-    /// Returns false, freeing `request`, when an open already runs: a
-    /// second Enter does nothing.
     pub fn enter(self: *SessionPickerOpen, store: *session_adapter.Store, request: Request) !bool {
         var owned = request;
         const plan = planEnter(self.task != null, if (self.task) |task| task.abandoned else false, self.pending != null);
@@ -981,8 +894,6 @@ pub const SessionPickerOpen = struct {
         try task.launch();
     }
 
-    /// The UI's replay stage begins: the task stays here, held by the UI
-    /// thread, which keeps its replay state in it (`setReplay`).
     pub fn beginReplay(self: *SessionPickerOpen) *Task {
         const task = self.task.?;
         std.debug.assert(task.stage == .read and task.done.load(.acquire));
@@ -990,7 +901,6 @@ pub const SessionPickerOpen = struct {
         return task;
     }
 
-    /// Hands the UI's finished replay to the worker to finalize.
     pub fn startFinalize(self: *SessionPickerOpen) !void {
         const task = self.task.?;
         std.debug.assert(task.stage == .replay and task.replay != null);
@@ -998,8 +908,6 @@ pub const SessionPickerOpen = struct {
         try task.launch();
     }
 
-    /// The task whose worker finished, still owned here; null while it
-    /// runs or while the UI replays.
     pub fn completed(self: *SessionPickerOpen) ?*Task {
         const task = self.task orelse return null;
         if (task.stage == .replay) return null;
@@ -1008,9 +916,6 @@ pub const SessionPickerOpen = struct {
         return task;
     }
 
-    /// Takes the finished task out for its install, which switches
-    /// sessions and so cancels the picker's open: the caller owns it then
-    /// and frees it with `Task.destroy`.
     pub fn detach(self: *SessionPickerOpen) *Task {
         const task = self.task.?;
         std.debug.assert(task.future == null and self.pending == null);
@@ -1018,21 +923,16 @@ pub const SessionPickerOpen = struct {
         return task;
     }
 
-    /// Whether the UI thread has a replay slice to run: the loop then turns
-    /// again without waiting, still reading input first.
     pub fn replayDue(self: *const SessionPickerOpen) bool {
         const task = self.task orelse return false;
         return task.stage == .replay;
     }
 
-    /// The task the UI replays into, or null.
     pub fn replaying(self: *SessionPickerOpen) ?*Task {
         const task = self.task orelse return null;
         return if (task.stage == .replay) task else null;
     }
 
-    /// Frees the task `completed` or `replaying` returned, then starts the
-    /// open queued behind it, which then shows as opening.
     pub fn finish(self: *SessionPickerOpen) !void {
         const task = self.task orelse return;
         const store = task.store;
@@ -1043,9 +943,6 @@ pub const SessionPickerOpen = struct {
         try self.startRead(store, request);
     }
 
-    /// Esc, a picker close, or quit: gives the open up without waiting on
-    /// its worker. A finished or replaying open is freed now; a running one
-    /// is freed by the poll that finds it done.
     pub fn cancel(self: *SessionPickerOpen, reason: []const u8) void {
         if (self.pending) |*request| {
             debug_trace.logf("session", "event=picker_open_cancelled reason={s} stage=queued session={s}", .{ reason, request.session_id });
@@ -1065,8 +962,6 @@ pub const SessionPickerOpen = struct {
         }
     }
 
-    /// Teardown: stops the open and waits for its worker, whose last step
-    /// may be one it cannot stop midway, such as a v1 conversion.
     pub fn deinit(self: *SessionPickerOpen) void {
         self.cancel("shutdown");
         if (self.task) |task| {
@@ -1080,16 +975,9 @@ pub const SessionPickerOpen = struct {
 pub const TitleGenerationLoad = struct {
     task: ?*session_title_generation.Task = null,
     last: LastResult = .{},
-    /// The session whose title request started. The gate checks it, because
-    /// a first turn the next prompt interrupts reaches the history only after
-    /// that prompt starts (tests/tla/session_title/SessionTitle.tla
-    /// AtMostOneTitleRequest).
     started_session_buf: [LastResult.max_session_bytes]u8 = undefined,
     started_session_len: u8 = 0,
 
-    /// Final state of the most recent attempt, retained for diagnostics after
-    /// the task itself is destroyed. `detail` is a static string borrowed from
-    /// the task; the model and session id are copied into fixed buffers.
     const LastResult = struct {
         status: Status = .none,
         reason: ?session_title_generation.FailureReason = null,
@@ -1144,7 +1032,6 @@ pub const TitleGenerationLoad = struct {
         self.recordStarted(task.session_id);
     }
 
-    /// Whether `session_id` already started a title request.
     pub fn startedFor(self: *const TitleGenerationLoad, session_id: []const u8) bool {
         return self.started_session_len > 0 and
             std.mem.eql(u8, self.started_session_buf[0..self.started_session_len], session_id);
@@ -1172,7 +1059,6 @@ pub const TitleGenerationLoad = struct {
         self.last = last;
     }
 
-    /// Snapshots a finished task's outcome before the caller destroys it.
     pub fn recordFinished(self: *TitleGenerationLoad, task: *session_title_generation.Task) void {
         var last = LastResult{
             .status = switch (task.status) {
@@ -1192,7 +1078,6 @@ pub const TitleGenerationLoad = struct {
         self.last = last;
     }
 
-    /// Marks that a generated title was dropped while being applied.
     pub fn recordDropped(self: *TitleGenerationLoad, reason: session_title_generation.FailureReason, detail: []const u8) void {
         if (self.last.status != .installed) return;
         self.last.status = .dropped;
@@ -1209,9 +1094,6 @@ pub const TitleGenerationLoad = struct {
 };
 
 pub fn resumePageLimitForRows(rows: u16) usize {
-    // Fill the resume screen: terminal rows minus the composer/divider/hint
-    // chrome (4), the menu header (1), the top gap (1), and a trailing
-    // "Load more" row (1). Floored so short terminals still page usefully.
     return @max(@as(usize, rows -| 7), session_store.default_resume_page_limit);
 }
 
@@ -1273,8 +1155,6 @@ pub const JsHostSessionStore = struct {
     }
 };
 
-/// How much of the in-flight turn a saved checkpoint holds: its finished tool
-/// steps, steering messages, and context notes.
 pub const SavedTurnKey = struct {
     tool_steps: usize,
     steering: usize,
@@ -1298,8 +1178,6 @@ pub const SavedTurnKey = struct {
 const JsHostSessionOwner = struct {
     state: session_codec.DurableSessionState,
     revision: ?[]u8,
-    /// The in-flight turn as the stored checkpoint holds it. Null when no
-    /// checkpoint is stored; a session change starts it null.
     saved_turn: ?SavedTurnKey = null,
 
     pub fn deinit(self: *JsHostSessionOwner, alloc: Allocator) void {
@@ -1308,10 +1186,6 @@ const JsHostSessionOwner = struct {
         self.* = undefined;
     }
 
-    /// Replaces `state` and `revision` after a store commit while keeping the
-    /// original `state.id` allocation alive, so borrowed slices returned by
-    /// `activeSessionId` (such as `lifecycle.scope.session_id` held across a
-    /// multi-step turn) stay valid for the lifetime of this session owner.
     pub fn replaceCommitted(
         self: *JsHostSessionOwner,
         alloc: Allocator,
@@ -1344,23 +1218,12 @@ pub const PendingCancelledCommand = struct {
     }
 };
 
-/// The boundaries of the older compaction cycles, found walking back from
-/// the held one as Ctrl+O reads older, so each cycle is found once.
 pub const TranscriptArchiveBoundaries = struct {
-    /// The newest compaction, and whether the transcript window held the
-    /// cycle before it, when the walk started: a change starts it over.
     key: ?struct { newest: session_adapter.LogCursor, holds_previous: bool } = null,
-    /// Where the held entries start: the end of cycle 1 back.
     held_start: ?session_adapter.LogCursor = null,
-    /// `starts[k - 1]` is where cycle `k` back starts, and so where cycle
-    /// `k + 1` ends; null at the log's start.
     starts: std.ArrayList(?session_adapter.LogCursor) = .empty,
-    /// The first cycle back whose start a damaged log line hid: it and every
-    /// older cycle Ctrl+O shows may be missing turns.
     damaged_from: ?u32 = null,
 
-    /// Records that finding where cycle `back` starts stopped at a damaged
-    /// line, and returns the start to use: none, the log's start.
     pub fn startOf(self: *TranscriptArchiveBoundaries, back: u32, found: session_adapter.Session.PreviousCompaction) ?session_adapter.LogCursor {
         if (found.damaged and self.damaged_from == null) self.damaged_from = back;
         return found.cursor;
@@ -1377,26 +1240,16 @@ pub const TranscriptArchiveBoundaries = struct {
     }
 };
 
-/// Reads one older compaction cycle of the session log for Ctrl+O on a
-/// background thread (`loadTranscriptArchive`), so the main thread only
-/// replays the turns it read. One read at a time. The task and its turns use
-/// `std.heap.c_allocator`, which any thread can free with.
 pub const TranscriptArchiveRead = struct {
     task: ?*Task = null,
 
-    /// What a read is for, which the main thread checks when it finishes.
     pub const Request = struct {
-        /// Cycles before the held entries: 1 is the newest older one.
         back: u32,
-        /// The compaction line the cycle opens at, or null at the log's start.
         start: ?session_adapter.LogCursor,
-        /// The transcript's archive generation when the read started: a
-        /// compaction, resume, or drop since then makes the read stale.
         generation: u64,
     };
 
     pub const Task = struct {
-        /// The read's `std.Io` task, which `completed` and `cancel` await.
         future: ?std.Io.Future(void) = null,
         done: std.atomic.Value(bool) = .init(false),
         cancel_requested: std.atomic.Value(bool) = .init(false),
@@ -1404,14 +1257,9 @@ pub const TranscriptArchiveRead = struct {
         request: Request,
         started_ns: i128,
         read_ns: i128 = 0,
-        /// The cycle's turns, oldest first, owned by the task.
         turns: std.ArrayList(types.HistoryTurn) = .empty,
-        /// Reading stopped at a damaged line, so turns are missing.
         damaged: bool = false,
         failure: ?anyerror = null,
-        /// The main thread's replay of the turns read, which runs a few
-        /// turns per loop turn so no frame waits for the whole cycle. The
-        /// app owns its state and frees it through `deinit_fn`.
         replay: ?Replay = null,
 
         pub const Replay = struct {
@@ -1449,8 +1297,6 @@ pub const TranscriptArchiveRead = struct {
         }
     };
 
-    /// Whether a read for `back` at `generation` is running or waits to be
-    /// taken.
     pub fn pendingFor(self: *const TranscriptArchiveRead, back: u32, generation: u64) bool {
         const task = self.task orelse return false;
         return task.request.back == back and task.request.generation == generation;
@@ -1460,8 +1306,6 @@ pub const TranscriptArchiveRead = struct {
         return self.task != null;
     }
 
-    /// Starts reading with `reader`, which the task takes, after stopping
-    /// any read already running. Without threads the read runs here.
     pub fn start(self: *TranscriptArchiveRead, reader: session_adapter.CycleReader, request: Request) !void {
         self.cancel();
         var owned_reader = reader;
@@ -1481,8 +1325,6 @@ pub const TranscriptArchiveRead = struct {
         self.task = task;
     }
 
-    /// The finished read, which stays here, and busy, while the main thread
-    /// replays its turns; `finish` frees it.
     pub fn completed(self: *TranscriptArchiveRead) ?*Task {
         const task = self.task orelse return null;
         if (!task.done.load(.acquire)) return null;
@@ -1491,9 +1333,6 @@ pub const TranscriptArchiveRead = struct {
         return task;
     }
 
-    /// Drops a finished read that started at another archive generation,
-    /// which a compaction, resume, drop, or clear made stale. Returns
-    /// whether it dropped one.
     pub fn dropIfStale(self: *TranscriptArchiveRead, generation: u64) bool {
         const task = self.completed() orelse return false;
         if (task.request.generation == generation) return false;
@@ -1502,7 +1341,6 @@ pub const TranscriptArchiveRead = struct {
         return true;
     }
 
-    /// Frees the finished read `completed` returned.
     pub fn finish(self: *TranscriptArchiveRead) void {
         const task = self.task orelse return;
         std.debug.assert(task.future == null);
@@ -1510,8 +1348,6 @@ pub const TranscriptArchiveRead = struct {
         task.deinit();
     }
 
-    /// Stops a running read and waits for its task. The turns it read are
-    /// dropped; the log keeps them.
     pub fn cancel(self: *TranscriptArchiveRead) void {
         const task = self.task orelse return;
         self.task = null;
@@ -1522,10 +1358,6 @@ pub const TranscriptArchiveRead = struct {
     }
 };
 
-/// Scans a resumed session's log for undelivered `input_accepted` records and
-/// verifies their snapshot files off the main thread; the main loop owns
-/// applying the result and withdrawing the records. Uses `std.heap.c_allocator`
-/// so either thread can free.
 pub const PendingInputRestore = struct {
     pub const Queued = struct {
         session_id: []u8,
@@ -1608,7 +1440,6 @@ pub const PendingInputRestore = struct {
         return task.session_id;
     }
 
-    /// Takes ownership of `reader`, freeing it even on allocation error.
     pub fn queue(
         self: *PendingInputRestore,
         session_id: []const u8,
@@ -1692,7 +1523,6 @@ pub const PendingInputRestore = struct {
         }
     }
 
-    /// Caller owns the returned `Task` and must call `task.deinit()`.
     pub fn takeCompleted(self: *PendingInputRestore) ?*Task {
         if (comptime !runtime_profile.host.durable_sessions) return null;
         self.reapRetired();
@@ -1781,29 +1611,16 @@ pub const PendingInputRestore = struct {
 };
 
 pub const Persistence = struct {
-    // Serializes event-log mutations with worker usage callbacks. Usage takes
-    // its checkpoint mutex first, so callers must not checkpoint while held.
-    // UI compaction publication takes worker_mutex before this mutex.
     write_mutex: std.Io.Mutex = .init,
     subagent_host: ?*subagent_tool_host.Runtime = null,
-    /// The v2 session's children (D22), borrowed by `subagent_host`.
     v2_children: ?*subagent_child_state.V2Children = null,
     workspace_preferences: ?session_codec.DurableSessionPreferences = null,
     session_preferences: ?session_codec.DurableSessionPreferences = null,
-    /// What the session `/new` replaces had saved, read just before that
-    /// session closes; the new session starts with it.
     next_session_preferences: ?session_codec.DurableSessionPreferences = null,
-    /// Counts the conversations this agent has begun: an instance's first,
-    /// then each `/new` or `/clear`, saved or not. Monitors follow it, so a
-    /// new conversation that saves no session still ends the old one's.
     conversation: u64 = 0,
     fast_mode_model_bound: bool = false,
-    /// `experimental.workspace_capture`, from startup.
     workspace_capture: bool = false,
-    /// The current turn's workspace captures (D98).
     turn_capture: turn_capture.TurnCapture = .{},
-    /// Forks' capture copies still running or not yet reaped, off the UI
-    /// thread (D98); finished at teardown.
     fork_copies: std.ArrayList(*turn_capture.ForkCopy) = .empty,
     js_host_store: JsHostSessionStore = .{},
     js_host_session: ?JsHostSessionOwner = null,
@@ -1814,60 +1631,32 @@ pub const Persistence = struct {
     process_ultrafast_override: ?bool = null,
     session_picker: SessionPicker = .{},
     session_picker_load: SessionPickerLoad = .{},
-    /// The picker's open of the session Enter chose, off the UI thread.
     session_picker_open: SessionPickerOpen = .{},
     session_picker_cache: SessionPickerCatalogCache = .{},
     fork_menu: ForkMenu = .{},
-    /// How many subagent tasks the last switch stopped, for its notice in
-    /// the session it opens (D97).
     switch_stopped_tasks: usize = 0,
-    /// How many accepted user prompts stayed queued in the previous session
-    /// across `/new` or session switch, for its notice in the opened session.
     switch_kept_queued_prompts: usize = 0,
-    /// Deferred save-failure notice preserved across `beginLiveSessionCancellation`
-    /// and `clearTranscript` until the switched session is ready on screen.
     switch_deferred_save_failure: ?anyerror = null,
-    /// The last save-failure notice written to the transcript, so a switch
-    /// can carry it when no frame painted it yet.
     written_save_failure: ?WrittenSaveFailure = null,
     title_generation: TitleGenerationLoad = .{},
     degraded_warning_emitted: bool = false,
     pending_cancelled_command: ?PendingCancelledCommand = null,
-    /// Where the older compaction cycles Ctrl+O read start in the session log
-    /// (`loadTranscriptArchive`).
     transcript_archive_boundaries: TranscriptArchiveBoundaries = .{},
-    /// The cursor where the resumed session's in-memory replay began, or null
-    /// when the entire current session is held in memory.
     resumed_archive_boundary: ?session_adapter.LogCursor = null,
-    /// The background read of the cycle Ctrl+O asked for.
     transcript_archive_read: TranscriptArchiveRead = .{},
-    /// The deferred, off-main-thread restore of undelivered accepted prompts.
     pending_input_restore: PendingInputRestore = .{},
     image_snapshot_temp_dir: ?[]u8 = null,
     resume_handoff_intent: ResumeHandoffIntent = .none,
     pending_live_session_policy: ?BackgroundSessionPolicy = null,
     pending_live_session_wait: ?LiveSessionWait = null,
-    /// The request the resumed session's newest turn left unfinished, which
-    /// `startPendingResume` sends again once the worker runs.
     pending_request_resume: ?types.RecoveryResume = null,
-    /// The noted request's turn stopped between steps for an upgrade's
-    /// restart: `startPendingResume` continues it as the same turn.
     pending_resume_yielded: bool = false,
-    /// Plain `fx` checks, once its first frame is on screen, whether the
-    /// session `fx -c` opens left a turn unfinished.
     interrupted_turn_hint_pending: bool = false,
     shutdown_failure: ?anyerror = null,
-    /// On the heap, so the pointer every session keeps survives `App.init`
-    /// copying the app after it opens the store (`adoptStore`).
     v2_store: ?*session_adapter.Store = null,
     v2: ?*session_adapter.Session = null,
-    /// The MCP tools `v2` called, by alias, so a resume names each call's
-    /// server and tool before the servers connect (D46). The worker thread
-    /// records them, so it allocates with `std.heap.c_allocator`.
     tool_identities: tool_call_identities.SessionRecord = .{},
 
-    /// Fieldwise initialization avoids retaining undefined optional payloads
-    /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
             if (@typeInfo(Persistence).@"struct".field_names.len != 45) {
@@ -1926,8 +1715,6 @@ pub const Persistence = struct {
         self.deinitWithCatalog(alloc, .free);
     }
 
-    /// Copies a fork's workspace captures as a `std.Io` task, so the fork
-    /// never waits on git (D98), and frees the copies already done.
     pub fn startForkCaptureCopy(self: *Persistence, alloc: Allocator, home: []const u8, source_id: []const u8, fork: *session_adapter.Session, copies: []const session_adapter.Session.ChildCopy) void {
         var kept: usize = 0;
         for (self.fork_copies.items) |copy| {
@@ -1946,8 +1733,6 @@ pub const Persistence = struct {
         };
     }
 
-    /// Process exit leaves the session picker catalog to the exiting process;
-    /// freeing thousands of cached sessions one by one only delays exit.
     pub fn deinitForProcessExit(self: *Persistence, alloc: Allocator) void {
         self.deinitWithCatalog(alloc, .abandon);
     }
@@ -1973,7 +1758,6 @@ pub const Persistence = struct {
             children.deinit();
             alloc.destroy(children);
         }
-        // Before the session closes: a start capture still running uses it.
         self.turn_capture.deinit();
         self.tool_identities.deinit(std.heap.c_allocator);
         if (self.v2) |v2| v2.close();
@@ -1990,11 +1774,9 @@ pub const Persistence = struct {
         if (catalog == .free) self.session_picker_cache.deinit();
         self.fork_menu.close(alloc);
         self.title_generation.deinit();
-        // Before the store, which the readers read through.
         self.transcript_archive_read.cancel();
         self.pending_input_restore.deinit();
         self.transcript_archive_boundaries.deinit(alloc);
-        // After the picker thread, which lists through it, has joined.
         if (self.v2_store) |store| {
             store.deinit(alloc);
             alloc.destroy(store);
@@ -2002,16 +1784,11 @@ pub const Persistence = struct {
         self.* = undefined;
     }
 
-    /// Whether the picker shows a listing's first part, v2's sessions,
-    /// while the listing still reads v1's: a search with no match yet may
-    /// match once those arrive.
     pub fn pickerListingRest(self: *const Persistence) bool {
         const cache = &self.session_picker_cache;
         return self.session_picker.active and cache.ready and !cache.complete and self.session_picker_load.task != null;
     }
 
-    /// Takes `store` and keeps it at a stable address. Sessions point at
-    /// their store, and `App.init` copies the app after opening it.
     pub fn adoptStore(self: *Persistence, alloc: Allocator, store: session_adapter.Store) !*session_adapter.Store {
         var value = store;
         const owned = alloc.create(session_adapter.Store) catch |err| {
@@ -2039,8 +1816,6 @@ test "persistence in-place initialization preserves empty ownership" {
     try std.testing.expect(persistence.resume_handoff_intent == .none);
 }
 
-/// A saved session with `turns` turns in one compaction cycle, for the
-/// Ctrl+O archive read tests.
 const ArchiveReadTestHome = struct {
     tmp: std.testing.TmpDir,
     home: []u8,
@@ -2101,10 +1876,8 @@ test "a finished Ctrl+O archive read at an older generation is dropped, and one 
     const task = try waitForArchiveRead(&read);
     try std.testing.expectEqual(@as(?anyerror, null), task.failure);
     try std.testing.expectEqual(@as(usize, 2), task.turns.items.len);
-    // Still the transcript's generation: it waits for its replay.
     try std.testing.expect(!read.dropIfStale(4));
     try std.testing.expect(read.busy());
-    // A compaction, resume, drop, or clear since then: it goes.
     try std.testing.expect(read.dropIfStale(5));
     try std.testing.expect(!read.busy());
     try std.testing.expect(!read.dropIfStale(5));
@@ -2117,7 +1890,6 @@ test "cancelling a running Ctrl+O archive read stops it, and the next read finis
     var read: TranscriptArchiveRead = .{};
     defer read.cancel();
 
-    // Cancelled right after it starts, mostly while it still reads.
     try home.start(&read, 1);
     read.cancel();
     try std.testing.expect(!read.busy());
@@ -2134,17 +1906,13 @@ test "cancelling a running Ctrl+O archive read stops it, and the next read finis
 test "Enter starts an open only when none is in flight, and queues one behind an abandoned open" {
     const Plan = SessionPickerOpen.EnterPlan;
     try std.testing.expectEqual(Plan.start, SessionPickerOpen.planEnter(false, false, false));
-    // A second Enter does nothing (`SessionOpen.tla` OneOpen).
     try std.testing.expectEqual(Plan.ignore, SessionPickerOpen.planEnter(true, false, false));
     try std.testing.expectEqual(Plan.ignore, SessionPickerOpen.planEnter(true, true, true));
-    // Never beside the abandoned open, which may still hold the session's
-    // lock (`SessionOpen.tla` NoUseAfterFree, OneLockPerSession).
     try std.testing.expectEqual(Plan.queue, SessionPickerOpen.planEnter(true, true, false));
 }
 
 test "a finished open stage is dropped once abandoned, else fails, replays, or installs" {
     const Plan = SessionPickerOpen.DonePlan;
-    // `SessionOpen.tla` NoHalfOpen: abandoned wins over every outcome.
     try std.testing.expectEqual(Plan.drop, SessionPickerOpen.planDone(true, .read, null));
     try std.testing.expectEqual(Plan.drop, SessionPickerOpen.planDone(true, .finalize, null));
     try std.testing.expectEqual(Plan.drop, SessionPickerOpen.planDone(true, .read, error.SessionBusy));
@@ -2154,7 +1922,6 @@ test "a finished open stage is dropped once abandoned, else fails, replays, or i
     try std.testing.expectEqual(Plan.install, SessionPickerOpen.planDone(false, .finalize, null));
 }
 
-/// A saved session with `turns` turns, closed so an open can take it.
 const OpenTestHome = struct {
     tmp: std.testing.TmpDir,
     home: []u8,
@@ -2197,7 +1964,6 @@ const OpenTestHome = struct {
         return SessionPickerOpen.Request.init(self.id, "/w");
     }
 
-    /// Whether another open of the session can take its writer lock now.
     fn lockFree(self: *OpenTestHome) !bool {
         const session = session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &self.store, .{ .id = self.id }, "/w", .app) catch |err| switch (err) {
             error.SessionBusy => return false,
@@ -2216,7 +1982,6 @@ fn waitForOpenStage(open: *SessionPickerOpen) !*SessionPickerOpen.Task {
     return error.TestSessionOpenTimedOut;
 }
 
-/// A replay that counts its finalize and its free.
 const CountingReplay = struct {
     finalized: usize = 0,
     freed: usize = 0,
@@ -2245,14 +2010,12 @@ test "an open reads the session off the calling thread, then the replay is final
 
     try std.testing.expect(try open.enter(&home.store, try home.request()));
     try std.testing.expectEqualStrings(home.id, open.openingId().?);
-    // A second Enter while it runs opens nothing extra.
     try std.testing.expect(!try open.enter(&home.store, try home.request()));
 
     const read = try waitForOpenStage(&open);
     try std.testing.expectEqual(SessionPickerOpen.DonePlan.replay, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure));
     try std.testing.expectEqual(@as(usize, 2), read.cycle.items.len);
     try std.testing.expect(read.resumed != null and read.ran_only_here);
-    // The read holds the session open: no other open can take it.
     try std.testing.expect(!try home.lockFree());
 
     var counting: CountingReplay = .{};
@@ -2299,7 +2062,6 @@ test "Esc while the worker runs leaves its result to the poll, and an Enter mean
 
     try std.testing.expect(try open.enter(&home.store, try home.request()));
     open.cancel("test");
-    // Abandoned: the row no longer shows it as opening.
     try std.testing.expect(open.openingId() == null and open.busy());
     try std.testing.expect(try open.enter(&home.store, try home.request()));
     try std.testing.expectEqualStrings(home.id, open.openingId().?);
@@ -2307,7 +2069,6 @@ test "Esc while the worker runs leaves its result to the poll, and an Enter mean
     const abandoned = try waitForOpenStage(&open);
     try std.testing.expectEqual(SessionPickerOpen.DonePlan.drop, SessionPickerOpen.planDone(abandoned.abandoned, abandoned.stage, abandoned.failure));
     try open.finish();
-    // The queued open starts only now, and reads the session whole.
     const read = try waitForOpenStage(&open);
     try std.testing.expectEqual(@as(?anyerror, null), read.failure);
     try std.testing.expect(!read.abandoned);
@@ -2331,14 +2092,10 @@ test "an open of a session that is gone fails with its reason and holds nothing"
     try std.testing.expect(!open.busy());
 }
 
-/// Copies the first "plain" session of `tests/fixtures/v1-sessions` into the
-/// home's `~/.fx/sessions`, unconverted, with a symlink in its `terminal/`
-/// folder that a conversion leaves out and tells about. Caller owns the id.
 fn addV1SessionWithLeftOutFile(home: *OpenTestHome) ![]u8 {
     return addV1SessionLeavingOut(home, "badlink");
 }
 
-/// As `addV1SessionWithLeftOutFile`, with the symlink named `link_name`.
 fn addV1SessionLeavingOut(home: *OpenTestHome, link_name: []const u8) ![]u8 {
     const io = io_mod.getIo();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -2409,7 +2166,6 @@ test "a converting open keeps what it left out for the install, and never tells 
         .emit = struct {
             fn emit(context: ?*anyopaque, text: []const u8) void {
                 const out: *std.ArrayList(u8) = @ptrCast(@alignCast(context.?));
-                // A line lost here fails the check that follows.
                 out.appendSlice(std.testing.allocator, text) catch {};
             }
         }.emit,
@@ -2448,7 +2204,6 @@ test "a theme change waits while the UI replays or the worker finalizes an open,
     try std.testing.expect(!open.holdsTheme());
 
     try std.testing.expect(try open.enter(&home.store, try home.request()));
-    // The read touches no theme.
     try std.testing.expect(!open.holdsTheme());
     _ = try waitForOpenStage(&open);
     try std.testing.expect(!open.holdsTheme());
@@ -2468,14 +2223,10 @@ test "a theme change waits while the UI replays or the worker finalizes an open,
     try std.testing.expect(open.holdsTheme());
     try open.startFinalize();
     try std.testing.expect(open.holdsTheme());
-    // Esc gives the finalize up, but its worker still reads the theme
-    // until it ends and the poll frees it.
     open.cancel("test");
     try std.testing.expect(open.holdsTheme());
     held.release.store(true, .release);
     _ = try waitForOpenStage(&open);
-    // Its worker ended, and it never installs: the theme is free before any
-    // poll, which an open on a hidden instance never gets.
     try std.testing.expect(!open.holdsTheme());
     try open.finish();
     try std.testing.expect(!open.holdsTheme());
@@ -2510,7 +2261,6 @@ test "the theme hold ends on every path: an abandoned read at once, a failed fin
     try open.startFinalize();
     const failed = try waitForOpenStage(&open);
     try std.testing.expectEqual(SessionPickerOpen.DonePlan.fail, SessionPickerOpen.planDone(failed.abandoned, failed.stage, failed.failure));
-    // The poll that shows the failure frees it, and the hold with it.
     try std.testing.expect(open.holdsTheme());
     try open.finish();
     try std.testing.expect(!open.holdsTheme());
@@ -2538,7 +2288,6 @@ test "a listing's first part shows from the cache but is never fresh, and the wh
     });
     try cache.installFirstPart(&part, null);
     try std.testing.expect(cache.matches(null));
-    // A reopen shows these rows and lists again for v1's.
     try std.testing.expect(!cache.isFresh());
 
     var whole: session_catalog_cache.ActionableSessionCatalog = .{};

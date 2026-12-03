@@ -1,6 +1,3 @@
-//! Which hooks a person trusted, kept in `~/.fx/hooks-trust.json`, and the
-//! digest that names what was trusted: the hook and the files it runs.
-
 const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
@@ -12,42 +9,27 @@ const sort_utils = @import("../shared/sort_utils.zig");
 const trust_file_name = "hooks-trust.json";
 const max_file_bytes = 1024 * 1024;
 pub const max_entries = 4096;
-/// How many random temp names `save` tries before it gives up.
 const temp_attempts = 32;
-/// The mode of the trust file, its temp file, its lock file, and the run log: only the owner
-/// reads or writes them.
 const private_file_mode = 0o600;
-/// The mode bits that let the group or others write a file. A trust file that has any of them
-/// is refused, and a profile hook file that has any of them is ignored, because someone else
-/// could change what runs or what is trusted.
 pub const group_or_other_write = 0o022;
 const max_content_bytes = 64 * 1024 * 1024;
 const content_chunk = 64 * 1024;
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
-/// A digest as hex text: two characters for each byte.
 const hex_length = 2 * Sha256.digest_length;
 
-/// `~/.fx/hooks-trust.json`, or under `$FX_HOME`. The caller owns the result.
 pub fn path(alloc: std.mem.Allocator, home: []const u8) ![]u8 {
     return profile_paths.rootPath(alloc, home, &.{trust_file_name});
 }
 
-/// Who recorded a trusted hook: the person, or fx's own agent (`AI_AGENT=fx`). A person's trust replaces an agent's.
 pub const Trustee = enum { person, agent };
 
-/// One trusted hook. `label` says what it was, for `fx hook list`. `identity` names the hook across edits
-/// (see `identityOf`); an entry from a trust file that predates identities has an empty one. `trustee` says who
-/// trusted it; an entry from a trust file that predates the field was the person's.
 pub const Entry = struct { digest: [hex_length]u8, label: []u8, identity: []u8, trustee: Trustee = .person };
 
-/// One hook the person disabled for one workspace. Both strings are owned.
 pub const Disabled = struct { workspace: []u8, id: []u8 };
 
-/// The trusted digests and the hooks the person disabled. Owns its memory; free it with deinit.
 pub const Store = struct {
     entries: std.ArrayList(Entry) = .empty,
-    /// One entry per workspace and hook id.
     disabled: std.ArrayList(Disabled) = .empty,
 
     pub fn deinit(self: *Store, alloc: std.mem.Allocator) void {
@@ -72,19 +54,14 @@ pub const Store = struct {
         return false;
     }
 
-    /// Adds a digest with a copy of `label`, and no identity. Does nothing when it is there.
     pub fn add(self: *Store, alloc: std.mem.Allocator, value: [Sha256.digest_length]u8, label: []const u8) std.mem.Allocator.Error!void {
         return self.addWithIdentity(alloc, value, label, "");
     }
 
-    /// Adds a digest, as the person's trust, with a copy of `label` and of the hook `identity` (see `identityOf`).
-    /// A digest the store holds keeps its entry, except that the person's trust replaces an agent's mark.
     pub fn addWithIdentity(self: *Store, alloc: std.mem.Allocator, value: [Sha256.digest_length]u8, label: []const u8, identity: []const u8) std.mem.Allocator.Error!void {
         _ = try self.trustHook(alloc, value, label, identity, .person);
     }
 
-    /// Records that `trustee` trusted the hook with this digest. A digest the store already holds keeps its entry,
-    /// except that a person's trust replaces an agent's. Returns whether the store changed.
     pub fn trustHook(self: *Store, alloc: std.mem.Allocator, value: [Sha256.digest_length]u8, label: []const u8, identity: []const u8, trustee: Trustee) std.mem.Allocator.Error!bool {
         const wanted = hex(value);
         for (self.entries.items) |*entry| {
@@ -103,7 +80,6 @@ pub const Store = struct {
         return true;
     }
 
-    /// Whether the store holds this digest as fx's own agent trusted it.
     pub fn trustedByAgent(self: *const Store, value: [Sha256.digest_length]u8) bool {
         const wanted = hex(value);
         for (self.entries.items) |entry| {
@@ -112,7 +88,6 @@ pub const Store = struct {
         return false;
     }
 
-    /// Whether the store holds the hook `identity` under a digest other than `value`: the hook changed since it was trusted.
     pub fn holdsOtherDigest(self: *const Store, identity: []const u8, value: [Sha256.digest_length]u8) bool {
         const wanted = hex(value);
         for (self.entries.items) |entry| {
@@ -121,13 +96,10 @@ pub const Store = struct {
         return false;
     }
 
-    /// Whether the person disabled hook `id` for `workspace_root`.
     pub fn isDisabled(self: *const Store, workspace_root: []const u8, id: []const u8) bool {
         return self.disabledIndex(workspace_root, id) != null;
     }
 
-    /// Records or clears that the person disabled hook `id` for `workspace_root`. Recording it again keeps
-    /// one entry, and clearing a hook that is not disabled does nothing.
     pub fn setDisabled(self: *Store, alloc: std.mem.Allocator, workspace_root: []const u8, id: []const u8, disabled: bool) std.mem.Allocator.Error!void {
         if (self.disabledIndex(workspace_root, id)) |index| {
             if (disabled) return;
@@ -152,9 +124,6 @@ pub const Store = struct {
     }
 };
 
-/// What names a hook across edits in the trust file: its layer, the file it came from, and either its
-/// explicit id or, for a hook with no id of its own, its place in the file. The digest changes with the
-/// command, and a default id comes from the digest, so neither names a hook once it is edited. The caller owns the result.
 pub fn identityOf(alloc: std.mem.Allocator, hook: *const hooks.config.Hook, file_path: []const u8) std.mem.Allocator.Error![]u8 {
     if (hooks.config.hasDefaultId(hook)) {
         return alloc.print("{s}\x1f{s}\x1fat:{s}", .{ @tagName(hook.layer), file_path, hook.where });
@@ -164,19 +133,10 @@ pub fn identityOf(alloc: std.mem.Allocator, hook: *const hooks.config.Hook, file
 
 pub const LoadError = std.mem.Allocator.Error || error{ TrustFileUnsafe, TrustFileNotRegular, TrustFileInvalid, TrustFileUnreadable };
 
-/// An open regular file, and the stat fx took of it after the open.
 const OpenedRegular = struct { file: std.Io.File, stat: std.Io.File.Stat };
 
-/// Why `openRegular` gave no file: the path is missing, is not a regular file, changed between
-/// its stat and its open, or could not be read.
 const OpenRegularError = error{ FileNotFound, NotRegular, Changed, Unreadable };
 
-/// Opens `file_path` only when it is a regular file, and never waits on a FIFO, device, or
-/// socket: a plain open of a FIFO that no writer has opened waits forever (review 6a, 6c).
-/// fx stats the path and refuses anything that is not a regular file. The shared open
-/// (`io_mod.openExistingReadOnlyRegularFile`) opens with O_NONBLOCK and checks the descriptor's
-/// kind, so a path swapped for a FIFO after the stat opens at once. This adds the inode check:
-/// a file swapped in between is refused, not read. The caller closes the file.
 fn openRegular(file_path: []const u8) OpenRegularError!OpenedRegular {
     const io = io_mod.getIo();
     const before = std.Io.Dir.cwd().statFile(io, file_path, .{}) catch |err| switch (err) {
@@ -185,7 +145,6 @@ fn openRegular(file_path: []const u8) OpenRegularError!OpenedRegular {
     };
     if (before.kind != .file) return error.NotRegular;
 
-    // A symlink at the path is followed, as this open has always done.
     const file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), file_path, .follow) catch |err| switch (err) {
         error.FileNotFound => return error.FileNotFound,
         error.DurablePathUnsafe => return error.NotRegular,
@@ -197,8 +156,6 @@ fn openRegular(file_path: []const u8) OpenRegularError!OpenedRegular {
     return .{ .file = file, .stat = stat };
 }
 
-/// The refusal for a file that `openRegular` did not open, or null for a missing file, which is an
-/// empty store. A file that changed while fx opened it is unreadable, not group-writable.
 fn openRefusal(file_path: []const u8, err: OpenRegularError) ?LoadError {
     switch (err) {
         error.FileNotFound => return null,
@@ -214,11 +171,6 @@ fn openRefusal(file_path: []const u8, err: OpenRegularError) ?LoadError {
     }
 }
 
-/// Reads the trust file. A missing file is an empty store. A file that group or others can
-/// write is refused (TrustFileUnsafe), so another account cannot add trust. A file that
-/// changes while fx opens it, or that cannot be read, is unreadable (TrustFileUnreadable).
-/// A path that is not a regular file, such as a FIFO or a folder, is refused
-/// (TrustFileNotRegular) without a read, so it never blocks fx.
 pub fn load(alloc: std.mem.Allocator, file_path: []const u8) LoadError!Store {
     const opened = openRegular(file_path) catch |err| {
         const refusal = openRefusal(file_path, err) orelse return Store{};
@@ -261,13 +213,11 @@ pub fn load(alloc: std.mem.Allocator, file_path: []const u8) LoadError!Store {
         if (!parseHex(digest_value.string, &digest_bytes)) return error.TrustFileInvalid;
         const label_value = item.object.get("label") orelse return error.TrustFileInvalid;
         if (label_value != .string) return error.TrustFileInvalid;
-        // A trust file from before hook identities has none, so its entries match no hook's identity.
         var identity: []const u8 = "";
         if (item.object.get("identity")) |identity_value| {
             if (identity_value != .string) return error.TrustFileInvalid;
             identity = identity_value.string;
         }
-        // A trust file from before the field has no `by`, so its entries are the person's.
         var trustee: Trustee = .person;
         if (item.object.get("by")) |by_value| {
             if (by_value != .string or !std.mem.eql(u8, by_value.string, "agent")) return error.TrustFileInvalid;
@@ -275,7 +225,6 @@ pub fn load(alloc: std.mem.Allocator, file_path: []const u8) LoadError!Store {
         }
         _ = try store.trustHook(alloc, digest_bytes, label_value.string, identity, trustee);
     }
-    // A file from before disabled hooks has no such list, so it loads with none.
     if (parsed.value.object.get("disabled")) |disabled_value| {
         if (disabled_value != .array) return error.TrustFileInvalid;
         for (disabled_value.array.items) |item| {
@@ -290,7 +239,6 @@ pub fn load(alloc: std.mem.Allocator, file_path: []const u8) LoadError!Store {
     return store;
 }
 
-/// A held write lock on a trust file or a run log, from `lockWriters`. `release` ends it.
 pub const WriteLock = struct {
     file: std.Io.File,
 
@@ -299,21 +247,8 @@ pub const WriteLock = struct {
     }
 };
 
-/// How long `lockWriters` waits between two tries for the lock.
 const lock_retry_ms = 10;
 
-/// Takes the exclusive lock that every writer of `file_path` holds from its read or
-/// check through its rewrite, so two fx processes never lose each other's change or
-/// rotate a log at once. The lock is the sibling `<file_path>.lock`, which is never
-/// renamed. Readers take no lock, because a rename replaces the whole file.
-///
-/// It tries without blocking every `lock_retry_ms`, for up to `wait_ms`. When the lock is
-/// still held then, it returns `error.TrustFileBusy`, so no caller waits on another
-/// process for longer than it chose. A `wait_ms` of 0 makes exactly one try and no sleep:
-/// the first failed try is already at the deadline.
-///
-/// The lock file must be a regular file. A FIFO or another special file fails with
-/// `error.DurablePathUnsafe` at once, because the open never waits on it.
 pub fn lockWriters(alloc: std.mem.Allocator, file_path: []const u8, wait_ms: u32) !WriteLock {
     const io = io_mod.getIo();
     if (std.Io.Dir.path.dirname(file_path)) |folder| {
@@ -331,14 +266,10 @@ pub fn lockWriters(alloc: std.mem.Allocator, file_path: []const u8, wait_ms: u32
         if (locked) return .{ .file = file };
         file.close(io);
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TrustFileBusy;
-        // Another process holds this lock, so retry until the deadline.
         io_mod.sleep(lock_retry_ms * std.time.ns_per_ms);
     }
 }
 
-/// The temp file `save` writes first: a `<file_path>.tmp.<16 hex digits>` with a random name.
-/// Each name is created exclusively, so a file or link planted at a name is skipped, never
-/// written through. The names are random, so leftovers from interrupted saves never block one.
 const Temp = struct { name: []u8, file: std.Io.File };
 
 fn createTemp(alloc: std.mem.Allocator, io: std.Io, file_path: []const u8) !Temp {
@@ -358,14 +289,11 @@ fn createTemp(alloc: std.mem.Allocator, io: std.Io, file_path: []const u8) !Temp
             if (err != error.PathAlreadyExists) return err;
         }
     }
-    // A Zig error carries no text, so the folder goes to the debug trace; the caller shows the error name.
     const folder = std.Io.Dir.path.dirname(file_path) orelse file_path;
     debug_trace.logf("hooks", "could not save the trust file: no free temp name in {s} after {d} tries", .{ folder, temp_attempts });
     return error.NoFreeTempName;
 }
 
-/// Writes the store to a temp file with mode 0600 in the same folder, syncs it,
-/// and renames it over `file_path`. The caller holds `lockWriters` for `file_path`.
 pub fn save(alloc: std.mem.Allocator, file_path: []const u8, store: *const Store) !void {
     const io = io_mod.getIo();
 
@@ -386,7 +314,6 @@ pub fn save(alloc: std.mem.Allocator, file_path: []const u8, store: *const Store
     defer alloc.free(temp.name);
 
     var cleanup = true;
-    // Runs only when the rename did not. A temp file that a failed delete leaves behind is skipped by the next createTemp.
     defer if (cleanup) std.Io.Dir.deleteFileAbsolute(io, temp.name) catch {};
 
     {
@@ -414,7 +341,6 @@ fn writeStore(json: *std.json.Stringify, store: *const Store) std.Io.Writer.Erro
         try json.write(entry.label);
         try json.objectField("identity");
         try json.write(entry.identity);
-        // Only an agent's entry says so, so a person's entry is saved exactly as it was before the field existed.
         if (entry.trustee == .agent) {
             try json.objectField("by");
             try json.write("agent");
@@ -456,11 +382,8 @@ fn hexDigit(c: u8) ?u8 {
     };
 }
 
-/// The files a hook's command names. Owns its memory.
 pub const Named = struct {
-    /// Resolved, sorted, without duplicates, at most `max_named_files`.
     files: [][]u8,
-    /// How many more files the command named past the cap; trust does not cover them.
     dropped: usize,
 
     pub fn deinit(self: *Named, alloc: std.mem.Allocator) void {
@@ -472,14 +395,6 @@ pub const Named = struct {
 
 pub const max_named_files = 64;
 
-/// The files a hook's command names, resolved and sorted. The caller owns them.
-/// A word that is only the target of an output redirect (`>`, `>>`, `2>`, `&>`, `>|`, `>&`) is not named: the
-/// command writes that file and does not run it. An input redirect target is named, since `sh < script.sh` runs
-/// the file. A path the command writes is left out everywhere in that command, even where it also appears as a
-/// plain word, such as the `[ -s state ]` of a hook that counts its runs, unless the command runs it: it is the
-/// program of a simple command, or the first operand of sh, bash, zsh, dash, ksh, source, or `.`. A word with no
-/// `/` is named when the hook's working directory, the workspace root, holds it as a regular file, so `sh check.sh`
-/// names `check.sh`.
 pub fn namedFiles(
     alloc: std.mem.Allocator,
     command: hooks.config.Command,
@@ -493,14 +408,12 @@ pub fn namedFiles(
     }
     var words: std.ArrayList([]const u8) = .empty;
     defer words.deinit(alloc);
-    // Parallel to `words`: what each word is for.
     var roles: std.ArrayList(WordRole) = .empty;
     defer roles.deinit(alloc);
 
     switch (command) {
         .shell => |text| try splitShellWords(alloc, &words, &roles, &owned, text),
         .argv => |items| {
-            // An exec-form item is one word as written; it is never split. The first item is the program.
             for (items, 0..) |item, index| {
                 try words.append(alloc, item);
                 try roles.append(alloc, if (index == 0) .program else .argument);
@@ -508,7 +421,6 @@ pub fn namedFiles(
         },
     }
 
-    // The paths the command writes, and the paths it runs, resolved the way every named word is.
     var written: std.ArrayList([]u8) = .empty;
     defer freePaths(alloc, &written);
     var run: std.ArrayList([]u8) = .empty;
@@ -537,13 +449,9 @@ pub fn namedFiles(
         result.deinit(alloc);
     }
     for (words.items, roles.items) |raw, role| {
-        // The command writes this file and runs none of it, so it is not a file the hook runs. A file descriptor
-        // is no file.
         if (role == .output_target or role == .descriptor) continue;
         const named = (try resolveWord(alloc, raw, workspace_root, home)) orelse continue;
-        // A bare word names a file only when the workspace holds it as a regular file.
         const absent = named.bare and !isRegularFile(named.path);
-        // A path the command writes is state, not code, unless the command runs it too.
         const state = containsPath(written.items, named.path) and !containsPath(run.items, named.path);
         if (absent or state) {
             alloc.free(named.path);
@@ -575,7 +483,6 @@ pub fn namedFiles(
     return .{ .files = try result.toOwnedSlice(alloc), .dropped = dropped };
 }
 
-/// Whether `path` is a regular file now. A directory, a missing path, or a file of another kind is not.
 fn isRegularFile(file_path: []const u8) bool {
     const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), file_path, .{}) catch return false;
     return stat.kind == .file;
@@ -592,34 +499,18 @@ fn appendOwned(alloc: std.mem.Allocator, list: *std.ArrayList([]u8), text: []u8)
     };
 }
 
-/// What a word of a shell command is for.
 const WordRole = enum {
-    /// Any other word: an argument, an input redirect's target, a keyword, or an assignment before a command.
     argument,
-    /// The target of an output redirect: the command writes it.
     output_target,
-    /// The first word of a simple command: the program it runs.
     program,
-    /// The file descriptor after `<&`, such as `0` or `-`. It names no file and is no operand of a runner.
     descriptor,
 };
 
-/// Splits a shell command into words and copies each into `owned`. `roles` gets one role per word.
-/// Quotes group a word, and the quote characters are removed: text inside single quotes is literal up to the next
-/// single quote, and text inside double quotes is literal up to the next unescaped double quote, where `\"` and `\\`
-/// stand for `"` and `\`. Outside quotes a backslash takes the next character as written. White space and operators
-/// inside quotes stay in the word. An unclosed quote takes the rest of the text as one word, so the command names
-/// more files, not fewer. A command separator (a newline, `;`, `(`, `)`, a backquote, `|`, or `&`) ends a simple
-/// command, so the next word that is not a keyword or an assignment is that command's program. The `|` or `&` of
-/// `>|`, `>&`, or `<&` is no separator.
 const ShellQuote = enum { none, single, double };
 
 const SplitState = struct {
-    /// Set by an output redirect until the next word ends.
     output_next: bool = false,
-    /// Set by `<&` until the next word ends: that word is a file descriptor, such as `0` or `-`.
     descriptor_next: bool = false,
-    /// True until a program is read: the next word that is not a keyword or an assignment is one.
     command_start: bool = true,
 };
 
@@ -681,9 +572,6 @@ fn splitShellWords(
                 try finishShellWord(alloc, words, roles, owned, &current, &state);
                 state.output_next = false;
             },
-            // `>|` and `>&` continue an output redirect, and `<&` an input one. Any other `|` or `&` ends the
-            // command, `&>` too: hooks run in `/bin/sh`, and dash reads `cmd &>out x` as `cmd &` and then
-            // `>out x`, which runs `x`.
             '|', '&' => {
                 if (c == '&' and previous == '<') {
                     state.descriptor_next = true;
@@ -700,7 +588,6 @@ fn splitShellWords(
     try finishShellWord(alloc, words, roles, owned, &current, &state);
 }
 
-/// Ends the word being read, if there is one, and records its role.
 fn finishShellWord(
     alloc: std.mem.Allocator,
     words: *std.ArrayList([]const u8),
@@ -726,7 +613,6 @@ fn finishShellWord(
     current.clearRetainingCapacity();
 }
 
-/// Keywords that come before a command without being one, and `NAME=value` assignments.
 fn isKeywordOrAssignment(word: []const u8) bool {
     const keywords = [_][]const u8{ "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}" };
     for (keywords) |keyword| {
@@ -741,7 +627,6 @@ fn isKeywordOrAssignment(word: []const u8) bool {
     return true;
 }
 
-/// Whether a program runs the file its first operand names: a shell, or `source` and `.`.
 fn isRunner(program: []const u8) bool {
     const base = if (std.mem.findScalarLast(u8, program, '/')) |slash| program[slash + 1 ..] else program;
     const runners = [_][]const u8{ "sh", "bash", "zsh", "dash", "ksh", "source", "." };
@@ -751,11 +636,8 @@ fn isRunner(program: []const u8) bool {
     return false;
 }
 
-/// A word resolved the way every named file is: `~`, `$HOME`, and fx's project variables expanded, a relative
-/// path joined to the workspace root, and `.` and `..` resolved. `bare` is true when the word has no `/`.
 const ResolvedWord = struct { path: []u8, bare: bool };
 
-/// The caller frees `path`. Null when the word needs a home directory that is not known.
 fn resolveWord(
     alloc: std.mem.Allocator,
     raw: []const u8,
@@ -806,7 +688,6 @@ fn keepWord(
     try words.append(alloc, owned.items[owned.items.len - 1]);
 }
 
-/// Expands fx's project variables and `~/` in one word. The caller owns a non-null result.
 fn substitute(
     alloc: std.mem.Allocator,
     raw: []const u8,
@@ -840,7 +721,6 @@ fn substitute(
     return text;
 }
 
-/// Replaces every `needle` with `replacement`, freeing `text` when it copies.
 fn replace(
     alloc: std.mem.Allocator,
     text: []u8,
@@ -863,7 +743,6 @@ fn replace(
     return out.toOwnedSlice(alloc);
 }
 
-/// The trust digest of one hook.
 pub fn digest(
     alloc: std.mem.Allocator,
     hook: *const hooks.config.Hook,
@@ -890,12 +769,6 @@ pub fn digest(
     return out;
 }
 
-/// Hashes what fx found at one path: a file's content; for a file too large to
-/// read, its size and its change and modification times; a word for a path that
-/// is missing or that fx could not read; or the word `not_regular` for any other
-/// kind of file. A FIFO, device, or socket is never opened: an open of a FIFO
-/// that no writer has opened waits forever, and the loader hashes every named
-/// file on each refresh (review 6a).
 fn hashFile(alloc: std.mem.Allocator, hasher: *Sha256, file_path: []const u8) std.mem.Allocator.Error!void {
     const io = io_mod.getIo();
 
@@ -913,8 +786,6 @@ fn hashFile(alloc: std.mem.Allocator, hasher: *Sha256, file_path: []const u8) st
 
     if (stat.size > max_content_bytes) {
         hashTag(hasher, "large", file_path);
-        // A rewrite at the same size keeps the size, so the change and modification
-        // times stand in for the content.
         const text = try alloc.print("{d} {d} {d}", .{ stat.size, stat.ctime.nanoseconds, stat.mtime.nanoseconds });
         defer alloc.free(text);
         hasher.update(text);
@@ -950,14 +821,11 @@ fn hashTag(hasher: *Sha256, tag: []const u8, file_path: []const u8) void {
     hasher.update(&zero);
 }
 
-/// Whether `ai_agent`, the value of the AI_AGENT variable, means the caller is
-/// fx's own agent, which may not give trust.
 pub fn refusedForAgent(ai_agent: ?[]const u8) bool {
     const value = ai_agent orelse return false;
     return std.mem.eql(u8, value, "fx");
 }
 
-/// Lowercase hex of a digest.
 pub fn hex(value: [Sha256.digest_length]u8) [hex_length]u8 {
     const digits = "0123456789abcdef";
     var text: [hex_length]u8 = undefined;
@@ -968,13 +836,11 @@ pub fn hex(value: [Sha256.digest_length]u8) [hex_length]u8 {
     return text;
 }
 
-/// Writes a fixture file that load accepts: mode 0600.
 fn writeFixture(alloc: std.mem.Allocator, file_path: []const u8, text: []const u8) !void {
     try io_mod.writeFileAtomic(alloc, file_path, text);
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
 }
 
-/// A shell command for a test; namedFiles never writes through the slice.
 fn shellCommand(text: []const u8) hooks.config.Command {
     return .{ .shell = @constCast(text) };
 }
@@ -1077,7 +943,6 @@ test "an agent's trust saves its mark, a person's trust saves none, and a person
     defer store.deinit(alloc);
     try std.testing.expect(try store.trustHook(alloc, agent_digest, "agent hook", "", .agent));
     try std.testing.expect(try store.trustHook(alloc, person_digest, "person hook", "", .person));
-    // The same trust again changes nothing, and the agent cannot take over a person's trust.
     try std.testing.expect(!try store.trustHook(alloc, agent_digest, "agent hook", "", .agent));
     try std.testing.expect(!try store.trustHook(alloc, person_digest, "person hook", "", .agent));
     try save(alloc, file_path, &store);
@@ -1093,7 +958,6 @@ test "an agent's trust saves its mark, a person's trust saves none, and a person
     try std.testing.expect(loaded.trustedByAgent(agent_digest));
     try std.testing.expect(!loaded.trustedByAgent(person_digest));
 
-    // The person's trust replaces the agent's mark.
     try std.testing.expect(try store.trustHook(alloc, agent_digest, "agent hook", "", .person));
     try std.testing.expect(!store.trustedByAgent(agent_digest));
 }
@@ -1142,7 +1006,6 @@ test "a trust file that is a FIFO is refused at once, without waiting for a writ
     defer alloc.free(file_path);
     const file_path_z = try alloc.dupeSentinel(u8, file_path, 0);
     defer alloc.free(file_path_z);
-    // No writer ever opens the FIFO, so a plain open of it would never return.
     try testing_fifo.makeFifo(file_path_z.ptr);
 
     try std.testing.expectError(error.TrustFileNotRegular, load(alloc, file_path));
@@ -1207,7 +1070,6 @@ test "an old trust file without a disabled list loads with none, and a bad list 
     defer loaded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), loaded.disabled.items.len);
 
-    // A list of the wrong shape makes the file invalid, as any other bad field does.
     try writeFixture(alloc, file_path, "{\"version\":1,\"trusted\":[],\"disabled\":\"lint\"}");
     try std.testing.expectError(error.TrustFileInvalid, load(alloc, file_path));
     try writeFixture(alloc, file_path, "{\"version\":1,\"trusted\":[],\"disabled\":[{\"workspace\":\"/w\"}]}");
@@ -1227,7 +1089,6 @@ test "setDisabled false clears the entry, and recording twice keeps one" {
     try std.testing.expect(!store.isDisabled("/work/app", "lint"));
     try std.testing.expectEqual(@as(usize, 0), store.disabled.items.len);
 
-    // Clearing a hook that is not disabled changes nothing.
     try store.setDisabled(alloc, "/work/app", "lint", false);
     try std.testing.expectEqual(@as(usize, 0), store.disabled.items.len);
 }
@@ -1355,9 +1216,7 @@ test "the word after <& is a file descriptor, and &> still ends the command" {
         .{ .text = "sh <&0 ./hook.sh", .roles = &.{ .program, .descriptor, .argument } },
         .{ .text = "cat <& - ./x", .roles = &.{ .program, .descriptor, .argument } },
         .{ .text = "sh <&0 >&2 ./hook.sh", .roles = &.{ .program, .descriptor, .output_target, .argument } },
-        // An escaped `<` is a word of its own text, so the `&` after it is a background job.
         .{ .text = "a \\<&./b", .roles = &.{ .program, .argument, .program } },
-        // `&>` ends the command: dash, a common `/bin/sh`, reads it as `&` and then `>`, so `./state` runs.
         .{ .text = "cat &>/dev/null ./state", .roles = &.{ .program, .output_target, .program } },
     }) |case| {
         var owned: std.ArrayList([]u8) = .empty;
@@ -1463,7 +1322,6 @@ test "a bare word names nothing unless the workspace holds it as a regular file"
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
 
-    // `python3` and `hook.py` are not in the workspace, and `lib` is a directory: none is named.
     var named = try namedFiles(alloc, shellCommand("python3 hook.py lib"), workspace, null);
     defer named.deinit(alloc);
     try expectNamed(alloc, named, workspace, &.{}, 0);
@@ -1477,14 +1335,12 @@ test "quotes keep white space and operators in a word, and an unclosed quote tak
         try expectNamed(alloc, named, "/w", &.{"a b.sh"}, 0);
     }
     {
-        // The `;` inside the quotes is part of the word, so only `/w/c.sh` is a separate word.
         var named = try namedFiles(alloc, shellCommand("echo \"a;b\" /w/c.sh"), "/w", null);
         defer named.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 1), named.files.len);
         try std.testing.expectEqualStrings("/w/c.sh", named.files[0]);
     }
     {
-        // The quote never closes, so `/w/x y.sh` is the whole rest of the text, one word.
         var named = try namedFiles(alloc, shellCommand("sh \"/w/x y.sh"), "/w", null);
         defer named.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 1), named.files.len);
@@ -1526,9 +1382,6 @@ test "a hook that tests its state file and appends to it keeps its trust after t
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
 
-    // The command reads `./state` in a test and appends to it. The append makes `./state` a file the command
-    // writes, so it is state, not code: the collection leaves it out, and the write does not change the digest.
-    // The path has a `/`, so it is named whether or not it exists: only the redirect rule keeps it out.
     const text = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"if [ ! -s ./state ]; then echo again; fi; echo run >> ./state\"}]}]}}";
     var project_file = try hooks.config.parse(alloc, text, .{ .layer = .project });
     defer project_file.deinit(alloc);
@@ -1556,7 +1409,6 @@ test "a file the command writes and also runs stays named, and a change to it ne
     defer alloc.free(script);
     try writeFixture(alloc, script, "echo 1\n");
 
-    // The command writes run.sh through a quoted, relative path, and runs it by its bare name.
     const text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"sh run.sh > \\\"./run.sh\\\"\"}]}]}}";
     var project_file = try hooks.config.parse(alloc, text, .{ .layer = .project });
     defer project_file.deinit(alloc);
@@ -1582,13 +1434,11 @@ test "a program after a keyword or an assignment is the program of its command, 
     defer alloc.free(script);
     try writeFixture(alloc, script, "echo 1\n");
     {
-        // `sh` runs run.sh after `then`, a keyword, so it is that command's program.
         var named = try namedFiles(alloc, shellCommand("if true; then sh run.sh; fi; echo x > run.sh"), workspace, null);
         defer named.deinit(alloc);
         try expectNamed(alloc, named, workspace, &.{"run.sh"}, 0);
     }
     {
-        // An assignment before the program does not end the command's slot.
         var named = try namedFiles(alloc, shellCommand("FLAG=1 sh run.sh > run.sh"), workspace, null);
         defer named.deinit(alloc);
         try expectNamed(alloc, named, workspace, &.{"run.sh"}, 0);
@@ -1688,7 +1538,6 @@ test "a large named file counts its change and modification times, so a same-siz
     defer named.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), named.files.len);
 
-    // A sparse file just over the cap. Only one byte is written, at offset 0.
     var file = try tmp.dir.createFile(io, "workspace/big.bin", .{});
     defer file.close(io);
     try file.setLength(io, max_content_bytes + 1);
@@ -1839,7 +1688,6 @@ test "a hook whose named file is a FIFO hashes at once, and differs from a regul
     defer alloc.free(script);
     const script_z = try alloc.dupeSentinel(u8, script, 0);
     defer alloc.free(script_z);
-    // Nothing ever opens the FIFO for writing, so an open that waits for a writer never returns.
     try testing_fifo.makeFifo(script_z.ptr);
 
     const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./scripts/pipe\"}]}]}}";
@@ -1877,7 +1725,6 @@ test "a save passes the temp names that interrupted saves left behind" {
     var store = Store{};
     defer store.deinit(alloc);
     try store.add(alloc, value, "a hook");
-    // Eight leftovers used to fill every name `save` tried; forty fill any short fixed list.
     for ([_]usize{ 8, 40 }) |leftovers| {
         for (0..leftovers) |index| {
             const leftover = try alloc.print("{s}.tmp.{d}", .{ file_path, index });

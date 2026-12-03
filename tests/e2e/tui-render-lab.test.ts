@@ -141,7 +141,6 @@ test("native render-lab scenarios require explicit opt-in", () => {
 
 test.skipIf(SKIP)("a render-lab tmux server ignores the developer's tmux config", () => {
   outDir = mkdtempSync(join(tmpdir(), "fx-render-lab-tmux-config-test-"));
-  // render-lab reads the whole scrollback, so a short history would cut it.
   const hostileConfig = "set -g history-limit 1\nset -g remain-on-exit-format 'HOSTILE'\n";
   writeFileSync(join(outDir, ".tmux.conf"), hostileConfig);
   mkdirSync(join(outDir, ".config", "tmux"), { recursive: true });
@@ -157,7 +156,6 @@ test.skipIf(SKIP)("a render-lab tmux server ignores the developer's tmux config"
     execFileSync("tmux", ["-L", socket, ...renderLabSessionArgs("render-lab", 80, 24, outDir, "sleep 30")], {
       env: { ...process.env, HOME: outDir, XDG_CONFIG_HOME: join(outDir, ".config") },
     });
-    // tmux's defaults, from a server that loads no config at all.
     execFileSync("tmux", ["-L", referenceSocket, "-f", "/dev/null", "new-session", "-d", "-s", "render-lab", "sleep 30"]);
     expect(state(socket)).toBe(state(referenceSocket));
   } finally {
@@ -171,7 +169,6 @@ test.skipIf(SKIP)("a render-lab tmux server ignores the developer's tmux config"
 
 test("a render-lab pane starts without the names TmuxSession clears and keeps its own values", () => {
   outDir = mkdtempSync(join(tmpdir(), "fx-render-lab-pane-env-test-"));
-  // The probe takes the shell's place and prints the environment it gets.
   const probe = join(outDir, "probe");
   writeFileSync(probe, "#!/bin/sh\nenv\n", { mode: 0o755 });
   const inherited = Object.fromEntries(DEFAULT_UNSET_ENV_KEYS.map((key) => [key, `stale-${key.toLowerCase()}`]));
@@ -507,7 +504,6 @@ test("render-lab analyzer rejects expanded command marker corruption", () => {
   ];
   for (const entry of cases) {
     const grid = [
-      // The expanded view shows the command in full.
       "● Ran sleep 1; i=1",
       "────────────────",
       "❯",

@@ -1,12 +1,4 @@
 
-// Runs fx on a pseudo-terminal, waits for a line of output, then hangs the
-// terminal up by closing its master, and reports how fx exited. Test helper
-// only: it starts fx in its own session without a controlling terminal, as
-// cli.test.ts does, so closing the master sends no SIGHUP.
-//
-// Each descriptor can go elsewhere: stdout can be a file the run returns, and
-// stderr can be the terminal, or a terminal that is already hung up before fx
-// starts, so a run shows which descriptor a command waits on.
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -94,11 +86,8 @@ const SCRIPT = [
 
 export type HangupRun = {
   status: number | null;
-  /** fx's stderr when it went to a file. */
   stderr: string;
-  /** fx's stdout when it went to a file. */
   stdout: string;
-  /** Everything read back from the terminal, when stdout or stderr was on it. */
   terminalOutput: string;
   needleSeen: boolean;
   exitedWhileLive: boolean;
@@ -111,13 +100,9 @@ export async function runUntilTerminalHangsUp(opts: {
   cwd: string;
   env: Record<string, string | undefined>;
   needle: string;
-  /** stdin is the terminal (default `pty`), or a terminal that hung up before fx started (`closed`). */
   stdin: "pty" | "devnull" | "pipe" | "closed";
-  /** stdout goes to the terminal (default) or to a file that the run returns. */
   stdout?: "pty" | "file";
-  /** stderr goes to a file (default), to the terminal, or to a terminal that hung up before fx started. */
   stderr?: "file" | "pty" | "closed";
-  /** How long fx must keep running on the live terminal after the needle appears. */
   holdMs?: number;
   timeoutMs?: number;
   exitMs?: number;

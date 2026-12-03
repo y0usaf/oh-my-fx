@@ -5,7 +5,6 @@ const turns = new Map();
 const errors = [];
 let seen = 0;
 
-/** Opt-in observation for the existing durability/steering conformance drivers. */
 export const testHooks = enabled
   ? {
       onEvent(event) {

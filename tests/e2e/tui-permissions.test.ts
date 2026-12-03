@@ -368,8 +368,6 @@ function replyTurn(id: string, delta: string) {
   ]);
 }
 
-// The text of the request's last user message, and whether the request ends
-// with a tool result, so a turn can answer its own tool call.
 function lastUserMessage(body: string): { text: string; endsWithToolResult: boolean } {
   const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
   const prompt = request.prompt ?? [];
@@ -446,8 +444,6 @@ describe.skipIf(!tmuxAvailable())("shell approval epoch while the prompt is open
 
       await session.sendKeys("1");
       await session.sendKeys("Enter");
-      // fx either refuses the command or asks again. A second prompt is
-      // denied, so that the turn can finish.
       const settled = await session.waitForPane(
         (pane) => pane.includes("DONE_CHECK") || approvalPromptCount(pane) > promptsBeforeAnswer,
         TIMEOUT,
@@ -658,8 +654,6 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       expect(stdoutBeforeDecision.indexOf("\x1b[?1049l")).toBe(-1);
       const publishedBeforeApproval = stdoutBeforeDecision.slice(0, approvalEnter)
         .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").includes(marker);
-      // Complete blocks may publish before approval and be repainted as review
-      // context. Only text not yet published must stay out of the owned screen.
       if (!publishedBeforeApproval) {
         expect(stdoutBeforeDecision.slice(approvalEnter)
           .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")).not.toContain(marker);
@@ -1266,8 +1260,6 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const cases = [
         {
           name: "denied",
-          // The group's only call is its header, which says it was denied
-          // and names the file it would have written.
           outcome: "● Denied marker-denied.txt",
           resolve: async (session: TmuxSession) => {
             await decide(session, 3);
@@ -1697,7 +1689,6 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         await session.waitForText(`${selection} marker complete`, TIMEOUT);
         expect(readFileSync(target, "utf8")).toBe("after\n");
         const scrollback = await session.captureFullScrollbackEscapes();
-        // The file name links to the file, so the match skips the link.
         const row = scrollback.split("\n").find((line) => {
           const text = line.replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
           return text.includes("Edited marker.txt") && text.includes("+1") && text.includes("-1");
@@ -1751,8 +1742,6 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       });
 
       await session.sendText("Edit the long path fixture twice.");
-      // Both edits change one file, so they share one row, which is the
-      // group's line. It shows the file by name, not its path.
       await session.waitForPane(
         (pane) => pane.includes("long path edits complete") && /^● Edited edit-row-fixture/m.test(pane),
         TIMEOUT,
@@ -1763,12 +1752,10 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const rows = grid.filter((line) => line.startsWith("● Edited edit-row-fixture"));
       expect(rows).toHaveLength(1);
       expect([...rows[0]!.trimEnd()].length).toBeLessThanOrEqual(width);
-      // The name clips; the added-up counts and the merge note stay.
       expect(rows[0]!.trimEnd()).toMatch(/^● Edited edit-row-fixture\S*… \+2\/-2 · 2 edits$/);
       expect(grid.some((line) => line.includes("packages/"))).toBe(false);
 
       const escapes = await session.capturePaneEscapes();
-      // The counts keep their colors after the clipped name.
       const styledRows = escapes.split("\n").filter((line) => line.includes("Edited ") && line.includes("edit-row-fixture"));
       expect(styledRows).toHaveLength(1);
       expect(styledRows[0]).toContain("\x1b[38;5;71m+2");
@@ -1894,8 +1881,6 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
 
       await session.sendKeys("C-o");
       await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
-      // Page to the tail of the second diff; the page count varies with
-      // session and network record height at the top of the transcript.
       let fullSecond = await session.capturePane();
       for (let page = 0; page < 24 && !fullSecond.includes("CTRL_O_SECOND_060"); page += 1) {
         await session.sendHexBytes(["1b", "5b", "36", "7e"]);

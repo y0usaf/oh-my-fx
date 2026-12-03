@@ -1,12 +1,10 @@
 const std = @import("std");
 
-/// When a process started, as a macOS token records it.
 pub const MacOSStart = struct { seconds: u64, microseconds: u64 };
 
 pub const ProcessInstanceToken = struct {
     bytes: [128]u8 = undefined,
     len: u8 = 0,
-    /// Set for a macOS token and null for any other.
     macos_start: ?MacOSStart = null,
 
     pub fn parse(text: []const u8) !ProcessInstanceToken {

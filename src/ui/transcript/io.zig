@@ -1,10 +1,3 @@
-// Host contract:
-// - fields: stdout_file, shadow_vt, shadow_vt_alloc, layout,
-//   viewport_top_row, installed pre-fx document state
-// This module owns the normal frame sink. Exact probes, lifecycle controls,
-// titles, crash recovery, and noninteractive output stay with their domain
-// owners.
-
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
 const record_tape = @import("../../core/workspace/record_tape.zig");
@@ -23,7 +16,6 @@ pub fn enableShadowVt(shell: anytype, alloc: Allocator) !void {
     const grid = try alloc.create(vt_emulator.Grid);
     errdefer alloc.destroy(grid);
     grid.* = try vt_emulator.Grid.init(alloc, cols, rows);
-    // The render oracle needs committed cells, not deferred sync state.
     grid.defer_sync_updates = false;
     grid.autowrap = false;
     shell.shadow_vt = grid;
@@ -39,10 +31,6 @@ pub fn disableShadowVt(shell: anytype) void {
     }
 }
 
-/// Writes `bytes` to the terminal. A write that fails because the terminal
-/// hung up reports `error.TerminalHungUp` (`terminal_hangup.terminalGone`), so the
-/// frame commit can close fx as a hang-up; every other failure reports its own
-/// error.
 pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) terminal_diff.FrameSinkWriteResult {
     var accepted_bytes: usize = 0;
     while (accepted_bytes < bytes.len) {
@@ -144,7 +132,6 @@ test "writeFrameBytes reports a terminal that hung up as a hang-up" {
     var metrics: Metrics = .{};
     try std.testing.expect(writeFrameBytes(&shell, &metrics, "abc") == .complete);
 
-    // The window closes: its side of the pty goes away.
     master.?.close(io_mod.getIo());
     master = null;
     switch (writeFrameBytes(&shell, &metrics, "abc")) {

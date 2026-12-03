@@ -1,18 +1,3 @@
-// Host contract:
-// - fields: command_output_blocks, folded_command_blocks,
-//   command_output_display, command_output_render,
-//   entries, transcript, transcript_band_dirty, replaceable_last_line,
-//   replaceable_start, footer_viewport, viewport_top_row, cursor_row,
-//   cursor_col, layout
-// - methods: assertCanMutateTranscript, appendRawBytesEntryClassified,
-//   attachCommandOutputEntryForLifecycle,
-//   writeRecordedCommandOutputChunkAtomic,
-//   flushRecordedCommandOutputSummaryAtomic,
-//   rebuildTranscriptCacheFromEntries,
-//   rebuildTranscriptCacheAfterStructuredRewrite,
-//   recomputeCursorFromTranscript, pruneOrphanedCommandState,
-//   pruneOrphanedCommandStateAndReport
-
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -104,8 +89,6 @@ pub const CommandOutputBlock = struct {
     overflow_record_visible: [2]bool = .{ false, false },
     retention_overflow: bool = false,
     tail_trimmed: bool = false,
-    /// First retained record whose text became incomplete at the structured
-    /// cap. Records before this index are stable for active Ctrl-O projection.
     overflow_line_index: ?usize = null,
     pruned_ranges: std.ArrayList(CommandOutputPrunedRange) = .empty,
     live_entry_ids: std.ArrayList(u32) = .empty,
@@ -348,9 +331,6 @@ const PreparedCanonicalBatch = struct {
     }
 };
 
-/// One owner-level decision for both direct and recorded command-output writes.
-/// Prepared canonical buffers remain owned by this value until apply transfers
-/// them into the transcript block.
 pub const PreparedCommandOutputMutation = union(enum) {
     decode,
     overflow_fragment: usize,
@@ -868,8 +848,6 @@ pub fn flushCommandOutputSummaryUncommitted(
     );
     var retention_changed = false;
     if (record) {
-        // Completion makes the block pruneable; retention must not treat
-        // a terminal count-only block as still active.
         if (was_displayed) {
             shell.notebook.command_output_display.open_command_block = null;
         }
@@ -885,9 +863,6 @@ pub fn flushCommandOutputSummaryUncommitted(
     return retention_changed;
 }
 
-/// Finish one detached historical command block without rebuilding or
-/// retaining the growing transcript. A resume projection synchronizes all
-/// command entries once during finalization.
 pub fn flushCommandOutputSummaryDetached(
     shell: anytype,
     alloc: Allocator,
@@ -1184,10 +1159,6 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
             const stream_index = commandStreamIndex(self.stream);
             var block = &self.shell.notebook.command_output_blocks.items[self.block_index];
             const line_index = block.open_line_indices[stream_index] orelse {
-                // A descriptor-capped record has no retained line to clear,
-                // but it is still the same logical record after a bare CR.
-                // Keep the open marker so the replacement bytes do not count
-                // a second record.
                 block.overflow_record_visible[stream_index] = false;
                 return;
             };
@@ -1327,8 +1298,6 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
     };
 }
 
-/// True when `Shell` keeps its transcript content in a `notebook` field that
-/// has `name`.
 fn hasNotebookField(comptime Shell: type, comptime name: []const u8) bool {
     if (!@hasField(Shell, "notebook")) return false;
     return @hasField(@FieldType(Shell, "notebook"), name);
@@ -1342,9 +1311,6 @@ fn commandOutputRetentionCap(shell: anytype) usize {
         std.math.maxInt(usize);
 }
 
-/// What one command's output holds in memory. Each command is bounded on its
-/// own: the transcript window holds a whole compaction cycle, so the
-/// transcript's total is not the measure.
 fn retainedCommandOutputBytes(shell: anytype, block_index: usize) usize {
     if (commandOutputRetentionCap(shell) == std.math.maxInt(usize)) return 0;
     return commandOutputBlockRetainedBytes(shell.notebook.command_output_blocks.items[block_index]);
@@ -1362,10 +1328,8 @@ test "command output admission measures only its own command" {
     try shell.notebook.command_output_blocks.append(std.testing.allocator, .{ .retained_text_bytes = 100 });
     try shell.notebook.command_output_blocks.append(std.testing.allocator, .{});
 
-    // An earlier command's output does not count against a new one.
     try std.testing.expectEqual(@as(usize, 100), retainedCommandOutputBytes(&shell, 0));
     try std.testing.expectEqual(@as(usize, 0), retainedCommandOutputBytes(&shell, 1));
-    // Unbounded, nothing is measured.
     shell.notebook.command_output_block_cap = std.math.maxInt(usize);
     try std.testing.expectEqual(@as(usize, 0), retainedCommandOutputBytes(&shell, 0));
 }
@@ -1628,9 +1592,6 @@ const CompactLinePlan = struct {
     hidden: bool = false,
 };
 
-/// Builds the block-wide compact command projection for the active width.
-/// Row admission is physical rather than callback/logical-line based, with at
-/// most five rows reserved for command output and its process presentation.
 pub fn renderCompactCommandOutput(
     alloc: Allocator,
     block: CommandOutputBlock,
@@ -1945,9 +1906,6 @@ fn processStatusRow(
     return alloc.dupe(u8, display_width.prefixByWidthIgnoringAnsi(full, cols));
 }
 
-/// Width-aware, uncapped projection for one retained logical command record.
-/// Both streams deliberately share the same neutral style; callers preserve
-/// stream order separately.
 pub fn renderFullCommandOutputRecord(
     alloc: Allocator,
     styles: Styles,
@@ -1964,8 +1922,6 @@ pub fn renderFullCommandOutputRecord(
     return out.toOwnedSlice(alloc);
 }
 
-/// One retained command record as Ctrl+O shows it: every row dimmed under
-/// the blank tool detail indent, with no rail.
 pub fn renderFullDetailCommandOutputRecord(
     alloc: Allocator,
     styles: Styles,
@@ -2017,8 +1973,6 @@ test "compact and full command output style every wrapped row" {
     defer alloc.free(full);
     try std.testing.expectEqualStrings(expected_rows ++ "\n", full);
 
-    // Ctrl+O's rows have no rail, only the detail indent; the tab still
-    // stops at the eighth column.
     const full_detail = try renderFullDetailCommandOutputRecord(alloc, styles, text, 16);
     defer alloc.free(full_detail);
     try std.testing.expectEqualStrings(

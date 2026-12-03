@@ -19,8 +19,6 @@ const DarwinPipeIdentity = struct {
     }
 };
 
-/// Kernel-owned command membership that survives environment replacement,
-/// exec, process-group changes, and forks. The caller owns `deinit`.
 pub const DarwinProcessWitness = struct {
     supervisor_fd: ?std.posix.fd_t,
     child_fd: ?std.posix.fd_t,
@@ -84,11 +82,7 @@ const Identity = union(enum) {
 const TrackedProcess = struct {
     pid: std.posix.pid_t,
     identity: Identity,
-    /// A stop pass stopped this process, and this tracker has not killed or
-    /// resumed it since.
     stopped: bool = false,
-    /// Already confirmed `.gone`; kept on macOS until the next lineage scan
-    /// so its `macos_unique_id` can adopt grandchildren without re-scanning it.
     exited: bool = false,
 };
 
@@ -111,9 +105,6 @@ pub const ActivityGrowth = struct {
     writes: bool = false,
 };
 
-/// Minimum CPU growth counted as active activity (10 ms, matching one Linux
-/// USER_HZ=100 clock tick so macOS's finer Mach timebase does not report
-/// momentary wakeups as sustained CPU work).
 const min_cpu_growth_ns: u64 = 10 * std.time.ns_per_ms;
 
 pub fn compareActivity(previous: ActivitySample, current: ActivitySample) ActivityGrowth {
@@ -128,8 +119,6 @@ pub const DeliverySummary = struct {
     incomplete: bool = false,
 };
 
-/// Signal delivery after a command completed naturally. `kept_detached`
-/// counts the daemons the latest pass left running.
 pub const CompletionDelivery = struct {
     delivery: DeliverySummary = .{},
     kept_detached: usize = 0,
@@ -147,19 +136,12 @@ const SessionState = union(enum) {
     unavailable,
 };
 
-/// How natural completion treats one live tracked process.
 const CompletionStanding = enum {
-    /// Still in the command's session, so natural completion stops it.
     attached,
-    /// Moved to its own session, the POSIX way a program becomes a daemon, so
-    /// natural completion leaves it running.
     detached,
-    /// Exited or replaced, so nothing remains to stop.
     gone,
 };
 
-/// A process whose session cannot be read stays attached, preserving
-/// containment when evidence is missing.
 fn completionStanding(
     command_session: std.posix.pid_t,
     session: SessionState,
@@ -207,13 +189,10 @@ const SystemSignalEffects = struct {
         return listProcessIds(alloc, out);
     }
 
-    /// Only macOS has the process table that the lineage scan reads.
     fn lineageScanSupported() bool {
         return builtin.target.os.tag == .macos;
     }
 
-    /// Fills `buffer` with the children of `parent_pid`, as proc_listchildpids
-    /// does. Returns its count, which is zero or less when the call fails.
     fn listChildren(parent_pid: std.posix.pid_t, buffer: []std.posix.pid_t) c_int {
         return Darwin.proc_listchildpids(
             parent_pid,
@@ -222,7 +201,6 @@ const SystemSignalEffects = struct {
         );
     }
 
-    /// Appends the task ids of `parent_pid`. A process that is gone has none.
     fn listTaskIds(
         alloc: Allocator,
         parent_pid: std.posix.pid_t,
@@ -232,9 +210,6 @@ const SystemSignalEffects = struct {
         defer alloc.free(task_path);
         var task_dir = (try openLinuxProcDir(task_path)) orelse return;
         defer task_dir.close(io_mod.getIo());
-        // The directory was just opened, so skip the rewind that `iterate`
-        // does first. gVisor fails that lseek with ENOENT once the process
-        // has exited, which would abort the whole scan.
         var tasks = task_dir.iterateAssumeFirstIteration();
         while (try tasks.next(io_mod.getIo())) |entry| {
             const tid = std.fmt.parseInt(std.posix.pid_t, entry.name, 10) catch continue;
@@ -243,8 +218,6 @@ const SystemSignalEffects = struct {
         }
     }
 
-    /// Appends the children that task `tid` of `parent_pid` lists. A task that
-    /// is gone lists none.
     fn listTaskChildren(
         alloc: Allocator,
         parent_pid: std.posix.pid_t,
@@ -268,9 +241,6 @@ const SystemSignalEffects = struct {
     }
 };
 
-/// Tracks a command root and descendants across new sessions or process
-/// groups. Identity checks guard both traversal and signaling against PID
-/// reuse.
 pub const Tracker = struct {
     alloc: Allocator,
     root: ?TrackedProcess = null,
@@ -280,12 +250,7 @@ pub const Tracker = struct {
     darwin_process_witness_fd: ?std.posix.fd_t = null,
     macos_root_started_at_us: ?u64 = null,
     last_macos_lineage_scan_ms: ?i64 = null,
-    /// True whenever at least one entry became `.gone` since the last full
-    /// macOS lineage scan completed, so compaction waits for a post-exit scan.
     macos_exited_unscanned: bool = false,
-    /// A scan skipped a process it could not read. The tracker never tracks
-    /// it, so no signal reaches it. The mark is for the trace: it does not
-    /// change what a signal pass returns.
     scan_incomplete: bool = false,
 
     pub fn init(alloc: Allocator) !Tracker {
@@ -377,16 +342,12 @@ pub const Tracker = struct {
         _ = try self.refreshLineageProcessesWith(SystemSignalEffects);
     }
 
-    /// Scans all processes on macOS to adopt orphaned descendants. Returns
-    /// `true` when the scan completed, or `false` when lineage scanning is
-    /// unsupported or `Effects.list` failed with a non-OOM error.
     fn refreshLineageProcessesWith(self: *Tracker, comptime Effects: type) !bool {
         if (!Effects.lineageScanSupported()) return false;
         var pids: std.ArrayList(std.posix.pid_t) = .empty;
         defer pids.deinit(self.alloc);
         Effects.list(self.alloc, &pids) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            // Without a pid list there is no lineage to find.
             else => return false,
         };
         const own = Effects.ownPid();
@@ -400,8 +361,6 @@ pub const Tracker = struct {
             }
         }
         self.last_macos_lineage_scan_ms = io_mod.awakeMilliTimestamp();
-        // The list covers every exit marked before it, so a completed scan clears
-        // the flag. An exit this loop marked came after the list, so the flag stays for the next scan.
         if (self.exitedCount() == exited_before) self.macos_exited_unscanned = false;
         return true;
     }
@@ -418,17 +377,10 @@ pub const Tracker = struct {
         return self.signalProcessesChecked(signal, null).delivered;
     }
 
-    /// `signalAll`, and whether a tracked process could not be read or
-    /// signalled. A caller that must tell "nothing was left to signal" from
-    /// "nothing could be signalled" needs both.
     pub fn signalAllChecked(self: *Tracker, signal: std.posix.SIG) DeliverySummary {
         return self.signalProcessesChecked(signal, null);
     }
 
-    /// Stops every tracked process, parents first, for a caller that kills
-    /// some of them another way, such as by process group, before this
-    /// tracker kills the rest. That kill resumes any stopped process that
-    /// neither kill reached.
     pub fn stopAll(self: *Tracker) void {
         self.stopProcessesWith(null, SystemSignalEffects);
     }
@@ -476,11 +428,6 @@ pub const Tracker = struct {
         return summary;
     }
 
-    /// Stops every tracked process before a SIGKILL. A parent whose child
-    /// dies before its own kill arrives would otherwise run its next command,
-    /// as `sleep 30; rm -rf out` does once `sleep` is gone. Parents stop
-    /// before their children, because a shell with job control also moves on
-    /// when its foreground job stops.
     fn stopProcessesWith(
         self: *Tracker,
         preserved_group: ?std.posix.pid_t,
@@ -495,7 +442,6 @@ pub const Tracker = struct {
         }
     }
 
-    /// Sends `signal` to each tracked process, children before parents.
     fn signalProcessesOnceWith(
         self: *Tracker,
         signal: std.posix.SIG,
@@ -526,10 +472,6 @@ pub const Tracker = struct {
         return summary;
     }
 
-    /// Resumes each process a stop pass stopped that the kill after it
-    /// skipped, so a stop never outlasts its kill. A process can leave the
-    /// command's session or process group after the stop pass reads it but
-    /// before its SIGSTOP lands, and the kill then leaves it alone.
     fn resumeStoppedWith(self: *Tracker, comptime Effects: type) void {
         var summary: DeliverySummary = .{};
         if (self.root) |*root| self.resumeIfStoppedWith(root, &summary, Effects);
@@ -600,8 +542,6 @@ pub const Tracker = struct {
         return false;
     }
 
-    /// Signals the tracked processes still in `command_session` and leaves
-    /// processes that moved to their own session running.
     pub fn signalAttached(
         self: *Tracker,
         signal: std.posix.SIG,
@@ -610,7 +550,6 @@ pub const Tracker = struct {
         return self.signalAttachedWith(signal, command_session, SystemSignalEffects);
     }
 
-    /// Reports whether any tracked process still in `command_session` is alive.
     pub fn anyAttachedAlive(
         self: *Tracker,
         command_session: std.posix.pid_t,
@@ -633,8 +572,6 @@ pub const Tracker = struct {
         return result;
     }
 
-    /// Stops the attached processes, parents first, for the reasons
-    /// `stopProcessesWith` gives.
     fn stopAttachedWith(
         self: *Tracker,
         command_session: std.posix.pid_t,
@@ -717,8 +654,6 @@ pub const Tracker = struct {
         if (process.exited) return .gone;
         const actual = Effects.capture(self.alloc, process.pid) catch |err| switch (err) {
             error.ProcessNotFound => return .gone,
-            // An unreadable process stays attached, so cleanup still tries
-            // to stop it and reports the failed attempt.
             else => return .attached,
         };
         if (!process.identity.eql(actual.identity) or !snapshotIsAlive(actual)) {
@@ -756,8 +691,6 @@ pub const Tracker = struct {
         for (tids.items) |tid| try self.appendLinuxTaskChildrenWith(parent, tid, Effects);
     }
 
-    /// Tracks the children of one task. The parent's identity is checked after
-    /// the read and before any child is tracked, so a reused parent adds none.
     fn appendLinuxTaskChildrenWith(
         self: *Tracker,
         parent: TrackedProcess,
@@ -790,10 +723,6 @@ pub const Tracker = struct {
         }
     }
 
-    /// Reads `pid` for a scan. Null means the scan has nothing to track: the
-    /// process is gone, or it exists and cannot be read, such as one a
-    /// setuid program owns. An unread process has no identity to check, so the
-    /// scan skips it and the tracker never signals it.
     fn scanSnapshotWith(
         self: *Tracker,
         pid: std.posix.pid_t,
@@ -810,7 +739,6 @@ pub const Tracker = struct {
     }
 
     fn noteUnreadable(self: *Tracker, pid: std.posix.pid_t) void {
-        // One line for each tracker: scans repeat many times a second.
         if (!self.scan_incomplete) {
             debug_trace.logf(
                 "process_tree",
@@ -848,9 +776,6 @@ pub const Tracker = struct {
                 return;
             }
             if (process.exited) continue;
-            // A macOS entry whose pid was reused died unseen. Its unique id
-            // still adopts its children in the next lineage scan, so keep it
-            // and track the reused process as a new entry.
             if (std.meta.activeTag(process.identity) == .macos_unique_id) {
                 process.exited = true;
                 self.macos_exited_unscanned = true;
@@ -865,10 +790,6 @@ pub const Tracker = struct {
         });
     }
 
-    /// Tracks each live process of `session` that this tracker does not track
-    /// yet, except the session's leader and this process. Returns how many it
-    /// added. A process whose session or identity cannot be read is never
-    /// signalled, and `summary` says it is incomplete.
     fn trackSessionWith(
         self: *Tracker,
         session: std.posix.pid_t,
@@ -888,9 +809,6 @@ pub const Tracker = struct {
                 if (err != error.ProcessNotFound) summary.incomplete = true;
                 continue;
             };
-            // Read after the identity: a process that is alive from this read
-            // until its signal is the one this read described, never a later
-            // owner of the pid.
             if (!inSessionWith(pid, session, summary, Effects)) continue;
             for (self.processes.items) |*process| {
                 if (process.pid != pid) continue;
@@ -962,13 +880,6 @@ pub const Tracker = struct {
 
     pub const macos_lineage_prune_interval_ms: i64 = 250;
 
-    /// Drops tracked descendants that have exited or whose PID was reused.
-    /// Keeps entries that temporarily cannot be read so cleanup still tries to
-    /// signal them. On macOS, marks `.gone` entries as exited in one pass and
-    /// scans process lineage at most once per `macos_lineage_prune_interval_ms`
-    /// before compacting them out so a live grandchild is adopted while its
-    /// exited parent's `macos_unique_id` is still in the list. During cooldown
-    /// or if the lineage scan fails, keeps all entries this round.
     pub fn pruneExited(self: *Tracker) void {
         if (comptime builtin.target.os.tag == .macos) {
             self.pruneMacOSExitedAt(io_mod.awakeMilliTimestamp(), SystemLineageScan);
@@ -1022,8 +933,6 @@ pub const Tracker = struct {
         if (!scanned) return;
         self.last_macos_lineage_scan_ms = now_ms;
 
-        // Only entries exited before the scan are dropped: its list covered them.
-        // An entry the scan marked stays, and sets the flag so the next prune scans first.
         var marked = false;
         var write_index: usize = 0;
         for (self.processes.items, 0..) |process, index| {
@@ -1068,19 +977,14 @@ pub const Tracker = struct {
         return total;
     }
 
-    /// Samples total CPU time and write bytes across `root_pid` (when
-    /// `include_root` is true) and all tracked descendants. Read errors for a
-    /// process count as zero activity and never fail the caller.
     pub fn sampleActivity(
         self: *Tracker,
         root_pid: std.posix.pid_t,
         include_root: bool,
     ) ActivitySample {
         if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return .{};
-        // Read errors mean a process vanished or denied access; partial tree samples stay valid.
         self.refresh(root_pid) catch {};
         if (comptime builtin.target.os.tag == .macos) {
-            // Best-effort witness scan; missing processes count as zero activity.
             self.refreshLineageProcesses() catch {};
         }
         var total: ActivitySample = .{};
@@ -1118,22 +1022,8 @@ pub const Tracker = struct {
     }
 };
 
-/// How many times `endSession` looks for members after a kill: a member can
-/// start another process while the kill runs.
 const session_end_passes: usize = 16;
 
-/// Kills every live process whose session is `session`, except the session's
-/// leader (the process with that pid, which the caller ends or keeps) and
-/// this process. A process that left the session with `setsid` is not in it
-/// and is not touched. Members are stopped before any is killed, as
-/// `Tracker.signalAll` does, and the session is read again after each kill.
-///
-/// The caller must own `session`: this process leads it, or holds its
-/// leader's identity, since the session id only names the session while a
-/// member lives, and a leader that is gone leaves nothing to check it by.
-/// A session this process belongs to without leading is refused. A process
-/// whose session or identity cannot be read is not signalled, and the summary
-/// says it is incomplete.
 pub fn endSession(alloc: Allocator, session: std.posix.pid_t) !DeliverySummary {
     return endSessionWith(alloc, session, SystemSignalEffects);
 }
@@ -1161,18 +1051,10 @@ fn endSessionWith(
         summary.delivered += pass_summary.delivered;
         summary.incomplete = summary.incomplete or pass_summary.incomplete;
     }
-    // Every pass found a member, so the last kill may have left new ones.
     summary.incomplete = true;
     return summary;
 }
 
-/// Whether no live process but the session's leader and this process belongs
-/// to `session`. Once that is true, nothing can join the session: a process
-/// enters a session only by being started by a member. A zombie member counts
-/// as gone, and a member whose session cannot be read counts as alive. A
-/// process list is not a snapshot: a member can start a process that a list
-/// already read past and then exit before the list reaches it. So the list is
-/// read twice, and both reads must find no member.
 pub fn sessionIsEmpty(alloc: Allocator, session: std.posix.pid_t) !bool {
     return sessionIsEmptyWith(alloc, session, SystemSignalEffects);
 }
@@ -1215,9 +1097,6 @@ fn sessionHasLiveMemberWith(
     return false;
 }
 
-/// Whether `pid` is in `session`. A process whose session cannot be read is
-/// not counted in it, since it is never signalled unread, and `summary` says
-/// it is incomplete. A process that ended is simply not in it.
 fn inSessionWith(
     pid: std.posix.pid_t,
     session: std.posix.pid_t,
@@ -1268,9 +1147,6 @@ fn captureDarwinPipeIdentity(
     return captureDarwinPipeIdentityWith(darwin_pidinfo.Libc, pid, fd);
 }
 
-/// Reads the pipe behind `fd` in `pid`. A zero or negative return reads errno:
-/// ESRCH means the process is gone, and any other errno means the pipe cannot
-/// be read.
 fn captureDarwinPipeIdentityWith(
     comptime Raw: type,
     pid: std.posix.pid_t,
@@ -1369,9 +1245,6 @@ fn readLinuxChildrenFile(file: std.Io.File, buffer: []u8) !usize {
 
 fn openLinuxProcDir(path: []const u8) !?std.Io.Dir {
     if (comptime builtin.target.os.tag != .linux) return error.ProcessTreeUnsupported;
-    // A process can disappear between identity validation and opening its
-    // procfs entry. The POSIX wrapper maps Linux's ESRCH to FileNotFound;
-    // std.Io currently treats ESRCH from directory opens as unexpected.
     const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{
         .ACCMODE = .RDONLY,
         .NOFOLLOW = true,
@@ -1400,8 +1273,6 @@ fn openLinuxProcFile(path: []const u8) !?std.Io.File {
     };
 }
 
-/// Appends the pid of every process the OS lists, in no particular order.
-/// A process can start or end while the list is read.
 fn listProcessIds(alloc: Allocator, out: *std.ArrayList(std.posix.pid_t)) !void {
     switch (builtin.target.os.tag) {
         .linux => try listLinuxProcessIds(alloc, out),
@@ -1427,7 +1298,6 @@ fn listMacOSProcessIds(alloc: Allocator, out: *std.ArrayList(std.posix.pid_t)) !
     return listMacOSProcessIdsWith(LibcAllPids, alloc, out);
 }
 
-/// The libc call behind `listMacOSProcessIds`. A test swaps it for a fake list.
 const LibcAllPids = struct {
     fn count(buffer: ?*anyopaque, buffer_size: c_int) c_int {
         return Darwin.proc_listallpids(buffer, buffer_size);
@@ -1449,7 +1319,6 @@ fn listMacOSProcessIdsWith(
     );
     if (count <= 0) return error.ProcessTreeInspectionFailed;
     const pids = buffer[0..@min(@as(usize, @intCast(count)), buffer.len)];
-    // Reserve the list once, so the appends below never regrow it (R6.3).
     try out.ensureUnusedCapacity(alloc, pids.len);
     for (pids) |pid| {
         if (pid > 0) out.appendAssumeCapacity(pid);
@@ -1462,8 +1331,6 @@ fn darwinGroupMemberIsLive(read: darwin_pidinfo.Read, pbi_status: u32) bool {
     return pbi_status != Darwin.process_status_zombie;
 }
 
-/// Returns how many live (non-zombie) processes currently belong to macOS
-/// process group `pgid`, or null when the kernel group query fails.
 pub fn darwinProcessGroupLiveMemberCount(pgid: std.posix.pid_t) ?usize {
     if (comptime builtin.target.os.tag != .macos) return null;
     return darwinProcessGroupLiveMemberCountWith(SystemLibproc, pgid);
@@ -1484,8 +1351,6 @@ fn darwinProcessGroupLiveMemberCountWith(comptime Libproc: type, pgid: std.posix
         const read = Libproc.pidInfoArg(raw_pid, Darwin.proc_pid_bsd_info, 1, std.mem.asBytes(&info));
         if (darwinGroupMemberIsLive(read, info.pbi_status)) live += 1;
     }
-    // `proc_listpids` caps its byte count at the buffer size, so a full buffer
-    // can hide live members beyond slot 64 even when all 64 returned slots are dead.
     if (live == 0 and count >= pids.len) return 1;
     return live;
 }
@@ -1543,17 +1408,14 @@ test "FXC-2260: darwinProcessGroupLiveMemberCount treats full buffer with dead s
     FakeLibproc.next_read = .{ .len = 0, .errno = .SRCH };
     try std.testing.expectEqual(@as(?usize, 0), darwinProcessGroupLiveMemberCountWith(FakeLibproc, 7));
 
-    // Full 64-slot buffer with all exited members must still return >= 1.
     FakeLibproc.list_bytes = @intCast(FakeLibproc.list_pids.len * @sizeOf(c_int));
     FakeLibproc.next_read = .{ .len = 0, .errno = .SRCH };
     try std.testing.expectEqual(@as(?usize, 1), darwinProcessGroupLiveMemberCountWith(FakeLibproc, 7));
 
-    // Full 64-slot buffer with all zombie members must also return >= 1.
     FakeLibproc.next_read = .{ .len = @sizeOf(Darwin.ProcBsdInfo), .errno = .SUCCESS };
     FakeLibproc.next_status = Darwin.process_status_zombie;
     try std.testing.expectEqual(@as(?usize, 1), darwinProcessGroupLiveMemberCountWith(FakeLibproc, 7));
 
-    // Unreadable members count individually even when the buffer is full.
     FakeLibproc.next_read = .{ .len = 0, .errno = .PERM };
     try std.testing.expectEqual(@as(?usize, 64), darwinProcessGroupLiveMemberCountWith(FakeLibproc, 7));
 }
@@ -1581,16 +1443,10 @@ test "FXC-2260: macOS darwinProcessGroupLiveMemberCount checks invalid, empty, a
     }
 }
 
-/// True when `pid` has exited, its parent has not collected it yet, and it
-/// started at the time the macOS identity token `token` names. The lookup that
-/// makes those tokens does not see an exited process that is still waiting to
-/// be collected, so its owner would take it for gone; this one does. It is
-/// false everywhere else, where the identity check sees such a process.
 pub fn exitedUncollectedSince(pid: std.posix.pid_t, token: process_identity.ProcessInstanceToken) bool {
     if (comptime builtin.target.os.tag != .macos) return false;
     const start = token.macos_start orelse return false;
     var info: Darwin.ProcBsdInfo = undefined;
-    // The last argument asks for exited processes as well.
     const read_len = darwin_pidinfo.Libc.proc_pidinfo(pid, Darwin.proc_pid_bsd_info, 1, &info, @sizeOf(Darwin.ProcBsdInfo));
     if (read_len != @sizeOf(Darwin.ProcBsdInfo)) return false;
     return info.pbi_status == Darwin.process_status_zombie and
@@ -1603,7 +1459,6 @@ test "an exited child that is not collected yet is found by its start time" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    // `cat` ends when its input does.
     var child = try std.process.spawn(io, .{
         .argv = &.{"cat"},
         .stdin = .pipe,
@@ -1627,7 +1482,6 @@ test "an exited child that is not collected yet is found by its start time" {
     try std.testing.expect(!exitedUncollectedSince(pid, token));
 }
 
-/// A macOS token for a process that started `started_us` microseconds after the epoch.
 fn testMacOSToken(started_us: u64) !process_identity.ProcessInstanceToken {
     var buffer: [128]u8 = undefined;
     return process_identity.ProcessInstanceToken.parse(try std.mem.print(
@@ -1637,26 +1491,19 @@ fn testMacOSToken(started_us: u64) !process_identity.ProcessInstanceToken {
     ));
 }
 
-/// How a child of this process ended.
 pub const ChildEnd = union(enum) {
     exited: u8,
-    /// Killed by a signal, whether or not it dumped core: the signal's number.
     signaled: u32,
 };
 
 extern "c" fn waitid(id_type: c_uint, id: c_uint, info: *std.c.siginfo_t, options: c_int) c_int;
 
-const wait_for_pid: c_uint = 1; // P_PID
-const wait_no_hang: c_int = 0x1; // WNOHANG
-const wait_exited: c_int = 0x4; // WEXITED
-/// WNOWAIT: report the child and leave it uncollected.
+const wait_for_pid: c_uint = 1;
+const wait_no_hang: c_int = 0x1;
+const wait_exited: c_int = 0x4;
 const wait_leave_waitable: c_int = if (builtin.target.os.tag == .linux) 0x1000000 else 0x20;
-const child_exited_code: i32 = 1; // CLD_EXITED
+const child_exited_code: i32 = 1;
 
-/// Blocks until `pid`, a child of this process, has ended, and tells how. The
-/// child stays uncollected: it remains a process table entry, so its pid, its
-/// process group id and its session id stay reserved for it until the owner
-/// collects it with `std.process.Child.wait`. Only that call may collect it.
 pub fn waitUntilExitedUncollected(pid: std.posix.pid_t) !ChildEnd {
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) {
         return error.ProcessTreeUnsupported;
@@ -1679,8 +1526,6 @@ pub fn waitUntilExitedUncollected(pid: std.posix.pid_t) !ChildEnd {
     return .{ .signaled = status };
 }
 
-/// Whether `pid` is a child of this process that has ended and is not
-/// collected yet. It collects nothing.
 pub fn exitedChildIsUncollected(pid: std.posix.pid_t) bool {
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return false;
     var info: std.c.siginfo_t = undefined;
@@ -1848,8 +1693,6 @@ test "checked signal delivery keeps vanished stale and excluded targets complete
     try std.testing.expect(!summary.incomplete);
 }
 
-/// Process 41 exists and cannot be read, like a process `sudo` owns. 42 reads
-/// fine, and every other process is gone.
 const UnreadableProcessEffects = struct {
     var sent: [4]std.posix.pid_t = undefined;
     var sent_count: usize = 0;
@@ -1868,7 +1711,6 @@ const UnreadableProcessEffects = struct {
         return 100;
     }
 
-    /// Lists no process, and counts each lineage scan that asks for the list.
     fn list(_: Allocator, _: *std.ArrayList(std.posix.pid_t)) !void {
         list_calls += 1;
     }
@@ -1976,7 +1818,6 @@ test "a refresh finds a tracked parent that can no longer be read and says incom
         .identity = .{ .linux_start_ticks = 41 },
     });
 
-    // The root ended, so only the tracked parent is read.
     try tracker.refreshWith(43, UnreadableProcessEffects);
 
     try std.testing.expect(tracker.scan_incomplete);
@@ -2005,7 +1846,6 @@ test "a refresh whose root cannot be read scans the lineage through the effects"
     try std.testing.expectEqual(@as(usize, 1), UnreadableProcessEffects.list_calls);
 }
 
-/// Passes allocations to `child` and counts the ones that ask for new memory.
 const CountingAllocator = struct {
     child: Allocator,
     allocs: usize = 0,
@@ -2034,7 +1874,6 @@ const CountingAllocator = struct {
     }
 };
 
-/// A libproc list of `count` pids, numbered from 1.
 const ManyPids = struct {
     var total: usize = 0;
 
@@ -2057,7 +1896,6 @@ test "a macOS pid list reserves its size once, so its appends never regrow it" {
     try listMacOSProcessIdsWith(ManyPids, counted.allocator(), &out);
 
     try std.testing.expectEqual(@as(usize, 2000), out.items.len);
-    // One allocation for the scratch buffer and one for the reserve.
     try std.testing.expect(counted.allocs <= 2);
 }
 
@@ -2073,8 +1911,6 @@ test "the real macOS pid list reserves its size once" {
     try std.testing.expect(counted.allocs <= 2);
 }
 
-/// A lineage scan over a fixed pid list and fixed snapshots. `list` and
-/// `capture` count their calls, so a test can see which ones ran.
 const LineageEffects = struct {
     const Entry = struct {
         pid: std.posix.pid_t,
@@ -2164,7 +2000,6 @@ test "a lineage scan treats any other pid-list failure as no lineage to find" {
 
 test "a lineage scan keeps finding parents until no new process joins" {
     LineageEffects.reset();
-    // Listed child first: 32 can join only after 31, and 31 only after 30.
     LineageEffects.listed = &.{ 32, 31, 30 };
     LineageEffects.entries = &.{
         .{ .pid = 30, .snapshot = .{ .identity = .{ .macos_unique_id = 30 }, .parent_pid = 1, .parent_unique_id = 10 } },
@@ -2183,7 +2018,6 @@ test "a lineage scan keeps finding parents until no new process joins" {
     try std.testing.expectEqual(@as(std.posix.pid_t, 32), tracker.processes.items[2].pid);
 }
 
-/// A process tree of two readable processes: 41 is the root and lists child 42.
 const RoutedChildrenEffects = struct {
     fn lineageScanSupported() bool {
         return false;
@@ -2325,8 +2159,6 @@ test "natural completion stops attached processes and keeps detached daemons" {
 
     FakeEffects.sent_count = 0;
     const completed = tracker.signalAttachedWith(std.posix.SIG.KILL, 500, FakeEffects);
-    // The attached processes stop and then die. The daemons 31 and 33 get
-    // no signal at all, not even the stop.
     const stop = std.posix.SIG.STOP;
     const kill = std.posix.SIG.KILL;
     try std.testing.expectEqualSlices(
@@ -2386,7 +2218,6 @@ test "a kill stops every tracked process before killing any" {
         }
     };
 
-    // The root 60 runs 61, which runs 62, as a shell runs `sleep 30; rm -rf out`.
     var tracker = Tracker{
         .alloc = std.testing.allocator,
         .root = .{ .pid = 60, .identity = .{ .linux_start_ticks = 60 } },
@@ -2400,7 +2231,6 @@ test "a kill stops every tracked process before killing any" {
     }
     const stop = std.posix.SIG.STOP;
     const kill = std.posix.SIG.KILL;
-    // Parents stop first, so none is running to see a child stop or die.
     const pids = [_]std.posix.pid_t{ 60, 61, 62, 62, 61, 60 };
     const signals = [_]std.posix.SIG{ stop, stop, stop, kill, kill, kill };
 
@@ -2414,7 +2244,6 @@ test "a kill stops every tracked process before killing any" {
     try FakeEffects.expectSent(&pids, &signals);
     try std.testing.expectEqual(@as(usize, 3), completed.delivery.delivered);
 
-    // Other signals go out once.
     FakeEffects.sent_count = 0;
     _ = tracker.signalProcessesWith(std.posix.SIG.TERM, null, FakeEffects);
     try std.testing.expectEqual(@as(usize, 3), FakeEffects.sent_count);
@@ -2428,14 +2257,12 @@ test "a stopped child, an exited child, and a gone pid count as stopped, and a r
     const pid = running.id.?;
     try std.testing.expect(!try processIsStopped(alloc, pid));
     try std.posix.kill(pid, .STOP);
-    // The stop lands a moment after kill(2) returns.
     const stopped = for (0..1_000) |_| {
         if (try processIsStopped(alloc, pid)) break true;
         io_mod.sleep(std.time.ns_per_ms);
     } else false;
     try std.testing.expect(stopped);
     try std.posix.kill(pid, .KILL);
-    // Killed and not yet reaped, it has exited.
     const exited = for (0..1_000) |_| {
         if (!try processIsAlive(alloc, pid)) break true;
         io_mod.sleep(std.time.ns_per_ms);
@@ -2458,8 +2285,6 @@ test "a kill resumes the processes it stopped but did not kill" {
             return .{ .identity = .{ .linux_start_ticks = @intCast(pid) }, .parent_pid = 1 };
         }
 
-        // 71 joins process group 700 just after the stop pass reads its
-        // group. 72 is always in it.
         fn processGroup(pid: std.posix.pid_t) ProcessGroupState {
             switch (pid) {
                 71 => {
@@ -2471,7 +2296,6 @@ test "a kill resumes the processes it stopped but did not kill" {
             }
         }
 
-        // 71 calls setsid() just after the stop pass reads its session.
         fn session(pid: std.posix.pid_t) SessionState {
             if (pid != 71) return .{ .found = 500 };
             session_reads += 1;
@@ -2496,7 +2320,6 @@ test "a kill resumes the processes it stopped but did not kill" {
         }
     };
 
-    // The root 70 runs 71.
     var tracker = Tracker{
         .alloc = std.testing.allocator,
         .root = .{ .pid = 70, .identity = .{ .linux_start_ticks = 70 } },
@@ -2509,27 +2332,20 @@ test "a kill resumes the processes it stopped but did not kill" {
     const stop = std.posix.SIG.STOP;
     const kill = std.posix.SIG.KILL;
     const cont = std.posix.SIG.CONT;
-    // 71 stops, then the kill skips it, so it is resumed instead of being
-    // left stopped.
     const pids = [_]std.posix.pid_t{ 70, 71, 70, 71 };
     const signals = [_]std.posix.SIG{ stop, stop, kill, cont };
 
-    // A forced kill that spares process group 700.
     FakeEffects.reset();
     const summary = tracker.signalProcessesWith(kill, 700, FakeEffects);
     try FakeEffects.expectSent(&pids, &signals);
     try std.testing.expectEqual(@as(usize, 1), summary.delivered);
 
-    // Natural-completion cleanup, which keeps 71 running as a daemon once
-    // it has left the command's session.
     FakeEffects.reset();
     const completed = tracker.signalAttachedWith(kill, 500, FakeEffects);
     try FakeEffects.expectSent(&pids, &signals);
     try std.testing.expectEqual(@as(usize, 1), completed.delivery.delivered);
     try std.testing.expectEqual(@as(usize, 1), completed.kept_detached);
 
-    // `stopAll` stops 72, the caller's own kill of group 700 misses it, and
-    // the kill of everything outside that group resumes it.
     var grouped = Tracker{ .alloc = std.testing.allocator };
     defer grouped.deinit();
     try grouped.processes.append(std.testing.allocator, .{
@@ -2570,13 +2386,10 @@ test "signalAllChecked counts what a signal reached, and a tree that ended is co
 test "signalAllChecked says incomplete for a tracked process that macOS does not let this user read" {
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     if (captureSnapshot(std.testing.allocator, 1)) |_| {
-        // This user can read pid 1, so there is no denial to show.
         return error.SkipZigTest;
     } else |_| {}
     var tracker = try Tracker.init(std.testing.allocator);
     defer tracker.deinit();
-    // The identity is made up: a read that did succeed would not match it,
-    // and nothing would be sent to pid 1.
     try tracker.processes.append(std.testing.allocator, .{
         .pid = 1,
         .identity = .{ .macos_unique_id = 1 },
@@ -2619,8 +2432,6 @@ test "natural completion keeps an unreadable process attached and reports it" {
 
     FakeEffects.sent_count = 0;
     const completed = tracker.signalAttachedWith(std.posix.SIG.KILL, 500, FakeEffects);
-    // Without a snapshot the process cannot be signaled safely, but it is
-    // neither kept as a daemon nor treated as gone.
     try std.testing.expectEqual(@as(usize, 0), FakeEffects.sent_count);
     try std.testing.expectEqual(@as(usize, 0), completed.delivery.delivered);
     try std.testing.expectEqual(@as(usize, 0), completed.kept_detached);
@@ -2660,7 +2471,6 @@ test "session inspection separates the caller's session from a new one" {
     );
 }
 
-/// A fake process table for `endSessionWith`. A kill removes the process.
 const FakeSessionTable = struct {
     const Entry = struct {
         pid: std.posix.pid_t,
@@ -2676,30 +2486,19 @@ const FakeSessionTable = struct {
     var killed_count: usize = 0;
     var stopped_count: usize = 0;
     var list_calls: usize = 0;
-    /// The next `forks_left` kills each start a process in `fork_into`, as a
-    /// member that forks while it dies.
     var fork_into: std.posix.pid_t = 0;
     var forks_left: usize = 0;
     var next_pid: std.posix.pid_t = 400;
-    /// The pid is taken over by a process of another session after its identity is read once.
     var reused_pid: ?std.posix.pid_t = null;
     var reused_reads: usize = 0;
-    /// The pid is taken over right after its session is read once, so the identity read next is already the new process's.
     var swapped_pid: ?std.posix.pid_t = null;
     var swapped_reads: usize = 0;
-    /// The session of this pid cannot be read.
     var unreadable_pid: ?std.posix.pid_t = null;
-    /// This pid ended after the list: reading its session finds it gone.
     var vanished_pid: ?std.posix.pid_t = null;
-    /// The session of this pid reads once, and cannot be read from then on.
     var unreadable_later_pid: ?std.posix.pid_t = null;
     var unreadable_later_reads: usize = 0;
-    /// The identity of this pid cannot be read: `capture` fails with `capture_error`.
     var unidentifiable_pid: ?std.posix.pid_t = null;
     var capture_error: anyerror = error.AccessDenied;
-    /// A process of `late_member_session` that exists only once the
-    /// `late_member_after_list`th list has been returned, as one that starts
-    /// while the list is read.
     var late_member_pid: std.posix.pid_t = 0;
     var late_member_session: std.posix.pid_t = 0;
     var late_member_after_list: usize = 0;
@@ -2811,9 +2610,6 @@ const FakeSessionTable = struct {
 test "ending a session kills its members and nothing else" {
     const table = FakeSessionTable;
     table.reset();
-    // The leader 200 and its members 201 and 202 share a session. Another
-    // session, a member that is already a zombie, init, and this process
-    // (100, in the session of pid 90) do not count.
     table.add(1, 200, false);
     table.add(100, 200, false);
     table.add(200, 200, false);
@@ -2827,7 +2623,6 @@ test "ending a session kills its members and nothing else" {
     try table.expectKilled(&.{ 201, 202 });
     try std.testing.expectEqual(@as(usize, 2), summary.delivered);
     try std.testing.expect(!summary.incomplete);
-    // Both were stopped before either was killed.
     try std.testing.expectEqual(@as(usize, 2), table.stopped_count);
 }
 
@@ -2837,14 +2632,12 @@ test "ending a session looks again for a member that starts while the kill runs"
     table.add(200, 200, false);
     table.add(201, 200, false);
     table.add(300, 300, false);
-    // The kill of 201 starts 400, which the next pass finds.
     table.fork_into = 200;
     table.forks_left = 1;
 
     const summary = try endSessionWith(std.testing.allocator, 200, table);
     try std.testing.expectEqualSlices(std.posix.pid_t, &.{ 201, 400 }, table.killed[0..table.killed_count]);
     try std.testing.expectEqual(@as(usize, 2), summary.delivered);
-    // Two passes that killed, and a third that found the session empty.
     try std.testing.expectEqual(@as(usize, 3), table.list_calls);
     try std.testing.expect(!summary.incomplete);
 }
@@ -2858,10 +2651,8 @@ test "ending a session stops looking after a bounded number of passes" {
     table.forks_left = 1000;
 
     const summary = try endSessionWith(std.testing.allocator, 200, table);
-    // Every kill started another member, and the loop still ended.
     try std.testing.expectEqual(session_end_passes, table.list_calls);
     try std.testing.expectEqual(session_end_passes, table.killed_count);
-    // No pass found the session empty, so the result says it may not be.
     try std.testing.expect(summary.incomplete);
 }
 
@@ -2873,13 +2664,10 @@ test "ending a session says incomplete for a member whose identity cannot be rea
     table.add(202, 200, false);
     table.unidentifiable_pid = 202;
 
-    // The readable member is killed. The other is never signalled, since its
-    // identity is unknown, and the result says that it may still run.
     const with_sibling = try endSessionWith(std.testing.allocator, 200, table);
     try table.expectKilled(&.{201});
     try std.testing.expect(with_sibling.incomplete);
 
-    // The same when it is the only member left.
     table.reset();
     table.add(200, 200, false);
     table.add(202, 200, false);
@@ -2896,7 +2684,6 @@ test "ending a session does not say incomplete for a member that vanished" {
     table.add(200, 200, false);
     table.add(201, 200, false);
     table.add(202, 200, false);
-    // 202 ends between the list and the read of its identity.
     table.unidentifiable_pid = 202;
     table.capture_error = error.ProcessNotFound;
 
@@ -2913,14 +2700,10 @@ test "ending a session says incomplete for a process whose session cannot be rea
     table.add(202, 200, false);
     table.unreadable_pid = 202;
 
-    // The readable member is killed. The other may be a member, but its
-    // session is unknown, so it is never signalled, and the result says that
-    // it may still run.
     const with_sibling = try endSessionWith(std.testing.allocator, 200, table);
     try table.expectKilled(&.{201});
     try std.testing.expect(with_sibling.incomplete);
 
-    // The same when it is the only process left.
     table.reset();
     table.add(200, 200, false);
     table.add(202, 200, false);
@@ -2937,7 +2720,6 @@ test "ending a session does not say incomplete for a process whose session read 
     table.add(200, 200, false);
     table.add(201, 200, false);
     table.add(202, 200, false);
-    // 202 ends between the list and the read of its session.
     table.vanished_pid = 202;
 
     const summary = try endSessionWith(std.testing.allocator, 200, table);
@@ -2950,8 +2732,6 @@ test "ending a session says incomplete when the session of a process cannot be r
     table.reset();
     table.add(200, 200, false);
     table.add(202, 200, false);
-    // The read after the identity fails for 202, so it is not signalled.
-    // Nothing else is killed, so no second pass reads its session again.
     table.unreadable_later_pid = 202;
 
     const summary = try endSessionWith(std.testing.allocator, 200, table);
@@ -2971,19 +2751,16 @@ test "ending a session refuses the session this process belongs to unless it lea
     try std.testing.expectEqual(@as(usize, 0), table.killed_count);
     try std.testing.expectEqual(@as(usize, 0), refused.delivered);
 
-    // An unreadable own session refuses as well, and says it is incomplete.
     table.own_session = .unavailable;
     const unknown = try endSessionWith(std.testing.allocator, 200, table);
     try std.testing.expectEqual(@as(usize, 0), table.killed_count);
     try std.testing.expect(unknown.incomplete);
 
-    // A process that leads the session may end it: the launcher ends its own.
     table.own_pid = 200;
     table.own_session = .{ .found = 200 };
     _ = try endSessionWith(std.testing.allocator, 200, table);
     try table.expectKilled(&.{ 201, 202 });
 
-    // Init's session and a negative id are never a session to end.
     table.reset();
     table.add(2, 1, false);
     _ = try endSessionWith(std.testing.allocator, 1, table);
@@ -2999,8 +2776,6 @@ test "ending a session never signals a pid that another process took over after 
     table.add(201, 200, false);
     table.add(202, 200, false);
     table.add(203, 200, false);
-    // 201 changes owner after its identity was read, and 203 before it: the
-    // second read of the session and the identity at the signal catch each.
     table.reused_pid = 201;
     table.swapped_pid = 203;
 
@@ -3012,8 +2787,6 @@ test "ending a session never signals a pid that another process took over after 
 test "a session is empty only when no live member is left" {
     const table = FakeSessionTable;
     table.reset();
-    // The leader, this process, init, a process of another session and a
-    // member that is a zombie do not count.
     table.add(1, 200, false);
     table.add(100, 200, false);
     table.add(200, 200, false);
@@ -3024,7 +2797,6 @@ test "a session is empty only when no live member is left" {
     table.add(201, 200, false);
     try std.testing.expect(!try sessionIsEmptyWith(std.testing.allocator, 200, table));
 
-    // Init's session and a negative id are never empty, and nothing is signalled.
     try std.testing.expect(!try sessionIsEmptyWith(std.testing.allocator, 1, table));
     try std.testing.expect(!try sessionIsEmptyWith(std.testing.allocator, 0, table));
     try std.testing.expect(!try sessionIsEmptyWith(std.testing.allocator, -1, table));
@@ -3038,7 +2810,6 @@ test "a session with a member whose session cannot be read is not empty" {
     table.add(201, 200, false);
     table.unreadable_pid = 201;
     try std.testing.expect(!try sessionIsEmptyWith(std.testing.allocator, 200, table));
-    // Without the unreadable member the same table is empty.
     table.unreadable_pid = null;
     table.entries[1].session = 300;
     try std.testing.expect(try sessionIsEmptyWith(std.testing.allocator, 200, table));
@@ -3048,7 +2819,6 @@ test "a session is read twice before it counts as empty" {
     const table = FakeSessionTable;
     table.reset();
     table.add(200, 200, false);
-    // A member that starts while the first list is read is not in that list.
     table.late_member_pid = 401;
     table.late_member_session = 200;
     table.late_member_after_list = 1;
@@ -3080,10 +2850,6 @@ test "ending a real session leaves the leader and a setsid daemon alone" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    // The leader starts a session and two children. `member` stays in it and
-    // is the only holder of the pipe the test reads, so the pipe's end says
-    // when it is gone. `daemon` leaves with setsid and tells the leader when
-    // it has, before the leader reports.
     const script =
         \\import os, signal, sys
         \\os.setsid()
@@ -3123,7 +2889,6 @@ test "ending a real session leaves the leader and a setsid daemon alone" {
     const daemon_pid = try testing_pid.parse(pids.next().?);
     const daemon_identity = (try captureSnapshot(alloc, daemon_pid)).identity;
     defer if (captureSnapshot(alloc, daemon_pid)) |now| {
-        // Cleanup: the daemon may have ended already.
         if (now.identity.eql(daemon_identity)) std.posix.kill(daemon_pid, std.posix.SIG.KILL) catch {};
     } else |_| {};
     try std.testing.expectEqual(SessionState{ .found = leader_pid }, inspectSession(member_pid));
@@ -3131,7 +2896,6 @@ test "ending a real session leaves the leader and a setsid daemon alone" {
 
     const summary = try endSession(alloc, leader_pid);
     try std.testing.expectEqual(@as(usize, 1), summary.delivered);
-    // The member held the last copy of the pipe: its end arrives with its death.
     try waitReadable(reports, 15_000);
     try std.testing.expectEqual(@as(usize, 0), try std.posix.read(reports, &line));
     try std.testing.expect(try processIsAlive(alloc, leader_pid));
@@ -3152,7 +2916,6 @@ test "a child that ended stays uncollected until its owner collects it" {
     const pid = child.id.?;
 
     try std.testing.expectEqual(ChildEnd{ .exited = 7 }, try waitUntilExitedUncollected(pid));
-    // Reporting the end collected nothing: the entry is still there, and asking again says the same.
     try std.testing.expect(exitedChildIsUncollected(pid));
     try std.testing.expectEqual(ChildEnd{ .exited = 7 }, try waitUntilExitedUncollected(pid));
 
@@ -3174,7 +2937,6 @@ test "a child killed by a signal is reported as signaled and stays uncollected" 
     });
     defer if (child.id != null) child.kill(io);
     const pid = child.id.?;
-    // A child that is still running is not an ended one.
     try std.testing.expect(!exitedChildIsUncollected(pid));
 
     try std.posix.kill(pid, std.posix.SIG.KILL);
@@ -3192,9 +2954,6 @@ test "a real session is empty once its last member is gone" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    // The leader starts a session and one member, and reports the member's
-    // pid. It does not collect the member, so once the member is killed it
-    // stays a zombie, and the leader says so when it sees the member ended.
     const script =
         \\import os, signal, sys
         \\os.setsid()
@@ -3227,7 +2986,6 @@ test "a real session is empty once its last member is gone" {
     try waitReadable(reports, 15_000);
     const ended_len = try std.posix.read(reports, &line);
     try std.testing.expectEqualStrings("ended\n", line[0..ended_len]);
-    // The member is a zombie now, which does not count.
     try std.testing.expect(try sessionIsEmpty(alloc, leader_pid));
 }
 
@@ -3452,8 +3210,6 @@ test "FXC-2565: pruneExited keeps entries on macOS when either prune allocation 
         }
     };
 
-    // Allocation 0 is the append, 1 is the exited snapshot, and 2 is the first
-    // allocation of the lineage scan's pid list inside refreshLineageProcesses.
     for ([_]usize{ 1, 2 }) |fail_index| {
         CountingScan.calls = 0;
         var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
@@ -3470,10 +3226,8 @@ test "FXC-2565: pruneExited keeps entries on macOS when either prune allocation 
         try std.testing.expect(tracker.processes.items[0].exited);
         try std.testing.expectEqual(@as(?i64, null), tracker.last_macos_lineage_scan_ms);
         if (fail_index == 1) {
-            // The exited snapshot failed first, so the lineage scan never started.
             try std.testing.expectEqual(@as(usize, 0), CountingScan.calls);
         } else {
-            // The snapshot succeeded, and the scan's pid list failed.
             try std.testing.expectEqual(@as(usize, 1), CountingScan.calls);
         }
     }
@@ -3525,7 +3279,6 @@ test "pruneMacOSExitedAt bounds lineage scans to macos_lineage_prune_interval_ms
     var tracker = try Tracker.init(alloc);
     defer tracker.deinit();
 
-    // Seed an exited entry while inside the 250 ms cooldown: no lineage scan runs and the entry stays.
     tracker.last_macos_lineage_scan_ms = 1_000;
     try tracker.processes.append(alloc, .{
         .pid = dead_pid,
@@ -3535,7 +3288,6 @@ test "pruneMacOSExitedAt bounds lineage scans to macos_lineage_prune_interval_ms
     try std.testing.expectEqual(@as(usize, 0), ScanState.calls);
     try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);
 
-    // At the cooldown boundary, one lineage scan runs before pruning and adopted grandchildren stay.
     tracker.pruneMacOSExitedAt(1_000 + Tracker.macos_lineage_prune_interval_ms, FakeScan);
     try std.testing.expectEqual(@as(usize, 1), ScanState.calls);
     try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);
@@ -3563,7 +3315,6 @@ fn sampleLinuxTrackedActivity(
         error.ProcessNotFound => return .gone,
         else => return .keep_on_error,
     };
-    // Unreaped zombies keep their CPU in /proc/<pid>/stat until wait() folds it into parent cutime/cstime.
     if (!snapshot.identity.eql(expected_identity)) return .gone;
     return .{ .alive = .{
         .cpu_time = snapshot.cpu_time,
@@ -3710,10 +3461,6 @@ const SystemLibproc = struct {
     }
 };
 
-/// Reads one `proc_pidinfo` flavor into `buffer`. A zero or negative return
-/// says why in errno: ESRCH means the process is gone. Anything else, such as
-/// EPERM for a process that a setuid program such as `sudo` owns, means it
-/// exists and this user cannot read it, so it must not count as gone.
 fn readPidInfo(
     comptime Libproc: type,
     pid: std.posix.pid_t,
@@ -3755,7 +3502,6 @@ fn captureMacOSLineageSnapshotWith(
     pid: std.posix.pid_t,
     root_started_at_us: ?u64,
 ) !?ProcessSnapshot {
-    // Check start time first (one syscall) so processes older than the root skip further probes.
     var info: Darwin.ProcBsdInfo = undefined;
     try readPidInfo(Libproc, pid, Darwin.proc_pid_bsd_info, std.mem.asBytes(&info));
     const started_at_us = darwinStartTimeUs(
@@ -3786,10 +3532,6 @@ fn snapshotIsAlive(snapshot: ProcessSnapshot) bool {
     return !snapshot.zombie;
 }
 
-/// Whether `pid` can run no more: every thread of it is stopped by a signal,
-/// it has exited, or it is gone. kill(2) only queues a SIGSTOP, so a caller
-/// that must know the stop has landed, before it looks at what the process
-/// started, asks this.
 pub fn processIsStopped(alloc: Allocator, pid: std.posix.pid_t) !bool {
     return switch (builtin.target.os.tag) {
         .linux => linuxProcessIsStopped(alloc, pid),
@@ -3819,7 +3561,6 @@ fn linuxProcessIsStopped(alloc: Allocator, pid: std.posix.pid_t) !bool {
         const stat = buffer[0..read_len];
         const close_paren = std.mem.findScalarLast(u8, stat, ')') orelse return error.ProcessIdentityUnavailable;
         if (close_paren + 2 >= stat.len) return error.ProcessIdentityUnavailable;
-        // T: stopped by a signal; t: stopped by a tracer; Z and X: exited.
         if (std.mem.findScalar(u8, "TtZX", stat[close_paren + 2]) == null) return false;
     }
     return true;
@@ -3845,8 +3586,6 @@ const ScriptedRead = union(enum) {
     failed: std.c.E,
 };
 
-/// A `proc_pidinfo` that answers each flavor as the test scripted it, so the
-/// zero-return cases run on every platform.
 const ScriptedLibproc = struct {
     var unique: ScriptedRead = .filled;
     var bsd: ScriptedRead = .filled;
@@ -3915,8 +3654,6 @@ test "a proc_pidinfo read that fails another way or comes back short cannot be r
     );
 }
 
-/// A libc whose calls return 0 and leave errno as the test set it, or write the
-/// code the test chooses.
 const ErrnoLibproc = struct {
     var errno: c_int = 0;
     var code_after_call: ?c_int = null;
@@ -3989,9 +3726,6 @@ test "a proc_pidinfo errno outside the range of the error enum is unknown, not a
     }
 }
 
-/// A libc whose `fdCall` returns `len_after_call` (0 unless the test sets it)
-/// and writes `code_after_call` into errno, if the test set one. Otherwise errno
-/// keeps the value the test left in it.
 const PipeFdLibproc = struct {
     var errno: c_int = 0;
     var code_after_call: ?c_int = null;
@@ -4090,8 +3824,6 @@ test "a process that is gone counts as stopped and one that cannot be read does 
 test "macOS reports pid 1 as unreadable to a normal user, never as gone" {
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     if (std.c.geteuid() == 0) return error.SkipZigTest;
-    // pid 1 always exists. A macOS that lets this user read it has no denial
-    // to show.
     _ = captureMacOSSnapshot(1) catch |err| {
         try std.testing.expect(err == error.ProcessIdentityUnavailable);
         return;
@@ -4100,8 +3832,6 @@ test "macOS reports pid 1 as unreadable to a normal user, never as gone" {
 }
 
 const Darwin = struct {
-    // Stable libproc process-identity flavor; the SDK omits this constant from
-    // its public header, but XNU defines the record as API with a fixed size.
     const proc_pid_unique_identifier_info: c_int = 17;
     const proc_pid_bsd_info: c_int = darwin_pidinfo.bsd_info_flavor;
     const proc_pid_fd_pipe_info: c_int = 6;
@@ -4330,8 +4060,6 @@ test "activity sample grows for a busy or writing child and stays flat for a sle
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
 
-    // Sleeping child: wait for ready byte so shell startup is done, sample
-    // before and after the CPU-busy child runs, with no sleep in the test.
     var sleepy = try std.process.spawn(io, .{
         .argv = &.{ "sh", "-c", "printf R; exec sleep 30" },
         .stdin = .ignore,
@@ -4345,7 +4073,6 @@ test "activity sample grows for a busy or writing child and stays flat for a sle
     try std.testing.expectEqual(@as(usize, 1), try sleepy.stdout.?.readStreaming(io, &.{&ready}));
     var sleepy_tracker = try Tracker.init(std.testing.allocator);
     defer sleepy_tracker.deinit();
-    // Wait until exec + dyld finish and two consecutive samples match before taking s1.
     var s1 = sleepy_tracker.sampleActivity(sleepy.id.?, true);
     var settled = false;
     const settle_deadline_ms = io_mod.milliTimestamp() + 2_000;
@@ -4361,7 +4088,6 @@ test "activity sample grows for a busy or writing child and stays flat for a sle
     }
     try std.testing.expect(settled);
 
-    // CPU-busy child: wait until cpu_time grows (bounded).
     {
         var busy = try std.process.spawn(io, .{
             .argv = &.{ "sh", "-c", "while :; do :; done" },
@@ -4391,7 +4117,6 @@ test "activity sample grows for a busy or writing child and stays flat for a sle
     const s2 = sleepy_tracker.sampleActivity(sleepy.id.?, true);
     try std.testing.expectEqual(ActivityGrowth{}, compareActivity(s1, s2));
 
-    // Writing child (Linux /proc/<pid>/io write_bytes): wait on pipe signal before and after synced write.
     if (comptime builtin.target.os.tag == .linux) {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -4728,7 +4453,6 @@ test "FXC-2312 T1: pruneMacOSExitedAt keeps exited parent and cooldown state whe
     try std.testing.expectEqual(@as(?i64, 1_000), tracker.last_macos_lineage_scan_ms);
     try std.testing.expect(tracker.macos_exited_unscanned);
 
-    // Once list succeeds, the exited parent's macos_unique_id adopts the grandchild before pruning.
     FakeEffects.list_fails = false;
     tracker.pruneMacOSExitedAt(scan_now, FakeScan);
     try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);
@@ -4779,7 +4503,6 @@ test "FXC-2312 T2: PID reuse over an exited parent keeps tombstone macos_unique_
         }
     };
 
-    // 1. trackChildWith preserves the exited tombstone and adopts via its macos_unique_id.
     {
         var tracker = Tracker{ .alloc = alloc };
         defer tracker.deinit();
@@ -4802,7 +4525,6 @@ test "FXC-2312 T2: PID reuse over an exited parent keeps tombstone macos_unique_
         try std.testing.expectEqual(@as(usize, 3), tracker.processes.items.len);
     }
 
-    // 2. trackLineageProcessWith keeps exited tombstone on different identity, and still returns false on same pid+identity.
     {
         var tracker = Tracker{ .alloc = alloc };
         defer tracker.deinit();
@@ -5096,7 +4818,6 @@ test "FXC-2510: a refresh that marks an exit keeps the flag, so the next prune s
         .identity = .{ .macos_unique_id = 42 },
     });
 
-    // The refresh lists the pid before the grandchild 92 is visible, and the pid is reused in that same scan.
     try std.testing.expect(try tracker.refreshLineageProcessesWith(FakeEffects));
     try std.testing.expectEqual(@as(usize, 1), FakeEffects.list_calls);
     try std.testing.expect(tracker.processes.items[0].exited);
@@ -5177,14 +4898,12 @@ test "FXC-2510: a reuse during a prune's lineage scan keeps the exited entry unt
     tracker.macos_exited_unscanned = true;
     tracker.last_macos_lineage_scan_ms = 1_000;
 
-    // The first prune's scan adopts pid 42 and then sees its pid reused, so 42 becomes exited during the scan.
     const first_now = 1_000 + Tracker.macos_lineage_prune_interval_ms;
     tracker.pruneMacOSExitedAt(first_now, TwoPassScan);
     try std.testing.expectEqual(@as(usize, 1), FakeEffects.list_calls);
     try std.testing.expect(tracker.containsMacOSUniqueId(42));
     try std.testing.expect(tracker.macos_exited_unscanned);
 
-    // The second prune scans again, adopts grandchild 92 through 42, and only then drops 42.
     const second_now = first_now + Tracker.macos_lineage_prune_interval_ms;
     tracker.pruneMacOSExitedAt(second_now, TwoPassScan);
     try std.testing.expectEqual(@as(usize, 2), FakeEffects.list_calls);
@@ -5228,7 +4947,6 @@ test "FXC-2565: a live entry that a lineage scan marks exited is kept with the f
     tracker.macos_exited_unscanned = true;
     tracker.last_macos_lineage_scan_ms = 1_000;
 
-    // The live entry at index 1 was tracked before the scan, and the scan marks it exited.
     const first_now = 1_000 + Tracker.macos_lineage_prune_interval_ms;
     tracker.pruneMacOSExitedAt(first_now, FakeScan);
     try std.testing.expectEqual(@as(usize, 1), FakeScan.calls);
@@ -5272,7 +4990,6 @@ test "FXC-2565: an allocation failure for the exited snapshot keeps every entry 
     tracker.macos_exited_unscanned = true;
     tracker.last_macos_lineage_scan_ms = 1_000;
 
-    // The next allocation is the exited snapshot, so it fails before the scan.
     failing.fail_index = failing.alloc_index;
     const due_now = 1_000 + Tracker.macos_lineage_prune_interval_ms;
     tracker.pruneMacOSExitedAt(due_now, CountingScan);
@@ -5323,7 +5040,6 @@ test "FXC-2565: exited entries that were already scanned are compacted without a
     tracker.macos_exited_unscanned = false;
     tracker.last_macos_lineage_scan_ms = 1_000;
 
-    // The scan is due, but no exit is unscanned, so the prune only compacts.
     tracker.pruneMacOSExitedAt(1_000 + Tracker.macos_lineage_prune_interval_ms, CountingScan);
     try std.testing.expectEqual(@as(usize, 0), CountingScan.calls);
     try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);

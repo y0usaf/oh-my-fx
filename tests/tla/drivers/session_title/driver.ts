@@ -1,50 +1,3 @@
-// Runs the built fx binary along tests/tla/session_title/SessionTitle.tla and
-// has TLC check every run it observes (SessionTitleTrace.tla).
-//
-// Each run is one schedule of the model's environment: another fx process
-// refreshing the shared login (the old token kept or revoked by the gateway)
-// or signing it in to another team, the gateway revoking the stored token,
-// and a second prompt interrupting the first turn. The driver plays the
-// environment with a fake gateway, a fake issuer, and edits to
-// ~/.fx/auth.json, then runs one surface of fx:
-//
-//   ask      fx ask, whose title request runs beside the turn
-//   tui      the interactive terminal in tmux; the environment can act after launch
-//   catalog  the interactive terminal's model list, reloaded by /model
-//   acp      fx acp, a session/new followed by one session/prompt
-//
-// It records, in the order they happen, every title and model list request
-// with the token it carried (as a version: 1 is the launch token, and each
-// token the driver or the issuer creates takes the next number) and whether
-// the gateway took it, every refresh the issuer answered, and how the title and
-// the model list ended. TLC replays each run through the model's own actions.
-// The main turn's requests always succeed, so it never refreshes the login,
-// and any refresh in a run comes from a title or model list request, which
-// the design forbids (SessionTitle.tla BackgroundNeverRefreshes).
-//
-// Modes:
-//   (default)       every enumerated schedule; the design model must accept every run
-//   --self-check    also replays each run through the model of fx before the change
-//                   (Bug = "today"), which must reject at least one
-//   --base          for a build without the change: the today model must accept
-//                   every run and the design model must reject at least one
-//   --fuzz N        N seeded random schedules with random delays at the gateway's
-//                   title channel; rejected schedules are saved under the output folder
-//   --replay FILE   runs the schedules saved in FILE (a JSON array)
-//   --stress N      N fx ask processes in one profile while the login rotates every
-//                   50 ms; checks every rule on the observations and prints wall
-//                   time and peak memory
-//   --only a,b      limits the enumeration to these surfaces
-//   --seed S, --jobs J
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/session_title/driver.ts --self-check
-//   bun tests/tla/drivers/session_title/driver.ts --base
-//   bun tests/tla/drivers/session_title/driver.ts --fuzz 60 --seed 7
-//   bun tests/tla/drivers/session_title/driver.ts --stress 64
-//
-// Exit codes: 0 the mode's verdicts hold, 1 they do not, 2 a toolchain,
-// build, or harness failure.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary, targetHelpers, targetModule, testEnvironment } from "../lib/context";
@@ -56,17 +9,10 @@ type Schedule = {
   id: string;
   surface: Surface;
   refreshable: boolean;
-  /// Environment steps after launch and before the prompt (for ask: before launch,
-  /// where only revoke differs from a fresh login).
   before: EnvEvent[];
-  /// Another fx refreshes the login, or signs it in to another team, when the
-  /// first title request arrives (catalog: the first model list request).
   onFirstTitle: "none" | "rotate_keep" | "rotate_revoke" | "team_switch";
-  /// Plays onFirstTitle on every title request, not only the first.
   everyTitle: boolean;
-  /// tui: a second prompt interrupts the first turn.
   interrupt: boolean;
-  /// Delay in ms at the gateway's title channel (fuzz).
   titleDelayMs: number;
 };
 type Event = {
@@ -119,7 +65,6 @@ const options = {
   only: (stringOption("--only") ?? "ask,tui,catalog,acp").split(",") as Surface[],
 };
 
-// mulberry32: a small seeded generator, so a failing random schedule replays.
 function generator(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -153,7 +98,6 @@ function schedule(partial: Partial<Schedule> & { surface: Surface }): Schedule {
   return value;
 }
 
-/// Every schedule of the model's environment the driver can play, within small bounds.
 function enumerate(): Schedule[] {
   const out: Schedule[] = [];
   const firsts = ["none", "rotate_keep", "rotate_revoke", "team_switch"] as const;
@@ -204,7 +148,6 @@ function randomSchedules(count: number, seed: number): Schedule[] {
     for (let j = 0; j < length; j++) {
       before.push(refreshable ? pick(["rotate_keep", "rotate_revoke", "revoke", "team_switch"] as const) : "revoke");
     }
-    // Another fx signs in to another team at most once.
     const firstSwitch = before.indexOf("team_switch");
     const once = before.filter((event, index) => event !== "team_switch" || index === firstSwitch);
     out.push(schedule({
@@ -221,7 +164,6 @@ function randomSchedules(count: number, seed: number): Schedule[] {
   return out;
 }
 
-/// The tokens the run has seen, the ones the gateway takes, and every event.
 class World {
   tokens: string[];
   accepted: Set<string>;
@@ -262,19 +204,15 @@ class World {
     this.accepted.add(token);
     this.stored = token;
     if (event === "team_switch") {
-      // The gateway takes the other team's token, for that team.
       this.fakes.signInFxLoginToTeam(this.home, token, "team_other");
       this.events.push({ kind: "team_switch" });
       return;
     }
     if (event === "rotate_revoke") this.accepted.delete(old);
     this.fakes.rotateFxLogin(this.home, token);
-    // Whether the gateway still takes the token stored before this step.
     this.events.push({ kind: "rotate", keep: this.accepted.has(old) });
   }
 
-  /// The issuer answers a refresh. Only a title or model list request can
-  /// have asked for it, which the design forbids.
   refresh(): string {
     const token = this.create();
     this.accepted.add(token);
@@ -351,8 +289,6 @@ function titleOutcome(world: World, installed: boolean, trace: string, keptFirst
   }
   if (!installed && !keptFirstPrompt) return "lost";
   if (sends.length === 0) return "none";
-  // A title the gateway answered must reach the session; one that did not is
-  // an outcome the model has no name for.
   if (sends.at(-1)!.ok) return installed ? "ok" : "lost";
   if (trace.includes("event=title_generation_dropped") || trace.includes("reason=cancelled")) return "pending";
   if (trace.includes("event=title_generation result=unavailable")) return "failed";
@@ -366,13 +302,10 @@ function catalogOutcome(world: World): string {
   return world.catalogFellBack ? "failed" : "pending";
 }
 
-/// Title requests fx started, from its trace: a second request for the same
-/// prompt counts too.
 function starts(trace: string): number {
   return trace.split("\n").filter((line) => line.includes("event=title_generation_started")).length;
 }
 
-/// One run of fx under `schedule`, with every event it produced.
 async function runSchedule(helpers: any, fakes: any, saved: any, s: Schedule, scratch: string): Promise<Event[]> {
   const root = realpathSync(mkdtempSync(join(scratch, `${s.surface}-`)));
   const home = join(root, "home");
@@ -462,12 +395,10 @@ async function runSchedule(helpers: any, fakes: any, saved: any, s: Schedule, sc
       tui = await helpers.TmuxSession.create({ cmd: JSON.stringify(binary), cwd: workspace, isolated: true, remainOnExit: true, env });
       await tui.waitForStableComposer(20_000);
       if (s.surface === "catalog") {
-        // The model list fx loaded at launch is not part of the run.
         if (!await waitUntil(() => world.modelRequests >= 1, 15_000)) throw new Error("fx loaded no model list at launch");
         await Bun.sleep(200);
         world.armed = true;
         for (const event of s.before) world.apply(event);
-        // The picker reloads the list only 5 s after the last load.
         await Bun.sleep(5_500);
         world.events.push({ kind: "catalog_load" });
         await tui.sendText("/model");
@@ -483,7 +414,6 @@ async function runSchedule(helpers: any, fakes: any, saved: any, s: Schedule, sc
         await tui.sendText(PROMPTS[0]!);
         if (s.interrupt) {
           await waitUntil(() => held.started, 15_000);
-          // The main loop has collected the first title task.
           await waitUntil(() => readTrace(tracePath).includes("event=title_generation_apply result="), 15_000);
           world.events.push({ kind: "prompt", n: 2 });
           await tui.sendText(PROMPTS[1]!);
@@ -505,7 +435,6 @@ async function runSchedule(helpers: any, fakes: any, saved: any, s: Schedule, sc
   return world.events;
 }
 
-/// A minimal ACP client: initialize, session/new, the environment, one prompt.
 async function runAcp(env: Record<string, string>, workspace: string, world: World, s: Schedule): Promise<boolean> {
   const proc = Bun.spawn([binary, "acp"], { cwd: workspace, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   const reader = proc.stdout.getReader();
@@ -610,7 +539,6 @@ async function runAll(schedules: Schedule[], out: string, wantToday: boolean): P
   const fakes = await targetModule("fx-login-fakes.ts");
   const saved = await targetModule("saved-sessions.ts");
   const scratch = mkdtempSync(join(out, "runs-"));
-  // TUI runs share tmux; keep them fewer at once than the fx ask runs.
   return await pool(schedules, options.jobs, async (s, index) => {
     const started = performance.now();
     const dir = join(out, "tlc", `${String(index).padStart(3, "0")}-${s.id}`);
@@ -628,7 +556,6 @@ async function runAll(schedules: Schedule[], out: string, wantToday: boolean): P
   });
 }
 
-/// N fx ask processes in one profile while the login rotates every 50 ms.
 async function stress(count: number, out: string): Promise<number> {
   const helpers = await targetHelpers();
   const fakes = await targetModule("fx-login-fakes.ts");
@@ -652,15 +579,12 @@ async function stress(count: number, out: string): Promise<number> {
     },
   });
   fakes.writeFxLogin(home, issuer.issuerUrl, "tok-v1");
-  // Each process's title requests, keyed by the prompt that names it.
   const sends = new Map<string, Array<{ token: string; ok: boolean }>>();
   const tracePaths = Array.from({ length: count }, (_, i) => join(root, `trace-${i}.log`));
   const gateway = helpers.startDynamicFakeGateway(async (body) => {
     const key = /stress prompt (\d+)/.exec(body)?.[1];
     const tracePath = key !== undefined ? tracePaths[Number(key)] : undefined;
     if (tracePath) {
-      // Wait for each process's own title task to finish before releasing the
-      // main reply so zero-wait exit does not drop in-flight stress titles.
       await waitUntil(() => readTrace(tracePath).includes("event=title_generation_done"), 30_000);
     }
     return helpers.fakeGatewayFinalText("MAIN_ANSWER_OK");
@@ -674,7 +598,6 @@ async function stress(count: number, out: string): Promise<number> {
       return ok ? helpers.fakeGatewayFinalText(`Stress Title ${key}`) : fakes.unauthorized();
     }),
   });
-  // Another fx keeps refreshing the login; the gateway keeps the newest two.
   let rotating = true;
   const rotator = (async () => {
     while (rotating) {

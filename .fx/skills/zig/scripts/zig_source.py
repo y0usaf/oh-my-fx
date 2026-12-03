@@ -1,23 +1,12 @@
-"""What check_deprecated.py and migrate.py share: which files they read, how
-they read them, how they tell code from comments and literals, and the std
-names that Zig 0.17 renamed.
-
-Reads files only; no network access and no code execution.
-"""
 import bisect
 import os
 import re
 import stat
 
-# A name starts after a non-word, non-dot character or right after a range
-# `..`; a single `.` before it means field access on something else.
 START = r"(?:(?<=\.\.)|(?<![\w.]))"
 
 SKIP_DIRS = {".zig-cache", "zig-cache", "zig-out", "zig-pkg", ".git", "node_modules"}
 
-# Exact renames: each old name forwards to the new one in 0.17, so rewriting it
-# cannot change behavior. check_deprecated.py reports every old name here, and
-# test_rename_tables.py checks that.
 MEM_RENAMES = {
     "indexOfScalarPos": "findScalarPos", "indexOfScalar": "findScalar",
     "indexOfAnyPos": "findAnyPos", "indexOfAny": "findAny",
@@ -28,7 +17,6 @@ MEM_RENAMES = {
     "lastIndexOfNone": "findLastNone", "lastIndexOfLinear": "findLastLinear",
     "lastIndexOf": "findLast",
 }
-# The old std.ascii names no longer compile on 0.17.
 ASCII_RENAMES = {
     "indexOfIgnoreCasePosLinear": "findIgnoreCasePosLinear",
     "indexOfIgnoreCasePos": "findIgnoreCasePos",
@@ -62,7 +50,6 @@ STD_RENAMES = {
 
 
 def code_mask(text):
-    """Flag each character as code (1) or comment/string/char literal (0)."""
     mask = bytearray(b"\x01") * len(text)
     i, n = 0, len(text)
     while i < n:
@@ -73,8 +60,6 @@ def code_mask(text):
         elif c in "\"'":
             j = i + 1
             while j < n and text[j] != c and text[j] != "\n":
-                # An escape takes the next character, but never a line break:
-                # a literal that is not closed ends at its line, as Zig reads it.
                 j += 2 if text[j] == "\\" and j + 1 < n and text[j + 1] != "\n" else 1
             j = min(j + 1, n)
         else:
@@ -86,9 +71,6 @@ def code_mask(text):
 
 
 def aliases(text, target):
-    """Names a top-level `const NAME = target;` gives `target`. A name the
-    file declares again, as a local, parameter, field, or capture, is left out:
-    a call through it may not mean `target`."""
     pat = re.compile(r"^(?:pub\s+)?const\s+([A-Za-z_]\w*)\s*=\s*" + re.escape(target) + r"\s*;", re.M)
     names = set()
     for m in pat.finditer(text):
@@ -100,8 +82,6 @@ def aliases(text, target):
 
 
 class Lines:
-    """1-based line numbers by binary search, so many findings on one long
-    line cost no more than a few on a short one."""
 
     def __init__(self, text):
         self.starts = [0] + [m.end() for m in re.finditer("\n", text)]
@@ -111,9 +91,6 @@ class Lines:
 
 
 def display(path):
-    """A path that is safe to print: control bytes and bytes the file system
-    name did not decode are written as \\xNN, so a file name cannot drive the
-    terminal."""
     out = []
     for ch in path:
         o = ord(ch)
@@ -127,15 +104,6 @@ def display(path):
 
 
 def zig_files(paths, errors, warnings):
-    """Yield the regular files to read, in a stable order.
-
-    A path given on the command line may be any regular file, or a directory
-    to search for `.zig` files. Inside a directory, symbolic links and
-    anything that is not a regular file, such as a FIFO, are skipped and named
-    in `warnings`, so a run neither leaves the tree nor blocks on a read. A
-    given path that is missing, a symbolic link to a file, or neither a file
-    nor a directory is named in `errors`.
-    """
     for p in paths:
         try:
             st = os.lstat(p)
@@ -187,9 +155,6 @@ def _walk(top, errors, warnings):
 
 
 def read_source(path):
-    """Return the file's text. Raises OSError, or ValueError naming the first
-    byte that is not UTF-8, which Zig rejects in source files too."""
-    # O_NONBLOCK: a file swapped for a FIFO after the type check cannot block.
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(fd, "rb") as f:
         data = f.read()
@@ -200,7 +165,6 @@ def read_source(path):
 
 
 def write_source(path, text):
-    """Rewrite a file found by zig_files in place, never through a link."""
     fd = os.open(path, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
         f.write(text)

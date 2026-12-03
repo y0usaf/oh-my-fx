@@ -13,7 +13,6 @@ pub const Entry = struct {
     login_source: types.CredentialSource,
 };
 
-/// The order here is the order of every list of providers to choose from.
 pub const entries = [_]Entry{
     .{
         .id = .gateway,
@@ -54,21 +53,18 @@ pub const entries = [_]Entry{
     },
 };
 
-/// The sign-in names joined with `|`, as `fx login` and `/logout` usage shows them.
 pub const slug_choices: []const u8 = blk: {
     var text: []const u8 = "";
     for (entries, 0..) |entry, index| text = text ++ (if (index == 0) "" else "|") ++ entry.slug;
     break :blk text;
 };
 
-/// The provider names, as `--provider`, `fx provider`, and settings take them.
 pub const provider_names: [entries.len][]const u8 = blk: {
     var names: [entries.len][]const u8 = undefined;
     for (&names, entries) |*name, entry| name.* = entry.id.label();
     break :blk names;
 };
 
-/// The provider names joined with commas, for messages.
 pub const provider_name_list: []const u8 = blk: {
     var text: []const u8 = "";
     for (provider_names, 0..) |name, index| text = text ++ (if (index == 0) "" else ", ") ++ name;

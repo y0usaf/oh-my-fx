@@ -1,14 +1,3 @@
-//! Agent profiles: named, saved settings for what an agent may do. Main runs
-//! in one profile, `main` unless `fx --profile` names another, and each
-//! subagent starts in the profile main names for it, `main` by default.
-//!
-//! A profile is a folder, `<name>/profile.json` with an optional
-//! `<name>/prompt.md`. A name resolves from the user's `~/.fx/agents/` first,
-//! then enabled mods in name order, then the repository's `.fx/agents/`, then
-//! fx's own `main` and `agent`. A mod's or repository's profile never sets the
-//! permission mode, so it cannot grant itself access, and its files never
-//! resolve outside its own folder or repository.
-
 const std = @import("std");
 const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -38,7 +27,6 @@ const subagent_tool = "subagent";
 const wildcard = "*";
 
 pub const Source = enum { home, mod, project, builtin };
-/// Whether an agent is main or a subagent.
 pub const Role = enum { main, subagent };
 pub const PromptMode = enum { append, replace };
 
@@ -48,44 +36,31 @@ pub const IgnoredReason = enum {
     mod_cannot_set_permissions,
 };
 
-/// A key a profile set that fx did not apply.
 pub const Ignored = struct {
     key: []const u8,
     reason: IgnoredReason,
 };
 
-/// A loaded profile. Its slices belong to the arena it was parsed with.
 pub const Profile = struct {
     name: []const u8,
     description: []const u8,
     source: Source,
-    /// Set when `source == .mod`: the name of the mod that defines it.
     mod_name: ?[]const u8 = null,
     model: ?[]const u8 = null,
     effort: ?types.ReasoningEffort = null,
-    /// Null means the agent runs under its parent's mode.
     permission_mode: ?types.PermissionMode = null,
-    /// Tool names. `*` means every tool fx has and `!name` removes one.
-    /// Set, it decides the agent's tools, even ones its parent lacks;
-    /// null, the agent has its parent's.
     tools: ?[]const []const u8 = null,
-    /// MCP server names, matched and inherited the same way as `tools`.
     mcp_servers: ?[]const []const u8 = null,
     prompt: []const u8 = "",
     prompt_mode: PromptMode = .append,
     ignored: []const Ignored = &.{},
 };
 
-/// A profile's name, description, and where it resolved from, for the list
-/// main picks from.
 pub const Entry = struct {
     name: []const u8,
     description: []const u8,
     source: Source,
-    /// Set when `source == .mod`: the name of the mod that defines it.
     mod_name: ?[]const u8 = null,
-    /// The profile's own model, effort, and tools; null keeps the ones fx
-    /// runs with.
     model: ?[]const u8 = null,
     effort: ?types.ReasoningEffort = null,
     tools: ?[]const []const u8 = null,
@@ -97,7 +72,6 @@ pub const LoadError = error{ OutOfMemory, InvalidProfile, ProfileNotFound, ReadF
 pub const ModRoot = struct {
     mod_name: []const u8,
     dir: []const u8,
-    /// Containing version folder for symlink containment; defaults to `dir`.
     within: ?[]const u8 = null,
 };
 
@@ -113,23 +87,13 @@ pub const ModClash = struct {
     }
 };
 
-/// Where profiles are saved. Any may be absent.
 pub const Roots = struct {
-    /// `~/.fx/agents`.
     home: ?[]const u8 = null,
-    /// `~/.fx/mods` (or `$FX_HOME/mods`). When set and `mod_roots` is null,
-    /// readers pin enabled mods around each scan or load.
     mods_dir: ?[]const u8 = null,
-    /// Explicit mod agent roots (for tests or a caller that already holds pins).
     mod_roots: ?[]const ModRoot = null,
-    /// `<workspace>/.fx/agents`.
     project: ?[]const u8 = null,
-    /// The workspace itself, which a repository's profile files must stay
-    /// inside. Without it they must stay inside `project`.
     repository: ?[]const u8 = null,
 
-    /// Builds roots from the fx home and the workspace. Caller owns the
-    /// result through `arena`.
     pub fn init(arena: Allocator, home: ?[]const u8, workspace_root: ?[]const u8) !Roots {
         return .{
             .home = if (home) |path| try profile_paths.agentsDir(arena, path) else null,
@@ -147,9 +111,6 @@ pub const Roots = struct {
         };
     }
 
-    /// The folder a profile saved in `dir` must keep its files in: the
-    /// repository for a repository's profile, or `within`/`dir` for a mod's.
-    /// The user's own profiles may link anywhere, so theirs is null.
     fn fileRoot(self: Roots, source: Source, dir: []const u8) ?[]const u8 {
         return switch (source) {
             .project => self.repository orelse dir,
@@ -159,18 +120,11 @@ pub const Roots = struct {
     }
 };
 
-/// The profile an agent runs in, with the memory it was loaded into. Starts as
-/// fx's `main`.
 pub const Held = struct {
     arena: ?std.heap.ArenaAllocator = null,
     profile: Profile = builtin(main_name).?,
-    /// The system prompt with the profile's prompt applied, or null to use
-    /// fx's own.
     system_prompt: ?[]const u8 = null,
 
-    /// Replaces the current profile with `name` from `roots`, applying its
-    /// prompt to `base_prompt`. On failure, the current profile stays and
-    /// `failure` holds a message that `alloc` owns.
     pub fn replace(
         self: *Held,
         alloc: Allocator,
@@ -215,9 +169,6 @@ pub fn validName(name: []const u8) bool {
     return true;
 }
 
-/// fx's own profiles: `main` and `agent`. Neither sets tools, MCP servers,
-/// or a mode, so an agent in either is a copy of the one that started it,
-/// and an instance in `main` has every tool fx has.
 pub fn builtin(name: []const u8) ?Profile {
     if (std.mem.eql(u8, name, main_name)) return .{
         .name = main_name,
@@ -232,9 +183,6 @@ pub fn builtin(name: []const u8) ?Profile {
     return null;
 }
 
-/// Parses a profile's `profile.json` and `prompt.md` text. On failure,
-/// `failure` holds a message naming the profile and the problem. Every slice
-/// of the result, and the message, belong to `arena`.
 pub fn parse(
     arena: Allocator,
     name: []const u8,
@@ -291,31 +239,18 @@ pub fn parse(
     return profile;
 }
 
-/// Whether `profile` lets an agent use `tool`. `*` covers every tool,
-/// `subagent` included, for main and subagents alike. A profile that sets
-/// no tools allows every one, leaving its parent's in place. `behind` names
-/// the built-in tools the agent's run offers through toolbox.
 pub fn allowsTool(profile: *const Profile, tool: []const u8, behind: []const []const u8) bool {
     const tools = profile.tools orelse return true;
     if (listAllows(tools, tool, false)) return true;
-    // A profile written for the tools toolbox replaces keeps what they gave:
-    // toolbox reaches its skills and MCP tools now. One that lists a tool
-    // the run keeps behind toolbox reaches it there. What toolbox runs is
-    // still decided against the profile, call by call.
     if (toolbox.isCall(tool)) {
-        // Leaving toolbox out by name leaves it out, whatever else is kept.
         if (listDenies(tools, toolbox.tool_name)) return false;
         for (toolbox.replaced) |name| if (listAllows(tools, name, false)) return true;
         for (behind) |name| if (listAllows(tools, name, false)) return true;
     }
-    // Opening a skill, opening an MCP tool, and searching are each named for
-    // the tool they replaced; a profile that lists toolbox itself allows all
-    // three, apart from one it leaves out by name.
     if (toolbox.isReplaced(tool)) return !listDenies(tools, tool) and listAllows(tools, toolbox.tool_name, false);
     return false;
 }
 
-/// Whether `entries` leaves `name` out with a `!name` entry.
 fn listDenies(entries: []const []const u8, name: []const u8) bool {
     for (entries) |entry| {
         if (entry.len > 1 and entry[0] == '!' and std.mem.eql(u8, entry[1..], name)) return true;
@@ -328,28 +263,18 @@ pub fn allowsMcpServer(profile: *const Profile, server: []const u8) bool {
     return listAllows(servers, server, false);
 }
 
-/// Whether `profile` decides its agent's tools rather than inheriting its
-/// parent's.
 pub fn setsTools(profile: *const Profile) bool {
     return profile.tools != null;
 }
 
-/// Whether `profile` decides its agent's MCP servers rather than inheriting
-/// its parent's.
 pub fn setsMcpServers(profile: *const Profile) bool {
     return profile.mcp_servers != null;
 }
 
-/// The mode an agent in `profile` runs under: the profile's own, or its
-/// parent's when it sets none. Main's parent is the user's own setting.
 pub fn permissionMode(profile: *const Profile, parent: types.PermissionMode) types.PermissionMode {
     return profile.permission_mode orelse parent;
 }
 
-/// The system prompt for an agent in `profile`: `base` with the profile's
-/// prompt added, or the profile's prompt alone when it says `replace`. A
-/// profile without a prompt keeps `base`. The result may borrow `base` or the
-/// profile, or belong to `arena`.
 pub fn systemPrompt(arena: Allocator, profile: *const Profile, base: []const u8) ![]const u8 {
     const own = std.mem.trim(u8, profile.prompt, " \t\r\n");
     if (own.len == 0) return base;
@@ -359,15 +284,9 @@ pub fn systemPrompt(arena: Allocator, profile: *const Profile, base: []const u8)
     };
 }
 
-/// Loads the profile named `name`: the user's own, then enabled mods in name
-/// order, then the repository's, then fx's. `main` is always fx's own. On
-/// failure, `failure` holds a message for the user. The result belongs to
-/// `arena`.
 pub fn load(arena: Allocator, roots: Roots, name: []const u8, failure: *?[]const u8) LoadError!Profile {
     if (!validName(name)) return fail(arena, failure, "profile name '{s}' must use lowercase letters, digits, '-', or '_'", .{name});
     if (std.mem.eql(u8, name, main_name)) return builtin(main_name).?;
-    // The profile keeps its name, so it is `arena`'s like the rest of it,
-    // not the caller's.
     const owned = try arena.dupe(u8, name);
     if (roots.home) |dir| if (try readProfile(arena, dir, owned, .home, roots.fileRoot(.home, dir), failure)) |profile| return profile;
     if (try loadFromConfiguredMods(arena, roots, owned, failure)) |profile| return profile;
@@ -378,9 +297,6 @@ pub fn load(arena: Allocator, roots: Roots, name: []const u8, failure: *?[]const
     return error.ProfileNotFound;
 }
 
-/// Loads `name` only from the enabled mod `mod_name` (used on child resume so
-/// another source cannot hijack or shadow the profile). Pins enabled mods
-/// while reading and releases them before returning.
 pub fn loadFromMod(
     arena: Allocator,
     mods_dir: ?[]const u8,
@@ -500,7 +416,6 @@ fn loadFromModRoots(arena: Allocator, mod_roots: []const ModRoot, owned_name: []
 
 fn hasProfileSettings(arena: Allocator, dir_path: []const u8, name: []const u8) Allocator.Error!bool {
     const settings_path = try std.Io.Dir.path.join(arena, &.{ dir_path, name, settings_file_name });
-    // A stat never opens the file, so a FIFO here cannot block fx.
     _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), settings_path, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return false,
         else => return true,
@@ -700,8 +615,6 @@ const ListScanner = struct {
                     b.limited = true;
                     break :blk .skip;
                 },
-                // A profile left unread may outrank a later one of the same
-                // name, so the scan stops rather than offer the wrong one.
                 .over_budget => blk: {
                     b.limited = true;
                     break :blk .stop;
@@ -731,10 +644,6 @@ const ListScanner = struct {
     }
 };
 
-/// Every profile main can pick, by name, with the user's own over enabled
-/// mods over the repository's over fx's. A profile that fails to load, or a
-/// name defined by two or more enabled mods, is left out. The result belongs to
-/// `arena` and is sorted by name.
 pub fn list(arena: Allocator, roots: Roots) ![]Entry {
     var entries: std.ArrayList(Entry) = .empty;
     var clashed_mod_names: std.ArrayList([]const u8) = .empty;
@@ -782,33 +691,19 @@ fn entryLessThan(_: void, a: Entry, b: Entry) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
-/// Folder entries `listForCompletion` reads across both roots, counting every
-/// one, profile or not.
 const max_completion_dir_entries = 128;
-/// `profile.json` bytes `listForCompletion` reads across every profile.
 const max_completion_settings_bytes = 1024 * 1024;
 
-/// Profiles to offer as completions. `limited` says the scan stopped at a
-/// bound or skipped a file too large to read, so profiles may be missing.
 pub const CompletionList = struct {
     entries: []Entry,
     limited: bool,
 
-    /// Frees what `listForCompletion` returned, for an `alloc` that is not an
-    /// arena.
     pub fn deinit(self: CompletionList, alloc: Allocator) void {
         freeEntries(alloc, self.entries);
         alloc.free(self.entries);
     }
 };
 
-/// Like `list`, but bounded for completion: it reads at most
-/// `max_completion_dir_entries` folder entries and
-/// `max_completion_settings_bytes` of settings, and never reads `prompt.md`.
-/// The user's own still win over enabled mods over the repository's, fx's
-/// `main` and `agent` are always there (unless shadowed by a mod clash), and
-/// the entries are sorted by name. Every slice of the result belongs to
-/// `alloc`.
 pub fn listForCompletion(alloc: Allocator, roots: Roots) Allocator.Error!CompletionList {
     var entries: std.ArrayList(Entry) = .empty;
     errdefer {
@@ -818,8 +713,6 @@ pub fn listForCompletion(alloc: Allocator, roots: Roots) Allocator.Error!Complet
     var scan_arena_state = std.heap.ArenaAllocator.init(alloc);
     defer scan_arena_state.deinit();
     const scan_arena = scan_arena_state.allocator();
-    // Holds one profile's paths, settings, parsed JSON, and failure message,
-    // reset before the next so a scan of failing profiles stays bounded.
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
     var bounds: ListBounds = .{ .scratch = &scratch_state };
@@ -848,22 +741,16 @@ pub fn listForCompletion(alloc: Allocator, roots: Roots) Allocator.Error!Complet
 }
 
 const CompletionRead = struct {
-    /// Settings bytes read, counted against the budget whether or not they
-    /// parsed.
     bytes: usize = 0,
     outcome: union(enum) {
         missing,
         invalid,
-        /// Larger than `max_settings_bytes`, which `load` refuses too.
         too_large,
-        /// Larger than what was left of the budget.
         over_budget,
         loaded: Profile,
     },
 };
 
-/// Reads and parses `<dir>/<name>/profile.json` alone into `scratch`, reading
-/// no more than `budget` bytes.
 fn readCompletionProfile(
     scratch: Allocator,
     dir: []const u8,
@@ -892,7 +779,6 @@ fn readCompletionProfile(
     return .{ .bytes = settings.len, .outcome = .{ .loaded = profile } };
 }
 
-/// Copies the parts of `profile` an `Entry` keeps into `alloc`.
 fn cloneEntry(alloc: Allocator, profile: Profile) Allocator.Error!Entry {
     const name = try alloc.dupe(u8, profile.name);
     errdefer alloc.free(name);
@@ -914,7 +800,6 @@ fn cloneEntry(alloc: Allocator, profile: Profile) Allocator.Error!Entry {
     };
 }
 
-/// A copy of `names` that `alloc` owns, each name and the list itself.
 pub fn cloneNames(alloc: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
     const out = try alloc.alloc([]const u8, names.len);
     var done: usize = 0;
@@ -944,9 +829,6 @@ fn freeEntries(alloc: Allocator, entries: []const Entry) void {
     for (entries) |entry| freeEntry(alloc, entry);
 }
 
-/// Returns every profile name defined by two or more enabled mods (when not
-/// shadowed by `~/.fx/agents/`), for `fx doctor`. Caller frees each element
-/// via `ModClash.deinit` and the outer slice.
 pub fn findModClashes(alloc: Allocator, home: ?[]const u8) ![]ModClash {
     if (comptime build_options.libfx) return &.{};
     const root_path = if (home) |h| try profile_paths.modsDir(alloc, h) else return &.{};
@@ -1050,9 +932,6 @@ pub fn findModClashesIn(alloc: Allocator, home_agents: ?[]const u8, mods_dir: []
     };
 }
 
-/// Reads `<dir>/<name>/profile.json` and its optional `prompt.md`. Returns null
-/// when the profile is not saved there. With `within`, both files must
-/// resolve inside that folder (`Roots.fileRoot`).
 fn readProfile(
     arena: Allocator,
     dir: []const u8,
@@ -1079,9 +958,6 @@ fn readProfile(
     };
 }
 
-/// Why a profile file couldn't be read, in words, with the error's name when
-/// there are none for it. A link out of the profile's folder names where the
-/// profile comes from. The result belongs to `arena`.
 fn readFailure(arena: Allocator, err: anyerror, max_bytes: usize, source: Source) Allocator.Error![]const u8 {
     return switch (err) {
         error.StreamTooLong => if (max_bytes == max_prompt_bytes)
@@ -1107,7 +983,6 @@ test "profile read failures name the limit or the cause instead of an error" {
     try std.testing.expect(std.mem.find(u8, try readFailure(arena, error.StreamTooLong, max_settings_bytes, .project), "64 KiB") != null);
     try std.testing.expectEqualStrings("it is a folder, not a file", try readFailure(arena, error.IsDir, max_prompt_bytes, .project));
     try std.testing.expectEqualStrings("the file couldn't be read (SymLinkLoop)", try readFailure(arena, error.SymLinkLoop, max_prompt_bytes, .project));
-    // A link out of the folder names the profile's own origin.
     try std.testing.expect(std.mem.find(u8, try readFailure(arena, error.OutsideRepository, max_prompt_bytes, .project), "outside the repository") != null);
     try std.testing.expectEqualStrings(
         "it links outside the mod, and a mod's profile may read only its own files",
@@ -1140,18 +1015,12 @@ fn fuzzProfileParse(_: void, smith: *std.testing.Smith) anyerror!void {
     const prompt = prompt_buffer[0..@intCast(smith.slice(&prompt_buffer))];
     var failure: ?[]const u8 = null;
     const profile = parse(arena.allocator(), "fuzz", .project, settings, prompt, &failure) catch |err| switch (err) {
-        // A refused profile always says why.
         error.InvalidProfile => return std.testing.expect(failure != null),
         error.OutOfMemory => return err,
     };
     try std.testing.expectEqualStrings("fuzz", profile.name);
 }
 
-/// Reads the profile file at `path`, up to `max_bytes`, into `arena`. It
-/// reads only a regular file, so a link to a terminal, a pipe, or a device
-/// can neither hang fx nor feed it. With `within`, the file's real path must
-/// lie inside that folder, so a link can't hand a repository's or a mod's
-/// profile a file from elsewhere on the machine.
 fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]const u8) ![]u8 {
     const io = io_mod.getIo();
     const target = try io_mod.realpathAlloc(arena, path);
@@ -1159,7 +1028,6 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
         const root = try io_mod.realpathAlloc(arena, root_path);
         if (!pathing.pathInside(root, target)) return error.OutsideRepository;
     }
-    // Checked before opening: opening a pipe waits for a writer.
     const stat = try std.Io.Dir.cwd().statFile(io, target, .{ .follow_symlinks = false });
     switch (stat.kind) {
         .file => {},
@@ -1168,19 +1036,15 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
     }
     var file = try std.Io.Dir.openFileAbsolute(io, target, .{ .allow_directory = false, .follow_symlinks = false });
     defer file.close(io);
-    // The path may have changed since the check.
     if ((try file.stat(io)).kind != .file) return error.NotRegularFile;
     return io_mod.readFileToEnd(arena, &file, max_bytes);
 }
 
-/// Saves `target` at `sub_path` as a link, creating its folders.
 fn linkTestFile(dir: std.Io.Dir, target: []const u8, sub_path: []const u8) !void {
     if (std.Io.Dir.path.dirname(sub_path)) |parent| try dir.createDirPath(io_mod.getIo(), parent);
     try dir.symLink(io_mod.getIo(), target, sub_path, .{ .is_directory = false });
 }
 
-/// Saves `bytes` at `sub_path`, creating its folders. For tests, here and in
-/// other files.
 pub fn writeTestFile(dir: std.Io.Dir, sub_path: []const u8, bytes: []const u8) !void {
     if (std.Io.Dir.path.dirname(sub_path)) |parent| try dir.createDirPath(io_mod.getIo(), parent);
     var file = try dir.createFile(io_mod.getIo(), sub_path, .{});
@@ -1211,10 +1075,8 @@ test "a repository's profile reads only files inside the repository" {
     try testing.expect(std.mem.find(u8, failure.?, "links outside the repository") != null);
     try testing.expectError(error.InvalidProfile, load(arena, roots, "far", &failure));
     try testing.expect(std.mem.find(u8, failure.?, "links outside the repository") != null);
-    // A link that stays inside the repository is read.
     const shared = try load(arena, roots, "shared", &failure);
     try testing.expectEqualStrings("Review only.", shared.prompt);
-    // Neither refused profile is offered.
     const entries = try list(arena, roots);
     for (entries) |entry| try testing.expect(!std.mem.eql(u8, entry.name, "evil") and !std.mem.eql(u8, entry.name, "far"));
 }
@@ -1263,10 +1125,6 @@ fn stringField(arena: Allocator, failure: *?[]const u8, name: []const u8, key: [
     return value.string;
 }
 
-/// The text of one entry of a `tools` or `mcp_servers` list: a non-empty string
-/// of at most `max_list_entry_bytes`, or null for anything else. A profile
-/// file and a saved copy of its lists (`started_with.zig`) both take entries
-/// by this rule.
 pub fn listEntry(value: std.json.Value) ?[]const u8 {
     if (value != .string or value.string.len == 0 or value.string.len > max_list_entry_bytes) return null;
     return value.string;
@@ -1409,13 +1267,10 @@ test "a profile that lists a tool the run keeps behind toolbox keeps toolbox to 
         \\{"description": "Finder", "tools": ["glob_files"]}
     , "");
     const moved = [_][]const u8{ "install_skill", "glob_files" };
-    // With glob_files placed behind toolbox, toolbox is its only way in.
     try testing.expect(allowsTool(&profile, "toolbox", &moved));
     try testing.expect(!allowsTool(&profile, "toolbox", &toolbox.default_behind));
     try testing.expect(allowsTool(&profile, "glob_files", &moved));
-    // What toolbox opens and searches is still the profile's to give.
     for (toolbox.replaced) |name| try testing.expect(!allowsTool(&profile, name, &moved));
-    // Leaving toolbox out by name leaves it out, with every tool kept.
     const no_toolbox = try testParse(arena, .home,
         \\{"description": "No toolbox", "tools": ["*", "!toolbox"]}
     , "");
@@ -1427,7 +1282,6 @@ test "a profile decides toolbox's open and search as the tools they replaced" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Written for the old tools: toolbox comes with what they gave, no more.
     const old = try testParse(arena, .home,
         \\{"description": "Old", "tools": ["read_file", "mcp_select_tool"]}
     , "");
@@ -1435,7 +1289,6 @@ test "a profile decides toolbox's open and search as the tools they replaced" {
     try testing.expect(allowsTool(&old, "mcp_select_tool", &toolbox.default_behind));
     try testing.expect(!allowsTool(&old, "skill", &toolbox.default_behind));
     try testing.expect(!allowsTool(&old, "capability_search", &toolbox.default_behind));
-    // Listing toolbox, or every tool, allows all three.
     for ([_][]const u8{
         \\{"description": "Box", "tools": ["toolbox"]}
         ,
@@ -1446,7 +1299,6 @@ test "a profile decides toolbox's open and search as the tools they replaced" {
         const profile = try testParse(arena, .home, json, "");
         for (toolbox.replaced) |name| try testing.expect(allowsTool(&profile, name, &toolbox.default_behind));
     }
-    // A name left out stays out, even with toolbox allowed.
     const no_skills = try testParse(arena, .home,
         \\{"description": "No skills", "tools": ["*", "!skill"]}
     , "");
@@ -1560,7 +1412,6 @@ test "a held profile replaces the last only when the next one loads, and keeps i
     try testing.expectEqualStrings(main_name, held.profile.name);
     try testing.expect(held.system_prompt == null);
 
-    // It keeps its own copy of the name it was asked for.
     var name_buf = "reviewer".*;
     try held.replace(testing.allocator, fx_home, null, &name_buf, "BASE", &failure);
     @memset(&name_buf, 'x');
@@ -1591,8 +1442,6 @@ test "completion keeps the user's profiles over the repository's and fx's, sorte
         .project = try io_mod.dirRealpathAlloc(arena, tmp.dir, "project"),
     };
 
-    // The testing allocator fails the test on a leak, so every scratch byte
-    // is freed and every kept slice was copied into the caller's allocator.
     const result = try listForCompletion(testing.allocator, roots);
     defer result.deinit(testing.allocator);
     try testing.expect(!result.limited);
@@ -1628,7 +1477,6 @@ test "completion never reads a prompt, so a large or linked one does not hide it
     var roots = try Roots.init(arena, null, try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo"));
     roots.home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
 
-    // `load` reads each prompt and refuses all three.
     var failure: ?[]const u8 = null;
     for ([_][]const u8{ "huge", "device", "evil" }) |name|
         try testing.expectError(error.InvalidProfile, load(arena, roots, name, &failure));
@@ -1644,8 +1492,6 @@ test "completion stops after its folder entry cap, counting entries that are not
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    // Junk fills the cap in the user's folder: files and folders whose names
-    // are not profile names.
     for (0..max_completion_dir_entries) |index| {
         if (index % 2 == 0) {
             try writeTestFile(tmp.dir, try arena.print("home/junk{d}.txt", .{index}), "");
@@ -1666,7 +1512,6 @@ test "completion stops after its folder entry cap, counting entries that are not
     try testing.expectEqualStrings("agent", capped.entries[0].name);
     try testing.expectEqualStrings("main", capped.entries[1].name);
 
-    // Under the cap, the repository's profile is offered.
     const full = try listForCompletion(arena, .{ .project = roots.project });
     try testing.expect(!full.limited);
     try testing.expect(findEntry(full.entries, "tester") != null);
@@ -1692,7 +1537,6 @@ test "completion skips a settings file over its own limit and stops at the share
     try testing.expect(findEntry(alone.entries, "oversized") == null);
     try testing.expect(findEntry(alone.entries, "fine") != null);
 
-    // Twenty files of almost 64 KiB pass 1 MiB together.
     const count = 20;
     for (0..count) |index| try writeTestProfile(tmp.dir, try arena.print("home/big{d}", .{index}), big_json);
     const result = try listForCompletion(testing.allocator, .{ .home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home") });
@@ -1731,8 +1575,6 @@ test "profiles resolve home, then mods, then project, then builtins, and mod cla
     try writeTestProfile(tmp.dir, "project-agents/mod-wins", "{\"description\": \"Project loses to mod\"}");
     try writeTestProfile(tmp.dir, "project-agents/clashed", "{\"description\": \"Project under clash\"}");
 
-    // Mod alpha defines shared (loses to home), mod-wins (wins over project),
-    // clashed (clashes with beta), and main (ignored: main stays builtin).
     try writeTestFile(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"1.0.0\"}");
     try writeTestProfile(tmp.dir, "src-alpha/agents/shared", "{\"description\": \"Alpha loses to home\"}");
     try writeTestProfile(tmp.dir, "src-alpha/agents/mod-wins", "{\"description\": \"Alpha wins over project\"}");
@@ -1740,12 +1582,10 @@ test "profiles resolve home, then mods, then project, then builtins, and mod cla
     try writeTestProfile(tmp.dir, "src-alpha/agents/clashed", "{\"description\": \"Alpha clash\"}");
     try writeTestProfile(tmp.dir, "src-alpha/agents/main", "{\"description\": \"Fake main\"}");
 
-    // Mod beta also defines clashed, plus beta-only.
     try writeTestFile(tmp.dir, "src-beta/mod.json", "{\"name\":\"beta\",\"version\":\"1.0.0\"}");
     try writeTestProfile(tmp.dir, "src-beta/agents/clashed", "{\"description\": \"Beta clash\"}");
     try writeTestProfile(tmp.dir, "src-beta/agents/beta-only", "{\"description\": \"Beta only\"}");
 
-    // Disabled mod gamma defines gamma-only (must stay hidden).
     try writeTestFile(tmp.dir, "src-gamma/mod.json", "{\"name\":\"gamma\",\"version\":\"1.0.0\"}");
     try writeTestProfile(tmp.dir, "src-gamma/agents/gamma-only", "{\"description\": \"Hidden when off\"}");
 
@@ -1764,30 +1604,24 @@ test "profiles resolve home, then mods, then project, then builtins, and mod cla
     };
 
     var failure: ?[]const u8 = null;
-    // Home beats mods and project.
     const shared = try load(arena, roots, "shared", &failure);
     try testing.expectEqual(Source.home, shared.source);
     try testing.expect(shared.mod_name == null);
 
-    // Mods beat project.
     const mod_wins = try load(arena, roots, "mod-wins", &failure);
     try testing.expectEqual(Source.mod, mod_wins.source);
     try testing.expectEqualStrings("alpha", mod_wins.mod_name.?);
     try testing.expectEqualStrings("Alpha prompt v1.", mod_wins.prompt);
 
-    // `main` stays builtin even when a mod defines `main`.
     const main_prof = try load(arena, roots, "main", &failure);
     try testing.expectEqual(Source.builtin, main_prof.source);
 
-    // Disabled mod is not loaded.
     try testing.expectError(error.ProfileNotFound, load(arena, roots, "gamma-only", &failure));
 
-    // Clash across two enabled mods fails naming both mods.
     try testing.expectError(error.InvalidProfile, load(arena, roots, "clashed", &failure));
     try testing.expect(std.mem.find(u8, failure.?, "alpha") != null);
     try testing.expect(std.mem.find(u8, failure.?, "beta") != null);
 
-    // `list` and `listForCompletion` skip `clashed` and `gamma-only`, and mark `alpha`/`beta`.
     const entries = try list(arena, roots);
     try testing.expect(findEntry(entries, "clashed") == null);
     try testing.expect(findEntry(entries, "gamma-only") == null);
@@ -1801,7 +1635,6 @@ test "profiles resolve home, then mods, then project, then builtins, and mod cla
     try testing.expect(findEntry(comp.entries, "gamma-only") == null);
     try testing.expectEqualStrings("alpha", findEntry(comp.entries, "mod-wins").?.mod_name.?);
 
-    // `findModClashesIn` reports `clashed` with `alpha` and `beta`, not `shared` (shadowed by home).
     const clashes = try findModClashesIn(testing.allocator, roots.home, mods_dir);
     defer {
         for (clashes) |*c| c.deinit(testing.allocator);
@@ -1813,7 +1646,6 @@ test "profiles resolve home, then mods, then project, then builtins, and mod cla
     try testing.expectEqualStrings("alpha", clashes[0].mods[0]);
     try testing.expectEqualStrings("beta", clashes[0].mods[1]);
 
-    // Live update: updating alpha applies to the next load immediately.
     try writeTestFile(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
     try writeTestFile(tmp.dir, "src-alpha/agents/mod-wins/prompt.md", "Alpha prompt v2.");
     try testing.expect((try mods_mod.update(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);

@@ -1,7 +1,3 @@
-//! Pure reader for one flight recorder segment: bytes in, frames and gap
-//! counts out. It takes no file, clock, or random source, and it trusts no
-//! offset or length in the file until it has checked it against the bytes.
-
 const std = @import("std");
 const testing = std.testing;
 const format = @import("format.zig");
@@ -19,7 +15,6 @@ pub const Frame = struct {
     seq: u64,
     mono_ns: u64,
     wall_ms: u64,
-    /// Borrowed from the bytes given to `read`, which the caller keeps alive.
     payload: []const u8,
 };
 
@@ -34,8 +29,6 @@ pub const Hole = struct {
     len: u64,
 };
 
-/// Owned by the caller, who frees it with `deinit`. Frame payloads borrow
-/// from the bytes given to `read`.
 pub const Result = struct {
     version_status: VersionStatus,
     frames: std.ArrayList(Frame),
@@ -55,7 +48,6 @@ pub const Result = struct {
 
 pub const ReadError = format.SegmentHeaderError || error{ UnsupportedVersion, BadHeaderBytes } || std.mem.Allocator.Error;
 
-/// A newer format version gives no frames and no counts, and is never rewritten.
 pub fn read(gpa: std.mem.Allocator, bytes: []const u8) ReadError!Result {
     const header = try format.decodeSegmentHeader(bytes);
     if (header.format_version > format.format_version) return newerResult();
@@ -97,13 +89,11 @@ fn readCurrent(gpa: std.mem.Allocator, bytes: []const u8, header: format.Segment
     return result;
 }
 
-/// The walk stops at the cursor, at the capacity, or at the bytes present.
 fn walkEnd(byte_count: usize, header: format.SegmentHeader) usize {
     const limit = @min(header.cursor.offset, header.capacity, @as(u64, byte_count));
     return @intCast(limit);
 }
 
-/// Reads the frame or the hole at `offset`, and returns where the walk goes next.
 fn step(gpa: std.mem.Allocator, result: *Result, bytes: []const u8, offset: usize, end: usize) std.mem.Allocator.Error!usize {
     if (validHeaderAt(bytes, offset, end)) |frame_header| {
         try recordFrame(gpa, result, bytes, offset, frame_header);
@@ -114,7 +104,6 @@ fn step(gpa: std.mem.Allocator, result: *Result, bytes: []const u8, offset: usiz
     return next;
 }
 
-/// A header is valid when its magic and CRC check and its whole frame fits before `end`.
 fn validHeaderAt(bytes: []const u8, offset: usize, end: usize) ?format.FrameHeader {
     const header = format.decodeFrameHeader(bytes[offset..end]) catch return null;
     if (offset + format.frameBytes(header.payload_len) > end) return null;
@@ -155,9 +144,6 @@ fn recordFrame(gpa: std.mem.Allocator, result: *Result, bytes: []const u8, offse
     });
 }
 
-/// Reservations that never fit are counted by the cursor and by `overflowed`,
-/// so subtracting both leaves the frames that were lost. Saturating math keeps
-/// a crash between the two counter updates from going negative.
 fn missingFrames(header: format.SegmentHeader, counted: usize) u64 {
     const accounted = header.overflowed +| @as(u64, counted);
     return @as(u64, header.cursor.count) -| accounted;

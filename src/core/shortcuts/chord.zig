@@ -1,6 +1,3 @@
-//! Keyboard chords: one key with the modifiers a terminal report names.
-//! This file is the one spelling of a chord, shared by config and the decoder.
-
 const std = @import("std");
 
 pub const Named = enum {
@@ -47,26 +44,18 @@ pub const Chord = struct {
         return std.meta.eql(self, other);
     }
 
-    /// Parses `ctrl+f`, `Alt+Shift+Left`, `ctrl+/`, or `ctrl++`: modifiers in
-    /// any order, each named once, then a key. Text keys (letters, digits,
-    /// punctuation, Enter, Tab, Backspace, Space) need ctrl, alt, or super, so a
-    /// chord never takes plain typing.
-    /// Parses a chord a profile may bind. A reserved key is refused here, so every
-    /// caller that parses a binding (the setter and the loader) refuses it too.
     pub fn parse(text: []const u8) ?Chord {
         const chord = parseSyntax(text) orelse return null;
         if (chord.reservedReason() != null) return null;
         return chord;
     }
 
-    /// Like `parse`, but names why a binding is refused.
     pub fn parseChecked(text: []const u8) ParseError!Chord {
         const chord = parseSyntax(text) orelse return error.Malformed;
         if (chord.reservedReason() != null) return error.Reserved;
         return chord;
     }
 
-    /// Why fx keeps this key for itself, or null when a profile may bind it.
     pub fn reservedReason(self: Chord) ?[]const u8 {
         for (reserved) |entry| {
             if (entry.chord.eql(self)) return entry.why;
@@ -74,7 +63,6 @@ pub const Chord = struct {
         return null;
     }
 
-    /// `ctrl+c is reserved for fx: interrupts a running turn and exits`, written into `buf`.
     pub fn reservedMessage(self: Chord, buf: []u8) ?[]const u8 {
         const why = self.reservedReason() orelse return null;
         const name = self.format(buf) orelse return null;
@@ -110,7 +98,6 @@ pub const Chord = struct {
         return chord;
     }
 
-    /// Writes the canonical spelling, `ctrl+alt+shift+super+key`, into `buf`.
     pub fn format(self: Chord, buf: []u8) ?[]const u8 {
         var len: usize = 0;
         if (self.ctrl) len = appendText(buf, len, "ctrl+") orelse return null;
@@ -127,10 +114,6 @@ pub const Chord = struct {
 
 pub const ParseError = error{ Malformed, Reserved };
 
-/// A key fx keeps for itself. Each has its own handler in fx, and a profile
-/// binding it would shadow that handler. Composer editing keys (Ctrl+A, Ctrl+E,
-/// Ctrl+F, Ctrl+K, and the rest) are not here: a bound chord takes them only
-/// while the composer owns the keyboard, which is how Ctrl+F can switch fast mode.
 pub const Reserved = struct {
     chord: Chord,
     why: []const u8,
@@ -153,7 +136,6 @@ fn chordIsAllowed(chord: Chord) bool {
     return chord.ctrl or chord.alt or chord.super;
 }
 
-// Text keys without a modifier are typing, so they never form a chord.
 fn needsTextModifier(key: Key) bool {
     return switch (key) {
         .char => true,
@@ -190,7 +172,6 @@ fn parseKey(text: []const u8) ?Key {
     return null;
 }
 
-// Printable ASCII other than the space, which has its own name.
 fn isGraphic(byte: u8) bool {
     return byte >= 0x21 and byte <= 0x7e;
 }
@@ -201,17 +182,12 @@ fn appendText(buf: []u8, len: usize, text: []const u8) ?usize {
     return len + text.len;
 }
 
-/// The chord a raw control byte names: Ctrl+A through Ctrl+Z. The bytes that
-/// also name Tab, Enter, Backspace, or a line feed have no chord, and neither
-/// do ESC and the bytes 28 to 31, which terminals send for several keys.
 pub fn fromControlByte(byte: u8) ?Chord {
     if (byte == 8 or byte == 9 or byte == 10 or byte == 13) return null;
     if (byte < 1 or byte > 26) return null;
     return .{ .key = .{ .char = byte + ('a' - 1) }, .ctrl = true };
 }
 
-/// ESC then a printable key is Alt+that key. An uppercase letter adds Shift.
-/// ESC `[` and ESC `O` start CSI and SS3 reports, so they have no chord.
 pub fn fromLegacyAlt(byte: u8) ?Chord {
     if (byte == ' ') return .{ .key = .{ .named = .space }, .alt = true };
     if (byte == '[' or byte == 'O') return null;
@@ -223,16 +199,12 @@ pub fn fromLegacyAlt(byte: u8) ?Chord {
     };
 }
 
-/// A CSI u or modifyOtherKeys report of a printable key, Enter, Tab,
-/// Backspace, or Space. A meta prefix has no chord, because it is ambiguous.
 pub fn fromKitty(keycode: u16, modifiers: u16, meta_prefixed: bool) ?Chord {
     if (meta_prefixed) return null;
     const key = keyFromKeycode(keycode) orelse return null;
     return withModifiers(key, modifiers);
 }
 
-/// A CSI arrow, Home, or End, with or without modifiers: `ESC[1;5C` is
-/// Ctrl+Right and `ESC[1;2D` is Shift+Left.
 pub fn fromNavigationFinal(final: u8, modifiers: u16, meta_prefixed: bool) ?Chord {
     if (meta_prefixed) return null;
     const named: Named = switch (final) {
@@ -247,7 +219,6 @@ pub fn fromNavigationFinal(final: u8, modifiers: u16, meta_prefixed: bool) ?Chor
     return withModifiers(.{ .named = named }, modifiers);
 }
 
-/// An SS3 key: arrows, Home, End, and F1 through F4 (`ESC O P` to `ESC O S`).
 pub fn fromSs3Final(final: u8, meta_prefixed: bool) ?Chord {
     if (meta_prefixed) return null;
     const function: ?Named = switch (final) {
@@ -261,8 +232,6 @@ pub fn fromSs3Final(final: u8, meta_prefixed: bool) ?Chord {
     return fromNavigationFinal(final, 0, false);
 }
 
-/// A CSI `~` key, with or without modifiers: `ESC[3;5~` is Ctrl+Delete and
-/// `ESC[15~` is F5.
 pub fn fromTildeCode(code: u16, modifiers: u16, meta_prefixed: bool) ?Chord {
     if (meta_prefixed) return null;
     const named: Named = switch (code) {
@@ -301,8 +270,6 @@ fn keyFromKeycode(keycode: u16) ?Key {
     };
 }
 
-// Lock bits (Caps and Num) are not modifiers. Hyper and Meta have no chord
-// spelling, so a report that names either has no chord.
 fn withModifiers(key: Key, modifiers: u16) ?Chord {
     const bits = modifiers & 0x3F;
     if ((bits & 0x30) != 0) return null;

@@ -36,8 +36,6 @@ pub const RedrawMode = resize_runtime.RedrawMode;
 var resize_wake_write_fd: if (supports_resize_signal) std.atomic.Value(std.posix.fd_t) else void =
     if (supports_resize_signal) .init(-1) else {};
 
-/// Called from the SIGWINCH handler, so it only loads an atomic and writes one
-/// byte, and it keeps the interrupted code's errno.
 pub fn notifyResizeWakePipe() void {
     if (!supports_resize_signal) return;
     const fd = resize_wake_write_fd.load(.acquire);
@@ -79,7 +77,6 @@ fn pollResultFromRevents(revents: i16) PollResult {
     return .{
         .readable = (revents & std.posix.POLL.IN) != 0,
         .hung_up = (revents & std.posix.POLL.HUP) != 0,
-        // macOS sets POLLNVAL when session teardown revokes the tty (`tests/tla/terminal_hangup/TerminalHangup.tla` `NoSpin`).
         .has_error = (revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0,
     };
 }
@@ -129,10 +126,7 @@ pub const TerminalState = struct {
 
     pub fn ensureInteractive(self: TerminalState) !void {
         if (comptime builtin.target.os.tag == .wasi) return;
-        // A terminal that hung up before startup ends the launch quietly
-        // (`tests/tla/terminal_hangup/TerminalHangup.tla` `GoneIsQuiet`).
         try terminal_hangup.requireTerminals(self.stdin_fd, std.posix.STDOUT_FILENO);
-        // The session draws with cursor movement, which TERM=dumb lacks.
         if (terminal_env.dumbTerminal()) return error.DumbTerminal;
     }
 
@@ -217,10 +211,6 @@ pub const TerminalState = struct {
             self.signal_handler_installed = false;
         }
         resize_wake_write_fd.store(-1, .release);
-        // The wake pipe stays open: a handler already running on another
-        // thread may have loaded its fd, and closing it here would let that
-        // write land in a reused descriptor. The next install reuses it, and
-        // it closes when the process exits.
     }
 
     pub fn queryLayout(self: TerminalState, footer_rows: u16) !Layout {
@@ -232,8 +222,6 @@ pub const TerminalState = struct {
 
     pub fn queryCursorPosition(self: TerminalState) !CursorPosition {
         if (comptime builtin.target.os.tag == .wasi) {
-            // JavaScript hosts provide a fresh terminal surface rather than an
-            // existing shell viewport, so there are no launch rows to preserve.
             return .{ .row = 1, .col = 1 };
         }
         var stdout_file = std.Io.File.stdout();
@@ -246,9 +234,6 @@ pub const TerminalState = struct {
         var len: usize = 0;
 
         while (len < buf.len) {
-            // Past the deadline, bytes that already wait are still read: a
-            // reply that came in time was only read late. The loop ends when
-            // none wait.
             const now_ms = io_mod.milliTimestamp();
             const remaining_ms: i32 = if (now_ms >= deadline_ms) 0 else @intCast(deadline_ms - now_ms);
             const poll = try self.pollInput(remaining_ms);
@@ -324,7 +309,6 @@ pub const TerminalState = struct {
         try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.theme_background_query_with_fence);
     }
 
-    /// Asks the terminal for the clipboard image (`clipboard_protocol`).
     pub fn requestClipboardImage(self: TerminalState) !void {
         if (comptime builtin.is_test) {
             if (self.test_write_sink) |sink| {
@@ -336,7 +320,6 @@ pub const TerminalState = struct {
         try stdout_file.writeStreamingAll(io_mod.getIo(), clipboard_protocol.image_read_request);
     }
 
-    /// Writes an encoded OSC 5522 paste-event follow-up read request.
     pub fn requestClipboardPasteRead(self: TerminalState, request_bytes: []const u8) !void {
         if (comptime builtin.is_test) {
             if (self.test_write_sink) |sink| {
@@ -348,7 +331,6 @@ pub const TerminalState = struct {
         try stdout_file.writeStreamingAll(io_mod.getIo(), request_bytes);
     }
 
-    /// Turns off kitty paste events (DEC mode 5522) for the rest of the session.
     pub fn disablePasteEvents(self: TerminalState) !void {
         if (comptime builtin.is_test) {
             if (self.test_write_sink) |sink| {
@@ -370,23 +352,16 @@ pub const TerminalState = struct {
         };
     }
 
-    /// Whether terminal bytes wait to be read now (`peekInput`).
     pub fn inputWaiting(self: TerminalState) bool {
         const state = self.peekInput() catch return false;
         return state.readable;
     }
 
-    /// What stdin holds now, without waiting. It polls stdin alone, so a
-    /// look from outside the event loop leaves the resize wake pipe for the
-    /// loop's `pollInput`, and the loop still redraws after a resize.
     pub fn peekInput(self: TerminalState) !PollResult {
         if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(0);
         return self.pollStdin(0);
     }
 
-    /// Waits at most `timeout_ms` for input. A signal ends the wait with
-    /// nothing to read, so a caller with a deadline, such as the theme
-    /// query, works out the time left again.
     pub fn pollInput(self: TerminalState, timeout_ms: i32) !PollResult {
         if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
         const wake_fd = self.resize_wake_pipe[0];
@@ -408,7 +383,6 @@ pub const TerminalState = struct {
         if ((fds[1].revents & std.posix.POLL.IN) != 0) {
             drainNonblockingPipe(wake_fd);
         }
-        // Hangup and error state must come only from stdin (`TerminalHangup.tla` `NoSpin`).
         return pollResultFromRevents(fds[0].revents);
     }
 
@@ -466,11 +440,6 @@ fn tmuxScreenIsClear(alloc: Allocator, pane: []const u8) !bool {
 }
 
 fn runTmuxHistoryClear(alloc: Allocator, pane: []const u8) !void {
-    // clear-history also dismisses tmux pane modes. In particular, choose-tree
-    // zooms a split pane and triggers our resize reset while the chooser is open.
-    // Decide inside tmux, not with a separate client-side mode query. -C runs
-    // tmux commands, not a shell; only tmux's own pane_id enters command text.
-    // Keep the explicit target: nested commands need not inherit run-shell's -t.
     const argv = [_][]const u8{
         "tmux",                                          "run-shell", "-C", "-t", pane,
         "#{?pane_in_mode,,clear-history -t #{pane_id}}",
@@ -978,20 +947,12 @@ test "inputWaiting finds nothing to read on a closed descriptor, and peekInput r
     try std.testing.expect((try terminal.peekInput()).closed());
 }
 
-/// Test support for SIGWINCH. The handler wakes `pollInput` and then counts its
-/// runs, so a peer thread can wait for the handler and for `pollInput` to take
-/// the wake instead of sleeping (RULES.md R7.3).
 pub const test_winch = if (builtin.is_test) struct {
-    /// How long a test lets `pollInput` or a probe wait. A lost wake waits all
-    /// of it; the tests expect the wake in under half, which leaves a loaded
-    /// runner room.
     pub const poll_timeout_ms: i32 = 5_000;
-    /// How long a peer thread waits for the handler or for the drained wake pipe.
     pub const peer_wait_ms: i64 = 2_000;
 
     var handled: std.atomic.Value(u32) = .init(0);
 
-    /// Counts after the wake byte is written, so a count the peer sees means the byte is there.
     pub fn handler(_: std.posix.SIG) callconv(.c) void {
         notifyResizeWakePipe();
         _ = handled.fetchAdd(1, .release);
@@ -1001,19 +962,15 @@ pub const test_winch = if (builtin.is_test) struct {
         return handled.load(.acquire);
     }
 
-    /// Yields until the handler has run more than `seen` times. False at the deadline.
     pub fn awaitHandled(seen: u32, timeout_ms: i64) bool {
         const deadline_ms = io_mod.milliTimestamp() + timeout_ms;
         while (count() <= seen) {
             if (io_mod.milliTimestamp() >= deadline_ms) return false;
-            // A failed yield only spins once more; the deadline still ends the wait.
             std.Thread.yield() catch {};
         }
         return true;
     }
 
-    /// Yields until the wake pipe is empty, which means `pollInput` took the
-    /// wake. False at the deadline.
     pub fn awaitWakeDrained(wake_fd: std.posix.fd_t, timeout_ms: i64) bool {
         const deadline_ms = io_mod.milliTimestamp() + timeout_ms;
         while (true) {
@@ -1021,7 +978,6 @@ pub const test_winch = if (builtin.is_test) struct {
             const ready = std.posix.poll(&fds, 0) catch return false;
             if (ready == 0) return true;
             if (io_mod.milliTimestamp() >= deadline_ms) return false;
-            // A failed yield only spins once more; the deadline still ends the wait.
             std.Thread.yield() catch {};
         }
     }
@@ -1040,7 +996,6 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
 
     const Sender = struct {
         fn run(pid: std.c.pid_t, polling: *std.Io.Event) void {
-            // Sends once the main thread is about to poll; a signal before the poll leaves a byte in the pipe, so either order passes.
             polling.waitUncancelable(io_mod.getIo());
             _ = std.c.kill(pid, std.posix.SIG.WINCH);
         }
@@ -1060,7 +1015,6 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
     try std.testing.expect(!poll_result.closed());
     try std.testing.expect(elapsed_ms < @divTrunc(test_winch.poll_timeout_ms, 2));
 
-    // Uninstall disarms the signal's write target and keeps the pipe open.
     terminal.uninstallResizeSignal();
     try std.testing.expectEqual(@as(std.posix.fd_t, -1), resize_wake_write_fd.load(.acquire));
     try std.testing.expect(terminal.resize_wake_pipe[0] >= 0 and terminal.resize_wake_pipe[1] >= 0);
@@ -1085,7 +1039,6 @@ test "queryCursorPosition keeps waiting across SIGWINCH until reply arrives" {
     const Peer = struct {
         fn run(pid: std.c.pid_t, write_fd: std.posix.fd_t, wake_fd: std.posix.fd_t, seen: u32) void {
             _ = std.c.kill(pid, std.posix.SIG.WINCH);
-            // The reply goes only after the probe took the wake, so the wake comes first; with no wake the probe reaches its deadline and the test fails.
             if (!test_winch.awaitHandled(seen, test_winch.peer_wait_ms)) return;
             if (!test_winch.awaitWakeDrained(wake_fd, test_winch.peer_wait_ms)) return;
             const reply = "\x1b[12;34R";
@@ -1096,7 +1049,6 @@ test "queryCursorPosition keeps waiting across SIGWINCH until reply arrives" {
     var thread = try std.Thread.spawn(.{}, Peer.run, .{ pid, stdin_pipe[1], terminal.resize_wake_pipe[0], test_winch.count() });
     defer thread.join();
 
-    // The old code fails, because it stopped at the wake.
     const pos = try terminal.readCursorPositionUntilDeadline(io_mod.milliTimestamp() + test_winch.poll_timeout_ms);
     try std.testing.expectEqual(@as(u16, 12), pos.row);
     try std.testing.expectEqual(@as(u16, 34), pos.col);
@@ -1230,10 +1182,6 @@ test "normalizeStartCursor bounds out-of-range terminal replies" {
 }
 
 test {
-    // Pull adjacent UI test files into the test binary. Declaring
-    // imports inside a test block keeps them out of release builds
-    // (`zig build`) but still lets `zig build test` discover and run
-    // their test blocks.
     _ = @import("render_engine/terminal_diff.zig");
     _ = @import("../core/terminal/engine.zig");
     _ = @import("resize_tests.zig");

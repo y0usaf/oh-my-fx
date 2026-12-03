@@ -1,7 +1,3 @@
-//! Fuzz target `flight_recorder_segment` (`tests/fuzz/targets.json`). Reading
-//! fuzzed bytes either refuses them or gives a result that stays inside them,
-//! and a segment written from fuzzed frames reads back the same.
-
 const std = @import("std");
 const testing = std.testing;
 const format = @import("format.zig");

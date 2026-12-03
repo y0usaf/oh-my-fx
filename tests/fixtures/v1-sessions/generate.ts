@@ -1,16 +1,3 @@
-// Rebuilds the v1 session fixtures that the converter's unit tests read
-// (src/core/session/session_adapter.zig). Each kind is what the real v0.0.14
-// release saved under ~/.fx, made through the conversion driver's release
-// builder, fake gateway and recipes:
-//
-//   cd tests/fixtures/v1-sessions && bun generate.ts
-//
-// It replaces every <kind>/ folder, a copy of ~/.fx/sessions (v1's sessions)
-// and ~/.fx/continue (what -c resumes), and manifest.json, which names each
-// kind's session ids, root first, and the workspace they were saved in. Every
-// kind is made in the same fixed home, so the paths v1 records stay the same.
-// FX_FIXTURE_KINDS=a,b makes only those kinds and keeps the others as they
-// are, folders and manifest entries.
 process.env.FX_TLA_V1_WRITER ??= "v0.0.14";
 process.env.FX_TLA_CASE ??= "v1-fixtures";
 
@@ -27,7 +14,6 @@ import { KINDS as CARRIED } from "../../tla/drivers/session_manager/conversion/r
 const out = dirname(new URL(import.meta.url).pathname);
 const root = "/tmp/fx-v1-fixtures";
 
-// The v1 sessions in the fixture's home, oldest first.
 function sessionIds(f: Fixture): string[] {
   return readdirSync(f.v1Root)
     .filter(name => existsSync(join(f.v1Root, name, "session.json")))
@@ -36,7 +22,6 @@ function sessionIds(f: Fixture): string[] {
     .map(entry => entry.name);
 }
 
-// A reply that never finishes, for a turn the user cancels while it runs.
 function stalledReply(): Response {
   const encoder = new TextEncoder();
   return new Response(new ReadableStream({
@@ -46,21 +31,16 @@ function stalledReply(): Response {
   }), { headers: { "content-type": "text/event-stream" } });
 }
 
-// The smallest PNG: one transparent pixel.
 const pixel = Buffer.from("89504e470d0a1a0a0000000d4948445200000001000000010806000000" +
   "1f15c4890000000d49444154789c6360000002000154a24f5f0000000049454e44ae426082", "hex");
 
-// Each kind: how v0.0.14 makes it, with the gateway's models when they are
-// not the driver's. The ids come back root first.
 type Kind = (f: Fixture) => Promise<string[]>;
 const KINDS: Record<string, Kind | { models: object[]; make: Kind }> = {
-  // Three roots of one turn each.
   plain: async f => {
     plainReplies(f);
     for (const n of [1, 2, 3]) await f.v1Ask([`CONV_FIRST ${n}`]);
     return sessionIds(f);
   },
-  // A finished turn, then one the user cancels while its reply streams.
   cancelled: async f => {
     plainReplies(f);
     const id = (await f.v1Ask(["CONV_FIRST"])).session_id;
@@ -80,7 +60,6 @@ const KINDS: Record<string, Kind | { models: object[]; make: Kind }> = {
     assert(events.includes("CONV_MORE") && events.includes("cancelled"), "v1 logged no cancelled turn");
     return [id];
   },
-  // A root whose two turns each delegate to another child.
   family: async f => {
     familyReplies(f);
     const id = (await f.v1Ask(["CONV_FAMILY"])).session_id;
@@ -97,8 +76,6 @@ const KINDS: Record<string, Kind | { models: object[]; make: Kind }> = {
     assert(ids.length === 3, `the v1 family has ${ids.length} sessions, not a root and two children`);
     return [id, ...ids.filter(other => other !== id)];
   },
-  // A prompt with an image, which v1 keeps under images/. A model without
-  // image input must look through the vision tool first.
   image: async f => {
     f.setRespond(body => {
       if (body.includes("conv-vision")) return fakeGatewayFinalText("CONV_FIRST_ANSWER");
@@ -110,8 +87,6 @@ const KINDS: Record<string, Kind | { models: object[]; make: Kind }> = {
     assert(existsSync(join(f.v1Root, id, "images")), "v1 kept no prompt image");
     return [id];
   },
-  // One prompt with twenty images, ids 1 to 20, which v1 keeps under
-  // images/. A model with image input reads them without the vision tool.
   "many-images": {
     models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] }],
     make: async f => {
@@ -126,8 +101,6 @@ const KINDS: Record<string, Kind | { models: object[]; make: Kind }> = {
       return [id];
     },
   },
-  // Two roots: the app last opened the first, which -c resumes, and the
-  // second was saved after that, so it is the newest.
   remembered: async f => {
     plainReplies(f);
     const first = (await f.v1Ask(["CONV_FIRST remembered"])).session_id;
@@ -135,7 +108,6 @@ const KINDS: Record<string, Kind | { models: object[]; make: Kind }> = {
     const newest = (await f.v1Ask(["CONV_FIRST newest"])).session_id;
     return [first, newest];
   },
-  // An ACP session that was never prompted.
   empty: async f => {
     const client = await Acp.start(f, false);
     try {
@@ -146,9 +118,6 @@ const KINDS: Record<string, Kind | { models: object[]; make: Kind }> = {
     return sessionIds(f);
   },
   ...Object.fromEntries(["rules", "acp", "terminal"].map(kind => [kind, async (f: Fixture) => [(await CARRIED[kind].make(f)).id]])),
-  // As the driver's `unfinished`: an open turn with its unfinished reply in
-  // recovery.json, since compacting inside a turn logs the turn so far. A
-  // small window lets a short reply compact.
   unfinished: {
     models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 16_000, max_tokens: 2_048 }],
     make: async f => {
@@ -180,8 +149,6 @@ const KINDS: Record<string, Kind | { models: object[]; make: Kind }> = {
       return [id];
     },
   },
-  // As the driver's `side`, smaller: a command output past the 64 KiB inline
-  // limit, its result in tool-results/ and its full output in logs/commands/.
   side: async f => {
     f.setRespond(body => (body.includes("conv-long-run")
       ? fakeGatewayFinalText("CONV_CALLS_DONE")

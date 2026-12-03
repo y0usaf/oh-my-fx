@@ -1,18 +1,3 @@
-// SharedLoginRefresh: real fx processes (`fx ask` from zig-out/bin/fx, or
-// FX_BIN) share one saved fx login against the fakes in
-// tests/e2e/shared-login-fakes.ts: an issuer that rotates the refresh token
-// on every refresh, and a gateway that then takes only the newest access
-// token. Each scenario's ordered log, what the fakes saw and what the harness
-// did, is checked by TLC through tests/tla/auth/SharedLoginRefreshTrace.tla,
-// the rules of tests/tla/auth/SharedLoginRefresh.tla. Every run must be
-// ACCEPTED.
-//
-// The named scenarios are the cases tests/e2e/auth-refresh.test.ts asserts.
-// The random rounds (FX_TLA_AUTH_ROUNDS, seeded by FX_TLA_AUTH_SEED, printed)
-// mix process counts, delays, an outside rotation, and an issuer failure.
-// Controls: a log with a planted redundant refresh, one with a resend that no
-// 401 called for, an impossible record, and an empty log must not be
-// accepted.
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -38,9 +23,7 @@ type Scenario = {
   name: string;
   procs: number;
   issuer?: IssuerOptions;
-  /** Whose login the processes share; the fx login when left out. */
   provider?: SharedProvider;
-  /** Sets the gateway's hold and runs the processes to their end. */
   drive: (world: SharedLoginWorld, setHold: (hold: Hold) => void, labels: string[]) => Promise<void>;
 };
 
@@ -56,7 +39,6 @@ async function waitUntil(what: string, condition: () => boolean): Promise<void> 
   }
 }
 
-/** All `labels` hold generation 0, which the gateway no longer takes, and get their 401 together. */
 function together(name: string, procs: number, issuer?: IssuerOptions, answerDelayMs?: () => number, provider?: SharedProvider): Scenario {
   return {
     name,
@@ -76,7 +58,6 @@ function together(name: string, procs: number, issuer?: IssuerOptions, answerDel
   };
 }
 
-/** One process whose token another fx replaces while its first request is out. */
 function replaced(name: string, expiresInMs?: number, provider?: SharedProvider): Scenario {
   return {
     name,
@@ -119,7 +100,6 @@ const named: Scenario[] = [
           await bothSent();
           if (label === "p2") await killed;
         } else if (label === "p1") {
-          // p1's retry, sent after it saved the refreshed login, never gets an answer.
           await killed;
           return "drop";
         }
@@ -145,7 +125,6 @@ const named: Scenario[] = [
       const killed = new Promise<void>((resolve) => {
         markKilled = resolve;
       });
-      // The issuer's first answer waits for the kill; see `issuerHold` below.
       issuerHold = (index) => (index === 0 ? killed : Promise.resolve());
       setHold(async (label, attempt) => {
         if (attempt !== 0) return;
@@ -165,7 +144,6 @@ const named: Scenario[] = [
   },
 ];
 
-// The issuer's answers can wait on a scenario's own promise, set by `drive`.
 let issuerHold: (index: number) => Promise<void> = () => Promise.resolve();
 
 function randomRounds(): Scenario[] {
@@ -266,7 +244,6 @@ test(
     const together2 = recorded("together-2");
     const issued = together2.events.findIndex((e) => e.event === "issue");
     expect(issued).toBeGreaterThanOrEqual(0);
-    // A second refresh right after the first, while the gateway takes generation 1.
     const redundant = [
       ...together2.events.slice(0, issued + 1),
       { event: "redeem", data: { rt: 1, saved: 1 } } as SharedLoginEvent,
@@ -276,7 +253,6 @@ test(
     expect(v1.verdict).toBe("VIOLATES");
     expect(v1.broken).toContain("NoRedundantRotation");
 
-    // A resend that no 401 called for.
     const replaced = recorded("replaced");
     const resend = [
       { event: "send", data: { p: "p1", tok: 0 } } as SharedLoginEvent,
@@ -287,7 +263,6 @@ test(
     expect(v2.verdict).toBe("VIOLATES");
     expect(v2.broken).toContain("ReplayAfterReject");
 
-    // A record the wrapper has no step for.
     const impossible = [...replaced.events, { event: "teleport", data: { p: "p1" } } as unknown as SharedLoginEvent];
     const v3 = await checkTrace(impossible, replaced.procs, join(artifacts, "control-impossible"));
     expect(v3.verdict).toBe("REJECTED");

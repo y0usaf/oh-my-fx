@@ -1,9 +1,3 @@
-// UrlRetry: a real `fx ask` in a terminal (tmux; fx ask asks MCP questions
-// only with a terminal) whose fake-gateway model calls a 2025-11-25 stdio
-// server, tests/e2e/fixtures/mcp-legacy-stdio.mjs, that answers the first
-// tools/call with -32042. The harness opens the URLs, then releases the
-// server's completions or chooses Cancel, and records what it saw. The
-// fixture's wire log counts the calls. Checked against UrlRetry.tla.
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -34,7 +28,6 @@ async function start(name: string, mode: string, url: string) {
       },
     },
   });
-  // fx opens a URL with `open` or `xdg-open`: these log it, so no browser starts.
   const bin = join(f.base, "bin");
   mkdirSync(bin);
   for (const opener of ["open", "xdg-open"]) {
@@ -55,7 +48,6 @@ async function start(name: string, mode: string, url: string) {
   });
   const tui = await TmuxSession.create({
     cmd: `${shellQuote(binary)} ask --no-save ${shellQuote("Call the fixture's echo tool.")}`,
-    // No stderrPath: fx ask asks MCP questions only when stdin and stderr are a terminal.
     cwd: f.workspace, env, isolated: true, width: 160, height: 40, remainOnExit: true,
   });
   const calls = () => existsSync(wire)
@@ -93,7 +85,6 @@ test("Two URLs: fx calls again only once the server completes both, ignoring the
     push("accept");
     push("waiting_shown");
     await snap("waiting");
-    // An unknown id, URL 1, and URL 1 again.
     writeFileSync(run.release, "one");
     await Bun.sleep(400);
     afterFirst = calls();

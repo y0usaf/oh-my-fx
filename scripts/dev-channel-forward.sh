@@ -1,23 +1,4 @@
 #!/usr/bin/env bash
-# Decide whether a dev build may replace the build a dev channel names.
-#
-# Usage: dev-channel-forward.sh <channel-commit> <build-commit> <main-commit>
-#
-# <channel-commit> is the commit the channel names now, or "" when it could
-# not be read. Run it in a checkout that has main's history.
-#
-# The channel only moves forward. CI on main often ends after newer commits
-# merge, so a build may be behind main and still newer than the channel:
-# - The build is already in the history of the channel's commit, and differs
-#   from it: the channel stays.
-# - The channel's commit is in the build's history, or is the build: the
-#   channel moves. A rerun for the same commit writes the channel again.
-# - The channel's commit is empty or outside this history: only main's
-#   newest commit may replace it. <main-commit> is "" when it could not be
-#   read; the script fails only when it needs it.
-#
-# Writes move=true or move=false to $GITHUB_OUTPUT when it is set, and prints
-# why. Dev Release (dev.json) and Publish libfx (the npm dev tag) use it.
 
 set -euo pipefail
 
@@ -51,7 +32,6 @@ if [ "$channel_known" = true ] && git merge-base --is-ancestor "$channel_sha" "$
   decide true "the channel names ${channel_sha}; moving it to ${build_sha}"
 fi
 if [ -z "$main_sha" ]; then
-  # Workflow commands go to stdout, the channel GitHub documents for them.
   echo "::error::main's newest commit is needed to decide, and it could not be read"
   exit 1
 fi

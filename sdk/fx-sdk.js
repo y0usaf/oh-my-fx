@@ -1,5 +1,3 @@
-// `libfx/wasm`: the fx engine and terminal on WebAssembly. It names no
-// packaged asset, so every factory takes its `wasm` explicitly.
 import { createFxEngine as createEngine } from "./engine.js";
 import { wasmRuntimeFactory } from "./wasm-runtime.js";
 

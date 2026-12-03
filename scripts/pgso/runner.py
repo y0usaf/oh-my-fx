@@ -203,11 +203,6 @@ def run_checked(
     allowed_returncodes: Sequence[int] = (0,),
     stdin_pipe: bool = False,
 ) -> CommandResult:
-    """Run `argv`, logging its output to `log_path`.
-
-    `stdin_pipe` gives the command a stdin pipe that stays open, with nothing
-    written to it, until the command exits. Otherwise it inherits stdin.
-    """
     argv_tuple = tuple(os.fspath(argument) for argument in argv)
     if not argv_tuple:
         raise PgsoError("cannot run an empty command")
@@ -271,7 +266,6 @@ def run_checked(
     stdout_thread.start()
     stderr_thread.start()
 
-    # POSIX timed waits poll; observe exit before supervision and log-drain delays.
     completed = threading.Event()
     completed_at = started
     wait_error: BaseException | None = None

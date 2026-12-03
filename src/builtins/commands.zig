@@ -20,12 +20,8 @@ pub const SlashRegistry = command_specs.SlashRegistry;
 
 const json_option = command_specs.OptionDoc{ .flag = "--json", .description = "Emit machine-readable JSON instead of text" };
 
-/// Options for `fx ask`. `cli_ask` parses against this list and its help is
-/// rendered from it, so the two can't disagree.
-/// Options for local commands that only take `--json`.
 pub const json_only_options = [_]command_specs.OptionDoc{json_option};
 
-/// Puts one doc for each catalog provider, keyed by its slug, in catalog order.
 fn inCatalogOrder(comptime docs: []const command_specs.SubcommandDoc) [provider_catalog.entries.len]command_specs.SubcommandDoc {
     if (docs.len != provider_catalog.entries.len) @compileError("each catalog provider needs exactly one doc");
     var ordered: [provider_catalog.entries.len]command_specs.SubcommandDoc = undefined;
@@ -90,8 +86,6 @@ pub const usage_options = [_]command_specs.OptionDoc{
     json_option,
 };
 
-/// Options for `fx doctor`. Its parser in `src/core/cli/cli_surface.zig`
-/// reads this list, so help and parsing can't disagree.
 pub const doctor_options = [_]command_specs.OptionDoc{
     json_option,
     .{ .flag = "--fix", .description = "Remove old terminal and side folders whose session is gone" },
@@ -124,7 +118,6 @@ const config_schema_options = [_]command_specs.OptionDoc{
     .{ .flag = "--project", .description = "Print the schema for a project .fx.json instead" },
 };
 
-/// Every flag `fx config` parses: its own and `schema --project`.
 pub const config_parse_options = config_options ++ config_schema_options;
 
 const config_options = [_]command_specs.OptionDoc{
@@ -173,34 +166,24 @@ pub const replay_options = [_]command_specs.OptionDoc{
     json_option,
 };
 
-/// `fx hook` options for list, show, enable, and disable: `--json` only.
 pub const hook_options = [_]command_specs.OptionDoc{json_option};
 
-/// `--all` for `fx hook trust`: every hook that waits for trust.
 const hook_all_option = command_specs.OptionDoc{ .flag = "--all", .description = "Trust every hook that waits for trust" };
 
-/// `fx hook trust` options.
 const hook_trust_options = [_]command_specs.OptionDoc{ json_option, hook_all_option };
 
-/// `--match <value>` for `fx hook test`: the tool name, trigger, or other value hooks match on.
 const hook_match_option = command_specs.OptionDoc{ .flag = "--match <value>", .description = "Tool name, trigger, or other value the hooks match on" };
 
-/// `--input <json>` for `fx hook test`: a JSON object whose keys become the event's fields.
 const hook_input_option = command_specs.OptionDoc{ .flag = "--input <json>", .description = "JSON object whose keys become the event's fields" };
 
-/// `fx hook test` options.
 const hook_test_options = [_]command_specs.OptionDoc{ hook_match_option, hook_input_option, json_option };
 
-/// `--limit <n>` for `fx hook log`: how many recent runs to show.
 const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = "Most recent runs to show, at least 1 (default 20)" };
 
-/// `fx hook log` options.
 const hook_log_options = [_]command_specs.OptionDoc{ hook_limit_option, json_option };
 
-/// Every flag the `fx hook` parser reads. Each subcommand offers only its own.
 pub const hook_parse_options = [_]command_specs.OptionDoc{ json_option, hook_all_option, hook_match_option, hook_input_option, hook_limit_option };
 
-/// `fx hook` subcommands. `ls` names the list action and is not listed.
 const hook_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List the hooks for this workspace and whether each runs", .options = &hook_options },
     .{ .usage = "show ID", .description = "Show one hook: its event, matcher, command, file, and trust", .options = &hook_options },
@@ -211,7 +194,6 @@ const hook_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "log", .description = "Show the most recent hook runs: the event, how many hooks ran, and what they decided", .options = &hook_log_options },
 };
 
-/// `fx mcp list` options; `fx mcp --help` shows them in its usage line.
 const mcp_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List configured servers; never connects", .options = &mcp_list_options },
     .{ .usage = "show NAME", .description = "Connect to a server: status, version, and tools", .options = &mcp_show_options },
@@ -237,11 +219,6 @@ const mcp_subcommands = [_]command_specs.SubcommandDoc{
     },
 };
 
-// The flags of the `fx mcp` and `/mcp` verbs, which `src/core/mcp_host/verbs.zig`
-// parses and completion offers.
-
-/// `--global` names ~/.fx/mcp.json, the default, and `--project` the
-/// project's .mcp.json.
 pub const mcp_scope_options = [_]command_specs.OptionDoc{
     .{ .flag = "--global", .description = "Use ~/.fx/mcp.json, the default" },
     .{ .flag = "--profile", .description = "", .replacement = "use --global" },
@@ -252,10 +229,8 @@ pub const mcp_add_options = mcp_scope_options ++ [_]command_specs.OptionDoc{
     .{ .flag = "--header <KEY=VALUE>", .description = "Send a header to an HTTP server" },
     .{ .flag = "--no-login", .description = "Don't sign in to an HTTP server that needs a login" },
 };
-/// `list --connect` moved to `show NAME`; it is read to say so.
 const mcp_connect_option: command_specs.OptionDoc = .{ .flag = "--connect", .description = "Moved to show NAME", .hidden = true };
 pub const mcp_list_options = [_]command_specs.OptionDoc{ json_option, mcp_connect_option };
-/// `/mcp list` in a session prints no JSON.
 pub const mcp_list_shell_options = [_]command_specs.OptionDoc{mcp_connect_option};
 pub const mcp_show_options = [_]command_specs.OptionDoc{json_option};
 pub const mcp_login_options = [_]command_specs.OptionDoc{
@@ -285,17 +260,10 @@ const mod_subcommands = [_]command_specs.SubcommandDoc{
 };
 
 const permission_modes = [_][]const u8{ "ask", "auto", "full-access" };
-/// The built-in providers. A configured connection's name is also accepted.
 const builtin_providers = provider_catalog.provider_names;
 
-/// Whether a command takes the gateway provider-order flags.
 const ProviderOrder = enum { with_provider_order, without_provider_order };
 
-/// The flags that shape an agent run, the same on every command that runs the
-/// agent: `fx ask`, `fx pr`, `fx issue`, and `fx acp`. `scope` names what they
-/// shape, such as "this request". `src/core/cli/agent_run_flags.zig` parses
-/// them. `fx acp` leaves out the provider-order flags, because ACP sessions
-/// don't apply gateway provider routing.
 fn agentRunOptions(comptime scope: []const u8, comptime provider_order: ProviderOrder) [if (provider_order == .with_provider_order) 15 else 12]command_specs.OptionDoc {
     const all = [_]command_specs.OptionDoc{
         .{ .flag = "--permission-mode <mode>", .description = "Set the permission mode for " ++ scope ++ ": ask, auto, or full-access", .values = &permission_modes },
@@ -317,7 +285,6 @@ fn agentRunOptions(comptime scope: []const u8, comptime provider_order: Provider
     return if (provider_order == .with_provider_order) all else all[0..12].*;
 }
 
-/// The usage-line form of `agentRunOptions`.
 const agent_run_usage_base = "[--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast]";
 const agent_run_usage = agent_run_usage_base ++ " [--provider-order <a,b,...>] [--provider-strict|--no-provider-strict]";
 
@@ -432,7 +399,6 @@ pub const top_level_specs = [_]TopLevelSpec{
         .kind = .mcp,
         .token = "mcp",
         .usage = "mcp <command> ...",
-        // `fx mcp -h` is the verbs' own help (`mcp_host/verbs.zig` writeUsage).
         .summary = "Manage MCP servers without opening the interactive shell",
         .subcommands = &mcp_subcommands,
     },
@@ -648,8 +614,6 @@ pub const top_level_help_groups = [_]TopLevelHelpGroup{
     } },
 };
 
-/// The launch-wide flags: they go before a command, which can't take them
-/// itself, as `git -C dir log` does.
 pub const launch_wide_options = [_]command_specs.OptionDoc{
     .{ .flag = "--context-limit <spec>", .description = "" },
     .{ .flag = "--add-dir <path>", .description = "" },
@@ -657,10 +621,6 @@ pub const launch_wide_options = [_]command_specs.OptionDoc{
     .{ .flag = "--tool-placement <spec>", .description = "" },
 };
 
-/// The flags `fx` reads before a command or an interactive launch, in the
-/// form the shared flag parser reads. `top_level_flags` documents them in
-/// `fx --help`, and a test checks that the two lists match. The usage line
-/// after a launch-flag mistake is built from this list.
 pub const launch_options = launch_wide_options ++ [_]command_specs.OptionDoc{
     .{ .flag = "--provider <name>", .description = "", .values = &builtin_providers },
     .{ .flag = "--provider-order <a,b,...>", .description = "" },
@@ -681,8 +641,6 @@ pub const launch_options = launch_wide_options ++ [_]command_specs.OptionDoc{
     .{ .flag = "--instances <n>", .description = "" },
 };
 
-/// `usage: fx [--context-limit <spec>] ... <command>`, from `launch_options`,
-/// with each `--x` and `--no-x` pair written as `[--x|--no-x]`.
 pub const launch_usage: []const u8 = blk: {
     @setEvalBranchQuota(20_000);
     var out: []const u8 = "usage: fx";
@@ -883,9 +841,6 @@ pub const slash_specs = [_]SlashSpec{
 
 pub const slash_registry = SlashRegistry{ .commands = slash_specs[0..] };
 
-/// Whether a personal shortcut may bind this fx command line: the same command-kind
-/// rule the key press applies. A refused command is refused when the profile loads,
-/// when `fx config` writes it, and again when its key is pressed.
 pub fn shortcutMayBind(command: []const u8) bool {
     return command_router.chordCommandRoute(command_router.parse(slash_registry, command)) != .refuse;
 }
@@ -1082,8 +1037,6 @@ test "every launch flag appears in fx --help" {
         std.debug.print("{s} is parsed but missing from top_level_flags\n", .{name});
         return error.TestExpectedEqual;
     }
-    // And the other way: help shows no launch flag the parser doesn't read,
-    // apart from the resume words, help, and version, which fx reads first.
     for (top_level_flags) |flag| {
         var parts = std.mem.splitSequence(u8, flag.usage, ", ");
         part: while (parts.next()) |part| {

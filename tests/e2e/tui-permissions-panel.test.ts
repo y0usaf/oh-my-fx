@@ -1,10 +1,3 @@
-// `/permissions` opens a read-only panel in the footer, like `/status`, and
-// writes nothing to the transcript: the mode, the configured rules, the
-// session grants, the open saved session's remembered rules, and how to
-// change them. Its subcommands still confirm in the transcript. Each
-// scenario drives the real binary in a terminal and reads every panel back
-// from the recorded tape through fx's own virtual terminal (vt_emulator),
-// then checks it against what fx was told and did.
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import {
@@ -39,9 +32,6 @@ function scenario(name: string, body: (profile: Profile) => Promise<void>) {
   }, TIMEOUT);
 }
 
-/// `report`'s panel shows `mode` and how to change it, and closing it left
-/// the shell as it was before `/permissions` was typed, with the composer's
-/// footer drawn once: the transcript holds no row of it.
 function expectPanel(report: PanelReport, mode: string) {
   expect(report.fields.Mode).toBe(mode);
   expect(report.labels.slice(-3)).toEqual(["Change mode", "Remember", "Revoke"]);
@@ -128,7 +118,6 @@ scenario("a session grant an approval adds while the panel is open shows when th
   await shell.session.sendText("/permissions");
   await waitForPanel(shell.session, "Permissions", STEP, (panel) => panel.fields["Session grants"] === "none");
 
-  // The tool call arrives: its approval takes the footer over the panel.
   release();
   await shell.session.waitForText("Apply + allow workspace file access for this session", STEP);
   await shell.session.sendKeys("2");
@@ -139,7 +128,6 @@ scenario("a session grant an approval adds while the panel is open shows when th
   expect(await shell.quit()).toBe(shell.current());
   expect(shell.stderrText()).toBe("");
 
-  // Every grid from the submit to the Esc that closed the panel, in order.
   const grids = replayGrids(profile.bin, shell.tape, join(profile.root, "approval.frames"));
   const [{ submitted }] = submittedFrames(shell.tape, "/permissions");
   const answer = keystrokeFrames(shell.tape).find((index) => index > submitted)!;
@@ -154,14 +142,8 @@ scenario("a session grant an approval adds while the panel is open shows when th
   });
   const lastApproval = states.findLastIndex((state) => state.approval);
   expect(lastApproval).toBeGreaterThan(0);
-  // Before the tool call, the panel showed no grant.
   expect(states.slice(0, states.findIndex((state) => state.approval)).filter((state) => state.grants !== undefined).map((state) => state.grants)).toContain("none");
-  // While the approval showed, the panel did not.
   for (const state of states.filter((state) => state.approval)) expect(state.grants).toBeUndefined();
-  // The answer goes to the turn, which records the grants it made a moment
-  // later; the panel may show the old count until then. Once it shows them,
-  // it never shows the old count again, and it still shows them when Esc
-  // closes it.
   const after = states.slice(lastApproval + 1).filter((state) => state.grants !== undefined);
   const shown = after.findIndex((state) => state.grants !== "none");
   expect(shown).toBeGreaterThanOrEqual(0);
@@ -169,7 +151,6 @@ scenario("a session grant an approval adds while the panel is open shows when th
     expect(state.grants).toBe("4");
     expect(state.items).toEqual(["edit → **", "read → **", "glob → **", "grep → **"]);
   }
-  // The approved write shows in the transcript after the approval.
   expect(states.slice(lastApproval + 1).some((state) => state.wrote)).toBe(true);
 });
 
@@ -185,7 +166,6 @@ scenario("a long rule wraps under its bullet in a narrow terminal and reads back
   expectPanel(report!, "auto");
   expect(report!.grid.every((row) => [...row].length <= 50)).toBe(true);
   expect(report!.items["Configured rules"]).toEqual([`allow bash → ${pattern}`]);
-  // The rule's later lines start under its text, past the bullet.
   const bullet = report!.rows.findIndex((row) => row.trimStart().startsWith("• allow bash"));
   const column = report!.rows[bullet]!.indexOf("•");
   expect(report!.rows[bullet + 1]!.slice(0, column + 2).trim()).toBe("");
@@ -204,8 +184,6 @@ scenario("a short terminal keeps the transcript in view and ↓ scrolls the pane
   expect(first!.labels[0]).toBe("Mode");
   expect(first!.labels).not.toContain("Revoke");
   expect(first!.grid.some((row) => row.trimEnd() === "↑↓ scroll     esc close")).toBe(true);
-  // The panel scrolls rather than cover the transcript, so the transcript's
-  // last row stays in view while it is open.
   const kept = lastTranscriptRow(report!.before);
   for (const view of report!.views) {
     expect(view.grid.map((row) => row.trimEnd())).toContain(kept);
@@ -213,12 +191,10 @@ scenario("a short terminal keeps the transcript in view and ↓ scrolls the pane
   expect(scrolled.length).toBeGreaterThan(0);
   let previous = first!;
   for (const view of scrolled) {
-    // One line further down, bullets included, as many lines showing.
     expect(view.rows.slice(0, -1)).toEqual(previous.rows.slice(1));
     expect(view.rows.length).toBe(first!.rows.length);
     previous = view;
   }
-  // The last line is shown, and ↓ past it paints nothing.
   expect(previous.labels.at(-1)).toBe("Revoke");
   expect(scrolled.length).toBeLessThan(30);
   expect(infoPanel(report!.closed, "Permissions")).toBeNull();

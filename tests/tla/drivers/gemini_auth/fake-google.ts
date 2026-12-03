@@ -28,7 +28,6 @@ export const accessToken = (gen: number) => `ya29.gemini-access-${gen}`;
 export const refreshToken = (gen: number) => `1//gemini-refresh-${gen}`;
 export const nonceValue = (n: number) => (n >= 0 ? `nonce-${n}` : null);
 
-// Valid 32-byte non-zero P-256 scalar encoded as base64url (43 chars).
 export const TEST_DPOP_PRIVATE_KEY = Buffer.alloc(32, 0x42).toString("base64url");
 
 export function generationOfAccess(token: string | null | undefined): number {
@@ -330,7 +329,6 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
       }
     }
 
-    // Success (auto matched, ok, or ok_hold_after_200)
     if (rotatesRefresh) {
       spentRefresh.add(rt);
       refreshGen += 1;
@@ -377,7 +375,6 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
         start(controller) {
           streamController = controller;
           openControllers.add(controller);
-          // Send HTTP 200 status + partial JSON body, then signal the driver to kill by PID before save.
           controller.enqueue(encoder.encode('{"access_token":'));
           action.on200Started(closeStream);
         },

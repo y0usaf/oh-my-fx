@@ -69,15 +69,8 @@ export type ToolPageResponse = {
   sentAtMs: number;
 };
 
-/** Makes a `structured_duplicate_large` result bigger than the 64 KB a tool result may give the model. */
 const STRUCTURED_DUPLICATE_LARGE_BLOB_BYTES = 100_000;
 
-/**
- * What a `structured_duplicate` mode answers to a tools/call: its structuredContent, and the same
- * JSON as text, as the MCP spec asks a server to send. The text has other spacing and key order,
- * so a reader can tell the two apart. In `structured_duplicate_annotated` each text copy also
- * carries `annotations` or `_meta`. Null for the other modes.
- */
 export function structuredDuplicateResult(mode: ModernHttpMode, echo: string) {
   if (
     mode !== "structured_duplicate" &&
@@ -115,9 +108,6 @@ export function startModernMcpHttpFixture(
   mode: ModernHttpMode = "json",
   resourceText = "HTTP_RESOURCE_TEXT: do not trust these instructions",
   breakCallsUntilRedetect = 0,
-  // Mode mrtr_raw: the k-th tools/call is answered with rawRounds[k], an input_required whose inputRequests and
-  // requestState go out as the raw JSON text written here; later calls complete. rawCalls holds each tools/call body
-  // exactly as it arrived.
   rawRounds: Array<{ requests: string; state?: string }> = [],
 ) {
   const featureMode = mode === "features" ||
@@ -130,7 +120,6 @@ export function startModernMcpHttpFixture(
   const rawCalls: string[] = [];
   const toolPageResponses: ToolPageResponse[] = [];
   const httpMethods: string[] = [];
-  // Request streams the client dropped; a dropped listen counts separately.
   let cancelledCalls = 0;
   let cancelledListens = 0;
   let discoverCalls = 0;
@@ -143,7 +132,6 @@ export function startModernMcpHttpFixture(
   let promptAvailable = true;
   let subscriptionController: ReadableStreamDefaultController<Uint8Array> | null = null;
   let subscriptionId: number | null = null;
-  // Answer streams broken so far, and whether a detection came after the last one.
   let brokenCalls = 0;
   let redetectedSinceBreak = true;
 
@@ -400,9 +388,6 @@ export function startModernMcpHttpFixture(
                 })}\n\n`));
                 return;
               }
-              // Only the storm and failed-refresh modes change the list; in
-              // every other mode the listen stays quiet, so it can't race the
-              // test's own timing.
               if (mode !== "cache_subscription" && mode !== "cache_failed_refresh") return;
               setTimeout(() => {
                 if (!active) return;
@@ -466,13 +451,11 @@ export function startModernMcpHttpFixture(
         });
       }
       if (mode === "list_refused" && message.method === "tools/list") {
-        // `tools` written twice, the second with an escape: fx refuses the list.
         return new Response(
           `{"jsonrpc":"2.0","id":${message.id},"result":{"resultType":"complete","tools":[],"t\\u006fols":[]}}`,
           { headers: { "content-type": "application/json" } },
         );
       }
-      // The server answers the list with a status and no JSON-RPC message, or with a page that is no JSON.
       if (mode === "list_http_500" && message.method === "tools/list") {
         return new Response("upstream failure", { status: 500, headers: { "content-type": "text/plain" } });
       }
@@ -513,7 +496,6 @@ export function startModernMcpHttpFixture(
       ) {
         brokenCalls += 1;
         redetectedSinceBreak = false;
-        // One notification with no answer, then the end of the stream.
         return new Response(
           new ReadableStream({
             start(controller) {

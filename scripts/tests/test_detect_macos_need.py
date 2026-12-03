@@ -13,8 +13,6 @@ from scripts.tests.workflow_text import top_level_block, workflow_files, workflo
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "detect-macos-need.sh"
 PLATFORM_LIST = "tests/e2e/macos-platform-tests.json"
-# Every workflow that a pull request `labeled` event starts, with the label that
-# starts its check. A new label-triggered workflow is added here on purpose.
 LABEL_WORKFLOW_LABELS = {
     "macos-label.yml": "ci:macos",
     "tla-configured-provider.yml": "ci:tla-configured-provider",
@@ -24,7 +22,6 @@ LABEL_WORKFLOW_LABELS = {
 
 
 def _type_word(item: str) -> str:
-    """One `types:` item, such as `labeled` or `'ready_for_review'`."""
     word = item.strip()
     if len(word) >= 2 and word[0] == word[-1] and word[0] in "'\"":
         word = word[1:-1]
@@ -34,11 +31,6 @@ def _type_word(item: str) -> str:
 
 
 def _types_value(rest: str, following: list[str]) -> set[str]:
-    """The types of a `types:` key at 4-space indent: a flow list on its line,
-    or a block sequence below it. YAML lets the sequence's `-` sit at the key's
-    own indent or deeper, and every item must share the first item's indent. A
-    block sequence with no item raises, so a trigger cannot hide its types.
-    Each type is a plain word, quoted or not; an anchor, alias, or tag raises."""
     rest = re.sub(r"\s+#.*$", "", rest).strip()
     if rest.startswith("["):
         if not rest.endswith("]"):
@@ -65,24 +57,17 @@ def _types_value(rest: str, following: list[str]) -> set[str]:
 
 
 def _workflow_triggers(text: str) -> dict[str, set[str]]:
-    """Map each trigger under `on:` to the types it lists, empty when it lists
-    none. Only a block mapping is read, and each trigger holds a block or `{}`;
-    any other shape raises, so a trigger cannot hide from the check."""
     if re.search(r"(?m)^on:[ \t]*[^ \t#\n]", text):
         raise AssertionError("on: must be a block mapping")
     lines = top_level_block(text, "on").splitlines()
     triggers: dict[str, set[str]] = {}
     current: str | None = None
-    # The first line under a trigger header sets the indent of its settings,
-    # and `types:` is read only at 4 spaces, so any other indent raises.
     first_setting = False
     for index, line in enumerate(lines):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         indent = len(line) - len(line.lstrip(" "))
         if indent == 2:
-            # A trigger header holds a block below it, or `{}` for none. An
-            # inline value, such as `{ types: [labeled] }`, raises.
             trigger = re.fullmatch(r"  ([A-Za-z_]+):[ \t]*(\{\})?[ \t]*(?:#.*)?", line)
             if trigger is None:
                 raise AssertionError(f"on: trigger must be a block or {{}}: {line!r}")
@@ -95,7 +80,6 @@ def _workflow_triggers(text: str) -> dict[str, set[str]]:
         if indent < 4 or (first_setting and indent != 4):
             raise AssertionError(f"on: {current} settings must sit at 4-space indent: {line!r}")
         if indent == 4 and not re.match(r"    (?:[A-Za-z_][A-Za-z0-9_-]*:|-)(?:[ \t]|$)", line):
-            # A quoted or spaced key, such as `"types":`, would hide its value.
             raise AssertionError(f"on: {current} setting must be a plain key or a list item: {line!r}")
         first_setting = False
         if line.startswith("    types:"):
@@ -106,10 +90,6 @@ def _workflow_triggers(text: str) -> dict[str, set[str]]:
 
 
 def _job_if(body: str, job: str) -> str | None:
-    """The `if:` of one job body, which is the text after its header. Reads a
-    plain, quoted, or folded or literal block value. A plain value goes on over
-    the deeper lines below it, as in YAML; a comment line inside it, or a deeper
-    line after a quoted value, raises."""
     lines = body.splitlines()
     found = [index for index, line in enumerate(lines) if re.match(r"    if:(?:[ \t]|$)", line)]
     if len(found) > 1:
@@ -119,9 +99,6 @@ def _job_if(body: str, job: str) -> str | None:
     index = found[0]
     value = lines[index][len("    if:") :].strip()
     if value[:1] in (">", "|"):
-        # The block's lines sit deeper than the `if:` key. An indentation
-        # indicator, such as `>1`, sets their indent; without one, the first
-        # line sets it. A line between the key and that indent raises.
         header = re.sub(r"\s+#.*$", "", value)
         block = re.fullmatch(r"[>|](?:([1-9])[-+]?|[-+]([1-9])?)?", header)
         if block is None:
@@ -160,11 +137,6 @@ def _job_if(body: str, job: str) -> str | None:
 
 
 def _label_workflow_jobs(text: str, name: str) -> dict[str, str]:
-    """`workflow_jobs`, after a check that every line at 2-space indent in
-    `jobs:` is a plain `  id:` header and no line sits at 1 or 3 spaces. An
-    anchored, aliased, quoted, or flow-mapping job would join the job above it
-    or drop out, so it raises. Every 4-space key in a job is a plain word too,
-    so a quoted or spaced `needs` or `if` cannot hide from the check."""
     for line in top_level_block(text, "jobs").splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
@@ -183,9 +155,6 @@ def _label_workflow_jobs(text: str, name: str) -> dict[str, str]:
 
 
 def _label_event_cases(label: str) -> dict[str, dict[str, object]]:
-    """The events a label-triggered workflow sees. A push or a manual dispatch
-    carries no pull request, so its state, number, and head repository are
-    null, as in GitHub Actions."""
     repo = "vercel-labs/fx"
     labeled = {
         "event_name": "pull_request",
@@ -598,7 +567,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         *,
         status_calls: set[str] | None = None,
     ) -> object:
-        # Evaluate plain text or `${{ ... }}` / `prefix-${{ ... }}` templates.
         if "${{" not in raw_value:
             return raw_value
 
@@ -670,8 +638,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 while (tok := peek()) == ("OP", "||"):
                     consume()
                     if truthy(left):
-                        # Short-circuit without skipping syntax validation: evaluate
-                        # only when reachable; discard status calls from dead branches.
                         ignored_calls: set[str] = set()
                         parse_and(ignored_calls)
                     else:
@@ -779,8 +745,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         status_calls: set[str] = set()
         expr = raw_value if "${{" in raw_value else f"${{{{ {raw_value} }}}}"
         cond = bool(cls._eval_gha_value(expr, case, status_calls=status_calls))
-        # GitHub Actions wraps `if:` in `success() && (...)` unless a status
-        # check function such as `always()` is called.
         if not upstream_ok and "always" not in status_calls:
             return False
         return cond
@@ -832,8 +796,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                     dispatch_groups.add(got)
                 else:
                     pr_groups.add(got)
-        # Dispatched ci:macos runs use refs/heads/<branch>, so they never share
-        # the pull request concurrency group and never cancel a running PR run.
         self.assertTrue(pr_groups.isdisjoint(dispatch_groups))
 
     def test_b_cancel_in_progress_unchanged(self) -> None:
@@ -904,9 +866,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
 
     @classmethod
     def _label_guard_problems(cls, texts: dict[str, str]) -> tuple[list[str], list[str]]:
-        """Check every label-triggered workflow in `texts` (file name to text).
-        Return the names checked and every problem found, so a mutated text can
-        be compared with the real one."""
         checked: list[str] = []
         problems: list[str] = []
         for name in sorted(texts):
@@ -936,8 +895,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         return checked, problems
 
     def _label_mutations(self, texts: dict[str, str]) -> dict[str, dict[str, str]]:
-        # Each edit replaces the first match, which is the `model` job in
-        # tla-mods.yml, and fails when the text it needs is missing.
         def edit(name: str, *pairs: tuple[str, str]) -> str:
             text = texts[name]
             for old, new in pairs:
@@ -989,7 +946,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         }
 
     def test_f2_every_label_triggered_workflow_runs_only_for_open_pull_requests(self) -> None:
-        # A label added to a closed or merged pull request must not start a run.
         checked, problems = self._label_guard_problems(self._label_workflow_texts())
         self.assertEqual(sorted(LABEL_WORKFLOW_LABELS), sorted(checked))
         self.assertEqual([], problems)
@@ -1028,8 +984,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             _workflow_triggers("on: [push]\n")
 
-    # FXC-2555: workflow shapes and events that the label guard once read wrong
-    # and passed without a word.
     LABEL_FIXTURE_HEAD = (
         "name: Fixture\n"
         "on:\n"
@@ -1044,12 +998,9 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
     )
 
     def _problems_with(self, name: str, text: str) -> tuple[list[str], list[str]]:
-        """Check the real workflows with `name` set to `text`, added or replaced."""
         return self._label_guard_problems({**self._label_workflow_texts(), name: text})
 
     def test_f2_label_guard_sees_no_pull_request_on_push_and_dispatch(self) -> None:
-        # Blocking item 1: push and workflow_dispatch carry no pull request, so
-        # a guard that checks only its state skips both events.
         text = self.LABEL_FIXTURE_HEAD + "    if: github.event.pull_request.state == 'open'\n"
         _, problems = self._problems_with("tla-mods.yml", text)
         self.assertEqual(["tla-mods.yml model: push must run", "tla-mods.yml model: workflow_dispatch must run"], problems)
@@ -1064,7 +1015,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 self.assertIsNone(case["pr_number"])
 
     def test_f2_label_guard_reads_block_types_at_any_indent(self) -> None:
-        # Blocking item 2: YAML lets a block sequence sit at its key's indent.
         for items in ("    - opened\n    - labeled\n", "      - opened\n      - labeled # note\n", "        - 'opened'\n        - \"labeled\"\n"):
             with self.subTest(items=items):
                 self.assertEqual(
@@ -1084,7 +1034,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 _workflow_triggers(bad)
 
     def test_f2_label_guard_never_drops_an_inline_trigger(self) -> None:
-        # Blocking item 3: a trigger with an inline value is read or refused.
         self.assertEqual(
             {"pull_request": {"labeled"}, "workflow_dispatch": set()},
             _workflow_triggers("on:\n  pull_request:\n    types: [labeled]\n  workflow_dispatch: {}\n"),
@@ -1112,7 +1061,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 _workflow_triggers(bad)
 
     def test_f2_label_guard_folds_a_plain_multiline_if(self) -> None:
-        # Blocking item 4: a plain scalar goes on over its deeper lines.
         self.assertEqual(
             "github.event.pull_request.state == 'open' || github.event.action == 'labeled'",
             _job_if("    if: github.event.pull_request.state == 'open'\n      || github.event.action == 'labeled'\n    runs-on: x\n", "j"),
@@ -1133,8 +1081,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 _job_if(bad, "j")
 
     def test_f2_label_guard_refuses_job_headers_it_cannot_split(self) -> None:
-        # An anchored, aliased, quoted, or flow-mapping job would join the job
-        # above it, or drop out, so the guard of another job stood for it.
         guarded = (
             "    runs-on: ubuntu-latest\n"
             "    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'\n"
@@ -1153,8 +1099,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 self._problems_with("tla-mods.yml", text)
 
     def test_f2_label_guard_refuses_a_types_key_or_item_it_cannot_read(self) -> None:
-        # A quoted or spaced types key, or an anchored type, read as no types
-        # or as the wrong type, so a label workflow dropped out of the check.
         for bad in (
             'on:\n  pull_request:\n    "types": [labeled]\n',
             "on:\n  pull_request:\n    'types': [labeled]\n",
@@ -1188,8 +1132,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         self.assertEqual(["tla-mods.yml is in LABEL_WORKFLOW_LABELS but has no label trigger"], problems)
 
     def test_f2_label_guard_reads_explicit_indent_block_ifs(self) -> None:
-        # FXC-2587: with an indentation indicator, a block if: may hold a line
-        # less deep than its first one, and that line is part of the value.
         for header in (">1", ">-1", ">1-", "|1", "|-1", "|1-"):
             body = (
                 f"    if: {header}\n"
@@ -1215,8 +1157,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 _job_if(bad, "j")
 
     def test_f2_label_guard_refuses_a_job_key_it_cannot_read(self) -> None:
-        # FXC-2587: a quoted or spaced key, such as "needs" or "if", would hide
-        # the setting from the check, so every 4-space key in a job is a plain word.
         guarded = "    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'\n"
         for key in ('"needs": [setup]', "'needs': [setup]", "needs : [setup]", "\"if\": github.event_name == 'push'", "{runs-on: x}"):
             text = "on:\n  pull_request:\n    types: [labeled]\njobs:\n  model:\n" + guarded + f"    {key}\n"
@@ -1224,9 +1164,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 self._problems_with("tla-mods.yml", text)
 
     def test_cases_give_non_pr_events_no_pull_request(self) -> None:
-        # FXC-2594: a push, a manual dispatch, or a merge queue run has no pull
-        # request, so its state, number, and head repository are null, as in
-        # GitHub Actions; the evaluator would read a missing state as open.
         for case in self.CASES:
             if case["event_name"] == "pull_request":
                 continue

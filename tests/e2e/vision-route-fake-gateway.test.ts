@@ -25,14 +25,10 @@ import { fakeGatewaySse, fakeGatewayTitleDefault, hasEmptyComposer, TITLE_GENERA
 import { copyV1Fixture, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 
 const TIMEOUT = 15_000;
-/** What fx says when it cannot connect to the model catalog and withholds
- * earlier images (`catalogDownNotice` in `src/core/agent/runtime/orchestrator.zig`). */
 const CATALOG_CONNECT_IMAGE_NOTICE =
   "fx couldn't connect to AI Gateway to load the model catalog, so earlier images aren't reaching the model until it loads. Check your network connection or firewall.";
 const CATALOG_CONNECT_IMAGE_FAST_NOTICE =
   "fx couldn't connect to AI Gateway to load the model catalog, so earlier images aren't reaching the model and fast mode is off until it loads. Check your network connection or firewall.";
-/** The line before the error for an image attached this turn
- * (`catalogUnreachableImageLine` in `src/core/agent/runtime/orchestrator.zig`). */
 const CATALOG_CONNECT_ATTACHED_IMAGE_LINE =
   "fx couldn't connect to AI Gateway to load the model catalog, so it couldn't confirm that this model accepts images. Check your network connection or firewall.";
 const GLM_MODEL = "zai/glm-5.2-fast";
@@ -272,8 +268,6 @@ function startImageGateway(
   };
 }
 
-/** A loopback URL whose port refuses connections: a server takes a free port
- * and closes it again. */
 async function refusedLoopbackUrl(path: string): Promise<string> {
   const server = createServer();
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -318,9 +312,6 @@ function writeMarkedImage(imagePath: string, marker: string) {
   return readFileSync(imagePath).toString("base64");
 }
 
-// Damages image 1 of a copied v1 session past repair: its file no longer
-// holds the image, and its digest is one no other image there shares, so
-// an identical copy saved as a blob cannot restore it (D89).
 function damageFirstV1Image(home: string, sessionId: string): void {
   const folder = join(home, ".fx", "sessions", sessionId);
   const snapshot = readdirSync(join(folder, "images")).find((name) => name.startsWith("image-1-"));
@@ -334,8 +325,6 @@ function damageFirstV1Image(home: string, sessionId: string): void {
   writeFileSync(log, lines.join("\n"));
 }
 
-// A prompt image session `id` saved: its blob, which the saved prompt names
-// by hash, without the image's bytes (D89).
 function expectSavedBlob(home: string, id: string, base64: string): void {
   const bytes = Buffer.from(base64, "base64");
   const hash = createHash("sha256").update(bytes).digest("hex");
@@ -595,7 +584,6 @@ function lastUserText(body: string): string {
   return textFromContent(users[users.length - 1].content);
 }
 
-/** The request's messages as the model sees them: role and content only. */
 function promptMessages(body: string): Array<{ role: string; content: unknown }> {
   const parsed = JSON.parse(body) as { prompt: Array<{ role: string; content: unknown }> };
   return parsed.prompt.map(({ role, content }) => ({ role, content }));
@@ -612,14 +600,9 @@ function promptParts(body: string): Array<Record<string, unknown>> {
   );
 }
 
-/** What Vision hands the model after a failed read (`outage_system_notice` in
- * `src/core/agent/runtime/vision_executor.zig`). */
 const VISION_OUTAGE_NOTICE =
   "None of the requested images were read by Vision. You may retry Vision, change strategy, or answer without making visual claims.";
 
-/** A provider's prompt cache covers a request only up to the first message
- * that differs from the request before it, so the next request must open with
- * every message the last one carried, byte for byte. */
 function expectNextRequestExtends(previousBody: string, nextBody: string) {
   const previous = promptMessages(previousBody);
   const next = promptMessages(nextBody);
@@ -1172,8 +1155,6 @@ describe("Vision route fake Gateway", () => {
         );
         const firstJson = parseFxJson(first);
         expect(firstJson.output).toContain("first answer");
-        // The text-only route lists the image on the user's message; the
-        // second request is Vision's own.
         expect(gateway.chatRequests).toHaveLength(3);
         expect(gateway.chatRequests[1].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
         const lastLive = gateway.chatRequests[2].body;
@@ -1227,7 +1208,6 @@ describe("Vision route fake Gateway", () => {
         expect(second.output).toContain("second answer");
         expect(gateway.chatRequests).toHaveLength(6);
         expectNextRequestExtends(gateway.chatRequests[2].body, gateway.chatRequests[3].body);
-        // Each image is listed once, on the message of the turn that attached it.
         const userTexts = (body: string) =>
           promptMessages(body)
             .filter((message) => message.role === "user")
@@ -1245,8 +1225,6 @@ describe("Vision route fake Gateway", () => {
         expect(third.output).toContain("third answer");
         expect(gateway.chatRequests).toHaveLength(7);
         expectNextRequestExtends(gateway.chatRequests[5].body, gateway.chatRequests[6].body);
-        // A turn with no image adds no list, and both earlier images stay named
-        // on the messages they came with, so the model can still read them.
         const thirdTurn = userTexts(gateway.chatRequests[6].body);
         expect(thirdTurn.at(-1)).toContain("And the last word?");
         expect(thirdTurn.at(-1)).not.toContain("<available_images>");
@@ -1446,7 +1424,6 @@ describe("Vision route fake Gateway", () => {
         );
         expect(note).not.toBeNull();
         expect(body).not.toContain(shotPath);
-        // The saved copy outlives the run and holds the bytes the model saw.
         const saved = JSON.parse(note![1]!) as string;
         expect(saved.startsWith(join(root.home, ".fx", "sessions"))).toBe(true);
         expect(readFileSync(saved)).toEqual(original);
@@ -1730,8 +1707,6 @@ describe("Vision route fake Gateway", () => {
 
       for (const entry of cases) {
         const root = createIsolatedRoot();
-        // A prompt image only an older fx's session file holds, damaged
-        // before the session converts on its next open.
         const [sessionId] = copyV1Fixture(root.home, "image", 1, root.workspace) as [string];
         const imageDir = join(root.home, ".fx", "sessions", sessionId, "images");
         const snapshotNames = readdirSync(imageDir).filter((name) => name.endsWith(".bin"));
@@ -2043,7 +2018,6 @@ describe("Vision route fake Gateway", () => {
           `${CATALOG_CONNECT_ATTACHED_IMAGE_LINE}\nfx ask: Unable to verify image support for this model, so the image was not sent. Try again later, choose another model, or remove the image.\n`,
         );
 
-        // JSON output keeps its error code; the cause line stays on stderr.
         const json = await runFx(
           ["ask", "--json", "--no-save", "--no-color", "--image", fixture.imagePath, "Describe the attached image."],
           { cwd: root.workspace, env, timeoutMs: TIMEOUT },
@@ -2074,8 +2048,6 @@ describe("Vision route fake Gateway", () => {
             timeoutMs: TIMEOUT,
           }),
         );
-        // The next turn runs in a new process and attaches an image from a
-        // folder whose rules the session has not seen.
         const second = parseFxJson(
           await runFx(
             [
@@ -2097,16 +2069,12 @@ describe("Vision route fake Gateway", () => {
 
         const before = promptMessages(gateway.chatRequests[0].body);
         const after = promptMessages(gateway.chatRequests[1].body);
-        // The instructions and everything else the first request sent come
-        // back byte for byte, so the provider's cached prefix still matches.
         expect(after.slice(0, before.length)).toEqual(before);
         for (const message of after.filter((entry) => entry.role === "system")) {
           expect(JSON.stringify(message.content)).not.toContain(fixture.nestedRule);
         }
         expect(JSON.stringify(before)).toContain(fixture.rootRule);
 
-        // The folder's rules still arrive, once, on the turn's own message,
-        // after the text the user sent.
         const secondBody = gateway.chatRequests[1].body;
         expect(secondBody.split(fixture.nestedRule)).toHaveLength(2);
         expect(secondBody).not.toContain(fixture.siblingRule);
@@ -2146,7 +2114,6 @@ describe("Vision route fake Gateway", () => {
         expect(firstJson.exit_code).toBe(0);
         expect(up.chatRequests[0]!.body).toContain(imageData);
 
-        // The next turn, in a new process, cannot reach the catalog.
         const resumed = await runFx(
           ["ask", "--json", "--auto", "--no-color", "--resume", firstJson.session_id, "Testing"],
           { cwd: root.workspace, env: fakeGatewayEnv(root, down, KIMI_MODEL), timeoutMs: TIMEOUT },
@@ -2187,8 +2154,6 @@ describe("Vision route fake Gateway", () => {
         const firstJson = parseFxJson(first);
         expect(firstJson.exit_code).toBe(0);
 
-        // Each later turn runs in a new process whose catalog port refuses
-        // connections, the first one with fast mode off.
         const env = {
           ...fakeGatewayEnv(root, down, KIMI_MODEL),
           FX_TEST_GATEWAY_MODELS_URL: await refusedLoopbackUrl("/coding-agent/v1/models"),
@@ -2202,14 +2167,11 @@ describe("Vision route fake Gateway", () => {
         expect(standard.stderr).not.toContain("fast mode");
         expect(standard.stderr).not.toContain("Earlier images aren't reaching the model right now");
 
-        // The resumed session keeps its own preferences, so --fast turns fast
-        // mode on for this run.
         const fast = await runFx(
           ["ask", "--json", "--auto", "--no-color", "--fast", "--resume", firstJson.session_id, "Testing again"],
           { cwd: root.workspace, env, timeoutMs: TIMEOUT },
         );
         expect(parseFxJson(fast).output).toContain("Fast turn answered");
-        // One line names the connection, the image, and fast mode together.
         expect(fast.stderr.split(CATALOG_CONNECT_IMAGE_FAST_NOTICE)).toHaveLength(2);
         expect(fast.stderr.split("couldn't connect")).toHaveLength(2);
         expect(fast.stderr).not.toContain("Fast mode is unavailable");
@@ -2343,7 +2305,6 @@ describe("Vision route fake Gateway", () => {
         new Response("vision unavailable", { status: 502 }),
         new Response("vision unavailable", { status: 502 }),
         new Response("vision unavailable", { status: 502 }),
-        // The request that carries the notice fails once, then goes through.
         new Response("bad gateway", { status: 502 }),
         sseText("Vision unavailable final answer"),
         sseText("second turn answered"),
@@ -2383,8 +2344,6 @@ describe("Vision route fake Gateway", () => {
       writeFileSync(join(root.workspace, "sub", "a.txt"), "plain text file\n");
       writeFileSync(join(root.workspace, "sub", "AGENTS.md"), "SUBRULES_MARKER: describe images briefly.\n");
       const gateway = startImageGateway([
-        // One step: a read that reaches the folder with its own rules, and the
-        // Vision call whose outage hands the model a notice.
         sseToolCalls([
           { toolName: "read_file", input: { path: "sub/a.txt" }, toolCallId: "read_a" },
           { toolName: "vision", input: { paths: ["sub/logo.png"], focus: "describe the image" }, toolCallId: "vision_outage" },
@@ -2406,7 +2365,6 @@ describe("Vision route fake Gateway", () => {
         const lastBody = gateway.chatRequests[turnEnd].body;
         expect(lastBody).toContain(VISION_OUTAGE_NOTICE);
         expect(lastBody).toContain("SUBRULES_MARKER");
-        // The step's notes come before its steering at the boundary.
         expect(lastBody.indexOf("SUBRULES_MARKER")).toBeLessThan(lastBody.indexOf(VISION_OUTAGE_NOTICE));
 
         const resumed = await runFx(
@@ -2679,8 +2637,6 @@ describe("Vision route fake Gateway", () => {
     "empty successful Vision provider output is invalid and permits one recovery request",
     async () => {
       const root = createIsolatedRoot();
-      // The empty response is served twice because a structurally invalid successful
-      // response earns one internal retry before Vision reports the failure.
       const gateway = startImageGateway([
         sseToolCall("vision", { image_ids: [1], focus: "inspect" }, "vision_empty"),
         sseText(JSON.stringify({ images: [] })),
@@ -2829,7 +2785,6 @@ describe("Vision route fake Gateway", () => {
         expect(gateway.chatRequests[1].body).not.toContain("Do not wrap the JSON");
         expect(JSON.parse(gateway.chatRequests[0].body).responseFormat).toBeUndefined();
         expect(JSON.parse(gateway.chatRequests[3].body).responseFormat).toBeUndefined();
-        // Byte-identical retry payload: same verified snapshot, ids, focus, and batch.
         expect(gateway.chatRequests[2].body).toBe(gateway.chatRequests[1].body);
         expect(gateway.chatRequests[3].body).toContain("FX LOGO");
         expect(gateway.chatRequests[3].body).not.toContain("provider_response_invalid");
@@ -2929,8 +2884,6 @@ describe("Vision route fake Gateway", () => {
     "one corrupt image does not block its healthy sibling from Vision",
     async () => {
       const root = createIsolatedRoot();
-      // Twenty prompt images only an older fx's session file holds; one is
-      // damaged before the session converts on its next open.
       const [sessionId] = copyV1Fixture(root.home, "many-images", 1, root.workspace) as [string];
       damageFirstV1Image(root.home, sessionId);
       const gateway = startImageGateway([
@@ -2995,8 +2948,6 @@ describe("Vision route fake Gateway", () => {
     "one corrupt first-batch image keeps twenty-image provider batches at seven eight four",
     async () => {
       const root = createIsolatedRoot();
-      // Twenty prompt images only an older fx's session file holds; one is
-      // damaged before the session converts on its next open.
       const [sessionId] = copyV1Fixture(root.home, "many-images", 1, root.workspace) as [string];
       damageFirstV1Image(root.home, sessionId);
       const allIds = Array.from({ length: 20 }, (_, index) => index + 1);
@@ -3721,7 +3672,6 @@ describe("Vision route fake Gateway", () => {
 
         const scrollback = await session.captureFullScrollback();
         expect(scrollback).toContain("Inspected images");
-        // The failed call is its group's line, with its reason after it.
         expect(scrollback).toContain("● Couldn't inspect images · Vision is unavailable right now");
         expect(scrollback).toContain(
           "Tip: This model doesn’t support OCR, and Vision is unavailable right now. Try switching to a vision-capable model.",
@@ -3788,7 +3738,6 @@ describe("Vision route fake Gateway", () => {
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         await session.sendText("Describe the logo file in this folder.");
         const live = await session.waitForReplyAndTurnEnd("Vision unavailable final answer", TIMEOUT);
-        // fx sent the notice to the model on its own; the user never saw it.
         expect(live).not.toContain("None of the requested images were read");
         const turnEnd = gateway.chatRequests.length - 1;
         expect(gateway.chatRequests[turnEnd].body).toContain(VISION_OUTAGE_NOTICE);
@@ -3853,7 +3802,6 @@ for (const sourceChange of ["removed", "changed"] as const) {
       expect(failed.code).toBe(1);
       expect(failed.stdout).toContain("RequiredVisionToolCallMissing");
       const id = JSON.parse(failed.stdout).session_id;
-      // The failed turn keeps the captured image as its session's blob (D89).
       expectSavedBlob(root.home, id, original);
       if (sourceChange === "removed") rmSync(input);
       else writeMarkedImage(input, "REPLACEMENT_MUST_NOT_BE_USED");
@@ -3895,7 +3843,6 @@ test.skipIf(!tmuxAvailable())("TUI keeps a failed turn's image through a cold re
     await session.waitForText("required vision tool call missing", TIMEOUT);
     await session.waitForStableComposer(TIMEOUT);
     const [id] = rootSessionIds(root.home) as [string];
-    // The failed turn keeps the captured image as its session's blob (D89).
     expectSavedBlob(root.home, id, original);
     await session.sendText("/quit");
     await session.waitForPane(() => session!.paneStatus().dead, TIMEOUT);
@@ -3905,7 +3852,6 @@ test.skipIf(!tmuxAvailable())("TUI keeps a failed turn's image through a cold re
     rmSync(input);
     session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${id}`, cwd: root.workspace, env, isolated: true, remainOnExit: true });
     await session.waitForStableComposer(TIMEOUT);
-    // Nothing continues on its own (D54): a new prompt asks again.
     await session.sendText("Describe this image again.");
     await session.waitForReplyAndTurnEnd("TUI_RECOVERY_IMAGE_COMPLETE", TIMEOUT);
     await session.waitForStableComposer(TIMEOUT);
@@ -3936,8 +3882,6 @@ describe("request size budget", () => {
   const SIZE_IMAGE_COUNT = 6;
   const SIZE_NOTICE = "not sent to keep the request under the provider's size limit";
   const SIZE_PROMPT = "Read img01.png through img06.png one at a time with read_file.";
-  // Bodies AI Gateway returned on 2026-10-07 for a request over Claude's
-  // limit, reduced to the fields fx reads.
   const gatewayFallbackBody = JSON.stringify({
     error: { message: "Bad Request", type: "AI_APICallError", param: { statusCode: 400 } },
     providerMetadata: {
@@ -3965,8 +3909,6 @@ describe("request size budget", () => {
 
   type SizeRequest = { body: string; images: string[]; tools: boolean; status: number };
 
-  // Refuses every request over `cap`. By default each answer asks for the next
-  // image with read_file; `describe` answers at once instead.
   function startSizeCappedGateway(
     rejection: { status: number; body: string },
     images: Map<string, string>,
@@ -4028,7 +3970,6 @@ describe("request size budget", () => {
     return `img${String(index).padStart(2, "0")}.png`;
   }
 
-  // By default six images of about 1 MB of base64 each, distinct bytes per file.
   function writeSizeImages(workspace: string, count = SIZE_IMAGE_COUNT, bytes = 750_000) {
     const images = new Map<string, string>();
     for (let index = 1; index <= count; index++) {
@@ -4058,7 +3999,6 @@ describe("request size budget", () => {
 
         const rejected = gateway.requests.filter((request) => request.status !== 200);
         expect(rejected).toHaveLength(1);
-        // No summary request: the conversation was not compacted.
         expect(gateway.requests.every((request) => request.tools)).toBe(true);
 
         const rejectedIndex = gateway.requests.indexOf(rejected[0]!);
@@ -4067,10 +4007,8 @@ describe("request size budget", () => {
         expect(after.length).toBeGreaterThan(0);
         for (const request of after) {
           expect(request.body.length).toBeLessThanOrEqual(learnedLimit);
-          // Text history survives: the original prompt rides every request.
           expect(request.body).toContain(SIZE_PROMPT);
         }
-        // The retry drops the oldest images and keeps the newest.
         expect(after[0]!.images).not.toContain("img01.png");
         expect(after[0]!.images).toContain(rejected[0]!.images.at(-1));
         expect(after[0]!.body).toContain(SIZE_NOTICE);
@@ -4083,8 +4021,6 @@ describe("request size budget", () => {
     }, TIMEOUT * 3);
   }
 
-  // The HTTP 413 case above, run with a model ID of `bytes` bytes. The learned
-  // limit must survive that ID's length, so the retry after the 413 fits it.
   function modelIdOfBytes(bytes: number) {
     return `acme/${"m".repeat(bytes - "acme/".length)}`;
   }
@@ -4130,9 +4066,6 @@ describe("request size budget", () => {
 
   test("a session past its size limit leaves its oldest images out a block at a time", async () => {
     const root = createIsolatedRoot();
-    // 24 images of about 40 KB of base64 against a 600 KB limit: the first
-    // refusal teaches fx a limit of about 450 KB, which holds about ten of
-    // them, and a block ends at a quarter of it, about three images.
     const count = 24;
     const images = writeSizeImages(root.workspace, count, 30_000);
     const gateway = startSizeCappedGateway({ status: 413, body: payloadTooLargeBody }, images, {
@@ -4158,17 +4091,11 @@ describe("request size budget", () => {
       for (const [index, request] of after.entries()) {
         expect(request.body.length).toBeLessThanOrEqual(learnedLimit);
         expect(request.body).toContain(SIZE_NOTICE);
-        // The newest image read is always sent. A request carries every image
-        // read before it, and the retry repeats the refused request.
         expect(request.images).toContain(sizeImageName(Math.min(count, rejectedIndex + index)));
         oldestSent.push(request.images[0]!);
       }
-      // Leaving out one more image per request would change the oldest image
-      // sent, and with it the cached prompt, on every request; a block at a
-      // time changes it at most every other request.
       const changes = oldestSent.filter((name, index) => index > 0 && name !== oldestSent[index - 1]).length;
       expect(changes * 2).toBeLessThanOrEqual(after.length);
-      // It never moves back to an image already left out.
       const order = oldestSent.map((name) => Number.parseInt(name.slice(3, 5), 10));
       for (let index = 1; index < order.length; index++) expect(order[index]!).toBeGreaterThanOrEqual(order[index - 1]!);
     } finally {
@@ -4180,9 +4107,6 @@ describe("request size budget", () => {
   test("a size limit two retries can't reach still leaves out images instead of compacting", async () => {
     const root = createIsolatedRoot();
     const images = writeSizeImages(root.workspace);
-    // Six images of about 1 MB in one prompt against a 1.5 MB limit: each
-    // refusal lowers fx's limit by a quarter, so the request fits only after
-    // a third refusal leaves out all but the newest image.
     const cap = 1_500_000;
     const gateway = startSizeCappedGateway({ status: 413, body: payloadTooLargeBody }, images, { cap, answer: "describe" });
     try {
@@ -4197,7 +4121,6 @@ describe("request size budget", () => {
 
       const rejected = gateway.requests.filter((request) => request.status !== 200);
       expect(rejected.length).toBeGreaterThan(2);
-      // No summary request: the conversation was not compacted.
       expect(gateway.requests.every((request) => request.tools)).toBe(true);
       const accepted = gateway.requests.at(-1)!;
       expect(accepted.status).toBe(200);

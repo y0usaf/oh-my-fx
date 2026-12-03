@@ -15,17 +15,12 @@ pub const Runtime = struct {
     model: std.ArrayList(u8) = .empty,
     definitions: @import("../config/configured_provider.zig").Registry = .{},
     model_requests_blocked: bool = false,
-    /// Process-long pooled HTTP client for gateway chat traffic. Heap-allocated
-    /// so the pointer stays stable when this Runtime is copied by value; null
-    /// when allocation failed (requests then dial per attempt, as before).
     gateway_http_pool: ?*http_pool.HttpPool = null,
 
     pub fn init(alloc: Allocator) Self {
         return .{ .alloc = alloc };
     }
 
-    /// Creates the gateway pool once. Safe to call repeatedly. Allocation
-    /// failure leaves the pool absent rather than failing the caller.
     pub fn ensureGatewayHttpPool(self: *Self) void {
         if (self.gateway_http_pool != null) return;
         const pool = self.alloc.create(http_pool.HttpPool) catch return;
@@ -42,7 +37,6 @@ pub const Runtime = struct {
         self.* = undefined;
     }
 
-    /// The returned model slice is borrowed until the next mutation or deinit.
     pub fn selection(self: *const Self) model_provider.ProviderSelection {
         return .{
             .provider = self.active_provider,
@@ -65,8 +59,6 @@ pub const Runtime = struct {
         self.adoptOwned(bound, &owned);
     }
 
-    /// Transfers `owned_model` into the runtime. All fallible preparation must
-    /// finish before this no-fail publication boundary.
     pub fn adoptOwned(
         self: *Self,
         target_provider: model_provider.ProviderId,
@@ -84,12 +76,10 @@ pub fn supported(comptime App: type) bool {
         (builtin.is_test and @hasField(App, "selected_model"));
 }
 
-/// The model of the agent on screen, for main-loop screen code.
 pub fn model(app: anytype) []const u8 {
     return modelOf(app, screenAgentIfTracked(app));
 }
 
-/// `agent`'s model: a subagent's own choice, else the app's selection.
 pub fn modelOf(app: anytype, agent: anytype) []const u8 {
     const App = @TypeOf(app.*);
     if (subagentPreferences(app, agent)) |preferences| return preferences.model;
@@ -102,8 +92,6 @@ pub fn modelOf(app: anytype, agent: anytype) []const u8 {
     @compileError("app must own provider_selection");
 }
 
-/// Whether `agent` runs the model `--model`, `--provider`, or `FX_MODEL`
-/// chose for this run, not one picked since with `/model`.
 pub fn runsProcessModel(app: anytype, agent: anytype) bool {
     const App = @TypeOf(app.*);
     if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
@@ -112,7 +100,6 @@ pub fn runsProcessModel(app: anytype, agent: anytype) bool {
     return std.mem.eql(u8, modelOf(app, agent), override);
 }
 
-/// Whether `App` runs subagents whose model choice is their own.
 fn tracksSubagentPreferences(comptime App: type) bool {
     if (!@hasField(App, "main_agent") or !@hasField(App, "screen_owner")) return false;
     const Agent = @FieldType(App, "main_agent");
@@ -120,16 +107,11 @@ fn tracksSubagentPreferences(comptime App: type) bool {
     return @hasField(@FieldType(Agent, "session_persistence"), "session_preferences");
 }
 
-/// The agent on screen when `app` runs subagents with their own model
-/// choices, else nothing to ask about.
 fn screenAgentIfTracked(app: anytype) if (tracksSubagentPreferences(@TypeOf(app.*))) @TypeOf(&app.main_agent) else void {
     if (comptime !tracksSubagentPreferences(@TypeOf(app.*))) return {};
     return agents.screenAgentOf(app);
 }
 
-/// A subagent's own model choice, kept in its own session's preferences:
-/// set when `agent` is a subagent with its session attached. Main's
-/// is the app's selection.
 fn subagentPreferences(app: anytype, agent: anytype) ?*const session_codec.DurableSessionPreferences {
     if (comptime !tracksSubagentPreferences(@TypeOf(app.*))) return null;
     if (agent == &app.main_agent) return null;
@@ -144,12 +126,10 @@ fn subagentPreferencesMut(app: anytype, agent: anytype) ?*session_codec.DurableS
     return null;
 }
 
-/// The provider of the agent on screen, for main-loop screen code.
 pub fn provider(app: anytype) model_provider.ProviderId {
     return providerOf(app, screenAgentIfTracked(app));
 }
 
-/// `agent`'s provider: a subagent's own choice, else the app's.
 pub fn providerOf(app: anytype, agent: anytype) model_provider.ProviderId {
     const App = @TypeOf(app.*);
     if (subagentPreferences(app, agent)) |preferences| return preferences.provider;
@@ -165,10 +145,6 @@ pub fn providerOf(app: anytype, agent: anytype) model_provider.ProviderId {
     @compileError("app must own provider_selection");
 }
 
-/// `agent`'s model: its own session's preference when it keeps one, else the
-/// app's selection. A view changes a waiting subagent's model with this, so
-/// the choice never reaches the agent on screen (`R6.5`). An agent that keeps
-/// its own choice but has none yet changes nothing.
 pub fn replaceModelFor(app: anytype, agent: anytype, value: []const u8) !void {
     const App = @TypeOf(app.*);
     if (comptime tracksSubagentPreferences(App) and @hasField(App, "main_agent")) {
@@ -211,8 +187,6 @@ pub fn replaceModel(app: anytype, value: []const u8) !void {
     return replaceAppModel(app, value);
 }
 
-/// The app's own model: the main chat's selection, which every agent without
-/// its own choice runs. It changes no agent on screen.
 fn replaceAppModel(app: anytype, value: []const u8) !void {
     const App = @TypeOf(app.*);
     if (comptime @hasField(App, "provider_selection")) {
@@ -242,8 +216,6 @@ pub fn replaceSelection(
     return replaceAppSelection(app, selected_provider, value);
 }
 
-/// The app's own selection: the main chat's model and provider. It changes
-/// no agent on screen.
 fn replaceAppSelection(
     app: anytype,
     selected_provider: model_provider.ProviderId,
@@ -278,7 +250,6 @@ test "runsProcessModel holds only while the agent runs the run's model" {
     app.main_agent.session_persistence.process_model_override = &override;
     try std.testing.expect(runsProcessModel(&app, &app.main_agent));
 
-    // A model picked since with /model is the user's own.
     app.selected_model.clearRetainingCapacity();
     try app.selected_model.appendSlice(alloc, "chosen/model");
     try std.testing.expect(!runsProcessModel(&app, &app.main_agent));
@@ -302,8 +273,6 @@ test "provider runtime adopts an owned selection without a fallible publication"
     try std.testing.expectEqualStrings("gpt-model", runtime.selection().model);
 }
 
-/// A model selection per agent: the app's for the agent on screen, and the
-/// agent's own preferences for a subagent.
 const ModelForTestApp = struct {
     alloc: std.mem.Allocator,
     main_agent: agents.Agent = .{},
@@ -330,7 +299,6 @@ test "wait card: a model change for a subagent keeps to that subagent" {
     child.session_persistence.session_preferences = try testPreferences(alloc, "child/model");
     defer alloc.free(child.session_persistence.session_preferences.?.model);
 
-    // The child's own choice moves; the screen's does not.
     try replaceModelFor(&app, &child, "child/next");
     try std.testing.expectEqualStrings("child/next", child.session_persistence.session_preferences.?.model);
     try std.testing.expectEqualStrings("main/model", app.selected_model.items);
@@ -340,7 +308,6 @@ test "wait card: a model change for a subagent keeps to that subagent" {
     try std.testing.expectEqualStrings("main/model", app.selected_model.items);
     try std.testing.expect(app.selected_provider.eql(.gateway));
 
-    // The agent on screen keeps the app's selection.
     try replaceModelFor(&app, &app.main_agent, "main/next");
     try std.testing.expectEqualStrings("main/next", app.selected_model.items);
 }
@@ -355,7 +322,6 @@ test "wait card: a change for the first instance never reaches the subagent on s
     defer alloc.free(shown.session_persistence.session_preferences.?.model);
     app.screen_owner = &shown;
 
-    // The first instance's choice moves; the subagent on screen keeps its own.
     try replaceModelFor(&app, &app.main_agent, "main/next");
     try replaceSelectionFor(&app, &app.main_agent, .grok, "main/other");
     try std.testing.expectEqualStrings("main/other", app.selected_model.items);

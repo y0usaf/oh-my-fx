@@ -1,32 +1,9 @@
-// What the tests of the order of a session's UI lines share: a slow disk for
-// a World's stream chunks, a record of the stream writes libfx makes, and a
-// harness whose turns push their words in a burst. A test decides which
-// chunk of a batch lands late and sees whether libfx handed the World one
-// chunk at a time, and whether a viewer saw the words in order.
-//
-//   const slow = slowChunkWrites((text) => (text.includes('"delta":"w1 "') ? 400 : 0));
-//   try { ...run a turn... } finally { slow.restore(); }
-//   slow.delayed;                 // the delays applied, in ms
-//
-//   const durability = watchStreamWrites(local({ dir }), (event) => events.push(event));
-//   // { op: "issue", call: "write" | "writeMulti", chunks: [...] } when libfx calls the World,
-//   // { op: "return", call } when the World's promise settles.
-//
-// world-local writes each chunk to a temporary file in the stream's chunk
-// folder and then puts the file in place, so a chunk is visible to a reader
-// once its write ends. Delaying that write changes when a chunk lands and
-// nothing else: the bytes are the ones the World was given.
 import fsp from "node:fs/promises";
 import { sep } from "node:path";
 
 const chunkFolder = `${sep}streams${sep}chunks${sep}`;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/**
- * Makes the write of a stream chunk file take `delayOf(text)` more
- * milliseconds, `text` being the chunk's content; 0 delays nothing. Patches
- * `writeFile` of `node:fs/promises` for the whole process until `restore()`.
- */
 export function slowChunkWrites(delayOf) {
   const real = fsp.writeFile;
   const delayed = [];
@@ -48,11 +25,6 @@ export function slowChunkWrites(delayOf) {
   };
 }
 
-/**
- * A World durability that tells `listen` about every stream write libfx
- * makes through it. A UI line is a string; an image's bytes are not
- * reported.
- */
 export function watchStreamWrites(durability, listen) {
   const worldOf = durability.world;
   const bound = (target, key) => {
@@ -82,11 +54,6 @@ export function watchStreamWrites(durability, listen) {
   };
 }
 
-// A harness whose turns push their words in one tick, as a model's reply that
-// arrives in a burst does, so libfx writes the lines in batches: the first
-// line alone, and the lines pushed while it is written together. `waves` is
-// the number of words in each wave, `gapMs` apart; word i of a turn is
-// `burstWord(i)`.
 export const burstWord = (index) => `u${String(index).padStart(2, "0")}`;
 
 const encoder = new TextEncoder();

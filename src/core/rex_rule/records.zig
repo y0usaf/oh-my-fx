@@ -1,8 +1,3 @@
-//! Reads Rex's answer to `rex block call -b $REX_BLOCK program_resume_records`
-//! and returns the state of fx's own record in it. The answer is outside bytes,
-//! so every shape is checked before use, and a wrong shape is `.other`.
-//! It imports only `std` and `plan.zig`.
-
 const std = @import("std");
 const plan = @import("plan.zig");
 
@@ -15,8 +10,6 @@ const trusted_key = "trusted";
 const reason_key = "untrusted_reason";
 const no_rule_reason = "no_rule";
 
-/// Returns the state of the first record whose owner pid is `pid`. The caller
-/// owns `arena`, and the parsed answer lives in it until the arena is freed.
 pub fn ownRecord(arena: std.mem.Allocator, json: []const u8, pid: u32) plan.RecordState {
     if (json.len > max_answer_bytes) return .other;
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch return .other;

@@ -10,12 +10,8 @@ const Allocator = std.mem.Allocator;
 const default_check_interval_ms: u64 = 30 * 60 * 1000;
 const initial_delay_ms: u64 = 10_000;
 const sleep_increment_ms: u64 = 50;
-/// Upper bound stop() waits for the upgrade thread once cancellation has
-/// been requested; a stuck network read must not delay process exit.
 const stop_join_budget_ms: i64 = 250;
 const download_dir_prefix = "fx-auto-upgrade-";
-/// A download directory this old belongs to no live upgrade: its process ended
-/// before the upgrade thread could remove it.
 const stale_download_dir_ns: i128 = std.time.ns_per_hour;
 
 pub const State = enum(u8) {
@@ -43,10 +39,6 @@ pub const RelaunchRequest = struct {
     }
 };
 
-/// How long fx waits between update checks. `FX_TEST_UPGRADE_CHECK_INTERVAL_MS`,
-/// a positive number of milliseconds, replaces the thirty minutes; only tests
-/// set it (`tests/e2e/tui-resume.test.ts`, "a newer dev release replaces the
-/// update that waits for ctrl+g").
 fn checkIntervalMs() u64 {
     return parseCheckIntervalMs(io_mod.getenv("FX_TEST_UPGRADE_CHECK_INTERVAL_MS"));
 }
@@ -57,12 +49,6 @@ fn parseCheckIntervalMs(text: ?[]const u8) u64 {
     return if (ms > 0) ms else default_check_interval_ms;
 }
 
-/// The build that an earlier check installed while this fx runs. Later checks
-/// compare a release with it, not with the running build, so the installed
-/// release is never installed again: a dev release replaces it when it is
-/// newer, and a stable release when its version is higher
-/// (`update_target.Target.shouldInstall`). This tracks what fx installed, not
-/// the file itself, so a binary another process writes there is not noticed.
 const StagedBuild = struct {
     installed: bool = false,
     channel: update_target.Channel = .stable,
@@ -72,8 +58,6 @@ const StagedBuild = struct {
     revision_len: usize = 0,
     build: u32 = 0,
 
-    /// Copies what `target` names. Its version and revision passed the
-    /// target's own length checks, so they fit.
     fn record(self: *StagedBuild, target: update_target.Target) void {
         const version = target.version();
         const revision = target.revision() orelse "";
@@ -86,8 +70,6 @@ const StagedBuild = struct {
         self.installed = true;
     }
 
-    /// The build a release is compared with: the staged one once a check has
-    /// installed one, otherwise the running build.
     fn baseline(self: *const StagedBuild, current: update_target.CurrentBuild) update_target.CurrentBuild {
         if (!self.installed) return current;
         return .{
@@ -110,19 +92,10 @@ pub fn isDevelopmentBuildPath(path: []const u8) bool {
         std.mem.find(u8, path, "\\zig-out\\bin\\") != null;
 }
 
-/// Where a Ctrl+G restart that waits for running turns stands. Main loop
-/// only (`tests/tla/recovery/RestartWait.tla`).
 pub const RestartWait = enum {
     none,
-    /// A prompt was sent while the restart waited, so the turns go on: fx
-    /// restarts at the next moment Ctrl+G would restart at once. Ctrl+G
-    /// cancels.
     when_idle,
-    /// The running turns stop at their next step boundary and hold there;
-    /// a second Ctrl+G cancels.
     waiting,
-    /// Every turn held or ended, and the held turns were let go; fx exits
-    /// for the relaunch once none runs.
     releasing,
 };
 
@@ -144,27 +117,14 @@ pub const AutoUpgrade = struct {
     selected_channel: update_target.Channel = .stable,
 
     transfer_interrupt: helpers.TransferInterrupt = .{},
-    /// Held across the final stop check and the install, so process exit can
-    /// wait out an install already under way and no install starts after it.
     install_mutex: std.Io.Mutex = .init,
 
     relaunch_request: ?RelaunchRequest = null,
-    /// Main loop only. Ctrl+G accepted the upgrade while turns ran
-    /// (`app_upgrade_runtime` `collectUpgradeFacts`).
     restart: RestartWait = .none,
-    /// Main loop only. A prompt sent while `restart` is `.releasing` was told
-    /// it waits for the restart, so another Enter does not say it again
-    /// (`app_upgrade_runtime` `writeHeldPromptNotice`).
     held_prompt_noted: bool = false,
-    /// Main loop only. Ctrl+G pressed while `restart` is `.releasing` was told
-    /// the restart is under way, so another press does not say it again.
     releasing_noted: bool = false,
-    /// Main loop only. Timestamp of the last key press routed to the app.
     last_user_input_ms: ?i64 = null,
-    /// Main loop only. Timestamp when `state` was first observed as `.ready`.
     ready_since_ms: ?i64 = null,
-    /// Main loop only. Set if an automatic idle restart failed to prepare a
-    /// relaunch, so `collectUpgradeFacts` does not repeat the error notice.
     auto_restart_failed: bool = false,
 
     pub fn configure_channel(self: *AutoUpgrade, selected: update_target.Channel) void {
@@ -186,14 +146,9 @@ pub const AutoUpgrade = struct {
 
     fn requestStop(self: *AutoUpgrade) void {
         self.should_stop.store(true, .release);
-        // Wake a thread blocked in a transfer read so it can observe the
-        // cancel flag instead of stalling on the socket.
         _ = self.transfer_interrupt.interrupt();
     }
 
-    /// Stops the upgrade thread without joining it. Only an install already
-    /// under way is waited out, since it is a local copy; once this returns no
-    /// install can start, so process exit cannot interrupt one midway.
     pub fn stopForProcessExit(self: *AutoUpgrade) void {
         self.requestStop();
         self.install_mutex.lockUncancelable(io_mod.getIo());
@@ -210,9 +165,6 @@ pub const AutoUpgrade = struct {
         if (self.stopped.load(.acquire)) {
             t.join();
         } else {
-            // The thread is stuck in a network read; process exit reaps it.
-            // downloadAndInstall rechecks should_stop before touching the
-            // executable, so a late wake-up cannot install.
             debug_trace.logf("upgrade", "stop detaching upgrade thread mid-transfer", .{});
         }
         self.thread = null;
@@ -250,9 +202,6 @@ pub const AutoUpgrade = struct {
         self.relaunch_request = request;
     }
 
-    /// The relaunch the exit runs, consumed once. An exit while the restart
-    /// still waits for turns to stop is not that restart (`/quit`, Ctrl+D,
-    /// a signal): it quits, so the prepared relaunch is dropped.
     pub fn takeRelaunchRequest(self: *AutoUpgrade) ?RelaunchRequest {
         const request = self.relaunch_request;
         self.relaunch_request = null;
@@ -263,9 +212,6 @@ pub const AutoUpgrade = struct {
         return request;
     }
 
-    /// A second Ctrl+G cancelled the waiting restart: the relaunch it
-    /// prepared is dropped, so a later exit quits
-    /// (`tests/tla/recovery/Resume.tla` CancelledRestartStays).
     pub fn cancelRestart(self: *AutoUpgrade) void {
         if (self.relaunch_request != null) debug_trace.logf("upgrade", "event=relaunch_dropped reason=restart_cancelled", .{});
         self.relaunch_request = null;
@@ -338,8 +284,6 @@ pub const AutoUpgrade = struct {
     ) void {
         defer self.stopped.store(true, .release);
         const interval_ms = checkIntervalMs();
-        // Checks go on after an update is ready, so a later release replaces
-        // the waiting one and Ctrl+G restarts into the latest.
         var staged: StagedBuild = .{};
         self.sleepInterruptible(initial_delay_ms);
 
@@ -366,9 +310,6 @@ pub const AutoUpgrade = struct {
 
         var label_buf: [64]u8 = undefined;
         const label = target.writeDisplayLabel(&label_buf) catch return;
-        // With an update already waiting, the later one downloads behind it:
-        // the footer keeps offering Ctrl+G, and a failed download leaves the
-        // waiting update in place, since only a finished install replaces it.
         if (!staged.installed) {
             self.setLatestVersion(label);
             self.setState(.downloading);
@@ -388,8 +329,6 @@ pub const AutoUpgrade = struct {
         self.setState(.ready);
     }
 
-    /// Whether a failed install is worth showing: a cancel the person made ends
-    /// the update without a failure to show (RULES.md R2.4).
     fn failureToShow(err: anyerror) bool {
         return err != error.Cancelled;
     }
@@ -457,9 +396,6 @@ pub const AutoUpgrade = struct {
         try self.installUnlessStopped(alloc, extracted_bin, self_exe);
     }
 
-    /// Holds install_mutex across the stop check and the copy, so
-    /// stopForProcessExit waits out an install already under way and no
-    /// install starts after it.
     fn installUnlessStopped(
         self: *AutoUpgrade,
         alloc: Allocator,
@@ -482,9 +418,6 @@ pub const AutoUpgrade = struct {
     }
 };
 
-/// Removes download directories in `tmp_base` left by upgrades whose process
-/// ended mid-download, such as an interactive exit that did not join the
-/// upgrade thread.
 fn sweepStaleDownloadDirs(tmp_base: []const u8, now_ns: i128) void {
     if (!std.Io.Dir.path.isAbsolute(tmp_base)) return;
     const zio = io_mod.getIo();
@@ -518,7 +451,6 @@ test "download sweep removes only stale upgrade directories" {
     sweepStaleDownloadDirs(base, created_ns + stale_download_dir_ns - 1);
     _ = try tmp.dir.statFile(zio, download_dir_prefix ++ "abandoned", .{});
 
-    // Far past every entry's age limit, only prefixed directories go.
     sweepStaleDownloadDirs(base, created_ns + 10 * stale_download_dir_ns);
     try std.testing.expectError(
         error.FileNotFound,
@@ -550,8 +482,6 @@ test "process-exit stop waits out an install already under way" {
 test "no install starts after a process-exit stop" {
     var au = AutoUpgrade{};
     au.stopForProcessExit();
-    // Without the stop check, the copy of these missing paths would fail
-    // with InstallFailed instead.
     try std.testing.expectError(
         error.Cancelled,
         au.installUnlessStopped(std.testing.allocator, "/nonexistent/fx-extracted", "/nonexistent/fx"),
@@ -609,7 +539,6 @@ test "a staged dev build keeps its build number, so a stale manifest cannot repl
     try std.testing.expect(newer.shouldInstall(staged.baseline(current)));
     staged.record(newer);
     try std.testing.expectEqual(@as(u32, 105), staged.baseline(current).build);
-    // Newer than the running build, but older than the one installed.
     try std.testing.expect(stale.shouldInstall(current));
     try std.testing.expect(!stale.shouldInstall(staged.baseline(current)));
 }
@@ -662,8 +591,6 @@ test "stop detaches instead of blocking on a stuck upgrade thread" {
     var blocker = std.atomic.Value(bool).init(false);
     const t = try std.Thread.spawn(.{}, struct {
         fn run(block: *std.atomic.Value(bool)) void {
-            // Never reports stopped; simulates a thread wedged in a network
-            // read. The blocker keeps it alive until the test process moves on.
             while (!block.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
         }
     }.run, .{&blocker});
@@ -744,7 +671,6 @@ test "an exit while the restart waits for turns drops the relaunch" {
     try au.requestRelaunch("/tmp/fx");
     au.restart = .waiting;
     try std.testing.expect(au.takeRelaunchRequest() == null);
-    // Dropped, not kept for a later exit.
     au.restart = .none;
     try std.testing.expect(au.takeRelaunchRequest() == null);
 }

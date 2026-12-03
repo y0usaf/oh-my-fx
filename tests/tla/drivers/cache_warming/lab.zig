@@ -1,12 +1,3 @@
-//! Drives the cache-warming planner (`src/core/agent/runtime/cache_warming.zig`)
-//! for the TLA+ driver in this folder. It reads one JSON operation per line
-//! from the file named by its first argument and writes one JSON result per
-//! operation to the file named by its second.
-//!
-//! The lab plays the warmer's part and knows nothing about the model: it
-//! delivers each event at the time the driver names, answers the ping on the
-//! wire with the outcome the driver names, asks whether a refused ping may go
-//! out again, and reports the planner's plan and state after every operation.
 const std = @import("std");
 const cache_warming = @import("cache_warming");
 
@@ -17,7 +8,6 @@ const Op = struct {
     now: i64 = 0,
     started: i64 = 0,
     outcome: []const u8 = "",
-    /// For `resend`: only ask, and leave the planner as it is.
     probe: bool = false,
 };
 
@@ -38,7 +28,6 @@ const StateOut = struct {
 
 const Result = struct {
     plan: ?PlanOut = null,
-    /// For `resend`: "allowed", or why the planner refused.
     resend: ?[]const u8 = null,
     state: StateOut,
     @"error": ?[]const u8 = null,
@@ -117,7 +106,6 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    // driver.ts always passes the operations file and the results file.
     if (args.len != 3) return error.ExpectedOpsAndResultsPaths;
     const input = try std.Io.Dir.cwd().readFileAlloc(io, args[1], arena, .limited(1 << 30));
     var file = try std.Io.Dir.cwd().createFile(io, args[2], .{});

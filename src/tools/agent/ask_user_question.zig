@@ -17,8 +17,6 @@ const legacy_permission_request_sentinel =
     "(ask_user_question: permission_request_id is no longer supported; use the safety review advice to choose a different action)";
 
 pub const cancel_sentinel = "(user cancelled the question)";
-/// What a subagent reads once its question went to its parent
-/// (`tests/tla/subagent/QuestionRoute.tla` NoChildAsksUser).
 pub const sent_to_parent_text = "fx sent your question to your parent, not to the user. Its answer arrives as a message from your parent, which starts your next turn once this one ends. End this turn now with a short status, unless other work in your task does not need the answer.";
 const not_sent_lead = "fx could not send your question to your parent: ";
 const not_sent_tail = " Decide from your task, or end your turn with the question as your report.";
@@ -49,7 +47,6 @@ const QuestionBatchParseError = Allocator.Error || error{
     DuplicateOptionLabel,
 };
 
-/// Where a parse error sits in the batch, counted from 1; 0 is unset.
 const ParsePosition = struct {
     question: usize = 0,
     option: usize = 0,
@@ -130,10 +127,6 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     return .{ .success = output };
 }
 
-/// A subagent's questions go to its parent as its own message, the one
-/// `message` to "parent" sends, and never to the user, on every surface. The
-/// call returns at once: the parent's answer is a message back, which starts
-/// the child's next turn (`tests/tla/subagent/QuestionRoute.tla`).
 fn askParent(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
@@ -144,8 +137,6 @@ fn askParent(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dis
     const provider = ctx.subagent_provider orelse
         return .{ .success = try notSentBody(ctx.allocator, "this run has no way to reach it.") };
     const text = try parentQuestionText(arena, entries);
-    // The limits a `message` to the parent keeps, from the one place that
-    // defines them.
     var request = subagent_model_contract.validateRequest(arena, .{ .message = .{
         .agent = subagent_model_contract.parent_agent,
         .message = text,
@@ -164,8 +155,6 @@ fn notSentBody(alloc: Allocator, why: []const u8) Allocator.Error![]u8 {
     return std.mem.concat(alloc, u8, &.{ not_sent_lead, why, not_sent_tail });
 }
 
-/// The child's message to its parent: each question with its options, and
-/// how to answer. Allocated in `arena`.
 fn parentQuestionText(arena: Allocator, entries: []const core_types.QuestionBatchEntry) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
@@ -186,9 +175,6 @@ fn writeParentQuestion(writer: *std.Io.Writer, entries: []const core_types.Quest
     try writer.writeAll("\nAnswer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user with ask_user_question and tell them who asks and why, then send me their answer.");
 }
 
-/// The caller owns the returned text, allocated in `result_alloc`. The parsed
-/// batch lives in `scratch_alloc` until this returns; the requester and the
-/// observer only borrow it.
 pub fn executeWithRequester(result_alloc: Allocator, scratch_alloc: Allocator, args_json: []const u8, requester: Requester) ![]u8 {
     var parse_arena_state = std.heap.ArenaAllocator.init(scratch_alloc);
     defer parse_arena_state.deinit();
@@ -278,8 +264,6 @@ test "a question batch is parsed in the scratch allocator and leaves only the an
         .ask_question_batch = Fixture.request,
     }, input);
     try std.testing.expectEqualStrings("[{\"question\":\"Continue?\",\"answer\":\"Yes\"}]", result.success);
-    // The turn keeps the answer. The parsed batch, with its 32 KiB
-    // description, went back when the call returned.
     try std.testing.expect(turn.requested_bytes < 4096);
 }
 
@@ -299,13 +283,9 @@ test "validate looks for a legacy permission request in the scratch allocator, n
         try std.testing.expectEqual(case.refused, reason != null);
         if (reason) |text| try std.testing.expectEqualStrings(legacy_permission_request_sentinel, text);
     }
-    // The turn keeps only the refusal. Each parse of the 32 KiB batch went
-    // back when validate returned.
     try std.testing.expect(turn.requested_bytes < legacy_permission_request_sentinel.len + 1024);
 }
 
-/// Parses the batch into `arena`. On a question or option error, `position`
-/// names the failing one.
 fn parseQuestionBatch(
     arena: Allocator,
     args_json: []const u8,
@@ -321,7 +301,6 @@ fn parseQuestionBatch(
     const args = parsed.value.object;
 
     var questions_value = args.get("questions") orelse return error.MissingQuestions;
-    // Some models send the array as JSON text. It names the same batch.
     tool_args.normalizeCompositeArrayValue(arena, &questions_value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.QuestionsNotArray,
@@ -345,7 +324,6 @@ fn parseQuestionBatch(
         const question_safe = try dupeQuestionMarkdown(arena, question_trimmed);
 
         var options_value = q_item.object.get("options") orelse return error.MissingOptions;
-        // The options array can come as JSON text too, like questions.
         tool_args.normalizeCompositeArrayValue(arena, &options_value) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.OptionsNotArray,
@@ -368,8 +346,6 @@ fn parseQuestionBatch(
             if (label_trimmed.len == 0) return error.EmptyOptionLabel;
             const label_safe = try dupeLabelText(arena, label_trimmed);
 
-            // The prompt adds its own "Other" row for a typed answer, so a
-            // second one from the model would only return the word itself.
             if (std.ascii.eqlIgnoreCase(label_safe, question_prompt.freeform_option_label)) {
                 if (saw_freeform_label) return error.DuplicateOptionLabel;
                 saw_freeform_label = true;
@@ -404,17 +380,12 @@ fn parseQuestionBatch(
     return entries_buf.toOwnedSlice(arena);
 }
 
-/// A label is one line: it names an option and comes back as the answer.
-/// Line breaks and tabs become one space, and control bytes become visible
-/// escapes, so model text cannot drive the terminal.
 fn dupeLabelText(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     if (text_utils.isTerminalSafe(text)) return arena.dupe(u8, text);
     const encoded = try text_utils.encodeTerminalSafeInline(arena, text, std.math.maxInt(usize));
     return encoded.bytes;
 }
 
-/// A question keeps its lines. It is Markdown, which the prompt renders as
-/// the transcript renders a reply.
 fn dupeQuestionMarkdown(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var rest = text;
@@ -423,19 +394,15 @@ fn dupeQuestionMarkdown(arena: Allocator, text: []const u8) Allocator.Error![]co
         try appendMarkdownLine(arena, &out, rest[0..end]);
         if (end == rest.len) return out.items;
         try out.append(arena, '\n');
-        // A carriage return ends a line with or without a line feed after it.
         const crlf = rest[end] == '\r' and end + 1 < rest.len and rest[end + 1] == '\n';
         rest = rest[end + @as(usize, if (crlf) 2 else 1) ..];
     }
 }
 
-/// A description keeps its lines and is Markdown, as the question is.
-/// Blank lines are dropped so an option's rows stay together.
 fn dupeDescriptionMarkdown(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
     while (lines.next()) |raw_line| {
-        // A line's indent can nest a list item, so only its end is trimmed.
         const line = std.mem.trimEnd(u8, raw_line, " \t");
         if (line.len == 0) continue;
         if (out.items.len > 0) try out.append(arena, '\n');
@@ -444,16 +411,8 @@ fn dupeDescriptionMarkdown(arena: Allocator, text: []const u8) Allocator.Error![
     return out.items;
 }
 
-/// Markdown reads a tab as the columns up to the next multiple of four.
 const markdown_tab_stop = 4;
 
-/// Appends one line of Markdown that holds only what the prompt can measure
-/// and draw. Control bytes, invalid UTF-8, and non-printing code points such
-/// as bidi overrides and zero-width characters become the visible escapes a
-/// label gets, so model text cannot drive the terminal or show a question
-/// other than the one it holds. Each tab becomes the spaces up to its tab
-/// stop: a terminal draws a tab up to eight cells wide and the prompt
-/// measures none, so a row with one would not fit where it is drawn.
 fn appendMarkdownLine(
     arena: Allocator,
     out: *std.ArrayList(u8),
@@ -475,8 +434,6 @@ fn appendMarkdownLine(
     }
 }
 
-/// Explains a parse error to the model. An error inside a question or an
-/// option leads with its position, so a long batch needs no search.
 fn invalidArgsBody(
     alloc: Allocator,
     err: QuestionBatchParseError,
@@ -740,7 +697,6 @@ test "ask_user_question accepts each question's options sent as JSON text" {
     try std.testing.expect(fake.called);
     try std.testing.expectEqualStrings("[{\"question\":\"Choose?\",\"answer\":\"Yes\"}]", output);
 
-    // Both levels can be text.
     const batch_text = try std.json.Stringify.valueAlloc(arena, .{.{ .question = "Choose?", .options = options_text }}, .{});
     var nested_fake = FakeRequester{};
     const nested = try executeWithRequester(alloc, alloc, try std.json.Stringify.valueAlloc(arena, .{ .questions = batch_text }, .{}), .{
@@ -751,15 +707,11 @@ test "ask_user_question accepts each question's options sent as JSON text" {
     defer alloc.free(nested);
     try std.testing.expectEqualStrings("[{\"question\":\"Choose?\",\"answer\":\"Yes\"}]", nested);
 
-    // Text that is not one array is refused as a value of the wrong type is,
-    // including an array encoded twice and text nested deeper than tool input
-    // may be.
     const not_array = "(ask_user_question: question 1: \"options\" must be an array)";
     const deep = text_utils.repeat("[", 300) ++ text_utils.repeat("]", 300);
     for ([_][]const u8{ "not json", "{}", "2", "null", "", "\"[{\\\"label\\\":\\\"A\\\"},{\\\"label\\\":\\\"B\\\"}]\"", deep }) |text| {
         try expectRequesterOutput(try questionWithOptionsText(arena, text), not_array);
     }
-    // The rules for the options themselves apply as they do to an array.
     try expectRequesterOutput(try questionWithOptionsText(arena, "[]"), "(ask_user_question: question 1: provide 2 to 6 options)");
     try expectRequesterOutput(
         try questionWithOptionsText(arena, "[{\"label\":\"A\"},{\"label\":2}]"),
@@ -772,8 +724,6 @@ const max_fuzz_questions_text_bytes: usize = 16 * 1024;
 fn fuzzQuestionsText(_: void, smith: *std.testing.Smith) !void {
     var buffer: [max_fuzz_questions_text_bytes + 1]u8 = undefined;
     const text = buffer[0..smith.slice(&buffer)];
-    // Text that is not UTF-8 fails the argument parse before questions is
-    // read, so it never reaches the JSON-text decode this target covers.
     if (!std.unicode.utf8ValidateSlice(text)) return;
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -789,7 +739,6 @@ fn fuzzQuestionsText(_: void, smith: *std.testing.Smith) !void {
         else => {},
     }
 
-    // The same bytes as one question's options text.
     const options_json = try questionWithOptionsText(arena, text);
     position = .{};
     if (parseQuestionBatch(arena, options_json, &position)) |entries| {
@@ -893,8 +842,6 @@ test "ask_user_question keeps the lines of a question and a description" {
     try std.testing.expectEqualStrings("", requester.descriptions[1]);
     try std.testing.expectEqualStrings("One line.", requester.descriptions[2]);
 
-    // The result returns the question as it was shown, so a saved session
-    // replays the same card.
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, output, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings(requester.question, parsed.value.array.items[0].object.get("question").?.string);
@@ -942,8 +889,6 @@ test "ask_user_question shows bidi overrides and zero-width characters as text" 
     defer arena_state.deinit();
     var requester = MultilineRequester{ .arena = arena_state.allocator() };
 
-    // U+202E reverses the text after it, U+2028 is a line separator, U+200B
-    // and U+2060 are invisible, and U+FEFF is a byte order mark.
     const args = try std.json.Stringify.valueAlloc(arena_state.allocator(), .{ .questions = .{.{
         .question = "Pay \u{202e}eteled\u{202c} now?\nSecond\u{2028}line with zero\u{200b}width and\u{feff} a mark",
         .options = .{
@@ -971,8 +916,6 @@ test "ask_user_question shows bidi overrides and zero-width characters as text" 
         try expectEveryLineTerminalSafe(text);
     }
 
-    // The tool result carries the escaped question too, so the model and a
-    // resumed session see what the prompt showed.
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, output, .{});
     defer parsed.deinit();
     const result = parsed.value.array.items[0].object;
@@ -986,8 +929,6 @@ test "ask_user_question writes each tab as the spaces up to its tab stop" {
     defer arena_state.deinit();
     var requester = MultilineRequester{ .arena = arena_state.allocator() };
 
-    // A tab nests a list item and indents code, so its columns stay. A tab
-    // after an escape or a wide character counts the cells before it.
     const args = try std.json.Stringify.valueAlloc(arena_state.allocator(), .{ .questions = .{.{
         .question = "a\tb\n- item\n\t- nested\n```go\nfunc main() {\n\tif ok {\n\t\treturn\n\t}\n}\n```\n| x\ty |\n\u{65e5}\u{672c}\t\u{8a9e}\n[^n]: A\tB\tC",
         .options = .{
@@ -1017,8 +958,6 @@ test "ask_user_question writes each tab as the spaces up to its tab stop" {
 
 const batch_option_count = 6;
 
-/// Writes `ask_user_question` arguments with `count` questions of six options
-/// each. The caller owns the returned slice.
 fn questionBatchArgs(alloc: Allocator, count: usize) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -1039,8 +978,6 @@ fn questionBatchArgs(alloc: Allocator, count: usize) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// Answers question `i` with option `i % 6` and records whether every entry
-/// arrived in order with all of its options.
 const FullBatchRequester = struct {
     calls: usize = 0,
     entry_count: usize = 0,
@@ -1120,8 +1057,6 @@ test "ask_user_question full batch frees every allocation when any allocation fa
     const args = try questionBatchArgs(std.testing.allocator, question_answer.max_questions);
     defer std.testing.allocator.free(args);
 
-    // Sweep each allocation of a full batch, parse through answer encoding,
-    // until a run completes without an injected failure.
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
@@ -1144,7 +1079,6 @@ test "ask_user_question full batch frees every allocation when any allocation fa
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
         if (completed) break;
     }
-    // The requester alone allocates one answer per question.
     try std.testing.expect(fail_index > question_answer.max_questions);
 }
 
@@ -1180,8 +1114,6 @@ test "FXC-2231: ask_user_question.call allocation sweep returns OutOfMemory inst
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, CallSweep.run, .{input});
 
-    // Also test a single-allocation failure (e.g. parse buffer fails while a small
-    // invalid-arguments reply would succeed if OOM were turned into InvalidArguments).
     const SingleFail = struct {
         backing: Allocator,
         alloc_index: usize = 0,
@@ -1330,7 +1262,6 @@ const ParentRouteFixture = struct {
     sent: ?[]u8 = null,
     agent: ?[]u8 = null,
     refuse: bool = false,
-    /// A run with no subagent provider, which has no way to reach a parent.
     no_provider: bool = false,
     asked_user: bool = false,
 
@@ -1415,7 +1346,6 @@ test "a subagent's question with no way to its parent, or too long to send, read
     try std.testing.expect(unreachable_parent.sent == null and !unreachable_parent.asked_user);
     try std.testing.expectEqualStrings(not_sent_lead ++ "this run has no way to reach it." ++ not_sent_tail, unreached.success);
 
-    // One question past the limit of a message to the parent.
     const alloc = std.testing.allocator;
     const long_question = try alloc.alloc(u8, subagent_model_contract.max_message_bytes + 1);
     defer alloc.free(long_question);

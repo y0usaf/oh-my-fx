@@ -1,12 +1,4 @@
 #!/usr/bin/env node
-// Checks sdk/scripts/report-namespace-sizes.mjs on small WASM and ELF64 files.
-// The valid ones must be reported by namespace, and the malformed ones must be
-// refused with the script's own message, never a raw Node.js error or an
-// <unnamed> row. The fixtures go to a temporary directory and the script runs
-// as a child process, as CI runs it. Each case prints PASS or FAIL, and the
-// process exits 1 when any case fails.
-//
-//   node sdk/tests/test-report-namespace-sizes.mjs
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -28,7 +20,6 @@ function run(bytes, fileName, { timeoutMs = 30_000 } = {}) {
   return spawnSync(process.execPath, [script, path], {
     encoding: "utf8",
     timeout: timeoutMs,
-    // An empty value keeps the script from appending to a CI job summary.
     env: { ...process.env, GITHUB_STEP_SUMMARY: "" },
   });
 }
@@ -45,9 +36,6 @@ function assertRefuses(result, message) {
   assert.ok(!result.stderr.includes("RangeError"), `a raw RangeError: ${result.stderr}`);
 }
 
-// WASM. Each function body is 2 bytes (no locals, end), so each function takes
-// 3 code bytes with its size prefix. Without the name section, the module is
-// stripped.
 const WASM_HEADER = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
 function uleb(value) {
@@ -79,8 +67,6 @@ function wasm(names, { nameSection = true } = {}) {
   return Buffer.from([...WASM_HEADER, ...sections.flat()]);
 }
 
-// ELF64, little-endian. The section table holds a null entry, an optional
-// .symtab, and a .strtab. `after` bytes follow the string table in the file.
 const ELF_HEADER_BYTES = 64;
 const ELF_SECTION_HEADER_BYTES = 64;
 const ELF_SYMBOL_BYTES = 24;
@@ -159,8 +145,6 @@ test("an ELF64 .symtab with no named functions is refused with the no-function-n
   assertRefuses(run(file, "unnamed.elf"), "has no function names");
 });
 
-// Two symbols: the first is valid, so an <unnamed> row would show up as a
-// successful report rather than an error.
 test("a symbol name that starts at the end of .strtab is refused, not read as <unnamed>", () => {
   const file = elf64({
     strtab: STRTAB,
@@ -199,18 +183,13 @@ test("an ELF64 section header entry smaller than 64 bytes is refused", () => {
 });
 
 test("a WASM whose code section is cut short is refused with the unexpected-end message", () => {
-  // The section declares 10 payload bytes, and the file holds 4.
   const file = Buffer.from([...WASM_HEADER, 10, 10, 1, 2, 0x00, 0x0b]);
   assertRefuses(run(file, "cut-short.wasm"), "unexpected end of data");
 });
 
-// A script that loops on a file never exits, so these cases stop it well
-// before the 30-second default: a timed-out run has no exit status.
 const LOOP_TIMEOUT_MS = 5_000;
 
 test("a WASM section size of 148 continuation bytes is refused, not read forever", () => {
-  // 148 bytes of 0x80 overflow the decoder's scale to Infinity, and the value
-  // to NaN, which no length check refuses.
   const file = Buffer.from([...WASM_HEADER, 10, ...new Array(148).fill(0x80), 0x00]);
   assertRefuses(run(file, "overlong-uleb.wasm", { timeoutMs: LOOP_TIMEOUT_MS }), "a LEB128 number at byte 9 runs past 10 bytes");
 });
@@ -226,7 +205,6 @@ test("a WASM LEB128 number of 2^53 in 8 bytes is refused as larger than a safe i
 });
 
 test("a table64 import maximum longer than 10 bytes is refused, though the report skips limits", () => {
-  // The same table import as below, with an 11-byte maximum from byte 19.
   const overlongMax = [...new Array(10).fill(0xff), 0x01];
   const tableImport = [1, ...wasmName("m"), ...wasmName("t"), 1, 0x70, 0x05, 0x00, ...overlongMax];
   const module = wasm(["core.agent.run"]);
@@ -235,8 +213,6 @@ test("a table64 import maximum longer than 10 bytes is refused, though the repor
 });
 
 test("a table64 import whose maximum is larger than a safe integer is skipped, and the module is reported", () => {
-  // One table import: module "m", field "t", funcref, table64 limits with a
-  // maximum of 2^64 - 1 in 10 bytes. The report skips limits without using them.
   const maxU64 = [...new Array(9).fill(0xff), 0x01];
   const tableImport = [1, ...wasmName("m"), ...wasmName("t"), 1, 0x70, 0x05, 0x00, ...maxU64];
   const module = wasm(["core.agent.run"]);
@@ -248,7 +224,6 @@ test("a table64 import whose maximum is larger than a safe integer is skipped, a
 });
 
 test("a sectionless ELF64 is refused with the no-.symtab message", () => {
-  // No section header table: e_shoff, e_shentsize, and e_shnum are all 0.
   const file = Buffer.alloc(ELF_HEADER_BYTES);
   file.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0);
   assertRefuses(run(file, "sectionless.elf"), "has no .symtab section (build with -Dlibfx-symbols=true)");

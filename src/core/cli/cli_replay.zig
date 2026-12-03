@@ -1,8 +1,3 @@
-//! `fx replay <tape>` implementation.
-//!
-//! This module keeps tape parsing and virtual-terminal replay isolated from
-//! the top-level CLI dispatch.
-
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin_commands = @import("../../builtins/commands.zig");

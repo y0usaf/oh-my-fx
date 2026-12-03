@@ -1,13 +1,7 @@
-//! Starting test threads, with a start that fails on purpose so a test proves
-//! that a later failed start cannot hang it.
-
 const std = @import("std");
 
-/// Starts the threads a test owns. `fail_at` makes only the start with that
-/// index fail with `error.SystemResources`; every other start runs.
 pub const Starter = struct {
     fail_at: ?usize = null,
-    /// How many starts were asked for, the failed ones included.
     attempts: usize = 0,
 
     pub fn spawn(

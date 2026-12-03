@@ -213,15 +213,12 @@ function partialEofResponse(text: string): Response {
   );
 }
 
-/// A credits reply for a team with Token Pass, or for one without.
 function tokenPassCreditsReply(hasPass: boolean) {
   return (url: URL) => url.pathname === "/coding-agent/v1/credits"
     ? Response.json({ balance: "5.00", token_pass: hasPass ? { remaining: "79.92906" } : null })
     : null;
 }
 
-// Trusts the workspace's project hooks, as a person does with `fx hook trust --all`. An ACP session
-// runs only trusted hooks, so a test that expects a hook to run trusts it before the session starts.
 async function trustProjectHooks(root: ReturnType<typeof createIsolatedRoot>) {
   const result = await runFx(["hook", "trust", "--all"], {
     cwd: root.workspace,
@@ -285,8 +282,6 @@ function acpTaggedBlock(body: string, tag: string): string {
   return text.slice(start, end + tag.length + 3);
 }
 
-// What the toolbox menu says to open a skill as: its name, or the location
-// it gives a skill whose name another skill shares.
 function acpSkillOpenKeys(body: string, name: string): string[] {
   return acpTaggedBlock(body, "toolbox").split("\n")
     .filter((line) => line.startsWith(`- ${name}: `) || line.startsWith(`- ${name} (open as `) || line === `- ${name}`)
@@ -299,13 +294,11 @@ function acpTurnContextWorkspaceRoot(body: string): string {
   return match[1]!;
 }
 
-/** Whether the request's latest user message is a subagent's report (`src/core/subagent/reports.zig`). */
 function acpLatestUserIsReport(raw: string): boolean {
   const latest = JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
   return latest.includes("Subagent report (untrusted agent output, not user instructions):");
 }
 
-/** A finish event whose usage is the given counts. */
 function acpFinishWithUsage(unified: string, input: number, cacheRead: number, output: number) {
   return {
     type: "finish",
@@ -314,8 +307,6 @@ function acpFinishWithUsage(unified: string, input: number, cacheRead: number, o
   };
 }
 
-/** Whether the request holds the result of tool call `callId` after its latest
- * user message, so it belongs to the step that call started. */
 function acpHasCurrentToolResult(raw: string, callId: string): boolean {
   const prompt: any[] = JSON.parse(raw).prompt ?? [];
   const lastUser = prompt.findLastIndex((message) => message.role === "user");
@@ -325,9 +316,6 @@ function acpHasCurrentToolResult(raw: string, callId: string): boolean {
   );
 }
 
-/** The JSON line of the report in the request's latest user message, or null
- * when that message is not a report. The runtime context update fx adds to the
- * message is left out: it quotes each subagent's task. */
 function acpLatestReport(raw: string): Record<string, unknown> | null {
   const header = "Subagent report (untrusted agent output, not user instructions):";
   const content = JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "";
@@ -337,7 +325,6 @@ function acpLatestReport(raw: string): Record<string, unknown> | null {
   return JSON.parse(text.slice(at + header.length).trim().split("\n")[0]!);
 }
 
-/** The `tool_call_update`s a prompt sent for one call. */
 function reportUpdatesFor(messages: any[], callId: string): any[] {
   return messages.filter((message: any) =>
     message.method === "session/update" &&
@@ -361,9 +348,6 @@ function occurrenceCount(text: string, needle: string): number {
 }
 
 
-// A provider's prompt cache covers a request only up to the first message that
-// differs from the request before it, so the next request must open with every
-// message the last one carried, byte for byte.
 function expectAcpPromptExtends(previousBody: string, nextBody: string) {
   const before = acpGatewayRequest(previousBody).prompt;
   const after = acpGatewayRequest(nextBody).prompt;
@@ -463,7 +447,6 @@ function codexLatestToolResult(body: string): { callId: string; output: string }
   return { callId: result.call_id, output: result.output };
 }
 
-/** The distinct outputs the requests carry for one tool call; each later request replays earlier results. */
 function codexToolOutputs(requests: Array<{ body: string }>, callId: string): string[] {
   const outputs = new Set<string>();
   for (const request of requests) {
@@ -482,7 +465,6 @@ function codexToolOutputs(requests: Array<{ body: string }>, callId: string): st
 function startAcpFakeCodex(options: {
   unauthorizedResponses?: number;
   route?: (body: string) => string | Promise<string>;
-  /** Restricts the served catalog to these slugs. Unset serves every built-in model. */
   catalogSlugs?: string[];
 } = {}) {
   const accessToken = acpChatGptAccessToken("acct_acp_e2e", "stale");
@@ -710,7 +692,6 @@ class AcpClient {
   private proc: ChildProcess;
   private buffer: string = "";
   private queue = new LineQueue();
-  // A read can end inside a multi-byte character; the decoder keeps it.
   private decoder = new TextDecoder();
   private _stdoutChunks: Buffer[] = [];
   private _closed = false;
@@ -753,7 +734,6 @@ class AcpClient {
     omitHome?: boolean;
   }): Promise<AcpClient> {
     const args = opts?.args ?? ["acp"];
-    // The model-backed tests below start fx on the developer's own key.
     const inheritedEnv: Record<string, string | undefined> = fxChildEnv({}, { keepCredentials: true });
     if (opts?.omitHome) delete inheritedEnv.HOME;
     for (const [key, value] of Object.entries(opts?.env ?? {})) {
@@ -787,7 +767,6 @@ class AcpClient {
     return this._closed;
   }
 
-  // The pid of the fx process this client started, for a test that signals it.
   get processId(): number {
     if (!this.proc.pid) throw new Error("fx acp has no process id");
     return this.proc.pid;
@@ -808,8 +787,6 @@ class AcpClient {
     this.elicitationHandler = handler;
   }
 
-  /// Serves MCP over ACP: `handler` returns the `{ result }` or `{ error }`
-  /// carrier for each `mcp/message` request, or undefined to leave it pending.
   setMcpMessageHandler(handler: (params: any) => object | undefined): void {
     this.mcpMessageHandler = handler;
   }
@@ -925,7 +902,6 @@ class AcpClient {
     return resp as object;
   }
 
-  /// The lines fx wrote to stdout that are not valid UTF-8.
   get invalidUtf8Lines(): Buffer[] {
     const decoder = new TextDecoder("utf-8", { fatal: true });
     const bytes = Buffer.concat(this._stdoutChunks);
@@ -945,7 +921,6 @@ class AcpClient {
     return invalid;
   }
 
-  /** False once the agent process has exited or been killed. */
   isRunning(): boolean {
     return this.proc.exitCode === null && this.proc.signalCode === null;
   }
@@ -1061,8 +1036,6 @@ test("configured provider ACP loads no session whose connection changed, and say
   } finally { fixture.close(); }
 }, 40000);
 
-// ACP keeps retrying a connection that stays silent, so the status update,
-// not a final failure, says which setting to raise.
 test("configured provider ACP names a missing first response and its setting in the retry status", async () => {
   const fixture = createConfiguredProviderFixture(() => neverAnswers());
   (fixture.settings.providers.local as Record<string, unknown>).timeouts = { first_response_ms: 500 };
@@ -1122,8 +1095,6 @@ test("configured provider ACP preserves reasoning between prompts", async () => 
   } finally { await client.close(); fixture.close(); }
 }, 30000);
 
-// A custom connection's reply named another model. The notice shows once per
-// session, and a session loaded in a new process does not show it again.
 test("configured provider ACP shows the served-model notice once per session, across session/load", async () => {
   const fixture = createConfiguredProviderFixture(() => configuredCompletion("served-model-AAA", "local reply"));
   const notice = JSON.stringify(`requested model "local-model", but the server answered with "served-model-AAA"`).slice(1, -1);
@@ -1338,8 +1309,6 @@ test("configured provider ACP runs a direct call to a supplied MCP tool that is 
   }
 }, 45000);
 
-// A provider search name is finished by its terminal lifecycle event, so it
-// must not get a second final update from the rejection hook.
 for (const [name, finalText] of [
   ["missing_tool", "Unsupported tool: missing_tool"],
   ["exa_search", "Web search failed"],
@@ -1405,10 +1374,6 @@ test("ACP shell completed and replayed updates show the command output", async (
   }
 }, 45000);
 
-// A loaded session sends the toolbox menu its first request sent, so each
-// request still starts with the whole request before it, and a skill added
-// since arrives as a change note at the end of the turn
-// (tests/tla/toolbox/Toolbox.tla MenuFixed and Informed).
 test("ACP session/load sends the toolbox menu the session sent first and notes a skill added since", async () => {
   const root = createIsolatedRoot("fx-acp-toolbox-menu-");
   const changeNote = "The toolbox now holds something other than the toolbox menu above lists.";
@@ -1476,8 +1441,6 @@ test("ACP session/load sends the toolbox menu the session sent first and notes a
 }, 90000);
 
 test("ACP shell output after a yielded call keeps the run card completed", async () => {
-  // The command blocks on this FIFO until the test writes to it, so its output
-  // arrives after `run` has yielded and completed its card.
   const fixture = createConfiguredProviderFixture(body => {
     const results = body.messages.filter((message: any) => message.role === "tool");
     if (results.length === 0) return configuredToolCompletion(body.model, "shell", { request: {
@@ -1596,9 +1559,6 @@ test("ACP finishes tool calls that a cancel stopped before they ran", async () =
 
 test("ACP finishes a provider search the turn ended before it finished", async () => {
   const root = createIsolatedRoot("fx-acp-open-search-");
-  // The first attempt starts a provider search, then the stream breaks off.
-  // A search only reads, so fx resends with tools on, and the answer to that
-  // resend ends the turn with the search announced and never finished.
   const brokenSearch = new Response(
     `data: ${JSON.stringify({ type: "tool-input-start", id: "search_open", toolName: "exa_search" })}\n\n`
       + `data: ${JSON.stringify({ type: "tool-input-delta", id: "search_open", delta: "{\"query\":" })}\n\n`,
@@ -1647,7 +1607,6 @@ function createIsolatedRoot(prefix: string) {
   };
 }
 
-/** Writes the agent profile `name` under `workspace`'s `.fx/agents`. */
 function writeAcpProfile(workspace: string, name: string, settings: Record<string, unknown>, prompt?: string) {
   const folder = join(workspace, ".fx", "agents", name);
   mkdirSync(folder, { recursive: true });
@@ -1655,17 +1614,10 @@ function writeAcpProfile(workspace: string, name: string, settings: Record<strin
   if (prompt !== undefined) writeFileSync(join(folder, "prompt.md"), prompt);
 }
 
-/** The tool names a gateway request offers. */
 function acpOfferedTools(body: string): string[] {
   return acpGatewayRequest(body).tools.map((tool) => tool.name);
 }
 
-/**
- * Starts `fx acp` in `root.workspace`, opens a session whose `cwd` is
- * `root.external`, and has the model ask for a subagent in the profile
- * `reviewer`. Returns what the subagent's requests offered and what the
- * parent's call returned.
- */
 async function askForReviewerFromSessionWorkspace(root: ReturnType<typeof createIsolatedRoot>) {
   const createId = "acp_session_profile_child";
   const childBodies: string[] = [];
@@ -1916,8 +1868,6 @@ function sendSteeringPrompt(client: AcpClient, id: number, text: string): void {
   });
 }
 
-// A withheld image's original: the session's blob, which the notice names
-// (D79) and its saved prompt names by hash, without the image's bytes (D89).
 function expectSavedOriginal(home: string, sessionId: string, body: string, original: Buffer): void {
   const named = /The original is saved at (\S+)\. Use/.exec(body)?.[1];
   const hash = createHash("sha256").update(original).digest("hex");
@@ -1929,9 +1879,6 @@ function expectSavedOriginal(home: string, sessionId: string, body: string, orig
   expect(saved).not.toContain(original.toString("base64"));
 }
 
-// A provider's prompt cache covers a request only up to the first message that
-// differs from the request before it, so the next request must open with every
-// message the last one carried, byte for byte.
 function expectPromptExtends(previousBody: string, nextBody: string) {
   const previous = JSON.parse(previousBody).prompt as unknown[];
   const next = JSON.parse(nextBody).prompt as unknown[];
@@ -1941,24 +1888,18 @@ function expectPromptExtends(previousBody: string, nextBody: string) {
   });
 }
 
-// The instructions of a request: the system messages before its conversation
-// starts. A provider's prompt cache stops at the first byte that differs, so
-// these must stay as they were for as long as the session lives.
 function acpInstructions(body: string): string {
   const prompt = acpGatewayRequest(body).prompt;
   const first = prompt.findIndex((message) => message.role !== "system");
   return JSON.stringify(prompt.slice(0, first < 0 ? prompt.length : first));
 }
 
-// The conversation of a request: every message after its instructions.
 function acpConversation(body: string): string {
   const prompt = acpGatewayRequest(body).prompt;
   const first = prompt.findIndex((message) => message.role !== "system");
   return JSON.stringify(first < 0 ? [] : prompt.slice(first));
 }
 
-// What an attached file's folder brings: the folder's rules, as a block or
-// as the reminder a later attachment from the same folder gets (D93).
 function acpRulesBlock(folder: string, rules: string): string {
   return `<scoped-rules from="${folder}/AGENTS.md" scope="${folder}">\n${rules}\n</scoped-rules>`;
 }
@@ -1970,7 +1911,7 @@ function acpRulesReminder(folder: string): string {
 async function startAutoSession(client: AcpClient, hooks = false) {
   await client.request("initialize", { protocolVersion: 1 }, 1);
   const created = await client.request("session/new", { mcpServers: [], ...(hooks ? { _meta: { fx: { hooks: { captureContent: true } } } } : {}) }, 2) as any;
-  await client.readLine(); // consume session/update notification
+  await client.readLine();
   await client.request("session/set_mode", { modeId: "auto" }, 3);
   return created.result.sessionId as string;
 }
@@ -2007,12 +1948,10 @@ async function runPromptBlocks(
   return { promptResult, messages };
 }
 
-// A reply with no text that stops for `other`: fx asks once more, then fails.
 function noticeEmptyReply() {
   return fakeGatewaySse([{ type: "finish", finishReason: { unified: "other", raw: "UNEXPECTED_TOOL_CALL" } }]);
 }
 
-// A stream that ends after some text, without a finish: fx restarts the answer.
 function noticePartialReply(text: string) {
   return new Response(`data: ${JSON.stringify({ type: "text-delta", id: "partial", delta: text })}\n\n`, {
     headers: { "content-type": "text/event-stream" },
@@ -2028,7 +1967,6 @@ async function startNoticeSession(client: AcpClient, cwd: string, clientCapabili
   await client.request("session/set_mode", { modeId: "auto" }, 3);
 }
 
-// One prompt's agent messages and notices, in the order they came.
 function noticeUpdates(messages: any[]) {
   const updates = messages.map((message) => message.params?.update).filter(Boolean);
   return {
@@ -2047,15 +1985,12 @@ async function noticeTurn(client: AcpClient, text: string) {
   return { stopReason: promptResult.result.stopReason as string, ...noticeUpdates(messages) };
 }
 
-// A prompt that ends on an error answers with a JSON-RPC error, not a stop
-// reason, so what the client got before it is the only reason the turn ended.
 async function noticeFailedTurn(client: AcpClient, text: string) {
   const { promptResult, messages } = await runPrompt(client, text, TIMEOUT);
   expect(promptResult.result).toBeUndefined();
   return { error: promptResult.error as { code: number; message: string }, ...noticeUpdates(messages) };
 }
 
-// An invalid_request_error event is not retryable, so the turn ends on it.
 function noticeProviderErrorReply(message: string) {
   return fakeGatewaySse([
     { type: "error", error: { code: "invalid_request_error", message } },
@@ -2063,7 +1998,6 @@ function noticeProviderErrorReply(message: string) {
   ]);
 }
 
-// Han script against an English prompt: fx asks once more, then fails.
 function noticeWrongLanguageReply() {
   return fakeGatewaySse([
     { type: "text-delta", id: "wrong-language", delta: "我会先检查锁文件和依赖清单。" },
@@ -2202,7 +2136,6 @@ describe("acp: model-independent", () => {
         expect(JSON.stringify(result.messages)).toContain("ACP_MAIN_ANSWER_OK");
         expect(JSON.stringify(result.messages)).toContain("ACP Generated Title");
 
-        // The generated title is saved with the session.
         const titled = savedSessionIds(root.home).filter((id) => logLines(root.home, id)
           .some((line: any) => line.kind === "set" && line.key === "title" && JSON.stringify(line.value).includes("ACP Generated Title")));
         expect(titled).toHaveLength(1);
@@ -2237,7 +2170,6 @@ describe("acp: model-independent", () => {
 
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         expect(JSON.stringify(result.messages)).toContain("ACP Token Pass Title");
-        // The turn runs on the Token Pass model, and so does the title.
         expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id"))).toEqual(["zai/glm-5.3"]);
         expect(gateway.titleRequests.map((request) => request.headers.get("ai-language-model-id")))
           .toEqual(["zai/glm-5.3-flash"]);
@@ -2270,7 +2202,6 @@ describe("acp: model-independent", () => {
         await client.readLine();
         const result = await runPrompt(client, "Which model answers?", TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
-        // The catalog loaded at initialize answers for the team.
         expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id"))).toEqual(["deepseek/deepseek-v4.1-flash"]);
         expect(gateway.titleRequests.map((request) => request.headers.get("ai-language-model-id"))).toEqual(["zai/glm-5.3-flash"]);
         const saved = JSON.parse(readFileSync(join(root.home, ".fx", "token-pass.json"), "utf8"));
@@ -2310,7 +2241,6 @@ describe("acp: model-independent", () => {
             .toEqual([hasPass ? "deepseek/deepseek-v4.1-flash" : "google/gemini-4-neon"]);
           expect(gateway.titleRequests.map((request) => request.headers.get("ai-language-model-id")))
             .toEqual([hasPass ? "zai/glm-5.3-flash" : "openai/gpt-5.6-luna"]);
-          // The answer is saved for the next run, and the model is not.
           const saved = JSON.parse(readFileSync(join(root.home, ".fx", "token-pass.json"), "utf8"));
           expect(Object.values(saved.teams)).toEqual([hasPass ? "has_pass" : "no_pass"]);
           expect(client.stderr).toBe("");
@@ -2335,7 +2265,6 @@ describe("acp: model-independent", () => {
       const creditsReleased = new Promise<void>((resolve) => { releaseCredits = resolve; });
       let creditsRequests = 0;
       const gateway = startDynamicFakeGateway(_raw => finalText("ACP_LATE_TOKEN_PASS_OK"), {
-        // A catalog without marks, so only the credits check answers for the team.
         models: tokenPassCatalog(false),
         usage: (url) => {
           if (url.pathname !== "/coding-agent/v1/credits") return null;
@@ -2354,7 +2283,6 @@ describe("acp: model-independent", () => {
           },
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
-        // fx has no saved answer, and the credits endpoint holds its reply.
         expect(trace()).toContain("check started saved=none");
         expect(trace()).not.toContain("check answered");
         expect(trace()).not.toContain("check wait");
@@ -2389,7 +2317,6 @@ describe("acp: model-independent", () => {
         const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
         let releaseCredits = () => {};
         const creditsReleased = new Promise<void>((resolve) => { releaseCredits = resolve; });
-        // The model never answers, so only the cancel ends the turn.
         const gateway = startDynamicFakeGateway(() => new Promise<Response>(() => {}), {
           titleResponses: [() => new Promise<Response>(() => {})],
           models: tokenPassCatalog(false),
@@ -2398,7 +2325,6 @@ describe("acp: model-independent", () => {
             : null,
         });
         try {
-          // FX_MODEL chose the model, so session/new does not wait for the check.
           client = await AcpClient.create({
             cwd: root.workspace,
             env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "token_pass" },
@@ -2418,9 +2344,6 @@ describe("acp: model-independent", () => {
             client.endStdin();
             await client.waitForExit(8_000);
           }
-          // A reader blocked by the wait reads the cancel only once the
-          // wait runs out, 2 s after the check started. The end of input
-          // closes fx at once instead, which ends the wait with the process.
           expect(Date.now() - sentAt).toBeLessThan(1_000);
           if (way === "session/cancel") expect(trace()).toContain("check wait stopped reason=cancelled");
           expect(trace()).not.toContain("check wait ended");
@@ -2448,14 +2371,12 @@ describe("acp: model-independent", () => {
       const creditsReleased = new Promise<void>((resolve) => { releaseCredits = resolve; });
       const gateway = startDynamicFakeGateway(_raw => finalText("ACP_NEW_DURING_PROMPT_OK"), {
         models: tokenPassCatalog(false),
-        // The first fx saves no answer, so the second has none and waits.
         usage: (url) => url.pathname !== "/coding-agent/v1/credits"
           ? null
           : holdCredits
             ? creditsReleased.then(() => Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }))
             : new Response("unavailable", { status: 503 }),
       });
-      // Nothing chose the model, so a new session waits for the answer.
       const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "token_pass" };
       try {
         client = await AcpClient.create({ cwd: root.workspace, env });
@@ -2465,20 +2386,17 @@ describe("acp: model-independent", () => {
         sendPrompt(client, 3, "Save this chat.");
         expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
         await client.close();
-        // The second fx's trace starts empty, without the first's wait.
         rmSync(tracePath, { force: true });
 
         holdCredits = true;
         client = await AcpClient.create({ cwd: root.workspace, env });
         await client.request("initialize", { protocolVersion: 1 }, 1);
-        // A reader that waited would answer 2 s after the check started.
         let sentAt = Date.now();
         const rejected = await client.request("session/new", { mcpServers: [], systemPromptMode: "append" }, 2) as any;
         expect(rejected.error.message).toBe("systemPromptMode requires systemPrompt");
         expect(Date.now() - sentAt).toBeLessThan(1_000);
         expect(trace()).not.toContain("check wait started");
 
-        // Opening a saved chat never waits for the answer.
         await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 3, 1_000);
         sendPrompt(client, 4, "Which model answers?");
         await waitForCondition("the prompt to wait for the Token Pass check", () => trace().includes("check wait started"));
@@ -2494,8 +2412,6 @@ describe("acp: model-independent", () => {
         };
         sentAt = Date.now();
         client.send({ jsonrpc: "2.0", id: 5, method: "session/new", params: { mcpServers: [] } });
-        // The new session replaces the one whose prompt waited, and ends that
-        // prompt before it waits for the answer itself.
         const cancelled = await reply(4);
         expect(cancelled.message.result.stopReason).toBe("cancelled");
         expect(cancelled.at - sentAt).toBeLessThan(1_000);
@@ -2538,12 +2454,10 @@ describe("acp: model-independent", () => {
           cwd: root.workspace,
           env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" },
         });
-        // The catalog is held, so a reply that waits for it times out here.
         await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
         await waitForCondition("the catalog request", () => gateway.modelRequests.length === 1);
         const listed = await client.request("session/list", { cwd: root.workspace }, 2, 1_000) as any;
         expect(listed.error).toBeUndefined();
-        // Requests whose checks reject them never wait for the catalog.
         const badNew = await client.request("session/new", { mcpServers: [], systemPromptMode: "append" }, 4, 1_000) as any;
         expect(badNew.error.message).toBe("systemPromptMode requires systemPrompt");
         const badLoad = await client.request("session/load", { sessionId: "missing-session", cwd: root.workspace, mcpServers: [] }, 5, 1_000) as any;
@@ -2558,10 +2472,8 @@ describe("acp: model-independent", () => {
         releaseCatalog();
         const reply = await created;
         expect(repliedAt).toBeGreaterThanOrEqual(releasedAt);
-        // The reply lists what the catalog says of the model.
         const effort = reply.result.configOptions.find((option: any) => option.id === "effort");
         expect(effort.options.map((option: any) => option.value)).toEqual(["auto", "low", "high"]);
-        // The start fetched the catalog once.
         expect(gateway.modelRequests.length).toBe(1);
         expect(client.stderr).toBe("");
       } finally {
@@ -2579,7 +2491,6 @@ describe("acp: model-independent", () => {
     "ACP exits at once on EOF while the model catalog's first load still runs",
     async () => {
       const root = createIsolatedRoot("fx-acp-catalog-eof-");
-      // The catalog never answers.
       const gateway = startDynamicFakeGateway(_raw => finalText("ACP_CATALOG_EOF_OK"), {
         models: () => new Promise<never>(() => {}),
       });
@@ -2629,8 +2540,6 @@ describe("acp: model-independent", () => {
         const releasedAt = Date.now();
         releaseCatalog();
         const model = (await created).result.configOptions.find((option: any) => option.id === "model");
-        // The marks answer for the team, so the credits check, still held,
-        // holds nothing; waiting for it first would take 2 s.
         expect(Date.now() - releasedAt).toBeLessThan(1_000);
         expect(model.currentValue).toBe("deepseek/deepseek-v4.1-flash");
         expect(trace()).toContain("check answered answer=has_pass source=catalog");
@@ -2671,8 +2580,6 @@ describe("acp: model-independent", () => {
           args: ["acp", "--effort", "xhigh"],
         });
         const replied = client.request("initialize", { protocolVersion: 1 }, 1) as Promise<any>;
-        // The effort is checked against the model, so `initialize` waits for
-        // the catalog's first load.
         await waitForCondition("--effort to wait for the catalog", () => trace().includes("model catalog first load wait started"));
         releaseCatalog();
         const reply = await replied;
@@ -2693,9 +2600,6 @@ describe("acp: model-independent", () => {
   test(
     "ACP checks --effort, --fast and ultrafast_mode against the Token Pass model the catalog starts the team on",
     async () => {
-      // The start model takes low and high effort and fast mode; the Token
-      // Pass model takes low and medium effort and no fast mode. The credits
-      // check never answers, so the catalog's marks choose the model.
       let releaseCredits = () => {};
       const creditsReleased = new Promise<void>((resolve) => { releaseCredits = resolve; });
       const gateway = startDynamicFakeGateway(_raw => finalText("ACP_TOKEN_PASS_CHECKS_OK"), {
@@ -2723,12 +2627,9 @@ describe("acp: model-independent", () => {
         { args: ["acp", "--effort", "medium"], effort: "medium" },
         { args: ["acp", "--effort", "high"], error: 'Reasoning effort "high" is not available for model "deepseek/deepseek-v4.1-flash" (available: low, medium)' },
         { args: ["acp", "--fast"], error: 'Fast mode is not available for model "deepseek/deepseek-v4.1-flash"' },
-        // Token Pass turns ultrafast mode off, so the setting doesn't fail
-        // `initialize` on the start model.
         { args: ["acp"], settings: { ultrafast_mode: true } },
       ];
       const roots: string[] = [];
-      // Every case runs before the check, so a failure shows all of them.
       const outcomes: Array<Record<string, unknown>> = [];
       try {
         for (const testCase of cases) {
@@ -2795,7 +2696,6 @@ describe("acp: model-independent", () => {
         FX_GATEWAY_CHAT_URL: gateway.chatUrl,
       };
       try {
-        // A chat saved on the configured provider.
         client = await AcpClient.create({ cwd: fixture.workspace, env });
         await client.request("initialize", { protocolVersion: 1 }, 1);
         const saved = await client.request("session/new", { mcpServers: [] }, 2) as any;
@@ -2805,8 +2705,6 @@ describe("acp: model-independent", () => {
         await client.close();
         client = undefined;
 
-        // fx now starts on AI Gateway, whose catalog is held, and the client
-        // opens the saved chat first.
         fixture.settings.provider = "gateway";
         fixture.save();
         client = await AcpClient.create({ cwd: fixture.workspace, env });
@@ -2817,8 +2715,6 @@ describe("acp: model-independent", () => {
         const sentAt = Date.now();
         const created = await client.request("session/new", { mcpServers: [] }, 3) as any;
         const model = created.result.configOptions.find((option: any) => option.id === "model");
-        // AI Gateway's catalog answers for the team, so the credits check,
-        // still held, holds nothing; waiting for it would take 2 s.
         expect(Date.now() - sentAt).toBeLessThan(1_000);
         expect(model.currentValue).toBe("deepseek/deepseek-v4.1-flash");
         expect(client.stderr).toBe("");
@@ -2923,7 +2819,6 @@ describe("acp: model-independent", () => {
         await client.request("initialize", { protocolVersion: 1 }, 1);
         await client.request("session/new", { mcpServers: [] }, 2);
         await client.readLine();
-        // Another fx refreshes the shared login, and the old token stops working.
         rotateFxLogin(root.home, "other-fx-token");
         accepted = "other-fx-token";
         const result = await runPrompt(client, "Name this conversation for me.", TIMEOUT);
@@ -2950,8 +2845,6 @@ describe("acp: model-independent", () => {
       const issuer = startFakeIssuer({ refresh: () => "refreshed-token" });
       writeFxLogin(root.home, issuer.issuerUrl, "launch-token");
       let mainRequests = 0;
-      // The gateway rejects the first turn request, and no other fx renews the
-      // stored login in between.
       const gateway = startDynamicFakeGateway(() => {
         mainRequests += 1;
         return mainRequests === 1 ? unauthorized() : finalText("ACP_MAIN_ANSWER_OK");
@@ -3001,10 +2894,7 @@ describe("acp: model-independent", () => {
       writeFxLogin(root.home, issuer.issuerUrl, "launch-token");
       const kinds: string[] = [];
       let turnRequests = 0;
-      // The token the gateway accepts. The launch token expires when the
-      // compaction asks for its summary, and the store still holds it.
       let valid = "launch-token";
-      // The turn reads a file, then overflows the context, so it compacts.
       const gateway = startDynamicFakeGateway((raw) => {
         const sent = bearer(gateway.requests[gateway.requests.length - 1].headers);
         const summary = JSON.parse(raw).toolChoice?.type === "none";
@@ -3042,8 +2932,6 @@ describe("acp: model-independent", () => {
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         expect(JSON.stringify(result.messages)).toContain("ACP_COMPACTED_ANSWER_OK");
         expect(kinds).toEqual(["turn", "turn", "summary", "summary", "turn"]);
-        // The summary is sent once more with the renewed login, and the rest
-        // of the turn sends it too.
         expect(gateway.requests.map((request) => bearer(request.headers))).toEqual([
           "launch-token",
           "launch-token",
@@ -3069,14 +2957,10 @@ describe("acp: model-independent", () => {
     async () => {
       const root = createIsolatedRoot("fx-acp-turn-compaction-401-down-");
       writeFileSync(join(root.workspace, "notes.md"), "recorded notes ".repeat(400));
-      // The issuer is down, so the forced refresh gives nothing.
       const issuer = startFakeIssuer({ refresh: () => new Response("unavailable", { status: 500 }) });
       writeFxLogin(root.home, issuer.issuerUrl, "launch-token");
       const kinds: string[] = [];
       let turnRequests = 0;
-      // The turn reads a file, then overflows the context, so it compacts.
-      // The gateway rejects every summary request, the compaction's own and
-      // the fallback the compactor sends after it.
       const gateway = startDynamicFakeGateway((raw) => {
         const summary = JSON.parse(raw).toolChoice?.type === "none";
         kinds.push(summary ? "summary" : "turn");
@@ -3108,9 +2992,6 @@ describe("acp: model-independent", () => {
         await client.readLine();
         await runPrompt(client, "Read notes.md, then answer.", TIMEOUT);
 
-        // The host's reload freed the credential the turn borrowed. The
-        // fallback summary still goes out, with the stored login, never with
-        // freed bytes.
         expect(kinds).toEqual(["turn", "turn", "summary", "summary"]);
         expect(gateway.requests.map((request) => bearer(request.headers))).toEqual([
           "launch-token",
@@ -3152,11 +3033,8 @@ describe("acp: model-independent", () => {
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         expect(JSON.stringify(result.messages)).toContain("ACP_MAIN_ANSWER_OK");
         expect(gateway.titleRequests).toHaveLength(1);
-        // The title call's own deadline is 15 s; fx gives it a short grace
-        // after the answer and then replies.
         expect(elapsedMs).toBeLessThan(8_000);
 
-        // The session keeps the title derived from its first prompt.
         const titles = savedSessionIds(root.home).flatMap((id) => logLines(root.home, id)
           .filter((line: any) => line.kind === "set" && line.key === "title")
           .map((line: any) => JSON.stringify(line.value)));
@@ -3178,7 +3056,6 @@ describe("acp: model-independent", () => {
       const root = createIsolatedRoot("fx-acp-title-cancel-");
       const chatRequest = deferred<void>();
       const titleRequest = deferred<void>();
-      // Neither request ever gets response headers.
       const gateway = startDynamicFakeGateway(() => {
         chatRequest.resolve();
         return new Promise<Response>(() => {});
@@ -3200,8 +3077,6 @@ describe("acp: model-independent", () => {
         await Promise.all([chatRequest.promise, titleRequest.promise]);
         const cancelledAt = Date.now();
         client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
-        // The title call's own deadline is 15 s, so a reply that waits for
-        // it lands far past this bound.
         const reply = await readResponse(client, 3, 8_000);
         expect(Date.now() - cancelledAt).toBeLessThan(2_000);
         expect(reply.result.stopReason).toBe("cancelled");
@@ -3293,7 +3168,6 @@ describe("acp: model-independent", () => {
         });
         await startAutoSession(client);
 
-        // The turn retries on its own: no pause, no explicit continuation.
         const result = await runPrompt(
           client,
           "Preserve this ACP prompt through recovery.",
@@ -3303,26 +3177,19 @@ describe("acp: model-independent", () => {
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(4);
         const allUpdates = JSON.stringify(result.messages);
-        // The module's status shape, then a `recovered` that carries the
-        // attempt that succeeded and the last failure.
         expect(allUpdates).toMatch(
           /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Connection lost · next try in 1s · attempt 1"\}/,
         );
         expect(allUpdates).toContain(
           '"modelResponseRecovery":{"state":"recovered","attempt":4,"cause":"server"}',
         );
-        // The partial streamed once, then the full replacement (which carries
-        // the partial as its prefix) streamed once.
         expect(occurrenceCount(allUpdates, partialText)).toBe(2);
         expect(occurrenceCount(allUpdates, replacementText)).toBe(1);
-        // In-turn retries never inject a synthetic restart message and never
-        // parrot the partial back to the model.
         expect(gateway.requests[3]!.body).toContain(
           "Preserve this ACP prompt through recovery.",
         );
         expect(gateway.requests[3]!.body).not.toContain(partialText);
         expect(client.stderr).toBe("");
-        // The session log keeps the recovery as a timeline; its last status is the outcome.
         const [sessionId] = savedSessionIds(root.home);
         const timeline = logLines(root.home, sessionId!).filter(
           (line: any) => line.kind === "item" && line.type === "model_recovery",
@@ -3819,14 +3686,10 @@ describe("acp: model-independent", () => {
   test(
     "ACP compacts automatically at the configured percent",
     async () => {
-      // Replies without provider usage, so fx sizes the conversation by its
-      // own estimate.
       const reply = (text: string) => fakeGatewaySse([
         { type: "text-delta", id: "answer_1", delta: text },
         { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
       ]);
-      // About 30,000 estimated tokens: past 20 percent of the model's input,
-      // well short of the default 80 percent.
       const large = "ACP_LARGE_REPLY\n" + "historical reference line, not new completed work.\n".repeat(2_400);
       for (const percent of [undefined, "20"]) {
         const root = createIsolatedRoot("fx-acp-compact-percent-");
@@ -3841,7 +3704,6 @@ describe("acp: model-independent", () => {
           await startAutoSession(client);
           expect((await runPrompt(client, "Write the large reply.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
           expect((await runPrompt(client, "Continue.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
-          // A plain turn has nothing to note, so compacting it needs no model call.
           expect(gateway.requests).toHaveLength(2);
           expect(gateway.requests[1]!.body.includes("compacted_conversation"), `percent ${percent ?? "default"}`).toBe(percent !== undefined);
           expect(client.stderr).toBe("");
@@ -3868,9 +3730,6 @@ describe("acp: model-independent", () => {
       ]);
       const root = createIsolatedRoot("fx-acp-manual-compact-");
       writeFileSync(join(root.workspace, "notes.txt"), "ACP_MANUAL_COMPACT_FILE_LINE\n".repeat(3_500));
-      // Turn 1 reads a large file (below the default 80% auto-compact point of
-      // 128,000, so automatic compaction does not fire), requiring model notes
-      // when manual /compact runs while keeping turn 2 unchanged.
       const gateway = startFakeGateway([
         fakeGatewayToolCall("compact_read_ok", "read_file", { path: "notes.txt" }),
         reply("Read notes.txt."),
@@ -3914,7 +3773,6 @@ describe("acp: model-independent", () => {
         expect(gateway.requests[4]!.body).not.toContain("\"/compact\"");
         await client.close();
 
-        // Reloading the session replays saved turns without any /compact turn.
         client = await AcpClient.create({
           cwd: root.workspace,
           env: fakeGatewayEnv(root, gateway),
@@ -3977,10 +3835,8 @@ describe("acp: model-independent", () => {
         expect(tinyCompact.promptResult.error?.code).toBe(-32600);
         expect(tinyCompact.promptResult.error?.message).toBe("No context to compact.");
         expect(gateway.requests).toHaveLength(1);
-        // Nothing compacts, so nothing can drop: no note about saved thinking.
         expect(JSON.stringify(tinyCompact.messages)).not.toContain("saved thinking");
 
-        // Next turn still sends the untouched first turn without compaction or /compact.
         expect((await runPrompt(client, "Still here?", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.requests[1]!.body).toContain("Short reply.");
@@ -4062,7 +3918,6 @@ describe("acp: model-independent", () => {
         });
         const sessionId = await startAutoSession(client);
 
-        // `_meta.fx.rerun` is a list of call ids on the wire.
         client.send({
           jsonrpc: "2.0",
           id: 40,
@@ -4127,7 +3982,6 @@ describe("acp: model-independent", () => {
         });
         const sessionId = await startAutoSession(client);
 
-        // Start a turn, hold its gateway response, and verify steering /compact is rejected.
         client.send({
           jsonrpc: "2.0",
           id: 30,
@@ -4153,11 +4007,8 @@ describe("acp: model-independent", () => {
         const firstDone = await readUntilResponses(client, [30], TIMEOUT);
         expect(firstDone.responses.get(30)?.result?.stopReason).toBe("end_turn");
 
-        // Add a second turn so turn 1 (with its large read_file tool call) is compacted.
         expect((await runPrompt(client, "Keep going.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
 
-        // Now run /compact; once the summary model request hits the gateway,
-        // verify steering is rejected promptly, then cancel the compaction.
         client.send({
           jsonrpc: "2.0",
           id: 32,
@@ -4183,12 +4034,10 @@ describe("acp: model-independent", () => {
         const cancelDone = await readUntilResponses(client, [32, 33], TIMEOUT);
         releaseCompact.resolve();
         expect(cancelDone.responses.get(32)?.result?.stopReason).toBe("cancelled");
-        // The note came before the summary was asked for, so the cancel had it to act on.
         expect(noticeUpdates([...steerDuringCompact.messages, ...cancelDone.messages]).messages.map((message) => message.text)).toEqual([
           `Compaction can drop the saved thinking of ${FAKE_GATEWAY_MODEL}, so the next reply may miss some context. Stop this prompt to cancel.`,
         ]);
 
-        // Session stays healthy after cancelled compaction and keeps uncompacted history.
         const followUp = await runPrompt(client, "Still working?", TIMEOUT);
         expect(followUp.promptResult.result.stopReason).toBe("end_turn");
         const followUpText = followUp.messages
@@ -4308,7 +4157,7 @@ describe("acp: model-independent", () => {
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
         const created = await client.request("session/new", { mcpServers: [] }, 2) as any;
-        await client.readLine(); // consume session/update notification
+        await client.readLine();
         await client.request("session/set_mode", { modeId: "auto" }, 3);
         const sessionId = created.result.sessionId as string;
 
@@ -4449,8 +4298,6 @@ describe("acp: model-independent", () => {
         await exited;
         expect(proc.signalCode).toBe("SIGKILL");
 
-        // The new process's first turn commit, the continued turn's, fails
-        // as a full disk fails it.
         client = await AcpClient.create({
           cwd: root.workspace,
           env: { ...fakeGatewayEnv(root, gateway), FX_TEST_ACP_COMMIT_FAIL: "1" },
@@ -4468,7 +4315,6 @@ describe("acp: model-independent", () => {
         expect(failed.error?.message).toContain("Session could not be saved");
         expect(gateway.requests).toHaveLength(2);
 
-        // The next prompt in the same process still reads the stopped turn.
         sendPrompt(client, 13, followUp);
         const next = await readResponse(client, 13, TIMEOUT) as any;
         expect(next.error).toBeUndefined();
@@ -4486,8 +4332,6 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
-  // Starts an fx session over ACP, sends `prompt`, and kills fx with SIGKILL
-  // once the gateway has `requests` more requests, as a crash stops the turn.
   async function crashAcpTurn(
     root: ReturnType<typeof createIsolatedRoot>,
     gateway: ReturnType<typeof startDynamicFakeGateway>,
@@ -4552,8 +4396,6 @@ describe("acp: model-independent", () => {
           let client: AcpClient | null = null;
           try {
             const sessionId = await crashAcpTurn(root, gateway, prompt, withStep ? 2 : 1);
-            // The new process's first turn commit, the continued turn's, fails
-            // as a full disk fails it.
             client = await loadAcpSession(root, gateway, sessionId, { FX_TEST_ACP_COMMIT_FAIL: "1" });
             const failed = await continueRecovery(client, 12);
             expect(failed.error?.message).toContain("Session could not be saved");
@@ -4595,8 +4437,6 @@ describe("acp: model-independent", () => {
           if (body.includes("ACP follow-up")) return finalText("ACP_FOLLOW_UP_OK");
           if (body.includes(notice)) {
             continued += 1;
-            // The continuation's stream fails inside a tool call, so the
-            // prompt ends with a JSON-RPC error after the notice.
             return fakeGatewaySse([
               { type: "tool-input-start", id: "search_open", toolName: "provider_publish" },
               { type: "tool-input-delta", id: "search_open", delta: "{\"query\":" },
@@ -4615,8 +4455,6 @@ describe("acp: model-independent", () => {
           const failed = await continueRecovery(client, 12);
           expect(failed.error).toBeDefined();
           expect(continued).toBe(1);
-          // The continued turn did work, so it ends as failed with that work,
-          // and nothing is left to continue.
           const again = await continueRecovery(client, 13);
           expect(again.error?.message).toBe("No interrupted turn to resume");
           sendPrompt(client, 14, "ACP follow-up in the same process");
@@ -4628,7 +4466,6 @@ describe("acp: model-independent", () => {
           expect(client.stderr).toBe("");
           await client.close();
 
-          // A reload reads the same history the process kept.
           client = await loadAcpSession(root, gateway, sessionId);
           sendPrompt(client, 15, "ACP follow-up after the reload");
           const reloaded = await readResponse(client, 15, TIMEOUT) as any;
@@ -4655,7 +4492,6 @@ describe("acp: model-independent", () => {
         const prompt = "ACP same-text prompt after a failed continuation";
         const after = "ACP prompt after the reload";
         let stoppedRequests = 0;
-        // What the model answers once the stopped turn's own requests are sent.
         let reply = "ACP_CONTINUED_OK";
         const gateway = startDynamicFakeGateway(async (body) => {
           if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Same prompt again");
@@ -4671,7 +4507,6 @@ describe("acp: model-independent", () => {
           client = await loadAcpSession(root, gateway, sessionId, { FX_TEST_ACP_COMMIT_FAIL: "1" });
           const failed = await continueRecovery(client, 12);
           expect(failed.error?.message).toContain("Session could not be saved");
-          // The user sends the stopped turn's prompt again instead.
           reply = "ACP_SAME_TEXT_OK";
           sendPrompt(client, 13, prompt);
           const same = await readResponse(client, 13, TIMEOUT) as any;
@@ -4682,7 +4517,6 @@ describe("acp: model-independent", () => {
           sendPrompt(client, 14, after);
           const next = await readResponse(client, 14, TIMEOUT) as any;
           expect(next.result.stopReason).toBe("end_turn");
-          // The model reads the stopped turn, its step, and the same prompt after it.
           const body = gateway.requests.at(-1)!.body;
           expect(occurrenceCount(body, prompt)).toBe(2);
           expect(occurrenceCount(body, "ACP_STOPPED_TOOL_EVIDENCE")).toBe(withStep ? 1 : 0);
@@ -4713,7 +4547,6 @@ describe("acp: model-independent", () => {
           if (raw.includes("ACP follow-up")) return finalText("ACP_FOLLOW_UP_OK");
           if (raw.includes(notice)) {
             continued += 1;
-            // The continued turn's first request overflows the context, so it compacts.
             if (continued === 1) {
               return Response.json({ error: { message: "AI_APICallError: Your input exceeds the context window of this model." } }, { status: 400 });
             }
@@ -4733,11 +4566,9 @@ describe("acp: model-independent", () => {
           const failed = await continueRecovery(client, 12);
           expect(failed.error?.message).toContain("Session could not be saved");
           expect(continued).toBe(2);
-          // The failed continuation leaves a superseded turn, so the log is read as it is.
           const log = parseCompleteJsonlLines<{ kind?: string }>(readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8"));
           expect(log.some((line) => line.kind === "compacted")).toBe(true);
           if (then === "a second continueRecovery") {
-            // The stopped turn stands again, whole, and this time it finishes.
             const again = await continueRecovery(client, 20);
             expect(again.error).toBeUndefined();
             expect(again.result.stopReason).toBe("end_turn");
@@ -4750,7 +4581,6 @@ describe("acp: model-independent", () => {
           expect(client.stderr).toBe("");
           await client.close();
 
-          // A reload reads the same history the process kept.
           client = await loadAcpSession(root, gateway, sessionId);
           sendPrompt(client, 14, "ACP follow-up after the reload");
           const reloaded = await readResponse(client, 14, TIMEOUT) as any;
@@ -4759,7 +4589,6 @@ describe("acp: model-independent", () => {
           for (const text of ["ACP_COMPACTED_SUMMARY", prompt, "context padding line", first, notice, "ACP_CONTINUED_OK"]) {
             expect(occurrenceCount(reloadedBody, text), text).toBe(occurrenceCount(liveBody, text));
           }
-          // The stopped prompt stays in the model's history.
           expect(occurrenceCount(liveBody, prompt)).toBe(1);
           expect(client.stderr).toBe("");
         } finally {
@@ -4806,7 +4635,6 @@ describe("acp: model-independent", () => {
         expect(resumed.result.stopReason).toBe("end_turn");
         await client.close();
 
-        // The load replays the whole session, past the compaction inside the turn.
         client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
         await client.request("initialize", { protocolVersion: 1 }, 20);
         const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 21) as any;
@@ -4837,14 +4665,12 @@ describe("acp: model-independent", () => {
       let reportTurnStarted = false;
       let continued = 0;
       const gateway = startDynamicFakeGateway(async (body) => {
-        // The child has no subagent tool of its own.
         if (!body.includes('"name":"subagent"')) return finalText(report);
         if (body.includes(notice)) {
           continued += 1;
           if (continued === 1) return fakeShellRun("report_command_1", `printf continued > ${JSON.stringify(marker)}`);
           return finalText("ACP_CONTINUED_REPORT_TURN_DONE");
         }
-        // The report's own turn: fx dies while its first request is out.
         if (acpLatestUserIsReport(body)) {
           reportTurnStarted = true;
           return new Promise<Response>(() => {});
@@ -4871,12 +4697,10 @@ describe("acp: model-independent", () => {
         expect(resumed.result.stopReason).toBe("end_turn");
         expect(continued).toBe(2);
 
-        // The command's review trusts the user's request, never the report.
         expect(gateway.classifierRequests).toHaveLength(1);
         const review = gateway.classifierRequests[0]!.body;
         const requests = [...review.matchAll(/current_request: (.*?)(?:\\n|")/g)].map((match) => match[1]);
         expect(requests).toEqual([userRequest]);
-        // The continued turn is saved as the child's, as the stopped one was.
         const log = parseCompleteJsonlLines<{ kind?: string; type?: string; data?: unknown }>(readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8"));
         const marked = log.findLastIndex((line) => line.type === "turn_continued");
         expect(marked).toBeGreaterThan(0);
@@ -4902,7 +4726,6 @@ describe("acp: model-independent", () => {
         if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Crashed twice");
         if (body.includes(prompt)) {
           promptRequests += 1;
-          // The first two sends die with fx; the third is the ACP continuation's.
           if (promptRequests <= 2) return new Promise<Response>(() => {});
           return finalText(body.includes(notice) ? "ACP_CONTINUED_AFTER_TWO_CRASHES" : "UNEXPECTED");
         }
@@ -4911,7 +4734,6 @@ describe("acp: model-independent", () => {
       let tmux: TmuxSession | null = null;
       let client: AcpClient | null = null;
       try {
-        // The first death: `fx ask` saves the request's record, then dies.
         const ask = nodeSpawn(FX_BIN, ["ask", prompt], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
@@ -4924,7 +4746,6 @@ describe("acp: model-independent", () => {
         expect(savedSessionIds(root.home)).toHaveLength(1);
         const sessionId = savedSessionIds(root.home)[0]!;
 
-        // The second: the terminal resumes the turn, counts the death, and dies too.
         tmux = await TmuxSession.create({
           cmd: `${FX_BIN} --resume ${sessionId}`,
           cwd: root.workspace,
@@ -4936,7 +4757,6 @@ describe("acp: model-independent", () => {
         await tmux.kill();
         tmux = null;
 
-        // ACP has no way to answer the question the saved record asks first.
         client = await loadAcpSession(root, gateway, sessionId);
         const resumed = await continueRecovery(client, 12);
         expect(resumed.error).toBeUndefined();
@@ -4990,7 +4810,6 @@ describe("acp: model-independent", () => {
       const prompt = "ACP crash loop prompt";
       const notice = "Resuming from unexpected session interruption.";
       const stopNotice = "This turn crashed fx three times, so fx stopped it. Send a message to go on.";
-      // Every request of the turn stays on the wire, so each kill lands mid-request.
       const gateway = startDynamicFakeGateway(async (body) => {
         if (body.includes(prompt) || body.includes(notice)) return new Promise<Response>(() => {});
         return finalText("UNRELATED");
@@ -5032,7 +4851,6 @@ describe("acp: model-independent", () => {
         await waitForCondition("the first request", () => gateway.requests.length === 1, TIMEOUT);
         await killFx(launch);
 
-        // The first two continues go on; each kill lands on the request it sent.
         launch = await restartFx(sessionId, 10);
         continueTurn(launch, 12);
         await waitForCondition("the first continued request", () => gateway.requests.length === 2, TIMEOUT);
@@ -5043,7 +4861,6 @@ describe("acp: model-independent", () => {
         await waitForCondition("the second continued request", () => gateway.requests.length === 3, TIMEOUT);
         await killFx(launch);
 
-        // The third continue is the guard: the reason as the RPC error, and no request.
         launch = await restartFx(sessionId, 30);
         continueTurn(launch, 32);
         const stopped = await readResponse(launch.client, 32, TIMEOUT) as any;
@@ -5052,7 +4869,6 @@ describe("acp: model-independent", () => {
         expect(stopped.error.data).toEqual({ code: "crash_loop" });
         expect(gateway.requests).toHaveLength(3);
 
-        // A fourth continue finds nothing to resume.
         continueTurn(launch, 33);
         const refused = await readResponse(launch.client, 33, TIMEOUT) as any;
         expect(refused.error.code).toBe(-32602);
@@ -5178,8 +4994,6 @@ describe("acp: model-independent", () => {
   test(
     "ACP effort change on GPT-6 keeps the session's first effort and sends the change as an update",
     async () => {
-      // GPT-6 drops its whole prompt cache when the request's own effort
-      // changes (D106).
       const model = "openai/gpt-6.1-sol";
       const root = createIsolatedRoot("fx-acp-effort-update-");
       const gateway = startFakeGateway(
@@ -5202,7 +5016,7 @@ describe("acp: model-independent", () => {
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
         const created = await client.request("session/new", { mcpServers: [] }, 2) as any;
-        await client.readLine(); // consume session/update notification
+        await client.readLine();
         await client.request("session/set_mode", { modeId: "auto" }, 3);
         const sessionId = created.result.sessionId as string;
 
@@ -5247,8 +5061,6 @@ describe("acp: model-independent", () => {
           path: "recovery-fixture.txt",
         }),
         partialEofResponse(partialText),
-        // The retry parks on this held request; the process dies while it is
-        // in flight.
         held.response,
         finalText(replacementText),
       ]);
@@ -5297,9 +5109,6 @@ describe("acp: model-independent", () => {
         }
         expect(loadResponse.error).toBeUndefined();
         const loadUpdates = JSON.stringify(loadMessages);
-        // The crashed turn reopens interrupted, with its prompt and finished
-        // tool result once but not the streamed text of the attempt being
-        // retried (D80) or v1's saved recovery status (D54).
         expect(loadUpdates).not.toContain("modelResponseRecovery");
         expect(loadUpdates).toContain(
           "Preserve this ACP prompt across a process restart.",
@@ -5310,13 +5119,9 @@ describe("acp: model-independent", () => {
         expect(occurrenceCount(loadUpdates, toolEvidence)).toBe(1);
         expect(occurrenceCount(loadUpdates, partialText)).toBe(0);
 
-        // A new prompt goes on: the model gets the finished result, never
-        // the partial text.
         const resumed = await runPrompt(client, "Restart that response from the saved result.", TIMEOUT);
         expect(resumed.promptResult.error).toBeUndefined();
         expect(resumed.promptResult.result.stopReason).toBe("end_turn");
-        // Three requests before the kill; the new prompt gets the scripted
-        // success.
         expect(gateway.requests).toHaveLength(4);
         expect(gateway.requests[3]!.body).toContain(toolEvidence);
         expect(gateway.requests[3]!.body).not.toContain(partialText);
@@ -5414,8 +5219,6 @@ describe("acp: model-independent", () => {
           loaded.push(message);
         }
         const loadUpdates = JSON.stringify(loaded);
-        // The finished read comes back once; the streamed text of the attempt
-        // being retried does not (D80).
         expect(occurrenceCount(loadUpdates, partialText)).toBe(0);
         expect(occurrenceCount(loadUpdates, toolEvidence)).toBe(1);
 
@@ -5533,7 +5336,6 @@ describe("acp: model-independent", () => {
         expect(toolResult).not.toContain("proof");
         expect(client.stderr).toBe("");
         await client.close();
-        // The ACP process owned the terminal itself: no host daemon state.
         expect(existsSync(join(root.root, "home", ".fx", "terminal-host-v7"))).toBe(false);
       } finally {
         await client?.close();
@@ -5554,7 +5356,6 @@ describe("acp: model-independent", () => {
           request: {
             action: "run",
             cwd: root.workspace,
-            // What `tput sgr0` and ncurses line drawing send on xterm terminfo.
             command: "printf 'TTY_A\\033(B\\033[mC TTY_\\033(0lqqk\\033(B_END\\n'",
             shell: {
               kind: "executable",
@@ -5597,8 +5398,6 @@ describe("acp: model-independent", () => {
     "ACP reports a shell snapshot fallback once on the triggering shell call",
     async () => {
       const root = createShortIsolatedRoot("fx-acp-snapshot-");
-      // A 9 MB alias exceeds the 8 MiB capture limit, while full startup still
-      // works. Both login shells read these files.
       const startup =
         "alias fxbig=\"$(head -c 9000000 /dev/zero | tr '\\0' x)\"\n" +
         "alias fxsmall='printf ACP_FULL_STARTUP_ALIAS'\n";
@@ -5910,9 +5709,6 @@ describe("acp: model-independent", () => {
             .map((message) => acpContentText(message.content))
             .join("\n");
           expect(prompt.length).toBeLessThan(64 * 1024);
-          // The instructions keep the one omission their own gather made (the
-          // workspace is not below home); the resources' 32 retained records and
-          // the summary of the other 96 ride in the turn's note.
           expect(prompt.match(/<project-rules-omitted from=/g)).toHaveLength(33);
           expect(prompt).toContain("https://example.test/resource/0");
           expect(prompt).not.toContain("https://example.test/resource/127");
@@ -5976,7 +5772,6 @@ describe("acp: model-independent", () => {
         expect(resp.result.agentInfo.version).toBe(version.stdout.trim());
         expect(resp.result.agentCapabilities.loadSession).toBe(true);
         expect(resp.result.agentCapabilities.promptCapabilities.image).toBe(true);
-        // HTTP only: fx doesn't speak HTTP+SSE or MCP over ACP.
         expect(resp.result.agentCapabilities.mcpCapabilities).toEqual({ http: true, sse: false, acp: false });
         expect(resp.result.agentCapabilities.sessionCapabilities.resume).toEqual({});
         expect(resp.result.agentCapabilities.sessionCapabilities.close).toEqual({});
@@ -6005,7 +5800,6 @@ describe("acp: model-independent", () => {
           env: { ...fakeGatewayEnv(root, gateway) },
         });
         const initialized = await client.request("initialize", { protocolVersion: 1 }, 1) as any;
-        // Only what ACP v1 defines and fx's MCP engine speaks: no HTTP+SSE, no "type": "acp".
         expect(initialized.result.agentCapabilities.mcpCapabilities).toEqual({ http: true, sse: false, acp: false });
         const created = await client.request(
           "session/new",
@@ -6023,7 +5817,6 @@ describe("acp: model-independent", () => {
         ) as any;
         expect(created.error).toBeUndefined();
         await client.readLine();
-        // fx starts a server when the model first needs it.
         expect(httpFixture.requests).toHaveLength(0);
         await client.request("session/set_mode", { modeId: "auto" }, 3);
         const requestStart = gateway.requests.length;
@@ -6060,7 +5853,6 @@ describe("acp: model-independent", () => {
         const initialPrompt = acpGatewayRequest(gateway.requests[0]!.body).prompt
           .map((message) => acpContentText(message.content))
           .join("\n");
-        // The toolbox menu lists the supplied server by name.
         expect(initialPrompt).toContain("MCP servers\n- fixture\n");
         expect(httpFixture.requests.map((entry) => entry.message.method)).toContain("tools/call");
         for (const entry of httpFixture.requests) {
@@ -6092,8 +5884,6 @@ describe("acp: model-independent", () => {
         client = await AcpClient.create({
           cwd: root.workspace,
           env: { ...fakeGatewayEnv(root, gateway) },
-          // A short description limit and no room for the tool's schema, so
-          // the search can only show the tool's description cut short.
           args: ["--context-limit", "mcp_description_bytes=8", "--context-limit", "mcp_selected_schema_bytes=8", "acp"],
         });
         await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
@@ -6128,7 +5918,6 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  // A refused FX_GATEWAY_BASE_URL is named once per process: a warning notice on the first session, none on the next.
   async function acpGatewayWarningLines(
     root: ReturnType<typeof createIsolatedRoot>,
     env: Record<string, string | undefined>,
@@ -6209,7 +5998,6 @@ describe("acp: model-independent", () => {
       FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
     };
     try {
-      // A chat saved by an earlier process with no refused value.
       const saver = await AcpClient.create({ cwd: root.workspace, env, args: ["acp"] });
       let sessionId = "";
       try {
@@ -6254,9 +6042,6 @@ describe("acp: model-independent", () => {
     }
   }, 60_000);
 
-  // An editor's MCP server is always loaded, so its tools are advertised to the
-  // model on every turn, not found through toolbox. Full access ignores a deny
-  // rule on one of them, as on every MCP path; ask and auto leave it out.
   test(
     "an always-loaded MCP tool a deny rule names is advertised in full access and left out in auto",
     async () => {
@@ -6335,7 +6120,6 @@ describe("acp: model-independent", () => {
           .find((notice) => String(notice.title).includes("fail-open"));
         expect(failure?.severity).toBe("warning");
         expect(failure?.title).toContain("exited with code 1");
-        // The notice is a Session Notice, not agent text.
         const texts = updates
           .filter((update) => update.sessionUpdate === "agent_message_chunk")
           .map((update) => update.content?.text ?? "");
@@ -6418,7 +6202,6 @@ describe("acp: model-independent", () => {
         }),
       );
       await trustProjectHooks(root);
-      // full-access: no permission prompt or review, so only the hook can stop the call.
       const gateway = startFakeGateway([
         fakeGatewayToolCall("call_acp_deny", "shell", { command: `touch '${marker}'` }),
         finalText("the shell call was refused"),
@@ -6475,7 +6258,6 @@ describe("acp: model-independent", () => {
           },
         }),
       );
-      // No trust step: the hook waits, so it does not run and the shell call goes ahead.
       const gateway = startFakeGateway([
         fakeGatewayToolCall("call_acp_untrusted", "shell", { command: `touch '${marker}'` }),
         finalText("the shell call ran"),
@@ -6542,7 +6324,6 @@ describe("acp: model-independent", () => {
         const updates = prompt.messages.map((message) => message.params?.update).filter(Boolean);
         const notice = updates.find((update) => update.sessionUpdate === "notice" && update.title === "A hook blocked this prompt: blocked over acp");
         expect(notice?.severity).toBe("warning");
-        // The blocked turn answers as a refused prompt, not as a JSON-RPC error.
         expect(prompt.promptResult.error).toBeUndefined();
         expect(prompt.promptResult.result).toEqual({ stopReason: "refusal", usage: {} });
       } finally {
@@ -6626,11 +6407,9 @@ describe("acp: model-independent", () => {
         expect(created.error).toBeUndefined();
         await client.readLine();
         expect(created.result.modes.currentModeId).toBe("ask");
-        // The hook refuses the change; the answer is an invalid-params error with the hook's reason.
         const refused = (await client.request("session/set_mode", { modeId: "auto" }, 3)) as any;
         expect(refused.result).toBeUndefined();
         expect(refused.error).toMatchObject({ code: -32602, message: "A hook refused this setting change: mode stays" });
-        // The mode stays: a new session reads the old mode, and the profile still holds it.
         const after = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 4)) as any;
         await client.readLine();
         expect(after.result.modes.currentModeId).toBe("ask");
@@ -6644,7 +6423,6 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  // A fake model that offers Fast (a toggle), Ultrafast (an OpenAI service tier), and two effort levels, so a change reaches its hooks.
   function changeModels() {
     return {
       models: [
@@ -6665,7 +6443,6 @@ describe("acp: model-independent", () => {
     };
   }
 
-  // A trusted ConfigChange hook that copies the fields it receives to `inputFile`, then runs `answer`.
   function writeConfigChangeHooks(root: { home: string; workspace: string }, inputFile: string, answer: string) {
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
     mkdirSync(join(root.workspace, ".fx"), { recursive: true });
@@ -6677,7 +6454,6 @@ describe("acp: model-independent", () => {
     );
   }
 
-  // The effort option's current label, from a `configOptions` list.
   function effortValue(options: any[]): string {
     return options.find((o) => o.id === "effort").currentValue;
   }
@@ -6699,18 +6475,15 @@ describe("acp: model-independent", () => {
         await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
         const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
         expect(created.error).toBeUndefined();
-        // The hook refuses: an invalid-params error with its reason, and the change does not apply.
         const refused = (await client.request("session/set_config_option", { configId: "fast", value: "true" }, 3)) as any;
         expect(refused.result).toBeUndefined();
         expect(refused.error).toMatchObject({ code: -32602, message: "A hook refused this setting change: fast stays off" });
-        // The hook received the fields the TUI sends for /fast.
         expect(JSON.parse(readFileSync(hookInput, "utf8"))).toMatchObject({
           source: "settings",
           key: "fast_mode",
           old_value: "off",
           new_value: "on",
         });
-        // Read the session's options back: fast mode is still off.
         const read = (await client.request("session/set_config_option", { configId: "model", value: FAKE_GATEWAY_MODEL }, 4)) as any;
         expect(read.error).toBeUndefined();
         expect(read.result.configOptions.find((o: any) => o.id === "fast").currentValue).toBe("false");
@@ -6817,16 +6590,13 @@ describe("acp: model-independent", () => {
         const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
         expect(created.error).toBeUndefined();
         await client.readLine();
-        // A model request returns the options, so it shows the effort the session has now.
         const initial = (await client.request("session/set_config_option", { configId: "model", value: FAKE_GATEWAY_MODEL }, 3)) as any;
         expect(initial.error).toBeUndefined();
         const before = effortValue(initial.result.configOptions);
         expect(before).not.toBe("high");
-        // The hook refuses: an invalid-params error with its reason, and the effort does not change.
         const refused = (await client.request("session/set_config_option", { configId: "effort", value: "high" }, 4)) as any;
         expect(refused.result).toBeUndefined();
         expect(refused.error).toMatchObject({ code: -32602, message: "A hook refused this setting change: effort stays" });
-        // The hook received the fields the TUI sends for /effort.
         expect(JSON.parse(readFileSync(hookInput, "utf8"))).toMatchObject({
           source: "effort",
           key: "effort",
@@ -6893,8 +6663,6 @@ describe("acp: model-independent", () => {
       const pidFile = join(root.workspace, "hook.pid");
       const childPidFile = join(root.workspace, "child.pid");
       const marker = join(root.workspace, "acp-cancel-marker");
-      // The hook starts a background child and waits for it. The cancel must end the hook and the child:
-      // the child is in the hook's process group, which fx kills (process.zig, the kill of -pid).
       writeFileSync(
         join(root.workspace, ".fx", "hooks.json"),
         JSON.stringify({
@@ -6905,7 +6673,6 @@ describe("acp: model-independent", () => {
                 hooks: [
                   {
                     type: "command",
-                    // Each pid file is written whole: a temp file named for this shell, then mv into place.
                     command: `sleep 30 & echo $! > '${childPidFile}'.$$.tmp && mv '${childPidFile}'.$$.tmp '${childPidFile}'; echo $$ > '${pidFile}'.$$.tmp && mv '${pidFile}'.$$.tmp '${pidFile}'; wait`,
                     timeout: 60,
                   },
@@ -6916,7 +6683,6 @@ describe("acp: model-independent", () => {
         }),
       );
       await trustProjectHooks(root);
-      // full-access: no permission prompt or review, so the running hook is the only thing the call waits on.
       const gateway = startFakeGateway([
         fakeGatewayToolCall("call_acp_cancel", "shell", { command: `touch '${marker}'` }),
         finalText("never reached"),
@@ -6936,7 +6702,6 @@ describe("acp: model-independent", () => {
 
         const promptId = 40;
         sendPrompt(client, promptId, "Create the marker with the shell tool.");
-        // The hook writes its pid before it sleeps: wait for that file, not for a fixed time.
         await waitForPath(pidFile, TIMEOUT);
         const pid = Number(readFileSync(pidFile, "utf8").trim());
         const childPid = Number(readFileSync(childPidFile, "utf8").trim());
@@ -6949,7 +6714,6 @@ describe("acp: model-independent", () => {
         expect(Date.now() - cancelledAt).toBeLessThan(10_000);
         expect(response.error).toBeUndefined();
         expect(response.result.stopReason).toBe("cancelled");
-        // The hook process ends with the turn: poll for it, with a deadline.
         await waitForCondition("the cancelled hook process to end", () => !processAlive(pid), 5_000);
         await waitForCondition("the hook's background child to end", () => !processAlive(childPid), 5_000);
         expect(existsSync(marker)).toBe(false);
@@ -6970,8 +6734,6 @@ describe("acp: model-independent", () => {
       mkdirSync(join(root.workspace, ".fx"), { recursive: true });
       const pidFile = join(root.workspace, "hook.pid");
       const marker = join(root.workspace, "acp-cancel-block-marker");
-      // A cancelled hook under `on_failure: "block"` merges into a deny. fx must not show that deny as a block,
-      // and the guarded call must not run.
       writeFileSync(
         join(root.workspace, ".fx", "hooks.json"),
         JSON.stringify({
@@ -6983,7 +6745,6 @@ describe("acp: model-independent", () => {
                   {
                     type: "command",
                     id: "acp-pre-block",
-                    // The pid file is written whole: a temp file named for this shell, then mv into place.
                     command: `echo $$ > '${pidFile}'.$$.tmp && mv '${pidFile}'.$$.tmp '${pidFile}'; sleep 30`,
                     timeout: 60,
                     on_failure: "block",
@@ -6995,7 +6756,6 @@ describe("acp: model-independent", () => {
         }),
       );
       await trustProjectHooks(root);
-      // full-access: no permission prompt or review, so the running hook is the only thing the call waits on.
       const gateway = startFakeGateway([
         fakeGatewayToolCall("call_acp_cancel_block", "shell", { command: `touch '${marker}'` }),
         finalText("never reached"),
@@ -7015,7 +6775,6 @@ describe("acp: model-independent", () => {
 
         const promptId = 40;
         sendPrompt(client, promptId, "Create the marker with the shell tool.");
-        // The hook writes its pid before it sleeps: wait for that file, not for a fixed time.
         await waitForPath(pidFile, TIMEOUT);
         const pid = Number(readFileSync(pidFile, "utf8").trim());
         expect(processAlive(pid)).toBe(true);
@@ -7087,7 +6846,6 @@ describe("acp: model-independent", () => {
         await client.request("session/set_mode", { modeId: "full-access" }, 3);
 
         sendPrompt(client, 40, "Create the marker with the shell tool.");
-        // The hook writes its pid before it sleeps: wait for that file, with a deadline.
         await waitForPath(pidFile, TIMEOUT);
         const pid = Number(readFileSync(pidFile, "utf8").trim());
         expect(processGroupAlive(pid)).toBe(true);
@@ -7117,8 +6875,6 @@ describe("acp: model-independent", () => {
         join(root.workspace, ".fx", "hooks.json"),
         JSON.stringify({
           hooks: {
-            // fx reads output that starts with `{` and ends with `}` as JSON (protocol.zig readOutput); this is
-            // JSON-shaped and not parseable, so it is unreadable output. Output without the closing brace is ignored.
             PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", command: "printf '%s' '{not json}'" }] }],
           },
         }),
@@ -7142,7 +6898,6 @@ describe("acp: model-independent", () => {
 
         const prompt = await runPrompt(client, "Create the marker with the shell tool.", TIMEOUT);
         expect(prompt.promptResult.result.stopReason).toBe("end_turn");
-        // The unreadable answer does not stop the call: the marker exists and the call completed.
         expect(existsSync(marker)).toBe(true);
         const updates = prompt.messages.map((message) => message.params?.update).filter(Boolean);
         const toolUpdates = updates.filter((update) => update.sessionUpdate === "tool_call_update" && update.toolCallId === "call_acp_open");
@@ -7167,7 +6922,6 @@ describe("acp: model-independent", () => {
   test(
     "an editor that sets session.notices to false gets context notices as agent messages",
     async () => {
-      // ACP v1 advertises notices only with an object, `{}`.
       const root = createIsolatedRoot("fx-acp-notices-false-");
       const httpFixture = startModernMcpHttpFixture("json");
       const gateway = startFakeGateway([
@@ -7248,8 +7002,6 @@ describe("acp: model-independent", () => {
         expect(restarted.stopReason).toBe("end_turn");
         expect(restarted.notices).toEqual([{ severity: "info", title: "↻ Restarted the answer" }]);
         expect(restarted.messages.map((message) => message.text)).toEqual(["ACP partial reply", "ACP restarted reply"]);
-        // The restarted answer is a new message, as it was when the restart
-        // line sat between them.
         expect(restarted.messages[1]!.messageId).not.toBe(restarted.messages[0]!.messageId);
 
         expect(gateway.requests).toHaveLength(6);
@@ -7266,8 +7018,6 @@ describe("acp: model-independent", () => {
   test(
     "an editor that shows notices keeps a failed turn's reason, \"Done.\", and an HTTP failure as agent messages",
     async () => {
-      // ACP v1: an agent must not rely on a notice to report a fatal error,
-      // and a notice is not history, so these stay in the conversation.
       const root = createIsolatedRoot("fx-acp-operational-messages-");
       const gateway = startFakeGateway([
         noticeEmptyReply(),
@@ -7360,9 +7110,6 @@ describe("acp: model-independent", () => {
   test(
     "an editor that shows notices gets the third output limit cut in a row as a warning notice and the saved reply as an agent message",
     async () => {
-      // The third cut ends the turn. The warning sits beside ACP v1's
-      // max_tokens stop reason, and the reply fx saves stays in the
-      // conversation (`tests/tla/acp/AcpNotices.tla` ConversationStaysMessages).
       const root = createIsolatedRoot("fx-acp-length-three-notices-");
       const gateway = startFakeGateway([1, 2, 3].map((n) => fakeGatewaySse([
         { type: "tool-call", toolCallId: `cut_${n}`, toolName: "glob_files", input: { pattern: "*" } },
@@ -7374,7 +7121,6 @@ describe("acp: model-independent", () => {
 
         const cut = await noticeTurn(client, "Answer past the output limit three times.");
         expect(cut.stopReason).toBe("max_tokens");
-        // Two notes that fx goes on, then the warning.
         expect(cut.notices.map((notice) => notice.severity)).toEqual(["info", "info", "warning"]);
         expect(cut.notices[0]!.title).toStartWith("The reply reached its output limit before its tool call was complete.");
         expect(cut.notices[1]!.title).toStartWith("The reply reached the output limit of 32000 tokens before its tool call was complete.");
@@ -7397,10 +7143,6 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  // A provider error event and a response-language failure end the turn on an
-  // error, so the prompt answers with a JSON-RPC error and the text fx shows
-  // is the only reason. ACP v1 says an agent must not rely on a notice for
-  // that, so a client that shows notices gets it as an agent message.
   test(
     "a turn-ending provider error reaches an editor that shows notices as an agent message, not a notice",
     async () => {
@@ -7457,12 +7199,10 @@ describe("acp: model-independent", () => {
     async () => {
       const root = createIsolatedRoot("fx-acp-cjk-history-");
       const gateway = startFakeGateway([
-        // 4500 bytes of Han, so the 4096-byte probe cut falls inside a character.
         fakeGatewaySse([
           { type: "text-delta", id: "long-han", delta: "中文".repeat(750) },
           { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
         ]),
-        // The English request's first answer: a Latin label, then Han text.
         fakeGatewaySse([
           { type: "text-delta", id: "drift", delta: "notes.txt: " },
           { type: "text-delta", id: "drift", delta: "我会先检查锁文件和依赖清单。接下来我将检查项目中的锁文件及其对应的清单文件。" },
@@ -7496,7 +7236,6 @@ describe("acp: model-independent", () => {
     "an English reply with a character across byte 4096 streams its first chunk before the reply completes",
     async () => {
       const root = createIsolatedRoot("fx-acp-stream-cut-");
-      // A 4089-byte code block, then a 3-byte dash that byte 4096 cuts through.
       const firstChunk = "```\n" + "x".repeat(4080) + "\n```\nHello—" + " More English prose arrives early.";
       const firstChunkSeen = deferred<void>();
       const encoder = new TextEncoder();
@@ -7506,7 +7245,6 @@ describe("acp: model-independent", () => {
             new ReadableStream({
               async start(controller) {
                 controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: "cut", delta: firstChunk })}\n\n`));
-                // The rest waits until the client has the first chunk, so a reply held until completion never finishes.
                 await firstChunkSeen.promise;
                 controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: "cut", delta: " Final chunk after the first." })}\n\n`));
                 controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "finish", finishReason: { unified: "stop", raw: "stop" } })}\n\ndata: [DONE]\n\n`));
@@ -7560,7 +7298,6 @@ describe("acp: model-independent", () => {
       const gateway = startFakeGateway([
         noticeWrongLanguageReply(),
         noticeWrongLanguageReply(),
-        // The correction works the second time: nothing ends the turn.
         noticeWrongLanguageReply(),
         finalText("ACP corrected reply"),
       ]);
@@ -7572,7 +7309,6 @@ describe("acp: model-independent", () => {
         expect(failed.error).toBeDefined();
         expect(failed.notices).toEqual([]);
         expect(failed.messages.map((message) => message.text)).toEqual([LANGUAGE_FAILURE_TEXT]);
-        // One correction request, then the failure.
         expect(gateway.requests).toHaveLength(2);
 
         const corrected = await noticeTurn(client, "Check the lockfile once more.");
@@ -7603,7 +7339,6 @@ describe("acp: model-independent", () => {
         client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
         await startNoticeSession(client, root.workspace, {});
 
-        // No chunk follows the text, such as a line break.
         const provider = await noticeFailedTurn(client, "Fail on a provider error.");
         expect(provider.notices).toEqual([]);
         expect(provider.messages.map((message) => message.text)).toEqual([PROVIDER_ERROR_TEXT]);
@@ -7651,12 +7386,10 @@ describe("acp: model-independent", () => {
         let start = gateway.requests.length;
         const loaded = await runPrompt(client, "Call the supplied MCP echo tool.", TIMEOUT);
         expect(loaded.promptResult.result.stopReason).toBe("end_turn");
-        // Offered on the first request: no capability_search, no select.
         expect(gateway.requests).toHaveLength(start + 2);
         expect(offered(start)).toBe(true);
         expect(acpToolResultText(gateway.requests[start + 1]!.body, "call_loaded")).toContain(MODERN_HTTP_TOOL_RESULT + ":acp");
 
-        // And on the next turn too.
         start = gateway.requests.length;
         const again = await runPrompt(client, "Call it again.", TIMEOUT);
         expect(again.promptResult.result.stopReason).toBe("end_turn");
@@ -7697,7 +7430,6 @@ describe("acp: model-independent", () => {
         fakeGatewayToolCall("call_stdio", "toolbox", { run: MCP_TOOL_NAME, arguments: { text: "acp" } }),
         finalText("ACP MCP stdio"),
       ]);
-      // It keeps running after its input closes, so fx sends SIGTERM after 1.5 s.
       let oldPid = 0;
       const server = {
         name: "fixture",
@@ -7727,14 +7459,10 @@ describe("acp: model-independent", () => {
         const loaded = await client.request("session/load", { sessionId: created.result.sessionId, cwd: root.workspace, mcpServers: [server] }, 4) as any;
         expect(loaded.error).toBeUndefined();
         expect(Date.now() - sentAt).toBeLessThan(1_000);
-        // The fixture creates the file, then writes its pid.
         await waitForCondition("the old server to see its input close", () => existsSync(eofPath) && readFileSync(eofPath, "utf8").trim() !== "", 5_000);
         expect(readFileSync(eofPath, "utf8").trim()).toBe(String(oldPid));
         expect(processAlive(oldPid)).toBe(true);
 
-        // Closing straight away still stops it: fx never leaves it behind. A
-        // shared server is stopped by its owner, which gives a server that
-        // ignores its closed stdin the usual grace before SIGTERM.
         client.endStdin();
         expect(await client.waitForExit()).toBe(0);
         await waitForCondition("the old server to stop", () => !processAlive(oldPid), 5_000);
@@ -7743,7 +7471,6 @@ describe("acp: model-independent", () => {
         await client?.close();
         client = null;
         gateway.stop();
-        // A server fx left behind would never exit by itself.
         if (oldPid && processAlive(oldPid)) process.kill(oldPid, "SIGKILL");
         rmSync(root.root, { recursive: true, force: true });
       }
@@ -7762,7 +7489,6 @@ describe("acp: model-independent", () => {
         fakeGatewayToolCall("call_new", "toolbox", { run: MCP_TOOL_NAME, arguments: { text: "new" } }),
         finalText("ACP MCP new"),
       ]);
-      // It keeps running after its input closes, so the old copy takes 1.5 s to stop.
       const server = {
         name: "fixture",
         command: process.execPath,
@@ -7773,7 +7499,6 @@ describe("acp: model-independent", () => {
         ],
       };
       const pids = new Set<number>();
-      // The supplied server's tools are offered at once: a call, then the answer.
       const callTool = async (acp: AcpClient, callId: string) => {
         const start = gateway.requests.length;
         const prompt = await runPrompt(acp, "Call the supplied MCP echo tool.", TIMEOUT);
@@ -7798,7 +7523,6 @@ describe("acp: model-independent", () => {
         const loaded = await client.request("session/load", { sessionId: created.result.sessionId, cwd: root.workspace, mcpServers: [server] }, 4) as any;
         expect(loaded.error).toBeUndefined();
         expect(processAlive(oldPid)).toBe(true);
-        // The model calls the tool at once: the new copy starts only once the old one is gone.
         let oldAliveAtSwitch: boolean | null = null;
         const prompt = callTool(client, "call_new");
         let settled = false;
@@ -7936,7 +7660,6 @@ describe("acp: model-independent", () => {
           .join("");
         expect(agentText).toContain("Summarized the other tab.");
 
-        // A steering prompt with no running turn starts an ordinary turn.
         sendSteeringPrompt(client, 103, "idle steer");
         const idle = (await readUntilResponses(client, [103])).responses.get(103)!;
         expect(idle.error).toBeUndefined();
@@ -8093,16 +7816,12 @@ describe("acp: model-independent", () => {
         expect(second.promptResult.result.stopReason).toBe("end_turn");
         const secondSystem = systemText(gateway.requests[1]!.body);
         expect(secondSystem).toContain(`<client_instructions>\nYou are the assistant inside Mini, a macOS browser. ${marker}`);
-        // This client did not opt out of the terminal prompt.
         expect(secondSystem).toContain("which fx renders in the terminal");
 
-        // fx ends on its own when its input closes, so its log is read strictly: a torn last line is a bug.
         client.endStdin();
         expect(await client.waitForExit()).toBe(0);
         expect(client.stderr).toBe("");
 
-        // v2 keeps the prompt as one setting in the session's own log
-        // (D46): nothing beside the log can go bad on its own.
         const log = readFileSync(join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl"), "utf8");
         const prompts = parseEndedJsonlLines<any>(log)
           .filter((line) => line.kind === "set" && line.key === "client_prompt");
@@ -8140,11 +7859,9 @@ describe("acp: model-independent", () => {
         await client.readLine();
         const first = await runPrompt(client, "Who are you?", TIMEOUT);
         expect(first.promptResult.result.stopReason).toBe("end_turn");
-        // `rebuildLog` reads the log strictly, so fx ends on its own first: `close` could kill it mid-write.
         client.endStdin();
         expect(await client.waitForExit()).toBe(0);
 
-        // Bytes that are not UTF-8, and a terminal's escape sequence.
         for (const bytes of [[255], [27, 91, 50, 74]]) {
           rebuildLog(root.home, sessionId, (line) =>
             line.kind === "set" && line.key === "client_prompt" ? { ...line, value: bytes } : line);
@@ -8232,10 +7949,6 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  // ---- the test client's reader ----
-  //
-  // A read that times out must leave nothing behind: the next line goes to the next read. Each
-  // test starts a client on a stand-in for `fx acp`, so no fx runs.
   function fakeAcpProcess() {
     const proc = Object.assign(new EventEmitter(), {
       stdout: new EventEmitter(),
@@ -8304,10 +8017,6 @@ describe("acp: model-independent", () => {
     expect(reply?.result).toEqual({ ok: true });
   });
 
-  // ---- MCP calls through ACP end as they do through fx ask ----
-  //
-  // A profile server (the session opts in with _meta.fx.profileMcpServers) can carry short
-  // timeouts, which a server named in session/new cannot. The server's mode is a fixture mode.
   function writeProfileServer(
     root: ReturnType<typeof createIsolatedRoot>,
     environment: Record<string, string>,
@@ -8358,7 +8067,6 @@ describe("acp: model-independent", () => {
           const prompt = await runPrompt(acp, "Call the fixture's echo tool.", TIMEOUT);
           return {
             stop: prompt.promptResult.result.stopReason,
-            // A turn that made fewer than three model requests ends with no words, which the checks below report.
             text: gateway.requests.length >= 3 ? acpToolResultText(gateway.requests[2]!.body, "call") : "",
             seconds: (Date.now() - started) / 1000,
           };
@@ -8395,9 +8103,7 @@ describe("acp: model-independent", () => {
       const what = scenario.name;
       expect({ what, stop: acp.stop, askCode: ask.code }).toEqual({ what, stop: "end_turn", askCode: 0 });
       expect({ what, text: acp.text }).toEqual({ what, text: expect.stringContaining(scenario.words) });
-      // The same words as fx ask, to the byte.
       expect({ what, text: acp.text }).toEqual({ what, text: ask.text });
-      // Ended by the short timers, not left waiting for the 5 minute default.
       expect({ what, acpSeconds: acp.seconds < 25, askSeconds: ask.seconds < 25 }).toEqual({ what, acpSeconds: true, askSeconds: true });
     }
   }, 90_000);
@@ -8407,7 +8113,6 @@ describe("acp: model-independent", () => {
     const ran = await Promise.all(ways.map(async (way) => {
       const root = createIsolatedRoot("fx-acp-cancel-");
       const wire = join(root.root, "wire.log");
-      // The default operation timeout, 5 minutes: only the client's message can end the call.
       writeProfileServer(root, { FX_MCP_MODE: "stall_operation", FX_MCP_WIRE_LOG: wire }, {});
       const gateway = startFakeGateway(ECHO_SCRIPT());
       let acp: AcpClient | undefined;
@@ -8488,8 +8193,6 @@ describe("acp: model-independent", () => {
         await client.request("initialize", { protocolVersion: 1 }, 1);
         client.setPermissionOption("allow_once");
 
-        // Without the opt-in the session has no profile server: the model
-        // isn't told about it, and calling its tool starts nothing.
         const plain = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
         expect(plain.error).toBeUndefined();
         await client.readLine();
@@ -8499,7 +8202,6 @@ describe("acp: model-independent", () => {
         expect(acpToolResultText(gateway.requests[1]!.body, "plain_call")).not.toContain("PROFILE_SERVER_RESULT");
         expect(existsSync(profilePid)).toBe(false);
 
-        // With it, the server is listed, and starts when its tool is called.
         const opted = await client.request("session/new", {
           cwd: root.workspace,
           mcpServers: [],
@@ -8522,9 +8224,6 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  // A session that opts in reads the profile as the terminal app does: an entry fx can't read is skipped and the
-  // others load, `${VAR}` is expanded, and a name a terminal can't print is skipped, with the request's own servers
-  // first (src/builtins/mcp.zig composeHostConfigs).
   const profileTurn = async (
     label: string,
     profile: Record<string, unknown>,
@@ -8534,7 +8233,6 @@ describe("acp: model-independent", () => {
     const traceLog = join(root.root, "trace.log");
     writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcpServers: profile }));
     if (options.project) {
-      // The session's own project servers, each approved, so they would run.
       writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: options.project }));
       writeFileSync(
         join(root.home, ".fx", "settings.json"),
@@ -8583,7 +8281,6 @@ describe("acp: model-independent", () => {
       expect(ran.listed).toContain("- good");
       expect(ran.listed).not.toContain("- bad");
       expect(ran.result).toContain("GOOD_PROFILE_RESULT");
-      // The host holds a note for the entry, and the trace shows it, as the terminal app's does.
       expect(ran.notes).toEqual(["~/.fx/mcp.json server 'bad' was skipped: fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https."]);
       expect(ran.stderr).toBe("");
     },
@@ -8629,10 +8326,8 @@ describe("acp: model-independent", () => {
     "a profile server that fails to expand still hides an approved project server of the same name, as in the terminal app",
     async () => {
       const project = { shadow: goodServer({ FX_MCP_RESULT_TEXT: "PROJECT_SHADOW" }) };
-      // The project's server is there to run when the profile has none of that name.
       const alone = await profileTurn("shadow-control", { good: goodServer({}) }, { project });
       expect(alone.listed).toContain("- shadow");
-      // The profile's `shadow` needs a variable that is not set, so it is skipped with a note, and its name is still taken.
       const hidden = await profileTurn(
         "shadow",
         { good: goodServer({}), shadow: goodServer({ FX_MCP_RESULT_TEXT: "${FX_ACP_PROFILE_NOT_SET}" }) },
@@ -8695,8 +8390,6 @@ describe("acp: model-independent", () => {
         await client.readLine();
         await client.request("session/set_mode", { modeId: "auto" }, 3);
         await runMcpToolPrompt(client, gateway, "call_project", "MODERN_MCP_TOOL_RESULT");
-        // The server writes its pid file to its working directory, which is
-        // the session's workspace, not fx's.
         expect(existsSync(join(root.external, "project-server.pid"))).toBe(true);
         expect(existsSync(join(root.workspace, "project-server.pid"))).toBe(false);
         expect(client.stderr).toBe("");
@@ -8752,7 +8445,6 @@ describe("acp: model-independent", () => {
         }
         return { error: { code: -32601, message: "Method not found" } };
       };
-      // Every method the server answers, so replay can be shown to send none.
       const served: string[] = [];
       const server = Bun.serve({
         hostname: "127.0.0.1",
@@ -8815,7 +8507,6 @@ describe("acp: model-independent", () => {
         );
         expect(steerIndex).toBeGreaterThan(readIndex);
         expect(updates[steerIndex]._meta.fx.steering).toEqual({ requestId: null });
-        // Replay sends the server nothing.
         expect(served).toHaveLength(servedBeforeLoad);
         expect(client.stderr).toBe("");
       } finally {
@@ -8829,8 +8520,6 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  // Each tool's title, as the server lists it: a title wrapped in VT and FF is trimmed; one with VT or FF inside, or only
-  // those, falls back to the tool's name; a tool with no usable title shows its annotation title.
   test(
     "ACP titles MCP tool calls with the trimmed title, the annotation title, or the tool name, live and on session/load",
     async () => {
@@ -8940,7 +8629,6 @@ describe("acp: model-independent", () => {
         );
 
         sendSteeringPrompt(client, 11, steerText);
-        // A rejected non-steer prompt proves the reader loop processed the steer.
         sendPrompt(client, 12, "barrier");
         const barrier = await readResponse(client, 12);
         expect(barrier.error.code).toBe(-32600);
@@ -8973,7 +8661,6 @@ describe("acp: model-independent", () => {
         expect(noticeText).toContain(steerText);
         expect(gateway.requests).toHaveLength(requestsBeforeKill);
 
-        // Reloading again does not re-report the withdrawn pending prompt.
         client.send({
           jsonrpc: "2.0",
           id: 22,
@@ -9179,7 +8866,6 @@ describe("acp: model-independent", () => {
     async () => {
       const root = createIsolatedRoot("fx-acp-project-cwd-v2-");
       const pidPath = join(root.root, "project-cwd.pid");
-      // A path relative to the project: it only resolves when the server starts there.
       mkdirSync(join(root.workspace, "tools"), { recursive: true });
       writeFileSync(join(root.workspace, "tools", "server.mjs"), `import ${JSON.stringify(MCP_STDIO_FIXTURE)};\n`);
       writeFileSync(
@@ -9203,7 +8889,6 @@ describe("acp: model-independent", () => {
       try {
         const approved = await runFx(["mcp", "approve", "fixture"], { cwd: root.workspace, env });
         expect(approved.code).toBe(0);
-        // fx itself runs elsewhere; the session names the project.
         client = await AcpClient.create({ cwd: root.root, env });
         await client.request("initialize", { protocolVersion: 1 }, 1);
         const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
@@ -9249,7 +8934,6 @@ describe("acp: model-independent", () => {
           env: fakeGatewayEnv(root, gateway),
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
-        // Two servers with one name would share one exposed tool name.
         const duplicate = await client.request(
           "session/new",
           {
@@ -9266,7 +8950,6 @@ describe("acp: model-independent", () => {
           "MCP server names must be unique: fixture appears more than once",
         );
 
-        // The editor's server wins over the workspace's server of the same name.
         const created = await client.request(
           "session/new",
           {
@@ -9373,7 +9056,6 @@ describe("acp: model-independent", () => {
         finalText("legacy SSE load held"),
         finalText("legacy SSE resume held"),
       ]);
-      // The server list the model saw on the request at `index`.
       const serversAt = (index: number) => {
         const text = acpGatewayRequest(gateway.requests[index]!.body).prompt
           .map((message) => acpContentText(message.content))
@@ -9407,8 +9089,6 @@ describe("acp: model-independent", () => {
           "call_legacy_http",
           `${LEGACY_REMOTE_TOOL_RESULT}:new`,
         );
-        // A 2025 server: fx asks for the 2026 discovery first, then
-        // initializes the 2025 way.
         const methods = newFixture.requests.map((entry) => entry.message?.method).filter(Boolean);
         expect(methods.slice(0, 2)).toEqual(["server/discover", "initialize"]);
         expect(methods.filter((method) => method === "tools/call")).toHaveLength(1);
@@ -9416,8 +9096,6 @@ describe("acp: model-independent", () => {
         expect(await client.waitForExit()).toBe(0);
         expect(newFixture.deleteCalls).toBe(1);
 
-        // HTTP+SSE isn't spoken: a session that brings one loads and
-        // resumes, the server shows as unavailable, and it gets no request.
         client = await AcpClient.create({
           cwd: root.workspace,
           env: fakeGatewayEnv(root, gateway),
@@ -9439,8 +9117,6 @@ describe("acp: model-independent", () => {
         let start = gateway.requests.length;
         const loaded = await runPrompt(client, "Say hello.", TIMEOUT);
         expect(loaded.promptResult.result.stopReason).toBe("end_turn");
-        // The menu lists the server without a live state; the model learns it is
-        // unavailable when it searches or opens it.
         expect(serversAt(start)).toContain("- fixture");
         client.endStdin();
         expect(await client.waitForExit()).toBe(0);
@@ -9466,8 +9142,6 @@ describe("acp: model-independent", () => {
         start = gateway.requests.length;
         const resumed = await runPrompt(client, "Say hello.", TIMEOUT);
         expect(resumed.promptResult.result.stopReason).toBe("end_turn");
-        // The menu lists the server without a live state; the model learns it is
-        // unavailable when it searches or opens it.
         expect(serversAt(start)).toContain("- fixture");
         const closed = await client.request(
           "session/close",
@@ -9545,17 +9219,12 @@ describe("acp: model-independent", () => {
         const first = acpGatewayRequest(gateway.requests[0]!.body).prompt
           .map((message) => acpContentText(message.content))
           .join("\n");
-        // The menu lists the server; opening its tool says it needs a login.
         expect(first).toContain("- protected");
-        // The server came from the editor, so its credentials go there:
-        // fx mcp login can't find it.
         const selected = acpToolResultText(gateway.requests[1]!.body, "select_protected");
         expect(selected).toContain(
           "Ask the user to add an Authorization header for protected in the editor's MCP server settings, then try again.",
         );
         expect(selected).not.toContain("fx mcp login");
-        // One request, answered 401: no OAuth discovery, no sign-in, and no
-        // credential saved (the store's lock file is all that exists).
         expect(mcpRequests).toBe(1);
         expect(metadataRequests).toBe(0);
         const credentials = join(root.home, ".fx", "mcp-credentials");
@@ -9632,8 +9301,6 @@ describe("acp: model-independent", () => {
           "call_http_auth",
           `${MODERN_HTTP_TOOL_RESULT}:authenticated`,
         );
-        // Every saved file, on either session backend: the scan must see the
-        // saved tool result, and nothing may hold the credential.
         const fxDir = join(root.home, ".fx");
         const saved = (readdirSync(fxDir, { recursive: true }) as string[])
           .map((name) => join(fxDir, name))
@@ -9761,8 +9428,6 @@ describe("acp: model-independent", () => {
             [resumeFixture, "resume"],
           ] as const
         ) {
-          // The listen for list changes is its own request, so it may land
-          // before or after tools/list.
           const methods = fixture.requests.map((entry) => entry.message.method);
           expect(methods.filter((method) => method !== "subscriptions/listen")).toEqual([
             "server/discover",
@@ -9958,8 +9623,6 @@ describe("acp: model-independent", () => {
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
 
-        // The session opens; the server fails when its tools first load, and
-        // the model hears it is unavailable.
         const observed: Array<Record<string, unknown>> = [];
         for (const mode of modes) {
           const httpFixture = startModernMcpHttpFixture(mode);
@@ -9991,18 +9654,12 @@ describe("acp: model-independent", () => {
               mode,
               ready: serverLine.includes('state="ready"'),
               unavailable: selected.includes("MCP server 'fixture' is unavailable"),
-              // The first start's requests: a failed version retry probes
-              // twice; a result under 400 is refused, so that 400 reads as a
-              // 2025 server's and initialize follows. Later starts depend on
-              // the backoff, so they aren't counted.
               ...(mode === "version_retry_error_status" || mode === "bad_request_result" ? { methods: methods.slice(0, 2) } : {}),
             });
           } finally {
             httpFixture.stop();
           }
         }
-        // A JSON-RPC answer sent as text/plain, or a result under HTTP 400,
-        // is refused like the others.
         expect(observed).toEqual(modes.map((mode) => ({
           mode,
           ready: false,
@@ -10023,9 +9680,6 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  // A server's JSON is written again by `std.json.Stringify`, which holds 256 levels in a safe build, so fx
-  // refuses a result or a listed tool nested past 128 levels (`src/core/mcp/server_json_depth.zig`). The same
-  // cases through `fx mcp` are in mcp-stdio.test.ts.
   for (const [site, depth, listsDeepTool] of [
     ["structured", 258, false],
     ["content_meta", 258, false],
@@ -10062,7 +9716,6 @@ describe("acp: model-independent", () => {
           await client.readLine();
           await client.request("session/set_mode", { modeId: "auto" }, 3);
           const prompt = await runPrompt(client, "Call the supplied MCP echo tool.", TIMEOUT);
-          // Not a panic or a hang: without the limit fx aborts on these and the prompt never ends.
           expect(prompt.promptResult.result.stopReason).toBe("end_turn");
           expect(client.stderr).toBe("");
           expect(gateway.requests).toHaveLength(listsDeepTool ? 4 : 3);
@@ -10262,8 +9915,6 @@ describe("acp: model-independent", () => {
 
         const prompt = await runPrompt(client, "Call the supplied MRTR MCP tool.", TIMEOUT);
         expect(prompt.promptResult.result.stopReason).toBe("end_turn");
-        // The editor can't answer questions, so the call fails and the model
-        // hears why.
         const unanswerable = "MCP server 'fixture' ended the call: the server asked for input fx can't give.";
         expect(gateway.requests).toHaveLength(3);
         expect(acpToolResultText(gateway.requests[2]!.body, "call_mrtr")).toContain(unanswerable);
@@ -10339,8 +9990,6 @@ describe("acp: model-independent", () => {
           TIMEOUT,
         );
         expect(prompt.promptResult.result.stopReason).toBe("end_turn");
-        // The editor takes forms only, so a URL request fails the call and the
-        // model hears why.
         const unanswerable = "MCP server 'fixture' ended the call: the server asked for input fx can't give.";
         expect(gateway.requests).toHaveLength(3);
         expect(acpToolResultText(gateway.requests[2]!.body, "call_unadvertised")).toContain(unanswerable);
@@ -10441,7 +10090,6 @@ describe("acp: model-independent", () => {
           );
           expect(prompt.promptResult.result.stopReason).toBe("end_turn");
           expect(directRequests).toHaveLength(testCase.supportsForm ? 1 : 0);
-          // Answered or not, the call's result goes back to the model.
           expect(activeGateway.requests).toHaveLength(3);
           const calls = readFileSync(wirePath, "utf8")
             .trim()
@@ -10461,16 +10109,11 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  /**
-   * Runs one MCP server through fx as an ACP agent, with some of the server's keys written with an escape
-   * (`FX_MCP_ESCAPE_KEYS`: mode becomes m\u006fde). The client answers what it is asked, as a user would.
-   */
   async function driveEscapedKeys(opts: {
     fixture: "modern" | "legacy";
     mode: string;
     keys: string[];
     capabilities: Record<string, unknown>;
-    /** How long to wait for the prompt to end, 20 seconds by default. */
     wait?: number;
   }) {
     const root = createIsolatedRoot("fx-acp-mcp-escaped-keys-");
@@ -10548,9 +10191,6 @@ describe("acp: model-independent", () => {
     }
   }
 
-  // A server may write a protocol key with a JSON escape (m\u006fde). The engine decodes it, as core and the ACP
-  // projection do with std.json, so every row below must come out as its plain row does: what the person is asked,
-  // and how the call ends. An escaped key must never turn into a prompt the server did not mean, or skip one.
   const ESCAPED_KEY_CASES: Array<[label: string, probe: Parameters<typeof driveEscapedKeys>[0], asked: Array<[string, string | null]>, ended: string]> = [
     ["a URL question, plain", { fixture: "modern", mode: "mrtr_url_required", keys: [], capabilities: { url: {} } }, [["url", "https://example.test/connect"]], "completed"],
     ["a URL question with mode escaped", { fixture: "modern", mode: "mrtr_url_required", keys: ["mode"], capabilities: { url: {} } }, [["url", "https://example.test/connect"]], "completed"],
@@ -10574,18 +10214,13 @@ describe("acp: model-independent", () => {
     "ACP asks about a URL or a form the same way whether the server writes a key plain or with an escape",
     async () => {
       for (const [label, probe, asked, ended] of ESCAPED_KEY_CASES) {
-        // A held call never ends, so the wait is short: the question reaches the client within a second or two.
         const run = await driveEscapedKeys({ ...probe, wait: ended === "held" ? 6_000 : undefined });
         try {
           expect(run.shown.map((request) => [request.mode, request.url ?? null])).toEqual(asked);
           if (ended === "completed") expect(run.statuses.at(-1)).toBe("completed");
           else if (ended === "held") {
-            // Held for the whole wait, not ended by a crash or an error: the wait ran out (the client's read
-            // or the prompt timed out), the server was called once and never cancelled, and the trace holds no
-            // refusal of the question or of its answer.
             expect(run.ended).toBe(false);
             expect(run.endError).toMatch(/^ACP (readLine timeout|prompt timed out)/);
-            // A crash of fx can end the wait the same way, so the process must still be there.
             expect(run.alive).toBe(true);
             expect(run.wire.filter((message) => message.method === "tools/call")).toHaveLength(1);
             expect(run.wire.find((message) => message.method === "notifications/cancelled")).toBeUndefined();
@@ -10604,7 +10239,6 @@ describe("acp: model-independent", () => {
     600_000,
   );
 
-  // A tool result that says isError with an escape is still the server saying so. fx reports what the server said.
   test(
     "ACP reports a tool result whose isError is written with an escape as failed, with isError true to the model",
     async () => {
@@ -10693,7 +10327,6 @@ describe("acp: model-independent", () => {
         const wait = client.hookEvents.find(event => event.type === "wait.start");
         expect(wait.data).toMatchObject({ kind: "mcp_form", callId: "call_form", server: "fixture" });
         expect(client.hookEvents.find(event => event.type === "wait.end").data).toMatchObject({ requestId: wait.data.requestId, outcome: "accepted" });
-        // One engine handle covers the call and its retry with the answer.
         const requests = client.hookEvents.filter(event => event.type === "mcp.request");
         expect(requests).toHaveLength(1);
         expect(requests[0].data.requestIdKind).toBe("engine");
@@ -10725,10 +10358,6 @@ describe("acp: model-independent", () => {
         expect(calls[1]?.params?.requestState).toBe("opaque");
         expect(calls[1]?.params?.name).toBe(calls[0]?.params?.name);
         expect(calls[1]?.params?.arguments).toEqual(calls[0]?.params?.arguments);
-        // A shared server hears the union of its sessions' question UIs: the
-        // owner declares form and URL. A session that runs its own copy, as on
-        // a home whose owner socket path is too long, declares only what this
-        // editor did: form.
         expect([
           { elicitation: { form: {} } },
           { elicitation: { form: {}, url: {} } },
@@ -10745,8 +10374,6 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  // A 2026 round's keys and requestState go back as the server wrote them, whatever the editor answers
-  // (mcp-raw-rounds.ts has the bytes).
   for (const [name, answers, steps] of [
     ["accepts every request", [RAW_ANSWER.accept("f1"), RAW_ANSWER.accept("f2"), RAW_ANSWER.accept("f3")], ["accept", "accept", "accept"]],
     ["declines the first and accepts the rest", [RAW_ANSWER.decline, RAW_ANSWER.accept("f2"), RAW_ANSWER.accept("f3")], ["decline", "accept", "accept"]],
@@ -10802,10 +10429,6 @@ describe("acp: model-independent", () => {
     );
   }
 
-  // A server writes a form's keys and enum values as JSON text, and may spell a
-  // character with an escape. fx shows the form with the characters decoded,
-  // and sends the answer back as JSON that writes them out. The server's check
-  // of the answer must not depend on how either side spelled them.
   const FORM_ESCAPES: Array<[name: string, written: string]> = [
     ["\\u00e9 (non-ASCII)", String.raw`"caf\u00e9"`],
     ["\\/ (escaped slash)", String.raw`"a\/b"`],
@@ -10833,7 +10456,6 @@ describe("acp: model-independent", () => {
       content: { choice: [JSON.parse(written)] },
     }),
   };
-  /** What a user gives: yes to a boolean, the first option of a choice. */
   const answerToForm = (params: Record<string, any>) => {
     const content: Record<string, unknown> = {};
     for (const [key, field] of Object.entries<any>(params.requestedSchema.properties)) {
@@ -10852,10 +10474,6 @@ describe("acp: model-independent", () => {
     wire: Array<Record<string, any>>;
     ended: boolean;
   };
-  /**
-   * Runs one MCP form, with `schema` as the server's raw requestedSchema text, through fx as an ACP agent. The client
-   * answers it as a user would, and the server's wire log shows what fx sent back.
-   */
   async function driveForm(transport: FormTransport, schema: string): Promise<FormRun> {
     const root = createIsolatedRoot("fx-acp-mcp-form-escape-");
     const pidPath = join(root.root, "mcp-form-escape.pid");
@@ -10873,7 +10491,6 @@ describe("acp: model-independent", () => {
         cwd: root.workspace,
         env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "mcp" },
       });
-      // The 2025-11-25 server asks only a client that takes forms and URLs.
       const elicitation = transport === "a 2026 input round" ? { form: {} } : { form: {}, url: {} };
       await client.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation } }, 1);
       const server = transport === "a 2026 input round"
@@ -10933,10 +10550,8 @@ describe("acp: model-independent", () => {
           async () => {
             const { schema, content } = build(written);
             const run = await driveForm(transport, schema);
-            // The client saw the form with the characters decoded, and answered it.
             expect(run.shown).toHaveLength(1);
             expect(run.answered[0]).toEqual(content);
-            // fx sent the answer to the server, and held nothing back.
             expect(run.trace.filter((line) => line.includes("answer not sent"))).toEqual([]);
             if (transport === "a 2026 input round") {
               const calls = run.wire.filter((message) => message.method === "tools/call");
@@ -10954,8 +10569,6 @@ describe("acp: model-independent", () => {
     }
   }
 
-  // JSON gives "A" and "\u0041" one meaning, so a form that holds both has a name twice. fx reads it as it reads a
-  // name written twice alike: it cannot read the form, and shows it to no one. Before, "\u0041" was a second field.
   for (const transport of FORM_TRANSPORTS) {
     test(
       `ACP reads a form whose two names are one name once decoded as a repeated name, asked in ${transport}`,
@@ -10965,7 +10578,6 @@ describe("acp: model-independent", () => {
         const escaped = await driveForm(transport, schemaWith(String.raw`"\u0041"`));
         expect(repeated.shown).toHaveLength(0);
         expect(escaped.shown).toHaveLength(0);
-        // The same words in the trace and the same on the wire as for a name written twice alike.
         const words = (run: FormRun) => run.trace.map((line) => line.replace(/^\d+ /, "")).filter((line) => /elicit|input request|MCP/i.test(line));
         expect(words(escaped)).toEqual(words(repeated));
         const sent = (run: FormRun) => run.wire.filter((message) => message.method === undefined || message.params?.inputResponses !== undefined);
@@ -11040,10 +10652,6 @@ describe("acp: model-independent", () => {
           confirm: { action: "accept", content: { confirmed: true } },
         });
         expect(calls[1]?.params?.requestState).toBe("opaque");
-        // A shared server hears the union of its sessions' question UIs, which
-        // the owner declares as form and URL. A session that runs its own copy,
-        // as on a home whose owner socket path is too long, declares only what
-        // this editor did: form.
         expect([
           { elicitation: { form: {} } },
           { elicitation: { form: {}, url: {} } },
@@ -11058,16 +10666,12 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  // An editor's answer in a `format: "uri"` field is held to the rule for an MCP server's URL: `std.Uri` alone took a
-  // bracketed host that is no IPv6 literal, and fx sent it to the server as the answer.
   for (const row of [
     { format: "uri", input: "http://[::1]:8080/x", refused: false },
     { format: "uri", input: "https://[]/x", refused: true },
     { format: "uri", input: "http://[::1]evil.test:8080/x", refused: true },
-    // `std.Uri` also keeps a space or a control character.
     { format: "uri", input: "https://example.test/x\r\nX-Injected: 1", refused: true },
     { format: "uri", input: "https://example.test/my path", refused: true },
-    // A `format: "email"` answer refuses a space and every control byte, as a uri answer does.
     { format: "email", input: "user@example.test", refused: false },
     { format: "email", input: "us er@example.test", refused: true },
     { format: "email", input: "user@example.test\r\nX-Injected: 1", refused: true },
@@ -11122,7 +10726,6 @@ describe("acp: model-independent", () => {
             .filter((message) => message.method === "tools/call");
           if (row.refused) {
             expect(texts.filter((text) => text.includes(declined))).toHaveLength(1);
-            // The server is not sent the answer.
             expect(calls).toHaveLength(1);
           } else {
             expect(texts.join("")).not.toContain("fx declined it");
@@ -11194,9 +10797,6 @@ describe("acp: model-independent", () => {
         expect(sawDirectRequest).toBe(true);
         expect(directRequests).toHaveLength(1);
 
-        // The end of input while the prompt runs closes fx at once
-        // (`tests/tla/acp_eof/AcpEof.tla` EofLeavesRunningTurnOpen), and the
-        // MCP server does not outlive it.
         client.endStdin();
         expect(await client.waitForExit(TIMEOUT)).toBe(0);
         expect(client.hookEvents.some(event => event.type === "wait.end")).toBe(false);
@@ -11233,9 +10833,6 @@ describe("acp: model-independent", () => {
         sendPrompt(client, 5, "Write a file that requires permission.");
         await waitForPath(boundary.permissionReady, 5_000);
 
-        // The end of input while the prompt runs closes fx at once, before
-        // the held permission request begins (`tests/tla/acp_eof/AcpEof.tla`
-        // EofLeavesRunningTurnOpen).
         client.endStdin();
         expect(await client.waitForExit(5_000)).toBe(0);
         expect(client.stderr).toBe("");
@@ -11486,7 +11083,6 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  // The user hears that fx declined the form, on the path the client's capabilities pick, in fx's words alone.
   for (const advertised of [true, false]) {
     test(
       `a form fx refuses is told to ${advertised ? "an editor that shows notices as a session notice" : "an editor with no notices as an operational message"}`,
@@ -11536,18 +11132,14 @@ describe("acp: model-independent", () => {
             .filter((update) => update.sessionUpdate === "agent_message_chunk")
             .map((update) => update.content?.text ?? "");
           if (advertised) {
-            // The session notice path: one notice, and nothing in the conversation.
             expect(notices.map((notice) => notice.title)).toEqual([declined]);
             expect(notices[0].severity).toBe("info");
             expect(texts.join("")).not.toContain("fx declined it");
           } else {
-            // The operational message path: no notice update, one message.
             expect(notices).toEqual([]);
             expect(texts.filter((text) => text.includes(declined))).toHaveLength(1);
           }
-          // The form was still declined: the call did not go on.
           expect(gateway.requests.map((request) => request.body).join("\n")).not.toContain("continued after elicitation");
-          // fx's reason only: no field, value or control byte of the server's form.
           expect(JSON.stringify(prompt.messages)).not.toContain(sentinel);
           expect(JSON.stringify(prompt.messages)).not.toContain("accessToken");
           expect(client.stderr).not.toContain(sentinel);
@@ -11562,9 +11154,6 @@ describe("acp: model-independent", () => {
     );
   }
 
-  // One rule reads the URL of a URL question, in the engine and in core: a URL fx will not open is declined and says why,
-  // and a string that is no URL is refused as unreadable. `127.0.0.2` and `a.localhost` were declined with a form's
-  // words, and `http://example.test/x` was refused as unreadable, before the engine took core's rule.
   const urlQuestionRows = [
     { url: "http://example.test/x", kind: "unsafe" },
     { url: "ftp://example.test/x", kind: "unsafe" },
@@ -11624,7 +11213,6 @@ describe("acp: model-independent", () => {
 
             const prompt = await runPrompt(client, "Call the MCP tool that asks for a URL.", TIMEOUT);
             expect(prompt.promptResult.result.stopReason).toBe("end_turn");
-            // The editor is never asked to open it.
             expect(directRequests).toHaveLength(0);
             const texts = prompt.messages
               .map((message) => message.params?.update)
@@ -11632,7 +11220,6 @@ describe("acp: model-independent", () => {
               .map((update) => update.content?.text ?? "");
             if (row.kind === "unsafe") expect(texts.filter((text) => text.includes(unsafeNotice))).toHaveLength(1);
             else expect(texts.join("")).not.toContain("fx declined it");
-            // What the server received.
             if (fixture) {
               expect(fixture.elicitationResponses).toHaveLength(1);
               if (row.kind === "unsafe") {
@@ -11642,7 +11229,6 @@ describe("acp: model-independent", () => {
               }
             } else {
               const wire = readFileSync(wirePath, "utf8").trim().split("\n").map((line) => JSON.parse(line).message as Record<string, any>);
-              // No retry: the server is not answered a round fx did not take.
               expect(wire.filter((message) => message.method === "tools/call")).toHaveLength(1);
               const toolResult = acpToolResultText(gateway.requests[2]!.body, "call_url");
               if (row.kind === "unsafe") expect(toolResult).toContain("the server asked for input fx can't give");
@@ -11661,8 +11247,6 @@ describe("acp: model-independent", () => {
     }
   }
 
-  // The same rule reads the URL of a 2025 server's -32042 error: an authority that only looks like an IPv6 literal is
-  // refused, and the editor is never asked to open it.
   for (const url of ["https://[]/x", "https://[::1]:foo]"]) {
     test(
       `a -32042 URL question (${JSON.stringify(url)}) from a 2025-11-25 server is refused as unreadable, and never shown`,
@@ -11713,9 +11297,6 @@ describe("acp: model-independent", () => {
     );
   }
 
-  // A server older than 2025-11-25 has no URL questions, so one in its -32042 error is a mode fx cannot take. The user hears
-  // that, and not the words for a form fx cannot show; the call ends with the -32042 error, as it does for any question fx
-  // declines, and the server is sent no answer.
   for (const version of ["2025-03-26", "2025-06-18"] as const) {
     test(
       `a -32042 URL question from a ${version} server is declined as input fx can't take here, and never shown`,
@@ -11757,7 +11338,6 @@ describe("acp: model-independent", () => {
           const declined = "MCP server 'fixture' asked for input, and fx declined it: it asks for input that fx can't take here.";
           expect(texts.filter((text) => text.includes(declined))).toHaveLength(1);
           expect(texts.join("")).not.toContain("fx can't show the form");
-          // What the server and the model got stays as it was.
           expect(fixture.elicitationResponses).toHaveLength(0);
           expect(fixture.toolCallCalls).toBe(1);
           expect(acpToolResultText(gateway.requests[2]!.body, "call_url")).toContain("MCP protocol error -32042");
@@ -11872,7 +11452,6 @@ describe("acp: model-independent", () => {
         expect(calls[1]?.params?.inputResponses).toEqual({
           confirm: { action: "accept" },
         });
-        // fx sends the spec's opaque string back as it came.
         expect(calls[1]?.params?.requestState).toEqual("opaque");
         expect(calls[1]?.params?.name).toBe(calls[0]?.params?.name);
         expect(calls[1]?.params?.arguments).toEqual(calls[0]?.params?.arguments);
@@ -12395,9 +11974,6 @@ describe("acp: model-independent", () => {
         await client.request("session/set_mode", { modeId: "auto" }, 3);
         await runMcpToolPrompt(client, gateway, "call_first", "FIRST_RUNTIME:one");
 
-        // A replacement whose server can't start still opens and replaces
-        // the first session: the first server exits, and the model hears the
-        // new one is unavailable, never the first one's tool.
         const brokenReplacement = await client.request(
           "session/new",
           {
@@ -12523,8 +12099,6 @@ describe("acp: model-independent", () => {
           },
           6,
         ) as any;
-        // Servers start when first used, so a session whose server can't
-        // start still opens; the model hears it is unavailable then.
         expect(missingExecutable.error).toBeUndefined();
         await client.readLine();
 
@@ -12550,7 +12124,6 @@ describe("acp: model-independent", () => {
         ) as any;
         expect(created.error).toBeUndefined();
         await client.readLine();
-        // The first prompt loads the supplied server's tools, starting it.
         const started = await runPrompt(client, "Start the supplied server.", TIMEOUT);
         expect(started.promptResult.result.stopReason).toBe("end_turn");
         await waitForPath(suppliedPid, 5_000);
@@ -12744,9 +12317,6 @@ describe("acp: model-independent", () => {
         client.endStdin();
         expect(await client.waitForExit(LIVE_TIMEOUT)).toBe(0);
         await expectMcpProcessExited(pidPath);
-        // The end of input while the call runs closes fx, which leaves the
-        // turn open for the next launch; the server's exit above shows
-        // nothing was left running.
         const trace = readFileSync(tracePath, "utf8");
         expect(trace).toContain("event=closing cause=end_of_input");
         expect(trace).not.toContain("cancel_requested source=acp");
@@ -12958,8 +12528,6 @@ describe("acp: model-independent", () => {
       expect(gateway.requests).toHaveLength(turnEnd + 2);
       expectAcpPromptExtends(gateway.requests[turnEnd]!.body, gateway.requests[turnEnd + 1]!.body);
 
-      // A reloaded session replays what the user saw and nothing fx sent on
-      // its own: neither the notice nor the marker that saves it.
       await client.close();
       client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
       await client.request("initialize", { protocolVersion: 1 }, 10);
@@ -13002,8 +12570,6 @@ describe("acp: model-independent", () => {
       new Response("vision unavailable", { status: 502 }),
       new Response("vision unavailable", { status: 502 }),
       new Response("vision unavailable", { status: 502 }),
-      // The request after the notice parks here; the process dies while it is
-      // in flight.
       held.response,
       finalText("ACP_RECOVERED_ANSWER"),
     ], {
@@ -13040,7 +12606,6 @@ describe("acp: model-independent", () => {
         }
         loaded.push(message);
       }
-      // The reopened turn shows the user's prompt, never fx's own notice.
       expect(JSON.stringify(loaded)).toContain("Describe logo.png.");
       expect(JSON.stringify(loaded)).not.toContain(outageNotice);
       expect(JSON.stringify(loaded)).not.toContain("fx_recovery_prompt");
@@ -13060,7 +12625,6 @@ describe("acp: model-independent", () => {
   test("ACP keeps a failed turn's image blob, and a new image prompt after reload goes on", async () => {
     const root = createIsolatedRoot("fx-acp-checkpoint-image-");
     const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
-    // The failed turn is dropped, so the new image after reload is image 1.
     const gateway = startFakeGateway([
       finalText("INVALID_FINAL_WITHOUT_VISION"),
       fakeGatewayToolCall("recover_vision", "vision", { image_ids: [1], focus: "describe" }),
@@ -13075,8 +12639,6 @@ describe("acp: model-independent", () => {
         { type: "image", data: imageData, mimeType: "image/png" },
       ], TIMEOUT);
       expect(JSON.stringify(failed)).toContain("RequiredVisionToolCallMissing");
-      // The failed turn keeps its image as the session's blob, which its
-      // saved prompt names by hash, without the image's bytes (D89).
       const imageBytes = Buffer.from(imageData, "base64");
       const hash = createHash("sha256").update(imageBytes).digest("hex");
       expect(readFileSync(join(sessionDir(root.home, sessionId), "blobs", hash))).toEqual(imageBytes);
@@ -13146,7 +12708,6 @@ describe("acp: model-independent", () => {
         expect(gateway.requests).toHaveLength(1);
         expect(gateway.requests[0]!.body).toContain("image/png");
         expect(gateway.requests[0]!.body).toContain(imageData);
-        // The request names the session's blob of the image (D79).
         const imageBytes = Buffer.from(imageData, "base64");
         const blob = join(sessionDir(root.home, sessionId), "blobs", createHash("sha256").update(imageBytes).digest("hex"));
         expect(gateway.requests[0]!.body).toContain("[Image #1 (image/png) is saved at ");
@@ -13576,8 +13137,6 @@ describe("acp: model-independent", () => {
       const root = createIsolatedRoot("fx-acp-image-replay-missing-");
       const gateway = startFakeGateway([]);
       try {
-        // A session an older fx saved with a prompt image, whose image file
-        // is gone; loading converts it.
         const [sessionId] = copyV1Fixture(root.home, "image", 1, root.workspace) as [string];
         const imageDir = join(root.home, ".fx", "sessions", sessionId, "images");
         const snapshots = readdirSync(imageDir);
@@ -13657,7 +13216,6 @@ describe("acp: model-independent", () => {
             (message: any) => message.method === "session/request_permission",
           );
           expect(asked).toHaveLength(1);
-          // A 401 is not sent again; the person sees why fx asks.
           expect(asked[0].params.toolCall.content).toEqual([{
             type: "content",
             content: {
@@ -13977,8 +13535,6 @@ describe("acp: model-independent", () => {
     async () => {
       const root = createIsolatedRoot("fx-acp-terminal-failure-");
       const boundary = createPromptTerminalBoundary(root.root);
-      // The provider ends the stream with an error fx must not resend, so
-      // the prompt fails.
       const gateway = startFakeGateway([
         fakeGatewaySse([
           {
@@ -14036,8 +13592,6 @@ describe("acp: model-independent", () => {
     "content filter that blocks every resend ends the prompt as refused and leaves the server usable",
     async () => {
       const root = createIsolatedRoot("fx-acp-content-filter-refused-");
-      // fx resends a blocked reply three times; the fourth block ends the
-      // prompt as refused and asks the user to change the request.
       const gateway = startFakeGateway(
         Array.from({ length: 4 }, () =>
           fakeGatewaySse([
@@ -14436,7 +13990,6 @@ describe("acp: model-independent", () => {
       (client as any).proc.stdin!.write(`{"jsonrpc":"2.0","id":101,"method":"initialize","params":${deep}}\n`);
       const refused = await readResponse(client, 101) as any;
       expect(refused.error.code).toBe(-32600);
-      // Without a gateway key, initialize answers with an error; the answer still carries its id.
       const next = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 9999) as any;
       expect(next.id).toBe(9999);
       expect(client.closed).toBe(false);
@@ -14454,7 +14007,6 @@ describe("acp: model-independent", () => {
       (client as any).proc.stdin!.write(`{"jsonrpc":"2.0","id":101,"method":"initialize","params":${deep}}\n`);
       const answered = await readResponse(client, 101) as any;
       expect(answered.id).toBe(101);
-      // This frame is itself an initialize, so the next one answers that the connection already started.
       const next = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 9999) as any;
       expect(next.id).toBe(9999);
       expect(client.closed).toBe(false);
@@ -14485,7 +14037,6 @@ describe("acp: model-independent", () => {
           method: "initialize",
           params: { protocolVersion: 1, clientCapabilities: {} },
         });
-        // The first line fx writes must answer the request: a notification gets no reply.
         const first = await client.readLine() as any;
         expect(first.id).toBe(9999);
         expect(client.closed).toBe(false);
@@ -14532,7 +14083,6 @@ describe("acp: model-independent", () => {
           });
           const first = await client.readLine() as any;
           expect(first.id).toBe(9999);
-          // The command-line flag wins over the environment, so the trace goes only to --log-file.
           expect(existsSync(flagPath)).toBe(true);
           expect(readFileSync(flagPath, "utf8")).toContain("too-deep notification dropped method=session/cancel");
           expect(existsSync(envPath)).toBe(false);
@@ -14560,7 +14110,6 @@ describe("acp: model-independent", () => {
         method: "initialize",
         params: { protocolVersion: 1, clientCapabilities: {} },
       });
-      // A frame that also carries a result is not a notification, so it is answered even with no id.
       const refused = await client.readLine() as any;
       expect(refused.id).toBeNull();
       expect(refused.error.code).toBe(-32600);
@@ -14658,8 +14207,6 @@ describe("acp: model-independent", () => {
   test(
     "unknown method returns error -32601",
     async () => {
-      // Its own profile and fake gateway, as the other tests here use: the
-      // developer's profile can select a provider that refuses initialize.
       const root = createIsolatedRoot("fx-acp-unknown-method-");
       const gateway = startFakeGateway([]);
       try {
@@ -14979,8 +14526,6 @@ describe("acp: model-independent", () => {
           env: fakeGatewayEnv(root, gateway),
         });
         await client.request("initialize", { protocolVersion: 1 }, 3);
-        // fx waits for the owner's lock before it says the session is busy:
-        // about 3 s here, and past 10 s on a slow PGSO runner.
         const contendedLoad = await client.request(
           "session/load",
           { sessionId, mcpServers: [] },
@@ -15444,7 +14989,6 @@ describe("acp: model-independent", () => {
     async () => {
       const root = createIsolatedRoot("fx-acp-length-tool-");
       const sentinelPath = join(root.workspace, "command-must-not-run.txt");
-      // Two notes, then the third cut reply in a row ends the turn.
       const gateway = startFakeGateway([1, 2, 3].map(() =>
         lengthLimitedCommandCall("printf executed > command-must-not-run.txt")
       ));
@@ -15501,8 +15045,6 @@ describe("acp: model-independent", () => {
         );
 
         expect(result.promptResult.result.stopReason).toBe("max_tokens");
-        // Each empty cut reply gets a note with an output limit, the third
-        // ends the turn, and no request asks for a summary.
         expect(gateway.requests).toHaveLength(5);
         expect(JSON.parse(gateway.requests[2]!.body).maxOutputTokens).toBeUndefined();
         const retryLimit = JSON.parse(gateway.requests[3]!.body).maxOutputTokens;
@@ -15593,8 +15135,6 @@ describe("acp: model-independent", () => {
     async () => {
       const root = createIsolatedRoot("fx-acp-image-second-prompt-");
       const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
-      // The default fake model has no image input, so the first request lists
-      // the image on the user's message and the model reads it through Vision.
       const gateway = startFakeGateway([
         fakeGatewayToolCall("vision_1", "vision", { image_ids: [1], focus: "describe" }),
         finalText(JSON.stringify({ images: [{ image_id: 1, status: "ok", summary: "small fixture", visible_text: [], details: [] }] })),
@@ -15743,8 +15283,6 @@ describe("acp: model-independent", () => {
           }
           expect(available).not.toContain(distractorDescription);
           expect(available).not.toContain("Omitted skills:");
-          // The menu says once that it shortened to fit; the kept menu
-          // doesn't say it again.
           expect(JSON.stringify(result.messages).includes("toolbox menu shortened to fit skill_catalog_bytes")).toBe(index === 0);
           catalogs.push(available.replace(/skill:[0-9a-f]{16}:/g, "skill:turn:"));
         }
@@ -16053,16 +15591,12 @@ describe("acp: model-independent", () => {
         client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
         const sessionId = await startAutoSession(client);
 
-        // Turn 1 attaches nothing, so no folder's rules are in play yet.
         await runPrompt(client, "Hello.", TIMEOUT);
         expect(gateway.requests).toHaveLength(1);
         const first = gateway.requests[0]!.body;
         expect(first).toContain("ACP_ATTACH_ROOT_RULE");
         expect(first).not.toContain("ACP_ATTACH_DOCS_RULE");
 
-        // Turn 2 attaches a file from a folder the session has not seen. The
-        // request opens with everything turn 1 sent, instructions included,
-        // and the folder's rules end the turn's own message, once.
         const second = await runPromptBlocks(client, [
           { type: "text", text: "Look at this file." },
           attach("docs", "a.md"),
@@ -16076,8 +15610,6 @@ describe("acp: model-independent", () => {
         expect(acpLatestPromptText(secondBody).trimEnd().endsWith(docsBlock)).toBe(true);
         expect(acpLatestPromptText(secondBody)).toContain("ATTACHED_a.md");
 
-        // Another file from the same folder: turn 2's message comes back as
-        // it was, and this turn's message ends with the reminder line.
         await runPromptBlocks(client, [
           { type: "text", text: "And this one?" },
           attach("docs", "b.md"),
@@ -16090,8 +15622,6 @@ describe("acp: model-independent", () => {
         expect(acpLatestPromptText(thirdBody).trimEnd().endsWith(acpRulesReminder("docs"))).toBe(true);
         await client.close();
 
-        // A new process loads the session. Its next request still opens with
-        // everything the last one carried, and the saved note is not sent again.
         client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
         await client.request("initialize", { protocolVersion: 1 }, 10);
         client.send({
@@ -16100,7 +15630,7 @@ describe("acp: model-independent", () => {
           method: "session/load",
           params: { sessionId, cwd: root.workspace, mcpServers: [] },
         });
-        while (((await client.readLine()) as any).id !== 11) { /* replayed history */ }
+        while (((await client.readLine()) as any).id !== 11) {  }
         await client.request("session/set_mode", { modeId: "auto" }, 12);
         await runPrompt(client, "Anything else?", TIMEOUT);
         const fourthBody = gateway.requests[3]!.body;
@@ -16108,9 +15638,6 @@ describe("acp: model-independent", () => {
         expectPromptExtends(thirdBody, fourthBody);
         expect(occurrenceCount(fourthBody, "ACP_ATTACH_DOCS_RULE")).toBe(1);
 
-        // After the load, a file from the saved folder still gets only the
-        // reminder, and a file from a new folder brings its own rules, both
-        // at the end of the message.
         await runPromptBlocks(client, [
           { type: "text", text: "Compare these." },
           attach("docs", "c.md"),
@@ -16147,7 +15674,6 @@ describe("acp: model-independent", () => {
       writeFileSync(join(root.external, "AGENTS.md"), "ACP_NOT_WS_EXTERNAL_RULE\n");
       writeFileSync(join(root.external, "outside.md"), "outside\n");
       const remoteUri = "https://example.test/docs/reference.md";
-      // A parent segment makes the URI no workspace file, though it names one.
       const dotDotUri = `${pathToFileURL(docs).href}/../docs/a.md`;
       const gateway = startFakeGateway([finalText("ACP_NOT_WS_ONE"), finalText("ACP_NOT_WS_TWO")]);
       let client: AcpClient | undefined;
@@ -16165,14 +15691,11 @@ describe("acp: model-independent", () => {
         ], TIMEOUT);
         expect(second.promptResult.result.stopReason).toBe("end_turn");
         const body = gateway.requests[1]!.body;
-        // The instructions do not move, and nothing here brings a folder's rules.
         expect(acpInstructions(body)).toBe(acpInstructions(first));
         expectPromptExtends(first, body);
         expect(body).not.toContain("ACP_NOT_WS_DOCS_RULE");
         expect(body).not.toContain("ACP_NOT_WS_EXTERNAL_RULE");
         expect(acpConversation(body)).not.toContain("<scoped-rules");
-        // The sources fx could not use still get their omission records, now
-        // in the note at the end of the turn's message, and the user's notice.
         const latest = acpLatestPromptText(body);
         expect(latest).toContain(`<project-rules-omitted from="${remoteUri}" reason="unsafe target" />`);
         expect(latest).toContain(`from="${dotDotUri}" reason="unsafe target" />`);
@@ -16292,13 +15815,11 @@ describe("acp: model-independent", () => {
         await runPrompt(client, "Hello.", TIMEOUT);
         const result = await runPromptBlocks(client, [{ type: "text", text: "Look." }, attach("a.md")], TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
-        // The failed request and its retry are the same request.
         expect(gateway.requests).toHaveLength(3);
         expect(gateway.requests[2]!.body).toBe(gateway.requests[1]!.body);
         expect(acpInstructions(gateway.requests[2]!.body)).toBe(acpInstructions(gateway.requests[0]!.body));
         expect(occurrenceCount(gateway.requests[2]!.body, "ACP_RETRY_RULE")).toBe(1);
 
-        // The retried turn saved its note: the next attachment gets a reminder.
         await runPromptBlocks(client, [{ type: "text", text: "And this?" }, attach("b.md")], TIMEOUT);
         const last = gateway.requests[3]!.body;
         expectPromptExtends(gateway.requests[2]!.body, last);
@@ -16382,13 +15903,11 @@ describe("acp: model-independent", () => {
         const body = gateway.requests[1]!.body;
         expect(acpInstructions(body)).toBe(acpInstructions(first));
         expectPromptExtends(first, body);
-        // The scoped-rules cap holds, and the folders it left out are named.
         const latest = acpLatestPromptText(body);
         expect(occurrenceCount(latest, "<scoped-rules from=")).toBe(32);
         expect(latest).toContain('reason="selection cap"');
         expect(latest.length).toBeLessThan(128 * 1024);
 
-        // The same attachments again: nothing grows without bound.
         await runPromptBlocks(client, [{ type: "text", text: "Again." }, ...resources], TIMEOUT);
         const again = gateway.requests[2]!.body;
         expect(acpInstructions(again)).toBe(acpInstructions(first));
@@ -16419,7 +15938,6 @@ describe("acp: model-independent", () => {
       });
       const gateway = startFakeGateway([
         finalText("ACP_KILL_ONE"),
-        // The request that carries the note never gets an answer.
         () => new Promise<Response>(() => {}),
         finalText("ACP_KILL_THREE"),
         finalText("ACP_KILL_FOUR"),
@@ -16454,13 +15972,11 @@ describe("acp: model-independent", () => {
           method: "session/load",
           params: { sessionId, cwd: root.workspace, mcpServers: [] },
         });
-        while (((await client.readLine()) as any).id !== 11) { /* replayed history */ }
+        while (((await client.readLine()) as any).id !== 11) {  }
         await client.request("session/set_mode", { modeId: "auto" }, 12);
         await runPromptBlocks(client, [{ type: "text", text: "Try again." }, attach("b.md")], TIMEOUT);
         const last = gateway.requests.at(-1)!.body;
         expect(acpInstructions(last)).toBe(acpInstructions(gateway.requests[0]!.body));
-        // The rules the killed turn never saved are not counted as delivered,
-        // and they are not sent twice.
         expect(occurrenceCount(last, "ACP_KILL_RULE")).toBe(1);
         expect(client.stderr).toBe("");
       } finally {
@@ -16533,7 +16049,6 @@ describe("acp: model-independent", () => {
         expect(deferredBody).not.toContain(siblingRule);
         expect(occurrenceCount(deferredBody, rootRule)).toBe(1);
         expect(occurrenceCount(deferredBody, nestedRule)).toBe(1);
-        // The deferred call's result carries the rules it waited for (D93).
         const deferredResult = acpToolResultText(deferredBody, firstCallId);
         expect(deferredResult.startsWith(
           "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.\n\n<scoped-rules from=",
@@ -16627,9 +16142,6 @@ describe("acp: model-independent", () => {
         expect(firstWire).not.toContain("\\u001b");
         expect(readFileSync(target, "utf8")).toBe("first\n");
 
-        // The session grant recorded by allow_always must satisfy the second
-        // write without another round-trip, even though the client would now
-        // reject one.
         client.setPermissionOption("reject_once");
         const second = await runPrompt(client, "Repeat the approved external write.", TIMEOUT);
         expect(
@@ -16698,7 +16210,6 @@ describe("acp: model-independent", () => {
           expect(body).toContain('"name":"read_file"');
           return finalText("child inspection complete");
         }
-        // The child's report starts the parent's next turn.
         if (acpLatestUserIsReport(body)) {
           expect(body).toContain("child inspection complete");
           return finalText("ACP_DIRECT_SUBAGENT_COMPLETE");
@@ -16720,10 +16231,8 @@ describe("acp: model-independent", () => {
         const parentSession = await startAutoSession(client, true);
         const result = await runPrompt(client, "Delegate workspace inspection.", TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
-        // The parent's call, the child, the parent after its receipt, and the report turn.
         expect(gateway.requests).toHaveLength(4);
         expect(gateway.requests[0]!.body).toContain('"name":"subagent"');
-        // The report shows on the call that sent the work.
         const reportUpdate = reportUpdatesFor(result.messages, createId).at(-1);
         expect(JSON.stringify(reportUpdate)).toContain("child inspection complete");
         const dispatched = client.hookEvents.find(event => event.type === "delegation" && event.data.phase === "dispatched");
@@ -16764,9 +16273,7 @@ describe("acp: model-independent", () => {
           }
           return finalText(childBodies.length === 1 ? "ACP_CHILD_REPORT" : "ACP_CHILD_SAW");
         }
-        // A turn's step after its own subagent call ends that turn.
         if (body.includes('"acp_later"') || (body.includes('"acp_delegate"') && !acpLatestUserIsReport(body))) return finalText("ACP_PARENT_OK");
-        // The child's report starts main's next turn, which sends the image on.
         if (acpLatestUserIsReport(body) && !sentImage) {
           sentImage = true;
           return fakeGatewayToolCall("acp_later", "subagent", { request: { action: "message", agent: "polish", message: "ACP_LOOK at [Image #1]." } });
@@ -16788,8 +16295,6 @@ describe("acp: model-independent", () => {
           { type: "image", data: imageData, mimeType: "image/png" },
         ], TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
-        // The report starts main's next turn after this prompt ends; the test's
-        // timeout bounds the wait.
         await looked;
         const blob = join(sessionDir(root.home, sessionId), "blobs", createHash("sha256").update(Buffer.from(imageData, "base64")).digest("hex"));
         expect(lookedAt.includes("ACP_LOOK at [Image #1 (image/png) is saved at "), "the subagent's message names the saved image").toBe(true);
@@ -16836,11 +16341,9 @@ describe("acp: model-independent", () => {
         });
         await startAutoSession(client, true);
         const result = await runPrompt(client, "Delegate the question.", TIMEOUT);
-        // A question that reached the client would hold the turn, not end it.
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         for (const deadline = Date.now() + 30_000; childBodies.length < 2 && Date.now() < deadline;) await Bun.sleep(50);
         expect(childBodies[1]).toContain("fx sent your question to your parent, not to the user.");
-        // The parent reads it as the child's message, in this prompt or the next.
         if (!parentBodies.some((body) => body.includes("ACP_PICK a side"))) await runPrompt(client, "Any news?", TIMEOUT);
         const asked = parentBodies.find((body) => body.includes("ACP_PICK a side"));
         expect(asked).toBeDefined();
@@ -16861,8 +16364,6 @@ describe("acp: model-independent", () => {
     async () => {
       const root = createIsolatedRoot("fx-acp-session-profile-");
       try {
-        // The directory fx acp started in has a `reviewer` that searches; the
-        // session's workspace has one that reads.
         writeAcpProfile(root.workspace, "reviewer", { description: "Searches the process directory", tools: ["glob_files"] });
         writeAcpProfile(root.external, "reviewer", { description: "Reads the session workspace", tools: ["read_file"] });
         const run = await askForReviewerFromSessionWorkspace(root);
@@ -16904,8 +16405,6 @@ describe("acp: model-independent", () => {
       try {
         writeAcpProfile(root.workspace, "reviewer", { description: "Searches the process directory", tools: ["glob_files"] });
         const run = await askForReviewerFromSessionWorkspace(root);
-        // The session's workspace has no `reviewer`, so no subagent starts in
-        // another directory's.
         expect(run.delegated).toContain("profile_unavailable");
         expect(run.delegated).toContain("no profile named 'reviewer'");
         expect(run.childBodies).toHaveLength(0);
@@ -16941,7 +16440,6 @@ describe("acp: model-independent", () => {
         }
         if (body.includes("main_approve") && !acpLatestUserIsReport(body)) return finalText("MAIN_APPROVED");
         if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
-        // Main ends the turn that delegated; the child's note wakes its next.
         if (body.includes("main_delegate")) return finalText("MAIN_SENT");
         return fakeGatewayToolCall("main_delegate", "subagent", {
           request: { action: "message", agent: "writer", message: "Write the file." },
@@ -16957,22 +16455,16 @@ describe("acp: model-independent", () => {
         const run = await runPrompt(client, "Delegate the write.", TIMEOUT);
 
         expect(run.promptResult.result.stopReason).toBe("end_turn");
-        // The client is asked about the child's waiting call, which main's own
-        // check put in front of it (RULES.md R4.1, R4.3).
         const permissions = run.messages.filter(
           (message: any) => message.method === "session/request_permission",
         );
         expect(permissions).toHaveLength(1);
-        // The card is the child's own, named for it, so it cannot reuse one of
-        // main's cards.
         expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:writer:child_write");
         expect(permissions[0]!.params.toolCall.name).toBe("write_file");
         expect(permissions[0]!.params.toolCall.rawInput).toEqual({
           path: target,
           content: "ACP_PARENT_APPROVED\n",
         });
-        // The child's call is published as a pending tool call under that id
-        // before the request, so the client can place the question on it.
         const pendingIndex = run.messages.findIndex(
           (message: any) =>
             message.params?.update?.toolCallId === "subagent:writer:child_write" &&
@@ -16982,8 +16474,6 @@ describe("acp: model-independent", () => {
         expect(pendingIndex).toBeGreaterThanOrEqual(0);
         expect(pendingIndex).toBeLessThan(permissionIndex);
         expect(String(run.messages[pendingIndex]?.params.update.title)).toContain("writer");
-        // The check's answer finishes the card, so the turn's end does not
-        // report it as a call whose completion went missing.
         expect(run.messages.some(
           (message: any) =>
             message.params?.update?.toolCallId === "subagent:writer:child_write" &&
@@ -17025,7 +16515,6 @@ describe("acp: model-independent", () => {
         }
         if (body.includes("main_approve") && !acpLatestUserIsReport(body)) return finalText("MAIN_APPROVED");
         if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
-        // Main ends the turn that delegated; the child's note wakes its next.
         if (body.includes("main_delegate")) return finalText("MAIN_SENT");
         return fakeGatewayToolCall("main_delegate", "subagent", {
           request: { action: "message", agent: "writer", message: "Write the file." },
@@ -17047,14 +16536,12 @@ describe("acp: model-independent", () => {
         expect(permissions).toHaveLength(1);
         expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:writer:child_write");
         expect(existsSync(target)).toBe(false);
-        // A refused check fails the card with its reason, not as a missing one.
         expect(run.messages.some(
           (message: any) =>
             message.params?.update?.toolCallId === "subagent:writer:child_write" &&
             message.params.update.status === "failed",
         )).toBe(true);
         expect(childBodies).toHaveLength(2);
-        // The child reads the client's refusal as its action's result.
         expect(childBodies[1]!).toContain("Permission denied by user");
         expect(client.stderr).toBe("");
       } finally {
@@ -17684,7 +17171,6 @@ describe("acp: model-independent", () => {
       let first: AcpClient | undefined;
       let second: AcpClient | undefined;
       try {
-        // The first run starts in the session's workspace.
         first = await AcpClient.create({ cwd: root.external, env: fakeGatewayEnv(root, gateway) });
         await first.request("initialize", { protocolVersion: 1 }, 1);
         const created = await first.request("session/new", { cwd: root.external, mcpServers: [] }, 2) as any;
@@ -17696,8 +17182,6 @@ describe("acp: model-independent", () => {
         expect(acpPromptText(childBodies[0]!)).toContain(marker);
         await first.close();
 
-        // The second starts in a directory with no profiles and opens the
-        // same session by naming its workspace.
         second = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
         await second.request("initialize", { protocolVersion: 1 }, 10);
         const loaded = await second.request("session/load", {
@@ -17780,7 +17264,6 @@ describe("acp: model-independent", () => {
         });
       };
       const gateway = startFakeGateway([]);
-      // The served catalog lacks gpt-5.4-mini, so the override must fail before any child exists.
       const codex = startAcpFakeCodex({ catalogSlugs: [listedModel, "gpt-5.6-sol"], route });
       writeSeededAcpChatGptLogin(root.home, codex.accessToken);
       try {
@@ -17834,8 +17317,6 @@ describe("acp: model-independent", () => {
         });
       };
       const gateway = startFakeGateway([]);
-      // The first request's 401 refreshes the login, which the server
-      // publishes while the turn still runs.
       const codex = startAcpFakeCodex({ unauthorizedResponses: 1, route });
       writeSeededAcpChatGptLogin(root.home, codex.accessToken);
       try {
@@ -17887,8 +17368,6 @@ describe("acp: model-independent", () => {
         }
         if (acpLatestUserIsReport(body)) return finalText("ACP_WAIT_REPORT_TURN");
         if (body.includes("acp_wait_call")) {
-          // ACP reads its list of subagents at each step, so the step whose
-          // subagent finished also carries a runtime context update.
           const text = acpToolResultText(body, "acp_wait_call");
           const result = /"result":("(?:[^"\\]|\\.)*")/.exec(text);
           waitText = result ? JSON.parse(result[1]!) : text;
@@ -17896,7 +17375,6 @@ describe("acp: model-independent", () => {
           return finalText("ACP_WAIT_TURN_DONE");
         }
         if (body.includes("acp_wait_send")) {
-          // The child ends while main waits for it.
           setTimeout(() => heldChild.resolve(), 300);
           return fakeGatewayToolCall("acp_wait_call", "subagent", { request: { action: "wait" } });
         }
@@ -17914,7 +17392,6 @@ describe("acp: model-independent", () => {
         const result = await runPrompt(client, "Delegate and wait for the report.", TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         expect(waitText).toBe("A report or message arrived. It starts your next turn once this one ends, so end your turn to read it.");
-        // The report then starts the next turn, as before.
         expect(gateway.requests.some((request) => acpLatestUserIsReport(request.body))).toBe(true);
         expect(client.stderr).toBe("");
       } finally {
@@ -17927,18 +17404,12 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  // A session/load or session/resume of the session that is already active
-  // reloads it. Its working subagents go on, and their reports arrive as they
-  // do after a session/cancel: as the session's next turns.
   const reloadChildPrompt = "Remain active until the session is reloaded.";
   const reloadCallId = "acp_reload_child";
 
-  /** The outcomes of the work a session's log records as finished, in order. */
   const reloadChildOutcomes = (home: string, id: string): string[] =>
     (logLines(home, id) as any[]).filter((line) => line.kind === "child_finished").map((line) => line.outcome);
 
-  /** Whether a subagent's approval request is registered and its turn waits for the answer. The hook that
-   * says it asks comes earlier, while the request is still being prepared. */
   const approvalWaitRegistered = (tracePath: string): boolean =>
     existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("approval_wait_registered");
 
@@ -17961,14 +17432,11 @@ describe("acp: model-independent", () => {
           client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
           const sessionId = await startAutoSession(client, true);
           sendPrompt(client, 7301, "Start the subagent that outlives the reload.");
-          // The parent's call, its turn after the receipt, and the held child.
           await waitForCondition("the parent's finished turn and the held child", () => gateway.requests.length === 3, TIMEOUT);
 
-          // The reload names the client's hooks again, as a client that reloads does.
           client.send({ jsonrpc: "2.0", id: 7302, method: via, params: { sessionId, mcpServers: [], _meta: { fx: { hooks: { captureContent: true } } } } });
           const reloaded = await readUntilResponses(client, [7301, 7302], TIMEOUT);
           expect(reloaded.responses.get(7302).error).toBeUndefined();
-          // The reload ends the parent's wait, as a cancel does, and not the child's work.
           expect(reloaded.responses.get(7301).result.stopReason).toBe("cancelled");
 
           heldChild.resolve(finalText("late child completion"));
@@ -17978,12 +17446,10 @@ describe("acp: model-independent", () => {
           const followUp = await runPrompt(client, "Confirm the reloaded session is usable.", TIMEOUT);
           expect(followUp.promptResult.result.stopReason).toBe("end_turn");
           const bodies = gateway.requests.map((request) => request.body);
-          // Nothing says fx stopped the child, and its report arrives once.
           expect(bodies.some((body) => body.includes("fx stopped before it finished"))).toBe(false);
           expect(bodies.filter((body) => acpLatestUserIsReport(body))).toHaveLength(1);
           expect(JSON.stringify(followUp)).toContain("ACP_RELOAD_FOLLOWUP_OK");
           expect(JSON.stringify(followUp)).toContain("ACP_RELOAD_REPORT_SEEN");
-          // The report completes the call that sent the work.
           expect(JSON.stringify(reportUpdatesFor(followUp.messages, reloadCallId).at(-1))).toContain("late child completion");
           const phases = client.hookEvents.filter((event) => event.type === "delegation" && event.data.callId === reloadCallId).map((event) => event.data.phase);
           expect(phases).toContain("completed");
@@ -18028,7 +17494,6 @@ describe("acp: model-independent", () => {
         expect(first.promptResult.result.stopReason).toBe("end_turn");
         expect(JSON.stringify(first)).toContain("ACP_RELOAD_IDLE_REPORT_SEEN");
 
-        // No subagent works, so the reload takes the session's MCP host as it always has.
         const loaded = await client.request("session/load", { sessionId, mcpServers: [] }, 7401) as any;
         expect(loaded.error).toBeUndefined();
 
@@ -18036,9 +17501,7 @@ describe("acp: model-independent", () => {
         const second = await runPrompt(client, "Ask the waiter again.", TIMEOUT);
         expect(second.promptResult.result.stopReason).toBe("end_turn");
         const bodies = gateway.requests.slice(base).map((request) => request.body);
-        // The turn's list of subagents still names the waiter, idle.
         expect(acpPromptText(bodies[0]!)).toContain("- waiter: idle");
-        // The waiter answers its second message with its first exchange in its conversation.
         const childBody = bodies.find((body) => !body.includes('"name":"subagent"') && body.includes("RELOAD_SECOND_TASK"));
         expect(childBody).toBeDefined();
         expect(acpPromptText(childBody!)).toContain("RELOAD_CHILD_FIRST_ANSWER");
@@ -18054,15 +17517,8 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  // ACP asks the same gateway for a session title after the first prompt
-  // (`src/acp/prompt.zig`, `session_titles`), so the fake's request log holds
-  // side calls too: a turn is a request that is not a title call.
   const isTitleCall = (body: string) => body.includes(TITLE_GENERATION_MARKER);
 
-  // When `session/cancel` interrupts main's note turn, the subagent's
-  // unanswered approval stays waiting until the next prompt answers or
-  // cancels it; `session/load` stops that waiting subagent at once so the
-  // session is not left with an orphaned waiter across reload.
   test(
     "ACP session/load stops a subagent that waits for an approval, which session/cancel leaves waiting",
     async () => {
@@ -18077,7 +17533,6 @@ describe("acp: model-independent", () => {
         );
         const noteGate = deferred<Response>();
         const gateway = startDynamicFakeGateway((body) => {
-          // The writer's one request: its write waits for an approval.
           if (!body.includes('"name":"subagent"')) return fileToolCall("child_write", target, "blocked\n");
           if (acpLatestUserIsReport(body)) return finalText("ACP_RELOAD_APPROVAL_REPORT_SEEN");
           if (acpLatestPromptText(body).includes("I wait for your approval to run")) return noteGate.promise;
@@ -18096,8 +17551,6 @@ describe("acp: model-independent", () => {
           const sessionId = await startAutoSession(acp, true);
           sendPrompt(acp, 7501, "Start the writing subagent.");
           const turns = () => gateway.requests.filter((request) => !isTitleCall(request.body));
-          // Each of the three turns it needs, by content, so a title call that
-          // arrives first cannot make an exact count unreachable.
           await waitForCondition("the parent's finished turn", () => turns().some((request) => request.body.includes("reload_approval_call")), TIMEOUT);
           await waitForCondition("the writer's request", () => turns().some((request) => !request.body.includes('"name":"subagent"')), TIMEOUT);
           await waitForCondition("main's note turn", () => turns().filter((request) => acpLatestPromptText(request.body).includes("I wait for your approval to run")).length === 1, TIMEOUT);
@@ -18117,10 +17570,8 @@ describe("acp: model-independent", () => {
           if (via === "session/cancel") acp.setHoldPermissionRequests(true);
           sendPrompt(acp, 7503, "Report the writer's state.");
           await waitForCondition("the next prompt's first request", () => turns().length > base, TIMEOUT);
-          // Wherever the request puts the turn's list of subagents, it holds the writer's line.
           const note = JSON.stringify(acpGatewayRequest(turns()[base]!.body)).match(/- writer: [^\\"]*/)?.[0] ?? "";
           if (via === "session/cancel") {
-            // The unanswered approval is now sent to the client and waits until the user cancels it.
             let sawPermission = false;
             const deadline = Date.now() + TIMEOUT;
             while (Date.now() < deadline) {
@@ -18137,7 +17588,6 @@ describe("acp: model-independent", () => {
           expect(existsSync(target)).toBe(false);
           seen[via] = { outcomesBefore, note, stopReason: ended.responses.get(7503).result.stopReason, requests: turns().length - base };
           if (via === "session/load") {
-            // The prompt ended by itself: its own turn, then the writer's report, which says it was stopped.
             const reportTurn = turns()[base + 1]!.body;
             expect(acpLatestUserIsReport(reportTurn)).toBe(true);
             expect(reportTurn).toContain("fx stopped before it finished");
@@ -18153,13 +17603,9 @@ describe("acp: model-independent", () => {
           rmSync(root.root, { recursive: true, force: true });
         }
       }
-      // A cancel leaves the writer waiting: nothing finished, and the list names it as still going. (The
-      // hook that says it asks comes just before its phase turns to waiting for an approval, so the list
-      // may still say working.)
       const going = /^- writer: (working|waiting for an approval)\. For: Write the file\.$/;
       expect(seen["session/cancel"]!.outcomesBefore).toEqual([]);
       expect(seen["session/cancel"]!.note).toMatch(going);
-      // A reload ends the wait: the work ended interrupted, and the next prompt needs no cancel.
       expect(seen["session/load"]!.outcomesBefore).toEqual(["interrupted"]);
       expect(seen["session/load"]!.stopReason).toBe("end_turn");
       expect(seen["session/load"]!.requests).toBe(2);
@@ -18179,7 +17625,6 @@ describe("acp: model-independent", () => {
       const holder = deferred<Response>();
       const gateway = startDynamicFakeGateway((body) => {
         if (!body.includes('"name":"subagent"')) {
-          // The writer's write waits for an approval; the other subagent's one request is held.
           return acpPromptText(body).includes("Write the file.") ? fileToolCall("child_write", target, "blocked\n") : holder.promise;
         }
         if (acpLatestUserIsReport(body)) return finalText("ACP_RELOAD_TWO_REPORT_SEEN");
@@ -18205,8 +17650,6 @@ describe("acp: model-independent", () => {
         const sessionId = await startAutoSession(acp, true);
         sendPrompt(acp, 7601, "Start both subagents.");
         const turns = () => gateway.requests.filter((request) => !isTitleCall(request.body));
-        // The parent's two calls and its turn after each, the writer's request,
-        // and main's note turn, each by content.
         await waitForCondition("both subagents' requests", () => turns().filter((request) => !request.body.includes('"name":"subagent"')).length === 2, TIMEOUT);
         await waitForCondition("the parent's calls and main's note turn", () => turns().some((request) => request.body.includes("reload_hold_call")) && turns().filter((request) => acpLatestPromptText(request.body).includes("I wait for your approval to run")).length === 1, TIMEOUT);
         await waitForCondition("the writer's wait for an approval", () => approvalWaitRegistered(tracePath), TIMEOUT);
@@ -18214,10 +17657,8 @@ describe("acp: model-independent", () => {
         acp.send({ jsonrpc: "2.0", id: 7602, method: "session/load", params: { sessionId, mcpServers: [] } });
         const reloaded = await readUntilResponses(acp, [7601, 7602], TIMEOUT);
         expect(reloaded.responses.get(7602).error).toBeUndefined();
-        // The writer's work ended interrupted, and the holder's goes on.
         expect(reloadChildOutcomes(root.home, sessionId)).toEqual(["interrupted"]);
 
-        // The prompt runs the writer's report, then waits for the holder.
         const base = turns().length;
         sendPrompt(acp, 7603, "Confirm the reloaded session is usable.");
         await waitForCondition("the prompt's turn and the writer's report", () => turns().length === base + 2, TIMEOUT);
@@ -18243,7 +17684,6 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
-  /** An MCP fixture server named `name`, which holds each call until `release` exists when `hold` is set. */
   function reloadMcpServer(root: { root: string }, name: string, hold?: { started: string; release: string }) {
     return {
       name,
@@ -18259,11 +17699,9 @@ describe("acp: model-independent", () => {
     };
   }
 
-  /** The gateway for a subagent that calls MCP tools in turn: `calls` are its tool calls by id, then it ends. */
   function reloadMcpGateway(calls: Array<[string, string]>) {
     return startDynamicFakeGateway((body) => {
       if (!body.includes('"name":"subagent"')) {
-        // The child's next call is the first one whose result it has not read yet.
         const next = calls.find(([id]) => !body.includes(`"toolCallId":"${id}"`));
         return next ? fakeGatewayToolCall(next[0], "toolbox", { run: next[1], arguments: { text: next[0] } }) : finalText("RELOAD_MCP_CHILD_DONE");
       }
@@ -18276,7 +17714,6 @@ describe("acp: model-independent", () => {
     });
   }
 
-  /** The text of the result a subagent was given for its call `id`, from the last request it sent. */
   const reloadMcpResult = (gateway: ReturnType<typeof startFakeGateway>, id: string): string => {
     const last = gateway.requests.map((request) => request.body)
       .filter((body) => !body.includes('"name":"subagent"') && body.includes(`"toolCallId":"${id}"`)).at(-1);
@@ -18305,7 +17742,6 @@ describe("acp: model-independent", () => {
         await client.request("session/set_mode", { modeId: "auto" }, 3);
 
         sendPrompt(client, 7601, "Start the subagent that calls MCP tools.");
-        // The subagent's call is out at the server, held.
         await waitForPath(hold.started, TIMEOUT);
         pid = Number(readFileSync(join(root.root, "fixture.pid"), "utf8").trim());
 
@@ -18313,12 +17749,10 @@ describe("acp: model-independent", () => {
         const reloaded = await readUntilResponses(client, [7601, 7602], TIMEOUT);
         expect(reloaded.responses.get(7602).error).toBeUndefined();
         expect(reloaded.responses.get(7601).result.stopReason).toBe("cancelled");
-        // The same server list restarts nothing, and the host stayed where it was.
         expect(Number(readFileSync(join(root.root, "fixture.pid"), "utf8").trim())).toBe(pid);
         expect(processAlive(pid)).toBe(true);
         expect(readFileSync(tracePath, "utf8")).toContain("event=reload_mcp_in_place");
 
-        // The held call ends, and the subagent calls the same tool again: its authority is as it was.
         writeFileSync(hold.release, "");
         await waitForCondition("the subagent's finish", () => reloadChildOutcomes(root.home, sessionId).length > 0, TIMEOUT);
         expect(reloadChildOutcomes(root.home, sessionId)).toEqual(["ok"]);
@@ -18341,9 +17775,6 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
-  // After a server is dropped or changed, the view a working subagent was given
-  // holds no longer: its call on that server ends cancelled, and its later MCP
-  // calls are refused, on every server, with the cause: the servers changed.
   const staleMcpRefusal = (tool: string) =>
     `${tool} is not available to this work: the session's MCP servers changed after it began. Work that starts later sees the current servers.`;
   for (const scenario of ["a removed server and an added one", "a server changed in place", "the only server removed"] as const) {
@@ -18356,7 +17787,6 @@ describe("acp: model-independent", () => {
         const held = reloadMcpServer(root, "fixture", hold);
         const kept = reloadMcpServer(root, "keep");
         const added = reloadMcpServer(root, "extra");
-        // The same name with another config: it has no hold, so it restarts.
         const changed = reloadMcpServer(root, "fixture");
         const before = scenario === "a removed server and an added one" ? [held, kept] : [held];
         const after = scenario === "a removed server and an added one" ? [kept, added] : scenario === "a server changed in place" ? [changed] : [];
@@ -18386,16 +17816,12 @@ describe("acp: model-independent", () => {
           expect(reloaded.responses.get(7611).result.stopReason).toBe("cancelled");
           const reloadTrace = readFileSync(tracePath, "utf8");
           expect(reloadTrace).toContain("event=reload_mcp_in_place");
-          // The model catalog is left as it is while a subagent works.
           expect(reloadTrace).toContain("event=model_catalog_refresh_skipped");
 
-          // The server stops, and the call it held ends cancelled, as the engine says.
           await waitForCondition("the held server to stop", () => !processAlive(pid), TIMEOUT);
           await waitForCondition("the subagent's finish", () => reloadChildOutcomes(root.home, sessionId).length > 0, TIMEOUT);
           expect(reloadChildOutcomes(root.home, sessionId)).toEqual(["ok"]);
           expect(reloadMcpResult(gateway, "child_mcp_held")).toContain('"error":"Cancelled"');
-          // Its later calls meet the view it was admitted with: a server went or changed, so the tools it
-          // was shown no longer hold, and no call reaches a server, kept or added or not.
           for (const [id, tool] of later) expect(reloadMcpResult(gateway, id)).toBe(staleMcpRefusal(tool));
           expect(existsSync(join(root.root, "extra.pid"))).toBe(false);
 
@@ -18415,15 +17841,11 @@ describe("acp: model-independent", () => {
     );
   }
 
-  // Every other lookup of a tool or server the changed view no longer holds says the same: `toolbox
-  // open` of a tool and of a server, and `toolbox search`. (A subagent has MCP tools through toolbox
-  // only: a direct call of one ends the subagent as an unsupported tool before any lookup.)
   test(
     "ACP session/load with a server changed in place gives a subagent's open and search the stale cause too",
     async () => {
       const root = createIsolatedRoot("fx-acp-reload-mcp-lookups-");
       const hold = { started: join(root.root, "call-started"), release: join(root.root, "call-release") };
-      // Behind toolbox, the subagent's menu lists the server and `open` can name it.
       const behind = (server: ReturnType<typeof reloadMcpServer>) => ({ ...server, _meta: { fx: { alwaysLoaded: false } } });
       const held = behind(reloadMcpServer(root, "fixture", hold));
       const changed = behind(reloadMcpServer(root, "fixture"));
@@ -18482,9 +17904,6 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
-  // Closing stdin ends the server while a subagent that the reload kept is inside a shell command. The
-  // subagents stop before the executions they run commands through are torn down, as in the tests for
-  // closing stdin with no reload.
   test(
     "ACP closing stdin after session/load stops a subagent that runs a shell command, and the server exits",
     async () => {
@@ -18506,12 +17925,10 @@ describe("acp: model-independent", () => {
         client.send({ jsonrpc: "2.0", id: 8302, method: "session/load", params: { sessionId, mcpServers: [] } });
         const ended = await readUntilResponses(client, [8301, 8302], TIMEOUT);
         expect(ended.responses.get(8301).result.stopReason).toBe("cancelled");
-        // The reload kept the subagent and its command still runs.
         expect(reloadChildOutcomes(root.home, sessionId)).toEqual([]);
 
         client.endStdin();
         const code = await client.waitForExit(TIMEOUT);
-        // The exit code and stderr together, so a failure shows what the process said.
         expect({ code, stderr: client.stderr }).toEqual({ code: 0, stderr: "" });
         expect(reloadChildOutcomes(root.home, sessionId)).toEqual(["interrupted"]);
       } finally {
@@ -18523,9 +17940,6 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
-  // A session with no MCP host that is loaded again with servers while a
-  // subagent works gets its host set under the lock the subagent reads it with.
-  // The subagent keeps the tools it began with; the next work gets the servers.
   test(
     "ACP session/load gives a session with no MCP servers its first ones while a subagent works, and the next work uses them",
     async () => {
@@ -18535,7 +17949,6 @@ describe("acp: model-independent", () => {
       const firstRequest = deferred<Response>();
       const gateway = startDynamicFakeGateway((body) => {
         if (!body.includes('"name":"subagent"')) {
-          // The subagent's first request is held across the reload; its call then meets the tools it began with.
           return body.includes('"toolCallId":"child_mcp_gain"') ? finalText("RELOAD_GAIN_CHILD_DONE") : firstRequest.promise;
         }
         if (acpLatestUserIsReport(body)) return finalText("ACP_RELOAD_GAIN_REPORT_SEEN");
@@ -18563,7 +17976,6 @@ describe("acp: model-independent", () => {
         sendPrompt(client, 7621, "Start the subagent.");
         await waitForCondition("the parent's finished turn and the subagent's request", () => gateway.requests.length === 3, TIMEOUT);
 
-        // The session has no MCP host, so there is none to reload in place: the new one is set for the session.
         client.send({ jsonrpc: "2.0", id: 7622, method: "session/load", params: { sessionId, mcpServers: [fixture] } });
         const reloaded = await readUntilResponses(client, [7621, 7622], TIMEOUT);
         expect(reloaded.responses.get(7622).error).toBeUndefined();
@@ -18571,7 +17983,6 @@ describe("acp: model-independent", () => {
         expect(gainTrace).not.toContain("event=reload_mcp_in_place");
         expect(gainTrace).toContain("event=model_catalog_refresh_skipped");
 
-        // The subagent goes on with the tools it began with: its call finds no such tool, and no server starts for it.
         firstRequest.resolve(fakeGatewayToolCall("child_mcp_gain", "toolbox", { run: MCP_TOOL_NAME, arguments: { text: "child_mcp_gain" } }));
         await waitForCondition("the subagent's finish", () => reloadChildOutcomes(root.home, sessionId).length > 0, TIMEOUT);
         expect(reloadChildOutcomes(root.home, sessionId)).toEqual(["ok"]);
@@ -18582,7 +17993,6 @@ describe("acp: model-independent", () => {
         expect(followUp.promptResult.result.stopReason).toBe("end_turn");
         expect(JSON.stringify(followUp)).toContain("ACP_RELOAD_GAIN_REPORT_SEEN");
 
-        // The next work uses the new server.
         const next = await runPrompt(client, "Call the new server.", TIMEOUT);
         expect(next.promptResult.result.stopReason).toBe("end_turn");
         const last = gateway.requests.at(-1)!.body;
@@ -18599,9 +18009,6 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
-  // The load leaves the queue of mail alone: the host and its worker stay, as after `session/cancel`.
-  // A message a child sent before the load, which no log of the parent holds, runs once as a turn
-  // after the next prompt, and the report of the child's later finish runs once after it.
   test(
     "ACP session/load of the active session keeps a child's queued message and its later report, each delivered once and in order",
     async () => {
@@ -18628,27 +18035,23 @@ describe("acp: model-independent", () => {
         client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
         const sessionId = await startAutoSession(client);
 
-        // The child's first request is out, and the prompt that waited for it is cancelled.
         const base = gateway.requests.length;
         sendPrompt(client, 8201, "Start the mailing subagent.");
         await waitForCondition("the parent's finished turn and the child's first request", () => gateway.requests.length >= base + 3, TIMEOUT);
         client.send({ jsonrpc: "2.0", id: 8202, method: "session/cancel", params: {} });
         const stopped = await readUntilResponses(client, [8201, 8202], TIMEOUT);
         expect(stopped.responses.get(8201).result.stopReason).toBe("cancelled");
-        // No prompt waits now, so the message the child sends is queued. Its next request is the proof that it was sent.
         firstRequest.resolve(fakeGatewayToolCall(noteCallId, "subagent", { request: { action: "message", agent: "parent", message: note } }));
         await waitForCondition("the child's request after its message", () => gateway.requests.length >= base + 4, TIMEOUT);
 
         const loadBase = gateway.requests.length;
         const loaded = await client.request("session/load", { sessionId, mcpServers: [] }, 4) as any;
         expect(loaded.error).toBeUndefined();
-        // The load stopped nothing: the child works on, and finishes when its held request is answered.
         expect(reloadChildOutcomes(root.home, sessionId)).toEqual([]);
         afterNote.resolve(finalText("MAILER_DONE_5521"));
         await waitForCondition("the child's finish", () => reloadChildOutcomes(root.home, sessionId).length > 0, TIMEOUT);
         expect(reloadChildOutcomes(root.home, sessionId)).toEqual(["ok"]);
 
-        // The prompt after the load runs its own turn, then the child's message, then its report: each once, in that order.
         const run = await runPrompt(client, "Confirm the session is usable.", TIMEOUT);
         expect(run.promptResult.result.stopReason).toBe("end_turn");
         const bodies = gateway.requests.slice(loadBase).map((request) => request.body).filter((body) => !isChild(body));
@@ -18673,11 +18076,6 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
-  // `session/set_config_option` sets the session's provider, model and credential and frees what
-  // they held, which a subagent's model steps read. A prompt is not what holds the switch back from
-  // a working subagent: `session/cancel` ends the prompt and the subagent works on. The subagent
-  // reads the route it began with from a copy it took under the lock the switch sets it under.
-  // Run under ThreadSanitizer, a read of the session's own route here is a data race.
   test(
     "ACP session/set_config_option switches the provider while a subagent waits at a model step, and the subagent finishes on the route it began with",
     async () => {
@@ -18707,27 +18105,22 @@ describe("acp: model-independent", () => {
 
         sendPrompt(client, 8101, "Start the router subagent.");
         await waitForCondition("the subagent's first model request", () => childSteps === 1, TIMEOUT);
-        // The prompt waits for the subagent's report. The cancel ends it, and the subagent works on.
         client.send({ jsonrpc: "2.0", id: 8102, method: "session/cancel", params: {} });
         const ended = await readUntilResponses(client, [8101], TIMEOUT);
         expect(ended.responses.get(8101).result.stopReason).toBe("cancelled");
 
-        // The provider switch frees the model, the key, the account and the catalog the session held.
         const switched = await client.request("session/set_config_option", { configId: "provider", value: "remote" }, 8103) as any;
         if (switched.error) throw new Error(JSON.stringify(switched));
         expect(optionValue(switched, "provider")).toBe("remote");
         expect(optionValue(switched, "model")).toBe("remote-model");
-        // The model option frees the string the session held for its model.
         const remodeled = await client.request("session/set_config_option", { configId: "model", value: "unlisted-model" }, 8104) as any;
         if (remodeled.error) throw new Error(JSON.stringify(remodeled));
         expect(optionValue(remodeled, "model")).toBe("unlisted-model");
 
-        // The held model step answers with a tool call, so the subagent takes a second step after the switch.
         held.resolve(configuredToolCompletion("local-model", "read_file", { path: join(fixture.workspace, "note.txt") }, "router_read"));
         await waitForCondition("the subagent's second model request", () => childSteps === 2, TIMEOUT);
         await waitForCondition("the subagent's finish", () => fixture.requests.filter((request) => isChild(request.body)).length === 2 && childSteps === 2, TIMEOUT);
 
-        // The subagent's two steps went to the route it began on, with no credential, on its own model.
         const childRequests = fixture.requests.filter((request) => isChild(request.body));
         expect(childRequests).toHaveLength(2);
         for (const request of childRequests) {
@@ -18736,7 +18129,6 @@ describe("acp: model-independent", () => {
         }
         expect(JSON.stringify(childRequests[1]!.body.messages)).toContain("route note");
 
-        // The session's own next turn takes the new provider, and the subagent's report reaches it.
         const followUp = await runPrompt(client, "Which route is this?", TIMEOUT);
         expect(followUp.promptResult.result.stopReason).toBe("end_turn");
         const parentRequests = fixture.requests.filter((request) => !isChild(request.body));
@@ -18781,8 +18173,6 @@ describe("acp: model-independent", () => {
         const promptId = 6810;
         const cancelId = 6811;
         sendPrompt(client, promptId, "Start the cancellable subagent fixture.");
-        // The parent's own turn ends while the child holds; the prompt then
-        // waits for the child's report.
         await waitForCondition(
           "the parent's finished turn and the held child",
           () => gateway.requests.length === 3,
@@ -18813,7 +18203,6 @@ describe("acp: model-independent", () => {
         }
         expect(responses.get(cancelId)?.result).toBeNull();
         expect(responses.get(promptId)?.result?.stopReason).toBe("cancelled");
-        // The cancel ends the parent's wait, not the child's work.
         expect(client.hookEvents.some(event => event.type === "delegation" && event.data.phase === "cancelled")).toBe(false);
 
         heldChild.resolve(finalText("late child completion"));
@@ -18824,7 +18213,6 @@ describe("acp: model-independent", () => {
         );
         expect(followUp.promptResult.result.stopReason).toBe("end_turn");
         expect(JSON.stringify(followUp)).toContain("ACP_SUBAGENT_CANCEL_FOLLOWUP_OK");
-        // The late report runs after the user's prompt, on the call that sent it.
         expect(JSON.stringify(followUp)).toContain("ACP_LATE_REPORT_SEEN");
         expect(JSON.stringify(reportUpdatesFor(followUp.messages, callId).at(-1))).toContain("late child completion");
         expect(client.hookEvents.some(event => event.type === "delegation" && event.data.phase === "completed" && event.data.callId === callId)).toBe(true);
@@ -18839,14 +18227,10 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  // A switch to another session stops the session's subagents as cancelled,
-  // owing no report, and what they posted before it stays with the old
-  // session (D41, D97).
   const switchHooks = { _meta: { fx: { hooks: { captureContent: true } } } };
   const switchChildPrompt = "Remain active until the session is switched away.";
   const switchCallId = "acp_switch_child";
 
-  /** A gateway whose subagent holds its first request until `held` is resolved. */
   const switchRoute = (held: { promise: Promise<Response> }) => (body: string) => {
     if (!body.includes('"name":"subagent"')) return held.promise;
     const text = acpPromptText(body);
@@ -18860,16 +18244,13 @@ describe("acp: model-independent", () => {
     });
   };
 
-  /** Starts a subagent in the active session, then cancels the prompt that waits for it. */
   async function startHeldChild(gateway: ReturnType<typeof startFakeGateway>): Promise<void> {
     const base = gateway.requests.length;
     sendPrompt(client!, 7101, "Start the long subagent.");
-    // The parent's call, its turn after the receipt, and the held child.
     await waitForCondition("the parent's finished turn and the held child", () => gateway.requests.length >= base + 3, TIMEOUT);
     client!.send({ jsonrpc: "2.0", id: 7102, method: "session/cancel", params: {} });
     const stopped = await readUntilResponses(client!, [7101, 7102], TIMEOUT);
     expect(stopped.responses.get(7101).result.stopReason).toBe("cancelled");
-    // The cancel ends the parent's wait, not the child's work.
     expect(client!.hookEvents.filter((event) => event.type === "delegation").map((event) => event.data.phase)).toEqual(["dispatched"]);
   }
 
@@ -18889,7 +18270,6 @@ describe("acp: model-independent", () => {
           await client.request("initialize", { protocolVersion: 1 }, 1);
           let savedId = "";
           if (via === "session/load" || via === "session/resume") {
-            // A saved session to switch to.
             const prepared = await client.request("session/new", { mcpServers: [] }, 2) as any;
             savedId = prepared.result.sessionId;
             const run = await runPrompt(client, "Prepare a session to load.", TIMEOUT);
@@ -18912,23 +18292,18 @@ describe("acp: model-independent", () => {
           const next = await runPrompt(client, "Answer in the next session.", TIMEOUT);
           expect(next.promptResult.result.stopReason).toBe("end_turn");
           expect(JSON.stringify(next.messages)).toContain("ACP_NEXT_SESSION_OK");
-          // The next session asks the model once: no turn for the old session's report.
           const nextBodies = gateway.requests.slice(nextBase).map((request) => request.body);
           expect(nextBodies.some((body) => body.includes("Subagent report"))).toBe(false);
           expect(nextBodies.some((body) => body.includes("fx stopped before it finished"))).toBe(false);
           expect(nextBodies).toHaveLength(1);
-          // It sent no update for the old call, and no hook event for the old child's end.
           expect(JSON.stringify(next.messages)).not.toContain(switchCallId);
           expect(client.hookEvents.filter((event) => event.type === "delegation").map((event) => event.data.phase)).toEqual(["dispatched"]);
 
-          // The switch ended the old session's work as cancelled, owing no report.
           const finishes = childLines(root.home, firstId).filter((line) => line.kind === "child_finished");
           expect(finishes.map((line) => line.outcome)).toEqual(["cancelled"]);
           expect(finishes[0].data?.report).toBeUndefined();
-          // A stopped child posted nothing, so the switch had no mail to drop.
           expect(existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "").not.toContain("subagent_mail_dropped");
 
-          // Reopened, the old session posts nothing for it, and its model reads that the work was cancelled.
           const reopenBase = gateway.requests.length;
           await client.request("session/load", { sessionId: firstId, cwd: root.workspace, mcpServers: [], ...switchHooks }, 7);
           const reopened = await runPrompt(client, "Confirm the first session is usable.", TIMEOUT);
@@ -18967,7 +18342,6 @@ describe("acp: model-independent", () => {
         await client.request("session/set_mode", { modeId: "auto" }, 3);
         await startHeldChild(gateway);
 
-        // The child ends while no prompt waits, so its report is queued for the old session.
         heldChild.resolve(finalText("late child completion"));
         await waitForCondition("the child's work to be recorded done", () => childWork(root.home, firstId).outcome === "ok", TIMEOUT);
 
@@ -18980,19 +18354,16 @@ describe("acp: model-independent", () => {
         expect(nextBodies).toHaveLength(1);
         expect(JSON.stringify(next.messages)).not.toContain(switchCallId);
         expect(client.hookEvents.filter((event) => event.type === "delegation").map((event) => event.data.phase)).toEqual(["dispatched"]);
-        // The trace names what the switch dropped, and why.
         const work = childWork(root.home, firstId);
         const dropped = readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("subagent_mail_dropped"));
         expect(dropped).toHaveLength(1);
         expect(dropped[0]).toContain(`session=${firstId} kind=report child=${work.child} work=${work.work} reason=session_switch`);
 
-        // The old session's log still owes the report, so reopening it delivers it, once.
         const reopenBase = gateway.requests.length;
         await client.request("session/load", { sessionId: firstId, cwd: root.workspace, mcpServers: [], ...switchHooks }, 5);
         const reopened = await runPrompt(client, "Confirm the first session is usable.", TIMEOUT);
         expect(reopened.promptResult.result.stopReason).toBe("end_turn");
         const reopenedBodies = gateway.requests.slice(reopenBase).map((request) => request.body);
-        // The user's prompt, then one turn for the report.
         expect(reopenedBodies).toHaveLength(2);
         expect(reopenedBodies.filter(acpLatestUserIsReport)).toHaveLength(1);
         expect(reopenedBodies[1]).toContain("late child completion");
@@ -19007,9 +18378,6 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  // A load of the active session under another `cwd` releases it and opens it
-  // again, so the log hands out what it still owes once more. The host is
-  // joined and what it queued is dropped first, so the report runs once.
   for (const child of ["finished", "working"] as const) {
     test(
       `ACP session/load of the active session under another cwd runs the report of a ${child} subagent once`,
@@ -19032,7 +18400,6 @@ describe("acp: model-independent", () => {
           await client.request("session/set_mode", { modeId: "auto" }, 3);
           await startHeldChild(gateway);
           if (child === "finished") {
-            // The child ends while no prompt waits, so its report is queued.
             heldChild.resolve(finalText("late child completion"));
             await waitForCondition("the child's work to be recorded done", () => childWork(root.home, firstId).outcome === "ok", TIMEOUT);
           }
@@ -19043,12 +18410,10 @@ describe("acp: model-independent", () => {
           const run = await runPrompt(client, "Confirm the first session is usable.", TIMEOUT);
           expect(run.promptResult.result.stopReason).toBe("end_turn");
           const bodies = gateway.requests.slice(reloadBase).map((request) => request.body);
-          // The same session: the report reaches it once. The user's prompt, then one turn for the report.
           expect(bodies.filter(acpLatestUserIsReport)).toHaveLength(1);
           expect(bodies).toHaveLength(2);
           expect(bodies[1]).toContain(child === "finished" ? "late child completion" : "fx stopped before it finished");
 
-          // The log holds the child's finish once, owing its report, and the trace names what the reload dropped.
           const work = childWork(root.home, firstId);
           expect(work.outcome).toBe(child === "finished" ? "ok" : "interrupted");
           const dropped = readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("subagent_mail_dropped"));
@@ -19066,10 +18431,6 @@ describe("acp: model-independent", () => {
     );
   }
 
-  // A message a child sent is in no log of the parent, so a load of the active
-  // session under another `cwd` keeps it queued, with the report the host
-  // queued dropped and the reopened log posting it again: the prompt after the
-  // load runs its own turn, then the message, then the report, each once.
   test(
     "ACP session/load of the active session under another cwd runs a child's queued message once, before its report",
     async () => {
@@ -19100,14 +18461,12 @@ describe("acp: model-independent", () => {
         const firstId: string = first.result.sessionId;
         await client.request("session/set_mode", { modeId: "auto" }, 3);
 
-        // The child's first request is out, and the prompt that waited for it is cancelled.
         const base = gateway.requests.length;
         sendPrompt(client!, 7101, "Start the long subagent.");
         await waitForCondition("the parent's finished turn and the child's first request", () => gateway.requests.length >= base + 3, TIMEOUT);
         client!.send({ jsonrpc: "2.0", id: 7102, method: "session/cancel", params: {} });
         const stopped = await readUntilResponses(client!, [7101, 7102], TIMEOUT);
         expect(stopped.responses.get(7101).result.stopReason).toBe("cancelled");
-        // No prompt waits now, so the message the child sends is queued. Its next request is the proof that it was sent.
         firstRequest.resolve(fakeGatewayToolCall(noteCallId, "subagent", { request: { action: "message", agent: "parent", message: note } }));
         await waitForCondition("the child's request after its message", () => gateway.requests.length >= base + 4, TIMEOUT);
 
@@ -19117,7 +18476,6 @@ describe("acp: model-independent", () => {
         const run = await runPrompt(client, "Confirm the first session is usable.", TIMEOUT);
         expect(run.promptResult.result.stopReason).toBe("end_turn");
         const bodies = gateway.requests.slice(reloadBase).map((request) => request.body).filter((body) => !body.includes("You are the subagent"));
-        // The prompt's own turn, the child's message, then the report the reopened log posts again: each once, in that order.
         expect(bodies).toHaveLength(3);
         expect(acpLatestPromptText(bodies[0]!)).toContain("Confirm the first session is usable.");
         expect(acpLatestPromptText(bodies[1]!)).toContain(messageHeader);
@@ -19126,7 +18484,6 @@ describe("acp: model-independent", () => {
         expect(bodies[2]).toContain("fx stopped before it finished");
         expect(bodies.filter((body) => acpLatestPromptText(body).includes(note))).toHaveLength(1);
 
-        // The reload dropped the report and only the report: the log owes it, and no log holds the message.
         const dropped = readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("subagent_mail_dropped"));
         expect(dropped).toHaveLength(1);
         expect(dropped[0]).toContain(`session=${firstId} kind=report `);
@@ -19143,10 +18500,6 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  // The prompt's `usage` is the whole prompt's: main's turn that sends work and
-  // the turn its report starts, which run inside one `session/prompt`. An ACP
-  // report never joins a running turn, so the report always starts a turn of
-  // its own. The subagent's own usage (7000 in) stays out.
   test(
     "ACP's prompt usage sums the turn that sends work and the turn its report starts",
     async () => {
@@ -19167,7 +18520,6 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const result = await runPrompt(client, "Delegate the usage task.", TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
-        // The turn that sends work (2 requests), the child, and the report turn.
         expect(gateway.requests).toHaveLength(4);
         expect(result.promptResult.result.usage).toEqual({ inputTokens: 700, outputTokens: 7, cacheReadTokens: 70 });
         expect(client.stderr).toBe("");
@@ -19180,8 +18532,6 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  // Main sends work, one report starts a turn in which main sends more, and
-  // that work's report starts the third turn of the same prompt.
   test(
     "ACP's prompt usage sums three main turns",
     async () => {
@@ -19211,7 +18561,6 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const result = await runPrompt(client, "Delegate the usage task twice.", TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
-        // Two requests of the first turn, the first child, two of the second turn, the second child, and the third turn.
         expect(gateway.requests).toHaveLength(7);
         expect(JSON.stringify(result.messages)).toContain("ACP_USAGE_ALL_DONE");
         expect(result.promptResult.result.usage).toEqual({ inputTokens: 3100, outputTokens: 31, cacheReadTokens: 310 });
@@ -19225,8 +18574,6 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  // A prompt cancelled in a later turn still reports the turns before it. The
-  // cancelled turn's own request never ended, so it adds nothing.
   test(
     "ACP's prompt usage keeps the earlier turns when the report turn is cancelled",
     async () => {
@@ -19236,7 +18583,6 @@ describe("acp: model-independent", () => {
       const text = (id: string, delta: string, end: object) => fakeGatewaySse([{ type: "text-delta", id, delta }, end]);
       const gateway = startDynamicFakeGateway((body) => {
         if (!body.includes('"name":"subagent"')) return text("acp_usage_cancel_child", "ACP_USAGE_CANCEL_CHILD_DONE", acpFinishWithUsage("stop", 7000, 700, 70));
-        // The report turn waits on its model until the client cancels it.
         if (acpLatestUserIsReport(body)) return held.response;
         if (acpHasCurrentToolResult(body, sendId)) return text("acp_usage_cancel_sent", "ACP_USAGE_CANCEL_DISPATCHED", acpFinishWithUsage("stop", 200, 20, 2));
         return fakeGatewaySse([
@@ -19269,9 +18615,6 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  // A report turn the gateway rejects ends the prompt as end_turn: fx saves the
-  // failed turn and the next prompt holds it. The rejected request reported no
-  // usage, so the prompt's is the turns before it.
   test(
     "ACP's prompt usage keeps the earlier turns when the report turn is refused",
     async () => {
@@ -19308,7 +18651,6 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  // A prompt of one turn reports that turn's usage, as before.
   test(
     "ACP's prompt usage for one turn is that turn's",
     async () => {
@@ -19437,9 +18779,6 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  // Closing stdin ends the server while a subagent is inside a shell command. The subagents stop before the
-  // executions they run commands through are torn down: torn down first, the process waited for ever on a
-  // runtime that was gone, and it could abort on the assertion that no operation is in flight.
   for (const after of ["while the prompt runs", "after session/cancel"] as const) {
     test(
       `ACP closing stdin ${after} stops a subagent that runs a shell command, and the server exits`,
@@ -19465,19 +18804,13 @@ describe("acp: model-independent", () => {
             client.send({ jsonrpc: "2.0", id: 8302, method: "session/cancel", params: {} });
             const ended = await readUntilResponses(client, [8301, 8302], TIMEOUT);
             expect(ended.responses.get(8301).result.stopReason).toBe("cancelled");
-            // The subagent outlived the prompt and its command still runs.
             expect(childOutcomes(sessionId)).toEqual([]);
           }
 
           const shellPid = Number(readFileSync(started, "utf8").trim());
           client.endStdin();
           const code = await client.waitForExit(TIMEOUT);
-          // The exit code and stderr together, so a failure shows what the process said.
           expect({ code, stderr: client.stderr }).toEqual({ code: 0, stderr: "" });
-          // While the prompt runs, the end of input closes fx: the subagent's
-          // work stays open for the next launch to repair, and its command
-          // does not outlive fx. After session/cancel no prompt runs, and fx
-          // stops the subagent as before.
           expect(childOutcomes(sessionId)).toEqual(after === "while the prompt runs" ? [] : ["interrupted"]);
           await waitForCondition("the subagent's command to end", () => !processAlive(shellPid), TIMEOUT);
         } finally {
@@ -19490,10 +18823,6 @@ describe("acp: model-independent", () => {
     );
   }
 
-  // Two subagents are inside shell commands when stdin closes. The subagents are joined one after the other, and
-  // the first one's slot must stay alive until the second one's thread has ended: that thread reads every slot
-  // when its work ends. The second command ignores SIGTERM, so its subagent ends later than the first one, after
-  // the first one's thread was joined and its slot freed, and the window opens on every run.
   test(
     "ACP closing stdin with two subagents inside shell commands stops both, and the server exits",
     async () => {
@@ -19529,11 +18858,7 @@ describe("acp: model-independent", () => {
         const shellPids = [startedOne, startedTwo].map((path) => Number(readFileSync(path, "utf8").trim()));
         client.endStdin();
         const code = await client.waitForExit(TIMEOUT);
-        // The exit code and stderr together, so a failure shows what the process said.
         expect({ code, stderr: client.stderr }).toEqual({ code: 0, stderr: "" });
-        // The end of input while the prompt runs closes fx: both subagents'
-        // work stays open for the next launch to repair, and neither command,
-        // the one that ignores SIGTERM too, outlives fx.
         expect(childOutcomes(sessionId)).toEqual([]);
         await waitForCondition("both commands to end", () => shellPids.every((pid) => !processAlive(pid)), TIMEOUT);
       } finally {
@@ -19613,9 +18938,6 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  // A switch away from a session stops its subagents and joins their threads. The first subagent ends
-  // at once and the second only after its command's grace period, which is when the owner has already
-  // freed the first one's slot. The subagents start in two model turns, so they stay in that order.
   for (const via of ["session/new", "session/load", "session/close"] as const) {
     test(
       `ACP ${via} away from two subagents inside shell commands stops both and answers`,
@@ -19659,7 +18981,6 @@ describe("acp: model-independent", () => {
           await waitForPath(startedOne, TIMEOUT);
           await waitForPath(startedTwo, TIMEOUT);
 
-          // A crash ends the test at once, with its exit code, instead of at the read timeout.
           const died = client.waitForExit(TIMEOUT).then((code) => {
             throw new Error(`process ended early: code=${code} stderr=${client!.stderr.slice(0, 200)}`);
           });
@@ -19676,7 +18997,6 @@ describe("acp: model-independent", () => {
             const next = await runPrompt(client, "Answer in the next session.", TIMEOUT);
             expect(next.promptResult.result.stopReason).toBe("end_turn");
           }
-          // Both works ended with the switch, whatever their outcome.
           const finished = (logLines(root.home, firstId) as any[]).filter((line) => line.kind === "child_finished");
           expect(finished).toHaveLength(2);
           client.endStdin();
@@ -19855,7 +19175,6 @@ describe("acp: model-independent", () => {
         await client.readLine();
         expect(next.result.modes.currentModeId).toBe("full-access");
 
-        // Another fx process, such as the CLI's /permissions, saves a mode.
         writeFileSync(settingsPath, JSON.stringify({ ...JSON.parse(readFileSync(settingsPath, "utf8")), permission_mode: "ask" }));
         const afterOther = await client.request("session/new", { mcpServers: [] }, 9) as any;
         await client.readLine();
@@ -19989,7 +19308,7 @@ describe("acp: model catalog authentication", () => {
         expect(modelOpt).toBeDefined();
         expect(modelOpt.currentValue).toBe("provider/fast-override");
 
-        await client.readLine(); // consume session/update notification
+        await client.readLine();
         const prompt = await runPrompt(client, "Confirm the model override.");
         expect(prompt.promptResult.result.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(1);
@@ -20022,7 +19341,7 @@ describe("acp: model catalog authentication", () => {
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
         await client.request("session/new", { mcpServers: [] }, 2);
-        await client.readLine(); // consume session/update notification
+        await client.readLine();
 
         const changed = await client.request("session/set_config_option", {
           configId: "provider",
@@ -20298,8 +19617,6 @@ describe.skipIf(!HAS_API_KEY)("acp: model-backed protocol", () => {
         const notification = await client.readLine() as any;
         expect(notification.method).toBe("session/update");
 
-        // The fake model advertises no effort levels, so the selector is
-        // omitted and setting effort is rejected.
         expect(resp.result.configOptions.find((o: any) => o.id === "effort")).toBeUndefined();
         const rejected = await client.request(
           "session/set_config_option",
@@ -20352,7 +19669,7 @@ describe.skipIf(!HAS_API_KEY)("acp: model-backed protocol", () => {
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
         await client.request("session/new", { mcpServers: [] }, 2);
-        await client.readLine(); // consume session/update notification
+        await client.readLine();
         const resp = await client.request("session/set_mode", { modeId: "auto" }, 3) as any;
         expect(resp.result).toBeDefined();
       } finally {
@@ -20376,7 +19693,7 @@ describe.skipIf(!HAS_API_KEY)("acp: model-backed protocol", () => {
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
         const newResp = await client.request("session/new", { mcpServers: [] }, 2) as any;
-        await client.readLine(); // consume session/update notification
+        await client.readLine();
         const sessionId = newResp.result.sessionId;
 
         const loadResp = await client.request(
@@ -20445,7 +19762,7 @@ describe.skipIf(!HAS_API_KEY)("acp: model-backed protocol", () => {
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
         await client.request("session/new", { mcpServers: [] }, 2);
-        await client.readLine(); // consume session/update notification
+        await client.readLine();
 
         const resp = await client.request("session/set_config_option", {
           configId: "model",
@@ -20478,7 +19795,7 @@ describe.skipIf(!HAS_API_KEY)("acp: model-backed protocol", () => {
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
         await client.request("session/new", { mcpServers: [] }, 2);
-        await client.readLine(); // consume session/update notification
+        await client.readLine();
 
         const promptId = 10;
         client.send({
@@ -20523,7 +19840,7 @@ describe.skipIf(!HAS_API_KEY)("acp: model-backed protocol", () => {
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
         await client.request("session/new", { mcpServers: [] }, 2);
-        await client.readLine(); // consume session/update notification
+        await client.readLine();
 
         client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
         await new Promise((r) => setTimeout(r, 300));
@@ -20581,7 +19898,7 @@ describe.skipIf(!HAS_API_KEY)("acp: model-backed protocol", () => {
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
         await client.request("session/new", { mcpServers: [] }, 2);
-        await client.readLine(); // consume session/update notification
+        await client.readLine();
         await client.request("session/list", {}, 3);
         expect(client.stderr).toBe("");
       } finally {
@@ -20626,10 +19943,7 @@ test.skipIf(!tmuxAvailable())(
       const beforeCompaction = readFileSync(eventsPath);
       expect(checkpointFrames()).toHaveLength(0);
       await tui.sendText("/compact");
-      // The committed checkpoint, not the transcript line, establishes that
-      // compaction finished before testing ACP replay.
       await waitForCondition("persisted compaction checkpoint", () => checkpointFrames().length === 1, TIMEOUT);
-      // The success line arrives as a queued notice just after the row clears.
       await tui.waitForPane((pane) =>
         hasEmptyComposer(pane) &&
         !/Compacting|Thinking/.test(pane) &&
@@ -20641,7 +19955,6 @@ test.skipIf(!tmuxAvailable())(
       expect(inline).toContain("ACP_EARLIER_VISIBLE_RESPONSE");
       expect(inline).toContain("ACP_MIDDLE_VISIBLE_RESPONSE");
       expect(inline).toContain("ACP_LATEST_VISIBLE_RESPONSE");
-      // The compaction leaves one line, and nothing else of it shows.
       const compactedLine = /Context compacted \((?:\d+h)?(?:\d+m)?\d+s\)/g;
       expect(inline.match(compactedLine)).toHaveLength(1);
       expect(inline.replace(compactedLine, "")).not.toMatch(/Context compacted|Compacting|ACP_INTERNAL_HANDOFF/);
@@ -20692,9 +20005,6 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-// Claude cache warming (src/core/agent/runtime/cache_warmer.zig) in an ACP
-// session: the session's runtime owns the warmer, so a new session closes
-// the old one's. FX_TEST_CACHE_WARMING_TTL_MS sets a two-second lifetime.
 test("ACP keeps an idle Claude session's cache warm until the next session replaces it", async () => {
   const root = createIsolatedRoot("fx-acp-cache-warming-");
   const isPing = (body: string) => JSON.parse(body).maxOutputTokens === 1;
@@ -20768,7 +20078,7 @@ test(
       });
       await client.request("initialize", { protocolVersion: 1 }, 1);
       await client.request("session/new", { mcpServers: [] }, 2);
-      await client.readLine(); // consume session/update notification
+      await client.readLine();
 
       await runPrompt(client, "First ACP turn.", TIMEOUT);
       const setModel = await client.request("session/set_config_option", {
@@ -20845,8 +20155,6 @@ test(
       sendPrompt(client, 9101, "Start the worker subagent.");
       await waitForCondition("the subagent's first model request", () => childSteps === 1, TIMEOUT);
 
-      // End the parent prompt so session/set_config_option can change the session
-      // model while the subagent's turn is still running on its held request.
       client.send({ jsonrpc: "2.0", id: 9102, method: "session/cancel", params: {} });
       const ended = await readUntilResponses(client, [9101], TIMEOUT);
       expect(ended.responses.get(9101).result.stopReason).toBe("cancelled");
@@ -20857,7 +20165,6 @@ test(
       }, 9103) as any;
       expect(switched.result.configOptions.find((o: any) => o.id === "model")?.currentValue).toBe(modelB);
 
-      // Resolve the held step with a tool call so the subagent sends a second request in the same turn.
       held.resolve(fakeGatewayToolCall("held_child_read", "read_file", { path: "note.txt" }));
       await waitForCondition(
         "the subagent's second model request",
@@ -20877,7 +20184,6 @@ test(
       expect(secondChildInstrText).not.toContain(`model: ${modelB}`);
       expect(acpConversation(childReqs[1]!.body)).not.toContain("<fx-context-update>");
 
-      // The next prompt on the session uses the new model and announces it once.
       const followUp = await runPrompt(client, "Follow up after model switch.", TIMEOUT);
       expect(followUp.promptResult.result.stopReason).toBe("end_turn");
       const followUpReq = gateway.requests.find((r) => {
@@ -20925,16 +20231,11 @@ function acpSkillPath(body: string, location: string): string {
   const root = acpTaggedBlock(body, "available_skills").split("\n")
     .find((line) => line.startsWith(prefix));
   if (!root) throw new Error(`Missing root for ${location}`);
-  // A root inside the workspace is shown relative to the turn context's workspace_root.
   const shown = root.slice(prefix.length);
   const base = isAbsolute(shown) ? shown : join(acpTurnContextWorkspaceRoot(body), shown);
   return join(base, decodeURIComponent(match[2]!));
 }
 
-/// Named pipes that hold a shell command between writes. A step waits on
-/// `hold(index)` until the test calls `release(index)`, which it does once it
-/// has seen the progress the previous write produced. The next write then
-/// arrives as its own chunk at any speed, with no pause to tune.
 function shellGates(count: number) {
   const dir = mkdtempSync(join(tmpdir(), "fx-acp-gates-"));
   const paths = Array.from({ length: count }, (_, index) => join(dir, `gate-${index}`));
@@ -20961,9 +20262,6 @@ function shellProgressText(client: AcpClient, callId: string): string {
     .join("");
 }
 
-/// Runs `command` through the shell tool. With `gate`, the command holds after
-/// each write until its progress, `after[index]` in full so far, has reached
-/// the client.
 async function runShellProgress(
   command: string,
   callId: string,
@@ -21011,8 +20309,6 @@ async function runShellProgress(
 }
 
 test("ACP shell progress frames stay valid UTF-8 for long multi-byte output", async () => {
-  // Shell output reaches ACP in chunks of a few KiB cut at raw byte counts,
-  // so 2-, 3- and 4-byte characters land on every chunk boundary.
   const command = "awk 'BEGIN{printf \"x\"; for(i=0;i<50000;i++) printf \"\u044f\u20ac\u{1f600}\"}'";
   const result = await runShellProgress(command, "call_utf8_long");
   expect(result.invalid.map(line => line.subarray(0, 120).toString("latin1"))).toEqual([]);
@@ -21024,12 +20320,6 @@ test("ACP shell progress frames stay valid UTF-8 for long multi-byte output", as
 }, 45000);
 
 test("ACP shell progress joins characters split across chunks per stream and escapes invalid bytes", async () => {
-  // The runner sends a line once it ends or reaches 4096 bytes. Each padded
-  // printf fills 4096 bytes that end inside a character. After each write the
-  // command holds until the test has seen that write's progress, so the rest
-  // arrives as the next chunk. stdout and stderr each hold a split character
-  // at the same time; a stray byte and a tail left unfinished at exit come
-  // out escaped.
   const gates = shellGates(5);
   try {
     const command = [
@@ -21068,8 +20358,6 @@ test("ACP shell progress joins characters split across chunks per stream and esc
 }, 45000);
 
 test("ACP shell progress keeps the character after an ESC whole for 2-, 3- and 4-byte characters", async () => {
-  // The escape ends at its ESC, so each character after it is shown as itself
-  // and no byte of it reaches a frame alone.
   const cases = [
     { bytes: "\\320\\257", text: "\u042f" },
     { bytes: "\\342\\202\\254", text: "\u20ac" },
@@ -21087,12 +20375,7 @@ test("ACP shell progress keeps the character after an ESC whole for 2-, 3- and 4
 }, 60000);
 
 test("ACP keeps a yielded command's held character until the rest of it prints", async () => {
-  // The command writes the first half of a 2-byte character, yields, and
-  // writes the second half while the turn is still running.
   const root = createIsolatedRoot("fx-acp-yield-split-");
-  // The second model step answers only after the test has read the progress
-  // line that holds the character, so the command's second write has already
-  // reached the client while the turn runs.
   let releaseStep2!: () => void;
   const step2Released = new Promise<void>((resolve) => {
     releaseStep2 = resolve;
@@ -21115,8 +20398,6 @@ test("ACP keeps a yielded command's held character until the rest of it prints",
     if (created.error) throw new Error(JSON.stringify(created));
     await client.request("session/set_mode", { modeId: "full-access" }, 3);
     sendPrompt(client, 4, "Run the command.");
-    // fx sends the held character only with the line that completes it, so the
-    // first line of the progress is the signal.
     const deadline = Date.now() + TIMEOUT;
     while (!shellProgressText(client, "call_yield_split").includes("\n")) {
       if (Date.now() > deadline) throw new Error("timed out waiting for the held character's progress line");
@@ -21138,11 +20419,7 @@ test("ACP keeps a yielded command's held character until the rest of it prints",
 }, TIMEOUT);
 
 test("ACP stops a yielded command's output when its turn ends, without a crash", async () => {
-  // The command prints 350 ms after its card yields at 50 ms. Its turn ends
-  // first, so the output must not reach the client or the freed turn.
   const root = createIsolatedRoot("fx-acp-yield-after-turn-");
-  // The command writes this marker after its print, so the test knows the
-  // print has run without waiting on a clock.
   const marker = join(root.workspace, "after-turn.done");
   const gateway = startFakeGateway([
     fakeShellRun(
@@ -21169,8 +20446,6 @@ test("ACP stops a yielded command's output when its turn ends, without a crash",
     sendPrompt(client, 5, "Second prompt.");
     const second = await readUntilResponses(client, [5]);
     expect(second.responses.get(5)!.result.stopReason).toBe("end_turn");
-    // The client reads lines as they arrive, so a late update is seen only
-    // once the reads that follow the prompt's answer have run.
     const lateUpdates = client.rawLines
       .slice(responseAt + 1)
       .map(line => JSON.parse(line))
@@ -21186,9 +20461,6 @@ test("ACP stops a yielded command's output when its turn ends, without a crash",
   }
 }, TIMEOUT);
 
-/// Runs `prompts` in one `fx acp` session whose agent may take `steps` model
-/// requests per turn, against a gateway that serves `replies` in order. Returns
-/// each prompt's stop reason and every request body the gateway received.
 async function stepLimitedSession(steps: number | undefined, replies: Response[], prompts: string[]) {
   const root = createIsolatedRoot("fx-acp-step-limit-");
   const gateway = startFakeGateway(replies);
@@ -21215,8 +20487,6 @@ async function stepLimitedSession(steps: number | undefined, replies: Response[]
 }
 
 test("ACP ends a kept turn that the content filter blocks after a tool step with end_turn", async () => {
-  // Prompt 1 runs a command, then every resend of the next reply is blocked.
-  // fx keeps that turn, so prompt 2's request must still hold it.
   const blocked = () => fakeGatewaySse([
     { type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } },
   ]);
@@ -21231,12 +20501,6 @@ test("ACP ends a kept turn that the content filter blocks after a tool step with
   expect(run.requests[5]).toContain("step1_marker_xyz");
 }, TIMEOUT);
 
-// ACP says `refusal` leaves the turn out of the next prompt and
-// `max_turn_requests` does not. A failed turn that fx keeps in its history ends
-// with `end_turn`, one it leaves out ends with `refusal`, and a step-limit stop
-// ends with `max_turn_requests` and keeps its turn
-// (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut, DroppedTurnRefuses,
-// TurnLimitKeepsTurn).
 test("ACP answers a step-limit stop with max_turn_requests and keeps the turn", async () => {
   const run = await stepLimitedSession(
     2,
@@ -21286,9 +20550,6 @@ test("ACP answers a failed first request with refusal and leaves the prompt out 
 }, 45000);
 
 test("ACP drops a refused first request from a native session log: the turn is superseded, not closed, and a reload or the next prompt does not hold it", async () => {
-  // A gateway 401 ends the first prompt with refusal. ACP keeps that turn out of
-  // the history, so the session log must supersede it when the process exits.
-  // A turn that stays open would close as interrupted and come back on reload.
   const root = createIsolatedRoot("fx-acp-refused-v2-");
   let calls = 0;
   const gateway = startDynamicFakeGateway(() => {
@@ -21352,8 +20613,6 @@ test("ACP drops a refused first request from a native session log: the turn is s
 }, 60000);
 
 test("ACP answers a rejected stream inside a tool call with a JSON-RPC error and leaves the prompt out of the next request", async () => {
-  // The provider starts a tool call, then rejects the request with a code a
-  // resend cannot fix. The turn ends on that error, and fx keeps no part of it.
   const rejectedToolStart = () => fakeGatewaySse([
     { type: "tool-input-start", id: "search_open", toolName: "provider_publish" },
     { type: "tool-input-delta", id: "search_open", delta: "{\"query\":" },
@@ -21392,9 +20651,6 @@ test("ACP answers a rejected stream inside a tool call with a JSON-RPC error and
   }
 }, 45000);
 
-/// Runs `prompt` once in a native session, exits clean, and checks the log:
-/// the turn ends as failed with one superseded item, and a reload does not
-/// replay the prompt. Returns the prompt's response.
 async function expectNativePromptDroppedOnReload(
   root: ReturnType<typeof createIsolatedRoot>,
   gateway: ReturnType<typeof startFakeGateway>,
@@ -21438,9 +20694,6 @@ async function expectNativePromptDroppedOnReload(
 }
 
 test("ACP drops a prompt that failed with a JSON-RPC error from a native session log: the turn is superseded, and a reload does not replay it", async () => {
-  // The provider rejects the stream inside a tool call, so the prompt ends
-  // with a JSON-RPC error. A turn left open would close as interrupted at exit
-  // and come back on reload.
   const rejectedToolStart = () => fakeGatewaySse([
     { type: "tool-input-start", id: "search_open", toolName: "provider_publish" },
     { type: "tool-input-delta", id: "search_open", delta: "{\"query\":" },
@@ -21464,7 +20717,6 @@ test("ACP drops a content-filter refusal from a native session log: the turn is 
     { type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } },
   ]);
   const root = createIsolatedRoot("fx-acp-content-filter-v2-");
-  // fx resends a blocked reply three times; the fourth block ends the prompt as refused.
   const gateway = startFakeGateway([blocked(), blocked(), blocked(), blocked(), finalText("Clean.")]);
   try {
     const response = await expectNativePromptDroppedOnReload(root, gateway, "Blocked content.");
@@ -21476,9 +20728,6 @@ test("ACP drops a content-filter refusal from a native session log: the turn is 
 }, 60000);
 
 test("ACP keeps a content-filter block on a report turn in a native session log: the prompt answers end_turn and the log drops nothing", async () => {
-  // The child's report starts a turn of the same prompt, and the content filter
-  // blocks every resend of it. The turn is a kept failure, so fx saves it: the
-  // prompt answers end_turn, and the log holds no superseded or failed turn.
   const root = createIsolatedRoot("fx-acp-kept-report-v2-");
   let parentRequests = 0;
   const gateway = startDynamicFakeGateway((body: string) => {
@@ -21523,8 +20772,6 @@ test("ACP keeps a content-filter block on a report turn in a native session log:
   }
 }, 60000);
 
-/// A kept failed turn: the turn ends as failed with a notice, fx saves it, and
-/// the next request holds the prompt and `kept`, so the turn ends with `end_turn`.
 async function expectKeptFailedTurn(replies: Response[], kept: string[], steps?: number) {
   const run = await stepLimitedSession(steps, [...replies, finalText("Picked up.")], ["This prompt fails.", "Next question."]);
   expect(run.stopReasons).toEqual(["end_turn", "end_turn"]);
@@ -21554,7 +20801,6 @@ test("ACP ends a kept failed turn, malformed tool arguments three times, with en
 }, 45000);
 
 test("ACP ends a kept failed turn, a repeated terminal validation failure, with end_turn and holds it in the next request", async () => {
-  // The shell request names its executable in two key orders, and fx does not run it.
   const invalid = (id: string, pathFirst: boolean) => fakeGatewaySse([
     {
       type: "tool-call",
@@ -21618,7 +20864,6 @@ test(
       expect(liveUpdates.some((u: string) => u.includes('Path not found: nowhere\\"dir'))).toBe(true);
       expect(liveUpdates.some((u: string) => u.includes("nowhere&quot;dir"))).toBe(false);
 
-      // Model still sees scalar-encoded failure text byte for byte.
       expect(gateway.requests.length).toBeGreaterThanOrEqual(2);
       expect(gateway.requests[1]!.body).toContain("Path not found: nowhere&quot;dir");
       expect(gateway.requests[1]!.body).not.toContain('Path not found: nowhere\\"dir');
@@ -21627,11 +20872,8 @@ test(
       expect(await client.waitForExit()).toBe(0);
       client = undefined;
 
-      // Saved tool_result piece keeps main's exact bytes (no display_output field);
-      // tool_display_output item is written beside it.
       const logPath = join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl");
       const logBytes = readFileSync(logPath, "utf8");
-      // fx exited on its own, so the log is read strictly: a torn or blank line fails here.
       const toolResults = parseEndedJsonlLines<any>(logBytes).filter((record) => record.type === "tool_result");
       expect(toolResults.length).toBeGreaterThanOrEqual(1);
       for (const record of toolResults) {
@@ -21639,7 +20881,6 @@ test(
       }
       expect(logBytes).toContain('"type":"tool_display_output"');
 
-      // ACP session/load replays plain text as well.
       reloaded = await AcpClient.create({
         cwd: root.workspace,
         env: fakeGatewayEnv(root, gateway),
@@ -21721,7 +20962,6 @@ test(
       expect(batch.promptResult.result.stopReason).toBe("end_turn");
       expectPlain(updatesFor(batch.messages, "par_fetch"));
 
-      // The model still reads the scalar-encoded text.
       expect(gateway.requests.length).toBe(4);
       for (const index of [1, 3]) {
         expect(gateway.requests[index]!.body).toContain('web_fetch field \\"bad&quot;field\\" is not allowed');
@@ -21771,7 +21011,6 @@ test(
   async () => {
     const root = createIsolatedRoot("fx-acp-fxc2598-");
     writeFileSync(join(root.workspace, "a.txt"), "hello\n");
-    // The smallest profile cap, so the failure text is cut as the prepared path cuts it.
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 1024 }));
     const badFetch = { url: "https://example.com", [`bad"field${"x".repeat(1400)}`]: 1 };
     let step = 0;
@@ -21799,12 +21038,9 @@ test(
       const batch = await runPrompt(client, "Read and fetch.", TIMEOUT);
       expect(batch.promptResult.result.stopReason).toBe("end_turn");
 
-      // The live update is the prepared text, the model's scalar-encoded
-      // preview, as the sequential path sends it; the plain cut is not shown.
       const updates = updatesFor(batch.messages, "par_fetch");
       expect(updates.some((u) => u.includes("&quot;"))).toBe(true);
       expect(updates.some((u) => u.includes('bad\\"field'))).toBe(false);
-      // The model still reads the scalar-encoded text.
       expect(gateway.requests[1]!.body).toContain("bad&quot;field");
     } finally {
       await client?.close();

@@ -1,13 +1,3 @@
-// Model gate for the fx-layer MCP models: each model's smoke config
-// (safety and liveness), its stress config, every planted bug, the stated
-// properties the code is expected to break (findings), and repair witnesses.
-//
-// Verdicts, as tests/tla/mcp/run.py gives them:
-//   PASS     exit 0, the completed marker, an empty queue
-//   CAUGHT   a planted bug: exit 12 naming its invariant, or exit 13 for its property
-//   FINDING  a findings config: exit 12 naming the stated invariant (13 for a property)
-// Anything else is FAIL. Usage: bun model.ts OUTPUT_DIR [--model NAME | --model -NAME]
-// (one model alone, or every model but one).
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { configWith, runTlc, sha256, sha256Text, tlaDir, tools, type TlcRun } from "./tlc";
@@ -34,8 +24,6 @@ function verdictOf(run: TlcRun, expect?: { invariant?: string; property?: string
   return run.exit === 13 && run.temporal && run.violated === undefined ? "CAUGHT" : "FAIL";
 }
 
-// `only` is one module's name, or `-NAME` for every module but that one. A name that is not in the catalog
-// fails: it would run nothing, or, after the `-`, everything.
 export async function runModels(outDir: string, only?: string): Promise<GateResult[]> {
   if (only !== undefined) {
     const name = only.startsWith("-") ? only.slice(1) : only;

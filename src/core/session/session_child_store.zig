@@ -20,8 +20,6 @@ pub const ManagedChildKind = enum {
     subagent_control,
     terminal_state,
     terminal_proofs,
-    /// Session-scoped context supplied by the client that created it, such as
-    /// an ACP client system prompt.
     client_context,
 };
 
@@ -60,15 +58,11 @@ pub const ManagedStat = struct {
     modified_at_ns: i128,
 };
 
-/// What a v2 session's blobs can fail with (D44).
 pub const BlobError = error{
     OutOfMemory,
-    /// This session holds no body under that name.
     BlobNotFound,
-    /// The blob's bytes no longer match its name.
     BlobDamaged,
     BlobTooLarge,
-    /// The session has closed, so nothing more can be stored.
     BlobStoreClosed,
     SessionChildReadOnly,
     BlobStoreFailed,
@@ -78,10 +72,6 @@ pub const BlobError = error{
     FileTooBig,
 };
 
-/// The large bodies of a v2 session, each a blob of that session named by
-/// its hash (D44). The session adapter implements it; every capability
-/// that holds it keeps it alive through `retain` and `release`, so a copy
-/// may outlive the session, which then refuses only new bodies.
 pub const Blobs = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
@@ -90,23 +80,11 @@ pub const Blobs = struct {
 
     pub const VTable = struct {
         put: *const fn (ctx: *anyopaque, bytes: []const u8) BlobError!Hash,
-        /// The first `len` bytes of an open file outside the session.
         put_file: *const fn (ctx: *anyopaque, file: std.Io.File, len: u64) BlobError!Hash,
-        /// Keeps `bytes` as the compactor record `name`, replacing any record
-        /// of that name (D50).
         put_record: *const fn (ctx: *anyopaque, name: []const u8, bytes: []const u8) BlobError!void,
-        /// Every compactor record's name, with a moved session's old
-        /// tool-results names (D50). `arena` owns the list.
         record_names: *const fn (ctx: *anyopaque, arena: Allocator) BlobError![]const []const u8,
-        /// The blob a handle of `kind` refers to: the one it names, a
-        /// compactor record's (D50), or in a session moved off the side
-        /// folder, the one its old name maps to (D47).
         resolve: *const fn (ctx: *anyopaque, kind: ManagedChildKind, name: []const u8) BlobError!Hash,
-        /// A blob's bytes, at most `max_bytes`, checked against its name.
-        /// Caller owns.
         get: *const fn (ctx: *anyopaque, alloc: Allocator, hash: []const u8, max_bytes: usize) BlobError![]u8,
-        /// The read-only file of a blob, for readers that page through a
-        /// large body and tools that open files by path (D49). Caller owns.
         path: *const fn (ctx: *anyopaque, alloc: Allocator, hash: []const u8) BlobError![]u8,
         retain: *const fn (ctx: *anyopaque) void,
         release: *const fn (ctx: *anyopaque) void,
@@ -211,8 +189,6 @@ pub const ManagedFile = struct {
         return self.impl.display_path;
     }
 
-    /// Returns the verified open descriptor for immediate child stdio
-    /// inheritance. The ManagedFile remains the owner and must outlive spawn.
     pub fn childStdioFile(self: ManagedFile) std.Io.File {
         return self.impl.file;
     }
@@ -221,13 +197,8 @@ pub const ManagedFile = struct {
 const CapabilityImpl = struct {
     alloc: Allocator,
     mode: Mode,
-    /// Null for a v2 session's capability, which holds its bodies as blobs
-    /// and has no side folder (D48).
     session_dir: ?io_mod.VerifiedDir,
     blobs: ?Blobs = null,
-    /// A v2 session's terminal folder, `~/.fx/terminal/{id}` (D45), where
-    /// its terminal kinds route; opened on first use and made only by a
-    /// write. `display_session_path` is its path.
     terminal_dir: ?io_mod.VerifiedDir = null,
     display_session_path: []u8,
     legacy_direct_kind: ?ManagedChildKind = null,
@@ -286,8 +257,6 @@ const CapabilityImpl = struct {
             if (kind != direct_kind) return error.SessionChildStoreFailed;
             return self.directRoute(kind);
         }
-        // A v2 capability has no side folder: its bodies are blobs (D48),
-        // and its terminal state lives in its terminal folder (D45).
         const session_dir = if (self.session_dir) |*dir| dir else switch (kind) {
             .terminal_state, .terminal_proofs => try self.terminalDir(create_if_missing) orelse return null,
             else => return if (create_if_missing) error.SessionChildStoreFailed else null,
@@ -383,8 +352,6 @@ const CapabilityImpl = struct {
         };
     }
 
-    /// A v2 capability's terminal folder (D45), opened once. Missing, it is
-    /// made only for a write (`create`); a read finds nothing.
     fn terminalDir(self: *CapabilityImpl, create: bool) !?*io_mod.VerifiedDir {
         if (self.terminal_dir) |*dir| return dir;
         const owner_path = self.display_session_path;
@@ -588,10 +555,6 @@ const CapabilityImpl = struct {
     }
 };
 
-/// Blobs held in memory, for the stores' tests: bodies by hash, with the
-/// adapter's rules for names and limits, compactor records by name, and no
-/// moved map. Given a folder, each body is also written there read-only, so
-/// `path` has a file.
 pub const MemoryBlobsForTesting = struct {
     alloc: Allocator,
     dir: ?[]const u8 = null,
@@ -618,7 +581,6 @@ pub const MemoryBlobsForTesting = struct {
         return .{ .alloc = alloc };
     }
 
-    /// As `init`, also writing each body to `dir`, which must outlive it.
     pub fn initWithFiles(alloc: Allocator, dir: []const u8) MemoryBlobsForTesting {
         return .{ .alloc = alloc, .dir = dir };
     }
@@ -769,10 +731,6 @@ pub const SessionChildCapability = struct {
         );
     }
 
-    /// A v2 session's capability: its bodies are that session's blobs, its
-    /// terminal kinds route to `terminal_path`, its `~/.fx/terminal/{id}`
-    /// (D45), and it has no side folder, so every other kind is absent
-    /// (D44, D48). An empty `terminal_path` gives no terminal kinds.
     pub fn initBlobs(alloc: Allocator, blobs: Blobs, terminal_path: []const u8, mode: Mode) !SessionChildCapability {
         if (mode == .writable) io_mod.e2eFailIfDurableMutationAttempted();
         const display = try alloc.dupe(u8, terminal_path);
@@ -791,49 +749,36 @@ pub const SessionChildCapability = struct {
         return .{ .impl = impl };
     }
 
-    /// Whether bodies are blobs of a v2 session rather than files (D44).
     pub fn holdsBlobs(self: *const SessionChildCapability) bool {
         return self.impl.blobs != null;
     }
 
-    /// Stores a body as a blob and returns its hash; `holdsBlobs` only.
     pub fn putBlob(self: *SessionChildCapability, bytes: []const u8) BlobError!Blobs.Hash {
         const blobs = try self.writableBlobs();
         return blobs.vtable.put(blobs.ctx, bytes);
     }
 
-    /// As `putBlob`, for the first `len` bytes of an open file.
     pub fn putBlobFile(self: *SessionChildCapability, file: std.Io.File, len: u64) BlobError!Blobs.Hash {
         const blobs = try self.writableBlobs();
         return blobs.vtable.put_file(blobs.ctx, file, len);
     }
 
-    /// Keeps `bytes` as the compactor record `name`, replacing any of that
-    /// name; `holdsBlobs` only (D50). `readBlob` and `openBlobFile` read it
-    /// back under `.tool_results`.
     pub fn putRecord(self: *SessionChildCapability, name: []const u8, bytes: []const u8) BlobError!void {
         const blobs = try self.writableBlobs();
         return blobs.vtable.put_record(blobs.ctx, name, bytes);
     }
 
-    /// Every compactor record's name; `holdsBlobs` only (D50). `arena` owns
-    /// the list.
     pub fn recordNames(self: *SessionChildCapability, arena: Allocator) BlobError![]const []const u8 {
         const blobs = self.impl.blobs orelse return error.BlobStoreFailed;
         return blobs.vtable.record_names(blobs.ctx, arena);
     }
 
-    /// The body a handle of `kind` refers to, at most `max_bytes` and
-    /// checked against its blob's name; caller owns. `holdsBlobs` only.
     pub fn readBlob(self: *SessionChildCapability, alloc: Allocator, kind: ManagedChildKind, name: []const u8, max_bytes: usize) BlobError![]u8 {
         const blobs = self.impl.blobs orelse return error.BlobStoreFailed;
         const hash = try blobs.vtable.resolve(blobs.ctx, kind, name);
         return blobs.vtable.get(blobs.ctx, alloc, &hash, max_bytes);
     }
 
-    /// Opens the read-only file of the blob a handle of `kind` refers to,
-    /// for a reader that pages through it (D49). Its bytes are not checked
-    /// against the name, as a side file's never were. Caller closes it.
     pub fn openBlobFile(self: *SessionChildCapability, alloc: Allocator, kind: ManagedChildKind, name: []const u8) BlobError!std.Io.File {
         const blobs = self.impl.blobs orelse return error.BlobStoreFailed;
         const hash = try blobs.vtable.resolve(blobs.ctx, kind, name);
@@ -846,8 +791,6 @@ pub const SessionChildCapability = struct {
         };
     }
 
-    /// The read-only file of the blob a handle of `kind` refers to, for a
-    /// tool that opens files by path (D49); caller owns.
     pub fn blobPath(self: *SessionChildCapability, alloc: Allocator, kind: ManagedChildKind, name: []const u8) BlobError![]u8 {
         const blobs = self.impl.blobs orelse return error.BlobStoreFailed;
         const hash = try blobs.vtable.resolve(blobs.ctx, kind, name);
@@ -900,8 +843,6 @@ pub const SessionChildCapability = struct {
         return initOpenedLegacyRoute(alloc, route, route_path, kind, mode);
     }
 
-    /// Reads only an existing control route; legacy session parents need not
-    /// have acquired current-format directory permissions before discovery.
     pub fn initLegacySubagentControl(
         alloc: Allocator,
         session_dir: std.Io.Dir,
@@ -916,17 +857,12 @@ pub const SessionChildCapability = struct {
             else => return err,
         };
         errdefer route.close(io_mod.getIo());
-        // An old release left v1's folders readable by others (D61 in
-        // `tests/tla/session_manager/system-design.md`); one others can
-        // write is still refused.
         try verifyOwnerWritableDirectory(route);
         const display = try std.Io.Dir.path.join(alloc, &.{ display_session_path, "subagent" });
         defer alloc.free(display);
         return try initOpenedLegacyRoute(alloc, route, display, .subagent_control, .read_only);
     }
 
-    /// `route` must already be checked: private, or for a read-only route
-    /// an older release made, writable by its owner only.
     fn initOpenedLegacyRoute(
         alloc: Allocator,
         route: std.Io.Dir,
@@ -1001,10 +937,6 @@ pub const SessionChildCapability = struct {
         return initRetained(alloc, retained, display_session_path, mode, options);
     }
 
-    /// `init` read-only on a v1 session folder, which an old release may
-    /// have left readable by others (D61 in
-    /// `tests/tla/session_manager/system-design.md`); one others can write
-    /// is still refused.
     pub fn initOlderReadOnly(
         alloc: Allocator,
         session_dir: std.Io.Dir,
@@ -1019,8 +951,6 @@ pub const SessionChildCapability = struct {
         return initRetained(alloc, retained, display_session_path, .read_only, .{});
     }
 
-    /// The capability over `retained`, the checked session folder, which
-    /// it takes; the caller closes it on an error.
     fn initRetained(
         alloc: Allocator,
         retained: std.Io.Dir,
@@ -1042,8 +972,6 @@ pub const SessionChildCapability = struct {
         return .{ .impl = impl };
     }
 
-    /// Opens a capability restricted to host-owned terminal records and
-    /// payloads. Holder proofs remain inaccessible through this route.
     pub fn initTerminalState(
         alloc: Allocator,
         session_dir: std.Io.Dir,
@@ -1067,8 +995,6 @@ pub const SessionChildCapability = struct {
         return capability;
     }
 
-    /// Opens a capability restricted to holder proofs in the owning durable
-    /// fx session. It does not imply access to host-owned terminal state.
     pub fn initTerminalProofs(
         alloc: Allocator,
         session_dir: std.Io.Dir,
@@ -1456,7 +1382,6 @@ pub const SessionChildCapability = struct {
         return self.impl.indeterminate_names[@backingInt(kind)];
     }
 
-    /// Returns non-authoritative metadata for compatibility rendering only.
     pub fn displayRoutePath(
         self: SessionChildCapability,
         alloc: Allocator,
@@ -1499,7 +1424,6 @@ fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
     }
 }
 
-/// A directory only its owner can write, though others may read it.
 pub fn verifyOwnerWritableDirectory(dir: std.Io.Dir) !void {
     const stat = try dir.stat(io_mod.getIo());
     if (stat.kind != .directory) return error.SessionPathUnsafe;
@@ -2082,7 +2006,6 @@ test "a v2 capability keeps terminal kinds in the terminal folder, made only by 
     var capability = try SessionChildCapability.initBlobs(alloc, memory.blobs(), terminal_path, .writable);
     defer capability.deinit();
 
-    // A read finds nothing and makes nothing.
     try std.testing.expectError(error.FileNotFound, capability.openFileReadOnly(alloc, .terminal_state, "record.json"));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), "fx/terminal", .{ .follow_symlinks = false }));
 
@@ -2094,7 +2017,6 @@ test "a v2 capability keeps terminal kinds in the terminal folder, made only by 
         try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), stat.permissions.toMode() & 0o777);
     }
 
-    // A read-only clone reads it back; side-folder kinds stay absent.
     var reader = try capability.cloneReadOnly(alloc);
     defer reader.deinit();
     var file = try reader.openFileReadOnly(alloc, .terminal_state, "record.json");
@@ -2104,7 +2026,6 @@ test "a v2 capability keeps terminal kinds in the terminal folder, made only by 
     try std.testing.expectEqualStrings("{}", bytes);
     try std.testing.expectError(error.SessionChildStoreFailed, capability.atomicReplace(alloc, .background_records, "record.json", "{}"));
 
-    // A read-only capability never makes the folder.
     const other_path = try std.Io.Dir.path.join(alloc, &.{ fx_path, "terminal", "otherSession1" });
     defer alloc.free(other_path);
     var read_only = try SessionChildCapability.initBlobs(alloc, memory.blobs(), other_path, .read_only);

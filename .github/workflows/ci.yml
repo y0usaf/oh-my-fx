@@ -1,8 +1,5 @@
 name: CI
 
-# Linux is the gate for every change. Behavior that can differ on macOS runs in
-# .github/workflows/macos.yml only when a change needs it.
-
 on:
   workflow_dispatch:
     inputs:
@@ -13,13 +10,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  # The merge queue runs the required checks on each pull request on top of
-  # the newest main before it merges.
   merge_group:
-  # Dev Release calls CI as the gate for a dev build. With dev_gate, only the
-  # build, the unit tests, the checks and models, the model drivers, the E2E
-  # shards, the MCP conformance baseline, and the SDK WASM, N-API, Node, and
-  # Browser jobs run.
   workflow_call:
     inputs:
       dev_gate:
@@ -28,26 +19,13 @@ on:
         default: false
 
 concurrency:
-  # A manual dispatch gets its own group so it cannot cancel the push run on
-  # main. A push to main runs the durable-session model check, which takes
-  # about 40 minutes, so a newer push waits instead of cancelling it. Without
-  # this, merges land faster than a run can finish and main never reports a
-  # result. GitHub keeps only the newest waiting run. A called workflow uses
-  # its caller's github context here, so the dev gate needs a group of its own
-  # or it would join the queue of the push runs on main. When the merge queue
-  # builds an entry again on the same base, the new run gets the same ref, so
-  # it cancels the run for the abandoned commit instead of waiting for it.
   group: ${{ inputs.dev_gate && format('ci-dev-gate-{0}', github.run_id) || format('ci-{0}{1}', github.event_name == 'workflow_dispatch' && 'dispatch-' || '', github.ref) }}
   cancel-in-progress: ${{ !inputs.dev_gate && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
 
 env:
-  # The number of unit test shards; each runs in its own zig_mode job.
   UNIT_SHARD_COUNT: 3
 
 jobs:
-  # fx's own unit tests run in shards: scripts/unit_test_shards.py splits them
-  # by test name, and each shard compiles only its own tests. The first shard
-  # also runs the session manager, fuzz seed, flight recorder lab, and benchmark tests.
   zig_mode:
     name: Build & Test (ReleaseSafe, unit ${{ matrix.label }})
     runs-on: ubuntu-latest
@@ -64,8 +42,6 @@ jobs:
             label: "3/3"
     env:
       UNIT_SHARD: ${{ matrix.shard }}
-      # The whole suite in one job took 940 to 1720 seconds, so this limit
-      # catches a hang, not a slow runner, for a shard of about a third.
       TEST_TIMEOUT_SECONDS: 2100
     steps:
       - uses: actions/checkout@v4
@@ -80,12 +56,6 @@ jobs:
       - name: Check formatting
         run: zig fmt --check src/
 
-      # The zsh user profile tests in src/core/execution/command_runner.zig
-      # skip without /bin/zsh. They start interactive zsh with no terminal,
-      # where Ubuntu's global zshrc runs compinit, and on this runner compinit
-      # aborts and writes an error to stderr, so the job turns it off. The
-      # shell parity tests in src/core/shell_command/command_effect.zig use
-      # zsh too.
       - name: Install zsh
         run: |
           command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
@@ -93,8 +63,6 @@ jobs:
 
       - name: Test
         env:
-          # Ubuntu has sh, dash, and bash, and the step above adds zsh, so the
-          # shell parity tests fail here if any of them is missing.
           FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
         run: |
           started_at=$SECONDS
@@ -120,8 +88,6 @@ jobs:
           cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
 
-  # Checks and model checks that need no fx binary. They run beside the unit
-  # tests, and Build & Test requires them.
   checks:
     name: Checks and models
     runs-on: ubuntu-latest
@@ -246,7 +212,6 @@ jobs:
       - name: Test the verified download script
         run: python3 -m unittest scripts.tests.test_download_verified
 
-      # The PGSO workflows run this file too, but only nightly and in releases.
       - name: Test the PGSO workflow and setup contracts
         run: python3 -m unittest scripts.pgso.tests.test_distributed
 
@@ -266,12 +231,9 @@ jobs:
           cache-key: ${{ steps.zig.outputs.cache-key }}
           cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
-  # Drivers that walk a built fx along its model. They use the binary that
-  # Build fx (ReleaseSafe) shares, and Build & Test requires them.
   drivers:
     name: Model drivers on the built fx
     needs: build
-    # The fx it downloads is built on ubuntu-24.04 and links that image's glibc.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -332,8 +294,6 @@ jobs:
       - name: Walk fx along the CLI hang-up model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/cli_hangup/
 
-  # The SDK jobs are part of this required check because Publish libfx relies
-  # on them instead of rerunning the package qualification before publishing.
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
@@ -365,9 +325,6 @@ jobs:
           version: "0.17.1"
           cache-key: ci-build-ReleaseSafe
 
-      # Other runners execute this binary, and their CPUs can differ from this
-      # one. A native build can emit instructions such as AVX-512 that those
-      # runners lack, so target the baseline CPU like the release builds do.
       - name: Build
         run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
 
@@ -388,14 +345,6 @@ jobs:
           cache-key: ${{ steps.zig.outputs.cache-key }}
           cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
-  # The durable-session model check takes about 45 minutes, split over the
-  # four SDK durable model check parts, the TLA+ MCP jobs 7 to 28 each (the
-  # engine's the longest, the host's three parts the shortest), and the TLA+
-  # transcript window, subagent, and shell quiet notice models and the TLA+
-  # ACP models and drivers a few each. A
-  # pull request runs each only when it changes the code that check covers; see
-  # scripts/detect-ci-need.sh. Pushes to main and manual dispatches always run
-  # all six, so the main run that Publish libfx waits for includes them.
   ci-need:
     name: Detect CI need
     if: ${{ !inputs.dev_gate }}
@@ -417,8 +366,6 @@ jobs:
         id: detect
         env:
           CI_NEED_REQUESTED: ${{ github.event_name == 'push' && 'push to main' || (github.event_name == 'workflow_dispatch' && 'manual dispatch' || '') }}
-        # scripts/ci-diff-base.sh names the base: the merge commit's first
-        # parent on a pull request, the queue's base on a merge queue run.
         run: |
           base="$(scripts/ci-diff-base.sh)"
           scripts/detect-ci-need.sh "$base" HEAD
@@ -447,7 +394,6 @@ jobs:
         with:
           node-version: "24"
 
-      # The SDK jobs test the modules the package ships, after wasm-opt.
       - name: Shrink WASM surfaces with wasm-opt
         run: |
           npm ci --prefix sdk/tools
@@ -463,8 +409,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      # The SDK package guards job reports code size per area from this
-      # build, which keeps the function names the shipped module leaves out.
       - name: Build fx-core.wasm with function names
         run: zig build fx-core-wasm -Dwasm-surface=core -Doptimize=ReleaseSmall -Dlibfx-symbols=true --prefix zig-out/size-report
 
@@ -501,7 +445,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # build.zig locates node_api.h through the node on PATH.
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -528,8 +471,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      # The SDK package guards job reports code size per area from this
-      # build, which keeps the function names the shipped module leaves out.
       - name: Build the addon with function names
         if: matrix.platform == 'linux-x64'
         run: zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe ${{ matrix.target_flags }} -Dlibfx-symbols=true --prefix zig-out/size-report
@@ -657,7 +598,6 @@ jobs:
     if: ${{ !inputs.dev_gate }}
     needs: [sdk-wasm, sdk-napi]
     runs-on: ubuntu-latest
-    # About 9 minutes since the durable model check moved to sdk-model.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -801,10 +741,6 @@ jobs:
             ${{ runner.temp }}/libfx-package-evidence/libfx-trace-*/results.json
           if-no-files-found: ignore
 
-  # The durable-session model check runs in four parts side by side, each
-  # with its own drivers; see scripts/sdk-model-check.sh. Like the TLA+ jobs,
-  # every part runs and passes without its heavy steps when the change does
-  # not need the libfx check, so Build & Test still requires every part.
   sdk-model:
     name: SDK durable model check (part ${{ matrix.part }}/4)
     if: ${{ !inputs.dev_gate }}
@@ -877,8 +813,6 @@ jobs:
     needs: [sdk-wasm, sdk-napi]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # The size check downloads the base commit's sizes (actions) and reads a
-    # pull request's labels (pull-requests).
     permissions:
       contents: read
       actions: read
@@ -886,7 +820,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # The size check diffs a pull request against its first parent.
           fetch-depth: 2
 
       - name: Setup Node
@@ -894,13 +827,10 @@ jobs:
         with:
           node-version: "24"
 
-      # test-package-size.mjs reads Zig's standard library for the TLS marker.
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          # This job builds nothing with Zig, so it restores a small cache that
-          # the checks job saves on main.
           cache-key: ci-checks
 
       - name: Setup Bun
@@ -934,8 +864,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/libfx-native"
           for package in sdk/dist/libfx-*/; do npm pack "./$package" --ignore-scripts --pack-destination "$RUNNER_TEMP/libfx-native"; done
 
-      # With the platform package, Node.js loads no WebAssembly host code;
-      # with only the macOS package, libfx names the Linux one it needs.
       - name: Check what Node.js loads from libfx
         run: node sdk/tests/test-node-load-graph.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native"
 
@@ -945,16 +873,12 @@ jobs:
       - name: Test the package size rules
         run: node sdk/tests/test-package-size-rules.mjs
 
-      # Each push to main uploads its sizes below. A pull request or a merge
-      # queue commit checks its growth against the sizes of its base.
       - name: Find the base package sizes
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/sdk-package-size-base.sh "$RUNNER_TEMP/package-size-base.json"
 
-      # The rules are in sdk/tests/package-size-rules.mjs, and the ceilings in
-      # sdk/tests/package-size-ceilings.json.
       - name: Check package sizes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -975,8 +899,6 @@ jobs:
           fi
           node sdk/tests/test-package-size.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" "${args[@]}"
 
-      # The sizes are written before they are judged, so a main commit over a
-      # ceiling still gives the pull requests after it a base.
       - name: Upload the package sizes of this main commit
         if: ${{ !cancelled() && github.event_name == 'push' }}
         uses: actions/upload-artifact@v4
@@ -987,8 +909,6 @@ jobs:
           overwrite: true
           if-no-files-found: warn
 
-      # Information only: which areas the libfx builds ship, as code bytes
-      # per Zig namespace, in the job summary.
       - name: Download the builds with function names
         uses: actions/download-artifact@v4
         with:
@@ -996,17 +916,12 @@ jobs:
           path: size-report
           merge-multiple: true
 
-      # The report below is information only, but this test is not: it
-      # checks that the script still reads small valid and malformed files.
       - name: Test the code size report
         run: node sdk/tests/test-report-namespace-sizes.mjs
 
-      # The check below must refuse a file without the names it searches.
       - name: Test the left-out code check
         run: node sdk/tests/test-left-out-symbols-check.mjs
 
-      # The function names in that build show code the shipped addon leaves
-      # out, even after LLVM inlines it into a caller.
       - name: Check that the addon leaves out code libfx never runs
         run: node sdk/tests/test-left-out-symbols.mjs size-report/libfx.node
 
@@ -1014,9 +929,6 @@ jobs:
         continue-on-error: true
         run: node sdk/scripts/report-namespace-sizes.mjs size-report/fx-core.wasm size-report/libfx.node
 
-      # The subpaths other than libfx and libfx/node have always been ES
-      # modules only, which require() loads on the Node.js versions libfx
-      # supports.
       - name: Lint the package and its types
         run: |
           sdk/tests/tools/node_modules/.bin/publint "$RUNNER_TEMP/libfx-package.tgz"
@@ -1050,10 +962,6 @@ jobs:
           CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: npm run --prefix sdk test:browser-wasm
 
-  # The MCP engine models and the driver that runs src/mcp/ along them. The
-  # host models and drivers run in the next job's three parts, in parallel, so
-  # no job takes the whole 40 minutes alone. Their planted bugs stay local
-  # (tests/tla/mcp/check.sh): they measure the checks, not the code.
   tla-mcp:
     name: TLA+ MCP engine models and driver
     if: ${{ !inputs.dev_gate }}
@@ -1072,13 +980,10 @@ jobs:
           path: zig-out/bin
       - name: Restore executable mode
         run: chmod +x zig-out/bin/fx
-      # The MCP driver builds its labs against src/mcp/.
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          # The build job saves this cache on main for its ReleaseSafe fx
-          # build, so this job does not start from an empty cache.
           cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -1100,15 +1005,6 @@ jobs:
           python3 tests/tla/mcp/run.py check
           bun tests/tla/drivers/mcp/driver.ts
 
-  # The MCP host models, which models.test.ts checks with TLC, and the drivers
-  # that run fx along them. It runs beside the engine job above, in three
-  # parts that run in parallel. The model checks take about 20 minutes and the
-  # SignIn model is half of them, so SignIn has a part and the other models
-  # have one (models.test.ts, which also holds the bridge controls). Every
-  # other test file in tests/tla/drivers/mcp_host/ takes about 10 minutes in
-  # the drivers part, which takes the files by listing the folder, so a new
-  # driver runs without a change here. Planted bugs stay local
-  # (tests/tla/mcp_host/check.sh).
   tla-mcp-host:
     name: TLA+ MCP host ${{ matrix.label }}
     if: ${{ !inputs.dev_gate }}
@@ -1137,13 +1033,10 @@ jobs:
           path: zig-out/bin
       - name: Restore executable mode
         run: chmod +x zig-out/bin/fx
-      # The same toolchain as the engine job.
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          # The build job saves this cache on main for its ReleaseSafe fx
-          # build, so this job does not start from an empty cache.
           cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -1189,10 +1082,6 @@ jobs:
           printf '  %s\n' "${files[@]}"
           bun test "${files[@]}" "${args[@]}"
 
-  # The transcript window model and the window's core driven along it both
-  # ways. Its planted bugs and the run of a built fx along the model stay local
-  # (tests/tla/transcript_window/check.sh without --ci): the first measure the
-  # checks, not the code, and the second drives fx through tmux.
   tla-transcript-window:
     name: TLA+ transcript window model
     if: ${{ !inputs.dev_gate }}
@@ -1205,15 +1094,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         if: needs.ci-need.outputs.transcript_window == 'true'
-      # The core's tests and the drivers' harness build against
-      # src/ui/transcript/transcript_window.zig.
       - name: Setup Zig
         if: needs.ci-need.outputs.transcript_window == 'true'
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          # The build job saves this cache on main for its ReleaseSafe fx
-          # build, so this job does not start from an empty cache.
           cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         if: needs.ci-need.outputs.transcript_window == 'true'
@@ -1229,12 +1114,6 @@ jobs:
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
           TLA2TOOLS_JAR="$jar" tests/tla/transcript_window/check.sh --ci
 
-  # The subagent steering, stop-then-message, main-mail and wait-nudge models, the
-  # session-write, live sessions, and accepted-input models, and the drivers
-  # that run a built fx along them. Only the design configs and the session
-  # witnesses run here; the planted bugs, simulations, and fx's old defects stay
-  # local (both check.sh scripts with no arguments): they measure the checks, not
-  # the code.
   tla-subagent:
     name: TLA+ subagent and session-write models
     if: ${{ !inputs.dev_gate }}
@@ -1287,11 +1166,6 @@ jobs:
           bun test ./tests/tla/drivers/session/live.test.ts
           bun test ./tests/tla/drivers/session/accepted-input.test.ts
 
-  # The shell quiet notice model, the Zig lab walk along quiet_notice.zig, and
-  # the built fx driven along the model. Only the design configs and the code
-  # drivers run here; the planted bugs, --self-check mutants, and stress suite
-  # stay local: the first measure the checks, not the code, and stress takes
-  # minutes of intentional flood and rearm waits.
   tla-managed-execution:
     name: TLA+ shell quiet notice model
     if: ${{ !inputs.dev_gate }}
@@ -1304,8 +1178,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         if: needs.ci-need.outputs.managed_execution == 'true'
-      # walk.ts compiles tests/tla/drivers/managed_execution/lab.zig against
-      # src/core/execution/quiet_notice.zig.
       - name: Setup Zig
         id: zig
         if: needs.ci-need.outputs.managed_execution == 'true'
@@ -1345,11 +1217,6 @@ jobs:
           cache-key: ${{ steps.zig.outputs.cache-key }}
           cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
-  # The ACP models, and the drivers that run the built fx acp along them. Their
-  # planted bugs stay local: they measure the checks, not the code. Run each
-  # drivers/acp/<area>/check-spec.ts by hand, for example
-  # `bun tests/tla/drivers/acp/speed/check-spec.ts`. tests/tla/acp/check.sh runs
-  # the TLC configs, and with --ci the driver.ts files, but no check-spec.ts.
   tla-acp:
     name: TLA+ ACP models and drivers
     if: ${{ !inputs.dev_gate }}
@@ -1430,7 +1297,6 @@ jobs:
       - name: Restore executable mode
         run: chmod +x zig-out/bin/fx
 
-      # Some E2E files build their own Zig fixtures.
       - name: Setup Zig
         id: zig
         uses: ./.github/actions/setup-zig
@@ -1444,8 +1310,6 @@ jobs:
           bun-version: "1.3.14"
 
       - name: Install E2E system dependencies
-        # Covers the worst case of the mirror fallback: every apt call with its
-        # retries and kill delay, one after another.
         timeout-minutes: 24
         run: |
           missing=()
@@ -1700,8 +1564,6 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          # The build job saves this cache for its ReleaseSafe fx build, the
-          # closest saved build to this one.
           cache-key: ci-build-ReleaseSafe
 
       - name: Build

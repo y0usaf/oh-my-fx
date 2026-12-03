@@ -1,7 +1,3 @@
-// The binary stage: drives the built fx's Models menu and skills menu in
-// tmux, reads the rows each query shows, and has TLC judge them against
-// FuzzyMatch!Listing: each menu must list exactly what the model lists, in
-// the same order, with the same count.
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,9 +16,6 @@ export const MODEL_QUERIES = [
   "gem pro", "z.ai glm", "4.5", "mini", "lama", "-", "ds v4", "o4", "g", "nosuchmodel",
 ];
 
-// Global sources only: their matched labels are unambiguous
-// (`skillSourceShortLabel`, src/core/skills/skill_runtime.zig:1158). Six,
-// because the skills menu shows six rows at most.
 export const SKILLS = [
   { root: ".fx", label: "global .fx", dir: "fx-commit", name: "fx-commit", description: "Land work with a signed commit" },
   { root: ".fx", label: "global .fx", dir: "zig-best-practices", name: "zig-best-practices", description: "Write robust Zig code" },
@@ -39,11 +32,8 @@ export const SKILL_QUERIES = [
 type Menu = { header: RegExp; rowsEnd: RegExp };
 const MODELS_MENU: Menu = { header: /^Models (\d+)\b/, rowsEnd: /^(Note:|Using |No models|─)/ };
 const SKILLS_MENU: Menu = { header: /^Skills (\d+)\b/, rowsEnd: /^(No skills|─)/ };
-// The `/` menu titles a list of commands alone `Commands` and one that mixes
-// in skills `Results`.
 const COMMANDS_MENU: Menu = { header: /^(?:Commands|Results) (\d+)\b/, rowsEnd: /^(No commands|─)/ };
 
-/// The count in a menu's header and the first word of each row under it.
 function readMenu(grid: string[], menu: Menu): { count: number; rows: string[] } | null {
   const at = grid.findIndex((line) => menu.header.test(line));
   if (at < 0) return null;
@@ -66,7 +56,6 @@ type Session = {
   kill(): Promise<void>;
 };
 
-/// The menu once the composer shows `query` and two reads 150 ms apart agree.
 async function settle(session: Session, menu: Menu, query: string, timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs;
   let last = "";
@@ -82,7 +71,6 @@ async function settle(session: Session, menu: Menu, query: string, timeoutMs = 8
   throw new Error(`the menu did not settle on ${JSON.stringify(query)}:\n${grid.join("\n")}`);
 }
 
-/// Polls the screen until `ready` holds, so no step waits a guessed time.
 async function waitForGrid(session: Session, ready: (grid: string[]) => boolean, what: string, timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs;
   let grid: string[] = [];
@@ -134,7 +122,6 @@ export async function binaryStage(dir: string): Promise<BinaryResult> {
     const folder = join(home, skill.root, "skills", skill.dir);
     mkdirSync(folder, { recursive: true });
     writeFileSync(join(folder, "SKILL.md"), `---\nname: ${skill.name}\ndescription: ${skill.description}\n---\n\nBody\n`);
-    // `Skill.path` is the realpath of SKILL.md (skill_runtime.zig:811).
     skillFields.set(skill.name, [
       { bytes: utf8(skill.name), kind: "name" },
       { bytes: utf8(skill.description), kind: "text" },
@@ -168,8 +155,6 @@ export async function binaryStage(dir: string): Promise<BinaryResult> {
     }, SKILL_QUERIES, "skills");
 
     const surfaces = [
-      // `modelIdMatch` in src/core/app/model_cache_runtime.zig: the full id,
-      // then the model's own name after the last `/`.
       { name: "models", base: models.base, runs: models.runs, fields: (id: string) => {
         const slash = id.lastIndexOf("/");
         const full = { bytes: utf8(id), kind: "name" as const };

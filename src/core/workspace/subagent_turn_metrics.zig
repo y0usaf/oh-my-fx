@@ -1,12 +1,3 @@
-//! In-memory record of recent subagent turns, for `/trace`.
-//!
-//! Each subagent turn gets a new number (`debug_trace.nextSubagentId`), and a
-//! tool call names only that number, as its trace record's `subagent_id`.
-//! This ring keeps which subagent session each number ran for, with the
-//! turn's model, effort, the start of its prompt, and how it ended, so the
-//! report can say which subagent did what. Every agent's worker thread
-//! records here, so one mutex guards the ring.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -15,16 +6,13 @@ pub const ring_capacity: usize = 128;
 pub const max_session_id_len: usize = 64;
 pub const max_model_len: usize = 96;
 pub const max_label_len: usize = 16;
-/// Bytes kept of a turn's prompt: enough to say what the subagent was asked.
 pub const max_prompt_len: usize = 240;
 
-/// The outcome label of a turn that has not ended.
 pub const running_label = "running";
 
 pub const Turn = struct {
     subagent_id: u64 = 0,
     started_at_ms: i64 = 0,
-    /// Zero while the turn runs.
     ended_at_ms: i64 = 0,
     session_id_buf: [max_session_id_len]u8 = @splat(0),
     session_id_len: u8 = 0,
@@ -38,7 +26,6 @@ pub const Turn = struct {
     prompt_len: u8 = 0,
     prompt_total_bytes: u32 = 0,
 
-    /// The subagent's session ID: the name of its folder in the session store.
     pub fn sessionId(self: *const Turn) []const u8 {
         return self.session_id_buf[0..self.session_id_len];
     }
@@ -51,14 +38,11 @@ pub const Turn = struct {
         return self.effort_buf[0..self.effort_len];
     }
 
-    /// `running`, or how the turn ended, such as `completed` or `failed`.
     pub fn outcome(self: *const Turn) []const u8 {
         if (self.outcome_len == 0) return running_label;
         return self.outcome_buf[0..self.outcome_len];
     }
 
-    /// The first bytes of the turn's prompt, without part of a secret the
-    /// cut splits (`keptPrompt`). Empty when nothing before the cut was kept.
     pub fn prompt(self: *const Turn) []const u8 {
         return self.prompt_buf[0..self.prompt_len];
     }
@@ -74,8 +58,6 @@ pub const Start = struct {
 };
 
 var mutex: std.Io.Mutex = .init;
-// All-zero, so the ring lands in .bss. Snapshots read only `stored` slots,
-// and a start overwrites a whole slot.
 var ring: [ring_capacity]Turn = std.mem.zeroes([ring_capacity]Turn);
 var head: usize = 0;
 var stored: usize = 0;
@@ -87,17 +69,10 @@ fn copyInto(buf: []u8, len: *u8, value: []const u8) void {
     len.* = @intCast(kept.len);
 }
 
-/// The part of `prompt` the ring keeps: its first `max_prompt_len` bytes,
-/// without part of a secret the cut splits (`text_utils.secretSafePrefixLen`).
-/// `/trace` masks the prompt with `text_utils.maskSecrets`, which finds a
-/// key, a token, or a URL credential only whole, so one the cut shortened
-/// would show unmasked.
 fn keptPrompt(prompt: []const u8) []const u8 {
     return prompt[0..text_utils.secretSafePrefixLen(prompt, max_prompt_len)];
 }
 
-/// Records a subagent turn as it starts. A turn with no number is not a
-/// subagent turn and is not recorded.
 pub fn recordStart(start: Start) void {
     if (start.subagent_id == 0) return;
     const zio = io_mod.getIo();
@@ -118,8 +93,6 @@ pub fn recordStart(start: Start) void {
     slot.prompt_total_bytes = @intCast(@min(start.prompt.len, std.math.maxInt(u32)));
 }
 
-/// Records how turn `subagent_id` ended. A turn the ring no longer holds, or
-/// one that already ended, is left as it is.
 pub fn recordEnd(subagent_id: u64, outcome: []const u8, ended_at_ms: i64) void {
     if (subagent_id == 0) return;
     const zio = io_mod.getIo();
@@ -137,7 +110,6 @@ pub fn recordEnd(subagent_id: u64, outcome: []const u8, ended_at_ms: i64) void {
     }
 }
 
-/// Copies the kept turns into `out`, oldest first.
 pub fn snapshot(out: []Turn) usize {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -150,7 +122,6 @@ pub fn snapshot(out: []Turn) usize {
     return n;
 }
 
-/// Subagent turns started this session, kept or not.
 pub fn totalTurns() u64 {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -200,7 +171,6 @@ test "a subagent turn keeps its session, model, prompt, and outcome" {
     freeForTest(turns);
 
     recordEnd(4, "completed", 2000);
-    // A second end for the same turn changes nothing.
     recordEnd(4, "failed", 3000);
     turns = try snapshotForTest();
     defer freeForTest(turns);
@@ -231,7 +201,6 @@ test "the ring keeps the newest turns and counts every turn" {
 
     var id: u64 = 1;
     while (id <= ring_capacity + 1) : (id += 1) recordStart(startForTest(id, "child"));
-    // The oldest turn is gone, so its end is dropped.
     recordEnd(1, "completed", 5000);
     const turns = try snapshotForTest();
     defer freeForTest(turns);
@@ -248,10 +217,8 @@ test "long values are cut on a UTF-8 boundary" {
 
     var model_name: [max_model_len + 1]u8 = undefined;
     @memset(model_name[0 .. max_model_len - 1], 'a');
-    // "é" is two bytes; the cut falls between them.
     model_name[max_model_len - 1] = 0xc3;
     model_name[max_model_len] = 0xa9;
-    // A prompt cut inside "é" leaves the character out.
     const prompt = text_utils.repeat("a", max_prompt_len - 3) ++ " b\xc3\xa9c";
     var start = startForTest(3, "child");
     start.model = &model_name;
@@ -260,37 +227,24 @@ test "long values are cut on a UTF-8 boundary" {
     const turns = try snapshotForTest();
     defer freeForTest(turns);
     try testing.expectEqual(@as(usize, max_model_len - 1), turns[0].model().len);
-    // The `b` before `é` is a whole run: no key or token holds a byte that is
-    // not ASCII.
     try testing.expectEqualStrings(prompt[0 .. max_prompt_len - 1], turns[0].prompt());
     try testing.expectEqual(@as(u32, prompt.len), turns[0].prompt_total_bytes);
     try testing.expect(std.unicode.utf8ValidateSlice(turns[0].prompt()));
 }
 
 test "a prompt cut keeps no part of a secret the cut splits" {
-    const filler = text_utils.repeat("word ", 46); // 230 bytes, ends in a space
+    const filler = text_utils.repeat("word ", 46);
     const token = "ghp_" ++ text_utils.repeat("Q7Z3", 9);
     const Case = struct { prompt: []const u8, kept: []const u8 };
     const cases = [_]Case{
-        // The cut splits the token, so none of it is kept.
         .{ .prompt = filler ++ "next " ++ token ++ " done", .kept = filler ++ "next " },
-        // The cut falls just before a space: the last word is whole.
         .{ .prompt = filler ++ "abcdefghij more", .kept = filler ++ "abcdefghij" },
-        // The cut falls just after a space.
         .{ .prompt = filler ++ "abcdefghi more", .kept = filler ++ "abcdefghi " },
-        // One word longer than the cut: nothing is kept.
         .{ .prompt = text_utils.repeat("x", max_prompt_len + 5), .kept = "" },
-        // A prompt that fits is kept whole, its last word too.
         .{ .prompt = filler ++ token[0..10], .kept = filler ++ token[0..10] },
-        // Text that is not ASCII is never left out: CJK with no space is
-        // cut on a character boundary, here inside the 81st "中".
         .{ .prompt = "x" ++ text_utils.repeat("\u{4e2d}", 100), .kept = "x" ++ text_utils.repeat("\u{4e2d}", 79) },
-        // A token right after CJK, with no space, is left out alone.
         .{ .prompt = text_utils.repeat("\u{4e2d}", 70) ++ token ++ " done", .kept = text_utils.repeat("\u{4e2d}", 70) },
-        // A URL credential may hold raw UTF-8: here the cut falls after
-        // "Pä123", and the whole word goes, back to its space.
         .{ .prompt = text_utils.repeat("word ", 44) ++ "https://admin:P\u{e4}12345678@example.com", .kept = text_utils.repeat("word ", 44) },
-        // A URL after CJK is left out from its scheme, and the CJK stays.
         .{ .prompt = text_utils.repeat("word ", 43) ++ "\u{89c1}https://admin:P\u{e4}12345678@example.com", .kept = text_utils.repeat("word ", 43) ++ "\u{89c1}" },
     };
     for (cases) |case| try testing.expectEqualStrings(case.kept, keptPrompt(case.prompt));
@@ -337,7 +291,6 @@ test "the ring matches a reference list on seeded random sequences" {
                 try reference.append(testing.allocator, .{ .id = next_id, .ended = false });
                 next_id += 1;
             } else {
-                // End a random turn the reference has, kept or not.
                 const pick = random.uintLessThan(usize, reference.items.len);
                 const kept_from = reference.items.len - @min(reference.items.len, ring_capacity);
                 recordEnd(reference.items[pick].id, "completed", 9000);
@@ -397,9 +350,6 @@ test "turns recorded from many threads stay bounded and each end lands on its st
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);
     var threads: [thread_count]std.Thread = undefined;
-    // Every thread joins once when this block ends, so a failing assertion
-    // below cannot join one twice. The reader's defer runs after the workers'
-    // because it is registered first, and it sets `done` before it joins.
     {
         const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, out });
         defer {
@@ -418,16 +368,12 @@ test "turns recorded from many threads stay bounded and each end lands on its st
     try testing.expectEqual(@as(u64, thread_count * per_thread), totalTurns());
     const n = snapshot(out);
     try testing.expectEqual(ring_capacity, n);
-    // Every thread ends each turn right after starting it, so every kept
-    // turn has ended, with its own outcome.
     for (out[0..n]) |*turn| {
         try testing.expect(turnIsWhole(turn));
         try testing.expect(turn.ended_at_ms != 0);
     }
 }
 
-/// Whether a stress turn's fields all belong to the same turn: its session
-/// names its thread, and an end carries the outcome its number calls for.
 fn turnIsWhole(turn: *const Turn) bool {
     const thread_index = turn.subagent_id / 1_000_000;
     var session_buf: [16]u8 = undefined;

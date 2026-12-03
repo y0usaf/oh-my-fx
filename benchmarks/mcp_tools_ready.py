@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Measure time from process start until the model request after a toolbox search, with N stdio MCP servers, on a local fake gateway."""
 import argparse
 import http.server
 import json
@@ -44,9 +43,6 @@ def summarize(values):
 
 
 def owner_pids_for(fx_home):
-    # The owner runs as `fx --fx-internal-mcp-owner <fx_home>` and takes no later
-    # argument, so its command line ends with the flag and the whole path. The path
-    # can hold spaces.
     marker = f"--fx-internal-mcp-owner {os.fsdecode(fx_home)}"
     ps = subprocess.run(["ps", "-ww", "-eo", "pid=,args="], capture_output=True, text=True)
     if ps.returncode != 0:
@@ -115,7 +111,6 @@ def kill_process_group(proc):
 
 
 def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, timeout_s=PROC_TIMEOUT_S, base_dir="/tmp"):
-    # Use a short path under /tmp by default because Unix domain socket paths are limited to 103 bytes on macOS.
     root = Path(tempfile.mkdtemp(prefix="fx-mcp-ready-", dir=os.fspath(base_dir)))
     fx_home = root / "home" / ".fx"
     server = None
@@ -245,7 +240,6 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, t
         if len(arrivals) != 2:
             raise RuntimeError(f"expected 2 gateway requests, got {len(arrivals)}")
 
-        # Verify all N servers received tools/list and the search tool-result returned.
         for i, wp in enumerate(wire_paths):
             lines = [json.loads(line) for line in wp.read_text().splitlines() if line.strip()]
             methods = [e["message"].get("method") for e in lines]
@@ -288,8 +282,6 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, t
         if server is not None:
             server.shutdown()
             server.server_close()
-        # Wait for the detached owner for this run's fx_home (exit_grace_ms = 500ms) on every path
-        # before deleting root so it cannot recreate run/ or sockets after rmtree.
         wait_or_stop_owner(fx_home)
         if not (keep_trace and succeeded):
             shutil.rmtree(root, ignore_errors=True)

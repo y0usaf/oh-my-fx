@@ -21,17 +21,10 @@ pub const FetchInput = struct {
     endpoint: []const u8,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     view: View = .full,
-    /// A provider with `reports_connection` sets this once its request has a
-    /// connection: the DNS lookup, connect, and any TLS handshake are done.
     connected: ?*std.atomic.Value(bool) = null,
-    /// Asked once when the provider rejects the authenticated request with
-    /// 401, before the public fallback (`fetchWithPublicFallback`).
     renew_after_rejection: ?RenewAfterRejection = null,
 };
 
-/// Gives another token for a sign-in whose token the catalog rejected, such
-/// as one another fx process has already stored, or null to fall back. The
-/// token stays owned by the context until the fetch returns.
 pub const RenewAfterRejection = struct {
     context: *anyopaque,
     renew_fn: *const fn (context: *anyopaque, rejected: []const u8) ?[]const u8,
@@ -87,16 +80,10 @@ pub const Failure = struct {
     }
 };
 
-/// Who serves `provider`'s model catalog, as a message about a connection fx
-/// could not make names it.
 pub fn serviceName(provider: model_provider.ProviderId) []const u8 {
     return if (provider == .gateway) "AI Gateway" else "the model provider";
 }
 
-/// Milliseconds on the clock that times catalog refreshes. Natively it keeps
-/// counting while the machine sleeps, so a catalog goes stale overnight, and
-/// ignores wall-clock changes. The libfx wasm host backs it with wall time, so
-/// callers treat a reading earlier than a stored one as due.
 pub fn clockMs() i64 {
     const timestamp = std.Io.Clock.boot.now(io_mod.getIo());
     return @intCast(@divFloor(timestamp.nanoseconds, std.time.ns_per_ms));
@@ -167,27 +154,19 @@ pub const FetchFn = *const fn (
 ) Allocator.Error!ProviderResult;
 
 pub const Provider = struct {
-    /// When set, context must outlive every in-flight fetch and capability lookup.
     context: ?*anyopaque = null,
     fetch_fn: FetchFn,
-    /// Reads already-owned metadata without allocation, I/O, or waiting.
     lookup_capabilities_fn: ?*const fn (?*anyopaque, []const u8) model_capabilities.Capabilities = null,
     provider_id: model_provider.ProviderId = .gateway,
     refresh_interval_ms: ?i64 = null,
-    /// The fetch sets `FetchInput.connected` once its request has a connection.
     reports_connection: bool = false,
-    /// True only for providers whose `/model` menu shows `entry.name` instead of `entry.id`.
     shows_display_names: bool = false,
-    /// True when fetching this catalog can run a sign-in helper, so startup
-    /// waits for the first frame (`RULES.md` R2.2).
     fetch_starts_helper: bool = false,
 
-    /// Returns owned catalog entries; the caller frees them with `freeModelCatalog`.
     pub fn fetch(self: Provider, alloc: Allocator, input: FetchInput) Allocator.Error!ProviderResult {
         return self.fetch_fn(self.context, alloc, input);
     }
 
-    /// Null means lookup is unsupported, not that the model is unknown.
     pub fn lookupCapabilities(self: Provider, model: []const u8) ?model_capabilities.Capabilities {
         const lookup = self.lookup_capabilities_fn orelse return null;
         return lookup(self.context, model);
@@ -221,7 +200,6 @@ test "catalog capability lookup distinguishes unsupported and unknown without fe
 
 pub const FetchResult = union(enum) {
     loaded: struct {
-        /// Owned catalog entries; the caller frees them with `freeModelCatalog`.
         catalog: std.ArrayList(ModelCatalogEntry),
         provenance: Provenance,
     },
@@ -262,10 +240,6 @@ fn fetchWithPublicFallbackUntraced(
         } },
         .failure => |first_failure| {
             var failure = first_failure;
-            // A 401 can mean only that this token is stale: another fx process
-            // may have refreshed the shared sign-in. Try the renewed token once
-            // before the public list (tests/tla/session_title/SessionTitle.tla
-            // CatalogFallsBackOnlyWhenUnrecoverable).
             if (renewedAccess(attempt, failure)) |renewed| {
                 attempt.access = renewed;
                 const retried = provider.fetch(alloc, attempt) catch
@@ -301,8 +275,6 @@ fn fetchWithPublicFallbackUntraced(
     }
 }
 
-/// The access to retry with after `failure`, when the provider rejected the
-/// authenticated token with 401 and the caller renewed it.
 fn renewedAccess(attempt: FetchInput, failure: Failure) ?credentials.CatalogAccess {
     if (failure.http_status != .unauthorized) return null;
     const renew = attempt.renew_after_rejection orelse return null;
@@ -378,7 +350,6 @@ fn traceCatalogLoadOutcome(
 
 pub const ModelCatalogEntry = struct {
     id: []u8,
-    /// The catalog's display name, trimmed; null when the catalog has none.
     name: ?[]u8 = null,
     model_type: []u8,
     released: i64 = 0,
@@ -395,11 +366,7 @@ pub const ModelCatalogEntry = struct {
     context_window: u32 = 0,
     max_tokens: u32 = 0,
     web_search_price: ?[]u8 = null,
-    /// The id of the model whose Fast mode runs this one; null when the
-    /// catalog names none.
     fast_variant_of: ?[]u8 = null,
-    /// Whether AI Gateway marks this model as paid by the team's Token Pass.
-    /// Only an AI Gateway catalog for a team with Token Pass marks any.
     token_pass: bool = false,
 };
 
@@ -418,7 +385,6 @@ pub fn freeModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry)
     if (entry.fast_variant_of) |base| alloc.free(base);
 }
 
-/// An owned copy of `entries`, which shares nothing with them. Free it with `freeModelCatalog`.
 pub fn cloneModelCatalog(alloc: std.mem.Allocator, entries: []const ModelCatalogEntry) !std.ArrayList(ModelCatalogEntry) {
     var copy: std.ArrayList(ModelCatalogEntry) = .empty;
     errdefer freeModelCatalog(alloc, &copy);
@@ -427,7 +393,6 @@ pub fn cloneModelCatalog(alloc: std.mem.Allocator, entries: []const ModelCatalog
     return copy;
 }
 
-/// Returns owned model id strings in catalog order; caller frees with `collections.freeStringList`.
 pub fn projectModelIds(alloc: std.mem.Allocator, candidates: []const ModelCatalogEntry) !std.ArrayList([]u8) {
     var ids: std.ArrayList([]u8) = .empty;
     errdefer collections.freeStringList(alloc, &ids);
@@ -487,9 +452,6 @@ fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !M
     return cloned;
 }
 
-/// Whether the Models menu leaves `entry` out: the catalog says Fast mode on
-/// another model runs it, and that model is in `catalog` and offers Fast mode.
-/// The entry stays in the catalog, so a session that names it still runs.
 pub fn foldsIntoFastMode(entry: ModelCatalogEntry, catalog: []const ModelCatalogEntry) bool {
     const base_id = entry.fast_variant_of orelse return false;
     for (catalog) |candidate| {
@@ -556,8 +518,6 @@ const FeaturedPickerFamily = struct {
     count: usize,
 };
 
-// These are product preferences, but the model version in each slot always
-// comes from the live Gateway catalog instead of a pinned model ID.
 const featured_picker_families = [_]FeaturedPickerFamily{
     .{ .family = "anthropic/claude-fable", .count = 1 },
     .{ .family = "openai/gpt", .count = 1 },
@@ -568,15 +528,10 @@ const featured_picker_families = [_]FeaturedPickerFamily{
     .{ .family = "minimax/minimax", .count = 1 },
 };
 
-/// The Gemini models fx leads with, in the order every model list shows them:
-/// these ids on the Google route, and `google/<id>` on AI Gateway. The first is
-/// the Google route's default model.
 pub const gemini_lineup = [_][]const u8{ "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen" };
 
 const gateway_google_prefix = "google/";
 
-/// Where `id`, bare or as AI Gateway's `google/<id>`, stands in
-/// `gemini_lineup`, or null for any other model.
 pub fn geminiLineupRank(id: []const u8) ?usize {
     const bare = if (std.mem.startsWith(u8, id, gateway_google_prefix)) id[gateway_google_prefix.len..] else id;
     for (gemini_lineup, 0..) |lineup_id, rank| {
@@ -585,8 +540,6 @@ pub fn geminiLineupRank(id: []const u8) ?usize {
     return null;
 }
 
-/// Moves the lineup's models to the front of `entries`, in lineup order, and
-/// keeps every other entry where it was relative to the rest.
 pub fn leadWithGeminiLineup(entries: []ModelCatalogEntry) void {
     sort_utils.sort(ModelCatalogEntry, entries, {}, geminiLineupFirst);
 }
@@ -596,8 +549,6 @@ fn geminiLineupFirst(_: void, a: ModelCatalogEntry, b: ModelCatalogEntry) bool {
     return (geminiLineupRank(a.id) orelse unranked) < (geminiLineupRank(b.id) orelse unranked);
 }
 
-/// AI Gateway's Google highlights start with the lineup, in its order, ahead
-/// of any newer Google model.
 fn appendGatewayGeminiLineup(alloc: std.mem.Allocator, selected: *std.ArrayList(ModelCatalogEntry), candidates: []const ModelCatalogEntry) !void {
     inline for (gemini_lineup) |lineup_id| {
         for (candidates) |candidate| {
@@ -631,9 +582,6 @@ pub fn projectPickerModelCatalog(alloc: std.mem.Allocator, candidates: []const M
     }
     sort_utils.sort([]const u8, providers.items, {}, lessThanStrings);
 
-    // After the product highlights, scan providers alphabetically. Each
-    // provider contributes its current models, rather than inheriting the
-    // Gateway's global quality ranking.
     for (providers.items) |provider| {
         if (std.mem.eql(u8, provider, google_picker_provider)) try appendGatewayGeminiLineup(alloc, &selected, candidates);
         while (pickerProviderSelectionCount(selected.items, provider) < pickerProviderLimit(provider)) {
@@ -642,7 +590,6 @@ pub fn projectPickerModelCatalog(alloc: std.mem.Allocator, candidates: []const M
         }
     }
 
-    // Highlights stay on top; the rest of the catalog follows so any model is selectable.
     for (candidates) |candidate| {
         if (pickerCatalogContains(selected.items, candidate.id)) continue;
         try appendClonedModelCatalogEntry(alloc, &selected, candidate);
@@ -678,7 +625,6 @@ fn newestUnselectedPickerProviderCandidate(candidates: []const ModelCatalogEntry
 
 fn isPickerCandidate(candidate: ModelCatalogEntry) bool {
     if (text_utils.containsIgnoreCase(candidate.id, "claude-sonnet")) return false;
-    // A model that Fast mode on another model runs never takes a highlight slot.
     if (candidate.fast_variant_of != null) return false;
     if (isGlmFastVariant(candidate.id)) return false;
 
@@ -767,7 +713,6 @@ fn isPickerProviderCandidate(provider: []const u8, candidate: ModelCatalogEntry,
 }
 
 fn pickerFamilyLimit(family: []const u8) usize {
-    // Let the picker show two general models next to one coding-focused model.
     if (std.mem.eql(u8, family, "openai/gpt")) return 2;
     if (std.mem.eql(u8, family, "openai/gpt-codex")) return 1;
     return extended_picker_provider_limit;
@@ -837,7 +782,6 @@ const FallbackProbe = struct {
     }
 };
 
-/// Rejects every token but `accepted` with `status`, and records each token.
 const TokenProbe = struct {
     accepted: []const u8,
     status: std.http.Status = .unauthorized,
@@ -876,7 +820,6 @@ const RenewProbe = struct {
 test "catalog renews a rejected token once before the public list" {
     const access = credentials.catalogAccessForCredential(.fx_login, "stale-key", "team_123");
 
-    // The renewed token works: no public fallback.
     var probe = TokenProbe{ .accepted = "fresh-key" };
     var renewed = RenewProbe{ .token = "fresh-key" };
     var loaded = fetchWithPublicFallback(probe.provider(), std.testing.allocator, .{
@@ -892,7 +835,6 @@ test "catalog renews a rejected token once before the public list" {
     try std.testing.expectEqualStrings("stale-key", probe.tokens[0]);
     try std.testing.expectEqualStrings("fresh-key", probe.tokens[1]);
 
-    // No other token, or one rejected too: the public list, after at most one retry.
     for ([_]?[]const u8{ null, "stale-key", "also-stale" }) |token| {
         var rejected = TokenProbe{ .accepted = "fresh-key" };
         var renew = RenewProbe{ .token = token };
@@ -909,7 +851,6 @@ test "catalog renews a rejected token once before the public list" {
         try std.testing.expectEqualStrings("", rejected.tokens[rejected.calls - 1]);
     }
 
-    // A 403 is not a stale token: no renewal.
     var forbidden = TokenProbe{ .accepted = "fresh-key", .status = .forbidden };
     var unused = RenewProbe{ .token = "fresh-key" };
     var public = fetchWithPublicFallback(forbidden.provider(), std.testing.allocator, .{
@@ -1101,7 +1042,6 @@ test "picker curation shows Google's Neon, Carbon, Hydrogen in that order, befor
         .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 1_794_268_800, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 1_794_441_600, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 1_794_960_000, .has_tool_use = true },
-        // A test name for a Google model newer than the lineup.
         .{ .id = @constCast("google/test-newer-model"), .model_type = @constCast("language"), .released = 1_800_000_000, .has_tool_use = true },
     };
 
@@ -1263,7 +1203,6 @@ test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever t
 }
 
 test "catalog order lists newer gpt and grok releases before older ones" {
-    // The Gateway lists models oldest first.
     var entries = [_]ModelCatalogEntry{
         .{ .id = @constCast("openai/gpt-4.1"), .model_type = @constCast("language"), .released = 5, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5.6-sol"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
@@ -1322,8 +1261,6 @@ test "picker keeps its highlights first and every Token Pass mark" {
     var curated = try projectPickerModelCatalog(std.testing.allocator, &candidates);
     defer freeModelCatalog(std.testing.allocator, &curated);
 
-    // The catalog does not know the team, so Token Pass models keep their
-    // usual places; the model menu moves them up for a team with Token Pass.
     const highlights = [_][]const u8{ "anthropic/claude-fable-5", "openai/gpt-6-sol", "zai/glm-5.3", "deepseek/deepseek-v4-pro" };
     for (highlights, curated.items[0..highlights.len]) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
     try std.testing.expectEqual(candidates.len, curated.items.len);

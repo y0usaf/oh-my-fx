@@ -12,7 +12,6 @@ pub const LoadedSkills = struct {
     dir: []u8 = &.{},
     skills: []skill_runtime.Skill = &.{},
     diagnostics: []skill_runtime.SkillDiagnostic = &.{},
-    /// The mod pins `skills` were read through. Adopting the loaded skills moves them into the catalog.
     mod_pins: ?skill_runtime.ModPinsSet = null,
 
     pub fn deinit(self: *LoadedSkills, alloc: Allocator) void {
@@ -32,18 +31,12 @@ pub fn resolveSkillsHome(alloc: Allocator) Allocator.Error!?[]u8 {
     };
 }
 
-/// The managed skills directory under the configured HOME, or null without
-/// one. The caller owns the returned path.
 pub fn resolveManagedSkillsDir(alloc: Allocator) Allocator.Error!?[]u8 {
     const home = (try resolveSkillsHome(alloc)) orelse return null;
     defer alloc.free(home);
     return try managedSkillsDirFor(alloc, home, profile_paths.fxHomeParent());
 }
 
-/// The managed skills directory. With `FX_HOME`, the folder that holds it is
-/// resolved as `resolveSkillsHome` resolves HOME, so a symlinked parent such
-/// as macOS's /tmp does not make a missing skills folder read as a symlinked
-/// root. The caller owns the returned path.
 fn managedSkillsDirFor(alloc: Allocator, home: []const u8, fx_home_parent: ?[]const u8) Allocator.Error![]u8 {
     const parent = fx_home_parent orelse return try profile_paths.managedSkillsDir(alloc, home);
     const real_parent = io_mod.realpathAlloc(alloc, parent) catch |err| switch (err) {
@@ -195,7 +188,6 @@ test "the managed skills directory under FX_HOME resolves a symlinked parent" {
     try std.testing.expectEqualStrings(expected, dir);
     try std.testing.expect(std.mem.find(u8, dir, "linked-parent") == null);
 
-    // A parent that cannot be resolved keeps the configured path.
     const fallback = try managedSkillsDirFor(alloc, "/Users/example", "/nonexistent-fx-parent");
     defer alloc.free(fallback);
     const configured = try profile_paths.managedSkillsDir(alloc, "/Users/example");

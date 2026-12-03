@@ -180,12 +180,9 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertIn(fragment, problems[0].message)
 
     def test_code_only_is_linear_on_unclosed_quotes(self) -> None:
-        # One line of 20,000 unclosed quote pairs. A closed-only pattern
-        # retries from every quote, which is quadratic: seconds here.
         cases = {
             "double": '"\\' * 20_000,
             "single then double": "'\"\\" * 20_000,
-            # A closed-only char pattern backtracks over each way to pair these.
             "backslashes in a char": "'" + "\\" * 40,
             "backslashes in a string": '"' + "\\" * 40,
         }

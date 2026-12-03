@@ -1,23 +1,11 @@
-//! Tests of the two places `native_keychain.zig` reads a secret from a child
-//! process: the API key read, and the runner the OAuth session and MCP
-//! credential reads share. Each runs a fake child in place of `/usr/bin/security`
-//! or `osascript`, so none of them touches the real Keychain. The tests that
-//! store to or delete from the real Keychain stay in `native_keychain.zig`,
-//! which `src/main.zig` does not run.
 const std = @import("std");
 const builtin = @import("builtin");
 const native_keychain = @import("native_keychain.zig");
 const secret = @import("../auth/secret.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 
-/// The largest reply the OAuth session and MCP credential reads accept.
 const reply_limit: usize = 1024 * 1024;
 
-/// A child that prints `first` and `second` joined, `filler` bytes of filler,
-/// then `tail`'s command, as a Keychain read prints a saved session. With 4 KiB
-/// of filler the reply outgrows the reader's first buffer several times. The
-/// marker travels in two words, so the spawn's own copies of the arguments and
-/// the environment never hold all of it.
 fn replyArgvWords(first: []const u8, second: []const u8, filler: []const u8, comptime tail: []const u8) [7][]const u8 {
     const script = "printf '%s%s' \"$1\" \"$2\"; head -c \"$3\" /dev/zero | tr '\\0' x" ++ tail;
     return .{ "/bin/sh", "-c", script, "sh", first, second, filler };
@@ -36,8 +24,6 @@ test "a Keychain read gives back no block that holds the reply it grew" {
         return error.SkipZigTest;
     }
     const marker = "KEYCHAIN_SESSION_MARK";
-    // With a trailing newline the read copies the key out of the reply; without
-    // one it returns the reply block itself.
     inline for (.{ "; printf '\\n'", "" }) |tail| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
         const argv = replyArgv(marker, reply_filler, tail);
@@ -78,10 +64,6 @@ test "a Keychain read that runs out of memory as it trims the newline frees the 
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
     }
-    // With a trailing newline the read copies the key out of the reply. That
-    // copy is its last allocation, and the only one whose failure returns
-    // error.OutOfMemory: the read reports any failure of the child's run as
-    // error.KeychainReadFailed.
     const argv: []const []const u8 = &.{ "/bin/sh", "-c", "printf 'KEYCHAIN_OOM_MARK\\n'" };
     const max_read_allocations = 256;
     var copy_failures: usize = 0;
@@ -110,8 +92,6 @@ test "the Keychain runner gives back no block that holds the reply it grew" {
     const marker = "KEYCHAIN_RUNNER_MARK";
     const argv = replyArgv(marker, reply_filler, "; printf '\\n'");
     var never_cancelled = std.atomic.Value(bool).init(false);
-    // Without a flag the child runs in this task; with one it runs in a task
-    // the cancel watch races against.
     for ([_]?*const std.atomic.Value(bool){ null, &never_cancelled }) |flag| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
         const alloc = scan.allocator();
@@ -141,11 +121,6 @@ test "Keychain reads over libc return the reply and leave the marker to the scan
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
     }
-    // tests/tla/drivers/secret/driver.ts runs this test with scan.c loaded, the
-    // two halves of the marker and the filler size in these variables, so the
-    // blocks libc gets back are looked at. The halves keep the whole marker out
-    // of the environment copy the spawn makes. Run by itself it checks the
-    // reads still return what the child printed.
     const first: []const u8 = if (std.c.getenv("FX_SECRET_SCAN_KEYCHAIN_FIRST")) |value|
         std.mem.span(value)
     else

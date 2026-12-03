@@ -12,8 +12,6 @@ const workspace_access = @import("../workspace/workspace_access.zig");
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
 
-/// Owned terminal output produced by a loop-specific classifier. The
-/// preparation result takes ownership of `model_output` on success.
 pub const CallbackTerminal = struct {
     model_output: []u8,
     display_output: ?[]u8 = null,
@@ -62,9 +60,6 @@ pub const TerminalKind = enum {
     file_mutation_failure,
 };
 
-/// A terminal classification made before permission, visible lifecycle, or
-/// execution. `model_output == null` for unsupported calls so each live loop
-/// can retain its existing exact unsupported-tool wording.
 pub const Terminal = struct {
     kind: TerminalKind,
     model_output: ?[]u8 = null,
@@ -82,12 +77,9 @@ pub const CandidateKind = enum {
     registered,
     advertised_dynamic,
     deferred_dynamic,
-    /// Applicability projection could not prove a canonical target, so the
-    /// owning loop must preserve the existing permission/dispatch path.
     legacy_target_resolution,
 };
 
-/// One genuine execution candidate. Every target path is owned by this value.
 pub const Candidate = struct {
     kind: CandidateKind,
     applicable_targets: []context_contract.ApplicableTarget = &.{},
@@ -113,7 +105,6 @@ pub const Result = union(enum) {
 
 pub const ReadyCallBatch = struct {
     preparations: []?Result,
-    /// Owns only the list storage; target paths remain owned by preparations.
     applicable_targets: std.ArrayList(context_contract.ApplicableTarget) = .empty,
 
     pub fn init(alloc: Allocator, call_count: usize) Allocator.Error!ReadyCallBatch {
@@ -157,8 +148,6 @@ pub const ReadyCallBatch = struct {
     }
 };
 
-/// Classifies one effective `.ready` lifecycle call without permission,
-/// presentation, execution, or product-state mutation.
 pub fn prepareReadyCall(alloc: Allocator, call: ToolCall, config: Config) !Result {
     if (call.provenance == .provider_executed or call.argument_integrity != .valid) {
         return error.NotLifecycleReady;
@@ -238,9 +227,6 @@ pub fn prepareReadyCall(alloc: Allocator, call: ToolCall, config: Config) !Resul
                 } };
             },
             .not_file_mutation => {
-                // A host tool reuses a reserved file-mutation name; it belongs
-                // to ordinary registered-tool dispatch, not the builtin
-                // mutation contract.
                 break :blk switch (try prepareRegisteredApplicableTargets(alloc, config.workspace_root, config.access_scope, call, tool.*)) {
                     .prepared => |prepared| prepared,
                     .legacy_candidate => return .{ .candidate = .{ .kind = .legacy_target_resolution } },
@@ -344,10 +330,6 @@ fn prepareRegisteredApplicableTargets(
         ) };
     }
 
-    // Host tools own their effects; the kernel has no typed target contract
-    // for them. Skipping permission-target projection keeps a host tool that
-    // reuses a reserved name (e.g. write_file) out of the builtin mutation
-    // path entirely.
     if (tool.executor_kind == .host) return .{ .prepared = @constCast(&.{}) };
 
     var permission_targets = permissions.permissionTargetsForCallInScope(
@@ -389,9 +371,6 @@ fn isCapturedCommandCall(
     return action == .string and std.mem.eql(u8, action.string, expected_action);
 }
 
-/// Reprojects a prepared registered ordinary candidate immediately before its
-/// permission boundary. A mismatch means the scope used for project context is
-/// no longer the scope the raw permission/dispatch path would observe.
 pub fn ordinaryApplicableTargetsFresh(
     alloc: Allocator,
     call: ToolCall,
@@ -428,9 +407,6 @@ pub fn ordinaryApplicableTargetFreshnessInScope(
         .registered => if (candidate.applicable_targets.len == 0) return .fresh,
         .legacy_target_resolution => {},
     }
-    // prepareReadyCall already looked up `call.name` in the same immutable
-    // batch tool_registry before producing `.registered` or
-    // `.legacy_target_resolution`, so a lookup miss is unreachable mid-step.
     const tool = tool_registry.lookup(call.name) orelse return .target_unavailable;
 
     const current_preparation = try prepareRegisteredApplicableTargets(
@@ -441,9 +417,6 @@ pub fn ordinaryApplicableTargetFreshnessInScope(
         tool.*,
     );
     const current = switch (current_preparation) {
-        // `candidate.kind == .registered` resolved targets at preparation, so
-        // `.legacy_candidate` here means re-resolving the target or command
-        // `cwd` failed mid-step (for example, deleted path or broken symlink).
         .legacy_candidate => return if (candidate.kind == .legacy_target_resolution)
             .fresh
         else
@@ -478,10 +451,6 @@ pub fn ordinaryApplicableTargetsFreshInScope(
     )) == .fresh;
 }
 
-/// Re-prepares the targets of a call whose preparation could not resolve them
-/// (`.legacy_target_resolution`). Returns the targets that resolve now, owned
-/// by the caller and allocated with `alloc`, or null when the candidate was
-/// resolved at preparation time or the call still does not resolve.
 pub fn lateResolvedApplicableTargets(
     alloc: Allocator,
     call: ToolCall,
@@ -1094,7 +1063,6 @@ test "late resolved applicable targets return a file created after preparation" 
         missing.candidate.kind,
     );
 
-    // The file is still missing, so the call still does not resolve.
     try std.testing.expect(try lateResolvedApplicableTargets(
         alloc,
         call,

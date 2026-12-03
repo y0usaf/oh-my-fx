@@ -153,8 +153,6 @@ pub fn decide(phase: Phase, event: Event) Decision {
     };
 }
 
-/// Keeps one exact logical-consumption identity independently of the HTTP phase.
-/// Explicit cancellation revokes it even after close or shutdown; EOF does not grant it.
 pub fn consumed_after(phase: Phase, last_consumed_handle: ?Handle, event: Event) ?Handle {
     return switch (event) {
         .consumed => |handle| if (decide(phase, event).action == .applied) handle else last_consumed_handle,
@@ -169,7 +167,6 @@ pub const Disposition = enum(i32) {
     consumed = 2,
 };
 
-/// Call with phase and consumption identity from the same synchronized observation.
 pub fn disposition(phase: Phase, last_consumed_handle: ?Handle, handle: Handle) Disposition {
     if (last_consumed_handle == handle) return .consumed;
     return if (is_active(phase, handle)) .active else .retired;
@@ -433,7 +430,6 @@ test "N-API fetch disposition replays completion between legacy boolean reads" {
     _ = trace.apply(.{ .consumed = 1 });
     try std.testing.expectEqual(Disposition.consumed, disposition(trace.phase, trace.last_consumed_handle, 1));
     _ = trace.apply(.{ .close = 1 });
-    // The old two-query observation loses completion while the single query preserves it.
     try std.testing.expect(!legacy_consumed and !is_active(trace.phase, 1));
     try std.testing.expectEqual(Disposition.consumed, disposition(trace.phase, trace.last_consumed_handle, 1));
     try std.testing.expectEqual(Disposition.retired, disposition(trace.phase, trace.last_consumed_handle, 2));
@@ -451,7 +447,6 @@ test "N-API fetch consumption replays model complete before HTTP EOF and normal 
     }
     try std.testing.expectEqual(Action.applied, trace.apply(.{ .consumed = 1 }).action);
     try std.testing.expectEqual(@as(?Handle, 1), trace.last_consumed_handle);
-    // The consumer's close precedes HTTP EOF in the legacy counterexample.
     _ = trace.apply(.{ .close = 1 });
     try std.testing.expectEqualDeep(Phase.idle, trace.phase);
     try std.testing.expect(!is_active(trace.phase, 1));

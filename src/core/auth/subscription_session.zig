@@ -1,6 +1,3 @@
-//! A subscription provider's OAuth session, stored as one private file in the
-//! fx profile directory and changed only under an advisory lock.
-
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -18,18 +15,11 @@ const Allocator = std.mem.Allocator;
 const schema_version: i64 = 1;
 const max_auth_file_bytes: usize = 64 * 1024;
 const expiry_skew_ms: i64 = 60 * 1000;
-/// The lock is leased (`leased_lock`): its holder stamps it before each
-/// request to the provider, and each ends within the transport's
-/// `default_request_timeout_ms`. A waiting fx gives up
-/// `leased_lock.slack_ms` after that, so it waits for another refreshing the
-/// session however slowly the provider answers, and one frozen holding the
-/// lock (ctrl+z) costs it 17 s.
 const mutation_lock_wait_ms: i64 = oauth_transport.default_request_timeout_ms + leased_lock.slack_ms;
 
 const Spec = struct {
     auth_file_name: []const u8,
     mutation_lock_file_name: []const u8,
-    /// Provider name that starts each debug trace line.
     trace_label: []const u8,
 };
 
@@ -43,9 +33,6 @@ pub fn refreshDeadlineMs(expires_at_ms: i64) i64 {
     return @max(expires_at_ms -| expiry_skew_ms, 0);
 }
 
-/// `invalid_session` and `unavailable` are error literals such as
-/// `error.InvalidGrokAuthSession`. Each keeps its own one-error type, so every
-/// function returns only the provider errors that can actually reach it.
 pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime unavailable: anytype) type {
     return struct {
         pub const Session = struct {
@@ -69,15 +56,12 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
         pub const Mutation = struct {
             fx_dir: io_mod.VerifiedDir,
             lock: io_mod.TimedAdvisoryLock,
-            /// The lease's last stamp, on the awake clock (`mutation_lock_wait_ms`).
             stamp_ms: i64,
 
             pub fn requireWritable(self: *Mutation) error{CredentialStorageUnavailable}!void {
                 _ = try session_presence.requireWritableInDir(self.fx_dir.dir, spec.auth_file_name);
             }
 
-            /// Stamps the lease again, before a request to the provider: the
-            /// request has its whole budget from a fresh stamp.
             pub fn restamp(self: *Mutation) void {
                 self.stamp_ms = leased_lock.restamp(self.lock.file, "auth", spec.trace_label ++ " login");
             }
@@ -241,8 +225,6 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             };
         }
 
-        /// Refuses an account ID that `parse` would reject, so a saved session
-        /// can always be loaded again.
         pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
             if (!types.validCredentialAccountId(session.account_id)) return invalid_session;
             var wiping: secret.Wiping = .init(alloc);
@@ -272,7 +254,6 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
     };
 }
 
-/// Opens the existing profile folder in `home_dir` and makes it private.
 pub fn openExistingPrivateFxDir(home_dir: *io_mod.VerifiedDir) !io_mod.VerifiedDir {
     var dir = try home_dir.dir.openDir(io_mod.getIo(), profile_paths.rootName(), .{
         .iterate = true,
@@ -332,8 +313,6 @@ test "subscription session refresh deadline keeps a one minute safety margin" {
 }
 
 test "subscription session reads an out-of-range stored expiry as expired" {
-    // The auth file's expiry is any JSON integer, so the smallest i64 has to
-    // read as expired rather than overflow when the margin is subtracted.
     const alloc = std.testing.allocator;
     var session = try TestStore.parse(alloc,
         \\{"version":1,"access_token":"access","refresh_token":"refresh","expires_at_ms":-9223372036854775808,"account_id":"acct"}
@@ -344,8 +323,6 @@ test "subscription session reads an out-of-range stored expiry as expired" {
 }
 
 fn fuzzStoredExpiry(_: void, smith: *std.testing.Smith) !void {
-    // The margin matters at both edges of i64 and around zero, so those are
-    // drawn as often as anywhere else.
     const expires_at_ms: i64 = switch (smith.valueRangeAtMost(u8, 0, 3)) {
         0 => smith.value(i64),
         1 => std.math.minInt(i64) + smith.valueRangeAtMost(i64, 0, 2 * expiry_skew_ms),
@@ -357,7 +334,6 @@ fn fuzzStoredExpiry(_: void, smith: *std.testing.Smith) !void {
     const want: i64 = if (expires_at_ms >= expiry_skew_ms) expires_at_ms - expiry_skew_ms else 0;
     try std.testing.expectEqual(want, deadline);
 
-    // The same answer after the expiry is saved and read back.
     const alloc = std.testing.allocator;
     var session = TestStore.Session{
         .access_token = try alloc.dupe(u8, "access"),
@@ -372,8 +348,6 @@ fn fuzzStoredExpiry(_: void, smith: *std.testing.Smith) !void {
     defer decoded.deinit(alloc);
     try std.testing.expectEqual(expires_at_ms, decoded.expires_at_ms);
     try std.testing.expectEqual(deadline <= now_ms, decoded.expired(now_ms));
-    // An expiry that has passed reads as expired, and one more than the
-    // margin ahead does not.
     if (expires_at_ms <= now_ms) try std.testing.expect(decoded.expired(now_ms));
     if (expires_at_ms > now_ms and expires_at_ms - now_ms > expiry_skew_ms) try std.testing.expect(!decoded.expired(now_ms));
 }
@@ -398,7 +372,6 @@ test "subscription session refuses to save an account ID it could not load" {
 
 test "saving and loading a subscription session gives back no block that still holds its tokens" {
     const testing_allocator = @import("../shared/testing_allocator.zig");
-    // A short token, and one long enough to outgrow a buffer that grows.
     var long: [1200]u8 = @splat('x');
     @memcpy(long[0.."SECRET_MARK".len], "SECRET_MARK");
     for ([_][]const u8{ "SECRET_MARK", &long }) |token| {

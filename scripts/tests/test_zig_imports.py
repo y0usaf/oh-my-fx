@@ -1,8 +1,3 @@
-"""Checks scripts/zig_imports.py, the one reader of Zig imports that every
-repository script uses, and scripts/zig-imports.sh, which runs it for the
-module boundary checks: it finds exactly the imports Zig compiles, with their
-paths decoded, reads each file name only as data, and fails when it cannot
-read a file."""
 
 from __future__ import annotations
 
@@ -31,8 +26,6 @@ def git(cwd: pathlib.Path, *args: str) -> None:
 
 
 def records(output: str) -> list[tuple[str, str, str, str]]:
-    """The reader's imports: (file, line, target, shown) for each, from its
-    four NUL-ended fields per import."""
     fields = output.split("\0")
     assert fields[-1] == "", f"output does not end with a NUL: {output!r}"
     fields = fields[:-1]
@@ -59,13 +52,10 @@ class ZigImportsTests(unittest.TestCase):
         target.write_bytes(text.encode())
 
     def imports(self, *arguments: str, function: str = "zig_imports_in") -> subprocess.CompletedProcess[str]:
-        # The file names reach bash as arguments, never as script text.
         script = f'set -euo pipefail; source scripts/zig-imports.sh; {function} "$@"'
         return subprocess.run(["bash", "-c", script, "bash", *arguments], cwd=self.repo, capture_output=True, text=True)
 
     def test_a_file_name_never_runs_as_a_command(self) -> None:
-        # Perl's two-argument open, which -n and <> use, runs a name that
-        # ends in | through the shell.
         self.write(HOSTILE, 'const std = @import("std");\n')
         result = self.imports("--untracked", "--", "src", function="zig_imports")
         self.assertFalse((self.repo / "pwned_marker").exists(), result.stderr)
@@ -128,9 +118,6 @@ class ZigImportsTests(unittest.TestCase):
         )
 
     def test_an_import_in_a_comment_or_a_string_does_not_count_and_an_escaped_path_is_decoded(self) -> None:
-        # FXC-2714: a regex over the whole text listed the first three, which
-        # a check then failed on, and printed the last as written, so a check
-        # that compares paths as text missed it.
         self.write(
             "src/hidden.zig",
             "\n".join(
@@ -168,7 +155,6 @@ class ZigImportsTests(unittest.TestCase):
         self.assertEqual([(name, "1", "a.zig", 'src/x:1:@import("a\\x0ab.zig:1:@import("a.zig")')], records(result.stdout))
 
     def test_an_import_path_with_a_nul_byte_fails(self) -> None:
-        # No field could hold it whole, and no file has such a name.
         self.write("src/nul.zig", r'const a = @import("a\x00b.zig");' + "\n")
         result = self.imports("src/nul.zig")
         self.assertEqual(2, result.returncode)
@@ -249,7 +235,6 @@ class ZigImportsTests(unittest.TestCase):
         self.assertIn(b"std.time.timestamp(); // \\x1b]0;x\\x07 \\x9b\\xff", result.stderr)
 
     def test_a_violation_with_bytes_that_are_not_utf8_is_found(self) -> None:
-        # The checks read their input as bytes, so grep matches such a line.
         shutil.copy(COMPACTOR_CHECK, self.repo / "scripts" / "check-compactor-boundary.sh")
         self.write("src/core/compactor/compactor.zig", "pub fn run() void {}\n")
         self.write("src/core/compactor/reach.zig", 'const x = @import("../\\x9b\\xff.zig");\n')
@@ -288,7 +273,7 @@ class ZigImportsTests(unittest.TestCase):
                 code = [line for line in check.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
                 reads = [n for n, line in enumerate(code) if re.search(r"\b(grep|awk|sed|sort)\b", line)]
                 if not reads:
-                    continue  # such as check-libfx-boundary.sh, which only runs its Python check
+                    continue
                 sourced = next((n for n, line in enumerate(code) if line.startswith("source scripts/zig-imports.sh")), None)
                 self.assertIsNotNone(sourced)
                 self.assertTrue(all(n > sourced for n in reads), check.name)
@@ -311,8 +296,6 @@ class ZigImportsTests(unittest.TestCase):
         )
 
     def test_the_agents_check_follows_an_import_from_a_folder_whose_name_has_a_colon(self) -> None:
-        # The one-step check took a file's name up to its first colon, so it
-        # followed this import from the wrong folder and missed the crossing.
         shutil.copy(ROOT / "scripts" / "check-agents-boundary.sh", self.repo / "scripts" / "check-agents-boundary.sh")
         self.write("src/core/agents/agents.zig", "pub const Agent = struct {};\n")
         self.write("src/core/agents/sub:x/a.zig", 'const helper = @import("../../../helper.zig");\n')
@@ -328,8 +311,6 @@ class ZigImportsTests(unittest.TestCase):
 
     def test_the_agents_check_reads_a_target_that_holds_the_text_an_import_line_has(self) -> None:
         # The target holds ":1:@import(", which the line's own split is made
-        # of; only the line's own has a quote after it, so the file name and
-        # the target stay whole.
         shutil.copy(ROOT / "scripts" / "check-agents-boundary.sh", self.repo / "scripts" / "check-agents-boundary.sh")
         self.write("src/core/agents/agents.zig", "pub const Agent = struct {};\n")
         self.write("src/core/agents/a.zig", 'const helper = @import("../../x:1:@import(/../helper.zig");\n')
@@ -363,8 +344,6 @@ class ZigImportsTests(unittest.TestCase):
         self.assertIn("git grep failed", result.stderr)
 
     def test_a_boundary_check_fails_when_the_reader_fails(self) -> None:
-        # A python3 that fails stands for a file that cannot be read once git
-        # grep has listed it.
         shims = self.repo / "shims"
         shims.mkdir()
         (shims / "python3").write_text("#!/bin/sh\necho 'zig-imports: cannot read src/app.zig' >&2\nexit 2\n")
@@ -375,8 +354,6 @@ class ZigImportsTests(unittest.TestCase):
         self.assertIn("cannot read", result.stderr)
 
 
-# Each module boundary check that reads the reader's fields: its folder and
-# the front door that code outside may import.
 BOUNDARY_CHECKS = {
     "agents": ("src/core/agents", "agents.zig"),
     "compactor": ("src/core/compactor", "compactor.zig"),
@@ -385,7 +362,6 @@ BOUNDARY_CHECKS = {
     "indexer": ("src/core/indexer", "indexer.zig"),
     "recovery": ("src/core/recovery", "recovery.zig"),
 }
-# The files whose listing the indexer check reads too.
 INDEXER_FEATURES = (
     "src/core/workspace/file_index.zig",
     "src/core/workspace/tool_files.zig",
@@ -396,10 +372,6 @@ INDEXER_FEATURES = (
 
 
 class EveryBoundaryCheckReadsFieldsTests(unittest.TestCase):
-    """Every module boundary check reads the reader's fields and splits no
-    text, so a file name that holds a colon, a line break, or the text of an
-    import line, and a target that holds such text, never mislead it
-    (FXC-2862, the #3878 deep review)."""
 
     def run_check(self, name: str, files: dict[str, str]) -> subprocess.CompletedProcess[str]:
         temp = tempfile.TemporaryDirectory()
@@ -424,7 +396,6 @@ class EveryBoundaryCheckReadsFieldsTests(unittest.TestCase):
 
     @staticmethod
     def inner(name: str) -> str:
-        """The inner file as a file one folder under src/ imports it."""
         folder, _ = BOUNDARY_CHECKS[name]
         return f"../{folder.removeprefix('src/')}/inner.zig"
 
@@ -467,9 +438,6 @@ class EveryBoundaryCheckReadsFieldsTests(unittest.TestCase):
         self.assertIn('src/core/mods/store.zig:1:@import("std:1:@import("pins.zig")', result.stderr)
 
     def test_the_agents_one_step_check_finds_a_target_named_with_a_quote_or_a_backslash(self) -> None:
-        # The check looked the target up by the name the reader printed, in
-        # which a quote or a backslash was escaped, so it found no file and
-        # passed the crossing.
         for target, literal in (('src/util"z".zig', r'../../util\"z\".zig'), ("src/util\\z.zig", r"../../util\\z.zig")):
             with self.subTest(target):
                 files = {
@@ -482,8 +450,6 @@ class EveryBoundaryCheckReadsFieldsTests(unittest.TestCase):
                 self.assertIn(f'leads to {target}:1:@import("ui/screen.zig")', result.stderr)
 
     def test_an_acting_line_prints_its_file_name_safely_on_one_line(self) -> None:
-        # The acting checks printed the name as git listed it, so an escape
-        # drove the terminal and a line break split the finding in two.
         acting = 'const std = @import("std");\nfn f() void {\n    std.debug.print("x", .{});\n}\n'
         for name in ("continuation", "hooks", "recovery"):
             folder, _ = BOUNDARY_CHECKS[name]
@@ -495,8 +461,6 @@ class EveryBoundaryCheckReadsFieldsTests(unittest.TestCase):
                     self.assertFalse(any(ord(ch) < 0x20 and ch != "\n" or 0x7F <= ord(ch) < 0xA0 for ch in result.stderr))
 
     def test_an_acting_check_reports_a_file_with_more_findings_than_an_argument_holds(self) -> None:
-        # The findings went to python3 as one argument, so a file with this
-        # many stopped the check with exit 126 and no finding.
         acting = "var a: u8 = 0;\n" * 60_000
         for name in ("continuation", "hooks", "recovery"):
             folder, _ = BOUNDARY_CHECKS[name]
@@ -505,9 +469,6 @@ class EveryBoundaryCheckReadsFieldsTests(unittest.TestCase):
                 self.assertEqual(1, result.returncode, result.stderr[-2000:])
                 self.assertIn(f"\n{folder}/big.zig:60000: var a: u8 = 0;\n", result.stderr)
 
-    # Names an inner file may have that the checks' patterns once left out:
-    # a digit, other punctuation, and a byte that is not UTF-8, as the
-    # literal writes it, the name of the file, and the name shown.
     ODD_NAMES = (
         ("state2.zig", "state2.zig", "state2.zig"),
         ("odd-name.zig", "odd-name.zig", "odd-name.zig"),
@@ -540,7 +501,6 @@ class EveryBoundaryCheckReadsFieldsTests(unittest.TestCase):
 
 
 class ReaderTests(unittest.TestCase):
-    """The reader itself, on Zig source text."""
 
     def test_an_escape_out_of_unicode_range_reads_as_written_and_raises_nothing(self) -> None:
         text = 'const a = @import("\\u{110000}.zig");\nconst n = @import("\\u{FFFFFFFFFF}");\nconst b = @import("b.zig");\n'
@@ -574,9 +534,6 @@ class ReaderTests(unittest.TestCase):
                 self.assertEqual([(2, "b.zig")], zig_imports.import_paths(text))
 
     def test_reading_is_linear_on_unclosed_quotes(self) -> None:
-        # One line of 50,000 unclosed quote pairs. A pattern that retries from
-        # every quote in the line takes many seconds, so one generous bound
-        # catches that without flaking on a busy CI runner.
         cases = {
             "unclosed double quotes": '"\\' * 50_000 + "\n",
             "a single quote before each double quote": "'\"\\" * 50_000 + "\n",
@@ -590,10 +547,6 @@ class ReaderTests(unittest.TestCase):
                 self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.2f} s")
 
     def test_reading_is_linear_on_a_long_gap_after_an_import_path(self) -> None:
-        # An import call that never closes, with a long gap after its path.
-        # Two gaps side by side, one before and one after an optional comma,
-        # can split that gap in every way, which is quadratic: many seconds at
-        # these sizes, and far under the bound when read in one pass.
         cases = {
             "spaces": '@import("a.zig"' + " " * 40_000 + "x\n",
             "line comments": '@import("a.zig"' + "//\n" * 20_000 + "x\n",
@@ -610,7 +563,6 @@ class ReaderTests(unittest.TestCase):
         for gap in ("\f", "\v", "\u00a0"):
             with self.subTest(gap=repr(gap)):
                 self.assertEqual([], zig_imports.import_paths("@import" + gap + '("a.zig");\n'))
-        # Zig's tokenizer reads a carriage return as white space, alone too.
         self.assertEqual([(1, "a.zig")], zig_imports.import_paths('@import\r\n\t ("a.zig" ,\r\n);\n'))
         self.assertEqual([(1, "a.zig")], zig_imports.import_paths('@import\r("a.zig"\r);\n'))
 

@@ -1,12 +1,4 @@
 #!/usr/bin/env node
-// Assembles the npm packages in <out-dir>: libfx in <out-dir>/libfx, and one
-// package per native addon in <out-dir>/libfx-<platform>.
-//
-//   node sdk/scripts/package-libfx.mjs <out-dir> [libfx.<platform>.node ...]
-//
-// With no addons, it packages zig-out/lib/libfx.node for this machine. A
-// publishable set names one addon for every supported platform. LIBFX_VERSION
-// sets the version of every package and of libfx's optional dependencies.
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -20,7 +12,6 @@ const outputDir = resolve(outputRoot, "libfx");
 const requestedNativeAddons = process.argv.slice(3).map((path) => resolve(path));
 const defaultNativeAddon = resolve(repoRoot, "zig-out/lib/libfx.node");
 
-// One package per addon. node.js names the same packages in nativePackages.
 const nativeTargets = {
   "linux-x64": { name: "@libfx/libfx-linux-x64-gnu", os: "linux", cpu: "x64", libc: "glibc", label: "Linux x64 with glibc" },
   "linux-arm64": { name: "@libfx/libfx-linux-arm64-gnu", os: "linux", cpu: "arm64", libc: "glibc", label: "Linux arm64 with glibc" },
@@ -99,12 +90,10 @@ await mkdir(outputDir, { recursive: true });
 for (const [source, destination] of files) {
   await cp(resolve(repoRoot, source), resolve(outputDir, destination));
 }
-// The TypeScript declarations the manifest's `types` conditions name.
 const declarations = (await readdir(resolve(repoRoot, "sdk/types"))).filter((name) => /\.d\.c?ts$/.test(name)).sort();
 await mkdir(resolve(outputDir, "types"), { recursive: true });
 for (const name of declarations) await cp(resolve(repoRoot, "sdk/types", name), resolve(outputDir, "types", name));
 
-// Each durability module carries the World it wraps; see bundle-durable.mjs.
 if (!existsSync(resolve(repoRoot, "sdk/durable/node_modules/@workflow"))) {
   throw new Error("bundling the durable Worlds needs `npm ci --prefix sdk/durable` first");
 }
@@ -115,8 +104,6 @@ if (bundle.status !== 0) process.exit(bundle.status ?? 1);
 const manifest = JSON.parse(await readFile(resolve(outputDir, "package.json"), "utf8"));
 manifest.version = version;
 manifest.files = undefined;
-// Every platform's package at exactly this version; npm installs the one
-// whose os, cpu, and libc match the machine.
 manifest.optionalDependencies = Object.fromEntries(Object.values(nativeTargets).map(({ name }) => [name, version]));
 await writeFile(resolve(outputDir, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 

@@ -1,31 +1,3 @@
-// Runs the built fx binary along tests/tla/agent_runtime/EmptyReply.tla and has
-// TLC check every turn it observes (EmptyReplyTrace.tla).
-//
-// Each turn is one `fx ask` against a local fake gateway that serves a script
-// of replies: tool calls with or without text, a final answer, text that stops
-// for `other`, and a reply that stops for `other` with no text and no tool
-// call, as Gemini's UNEXPECTED_TOOL_CALL does. The driver runs every script up
-// to --depth replies under every step limit in Limits, then --random seeded
-// longer scripts. When fx asks for more replies than the script holds, the
-// gateway serves a final answer, and that answer is part of what was observed.
-//
-// For each turn it records the replies served, what each request fx sent
-// carried (the prompt, tool results, the empty-reply nudge, or the older
-// "Summarize what you just did." continuation), and how the turn ended. TLC
-// replays the turns through the model's own actions. --self-check also replays
-// them through the model of fx before the change (Bug = "today"), which must
-// reject them. --stress N adds one long turn with N separate stalls, each a
-// tool step followed by an empty reply, with no step limit, and prints its wall
-// time and the binary's peak memory.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/agent_runtime/driver.ts
-//   bun tests/tla/drivers/agent_runtime/driver.ts --self-check
-//   bun tests/tla/drivers/agent_runtime/driver.ts --depth 2 --random 100 --seed 7 --jobs 8
-//   bun tests/tla/drivers/agent_runtime/driver.ts --depth 0 --random 0 --stress 400
-//
-// Exit codes: 0 every turn accepted (and the self-check rejected), 1 a turn the
-// model cannot produce, 2 a toolchain, build, or harness failure.
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary, targetHelpers, testEnvironment } from "../lib/context";
@@ -47,7 +19,6 @@ type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 const KINDS: Kind[] = ["tool", "tool_silent", "text", "text_other", "empty_other"];
 const LIMITS = [0, 1, 2, 3];
 const MODEL = "google/gemini-4-argon";
-// The nudge fx sends after an empty reply (src/core/agent/runtime/orchestrator.zig).
 const NUDGE = "Your last reply had no text and no tool call.";
 const SUMMARIZE = "Summarize what you just did.";
 const tlaDir = join(TLA_ROOT, "agent_runtime");
@@ -69,7 +40,6 @@ const options = {
   stress: option("--stress", 0),
 };
 
-// mulberry32: a small seeded generator, so a failing random script replays.
 function generator(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -258,7 +228,6 @@ async function runTrace(observations: Observation[], bug: string, parent: string
   return { verdict: "TOOL_ERROR", dir };
 }
 
-// The first observation the model cannot produce: the shortest rejected prefix.
 async function firstMismatch(observations: Observation[], bug: string, parent: string): Promise<Observation | null> {
   let low = 1;
   let high = observations.length;
@@ -281,10 +250,6 @@ async function main(): Promise<number> {
   const observations: Observation[] = new Array(cases.length);
   const started = performance.now();
   let next = 0;
-  // A turn that fails before the gateway serves any reply, such as a local
-  // connection dropped under load, says nothing about the step loop. It runs
-  // again, at most twice, and is reported; one that never reaches the gateway
-  // is a harness failure, not an observation.
   const harnessRetries: string[] = [];
   const workers = Array.from({ length: Math.max(1, options.jobs) }, async () => {
     while (next < cases.length) {

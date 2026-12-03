@@ -24,14 +24,9 @@ pub const client_id_env = "FX_OAUTH_CLIENT_ID";
 pub const default_client_id = "cl_zzh5hiOZbwJ9bfqEcYqPIJv3TaPaEYL0";
 const e2e_issuer_url_env = "FX_TEST_OAUTH_ISSUER_URL";
 pub const auth_file_name = profile_paths.auth_file_name;
-/// Keeps the Vercel team of the last fx login that fx retired, so a later
-/// sign-in in any fx process starts on the person's team. It holds the team's
-/// id and slug only, never a token.
 pub const kept_team_file_name = "vercel-team.json";
 const max_kept_team_file_bytes = 1024;
 
-/// True when a login has a team `Mutation.keepTeam` can keep: a team id or
-/// slug that is a valid team name.
 pub fn hasKeepableTeam(team_id: ?[]const u8, team_slug: ?[]const u8) bool {
     return keepableTeamValue(team_id) != null or keepableTeamValue(team_slug) != null;
 }
@@ -44,11 +39,6 @@ const schema_version: i64 = 1;
 const max_auth_file_bytes: usize = 64 * 1024;
 const expiry_skew_ms: i64 = 60 * 1000;
 const mutation_lock_file_name = "auth.lock";
-/// The lock is leased (`leased_lock`): its holder stamps it before each
-/// Keychain call and each request to the issuer, and each ends within
-/// `mutation_step_ms`, the longer of their timeouts. A waiting fx gives up
-/// `leased_lock.slack_ms` after that, so it waits for another refreshing the
-/// login however slowly, and one frozen holding the lock (ctrl+z) costs it 17 s.
 const mutation_step_ms: i64 = @max(native_keychain.keychain_call_ms, oauth_transport.default_request_timeout_ms);
 const mutation_lock_wait_ms: i64 = mutation_step_ms + leased_lock.slack_ms;
 const e2e_lock_contention_file_name = "auth-lock-contention";
@@ -124,14 +114,11 @@ fn selectStorageBackend(os_tag: std.Target.Os.Tag, keychain_disabled: bool) Stor
     return .profile_file;
 }
 
-/// Whether the fx login is kept in the macOS Keychain rather than the profile file.
 pub fn storesInKeychain() bool {
     return storageBackend() == .macos_keychain;
 }
 
 fn storageBackend() StorageBackend {
-    // A temporary HOME does not isolate the host account's macOS Keychain.
-    // Keychain-specific tests inject their backend explicitly.
     if (comptime builtin.is_test) return .profile_file;
     return selectStorageBackend(builtin.target.os.tag, native_keychain.isDisabled());
 }
@@ -400,7 +387,6 @@ pub const Mutation = if (host_target.is_wasm) HostMutation else NativeMutation;
 const NativeMutation = struct {
     fx_dir: io_mod.VerifiedDir,
     lock: io_mod.TimedAdvisoryLock,
-    /// The lease's last stamp, on the awake clock (`mutation_lock_wait_ms`).
     stamp_ms: i64,
     backend: StorageBackend,
     keychain: KeychainBackend,
@@ -412,14 +398,10 @@ const NativeMutation = struct {
         }
     }
 
-    /// Stamps the lease again, before a request to the issuer: the request
-    /// has its whole budget from a fresh stamp. Keychain calls stamp it
-    /// themselves (`stamped`).
     pub fn restamp(self: *NativeMutation) void {
         self.stamp_ms = leased_lock.restamp(self.lock.file, "auth", "fx login");
     }
 
-    /// `keychain`, stamping the lease before each call.
     fn stamped(self: *NativeMutation) KeychainBackend {
         return .{
             .context = self,
@@ -483,16 +465,12 @@ const NativeMutation = struct {
         try io_mod.durableReplaceVerified(alloc, &self.fx_dir, auth_file_name, text);
     }
 
-    /// Keeps the team of a login fx is about to retire, so a later sign-in
-    /// starts on it. A login without a team to keep (`hasKeepableTeam`) is
-    /// refused; forget the kept team for it instead.
     pub fn keepTeam(self: *Mutation, alloc: Allocator, team_id: ?[]const u8, team_slug: ?[]const u8) !void {
         const text = (try stringifyKeptTeam(alloc, team_id, team_slug)) orelse return error.NoKeepableTeam;
         defer alloc.free(text);
         try io_mod.durableReplaceVerified(alloc, &self.fx_dir, kept_team_file_name, text);
     }
 
-    /// Forgets the kept team, as a sign-out does. True when there was one.
     pub fn forgetTeam(self: *Mutation) !bool {
         self.fx_dir.dir.deleteFile(io_mod.getIo(), kept_team_file_name) catch |err| switch (err) {
             error.FileNotFound => return false,
@@ -608,10 +586,8 @@ const HostMutation = struct {
     revision_len: usize = 0,
     exists: bool = false,
 
-    // Host storage validates writes through its revisioned save callback.
     pub fn requireWritable(_: *HostMutation) error{CredentialStorageUnavailable}!void {}
 
-    /// The host serializes its own storage; there is no lock to stamp.
     pub fn restamp(_: *HostMutation) void {}
 
     fn init(store: js_host_auth.SessionStore) HostMutation {
@@ -643,8 +619,6 @@ const HostMutation = struct {
         try self.captureStoredRevision(revision);
     }
 
-    /// A host keeps no files, so a sign-in there starts only on the saved
-    /// login's team.
     pub fn keepTeam(_: *HostMutation, _: Allocator, _: ?[]const u8, _: ?[]const u8) !void {}
 
     pub fn forgetTeam(_: *HostMutation) !bool {
@@ -706,7 +680,6 @@ fn selectIssuerUrl(override: ?[]const u8) ![]const u8 {
 }
 
 fn isLoopbackHttpUrl(url: []const u8, require_origin: bool) bool {
-    // std.http writes the path into the request line as it is, so a CR or LF there would start a header.
     if (url_authority.hasSpaceOrControl(url)) return false;
     if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
@@ -819,7 +792,6 @@ fn beginExistingNativeMutation() !?Mutation {
     return @as(?Mutation, try lockMutation(fx_dir));
 }
 
-/// The fx profile folder, null when it does not exist.
 fn openExistingNativeFxDir() !?io_mod.VerifiedDir {
     const home = io_mod.homeDir() orelse return error.HomeNotSet;
     var home_dir = io_mod.VerifiedDir{
@@ -833,13 +805,6 @@ fn openExistingNativeFxDir() !?io_mod.VerifiedDir {
     };
 }
 
-/// Reads the login in `fx_dir` and `keychain`, and takes `fx_dir`. Under the
-/// fx login lock, when it is free, a valid profile file also migrates into the
-/// Keychain. A read never waits for the lock: while another fx process holds
-/// it, such as through a refresh's token request, the read takes the file and
-/// the Keychain as they are and leaves the migration to a later load. Writers
-/// replace the file in one rename and the Keychain item in one call, so the
-/// read gets the login from before or after the write.
 fn loadKeychainProfile(alloc: Allocator, fx_dir: io_mod.VerifiedDir, keychain: KeychainBackend) !?Session {
     var read_dir = fx_dir;
     defer read_dir.close();
@@ -855,9 +820,6 @@ fn loadKeychainProfile(alloc: Allocator, fx_dir: io_mod.VerifiedDir, keychain: K
     return mutation.load(alloc);
 }
 
-/// The login as the profile file and the Keychain hold it now, read without
-/// the fx login lock. A valid file wins, as under the lock, but does not
-/// migrate.
 fn loadKeychainUnlocked(alloc: Allocator, fx_dir: *std.Io.Dir, keychain: KeychainBackend) !?Session {
     var file = try observeAuthFile(alloc, fx_dir);
     defer file.deinit(alloc);
@@ -938,8 +900,6 @@ fn lockMutationWithBackend(
         "auth",
         "fx login",
     ) catch |err| {
-        // A lock fx only tries (`wait_ms` 0) is not a wait, and its busy
-        // answer is expected.
         if (wait_ms > 0) sign_in_trace.record(.lock_wait, true, "outcome={s} waited_ms={d} limit_ms={d}", .{
             if (err == error.LockBusy) "given_up" else @errorName(err),
             io_mod.awakeMilliTimestamp() - started,
@@ -1036,8 +996,6 @@ pub fn parse(alloc: Allocator, bytes: []const u8) !Session {
     };
 }
 
-/// A team read back from `kept_team_file_name`: each value is a valid team
-/// name (`types.validGatewayTeam`), and at least one is set.
 pub const KeptTeam = struct {
     id: ?[]u8 = null,
     slug: ?[]u8 = null,
@@ -1049,10 +1007,6 @@ pub const KeptTeam = struct {
     }
 };
 
-/// The team `Mutation.keepTeam` kept, or null when there is none or it cannot
-/// be used; the trace says why, without the team. It reads without the login
-/// lock: `keepTeam` replaces the file in one rename, so a reader sees either
-/// the old file or the new one.
 pub fn loadKeptTeam(alloc: Allocator) ?KeptTeam {
     if (comptime host_target.is_wasm) return null;
     return readKeptTeam(alloc) catch |err| {
@@ -1083,8 +1037,6 @@ fn readKeptTeam(alloc: Allocator) !?KeptTeam {
     return try parseKeptTeam(alloc, bytes);
 }
 
-/// Reads a kept-team file. Every value must be a valid team name and at least
-/// one must be set; anything else is `error.InvalidKeptTeam`.
 fn parseKeptTeam(alloc: Allocator, bytes: []const u8) !KeptTeam {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1108,8 +1060,6 @@ fn keptTeamValue(object: std.json.ObjectMap, key: []const u8) error{InvalidKeptT
     return value.string;
 }
 
-/// The kept-team file for a team, or null when neither value is a valid team
-/// name.
 fn stringifyKeptTeam(alloc: Allocator, team_id: ?[]const u8, team_slug: ?[]const u8) !?[]u8 {
     const id = keepableTeamValue(team_id);
     const slug = keepableTeamValue(team_slug);
@@ -1145,7 +1095,6 @@ fn fuzzParseKeptTeam(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expect(kept.id != null or kept.slug != null);
     if (kept.id) |value| try std.testing.expect(types.validGatewayTeam(value));
     if (kept.slug) |value| try std.testing.expect(types.validGatewayTeam(value));
-    // What fx writes for that team reads back as the same team.
     const text = (try stringifyKeptTeam(alloc, kept.id, kept.slug)).?;
     defer alloc.free(text);
     var again = try parseKeptTeam(alloc, text);
@@ -1437,8 +1386,6 @@ test "the fx login lock is stamped before each Keychain call made under it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // The Keychain, recording the lock's stamp as each call finds it. Each
-    // call takes 3 ms, so a stamp written before the next one shows.
     const Probe = struct {
         fake: FakeOAuthKeychain,
         dir: std.Io.Dir,
@@ -1487,7 +1434,6 @@ test "the fx login lock is stamped before each Keychain call made under it" {
     const taken = mutation.stamp_ms;
     var session = try parse(alloc, test_session_json);
     defer session.deinit(alloc);
-    // A save writes the login, then reads it back: two calls, two stamps.
     try mutation.save(alloc, session);
     try std.testing.expectEqual(@as(usize, 2), probe.stamps.items.len);
     try std.testing.expect(probe.stamps.items[0] >= taken);
@@ -1543,14 +1489,12 @@ test "a Keychain login read never waits for another process's fx login lock and 
     var fake = FakeOAuthKeychain{ .alloc = alloc };
     defer fake.deinit();
 
-    // Another fx process holds the lock, as through a refresh's token request.
     var holder = try testKeychainMutation(tmp.dir, fake.backend());
     const started = io_mod.milliTimestamp();
     var busy = (try loadKeychainProfile(alloc, .{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, fake.backend())).?;
     defer busy.deinit(alloc);
     try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
     try std.testing.expectEqualStrings("access", busy.access_token);
-    // Without the lock the file is read as it is: it does not migrate.
     try std.testing.expectEqual(@as(usize, 0), fake.store_calls);
     _ = try tmp.dir.statFile(std.testing.io, auth_file_name, .{});
     holder.deinit();
@@ -1927,7 +1871,6 @@ test "the fx login lock records each wait it makes, and none for a lock it only 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // A lock fx only tries (wait 0) is no wait: taken or busy, it records nothing.
     var held = try lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 0, .{});
     try std.testing.expectError(
         error.LockBusy,
@@ -1936,14 +1879,12 @@ test "the fx login lock records each wait it makes, and none for a lock it only 
     var events: [sign_in_trace.ring_capacity]sign_in_trace.Event = undefined;
     try std.testing.expectEqual(@as(usize, 0), sign_in_trace.snapshot(&events));
 
-    // A wait that runs out while another holds the lock gives up.
     try std.testing.expectError(
         error.LockBusy,
         lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 50, .{}),
     );
     held.deinit();
 
-    // A free lock is taken; any other lock error is recorded by name.
     var taken = try lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 50, .{});
     taken.deinit();
     const Denied = struct {
@@ -1951,7 +1892,6 @@ test "the fx login lock records each wait it makes, and none for a lock it only 
             return error.AccessDenied;
         }
     };
-    // The caller sees a storage failure; the record keeps the lock's own error.
     try std.testing.expectError(
         error.CredentialStorageUnavailable,
         lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 50, .{ .try_lock = Denied.tryLock }),
@@ -2026,7 +1966,6 @@ test "oauth E2E endpoint refuses a space or a control byte, which std.http would
 }
 
 test "saving and loading an auth session gives back no block that still holds its tokens" {
-    // A short token, and one long enough to outgrow a buffer that grows.
     var long: [1200]u8 = @splat('x');
     @memcpy(long[0.."SECRET_MARK".len], "SECRET_MARK");
     for ([_][]const u8{ "SECRET_MARK", &long }) |token| {
@@ -2076,14 +2015,12 @@ test "a saved auth session that fails midway gives back no block that still hold
         .scope = @constCast("openid offline_access"),
         .token_type = @constCast("Bearer"),
     };
-    // Fail each allocation in turn, until one run needs no failed allocation.
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var failing = std.testing.FailingAllocator.init(scan.allocator(), .{ .fail_index = fail_index });
         const alloc = failing.allocator();
         const text = stringify(alloc, session) catch |err| {
-            // The writer reports a failed allocation as a failed write.
             if (err != error.OutOfMemory and err != error.WriteFailed) return err;
             try std.testing.expectEqual(@as(usize, 0), scan.holding);
             continue;

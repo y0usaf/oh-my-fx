@@ -8,9 +8,6 @@ pub fn freeStringList(alloc: std.mem.Allocator, list: *std.ArrayList([]u8)) void
     list.deinit(alloc);
 }
 
-/// Mirrors Zig 0.17.1 `std.array_hash_map.IndexHeader`'s `max_capacity`
-/// (`(1 << @min(32, @bitSizeOf(usize) - 4)) - 1`), which std checks only after
-/// growing `entries` with unchecked `MultiArrayList.capacityInBytes`.
 const max_index_capacity: usize = (@as(usize, 1) << @min(32, @bitSizeOf(usize) - 4)) - 1;
 const index_entry_bytes: usize = @sizeOf([]const u8) + @sizeOf(u32);
 
@@ -86,10 +83,6 @@ noinline fn freeRawBuf(ptr: *?[*]u8, cap: *usize, elem_size: usize, alignment: A
     cap.* = 0;
 }
 
-/// Drop-in replacement for `std.array_hash_map.String(V)` and
-/// `std.StringHashMapUnmanaged(V)` that shares one string-keyed hash index
-/// (`std.array_hash_map.String(void)`) and one byte-erased value-storage
-/// growth helper across all value types `V`.
 pub fn StringArrayMap(comptime V: type) type {
     return struct {
         const Self = @This();
@@ -391,7 +384,6 @@ test "StringArrayMap insert, overwrite, get, remove, and iteration order" {
     try std.testing.expectEqual(@as(?u32, 30), map.get("gamma"));
     try std.testing.expectEqual(@as(?u32, null), map.get("missing"));
 
-    // Overwrite preserves insertion order.
     try map.put(alloc, "beta", 25);
     try std.testing.expectEqual(@as(usize, 3), map.count());
     try std.testing.expectEqual(@as(?u32, 25), map.get("beta"));
@@ -400,7 +392,6 @@ test "StringArrayMap insert, overwrite, get, remove, and iteration order" {
     try std.testing.expectEqualStrings("gamma", map.keys()[2]);
     try std.testing.expectEqualSlices(u32, &.{ 10, 25, 30 }, map.values());
 
-    // Mutate via getPtr and getOrPut.
     map.getPtr("gamma").?.* = 35;
     const gop = try map.getOrPut(alloc, "delta");
     try std.testing.expect(!gop.found_existing);
@@ -408,7 +399,6 @@ test "StringArrayMap insert, overwrite, get, remove, and iteration order" {
     try std.testing.expectEqual(@as(?u32, 35), map.get("gamma"));
     try std.testing.expectEqual(@as(?u32, 40), map.get("delta"));
 
-    // orderedRemove preserves order of remaining entries.
     const ordered = map.fetchOrderedRemove("beta").?;
     try std.testing.expectEqualStrings("beta", ordered.key);
     try std.testing.expectEqual(@as(u32, 25), ordered.value);
@@ -417,7 +407,6 @@ test "StringArrayMap insert, overwrite, get, remove, and iteration order" {
     try std.testing.expectEqualStrings("gamma", map.keys()[1]);
     try std.testing.expectEqualStrings("delta", map.keys()[2]);
 
-    // swapRemove moves last element into removed slot.
     const swapped = map.fetchRemove("alpha").?;
     try std.testing.expectEqualStrings("alpha", swapped.key);
     try std.testing.expectEqual(@as(u32, 10), swapped.value);
@@ -481,7 +470,6 @@ test "StringArrayMap rolls back key insertion on value-buffer OOM" {
         keys[i] = std.mem.print(&key_storage[i], "k{d}", .{i}) catch unreachable;
     }
 
-    // Exhaust every allocation point cleanly with FailingAllocator backed by no_resize.
     var fail_index: usize = 0;
     while (fail_index < 32) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
@@ -674,7 +662,6 @@ test "StringArrayMap rejects capacities above std index limit or value-buffer ov
     try std.testing.expectEqual(@as(?u64, 42), map.get("kept"));
     try std.testing.expectEqualStrings("kept", map.keys()[0]);
 
-    // Value-buffer byte overflow for a capacity within std's index limit must fail before std allocates.
     const huge_elem_size = std.math.maxInt(usize) / 16 + 1;
     try std.testing.expectError(error.OutOfMemory, validateGrowth(0, 0, huge_elem_size, 16));
 }

@@ -1,8 +1,3 @@
-//! Where each of fx's built-in tools is offered: sent with the tools
-//! (`direct`), or listed in the toolbox menu and run through toolbox
-//! (`toolbox`). The `tool_placement` setting and the launch-wide
-//! `--tool-placement` flag set it. fx resolves it once at startup, so a
-//! conversation's tools never change while it runs.
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const toolbox = @import("../tooling/toolbox.zig");
@@ -11,7 +6,6 @@ pub const Placement = enum {
     toolbox,
     direct,
 
-    /// `toolbox` or `direct`, in any case.
     pub fn parse(text: []const u8) ?Placement {
         inline for (@typeInfo(Placement).@"enum".field_names) |name| {
             if (std.ascii.eqlIgnoreCase(text, name)) return @field(Placement, name);
@@ -20,9 +14,6 @@ pub const Placement = enum {
     }
 };
 
-/// The built-in tools whose placement can change. Three kinds keep theirs:
-/// toolbox itself; the tools it replaces (`toolbox.replaced`); and vision,
-/// which fx calls by name while attached images wait.
 pub const Tool = enum {
     glob_files,
     grep_files,
@@ -45,7 +36,6 @@ pub const Tool = enum {
 
 pub const tool_count = @typeInfo(Tool).@"enum".field_names.len;
 
-/// The tools that can move, comma-separated, for messages.
 pub const movable_list = blk: {
     var out: []const u8 = "";
     for (@typeInfo(Tool).@"enum".field_names, 0..) |name, index| {
@@ -54,21 +44,18 @@ pub const movable_list = blk: {
     break :blk out;
 };
 
-/// Each tool's setting key, such as `tool_placement.web_search`.
 pub const setting_keys = blk: {
     var keys: [tool_count][]const u8 = undefined;
     for (@typeInfo(Tool).@"enum".field_names, 0..) |name, index| keys[index] = "tool_placement." ++ name;
     break :blk keys;
 };
 
-/// The tool a `tool_placement.<tool>` key names, or null for any other key.
 pub fn toolOfKey(key: []const u8) ?Tool {
     const prefix = "tool_placement.";
     if (!std.mem.startsWith(u8, key, prefix)) return null;
     return Tool.parse(key[prefix.len..]);
 }
 
-/// Where `tool` goes: what `settings` says, or its default.
 pub fn placementOf(settings: Overrides, tool: Tool) Placement {
     if (settings.get(tool)) |placement| return placement;
     for (toolbox.default_behind) |name| {
@@ -77,13 +64,11 @@ pub fn placementOf(settings: Overrides, tool: Tool) Placement {
     return .direct;
 }
 
-/// One `--tool-placement <tool>=<toolbox|direct>`.
 pub const Override = struct {
     tool: Tool,
     placement: Placement,
 };
 
-/// What a settings layer says, by tool; null where it says nothing.
 pub const Overrides = struct {
     placements: [tool_count]?Placement = @splat(null),
 
@@ -95,8 +80,6 @@ pub const Overrides = struct {
         return self.placements[@backingInt(tool)];
     }
 
-    /// A later layer, such as this folder's entry over the profile, wins for
-    /// each tool it names.
     pub fn merge(self: *Overrides, incoming: Overrides) void {
         for (&self.placements, incoming.placements) |*current, value| {
             if (value) |placement| current.* = placement;
@@ -111,7 +94,6 @@ pub const ParseError = error{
     InvalidToolPlacementType,
 };
 
-/// Parses `<tool>=<toolbox|direct>`, as `--tool-placement` takes it.
 pub fn parseOverride(raw: []const u8) ParseError!Override {
     const separator = std.mem.findScalar(u8, raw, '=') orelse return error.InvalidToolPlacementOverride;
     const name = std.mem.trim(u8, raw[0..separator], " \t\r\n");
@@ -123,7 +105,6 @@ pub fn parseOverride(raw: []const u8) ParseError!Override {
     };
 }
 
-/// Parses the `tool_placement` object of a settings file.
 pub fn parseJsonObject(value: std.json.Value) ParseError!Overrides {
     if (value != .object) return error.InvalidToolPlacementType;
     var result: Overrides = .{};
@@ -136,7 +117,6 @@ pub fn parseJsonObject(value: std.json.Value) ParseError!Overrides {
     return result;
 }
 
-/// The built-in tools offered through toolbox, in `Tool` order.
 pub const Behind = struct {
     names: [tool_count][]const u8 = undefined,
     len: usize = 0,
@@ -146,9 +126,6 @@ pub const Behind = struct {
     }
 };
 
-/// The tools behind toolbox: `toolbox.default_behind`, then `settings` (the
-/// profile with this folder's entry merged over it), then `command_line`,
-/// whose last value for a tool wins.
 pub fn behindToolbox(settings: Overrides, command_line: []const Override) Behind {
     var placements = settings;
     for (command_line) |override| placements.set(override.tool, override.placement);
@@ -233,9 +210,6 @@ const fuzz_names = [_][]const u8{ "shell", "install_skill", "read_tool_result", 
 const fuzz_values = [_][]const u8{ "toolbox", "direct", "DIRECT", " Toolbox\n", "toolboxx", "", "\"direct\"", "true" };
 const fuzz_separators = [_][]const u8{ "=", " = ", "==", "" };
 
-/// Byte triples pick a tool name, a separator, and a value, built into one
-/// `--tool-placement` value and a settings object; a first byte of 0xff
-/// takes the rest as both texts.
 fn fuzzParse(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [48]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
@@ -261,16 +235,12 @@ fn fuzzParse(_: void, smith: *std.testing.Smith) anyerror!void {
         try object.writer.writeByte('}');
     }
 
-    // A flag value reads as a tool and placement only when both parts name
-    // one, and what it reads writes back to the same override.
     if (parseOverride(flag.written())) |override| {
         var text: [64]u8 = undefined;
         const again = try std.mem.print(&text, "{s}={s}", .{ @tagName(override.tool), @tagName(override.placement) });
         try std.testing.expectEqual(override, try parseOverride(again));
     } else |_| {}
 
-    // A settings object reads only when every entry names a movable tool and
-    // a placement, and then each tool's placement is its entry's.
     const parsed = std.json.parseFromSlice(std.json.Value, std.testing.allocator, object.written(), .{}) catch return;
     defer parsed.deinit();
     const overrides = parseJsonObject(parsed.value) catch return;

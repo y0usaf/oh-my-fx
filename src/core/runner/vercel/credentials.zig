@@ -1,30 +1,18 @@
-//! The Vercel login the built-in remote runner reads (R2) and its expiry
-//! check (R3). Parsing and the choice of source are pure: the environment,
-//! the files and the trace sink come in as values (module rule 6), so tests
-//! pass fakes. Only `disk` touches the disk.
-
 const std = @import("std");
 const io_mod = @import("../../shared/io.zig");
 const testing_fifo = @import("../../shared/testing_fifo.zig");
 
-/// The largest auth.json read (R3.7). The Vercel CLI writes a few hundred bytes.
 pub const max_auth_file_bytes: usize = 64 * 1024;
-/// The largest token accepted from any source (R3.7).
 pub const max_token_bytes: usize = 4 * 1024;
-/// A token that expires within this many seconds counts as expired (R3).
 pub const expiry_margin_s: i64 = 60;
 
-/// The largest config.json read (R3.7). The disk reader applies one byte limit to every login file, so this matches `max_auth_file_bytes`.
 const max_cli_config_bytes: usize = max_auth_file_bytes;
-/// The longest team id accepted from config.json (R3.7).
 const max_team_id_bytes: usize = 256;
 
 const vercel_dir = "com.vercel.cli";
 const auth_file = "auth.json";
 const config_file = "config.json";
 
-/// The Vercel token. Its text is reached only through `bytes`. Formatting it
-/// prints a fixed label, so a stray print cannot show the value (R4.8).
 pub const Token = struct {
     value: []const u8,
 
@@ -38,15 +26,12 @@ pub const Token = struct {
     }
 };
 
-/// `token` is usable. `missing` is E5 (no login). `expired` is E6 (the saved
-/// login is too close to its end to use).
 pub const AuthResult = union(enum) {
     token: Token,
     missing,
     expired,
 };
 
-/// The environment values the login reads. Null means not set.
 pub const Env = struct {
     vercel_token: ?[]const u8 = null,
     home: ?[]const u8 = null,
@@ -55,18 +40,15 @@ pub const Env = struct {
 
 pub const FileRead = union(enum) {
     absent,
-    /// The file exists but cannot be read, or is larger than `max_auth_file_bytes`.
     unreadable,
     bytes: []const u8,
 };
 
-/// Reads one file for the login. The caller owns the returned bytes through `arena`.
 pub const Files = struct {
     context: ?*anyopaque,
     read: *const fn (context: ?*anyopaque, arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!FileRead,
 };
 
-/// Where one trace line goes. A line names the step and the outcome only (U12).
 pub const Trace = struct {
     context: ?*anyopaque,
     line: *const fn (context: ?*anyopaque, text: []const u8) void,
@@ -83,15 +65,12 @@ fn ignoreLine(context: ?*anyopaque, text: []const u8) void {
     _ = text;
 }
 
-/// The reader of the real disk, the only I/O in this file. A path that is not
-/// absolute is unreadable, so a relative HOME cannot reach the filesystem.
 pub const disk: Files = .{ .context = null, .read = readDisk };
 
 fn readDisk(context: ?*anyopaque, arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!FileRead {
     _ = context;
     if (!std.Io.Dir.path.isAbsolute(path)) return .unreadable;
     const io = io_mod.getIo();
-    // A FIFO or other non-regular file is refused without a wait, and reads as unreadable (R3.1).
     var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch |err| switch (err) {
         error.FileNotFound => return .absent,
         else => return .unreadable,
@@ -104,12 +83,6 @@ fn readDisk(context: ?*anyopaque, arena: std.mem.Allocator, path: []const u8) st
     return .{ .bytes = bytes };
 }
 
-/// Reads one auth.json. Bytes over `max_auth_file_bytes`, broken JSON, a root
-/// that is not an object, a token that is not a JSON string, a token that is
-/// empty or not visible ASCII, and an `expiresAt` that is neither absent,
-/// null, nor a JSON integer all give `missing`. An absent or null `expiresAt`
-/// skips the expiry check. A token expires when `expiresAt` is not later than
-/// `now_unix_s + expiry_margin_s`. The token's bytes are owned by `arena`.
 pub fn parseAuthJson(arena: std.mem.Allocator, bytes: []const u8, now_unix_s: i64) std.mem.Allocator.Error!AuthResult {
     if (bytes.len > max_auth_file_bytes) return .missing;
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {
@@ -136,8 +109,6 @@ pub fn parseAuthJson(arena: std.mem.Allocator, bytes: []const u8, now_unix_s: i6
     return .{ .token = .{ .value = token } };
 }
 
-/// A token that can go into an HTTP header: non-empty, short, and visible
-/// ASCII with no spaces, so no header can be split by a stray byte.
 fn usableToken(token: []const u8) bool {
     if (token.len == 0 or token.len > max_token_bytes) return false;
     for (token) |byte| {
@@ -146,10 +117,6 @@ fn usableToken(token: []const u8) bool {
     return true;
 }
 
-/// The login order of R2. A set, non-empty `VERCEL_TOKEN` wins with no expiry
-/// check. Otherwise the first auth.json that exists decides, and a file that
-/// exists but is broken does not fall through to the next path. The macOS path
-/// is tried only on macOS.
 pub fn load(
     arena: std.mem.Allocator,
     env: Env,
@@ -184,9 +151,6 @@ pub fn load(
     }
 }
 
-/// The auth.json fx uses: the first one in login order that exists. `folder`
-/// is its folder, and `read` is `absent` when no auth.json exists. `load` and
-/// `loadCliTeamId` both call this, so a login and its team come from one profile.
 const ChosenAuth = struct {
     folder: []const u8,
     read: FileRead,
@@ -204,8 +168,6 @@ fn chooseAuthFile(arena: std.mem.Allocator, env: Env, os: std.Target.Os.Tag, fil
     return .{ .folder = "", .read = .absent };
 }
 
-/// The folders that may hold auth.json, in login order. The macOS folder comes
-/// first on macOS only. The arena owns the returned slice.
 fn authFolders(arena: std.mem.Allocator, env: Env, os: std.Target.Os.Tag) std.mem.Allocator.Error![]const []const u8 {
     var folders: std.ArrayList([]const u8) = .empty;
     if (os == .macos) {
@@ -224,10 +186,6 @@ fn authFolders(arena: std.mem.Allocator, env: Env, os: std.Target.Os.Tag) std.me
     return folders.items;
 }
 
-/// The Vercel CLI's active team id: the `currentTeam` of config.json in the
-/// folder of the auth.json that `load` uses. It is `null` when fx used
-/// VERCEL_TOKEN, when no auth.json exists, or when config.json is missing or
-/// unusable. The id is owned by `arena`, so it lives until the arena is freed.
 pub fn loadCliTeamId(arena: std.mem.Allocator, env: Env, os: std.Target.Os.Tag, files: Files, trace: Trace) std.mem.Allocator.Error!?[]const u8 {
     if (env.vercel_token) |value| {
         if (value.len != 0) return null;
@@ -268,8 +226,6 @@ const TeamParse = union(enum) {
     rejected: TeamRejection,
 };
 
-/// Reads the `currentTeam` string from config.json bytes. The team's bytes
-/// are owned by `arena`. Control bytes are refused, so the id stays one clean line.
 fn parseCliConfig(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!TeamParse {
     if (bytes.len > max_cli_config_bytes) return .{ .rejected = .too_long };
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {
@@ -293,15 +249,12 @@ fn parseCliConfig(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocator
     return .{ .team = team };
 }
 
-/// One trace line for a config.json that exists but is not used. It names the
-/// reason, never the file's value or path (R4.8).
 fn traceTeamRejection(trace: Trace, reason: TeamRejection) void {
     var buffer: [128]u8 = undefined;
     const text = std.mem.print(&buffer, "vercel cli team: config.json rejected, reason {s}", .{@tagName(reason)}) catch return;
     trace.write(text);
 }
 
-/// One trace line: the source and the outcome. Never the token or a path.
 fn traceOutcome(trace: Trace, source: []const u8, result: AuthResult) void {
     var buffer: [128]u8 = undefined;
     const text = std.mem.print(&buffer, "vercel login: source {s}, result {s}", .{ source, @tagName(result) }) catch return;
@@ -331,7 +284,6 @@ const FakeFiles = struct {
     }
 };
 
-/// A trace sink that keeps every line, for tests that check what was written.
 pub const CaptureTrace = struct {
     buffer: [2048]u8 = undefined,
     len: usize = 0,
@@ -693,7 +645,6 @@ test "loadCliTeamId reads no config.json when no auth.json exists" {
     try std.testing.expectEqualStrings("/Users/example/.local/share/com.vercel.cli/auth.json", fake.requested[0]);
 }
 
-/// The fuzz oracle: the same rules, written again from the standard parser.
 const Oracle = struct {
     token: []const u8,
     expires_at: ?i64,
@@ -771,7 +722,6 @@ test "every saved input of the vercel_auth_json fuzz target starts with the leng
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_auth_json);
 }
 
-/// The fuzz oracle for config.json: the same rules, written again from the standard parser.
 fn oracleCliTeam(arena: std.mem.Allocator, bytes: []const u8) ?[]const u8 {
     if (bytes.len > max_cli_config_bytes) return null;
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return null;

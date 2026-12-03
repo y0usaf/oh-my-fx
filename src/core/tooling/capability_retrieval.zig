@@ -45,18 +45,8 @@ pub const Request = struct {
     limit: usize = default_limit,
     cursor: ?[]const u8 = null,
     relevance_policy: RelevancePolicy = .compatible,
-    /// Whether an MCP search loads the schemas of the tools it finds, so
-    /// they become callable on the next step. A toolbox search loads none:
-    /// what it finds is opened and run through toolbox, and the tools fx
-    /// sends never change.
     load_schemas: bool = true,
-    /// Whether each MCP tool found carries its input schema as `arguments`
-    /// in the result itself, so the model can run it next without opening
-    /// it. The page's byte budget still holds: the last rows give up their
-    /// arguments before any row is left out.
     schemas_in_result: bool = false,
-    /// Whether a page that says a server needs a login carries `toolbox {open}`'s own sentence for it as its
-    /// message, for a command to print as it is, and not the guidance toolbox search gives the model.
     login_sentence: bool = false,
 
     pub fn validate(self: Request) ValidationError!void {
@@ -118,8 +108,6 @@ pub const Page = struct {
         self.* = undefined;
     }
 
-    /// Returns an owned continuation cursor after the retained prefix. Null
-    /// means the retained prefix reaches the final match.
     pub fn cursorAfter(
         self: Page,
         alloc: Allocator,

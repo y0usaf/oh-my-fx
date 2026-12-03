@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""Checks logs fx saved against TurnLifecycle.tla and Subagents.tla.
-
-usage: check_saved_logs.py ROOT...    each ROOT holds session folders
-                                      ({id}/log.jsonl), as ~/.fx/sessions/v2
-       check_saved_logs.py --selftest planted logs: each must get its verdict
-
-JOBS=N runs N TLC checks at once (default 6).
-
-Every session's log is checked against TurnLifecycle (TurnLifecycleLog.tla);
-a log with child lines is also checked against Subagents (SubagentsLog.tla),
-with each child's log existence read at the end. Only the disk is known, so
-TLC searches the process state in between (see the two wrappers). A torn
-tail is left out, as the manager reads it. A log that does not parse is
-reported as unreadable, not checked. Exit 0 when every readable log is
-accepted.
-"""
 import hashlib
 import json
 import os
@@ -49,8 +33,6 @@ class Unreadable(Exception):
 
 
 def read_lines(path, raw=False):
-    """The log's whole lines; a torn tail is left out. With `raw`, each line
-    comes with its exact bytes."""
     data = open(path, "rb").read()
     end = data.rfind(b"\n")
     out = []
@@ -64,9 +46,6 @@ def read_lines(path, raw=False):
 
 
 def fork_records(lines, upto=None, timed=False):
-    """[k, h] records of lines 2.. (those with seq <= `upto`), snapshots left
-    out: a fork encodes its copied snapshots again. With `timed`, each also
-    has t, the line's time."""
     out = []
     for value, line in lines[1:]:
         if upto is not None and value.get("seq", 0) > upto:
@@ -82,9 +61,6 @@ def fork_records(lines, upto=None, timed=False):
 
 
 def fork_target(lines, root):
-    """For a fork, its copied lines, its source's lines, whether it is a
-    child's copy, and for a copy its next line and the fork point's time;
-    else None."""
     created = lines[0][0]
     origin = created.get("forked_from")
     if not origin:
@@ -101,8 +77,6 @@ def fork_target(lines, root):
 
 
 def fork_point_ms(created, root):
-    """A child copy's cut: the time of the fork point's line in the source
-    of the fork that owns the copy (D97)."""
     parent = os.path.join(root, created.get("parent") or "", "log.jsonl")
     if not os.path.isfile(parent):
         raise Unreadable(f"child copy's parent {created.get('parent')} is not in this root")
@@ -165,9 +139,6 @@ def run_tlc(module, spec_files, generated, cfg, invariant="NotWritten"):
         open(os.path.join(work, module + ".cfg"), "w").write(cfg)
         java, jar = toolchain()
         proc = subprocess.run(
-            # Its own java.io.tmpdir: TLC unpacks its standard modules there,
-            # and parallel runs sharing one folder read each other's
-            # half-written files.
             [java, "-XX:+UseParallelGC", f"-Djava.io.tmpdir={work}", "-cp", jar, "tlc2.TLC", "-workers", "1", "-deadlock",
              "-metadir", os.path.join(work, "states"), "-config", module + ".cfg", module],
             cwd=work, capture_output=True, text=True, timeout=600,
@@ -208,8 +179,6 @@ def check_children(target, final):
 
 def check_fork(copied, source, child=False, after=(), point=0):
     if child:
-        # TLC's integers are 32-bit, and the check only orders times, so
-        # each time becomes its rank among them.
         rank = {t: n for n, t in enumerate(sorted({r["t"] for r in copied + source} | {point}))}
         copied = [{**r, "t": rank[r["t"]]} for r in copied]
         source = [{**r, "t": rank[r["t"]]} for r in source]

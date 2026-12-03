@@ -1,4 +1,3 @@
-// Connects an xterm.js Terminal to an fx terminal, native or WebAssembly.
 
 export function encodeXtermKeyEvent(event) {
   if (event.type !== "keydown" || event.altKey || event.ctrlKey) return null;
@@ -81,7 +80,6 @@ function xtermSelectionOwnsShortcut(term, event) {
 }
 
 export function xtermAdapter(term) {
-  // One decoder per terminal: a character cut between two writes waits for the next write of the same terminal.
   const decoder = new TextDecoder();
   let keyDataHandler = null;
   if (typeof term.attachCustomKeyEventHandler === "function") {

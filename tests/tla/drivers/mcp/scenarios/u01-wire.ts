@@ -1,8 +1,3 @@
-// U01 wire format, step 6. The real decoder, run by tests/tla/drivers/mcp/labs/wire_lab.zig,
-// against every JSON-RPC example in the MCP specification pages
-// (fixtures/spec-examples.json), plus hand-written cases for ids, malformed input, and oversized
-// messages. U01 has no model, so these cases check exact output instead of
-// traces.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -11,17 +6,13 @@ import type { Scenario } from "../scenario";
 const EXAMPLES = resolve(import.meta.dir, "../fixtures/spec-examples.json");
 
 interface Case {
-  /** Where the input came from, for failure messages. */
   source: string;
   input: string | Buffer;
-  /** The exact line wire_lab must print. */
   expected: string;
 }
 
 const MAX_U64 = 18446744073709551615n;
 
-/** The decoder's id for a response, computed independently: an integer, or a
- * string of plain decimal digits, that fits in 64 bits. */
 function ownId(id: unknown): number | bigint | null {
   if (typeof id === "number") return Number.isSafeInteger(id) && id >= 0 ? id : null;
   if (typeof id === "string" && /^(0|[1-9][0-9]*)$/.test(id)) {
@@ -35,7 +26,6 @@ function line(fields: [string, unknown][]): string {
   return "{" + fields.map(([k, v]) => `${JSON.stringify(k)}:${typeof v === "bigint" ? v.toString() : JSON.stringify(v)}`).join(",") + "}";
 }
 
-/** What wire_lab prints for a valid example message, derived from JSON.parse. */
 function expectedFor(message: any): string {
   if ("method" in message) {
     if (!("id" in message)) return line([["kind", "notification"], ["method", message.method]]);
@@ -49,8 +39,6 @@ function expectedFor(message: any): string {
   return line([["kind", "response"], ["id", id], ["result", kind]]);
 }
 
-/** Every JSON-RPC 2.0 message example in the MCP specification pages, as
- * extracted into fixtures/spec-examples.json with line breaks folded to spaces. */
 function specExamples(): Case[] {
   const examples = JSON.parse(readFileSync(EXAMPLES, "utf8")) as { source: string; input: string }[];
   return examples.map(({ source, input }) => ({ source, input, expected: expectedFor(JSON.parse(input)) }));
@@ -102,10 +90,6 @@ const malformedCases: Case[] = [
   raw("unknown fields are ignored", '{"jsonrpc":"2.0","id":3,"extra":{"id":9},"result":{"resultType":"input_required"}}', response("3", "input_required")),
 ];
 
-// The host refuses a result, a tool or a form nested past 128 levels (src/core/mcp/server_json_depth.zig), because
-// std.json.Stringify aborts past 256. The engine hands the host any message up to 2,584 levels deep
-// (scan_stack_bytes), which is why the host's limit is the one that counts (tests/tla/mcp/WireDepth.tla).
-// `deep(levels)` is a message `levels + 2` deep.
 const depthCases: Case[] = [
   ...[127, 128, 129, 255, 256, 257, 2000].map((depth) => raw(`a message ${depth} levels deep`, deep(depth - 2), response("1"))),
   raw("a message 2,584 levels deep, the deepest the engine decodes", deep(2582), response("1")),
@@ -150,21 +134,11 @@ function wireScenario(name: string, description: string, cases: () => Case[], mi
   };
 }
 
-// ---- field names: a name written with escapes is the name it spells ----
-//
-// wire_lab's `fields` mode reads one asked field of one object with the real
-// objectFields, for the FieldRead model: the same name plain, with one letter
-// escaped, all letters in either case of hex digit, twice (a duplicate, however
-// it is spelled), next to names that only look like it, and nested. The
-// expected answer comes from the layout the scenario wrote, and for objects
-// with at most one such member JSON.parse must agree.
-
 const ASKED = ["mode", "isError", "id", "requestState", "resultType", "ttlMs", "nextCursor", "instructions", "url", "elicitationId"];
 const VALUES = ["true", "false", "7", '"s"', '{"a":[1]}', "[]"];
 
 type Style = "plain" | "lower" | "upper";
 
-/** `text` as a JSON string token; each code point is written the way `style` says, where JSON allows it. */
 function spell(text: string, style: (letter: number, ch: string) => Style): string {
   let out = '"';
   [...text].forEach((ch, i) => {
@@ -181,7 +155,6 @@ function spell(text: string, style: (letter: number, ch: string) => Style): stri
 
 interface Member {
   key: string;
-  /** The name once decoded, as JSON.parse decodes it. */
   decoded: string;
   value: string;
 }
@@ -230,7 +203,7 @@ function fieldCases(): FieldCase[] {
       const value = VALUES[(k + l) % VALUES.length];
       const members = layout.members(name, value);
       const object = "{" + members.map((m) => `${m.key}:${m.value}`).join(",") + "}";
-      const parsed = JSON.parse(object); // the objects must be valid JSON
+      const parsed = JSON.parse(object);
       const matching = members.filter((m) => m.decoded === name);
       if (matching.length <= 1) {
         const want = matching.length === 0 ? undefined : JSON.parse(value);
@@ -251,7 +224,6 @@ function fieldCases(): FieldCase[] {
   return cases;
 }
 
-/** A field read through wire_lab, and its trace checked by FieldRead.tla. `rawKeyRead` 1 asks the model of the code before the fix. */
 function fieldScenario(name: string, description: string, rawKeyRead: 0 | 1, verdict: "ACCEPTED" | "REJECTED"): Scenario {
   let selected: FieldCase[] = [];
   return {
@@ -281,7 +253,6 @@ function fieldScenario(name: string, description: string, rawKeyRead: 0 | 1, ver
 }
 
 export const scenarios: Scenario[] = [
-  // The frozen snapshot holds 36 such examples (four more use "..." and aren't JSON).
   wireScenario("u01-spec-examples", "Every JSON-RPC example in the spec snapshot decodes as JSON.parse reads it", specExamples, 36),
   wireScenario("u01-depth", "The engine decodes a message up to 2,584 levels deep and refuses a deeper one as TooDeep, so the host's limit of 128 is the one that counts", () => depthCases, depthCases.length),
   wireScenario("u01-ids", "String and number ids: which ones match the client's, and which are rejected", () => idCases, idCases.length),

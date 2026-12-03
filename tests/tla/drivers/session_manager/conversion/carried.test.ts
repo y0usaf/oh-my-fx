@@ -1,11 +1,3 @@
-// The state D56 says the converter carries besides the conversation, each
-// checked as the content oracle checks the conversation. The older build (v1)
-// makes the state through the real binary; the conversion is observed as in
-// runtime.test.ts; then the state is read back from two copies of the profile
-// before the conversion, one continued with v1 and one opened with v2. A
-// reading that differs marks the v2 copy as matching no v1 version, so TLC
-// rejects the run. Each control reads two v1 copies and requires the same
-// reading, showing the state.
 import { expect } from "bun:test";
 import assert from "node:assert/strict";
 import { cpSync } from "node:fs";

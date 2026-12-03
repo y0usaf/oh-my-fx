@@ -144,8 +144,6 @@ pub fn dupeCompletedPersistedToolCalls(
     return copy.toOwnedSlice(alloc);
 }
 
-/// Display-only projection: masks secret-shaped spans and returns an owned
-/// copy. Persisted history must use verbatim copies instead.
 pub fn maskTextForDisplay(alloc: Allocator, text: []const u8) ![]u8 {
     const masked = try text_utils.maskSecrets(alloc, text);
     if (masked.ptr == text.ptr) return alloc.dupe(u8, text);
@@ -357,7 +355,6 @@ const MessageAdapter = struct {
         return value.role == .user and value.permission_feedback;
     }
 
-    /// This message type carries no context notes.
     fn isContextNote(_: Message) bool {
         return false;
     }
@@ -443,8 +440,6 @@ fn buildNormalExecutionMemory(
 
         var j = i + 1;
         var last_result_index: ?usize = null;
-        // A context note sits between steps; it never ends a step's results
-        // or feedback, and `buildExecutionMemory` records it (D93).
         while (j < messages.len and (Adapter.isTool(messages[j]) or Adapter.isContextNote(messages[j]))) : (j += 1) {
             const result_msg = messages[j];
             if (Adapter.isContextNote(result_msg)) continue;
@@ -462,8 +457,6 @@ fn buildNormalExecutionMemory(
                 output,
                 result_memory,
             );
-            // The result keeps the time it was made, so every rebuild of the
-            // turn records it alike.
             if (Adapter.toolResultCreatedAtMs(result_msg)) |stamp| {
                 if (stamp > 0) record.created_at_ms = stamp;
             }
@@ -566,7 +559,6 @@ pub fn freeTransientToolExecutionStep(
     types.freePersistedToolResults(alloc, step.tool_results);
 }
 
-/// Caller owns the copy. Never bind signed metadata to incomplete history.
 pub fn dupeUnchangedProviderReplay(
     alloc: Allocator,
     replay: ?types.ProviderReplay,
@@ -667,12 +659,6 @@ const ArgumentRedactionPolicy = struct {
     web_fetch: bool = false,
 };
 
-/// Client-facing display projection of tool-call arguments: a call's start
-/// for every host, and ACP replay. Persisted history keeps arguments
-/// verbatim; only display surfaces mask. Each string is masked on its own,
-/// so valid JSON stays valid. Text deeper than any JSON fx writes
-/// (`json_depth.stringify_max_depth`) is masked as text, so the walk stays
-/// shallow.
 pub fn redactToolArgumentsJson(
     alloc: Allocator,
     tool_name: []const u8,
@@ -1129,7 +1115,6 @@ test "FXC-2231: redactToolArgumentsJson allocation sweep returns OutOfMemory and
 
 test "redactToolArgumentsJson masks arguments deeper than fx writes as text, without walking them" {
     const alloc = std.testing.allocator;
-    // Text keeps its spaces, which a walk of the parsed value would drop.
     const depth = json_depth.stringify_max_depth + 1;
     const deep = text_utils.repeat("[ ", depth) ++ "\"API_KEY=FAKEVALUE55555\"" ++ text_utils.repeat(" ]", depth);
     const redacted = try redactToolArgumentsJson(alloc, "shell", deep);
@@ -1138,17 +1123,12 @@ test "redactToolArgumentsJson masks arguments deeper than fx writes as text, wit
     defer alloc.free(want);
     try std.testing.expectEqualStrings(want, redacted);
     try std.testing.expect(std.mem.find(u8, redacted, "FAKEVALUE55555") == null);
-    // One level less is a value fx can write, so its strings are masked one
-    // by one and its spaces go.
     const shallow = text_utils.repeat("[ ", depth - 1) ++ "\"API_KEY=FAKEVALUE55555\"" ++ text_utils.repeat(" ]", depth - 1);
     const walked = try redactToolArgumentsJson(alloc, "shell", shallow);
     defer alloc.free(walked);
     try std.testing.expect(std.mem.find(u8, walked, " ") == null);
 }
 
-/// Fuzzed bytes as a call's arguments: no error but running out of the fixed
-/// buffer, and valid JSON that fx can write stays valid once masked, so a
-/// host can read the call's start.
 fn fuzzRedactToolArguments(_: void, smith: *std.testing.Smith) !void {
     var input_buf: [1024]u8 = undefined;
     const input = input_buf[0..smith.slice(&input_buf)];

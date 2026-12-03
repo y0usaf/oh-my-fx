@@ -1,25 +1,6 @@
-//! OAuth as two state machines, `Gate` and `Flow`.
-//!
-//! `Gate` puts the token on the requests to one MCP server. A request the
-//! server rejects with 401 goes out again, once, with a newer token; one
-//! refresh at a time, and requests wait for it.
-//!
-//! `Flow` signs in: discovery, a registration per issuer, the authorization
-//! request and the checks on its response, and redeeming the code.
-//!
-//! Pure. Tokens, URLs, and strings are the host's: a token is named by its
-//! generation, issuers are numbered from 1, and scopes are bits.
-//!
-//! TLA+ models: `tests/tla/mcp/AuthGate.tla` (`Gate`) and `tests/tla/mcp/AuthFlow.tla` (`Flow`).
-
 const std = @import("std");
 const trace = @import("../io/trace.zig");
 
-// ---------------------------------------------------------------------------
-// Gate
-
-/// Requests the gate tracks at once: more than the HTTP layer has in flight
-/// plus those waiting for a refresh.
 pub const max_requests = 64;
 
 pub const Phase = enum { idle, sent, waiting, done, needs_sign_in, failed, cancelled };
@@ -29,17 +10,10 @@ pub const Entry = struct { key: u64, phase: Phase = .idle, g: u32 = 0, again: bo
 pub const Refreshed = enum { ok, rotated, refused, failed };
 
 pub const GateEvent = union(enum) {
-    /// A request is about to go out; `expiring` when the token held expires
-    /// within 30 s.
     send: struct { key: u64, expiring: bool },
-    /// The server answered it with anything but a rejection.
     accepted: u64,
-    /// The server rejected it with 401.
     rejected: u64,
-    /// The client gave up on it.
     forget: u64,
-    /// The refresh ended: a token (`rotated` with a new refresh token), a
-    /// refusal, or no answer.
     refreshed: Refreshed,
     signed_in: struct { refreshable: bool },
     signed_out,
@@ -48,11 +22,8 @@ pub const GateEvent = union(enum) {
 pub const GiveUp = enum { needs_sign_in, failed };
 
 pub const GateEffect = union(enum) {
-    /// Post request `key`, again if it went out before, with the token of
-    /// generation `token` (0: none).
     post: struct { key: u64, token: u32 },
     refresh,
-    /// The request ends without a usable token.
     give_up: struct { key: u64, why: GiveUp },
 };
 
@@ -60,14 +31,11 @@ pub const GateOutput = struct {
     effect_buffer: [max_requests + 1]GateEffect = undefined,
     effect_count: usize = 0,
     action: []const u8 = "",
-    /// The request the event was about, 0 for none, and its entry before and
-    /// after.
     key: u64 = 0,
     from: Phase = .idle,
     to: Phase = .idle,
     entry: Entry = .{ .key = 0 },
     ignored: bool = false,
-    /// The event's parameters, for the trace.
     expiring: bool = false,
     rotate: bool = false,
 
@@ -82,11 +50,9 @@ pub const GateOutput = struct {
 };
 
 pub const Gate = struct {
-    /// The newest token's generation, 0 before the first.
     gen: u32 = 0,
     held: bool = false,
     refreshable: bool = false,
-    /// The refresh token held, by the generation that brought it.
     rt: u32 = 0,
     refreshing: bool = false,
     entries: [max_requests]Entry = undefined,
@@ -113,8 +79,6 @@ pub const Gate = struct {
                 out.action = "send";
                 out.expiring = s.expiring;
                 g.subject(s.key, out);
-                // A key is sent once; remote never has more than
-                // max_requests at a time.
                 if (g.find(s.key) != null or g.count == max_requests) return g.ignore(out);
                 g.entries[g.count] = .{ .key = s.key };
                 g.count += 1;
@@ -143,7 +107,6 @@ pub const Gate = struct {
                 if (e.again) {
                     g.giveUp(e, .needs_sign_in, out);
                 } else if (g.token() > e.g) {
-                    // A newer token arrived since it went out.
                     e.g = g.token();
                     e.again = true;
                     out.push(.{ .post = .{ .key = key, .token = e.g } });
@@ -172,7 +135,6 @@ pub const Gate = struct {
                     .failed => "refresh_failed",
                 };
                 out.rotate = r == .rotated;
-                // A sign-in or sign-out replaced this refresh.
                 if (!g.refreshing) return g.ignore(out);
                 g.refreshing = false;
                 switch (r) {
@@ -196,7 +158,6 @@ pub const Gate = struct {
                 g.held = true;
                 g.refreshable = s.refreshable;
                 g.rt = g.gen;
-                // The new token replaces the refresh in flight.
                 g.refreshing = false;
                 g.release(out);
             },
@@ -224,7 +185,6 @@ pub const Gate = struct {
         out.to = out.from;
     }
 
-    /// Records the subject's entry after the step, and forgets it once it ended.
     fn settle(g: *Gate, e: *Entry, out: *GateOutput) void {
         out.to = e.phase;
         out.entry = e.*;
@@ -244,7 +204,6 @@ pub const Gate = struct {
         out.push(.{ .give_up = .{ .key = e.key, .why = why } });
     }
 
-    /// The requests waiting go out with the new token.
     fn release(g: *Gate, out: *GateOutput) void {
         for (g.entries[0..g.count]) |*e| if (e.phase == .waiting) {
             e.phase = .sent;
@@ -271,14 +230,11 @@ pub const Gate = struct {
     }
 };
 
-/// TLC's integers are 32-bit: keys from 2^30 up, such as the host's
-/// auxiliary keys, fold into 2^30 to 2^31.
 fn traceKey(key: u64) i64 {
     const fold: u64 = 1 << 30;
     return @intCast(if (key < fold) key else fold + key % fold);
 }
 
-/// Writes the gate's step as one trace line for machine "auth_gate".
 pub fn writeGateTrace(writer: *trace.Writer, instance: []const u8, g: *const Gate, out: *const GateOutput) std.Io.Writer.Error!void {
     try writer.write(.{
         .machine = "auth_gate",
@@ -302,41 +258,25 @@ pub fn writeGateTrace(writer: *trace.Writer, instance: []const u8, g: *const Gat
     });
 }
 
-// ---------------------------------------------------------------------------
-// Flow
-
 pub const FlowConfig = struct {
-    /// Authorization requests since the server last accepted a request.
     max_authorizations: u8 = 3,
 };
 
 pub const FlowPhase = enum { idle, discovering, registering, authorizing, redeeming };
 
-/// How the response's iss compared with the issuer recorded: absent, the
-/// same string, or another.
 pub const Iss = enum { none, match, wrong };
 
-/// Issuers are numbered from 1 up to this; the flow keeps them as bits, at
-/// most bit 30 so every mask fits TLC's integers in the traces.
 pub const max_issuers = 31;
 
 pub const FlowEvent = union(enum) {
     sign_in,
-    /// Discovery ended: the issuer of usable metadata, or 0 when there is
-    /// none, and the resource metadata's scopes_supported,
-    /// asked for when nothing else names scopes.
     discovered: struct { issuer: u8, scopes: u32 },
     registered: bool,
-    /// The authorization response: whether its state is the flow's, its iss,
-    /// whether the metadata advertised iss, and whether it carries an error
-    /// rather than a code.
     responded: struct { state_ok: bool, iss: Iss, advertised: bool, err: bool },
     redeemed: bool,
     cancel,
     signed_out,
-    /// A request was rejected with a challenge naming these scopes.
     challenged: u32,
-    /// The server accepted a request.
     accepted,
 };
 
@@ -344,20 +284,12 @@ pub const Stage = enum { discovery, registration, response, redemption, cancelle
 
 pub const FlowEffect = union(enum) {
     discover,
-    /// Register with the flow's issuer.
     register,
-    /// The authorization request goes out with the registration for the
-    /// flow's issuer, asking for `scopes`.
     authorize: u32,
     redeem,
-    /// The token held is from another issuer than the metadata names now.
     drop_token,
-    /// Signed in with a token asked with `scopes`.
     signed_in: u32,
-    /// No token. `show_error`: the response's error may be shown.
     failed: struct { stage: Stage, show_error: bool },
-    /// Too many authorization requests since the server last accepted
-    /// a request.
     refused,
 };
 
@@ -367,7 +299,6 @@ pub const FlowOutput = struct {
     action: []const u8 = "",
     from: FlowPhase = .idle,
     ignored: bool = false,
-    /// The event's parameters, for the trace.
     event: ?FlowEvent = null,
 
     pub fn effects(out: *const FlowOutput) []const FlowEffect {
@@ -383,12 +314,9 @@ pub const FlowOutput = struct {
 pub const Flow = struct {
     config: FlowConfig = .{},
     phase: FlowPhase = .idle,
-    /// Sign-ins started; each has its own verifier and state.
     flows: u32 = 0,
-    /// The issuer recorded with the flow's verifier and state.
     flow_issuer: u8 = 0,
     flow_scopes: u32 = 0,
-    /// Issuers the client holds a registration with, as bits.
     regs: u32 = 0,
     token_issuer: u8 = 0,
     granted: u32 = 0,
@@ -407,7 +335,6 @@ pub const Flow = struct {
                 }
                 f.phase = .discovering;
                 f.flows += 1;
-                // The scopes held and those challenged.
                 f.flow_scopes = f.granted | f.challenge;
                 out.push(.discover);
             },
@@ -439,8 +366,6 @@ pub const Flow = struct {
             },
             .responded => |r| {
                 if (f.phase != .authorizing) return f.ignore(out);
-                // State, then iss by RFC 9207 §2.4, before
-                // anything in the response is used.
                 const accept = r.state_ok and switch (r.iss) {
                     .match => true,
                     .wrong => false,
@@ -493,7 +418,6 @@ fn bit(issuer: u8) u32 {
     return @as(u32, 1) << @intCast(issuer - 1);
 }
 
-/// Writes the flow's step as one trace line for machine "auth_flow".
 pub fn writeFlowTrace(writer: *trace.Writer, instance: []const u8, f: *const Flow, out: *const FlowOutput) std.Io.Writer.Error!void {
     var p: struct { issuer: u8 = 0, scopes: u32 = 0, ok: bool = false, state_ok: bool = false, iss: Iss = .none, advertised: bool = false, err: bool = false } = .{};
     if (out.event) |e| switch (e) {
@@ -538,23 +462,16 @@ pub fn writeFlowTrace(writer: *trace.Writer, instance: []const u8, f: *const Flo
     });
 }
 
-// ---------------------------------------------------------------------------
-// Tests. Each machine's model invariants are checked after every step of
-// every event sequence to a small depth, with the models' ghosts kept beside.
-
 const testing = std.testing;
 
 const GateWorld = struct {
-    /// The refresh token the authorization server accepts.
     server_rt: u32 = 0,
-    /// The refresh token the refresh in flight presented.
     used_rt: u32 = 0,
     refreshes: u32 = 0,
     sends: [3]u8 = .{ 0, 0, 0 },
     rejected_g: [3]u32 = .{ 0, 0, 0 },
 
     fn check(w: *GateWorld, g: *const Gate, before_rt: u32, event: GateEvent, out: *const GateOutput) !void {
-        // A key sent anew is a new request.
         if (event == .send and !out.ignored) {
             w.sends[@intCast(event.send.key)] = 0;
             w.rejected_g[@intCast(event.send.key)] = 0;
@@ -579,16 +496,16 @@ const GateWorld = struct {
             .signed_out => w.refreshes = 0,
             else => {},
         }
-        try testing.expect(w.refreshes <= 1); // SingleFlightRefresh
+        try testing.expect(w.refreshes <= 1);
         try testing.expect(w.refreshes == @intFromBool(g.refreshing));
-        if (g.refreshing) try testing.expectEqual(w.server_rt, w.used_rt); // RefreshUsesLatest
-        for (w.sends) |n| try testing.expect(n <= 2); // SendsBound
+        if (g.refreshing) try testing.expectEqual(w.server_rt, w.used_rt);
+        for (w.sends) |n| try testing.expect(n <= 2);
         var waiting = false;
         for (g.entries[0..g.count]) |e| {
             waiting = waiting or e.phase == .waiting;
-            if (e.phase == .sent and e.again) try testing.expect(e.g > w.rejected_g[@intCast(e.key)]); // NewerOnResend
+            if (e.phase == .sent and e.again) try testing.expect(e.g > w.rejected_g[@intCast(e.key)]);
         }
-        if (waiting) try testing.expect(g.refreshing); // WaitingHasRefresh
+        if (waiting) try testing.expect(g.refreshing);
     }
 };
 
@@ -606,7 +523,6 @@ fn exploreGate(g: Gate, w: GateWorld, depth: u8) !void {
         var next = g;
         var nw = w;
         const before_rt = next.rt;
-        // The rejected send's token, for NewerOnResend.
         const prior: ?u32 = switch (event) {
             .rejected => |k| if (next.find(k)) |e| e.g else null,
             else => null,
@@ -636,13 +552,11 @@ test "a rejected request waits for one refresh and goes out again with its token
     try testing.expectEqualSlices(GateEffect, &.{.{ .post = .{ .key = 2, .token = 1 } }}, out.effects());
     out = gateSteps(&g, &.{.{ .rejected = 1 }});
     try testing.expectEqualSlices(GateEffect, &.{.refresh}, out.effects());
-    // A second rejection during the refresh waits for the same one.
     out = gateSteps(&g, &.{.{ .rejected = 2 }});
     try testing.expectEqual(@as(usize, 0), out.effects().len);
     out = gateSteps(&g, &.{.{ .refreshed = .rotated }});
     try testing.expectEqualSlices(GateEffect, &.{ .{ .post = .{ .key = 1, .token = 2 } }, .{ .post = .{ .key = 2, .token = 2 } } }, out.effects());
     try testing.expectEqual(@as(u32, 2), g.rt);
-    // Rejected again: it ends.
     out = gateSteps(&g, &.{.{ .rejected = 1 }});
     try testing.expectEqualSlices(GateEffect, &.{.{ .give_up = .{ .key = 1, .why = .needs_sign_in } }}, out.effects());
 }
@@ -670,7 +584,6 @@ test "a refresh that gets no answer fails the requests waiting and keeps the tok
 const FlowWorld = struct {
     known: u8 = 0,
     asked: u32 = 0,
-    /// The response check the flow's state rests on, by RFC 9207.
     checked: bool = false,
     validated: bool = false,
     redemptions: [8]u8 = @splat(0),
@@ -701,16 +614,16 @@ const FlowWorld = struct {
             w.cross = true;
         };
         switch (f.phase) {
-            .registering, .authorizing, .redeeming => try testing.expect(w.validated), // MetaValidated
+            .registering, .authorizing, .redeeming => try testing.expect(w.validated),
             else => {},
         }
-        if (f.phase == .redeeming) try testing.expect(w.checked); // RedeemGuard
-        for (w.redemptions) |n| try testing.expect(n <= 1); // VerifierOnce
-        try testing.expect(!w.shown); // ErrSuppress
-        try testing.expect(!w.cross); // CredIsolation
-        try testing.expect(f.token_issuer == 0 or f.token_issuer == w.known); // TokenAudience
-        if (f.phase != .idle) try testing.expect(w.asked & ~f.flow_scopes == 0); // ScopeUnion
-        try testing.expect(f.auths <= f.config.max_authorizations); // StepUpBound
+        if (f.phase == .redeeming) try testing.expect(w.checked);
+        for (w.redemptions) |n| try testing.expect(n <= 1);
+        try testing.expect(!w.shown);
+        try testing.expect(!w.cross);
+        try testing.expect(f.token_issuer == 0 or f.token_issuer == w.known);
+        if (f.phase != .idle) try testing.expect(w.asked & ~f.flow_scopes == 0);
+        try testing.expect(f.auths <= f.config.max_authorizations);
     }
 };
 
@@ -760,11 +673,9 @@ test "a sign-in registers once per issuer, and a new issuer drops the token and 
     try testing.expectEqualSlices(FlowEffect, &.{.{ .authorize = 1 }}, out.effects());
     out = flowSteps(&f, &.{ .{ .responded = .{ .state_ok = true, .iss = .match, .advertised = true, .err = false } }, .{ .redeemed = true } });
     try testing.expectEqualSlices(FlowEffect, &.{.{ .signed_in = 1 }}, out.effects());
-    // The same issuer again: no registration.
     out = flowSteps(&f, &.{ .sign_in, .{ .discovered = .{ .issuer = 1, .scopes = 1 } } });
     try testing.expectEqualSlices(FlowEffect, &.{.{ .authorize = 1 }}, out.effects());
     _ = flowSteps(&f, &.{.cancel});
-    // Another issuer: the token goes, and a new registration.
     out = flowSteps(&f, &.{ .sign_in, .{ .discovered = .{ .issuer = 2, .scopes = 1 } } });
     try testing.expectEqualSlices(FlowEffect, &.{ .drop_token, .register }, out.effects());
 }
@@ -802,7 +713,6 @@ test "a step-up asks for the scopes held and challenged, and stops after three a
     try testing.expectEqual(@as(u8, 3), f.auths);
     out = flowSteps(&f, &.{.sign_in});
     try testing.expectEqualSlices(FlowEffect, &.{.refused}, out.effects());
-    // An accepted request starts the count over.
     _ = flowSteps(&f, &.{.accepted});
     out = flowSteps(&f, &.{.sign_in});
     try testing.expectEqualSlices(FlowEffect, &.{.discover}, out.effects());

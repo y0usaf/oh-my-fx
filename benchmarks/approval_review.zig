@@ -1,6 +1,3 @@
-//! Reproducible pure and VT workload for active-session file-diff approval review.
-//!
-//!     zig build run-bench-approval-review -Doptimize=ReleaseSafe -- combined 100 1
 
 const std = @import("std");
 const fx = @import("benchmark_exports");

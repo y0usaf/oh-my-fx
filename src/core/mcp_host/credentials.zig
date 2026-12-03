@@ -1,28 +1,3 @@
-//! Sign-in credentials the engine hands fx to keep (AUTH-21): one opaque blob per
-//! server name and URL, so a changed URL never gets an old token. They live in
-//! the macOS Keychain, or in a private file under `~/.fx/mcp-credentials/`.
-//! Either way the directory's advisory lock is held while the store is read
-//! and rewritten, so two fx processes don't overwrite each other's entries.
-//! A store this fx can't read, damaged or saved by a newer fx, is never
-//! written over. One fx refreshes a login at a time, under that login's
-//! refresh lock.
-//!
-//! Older stores are never read or taken over: v1's `credentials.json`, and
-//! `credentials-v2.json` (Keychain item `FX_MCP_OAUTH_CREDENTIALS_V2`). Builds
-//! from before version 2 of the document read a version-2 store as empty and
-//! write it back, erasing every login in it, and fx processes still running
-//! those builds keep refreshing the logins they hold in memory. A login
-//! shared with them would be refreshed apart and signed out, so this store
-//! starts empty, in files and a Keychain item no older fx opens, and each
-//! server signs in once.
-//!
-//! TLA+ models: `tests/tla/mcp_host/Credentials.tla`; for logins shared between
-//! processes, `tests/tla/mcp_host/SharedLogins.tla`; for processes running
-//! older builds beside this one, `tests/tla/mcp_host/MixedBuilds.tla`; for how
-//! long the Keychain store's lock is held and waited for,
-//! `tests/tla/mcp_host/StoreLockBudget.tla`; and for how long another fx waits
-//! for a login's refresh, `tests/tla/mcp_host/RefreshLease.tla`.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -36,24 +11,14 @@ const json_decode = @import("../shared/json_decode.zig");
 const Allocator = std.mem.Allocator;
 
 const file_name = "credentials-v3.json";
-/// Not `credentials.lock`, which older builds hold while they read and
-/// rewrite their own stores: nothing here waits on them.
 const lock_file_name = "credentials-v3.lock";
-/// How long the file store waits for its lock: its work under it takes
-/// milliseconds.
 const lock_deadline_ms: u64 = 2_000;
-/// The Keychain store's lock is leased (`Store.lock`): its holder stamps it
-/// before each Keychain call, and the call ends within `call_budget_ms`, its
-/// own timeout; a waiting fx gives up only `hold_slack_ms` after that.
 const call_budget_ms: i64 = native_keychain.keychain_call_ms;
 const hold_slack_ms: i64 = leased_lock.slack_ms;
 const max_store_bytes: usize = 1024 * 1024;
 
 pub const Backend = enum { keychain, file };
 
-/// What a credential is saved under. A server from a workspace's `.mcp.json`
-/// has its own, kept apart from the profile's and from other workspaces'
-///: `workspace` is that workspace's root, null for every other server.
 pub const Key = struct {
     name: []const u8,
     url: []const u8,
@@ -70,18 +35,15 @@ pub const Key = struct {
 };
 
 pub const Store = struct {
-    /// The user's home directory, borrowed for the store's lifetime.
     home: []const u8,
     backend: Backend,
 
-    /// The Keychain on macOS unless it is turned off or unusable, else the file.
     pub fn detect(alloc: Allocator, home: []const u8) Store {
         const keychain = builtin.target.os.tag == .macos and !native_keychain.isDisabled() and
             (native_keychain.userDefaultKeychainAvailable(alloc) catch false);
         return .{ .home = home, .backend = if (keychain) .keychain else .file };
     }
 
-    /// Where the store is, for a message about one that can't be read.
     pub fn place(s: Store) []const u8 {
         return switch (s.backend) {
             .file => "~/" ++ profile_paths.root_dir_name ++ "/" ++ profile_paths.mcp_credentials_dir_name ++ "/" ++ file_name,
@@ -89,22 +51,16 @@ pub const Store = struct {
         };
     }
 
-    /// Why the store couldn't be written, for a notice: "<place> couldn't be
-    /// written: <why>", held in `buffer`.
     pub fn writeFailure(s: Store, buffer: []u8, err: anyerror) []const u8 {
         return std.mem.print(buffer, "{s} couldn't be written: {s}", .{ s.place(), cause(err, "write") }) catch "the saved MCP sign-ins couldn't be written";
     }
 
-    /// Why the store couldn't be read, for a server's status: "<place>
-    /// couldn't be read: <why>", held in `buffer`.
     pub fn readFailure(s: Store, buffer: []u8, err: anyerror) []const u8 {
         return std.mem.print(buffer, "{s} couldn't be read: {s}", .{ s.place(), cause(err, "read") }) catch "the saved MCP sign-ins couldn't be read";
     }
 
-    /// A store error in words, for an attempt to `verb` the store.
     fn cause(err: anyerror, comptime verb: []const u8) []const u8 {
         return switch (err) {
-            // A store over fx's size limit is one fx can't read either.
             error.CredentialStoreUnreadable, error.StreamTooLong => "a newer fx saved it, or it's damaged",
             error.LockBusy => "another fx kept it busy",
             error.AccessDenied => "fx isn't allowed to " ++ verb ++ " it",
@@ -117,8 +73,6 @@ pub const Store = struct {
         };
     }
 
-    /// The credential saved under `key`, or null, also when the store can't be
-    /// read. The caller owns it and frees it with `secret.zeroAndFree`.
     pub fn get(s: Store, alloc: Allocator, key: Key) !?[]u8 {
         return s.lookup(alloc, key) catch |err| switch (err) {
             error.CredentialStoreUnreadable => null,
@@ -126,8 +80,6 @@ pub const Store = struct {
         };
     }
 
-    /// `get`, except that a store it can't read fails with
-    /// `error.CredentialStoreUnreadable`, so null means none is saved.
     pub fn lookup(s: Store, alloc: Allocator, key: Key) !?[]u8 {
         var locked = try s.lock();
         defer locked.release();
@@ -137,17 +89,12 @@ pub const Store = struct {
         return try alloc.dupe(u8, doc.entries.items[i].credential);
     }
 
-    /// Every saved credential from one read of the store, so a host with
-    /// many servers reads the Keychain once, not once per server. The
-    /// caller frees it with `Snapshot.deinit`.
     pub fn snapshot(s: Store, alloc: Allocator) !Snapshot {
         var locked = try s.lock();
         defer locked.release();
         return .{ .doc = try s.read(alloc, &locked) };
     }
 
-    /// Fails with `error.CredentialStoreUnreadable` when the store can't be
-    /// read, so a sign-in can stop before it starts.
     pub fn check(s: Store, alloc: Allocator) !void {
         var locked = try s.lock();
         defer locked.release();
@@ -155,8 +102,6 @@ pub const Store = struct {
         doc.deinit(alloc);
     }
 
-    /// Saves `credential` under `key`, replacing any earlier one; an
-    /// unreadable store fails with `error.CredentialStoreUnreadable`.
     pub fn put(s: Store, alloc: Allocator, key: Key, credential: []const u8) !void {
         var locked = try s.lock();
         defer locked.release();
@@ -174,8 +119,6 @@ pub const Store = struct {
         try s.write(alloc, &locked, doc);
     }
 
-    /// Deletes the credential saved under `key`; false when there was none.
-    /// An unreadable store fails with `error.CredentialStoreUnreadable`.
     pub fn remove(s: Store, alloc: Allocator, key: Key) !bool {
         var locked = try s.lock();
         defer locked.release();
@@ -188,9 +131,6 @@ pub const Store = struct {
         return true;
     }
 
-    /// Deletes the credential saved under `key` only if it is `own`, the
-    /// digest of the one this process had, so one another fx saved since
-    /// stays. False when none was deleted.
     pub fn removeIfSame(s: Store, alloc: Allocator, key: Key, own: [32]u8) !bool {
         var locked = try s.lock();
         defer locked.release();
@@ -204,11 +144,6 @@ pub const Store = struct {
         return true;
     }
 
-    /// The refresh lock of the login saved under `key`, or null while another
-    /// fx holds it: one fx refreshes a login at a time, and the others take
-    /// what it saved. The lock goes with `release`, or with the process. It
-    /// is leased: its holder stamps it now, and again with `restamp` before
-    /// each step of the refresh (`refreshHolderStopped`).
     pub fn tryRefreshLock(s: Store, key: Key) !?Locked {
         var dir = try s.openDir();
         errdefer dir.close();
@@ -226,13 +161,6 @@ pub const Store = struct {
         return .{ .dir = dir, .lock = advisory, .lease = .{ .kind = .refresh, .stamp_ms = now } };
     }
 
-    /// Whether an fx that began waiting at `started_ms` for the refresh lock
-    /// of the login under `key` goes ahead without it: `hold_slack_ms` after
-    /// both the holder's step, at most `step_ms` from its stamp, and the
-    /// store's lease ran out. A holder waiting its turn for the store, or in
-    /// a Keychain call, keeps the store's stamp fresh; one that gives up on
-    /// the store stamps the refresh lock before the slack is over
-    /// (`tests/tla/mcp_host/RefreshLease.tla` NoGoAheadPastLiveRefresher).
     pub fn refreshHolderStopped(s: Store, key: Key, started_ms: i64, step_ms: i64) bool {
         var dir = s.openDir() catch return true;
         defer dir.close();
@@ -243,13 +171,10 @@ pub const Store = struct {
     pub const Locked = struct {
         dir: io_mod.VerifiedDir,
         lock: io_mod.TimedAdvisoryLock,
-        /// The lease and its last stamp, on the awake clock: the Keychain
-        /// store's lock and refresh locks have one, the file store's doesn't.
         lease: ?Lease = null,
 
         pub const Lease = struct { kind: enum { store, refresh }, stamp_ms: i64 };
 
-        /// Stamps a leased lock again, before the next step its holder takes.
         pub fn restamp(l: *Locked) void {
             const lease = if (l.lease) |*lease| lease else return;
             lease.stamp_ms = leased_lock.restamp(l.lock.file, "mcp", switch (lease.kind) {
@@ -277,18 +202,6 @@ pub const Store = struct {
         return io_mod.openOrCreateVerifiedPrivateDir(&root, profile_paths.mcp_credentials_dir_name);
     }
 
-    /// The file store's lock waits `lock_deadline_ms`. The Keychain store's
-    /// work under its lock is two calls to `osascript` that can each take
-    /// seconds, so that lock is leased (`leased_lock`, `tests/tla/mcp_host/StoreLockBudget.tla`):
-    /// the fx that takes it writes the time, on the awake clock, into the lock
-    /// file, and again before each Keychain call (`read`, `write`), and each
-    /// call ends within `call_budget_ms` of its stamp. A waiting fx gives up
-    /// only when the stamp, or its own start if later, is
-    /// `call_budget_ms + hold_slack_ms` old, so a live holder is never given
-    /// up on however many calls it makes or fx take the lock in turn; one
-    /// frozen holding it (ctrl+z) costs a waiter 12 s. A stamp from the
-    /// future, a damaged one, or none, as from an older fx, counts as the
-    /// waiter's start.
     fn lock(s: Store) !Locked {
         var dir = try s.openDir();
         errdefer dir.close();
@@ -300,10 +213,7 @@ pub const Store = struct {
         return .{ .dir = dir, .lock = taken.lock, .lease = .{ .kind = .store, .stamp_ms = taken.stamp_ms } };
     }
 
-    /// The store as saved, empty when there is none. One that doesn't parse or
-    /// has another version fails with `error.CredentialStoreUnreadable`.
     fn read(s: Store, alloc: Allocator, locked: *Locked) !Doc {
-        // The Keychain call has its whole budget from a fresh stamp.
         locked.restamp();
         const bytes = (switch (s.backend) {
             .keychain => native_keychain.loadMcpHostCredentials(alloc) catch |err| switch (err) {
@@ -337,29 +247,22 @@ pub const Store = struct {
     }
 };
 
-/// Pure: whether a waiter for a refresh lock goes ahead at `now_ms`, with the
-/// refresh lock's stamp `refresh_ms` and the store lock's `store_ms`
-/// (`Store.refreshHolderStopped`).
 fn refreshWaitExpired(refresh_ms: ?i64, store_ms: ?i64, started_ms: i64, now_ms: i64, step_ms: i64) bool {
     const step_over = leased_lock.stampFrom(refresh_ms, started_ms, now_ms) +| step_ms;
     const lease_over = leased_lock.stampFrom(store_ms, started_ms, now_ms) +| (call_budget_ms + hold_slack_ms);
     return now_ms >= @max(step_over, lease_over) +| hold_slack_ms;
 }
 
-/// What tells two saved credentials apart, without keeping either.
 pub fn digest(bytes: []const u8) [32]u8 {
     var out: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
     return out;
 }
 
-/// Older builds lock `refresh-<digest>.lock` for the same login in their own
-/// store, and its tokens are not this store's.
 const refresh_lock_prefix = "refresh-v3-";
 const refresh_lock_suffix = ".lock";
 const RefreshLockName = [refresh_lock_prefix.len + 16 + refresh_lock_suffix.len]u8;
 
-/// The prefix and 16 hex digits of the key's digest: one file per login.
 fn refreshLockName(key: Key) RefreshLockName {
     var h: std.crypto.hash.sha2.Sha256 = .init(.{});
     for ([_][]const u8{ key.name, key.url, key.workspace orelse "" }) |part| {
@@ -379,27 +282,20 @@ fn refreshLockName(key: Key) RefreshLockName {
     return name;
 }
 
-/// The saved credentials as one read of the store found them.
 pub const Snapshot = struct {
     doc: Doc,
 
-    /// The credential saved under `key`, or null. Borrowed from the
-    /// snapshot until `deinit`.
     pub fn get(s: *const Snapshot, key: Key) ?[]const u8 {
         const i = s.doc.find(key) orelse return null;
         return s.doc.entries.items[i].credential;
     }
 
-    /// Zeroes the credentials and frees them.
     pub fn deinit(s: *Snapshot, alloc: Allocator) void {
         s.doc.deinit(alloc);
         s.* = undefined;
     }
 };
 
-/// The store file's bytes, or null when there is none. A path that isn't a
-/// regular file, such as a fifo, fails with `error.CredentialStoreUnreadable`
-/// instead of waiting for a writer.
 fn readFile(alloc: Allocator, dir: *io_mod.VerifiedDir) !?[]u8 {
     var file = io_mod.openExistingReadOnlyRegularFile(dir.dir, file_name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -416,13 +312,10 @@ fn readFile(alloc: Allocator, dir: *io_mod.VerifiedDir) !?[]u8 {
 const Entry = struct {
     name: []u8,
     url: []u8,
-    /// The workspace a `.mcp.json` server's credential belongs to; null for others.
     workspace: ?[]u8 = null,
-    /// The mod a `.mod` server's credential belongs to; null for others.
     mod_name: ?[]u8 = null,
     credential: []u8,
 
-    /// Copies of `key` and `credential`, owned by `alloc`.
     fn of(alloc: Allocator, key: Key, credential: []const u8) Allocator.Error!Entry {
         const name = try alloc.dupe(u8, key.name);
         errdefer alloc.free(name);
@@ -452,10 +345,6 @@ const Doc = struct {
         d.entries.deinit(alloc);
     }
 
-    /// The document as `Store.write` saves it. Version 2, the format
-    /// `credentials-v2.json` holds. No build that reads only version 1 opens
-    /// this store: those read a version-2 document as empty and write over
-    /// it. A profile server's entry has no workspace field.
     fn encode(d: *const Doc, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try std.json.Stringify.value(.{ .version = 2, .servers = d.entries.items }, .{ .emit_null_optional_fields = false }, w);
     }
@@ -466,7 +355,6 @@ const Doc = struct {
     }
 
     fn parse(alloc: Allocator, bytes: []const u8) !Doc {
-        // An older fx's `imported_v1` flag is ignored.
         const Saved = struct {
             version: u32,
             servers: []const struct { name: []const u8, url: []const u8, workspace: ?[]const u8 = null, mod_name: ?[]const u8 = null, credential: []const u8 },
@@ -507,9 +395,7 @@ test "one snapshot holds every server's credential" {
     defer saved.deinit(testing.allocator);
     try testing.expectEqualStrings("{\"access\":\"l1\"}", saved.get(.{ .name = "linear", .url = "https://mcp.linear.app/mcp" }).?);
     try testing.expectEqualStrings("{\"access\":\"p1\"}", saved.get(.{ .name = "plain", .url = "https://mcp.plain.com/mcp" }).?);
-    // A workspace's server has its own, apart from the profile's.
     try testing.expectEqualStrings("{\"access\":\"r1\"}", saved.get(repo).?);
-    // A credential is kept per name and URL.
     try testing.expectEqual(@as(?[]const u8, null), saved.get(.{ .name = "plain", .url = "https://mcp.linear.app/mcp" }));
     try testing.expectEqual(@as(?[]const u8, null), saved.get(.{ .name = "slack", .url = "https://mcp.slack.com/mcp" }));
 }
@@ -570,8 +456,6 @@ test "a workspace server's credential is its workspace's own, apart from the pro
     const repo_b: Key = .{ .name = "github", .url = url, .workspace = "/Users/example/b" };
 
     try store.put(testing.allocator, profile, "{\"access\":\"mine\"}");
-    // The profile's login never reaches a workspace's server, nor one
-    // workspace's another's.
     try testing.expectEqual(@as(?[]u8, null), try store.get(testing.allocator, repo_a));
     try store.put(testing.allocator, repo_a, "{\"access\":\"a\"}");
     try testing.expectEqual(@as(?[]u8, null), try store.get(testing.allocator, repo_b));
@@ -582,13 +466,11 @@ test "a workspace server's credential is its workspace's own, apart from the pro
     defer secret.zeroAndFree(testing.allocator, mine);
     try testing.expectEqualStrings("{\"access\":\"mine\"}", mine);
 
-    // Only the workspace's entry names one; the profile's is saved as before.
     const bytes = try tmp.dir.readFileAlloc(testing.io, test_path, testing.allocator, .limited(1 << 16));
     defer testing.allocator.free(bytes);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\"workspace\""));
     try testing.expect(std.mem.find(u8, bytes, "\"workspace\":\"/Users/example/a\"") != null);
 
-    // Removing under one key leaves the others.
     try testing.expect(!try store.remove(testing.allocator, repo_b));
     try testing.expect(!try store.removeIfSame(testing.allocator, repo_b, digest("{\"access\":\"a\"}")));
     try testing.expect(try store.remove(testing.allocator, repo_a));
@@ -597,7 +479,6 @@ test "a workspace server's credential is its workspace's own, apart from the pro
     try testing.expectEqualStrings("{\"access\":\"mine\"}", still);
 }
 
-/// v1's store with a login for linear, and one the engine can't use.
 fn writeV1(home: []const u8) !void {
     var home_dir = io_mod.VerifiedDir{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true }) };
     defer home_dir.close();
@@ -626,7 +507,6 @@ test "v1's logins aren't taken over, and an older fx's store with its flag is re
     const linear: Key = .{ .name = "linear", .url = "https://mcp.linear.app/mcp" };
     try testing.expectEqual(@as(?[]u8, null), try store.get(testing.allocator, linear));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, test_path, .{}));
-    // An older fx wrote its flag; the login is found, and the flag goes.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = "{\"version\":1,\"imported_v1\":true,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"{}\"}]}" });
     const got = (try store.get(testing.allocator, linear)) orelse return error.TestUnexpectedResult;
     defer secret.zeroAndFree(testing.allocator, got);
@@ -649,11 +529,9 @@ test "credentials-v2.json's logins aren't taken over, and an older fx rewriting 
     const v2 = "{\"version\":2,\"servers\":[{\"name\":\"plain\",\"url\":\"https://mcp.plain.com/mcp\",\"credential\":\"{\\\"access\\\":\\\"v2\\\"}\"}]}";
     try tmp.dir.writeFile(testing.io, .{ .sub_path = v2_path, .data = v2 });
 
-    // The V2 login is never read, so the server signs in again here.
     try testing.expectEqual(@as(?[]u8, null), try store.get(testing.allocator, plain));
     try store.put(testing.allocator, plain, "{\"access\":\"v3\"}");
 
-    // An older fx reads version 2 as empty and writes its own store back.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = v2_path, .data = "{\"version\":1,\"imported_v1\":true,\"servers\":[]}" });
     const kept = (try store.get(testing.allocator, plain)) orelse return error.TestUnexpectedResult;
     defer secret.zeroAndFree(testing.allocator, kept);
@@ -662,7 +540,6 @@ test "credentials-v2.json's logins aren't taken over, and an older fx rewriting 
     defer testing.allocator.free(old);
     try testing.expectEqualStrings("{\"version\":1,\"imported_v1\":true,\"servers\":[]}", old);
 
-    // Its refresh lock is apart from the one an older fx takes for its own copy.
     const lock_name = refreshLockName(plain);
     try testing.expect(std.mem.startsWith(u8, &lock_name, "refresh-v3-"));
     try testing.expect(std.mem.endsWith(u8, &lock_name, ".lock"));
@@ -676,8 +553,6 @@ test "the store is the one no older fx opens" {
     try testing.expectEqualStrings("~/.fx/mcp-credentials/credentials-v3.json", (Store{ .home = "/Users/example", .backend = .file }).place());
 }
 
-/// A document that parses is saved as version 2 and reads back the same, so
-/// a write never leaves a store this fx can't read.
 fn fuzzStoreDocument(_: void, smith: *std.testing.Smith) !void {
     var buffer: [2048]u8 = undefined;
     const len = smith.sliceWeightedBytes(&buffer, &.{
@@ -734,7 +609,6 @@ test "one fx holds a login's refresh lock at a time, and each login has its own"
     const plain: Key = .{ .name = "plain", .url = "https://mcp.plain.com/mcp" };
     var held = (try store.tryRefreshLock(plain)) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(?Store.Locked, null), try store.tryRefreshLock(plain));
-    // Another login's, and the store itself, aren't held by it.
     var other = (try store.tryRefreshLock(.{ .name = "plain", .url = "https://mcp.plain.com/mcp", .workspace = "/Users/example/a" })) orelse return error.TestUnexpectedResult;
     other.release();
     try store.put(testing.allocator, plain, "{}");
@@ -746,14 +620,11 @@ test "one fx holds a login's refresh lock at a time, and each login has its own"
 test "a waiter gives up only once the holder's stamp, or its own start if later, is 12 s old" {
     const started: i64 = 1_000_000;
     const wait = call_budget_ms + hold_slack_ms;
-    // No stamp: timed from its own start.
     try testing.expect(!leased_lock.expired(null, started, started + wait - 1, wait));
     try testing.expect(leased_lock.expired(null, started, started + wait, wait));
-    // A holder that took the lock after the waiter started gets its own 12 s.
     const taken = started + 9_000;
     try testing.expect(!leased_lock.expired(taken, started, taken + wait - 1, wait));
     try testing.expect(leased_lock.expired(taken, started, taken + wait, wait));
-    // A stamp from before the waiter started, or from the future, counts as its start.
     try testing.expect(leased_lock.expired(started - 60_000, started, started + wait, wait));
     try testing.expect(!leased_lock.expired(started - 60_000, started, started + wait - 1, wait));
     try testing.expect(!leased_lock.expired(started + wait + 5, started, started + wait - 1, wait));
@@ -761,12 +632,6 @@ test "a waiter gives up only once the holder's stamp, or its own start if later,
     try testing.expect(leased_lock.expired(std.math.minInt(i64), started, started + wait, wait));
 }
 
-/// For any stamp in the lock file and any time a waiter checks, it gives up
-/// no sooner than 12 s after its start, never within 12 s of a stamp written
-/// since it started, and always once both are 12 s old. A refresh lock's
-/// waiter, with that stamp as the store's and another as the refresh lock's,
-/// goes ahead no sooner than both rules allow from its start, never while
-/// either stamp is fresh, and always once both are old.
 fn fuzzLockWait(_: void, smith: *std.testing.Smith) !void {
     const started = smith.valueRangeAtMost(i64, 0, 1 << 40);
     const now = started + smith.valueRangeAtMost(i64, 0, 4 * (call_budget_ms + hold_slack_ms));
@@ -776,7 +641,6 @@ fn fuzzLockWait(_: void, smith: *std.testing.Smith) !void {
         2 => started + smith.valueRangeAtMost(i64, -2 * call_budget_ms, 4 * call_budget_ms),
         else => now - smith.valueRangeAtMost(i64, 0, 2 * (call_budget_ms + hold_slack_ms)),
     };
-    // The stamp as the lock file holds it, read back.
     var bytes: [8]u8 = undefined;
     if (stamp) |t| std.mem.writeInt(i64, &bytes, t, .little);
     const read_back: ?i64 = if (stamp != null) std.mem.readInt(i64, &bytes, .little) else null;
@@ -822,7 +686,6 @@ test "the Keychain store's lock is stamped when taken and before each call, and 
     defer tmp.cleanup();
     const home = try testHome(&tmp);
     defer testing.allocator.free(home);
-    // `lock` itself makes no Keychain call.
     const store: Store = .{ .home = home, .backend = .keychain };
     const before = io_mod.awakeMilliTimestamp();
     var held = try store.lock();
@@ -830,14 +693,11 @@ test "the Keychain store's lock is stamped when taken and before each call, and 
     const stamp = leased_lock.readStamp(&held.dir, lock_file_name) orelse return error.TestUnexpectedResult;
     try testing.expect(stamp >= before and stamp <= after);
     try testing.expectEqual(stamp, held.lease.?.stamp_ms);
-    // Each Keychain call gets a fresh stamp: one 11 s into the hold is now.
     leased_lock.writeStamp(held.lock.file, after - 11_000, "mcp");
     held.restamp();
     const again = leased_lock.readStamp(&held.dir, lock_file_name).?;
     try testing.expect(again >= after and again == held.lease.?.stamp_ms);
 
-    // A holder frozen with the lock for 13 s, and a waiter that has waited
-    // as long: it gives up without waiting more.
     leased_lock.writeStamp(held.lock.file, after - 13_000, "mcp");
     {
         var dir = try store.openDir();
@@ -845,12 +705,10 @@ test "the Keychain store's lock is stamped when taken and before each call, and 
         const asked = io_mod.awakeMilliTimestamp();
         try testing.expectError(error.LockBusy, leased_lock.acquire(&dir, lock_file_name, asked - 13_000, call_budget_ms + hold_slack_ms, .{}, "mcp", "MCP store"));
         try testing.expect(io_mod.awakeMilliTimestamp() - asked < 1_000);
-        // One that started 1 s ago keeps waiting, for its own 12 s.
         try testing.expect(!leased_lock.expired(leased_lock.readStamp(&dir, lock_file_name), asked - 1_000, io_mod.awakeMilliTimestamp(), call_budget_ms + hold_slack_ms));
     }
     held.release();
 
-    // Once it is free, the next holder stamps it again.
     var next = try store.lock();
     defer next.release();
     try testing.expect(leased_lock.readStamp(&next.dir, lock_file_name).? >= after);
@@ -883,7 +741,6 @@ test "a refresh lock is stamped when taken and before each step" {
     const taken = leased_lock.readStamp(&held.dir, &name) orelse return error.TestUnexpectedResult;
     try testing.expect(taken >= before and taken == held.lease.?.stamp_ms);
     leased_lock.writeStamp(held.lock.file, before - 40_000, "mcp");
-    // 40 s old, with no store stamp: a waiter that started as long ago goes ahead.
     try testing.expect(store.refreshHolderStopped(key, before - 40_000, 30_000));
     held.restamp();
     try testing.expect(leased_lock.readStamp(&held.dir, &name).? >= before);
@@ -894,19 +751,14 @@ test "a refresh lock's waiter goes ahead 2 s after both the holder's step and th
     const started: i64 = 1_000_000;
     const step: i64 = 30_000;
     const lease = call_budget_ms + hold_slack_ms;
-    // No stamps, as with an older fx: 32 s from its own start.
     try testing.expect(!refreshWaitExpired(null, null, started, started + step + hold_slack_ms - 1, step));
     try testing.expect(refreshWaitExpired(null, null, started, started + step + hold_slack_ms, step));
-    // A refresh sent after it started gets its whole step.
     const sent = started + 20_000;
     try testing.expect(!refreshWaitExpired(sent, null, started, sent + step + hold_slack_ms - 1, step));
     try testing.expect(refreshWaitExpired(sent, null, started, sent + step + hold_slack_ms, step));
-    // The holder waits its turn for the store, or is in a Keychain call: the
-    // store's stamp is fresh, however old the refresh lock's.
     const store_stamp = started + 60_000;
     try testing.expect(!refreshWaitExpired(started, store_stamp, started, store_stamp + lease + hold_slack_ms - 1, step));
     try testing.expect(refreshWaitExpired(started, store_stamp, started, store_stamp + lease + hold_slack_ms, step));
-    // Future or damaged stamps count as its start.
     try testing.expect(refreshWaitExpired(std.math.maxInt(i64), std.math.minInt(i64), started, started + step + hold_slack_ms, step));
     try testing.expect(!refreshWaitExpired(started + 90_000, null, started, started + step + hold_slack_ms - 1, step));
 }
@@ -929,9 +781,6 @@ test "the credential file is private, and one this fx can't read is never writte
     try testing.expectEqualStrings("{\"access\":\"p1\"}", found);
     try testing.expectEqual(@as(?[]u8, null), try store.lookup(testing.allocator, .{ .name = "linear", .url = url }));
 
-    // A damaged file, then one a newer fx saved: no login is found, though
-    // `lookup` says it can't tell, a sign-in or sign-out fails, and the
-    // file stays as it was.
     for ([_][]const u8{
         "not json",
         "{\"version\":3,\"imported_v1\":true,\"servers\":[{\"name\":\"plain\",\"url\":\"https://mcp.plain.com/mcp\",\"credential\":\"{}\"}]}",
@@ -947,8 +796,6 @@ test "the credential file is private, and one this fx can't read is never writte
         try testing.expectEqualStrings(bytes, after);
     }
 
-    // A fifo in its place is unreadable the same way, and nothing waits for a
-    // writer to open it.
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
     try tmp.dir.deleteFile(testing.io, test_path);
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -974,7 +821,6 @@ test "a refused login removes only its own: one another fx saved since stays" {
 
     try store.put(testing.allocator, .{ .name = "linear", .url = url }, "{\"access\":\"mine\"}");
     const mine = digest("{\"access\":\"mine\"}");
-    // Another fx signs in and saves its own.
     try store.put(testing.allocator, .{ .name = "linear", .url = url }, "{\"access\":\"theirs\"}");
     try testing.expect(!try store.removeIfSame(testing.allocator, .{ .name = "linear", .url = url }, mine));
     const kept = (try store.get(testing.allocator, .{ .name = "linear", .url = url })).?;
@@ -992,7 +838,6 @@ test "mod credentials stay separate per mod_name, and old entries without mod_na
     const store: Store = .{ .home = home, .backend = .file };
     const url = "https://mcp.linear.app/mcp";
 
-    // Seed an older v2 entry without `mod_name`.
     const dir_rel = ".fx/" ++ profile_paths.mcp_credentials_dir_name;
     try tmp.dir.createDirPath(testing.io, dir_rel);
     try tmp.dir.writeFile(testing.io, .{
@@ -1004,13 +849,11 @@ test "mod credentials stay separate per mod_name, and old entries without mod_na
     const alpha_key: Key = .{ .name = "linear", .url = url, .mod_name = "alpha" };
     const beta_key: Key = .{ .name = "linear", .url = url, .mod_name = "beta" };
 
-    // Older entry matches only non-mod key.
     const old_got = (try store.get(testing.allocator, profile_key)).?;
     defer secret.zeroAndFree(testing.allocator, old_got);
     try testing.expectEqualStrings("{\"access\":\"profile\"}", old_got);
     try testing.expectEqual(@as(?[]u8, null), try store.get(testing.allocator, alpha_key));
 
-    // Separate mod logins coexist on the same server name and URL.
     try store.put(testing.allocator, alpha_key, "{\"access\":\"a\"}");
     try store.put(testing.allocator, beta_key, "{\"access\":\"b\"}");
     var snap = try store.snapshot(testing.allocator);

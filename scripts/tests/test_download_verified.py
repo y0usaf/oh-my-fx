@@ -1,10 +1,3 @@
-"""Checks scripts/download-verified.sh, which the Startup Latency job uses to
-install hyperfine.
-
-A fake `curl` first on PATH follows a plan, one line for each call: `fail`
-exits as a failed download, `bad` writes the wrong bytes, and `good` writes the
-expected bytes. No test uses the network.
-"""
 
 from __future__ import annotations
 

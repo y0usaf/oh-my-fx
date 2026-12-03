@@ -1,10 +1,3 @@
-//! A doorbell for several I/O queues: each HTTP client and server
-//! process rings it after posting, so the engine can sleep until any of its
-//! servers has something, then read each with `poll`. One pending ring is
-//! enough, since the engine reads every server when it wakes: a ring while
-//! one is pending changes nothing, and none is ever lost. A timed wait starts
-//! no task: the waiting thread itself sleeps until a ring or the deadline.
-
 const std = @import("std");
 
 pub const Bell = struct {
@@ -17,7 +10,6 @@ pub const Bell = struct {
         b.* = .{ .io = io };
     }
 
-    /// From any task; holds the lock only to set the flag.
     pub fn ring(b: *Bell) void {
         b.mutex.lockUncancelable(b.io);
         defer b.mutex.unlock(b.io);
@@ -25,8 +17,6 @@ pub const Bell = struct {
         b.cond.signal(b.io);
     }
 
-    /// Waits for a ring, at most `timeout_ms` (forever when null). A wake-up
-    /// may come early or late; the caller checks its own clock.
     pub fn wait(b: *Bell, timeout_ms: ?u32) error{Canceled}!void {
         const timeout: std.Io.Timeout = if (timeout_ms) |ms|
             .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }
@@ -43,20 +33,15 @@ pub const Bell = struct {
     }
 };
 
-/// Milliseconds `wait` took, for the tests.
 fn timed(b: *Bell, timeout_ms: ?u32) !i64 {
     const started = std.Io.Clock.awake.now(b.io).toMilliseconds();
     try b.wait(timeout_ms);
     return std.Io.Clock.awake.now(b.io).toMilliseconds() - started;
 }
 
-/// The cap on a wait for a ring that is already pending, or that no one sends.
 const ring_wait_ms = 2_000;
-/// The wait where the test expects a timeout, so no ring arrives within it.
 const short_wait_ms = 20;
-/// The cap on a wait that a ring from another thread ends early.
 const early_ring_wait_ms = 3_000;
-/// How long that thread waits before it rings.
 const ring_after_ms = 30;
 
 test "a ring is kept for the next wait, a second pending ring is the same one, and a timeout ends a wait" {

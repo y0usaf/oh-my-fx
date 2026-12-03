@@ -15,23 +15,18 @@ import unittest
 from scripts.tests.workflow_text import WORKFLOWS, workflow_files
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-# A script under scripts/, a model's checker under tests/tla/, or a benchmark
-# script, with or without a leading ./.
 CALLED_SCRIPT = re.compile(
     r"((?:scripts/[A-Za-z0-9_./-]+|tests/tla/[A-Za-z0-9_./-]+/check|benchmarks/[A-Za-z0-9_-]+)\.sh)\b"
 )
 
 
 def linted_scripts(ci: str) -> set[str]:
-    """The scripts in the Shellcheck job's `scripts=(...)` list."""
     start = ci.index("          scripts=(\n")
     end = ci.index("          )\n", start)
     return set(re.findall(r"(?m)^            (\S+\.sh)$", ci[start:end]))
 
 
 def named_scripts(workflow: str) -> set[str]:
-    """Every script `workflow` names outside a comment line: under scripts/,
-    a tests/tla/**/check.sh, or a benchmarks/*.sh."""
     found = set()
     for line in workflow.splitlines():
         if not line.lstrip().startswith("#"):
@@ -40,7 +35,6 @@ def named_scripts(workflow: str) -> set[str]:
 
 
 def called_scripts(folder: pathlib.Path = WORKFLOWS) -> set[str]:
-    """Every script that some workflow in `folder` calls."""
     found = set()
     for path in workflow_files(folder):
         found |= named_scripts(path.read_text(encoding="utf-8"))

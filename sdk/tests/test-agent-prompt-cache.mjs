@@ -16,7 +16,6 @@ if (backend === "wasm" && !supportsJspi()) {
 }
 
 const encoded = new TextEncoder();
-// Each model family asks for caching in its own syntax, as the fx CLI does.
 const families = [
   { model: "anthropic/claude-sonnet-5.5", marker: '"cacheControl"' },
   { model: "openai/gpt-5.6-luna", marker: '"promptCacheBreakpoint"' },
@@ -47,8 +46,6 @@ const backendOptions = {
   ...(backend === "wasm" ? { wasm: await readFile(resolve(scriptDir, "../../zig-out/bin/fx-core.wasm")) } : {}),
 };
 
-// The messages a request sends, without the cache markers on them, so a marker
-// that moves to a later message does not count as a changed message.
 function messagesWithoutMarkers(body) {
   const strip = (value) => {
     if (Array.isArray(value)) return value.map(strip);
@@ -85,8 +82,6 @@ for (const { model, marker } of families) {
     assert.equal(JSON.parse(body).providerOptions?.gateway?.caching, "auto", `${model} request ${index + 1} asks AI Gateway to cache`);
     assert.ok(body.includes(marker), `${model} request ${index + 1} marks its stable start with ${marker}`);
   }
-  // The second turn's request starts with the first turn's, so the cache the
-  // first request wrote covers it.
   const [first, second] = gateway.chatBodies.map(messagesWithoutMarkers);
   assert.deepEqual(second.slice(0, first.length), first, `${model}: the second request starts with the first`);
 }

@@ -40,61 +40,21 @@ const Slot = struct {
     metrics: live_metrics.LiveMetrics = .{},
     cancel: std.atomic.Value(bool) = .init(false),
     shutdown: std.atomic.Value(bool) = .init(false),
-    /// Set by the parent's `stop`, so the end owes no report.
     stopped_by_parent: bool = false,
-    /// Set when the user stops the turn on the child's screen, so its
-    /// report says who cancelled it.
     stopped_by_user: bool = false,
-    /// Set when the user closes the child from the agent list, so its
-    /// report says the user closed it.
     closed_by_user: bool = false,
-    /// Set once the work's end is recorded, until the host chooses a next
-    /// work for the slot (`markNext`). A stop or close that finds it set has
-    /// no work to end, stopped or not: the slot has only not gone on yet
-    /// (`tests/tla/subagent/StopMessage.tla` GapStopHonest).
     ended: bool = false,
-    /// How many of the parent's messages the slot's work carries that no turn
-    /// has begun on: set when the host chooses the work (`markNext`) or starts
-    /// the slot with it, and zero once its turn begins: at the attach of a
-    /// plain turn, or when the child's own agent begins a hosted one
-    /// (`hostedTurnBegins`). The parent's stop or close before that drops them
-    /// and counts them (`stop`,
-    /// `tests/tla/subagent/StopMessage.tla` NoSilentLoss).
     unstarted: usize = 0,
-    /// Set by the host once it has no next work for the slot, which then
-    /// finishes. A start for the child waits for that.
     ending: bool = false,
-    /// The parent's messages the ended turn never took, as works of their
-    /// own, for the host to queue next. Owned; emptied after each work.
     leftovers: std.ArrayList(child_state.ActiveWork) = .empty,
-    /// How many of `leftovers`, from the first, the parent's stop or close has
-    /// counted as dropped, or the host holds as waiting messages, so none counts
-    /// them twice.
     leftovers_counted: usize = 0,
-    /// How many of the parent's messages the ended turn never took were lost
-    /// before `leftovers` held them, so no list holds them. `keepLeftovers`
-    /// adds to it. A stop or close takes it (`takeKeptLocked`), the host's end
-    /// hook takes it (`takeLostLeftovers`), and `freeLeftovers` drops it with
-    /// a trace.
     leftovers_lost: usize = 0,
-    /// Set once the parent's stop or close counted the kept messages: the
-    /// host's end hook must not queue them (`handOverLeftovers`).
     kept_dropped: bool = false,
-    /// True for this single work when it continues a child's yielded turn
-    /// instead of sending a new message; cleared once this work ends.
     continues_yielded: bool = false,
     worker: ?*worker_runtime.WorkerRuntime = null,
-    /// True when `worker` is the child agent's own, which runs its later
-    /// turns too: stopping the turn cancels it instead of shutting it down.
     hosted: bool = false,
     work_id: ?[]const u8 = null,
-    /// References a resolution holds to this slot's route. `pinWorkerRoute`
-    /// takes one without the owner's lock, because a resolution holds the
-    /// registry's mutex there and a stop holds the owner's while it waits for
-    /// the child's worker (worker -> registry -> owner -> worker).
     route_refs: std.atomic.Value(usize) = .init(0),
-    /// Set before `detachWorker` drops the worker: a route that is closed takes
-    /// no new reference, so none outlives the worker.
     route_closed: std.atomic.Value(bool) = .init(false),
     waiters: usize = 0,
     route_changed: std.Io.Condition = .init,
@@ -103,24 +63,13 @@ const Slot = struct {
     done: std.Io.Event = .unset,
 };
 
-/// A child with this many unread messages from its parent takes no more
-/// until its next step reads them (`tests/tla/subagent/SteerQueue.tla`
-/// RefusedOnlyWhenFull).
 pub const max_unread_feedback = 64;
 
 pub const FeedbackResult = union(enum) {
     receipt: types.SteeringDelivery,
     waiting,
-    /// A stop has ended the child's turn, which is still ending: the message
-    /// waits for the child's next turn.
     stopping,
-    /// The child's work is running but its turn has not begun: the worker
-    /// has not attached, or has not started the turn. The message waits for
-    /// the turn to begin and joins it (`tests/tla/subagent/StopMessage.tla`
-    /// JoinsStartingWork).
     starting,
-    /// The child's turn is asked to stop for fx's upgrade restart, so it
-    /// takes no message: nothing would carry one across the restart.
     restarting,
     unavailable,
     cancelled,
@@ -151,59 +100,27 @@ const Feedback = struct {
     }
 };
 
-/// What the owner tells its host when one of a child's works ends: the work
-/// is finished in the registry, and whether its end owes the parent a
-/// report is recorded with it.
 pub const WorkEnd = struct {
     child_id: []const u8,
     work_id: []const u8,
     outcome: child_state.Outcome,
     failure: ?types.ModelFailureDiagnostic = null,
     report_owed: bool,
-    /// The work's reply, for a work the host can't find by its id: a turn
-    /// the user started carries none in the child's log. Borrowed.
     reply: ?[]const u8 = null,
-    /// Who started the work and why it was cancelled, or that the user
-    /// closed a completed work, for its report.
     end: child_state.EndFacts = .{},
-    /// The parent's messages the turn never took, for the host to queue as
-    /// the child's next work.
-    /// Borrowed for the call.
     leftovers: []const child_state.ActiveWork = &.{},
-    /// How many of the parent's messages the turn never took this end
-    /// dropped because the user stopped or closed the child, which no stop or
-    /// close had counted. The host adds them to what the user's stop or close
-    /// dropped, for the work's report or a notice.
     dropped_by_user: usize = 0,
-    /// The user closed the child from the agent list while this work was
-    /// running or had just returned. The host words the notice of
-    /// `dropped_by_user` with it, since a notice names no work and carries no
-    /// end facts.
     closed_by_user: bool = false,
-    /// Why the work never began, for one that failed because its slot could
-    /// not start: its report says the message never ran. A static string.
     start_failure: ?[]const u8 = null,
-    /// How many of the parent's messages that work carried, for the report of
-    /// one that failed because its slot could not start. 0 for a continuation
-    /// of a turn the upgrade restart stopped, which carries none.
     start_messages: usize = 1,
-    /// With `start_failure`: the registry still held an earlier work for the
-    /// child when the work could not begin, so another message to it may be
-    /// refused. The report then points the owner to `status`.
     start_held: bool = false,
 };
 
-/// The host's hook for a work's end, called on the child's slot thread with
-/// no lock held. It returns true when it has installed the child's next
-/// work in the registry, which the same slot then runs. Before it returns
-/// true it must call `markNext`, so the slot's stop flags are the next
-/// work's from then on.
 pub const EndHook = struct {
     context: *anyopaque,
     end_fn: *const fn (*anyopaque, WorkEnd) bool,
 };
 
-/// A running child's current tool call, for status.
 pub const ChildCall = struct {
     child_id: []const u8,
     call: live_metrics.Call,
@@ -211,13 +128,11 @@ pub const ChildCall = struct {
 
 pub const Owner = struct {
     alloc: Allocator,
-    /// The parent's children, borrowed (D22).
     children: *child_state.V2Children,
     state_store: child_state.Store,
     services: execution.Services,
     authority_resolver: *authority.Resolver,
     approvals: *approval_registry.Registry,
-    /// Told when a child's approval request is registered, so its parent hears.
     approval_note: ?struct {
         context: *anyopaque,
         note_fn: *const fn (*anyopaque, []const u8, []const u8, []const u8) bool,
@@ -228,15 +143,8 @@ pub const Owner = struct {
     slots: std.ArrayList(*Slot) = .empty,
     feedback: std.ArrayList(*Feedback) = .empty,
     closed: bool = false,
-    /// `/close`, or a switch to another session, closed this owner's tree:
-    /// works that end from now on owe no report, since nobody is left to take
-    /// one, and a teardown ends them cancelled. A quit leaves it false, so its
-    /// reports stay owed.
     tree_closed: bool = false,
-    /// Set when fx starts to quit, so a work its quit cancels says so in
-    /// its report.
     quitting: std.atomic.Value(bool) = .init(false),
-    /// Told each time a work ends, set by the host.
     on_end: ?EndHook = null,
 
     fn feedbackReplayLocked(self: *Owner, operation_id: []const u8, fingerprint: [32]u8) ?FeedbackResult {
@@ -256,7 +164,6 @@ pub const Owner = struct {
         return self.feedbackReplayLocked(operation_id, fingerprint);
     }
 
-    /// How many of `child_id`'s messages its running turn hasn't read yet.
     fn unreadFeedbackLocked(self: *const Owner, child_id: []const u8) usize {
         var count: usize = 0;
         for (self.feedback.items) |item| {
@@ -265,12 +172,6 @@ pub const Owner = struct {
         return count;
     }
 
-    /// Drops `child_id`'s settled messages as a new work of it begins. Their
-    /// calls already answered, and only a replay of the last work needed
-    /// them. Settled entries go only here and at a close, where no worker
-    /// still touches their receipts, so a child keeps entries only for its
-    /// current work's own messages (`tests/tla/subagent/SteerQueue.tla`
-    /// EntriesFromThisWork).
     fn dropSettledFeedbackLocked(self: *Owner, child_id: []const u8) void {
         var index: usize = 0;
         var dropped: usize = 0;
@@ -285,10 +186,6 @@ pub const Owner = struct {
         if (dropped > 0) debug_trace.eventf("subagent", "feedback_settled_dropped", .{}, "child_id={s} count={d}", .{ child_id, dropped });
     }
 
-    /// Forgets every message `child_id` took, once its close is saved.
-    /// Nothing of the child runs then, so no worker still holds their
-    /// receipts, and a later message to its name starts a new child
-    /// (`tests/tla/subagent/SteerQueue.tla` ClosedHoldsNothing).
     pub fn forgetFeedback(self: *Owner, child_id: []const u8) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -332,24 +229,13 @@ pub const Owner = struct {
             return if (observation.phase == .running or observation.phase == .awaiting_approval) .unavailable else .waiting;
         };
         if (slot.shutdown.load(.seq_cst) or slot.closed_by_user) return .cancelled;
-        // A work that has ended takes the message as its next turn, whatever
-        // ended it.
         if (slot.completion != .running) return if (slot.completion == .published) .waiting else .unavailable;
-        // The parent's or the user's stop has answered, and the stopped turn
-        // reads no more messages: one sent now waits for the next turn
-        // (`tests/tla/subagent/StopMessage.tla` RefusedOnlyWhenClosing). A
-        // quit, the user's close, and any other cancel still refuse it.
         if (slot.stopped_by_parent or slot.stopped_by_user) return .stopping;
         if (slot.cancel.load(.seq_cst)) return .cancelled;
-        // The work's worker has not attached, or has not begun the turn, so
-        // nothing can take the message yet; it belongs to this work, not the
-        // next one. A turn that runs with no worker takes none, as before.
         const attached = slot.work_id orelse return .starting;
         if (!std.mem.eql(u8, attached, work_id)) return .waiting;
         const worker = slot.worker orelse return .waiting;
         if (!worker.isProcessing()) return .starting;
-        // The limit is this child's unread messages at one moment. A read
-        // one stays only for a replay of its call, so it never counts.
         if (self.unreadFeedbackLocked(child_id) >= max_unread_feedback) return .capacity;
         try self.feedback.ensureUnusedCapacity(self.alloc, 1);
         const item = try Feedback.create(self.alloc, child_id, operation_id, fingerprint);
@@ -370,8 +256,6 @@ pub const Owner = struct {
             item.receipt.state.store(.not_applied, .seq_cst);
             worker_runtime.freeQueuedPrompt(self.alloc, prompt);
         };
-        // A turn that stops for fx's restart refuses it under its worker's
-        // lock, where Ctrl+G asks (`WorkerRuntime.enqueuePromptLocked`).
         accepted = worker.admitActiveSteering(self.alloc, prompt) catch |err| switch (err) {
             error.ReceiverRestarting => {
                 debug_trace.logf("subagent", "event=steer_refused reason=upgrade_restart child_id={s} work_id={s}", .{ child_id, work_id });
@@ -380,8 +264,6 @@ pub const Owner = struct {
             else => |other| return other,
         };
         if (!accepted) return .waiting;
-        // A request that waits for a follow-up the parent may give takes the
-        // parent's message as one, as it takes the user's Enter.
         if (worker.parent_may_continue.swap(false, .seq_cst)) worker.requestRecoveryContinue();
         self.feedback.appendAssumeCapacity(item);
         debug_trace.eventf("subagent", "feedback_queued", .{}, "child_id={s} work_id={s} operation={s}", .{ child_id, work_id, operation_id });
@@ -397,9 +279,6 @@ pub const Owner = struct {
         return false;
     }
 
-    /// Each running turn's current tool call, by child id, allocated in
-    /// `alloc`. Status reads them before it takes the registry's lock, since
-    /// `wait` takes that lock under this owner's mutex.
     pub fn currentCalls(self: *Owner, alloc: Allocator) ![]const ChildCall {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -412,9 +291,6 @@ pub const Owner = struct {
         return calls.items;
     }
 
-    /// Records a tool call's start or end in `child_id`'s running turn, for
-    /// a turn whose events reach the host instead of the turn, as a hosted
-    /// child's do in the interactive app. A null `label` ends `call_id`.
     pub fn noteCall(self: *Owner, child_id: []const u8, call_id: []const u8, label: ?[]const u8, now_ms: i64) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -426,16 +302,11 @@ pub const Owner = struct {
         }
     }
 
-    /// A child whose running turn waits for the user, and what for.
     pub const UserWaiting = struct {
         child_id: []const u8,
         wait: worker_runtime.WorkerRuntime.UserWait,
     };
 
-    /// The children whose running turns wait for the user now, in `alloc`,
-    /// which should be an arena. It reads each worker's wait with no worker
-    /// lock but takes the owner's, so call it with no state-store lock held:
-    /// an approval commit takes the owner's lock first (`submitWorkerApproval`).
     pub fn userWaits(self: *Owner, alloc: Allocator) Allocator.Error![]const UserWaiting {
         var waits: std.ArrayList(UserWaiting) = .empty;
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -448,16 +319,10 @@ pub const Owner = struct {
         return waits.items;
     }
 
-    /// Starts child `child_id`'s slot. `unstarted` is how many of the parent's
-    /// messages its work carries that no turn has begun on: the one message of
-    /// the call that made it where the app hosts the turn (`hostsTurns`), or the
-    /// waiting ones a next work takes.
     pub fn start(self: *Owner, child_id: []const u8, unstarted: usize) StartError!StartResult {
         return self.startSlot(child_id, unstarted, false);
     }
 
-    /// Starts child `child_id`'s slot in continue mode for a work that resumes
-    /// its yielded turn with no unstarted parent message.
     pub fn startContinue(self: *Owner, child_id: []const u8) StartError!StartResult {
         return self.startSlot(child_id, 0, true);
     }
@@ -468,8 +333,6 @@ pub const Owner = struct {
         unstarted: usize,
         continues_yielded: bool,
     ) StartError!StartResult {
-        // A single-threaded build, such as the WebAssembly terminal, has no
-        // slot threads, and its subagent tool is off, so no child is started.
         if (comptime builtin.single_threaded) return error.ThreadSpawnFailed;
         start_attempt: while (true) {
             const finished = blk: {
@@ -533,7 +396,6 @@ pub const Owner = struct {
             error.Timeout, error.Canceled => {},
         };
         self.mutex.lockUncancelable(io_mod.getIo());
-        // A finished slot's observation must not follow the registry into a new turn.
         const unpublished = active.completion == .unpublished;
         var observation: WaitError!Observation = switch (active.completion) {
             .published => |completed| completed,
@@ -550,16 +412,6 @@ pub const Owner = struct {
         return observation;
     }
 
-    /// The host chose a next work for the child's slot, which goes on to run
-    /// it: the ended work's stop is spent and its settled messages go, so a
-    /// stop or close from here on is for the next work, which the slot then
-    /// starts already stopped. The host calls it while it holds its
-    /// admission lock, as it calls `markEnding`, so the choice and what a
-    /// stop or close sees of it are in one order. The slot resets the live
-    /// metrics itself as it goes on, which keeps this method off them: the
-    /// term WebAssembly surface reaches the host's hook but never runs a
-    /// slot, and 64-bit atomics do not compile there. `messages` is how many
-    /// of the parent's messages the chosen work carries.
     pub fn markNext(self: *Owner, child_id: []const u8, messages: usize) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -576,8 +428,6 @@ pub const Owner = struct {
         }
     }
 
-    /// The host has no next work for the child's slot, which is about to
-    /// finish its last one.
     pub fn markEnding(self: *Owner, child_id: []const u8) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -586,42 +436,26 @@ pub const Owner = struct {
         }
     }
 
-    /// Marks this owner's tree closed by `/close` or by a switch to another
-    /// session: every work that ends after this owes no report. Call before
-    /// the tree's turns are cancelled or the owner is torn down.
     pub fn closeTree(self: *Owner) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         self.tree_closed = true;
     }
 
-    /// Whether `closeTree` closed this owner's tree: a work that ends after
-    /// that owes no report.
     pub fn treeClosed(self: *Owner) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         return self.tree_closed;
     }
 
-    /// Whether this owner's turns run on each child's own agent (the
-    /// interactive app binds them, `execution.Services.bind`). There a turn
-    /// begins only when the app starts it, so a work's unread count stays
-    /// until then (`hostedTurnBegins`).
     pub fn hostsTurns(self: *const Owner) bool {
         return self.services.bind_fn != null;
     }
 
-    /// How a turn its parent didn't start ended: whether it owes the parent
-    /// a report, and what that report says of it.
     pub const TurnWorkEnd = struct { report_owed: bool, end: child_state.EndFacts };
 
-    /// Who stopped a turn its parent didn't start.
     pub const StoppedBy = enum { none, parent, user };
 
-    /// Finishes a work its parent didn't start (`tool_host.Runtime.beginTurnWork`):
-    /// the user's turn on the child's own screen, or one its own child's
-    /// report woke. Whether it owes the parent a report follows the child's
-    /// rule for that starter, and the parent's own stop owes none.
     pub fn finishTurnWork(
         self: *Owner,
         child_id: []const u8,
@@ -630,16 +464,12 @@ pub const Owner = struct {
         started_by: reports.StartedBy,
         stopped_by: StoppedBy,
     ) TurnWorkEnd {
-        // Only the user, the parent, or fx's quit cancels a turn the user
-        // started, so one with no stop recorded is the user's.
         const cause: ?child_state.Cause = if (stopped_by == .parent) null else self.cancelCause(outcome, stopped_by == .user) orelse
             if (outcome == .cancelled and started_by == .user) .user_stop else null;
         const end: child_state.EndFacts = .{ .started_by = started_by, .cause = cause };
         return .{ .report_owed = self.finish(child_id, work_id, outcome, null, stopped_by == .parent, end).report_owed, .end = end };
     }
 
-    /// A work no slot began, ended. `work_id` is owned by the caller, who
-    /// frees it with `deinit`.
     pub const UnstartedEnd = struct {
         work_id: []u8,
         report_owed: bool,
@@ -650,25 +480,6 @@ pub const Owner = struct {
         }
     };
 
-    /// Ends the active work of `child_id`, which no slot began because its
-    /// start failed with `err`. The work is failed, naming the start, and the
-    /// child is idle again, so its next message starts a work as any idle
-    /// child's does; without this the registry keeps the work running with no
-    /// slot, and every message to the child meets `state_unavailable`.
-    /// `owes_report` says whether its end may owe the parent a report: a
-    /// work whose own call fails with the cause owes none, while a message
-    /// the parent was told was queued owes one under the child's rule.
-    /// `expected_work_id`, when given, must be the active work. Null when
-    /// the work could not be ended, and the trace names the stage and the
-    /// work. At `state_load`, `work_id`, `state_finish` and `state_save` the
-    /// registry could not be read or nothing was written, so the child stays
-    /// marked running: it refuses messages until fx restarts
-    /// (`recoverInterrupted`), and a close of it cannot be saved either, as a
-    /// close is written only for an idle child. At `child_missing`,
-    /// `no_active_work` and `other_active_work` there is no such work to end:
-    /// the child is gone, has no active work, or runs another one. The
-    /// host's two callers hold its admission lock from the save of the work
-    /// to this call, so for them a null is one of the first four.
     pub fn endUnstarted(
         self: *Owner,
         child_id: []const u8,
@@ -714,8 +525,6 @@ pub const Owner = struct {
         return .{ .work_id = work_id, .report_owed = owed, .end = end };
     }
 
-    /// The user stopped the child's running turn on its screen, which its
-    /// report names as the cause.
     pub fn noteUserStop(self: *Owner, child_id: []const u8) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -726,13 +535,10 @@ pub const Owner = struct {
         }
     }
 
-    /// fx is quitting: the works its quit cancels say so in their reports.
     pub fn noteQuitting(self: *Owner) void {
         self.quitting.store(true, .seq_cst);
     }
 
-    /// Why a work that ended with `outcome` was cancelled, when fx knows.
-    /// The user's stop wins over a quit that came after it.
     fn cancelCause(self: *const Owner, outcome: child_state.Outcome, stopped_by_user: bool) ?child_state.Cause {
         if (outcome != .cancelled) return null;
         if (stopped_by_user) return .user_stop;
@@ -740,17 +546,12 @@ pub const Owner = struct {
         return null;
     }
 
-    /// The user closed the child from the agent list: ends its running turn
-    /// as the user's own stop does, and its report says the user closed it.
-    /// False when nothing runs. The kept and unread messages the turn's end
-    /// drops are counted at the slot's end (`WorkEnd.dropped_by_user`), not here.
     pub fn closeByUser(self: *Owner, child_id: []const u8) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         for (self.slots.items) |slot| {
             if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
             if (slot.completion != .running) return false;
-            // The work ended and the slot has not gone on: no work to end.
             if (slot.ended) return false;
             slot.stopped_by_user = true;
             slot.closed_by_user = true;
@@ -761,39 +562,16 @@ pub const Owner = struct {
         return false;
     }
 
-    /// The parent's `stop`: ends the child's running turn, which owes no
-    /// report, since the stop call answers it. Returns how many of the parent's
-    /// messages the stop drops, or null when nothing runs
-    /// (`tests/tla/subagent/StopMessage.tla` NoSilentLoss): the unread ones the
-    /// stop drops from the worker, and the ones the slot holds that no stop
-    /// counted, which are the work the host chose or started that no turn has
-    /// begun on, and the messages the ended turn never took, which the slot
-    /// keeps for the host to queue, and the ones lost before it kept them. The
-    /// stop sets the slot's cancel, so the work the host chose starts stopped
-    /// and its messages never run. They are all counted in the section that
-    /// sets `stopped_by_parent`: the slot's end drops the kept messages once the
-    /// flag is set and zeroes the count of a work that ends before it attaches,
-    /// and its turn's begin zeroes that count too (the attach of a plain turn,
-    /// `hostedTurnBegins` for a hosted one), so each runs before the whole stop
-    /// or after it.
     pub fn stop(self: *Owner, child_id: []const u8) ?usize {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         for (self.slots.items) |slot| {
             if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
             if (slot.completion != .running) return null;
-            // The work ended and the slot has not gone on: no work to stop.
-            // Whatever waited for it is the host's to drop (`takeDropped`).
             if (slot.ended) return null;
-            // A second stop of a turn still ending finds the first stop's
-            // unread messages dropped, so it counts none of them here.
             slot.stopped_by_parent = true;
             slot.cancel.store(true, .seq_cst);
             stopTurn(slot, .cancel);
-            // Dropped and counted after the cancel, in the worker's one hold of
-            // its lock, so no step of the turn reads one of them any more
-            // (`StopMessage.tla` CountedNeverRead), and a user's stop that comes
-            // later finds none left to count (`dropAgentMessages`).
             const unread: usize = if (slot.worker) |worker| worker.dropParentSteering(self.alloc) else 0;
             const held = slot.unstarted + takeKeptLocked(slot);
             slot.unstarted = 0;
@@ -802,14 +580,6 @@ pub const Owner = struct {
         return null;
     }
 
-    /// How many of the parent's messages a stop or close of `child_id` drops
-    /// when the work had ended, so `stop` or `closeByUser` set no flag and
-    /// counted nothing: the messages the ended turn never took, which the slot
-    /// keeps until the host's end hook queues them, and the ones lost before it
-    /// kept them (`tests/tla/subagent/StopMessage.tla` NoSilentLoss). The end
-    /// sets no cancel and nothing else drops them before that hook, which needs
-    /// the host's admission lock. Call with that lock held, as the stop or close
-    /// does, so the hook's question comes before or after it.
     pub fn takeDropped(self: *Owner, child_id: []const u8) usize {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -820,12 +590,6 @@ pub const Owner = struct {
         return 0;
     }
 
-    /// The host's end hook asks, before it queues the parent's messages the
-    /// ended turn never took, whether it may. It may not once the parent's stop
-    /// or close counted them (`stop`, `takeDropped`). When it may, the host
-    /// holds them from now as waiting messages, which a stop counts there, and
-    /// the slot counts them no more. Call with the host's admission lock held,
-    /// as a stop or close of the child does.
     pub fn handOverLeftovers(self: *Owner, child_id: []const u8) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -838,10 +602,6 @@ pub const Owner = struct {
         return true;
     }
 
-    /// The host's end hook takes, under its admission lock, how many of the
-    /// parent's messages the ended turn never took were lost for memory before
-    /// the slot could keep them. A stop or close that counted the kept messages
-    /// took the count first (`takeKeptLocked`).
     pub fn takeLostLeftovers(self: *Owner, child_id: []const u8) usize {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -867,16 +627,10 @@ pub const Owner = struct {
         return error.ChildUnavailable;
     }
 
-    /// The parent drains tool callers before releasing its borrowed context.
     pub fn cancelAndJoin(self: *Owner, child_id: []const u8) void {
         self.stopAndJoin(child_id, .cancelled);
     }
 
-    /// Ends the running turn of each child that waits on an approval, as a
-    /// quit ends every turn: its work ends interrupted and owes its report,
-    /// and the wait ends. The other children keep running. Returns how many
-    /// turns it ended. A host whose approvals reach no one calls it, so a
-    /// turn that waits for one does not wait for ever.
     pub fn interruptApprovalWaits(self: *Owner) usize {
         var waiting: std.ArrayList([]u8) = .empty;
         defer {
@@ -888,8 +642,6 @@ pub const Owner = struct {
             defer self.mutex.unlock(io_mod.getIo());
             for (self.slots.items) |slot| {
                 if (slot.completion != .running) continue;
-                // The worker's own flag, read under its lock: the registry's phase is saved only
-                // after the request is registered, so a turn still registering would read as running.
                 const worker = slot.worker orelse continue;
                 if (!worker.permissionWaiting()) continue;
                 const child_id = self.alloc.dupe(u8, slot.child_id) catch continue;
@@ -903,9 +655,6 @@ pub const Owner = struct {
         return waiting.items.len;
     }
 
-    /// Ends the running turn of `child_id` and joins its slot: the wait of
-    /// an approval ends too. `.cancelled` keeps an explicit cancellation as
-    /// one, and `.interrupted` ends the work as a quit would.
     fn stopAndJoin(self: *Owner, child_id: []const u8, end: enum { cancelled, interrupted }) void {
         const slot = blk: {
             self.mutex.lockUncancelable(io_mod.getIo());
@@ -915,7 +664,6 @@ pub const Owner = struct {
                 if (candidate.completion == .running) {
                     candidate.cancel.store(true, .seq_cst);
                     if (end == .interrupted) candidate.shutdown.store(true, .seq_cst);
-                    // Stop approval waits without changing explicit cancellation to interruption.
                     stopTurn(candidate, .shutdown);
                 }
                 candidate.waiters += 1;
@@ -963,10 +711,6 @@ pub const Owner = struct {
         }
         self.mutex.unlock(io_mod.getIo());
 
-        // A slot's thread ends its work in the host's end hook, which walks
-        // every slot in `self.slots`, so each slot stays listed and alive
-        // until all the threads have ended. Freeing one slot as soon as its
-        // own thread has been joined would leave it listed for the others.
         for (self.slots.items) |slot| {
             joinSlot(self, slot);
         }
@@ -1022,10 +766,6 @@ pub const Owner = struct {
 
     const Finished = struct { observation: ?Observation, report_owed: bool };
 
-    /// Finishes the work in the registry, recording whether its end owes
-    /// the parent a report under the child's report rule and who started
-    /// it, unless the parent stopped it or the tree closed, and for one
-    /// that does, `end`.
     fn finish(
         self: *Owner,
         child_id: []const u8,
@@ -1057,7 +797,6 @@ pub const Owner = struct {
     }
 };
 
-/// Joins the slot's thread, once.
 fn joinSlot(owner: *Owner, slot: *Slot) void {
     const thread = slot.thread orelse return;
     thread.join();
@@ -1066,8 +805,6 @@ fn joinSlot(owner: *Owner, slot: *Slot) void {
     owner.mutex.unlock(io_mod.getIo());
 }
 
-/// Frees the slot. The caller has taken it out of `owner.slots`, or no slot
-/// thread runs any more.
 fn destroySlot(owner: *Owner, slot: *Slot) void {
     joinSlot(owner, slot);
     owner.mutex.lockUncancelable(io_mod.getIo());
@@ -1079,14 +816,11 @@ fn destroySlot(owner: *Owner, slot: *Slot) void {
     owner.alloc.destroy(slot);
 }
 
-/// An allocator that notes each block of a slot's size that is freed through
-/// it, so a test can tell whether the owner still lists a slot it freed.
 const SlotFreeWatch = struct {
     backing: Allocator,
     mutex: std.Io.Mutex = .init,
     freed: [4]usize = @splat(0),
     freed_count: usize = 0,
-    /// Set when the first slot is freed.
     first_freed: std.Io.Event = .unset,
 
     fn allocator(self: *SlotFreeWatch) Allocator {
@@ -1132,10 +866,6 @@ const SlotFreeWatch = struct {
     }
 };
 
-/// Slot threads that end their work once the owner cancels it, as `slotMain`
-/// ends a work that has no next one: the host's end hook walks the owner's
-/// slots (`Owner.markEnding`). The last thread first waits for the owner to
-/// free the first slot, so its work ends while that slot is being destroyed.
 const TeardownTest = struct {
     watch: *SlotFreeWatch,
     checks: std.atomic.Value(usize) = .init(0),
@@ -1153,8 +883,6 @@ const TeardownTest = struct {
         owner.mutex.unlock(io_mod.getIo());
     }
 
-    /// An owner that frees its slots only once no slot thread runs never
-    /// sets the event, so the wait ends at its limit.
     fn countListedFreed(self: *TeardownTest, owner: *Owner) void {
         self.watch.first_freed.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(50) } }) catch {};
         owner.mutex.lockUncancelable(io_mod.getIo());
@@ -1167,7 +895,6 @@ const TeardownTest = struct {
 };
 
 test "closing the owner frees no slot that another slot's thread can still reach" {
-    // The first call builds the process's Io, which two threads must not race to do.
     _ = io_mod.getIo();
     var watch = SlotFreeWatch{ .backing = std.testing.allocator };
     const alloc = watch.allocator();
@@ -1182,8 +909,6 @@ test "closing the owner frees no slot that another slot's thread can still reach
         slot.thread = try std.Thread.spawn(.{}, TeardownTest.slotMain, .{ &fixture, slot, index == 1 });
     }
 
-    // The owner cancels both works, joins and frees the first slot, and the
-    // second work ends while it does.
     closed = true;
     owner.deinit();
     try std.testing.expectEqual(@as(usize, 1), fixture.checks.load(.seq_cst));
@@ -1198,9 +923,7 @@ test "a cancelled work's cause is the user's stop, else fx's quit, else unknown"
     try std.testing.expectEqual(none, owner.cancelCause(.completed, true));
     owner.noteQuitting();
     try std.testing.expectEqual(@as(?child_state.Cause, .fx_quit), owner.cancelCause(.cancelled, false));
-    // The user's stop came first.
     try std.testing.expectEqual(@as(?child_state.Cause, .user_stop), owner.cancelCause(.cancelled, true));
-    // A crash or a lost child is its own outcome.
     try std.testing.expectEqual(none, owner.cancelCause(.interrupted, false));
 }
 
@@ -1235,11 +958,8 @@ test "child feedback deduplicates operations and bounds queued receipts" {
     defer arena.deinit();
     const result = try worker.takeSteeringBoundaryInto(alloc, arena.allocator(), 7, .model);
     try std.testing.expectEqual(@as(usize, 64), result.continue_turn.len);
-    // The parent wrote every one, so the child's turn never reads it as the user's.
     for (result.continue_turn) |message| try std.testing.expectEqual(worker_runtime.MessageAuthor.parent, message.author);
     try std.testing.expectEqual(types.SteeringDelivery.applied, owner.feedbackReplay("first", fingerprint).?.receipt);
-    // Once read, they no longer count: the limit is one moment's, not the
-    // session's.
     try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-read", fingerprint, "same text")).receipt);
     try std.testing.expectEqual(types.SteeringDelivery.applied, owner.feedbackReplay("feedback-63", fingerprint).?.receipt);
 }
@@ -1269,7 +989,6 @@ test "child feedback counts each child's unread messages alone, and a close forg
         try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("first", "work", id, fingerprint, "text")).receipt);
     }
     try std.testing.expect((try owner.steer("first", "work", "first-full", fingerprint, "text")) == .capacity);
-    // The other child's turn still takes messages.
     try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("second", "work", "second-0", fingerprint, "text")).receipt);
 
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1296,24 +1015,19 @@ test "a work whose turn has not begun answers starting until its worker processe
     }
     const fingerprint: [32]u8 = @splat(1);
 
-    // The work has not attached its worker yet, then has one that has not
-    // begun the turn.
     try std.testing.expect((try owner.steer("child", "work", "before-attach", fingerprint, "text")) == .starting);
     slot.work_id = "work";
     slot.worker = &worker;
     try std.testing.expect((try owner.steer("child", "work", "before-begin", fingerprint, "text")) == .starting);
     try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
 
-    // Once the worker processes the turn, the message joins it.
     try std.testing.expect(worker.beginDirectProcessing(1));
     try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-begin", fingerprint, "text")).receipt);
 
-    // A turn that runs with no worker leaves the message for the next turn.
     slot.worker = null;
     try std.testing.expect((try owner.steer("child", "work", "no-worker", fingerprint, "text")) == .waiting);
     slot.worker = &worker;
 
-    // A work that has ended still leaves a message for the next turn.
     slot.completion = .{ .published = .{ .phase = .finished, .outcome = .cancelled } };
     try std.testing.expect((try owner.steer("child", "work", "after-end", fingerprint, "text")) == .waiting);
 }
@@ -1338,7 +1052,6 @@ test "a steer into a child whose restart was asked is refused and never queued" 
     try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
     try std.testing.expectEqual(@as(usize, 0), owner.feedback.items.len);
 
-    // Once the restart is cancelled, the same child takes the message again.
     worker.cancelYield();
     try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-cancel", fingerprint, "steer text")).receipt);
 }
@@ -1363,21 +1076,16 @@ test "a stopped turn that is still ending takes no message, and its stop counts 
     try std.testing.expect(user_worker.beginDirectProcessing(2));
     const fingerprint: [32]u8 = @splat(1);
 
-    // The parent's stop counts the message its turn never read, once.
     try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("parent-stopped", "work", "unread", fingerprint, "text")).receipt);
     try std.testing.expectEqual(@as(?usize, 1), owner.stop("parent-stopped"));
     try std.testing.expectEqual(@as(?usize, 0), owner.stop("parent-stopped"));
-    // A message sent while the stopped turn ends waits for the next turn.
     try std.testing.expect((try owner.steer("parent-stopped", "work", "after-stop", fingerprint, "text")) == .stopping);
-    // The stop dropped the unread message from the worker's queue, and the later one never joined it.
     try std.testing.expectEqual(@as(usize, 0), parent_worker.queuedPromptCount());
 
-    // So does one sent while the user's stop ends the turn.
     owner.noteUserStop("user-stopped");
     try std.testing.expect((try owner.steer("user-stopped", "work", "after-user-stop", fingerprint, "text")) == .stopping);
     try std.testing.expectEqual(@as(usize, 0), user_worker.queuedPromptCount());
 
-    // Once the work has ended, the child takes it as before.
     owner.slots.items[0].completion = .{ .published = .{ .phase = .finished, .outcome = .cancelled } };
     try std.testing.expect((try owner.steer("parent-stopped", "work", "after-end", fingerprint, "text")) == .waiting);
     try std.testing.expectEqual(@as(?usize, null), owner.stop("parent-stopped"));
@@ -1425,10 +1133,6 @@ test "child feedback allocation failure preserves ownership" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkFeedbackAllocation, .{});
 }
 
-/// Runs the child's works one after another: each one's end is finished in
-/// the registry and handed to the host, which may install the child's next
-/// work. The slot stays running until no next work is installed, so a
-/// message that arrives meanwhile finds the child busy and waits its turn.
 fn slotMain(slot: *Slot) void {
     const owner = slot.owner;
     while (true) {
@@ -1443,8 +1147,6 @@ fn slotMain(slot: *Slot) void {
             };
             if (stopped_by) |by| end_test_controls.holdStoppedEnd(slot.child_id, by);
         }
-        // Startup must not inspect the old slot between saved and in-memory completion.
-        // Take owner before registry, matching cancellation and approval lock ordering.
         owner.mutex.lockUncancelable(io_mod.getIo());
         slot.continues_yielded = false;
         const end: child_state.EndFacts = .{
@@ -1456,18 +1158,11 @@ fn slotMain(slot: *Slot) void {
         };
         const finished = owner.finish(slot.child_id, outcome.work_id, outcome.outcome, outcome.failure, slot.stopped_by_parent, end);
         slot.ended = true;
-        // The end accounts for the work's messages: it ran them, or its report
-        // tells main it failed or was cancelled. A work that ended before its
-        // worker attached (a failed bind, `Owner.cancel`) still holds the count
-        // `markNext` set, which a stop or close in the gap must not count again.
         slot.unstarted = 0;
         const closing = owner.closed or slot.shutdown.load(.seq_cst);
         const closed_by_user = slot.closed_by_user;
-        // A stop drops the parent's messages, as do a quit and `/close`.
         var dropped_by_user: usize = 0;
         if (slot.stopped_by_parent or slot.stopped_by_user or closing or owner.tree_closed or owner.quitting.load(.seq_cst)) {
-            // The parent was told these joined the turn. The user's stop or close
-            // drops them here, and no stop of the parent's counted them.
             if (slot.stopped_by_user) dropped_by_user = slot.leftovers.items.len - slot.leftovers_counted + slot.leftovers_lost;
             if (slot.leftovers_lost > 0 and !slot.stopped_by_user) debug_trace.logf("mailbox", "lost messages uncounted child={s} count={d}: the stopped work's end dropped them", .{ slot.child_id, slot.leftovers_lost });
             slot.leftovers_lost = 0;
@@ -1490,9 +1185,6 @@ fn slotMain(slot: *Slot) void {
         owner.mutex.lockUncancelable(io_mod.getIo());
         freeLeftovers(owner.alloc, slot);
         if (next and !closing and !owner.closed and !slot.shutdown.load(.seq_cst)) {
-            // The host's choice of this work already spent the ended work's
-            // stop (`markNext`), so a stop since then is this work's and
-            // stays: it starts stopped.
             std.debug.assert(!slot.ended);
             slot.metrics.reset();
             owner.mutex.unlock(io_mod.getIo());
@@ -1500,7 +1192,6 @@ fn slotMain(slot: *Slot) void {
         }
         slot.completion = if (finished.observation) |value| .{ .published = value } else .unpublished;
         slot.done.set(io_mod.getIo());
-        // A start that waited for this slot to finish goes on.
         owner.waiters_changed.broadcast(io_mod.getIo());
         owner.mutex.unlock(io_mod.getIo());
         return;
@@ -1540,9 +1231,6 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
         break :blk slot.continues_yielded;
     };
 
-    // In the interactive app the child's own agent holds its session and
-    // saves its turns, as main does; only fx ask and ACP open it for a
-    // run.
     const hosted = owner.hostsTurns();
     var child: ?OpenChild = if (hosted) null else OpenChild.open(owner, slot.child_id, snapshot.instructions) catch |err|
         return failedOutcome(work_id, "session_resume", err);
@@ -1565,10 +1253,6 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     turn.phase_fn = Owner.phaseTransition;
     turn.begin_context = slot;
     turn.begin_fn = hostedTurnBegins;
-    // A run main started is noted, whether this host runs the turn in a session
-    // of its own (fx ask, ACP) or on the child's agent (the app). A turn the
-    // person typed on the child's screen is not: its approval stays with the
-    // person (`tests/tla/subagent/TuiParentApproval.tla` TypedStaysWithPerson).
     if (snapshot.active.started_by == .parent) {
         if (owner.approval_note) |hook| {
             turn.approval_note_context = hook.context;
@@ -1576,23 +1260,15 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
         }
     }
     turn.live_metrics = &slot.metrics;
-    // The interactive app runs the turn on the child's own agent. Bound before
-    // `slot.worker` is read, so cancel, steering, and approvals reach it.
     owner.services.bind(&turn, &slot.cancel) catch |err| return if (err == error.Cancelled) .{
         .work_id = work_id,
         .outcome = .cancelled,
     } else failedOutcome(work_id, "hosted_agent", err);
-    // A test can hold the start here, after the turn is built and before its
-    // worker attaches (src/core/subagent/start_test_controls.zig).
     if (start_test_controls.armed()) start_test_controls.holdStart(slot.child_id, &slot.cancel);
     owner.mutex.lockUncancelable(io_mod.getIo());
     slot.worker = turn.workerRuntime();
-    // A slot runs its later works too: this run's route is open again, and the
-    // last run's `detachWorker` waited for every reference it had.
     slot.route_closed.store(false, .seq_cst);
     slot.hosted = turn.hosted_worker != null;
-    // A hosted turn begins later, on the child's own agent, which asks
-    // `hostedTurnBegins` then: until it does, the count stays for a stop.
     if (!slot.hosted) slot.unstarted = 0;
     slot.work_id = turn.active_work_id;
     if (slot.cancel.load(.seq_cst)) stopTurn(slot, .shutdown);
@@ -1669,12 +1345,6 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     };
 }
 
-/// Whether the owner's teardown ended `slot`'s work as a quit does:
-/// interrupted, with its report left owed. After `closeTree` the teardown
-/// ends the work cancelled instead, which owes nothing. A finish that owes
-/// nothing is saved without data, and a reopen reads an interrupted finish
-/// without data as crash repair, which owes a report
-/// (`reports.PendingFold.step`), so only a cancelled one stays quiet.
 fn interruptedByTeardown(slot: *Slot) bool {
     if (!slot.shutdown.load(.seq_cst)) return false;
     const owner = slot.owner;
@@ -1683,22 +1353,14 @@ fn interruptedByTeardown(slot: *Slot) bool {
     return !owner.tree_closed;
 }
 
-/// A child's saved preferences, read without opening its session. Caller
-/// owns.
 pub fn readChildPreferences(owner: *Owner, child_id: []const u8) !session_codec.DurableSessionPreferences {
     const children = owner.children;
     return children.parent.store.childPreferences(owner.alloc, child_id) catch |err| switch (err) {
-        // A child's log starts on its first open, which the agent does after
-        // this run is admitted; until then its preferences are the seed that
-        // open writes.
         error.NotFound => (try newChildSeed(owner, children, child_id)).preferences,
         else => return err,
     };
 }
 
-/// The preferences and language a new v2 child's log starts with: its
-/// seed, or the parent's current preferences without one. Caller owns the
-/// preferences.
 fn newChildSeed(owner: *Owner, children: *child_state.V2Children, child_id: []const u8) !child_state.V2Children.ChildSeed {
     return (try children.seedFor(owner.alloc, child_id)) orelse blk: {
         debug_trace.logf("subagent", "child seed unavailable child_id={s} using=parent_preferences", .{child_id});
@@ -1709,9 +1371,6 @@ fn newChildSeed(owner: *Owner, children: *child_state.V2Children, child_id: []co
     };
 }
 
-/// Opens child `child_id`'s session for its own agent, which holds it until
-/// main's session ends, with the same recovery a run's open does. The
-/// caller owns the session.
 pub fn openChildForAgent(owner: *Owner, child_id: []const u8) !*session_adapter.Session {
     const instructions = try childInstructions(owner, child_id);
     defer if (instructions.len > 0) owner.alloc.free(instructions);
@@ -1720,7 +1379,6 @@ pub fn openChildForAgent(owner: *Owner, child_id: []const u8) !*session_adapter.
     return opened.session;
 }
 
-/// The instructions the registry keeps for a persistent child, or empty.
 fn childInstructions(owner: *Owner, child_id: []const u8) ![]u8 {
     var lock = owner.state_store.acquireLock();
     defer lock.release();
@@ -1730,13 +1388,10 @@ fn childInstructions(owner: *Owner, child_id: []const u8) ![]u8 {
     return if (child.instructions().len == 0) &.{} else try owner.alloc.dupe(u8, child.instructions());
 }
 
-/// The child session one work item runs in (D22).
 const OpenChild = struct {
     session: *session_adapter.Session,
     preferences: session_codec.DurableSessionPreferences,
 
-    /// Opens the child's log, or starts it under the id its spawn line
-    /// names with the seed its admission left (D34).
     fn open(owner: *Owner, child_id: []const u8, instructions: []const u8) !OpenChild {
         const children = owner.children;
         var seed = try newChildSeed(owner, children, child_id);
@@ -1808,18 +1463,6 @@ fn cancelWorkerApproval(raw: *anyopaque) void {
     if (slot.worker) |worker| worker.cancelApprovalTurn();
 }
 
-/// Takes a reference to the slot's worker without the owner's lock: the
-/// registry's mutex is held here (`approval_registry.resolveIndexLocked`), and
-/// a stop or close holds the owner's mutex while it waits for the child's
-/// worker, so taking that mutex inside the registry's would close the cycle
-/// worker -> registry -> owner -> worker. One read of `route_closed` is enough:
-/// a pin runs only for a binding still in the registry, so `invalidateChild`
-/// has not removed it, and `detachWorker` sets `route_closed` before it takes
-/// the registry for that removal. A pin that read a closed route starts after
-/// the close; one that read an open route has incremented by then, so its
-/// increment is visible to the wait that follows. `releaseWorkerRoute` gives it
-/// back after the registry is unlocked, and the slot is freed only after every
-/// reference is gone (`destroySlot`).
 fn pinWorkerRoute(raw: *anyopaque) bool {
     const slot: *Slot = @ptrCast(@alignCast(raw));
     if (slot.route_closed.load(.seq_cst)) return false;
@@ -1836,9 +1479,6 @@ fn releaseWorkerRoute(raw: *anyopaque) void {
     if (slot.route_refs.fetchSub(1, .seq_cst) == 1) slot.route_changed.broadcast(io_mod.getIo());
 }
 
-/// Keeps the parent's messages the ended turn never took as works of their
-/// own, each with the ended work's evidence, for the host to queue next.
-/// Call with the owner's lock held.
 fn keepLeftovers(alloc: Allocator, slot: *Slot, worker: *worker_runtime.WorkerRuntime, active: *const child_state.ActiveWork) void {
     const taken = worker.takeLeftoverMessages(alloc);
     slot.leftovers_lost += worker.takeLostSteering();
@@ -1875,8 +1515,6 @@ fn leftoverWork(alloc: Allocator, active: *const child_state.ActiveWork, item: w
     return work;
 }
 
-/// Drops the leftovers a stop, quit, or close ended, tracing each. Call
-/// with the owner's lock held.
 fn dropLeftovers(alloc: Allocator, slot: *Slot, reason: []const u8) void {
     if (debug_trace.isScopeEnabled("mailbox")) {
         for (slot.leftovers.items) |work| {
@@ -1886,9 +1524,6 @@ fn dropLeftovers(alloc: Allocator, slot: *Slot, reason: []const u8) void {
     freeLeftovers(alloc, slot);
 }
 
-/// Counts the messages `slot` keeps that no stop or close has counted, and
-/// the messages lost before it kept them, and takes that lost count. The kept
-/// ones are marked dropped so the end hook queues none. Holds `Owner.mutex`.
 fn takeKeptLocked(slot: *Slot) usize {
     const kept = slot.leftovers.items.len - slot.leftovers_counted;
     const lost = slot.leftovers_lost;
@@ -1911,9 +1546,6 @@ fn freeLeftovers(alloc: Allocator, slot: *Slot) void {
 
 fn detachWorker(slot: *Slot, active: *const child_state.ActiveWork) void {
     const owner = slot.owner;
-    // No new reference may start: the worker is about to go. Set before the
-    // bindings are removed, so a resolution that finds one sees a closed route
-    // and rejects instead of pinning a worker that is ending.
     slot.route_closed.store(true, .seq_cst);
     const dropped = owner.approvals.invalidateChild(slot.child_id) catch |err| blk: {
         debugFailure(slot.child_id, "approval_invalidate", err);
@@ -1933,11 +1565,6 @@ fn detachWorker(slot: *Slot, active: *const child_state.ActiveWork) void {
     owner.mutex.unlock(io_mod.getIo());
 }
 
-/// A hosted turn is about to begin on the child's own agent
-/// (`execution.TurnContext.hostedTurnBegins`). The work's unread messages
-/// stay counted until here: a stop or close that came first has counted them
-/// and set the cancel, so the turn must not begin; otherwise the turn takes
-/// them from now on, and a later stop counts none of them.
 fn hostedTurnBegins(raw: *anyopaque) bool {
     const slot: *Slot = @ptrCast(@alignCast(raw));
     const owner = slot.owner;
@@ -1948,11 +1575,6 @@ fn hostedTurnBegins(raw: *anyopaque) bool {
     return true;
 }
 
-/// Stops the slot's turn: `.cancel` interrupts it, and `.shutdown` also ends
-/// its approval waits. A hosted turn's worker runs the child's later turns
-/// too, so either one cancels the turn and declines a pending approval
-/// instead.
-/// Call with the owner's lock held.
 fn stopTurn(slot: *Slot, how: enum { cancel, shutdown }) void {
     const worker = slot.worker orelse return;
     if (slot.hosted) return worker.requestTurnCancel();
@@ -1965,9 +1587,7 @@ fn stopTurn(slot: *Slot, how: enum { cancel, shutdown }) void {
 const RunSnapshot = struct {
     active: child_state.ActiveWork,
     instructions: []u8,
-    /// The name the parent gave a persistent child, or empty for a one-off.
     name: []u8,
-    /// What the child is for, or empty when it has none.
     purpose: []u8,
 
     fn deinit(self: *RunSnapshot, alloc: Allocator) void {
@@ -2007,7 +1627,6 @@ fn loadRunSnapshot(owner: *Owner, child_id: []const u8) !RunSnapshot {
     };
 }
 
-/// Borrows the child's durable preferences; a persisted disable stays disabled.
 pub fn turnPreferencesForDurable(
     preferences: session_codec.DurableSessionPreferences,
 ) execution.TurnPreferences {
@@ -2043,19 +1662,10 @@ fn fallbackOutcome(alloc: Allocator, work_id: []const u8, outcome: child_state.O
     };
 }
 
-/// The failure code of a child whose profile could not be loaded. Every later
-/// message to it fails the same way, so a report with this code leaves the
-/// child out of the idle note (`tool_host.zig` `IdleFacts`).
 pub const profile_unavailable_code = "profile_unavailable";
 
-/// What works for a child that cannot load its profile. A profile cannot be
-/// given to a child that exists, so a new one is the only other way. It has no
-/// final period: the report that carries the failure adds one.
 const profile_next_step = "Restore the profile, or close this subagent and start a new one, which loses its conversation";
 
-/// The outcome of a work whose admission could not be captured. When the child's
-/// profile could not be loaded, the failure says so, names the profile, and
-/// says what works; otherwise it names only the stage.
 fn admissionFailure(owner: *Owner, work_id: []u8, child_id: []const u8, err: anyerror) OneOutcome {
     const found = owner.authority_resolver.profileFailure(owner.alloc, child_id) catch null;
     const message = found orelse return failedOutcome(work_id, "admission", err);
@@ -2067,9 +1677,6 @@ fn admissionFailure(owner: *Owner, work_id: []u8, child_id: []const u8, err: any
     };
 }
 
-/// `profile_unavailable: <reason>; <next step>`, within the bytes a failure
-/// holds. The reason is cut to leave room for the next step, which the parent
-/// needs more.
 fn profileUnavailableFailure(reason: []const u8) types.ModelFailureDiagnostic {
     var buffer: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
     const room = buffer.len -| profile_unavailable_code.len -| 4 -| profile_next_step.len;
@@ -2087,9 +1694,6 @@ fn failedOutcome(work_id: []u8, stage: []const u8, err: anyerror) OneOutcome {
     };
 }
 
-/// A work whose start failed could not be ended in the registry. At some
-/// stages that leaves it marked running with no slot behind it
-/// (`endUnstarted`).
 fn unstartedFailure(child_id: []const u8, work_id: ?[]const u8, stage: []const u8, err: anyerror) void {
     debug_trace.logf(
         "subagent",
@@ -2109,8 +1713,6 @@ test "an admission that failed for the child's profile names the profile, and an
     const named = admissionFailure(&owner, try alloc.dupe(u8, "work-1"), "kid", error.AdmissionFailed);
     defer named.deinit(alloc);
     try std.testing.expectEqual(child_state.Outcome.failed, named.outcome);
-    // The reason, then what works, and no period of its own: the report that
-    // carries it adds one.
     try std.testing.expectEqualStrings(
         "profile_unavailable: no profile named 'reviewer'. Profiles: agent, main; Restore the profile, or close this subagent and start a new one, which loses its conversation",
         named.failure.?.view(),
@@ -2162,8 +1764,6 @@ const CancellationJoinTest = struct {
     decision: ?types.ToolPermissionDecision = null,
     effects: usize = 0,
     commits: usize = 0,
-    /// Which call ends the turn: the parent's cancel, or the interruption
-    /// of the turns that wait on an approval.
     end: JoinEnd = .cancel,
     interrupted: usize = 0,
 
@@ -2278,7 +1878,6 @@ fn testCancellationJoin(timing: enum { pending, before_permission, before_attach
     var fixture = CancellationJoinTest{ .owner = &owner, .slot = slot, .end = end };
     owner.services = .{ .context = &fixture, .capture_fn = CancellationJoinTest.capture, .run_fn = CancellationJoinTest.run };
     slot.thread = try std.Thread.spawn(.{}, CancellationJoinTest.childMain, .{&fixture});
-    // Release every gate and stop the real worker even when an assertion fails.
     errdefer {
         fixture.start.set(io_mod.getIo());
         fixture.permission.set(io_mod.getIo());
@@ -2305,7 +1904,6 @@ fn testCancellationJoin(timing: enum { pending, before_permission, before_attach
             fixture.finish.set(io_mod.getIo());
             if (route_pinned) route.release_fn(route.context);
         }
-        // The owner lock makes cancellation observation occur after its worker request.
         var cancelled = false;
         for (0..1000) |_| {
             owner.mutex.lockUncancelable(io_mod.getIo());
@@ -2320,7 +1918,6 @@ fn testCancellationJoin(timing: enum { pending, before_permission, before_attach
         route_pinned = route.pin_fn(route.context);
         try std.testing.expect(route_pinned);
         fixture.permission.set(io_mod.getIo());
-        // Rescue blocked permission waits so regressions fail instead of hanging.
         rescued = if (CancellationJoinTest.wait(&fixture.returned)) |_| false else |_| blk: {
             fixture.rescue();
             try CancellationJoinTest.wait(&fixture.returned);
@@ -2338,7 +1935,6 @@ fn testCancellationJoin(timing: enum { pending, before_permission, before_attach
         try std.testing.expectEqual(@as(usize, 0), fixture.commits);
         try std.testing.expectEqual(end == .interrupt, slot.shutdown.load(.seq_cst));
         fixture.finish.set(io_mod.getIo());
-        // Detach invalidates the approval, but cannot release the worker while pinned.
         for (0..1000) |_| {
             if (approvals.pendingRevision() >= 2) break;
             io_mod.sleep(std.time.ns_per_ms);
@@ -2441,8 +2037,6 @@ test "subagent wait returns its completed observation after the registry advance
     try std.testing.expectEqual(child_state.Phase.running, current.phase);
 }
 
-// The owner's copy of a leftover can fail. Then no list holds the message, so the
-// slot counts it as lost, and a stop or the end still has the count to report.
 test "a leftover the owner cannot keep is counted as lost" {
     const alloc = testing_allocator.no_resize;
     var fail_index: usize = 0;
@@ -2752,9 +2346,6 @@ test "an approval resolution does not wait for the owner's lock a stop holds" {
     var route = workerRoute(slot);
     route.submit_fn = Submit.submit;
     route.cancel_fn = Submit.cancel;
-    // `release` takes the owner's lock by design, to wake `detachWorker`; this
-    // test measures the pin, which must not take it, so release is recorded
-    // without the lock.
     route.release_fn = Submit.release;
     try approvals.registerTool(
         "approval-1",
@@ -2769,16 +2360,10 @@ test "an approval resolution does not wait for the owner's lock a stop holds" {
     );
     const Runner = struct {
         fn run(app: *approval_registry.Registry, done: *std.Io.Event) void {
-            _ = app.resolve("approval-1", "child-1", .once, null, 0) catch {
-                // The decision is not what this test reads.
-            };
+            _ = app.resolve("approval-1", "child-1", .once, null, 0) catch {};
             done.set(io_mod.getIo());
         }
     };
-    // A stop or close holds this lock and waits for the child's worker; a note
-    // holds the child's worker and waits for the registry. Resolution holds the
-    // registry, so its pin must not want this lock too (worker -> registry ->
-    // owner -> worker). It fails the deadline here instead of hanging.
     var done: std.Io.Event = .unset;
     owner.mutex.lockUncancelable(io_mod.getIo());
     const thread = try std.Thread.spawn(.{}, Runner.run, .{ &approvals, &done });
@@ -2820,7 +2405,6 @@ test "invalidateChild cancels the child's worker without the registry held" {
         fn cancel(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.entered.set(io_mod.getIo());
-            // Blocks on the owner's mutex, which the test holds as a stop does.
             cancelWorkerApproval(self.slot);
         }
 
@@ -2856,9 +2440,7 @@ test "invalidateChild cancels the child's worker without the registry held" {
     );
     const Invalidate = struct {
         fn run(app: *approval_registry.Registry, done: *std.Io.Event) void {
-            _ = app.invalidateChild("child-1") catch {
-                // The count is not what this test reads.
-            };
+            _ = app.invalidateChild("child-1") catch {};
             done.set(io_mod.getIo());
         }
     };
@@ -2872,15 +2454,12 @@ test "invalidateChild cancels the child's worker without the registry held" {
     var noted: std.Io.Event = .unset;
     owner.mutex.lockUncancelable(io_mod.getIo());
     const invalidator = try std.Thread.spawn(.{}, Invalidate.run, .{ &approvals, &invalidated });
-    // Deterministic: the cancel is inside the invalidation, blocked on the lock.
     try entered.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     const noter = try std.Thread.spawn(.{}, Note.run, .{ &approvals, &noted });
     const note_finished = if (noted.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } })) |_| true else |_| false;
     owner.mutex.unlock(io_mod.getIo());
     invalidator.join();
     noter.join();
-    // A registry-only call had to wait for a worker cancel that waits for the
-    // owner's lock: the invalidation held the registry across it.
     try std.testing.expect(note_finished);
 }
 
@@ -2938,9 +2517,7 @@ test "a resolution completes while the route closes and reopens" {
                 var buffer: [32]u8 = undefined;
                 const id = std.mem.print(&buffer, "approval-{d}", .{index}) catch break;
                 app.registerTool(id, "child-1", "root", "work-1", .{ .id = 7, .label = "Allow?" }, .{ .id = "call-1", .name = "shell", .arguments_json = "{}" }, &.{}, route_value, 1) catch break;
-                _ = app.resolve(id, "child-1", .once, null, 0) catch {
-                    // The decision is not what this test reads.
-                };
+                _ = app.resolve(id, "child-1", .once, null, 0) catch {};
             }
             finished.set(io_mod.getIo());
         }
@@ -2953,9 +2530,6 @@ test "a resolution completes while the route closes and reopens" {
             }
         }
     };
-    // A stop holds the owner's lock; with a give-back under that lock, a
-    // resolution that read an open route and found it closed after incrementing
-    // would stall here.
     owner.mutex.lockUncancelable(io_mod.getIo());
     const toggler = try std.Thread.spawn(.{}, Toggle.run, .{ slot, &stop });
     const resolver = try std.Thread.spawn(.{}, Rounds.run, .{ &approvals, route, &done });

@@ -1,19 +1,3 @@
-// In-memory records of recent tool invocations. Used by /trace so the report
-// shows which tools the model invoked, with bounded args/results for normal
-// tools, without forcing a persistent trace log. web_fetch is compact-only
-// because its prompt and fetched content are sensitive.
-//
-// The rings keep text as it was recorded, cut so that no part of a secret is
-// kept (`text_utils.secretSafePrefixLen` and `secretSafeSuffixStart`), and
-// `/trace` masks it when it writes the trace, so recording a call runs no
-// mask.
-//
-// Two rings hold them. The window keeps the last calls of every outcome, so a
-// busy agent or a few subagents move a failure out of it within minutes. The
-// failure ring keeps only calls that did not succeed, with larger head and
-// tail cuts of their arguments and results, so a failure stays in the report
-// however many calls succeed after it.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const tool_result_display = @import("../tooling/tool_result_display.zig");
@@ -23,11 +7,8 @@ pub const max_name_len: usize = 64;
 pub const max_args_len: usize = 1200;
 pub const max_result_len: usize = 2000;
 pub const ring_capacity: usize = 64;
-/// Longest provider call ID kept; longer IDs keep their first bytes.
 pub const max_call_id_len: usize = 128;
 pub const failure_ring_capacity: usize = 32;
-/// Bytes kept of a failed call's arguments, and separately of its result,
-/// split between the first and the last bytes.
 pub const max_failure_field_len: usize = 8 * 1024;
 pub const max_dir_len: usize = 1024;
 
@@ -83,8 +64,6 @@ pub const ToolCallMetric = struct {
         self.call_id_len = @intCast(n);
     }
 
-    /// Keeps the first bytes that fit, without part of a secret the cut
-    /// splits (`text_utils.secretSafePrefixLen`).
     pub fn setArgs(self: *ToolCallMetric, value: []const u8) void {
         self.args_total_bytes = @intCast(@min(value.len, std.math.maxInt(u32)));
         const n = text_utils.secretSafePrefixLen(value, max_args_len);
@@ -92,8 +71,6 @@ pub const ToolCallMetric = struct {
         self.args_len = @intCast(n);
     }
 
-    /// Keeps the first bytes that fit, without part of a secret the cut
-    /// splits (`text_utils.secretSafePrefixLen`).
     pub fn setResult(self: *ToolCallMetric, value: []const u8) void {
         const normalized = tool_result_display.contentForDisplay(value);
         self.result_total_bytes = @intCast(@min(normalized.len, std.math.maxInt(u32)));
@@ -121,9 +98,6 @@ pub const ToolCallMetric = struct {
     }
 };
 
-/// One field of a kept failure: its first and last bytes, each cut on a
-/// UTF-8 boundary without part of a secret a cut splits, and how many bytes
-/// the value had in all.
 pub const KeptText = struct {
     buf: [max_failure_field_len]u8 = @splat(0),
     head_len: u16 = 0,
@@ -138,7 +112,6 @@ pub const KeptText = struct {
         return self.buf[self.head_len..][0..self.tail_len];
     }
 
-    /// Bytes between the head and the tail that were not kept.
     pub fn omittedBytes(self: *const KeptText) u32 {
         return self.total_bytes - self.head_len - self.tail_len;
     }
@@ -160,7 +133,6 @@ pub const KeptText = struct {
     }
 };
 
-/// A call that did not succeed, kept apart from the window.
 pub const FailedToolCall = struct {
     started_at_ms: i64 = 0,
     duration_ms: u32 = 0,
@@ -172,7 +144,6 @@ pub const FailedToolCall = struct {
     call_id_len: u8 = 0,
     dir_buf: [max_dir_len]u8 = @splat(0),
     dir_len: u16 = 0,
-    /// See `ToolCallRecord.reads_startup_files`.
     reads_startup_files: bool = false,
     args: KeptText = .{},
     result: KeptText = .{},
@@ -185,8 +156,6 @@ pub const FailedToolCall = struct {
         return self.call_id_buf[0..self.call_id_len];
     }
 
-    /// The folder the tool ran against: where a shell command starts when
-    /// it names no `cwd`. Empty when the call never reached a tool.
     pub fn dir(self: *const FailedToolCall) []const u8 {
         return self.dir_buf[0..self.dir_len];
     }
@@ -197,10 +166,6 @@ const HeadTailCut = struct {
     tail_len: usize,
 };
 
-/// Splits `value` into a head and a tail that fit `budget` bytes together,
-/// each cut on a UTF-8 boundary and so that neither keeps part of a secret a
-/// cut splits, which `maskSecrets` would not find when `/trace` writes them.
-/// A value that fits stays whole in the head.
 fn headTailCut(value: []const u8, budget: usize) HeadTailCut {
     if (value.len <= budget) return .{ .head_len = value.len, .tail_len = 0 };
     const head_len = text_utils.secretSafePrefixLen(value, budget / 2);
@@ -212,8 +177,6 @@ fn isContinuationByte(byte: u8) bool {
     return byte & 0xc0 == 0x80;
 }
 
-/// Length of the longest prefix of `value` no longer than `limit` that does
-/// not end inside a UTF-8 sequence. Bytes that are not UTF-8 are cut as is.
 fn utf8PrefixLen(value: []const u8, limit: usize) usize {
     if (value.len <= limit) return value.len;
     var end = limit;
@@ -222,8 +185,6 @@ fn utf8PrefixLen(value: []const u8, limit: usize) usize {
     return if (isContinuationByte(value[end])) limit else end;
 }
 
-/// Length of the longest suffix of `value` no longer than `limit` that does
-/// not start inside a UTF-8 sequence.
 fn utf8SuffixLen(value: []const u8, limit: usize) usize {
     if (value.len <= limit) return value.len;
     var start = value.len - limit;
@@ -240,14 +201,8 @@ pub const ToolCallRecord = struct {
     outcome: ToolCallOutcome,
     started_at_ms: i64,
     subagent_id: u64 = 0,
-    /// The provider's ID for the call, the `call_id` of its session-log records.
     call_id: []const u8 = "",
-    /// The folder the tool ran against; see `FailedToolCall.dir`.
     dir: []const u8 = "",
-    /// Whether the call is a shell run whose command ran with the startup
-    /// files the shell snapshot holds. The caller decides it from the resolved
-    /// command, as admission does, so the trace names redefined commands only
-    /// for such a run.
     reads_startup_files: bool = false,
 };
 
@@ -256,9 +211,6 @@ pub fn omitsPayloadsForName(tool_name: []const u8) bool {
 }
 
 var mutex: std.Io.Mutex = .init;
-// All-zero so the rings land in .bss instead of initialized data in the
-// binary. At-rest slots are never observed: snapshots are bounded by their
-// `stored` counts and records overwrite whole slots.
 var ring: [ring_capacity]ToolCallMetric = std.mem.zeroes([ring_capacity]ToolCallMetric);
 var head: usize = 0;
 var stored: usize = 0;
@@ -266,10 +218,6 @@ var failures: [failure_ring_capacity]FailedToolCall = std.mem.zeroes([failure_ri
 var failures_head: usize = 0;
 var failures_stored: usize = 0;
 
-/// Session-wide totals, reset on session transitions via
-/// `diagnostics.resetSession()`. Unlike the ring, these never evict: the
-/// /trace report must answer "did anything fail all session" even after the
-/// window slides.
 pub const LifetimeStats = struct {
     total_calls: u64 = 0,
     outcome_counts: [@typeInfo(ToolCallOutcome).@"enum".field_names.len]u64 = @splat(0),
@@ -279,7 +227,6 @@ pub const LifetimeStats = struct {
         return self.outcome_counts[@backingInt(outcome)];
     }
 
-    /// Calls this session that did not succeed.
     pub fn failureCount(self: *const LifetimeStats) u64 {
         return self.total_calls - self.countFor(.succeeded);
     }
@@ -307,8 +254,6 @@ fn recordLocked(call: ToolCallMetric) void {
     lifetime.total_duration_ms += stored_call.duration_ms;
 }
 
-/// Writes a failed call into the failure ring from its whole arguments and
-/// output. The slot is filled in place: a kept failure is about 17 KiB.
 fn recordFailureLocked(input: ToolCallRecord, duration_ms: u32) void {
     const slot = &failures[failures_head];
     failures_head = (failures_head + 1) % failure_ring_capacity;
@@ -360,8 +305,6 @@ pub fn recordResult(input: ToolCallRecord) void {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
-    // One lock for both rings, so a snapshot never sees a failure in the
-    // window that the failure ring does not hold yet.
     recordLocked(metric);
     if (input.outcome != .succeeded) recordFailureLocked(input, metric.duration_ms);
 }
@@ -379,7 +322,6 @@ pub fn snapshot(out: []ToolCallMetric) usize {
     return n;
 }
 
-/// Copies the newest kept failures into `out`, oldest first.
 pub fn snapshotFailures(out: []FailedToolCall) usize {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -535,7 +477,6 @@ test "a failure stays kept after later successes move it out of the window" {
     while (i < ring_capacity - 1) : (i += 1) recordTestCall("shell", .succeeded, "call_ok", "{}", "ok");
 
     var window: [ring_capacity]ToolCallMetric = undefined;
-    // 63 later calls: the failure is still the window's oldest call.
     try std.testing.expectEqual(ring_capacity, snapshot(&window));
     try std.testing.expectEqualStrings("call_failed", window[0].callId());
 
@@ -587,8 +528,6 @@ test "kept text holds a value whole at the cap and its head and tail past it" {
     try std.testing.expectEqual(@as(u32, 0), kept.omittedBytes());
 
     kept.set(at_cap);
-    // The tail starts inside the one long run, and a tail holds no part of a
-    // run its start splits.
     try std.testing.expectEqual(@as(u32, max_failure_field_len + 1), kept.total_bytes);
     try std.testing.expectEqual(@as(usize, max_failure_field_len / 2), kept.head().len);
     try std.testing.expectEqual(@as(usize, 0), kept.tail().len);
@@ -602,7 +541,6 @@ test "kept text holds a value whole at the cap and its head and tail past it" {
 }
 
 test "trace cuts never end inside a UTF-8 sequence" {
-    // "é" is two bytes; the cut point falls between them.
     var value: [max_args_len + 1]u8 = undefined;
     @memset(value[0 .. max_args_len - 1], 'a');
     value[max_args_len - 1] = 0xc3;
@@ -614,10 +552,8 @@ test "trace cuts never end inside a UTF-8 sequence" {
     try std.testing.expectEqual(@as(u16, max_args_len - 1), call.args_len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(call.args()));
 
-    // The tail never starts with the second byte of "é".
     try std.testing.expectEqual(@as(usize, 0), utf8SuffixLen("\xc3\xa9", 1));
     try std.testing.expectEqual(@as(usize, 2), utf8SuffixLen("a\xc3\xa9", 2));
-    // Bytes that are not UTF-8 are cut where the limit falls.
     try std.testing.expectEqual(@as(usize, 2), utf8PrefixLen("\x80\x80\x80\x80\x80", 2));
 }
 
@@ -735,25 +671,14 @@ fn expectCutLaws(value: []const u8, budget: usize, valid_utf8: bool) !void {
     if (valid_utf8) {
         try std.testing.expect(std.unicode.utf8ValidateSlice(value[0..cut.head_len]));
         try std.testing.expect(std.unicode.utf8ValidateSlice(value[value.len - cut.tail_len ..]));
-        // A UTF-8 cut loses at most three bytes on each side, and the
-        // secret-safe cut keeps no more than it
-        // (`text_utils.secretSafePrefixLen`, `text_utils.secretSafeSuffixStart`).
         const utf8_head = utf8PrefixLen(value, budget / 2);
         try std.testing.expect(utf8_head + 3 >= budget / 2);
         try std.testing.expect(cut.head_len <= utf8_head);
-        // What a short head leaves out holds no whitespace:
-        // it lies inside one word.
         for (value[cut.head_len..utf8_head]) |byte| try std.testing.expect(!std.ascii.isWhitespace(byte));
         const utf8_tail = utf8SuffixLen(value, budget - cut.head_len);
         try std.testing.expect(cut.head_len + utf8_tail + 3 >= budget);
         try std.testing.expect(cut.tail_len <= utf8_tail);
-        // The kept tail starts where the secret-safe cut moves the UTF-8
-        // start, and no later: `text_utils.secretSafeSuffixStart` and its
-        // tests pin which secrets it steps past.
         try std.testing.expectEqual(value.len - text_utils.secretSafeSuffixStart(value, value.len - utf8_tail), cut.tail_len);
-        // In a value with no secret `maskSecrets` finds, no URL, and no
-        // `Bearer ` token, what the tail loses holds no whitespace: it lies
-        // inside one word.
         const lost = value[value.len - utf8_tail .. value.len - cut.tail_len];
         if (std.mem.findAny(u8, lost, " \t\n\r\x0b\x0c") != null) {
             var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -802,7 +727,6 @@ test "records from many threads keep both rings bounded and in order" {
 
     const thread_count = 8;
     const per_thread = 12_500;
-    // A 1 MiB value: every failed call copies its head and tail.
     const big = try std.testing.allocator.alloc(u8, 1024 * 1024);
     defer std.testing.allocator.free(big);
     @memset(big, 'x');
@@ -836,9 +760,6 @@ test "records from many threads keep both rings bounded and in order" {
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);
     var threads: [thread_count]std.Thread = undefined;
-    // Every thread joins once when this block ends, so a failing assertion
-    // below cannot join one twice. The reader's defer runs after the workers'
-    // because it is registered first, and it sets `done` before it joins.
     {
         const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, kept_buf });
         defer {
@@ -866,8 +787,6 @@ test "records from many threads keep both rings bounded and in order" {
     }
 }
 
-/// Whether each thread's calls appear in the order it made them; IDs are
-/// `t<thread>-<seq>`.
 fn idsAscendPerThread(comptime T: type, calls: []const T) bool {
     var last: [8]?usize = @splat(null);
     for (calls) |call| {
@@ -896,7 +815,6 @@ test "a recorded call's arguments and result keep no part of a secret their cut 
     while (shift < token.len) : (shift += 1) {
         var call: ToolCallMetric = .{};
 
-        // A JSON command string moves the token across the argument cut.
         const filler_len = max_args_len - token.len + shift - args_prefix.len;
         var len: usize = 0;
         @memcpy(value_buf[0..args_prefix.len], args_prefix);
@@ -914,8 +832,6 @@ test "a recorded call's arguments and result keep no part of a secret their cut 
         const masked_args = try text_utils.maskSecrets(arena, call.args());
         try std.testing.expect(std.mem.find(u8, masked_args, "AAAAAA") == null);
 
-        // Plain text moves the same token across the result cut;
-        // `contentForDisplay` keeps it as it is.
         const result_filler_len = max_result_len - token.len + shift;
         for (value_buf[0..result_filler_len], 0..) |*byte, index| byte.* = if (index % 2 == 0) 'x' else ' ';
         len = result_filler_len;
@@ -941,7 +857,6 @@ test "a kept failure's head and tail keep no part of a secret their cuts split" 
     const token: []const u8 = "ghp_" ++ text_utils.repeat("A", 36);
     var value_buf: [max_failure_field_len + 512]u8 = undefined;
 
-    // The head cut falls at `max_failure_field_len / 2`.
     var shift: usize = 1;
     while (shift < token.len) : (shift += 1) {
         const token_start = max_failure_field_len / 2 - token.len + shift;
@@ -951,7 +866,6 @@ test "a kept failure's head and tail keep no part of a secret their cuts split" 
         try expectKeptTextKeepsNoToken(arena, kept, value);
     }
 
-    // The tail starts where `headTailCut` puts it for a value of this length.
     const value_len = max_failure_field_len + 200;
     for (value_buf[0..value_len], 0..) |*byte, index| byte.* = "word "[index % "word ".len];
     const shape = value_buf[0..value_len];
@@ -979,7 +893,6 @@ test "a kept failure's head leaves out a URL whose credential the cut splits" {
     const url = "https://admin:P\u{e4}ss1234@example.com/x";
     const at = std.mem.findScalar(u8, url, '@').?;
     const cut = max_failure_field_len / 2;
-    // Place the URL so the head cut falls inside `admin:P\u{e4}ss1234`.
     const url_start = cut - at + 4;
     try std.testing.expect(url_start + "https://".len < cut and cut < url_start + at);
 
@@ -993,8 +906,6 @@ test "a kept failure's head leaves out a URL whose credential the cut splits" {
     try std.testing.expect(std.mem.find(u8, masked_head, "ss1234") == null);
 }
 
-/// A `max_failure_field_len + 200` byte value of `word ` cycles, with
-/// `planted` at `planted_start` after a space, and ` done` at the end.
 fn fillKeptValue(value_buf: []u8, planted: []const u8, planted_start: usize) []const u8 {
     const value = value_buf[0 .. max_failure_field_len + 200];
     for (value, 0..) |*byte, index| byte.* = "word "[index % "word ".len];

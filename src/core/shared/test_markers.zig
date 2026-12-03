@@ -18,9 +18,6 @@ pub fn pathExists(path: []const u8) bool {
     return true;
 }
 
-/// Writes `ready_path` and sleeps until `release_path` appears. Keeps waiting
-/// after signals (`io_mod.sleep` ignores `EINTR`/cancellation), so tests can
-/// block a worker thread the way an uninterruptible syscall does.
 pub fn pauseUntilRelease(ready_path: []const u8, marker: []const u8, release_path: []const u8) void {
     writeMarker(ready_path, marker) catch return;
     while (!pathExists(release_path)) {

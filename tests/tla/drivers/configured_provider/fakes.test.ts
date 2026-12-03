@@ -1,7 +1,3 @@
-// Proves the fake Responses and Messages servers in tests/e2e/fixtures/ against
-// replies recorded from a real server (tests/e2e/fixtures/custom-endpoint-captures/),
-// so a test of a custom model connection fails for what fx does and never for
-// a shape the fake made up. Starts no fx process and needs no built binary.
 import { describe, test } from "bun:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -15,8 +11,6 @@ const capture = (name: string) => readFileSync(join(captures, name), "utf8");
 type Sse = { event: string; data: any };
 type Shape = Map<string, Set<string>>;
 
-// A payload that is not a JSON object, such as `[DONE]`, stays a string, so it
-// fails as an event the capture does not have.
 function parseSse(text: string): Sse[] {
   return text.split("\n\n").filter(block => block.trim() !== "").map(block => {
     const lines = block.split("\n");
@@ -30,7 +24,6 @@ function jsonType(value: unknown) {
   return value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
 }
 
-// Every key path in a value with the JSON types seen there. `[]` stands for any array element.
 function keyPaths(value: unknown, path = "", into: Shape = new Map()): Shape {
   if (path !== "") into.set(path, (into.get(path) ?? new Set()).add(jsonType(value)));
   if (Array.isArray(value)) for (const element of value) keyPaths(element, `${path}[]`, into);
@@ -170,7 +163,6 @@ describe("Responses fake", () => {
     assert.deepEqual({ ...call, arguments: JSON.parse(call.arguments) }, { id: call.id, type: "function_call", status: "completed", call_id: "call-7", name: tool.name, arguments: tool.args });
   });
 
-  // No capture backs these two replies. This pins the shape the builders were asked for.
   test("reasoningCompletion and lengthCut send the shapes that no capture backs", async () => {
     const reasoned = await sent(responses.reasoningCompletion("local-model", "weigh it", "ok"));
     assert.deepEqual(collapsed(names(reasoned)), [
@@ -205,7 +197,6 @@ describe("Messages fake", () => {
     assert.deepEqual(JSON.parse(named(call, "content_block_delta").map(data => data.delta.partial_json).join("")), tool.args);
   });
 
-  // No capture backs these two replies. This pins the shape the builders were asked for.
   test("reasoningCompletion and lengthCut send the shapes that no capture backs", async () => {
     const reasoned = await sent(messages.reasoningCompletion("local-model", "weigh it", "ok"));
     assert.deepEqual(named(reasoned, "content_block_start").map(data => [data.index, data.content_block.type]), [[0, "thinking"], [1, "text"]]);

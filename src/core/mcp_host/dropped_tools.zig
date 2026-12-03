@@ -1,20 +1,3 @@
-//! The tools of a server's list that fx leaves out of what the model gets, counted by reason. The engine checks the
-//! structure of a listed tool, a plain name and an `inputSchema` that is an object, and counts what `Store.addPage`
-//! skips (`Server.droppedTools`). This owns the host's reading of what a tool means: `read` decides whether a listed
-//! tool is kept or left out and why, and `Catalog.build` (what the model gets), `reading` (how many tools `fx mcp show`
-//! and the `/mcp` screen count, and how many they say are left out) and `Runtime.copyTools` (which tools they list) all
-//! go through it, so none of them can differ.
-//!
-//! A name belongs to the first tool that passes the engine's structure check and this reading. The engine asks `judge`,
-//! which is `read`, for each tool before it gives out the name, so a tool the reading refuses takes no name, is counted by
-//! its own reason, and a later tool of the name is kept; a name used again by a tool that passes both is the engine's
-//! `repeated_name`. A list from an owner that predates `judge` can hold a refused tool: `reading` and `copyTools` still
-//! refuse it.
-//!
-//! One skip is not counted. `Catalog.build` also leaves out a tool whose name no longer fits the session's full alias
-//! registry (`McpToolNameLimitExceeded`, 65,536 names): that needs the session's name registry, which the runtime that
-//! counts does not have, so it is only traced.
-
 const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
 const tools_feature = @import("../mcp/features/tools.zig");
@@ -22,16 +5,11 @@ const tools_feature = @import("../mcp/features/tools.zig");
 const Allocator = std.mem.Allocator;
 const tools = mcp.tools;
 
-/// What the host's reading makes of one listed tool.
 pub const Read = union(enum) {
-    /// The tool, allocated in the caller's allocator.
     tool: tools_feature.Tool,
-    /// Left out: `why` is the closed reason, `err` what the reading said, for the trace.
     left_out: struct { why: tools.Drop, err: tools_feature.Error },
 };
 
-/// Reads the tool object `raw` the way the model's catalog does. The one place that decides whether the host keeps a
-/// listed tool.
 pub fn read(a: Allocator, raw: []const u8) Allocator.Error!Read {
     const parsed = tools_feature.parseToolJson(a, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -40,8 +18,6 @@ pub fn read(a: Allocator, raw: []const u8) Allocator.Error!Read {
     return .{ .tool = parsed };
 }
 
-/// The engine's judge of a tool that passed its structure check: the reason `read` leaves it out, or null when it keeps it.
-/// `gpa` is only for the scratch the reading needs, and must outlive the engine that calls it.
 pub fn judge(gpa: *const Allocator) tools.Judge {
     return .{ .context = gpa, .refuses = refuses };
 }
@@ -56,15 +32,11 @@ fn refuses(context: *const anyopaque, raw: []const u8) Allocator.Error!?tools.Dr
     };
 }
 
-/// What the host's reading makes of a whole list.
 pub const Reading = struct {
-    /// The tools it keeps.
     kept: u32 = 0,
-    /// The tools it leaves out, by reason.
     dropped: tools.Dropped = .{},
 };
 
-/// Reads each tool of `list` once; nothing it allocates outlives the call.
 pub fn reading(gpa: Allocator, list: *const tools.List) Allocator.Error!Reading {
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
@@ -79,7 +51,6 @@ pub fn reading(gpa: Allocator, list: *const tools.List) Allocator.Error!Reading 
     return out;
 }
 
-/// The reason for an error `parseToolJson` gave, from a closed set: nothing the server wrote is in it.
 fn reasonOf(err: tools_feature.Error) tools.Drop {
     return switch (err) {
         error.SchemaLimitExceeded, error.NestingTooDeep, error.MetadataLimitExceeded => .over_limit,
@@ -87,8 +58,6 @@ fn reasonOf(err: tools_feature.Error) tools.Drop {
     };
 }
 
-/// A published list of the tool objects `raws`, as the engine keeps one with no `judge`, which is how an owner that
-/// predates it sends one. Public for the catalog's test of the shared decision.
 pub fn listOf(gpa: Allocator, raws: []const []const u8) !tools.List {
     var store: tools.Store = .{};
     defer store.deinit(gpa);
@@ -99,7 +68,6 @@ pub fn listOf(gpa: Allocator, raws: []const []const u8) !tools.List {
     return taken;
 }
 
-/// Adds the tool objects `raws` to `store` as one page; what it skipped.
 fn gather(gpa: Allocator, store: *tools.Store, raws: []const []const u8) !tools.Added {
     var wrapped: std.ArrayList(u8) = .empty;
     defer wrapped.deinit(gpa);
@@ -112,8 +80,6 @@ fn gather(gpa: Allocator, store: *tools.Store, raws: []const []const u8) !tools.
     return store.addPage(gpa, try tools.parsePage(wrapped.items));
 }
 
-/// A schema with `n` properties: the host refuses one past 4096 values, and the engine's scanner reads it. Public for
-/// the catalog's test of the shared decision.
 pub fn wide(gpa: Allocator, n: usize) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -140,7 +106,6 @@ test "a tool the host's reading refuses is counted by why; a good one and a repe
         "{\"name\":\"twin\",\"inputSchema\":{\"type\":\"object\"}}",
     });
     defer list.deinit(gpa);
-    // The engine's `addPage` kept the first `twin` and skipped the second; this counts only what is left.
     try std.testing.expectEqual(@as(usize, 4), list.len());
     const got = try reading(gpa, &list);
     try std.testing.expectEqual(@as(u32, 2), got.kept);
@@ -171,7 +136,6 @@ test "a tool the engine skips for its inputSchema takes no name: the reading kee
         "{\"name\":\"flat\",\"inputSchema\":{}}",
     });
     defer list.deinit(gpa);
-    // The engine skipped the first `a` and kept the second and `flat`; `flat` is the host's to refuse.
     try std.testing.expectEqual(@as(usize, 2), list.len());
     try std.testing.expect(std.mem.find(u8, list.find("a").?.raw, "the good one") != null);
     const got = try reading(gpa, &list);
@@ -219,8 +183,6 @@ test "a name belongs to the first tool that passes the structure check and the r
         try std.testing.expectEqual(@as(usize, 1), store.current.len());
         try std.testing.expect(std.mem.find(u8, store.current.find("a").?.raw, "first") != null);
 
-        // The engine counts the tools it left out, each by its own reason, and the reading of the list it kept finds
-        // nothing more to refuse: the host's count is the sum, and the model gets the one tool.
         const left = added.dropped();
         try std.testing.expectEqual(order.unusable, left.counts[@backingInt(tools.Drop.unusable)]);
         try std.testing.expectEqual(order.repeated, left.counts[@backingInt(tools.Drop.repeated_name)]);
@@ -257,8 +219,6 @@ test "the judge gives the reason read gives, for every tool the structure check 
 
 test "a list an owner without the judge sent holds the refused tool: the reading still refuses it" {
     const gpa = std.testing.allocator;
-    // The engine of such an owner kept the first `a`, which the host refuses, and skipped the second: the host reads what
-    // it was given, and the session that gets the list is no worse than it was.
     var list = try listOf(gpa, &.{ meaningless_a, first_a });
     defer list.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 1), list.len());

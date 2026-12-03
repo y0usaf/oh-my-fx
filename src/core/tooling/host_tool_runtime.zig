@@ -86,16 +86,10 @@ pub const Runtime = struct {
 
             const description_value = entry.object.get("description") orelse return error.InvalidHostTool;
             const schema_value = entry.object.get("inputSchema") orelse return error.InvalidHostTool;
-            // A tool whose calls are safe to run twice says so. Its calls may
-            // run again after a crash, and only its calls run beside others
-            // unless it declares otherwise.
             const idempotent = if (entry.object.get("idempotent")) |value_| switch (value_) {
                 .bool => |declared| declared,
                 else => return error.InvalidHostTool,
             } else false;
-            // A tool that writes is a fence: earlier calls finish before it
-            // starts, and later calls wait for it. A tool that does not say
-            // writes unless it is idempotent.
             const writes = if (entry.object.get("writes")) |value_| switch (value_) {
                 .bool => |declared| declared,
                 else => return error.InvalidHostTool,
@@ -177,8 +171,6 @@ pub const Runtime = struct {
     }
 };
 
-/// Retains a provider tool's model and Gateway contracts without linking its
-/// unreachable local executor into minimal libfx builds.
 pub fn providerProjection(tool: tool_dispatch.Tool) tool_dispatch.Tool {
     std.debug.assert(tool.provider_executed);
     std.debug.assert(tool.write_provider_advertisement_fn != null);
@@ -436,8 +428,6 @@ test "a host tool's decode parses its arguments in the scratch allocator and lea
         .failure => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqualStrings(arguments_json, input.json);
-    // The turn keeps the raw arguments. Their parse, with a decoded copy of
-    // the note, went back when decode returned.
     try std.testing.expect(turn.requested_bytes < input.json.len + 4096);
 }
 

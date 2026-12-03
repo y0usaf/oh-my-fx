@@ -1,13 +1,3 @@
-//! What `fx mcp call list`, `search`, and `help` print: plain text for a
-//! shell command, made from the same search pages and tool schemas the agent's
-//! own toolbox search uses (`tool_search.zig`, `selected_schema.zig`).
-//!
-//! The pages and schemas carry server text encoded for the model
-//! (`model_context_encoding.writeScalar`), so it is decoded first. It comes
-//! from MCP servers, so it is then written the way fx shows any outside text
-//! on a terminal (`text_utils.encodeTerminalSafeInline`: control bytes and
-//! non-printing characters become visible escapes), and every part is
-//! bounded. Pure: it formats bytes it is given.
 const std = @import("std");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -17,41 +7,26 @@ const tool_search = @import("tool_search.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-/// The longest tool name `list`, `search`, and `help` print.
 const max_name_bytes = 256;
-/// The longest reason `list` or `search` gives for finding no tools.
 const max_problem_bytes = 1024;
-/// The longest description on a `list` or `search` line.
 pub const max_line_description_bytes = 160;
-/// The longest tool description `help` prints.
 pub const max_help_description_bytes = 2000;
-/// The longest argument description `help` prints.
 const max_argument_description_bytes = 200;
-/// The most top-level arguments `help` lists, and the widest its name column gets.
 const max_arguments = 64;
 const max_name_column = 40;
-/// How deep `help` spells out nested objects, and how many of their keys.
 const max_type_depth = 3;
 const max_inline_keys = 12;
-/// The most choices `help` lists for one enum or union.
 const max_choices = 12;
-/// The longest literal `help` prints for a `const` or an enum choice.
 const max_literal_bytes = 40;
 
 pub const Page = struct {
-    /// Tools on this page.
     tools: usize,
-    /// Where the next page starts, or null on the last page.
     next_cursor: ?[]const u8,
-    /// Why the page holds no tools, when the search said: a server that needs
-    /// a login, failed, or does not exist.
     problem: ?[]const u8,
 };
 
 pub const PageError = error{ InvalidSearchPage, OutOfMemory, WriteFailed };
 
-/// Writes one `NAME<TAB>DESCRIPTION` line per tool on a search page and says
-/// where the next page starts. Slices in the result borrow from `arena`.
 pub fn writeToolLines(arena: Allocator, out: *Writer, page_json: []const u8) PageError!Page {
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, page_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -81,15 +56,12 @@ pub fn writeToolLines(arena: Allocator, out: *Writer, page_json: []const u8) Pag
     return .{ .tools = written, .next_cursor = next_cursor, .problem = if (written == 0) try pageProblem(arena, page) else null };
 }
 
-/// Why a page holds no tools, as one terminal-safe line: the client prints it.
 fn pageProblem(arena: Allocator, page: std.json.ObjectMap) Allocator.Error!?[]const u8 {
     const raw = try pageProblemText(arena, page) orelse return null;
     const decoded = try model_context_encoding.decodeScalarAlloc(arena, raw);
     return (try text_utils.encodeTerminalSafeInline(arena, decoded, max_problem_bytes)).bytes;
 }
 
-/// The variable a page says is unset. Only a page that names one and says no login can help (`"interactive":false`)
-/// is about a variable; any other page of `authentication_required` is a login.
 fn unsetVariable(required: std.json.ObjectMap) ?[]const u8 {
     const interactive = required.get("interactive") orelse return null;
     if (interactive != .bool or interactive.bool) return null;
@@ -101,7 +73,6 @@ fn pageProblemText(arena: Allocator, page: std.json.ObjectMap) Allocator.Error!?
     if (page.get("authentication_required")) |required| if (required == .object) {
         const server = tool_args.optionalStringArg(required.object, "server") orelse "this server";
         if (unsetVariable(required.object)) |variable| return try tool_search.missingEnvironmentText(arena, server, variable);
-        // The page the bridge asks for (`Request.login_sentence`) carries the sentence `toolbox {open}` says.
         return tool_args.optionalStringArg(required.object, "message") orelse try arena.print("MCP server '{s}' needs a login.", .{server});
     };
     if (tool_args.optionalStringArg(page, "error")) |message| return message;
@@ -121,9 +92,6 @@ fn pageProblemText(arena: Allocator, page: std.json.ObjectMap) Allocator.Error!?
 
 pub const HelpError = error{ InvalidToolSchema, OutOfMemory, WriteFailed };
 
-/// Writes what `help` prints for one tool's schema, `{"name", "description",
-/// "inputSchema"}`: its name and description, then each argument with its
-/// type, `?` when it is optional, and its own description.
 pub fn writeHelp(arena: Allocator, out: *Writer, schema_json: []const u8) HelpError!void {
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, schema_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -134,8 +102,6 @@ pub fn writeHelp(arena: Allocator, out: *Writer, schema_json: []const u8) HelpEr
     if (name.len == 0) return error.InvalidToolSchema;
     try writeSafe(arena, out, name, max_name_bytes);
     try out.writeByte('\n');
-    // The description and the server's instructions are encoded for the
-    // model (`selected_schema.zig`); the arguments' own descriptions are not.
     if (tool_args.optionalStringArg(value.object, "description")) |description| {
         try writeDescription(arena, out, try model_context_encoding.decodeScalarAlloc(arena, description));
     }
@@ -186,7 +152,6 @@ fn isRequired(required: ?std.json.Value, key: []const u8) bool {
     return false;
 }
 
-/// A key as written, or JSON-quoted when it is not a plain name.
 fn writeKey(arena: Allocator, out: *Writer, key: []const u8) WriteError!void {
     const plain = key.len > 0 and for (key) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-' and byte != '$') break false;
@@ -196,8 +161,6 @@ fn writeKey(arena: Allocator, out: *Writer, key: []const u8) WriteError!void {
     try text_utils.writeJsonCompact(safe.bytes, out);
 }
 
-/// A JSON Schema as a short type: `string`, `"a" | "b"`, `number[]`,
-/// `{id: string, done?: boolean}`, or `any` for what it does not spell out.
 fn writeType(arena: Allocator, out: *Writer, schema: std.json.Value, depth: usize) WriteError!void {
     if (schema != .object) return out.writeAll("any");
     const object = schema.object;
@@ -291,15 +254,11 @@ fn writeLiteral(arena: Allocator, out: *Writer, literal: std.json.Value) WriteEr
 
 const WriteError = Writer.Error || Allocator.Error;
 
-/// Writes `text` the way fx shows outside text on one terminal line, at most
-/// `max_bytes` of it.
 fn writeSafe(arena: Allocator, out: *Writer, text: []const u8, max_bytes: usize) WriteError!void {
     const safe = try text_utils.encodeTerminalSafeInline(arena, text, max_bytes);
     try out.writeAll(safe.bytes);
 }
 
-/// Writes a tool's description line by line, each as `writeSafe` does, at
-/// most `max_help_description_bytes` in all.
 fn writeDescription(arena: Allocator, out: *Writer, text: []const u8) WriteError!void {
     var budget: usize = max_help_description_bytes;
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, &std.ascii.whitespace), '\n');
@@ -376,16 +335,13 @@ test "a page for an unset variable names the variable and says nothing of a logi
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // The page the search writes for a server held back on `${FX_KEY}`, not one typed here.
     const held = try tool_search.writeAuthenticationRequired(arena, "keyed", .{ .bearer_environment = "FX_KEY" });
     const cases = [_]struct { page: []const u8, problem: []const u8 }{
         .{ .page = held, .problem = "MCP server 'keyed' needs FX_KEY set before fx starts." },
-        // A page that names no variable, or says a login can help, is a login.
         .{ .page = "{\"tools\":[],\"authentication_required\":{\"server\":\"keyed\",\"interactive\":false,\"message\":\"MCP server 'keyed' needs a login. Ask the user to run fx mcp login keyed in a terminal, then try again.\"}}", .problem = "MCP server 'keyed' needs a login. Ask the user to run fx mcp login keyed in a terminal, then try again." },
         .{ .page = "{\"tools\":[],\"authentication_required\":{\"server\":\"keyed\",\"interactive\":true,\"environment\":\"FX_KEY\",\"message\":\"MCP server 'keyed' needs a login. Ask the user to run fx mcp login keyed in a terminal, then try again.\"}}", .problem = "MCP server 'keyed' needs a login. Ask the user to run fx mcp login keyed in a terminal, then try again." },
         .{ .page = "{\"tools\":[],\"authentication_required\":{\"server\":\"keyed\",\"environment\":\"FX_KEY\",\"message\":\"MCP server 'keyed' needs a login. Ask the user to run fx mcp login keyed in a terminal, then try again.\"}}", .problem = "MCP server 'keyed' needs a login. Ask the user to run fx mcp login keyed in a terminal, then try again." },
         .{ .page = "{\"tools\":[],\"authentication_required\":{\"server\":\"keyed\",\"interactive\":false,\"environment\":7}}", .problem = "MCP server 'keyed' needs a login." },
-        // An empty name still says a variable, never a gap.
         .{ .page = "{\"tools\":[],\"authentication_required\":{\"server\":\"keyed\",\"interactive\":false,\"environment\":\"\"}}", .problem = "MCP server 'keyed' needs a variable set before fx starts." },
     };
     for (cases) |case| {
@@ -443,7 +399,6 @@ test "help bounds deep, wide, and hostile schemas" {
     try writeHelp(arena, &none.writer, "{\"name\":\"t\",\"inputSchema\":{\"type\":\"object\"}}");
     try testing.expectEqualStrings("t\n\nArguments: none; pass {} or nothing.\n", none.written());
 
-    // Nested objects stop at a fixed depth; long enums stop at a fixed count.
     var deep: Writer.Allocating = .init(arena);
     var schema: Writer.Allocating = .init(arena);
     try schema.writer.writeAll("{\"name\":\"t\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":");
@@ -469,7 +424,6 @@ test "text the search encoded for the model reads plainly, and stays terminal-sa
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // As `tool_search.zig` writes a page: each string encoded for the model.
     const description = try model_context_encoding.scalarAlloc(arena, "Ask about a repo\nand get an answer & \"more\" <here>\x1b[2J.");
     var page: Writer.Allocating = .init(arena);
     try page.writer.writeAll("{\"tools\":[{\"name\":\"mcp_deepwiki_ask_wiki_question\",\"description\":");
@@ -493,7 +447,6 @@ test "help decodes the description and server instructions, not the arguments" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // As `selected_schema.zig` merges them: each part encoded, joined raw.
     const encoded_description = try model_context_encoding.scalarAlloc(arena, "Resolves a name.\n\nCall this first & pass \"query\".");
     const encoded_instructions = try model_context_encoding.scalarAlloc(arena, "Docs for <libraries>.");
     const merged = try arena.print("{s}\n\nServer instructions: {s}", .{ encoded_description, encoded_instructions });

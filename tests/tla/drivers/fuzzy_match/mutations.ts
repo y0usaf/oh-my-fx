@@ -1,5 +1,3 @@
-// Planted bugs from tests/tla/fuzzy_match/mutations.json: each must be
-// caught, or the checks that should catch it measure nothing.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -15,7 +13,6 @@ export function loadMutations() {
   return JSON.parse(readFileSync(join(MODEL_DIR, "mutations.json"), "utf8")) as { spec: SpecBug[]; oracle: OracleBug[]; code: CodeBug[] };
 }
 
-/// Runs `tasks` with at most `limit` running at once.
 export async function pool<T>(limit: number, tasks: (() => Promise<T>)[]): Promise<T[]> {
   const results: T[] = new Array(tasks.length);
   let next = 0;
@@ -31,7 +28,6 @@ export async function pool<T>(limit: number, tasks: (() => Promise<T>)[]): Promi
 
 export type SpecBugResult = SpecBug & { caught: boolean; alone: string; full: string };
 
-/// Each spec bug, alone with its expected invariant and with its full config.
 export async function specMutations(dir: string, concurrency = 6, only?: (id: string) => boolean): Promise<SpecBugResult[]> {
   const bugs = loadMutations().spec.filter((bug) => only === undefined || only(bug.id));
   const original = readFileSync(join(SPEC_DIR, "FuzzyMatch.tla"), "utf8");
@@ -57,8 +53,6 @@ type OracleModule = {
 };
 type LibModule = { atoms: (bytes: Uint8Array) => string[] };
 
-/// Copies of oracle.ts and lib.ts in `dir`, with `bug` planted in one of
-/// them, loaded fresh.
 async function loadPlanted(dir: string, bug?: OracleBug): Promise<{ oracle: OracleModule; lib: LibModule }> {
   mkdirSync(dir, { recursive: true });
   const here = import.meta.dirname;
@@ -78,9 +72,6 @@ async function loadPlanted(dir: string, bug?: OracleBug): Promise<{ oracle: Orac
 
 export type OracleVerdict = { handMismatches: string[]; tlcMismatches: number; listingMismatches: number; listings: number; answers: Match[] };
 
-/// Lists built from `random`: consecutive cases' field tuples as items, one
-/// of their queries, alternating ranked and filtered. Every fourth list
-/// repeats one item so equal matches must keep base order.
 export function randomListings(random: Case[], maxItems = 6): { items: Field[][]; query: Uint8Array; mode: "ranked" | "filtered" }[] {
   const lists: { items: Field[][]; query: Uint8Array; mode: "ranked" | "filtered" }[] = [];
   for (let start = 0, n = 0; start + 2 <= random.length; n += 1) {
@@ -96,12 +87,6 @@ export function randomListings(random: Case[], maxItems = 6): { items: Field[][]
 
 const isWordByte = (b: number) => b >= 0x80 || (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a);
 
-/// Lists that make R11 matter. For each ASCII query with two or more word
-/// characters: an item that holds the query as typed, one that holds only
-/// its word characters with a hyphen between each, so it matches by words
-/// at best, and one that does not match. Every list has both of the first
-/// two, in either order, or only the second, so a filtered listing must drop
-/// the near-miss or fall back to it.
 export function floorListings(random: Case[], count = 120): { items: Field[][]; query: Uint8Array; mode: "ranked" | "filtered" }[] {
   const lists: { items: Field[][]; query: Uint8Array; mode: "ranked" | "filtered" }[] = [];
   const name = (bytes: Uint8Array) => ({ bytes, kind: "name" as const });
@@ -121,9 +106,6 @@ export function floorListings(random: Case[], count = 120): { items: Field[][]; 
   return lists;
 }
 
-/// The planted or real oracle's answers on `edge` and `random`, judged
-/// against the hand expectations and, on the real encoding, by TLC: every
-/// match, and the listings `randomListings` and `floorListings` build.
 export async function judgeOracle(dir: string, edge: Case[], random: Case[], bug?: OracleBug): Promise<OracleVerdict> {
   const { oracle, lib } = await loadPlanted(join(dir, "copy"), bug);
   const atomItem = (fields: Field[]) => fields.map((f) => ({ text: lib.atoms(f.bytes), kind: f.kind }));

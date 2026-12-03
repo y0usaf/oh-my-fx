@@ -1,56 +1,20 @@
 #!/usr/bin/env bun
-// Drives libfx's real durable code on local() with slow chunk writes, and has
-// TLC check each run against tests/tla/sdk/UiStreamOrder.tla through
-// UiStreamOrderTrace.tla, with the constants of local() as it is now: one
-// chunk per call, a World that lands them in any order, and a reader that
-// lists every chunk on disk.
-//
-//   bun tests/tla/drivers/sdk/ui-order.ts                       # every named edge case
-//   bun tests/tla/drivers/sdk/ui-order.ts --scenario slow-first # one of them
-//   bun tests/tla/drivers/sdk/ui-order.ts --fuzz 20 --seed 7    # seeded random schedules
-//   bun tests/tla/drivers/sdk/ui-order.ts --scenario-file f.json # a saved case
-//   bun tests/tla/drivers/sdk/ui-order.ts --old-model           # check the model against the code before the fix
-//
-// A scenario is a scripted harness (no model, no fx process, nothing leaves
-// the machine) whose turn pushes its words in waves, on a local() folder in
-// the temp folder, and the delay of each word's chunk write. The delay is
-// the whole fault: the chunk's bytes are the ones libfx wrote, and it lands
-// late. The run's events are what libfx asked the World to write, when
-// each call returned, and what a reader open from the start showed.
-//
-// Besides TLC, each run checks what a viewer sees directly: the live reader,
-// the turn's own events, a reader that comes after, and a reconnect from the
-// middle show the words in order, and libfx called the World with one chunk
-// at a time. A scenario's events, observed module, and TLC log go to a
-// folder under FX_TLA_OUT or the system temp folder. A rejected or failed
-// fuzz case is saved there as scenario.json. Exits 1 when a run is rejected.
-//
-// With --old-model the run is checked against libfx as it was before the fix
-// (a batch in one writeMulti call), the model of UiStreamOrder-ParallelMulti.
-// It shows the trace and the model agree on what the old code did, a reader
-// that showed a late chunk after the ones behind it included: TLC must accept
-// the run, and what the viewer saw is only reported. Run it on a checkout
-// without the fix.
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TLA_ROOT, outDir, runTlc, writeJson } from "../lib/tlc";
-// libfx's modules are plain JavaScript.
 import { createDurableAgentFactory, memory } from "../../../../sdk/durable.js";
 import { local } from "../../../../sdk/durable/local.mjs";
 import { burstHarness, burstWord, slowChunkWrites, watchStreamWrites } from "../../../../sdk/tests/ui-order-fixtures.mjs";
 
-// No fx process runs here; these keep anything libfx reads off the developer's profile.
 process.env.FX_SOUND = "0";
 process.env.FX_DISABLE_KEYCHAIN = "1";
 process.env.FX_HOME = mkdtempSync(join(tmpdir(), "fx-ui-order-home-"));
 
 type Scenario = {
   name: string;
-  // The words each wave pushes; a wave comes `gapMs` after the one before it.
   waves: number[];
   gapMs?: number;
-  // Word index to the milliseconds its chunk write is late.
   slow: Record<number, number>;
 };
 type Observed = { op: "issue"; chunks: number[] } | { op: "return" } | { op: "deliver"; chunk: number };
@@ -62,9 +26,6 @@ const option = (name: string) => {
   return at >= 0 ? args[at + 1] : undefined;
 };
 
-// Word index 0 is written alone: libfx sends the first line at once and the
-// ones pushed while it is written as the next batch. So word 1 is the first
-// chunk of the batch, and the last word is its last.
 const named: Scenario[] = [
   { name: "slow-first", waves: [6], slow: { 1: 300 } },
   { name: "slow-middle", waves: [6], slow: { 3: 300 } },
@@ -76,7 +37,6 @@ const named: Scenario[] = [
   { name: "no-fault", waves: [6], slow: {} },
 ];
 
-// Seeded, so a failing schedule can be run again: mulberry32.
 function random(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -103,10 +63,8 @@ function fuzzScenarios(count: number, seed: number): Scenario[] {
 const tla = (value: unknown): string =>
   Array.isArray(value) ? `<<${value.map(tla).join(", ")}>>` : typeof value === "string" ? JSON.stringify(value) : String(value);
 
-// A line's identity: no two lines of a scenario's turn share a type and a word.
 const keyOf = (event: { type: string; delta?: string }) => `${event.type}:${event.delta ?? ""}`;
 
-// The lines a stream shows, read until `count` have come or it goes quiet.
 async function readLines(stream: ReadableStream<Uint8Array>, count: number, onLine: (line: Record<string, any>) => void = () => {}) {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -136,7 +94,7 @@ async function runScenario(scenario: Scenario, root: string) {
   mkdirSync(root, { recursive: true });
   const dir = mkdtempSync(join(tmpdir(), "fx-ui-order-"));
   const words = scenario.waves.reduce((sum, count) => sum + count, 0);
-  const total = words + 2; // the turn's start and end lines, and a line per word
+  const total = words + 2;
   const markers = Object.entries(scenario.slow).map(([index, ms]) => [`"delta":"${burstWord(Number(index))} "`, ms] as const);
   const slow = slowChunkWrites((text: string) => markers.find(([marker]) => text.includes(marker))?.[1] ?? 0);
   const observed: Observed[] = [];
@@ -209,7 +167,6 @@ async function runScenario(scenario: Scenario, root: string) {
     "INVARIANT NotAllMatched",
     "",
   ].join("\n"));
-  // The search ends where no step is left, so a rejected run is not a deadlock.
   const run = await runTlc(root, "UiStreamOrderTrace.tla", "trace.cfg", ["UiStreamOrder.tla", "UiStreamOrderTrace.tla"], join(TLA_ROOT, "sdk"), ["-deadlock"]);
   const accepted = run.violated === "NotAllMatched";
   if (!accepted) problems.push(`TLC rejected the run: the model with ${oldModel ? "the old" : "local()'s"} constants cannot take its ${observed.length} events`);
@@ -241,7 +198,6 @@ for (const scenario of scenarios) {
   writeJson(join(root, "scenario.json"), scenario);
   const took = ((performance.now() - started) / 1000).toFixed(1);
   if (oldModel) {
-    // What the viewer saw is a finding here; only TLC's verdict counts.
     const modelProblems = result.problems.filter((problem) => problem.startsWith("TLC rejected") || problem.startsWith("the run failed"));
     if (modelProblems.length > 0) rejected += 1;
     console.log(`${modelProblems.length === 0 ? "ACCEPTED" : "REJECTED"} ${scenario.name} by the old model (${took}s)${result.problems.length > modelProblems.length ? `; the code showed:\n  ${result.problems.filter((problem) => !modelProblems.includes(problem)).join("\n  ")}` : ""}`);

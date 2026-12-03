@@ -44,7 +44,6 @@ Runs: 0 -> 4113
 ==============================
 """
 
-# What Zig 0.17 prints, with exit status 0, when fuzzing finds a failure.
 FAILED_ROUND = (
     "error: test 'gateway.sse.test.provider framing fuzzes chunk-invariant event data' "
     "exited with code 1; input saved to '.zig-cache/f/crash'\n" + CLEAN_ROUND
@@ -57,8 +56,6 @@ def write_input_file(path: pathlib.Path, payload: bytes, padding: int = 64) -> N
 
 
 class FakeRunner:
-    """Answers `zig build fuzz` calls from a script of outcomes. Replays fail
-    when the target's corpus folder holds the bad input."""
 
     def __init__(self, rounds: list[Outcome], bad_input: bytes | None = None) -> None:
         self.rounds = rounds
@@ -110,17 +107,12 @@ class RegistryTests(unittest.TestCase):
                     self.assertIn(f'@import("{files[0].relative_to(src).as_posix()}")', fuzz_root)
 
     def test_fuzz_root_imports_each_file_once(self) -> None:
-        # The membership check above passes when a file is imported twice, so
-        # a copied import line would go unseen.
         fuzz_root = (fuzz_nightly.REPO_ROOT / "src" / "fuzz_targets.zig").read_text()
         code = "\n".join(line for line in fuzz_root.splitlines() if not line.lstrip().startswith("//"))
         imports = re.findall(r'@import\("([^"]+)"\)', code)
         self.assertEqual([], sorted({path for path in imports if imports.count(path) > 1}))
 
     def test_every_target_filter_selects_only_its_fuzz_test(self) -> None:
-        # `zig build fuzz` keeps each test whose name contains a registered
-        # name, and confirm_reproducer replays raw candidates that way, so any
-        # other test it keeps can fail on a harmless candidate and be blamed.
         named_test = re.compile(r'^[ \t]*test\s+"((?:[^"\\\n]|\\.)*)"', re.MULTILINE)
         names = [name for path in (fuzz_nightly.REPO_ROOT / "src").rglob("*.zig") for name in named_test.findall(path.read_text())]
         for target in load_targets():
@@ -352,7 +344,6 @@ class DebugFuzzCheckTests(unittest.TestCase):
 
     def test_rejects_failing_input_even_when_zig_exits_zero(self) -> None:
         outcome = Outcome(FAILED_ROUND + "Coverage: 0/25057 -> 904/25057 (3.61%)\n", 0)
-        # Old workflow step only checked returncode == 0 and would pass here.
         self.assertEqual(0, outcome.returncode)
 
         status, _ = check_debug_fuzz(
@@ -363,7 +354,6 @@ class DebugFuzzCheckTests(unittest.TestCase):
 
     def test_rejects_missing_fuzz_test_line_even_when_zig_exits_zero(self) -> None:
         outcome = Outcome(self.MISSING_TEST_ROUND, 0)
-        # Old workflow step only checked returncode == 0 and would pass here.
         self.assertEqual(0, outcome.returncode)
 
         status, _ = check_debug_fuzz(
@@ -375,7 +365,6 @@ class DebugFuzzCheckTests(unittest.TestCase):
     def test_rejects_zero_or_missing_coverage_even_when_zig_exits_zero(self) -> None:
         for output in (self.ZERO_COVERAGE_ROUND, CLEAN_ROUND):
             outcome = Outcome(output, 0)
-            # Old workflow step only checked returncode == 0 and would pass here.
             self.assertEqual(0, outcome.returncode)
 
             status, _ = check_debug_fuzz(

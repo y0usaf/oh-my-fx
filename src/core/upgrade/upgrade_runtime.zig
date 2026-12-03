@@ -158,8 +158,6 @@ fn workerErrorToRunError(err: UpgradeError) RunError {
     };
 }
 
-/// How a transfer that failed ends the upgrade. A cancel the person made stays
-/// a cancel, not a failed fetch or download (RULES.md R2.4).
 fn transferFailure(err: anyerror, otherwise: UpgradeError) UpgradeError {
     return if (err == error.Cancelled) .cancelled else otherwise;
 }

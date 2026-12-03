@@ -1,26 +1,3 @@
-// Runs the built fx binary along tests/tla/skills/SkillWalk.tla and has TLC
-// check every run it observes (SkillWalkTrace.tla).
-//
-// Each run builds one folder layout under the system temp folder: a chain of
-// folders f0/f1/.../f<depth>, each with its own skill in
-// `skills/walk-p<i>/SKILL.md` (a workspace-only root, so no global root can
-// list it), and runs `fx ask` from the deepest folder against a local fake
-// gateway. HOME is one of the chain folders, a folder beside the chain, or a
-// folder beside a chain folder whose path is a string prefix of it (`.../f`
-// beside `.../f1`). Every subset of the chain folders holds `.git`: a
-// directory from `git init` at even depths, a linked-worktree `.git` file at
-// odd ones. The driver runs every layout up to --depth, reads which chain
-// skills the first request advertised, and has TLC replay the runs through the
-// model's own Walk action. --self-check also replays them through the model of
-// fx before the change (Rule = "today"), which must reject them.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/skills/driver.ts
-//   bun tests/tla/drivers/skills/driver.ts --self-check
-//   bun tests/tla/drivers/skills/driver.ts --depth 3 --jobs 8
-//
-// Exit codes: 0 every run accepted (and the self-check rejected), 1 a run the
-// model cannot produce, 2 a toolchain, build, or harness failure.
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { binary, targetHelpers, testEnvironment } from "../lib/context";
@@ -71,7 +48,6 @@ function layouts(maxDepth: number): Layout[] {
   return result;
 }
 
-/// The nearest folder at or above `path` that holds `.git`, or null.
 function repositoryAbove(path: string): string | null {
   let current = path;
   for (;;) {
@@ -79,7 +55,6 @@ function repositoryAbove(path: string): string | null {
       lstatSync(join(current, ".git"));
       return current;
     } catch {
-      // No .git here.
     }
     const parent = dirname(current);
     if (parent === current) return null;
@@ -210,7 +185,6 @@ async function runTrace(observations: Observation[], rule: string, parent: strin
   return { verdict: "TOOL_ERROR", dir };
 }
 
-// The first observation the model cannot produce: the shortest rejected prefix.
 async function firstMismatch(observations: Observation[], rule: string, parent: string): Promise<Observation | null> {
   let low = 1;
   let high = observations.length;
@@ -234,7 +208,6 @@ async function main(): Promise<number> {
   const scratch = realpathSync(join(out, "."));
   mkdirSync(join(scratch, "layouts"), { recursive: true });
   const layoutsRoot = join(scratch, "layouts");
-  // A repository above the layouts would be the nearest one for every layout.
   const outer = repositoryAbove(layoutsRoot);
   if (outer) {
     console.log(`TOOL_ERROR: ${layoutsRoot} is inside the repository at ${outer}; set FX_TLA_OUT to a folder outside any repository`);
@@ -248,8 +221,6 @@ async function main(): Promise<number> {
     while (next < cases.length) {
       const index = next++;
       let observation = await runLayout(helpers, `layout${index}`, cases[index]!, layoutsRoot);
-      // A run that never reached the gateway says nothing about the walk; it
-      // runs once more and then counts as a harness failure.
       if (observation.evidence.requests !== 1 || !observation.evidence.answered) {
         console.log(`harness retry: ${observation.id} ${JSON.stringify(observation.evidence)}`);
         observation = await runLayout(helpers, `layout${index}`, cases[index]!, layoutsRoot);

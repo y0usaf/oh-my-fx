@@ -298,7 +298,6 @@ async function installedWorkerMain() {
     }[config.mode]);
     const factoryError = await expectedError(() => esm.createFxEngine({ backend: "native", apiKey: "test-placeholder" }));
     assert.ok(factoryError.code, "factory error must preserve a code");
-    // An uninstalled platform package is named, with how to install it.
     if (config.mode === "fault-missing-package") {
       assert.match(reason.message, new RegExp(`the native addon package ${config.nativePackage} for .* is not installed`));
       assert.ok(factoryError.message.includes(`Install ${config.nativePackage}`), factoryError.message);

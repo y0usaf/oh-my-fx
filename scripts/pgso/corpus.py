@@ -58,8 +58,6 @@ class Scenario:
     allow_keychain: bool
     test_file: str | None
     profile_runs: int = 1
-    # The exit code a direct command must return, such as 1 for a doctor
-    # run in a training home that has no credential.
     expected_exit: int = 0
 
 
@@ -522,7 +520,6 @@ def _prepare_runtime_home(
         "set-option -g history-limit 100000\n",
         encoding="utf-8",
     )
-    # Only macOS has a Keychain; on Linux fx keeps keys in its profile file.
     if allow_keychain and sys.platform == "darwin":
         source = pathlib.Path.home() / "Library" / "Keychains"
         if not source.is_dir():
@@ -750,11 +747,6 @@ def run_corpus(
     startup_profile_dir: pathlib.Path | None = None,
     startup_profile_keeper: Callable[..., None] = keep_startup_profile,
 ) -> CorpusResult:
-    """Train on every scenario and merge its raw profiles into `merged_profile`.
-
-    Each of `startup_scenarios` also keeps its own merged profile in
-    `startup_profile_dir`, which the startup exemption reads.
-    """
     missing = set(startup_scenarios) - {scenario.name for scenario in corpus.scenarios}
     if missing:
         raise PgsoError(f"startup scenarios are missing from the corpus: {sorted(missing)}")

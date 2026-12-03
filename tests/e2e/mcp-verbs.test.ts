@@ -9,8 +9,6 @@ import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { logLines, onlySessionId } from "./saved-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
-// `fx mcp`. Sign-in is covered in mcp-auth.test.ts.
-
 const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 
 let cleanup: string | null = null;
@@ -65,8 +63,6 @@ const fixtureServer = (extra: Record<string, unknown> = {}) => ({
 
 const lineWith = (pane: string, text: string) => pane.split("\n").find((line) => line.includes(text)) ?? "";
 
-// fx's working marker blinks on the line that says `text`: lit, then its two
-// columns blank with the words in place, then lit again.
 async function markerBlinks(session: TmuxSession, text: string) {
   await session.waitForPane((pane) => lineWith(pane, text).includes(`• ${text}`), 5_000);
   await session.waitForPane((pane) => lineWith(pane, text).includes(`  ${text}`) && !lineWith(pane, text).includes("•"), 5_000);
@@ -75,7 +71,6 @@ async function markerBlinks(session: TmuxSession, text: string) {
 
 describe("fx mcp", () => {
   test("add writes each file and keeps every key it doesn't know", async () => {
-    // Raw text, so the number's spelling reaches fx as written.
     const root = createRoot('{"theme":"dark","mcp":{"old":{"command":"true","environment":{"A":"1"},"startup_timeout_ms":1.50}}}');
     writeFileSync(root.projectPath, '{"mcpServers":{},"note":"shared"}');
     chmodSync(root.projectPath, 0o640);
@@ -127,8 +122,6 @@ describe("fx mcp", () => {
     expect(notUrl.stderr).toStartWith("'mcp.example' isn't a URL. A stdio server's command goes after --.\n");
   });
 
-  // Fx never edits a linked file. Replacing a link forks the file it
-  // points to, and following one could write outside the project.
   test("add and remove refuse a linked config file and name what it points to", async () => {
     const root = createRoot();
     const shared = join(root.workspace, "shared");
@@ -147,7 +140,6 @@ describe("fx mcp", () => {
     expect(lstatSync(root.projectPath).isSymbolicLink()).toBe(true);
     expect(readFileSync(target, "utf8")).toBe(text);
 
-    // A hard link would fork the same way.
     rmSync(root.projectPath);
     linkSync(target, root.projectPath);
     const hard = await mcp(root, "add", "--project", "two", "--", "true");
@@ -155,7 +147,6 @@ describe("fx mcp", () => {
     expect(hard.stderr).toBe("Couldn't add two to .mcp.json: it has another hard link, and fx edits only a plain file; edit it by hand.\n");
     expect(readFileSync(target, "utf8")).toBe(text);
 
-    // The profile's own replace refuses a link too, and says so the same way.
     const profileTarget = join(shared, "profile.json");
     writeFileSync(profileTarget, "{}");
     symlinkSync(profileTarget, root.profilePath);
@@ -204,7 +195,6 @@ describe("fx mcp", () => {
     ]);
     expect(servers[4]).toMatchObject({ source: "project", file: root.projectPath, transport: "stdio", tools: null, error: null });
 
-    // A server whose ${VAR} isn't set is skipped, and list says why.
     writeFileSync(root.projectPath, JSON.stringify({ mcpServers: { docs: { command: "x", args: ["${FX_VERBS_UNSET}"] } } }));
     await mcp(root, "approve", "docs");
     const noted = await mcp(root, "list");
@@ -212,8 +202,6 @@ describe("fx mcp", () => {
     expect(noted.stderr).toBe("note: .mcp.json server 'docs' field argument requires environment variable 'FX_VERBS_UNSET'; set it or use ${FX_VERBS_UNSET:-default}.\n");
     expect(noted.stdout).not.toContain("docs");
 
-    // fx won't send a token written into an Authorization header: that
-    // server is skipped, and the note says where the token goes.
     writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { bad: { type: "http", url: "https://b/mcp", headers: { Authorization: "Bearer x" } } } }));
     const refused = await mcp(root, "list");
     expect(refused.code).toBe(0);
@@ -251,16 +239,12 @@ describe("fx mcp", () => {
     expect(unknown.stderr).toBe("No MCP server named nope. fx mcp list shows them.\n");
   });
 
-  // What fx refuses in a server's answer to tools/list, and the words it gives for each. The reply is raw text after the
-  // request id, so a repeated key reaches fx as written.
   const refusedLists: [string, string, string][] = [
     ["`tools` is no list", '"result":{"resultType":"complete","tools":7}', '"tools" is not a list'],
     ["`tools` is written twice", '"result":{"resultType":"complete","tools":[],"tools":[]}', "a field is written twice"],
     ["`tools` is written twice, once with an escape", '"result":{"resultType":"complete","tools":[],"t\\u006fols":[]}', "a field is written twice"],
     ["the server answers with an error", '"error":{"code":-32603,"message":"Internal error"}', "the server answered the list with an error"],
     ["the answer is no finished list", '"result":{"resultType":"input_required","inputRequests":{}}', "the server's answer was not a finished list"],
-    // The reply is matched to the list by its id, which comes first, and then fx cannot read the rest. It says so, not that the server
-    // answered with an error, and it does not wait 30 seconds for the list.
     ["the reply goes wrong after its id: not JSON", '"result":{"resultType":"complete","tools":[]},"extra":nope', "the answer is not a readable tool list"],
     [
       "the reply goes wrong after its id: nested past the engine's limit",
@@ -275,7 +259,6 @@ describe("fx mcp", () => {
       const root = createRoot({ mcpServers: { fixture: fixtureServer({ env: { FX_MCP_LIST_REPLY: reply } }) } });
       const text = await mcp(root, "show", "fixture");
       expect(text.stderr).toBe("");
-      // The server works, so the exit stays 0.
       expect(text.code).toBe(0);
       expect(text.stdout).toStartWith(`fixture\n  status     ready, tool list refused\n  tool list  refused: ${why}\n  version    2026-07-28\n  transport  stdio\n`);
       expect(text.stdout).not.toContain("0 tools");
@@ -283,13 +266,10 @@ describe("fx mcp", () => {
       const json = await mcp(root, "show", "fixture", "--json");
       expect(json.code).toBe(0);
       const shown = JSON.parse(json.stdout);
-      // `error` is what says a server is down, and this one is not; `status` and `tools` keep their meaning.
       expect(shown).toMatchObject({ name: "fixture", status: "ready", error: null, tools_error: why, tools: [] });
     }, 30_000);
   }
 
-  // The reply's id comes after what fx cannot read, so the line names no request. Nothing tells which list it answers: the
-  // list waits out the 30-second grace, as every request in flight does, and then fx says it could not read the list.
   const unnamedLists: [string, string, "text" | "json"][] = [
     ["not JSON before the id", '{"jsonrpc":"2.0","result":{"resultType":"complete","tools":[]},"extra":nope,"id":{id}}', "text"],
     ["nested past the engine's limit before the id", `{"jsonrpc":"2.0","result":{"resultType":"complete","tools":[]},"extra":${"[".repeat(3000)}${"]".repeat(3000)},"id":{id}}`, "json"],
@@ -310,7 +290,6 @@ describe("fx mcp", () => {
         expect(shown.stdout).toStartWith(`fixture\n  status     ready, tool list refused\n  tool list  refused: ${UNREADABLE}\n`);
         expect(shown.stdout).not.toContain("0 tools");
       }
-      // The wait is the grace: not at once, as a line with an id would, and far short of the 5 minutes an operation waits.
       expect({ late: seconds > 28, early: seconds < 55 }).toEqual({ late: true, early: true });
     }, 90_000);
   }
@@ -322,7 +301,6 @@ describe("fx mcp", () => {
     expect(text.stdout).not.toContain("tool list");
     expect(JSON.parse((await mcp(good, "show", "fixture", "--json")).stdout)).toMatchObject({ status: "ready", error: null, tools_error: null });
 
-    // A tool whose `name` is written twice is dropped and the list is still the server's answer: nothing is refused.
     const dropped = createRoot({
       mcpServers: {
         fixture: fixtureServer({ env: { FX_MCP_LIST_REPLY: '"result":{"resultType":"complete","tools":[{"name":"a","name":"b","inputSchema":{"type":"object"}}]}' } }),
@@ -343,10 +321,8 @@ describe("fx mcp", () => {
     expect(text.stderr).toBe("");
     expect(text.code).toBe(0);
     const lines = text.stdout.split("\n");
-    // A tool with no description line ends at its name: no padding follows it.
     expect(lines).toContain("    vt_only");
     expect(lines).toContain("    ff_first_line");
-    // `ff_first_line` is the widest name at 13 columns, so `wrapped` is padded to that column before its description.
     expect(lines).toContain(`    wrapped${" ".repeat(8)}Reads a file.`);
 
     const json = await mcp(root, "show", "fixture", "--json");
@@ -357,7 +333,6 @@ describe("fx mcp", () => {
     expect(shown.tools).toContainEqual({ name: "wrapped", description: "Reads a file." });
   }, 30_000);
 
-  // What fx leaves out of a list is told beside the status, not only traced: how many, and the one reason they share.
   test("show says how many tools fx left out of a list and why, in text and in --json", async () => {
     let deepSchema: unknown = { type: "string" };
     for (let level = 0; level < 70; level += 1) deepSchema = { type: "object", properties: { a: deepSchema } };
@@ -365,16 +340,10 @@ describe("fx mcp", () => {
     const twice = '{"name":"twice","name":"again","inputSchema":{"type":"object"}}';
     const sameName = '{"name":"good","description":"the second","inputSchema":{"type":"object"}}';
     const tooDeep = JSON.stringify({ name: "deep", inputSchema: deepSchema });
-    // The engine skips a tool whose `inputSchema` is missing or no object (`noSchema`, `listSchema`). The host's reading
-    // refuses the tools the engine keeps and fx can't use: `odd` has a `description` that is no text, `flat` an `inputSchema`
-    // of `{}`, which does not say `"type":"object"`. A tool either leaves out is in the count and in no list.
     const odd = '{"name":"odd","description":7,"inputSchema":{"type":"object"}}';
     const flat = '{"name":"flat","inputSchema":{}}';
     const noSchema = '{"name":"noSchema"}';
     const listSchema = '{"name":"listSchema","inputSchema":[]}';
-    // fx leaves out a name written with an escape and does not decode it: a tool's name is a slice of the server's own
-    // bytes. It says so, which is not "a name or schema is missing": the name is there. An empty or missing name, or a
-    // schema that is no object, keeps those words.
     const escapedLetter = '{"name":"ec\\u0068o","inputSchema":{"type":"object"}}';
     const escapedAccent = '{"name":"\\u00e9","inputSchema":{"type":"object"}}';
     const escapedQuote = '{"name":"a\\"b","inputSchema":{"type":"object"}}';
@@ -412,14 +381,11 @@ describe("fx mcp", () => {
       else expect(text.stdout).toContain(`  left out   ${one.text}\n`);
       const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
       expect(shown).toMatchObject({ status: "ready", tools_error: null, tools_left_out: one.json });
-      // What is counted is what is listed: a tool left out is in no list.
       expect(shown.tools.map((tool: { name: string }) => tool.name)).toEqual(["good"]);
       expect(JSON.parse((await mcp(root, "list", "--json")).stdout).servers[0]).toHaveProperty("tools_left_out");
     }
   }, 120_000);
 
-  // A tool the engine skips because its `inputSchema` is missing or no object takes no name, so a later good tool of the
-  // same name is the one that is listed, counted, and given to the model.
   const skippedFirstTools = [
     { form: "no inputSchema", first: '{"name":"a"}' },
     { form: "a null inputSchema", first: '{"name":"a","inputSchema":null}' },
@@ -452,7 +418,6 @@ describe("fx mcp", () => {
       });
       expect(asked.code).toBe(0);
       const told = activeGateway.requests[2]?.body ?? "";
-      // Only the good tool has a description, so the list the command printed holds the good one.
       expect(told).toContain("mcp_fixture_a");
       expect(told).toContain("the good one");
       expect(told).toContain("MODERN_MCP_TOOL_RESULT");
@@ -460,8 +425,6 @@ describe("fx mcp", () => {
     }, 90_000);
   }
 
-  // A tool whose name is written with an escape is left out and takes no name, so a good tool whose name is the decoded
-  // one is the one that is listed, counted, and given to the model, whatever the order.
   const escapedFirstTools = [
     { form: "before the good tool", order: (escaped: string, good: string) => `${escaped},${good}` },
     { form: "after the good tool", order: (escaped: string, good: string) => `${good},${escaped}` },
@@ -494,7 +457,6 @@ describe("fx mcp", () => {
         timeoutMs: 60_000,
       });
       expect(asked.code).toBe(0);
-      // The search found the good tool, and only it.
       const searched = activeGateway.requests[2]?.body ?? "";
       expect(searched).toContain("mcp_fixture_a");
       expect(searched).toContain("the good one");
@@ -506,9 +468,6 @@ describe("fx mcp", () => {
     }, 90_000);
   }
 
-  // A tool whose `inputSchema` is an object passes the engine, but the host's reading refuses one it can't use, such as an
-  // `inputSchema` of `{}`. A name is taken only by a tool that passes both: the first one of a name that does is kept, the
-  // others are left out as "a name is used by two tools", and a tool the reading refuses keeps its own reason.
   const meaninglessA = '{"name":"a","description":"the meaningless one","inputSchema":{}}';
   const firstGoodA = '{"name":"a","description":"the first good one","inputSchema":{"type":"object"}}';
   const secondGoodA = '{"name":"a","description":"the second good one","inputSchema":{"type":"object"}}';
@@ -533,7 +492,6 @@ describe("fx mcp", () => {
       expect(text.stdout).toContain(`  left out   ${leftOut}\n`);
       const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
       expect(shown).toMatchObject({ status: "ready", tools_left_out: { count, reason } });
-      // The first tool that passes both checks is the one kept.
       expect(shown.tools).toEqual([{ name: "a", description: "the first good one" }]);
 
       const activeGateway = startFakeGateway([
@@ -556,7 +514,6 @@ describe("fx mcp", () => {
       expect(told).toContain("MODERN_MCP_TOOL_RESULT");
       expect(told).not.toContain("No tool named mcp_fixture_a");
 
-      // The server got the model's call, by the name `a`.
       const calls = readFileSync(wireLog, "utf8")
         .split("\n")
         .filter(Boolean)
@@ -581,9 +538,6 @@ describe("fx mcp", () => {
     }
   }, 30_000);
 
-  // An HTTP server that answers `tools/list` with a status: 403 is refused, 429 and 503 are temporary and say so. The
-  // refusal's words are the same in `show`, its JSON, the `/mcp` screen and what the model is told. `list` never connects, so
-  // it has no list to say.
   const listStatuses = [
     { mode: "list_http_403", state: "tool list refused", detail: "refused", words: "the server answered the list with HTTP 403" },
     { mode: "list_http_429", state: "tool list unavailable (HTTP 429)", detail: "unavailable", words: "the server answered the list with HTTP 429, which is temporary" },
@@ -601,7 +555,6 @@ describe("fx mcp", () => {
         const shown = JSON.parse((await mcp(root, "show", "web", "--json")).stdout);
         expect(shown).toMatchObject({ status: "ready", error: null, tools_error: one.words, tools: [] });
 
-        // The model is told the same words, not that the server is unavailable.
         const activeGateway = startFakeGateway([
           fakeGatewayToolCall("search_web", "toolbox", { search: "web tools", server: "web" }),
           fakeGatewayToolCall("search_any", "toolbox", { search: "weather forecast" }),
@@ -615,7 +568,6 @@ describe("fx mcp", () => {
           timeoutMs: 60_000,
         });
         expect(asked.code).toBe(0);
-        // A search of the server, a search of every server and `fx mcp call list` each tell it the refusal's words.
         const told = activeGateway.requests[3]?.body ?? "";
         expect(told.split(`MCP server 'web' is unavailable: ${one.words}`).length - 1).toBeGreaterThanOrEqual(3);
         expect(told).not.toContain("is unavailable: the server is unavailable");
@@ -649,8 +601,6 @@ describe("fx mcp", () => {
     }, 90_000);
   }
 
-  // A stdio server whose first process dies and whose second is ready and refuses its list. The engine keeps the crash
-  // after the server is back, but the server is not down: the model is told the refusal, as `show` says it.
   test("tells the model the refusal of a server that crashed once and is ready again, not its old crash", async () => {
     const root = createRoot();
     const marker = join(root.workspace, "started");
@@ -664,9 +614,6 @@ describe("fx mcp", () => {
         },
       },
     }));
-    // Wait until the second process has started, then until `show` says the server is ready with its list refused. Each wait
-    // has a deadline and says which one ran out. The failure word is written in two pieces so that only the output has it,
-    // not this command, which the model's request carries too.
     const wait = [
       `for i in $(seq 1 150); do [ -e "${marker}.ready" ] && break; sleep 0.2; done`,
       `[ -e "${marker}.ready" ] || { echo "WAIT_FAIL""ED the second process never started"; exit 1; }`,
@@ -690,13 +637,10 @@ describe("fx mcp", () => {
     expect(existsSync(`${marker}.ready`)).toBe(true);
     const told = activeGateway.requests[4]?.body ?? "";
     expect(told).not.toContain("WAIT_FAILED");
-    // The first search met the crash and says it. The two after the server is back say the refusal and not the crash.
     expect(told.split("MCP server 'web' is unavailable: its process exited").length - 1).toBeLessThanOrEqual(1);
     expect(told.split("MCP server 'web' is unavailable: a field is written twice").length - 1).toBeGreaterThanOrEqual(2);
   }, 120_000);
 
-  // The `/mcp` list gives each row the words of its status that fit: under 33 columns the whole words of a refused list
-  // do not, so a row says its kind in fewer. At the widths this test uses, from 27 columns, no cut takes the word that says it.
   test.skipIf(!tmuxAvailable())("the /mcp list says a refused and an unavailable tool list in rows that fit at 30, 33, 60 and 200 columns", async () => {
     const refused = startModernMcpHttpFixture("list_http_403");
     const waiting = startModernMcpHttpFixture("list_http_503");
@@ -734,8 +678,6 @@ describe("fx mcp", () => {
     }
   }, 180_000);
 
-  // The server answered `tools/list`, but not with a JSON-RPC message: a status that no other flow reads, or a page
-  // that is no JSON. That is an answer fx refuses, not a server that gave none.
   const httpAnswers = [
     ["list_http_500", "the server answered the list with HTTP 500"],
     ["list_html_200", "the list is not valid JSON"],
@@ -765,7 +707,6 @@ describe("fx mcp", () => {
   });
 
   test("a variable a header can't carry holds its server back instead of aborting fx", async () => {
-    // Nothing listens on port 1, and nothing should be sent there.
     const root = createRoot({
       mcp: {
         token: { type: "http", url: "http://127.0.0.1:1/mcp", bearer_token_env: "FX_VERBS_TOKEN" },
@@ -816,7 +757,6 @@ describe("fx mcp", () => {
     expect(gone.code).toBe(1);
     expect(gone.stderr).toBe("No MCP server named solo in ~/.fx/mcp.json or .mcp.json.\n");
 
-    // `--global` names ~/.fx/mcp.json.
     const global = await mcp(root, "remove", "--global", "twin");
     expect(global.code).toBe(0);
     expect(JSON.parse(readFileSync(root.profilePath, "utf8"))).toEqual({ mcpServers: {}, other: 1 });
@@ -843,7 +783,6 @@ describe("fx mcp", () => {
     const all = await mcp(root, "approve", "--all");
     expect(all.code).toBe(0);
     expect(all.stdout).toBe("Approved docs, which runs: node 'docs server.js'\n");
-    // `--all` approves the servers it shows, not a server added later.
     const settings = JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8"));
     expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: ["docs"], disabledMcpjsonServers: ["web"] });
 
@@ -922,7 +861,6 @@ describe("fx mcp", () => {
 
 describe("/mcp in the shell", () => {
   test.skipIf(!tmuxAvailable())("/mcp list and /mcp show say when fx refused a server's tool list", async () => {
-    // The shell can ask questions, so it says so to servers, and the fixture expects that.
     const root = createRoot({ mcpServers: { fixture: fixtureServer({ env: { FX_MCP_EXPECT_ELICITATION: "both", FX_MCP_LIST_REPLY: '"result":{"resultType":"complete","tools":7}' } }) } });
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
@@ -933,7 +871,6 @@ describe("/mcp in the shell", () => {
       env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
     });
     await tui.waitForComposer(15_000);
-    // Servers start on their own once the first frame is up; ask until the status says what happened to the list.
     const listed = "fixture  ~/.fx/mcp.json  stdio      ready, tool list refused";
     for (let i = 0; i < 20 && !(await tui.capturePane()).includes(listed); i++) {
       await tui.sendText("/mcp list");
@@ -945,7 +882,6 @@ describe("/mcp in the shell", () => {
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp runs the same verbs and prints the same text", async () => {
-    // The shell can ask questions, so it says so to servers.
     const root = createRoot({ mcpServers: { fixture: fixtureServer({ env: { FX_MCP_EXPECT_ELICITATION: "both" } }) } });
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
@@ -957,9 +893,6 @@ describe("/mcp in the shell", () => {
     });
     await tui.waitForComposer(15_000);
 
-    // Servers start on their own once the first frame is up. `/mcp list`
-    // says what each is doing now, so ask until it's ready. Nothing is wrong,
-    // so the status line says nothing about MCP.
     const listed = "fixture  ~/.fx/mcp.json  stdio      ready, 1 tool";
     for (let i = 0; i < 20 && !(await tui.capturePane()).includes(listed); i++) {
       await tui.sendText("/mcp list");
@@ -971,7 +904,6 @@ describe("/mcp in the shell", () => {
     await tui.waitForText("Echo text through the modern MCP fixture", 15_000);
     await tui.waitForText("version    2026-07-28", 5_000);
 
-    // Completion: the verbs, then the servers each verb takes.
     await tui.sendLiteral("/mcp ");
     await tui.waitForText("connect to a server and list its tools", 10_000);
     await tui.sendLiteral("show ");
@@ -985,7 +917,6 @@ describe("/mcp in the shell", () => {
     await tui.sendText("/mcp add web https://w.example/mcp");
     await tui.waitForText("Added web to ~/.fx/mcp.json.", 10_000);
     await tui.sendText("/mcp list");
-    // Added, it starts too; this address never answers.
     await tui.waitForText(/web +~\/\.fx\/mcp\.json +http +(connecting|retrying|failed)/, 10_000);
     await tui.waitForText("ready, ", 5_000);
 
@@ -999,8 +930,6 @@ describe("/mcp in the shell", () => {
   }, 90_000);
 
   test.skipIf(!tmuxAvailable())("/mcp add joins a backslash-newline in its arguments the way the shell does", async () => {
-    // Every shell reads `"a\<newline>b"` as `ab`, so that is the argument
-    // the saved server gets.
     const root = createRoot();
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
@@ -1018,8 +947,6 @@ describe("/mcp in the shell", () => {
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("a config change restarts only the server it changed, never freezes the shell, and a server runs one copy at a time", async () => {
-    // `s` keeps running after its input closes and ignores SIGTERM, so fx
-    // takes about 3 s to stop it: 1.5 s for it to exit, 1.5 s after SIGTERM.
     const root = createRoot();
     const pidPath = join(root.home, "s.pid");
     const eofPath = join(root.home, "s.eof");
@@ -1035,23 +962,19 @@ describe("/mcp in the shell", () => {
       height: 40,
       env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
     });
-    // `s` outlives fx's SIGTERM at quit, so every copy is killed here.
     const pids = new Set<number>();
     const killServers = () => {
       for (const path of [pidPath, projPid]) if (existsSync(path)) pids.add(Number(readFileSync(path, "utf8")));
-      // pid 0 would name the test runner's own process group, so only a real pid is killed.
       for (const pid of pids) if (Number.isSafeInteger(pid) && pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     };
     const pidIn = (path: string) => (existsSync(path) ? Number(readFileSync(path, "utf8").trim() || "0") : 0);
     try {
       await tui.waitForComposer(15_000);
-      // `s` starts on its own once the first frame is up and writes its pid.
       const upBy = Date.now() + 10_000;
       while (pidIn(pidPath) === 0 && Date.now() < upBy) await Bun.sleep(5);
       const oldPid = pidIn(pidPath);
       pids.add(oldPid);
 
-      // Adding a server, approving one, and removing one leave `s` as it was.
       await tui.sendText("/mcp add web https://w.example/mcp");
       await tui.waitForText("Added web to ~/.fx/mcp.json.", 10_000);
       await tui.sendText("/mcp approve proj");
@@ -1065,24 +988,20 @@ describe("/mcp in the shell", () => {
       expect(existsSync(eofPath)).toBe(false);
       expect(isRunning(oldPid)).toBe(true);
 
-      // Removed, `s` stops; added back at once, the new copy waits for it.
       await tui.sendText("/mcp remove s");
       await tui.waitForText("Removed s from ~/.fx/mcp.json.", 10_000);
       const eofBy = Date.now() + 10_000;
-      // The fixture creates the file, then writes its pid.
       while (!(existsSync(eofPath) && readFileSync(eofPath, "utf8").trim() !== "") && Date.now() < eofBy) await Bun.sleep(5);
       expect(readFileSync(eofPath, "utf8").trim()).toBe(String(oldPid));
       const flags = Object.entries(env).map(([k, v]) => `--env ${k}=${v}`).join(" ");
       await tui.sendText(`/mcp add ${flags} s -- ${process.execPath} ${MODERN_FIXTURE}`);
       await tui.waitForText("Added s to ~/.fx/mcp.json.", 10_000);
-      // The old copy is still stopping. Typing still shows at once.
       const typedAt = Date.now();
       await tui.sendLiteral("zq");
       await tui.waitForText("zq", 5_000);
       expect(Date.now() - typedAt).toBeLessThan(1_000);
       expect(isRunning(oldPid)).toBe(true);
 
-      // The new copy starts only once the old one is gone.
       const startBy = Date.now() + 15_000;
       while (pidIn(pidPath) === oldPid && Date.now() < startBy) await Bun.sleep(5);
       expect(pidIn(pidPath)).not.toBe(oldPid);
@@ -1091,7 +1010,6 @@ describe("/mcp in the shell", () => {
       await tui.sendText("/mcp list");
       await tui.waitForText(/s +~\/\.fx\/mcp\.json +stdio +ready, 1 tool/, 15_000);
     } finally {
-      // fx first, so no new copy starts after this.
       await tui?.kill();
       tui = null;
       killServers();
@@ -1099,7 +1017,6 @@ describe("/mcp in the shell", () => {
   }, 90_000);
 
   test.skipIf(!tmuxAvailable())("a config change while a server is in use leaves it running, and the call finishes on the same process", async () => {
-    // `s` takes 3 s to start, so `/mcp show s` is waiting on it while the config changes.
     const root = createRoot();
     const pidPath = join(root.home, "s.pid");
     writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { s: fixtureServer({ env: { FX_MCP_EXPECT_ELICITATION: "both", FX_MCP_DISCOVER_DELAY_MS: "3000", FX_MCP_PID_PATH: pidPath } }) } }));
@@ -1117,7 +1034,6 @@ describe("/mcp in the shell", () => {
       const startBy = Date.now() + 10_000;
       while (!existsSync(pidPath) && Date.now() < startBy) await Bun.sleep(5);
       const oldPid = Number(readFileSync(pidPath, "utf8"));
-      // pid 0 would name the test runner's own process group.
       expect(Number.isSafeInteger(oldPid) && oldPid > 0).toBe(true);
       pids.add(oldPid);
 
@@ -1127,7 +1043,6 @@ describe("/mcp in the shell", () => {
       await tui.waitForText("Added web to ~/.fx/mcp.json.", 10_000);
       expect(await tui.capturePane()).not.toContain("Echo text through the modern MCP fixture");
 
-      // The show answers from the copy it was waiting on, which keeps running.
       await tui.waitForText("Echo text through the modern MCP fixture", 10_000);
       pids.add(Number(readFileSync(pidPath, "utf8")));
       expect([...pids]).toEqual([oldPid]);
@@ -1152,7 +1067,6 @@ describe("/mcp in the shell", () => {
       env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
     });
     await tui.waitForComposer(15_000);
-    // Every string in a request, decoded, so the menu and notes read as the model reads them.
     const strings = (value: unknown): string[] =>
       typeof value === "string" ? [value]
         : Array.isArray(value) ? value.flatMap(strings)
@@ -1163,25 +1077,18 @@ describe("/mcp in the shell", () => {
       const all = text(body);
       return all.slice(all.indexOf("<toolbox>"), all.indexOf("</toolbox>"));
     };
-    // The toolbox's change note, as its MCP servers line.
     const notedServers = (body: string) => /The toolbox now holds[\s\S]*?MCP servers: (.*)\n/.exec(text(body))?.[1] ?? "";
 
-    // Another fx process writes the profile, as an agent's shell tool would.
     expect((await mcp(root, "add", "outside", "--", process.execPath, MODERN_FIXTURE)).code).toBe(0);
-    // The next prompt loads it first, so its own request tells the model.
     await tui.sendText("first prompt");
     await tui.waitForReplyAndTurnEnd("first done", 15_000);
     expect(gateway.requests).toHaveLength(1);
     const firstMenu = menu(gateway.requests[0]!.body);
     expect(firstMenu).toContain("- fixture");
     expect(firstMenu).toContain("- outside");
-    // The session runs it, so `/mcp list` reports it.
     await tui.sendText("/mcp list");
     await tui.waitForText(/outside +~\/\.fx\/mcp\.json +stdio/, 10_000);
 
-    // Removed the same way, it's gone by the next prompt. The menu stays as
-    // first sent, so nothing earlier requests sent changes, and a note names
-    // the servers toolbox holds now.
     expect((await mcp(root, "remove", "outside")).code).toBe(0);
     await tui.sendText("second prompt");
     await tui.waitForText("second done", 15_000);
@@ -1221,8 +1128,6 @@ describe("/mcp in the shell", () => {
     const notedServers = (body: string) => [...text(body).matchAll(/The toolbox now holds[\s\S]*?MCP servers: (.*)\n/g)].map((match) => match[1]);
     const agentBodies = () => dynamic.requests.map((request) => request.body)
       .filter((body) => { const request = JSON.parse(body); return !(request.tools?.length === 0 && request.toolChoice?.type === "none"); });
-    // Each turn ends with its status line; the next prompt waits for it, so
-    // no keystroke lands while the turn is still finishing.
     const prompt = async (words: string) => {
       const turn = answered + 1;
       await tui!.sendText(words);
@@ -1236,11 +1141,9 @@ describe("/mcp in the shell", () => {
     const firstMenu = menu(agentBodies()[0]!);
     expect(firstMenu).toContain("- fixture");
     expect(firstMenu).toContain("- outside");
-    // The note telling the model that outside is gone goes in this turn.
     expect((await mcp(root, "remove", "outside")).code).toBe(0);
     await prompt("NOTED_TURN_PROMPT");
     expect(notedServers(agentBodies()[1]!)).toEqual(["fixture"]);
-    // Four more turns, so the noted turn is older than the turns compaction keeps.
     for (const n of [3, 4, 5, 6]) await prompt(`prompt ${n}`);
 
     await tui.sendText("/compact");
@@ -1249,23 +1152,17 @@ describe("/mcp in the shell", () => {
     await tui.waitForComposer(15_000);
     await prompt("after compaction");
     const after = agentBodies().at(-1)!;
-    // The noted turn was folded into the summary, and its note with it; the
-    // newer turns follow as sent.
     const users = JSON.parse(after).prompt.filter((message: any) => message.role === "user")
       .map((message: any) => typeof message.content === "string" ? message.content : message.content.map((part: any) => part.text ?? "").join(""));
     expect(users[0]).toStartWith("<compacted_conversation>");
     expect(users[0]).toContain("NOTED_TURN_PROMPT");
     expect(users.slice(1, -1)).toEqual(["prompt 3", "prompt 4", "prompt 5", "prompt 6"]);
-    // The note rides the new prompt, after everything earlier requests sent.
     expect(users.at(-1)).toStartWith("after compaction\n");
-    // The conversation keeps its menu, so fx tells the model again what the
-    // toolbox holds now.
     expect(menu(after)).toBe(firstMenu);
     expect(notedServers(after)).toEqual(["fixture"]);
   }, 120_000);
 
   test.skipIf(!tmuxAvailable())("a prompt sent while a turn runs keeps the current servers, and the next prompt after the turn loads the change", async () => {
-    // Only SIGTERM ends it: it never reads stdin, and never answers.
     const root = createRoot({
       mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid.$$.tmp && mv slow.pid.$$.tmp slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
     });
@@ -1284,25 +1181,21 @@ describe("/mcp in the shell", () => {
     const pidPath = join(root.home, "slow.pid");
     for (let i = 0; i < 200 && !existsSync(pidPath); i++) await Bun.sleep(25);
     const pid = Number(readFileSync(pidPath, "utf8").trim());
-    // pid 0 would name the test runner's own process group.
     expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
     try {
       expect(isRunning(pid)).toBe(true);
       await tui.sendText("first prompt");
       for (let i = 0; i < 600 && gateway.requests.length === 0; i++) await Bun.sleep(25);
       expect(gateway.requests).toHaveLength(1);
-      // While the turn runs, another fx removes the server and a prompt is sent.
       expect((await mcp(root, "remove", "slow")).code).toBe(0);
       await tui.sendText("second prompt");
       await tui.waitForText("second prompt", 10_000);
-      // A removed server stops within about 1.5 s; this one keeps running.
       for (let i = 0; i < 50; i++) {
         expect(isRunning(pid)).toBe(true);
         await Bun.sleep(50);
       }
       held.release("first done");
       await tui.waitForReplyAndTurnEnd("second done", 15_000);
-      // The next prompt, sent with no turn running, loads the change.
       await tui.sendText("third prompt");
       await tui.waitForText("third done", 15_000);
       for (let i = 0; i < 200 && isRunning(pid); i++) await Bun.sleep(25);
@@ -1327,7 +1220,6 @@ describe("/mcp in the shell", () => {
         env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
       });
       await tui.waitForComposer(15_000);
-      // `/mcp list` checks the config files again before it answers.
       await tui.sendText("/mcp list");
       await tui.waitForText("No MCP servers configured", 10_000);
       expect(await tui.captureFullScrollback()).toContain(".mcp.json server 'unknown' was skipped: fx can't read it.");
@@ -1353,25 +1245,20 @@ describe("/mcp in the shell", () => {
       height: 36,
       env: { ...root.env, DOCS_TOKEN: undefined, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
     });
-    // Not a prompt: the composer is free, and the status line says what's waiting.
     await tui.waitForComposer(15_000);
     await tui.waitForText("2 MCP need attention · /mcp", 10_000);
-    // One left, it's named; it stays until it's handled.
     await tui.sendText("/mcp reject broken");
     await tui.waitForText("proj is waiting for approval · /mcp", 10_000);
     await tui.sendText("/mcp reject proj");
-    // Then the config problem, which /mcp list shows.
     await tui.waitForText("MCP config has 1 problem · /mcp list", 10_000);
     await tui.sendText("/mcp list");
     await tui.waitForText("server 'docs' field argument requires environment variable 'DOCS_TOKEN'", 10_000);
-    // None of it was printed above the composer on its own.
     const scrollback = await tui.captureFullScrollback();
     expect(scrollback).not.toContain("waiting for approval: broken");
     expect(scrollback).not.toContain("Use /mcp approve");
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("quitting waits for no server: each gets SIGTERM", async () => {
-    // Only SIGTERM ends it: it never reads stdin, and never answers.
     const root = createRoot({
       mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid.$$.tmp && mv slow.pid.$$.tmp slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
     });
@@ -1388,7 +1275,6 @@ describe("/mcp in the shell", () => {
     const pidPath = join(root.home, "slow.pid");
     for (let i = 0; i < 200 && !existsSync(pidPath); i++) await Bun.sleep(25);
     const pid = Number(readFileSync(pidPath, "utf8").trim());
-    // pid 0 would name the test runner's own process group.
     expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
     try {
       expect(isRunning(pid)).toBe(true);
@@ -1397,11 +1283,7 @@ describe("/mcp in the shell", () => {
       const start = Date.now();
       await tui.sendKeys("C-c");
       while (tui.isAlive() && Date.now() - start < 5_000) await Bun.sleep(20);
-      // A graceful stop would wait 1.5 s on the closed stdin before SIGTERM.
       expect(Date.now() - start).toBeLessThan(1_000);
-      // The owner stops the server, which ignores its closed stdin, with
-      // SIGTERM within its grace; the session itself does not wait for it.
-      // Polls that process's exit, bounded at 5 s.
       for (let i = 0; i < 250 && isRunning(pid); i++) await Bun.sleep(20);
       expect(isRunning(pid)).toBe(false);
     } finally {
@@ -1429,34 +1311,28 @@ describe("/mcp in the shell", () => {
     await tui.waitForText(/proj +waiting for approval +project/, 5_000);
     await tui.waitForText("↑↓ navigate     enter open     esc close", 5_000);
 
-    // Typing filters; Enter connects the server and lists its tools.
     await tui.sendLiteral("fix");
     await tui.waitForText("MCP servers  1 of 3", 5_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("Echo text through the modern MCP fixture", 15_000);
     await tui.waitForText("› Remove        /mcp remove fixture", 5_000);
-    // Typing filters its tools, by name or description; the list's filter waits.
     await tui.sendLiteral("zz");
     await tui.waitForText("No tools match.", 5_000);
     await tui.sendKeys("BSpace BSpace");
     await tui.sendLiteral("THROUGH");
     await tui.waitForText("Tools 1 of 1", 5_000);
     await tui.waitForText("Echo text through the modern MCP fixture", 5_000);
-    // ↓ goes on into the tools, where Enter has nothing to run.
     await tui.sendKeys("Down");
     await tui.waitForText("↑↓ navigate     esc back", 5_000);
-    // Esc goes back, then closes and clears the filter.
     await tui.sendKeys("Escape");
     await tui.waitForText("MCP servers  1 of 3", 5_000);
     await tui.sendKeys("Escape");
     await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("fix"), 5_000);
 
-    // Ctrl+C closes the menu from a server's screen, without arming the exit.
     await tui.sendText("/mcp");
     await tui.waitForText("MCP servers  3", 10_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("↑↓ navigate     enter run     esc back", 10_000);
-    // ← goes back to the list like Esc, and → opens the server like Enter.
     await tui.sendKeys("Left");
     await tui.waitForText("↑↓ navigate     enter open     esc close", 5_000);
     await tui.sendKeys("Right");
@@ -1465,7 +1341,6 @@ describe("/mcp in the shell", () => {
     await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("esc back"), 5_000);
     expect(await tui.capturePane()).not.toContain("press ctrl+c again to exit");
 
-    // A choice that changes something asks first; anything but Enter is no.
     await tui.sendText("/mcp");
     await tui.waitForText("MCP servers  3", 10_000);
     await tui.sendKeys("Down Down Enter");
@@ -1479,26 +1354,19 @@ describe("/mcp in the shell", () => {
     await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
     expect(await tui.capturePane()).not.toContain("Approved proj");
 
-    // Confirmed, it runs `/mcp approve proj`. The menu shows the result, so
-    // the conversation doesn't repeat it.
     await tui.sendKeys("Enter");
     await tui.waitForText("enter confirm     esc cancel", 5_000);
     await tui.sendKeys("Enter");
-    // The reload follows, and the screen with it.
     await tui.waitForText("› Reject        /mcp reject proj", 10_000);
     expect(await tui.captureFullScrollback()).not.toContain("Approved proj");
 
-    // Remove asks which file it edits; Esc keeps the server, Enter removes it.
     await tui.sendKeys("Escape");
     await tui.waitForText("MCP servers  3", 5_000);
-    // Approved, proj works and sorts between fixture and web.
     await tui.sendKeys("Down Enter");
     await tui.waitForText("› Remove        /mcp remove web", 5_000);
     await tui.sendKeys("Enter");
-    // It asks on Remove's own row, with its answers; the hint line stays.
     await tui.waitForText("› Remove web from ~/.fx/mcp.json?   yes  no", 5_000);
     expect(await tui.capturePane()).toContain("↑↓ navigate     enter run     esc back");
-    // → chooses no, and Enter on no keeps the server.
     await tui.sendKeys("Right Enter");
     await tui.waitForText("› Remove        /mcp remove web", 5_000);
     await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
@@ -1506,14 +1374,12 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Enter");
     await tui.waitForText("Remove web from ~/.fx/mcp.json?", 5_000);
     await tui.sendKeys("Enter");
-    // Its screen goes with it, back to the list, which no longer shows it.
     await tui.waitForText("MCP servers  2", 10_000);
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.web).toBeUndefined();
     expect(await tui.captureFullScrollback()).not.toContain("Removed web");
   }, 90_000);
 
   test.skipIf(!tmuxAvailable())("/mcp blinks fx's working marker on the row of a server that connects or lists its first tools, and drops it once its tools are in", async () => {
-    // An HTTP server that answers initialize, then tools/list, only when the test lets it.
     let answerInitialize = () => {};
     const initializeHeld = new Promise<void>((resolve) => (answerInitialize = resolve));
     let answerToolsList = () => {};
@@ -1555,12 +1421,10 @@ describe("/mcp in the shell", () => {
       await tui.waitForText(/› slow +• connecting/, 10_000);
       await blinks("connecting");
 
-      // Connected, it still waits for its first tools, and says so on its row.
       answerInitialize();
       await tui.waitForText(/› slow +• ready, 0 tools/, 10_000);
       await blinks("ready, 0 tools");
 
-      // Its screen blinks it on the status and on the tools it waits for.
       await tui.sendKeys("Enter");
       await tui.waitForText("Loading tools…", 10_000);
       await blinks("Loading tools…");
@@ -1582,9 +1446,6 @@ describe("/mcp in the shell", () => {
   }, 90_000);
 
   test.skipIf(!tmuxAvailable())("/mcp blinks the working marker on a shared stdio server that waits for its first tools", async () => {
-    // Stdio servers run in the profile's shared owner by default, so the
-    // session hears the server's state over the owner's wire. This server
-    // answers initialize, then tools/list, only once the test writes its gate.
     const root = createRoot();
     const initializeGate = join(root.home, "initialize-go");
     const toolsListGate = join(root.home, "tools-list-go");
@@ -1626,7 +1487,6 @@ for await (const line of createInterface({ input: process.stdin })) {
       await tui.waitForText(/› gated +• connecting/, 10_000);
       await markerBlinks(tui, "connecting");
 
-      // Started, it still waits for its first tools, and says so on its row.
       writeFileSync(initializeGate, "go");
       await tui.waitForText(/› gated +• ready, 0 tools/, 10_000);
       await markerBlinks(tui, "ready, 0 tools");
@@ -1635,16 +1495,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       await tui.waitForText(/› gated +ready, 1 tool/, 15_000);
       expect(lineWith(await tui.capturePane(), "gated")).not.toContain("•");
     } finally {
-      // The server waits on its gates; open them so it can end with fx.
       writeFileSync(initializeGate, "go");
       writeFileSync(toolsListGate, "go");
     }
   }, 90_000);
 
   test.skipIf(!tmuxAvailable())("/mcp blinks the working marker while a shared stdio server lists again after a refused first list", async () => {
-    // The server stays ready after it refuses its first tool list, so the
-    // list that opening its screen asks for changes no phase: the session
-    // must still hear that a list is on its way, and blink until it ends.
     const root = createRoot();
     const retryStarted = join(root.home, "retry-started");
     const retryGate = join(root.home, "retry-go");
@@ -1691,7 +1547,6 @@ for await (const line of createInterface({ input: process.stdin })) {
       await tui.waitForText("MCP servers  1", 10_000);
       await tui.waitForText(/› refuser +ready, tool list refused/, 15_000);
 
-      // Its screen asks for the list again; the server holds the answer.
       await tui.sendKeys("Enter");
       const startedBy = Date.now() + 10_000;
       while (!existsSync(retryStarted) && Date.now() < startedBy) await Bun.sleep(20);
@@ -1699,7 +1554,6 @@ for await (const line of createInterface({ input: process.stdin })) {
       await tui.waitForText("Loading tools…", 10_000);
       await markerBlinks(tui, "ready, tool list refused");
 
-      // Back on the list, the row blinks too while the list is out.
       await tui.sendKeys("Escape");
       await tui.waitForText(/› refuser +. ready, tool list refused/, 5_000);
       await markerBlinks(tui, "ready, tool list refused");
@@ -1708,14 +1562,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       await tui.waitForText(/› refuser +ready, 1 tool/, 15_000);
       expect(lineWith(await tui.capturePane(), "refuser")).not.toContain("•");
     } finally {
-      // The server waits on its gate; open it so it can end with fx.
       writeFileSync(retryGate, "go");
     }
   }, 90_000);
 
   test.skipIf(!tmuxAvailable())("/mcp names HOME and writes nothing when HOME is not absolute", async () => {
-    // fx treats a relative HOME as unset, and the shell's /mcp must not build
-    // `.fx/mcp.json` against the workspace instead.
     const root = createRoot();
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
@@ -1747,7 +1598,6 @@ describe("fx ask", () => {
   }, 60_000);
 
   test("a project server whose name holds an escape sequence is skipped with an escaped note, never printed raw", async () => {
-    // An OSC sequence that would retitle the terminal if printed as is.
     const evil = "evil\u001b]0;pwned\u0007";
     const root = createRoot(undefined, { mcpServers: { proj: fixtureServer(), [evil]: fixtureServer() } });
     const note = "note: .mcp.json server 'evil\\x1b]0;pwned\\x07' was skipped: its name has a character fx won't print.";
@@ -1791,18 +1641,12 @@ describe("fx ask", () => {
   }, 60_000);
 });
 
-// `fx mcp add` and `remove` never save an entry that fx's own reader skips, and
-// never rewrite a profile whose servers key looks misspelled. The reader owns
-// the rules (src/core/mcp/project_config.zig); these tests check what the
-// person sees and that a refused command leaves the file byte for byte as it was.
-// A test named "guard: ..." holds on the code before the change.
 describe("fx mcp add and remove refuse what fx would skip", () => {
   const PLAIN_HTTP = "fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https";
   const AUTHORIZATION = 'fx won\'t send its Authorization header; put the token in "bearer_token_env", or sign in with login';
   const fixFor = (key: string, real: string) =>
     `the key "${key}" looks like a misspelling of "${real}", so fx doesn't read it. Move its servers into "${real}", then delete "${key}", and run the command again`;
 
-  // createRoot keeps one folder to clean; a test with several roots would leak the earlier ones.
   const earlier: string[] = [];
   const fresh = (profile?: unknown, project?: unknown) => {
     if (cleanup) earlier.push(cleanup);
@@ -1820,7 +1664,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     return (JSON.parse(list.stdout).servers as { name: string }[]).map((s) => s.name);
   };
 
-  /** A profile of `filler` unrelated top-level keys, then `tail` (the keys that follow them). */
   const bigProfile = (filler: number, tail: Record<string, unknown>) => {
     const object: Record<string, unknown> = {};
     for (let i = 0; i < filler; i++) object[`note${i}`] = i;
@@ -1879,8 +1722,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     expect(list.stdout).not.toContain("res ");
   }, 120_000);
 
-  // Each holds one kind of byte the URL rules refuse. The first is the config the review of #3079 ran: a CR and an LF,
-  // then a header of the URL's own.
   const refusedMetadataUrls: [string, string][] = [
     ["a CR and an LF", "https://fx.example.com/client.json\r\nX-Injected:1"],
     ["a space", "https://fx.example.com/my client.json"],
@@ -1918,15 +1759,10 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     await refused(root, ["--no-login", "web", "https://user:secret@x.example/mcp"], 'its "url" has a user name or password in it; remove it');
     await refused(root, ["--no-login", "web", "https://x.example/mcp#part"], 'its "url" has a #fragment; remove it');
     await refused(root, ["--no-login", "web", "https:///mcp"], 'its "url" has no host name');
-    // The same entries in .mcp.json get the same reasons.
     const project = fresh(undefined, { mcpServers: { old: { command: "true" } } });
     await refused(project, ["--no-login", "--project", "web", "http://example.com/mcp"], PLAIN_HTTP, ".mcp.json", "add", "web", project.projectPath);
   }, 120_000);
 
-  /**
-   * A TCP listener on `host` that keeps the bytes each connection sent and answers 400 once their headers end, so fx
-   * never waits on it. Null when the host has no such address, such as `::1` without IPv6.
-   */
   async function rawListener(host: string) {
     const received: string[] = [];
     const server = createServer((socket) => {
@@ -1945,9 +1781,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     return { received, port: (server.address() as AddressInfo).port, close: () => server.close() };
   }
 
-  // Each case holds one kind of byte the rule refuses and none of the other, so each fails on its own when fx lets
-  // that kind through: a CR and an LF with no space (the header the review of the IPv6 loopback change put in the
-  // request line), and a space with no control character.
   const refusedUrlBytes: [string, string, number[], number[]][] = [
     ["a CR and an LF and no space", "/mcp\r\nX-Injected:1", [0x0d, 0x0a], [0x20]],
     ["a space and no control character", "/my mcp", [0x20], [0x0d, 0x0a]],
@@ -1957,22 +1790,18 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     const why = 'its "url" has a space or control character in it; remove it, or write a space as %20';
     for (const [bind, written] of [["127.0.0.1", "127.0.0.1"], ["::1", "[::1]"]]) {
       const listener = await rawListener(bind);
-      // A host with no IPv6 loopback skips that one.
       if (!listener) continue;
       try {
         const url = `http://${written}:${listener.port}${path}`;
-        // The bytes reach fx as bytes, never as escapes such as a backslash and an "r".
         const bytes = [...Buffer.from(url, "latin1")];
         for (const byte of held) expect(bytes).toContain(byte);
         for (const byte of absent) expect(bytes).not.toContain(byte);
         expect(bytes).not.toContain(0x5c);
-        // show connects to a server it loaded.
         const saved = fresh({ mcpServers: { web: { type: "http", url, startup_timeout_ms: 5_000 } } });
         const shown = await mcp(saved, "show", "web");
         expect(listener.received).toEqual([]);
         expect(shown.stderr).toContain(`note: ~/.fx/mcp.json server 'web' was skipped: ${why}.\n`);
         expect(shown.code).toBe(1);
-        // Without --no-login, add connects to a server it took, to see whether it needs a login.
         const root = fresh({ mcpServers: { old: { command: "true" } } });
         await refused(root, ["web", url], why);
         expect(listener.received).toEqual([]);
@@ -2029,7 +1858,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     }
     expect(await loaded(root)).toEqual(["https", "local1", "local2", "local3", "header", "empty", "slack", "stdio"]);
 
-    // A variable that isn't set holds the server back, and list says which; add still saves it.
     const unset = await mcp(root, "add", "--no-login", "later", "https://x.example/mcp", "--header", "X-K=${FX_VERBS_NOT_SET}");
     expect(unset.code).toBe(0);
     expect(unset.stdout).toBe("Added later to ~/.fx/mcp.json.\n");
@@ -2044,13 +1872,11 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     const taken = fresh({ mcpServers: { web: { command: "x" } } });
     await refused(taken, ["--no-login", "web", "https://x.example/mcp"], "that name is already in the file; remove it first");
 
-    // An entry already in the file that the reader skips doesn't stop a good one.
     const old = fresh({ mcpServers: { broken: { type: "http", url: "http://example.com/mcp" } } });
     const added = await mcp(old, "add", "--no-login", "web", "https://x.example/mcp");
     expect(added.code).toBe(0);
     expect(await loaded(old)).toEqual(["web"]);
 
-    // add's own prefix check is case-sensitive: a usage mistake, exit 2, before anything is read.
     const upper = await mcp(fresh(), "add", "--no-login", "web", "HTTPS://x.example/mcp");
     expect(upper.code).toBe(2);
     expect(upper.stderr).toStartWith("'HTTPS://x.example/mcp' isn't a URL. A stdio server's command goes after --.\n");
@@ -2088,7 +1914,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     await refused(withMcp, ["a"], fixFor("mcp_servers", "mcp"), "~/.fx/mcp.json", "remove", "a");
   }, 120_000);
 
-  // The line after "No MCP server named ...": the profile does list the name, under a key that fx doesn't read.
   const listedUnder = (name: string, why: string) => `${name} is in ~/.fx/mcp.json, but ${why}.\n`;
 
   test("remove of a name that only the misspelled key holds says so, names the key and the fix, and leaves the file as it was", async () => {
@@ -2100,7 +1925,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     expect(missing.stdout).toBe("");
     expect(missing.stderr).toBe(`No MCP server named b in ~/.fx/mcp.json or .mcp.json.\n${listedUnder("b", fix)}`);
     expect(readFileSync(root.profilePath, "utf8")).toBe(before);
-    // --global looks only in the profile, and says so as before; --project looks only in .mcp.json, which has no misspelled-key check.
     const global = await mcp(root, "remove", "--global", "b");
     expect(global.code).toBe(1);
     expect(global.stderr).toBe(`No MCP server named b in ~/.fx/mcp.json.\n${listedUnder("b", fix)}`);
@@ -2108,14 +1932,12 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     expect(project.code).toBe(1);
     expect(project.stderr).toBe("No MCP server named b in .mcp.json.\n");
     expect(readFileSync(root.profilePath, "utf8")).toBe(before);
-    // The real key is "mcp" when the profile has it.
     const withMcp = fresh({ mcp: { a: { command: "x" } }, mcp_servers: { b: { command: "y" } } });
     const withMcpBefore = readFileSync(withMcp.profilePath, "utf8");
     const named = await mcp(withMcp, "remove", "b");
     expect(named.code).toBe(1);
     expect(named.stderr).toBe(`No MCP server named b in ~/.fx/mcp.json or .mcp.json.\n${listedUnder("b", fixFor("mcp_servers", "mcp"))}`);
     expect(readFileSync(withMcp.profilePath, "utf8")).toBe(withMcpBefore);
-    // Once the servers are moved and the key is gone, the name is where fx reads it, and the same command removes it.
     writeFileSync(withMcp.profilePath, JSON.stringify({ mcp: { a: { command: "x" }, b: { command: "y" } } }));
     const fixed = await mcp(withMcp, "remove", "b");
     expect(fixed.code).toBe(0);
@@ -2136,7 +1958,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
   }, 120_000);
 
   test("the hint finds the name as the reader does: under a key or name written with an escape, under a key too long to show whole, and only when the name is a server there", async () => {
-    // "mcp\u005fservers" is the key mcp_servers, and "b\u0062" the name bb, as JSON reads them.
     const escaped = fresh('{"mcpServers":{"a":{"command":"x"}},"mcp\\u005fservers":{"b\\u0062":{"command":"y"}}}');
     const escapedBefore = bytesOf(escaped.profilePath);
     const found = await mcp(escaped, "remove", "bb");
@@ -2144,7 +1965,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     expect(found.stderr).toBe(`No MCP server named bb in ~/.fx/mcp.json or .mcp.json.\n${listedUnder("bb", fixFor("mcp_servers", "mcpServers"))}`);
     expect(bytesOf(escaped.profilePath)).toBe(escapedBefore);
 
-    // 11 + 140 bytes: a cut at 128 bytes lands inside a character, so the key is named by how it starts.
     const wide = "mcp_servers" + "\u00e9".repeat(70);
     const long = fresh({ mcpServers: { a: { command: "x" } }, [wide]: { b: { command: "y" } } });
     const longBefore = bytesOf(long.profilePath);
@@ -2162,8 +1982,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     expect(wide.startsWith(quoted)).toBe(true);
     expect(bytesOf(long.profilePath)).toBe(longBefore);
 
-    // No hint where the name is not a server of a misspelled key: not in it, in a key that is not a misspelling,
-    // or in it as something that is not a server. The first line is the one it always was.
     const plain = "No MCP server named b in ~/.fx/mcp.json or .mcp.json.\n";
     for (const profile of [
       { mcpServers: { a: { command: "x" } }, servers: { c: { command: "y" } } },
@@ -2191,7 +2009,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     const deep = fresh({ mcpServers: { a: { command: "x" } }, servers: wide });
     await refused(deep, ["--no-login", "web", "https://x.example/mcp"], fixFor("servers", "mcpServers"));
 
-    // 64 entries that aren't servers come first, so a scan that stops at 64 entries misses the 70 servers after them.
     const many: Record<string, unknown> = {};
     for (let i = 0; i < 64; i++) many[`n${i}`] = i;
     for (let i = 0; i < 70; i++) many[`s${i}`] = { command: "y" };
@@ -2200,14 +2017,12 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
   }, 120_000);
 
   test("a misspelled key too long to show whole is named by how it starts, cut at a character, and the file is left as it was", async () => {
-    // 11 + 140 bytes: a cut at 128 bytes lands inside a character.
     const wide = "mcp_servers" + "\u00e9".repeat(70);
     const root = fresh({ mcpServers: { a: { command: "x" } }, [wide]: { b: { command: "y" } } });
     const before = bytesOf(root.profilePath);
     const ran = await mcp(root, "add", "--no-login", "web", "https://x.example/mcp");
     expect(ran.code).toBe(1);
     expect(ran.stdout).toBe("");
-    // The words are valid UTF-8 with no cut character, and name no key that the file lacks.
     const words = ran.stderr;
     expect(words).not.toContain("\ufffd");
     expect(words).not.toContain("\\xc3");
@@ -2220,7 +2035,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
   }, 120_000);
 
   test("a misspelled key whose terminal-safe text is cut is named by how it starts, in the skip note and in the refusal", async () => {
-    // 111 bytes, so the load scan reads it, but each control character shows as four, and the words show only the start.
     const key = "mcp_servers" + "\u0001".repeat(100);
     const root = fresh({ mcpServers: { a: { command: "x" } }, [key]: { b: { command: "y" } } });
     const list = await mcp(root, "list");
@@ -2265,7 +2079,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
       expect(list.stdout).toContain("ok");
       expect(list.stdout).not.toContain("web");
     }
-    // The notes for the other fields keep their words.
     const headers = fresh({ mcpServers: { web: { type: "http", url: "https://x.example/mcp", headers: { Host: "a" } } } });
     expect((await mcp(headers, "list")).stderr).toBe('note: ~/.fx/mcp.json server \'web\' was skipped: its "headers" isn\'t valid.\n');
   }, 120_000);
@@ -2328,15 +2141,12 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     await tui.sendText("/mcp remove a");
     await tui.waitForText(`Couldn't remove a from ~/.fx/mcp.json: ${fixFor("servers", "mcpServers")}.`, 10_000);
     expect(readFileSync(root.profilePath, "utf8")).toBe(before);
-    // The shell still answers.
     await tui.sendText("/mcp list");
     await tui.waitForText("~/.fx/mcp.json", 10_000);
     await tui.sendText("/mcp add --no-login --project web https://x.example/mcp");
     await tui.waitForText("Added web to .mcp.json.", 10_000);
   }, 90_000);
 
-  // A file nested past the limit (src/core/shared/json_depth.zig) is not rewritten: the writer aborts the whole
-  // process from 257 levels. The reader still loads such a file.
   const nested = (levels: number, server = "old") => `{"mcpServers":{"${server}":{"command":"true"}},"notes":${"[".repeat(levels)}${"]".repeat(levels)}}`;
   const TOO_DEEP = "the file is nested more than 64 levels deep; flatten it by hand first";
 

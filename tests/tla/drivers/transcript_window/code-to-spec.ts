@@ -1,20 +1,8 @@
-// Code to spec: runs event sequences through the harness around the real
-// core, records each run as a trace, and has TLC check that every trace is a
-// behavior of TranscriptWindow and keeps its laws (TraceTranscriptWindow.tla).
-//
-// Each trace starts in a new harness process. A crash kills the process with
-// SIGKILL and starts a new one, which is sent `resumed` with what the log
-// holds: the newest compaction start at or below the saved watermark. The
-// random traces mix in lost, stale, duplicate and garbage log replies, saves
-// past the end, and events the state does not allow; a rejected event must
-// leave the core unchanged and is recorded as a repeat of the previous state.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Harness, canonical, checkTlc, codeView, configConstants, seededRandom, specFiles, toTla, type Act, type CheckedTlc, type Config, type Event, type Shown } from "./lib.ts";
 
 type Record_ = Record<string, unknown>;
-/// `crash` kills the process before the resume; `resume` restarts the window
-/// in the same process, as a /resume does.
 export type Step = { event: Event | { event: "crash" } | { event: "resume" } };
 
 export type CodeToSpecResult = {
@@ -29,7 +17,6 @@ export type CodeToSpecResult = {
 
 export const SETS = new Set(["live", "cycleStarts", "painted"]);
 
-/// The blocks a step's effects put on the screen, as the model's PaintedBy.
 function paintedBy(out: Shown["out"]): number[] {
   const seqs: number[] = [];
   for (const effect of out) {
@@ -72,8 +59,6 @@ export class Recorder {
     this.crashes += 1;
   }
 
-  /// The model's act for an accepted event, with the arguments as the model
-  /// sees them: a save clamped to what finished, a garbage count capped.
   actFor(event: Event, after: Shown): Act {
     switch (event.event) {
       case "turn_started": return { name: "TurnStarted" };
@@ -96,7 +81,6 @@ export class Recorder {
   }
 }
 
-/// Runs `steps` on a new harness process and records the trace.
 export async function runTrace(bin: string, config: Config, steps: Step[], none: number): Promise<Recorder> {
   const recorder = new Recorder(none, config.read_step);
   let harness = await Harness.start(bin, config);
@@ -144,13 +128,10 @@ export async function runTrace(bin: string, config: Config, steps: Step[], none:
   return recorder;
 }
 
-/// A random event sequence. It tracks the core's state from the harness, so
-/// it is generated step by step against a running process.
 async function randomTrace(bin: string, config: Config, seed: number, length: number, none: number): Promise<{ name: string; recorder: Recorder }> {
   const random = seededRandom(seed);
   const pick = <T>(items: T[]): T => items[Math.floor(random() * items.length)]!;
   const steps: Step[] = [];
-  // Generate against a shadow process, then replay on a fresh one for the record.
   const shadow = await Harness.start(bin, config);
   let lastToken = 0;
   let cycleStarts = [0];
@@ -216,7 +197,6 @@ async function randomTrace(bin: string, config: Config, seed: number, length: nu
 
 const E = (event: string, extra: Record_ = {}): Step => ({ event: { event, ...extra } });
 
-/// Hand-written edge cases that random runs reach only rarely.
 export function scriptedTraces(saved: boolean): { name: string; steps: Step[] }[] {
   const ticks = (n: number) => Array.from({ length: n }, () => E("reprint_tick"));
   const scripted = [

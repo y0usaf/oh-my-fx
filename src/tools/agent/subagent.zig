@@ -27,12 +27,7 @@ const DecodeError = error{
     InvalidEnum,
 };
 
-/// Fields each action takes. The flat model schema for this tool in
-/// src/builtins/tools.zig advertises exactly these, which a test there checks.
 pub const message_fields = [_][]const u8{ "action", "agent", "instructions", "message", "report", "model", "effort", "profile" };
-/// wait wakes on the next report or message from any subagent. Models
-/// often name the one they started, so agent is accepted and does not
-/// narrow the wait; the report that arrives names its sender.
 pub const wait_fields = [_][]const u8{ "action", "agent" };
 pub const status_fields = [_][]const u8{ "action", "agent" };
 pub const stop_fields = [_][]const u8{ "action", "agent" };
@@ -40,7 +35,6 @@ pub const close_fields = [_][]const u8{ "action", "agent", "agents" };
 pub const approve_fields = [_][]const u8{ "action", "agent" };
 pub const deny_fields = [_][]const u8{ "action", "agent", "message" };
 
-/// Where a rejected call went wrong, so the correction can name it.
 const Problem = struct {
     field: []const u8 = "",
     action: []const u8 = "",
@@ -104,7 +98,6 @@ fn refused(ctx: tool_dispatch.DispatchContext, why: refusal.Refusal) tool_dispat
     return .{ .failure = try why.body(ctx.allocator) };
 }
 
-/// Pure: the correction a model sees for a call that failed to decode.
 fn problemText(arena: Allocator, err: DecodeError, problem: Problem) Allocator.Error![]const u8 {
     const fields = "message takes agent, message, instructions, report, model, effort, and profile; wait and status take an optional agent; stop and approve take agent; close takes agent or agents; deny takes agent and an optional message.";
     return switch (err) {
@@ -261,15 +254,6 @@ fn optionalString(
     return try stringValue(value);
 }
 
-/// An optional string, except that one set to an empty string is absent: it
-/// asks for nothing, so it means the same as a missing key, as an empty field
-/// does on an action that does not take it (`rejectOutsideAction`). Use it for
-/// a field the action takes but does not need: the optional fields of
-/// `message`, and the `agent` of `status` and `wait`. Only zero bytes count, as
-/// in `tool_args.isEmptyArgumentValue`: a field of spaces is text, and
-/// `model_contract.validateRequest` still judges it. Validation and planning
-/// never see an empty optional string, so an empty field never decides what a
-/// message does on a new, idle, or working subagent.
 fn optionalFilledString(
     object: std.json.ObjectMap,
     key: []const u8,
@@ -292,11 +276,6 @@ fn rejectUnknown(
     }
 }
 
-/// Rejects the fields `action` does not take, except a known subagent field
-/// set to an empty string or false: it asks for nothing, so it means the same
-/// as leaving it out, as in the shell decoder. Some models fill every
-/// advertised field this way. Unknown names and any other value are still
-/// rejected, since they can carry intent that ignoring them would lose.
 fn rejectOutsideAction(
     request: std.json.ObjectMap,
     allowed: []const []const u8,
@@ -358,7 +337,6 @@ pub fn call(
     };
 }
 
-/// `wait` and `status` change nothing.
 pub fn readsOnly(erased: tool_dispatch.ToolInput) bool {
     return switch (erased.as(Input).request) {
         .wait, .status => true,
@@ -546,8 +524,6 @@ test "decode parses in the scratch allocator and leaves only the request in the 
     const message = input.as(Input).request.message.message;
     try std.testing.expectEqual(line_count, std.mem.count(u8, message, line));
     try std.testing.expectEqual(line_count * line.len, message.len);
-    // The turn keeps the validated request, one copy of the message. The
-    // parse of the arguments, another copy, went back when decode returned.
     try std.testing.expect(turn.requested_bytes < message.len + 4096);
 }
 
@@ -591,17 +567,12 @@ test "decode ignores empty fields the action does not take" {
     try expectRequestTag("{\"action\":\"stop\",\"agent\":\"reviewer\",\"message\":\"\",\"report\":false}", .stop);
     try expectRequestTag("{\"action\":\"status\",\"profile\":\"\"}", .status);
     try expectRequestTag("{\"action\":\"status\",\"agent\":\"\"}", .status);
-    // Text, a true flag, or an unknown name still does not belong to the action.
     try expectCorrection("{\"action\":\"wait\",\"message\":\"x\"}", "unknown_field", "message does not apply to wait.");
     try expectCorrection("{\"action\":\"close\",\"agent\":\"reviewer\",\"report\":true}", "unknown_field", "report does not apply to close.");
     try expectCorrection("{\"action\":\"wait\",\"task\":\"\"}", "unknown_field", "task does not apply to wait.");
-    // Fields beside a request wrapper are still rejected.
     try expectCorrection("{\"request\":{\"action\":\"wait\"},\"message\":\"\"}", "unknown_field", "message cannot sit beside request");
 }
 
-/// Decodes `args_json`, which must be a request for `action`, and runs `check`
-/// on the request while it is alive. A refusal fails the test with its body in
-/// the string diff, so a failing test shows the code the model would have got.
 fn withRequest(
     args_json: []const u8,
     action: model_contract.Action,
@@ -637,38 +608,26 @@ fn checkAgentIsReviewer(request: model_contract.Request) anyerror!void {
 }
 
 test "an empty agent on status or wait means no agent, and a required agent is still refused" {
-    // `agent` is optional for status: with none it lists every subagent. An
-    // empty one asks for nothing more, so it is the same call.
     try withRequest("{\"action\":\"status\"}", .status, checkNoAgent);
     try withRequest("{\"action\":\"status\",\"agent\":\"\"}", .status, checkNoAgent);
     try withRequest("{\"request\":{\"action\":\"status\",\"agent\":\"\"}}", .status, checkNoAgent);
     try withRequest("{\"action\":\"status\",\"agent\":\"reviewer\"}", .status, checkAgentIsReviewer);
-    // `wait` does not check its agent: it ignores a string, whether empty, of
-    // spaces, or not a name. A value that is not a string is refused below.
     try withRequest("{\"action\":\"wait\",\"agent\":\"\"}", .wait, checkNoAgent);
     try withRequest("{\"action\":\"wait\",\"agent\":\"  \"}", .wait, checkNoAgent);
     try withRequest("{\"action\":\"wait\",\"agent\":\"Not A Name\"}", .wait, checkNoAgent);
-    // Where the agent is checked, a field of spaces is not empty and is refused.
     try expectDecodeFailure("{\"action\":\"status\",\"agent\":\"  \"}", "invalid_agent");
     try expectDecodeFailure("{\"action\":\"status\",\"agent\":\"Not A Name\"}", "invalid_agent");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"  \",\"message\":\"next\"}", "invalid_agent");
     try expectDecodeFailure("{\"action\":\"stop\",\"agent\":\"  \"}", "invalid_agent");
     try expectDecodeFailure("{\"action\":\"close\",\"agent\":\"  \"}", "invalid_agent");
-    // stop and close need an agent, so an empty one is a mistake.
     try expectDecodeFailure("{\"action\":\"stop\",\"agent\":\"\"}", "invalid_agent");
     try expectDecodeFailure("{\"action\":\"close\",\"agent\":\"\"}", "invalid_agent");
-    // A value that is not a string is still refused, as before.
     try expectDecodeFailure("{\"action\":\"status\",\"agent\":null}", "invalid_field_type");
     try expectDecodeFailure("{\"action\":\"wait\",\"agent\":7}", "invalid_field_type");
 }
 
 const optional_message_fields = [_][]const u8{ "instructions", "report", "model", "effort", "profile" };
 
-/// No optional field survived decoding, so the message plans as a plain one on
-/// every path: a new subagent, an idle or interrupted one, and one at work.
-/// A present `instructions` would be refused as `child_busy` for a subagent at
-/// work, and any override as `override_after_create` for an existing one
-/// (`Runtime.admitManagedWork`).
 fn checkNoOptionalFields(request: model_contract.Request) anyerror!void {
     const sent = request.message;
     try std.testing.expect(sent.instructions == null);
@@ -695,7 +654,6 @@ test "an empty optional field on message means the field is absent, on every pat
         defer alloc.free(wrapped);
         try withMessage(wrapped, checkNoOptionalFields);
     }
-    // Every optional field set at once.
     try withMessage("{\"action\":\"message\",\"agent\":\"reviewer\",\"instructions\":\"\",\"message\":\"next\",\"report\":\"\",\"model\":\"\",\"effort\":\"\",\"profile\":\"\"}", checkNoOptionalFields);
 }
 
@@ -714,25 +672,19 @@ fn checkInstructionsAreWhitespace(request: model_contract.Request) anyerror!void
 }
 
 test "a message still refuses what an empty optional field does not excuse" {
-    // An empty or missing agent or message text is a mistake, not an optional field.
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"\",\"message\":\"next\",\"instructions\":\"\",\"model\":\"\"}", "invalid_agent");
     try expectCorrection("{\"action\":\"message\",\"message\":\"next\",\"model\":\"\"}", "missing_field", "message needs agent and message.");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"\",\"model\":\"\"}", "invalid_message");
     try expectCorrection("{\"action\":\"message\",\"agent\":\"reviewer\",\"effort\":\"\"}", "missing_field", "message needs agent and message.");
-    // A non-empty invalid value is refused beside empty ones, as before.
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"instructions\":\"\",\"report\":\"often\",\"model\":\"\"}", "invalid_report");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"report\":\"\",\"effort\":\"not an effort!\"}", "invalid_effort");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"profile\":\"\",\"model\":\"x\\u0000y\"}", "invalid_model");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"model\":\"\",\"profile\":\"Not A Name\"}", "invalid_profile");
-    // Empty means no bytes. A field of spaces is text: where a present value is
-    // refused today it is still refused, and elsewhere it is still kept.
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"effort\":\"  \"}", "invalid_effort");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"report\":\"  \"}", "invalid_report");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"profile\":\"  \"}", "invalid_profile");
-    // A model is held to the saved model rule, which refuses a space at either end.
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"model\":\"  \"}", "invalid_model");
     try withMessage("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"instructions\":\"  \"}", checkInstructionsAreWhitespace);
-    // A message to the parent that carries a real field is still refused.
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"parent\",\"message\":\"done\",\"instructions\":\"\",\"effort\":\"high\"}", "invalid_parent_message");
 }
 
@@ -745,8 +697,6 @@ test "decode rejects invalid creation overrides and report rules" {
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"parent\",\"message\":\"done\",\"report\":\"never\"}", "invalid_parent_message");
 }
 
-/// Adds a line to `problems` unless `args_json` fails to decode with `code`
-/// and a one-line sentence in `result`.
 fn checkDecodeSentence(problems: *std.ArrayList(u8), args_json: []const u8, code: []const u8) !void {
     const alloc = std.testing.allocator;
     const decoded = try decode(.{ .allocator = alloc }, args_json);
@@ -776,7 +726,6 @@ test "every call the decoder refuses tells the model what is wrong and what to d
     defer problems.deinit(std.testing.allocator);
     const message = "\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"do it\"";
     const cases = [_]struct { args: []const u8, code: []const u8 }{
-        // Only a direct call of `decode` reaches this; see `Refusal.invalid_json`.
         .{ .args = "{not json", .code = "invalid_json" },
         .{ .args = "[]", .code = "invalid_field_type" },
         .{ .args = "{\"action\":\"message\",\"agent\":5,\"message\":\"do it\"}", .code = "invalid_field_type" },
@@ -868,7 +817,6 @@ test "decode accepts batch close, folds duplicates, and refuses invalid agents s
     try too_many.appendSlice(alloc, "]}");
     try expectDecodeFailure(too_many.items, "invalid_agent");
 
-    // Verify duplicate folding preserves first-seen order in the validated request.
     const alloc2 = std.testing.allocator;
     const deduped = try decode(.{ .allocator = alloc2 }, "{\"action\":\"close\",\"agents\":[\"alpha\",\"beta\",\"alpha\"]}");
     switch (deduped) {

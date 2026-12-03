@@ -1,8 +1,3 @@
-//! Best-effort lifecycle reporter for the herdr agent multiplexer.
-//!
-//! Each report uses a short-lived Unix socket. Failures and reply timeouts are
-//! ignored so the integration cannot block or terminate an fx session.
-
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -13,35 +8,25 @@ const jsonrpc = @import("../../acp/jsonrpc.zig");
 
 pub const State = enum { idle, working, blocked };
 
-// herdr protocol limits custom status to 32 bytes.
 const custom_status_max = 32;
-/// Maximum wait for herdr's one-line reply.
-/// How long fx waits for herdr's reply to a request.
 const response_wait_ms: i64 = 250;
 
-// Third-party reporters use the `custom:` source prefix.
 const source = "custom:fx";
 const agent_name = "fx";
 
 const Request = union(enum) {
     report: struct { state: State, custom_status: ?[]const u8 },
     session: []const u8,
-    /// null clears the pane label.
     pane_rename: ?[]const u8,
-    /// null clears the agent name.
     agent_rename: ?[]const u8,
     clear_authority,
 };
 
-/// The last state reported and its status, so a caller that reports on every
-/// main-loop pass sends only changes.
 pub const LastReport = struct {
     state: ?State = null,
     status_buf: [custom_status_max]u8 = undefined,
     status_len: ?usize = null,
 
-    /// Records `state` and `status`, already clamped, and returns whether
-    /// they differ from the last record.
     pub fn changed(self: *LastReport, state: State, status: ?[]const u8) bool {
         const last_status: ?[]const u8 = if (self.status_len) |len| self.status_buf[0..len] else null;
         const same_status = if (status) |value|
@@ -65,7 +50,6 @@ pub const Client = struct {
     socket_path: []u8 = &.{},
     pane_id: []u8 = &.{},
     next_id: u64 = 1,
-    /// Guarded by `mutex`.
     last_report: LastReport = .{},
 
     pub fn shouldEnable(
@@ -107,8 +91,6 @@ pub const Client = struct {
     }
 
     pub fn deinit(self: *Client) void {
-        // Clear herdr's pane before freeing paths so exit does not leave a
-        // stale idle "fx" label behind.
         self.release();
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -123,15 +105,10 @@ pub const Client = struct {
         self.enabled = false;
     }
 
-    /// Report a semantic lifecycle state. `custom_status` is a short (<=32 byte)
-    /// activity label shown in herdr's UI; pass null to omit it.
     pub fn reportState(self: *Client, state: State, custom_status: ?[]const u8) void {
         self.sendReport(state, clampStatus(custom_status), false);
     }
 
-    /// Like `reportState`, but sends nothing when `state` and `custom_status`
-    /// match the last report. A report that fails to send still counts, so
-    /// a caller on every main-loop pass does not retry an absent herdr.
     pub fn reportStateIfChanged(self: *Client, state: State, custom_status: ?[]const u8) void {
         self.sendReport(state, clampStatus(custom_status), true);
     }
@@ -149,15 +126,11 @@ pub const Client = struct {
         };
     }
 
-    /// Report fx's session id so herdr can associate the pane with a resumable
-    /// session. Does not affect herdr's semantic state.
     pub fn reportSession(self: *Client, session_id: []const u8) void {
         if (session_id.len == 0) return;
         self.send(.{ .session = session_id });
     }
 
-    /// Name the pane/agent so herdr lists fx even while idle. Best-effort;
-    /// called once at startup after the first state report.
     pub fn announce(self: *Client) void {
         self.sendAll(&.{
             .{ .pane_rename = agent_name },
@@ -165,8 +138,6 @@ pub const Client = struct {
         });
     }
 
-    /// Remove fx from the pane on exit: drop the reported agent and clear the
-    /// label/name. Without this the pane keeps showing "fx" after fx is gone.
     pub fn release(self: *Client) void {
         self.sendAll(&.{
             .{ .agent_rename = null },
@@ -235,12 +206,6 @@ fn clampStatus(custom_status: ?[]const u8) ?[]const u8 {
     return status[0..@min(status.len, custom_status_max)];
 }
 
-/// Wait briefly for herdr's single-line response before closing. herdr applies
-/// each request as it reads it; waiting serializes rapid-fire reports so a
-/// later one cannot race ahead of an earlier one. The wait polls the socket
-/// against a deadline and reads only what has arrived, so a herdr that never
-/// answers costs `response_wait_ms` and nothing more. A receive timeout on the
-/// socket would make `std.Io`'s reader panic on the EAGAIN it returns.
 fn drainResponse(socket: std.posix.socket_t) void {
     const deadline = io_mod.milliTimestamp() + response_wait_ms;
     var buffer: [512]u8 = undefined;
@@ -259,7 +224,6 @@ fn drainResponse(socket: std.posix.socket_t) void {
     }
 }
 
-/// herdr's JSON-RPC requires the request id to be a string, not a number.
 fn writeId(w: *std.Io.Writer, id: u64) !void {
     try w.writeAll("{\"id\":\"");
     try w.print("{d}", .{id});
@@ -346,18 +310,15 @@ test "waiting for herdr's reply ends at its line, at a close, or at the deadline
     defer _ = std.c.close(handles[0]);
     const peer: std.Io.File = .{ .handle = handles[1], .flags = .{ .nonblocking = false } };
 
-    // A reply that has arrived ends the wait at once.
     try peer.writeStreamingAll(io_mod.getIo(), "{\"id\":\"1\",\"result\":{}}\n");
     var started = io_mod.milliTimestamp();
     drainResponse(handles[0]);
     try std.testing.expect(io_mod.milliTimestamp() - started < response_wait_ms);
 
-    // A herdr that never answers costs the deadline, and returns.
     started = io_mod.milliTimestamp();
     drainResponse(handles[0]);
     try std.testing.expect(io_mod.milliTimestamp() - started >= response_wait_ms - 10);
 
-    // A herdr that hangs up ends it too.
     _ = std.c.close(handles[1]);
     started = io_mod.milliTimestamp();
     drainResponse(handles[0]);

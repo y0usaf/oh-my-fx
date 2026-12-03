@@ -1,11 +1,3 @@
-//! The decisions for fx's Rex resume rule.
-//!
-//! fx adds one `require("fx")` line to Rex's init.lua and writes fx.lua, which
-//! names fx's resume command. `decide` turns what fx observed into one `Step`,
-//! and the caller carries it out. This file performs no I/O, reads no clock,
-//! and never allocates: the edits and the fx.lua text go into buffers that the
-//! caller passes in. It imports only `std`.
-
 const std = @import("std");
 
 pub const max_init_bytes: usize = 1024 * 1024;
@@ -19,13 +11,13 @@ pub const LineState = enum { absent, ours, foreign };
 
 pub const Observation = struct {
     setting_on: bool,
-    added_before: bool, // fx's state file says fx added the rule for this config file before
-    record: RecordState, // Rex's answer about fx's own record
+    added_before: bool,
+    record: RecordState,
     init: InitState,
-    line: LineState, // .absent when init is .missing
-    mentions_fx_rule: bool, // init.lua text contains "resume.trust.fx"
+    line: LineState,
+    mentions_fx_rule: bool,
     fx_lua: FxLuaState,
-    check_ok: bool, // `rex config check` passed before any change
+    check_ok: bool,
 };
 
 pub const Skip = enum {
@@ -52,7 +44,6 @@ const fx_lua_second_line = "-- Turn it off with the rex_resume_rule setting in f
 const newline_lf = "\n";
 const newline_crlf = "\r\n";
 
-/// Each prefix that starts a Lua require of the fx module, not counting ours.
 const foreign_prefixes = [_][]const u8{
     "require(\"fx\")",
     "require('fx')",
@@ -110,14 +101,11 @@ pub fn isText(text: []const u8) bool {
     return std.unicode.utf8ValidateSlice(text) and std.mem.findScalar(u8, text, 0) == null;
 }
 
-/// The number of bytes `addLine` writes for `text`.
 pub fn addedLen(text: []const u8) usize {
     if (scanLine(text) == .ours) return text.len;
     return text.len + require_line.len + newlineFor(text).len;
 }
 
-/// Writes `text` with our line added into `out`, which must hold `addedLen(text)`
-/// bytes, and returns the written part. Text that already has our line is copied.
 pub fn addLine(text: []const u8, out: []u8) []const u8 {
     std.debug.assert(out.len >= addedLen(text));
     var at: usize = 0;
@@ -133,8 +121,6 @@ pub fn addLine(text: []const u8, out: []u8) []const u8 {
     return out[0..at];
 }
 
-/// Writes `text` with its first line of ours removed into `out`, which must hold
-/// `text.len` bytes, and returns the written part. This is the inverse of `addLine`.
 pub fn removeLine(text: []const u8, out: []u8) []const u8 {
     std.debug.assert(out.len >= text.len);
     var at: usize = 0;
@@ -151,7 +137,6 @@ pub fn isOurFxLua(text: []const u8) bool {
     return std.mem.eql(u8, withoutCr(text[0..lineEnd(text, 0)]), fx_lua_first_line);
 }
 
-/// Writes fx.lua into `out`, or returns null when `out` is too small.
 pub fn fxLua(out: []u8, exe_path: ?[]const u8, sessions_dir: []const u8) ?[]const u8 {
     var sink: Sink = .{ .out = out };
     writeFxLua(&sink, exe_path, sessions_dir) catch return null;
@@ -160,7 +145,6 @@ pub fn fxLua(out: []u8, exe_path: ?[]const u8, sessions_dir: []const u8) ?[]cons
 
 const SinkError = error{NoSpace};
 
-/// A fixed buffer that reports when a write does not fit.
 const Sink = struct {
     out: []u8,
     len: usize = 0,
@@ -191,8 +175,6 @@ fn writeResumeRule(sink: *Sink, key: []const u8, program: []const u8, sessions_d
     try sink.bytes(") } })\n");
 }
 
-/// Writes `text` as a double-quoted Lua string. Every byte outside the plain
-/// set becomes `\ddd`, so no byte can end the string or start an escape.
 fn writeLuaString(sink: *Sink, text: []const u8) SinkError!void {
     try sink.bytes("\"");
     for (text) |byte| {
@@ -227,13 +209,10 @@ fn withoutCr(line: []const u8) []const u8 {
     return line;
 }
 
-/// The end of the line that starts at `start`: the index of its "\n", or the
-/// text length when no newline follows.
 fn lineEnd(text: []const u8, start: usize) usize {
     return std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
 }
 
-/// The newline `addLine` uses: "\r\n" when the first newline in `text` is CRLF.
 fn newlineFor(text: []const u8) []const u8 {
     const first = std.mem.findScalar(u8, text, '\n') orelse return newline_lf;
     if (first >= 1 and text[first - 1] == '\r') return newline_crlf;
@@ -264,17 +243,12 @@ fn ourLineCut(text: []const u8) ?Cut {
     }
 }
 
-/// Our line runs from `start` to `end`. A newline after it goes with it. A last
-/// line has no newline of its own, so the newline before it goes instead.
 fn cutOf(text: []const u8, start: usize, end: usize) Cut {
     if (end < text.len) return .{ .start = start, .end = end + 1 };
     if (start == 0) return .{ .start = 0, .end = end };
     return .{ .start = separatorStart(text, start - 1), .end = end };
 }
 
-/// `newline_at` is the "\n" before a last line. It is the CRLF that `addLine`
-/// wrote only when `addLine` would choose CRLF for the text before it. A "\r"
-/// before it that belongs to that text stays.
 fn separatorStart(text: []const u8, newline_at: usize) usize {
     if (newline_at >= 1 and text[newline_at - 1] == '\r' and
         std.mem.eql(u8, newlineFor(text[0 .. newline_at - 1]), newline_crlf))

@@ -23,7 +23,6 @@ const default_base_url = "https://generativelanguage.googleapis.com";
 const api_key_path = "/v1beta/interactions";
 const plan_path = "/v1beta/interactions:createPerUserQuota";
 const models_path = "/v1beta/models";
-/// Google returns at most 1000 models a page; one page holds the whole list.
 const models_page_size: u32 = 1000;
 pub const base_url_env = "FX_TEST_GEMINI_BASE_URL";
 
@@ -46,14 +45,11 @@ pub const agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamCompletion,
     .build_request_fn = buildRequestForProvider,
     .project_replay_fn = gemini_interactions_protocol.project_replay,
-    // Gemini's own replies bind nothing, but a session can keep Claude's or
-    // GPT's from before a switch, and fx's own summary here keeps none of them.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
 };
 
 test "Gemini replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
-    // A session can hold replies other routes wrote before a switch to Gemini.
     for ([_][]const u8{ "gemini-4-hydrogen", "gemini-3.5-flash-lite", "google/gemini-3-flash", "grok-4.20", "claude-sonnet-4-5-20250929", "gpt-5.4-mini" }) |model| {
         try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
     }
@@ -76,13 +72,10 @@ pub fn resolveThinkingLevel(
     reasoning: ?types.ReasoningEffort,
 ) error{UnsupportedGoogleThinkingLevel}!?gemini_interactions_protocol.ThinkingLevel {
     const effort = reasoning orelse return null;
-    // fx knows no levels for a model only the live list names, so auto sends
-    // none and Google uses that model's own default.
     if (effort == .auto and !google_gemini_models.knowsLevels(model_id)) return null;
     return google_gemini_models.thinkingLevel(model_id, effort) orelse error.UnsupportedGoogleThinkingLevel;
 }
 
-/// Caller owns the returned slice.
 fn unsupportedThinkingLevelMessage(
     alloc: Allocator,
     model_id: []const u8,
@@ -131,15 +124,12 @@ fn resolveThinkingLevelOrTrace(
     };
 }
 
-/// Caller owns the returned request body.
 pub fn buildRequest(
     alloc: Allocator,
     request: stream_provider.RequestData,
 ) ![]u8 {
     const thinking_level = try resolveThinkingLevelOrTrace(alloc, request.model, request.provider_options.reasoning);
     var outbound = request;
-    // Only auto on a model with no known levels resolves to no level: the
-    // request leaves the level to Google, so it asks for no reasoning option.
     if (thinking_level == null) outbound.provider_options.reasoning = null;
     if (outbound.max_output_tokens) |limit| {
         if (limit != 0) outbound.max_output_tokens = null;
@@ -168,7 +158,6 @@ fn selectBaseUrl(override_url: ?[]const u8) ![]const u8 {
     return std.mem.trimEnd(u8, base, "/");
 }
 
-/// Caller owns the returned endpoint URL.
 fn selectEndpointForRoute(alloc: Allocator, route: Route, override_url: ?[]const u8) ![]u8 {
     const path = switch (route) {
         .api_key => api_key_path,
@@ -177,8 +166,6 @@ fn selectEndpointForRoute(alloc: Allocator, route: Route, override_url: ?[]const
     return std.mem.concat(alloc, u8, &.{ try selectBaseUrl(override_url), path });
 }
 
-/// The model list URL for one page; both routes list models at the same
-/// path. `page_token` is percent-encoded. Caller owns the returned URL.
 fn selectModelsUrl(alloc: Allocator, override_url: ?[]const u8, page_token: ?[]const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -197,30 +184,24 @@ fn selectModelsUrl(alloc: Allocator, override_url: ?[]const u8, page_token: ?[]c
     return out.toOwnedSlice();
 }
 
-/// Caller owns the returned URL.
 pub fn modelsUrl(alloc: Allocator, page_token: ?[]const u8) ![]u8 {
     return selectModelsUrl(alloc, io_mod.getenv(base_url_env), page_token);
 }
 
-/// Caller owns the returned endpoint URL.
 fn selectInteractionsEndpoint(alloc: Allocator, override_url: ?[]const u8) ![]u8 {
     return selectEndpointForRoute(alloc, .api_key, override_url);
 }
 
-/// Caller owns the returned endpoint URL.
 fn endpointForRoute(alloc: Allocator, route: Route) ![]u8 {
     return selectEndpointForRoute(alloc, route, io_mod.getenv(base_url_env));
 }
 
-/// Caller owns the returned endpoint URL.
 pub fn interactionsEndpoint(alloc: Allocator) ![]u8 {
     return endpointForRoute(alloc, .api_key);
 }
 
 pub const max_extra_headers = 2;
 
-/// Writes Google Gemini API key headers into `buf` and returns the used prefix.
-/// Values borrow from `api_key`. Never writes Authorization, DPoP, or X-Goog-User-Project.
 pub fn extraHeaders(buf: *[max_extra_headers]std.http.Header, api_key: ?[]const u8) []std.http.Header {
     var count: usize = 0;
     buf[count] = .{ .name = "accept", .value = "text/event-stream" };
@@ -280,7 +261,6 @@ fn validatedRoute(lease: stream_provider.CredentialLease) !Route {
     return route;
 }
 
-/// Formats a reset duration in whole hours and minutes. Caller owns the slice.
 fn formatResetDuration(alloc: Allocator, seconds: u64) Allocator.Error![]u8 {
     if (seconds < 60) return alloc.dupe(u8, "under a minute");
     const hours = seconds / 3_600;
@@ -303,9 +283,6 @@ pub const HttpFailurePlan = struct {
     retry_after_seconds: ?u64,
 };
 
-/// Maps an HTTP error response through `gemini_errors.classify` to fx's
-/// `FailureKind`, a route-appropriate short user message, and preserved `Retry-After`.
-/// Caller owns `message`.
 pub fn classifyHttpFailure(
     alloc: Allocator,
     route: Route,
@@ -643,7 +620,6 @@ pub fn streamPrepared(
     if (watch.commitHead()) |err| return err;
 
     if (response.head.status != .ok) {
-        // Read Retry-After before reading the body, which reuses the head's buffer.
         const retry_after = gateway_client.retryAfterSeconds(response.head);
         var retry_after_buf: [32]u8 = undefined;
         const retry_after_str: ?[]const u8 = if (retry_after) |secs|
@@ -724,8 +700,6 @@ pub fn streamPrepared(
     }
     return result;
 }
-
-// Tests.
 
 fn ignoreTestEvent(_: *anyopaque, _: stream_provider.Event) void {}
 
@@ -1113,8 +1087,6 @@ test "each Google model sends the exact thinking level for every fx effort or re
         .auto,             literal("none"), literal("minimal"), literal("low"),
         literal("medium"), literal("high"), literal("xhigh"),   literal("max"),
     };
-    // One expected level for each effort above; null means fx refuses the
-    // effort before it builds a body.
     const Row = struct { model: []const u8, levels: []const ?[]const u8 };
     const rows = [_]Row{
         .{ .model = "gemini-4-hydrogen", .levels = &.{ "high", null, null, "low", "medium", "high", "xhigh", null } },

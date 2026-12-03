@@ -1,14 +1,3 @@
-//! The runtime context is what a host adds to every request ahead of the
-//! history (`append_runtime_context`): the turn context with its date and git
-//! branch, the permission mode and the other runtime notes. A session sends
-//! one copy of it, unchanged, on every request, resumed ones included, so the
-//! cached history stays intact. The turn that captures the copy saves it
-//! with its execution memory. When the current runtime context differs from
-//! what the model last saw, an update note with the whole current context
-//! joins the conversation at the step boundary where fx noticed it: on that
-//! turn's user message, or on the tool result of the step that changed it
-//! (D94, `tests/tla/prompt_context/PromptCache.tla` "outside" and "switch").
-
 const std = @import("std");
 const types = @import("../../shared/types.zig");
 const compactor = @import("../../compactor/compactor.zig");
@@ -17,29 +6,16 @@ const model_context_encoding = @import("../../shared/model_context_encoding.zig"
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
 
-/// Opens an update note. Tool output cannot open one: the request escapes
-/// the tag there (`model_context_encoding.writeCarriedEscaped`).
 pub const update_open_tag = "<" ++ model_context_encoding.context_update_tag ++ ">";
 const update_close_tag = "</" ++ model_context_encoding.context_update_tag ++ ">";
 const update_preface =
     "The runtime context changed during this session. These blocks replace the turn context and runtime notes in the instructions above, and any earlier update:\n";
 
 pub const State = struct {
-    /// Sent ahead of the history on every request of the turn; null until
-    /// the first step captures it, when no retained turn saved one.
     frozen: ?[]const ChatMessage,
-    /// The texts this turn captured, which every save of the turn records;
-    /// null when an earlier turn's copy applies or there is nothing to save.
     captured: ?[][]u8 = null,
-    /// The newest update note the conversation holds, or null when the model
-    /// has seen only `frozen`.
     known_update: ?[]const u8,
 
-    /// Restores the copy the newest retained turn saved, with the newest
-    /// update after it. A compaction summary ends the search: the turns before
-    /// it are not sent. `checkpoint` is this turn's own earlier attempt, when
-    /// it is being recovered. Without a saved copy, the first `refresh`
-    /// captures one. Everything the result holds is allocated in `arena`.
     pub fn init(
         arena: Allocator,
         history: []const types.HistoryTurn,
@@ -49,8 +25,6 @@ pub const State = struct {
         if (checkpoint) |execution| {
             known_update = newestUpdate(execution);
             if (execution.runtime_context) |texts| {
-                // This turn captured it before it was interrupted, so its
-                // saves keep it.
                 const captured = try types.dupeRuntimeContext(arena, texts);
                 return .{ .frozen = try messagesFrom(arena, captured), .captured = captured, .known_update = known_update };
             }
@@ -59,10 +33,6 @@ pub const State = struct {
         while (index > 0) {
             index -= 1;
             const execution = switch (history[index]) {
-                // A provider's compaction block keeps the copy the turns after
-                // it were sent with, so nothing before them changes; fx's own
-                // summary keeps the new copy the turn that wrote it started,
-                // or none, and then the next turn starts one.
                 .compacted_summary => |entry| {
                     const saved = try compactor.savedRuntimeContext(arena, entry.summary);
                     if (saved.len == 0) break;
@@ -79,17 +49,10 @@ pub const State = struct {
         return .{ .frozen = null, .known_update = known_update };
     }
 
-    /// The runtime context to send ahead of the history. Valid after the
-    /// first `refresh`.
     pub fn messages(self: State) []const ChatMessage {
         return self.frozen orelse &.{};
     }
 
-    /// Captures `current` on the turn's first step when no retained turn
-    /// saved a copy, then compares it with what the model last saw. Returns
-    /// the update note to add at this boundary, allocated in `arena` for the
-    /// rest of the turn, or null when the model already has the current
-    /// context. The comparison uses `scratch`.
     pub fn refresh(self: *State, arena: Allocator, scratch: Allocator, current: []const ChatMessage) Allocator.Error!?[]const u8 {
         if (self.frozen == null) {
             const texts = try scratch.alloc([]const u8, current.len);
@@ -109,19 +72,6 @@ pub const State = struct {
         return note;
     }
 
-    /// Sends what later turns will send after fx's own summary, written in
-    /// this turn: the copy `init` finds after it, which is a kept turn's own
-    /// copy when one holds it, or else the current runtime context the
-    /// summary saved (D94, `compactor.Request.summary_runtime_context`). The
-    /// turn's own record does not change, so nothing it already saved is
-    /// written again. An update the cut removed no longer counts as seen; one
-    /// kept after the summary, in a kept turn or in `kept`, the running
-    /// turn's messages after the cut, still does. A provider's block keeps
-    /// the copy it was sent with, a turn that captured its own copy keeps it,
-    /// and a summary that saved none changes nothing. `history` is the
-    /// history after the summary, the summary first. Returns null when the
-    /// copy stays; otherwise the update note to add at this boundary, as
-    /// `refresh` returns it.
     pub fn restartAfterSummary(
         self: *State,
         arena: Allocator,
@@ -148,12 +98,9 @@ pub const State = struct {
 };
 
 const Restart = struct {
-    /// The update note to add at the boundary, or null.
     update: ?[]const u8,
 };
 
-/// The update note for `current`: every runtime context message, in order.
-/// Caller owns the result.
 pub fn renderUpdate(alloc: Allocator, current: []const ChatMessage) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -195,8 +142,6 @@ fn newestUpdate(execution: types.ExecutionMemory) ?[]const u8 {
     return null;
 }
 
-/// The newest update note among `messages`, the running turn's messages a
-/// compaction kept.
 fn newestUpdateIn(messages: []const ChatMessage) ?[]const u8 {
     var index = messages.len;
     while (index > 0) {
@@ -308,8 +253,6 @@ test "a compaction summary ends the search, and an update kept after it still co
 
     var state = try State.init(arena, &history, null);
     try std.testing.expect(state.frozen == null);
-    // The kept update says auto after the new copy in the request, so the
-    // model hears the current mode once more.
     const note = (try state.refresh(arena, arena, &full)).?;
     try std.testing.expectEqualStrings(full[0].content.?, state.captured.?[0]);
     try std.testing.expectEqualStrings(full[0].content.?, state.messages()[0].content.?);
@@ -425,7 +368,6 @@ test "fx's own summary in a turn that sent an earlier turn's copy sends the copy
     const restart = (try state.restartAfterSummary(arena, arena, &after, &.{}, &claude)).?;
     try std.testing.expect(restart.update == null);
     try std.testing.expect(state.known_update == null);
-    // The summary holds the copy, so the turn saves none of its own.
     try std.testing.expect(state.captured == null);
     try std.testing.expectEqualStrings(claude[0].content.?, state.messages()[0].content.?);
     try std.testing.expect(try state.refresh(arena, arena, &claude) == null);
@@ -468,8 +410,6 @@ test "a provider's block, a turn's own copy, and a summary that saved none keep 
     try std.testing.expectEqualStrings(note, borrowed.known_update.?);
     try std.testing.expect(borrowed.captured == null);
 
-    // A summary written before the copy was saved with it, or by a host
-    // that passed none, leaves the turn as it was; the next turn captures.
     try std.testing.expect(try borrowed.restartAfterSummary(arena, arena, &.{summaryTurn("fx-compactor-v1\n{\"earlier\":\"e\"}")}, &.{}, &current) == null);
     try std.testing.expectEqualStrings("ctx", borrowed.messages()[0].content.?);
     try std.testing.expect(borrowed.captured == null);
@@ -485,8 +425,6 @@ test "a turn kept after fx's own summary with its own copy keeps sending it, and
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Turn K captured A and is kept after the summary; the running turn
-    // sent A too and noted the change to B.
     var saved = [_][]u8{@constCast("Runtime context: permission mode is ask.")};
     const auto = systemMessages(&.{"Runtime context: permission mode is auto."});
     const kept_turn = assistantTurn(.{ .runtime_context = &saved });
@@ -497,9 +435,6 @@ test "a turn kept after fx's own summary with its own copy keeps sending it, and
     const summary = "fx-compactor-v1\n{\"runtime_context\":[\"Runtime context: permission mode is auto.\"]}";
     const after = [_]types.HistoryTurn{ summaryTurn(summary), kept_turn };
     const restart = (try state.restartAfterSummary(arena, arena, &after, &.{}, &auto)).?;
-    // The requests after the summary and every later turn send A, which
-    // the kept turn was sent with; the change to B is noted again, since
-    // the cut removed the earlier note.
     try std.testing.expectEqualStrings(saved[0], state.messages()[0].content.?);
     try std.testing.expect(std.mem.endsWith(u8, restart.update.?, "\nRuntime context: permission mode is auto.\n</fx-context-update>"));
     var later = try State.init(arena, &after, null);
@@ -517,8 +452,6 @@ test "an update the running turn kept after fx's own summary is not noted again"
     var state = try State.init(arena, &.{kept_turn}, null);
     const note = (try state.refresh(arena, arena, &auto)).?;
 
-    // The note this step queued comes after the steps the cut summarized,
-    // so the request after the summary still sends it.
     const kept = [_]ChatMessage{
         .{ .role = .tool, .content = "result of a kept step" },
         .{ .role = .system, .content = note, .context_note = true },

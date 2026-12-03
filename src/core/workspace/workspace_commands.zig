@@ -210,8 +210,6 @@ fn loadCommittedWorkspaceAccess(
     );
 }
 
-/// Reloads durable roots after an indeterminate settings commit and accepts
-/// only the intended or previous saved state.
 fn reconcileWorkspaceAccess(
     alloc: Allocator,
     primary_directory: []const u8,

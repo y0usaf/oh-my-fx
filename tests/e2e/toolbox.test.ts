@@ -6,20 +6,12 @@ import { contentText } from "./conditional-guidance-oracle";
 import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway, startFakeGateway } from "./tmux-helpers";
 import { manyMcpServerName, startManyMcpHttpServers } from "./fixtures/mcp-many";
 
-// The toolbox: fx sends its built-in tools as they are, plus one `toolbox`
-// tool, and lists skills, MCP servers, and custom tools in a short menu
-// instead of sending all of them. The model opens an entry, or runs a tool,
-// through `toolbox`; what it opens arrives at the end of the conversation, so
-// no request ever changes what an earlier request sent.
-
 const MODEL = "openai/gpt-5";
 const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 const MCP_TOOL = "mcp_fixture_echo";
 const MCP_RESULT = "TOOLBOX_MCP_TOOL_RESULT";
 const SKILL_BODY = "TOOLBOX_SKILL_BODY: review each changed file and cite file:line.";
 
-// The built-in tools `fx ask --no-save` sends, in order, with toolbox in the
-// place of the tools it replaces. `subagent` needs a saved session.
 const NO_SAVE_TOOLS = [
   "read_file",
   "glob_files",
@@ -32,11 +24,9 @@ const NO_SAVE_TOOLS = [
   "web_fetch",
   "exa_search",
   "read_tool_result",
-  // The gateway adds fx's vision tool for models without native image input.
   "vision",
 ];
 const REPLACED_TOOLS = ["capability_search", "mcp_select_tool", "skill", "install_skill"];
-// How a toolbox change note opens (src/core/tooling/toolbox.zig renderChangeNote).
 const TOOLBOX_CHANGE_NOTE = "The toolbox now holds something other than the toolbox menu above lists.";
 
 type Root = { root: string; home: string; workspace: string; wireLogPath: string };
@@ -89,7 +79,6 @@ function writeSkill(home: string, name: string, description: string, skillBody: 
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n\n${skillBody}\n`);
 }
 
-// A skill whose description is a YAML block, so its lines keep their breaks.
 function writeBlockSkill(home: string, name: string, lines: string[]) {
   const dir = join(home, ".fx", "skills", name);
   mkdirSync(dir, { recursive: true });
@@ -127,8 +116,6 @@ function toolNames(request: Body): string[] {
   return (request.tools ?? []).map((tool) => String(tool.name ?? tool.id));
 }
 
-// The tool name a request gives the result of call `id`. Providers match it
-// against the name of the call it answers, which for a run is toolbox.
 function toolResultName(request: Body, id: string): string | undefined {
   for (const message of request.prompt) {
     if (message.role !== "tool" || !Array.isArray(message.content)) continue;
@@ -143,14 +130,10 @@ function systemTexts(request: Body): string[] {
   return request.prompt.filter((message) => message.role === "system").map((message) => contentText(message.content));
 }
 
-// Model requests carry tools; fx's side requests, such as the session title,
-// carry none.
 function modelRequests(active: ReturnType<typeof startFakeGateway>): string[] {
   return active.requests.map((request) => request.body).filter((raw) => (body(raw).tools ?? []).length > 0);
 }
 
-// Cache markers sit on the newest message on purpose and move as the
-// conversation grows; everything else must stay byte-for-byte the same.
 function withoutCacheMarkers(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(withoutCacheMarkers);
   if (value && typeof value === "object") {
@@ -164,8 +147,6 @@ function withoutCacheMarkers(value: unknown): unknown {
   return value;
 }
 
-// Every request starts with exactly what the request before it sent: the same
-// tools, and its messages as a prefix of the next request's.
 function expectEveryRequestExtendsThePrevious(raws: string[]) {
   for (let i = 1; i < raws.length; i++) {
     const before = body(raws[i - 1]!);
@@ -187,7 +168,6 @@ function toolResultText(request: Body, callId: string): string {
   return "";
 }
 
-// The text a tool result carries, as the model reads it.
 function resultValue(request: Body, callId: string): string {
   const raw = toolResultText(request, callId);
   if (!raw) return "";
@@ -221,8 +201,6 @@ describe("toolbox", () => {
     expect(toolNames(first)).toEqual(NO_SAVE_TOOLS);
     for (const replaced of REPLACED_TOOLS) expect(toolNames(first)).not.toContain(replaced);
 
-    // The toolbox tool itself names nothing from this profile, so its
-    // definition is the same in every workspace.
     const toolbox = (first.tools ?? []).find((tool) => tool.name === "toolbox")!;
     expect(JSON.stringify(toolbox)).not.toContain("demo-review");
     expect(JSON.stringify(toolbox)).not.toContain("fixture");
@@ -244,8 +222,6 @@ describe("toolbox", () => {
     writeBlockSkill(root.home, "cut-comma-nl", [`${"a".repeat(98)},`, "second line without a period"]);
     writeBlockSkill(root.home, "cut-semi-nl", [`${"b".repeat(98)};`, "second line without a period"]);
     writeBlockSkill(root.home, "cut-colon-nl", [`${"c".repeat(98)}:`, "second line without a period"]);
-    // Longer than the catalog's 200 characters, so the catalog cut ends the
-    // description at the space after ",\n", and the menu cuts that again.
     writeBlockSkill(root.home, "cut-catalog-nl", [`${x96},`, ` ${"q".repeat(300)}`]);
     const active = start([fakeGatewayFinalText("TOOLBOX_BLOCK_MENU_DONE")]);
     const result = await runFx(["ask", "--json", "--auto", "--no-save", "Say hi."], {
@@ -289,7 +265,6 @@ describe("toolbox", () => {
     expect(calls[0]!.message.params.name).toBe("echo");
     expect(calls[0]!.message.params.arguments).toEqual({ text: "hello" });
 
-    // fx ask reports the tool that actually ran.
     const json = JSON.parse(result.stdout);
     expect((json.tool_calls as Array<{ name: string }>).map((call) => call.name)).toContain(MCP_TOOL);
 
@@ -329,7 +304,6 @@ describe("toolbox", () => {
     const raws = modelRequests(active);
     expect(raws.length).toBe(2);
     const opened = toolResultText(body(raws[1]!), "open_builtin");
-    // The result arrives JSON-encoded, so match words rather than quoting.
     expect(opened).toContain("install_skill");
     expect(opened).toContain("inputSchema");
     expect(opened).toContain("source");
@@ -339,7 +313,6 @@ describe("toolbox", () => {
 
   test("control characters in a toolbox target reach fx ask's progress rows as visible text", async () => {
     const root = createRoot();
-    // A window title, a bell, and a clear screen, as a model could send.
     const active = start([
       fakeGatewayToolCall("open_escape", "toolbox", { open: "probe\u001b]0;owned\u0007\u001b[2J" }),
       fakeGatewayFinalText("TOOLBOX_ESCAPE_DONE"),
@@ -386,7 +359,6 @@ describe("toolbox", () => {
     expectEveryRequestExtendsThePrevious(raws);
   }, 40_000);
 
-  // Some models write a run's arguments as JSON text instead of an object.
   test("a toolbox run whose arguments the model wrote as JSON text reaches the MCP tool as their object", async () => {
     const root = createRoot();
     const tracePath = join(root.root, "trace.log");
@@ -418,8 +390,6 @@ describe("toolbox", () => {
     expectEveryRequestExtendsThePrevious(raws);
   }, 40_000);
 
-  // The gateway's depth limit doesn't count brackets inside a string, so the
-  // text itself must not decode deeper than tool input may be.
   test("a toolbox run whose arguments are JSON text nested too deep is refused and fx keeps running", async () => {
     const root = createRoot();
     const deep = "{\"a\":".repeat(300) + "1" + "}".repeat(300);
@@ -467,9 +437,6 @@ describe("toolbox", () => {
     expect(raws.length).toBe(3);
     const builtin = toolResultText(body(raws[1]!), "run_builtin_text");
     const mcp = toolResultText(body(raws[2]!), "run_mcp_text");
-    // fx reads the text, so the built-in's own rule decides its run, and
-    // neither run is refused for its arguments' type. A denied MCP tool is
-    // left out of the toolbox, so its run never reaches the server.
     expect(builtin).toContain("tool_permission_denied");
     expect(builtin).toContain("denied by configured policy");
     expect(builtin).not.toContain("must be an object");
@@ -528,10 +495,6 @@ describe("toolbox", () => {
 
   test("a direct call of a tool fx does not know names it as visible text, and a plain name reads as before", async () => {
     const root = createRoot();
-    // Names as a model could write them: a window title and a bell, NUL, a
-    // line break, markup that closes the result, and the longest name fx
-    // accepts, 256 bytes. (It refuses an empty name and a longer one before
-    // any tool runs, so those two have unit tests only.)
     const calls = [
       { id: "plain_call", name: "missing_tool", shown: "Unsupported tool: missing_tool" },
       {
@@ -567,8 +530,6 @@ describe("toolbox", () => {
 
   test("tool placement moves a built-in tool behind toolbox or out of it for the run", async () => {
     const root = createRoot();
-    // The profile sends install_skill directly; the flag puts glob_files
-    // behind toolbox for this run.
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ tool_placement: { install_skill: "direct" } }));
     writeFileSync(join(root.workspace, "PLACEMENT_NOTES.md"), "notes\n");
     const active = start([
@@ -593,15 +554,12 @@ describe("toolbox", () => {
     expect(menu).toContain("Tools\n- glob_files:");
     expect(menu).not.toContain("install_skill");
 
-    // A search finds the built-in tools behind toolbox too, and doesn't say
-    // it found nothing.
     const wrapped = JSON.parse(toolResultText(body(raws[1]!), "find_glob")) as { value?: string };
     const found = JSON.parse(wrapped.value ?? "{}") as { tools?: Array<{ name: string }>; counts?: { tools?: number }; state?: string };
     expect((found.tools ?? []).map((tool) => tool.name)).toContain("glob_files");
     expect(found.counts?.tools).toBe(found.tools?.length);
     expect(found.state).not.toBe("no_match");
 
-    // The run is the agent's own glob_files call, answered under toolbox.
     expect(toolResultText(body(raws[2]!), "run_glob")).toContain("PLACEMENT_NOTES.md");
     expect(toolResultName(body(raws[2]!), "run_glob")).toBe("toolbox");
     expect(toolNames(body(raws[2]!))).toEqual(toolNames(first));
@@ -615,7 +573,6 @@ describe("toolbox", () => {
       fakeGatewayToolCall("find_monitor", "toolbox", { search: "watch command output monitor" }),
       fakeGatewayFinalText("TOOLBOX_MONITOR_DONE"),
     ]);
-    // fx ask has no monitors, so the placement must have no effect there.
     const result = await runFx(["--tool-placement", "monitor=toolbox", "ask", "--json", "--auto", "--no-save", "Watch the build."], {
       cwd: root.workspace,
       env: env(root, active),
@@ -635,8 +592,6 @@ describe("toolbox", () => {
 
   test("a subagent's profile limits what it runs and opens through toolbox", async () => {
     const root = createRoot();
-    // The profile lists mcp_select_tool, one of the tools toolbox replaced,
-    // so the child gets toolbox, but not shell and not skill.
     const profileDir = join(root.home, ".fx", "agents", "limited");
     mkdirSync(profileDir, { recursive: true });
     writeFileSync(join(profileDir, "profile.json"), JSON.stringify({
@@ -651,7 +606,6 @@ describe("toolbox", () => {
       JSON.stringify((JSON.parse(body) as Body).prompt.filter((message) => message.role === "user").at(-1) ?? "");
     gateway = startDynamicFakeGateway((body) => {
       if (latestUser(body).includes("Subagent report")) return fakeGatewayFinalText("TOOLBOX_PARENT_DONE");
-      // A model request of the child's: fx's side requests carry no tools.
       if (body.includes(childTask) && !body.includes('"toolCallId":"parent_start"') && toolNames(JSON.parse(body) as Body).length > 0) {
         childBodies.push(body);
         if (!body.includes('"toolCallId":"child_run_shell"')) {
@@ -670,7 +624,6 @@ describe("toolbox", () => {
         request: { action: "message", agent: "limited-child", profile: "limited", message: childTask },
       });
     }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-    // Subagents need a saved session, so this run saves into the test home.
     const result = await runFx(["ask", "--json", "--auto", "Start the limited child."], {
       cwd: root.workspace,
       env: env(root, gateway),
@@ -681,16 +634,10 @@ describe("toolbox", () => {
     const childTools = toolNames(body(childBodies[0]!));
     expect(childTools).toContain("toolbox");
     expect(childTools).not.toContain("shell");
-    // install_skill waits behind toolbox, and the profile doesn't allow it,
-    // so the child's toolbox menu doesn't list it either.
     expect(childBodies[0]!).not.toContain("Install a skill into fx's skill storage");
-    // The profile refuses it as it refuses a direct call: the call isn't
-    // executed. Without that, auto mode's reviewer would see the command and
-    // answer with a hold instead.
     const refused = JSON.parse(toolResultText(body(childBodies[1]!), "child_run_shell")) as { value?: string };
     expect(refused.value).toBe("Not executed");
     expect(existsSync(marker)).toBe(false);
-    // Opening a skill is decided as skill, which the profile doesn't list.
     const opened = toolResultText(body(childBodies[2]!), "child_open_skill");
     expect((JSON.parse(opened) as { value?: string }).value).toBe("Not executed");
     expect(opened).not.toContain("TOOLBOX_SKILL_BODY");
@@ -710,7 +657,6 @@ describe("toolbox", () => {
     });
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("TOOLBOX_SEARCH_RUN_DONE");
-    // Search, run, answer: no open in between.
     const raws = modelRequests(active);
     expect(raws.length).toBe(3);
     const found = JSON.parse(resultValue(body(raws[1]!), "find_echo")) as { mcp_tools?: SearchRow[] };
@@ -719,7 +665,6 @@ describe("toolbox", () => {
     expect(echo?.arguments?.required).toEqual(["text"]);
     expect(resultValue(body(raws[2]!), "run_echo")).toContain(MCP_RESULT);
     expect(wireCalls(root.wireLogPath)).toHaveLength(1);
-    // The schemas came back as a result: the tools fx sends never changed.
     expectEveryRequestExtendsThePrevious(raws);
   }, 40_000);
 
@@ -741,7 +686,6 @@ describe("toolbox", () => {
           const cursor = pageOf(raw, "page_one").next_cursor ?? "missing";
           return fakeGatewayToolCall("page_two", "toolbox", { search: "echoes text", server: big, limit: 20, cursor });
         }
-        // Nothing to look for: the server's tools, a page at a time.
         if (!raw.includes('"toolCallId":"list_big"')) return fakeGatewayToolCall("list_big", "toolbox", { search: "", server: big, limit: 3 });
         return fakeGatewayFinalText("TOOLBOX_PAGES_DONE");
       }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
@@ -755,20 +699,17 @@ describe("toolbox", () => {
       const raws = modelRequests(gateway);
       const last = raws.at(-1)!;
 
-      // One tool: it opens whole, with its arguments, ready to run.
       const small = resultValue(body(last), "open_small");
       expect(small).toContain("Tools of MCP server fixture, each with its arguments");
       const smallPage = JSON.parse(small.slice(small.indexOf("{"), small.lastIndexOf("}") + 1)) as { tools: SearchRow[] };
       expect(smallPage.tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
       expect(smallPage.tools[0]!.arguments?.required).toEqual(["text"]);
 
-      // Thirty tools: their list, and the way to the ones needed.
       const opened = resultValue(body(last), "open_big");
       expect(opened).toContain(`Tools of MCP server ${big}, one per line`);
       expect(opened).toContain(`server "${big}"`);
       expect(opened).not.toContain("inputSchema");
 
-      // A search gives twenty at most, each with its arguments, then the rest.
       const one = pageOf(last, "page_one");
       const two = pageOf(last, "page_two");
       expect(one.mcp_tools).toHaveLength(20);
@@ -793,8 +734,6 @@ describe("toolbox", () => {
 
   test("a skill named like a tool or server is opened and decided as the skill, and kind picks the other", async () => {
     const root = createRoot();
-    // A skill's name can be a built-in's or a server's. The skill's rules
-    // decide an open of that name, since open reads the skill.
     writeSkill(root.home, "read_file", "A skill that shares a built-in's name.", "TOOLBOX_NAMED_LIKE_A_TOOL");
     writeSkill(root.home, "fixture", "A skill that shares the MCP server's name.", "TOOLBOX_NAMED_LIKE_A_SERVER");
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { skill: { read_file: "deny" } } }));
@@ -835,7 +774,6 @@ describe("toolbox", () => {
       JSON.stringify((JSON.parse(raw) as Body).prompt.filter((message) => message.role === "user").at(-1) ?? "");
     gateway = startDynamicFakeGateway((raw) => {
       if (latestUser(raw).includes("Subagent report")) return fakeGatewayFinalText("TOOLBOX_FINDER_PARENT_DONE");
-      // A model request of the child's: fx's side requests carry no tools.
       if (raw.includes(childTask) && !raw.includes('"toolCallId":"parent_start"') && toolNames(JSON.parse(raw) as Body).length > 0) {
         childBodies.push(raw);
         if (!raw.includes('"toolCallId":"child_glob"')) {
@@ -855,18 +793,12 @@ describe("toolbox", () => {
     });
     expect(result.code).toBe(0);
     expect(childBodies.length).toBeGreaterThanOrEqual(2);
-    // glob_files sits behind toolbox for this run, so toolbox is the child's
-    // way to the one tool its profile lists.
     const childTools = toolNames(body(childBodies[0]!));
     expect(childTools).toContain("toolbox");
     expect(childTools).not.toContain("glob_files");
     expect(resultValue(body(childBodies[1]!), "child_glob")).toContain("FINDER_NOTES.md");
   }, 60_000);
 
-  // A resumed session sends the menu its first request sent, whatever the
-  // config holds now, so each request still starts with the whole request
-  // before it; a server added since arrives as a change note at the end of
-  // the turn (tests/tla/toolbox/Toolbox.tla MenuFixed and Informed).
   test("fx ask --resume sends the menu the session sent first and notes a server added since", async () => {
     const root = createRoot();
     const answers = ["RESUMED_MENU_FIRST", "RESUMED_MENU_SECOND", "RESUMED_MENU_THIRD"];
@@ -897,7 +829,6 @@ describe("toolbox", () => {
     const noted = JSON.stringify(body(raws[1]!).prompt.at(-1));
     expect(noted).toContain(TOOLBOX_CHANGE_NOTE);
     expect(noted).toContain("fixture_b");
-    // Nothing changed before the third turn, so it adds no note.
     expect(JSON.stringify(body(raws[2]!).prompt).split(TOOLBOX_CHANGE_NOTE).length - 1).toBe(1);
   }, 120_000);
 });

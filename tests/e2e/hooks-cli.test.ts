@@ -6,10 +6,6 @@ import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "
 import { processGroupAlive } from "./process-alive";
 import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
 
-// `fx hook`, run against the built binary. Each test has its own HOME, with a profile folder and a
-// workspace inside it. The person runs the commands unless a test sets AI_AGENT=fx, so AI_AGENT is
-// removed from the inherited environment.
-
 const GUARD_HOOKS = {
   hooks: {
     PreToolUse: [
@@ -39,7 +35,6 @@ type Root = {
 function createRoot(hooks: unknown = GUARD_HOOKS): Root {
   const home = realpathSync(createIsolatedTestHome());
   cleanup = home;
-  // fx refuses a profile that is the home folder itself, so the profile sits one level below HOME.
   const profile = join(home, "profile");
   const workspace = join(home, "workspace");
   mkdirSync(profile, { recursive: true, mode: 0o700 });
@@ -69,8 +64,6 @@ function testArgs(...extra: string[]): string[] {
   return ["hook", "test", "PreToolUse", "--match", "shell", "--input", SHELL_INPUT, ...extra];
 }
 
-// Starts fx with the test's profile and workspace, without waiting for it, so a test can signal fx while it runs.
-// `ignoreInt` starts fx through `sh`, which ignores SIGINT before it runs fx, as a shell does for a background job.
 function startFx(root: Root, args: string[], options: { ignoreInt?: boolean } = {}): ChildProcess {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries({ ...process.env, ...root.env, NO_COLOR: "1", FX_SOUND: "0" })) {
@@ -86,7 +79,6 @@ function startFx(root: Root, args: string[], options: { ignoreInt?: boolean } = 
   return nodeSpawn(FX_BIN, args, { cwd: root.workspace, env, stdio: ["ignore", "pipe", "pipe"] });
 }
 
-// The number of lines in a file, or 0 while the file does not exist.
 function lineCount(path: string): number {
   return existsSync(path) ? readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0).length : 0;
 }
@@ -247,12 +239,10 @@ describe("fx hook", () => {
     expect(agentText.code).toBe(0);
     expect(agentText.stdout).toContain("Skipped 1 waiting hook: fx's own agent runs only trusted hooks.");
 
-    // A person's run still runs the waiting hook, so nothing is skipped.
     const person = await hook(root, testArgs("--json"));
     expect(person.code).toBe(0);
     expect(JSON.parse(person.stdout)).toMatchObject({ ran: 1, decision: "deny", skipped_waiting: 0 });
 
-    // Once a person trusts the hook, fx's own agent runs it too.
     const trusted = await hook(root, ["hook", "trust", "guard"]);
     expect(trusted.code).toBe(0);
     const agentTrusted = await hook(root, testArgs("--json"), { AI_AGENT: "fx" });
@@ -288,7 +278,6 @@ describe("fx hook", () => {
   test("test refuses an --input nested past the stringify limit, and accepts 256 levels", async () => {
     const root = createRoot();
 
-    // The value nests 257 levels, past the 256 fx can stringify, so the whole input nests 258.
     const tooDeep = `{"tool_input":${"[".repeat(257)}${"]".repeat(257)}}`;
     const refused = await hook(root, ["hook", "test", "PreToolUse", "--match", "shell", "--input", tooDeep]);
     expect(refused.code).toBe(2);
@@ -299,7 +288,6 @@ describe("fx hook", () => {
     expect(JSON.parse(refusedJson.stdout)).toMatchObject({ kind: "hook_test", code: "HookInputTooDeep" });
     expect(refusedJson.stdout).toContain("--input nests too deeply");
 
-    // The whole input is one object, so 255 arrays inside it nest 256 levels, which fx accepts.
     const atLimit = `{"tool_input":${"[".repeat(255)}${"]".repeat(255)}}`;
     const accepted = await hook(root, ["hook", "test", "PreToolUse", "--match", "shell", "--input", atLimit, "--json"]);
     expect(accepted.code).toBe(0);
@@ -336,7 +324,6 @@ describe("fx hook", () => {
     chmodSync(script, 0o755);
     expect((await hook(root, ["hook", "trust", "guard"])).code).toBe(0);
 
-    // The script changes after the person trusted the hook. A person's test needs no trust, so the hook runs.
     writeFileSync(script, "echo changed >&2\nexit 0\n");
     const tested = await hook(root, ["hook", "test", "PreToolUse", "--match", "shell", "--json"]);
     expect(tested.code).toBe(0);
@@ -457,7 +444,6 @@ describe("fx hook", () => {
     const listed = await hook(root, ["hook", "list", "--json"]);
     expect(listed.code).toBe(0);
     const doc = JSON.parse(listed.stdout);
-    // The profile file is read first, so its `dup` is the one that runs.
     expect(doc.hooks).toHaveLength(1);
     expect(doc.hooks[0]).toMatchObject({ id: "dup", command: "echo profile >&2; exit 2" });
     expect(doc.problems).toHaveLength(1);
@@ -501,7 +487,6 @@ describe("fx hook", () => {
     expect((await hook(root, ["hook", "trust", "check"])).code).toBe(0);
     expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("check", "trusted"));
 
-    // The trust covers the script's content: a change to it makes the trusted hook changed, so it does not run until trusted again.
     writeFileSync(script, "echo changed\n");
     expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("check", "changed"));
   });
@@ -528,7 +513,6 @@ describe("fx hook", () => {
       );
       expect((await hook(root, ["hook", "trust", "sleepy"])).code).toBe(0);
 
-      // The hook writes its pid before it sleeps, and it holds the FIFO open until its last process exits.
       const hookGone = untilWritersGone(fifo);
       const child = startFx(root, testArgs());
       const fxExited = childExited(child);
@@ -539,7 +523,6 @@ describe("fx hook", () => {
 
         child.kill("SIGINT");
         expect(await fxExited).toBe(true);
-        // Each process the hook started holds the FIFO open, so end of file means all have exited (a group check races the exit).
         expect(await hookGone).toBe(true);
       } finally {
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -548,8 +531,6 @@ describe("fx hook", () => {
     60_000,
   );
 
-  // A shell starts a background job with SIGINT ignored, and fx keeps that setting: a SIGINT does not stop the
-  // hook. The hook appends a line while it runs, so the test waits for those lines, not for a fixed delay.
   test(
     "a SIGINT that fx starts ignored leaves the hook running; SIGTERM then ends fx and the hook's process group",
     async () => {
@@ -589,7 +570,6 @@ describe("fx hook", () => {
 
         const beats = lineCount(beatFile);
         child.kill("SIGINT");
-        // The hook keeps beating after the SIGINT, so fx neither stopped the hook nor exited.
         await untilChange(root.workspace, () => lineCount(beatFile) >= beats + 3);
         expect(child.exitCode).toBeNull();
         expect(child.signalCode).toBeNull();
@@ -597,7 +577,6 @@ describe("fx hook", () => {
 
         child.kill("SIGTERM");
         expect(await fxExited).toBe(true);
-        // Each process the hook started holds the FIFO open, so end of file means all have exited (a group check races the exit).
         expect(await hookGone).toBe(true);
       } finally {
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -607,7 +586,6 @@ describe("fx hook", () => {
   );
 });
 
-// The profile folder's file of a name, such as hooks.json.
 function profileFile(root: Root, name: string): string {
   return join(root.env.FX_HOME as string, name);
 }

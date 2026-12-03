@@ -1,13 +1,3 @@
-//! Drives the thinking row's clocks (`src/core/output/turn_clock.zig` and the
-//! `compaction_activity.State` it reads) for the TLA+ driver in this folder.
-//! It reads one JSON operation per line from the file named by its first
-//! argument and writes one JSON result per operation to the file named by its
-//! second.
-//!
-//! The lab plays the worker's and the UI thread's parts and knows nothing
-//! about the model: it applies each event at the time the driver names, syncs
-//! the turn clock the way `syncState` does, and reports both clocks after
-//! every operation.
 const std = @import("std");
 const turn_clock = @import("turn_clock");
 const compaction_activity = turn_clock.compaction_activity;
@@ -30,7 +20,6 @@ const Result = struct {
     turn_seconds: ?i64,
     phase: []const u8,
     compaction_seconds: ?i64,
-    /// Operation.progress.notes of the operation on screen, 0 without one.
     written: u8 = 0,
     @"error": ?[]const u8 = null,
 };
@@ -38,7 +27,6 @@ const Result = struct {
 const Lab = struct {
     activity: compaction_activity.State = .{},
     id: ?compaction_activity.OperationId = null,
-    /// The operation before `id`, whose late counts must change nothing.
     previous: ?compaction_activity.OperationId = null,
     marks: turn_clock.Marks = .{},
     turn: bool = false,
@@ -46,8 +34,6 @@ const Lab = struct {
     now: i64 = 0,
 };
 
-/// The model's name for the operation's phase: a failure or cancel still on
-/// screen is `failed`; a success or a dismissed failure is `done`.
 fn phaseName(lab: *const Lab) []const u8 {
     const op = lab.activity.snapshot.operation orelse return "none";
     return switch (op.phase) {
@@ -68,7 +54,6 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
     if (is(op.op, "walk")) {
         lab.* = .{};
     } else if (is(op.op, "turn_start")) {
-        // resetStream, then turn_started_ms = now.
         lab.turn = true;
         lab.marks = .{ .started_ms = lab.now };
     } else if (is(op.op, "turn_end")) {
@@ -95,7 +80,6 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
     } else if (is(op.op, "write")) {
         lab.activity.written(lab.id orelse return, op.percent, lab.now);
     } else if (is(op.op, "stale_write")) {
-        // Before a second compaction there is no older one to arrive late.
         lab.activity.written(lab.previous orelse return, op.percent, lab.now);
     } else if (is(op.op, "stop")) {
         lab.activity.stopping(lab.id orelse return);
@@ -132,7 +116,6 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    // driver.ts always passes the operations file and the results file.
     if (args.len != 3) return error.ExpectedOpsAndResultsPaths;
     const input = try std.Io.Dir.cwd().readFileAlloc(io, args[1], arena, .limited(1 << 31));
     var file = try std.Io.Dir.cwd().createFile(io, args[2], .{});

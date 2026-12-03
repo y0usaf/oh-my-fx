@@ -38,8 +38,6 @@ pub const ServerIdentity = struct {
     }
 };
 
-/// Immutable product authority for one MCP consumer. It contains identities,
-/// never clients, transports, credentials, or mutable catalogs.
 pub const View = struct {
     runtime_generation: u64,
     owner_id: []u8,

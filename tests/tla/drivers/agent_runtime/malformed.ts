@@ -1,33 +1,3 @@
-// Runs the built fx binary along tests/tla/agent_runtime/MalformedToolCall.tla
-// and has TLC check every turn it observes (MalformedToolCallTrace.tla).
-//
-// Each turn is one `fx ask` against a local fake gateway that serves a script
-// of replies: a valid read_file call, a final answer, a read_file call that
-// ends with Gemini's MALFORMED_FUNCTION_CALL, the same finish with no call, a
-// provider search start that ends with a provider error, and a provider error
-// with nothing else. The driver runs every script up to --depth replies under
-// every step limit in Limits, then --random seeded longer scripts. When fx
-// asks for more replies than the script holds, the gateway serves a final
-// answer, and that answer is part of what was observed.
-//
-// For each turn it records the replies served; what each request fx sent
-// carried (the prompt, tool results, the first or second malformed-call
-// feedback, the regenerate, search, or reconcile prompt, or the same request
-// again); whether it went with tools on; whether fx waited the backoff before
-// it; and how the turn ended. TLC replays the turns through the model's own
-// actions. --self-check also replays them through the model of fx before the
-// change (Bug = "today"), which must reject them. --stress N adds one long turn
-// with N separate stalls, each a malformed reply followed by a valid tool step,
-// with no step limit, and prints its wall time and the binary's peak memory.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/agent_runtime/malformed.ts
-//   bun tests/tla/drivers/agent_runtime/malformed.ts --self-check
-//   bun tests/tla/drivers/agent_runtime/malformed.ts --depth 2 --random 100 --seed 7 --jobs 8
-//   bun tests/tla/drivers/agent_runtime/malformed.ts --depth 0 --random 0 --stress 200
-//
-// Exit codes: 0 every turn accepted (and the self-check rejected), 1 a turn the
-// model cannot produce, 2 a toolchain, build, or harness failure.
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary, targetHelpers, testEnvironment } from "../lib/context";
@@ -65,20 +35,15 @@ type Observation = {
 type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 
 const KINDS: Kind[] = ["tool", "text", "malformed", "malformed_bare", "search_failed", "transient"];
-// Every kind the model knows, including one no real tool can produce here.
 const MODEL_KINDS = [...KINDS, "unsafe_failed"];
 const LIMITS = [0, 1, 2];
 const MODEL = "google/gemini-4-carbon";
-// What fx sends back (src/core/agent/runtime/orchestrator.zig and
-// src/core/agent/runtime/resend_strategy.zig).
 const FEEDBACK = "could not be read";
 const FEEDBACK_AGAIN = "could not be read again";
 const SEARCH = "search again if you still need one";
 const RECONCILE = "Reconcile the available tool evidence";
 const REGENERATE = "fx did not execute that call";
 const FAILED = "could not be read 3 times in a row";
-// The shortest backoff is 1 s (src/core/recovery/recovery.zig backoff_ms); a
-// request that comes sooner after the one before did not wait.
 const WAIT_MS = 700;
 const tlaDir = join(TLA_ROOT, "agent_runtime");
 
@@ -99,7 +64,6 @@ const options = {
   stress: option("--stress", 0),
 };
 
-// mulberry32: a small seeded generator, so a failing random script replays.
 function generator(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -146,9 +110,6 @@ function text(message: Message): string {
 const isFeedback = (message: Message) =>
   message.role === "user" && text(message).includes(FEEDBACK) && text(message).includes("MALFORMED_FUNCTION_CALL");
 
-// What request `index` carried, from what it added to the request before it:
-// tool results and feedback stay in the turn, while the regenerate, search,
-// and reconcile prompts end only the request they go with.
 function carry(bodies: string[], index: number): Carry {
   if (index === 0) return "prompt";
   const current = messages(bodies[index]!);
@@ -333,7 +294,6 @@ async function runTrace(observations: Observation[], bug: string, parent: string
   return { verdict: "TOOL_ERROR", dir };
 }
 
-// The first observation the model cannot produce: the shortest rejected prefix.
 async function firstMismatch(observations: Observation[], bug: string, parent: string): Promise<Observation | null> {
   let low = 1;
   let high = observations.length;
@@ -356,10 +316,6 @@ async function main(): Promise<number> {
   const observations: Observation[] = new Array(cases.length);
   const started = performance.now();
   let next = 0;
-  // A turn that fails before the gateway serves any reply, such as a local
-  // connection dropped under load, says nothing about the step loop. It runs
-  // again, at most twice, and is reported; one that never reaches the gateway
-  // is a harness failure, not an observation.
   const harnessRetries: string[] = [];
   const workers = Array.from({ length: Math.max(1, options.jobs) }, async () => {
     while (next < cases.length) {

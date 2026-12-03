@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""Per-call cost of captured shell commands that load the user's startup files.
-
-A local Gateway fixture scripts N sequential `ls` shell calls with no profile
-field, so the user profile applies, then one `printenv PATH` probe and a final
-text. The isolated HOME holds heavy synthetic startup files for both zsh and
-bash; the passwd login shell decides which one runs. Every full startup-file
-load appends one line to $HOME/rc-loads.log.
-
-rc_loads is the line count after the last `ls` call, before the probe.
-Per-call times are gaps between fixture request arrivals. Budgets are enforced
-by CI with jq; this script fails only when the run itself fails.
-"""
 import argparse
 import hashlib
 import http.server
@@ -36,7 +24,6 @@ MCP_OWNER_START_MARKER = "[mcp-owner] owner started pid="
 
 
 def startup_file(kind, marker, delay):
-    """Return a heavy startup file that logs one line per full load."""
     lines = ["# Synthetic startup file for benchmarks/shell_command_overhead.py."]
     for index in range(PATH_EDITS):
         entry = f"$HOME/bench-path/d{index:02d}"
@@ -53,17 +40,12 @@ def startup_file(kind, marker, delay):
 
 def write_home(home, marker, delay, with_mcp=False):
     (home / ".fx").mkdir(parents=True, mode=0o700)
-    # Background title generation would consume one fixture response and shift
-    # the call accounting, so the fixture profile keeps titles off.
     (home / ".fx/settings.json").write_text(json.dumps({"provider": "gateway", "model": "openai/gpt-5.5", "max_agent_steps": 0, "session_titles": False}))
     if with_mcp:
         (home / ".fx/mcp.json").write_text(json.dumps({"mcpServers": {"bench": {"command": "/bin/true"}}}))
     for index in range(PATH_EDITS):
         (home / f"bench-path/d{index:02d}").mkdir(parents=True)
     (home / marker).mkdir()
-    # zsh -l -i reads .zshrc once per start. bash --login reads only
-    # .bash_profile, which sources .bashrc, and an interactive non-login bash
-    # reads .bashrc directly, so the counter lives in .bashrc.
     (home / ".zshrc").write_text(startup_file("zsh", marker, delay))
     (home / ".bashrc").write_text(startup_file("bash", marker, delay))
     (home / ".bash_profile").write_text('. "$HOME/.bashrc"\n')
@@ -103,7 +85,6 @@ def check_bridge_coverage(coverage, calls):
 
 
 def tool_result(body, call_id):
-    """Decode the shell result for call_id from a fixture request body."""
     try:
         prompt = json.loads(body).get("prompt", [])
         for message in reversed(prompt):
@@ -164,8 +145,6 @@ def main():
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        # Headers and body go out in separate writes. With Nagle on, the body
-        # waits for the client's delayed ACK, about 40 ms per reply on Linux.
         disable_nagle_algorithm = True
 
         def log_message(self, *_):
@@ -205,7 +184,6 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("FX_", "OPENAI_", "GROK_", "XAI_", "AI_GATEWAY_", "VERCEL_"))}
-    # These would redirect or add startup files outside the isolated HOME.
     for key in ("ZDOTDIR", "BASH_ENV", "ENV"):
         env.pop(key, None)
     base_url = f"http://127.0.0.1:{server.server_port}"

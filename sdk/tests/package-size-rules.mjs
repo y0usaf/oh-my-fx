@@ -1,20 +1,3 @@
-// Judges libfx's measured package sizes against their ceilings in
-// package-size-ceilings.json and against the sizes measured on the base
-// commit. test-package-size.mjs measures and prints; this module only
-// decides, with no I/O, so sdk/tests/test-package-size-rules.mjs can pin
-// every rule with made-up sizes.
-//
-// Each package and metric, such as `libfx packed`, gets these rules:
-//   1. Over its ceiling fails, on every event.
-//   2. Growth against the base below 0.25% passes, 0.25% to 1% warns, and
-//      above 1% fails on a pull request unless it has the ci:size-growth
-//      label. On merge_group and push it only warns, since each pull request
-//      passed the check on its own run. When the base sizes are from an
-//      older ancestor of the base, it only warns. A shrink always passes.
-//   3. Within 2% of its ceiling warns, so someone raises the ceiling first.
-// And for the whole pull request:
-//   4. A change to the ceilings file fails when other files changed too. The
-//      pull request that adds the file is not a change to a ceiling.
 
 export const CEILINGS_FILE = "sdk/tests/package-size-ceilings.json";
 export const GROWTH_LABEL = "ci:size-growth";
@@ -30,7 +13,6 @@ function shortCommit(commit) {
   return commit.slice(0, 10);
 }
 
-// The message for a growth above 1%, and whether it fails the check.
 function overGrowthLimit(id, detail, { base, event, growthLabel }) {
   if (!base.exact) {
     return { fails: false, message: `${id} grew ${detail} against ${base.commit}, an older commit than the base, which has no measurement; this only warns` };

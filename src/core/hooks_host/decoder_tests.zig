@@ -1,9 +1,3 @@
-//! Fuzz targets for the hook engine's decoders and the host's file decoders.
-//! The engine in `src/hooks/` imports only the standard library and its own
-//! files, so the targets that feed it bytes live here, with the host, and reach
-//! it through the front door. The host's trust file and run-log decoders live
-//! here too, since they are not part of the engine.
-
 const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
@@ -35,8 +29,6 @@ fn fuzzParseHookFile(_: void, smith: *testing.Smith) !void {
     var file = try config.parse(alloc, bytes, .{ .layer = .profile, .workspace_root = "/Users/example/workspace" });
     defer file.deinit(alloc);
 
-    // Whatever the bytes, each hook keeps the bounds its limits set: a timeout from 1 ms up to the longest one a
-    // hook may ask for, an id and a matcher within their sizes, and no more hooks than one file may hold.
     try testing.expect(file.hooks.len <= limits.hooks_per_file);
     for (file.hooks) |hook| {
         try testing.expect(hook.timeout_ms >= 1 and hook.timeout_ms <= limits.max_timeout_ms);
@@ -69,7 +61,6 @@ fn fuzzCompile(_: void, smith: *testing.Smith) !void {
     };
     defer matcher.deinit(alloc);
 
-    // Any name answers without a panic. A name list answers true exactly when some non-empty part is the whole name.
     _ = matcher.matches(name);
     _ = matcher.matchesTool(name);
     switch (matcher.kind) {
@@ -105,7 +96,6 @@ fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
     const name = names[smith.value(u8) % names.len];
     const on_failure: answer.OnFailure = if ((smith.value(u8) & 1) == 0) .proceed else .block;
     const code = smith.value(u8);
-    // The caller's limit: the engine's default, one level less, or a larger one that the engine must clamp.
     const depth_limits = [_]usize{ 255, 256, 300 };
     const updated_input_max_depth = depth_limits[smith.value(u8) % depth_limits.len];
 
@@ -118,18 +108,15 @@ fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
     });
 
     switch (result) {
-        // An exit-code failure names the code it saw, and its detail is the first line of stderr.
         .failure => |failure| if (failure.kind == .exit_code) {
             try testing.expectEqual(@as(?u8, code), failure.exit_code);
             try expectWithin(stderr, failure.detail);
         },
-        // Plain stdout becomes context only when it is not JSON and the exit was 0, and then it borrows from stdout.
         .answer => |value| if (value.additional_context) |context| {
             const trimmed = std.mem.trim(u8, stdout, " \t\r\n");
             const looks_json = trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}';
             if (code == 0 and !looks_json) try expectWithin(stdout, context);
         },
-        // readOutput only reads a process's output, so it never reports a hook that did not start.
         .changed => return error.TestUnexpectedResult,
     }
 }
@@ -173,7 +160,6 @@ fn fuzzTrustLoad(_: void, smith: *testing.Smith) !void {
     defer store.deinit(alloc);
     try expectWithinTrustInput(&store, bytes.len);
 
-    // A store that loaded and was saved again loads back as the same store.
     const saved_path = try std.Io.Dir.path.join(alloc, &.{ folder, "saved-trust.json" });
     defer alloc.free(saved_path);
     try trust.save(alloc, saved_path, &store);
@@ -182,8 +168,6 @@ fn fuzzTrustLoad(_: void, smith: *testing.Smith) !void {
     try expectSameTrustStore(&store, &again);
 }
 
-/// A loaded store holds at most the entries the loader allows. Each digest is 32 bytes written as 64
-/// lowercase hex digits, and every text it holds is no longer than the file it came from.
 fn expectWithinTrustInput(store: *const trust.Store, input_len: usize) !void {
     try testing.expect(store.entries.items.len <= trust.max_entries);
     for (store.entries.items) |entry| {
@@ -228,8 +212,6 @@ fn fuzzHookLogLine(_: void, smith: *testing.Smith) !void {
 
     const entry = (try hook_verbs.parseHookLogLine(arena, line)) orelse return;
 
-    // A line that is read as a run has every field the log writes, with the kind the read expects. A second
-    // decode of the same bytes must agree with what was read.
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
     try testing.expect(parsed == .object);
     const object = parsed.object;
@@ -245,7 +227,6 @@ fn fuzzHookLogLine(_: void, smith: *testing.Smith) !void {
     try expectOptionalLogText(entry.reason, object, "reason");
 }
 
-/// An optional field of a run line is present, and is null or a string equal to what was read.
 fn expectOptionalLogText(value: ?[]const u8, object: std.json.ObjectMap, key: []const u8) !void {
     const json_value = object.get(key) orelse return error.TestUnexpectedResult;
     switch (json_value) {

@@ -1,13 +1,3 @@
-//! Reader-owned set of shared pins across every enabled mod (`ModUse.tla` design "pin").
-//!
-//! Each loader (skills, profiles, themes) owns its own `ModPins` instance,
-//! checks `changed(root)` cheaply without locking or reading `mod.json`, and
-//! calls `reload` (which pins new versions before releasing old ones and runs
-//! best-effort cleanup only for changed or removed mods).
-//!
-//! Imports only `std` and the sibling mod-store modules so it stays outside
-//! libfx and builds standalone in unit tests (`RULES.md` R1.7, R3.9).
-
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -31,7 +21,6 @@ pub const RootKind = enum {
     }
 };
 
-/// Borrowed slices are owned by `ModRoots`; call `deinit(alloc)`.
 pub const ModRoot = struct {
     mod_name: []const u8,
     path: []const u8,
@@ -71,9 +60,6 @@ pub const ModPins = struct {
         self.* = .{};
     }
 
-    /// Resolves `root_path` once (no symlinks in any pinned path), captures the
-    /// directory stamp before pinning, lists mods via `store.list` in name
-    /// order (up to `manifest.max_mods`), and pins each enabled mod.
     pub fn load(alloc: std.mem.Allocator, root_path: []const u8, ops: Ops) !ModPins {
         const io = ops.pin_ops.io;
         const resolved_root = std.Io.Dir.cwd().realPathFileAlloc(io, root_path, alloc) catch |err| switch (err) {
@@ -85,8 +71,6 @@ pub const ModPins = struct {
         };
         errdefer alloc.free(resolved_root);
 
-        // Capture stamp before pinning so a concurrent change between load and
-        // pin still reads as changed on the next check.
         const initial_stamp = computeStamp(io, resolved_root);
 
         var listing = try store.list(alloc, .{
@@ -115,7 +99,6 @@ pub const ModPins = struct {
 
         for (listing.mods) |entry| {
             if (entry.problem) |problem| {
-                // Disabled broken mods are not loaded and stay silent unless ambiguous.
                 if (!entry.on and problem != .ambiguous) continue;
                 try problems.append(alloc, try formatListingProblem(alloc, entry.name, problem));
                 continue;
@@ -167,14 +150,10 @@ pub const ModPins = struct {
         };
     }
 
-    /// Cheap check without locking, pinning, or reading files inside mods:
-    /// true when the set of enabled mods or any link target changed.
     pub fn changed(self: *const ModPins, root_path: []const u8) bool {
         return computeStamp(self.io, root_path) != self.stamp;
     }
 
-    /// Acquires independent shared locks for the exact same pinned versions held
-    /// by `self`. Used when a copy of `ModPins` must outlive the caller's set.
     pub fn clone(self: *const ModPins, alloc: std.mem.Allocator, ops: Ops) !ModPins {
         const root = self.resolved_root orelse return .{ .io = self.io, .stamp = self.stamp };
         const root_copy = try alloc.dupeSentinel(u8, root, 0);
@@ -200,21 +179,12 @@ pub const ModPins = struct {
         };
     }
 
-    /// Pins the current enabled versions into a new set first, releases `self`'s
-    /// old pins (never the reverse order), and runs best-effort `store.collect`
-    /// only for mods whose pinned version changed or disappeared.
     pub fn reload(self: *ModPins, alloc: std.mem.Allocator, root_path: []const u8, ops: Ops) !void {
         var next = try ModPins.load(alloc, root_path, ops);
         errdefer next.deinit(alloc);
         try self.replaceWith(alloc, root_path, ops, next);
     }
 
-    /// Makes `next` this set, then releases the old pins and runs a best-effort
-    /// cleanup for each mod whose version changed or disappeared. A loader that
-    /// rebuilds from the new roots in steps calls `load`, installs what it
-    /// built, and only then calls this, so nothing reads an old pinned path
-    /// after its pin goes (`tests/tla/mods/ModUse.tla` Check). On error `next`
-    /// still belongs to the caller; on success it belongs to this set.
     pub fn replaceWith(self: *ModPins, alloc: std.mem.Allocator, root_path: []const u8, ops: Ops, next: ModPins) !void {
         var collect_names: std.ArrayList([]u8) = .empty;
         defer freeNames(alloc, &collect_names);
@@ -226,28 +196,14 @@ pub const ModPins = struct {
         collectEach(self.resolved_root orelse root_path, ops, collect_names.items);
     }
 
-    /// Releases every pin, then runs a best-effort cleanup for each mod whose
-    /// version `current` does not pin; with `current` null, for every mod. A
-    /// loader that keeps each pin set with the index it built calls this when
-    /// it frees that index, so an old version goes once nothing reads it
-    /// (`tests/tla/mods/ModUse.tla` UnusedVersionsGo). It cannot fail: without
-    /// memory for the names it skips the cleanup, and the next change collects.
     pub fn releaseAndCollect(self: *ModPins, alloc: std.mem.Allocator, root_path: []const u8, ops: Ops, current: ?*const ModPins) void {
         const names = self.releaseForCleanup(alloc, current);
         defer freeCleanupNames(alloc, names);
         collectEach(root_path, ops, names);
     }
 
-    /// The first half of `releaseAndCollect`, for a loader on the input or
-    /// render path (`RULES.md` R2.1): releases every pin, which never waits,
-    /// and returns the names of the mods whose version `current` does not pin
-    /// (with `current` null, every mod). The caller runs `collectNames` with
-    /// them on another thread, then frees them with `freeCleanupNames`.
-    /// Without memory for the names it returns none, and the next change
-    /// collects.
     pub fn releaseForCleanup(self: *ModPins, alloc: std.mem.Allocator, current: ?*const ModPins) [][]u8 {
         var names: std.ArrayList([]u8) = .empty;
-        // Without memory for the names, none are returned, and the next change collects.
         self.appendNamesNotPinnedBy(alloc, &names, current) catch {};
         self.deinit(alloc);
         return names.toOwnedSlice(alloc) catch {
@@ -256,7 +212,6 @@ pub const ModPins = struct {
         };
     }
 
-    /// Appends a copy of each name this set pins at a version `other` does not pin.
     fn appendNamesNotPinnedBy(self: *const ModPins, alloc: std.mem.Allocator, names: *std.ArrayList([]u8), other: ?*const ModPins) !void {
         for (self.pins) |p| {
             if (other) |o| if (findPinToken(o.pins, p.name, &p.token)) continue;
@@ -266,8 +221,6 @@ pub const ModPins = struct {
         }
     }
 
-    /// Returns `(mod_name, absolute path)` in name order for every pinned mod
-    /// whose version folder contains `kind` as a real directory (not a symlink).
     pub fn roots(self: *const ModPins, alloc: std.mem.Allocator, kind: RootKind) !ModRoots {
         const sub = kind.subDir();
         var list: std.ArrayList(ModRoot) = .empty;
@@ -309,8 +262,6 @@ pub const ModPins = struct {
     }
 };
 
-/// Pins all enabled mods, invokes `body(ctx, &pinned)`, and releases every pin
-/// before returning (on success or error).
 pub fn withPinnedMods(
     alloc: std.mem.Allocator,
     root_path: []const u8,
@@ -324,8 +275,6 @@ pub fn withPinnedMods(
     return try body(ctx, &pinned);
 }
 
-/// Computes an order-independent stamp from one directory listing of `root_path`
-/// plus one `readLink` per non-`.off` entry (no locks, no pins, no file reads).
 pub fn computeStamp(io: std.Io, root_path: []const u8) u64 {
     var dir = std.Io.Dir.cwd().openDir(io, root_path, .{
         .iterate = true,
@@ -336,8 +285,6 @@ pub fn computeStamp(io: std.Io, root_path: []const u8) u64 {
     };
     defer dir.close(io);
 
-    // Names are unique in a folder, so a wrapping sum and an xor of the entry
-    // hashes describe the set in any listing order without a sort.
     var count: u64 = 0;
     var sum: u64 = 0;
     var xor: u64 = 0;
@@ -395,28 +342,18 @@ fn freeNames(alloc: std.mem.Allocator, names: *std.ArrayList([]u8)) void {
     names.deinit(alloc);
 }
 
-/// The second half of `releaseAndCollect`: a best-effort store cleanup of each
-/// named mod plus any unpinned versions of uninstalled mods. It can wait on
-/// another fx's store lock, up to the lock deadline in `ops`, so a loader on the
-/// input or render path runs it on another thread.
 pub fn collectNames(alloc: std.mem.Allocator, root_path: []const u8, ops: ModPins.Ops, names: []const []u8) void {
     collectEach(root_path, ops, names);
     var sweep_ops = ops.store_ops;
     sweep_ops.lock_deadline_ms = 0;
-    // A version that is still pinned or locked stays, and the next sweep collects it.
     store.collectUninstalled(alloc, .{ .root_path = root_path, .ops = sweep_ops }) catch {};
 }
 
-/// Frees the names `releaseForCleanup` returned.
 pub fn freeCleanupNames(alloc: std.mem.Allocator, names: [][]u8) void {
     for (names) |name| alloc.free(name);
     if (names.len > 0) alloc.free(names);
 }
 
-/// Takes ownership of `root` and `names`, freeing both with `alloc` once
-/// done. Runs best-effort store cleanup on a detached thread so callers on
-/// input, render, or runtime threads never wait on another fx's store lock.
-/// Logs under `"mods"` when the background job cannot start.
 pub fn collectDetached(alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops: ModPins.Ops) void {
     const job = alloc.create(CleanupJob) catch {
         dropCleanup(alloc, root, names, "out of memory");
@@ -460,11 +397,8 @@ fn dropCleanup(alloc: std.mem.Allocator, root: []u8, names: [][]u8, reason: []co
     debug_trace.logf("mods", "mod cleanup not started: {s}; the next change of the mod collects", .{reason});
 }
 
-/// Cleanup after a set's pins go is best-effort: another reader or a lock
-/// holder may keep a version busy, and the next change or collect sweeps it.
 fn collectEach(root_path: []const u8, ops: ModPins.Ops, names: []const []u8) void {
     for (names) |mod_name| {
-        // A version that is still busy stays, and the next change or collect sweeps it.
         _ = store.collect(.{ .root_path = root_path, .ops = ops.store_ops }, mod_name) catch {};
     }
 }
@@ -597,7 +531,6 @@ test "ModPins load pins only enabled mods, skips off mods, reports broken links,
     try std.testing.expectEqual(store.Outcome.ok, try store.add(alloc, s, "gamma", src_off, null));
     try std.testing.expectEqual(store.Outcome.ok, try store.setOn(alloc, s, "gamma", false));
 
-    // Add a dangling broken link `broken`.
     var root_dir = try std.Io.Dir.cwd().openDir(std.testing.io, root, .{});
     defer root_dir.close(std.testing.io);
     try root_dir.symLink(std.testing.io, ".store/broken-0000000000000001", "broken", .{ .is_directory = true });
@@ -615,11 +548,9 @@ test "ModPins load pins only enabled mods, skips off mods, reports broken links,
     try std.testing.expectEqualStrings("beta", set.pins[1].name);
     try std.testing.expect(!set.changed(root));
 
-    // Only `broken` produces a problem; `gamma` (.off) produces none.
     try std.testing.expectEqual(@as(usize, 1), set.problems.len);
     try std.testing.expect(std.mem.find(u8, set.problems[0], "broken") != null);
 
-    // Stamp reacts to enable, disable, update, and remove.
     try std.testing.expectEqual(store.Outcome.ok, try store.setOn(alloc, s, "gamma", true));
     try std.testing.expect(set.changed(root));
     try std.testing.expectEqual(store.Outcome.ok, try store.setOn(alloc, s, "gamma", false));
@@ -670,14 +601,11 @@ test "ModPins reload pins new versions before releasing old ones and collects on
     try std.testing.expectEqualStrings("alpha", set.pins[0].name);
     try std.testing.expectEqualStrings("beta", set.pins[1].name);
 
-    // Update `alpha` to v2 while `set` still pins v1; `.store` keeps alpha-v1, alpha-v2, beta-v1.
     try std.testing.expectEqual(store.Outcome.ok, try store.update(alloc, s, "alpha", src_a2, null));
     const store_sub = try std.Io.Dir.path.join(alloc, &.{ root, ".store" });
     defer alloc.free(store_sub);
     try std.testing.expectEqual(@as(usize, 3), try countEntries(store_sub));
 
-    // During reload, at `.checked` (new version pinned, old pin not yet released),
-    // a cleanup attempt must find BOTH alpha-v1 and alpha-v2 busy and keep all 3 folders.
     const ProbeCtx = struct {
         root: []const u8,
         store_ops: store.Ops,
@@ -691,7 +619,6 @@ test "ModPins reload pins new versions before releasing old ones and collects on
             if (step != .checked or self.checked_alpha) return;
             self.checked_alpha = true;
 
-            // Calling `collect` on `alpha` while both old and new pins are held must keep both.
             _ = store.collect(.{ .root_path = self.root, .ops = self.store_ops }, "alpha") catch return;
             const n = countEntries(self.store_sub) catch return;
             self.both_kept = (n == 3);
@@ -718,15 +645,11 @@ test "ModPins reload pins new versions before releasing old ones and collects on
     try std.testing.expect(probe.checked_alpha);
     try std.testing.expect(probe.both_kept);
 
-    // After reload returns: old v1 pin was released and `reload`'s collect removed alpha-v1,
-    // collecting only for `alpha` (not unchanged `beta`: 1 probe collect + 1 reload collect = 2).
     try std.testing.expectEqual(@as(usize, 2), try countEntries(store_sub));
     try std.testing.expectEqual(acquires_before + 2, lock_state.acquires);
     try std.testing.expect(!std.mem.eql(u8, &old_alpha_token, &set.pins[0].token));
     try std.testing.expect(!set.changed(root));
 
-    // Remove `alpha` while `set` holds its pin -> `alpha` folder stays until `deinit`,
-    // then `collect` removes it.
     try std.testing.expectEqual(store.Outcome.ok, try store.remove(alloc, s, "alpha"));
     try std.testing.expectEqual(@as(usize, 2), try countEntries(store_sub));
 
@@ -765,14 +688,12 @@ test "ModPins replaceWith keeps the old version until a loader installs the new 
     const store_sub = try std.Io.Dir.path.join(alloc, &.{ root, ".store" });
     defer alloc.free(store_sub);
 
-    // The loader pins the new set and builds from it; the old set still pins v1.
     var next = try ModPins.load(alloc, root, ops);
     var next_owned = true;
     defer if (next_owned) next.deinit(alloc);
     try std.testing.expectEqual(store.Outcome.ok, try store.collect(s, "alpha"));
     try std.testing.expectEqual(@as(usize, 2), try countEntries(store_sub));
 
-    // Once the loader installed what it built, the old pin goes and v1 is deleted.
     try set.replaceWith(alloc, root, ops, next);
     next_owned = false;
     try std.testing.expectEqual(@as(usize, 1), try countEntries(store_sub));
@@ -806,18 +727,15 @@ test "ModPins releaseAndCollect frees an old index's pins and deletes only versi
     const store_sub = try std.Io.Dir.path.join(alloc, &.{ root, ".store" });
     defer alloc.free(store_sub);
 
-    // An old index pins alpha v1; after the update the active index pins alpha v2.
     var old_index = try ModPins.load(alloc, root, ops);
     try std.testing.expectEqual(store.Outcome.ok, try store.update(alloc, s, "alpha", src_v2, null));
     var active_index = try ModPins.load(alloc, root, ops);
     defer active_index.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 3), try countEntries(store_sub));
 
-    // Freeing the old index deletes alpha v1 and keeps what the active index pins.
     const acquires_before = lock_state.acquires;
     old_index.releaseAndCollect(alloc, root, ops, &active_index);
     try std.testing.expectEqual(@as(usize, 2), try countEntries(store_sub));
-    // Only alpha changed, so only alpha was collected.
     try std.testing.expectEqual(acquires_before + 1, lock_state.acquires);
     try std.testing.expectEqual(@as(usize, 0), old_index.pins.len);
 }
@@ -850,7 +768,6 @@ test "ModPins releaseForCleanup releases at once and leaves the cleanup to colle
     var active_index = try ModPins.load(alloc, root, ops);
     defer active_index.deinit(alloc);
 
-    // The owner's thread only releases; no lock is taken and nothing is deleted yet.
     const acquires_before = lock_state.acquires;
     const names = old_index.releaseForCleanup(alloc, &active_index);
     defer freeCleanupNames(alloc, names);
@@ -859,7 +776,6 @@ test "ModPins releaseForCleanup releases at once and leaves the cleanup to colle
     try std.testing.expectEqualStrings("alpha", names[0]);
     try std.testing.expectEqual(@as(usize, 2), try countEntries(store_sub));
 
-    // The cleanup, run elsewhere, deletes the version nothing pins any more.
     collectNames(alloc, root, ops, names);
     try std.testing.expectEqual(@as(usize, 1), try countEntries(store_sub));
 }
@@ -896,7 +812,6 @@ test "collectNames also sweeps unpinned versions of removed mods" {
     defer alloc.free(store_sub);
     try std.testing.expectEqual(@as(usize, 2), try countEntries(store_sub));
 
-    // Release pins cleanly, then run `collectNames` naming only `beta` — `alpha` is still swept.
     var beta_only = [_][]u8{try alloc.dupe(u8, "beta")};
     defer alloc.free(beta_only[0]);
     set.deinit(alloc);
@@ -934,7 +849,6 @@ test "ModPins roots returns only real subfolders and withPinnedMods releases on 
         var set = try ModPins.load(alloc, root, ops);
         defer set.deinit(alloc);
 
-        // Plant a symlink `agents` inside alpha's version folder and a regular file `themes` inside beta's.
         var alpha_dir = try std.Io.Dir.openDirAbsolute(std.testing.io, set.pins[0].path, .{});
         defer alpha_dir.close(std.testing.io);
         try alpha_dir.symLink(std.testing.io, src_b, "agents", .{ .is_directory = true });
@@ -961,7 +875,6 @@ test "ModPins roots returns only real subfolders and withPinnedMods releases on 
         try std.testing.expectEqualStrings("alpha", theme_roots.items[0].mod_name);
     }
 
-    // `withPinnedMods` holds pins during the callback and releases them on error too.
     var root_dir = try std.Io.Dir.cwd().openDir(std.testing.io, root, .{});
     defer root_dir.close(std.testing.io);
     var pins_dir = try pins.openOrCreatePrivatePinsDir(root_dir, std.testing.io);
@@ -984,7 +897,6 @@ test "ModPins roots returns only real subfolders and withPinnedMods releases on 
     defer if (fail_body.pinned_folder.len > 0) alloc.free(fail_body.pinned_folder);
     try std.testing.expectError(error.IntentionalTestError, withPinnedMods(alloc, root, ops, &fail_body, void, FailBody.run));
 
-    // After error return, pins were released.
     var ex = switch (try pins.tryAcquireExclusive(std.testing.io, pins_dir, fail_body.pinned_folder)) {
         .acquired => |f| f,
         .busy => return error.TestUnexpectedResult,

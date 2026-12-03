@@ -81,7 +81,6 @@ function baseEnv(root: FixtureRoot, gateway: { baseUrl: string; chatUrl: string 
   };
 }
 
-/// Each saved session's title: its log's newest title setting.
 function sessionTitles(root: FixtureRoot): string[] {
   if (!existsSync(storeRoot(root.home))) return [];
   return rootSessionIds(root.home).flatMap((id) => {
@@ -217,12 +216,9 @@ test("fx ask exits soon after its answer while the title request never answers",
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
     expect(titleArrived).toBe(true);
-    // fx ask cancels a pending title at exit with zero wait instead of holding
-    // exit for the 2 s grace or 15 s deadline.
     expect(elapsedMs).toBeLessThan(1_000);
     expect(readFileSync(tracePath, "utf8")).toContain("event=title_generation_dropped reason=exit_no_wait");
 
-    // The session keeps the title derived from its first prompt.
     const titles = sessionTitles(root);
     expect(titles).toHaveLength(1);
     expect(titles[0]).toContain("refactor the renderer loop");
@@ -337,7 +333,6 @@ test("fx ask exits promptly on SIGINT while its title request never answers", as
   let titleArrived!: () => void;
   const chatRequest = new Promise<void>((resolve) => { chatArrived = resolve; });
   const titleRequest = new Promise<void>((resolve) => { titleArrived = resolve; });
-  // Neither request ever gets response headers.
   const gateway = startDynamicFakeGateway(() => {
     chatArrived();
     return new Promise<Response>(() => {});
@@ -358,8 +353,6 @@ test("fx ask exits promptly on SIGINT while its title request never answers", as
     await Promise.all([chatRequest, titleRequest]);
     const signalledAt = Date.now();
     child.kill("SIGINT");
-    // The title call's own deadline is 15 s, so an exit that waits for it
-    // lands far past this bound.
     const code = await Promise.race([child.exited, Bun.sleep(8_000).then(() => null)]);
     expect(Date.now() - signalledAt).toBeLessThan(2_000);
     expect(code).toBe(130);
@@ -382,8 +375,6 @@ function traceTmpDir(root: FixtureRoot): string {
 async function captureTraceReport(tui: TmuxSession, root: FixtureRoot): Promise<TraceReport> {
   const before = new Set(traceReportNames(traceTmpDir(root)));
   await tui.sendText("/trace");
-  // The file name shows before its content is written, so this waits for
-  // the report's end record.
   return waitForNewTraceReport(traceTmpDir(root), before);
 }
 
@@ -435,8 +426,6 @@ test.skipIf(SKIP_TMUX)("tui trace report explains why no session title was gener
     await tui.sendText("refactor the renderer loop to fix the crash");
     await tui.waitForText("MAIN_ANSWER_OK", 20000);
 
-    // The title task finishes right after the fake gateway responds, but there
-    // is no visible signal for a failed title, so retry while it is running.
     const deadline = Date.now() + 20_000;
     let generation: unknown;
     while (Date.now() < deadline) {
@@ -502,14 +491,10 @@ test.skipIf(SKIP_TMUX)("tui generates a title in the fresh session an upgrade re
       },
     });
     await tui.waitForStableComposer(15000);
-    // No prompt before the relaunch: the session stays pristine and untitled.
     await tui.waitForText("update ready: ctrl+g to reload", 60_000);
     await tui.sendHexBytes(["07"]);
     await tui.waitForStableComposer(15000);
 
-    // The relaunch hands over the session, which saved nothing without a
-    // turn (D2), so the new build opens a fresh session with the update's
-    // notice instead (D81).
     const handed = readFileSync(argvLogPath, "utf8").trim().split("\n")
       .map(line => line.split("\t"))
       .find(args => args[0] === installedFx && args[1] === "resume" && args[3] === "--upgrade-relaunch");
@@ -530,13 +515,6 @@ test.skipIf(SKIP_TMUX)("tui generates a title in the fresh session an upgrade re
   }
 }, 120_000);
 
-// Title requests made with a refreshable sign-in. Another fx process can
-// refresh the shared fx login after this one has read it, so the token it holds
-// in memory is rejected while the store already holds a newer one. The title
-// request sends the stored token, and after a 401 sends once more only with a
-// stored token that replaced the rejected one. It never refreshes the login
-// itself (tests/tla/session_title/SessionTitle.tla BackgroundNeverRefreshes).
-
 const FIRST_PROMPT = "refactor the renderer loop to fix the crash";
 
 function loginEnv(root: FixtureRoot, gateway: { baseUrl: string; chatUrl: string }, issuer: { issuerUrl: string }) {
@@ -550,7 +528,6 @@ function loginEnv(root: FixtureRoot, gateway: { baseUrl: string; chatUrl: string
   };
 }
 
-/// A title channel that answers with the generated title only for `accepts`.
 function titleFor(accepts: (token: string) => boolean) {
   return (_body: string, headers: Headers) =>
     accepts(bearer(headers)) ? fakeGatewayFinalText(GENERATED_TITLE) : unauthorized();
@@ -590,7 +567,6 @@ async function askWithLogin(label: string, titles: (home: string) => Array<(body
     });
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
-    // A title request never refreshes the login all fx processes share.
     expect(issuer.refreshes).toHaveLength(0);
     return { tokens: titleTokens(gateway), title: lastTitle(root), stored: storedFxLoginToken(root.home) };
   } finally {
@@ -610,7 +586,6 @@ test("fx ask keeps the derived title without refreshing the login when the gatew
 
 test("fx ask sends a rejected title with the login another fx already renewed, without refreshing", async () => {
   const accept = titleFor((token) => token === "other-fx-token");
-  // The first title request arrives after another fx renewed the login.
   const run = await askWithLogin("login-401-renewed-elsewhere", (home) => [(body, headers) => {
     rotateFxLogin(home, "other-fx-token");
     return accept(body, headers);
@@ -687,7 +662,6 @@ test.skipIf(SKIP_TMUX)("tui sends the title with the login another fx refreshed 
       env: loginEnv(root, gateway, issuer),
     });
     await tui.waitForStableComposer(15000);
-    // Another fx refreshes the shared login, and the old token stops working.
     rotateFxLogin(root.home, "other-fx-token");
     accepted = "other-fx-token";
     await tui.sendText(FIRST_PROMPT);
@@ -707,7 +681,6 @@ test.skipIf(SKIP_TMUX)("tui sends the title with the login another fx refreshed 
 test.skipIf(SKIP_TMUX)("tui gets a title when the login is due for refresh at the first prompt", async () => {
   const root = createFixtureRoot("tui-due-login", JSON.stringify({ status_line: { session: true } }));
   const issuer = startFakeIssuer({ refresh: () => "renewed-token" });
-  // Not expired, but past its refresh deadline: the prompt renews it first.
   writeFxLogin(root.home, issuer.issuerUrl, "launch-token", { expiresAtMs: Date.now() + 60_000 });
   const title = titleFor((token) => token === "renewed-token");
   const gateway = startLoginGateway([title, title]);
@@ -737,7 +710,6 @@ test.skipIf(SKIP_TMUX)("tui gets a title when the login is due for refresh at th
 
 type Held = { started: boolean; cancelled: boolean };
 
-/// A tool-free reply that keeps streaming until fx cancels it.
 function heldReply(held: Held): Response {
   const encoder = new TextEncoder();
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -777,8 +749,6 @@ test.skipIf(SKIP_TMUX)("tui titles a session once, from its first prompt, when t
     return mainRequests === 1 ? heldReply(held) : fakeGatewayFinalText("SECOND_ANSWER_OK");
   }, {
     models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
-    // The first title request fails, so only the first-prompt record keeps a
-    // second one from starting.
     titleResponses: [unauthorized(), fakeGatewayFinalText(GENERATED_TITLE)],
   });
   let tui: TmuxSession | undefined;
@@ -793,8 +763,6 @@ test.skipIf(SKIP_TMUX)("tui titles a session once, from its first prompt, when t
     await tui.waitForStableComposer(15000);
     await tui.sendText(FIRST_PROMPT);
     await waitUntil(() => held.started, "the first turn's reply");
-    // The main loop has collected the failed title task, so only the record
-    // can stop the next prompt from starting another.
     await waitUntil(() => traceHas(tracePath, "event=title_generation_apply result=unavailable"), "the failed title task");
     await tui.sendText("now write the regression test for it");
     await waitUntil(() => held.cancelled, "the interrupted first turn");

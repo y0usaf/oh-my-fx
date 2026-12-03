@@ -1,9 +1,3 @@
-// The fx-layer models through TLC (smoke with liveness, stress, every
-// planted bug, the stated properties the code breaks, repair witnesses), and
-// the trace bridge qualified both ways: a known-good trace per model is
-// ACCEPTED and a known-bad one REJECTED at the record that breaks it.
-// StoreLockBudget's and RefreshLease's traces are checked against rules, not
-// steps, so their known-bad traces VIOLATE the rule they break.
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { artifacts } from "../lib/context";
@@ -11,8 +5,6 @@ import { runModels } from "./model";
 import { save } from "./driver";
 import { checkTrace, type TraceRecord } from "./trace";
 
-// CI checks the catalog in two model parts beside the drivers part, because SignIn alone is half of the TLC time: FX_MCP_HOST_MODELS=SignIn runs
-// that model, and FX_MCP_HOST_MODELS=-SignIn runs every other. Unset, one run checks them all.
 const part = process.env.FX_MCP_HOST_MODELS;
 const SIGNIN = { smoke: 1, stress: 1, findings: 5, repairs: 1 };
 const expected = (all: number, signin: number) => (part === undefined ? all : part === "SignIn" ? signin : all - signin);
@@ -23,36 +15,9 @@ test("TLC: every model's smoke and stress pass, every planted bug is caught, sta
   save(join(artifacts, "gate-summary.json"), results.map(({ module, label, kind, verdict, expected, distinct, exit }) => ({ module, label, kind, verdict, expected, distinct, exit })));
   expect(results.filter((r) => r.verdict === "FAIL").map((r) => r.label)).toEqual([]);
   const count = (kind: string, verdict: string) => results.filter((r) => r.kind === kind && r.verdict === verdict).length;
-  // SharedLogins, SubagentAccess, UrlRetry, MixedBuilds, StoreLockBudget,
-  // RefreshLease, ErrorData, ConfigEdit, McpRules, Connect, SharedServers, OwnerWake
-  // and HostSwap joined the four.
   expect(count("smoke", "PASS")).toBe(expected(17, SIGNIN.smoke));
   expect(count("stress", "PASS")).toBe(expected(17, SIGNIN.stress));
   expect(count("mutant", "CAUGHT")).toBe(results.filter((r) => r.kind === "mutant").length);
-  // Credentials' two findings and its repair witness became the code.
-  // HostLifecycle's OneProcessPerServer did too: it
-  // is now an invariant its smoke and stress configs check, leases included,
-  // so it is no longer an expected finding and needs no separate witness.
-  // SignIn's three did too, with the hold while another host is alive: its smoke and stress
-  // configs now check IndicatorImpliesListener, OneSignInPerServer and
-  // IndicatorClears. UrlRetry's finding is the code before the held call:
-  // it ended the call at the -32042 error. HostLifecycle's AtMostOneOwner
-  // became the code once a reload kept its host: its smoke and stress
-  // configs check it. ErrorData's one is the code before the fix (a failed call's error data
-  // never reached the model). Connect's two are std's retry of a connect after a stray signal: a connect the
-  // kernel was completing is reported failed, and a connecting socket gets a second connect. McpRules' three are the code before the fix (each MCP
-  // path picked its rule set on its own, so in full access toolbox search and the
-  // open of a small server ignored deny rules, and every other MCP path still
-  // applied them). SignIn's five findings are fx before the check request
-  // (a login reported as signed in before the server took it, a refused login
-  // saved, a refused login another fx takes), the branch for an unreadable
-  // store answering a sign-in's check request first, and a failed refresh after a
-  // 401 read as a check that couldn't be made; its repair witness is the code.
-  // ConfigEdit's four are the code before the reader check (a save the reader
-  // skips, a profile rewritten under a misspelled key) and the two designs fx
-  // does not use for the check: its bounded load scan gives up on a big file,
-  // and a dry run outside the lock does not see a change another fx makes. OwnerWake's one is the code before the
-  // fix: the owner's nap read the count of retired runtimes again after drain held a start for it.
   expect(count("finding", "FINDING")).toBe(expected(18, SIGNIN.findings));
   expect(count("repair", "PASS")).toBe(expected(2, SIGNIN.repairs));
 }, 1_800_000);
@@ -66,7 +31,6 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "run", data: { cmd: "get", server: "" } },
       { event: "observe", data: { kind: "absent", entries: [], v1: ["web"] } },
     ],
-    // A read that took over v1's login.
     bad: [
       { event: "observe", data: { kind: "absent", entries: [], v1: ["web"] } },
       { event: "run", data: { cmd: "get", server: "" } },
@@ -84,7 +48,6 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "quit" },
       { event: "term", data: { server: "a" } },
     ],
-    // The project server waiting for approval starts anyway.
     bad: [
       { event: "spawn", data: { server: "a" } },
       { event: "spawn", data: { server: "p" } },
@@ -100,7 +63,6 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "check", data: { login: 1, result: "accept" } },
       { event: "signed_in", data: { login: 1 } }, { event: "probe", data: { login: 1, result: "closed" } },
     ],
-    // A code redeemed for a callback whose state fx never made.
     bad: [
       { event: "login" }, { event: "authorize", data: { login: 1 } },
       { event: "callback", data: { login: 1, state: 0, kind: "get" } }, { event: "redeem", data: { login: 1 } },
@@ -114,7 +76,6 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "ask", data: { q: 1 } }, { event: "shown", data: { q: 1 } }, { event: "answer", data: { q: 1 } },
       { event: "delivered", data: { target: 1, from: 1 } }, { event: "call_end" },
     ],
-    // A 2026 answer reaching another round: handles aren't reused, so no match.
     bad: [
       { event: "ask", data: { q: 1 } }, { event: "shown", data: { q: 1 } }, { event: "ask", data: { q: 2 } },
       { event: "answer", data: { q: 1 } }, { event: "delivered", data: { target: 2, from: 1 } },
@@ -126,11 +87,9 @@ const controls: { name: string; module: string; constants: Record<string, never>
     constants: { ObsCap: 8192, ObsMaxSize: 1_048_576, ObsMaxChar: 6, ObsCarry: "data" },
     good: [
       { event: "observed", data: { code: "invalid_params", kind: "text", size: 40, form: "whole", prefix: 40, extra: 0, marked: false, split: false, logged: false } },
-      // 10,002 bytes of escaped quotes: 4,095 of them, written with 4,095 more bytes, fill the cap with the quotes around them.
       { event: "observed", data: { code: "invalid_params", kind: "text", size: 10002, form: "cut", prefix: 4095, extra: 4095, marked: true, split: false, logged: false } },
       { event: "observed", data: { code: "url_required", kind: "text", size: 50, form: "none", prefix: 0, extra: 0, marked: false, split: false, logged: false } },
     ],
-    // The same quotes cut by their raw bytes: 8,190 of them are 16,380 bytes once written, twice the cap.
     bad: [
       { event: "observed", data: { code: "invalid_params", kind: "text", size: 40, form: "whole", prefix: 40, extra: 0, marked: false, split: false, logged: false } },
       { event: "observed", data: { code: "invalid_params", kind: "text", size: 10002, form: "cut", prefix: 8190, extra: 8190, marked: true, split: false, logged: false } },
@@ -146,7 +105,6 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "complete", data: { url: 2 } }, { event: "call", data: { n: 2 } }, { event: "result" },
       { event: "end", data: { how: "result" } },
     ],
-    // Calling again after only the first URL came: the signal waits for both.
     bad: [
       { event: "call", data: { n: 1 } }, { event: "required" }, { event: "consent_shown" }, { event: "accept" },
       { event: "waiting_shown" }, { event: "complete", data: { url: 1 } }, { event: "call", data: { n: 2 } },
@@ -162,7 +120,6 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "run", data: { cmd: "signin" } }, { event: "observe", data: { v2kind: "v1", v2: true, v3: true } },
       { event: "older", data: { op: "remove" } }, { event: "observe", data: { v2kind: "v1", v2: false, v3: true } },
     ],
-    // A sign-in saved in the older build's store, as version 2.
     bad: [
       { event: "observe", data: { v2kind: "v1", v2: true, v3: false } },
       { event: "run", data: { cmd: "signin" } }, { event: "observe", data: { v2kind: "v2", v2: true, v3: false } },
@@ -178,7 +135,6 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "add", data: { file: "profile", name: "a", class: "ok", outcome: "added", same: false } },
       { event: "list", data: { file: "profile", loaded: ["a"] } },
     ],
-    // An add of an entry the reader skips that says "Added": the model refuses it.
     bad: [
       { event: "init", data: { profile: { st: "ok", typo: "no-typo", both: false, big: false, ent: { a: "none" } }, project: { st: "absent", typo: "no-typo", both: false, big: false, ent: { a: "none" } } } },
       { event: "add", data: { file: "profile", name: "a", class: "bad", outcome: "added", same: false } },
@@ -192,7 +148,6 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "init", data: { profile: { st: "ok", typo: "no-typo", both: false, big: false, ent: { a: "ok", b: "bad" } }, project: { st: "absent", typo: "no-typo", both: false, big: false, ent: { a: "none", b: "none" } } } },
       { event: "inspect", data: { file: "profile", shown: ["a"], noted: ["b"] } },
     ],
-    // The good entry hidden by the bad one, as `fx status` did before it read the profile as the runtime does: the model refuses it.
     bad: [
       { event: "init", data: { profile: { st: "ok", typo: "no-typo", both: false, big: false, ent: { a: "ok", b: "bad" } }, project: { st: "absent", typo: "no-typo", both: false, big: false, ent: { a: "none", b: "none" } } } },
       { event: "inspect", data: { file: "profile", shown: [], noted: [] } },
@@ -206,7 +161,6 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "init", data: { profile: { st: "ok", typo: "no-typo", both: false, big: false, ent: { a: "ok", b: "bad" } }, project: { st: "absent", typo: "no-typo", both: false, big: false, ent: { a: "none", b: "none" } } } },
       { event: "acp", data: { file: "profile", shown: ["a"] } },
     ],
-    // The good entry hidden by the bad one, as an ACP session did before it read the profile as the terminal app does: the model refuses it.
     bad: [
       { event: "init", data: { profile: { st: "ok", typo: "no-typo", both: false, big: false, ent: { a: "ok", b: "bad" } }, project: { st: "absent", typo: "no-typo", both: false, big: false, ent: { a: "none", b: "none" } } } },
       { event: "acp", data: { file: "profile", shown: [] } },
@@ -222,7 +176,6 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "mode", data: { mode: "auto" } },
       { event: "ask", data: { path: "run", agent: "main", tool: "a", answer: "hidden" } },
     ],
-    // A tool a rule names, hidden on one path in full access.
     bad: [
       { event: "init", data: { mode: "full", childMode: "full", denied: ["a"], view: ["a", "b"] } },
       { event: "ask", data: { path: "open_tool", agent: "main", tool: "a", answer: "hidden" } },
@@ -238,7 +191,6 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "bridge", data: { scope: ["b"], mode: "full", server: "a", n: 1, answer: "refused" } },
       { event: "bridge", data: { scope: ["b"], mode: "full", server: "b", n: 1, answer: "ran" } },
     ],
-    // A call to a server outside the profile's scope that ran.
     bad: [
       { event: "init", data: { usable: ["a", "b"] } },
       { event: "create", data: { scope: ["b"], mode: "full" } },
@@ -253,7 +205,6 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "swap", data: { to: "host" } }, { event: "start" }, { event: "acquire", data: { op: 1 } }, { event: "swap", data: { to: "none" } },
       { event: "release", data: { op: 1 } }, { event: "exit" },
     ],
-    // The old host's server exits while a call still holds the host it leased: no stop is owed until the release.
     bad: [
       { event: "swap", data: { to: "host" } }, { event: "start" }, { event: "acquire", data: { op: 1 } }, { event: "swap", data: { to: "none" } },
       { event: "exit" },
@@ -278,9 +229,7 @@ test("bridge control (store lock budget): the known-good trace is ACCEPTED, and 
   const dir = join(artifacts, "bridge", "StoreLockBudget");
   const take = (p: string, at: number, started: number): TraceRecord => ({ event: "take", data: { p, at, started } });
   const release = (p: string, at: number): TraceRecord => ({ event: "release", data: { p, at } });
-  // Three holders of 6 s in turn; the last waited 12 s, longer than its own 12 s would allow.
   const good = [take("a", 0, 0), release("a", 6_000), take("b", 6_010, 0), release("b", 12_000), take("c", 12_010, 0), release("c", 18_000)];
-  // The capped wait the lease replaced: c gives up 12 s after its start while b holds the lock.
   const bad = [take("a", 0, 0), release("a", 6_000), take("b", 6_010, 0), { event: "giveup", data: { p: "c", at: 12_000, started: 0 } }, release("b", 12_100)];
   const g = await checkTrace({ module: "StoreLockBudget", records: good, constants, dir: join(dir, "good") });
   const b = await checkTrace({ module: "StoreLockBudget", records: bad, constants, dir: join(dir, "bad") });
@@ -306,9 +255,7 @@ test("bridge control (refresh lease): going ahead behind a frozen holder on time
   const constants = { ObsRefreshMax: 30_000, ObsBudget: 10_000, ObsSlack: 2_000, ObsTolerance: 600 };
   const dir = join(artifacts, "bridge", "RefreshLease");
   const ev = (event: string, p: string, at: number, started?: number): TraceRecord => ({ event, data: started === undefined ? { p, at } : { p, at, started } });
-  // a sends its refresh at 100 and freezes; b, waiting since 50, goes ahead 2 s after a's 30 s step.
   const good = [ev("take", "a", 0), ev("stamp", "a", 100), ev("freeze", "a", 200), ev("goahead", "b", 32_100, 50)];
-  // The fixed wait the lease replaced: b goes ahead 10 s after it started while a is still refreshing.
   const bad = [ev("take", "a", 0), ev("stamp", "a", 100), ev("goahead", "b", 10_050, 50)];
   const g = await checkTrace({ module: "RefreshLease", records: good, constants, dir: join(dir, "good") });
   const b = await checkTrace({ module: "RefreshLease", records: bad, constants, dir: join(dir, "bad") });
@@ -321,7 +268,6 @@ test("bridge control (connect): a stray signal that only ends a wait is ACCEPTED
   const dir = join(artifacts, "bridge", "Connect");
   const ev = (event: string, result?: string): TraceRecord => ({ event, data: result === undefined ? {} : { result } });
   const good = [ev("start"), ev("intr"), ev("intr"), ev("done", "ok")];
-  // The second connect on the socket that was connecting: macOS answers ISCONN, and both systems fail it in std.
   const bad = [ev("start"), ev("intr"), ev("reissue"), ev("done", "unexpected")];
   const g = await checkTrace({ module: "Connect", records: good, constants: { ObsStd: false }, dir: join(dir, "good") });
   const b = await checkTrace({ module: "Connect", records: bad, constants: { ObsStd: true }, dir: join(dir, "bad") });

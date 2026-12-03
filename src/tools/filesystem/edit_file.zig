@@ -8,7 +8,6 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 const max_content_bytes: usize = 4 * 1024 * 1024;
 
-/// Typed input for the core edit_file tool.
 pub const Input = struct {
     path: []u8,
     old_string: []u8,
@@ -22,7 +21,6 @@ pub const Input = struct {
     }
 };
 
-/// Decodes edit_file JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(
     ctx: tool_dispatch.DispatchContext,
     args_json: []const u8,
@@ -106,12 +104,10 @@ pub fn call(
     ) };
 }
 
-/// Reports that edit_file mutates filesystem state.
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return false;
 }
 
-/// Reports that edit_file can destroy prior file content.
 pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
     return true;
 }

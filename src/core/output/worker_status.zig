@@ -2,16 +2,10 @@ const std = @import("std");
 const activity_runtime = @import("activity_runtime.zig");
 const types = @import("../shared/types.zig");
 
-/// The warning sign before a waiting or "needs you" status.
 const warning_sign = "⚠ ";
-/// The thinking row's bullet, before a request that is on the wire again.
 const live_bullet = "• ";
 const label_capacity = types.RouteRecoveryStatus.label_max_bytes + @max(warning_sign.len, live_bullet.len);
 
-/// The status row for a route recovery status. A recovery-module status shows
-/// its `text`, or its `short` form when the row is narrower than `text`,
-/// behind the sign its tone calls for. The module refreshes its own countdown
-/// once a second, so the row never computes time itself.
 const RouteRecoveryStatus = struct {
     status: types.RouteRecoveryStatus,
     label: [label_capacity]u8 = undefined,
@@ -100,8 +94,6 @@ pub const State = union(enum) {
         self.* = .{ .api = ApiStatus.init(label, tone) };
     }
 
-    /// Whether the status shown is a request waiting for the user, which one
-    /// Esc ends and Enter on an empty composer continues.
     pub fn waitsForUser(self: *const State) bool {
         return switch (self.*) {
             .route_recovery => |*status| status.status.kind == .need_user,
@@ -109,7 +101,6 @@ pub const State = union(enum) {
         };
     }
 
-    /// Whether the status shown is a request waiting for the user to sign in.
     pub fn waitsForSignIn(self: *const State) bool {
         return switch (self.*) {
             .route_recovery => |*status| status.status.kind == .need_user and
@@ -179,8 +170,6 @@ test "worker status shows the recovery module's text behind the sign its kind ca
     });
     try expectLabel(&state, "⚠ Connection lost · next try in 4s · attempt 2 · 12s", null, .warning);
 
-    // A resend wears the thinking row's bullet in its live tone. Each refresh
-    // from the module replaces the row; nothing counts locally.
     state.set_route_recovery(.{
         .kind = .retrying,
         .text = testText("Connection lost · retrying (try 2) · 14s"),

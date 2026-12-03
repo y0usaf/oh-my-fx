@@ -1,14 +1,3 @@
-// ErrorData: a real `fx ask` in a terminal whose fake-gateway model calls a
-// 2025-06-18 stdio server, tests/e2e/fixtures/mcp-legacy-stdio.mjs, that refuses
-// the call with an error that may hold data. One run per kind and size of data.
-// The model output each case checks is the text the fake gateway receives in its
-// next request, the model's text for the failed call. The harness reads from it
-// whether the data is there, how many of its bytes, and whether the text says it
-// was cut; and from the trace log and standard error, whether a log line holds the
-// data. A case that cuts is read by the bytes of the data before the marker, the
-// bytes its escapes add, and whether a character was split. All the cases are one trace, checked against ErrorData.tla twice: with the
-// code (Carry "data") it must be ACCEPTED, and the model of the code before the
-// change (Carry "drop") must REJECT it, so the check can tell the two apart.
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -22,29 +11,20 @@ const MODEL = "openai/gpt-5";
 const DONE = "ERROR_DATA_TURN_DONE";
 const CAP = 8192;
 const MARKER = " ... [data truncated";
-// `{"detail":"` and `"}`: what the fixture puts around FX_MCP_PROTOCOL_ERROR_DATA_BYTES.
 const FRAME = 13;
 
 interface Case {
   name: string;
   code: number;
-  /** The data's JSON text; null sends none, and "null" sends a null. */
   data: string | null;
-  /** FX_MCP_PROTOCOL_ERROR_DATA_BYTES: a data member of this many bytes. */
   bytes?: number;
-  /** FX_MCP_PROTOCOL_ERROR_DATA_RAW: the data's text, written as it is. */
   raw?: string;
-  /** The model's `size` when the compact text is not what JS writes: `std.json`'s writing of a float. */
   size?: number;
-  /** The data is one the host leaves out because it cannot read it safely. */
   unreadable?: boolean;
-  /** What a log line would hold if it carried the data. */
   needle: string;
-  /** The character that crosses the cap, so a cut that does not back off splits it. */
   straddle?: boolean;
 }
 
-// é is two bytes. `{"detail":"` is 11, so byte 8191 starts a character that byte 8192 ends.
 const WIDE = "é".repeat(4200);
 const cases: Case[] = [
   { name: "an object", code: -32602, data: '{"errors":[{"path":["limit"],"expected":"number","received":"string"}]}', needle: '"received":"string"}]}' },
@@ -59,31 +39,25 @@ const cases: Case[] = [
   { name: "one byte over the cap", code: -32602, data: null, bytes: CAP - FRAME + 1, needle: "d".repeat(64) },
   { name: "a character across the cap", code: -32602, data: JSON.stringify({ detail: WIDE }), needle: "é".repeat(32), straddle: true },
   { name: "300 KB", code: -32602, data: null, bytes: 300_000, needle: "d".repeat(64) },
-  // Escapes count against the cap: each byte of these costs two (a quote and a backslash), or about 7 per 6 (a control byte's \\u0007).
   { name: "a string of quotes", code: -32602, data: JSON.stringify('"'.repeat(5000)), needle: '\\"'.repeat(32) },
   { name: "a string of bells", code: -32602, data: JSON.stringify("\u0007".repeat(2000)), needle: "\\u0007".repeat(16) },
-  // The host writes the compact text itself (stdio sends one message per line, so these have spaces and no line breaks): spaces go, and a number that std.json writes longer stays under the cap or the data is cut.
   { name: "spaced data that compacts under the cap", code: -32602, data: null, raw: '{  "errors" : [   { "path" : [ "limit" ] }   ]  }', needle: '"limit" ]' },
   { name: "floats that std.json writes much longer", code: -32602, data: null, raw: `[${"1e-300,".repeat(1000)}1e-300]`, size: 303_304, needle: "1e-300,".repeat(16) },
-  // Nested past the host's depth limit, which keeps core from writing it again with `std.json` (it runs out at 256 levels).
   { name: "nested a thousand levels", code: -32602, data: `${"[".repeat(1000)}${"]".repeat(1000)}`, unreadable: true, needle: "[".repeat(60) },
   { name: "another code", code: -32603, data: '{"trace":"t-7"}', needle: '"trace":"t-7"' },
   { name: "a -32042 that lists no URL", code: -32042, data: '{"elicitations":[]}', needle: '{"elicitations":[]}' },
 ];
 
-/** The kind and the size of the data the fixture sends. */
 function sent(c: Case): { kind: "none" | "null" | "unreadable" | "text"; size: number } {
   if (c.unreadable) return { kind: "unreadable", size: 0 };
   if (c.size !== undefined) return { kind: "text", size: c.size };
   if (c.bytes !== undefined) return { kind: "text", size: c.bytes + FRAME };
   if (c.raw !== undefined) return { kind: "text", size: Buffer.byteLength(JSON.stringify(JSON.parse(c.raw))) };
   if (c.data === null) return { kind: "none", size: 0 };
-  // The fixture parses and writes the data again, so its size is the compact text's.
   if (c.data === "null") return { kind: "null", size: 0 };
   return { kind: "text", size: Buffer.byteLength(JSON.stringify(JSON.parse(c.data))) };
 }
 
-/** Every string in a gateway request that holds `needle`. */
 function stringsWith(body: string, needle: string): string[] {
   const found: string[] = [];
   const walk = (value: unknown) => {
@@ -96,7 +70,6 @@ function stringsWith(body: string, needle: string): string[] {
   return found;
 }
 
-/** What the model's text holds of the data, as the trace wrapper records it. */
 function read(text: string): { form: "none" | "whole" | "cut"; prefix: number; extra: number; marked: boolean; split: boolean } {
   const at = text.indexOf("; data=");
   if (at < 0) return { form: "none", prefix: 0, extra: 0, marked: false, split: false };
@@ -106,7 +79,6 @@ function read(text: string): { form: "none" | "whole" | "cut"; prefix: number; e
     const marker = decoded.indexOf(MARKER);
     if (marker >= 0) {
       const prefix = Buffer.byteLength(decoded.slice(0, marker));
-      // The literal's bytes before the marker are its quotes, the prefix, and the escapes.
       const before = Buffer.byteLength(data) - Buffer.byteLength(data.slice(data.indexOf(MARKER), data.length - 1));
       return { form: "cut", prefix, extra: before - 2 - prefix, marked: true, split: decoded.includes("\ufffd") };
     }
@@ -180,11 +152,9 @@ async function run(c: Case, index: number): Promise<TraceRecord> {
 }
 
 let memo: Promise<TraceRecord[]> | undefined;
-/** One run per case, once for all the tests. */
 function observe(): Promise<TraceRecord[]> {
   memo ??= (async () => {
     const records: TraceRecord[] = [];
-    // FX_ERROR_DATA_ONLY=<text> runs only the cases whose name holds it, to look at one.
     const only = process.env.FX_ERROR_DATA_ONLY;
     for (const [i, c] of cases.entries()) if (!only || c.name.includes(only)) records.push(await run(c, i));
     save(join(artifacts, "error-data-records.json"), records);
@@ -193,7 +163,6 @@ function observe(): Promise<TraceRecord[]> {
   return memo;
 }
 
-/** The verdict, and what TLC said when it was not a verdict about the trace. */
 function explain(v: Verdict): string {
   const log = v.runs.map((r) => (existsSync(r.log) ? readFileSync(r.log, "utf8").split("\n").slice(-25).join("\n") : "")).join("\n");
   return `${v.verdict} ${v.detail ?? ""} ${JSON.stringify(v.firstBad ?? {})}\n${log}`;

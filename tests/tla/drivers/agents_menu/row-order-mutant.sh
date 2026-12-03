@@ -1,13 +1,4 @@
 #!/bin/sh
-# Plants one code bug of tests/tla/agents_menu/mutations.json in a copy of this
-# checkout, builds the copy, and runs row-order.ts on it.
-#
-# Usage: row-order-mutant.sh <bug|late>
-#   bug   fx before the fix: a subagent whose turn ended but is not applied
-#         shows idle, and hidden agents are visited late, so the gap is wide
-#         enough to draw. row-order.ts must fail (exit 1).
-#   late  the fix with the same late visits. row-order.ts must pass: the row
-#         stays working until its turn is applied, however long that takes.
 set -eu
 mode="${1:-}"
 case "$mode" in bug | late) ;; *)

@@ -45,13 +45,6 @@ pub const Config = struct {
 
 pub const Inputs = web_search_provider.Inputs;
 
-/// The largest value each configured text may hold. The key's bound is the one
-/// that already caps the largest credential fx stores: the OAuth session
-/// snapshot (`src/core/auth/js_host_auth.zig` `max_session_bytes`), which the
-/// native auth file read shares (`src/core/auth/oauth_session.zig`
-/// `max_auth_file_bytes`). A team slug, a model ID and a gateway URL are far
-/// shorter. A value over its bound is refused, and the next search fails with
-/// the reason (`src/tools/web/search.zig` `configuredValueMessage`).
 pub const Caps = struct {
     pub const api_key = js_host_auth.max_session_bytes;
     pub const gateway_team: usize = 128;
@@ -63,7 +56,6 @@ const max_gateway_team_bytes = Caps.gateway_team;
 const max_worker_model_bytes = Caps.worker_model;
 const max_gateway_chat_url_bytes = Caps.gateway_chat_url;
 
-/// The configured value a `configure` refused because it is over its cap.
 pub const Rejected = enum {
     api_key,
     gateway_team,
@@ -75,10 +67,6 @@ pub const Rejected = enum {
     }
 };
 
-/// A configured text the runtime owns. A caller's slice may be freed while
-/// another thread snapshots it, so `configure` copies what it sends
-/// (`src/core/tooling/web_search_runtime.zig` "web search keeps its own copy
-/// of what it is configured with").
 fn OwnedText(comptime capacity: usize) type {
     return struct {
         bytes: [capacity]u8 = @splat(0),
@@ -88,11 +76,6 @@ fn OwnedText(comptime capacity: usize) type {
             return self.bytes[0..self.len];
         }
 
-        /// Copies `value`, or clears the buffer and returns which value was
-        /// refused when it does not fit, so the runtime can fail the next
-        /// search with a message instead of sending none. Zeroes the whole
-        /// buffer either way, so no earlier secret stays behind a shorter
-        /// value.
         fn set(self: *@This(), value: []const u8, which: Rejected) ?Rejected {
             if (value.len > capacity) {
                 self.clear();
@@ -112,8 +95,6 @@ fn OwnedText(comptime capacity: usize) type {
     };
 }
 
-/// What one snapshot of the runtime's texts copies: the sign-in, the team, the
-/// model and the URL. The caller frees it with `deinit`.
 pub const OwnedInputs = struct {
     api_key: []u8,
     credential_source: ?types.CredentialSource = null,
@@ -121,7 +102,6 @@ pub const OwnedInputs = struct {
     worker_model: []u8,
     gateway_retry_count: usize,
     gateway_chat_url: []u8,
-    // The usage pointer and allocator borrow the parent session's lifetime.
 
     pub fn deinit(self: *OwnedInputs, alloc: Allocator) void {
         alloc.free(self.api_key);
@@ -157,8 +137,6 @@ pub const Runtime = struct {
     gateway_team_text: OwnedText(max_gateway_team_bytes) = .{},
     worker_model_text: OwnedText(max_worker_model_bytes) = .{},
     gateway_chat_url_text: OwnedText(max_gateway_chat_url_bytes) = .{},
-    /// What the last `configure` refused, if any: a snapshot reports it as an
-    /// error instead of handing the provider no sign-in or no model.
     rejected: ?Rejected = null,
 
     pub fn init(config: Config) Runtime {
@@ -169,7 +147,6 @@ pub const Runtime = struct {
             .credential_source = config.credential_source,
             .gateway_retry_count = config.gateway_retry_count,
         };
-        // No lock: nothing else can see the runtime before `init` returns.
         var rejected: ?Rejected = null;
         if (runtime.api_key_text.set(config.api_key, .api_key)) |which| rejected = which;
         if (config.gateway_team) |team| {
@@ -181,7 +158,6 @@ pub const Runtime = struct {
         return runtime;
     }
 
-    /// Zeroes what it sent. Called when no other thread uses the runtime.
     pub fn deinit(self: *Runtime) void {
         self.api_key_text.clear();
         self.gateway_team_text.clear();
@@ -189,8 +165,6 @@ pub const Runtime = struct {
         self.gateway_chat_url_text.clear();
     }
 
-    /// Copies what the requests that follow send, under the lock a snapshot
-    /// takes.
     pub fn configure(self: *Runtime, inputs: Inputs) void {
         self.config_mutex.lockUncancelable(io_mod.getIo());
         defer self.config_mutex.unlock(io_mod.getIo());
@@ -298,9 +272,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// What the requests that follow send, owned by the caller: every text is
-    /// copied under the config lock, so a `configure` on another thread cannot
-    /// rewrite them. The caller frees the result.
     pub fn inputsSnapshot(self: *Runtime, alloc: Allocator) !OwnedInputs {
         self.config_mutex.lockUncancelable(io_mod.getIo());
         defer self.config_mutex.unlock(io_mod.getIo());
@@ -638,7 +609,6 @@ test "a refused configured value fails the search before the provider runs" {
     try std.testing.expectError(error.WebSearchSignInTooLong, runtime.execute(alloc, request, &cancel_flag));
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 
-    // A valid value of the refused one clears the mark.
     runtime.configure(.{
         .api_key = "provider-key",
         .worker_model = "provider/private-worker",
@@ -1057,9 +1027,6 @@ test "a value too long for the runtime clears it instead of keeping the old one"
         .gateway_chat_url = "https://gateway.test/chat",
     });
 
-    // The value is cleared, and the next snapshot says which one, so a search
-    // fails with a message instead of sending nothing (the model is the last
-    // refused value here, so it is the one named).
     try std.testing.expectError(error.WebSearchModelTooLong, runtime.inputsSnapshot(alloc));
 
     const trace = try readTraceFileForTest(alloc, trace_path);
@@ -1221,9 +1188,6 @@ test "a configure with a null team leaves the runtime holding no team" {
 
 test "a configure and a snapshot share the runtime's own copy" {
     const alloc = std.testing.allocator;
-    // Both threads race, and the snapshotter can finish every round before the
-    // configurer's first `configure` takes the lock, so the runtime starts with
-    // every value already set. Each snapshot must then hold all of them.
     const Threads = struct {
         const rounds: usize = 200;
         const api_key = "sign-in-key";
@@ -1233,8 +1197,6 @@ test "a configure and a snapshot share the runtime's own copy" {
 
         fn configure(rt: *Runtime, a: Allocator, finished: *std.atomic.Value(usize)) void {
             for (0..rounds) |_| {
-                // The runtime copies this key, so it is freed at once, while
-                // the snapshotter may still be reading the previous one.
                 const key = a.dupe(u8, api_key) catch return;
                 rt.configure(.{
                     .api_key = key,
@@ -1255,8 +1217,6 @@ test "a configure and a snapshot share the runtime's own copy" {
             failed: *std.atomic.Value(usize),
         ) void {
             for (0..rounds) |_| {
-                // A thread cannot `try`, so a failure is counted here and the
-                // test asserts the count after `join`.
                 var live = rt.inputsSnapshot(a) catch {
                     _ = failed.fetchAdd(1, .monotonic);
                     continue;
@@ -1271,8 +1231,6 @@ test "a configure and a snapshot share the runtime's own copy" {
             }
         }
 
-        /// A snapshot taken between two configures still holds all four values
-        /// the runtime was set up with: never torn and never empty.
         fn holdsEveryValue(live: *const OwnedInputs) bool {
             const team = live.gateway_team orelse return false;
             return std.mem.eql(u8, live.api_key, api_key) and
@@ -1293,8 +1251,6 @@ test "a configure and a snapshot share the runtime's own copy" {
     var configures = std.atomic.Value(usize).init(0);
     var intact = std.atomic.Value(usize).init(0);
     var failures = std.atomic.Value(usize).init(0);
-    // Both threads join once when this block ends, so a failing assertion
-    // below cannot join one twice.
     {
         const configurer = try std.Thread.spawn(.{}, Threads.configure, .{ &runtime, alloc, &configures });
         defer configurer.join();

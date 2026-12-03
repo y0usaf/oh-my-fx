@@ -1,12 +1,4 @@
 #!/usr/bin/env bash
-# fx's hooks engine in src/hooks matches user hooks to events, runs them
-# through the host it is given, and merges their answers. Code outside
-# imports only the front door, hooks.zig. The engine imports only the
-# standard library and its own files, and its production code, everything
-# above each file's first test, does no I/O of its own: it opens no files,
-# starts no processes or threads, reads no clock, draws no random numbers,
-# prints nothing, and keeps no mutable global state. The host it is given,
-# src/hooks/host.zig, does all of that for it.
 
 set -euo pipefail
 
@@ -17,15 +9,12 @@ source scripts/zig-imports.sh
 
 folder="src/hooks"
 
-# Resolves "." and ".." parts of a path without touching the disk.
 normalize() {
   local path="$1"
   local -a parts=()
   local -a kept=()
   local count=0
   local part
-  # Read to the end, past any line break in a name. read fails at the end
-  # of its input, which has no NUL to stop at.
   IFS='/' read -r -d '' -a parts < <(printf '%s' "$path") || true
   for part in "${parts[@]}"; do
     case "$part" in
@@ -54,12 +43,6 @@ normalize() {
   printf '%s\n' "$joined"
 }
 
-# Imports are relative to the importing file, and src/core/hooks also has
-# files named like this engine's, so resolve each path before comparing.
-# Only a path that names "hooks" can resolve inside the folder, so the rest
-# skip it without running a command.
-# src/unit_test_files.zig imports every file with tests for the unit test
-# shards; it is a generated, test-only list, not a dependency.
 reaching_in=""
 zig_imports --untracked -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" > "$zig_imports_dir/outside"
 while read_import; do

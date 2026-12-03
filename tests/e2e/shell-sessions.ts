@@ -1,9 +1,3 @@
-// The interactive shell's sessions, driven through tmux, and what fx showed
-// and saved about them: the panels `/status` and `/permissions` painted,
-// read back through fx's virtual terminal (`info-panel.ts`), the id each launch, `/new`,
-// `/clear`, `/resume` and `/fork` opened, from fx's wiring trace, the exit
-// line, and the session folders on disk. `tui-status-session.test.ts` and
-// `tests/tla/drivers/session/` use it.
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
@@ -17,11 +11,8 @@ export type WiringLine = { action: string; session: string; pid: number };
 
 type Held = ReturnType<typeof heldFakeGatewayFinalText>;
 
-/// One reply of a scripted prompt's.
 type Reply = () => Response | Promise<Response>;
 
-/// One profile, its workspace, and a fake gateway that answers each prompt
-/// it was given, by the newest scripted prompt the request holds.
 export class Profile {
   readonly root: string;
   readonly home: string;
@@ -53,9 +44,6 @@ export class Profile {
     });
   }
 
-  /// Puts a file where `~/.fx/sessions` belongs, so no process started until
-  /// `unblockStore` can create or open a session. Saved sessions wait aside
-  /// and come back unchanged.
   blockStore() {
     if (this.blocked) return;
     if (existsSync(this.sessions)) renameSync(this.sessions, this.aside);
@@ -82,18 +70,14 @@ export class Profile {
     this.answers.set(prompt, text);
   }
 
-  /// The requests for `prompt` take `replies` in order, one each: a turn
-  /// that calls a tool asks again with its result.
   script(prompt: string, replies: Reply[]) {
     this.scripted.set(prompt, [...replies]);
   }
 
-  /// Writes the profile's `~/.fx/settings.json`.
   settings(value: object) {
     writeFileSync(join(this.home, ".fx", "settings.json"), JSON.stringify(value));
   }
 
-  /// `prompt`'s reply waits until `release` sends `text`.
   hold(prompt: string): { release(text: string): void } {
     const held = heldFakeGatewayFinalText();
     this.held.set(prompt, held);
@@ -137,7 +121,6 @@ export class Profile {
     };
   }
 
-  /// Every `[wiring]` line fx wrote, in order.
   wiringLines(): WiringLine[] {
     if (!existsSync(this.wiring)) return [];
     return readFileSync(this.wiring, "utf8").split("\n").flatMap((line) => {
@@ -146,8 +129,6 @@ export class Profile {
     });
   }
 
-  /// Each saved session's id and the turns its log holds, as the store left
-  /// them on disk.
   disk(): Record<string, number> {
     const store = join(this.blocked ? this.aside : this.sessions, "v2");
     if (!existsSync(store) || !statSync(store).isDirectory()) return {};
@@ -161,7 +142,6 @@ export class Profile {
     return saved;
   }
 
-  /// Whether a later fx opens session `id`, as `fx --resume <id>` would.
   async resumable(id: string): Promise<boolean> {
     const result = Bun.spawnSync([this.bin, "session", "--id", id, "--json"], {
       cwd: this.workspace,
@@ -173,7 +153,6 @@ export class Profile {
     return result.exitCode === 0 && JSON.parse(result.stdout.toString()).id === id;
   }
 
-  /// Ends every shell and the gateway. Keeps the files when `keep` is set.
   async close(keep: boolean) {
     for (const shell of this.shells) await shell.session.kill().catch(() => {});
     this.gateway.stop();
@@ -182,7 +161,6 @@ export class Profile {
   }
 }
 
-/// One fx process of a profile.
 export class Shell {
   pid = 0;
   readonly tape: string;
@@ -194,19 +172,16 @@ export class Shell {
     this.stderr = join(profile.root, `shell-${n}.stderr`);
   }
 
-  /// The sessions this process opened, in order: each `Open` and `Fork`.
   opened(): string[] {
     return this.profile.wiringLines()
       .filter((line) => line.pid === this.pid && (line.action === "Open" || line.action === "Fork"))
       .map((line) => line.session);
   }
 
-  /// The session this process opened last, or null when it opened none.
   current(): string | null {
     return this.opened().at(-1) ?? null;
   }
 
-  /// Sends a prompt and waits for its answer.
   async prompt(text: string, answer: string) {
     this.profile.answer(text, answer);
     const before = this.profile.gateway.requests.length;
@@ -216,7 +191,6 @@ export class Shell {
     await this.session.waitForStableComposer(TIMEOUT);
   }
 
-  /// Sends a prompt whose reply is held, and waits until fx asked for it.
   async begin(text: string): Promise<{ release(answer: string): Promise<void> }> {
     const held = this.profile.hold(text);
     const before = this.profile.gateway.requests.length;
@@ -231,23 +205,14 @@ export class Shell {
     };
   }
 
-  /// Opens the `/status` panel; see `panel`.
   async status(options: { scroll?: number } = {}): Promise<InfoPanel> {
     return this.panel("Status", options);
   }
 
-  /// Opens the `/permissions` panel; see `panel`.
   async permissions(options: { scroll?: number } = {}): Promise<InfoPanel> {
     return this.panel("Permissions", options);
   }
 
-  /// Opens the panel titled `title`, waits until it has settled, presses ↓
-  /// `scroll` times, and closes it with Esc. A Ctrl-U, which changes nothing
-  /// in an empty composer, then marks on the tape where the closed shell was
-  /// painted. `reports` reads each panel back from the tape; this returns
-  /// the panel as the live pane showed it when it opened, for a step that
-  /// needs what it showed. Fails when the panel's text stayed in the
-  /// terminal.
   async panel(title: PanelTitle, options: { scroll?: number } = {}): Promise<InfoPanel> {
     await this.session.sendKeys("C-u");
     await settled(this.session);
@@ -270,13 +235,10 @@ export class Shell {
     return opened;
   }
 
-  /// How many `/status` panels this process was asked for.
   statusCount(): number {
     return this.panelsShown.Status;
   }
 
-  /// Sends a slash command and waits for the composer, for a command that
-  /// opens no session, such as `/new` in a shell without a store.
   async command(text: string) {
     await this.session.sendKeys("C-u");
     await this.session.sendText(text);
@@ -284,7 +246,6 @@ export class Shell {
     await settled(this.session);
   }
 
-  /// `/new` or `/clear`, and the session it opened.
   async newSession(command: "/new" | "/clear"): Promise<string> {
     return this.switching(async () => {
       await this.session.sendKeys("C-u");
@@ -292,7 +253,6 @@ export class Shell {
     }, "Open");
   }
 
-  /// `/resume`, filtered to the one session whose title holds `title`.
   async resume(title: string): Promise<string> {
     return this.switching(async () => {
       await this.session.sendKeys("C-u");
@@ -305,8 +265,6 @@ export class Shell {
     }, "Open");
   }
 
-  /// `/fork` with the prompt `up` rows above the newest selected, and the
-  /// fork it opened. The fork's prompt is left out of the composer.
   async fork(up: number): Promise<string> {
     return this.switching(async () => {
       await this.session.sendKeys("C-u");
@@ -320,8 +278,6 @@ export class Shell {
     }, "Fork");
   }
 
-  /// `/quit`, and the id the exit lines named, or null when they named none.
-  /// The command sits alone on the line under its label.
   async quit(): Promise<string | null> {
     await this.session.sendKeys("C-u");
     await this.session.sendText("/quit");
@@ -333,14 +289,11 @@ export class Shell {
     return named[0] ?? null;
   }
 
-  /// Kills the process without a chance to write anything.
   async crash() {
     process.kill(this.pid, "SIGKILL");
     await this.waitUntil(() => this.session.paneStatus().dead, "fx to die");
   }
 
-  /// Every panel titled `title` this process painted, read through fx's
-  /// virtual terminal. Call it once the process has ended.
   reports(title: PanelTitle = "Status"): PanelReport[] {
     const frames = join(this.profile.root, `shell-${this.n}-${title.toLowerCase()}.frames`);
     const reports = panelReports(this.profile.bin, this.tape, frames, title);
@@ -383,7 +336,6 @@ function lines(text: string): string[] {
   return text.split("\n");
 }
 
-/// The pane once it has stopped changing for 300 ms.
 async function settled(session: TmuxSession): Promise<string> {
   const deadline = Date.now() + TIMEOUT;
   let previous = "", since = Date.now();

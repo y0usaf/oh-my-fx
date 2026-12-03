@@ -1,15 +1,4 @@
 #!/bin/sh
-# Model-check FlightRecorder.tla across the three designs ("current", "queue",
-# "mmap"), fourteen planted mmap mutants (including reservation hole resync, segment
-# switch CAS, stop-discards-next, gap-without-drops, summary cap, evicted watermark,
-# bounded cursor, and size-cap eviction), and ideal/non-ideal simulations.
-#
-# design-mmap must pass every invariant (R1-R8, EvictOnlySealed, and OneSwitchPerSegment).
-# design-queue, current-ring, current-reset, and each mutant-* config must fail
-# its named invariant. simulate-ideal and simulate-nonideal run random traces;
-# SIM_RUNS sets how many (default 20000).
-#
-# Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
 cd "$(dirname "$0")"

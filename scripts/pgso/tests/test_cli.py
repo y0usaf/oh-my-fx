@@ -212,7 +212,6 @@ class PgsoCliTests(unittest.TestCase):
             return 0
 
         def write_profile_use_ir(_toolchain, paths, _sha, *, no_outline_functions):
-            # macOS has no startup exemption, so nothing is kept out of outlining.
             self.assertIsNone(no_outline_functions)
             paths.profile_use_ir.write_text("ir\n", encoding="utf-8")
 

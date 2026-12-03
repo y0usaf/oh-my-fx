@@ -1,7 +1,3 @@
-//! The model id rule for every saved field that holds one: a non-empty,
-//! trimmed, control-free UTF-8 id no longer than `max_bytes`. Settings and
-//! shortcuts both store model ids, so both read the rule from here.
-
 const std = @import("std");
 
 pub const max_bytes: usize = 1024;

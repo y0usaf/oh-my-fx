@@ -1,9 +1,3 @@
-//! A change that waits for its hooks (R2.1, R4.2): a permission-mode change, a setting change, a model change, or the
-//! observe-only check after a model change. The change is held here while a `HookGate` (user_hooks.zig) runs the check on
-//! its thread, and the tick applies the answer or shows it (`app_commands.collectHookGateFacts`). One check runs at a time,
-//! and Esc twice stops it. The App owns this runtime: it starts a change, takes its answer, and cancels and joins the check on
-//! shutdown (PR #57 lesson 2).
-
 const std = @import("std");
 const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const user_hooks = @import("../agent/runtime/user_hooks.zig");
@@ -17,9 +11,6 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const hook_engine = @import("../../hooks/hooks.zig");
 
-/// A permission mode change: from `old` to `target`. A reset (`/permissions reset`) goes to ask and
-/// clears the session grants. `typed` is whether a person typed `/permissions`: that command prints a
-/// notice when its change applies, and Shift+Tab prints none.
 pub const PermissionModeChange = struct {
     old: types.PermissionMode,
     target: types.PermissionMode,
@@ -27,16 +18,12 @@ pub const PermissionModeChange = struct {
     typed: bool,
 };
 
-/// The effort and speed the model picker chose. They apply after the model changes.
 pub const PickerChoice = struct {
     effort: types.ReasoningEffort,
     fast_mode: bool,
     ultrafast_mode: bool,
 };
 
-/// A model change from `from` to `to`. `announce` is whether a typed `/model` prints its announcement when the change
-/// applies. `picker` holds the effort and speed the model picker chose; it is null for a typed change. The strings are
-/// borrowed when a change starts, and the pending change owns its own copies.
 pub const ModelChange = struct {
     from: []const u8,
     to: []const u8,
@@ -44,28 +31,20 @@ pub const ModelChange = struct {
     picker: ?PickerChoice,
 };
 
-/// A model change that already applied, for its PostModelSwitch hooks. The check is observe-only: nothing applies when it ends.
 pub const ModelSwitch = struct {
     from: []const u8,
     to: []const u8,
 };
 
-/// What waits for its hooks. A permission-mode, setting, or model change waits for its refusal. A model switch only observes.
 pub const Change = union(enum) {
     permission_mode: PermissionModeChange,
     setting: setting_change.SettingChange,
     model: ModelChange,
     model_switched: ModelSwitch,
 
-    /// Whose change this is when its check ends.
     pub const Owner = enum {
-        /// The screen and the session it was made on: a typed command, a setting, or a permission mode. It is dropped when
-        /// either changed (R2.1).
         screen,
-        /// A pick the person submitted in a model picker. It belongs to the agent it was made for, wherever the screen is.
         pick,
-        /// The PostModelSwitch check of a switch that already applied. Its notices and context belong to the agent that
-        /// switched, wherever the screen is.
         switched,
     };
 
@@ -78,7 +57,6 @@ pub const Change = union(enum) {
         };
     }
 
-    /// A copy of this change whose strings `alloc` owns. The pending change dupes into its own arena.
     fn dupe(self: Change, alloc: std.mem.Allocator) !Change {
         return switch (self) {
             .permission_mode => |mode| .{ .permission_mode = mode },
@@ -114,21 +92,15 @@ fn dupeSetting(alloc: std.mem.Allocator, setting: setting_change.SettingChange) 
 }
 
 const Pending = struct {
-    /// Owns the change's strings and the session copy. It is freed when the change is taken and finished, or on deinit.
     arena: std.heap.ArenaAllocator,
     change: Change,
-    /// The agent the change was made for, by address; it is compared and never read. Null once that agent left
-    /// (`State.forgetAgent`).
     agent_key: ?usize,
-    /// The session the change was made in, copied into `arena`. Null when that session has no id yet.
     session_id: ?[]const u8,
 };
 
-/// A finished check: the change it decided, and the hooks' answer. `deinit` frees the change and the answer.
 pub const Taken = struct {
     arena: std.heap.ArenaAllocator,
     change: Change,
-    /// Null when the agent the change was made for left while its hooks ran.
     agent_key: ?usize,
     session_id: ?[]const u8,
     result: user_hooks.HookGate.Result,
@@ -144,9 +116,6 @@ pub const State = struct {
     gate: user_hooks.HookGate = .{ .alloc = std.heap.c_allocator },
     pending: ?Pending = null,
 
-    /// Starts the check for `change` when a trusted hook would run for it. Returns false when none would: the caller
-    /// applies the change now. Returns error.HookGateBusy while another change waits. The change's strings and the
-    /// session id are copied into the pending change; the agent is recorded by address.
     pub fn begin(
         self: *State,
         lifecycle: runtime_lifecycle.LifecycleContext,
@@ -187,7 +156,6 @@ pub const State = struct {
         return true;
     }
 
-    /// The finished check, or null while it runs or no change waits. It never waits on a hook.
     pub fn take(self: *State) ?Taken {
         var result = self.gate.take() orelse return null;
         const pending = self.pending orelse {
@@ -204,27 +172,20 @@ pub const State = struct {
         };
     }
 
-    /// Esc: asks the check to stop. The hooks stop within one poll, and the next `take` returns
-    /// `cancelled`. Returns false when no change waits.
     pub fn cancel(self: *State) bool {
         if (self.pending == null) return false;
         return self.gate.requestCancel();
     }
 
-    /// Whether a change waits for its hooks, or for the tick to take their finished decision.
     pub fn isPending(self: *const State) bool {
         return self.pending != null;
     }
 
-    /// The agent, by address, whose submitted pick the waiting change is, or null when the waiting change is no pick.
     pub fn heldPickAgent(self: *const State) ?usize {
         const pending = self.pending orelse return null;
         return if (pending.change.owner() == .pick) pending.agent_key else null;
     }
 
-    /// The agent at `agent_key` left. A change it started can no longer reach it, so its hooks are asked to stop, and
-    /// the change keeps no owner: its answer is dropped as one whose agent is gone (R2.1), and an agent that takes the
-    /// same address later is never taken for it.
     pub fn forgetAgent(self: *State, agent_key: usize) void {
         const pending = if (self.pending) |*pending| pending else return;
         if (pending.agent_key != agent_key) return;
@@ -232,19 +193,14 @@ pub const State = struct {
         _ = self.gate.requestCancel();
     }
 
-    /// Whether the waiting change is a pick the person submitted for the agent at `agent_key`. Until its hooks decide,
-    /// that agent's request is being answered, not waiting for the person.
     pub fn holdsPickFor(self: *const State, agent_key: usize) bool {
         return self.heldPickAgent() == agent_key;
     }
 
-    /// Whether Esc and Ctrl-C can still stop the waiting change's hooks: they run. A check that has finished is
-    /// no longer active work, as for `cancel`, though the change still waits for the tick (`isPending`).
     pub fn cancelable(self: *const State) bool {
         return self.pending != null and self.gate.cancelable();
     }
 
-    /// The footer's working line while a change waits, or "" when none does.
     pub fn statusText(self: *const State) []const u8 {
         const pending = self.pending orelse return "";
         return switch (pending.change) {
@@ -255,8 +211,6 @@ pub const State = struct {
         };
     }
 
-    /// Shutdown: cancels and joins the check, then frees what waits. The hooks stop within one poll, so
-    /// exit does not wait on them.
     pub fn deinit(self: *State) void {
         self.gate.deinit();
         if (self.pending) |*pending| pending.arena.deinit();
@@ -264,17 +218,11 @@ pub const State = struct {
     }
 };
 
-/// Why a finished change did not reach the agent it was made for (R2.1). A change that reaches it is
-/// `GatedTarget.agent` (`app_agent_runtime.gatedTarget`), so it has no reason here.
 pub const Reach = enum {
-    /// The agent or the instance that started the change closed while its hooks ran.
     agent_closed,
-    /// The change belongs to the screen, and another agent is on screen now.
     screen_changed,
-    /// Its agent is in another session now.
     session_changed,
 
-    /// The notice a dropped `change` shows, naming why it was dropped: the one text every finish shows.
     pub fn droppedNotice(self: Reach, comptime change: []const u8) []const u8 {
         return switch (self) {
             .agent_closed => "The " ++ change ++ " was dropped: its agent closed while its hooks ran.",
@@ -283,19 +231,14 @@ pub const Reach = enum {
     }
 };
 
-/// Whether `current_session` is the session a finished change was made in. A session without an id matches only a
-/// change that had none.
 pub fn sameSession(taken: *const Taken, current_session: ?[]const u8) bool {
     const was = taken.session_id orelse return current_session == null;
     const now = current_session orelse return false;
     return std.mem.eql(u8, now, was);
 }
 
-// --- tests ---
-
 const testing = std.testing;
 
-/// A lifecycle with the given hooks runtime, for a test. Trust stays on, as it does on every surface.
 fn testLifecycle(workspace: []const u8, runtime: ?*runtime_lifecycle.UserHooksRuntime) runtime_lifecycle.LifecycleContext {
     return .{
         .view = hooks_view.RuntimeView.empty(),
@@ -305,7 +248,6 @@ fn testLifecycle(workspace: []const u8, runtime: ?*runtime_lifecycle.UserHooksRu
     };
 }
 
-/// Trusts the one hook in `text`, as `fx hook trust` does, so the check can run it.
 fn trustHook(alloc: std.mem.Allocator, home: []const u8, text: []const u8) !void {
     var parsed = try hook_engine.config.parse(alloc, text, .{ .layer = .profile, .workspace_root = home });
     defer parsed.deinit(alloc);
@@ -324,14 +266,12 @@ fn autoChange() Change {
     return .{ .permission_mode = .{ .old = .ask, .target = .auto, .reset = false, .typed = false } };
 }
 
-/// Waits for the check to finish, then takes it. A check that never finishes fails the test.
 fn waitTaken(state: *State) !Taken {
     const job = state.gate.current orelse return error.CheckDidNotFinish;
     if (!testing_listener.waitFor(&job.done, 5000)) return error.CheckDidNotFinish;
     return state.take() orelse error.CheckDidNotFinish;
 }
 
-/// Writes the profile hooks file under `home` and starts a runtime on it, with a PATH for the hooks' shell.
 const TestHooks = struct {
     tmp: std.testing.TmpDir,
     home: []u8,
@@ -356,7 +296,6 @@ const TestHooks = struct {
         return hooks;
     }
 
-    /// Starts the runtime on the written file. It stays in the struct, so its address is stable.
     fn start(self: *TestHooks, alloc: std.mem.Allocator) !void {
         var runtime = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
             .enabled = true,
@@ -376,7 +315,6 @@ const TestHooks = struct {
     }
 };
 
-/// A profile hooks file with one hook on `event`, whose id is "gate" and whose command is `command`.
 fn eventHooks(comptime event: []const u8, comptime command: []const u8) []const u8 {
     return "{\"hooks\":{\"" ++ event ++ "\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"gate\",\"command\":\"" ++ command ++ "\"}]}]}}";
 }
@@ -471,7 +409,6 @@ test "a refusing PreModelSwitch hook answers a waiting model change as refused, 
     var to_buf = "acme/other".*;
     const change: Change = .{ .model = .{ .from = &from_buf, .to = &to_buf, .announce = true, .picker = null } };
     try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), change, 3, "s-2"));
-    // The caller's buffers may go away once begin returns, so the pending change must hold its own copies.
     @memset(&from_buf, 'x');
     @memset(&to_buf, 'x');
     try testing.expectEqualStrings("Checking hooks for the model change… Esc twice stops it", state.statusText());
@@ -519,7 +456,6 @@ test "a finished PostModelSwitch check is no longer active work, and a late Esc 
     defer state.deinit();
     const change: Change = .{ .model_switched = .{ .from = "acme/thinker", .to = "acme/other" } };
     try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), change, 1, "s-3"));
-    // The check is done, and the tick has not taken it yet.
     const job = state.gate.current orelse return error.CheckDidNotFinish;
     if (!testing_listener.waitFor(&job.done, 5000)) return error.CheckDidNotFinish;
     try testing.expect(state.isPending());
@@ -590,7 +526,6 @@ test "a refusing ConfigChange hook answers a waiting effort change as refused, a
     try testing.expectEqual(@as(?usize, 5), taken.agent_key);
 }
 
-/// A model pick, as the picker submits one: it belongs to the agent it was made for.
 fn pickChange() Change {
     return .{ .model = .{
         .from = "acme/thinker",
@@ -610,12 +545,10 @@ test "forgetting the agent of a waiting pick stops its hooks and keeps no owner,
     try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), pickChange(), 7, "s-1"));
     try testing.expectEqual(@as(?usize, 7), state.heldPickAgent());
 
-    // Another agent leaves: the pick stays held, and its hooks run on.
     state.forgetAgent(8);
     try testing.expect(state.holdsPickFor(7));
     try testing.expect(state.cancelable());
 
-    // Its own agent leaves: no agent holds the pick, not even one that takes the same address later.
     state.forgetAgent(7);
     try testing.expect(state.heldPickAgent() == null);
     try testing.expect(!state.holdsPickFor(7));
@@ -635,7 +568,6 @@ test "forgetting an agent after its check finished still leaves the change with 
     try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), pickChange(), 7, null));
     const job = state.gate.current orelse return error.CheckDidNotStart;
     try testing.expect(testing_listener.waitFor(&job.done, 5000));
-    // The hooks allowed it, but the tick has not taken it yet when the agent leaves.
     state.forgetAgent(7);
     try testing.expect(!state.holdsPickFor(7));
     var taken = state.take() orelse return error.CheckDidNotFinish;

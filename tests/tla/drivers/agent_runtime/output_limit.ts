@@ -1,38 +1,3 @@
-// Runs the built fx binary along tests/tla/agent_runtime/OutputLimit.tla and
-// has TLC check every turn it observes (OutputLimitTrace.tla).
-//
-// Each turn is one `fx ask` against a local fake gateway that serves a script
-// of replies: a valid read_file call, a final answer, a reply cut off at the
-// output limit after a complete read_file call with an edit_file call left
-// unfinished, a reply cut off while its only call, an edit_file, was
-// unfinished, a reply cut off right after its only call, a whole read_file,
-// that fx must not run, a reply cut off while it wrote text, which fx keeps
-// for the model to go on from, and a reply cut off while it only reasoned.
-// The catalog gives the model an output limit as large as its
-// context window, so fx asks for its own bound of 32768 tokens and may raise
-// it to 65536. The driver runs every script up to --depth replies under every
-// step limit in Limits, then --random seeded longer scripts. When fx asks for
-// more replies than the script holds, the gateway serves a final answer, and
-// that answer is part of what was observed.
-//
-// For each turn it records the replies served; what each request fx sent
-// carried (the prompt, tool results, the complete calls' results with the
-// note, the cut text with the note to go on from it, or the note alone, each
-// after a cut or again after one); whether it asked for the raised limit; how
-// many replies' text the final answer joined; and how the turn ended. TLC replays the turns
-// through the model's own actions. --self-check also replays them through the
-// model of fx before the change (Bug = "today"), which must reject them.
-// --no-check only records and summarizes the turns, for a run of another
-// binary that the model does not describe, such as a before-and-after run.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/agent_runtime/output_limit.ts
-//   bun tests/tla/drivers/agent_runtime/output_limit.ts --self-check
-//   bun tests/tla/drivers/agent_runtime/output_limit.ts --depth 2 --random 100 --seed 7 --jobs 8
-//   FX_BIN=/path/to/old/fx bun tests/tla/drivers/agent_runtime/output_limit.ts --no-check
-//
-// Exit codes: 0 every turn accepted (and the self-check rejected), 1 a turn the
-// model cannot produce, 2 a toolchain, build, or harness failure.
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary, targetHelpers, testEnvironment } from "../lib/context";
@@ -60,22 +25,15 @@ type Observation = {
 type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 
 const KINDS: Kind[] = ["tool", "text", "cut_complete", "cut_only", "cut_closed", "cut_text", "cut_empty"];
-// Every kind the model knows, including one the gateway cannot produce: its
-// client gives a call with no id an id of fx's own.
 const MODEL_KINDS = [...KINDS, "cut_bad_id"];
 const LIMITS = [0, 1, 2];
 const MODEL = "google/gemini-4-carbon";
-// fx's bound on a catalog limit that fills the context window, and the limit
-// a cut reply raises it to (src/core/config/model_capabilities.zig).
 const BOUND = 32768;
 const RAISED = 65536;
-// What fx sends back and shows (src/core/agent/runtime/orchestrator.zig).
 const NOTE = "Your last reply reached";
 const RAN = "fx ran its";
 const AGAIN = " again";
 const CONTINUE = "Continue exactly where it stopped";
-// fx before the change said "so I did not run them"; both end the turn, as
-// does the end of a turn whose replies were cut before any tool call.
 const FAILED = "did not run them";
 const STOPPED = "so fx stopped the turn";
 const tlaDir = join(TLA_ROOT, "agent_runtime");
@@ -97,7 +55,6 @@ const options = {
   jobs: option("--jobs", 8),
 };
 
-// mulberry32: a small seeded generator, so a failing random script replays.
 function generator(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -143,7 +100,6 @@ function maxOutputTokens(body: string): number | null {
   return typeof value === "number" ? value : null;
 }
 
-// What request `index` carried, from what it added to the request before it.
 function carry(bodies: string[], index: number): Carry {
   if (index === 0) return "prompt";
   const current = messages(bodies[index]!);
@@ -155,7 +111,6 @@ function carry(bodies: string[], index: number): Carry {
     const again = newest.includes(AGAIN);
     if (newest.includes(RAN)) return again ? "ran_note_again" : "ran_note";
     if (newest.includes(CONTINUE)) {
-      // The cut text goes back to the model right before the note.
       const before = current[current.lastIndexOf(note) - 1];
       if (before?.role !== "assistant" || !text(before).includes("PART_")) return "unknown";
       return again ? "text_note_again" : "text_note";
@@ -182,7 +137,6 @@ async function runTurn(helpers: any, id: string, limit: number, script: Kind[], 
           { type: "text-delta", id: `t${n}`, delta: `ANSWER_${id}` },
           { type: "finish", finishReason: { unified: "stop", raw: "STOP" } },
         ]);
-      // The AI SDK streams each call's start before the finished call.
       case "cut_complete":
         return fakeGatewaySse([
           { type: "tool-input-start", id: `read_${n}`, toolName: "read_file" },
@@ -266,7 +220,6 @@ async function runTurn(helpers: any, id: string, limit: number, script: Kind[], 
     const bodies: string[] = gateway.requests.map((request: { body: string }) => request.body);
     const limits = bodies.map(maxOutputTokens);
     const sent = bodies.map((_, index) => {
-      // A request that asks for neither limit is one the model does not know.
       if (limits[index] !== BOUND && limits[index] !== RAISED) return "unknown" as const;
       return carry(bodies, index);
     });
@@ -274,8 +227,6 @@ async function runTurn(helpers: any, id: string, limit: number, script: Kind[], 
     if (combined.includes("Agent step limit reached")) outcome = "step_limit";
     else if (exit !== 0 && (combined.includes(FAILED) || combined.includes(STOPPED) || combined.includes("ran out of output tokens"))) outcome = "failed_cut";
     else if (exit === 0 && finalOutput.includes(`ANSWER_${id}`)) outcome = "answered";
-    // The replies whose text the final answer joined: each cut reply's part,
-    // then the answer.
     const answer = outcome === "answered" ? finalOutput.split(`PART_${id}_`).length : 0;
     return {
       id,
@@ -340,7 +291,6 @@ async function runTrace(observations: Observation[], bug: string, parent: string
   return { verdict: "TOOL_ERROR", dir };
 }
 
-// The first observation the model cannot produce: the shortest rejected prefix.
 async function firstMismatch(observations: Observation[], bug: string, parent: string): Promise<Observation | null> {
   let low = 1;
   let high = observations.length;
@@ -354,7 +304,6 @@ async function firstMismatch(observations: Observation[], bug: string, parent: s
   return observations[low - 1] ?? null;
 }
 
-// What the turns show without a model: how the turns with a cut reply ended.
 function summary(observations: Observation[]) {
   const cut = observations.filter((o) => o.replies.some((kind) => kind.startsWith("cut_")));
   const counts: Record<string, number> = {};
@@ -373,8 +322,6 @@ async function main(): Promise<number> {
   const observations: Observation[] = new Array(cases.length);
   const started = performance.now();
   let next = 0;
-  // A turn that fails before the gateway serves any reply says nothing about
-  // the step loop. It runs again, at most twice, and is reported.
   const harnessRetries: string[] = [];
   const workers = Array.from({ length: Math.max(1, options.jobs) }, async () => {
     while (next < cases.length) {

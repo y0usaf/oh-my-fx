@@ -42,45 +42,19 @@ pub const TurnFinalizationGuard = struct {
     lifecycle: LifecycleContext,
     state: State = .open,
     outcome: ?types.TurnPresentationOutcome = null,
-    /// The user stopped the turn with a cancel, not a steering message. Set in `finish`
-    /// once the host has said so; `processAgentPrompt` runs the user's Interrupt hooks for it.
     ended_by_user: bool = false,
     compacted_execution: execution_memory.CompactedExecutionBoundary = .{},
-    /// The runtime context this turn captured for the session, if it did.
-    /// Every save of the turn carries it, so a streamed turn keeps one prefix
-    /// (D94). Borrowed from the turn's arena.
     captured_runtime_context: ?[][]u8 = null,
-    /// The toolbox menu this turn sent first for the conversation, and what
-    /// its change note told it, if it did. Every save of the turn carries
-    /// them (D103). Borrowed from the turn's arena.
     saved_toolbox_menu: ?types.SavedToolboxMenu = null,
     toolbox_noted: ?types.ToolboxNoted = null,
-    /// The effort this turn asked for, for a model that takes effort changes
-    /// as messages, and the update it sends before its message. Every save of
-    /// the turn carries them, from the first (D106).
     turn_effort: ?types.ReasoningEffort = null,
     effort_update: ?types.ReasoningEffort = null,
     lease_allocator: Allocator = std.heap.c_allocator,
     agent_terminal_leases: std.ArrayList([]u8) = .empty,
-    /// The turn's settled model calls, in the order they settled, for
-    /// Ctrl+O. The first `stamped_model_calls` know their step; a newer one
-    /// takes the step count the next save sees and keeps it, so every later
-    /// save writes it the same way (`withTurnRecords`). Owned with
-    /// `lease_allocator`.
     model_calls: std.ArrayList(types.ModelCallRecord) = .empty,
     stamped_model_calls: usize = 0,
-    /// Some of the turn reached the session log, which keeps it open until
-    /// its end is written, so a failure that ends it must end it there too
-    /// (`AgentRuntimeDeps.session_log_turns`).
     turn_saved: bool = false,
-    /// The step an error ended had its request closed for a closed window,
-    /// whose clean record keeps the turn open for the next launch
-    /// (`tests/tla/recovery/Resume.tla` Close).
     request_closed: bool = false,
-    /// Shows the Ctrl+O lines of the running step's calls that still wait,
-    /// so every line of the turn comes before its end, where a resume shows
-    /// them (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved).
-    /// The step sets it while it runs (`orchestrator.zig` `CallRows`).
     waiting_rows: ?WaitingRows = null,
 
     pub const WaitingRows = struct {
@@ -88,8 +62,6 @@ pub const TurnFinalizationGuard = struct {
         show: *const fn (ctx: *anyopaque) void,
     };
 
-    /// Shows the running step's Ctrl+O lines that still wait, if a step
-    /// runs (`waiting_rows`).
     pub fn showWaitingRows(self: *TurnFinalizationGuard) void {
         const rows = self.waiting_rows orelse return;
         rows.show(rows.ctx);
@@ -108,21 +80,10 @@ pub const TurnFinalizationGuard = struct {
         };
     }
 
-    /// The execution memory fx's history and the recovery checkpoint keep of
-    /// this turn: the part after any in-turn compaction cut, with the runtime
-    /// context the turn captured, the effort it asked for and the model calls
-    /// it made. `execution`
-    /// holds the whole turn; a call settled since the last save is placed
-    /// after the steps it holds. Borrows `execution`, the captured texts and
-    /// the call records.
     pub fn persistedExecution(self: *TurnFinalizationGuard, arena: Allocator, execution: types.ExecutionMemory) !types.ExecutionMemory {
         return self.compacted_execution.project(arena, self.withTurnRecords(execution));
     }
 
-    /// The whole turn, with the same records, once a compaction inside it
-    /// cut steps out of `persistedExecution`; null when none did. The session
-    /// log saves it, and resume leaves the cut steps out again (D87). Borrows
-    /// as `persistedExecution` does.
     pub fn savedExecution(self: *TurnFinalizationGuard, execution: types.ExecutionMemory) ?types.ExecutionMemory {
         const cut = self.compacted_execution;
         if (cut.tool_steps == 0 and cut.steering == 0) return null;
@@ -145,10 +106,6 @@ pub const TurnFinalizationGuard = struct {
         return with_records;
     }
 
-    /// Keeps a settled call's record for every later save of the turn. One
-    /// that can't be kept is traced and dropped: it only shows in Ctrl+O. A
-    /// record the session would not read back (a model ID it refuses) is one
-    /// of those, so the save never fails on it.
     pub fn recordModelCall(self: *TurnFinalizationGuard, record: types.ModelCallRecord) void {
         if (!session_event.modelCallRecordReadable(record)) {
             debug_trace.logf("agent", "model call record dropped turn={d} model_len={d} dropped=saved_call_record reason=session_would_not_read", .{ self.turn_id, record.model.len });
@@ -213,19 +170,12 @@ pub const TurnFinalizationGuard = struct {
         }
     }
 
-    /// Whether the turn ended because the user cancelled it. Only an interrupted
-    /// turn can be one, and the host must confirm it: steering that hands the turn
-    /// off also ends it interrupted. A host without the callback gives no answer,
-    /// so its interruption is not counted as the user's. The host is asked at most
-    /// once per finish, while the turn is still the active one.
     fn endsByUserCancel(self: *TurnFinalizationGuard, outcome: types.TurnPresentationOutcome) bool {
         if (outcome != .interrupted) return false;
         const explicit = self.deps.turn_ends_by_explicit_cancel orelse return false;
         return explicit(self.deps.ctx, self.turn_id);
     }
 
-    /// Whether the turn's end must stop the commands steering moved to the
-    /// background: only when the user cancelled it.
     fn stops_steering_detached_commands(self: *TurnFinalizationGuard, ended_by_user: bool) bool {
         return ended_by_user and self.deps.stop_steering_detached_commands != null;
     }
@@ -241,9 +191,6 @@ pub const TurnFinalizationGuard = struct {
         };
     }
 
-    /// Leaves a turn that yielded open: its host resumes the same turn, and
-    /// that run reports how it ends (`tests/tla/recovery/Resume.tla`
-    /// Relaunch). The terminal leases this run took are still released.
     pub fn leaveOpenForResume(self: *TurnFinalizationGuard) void {
         if (self.state != .open) return;
         self.cleanup_agent_terminal_leases();
@@ -270,11 +217,6 @@ pub const TurnFinalizationGuard = struct {
 
         self.showWaitingRows();
         self.cleanup_agent_terminal_leases();
-        // Decided before the report, since a prompt typed once the turn is
-        // reported can join its ending as steering. The stops start after
-        // it and run in the background: a command that ignores SIGTERM takes
-        // seconds to stop, and neither the turn's end nor the next prompt
-        // waits for it.
         const ended_by_user = self.endsByUserCancel(outcome);
         self.ended_by_user = ended_by_user;
         const stop_detached = self.stops_steering_detached_commands(ended_by_user);
@@ -291,7 +233,6 @@ pub const TurnFinalizationGuard = struct {
         self.state = .emitted;
         self.outcome = outcome;
 
-        // Runs last, after the finish event and the post-turn checkpoint.
         defer if (stop_detached) self.stop_steering_detached_commands();
         defer lifecycle_runtime.dispatchPostTurnEndCheckpoint(self.lifecycle, .{
             .turn_id = self.turn_id,
@@ -307,12 +248,6 @@ pub const TurnFinalizationGuard = struct {
     }
 };
 
-/// What a finish tells its host about the turn's place in the history. A
-/// disposition the caller passed stays. A failed finish that carries a
-/// finished prompt and no disposition is a kept failure: fx attaches a finished
-/// prompt exactly where it saves the turn in the history, so the next request
-/// holds this turn and the host must not report it as left out
-/// (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut, DroppedTurnRefuses).
 fn settledDisposition(
     outcome: types.TurnPresentationOutcome,
     disposition: ?types.ProviderCompletionDisposition,
@@ -325,15 +260,11 @@ fn settledDisposition(
 
 test "settledDisposition fills a null disposition only for a failed finish with a finished prompt" {
     const Disposition = types.ProviderCompletionDisposition;
-    // The rule.
     try std.testing.expectEqual(@as(?Disposition, .kept_failure), settledDisposition(.failed, null, true));
-    // A failed turn fx did not save has no finished prompt.
     try std.testing.expectEqual(@as(?Disposition, null), settledDisposition(.failed, null, false));
-    // No other outcome is a failure.
     for ([_]types.TurnPresentationOutcome{ .completed, .interrupted, .paused }) |outcome| {
         try std.testing.expectEqual(@as(?Disposition, null), settledDisposition(outcome, null, true));
     }
-    // A disposition the caller passed always stays.
     for ([_]Disposition{ .completed, .length_limited, .step_limited, .kept_failure }) |explicit| {
         for ([_]bool{ false, true }) |attached| {
             try std.testing.expectEqual(@as(?Disposition, explicit), settledDisposition(.failed, explicit, attached));
@@ -346,8 +277,6 @@ pub const TerminalText = struct {
     presentation: ?[]const u8 = null,
 };
 
-/// The candidate is already retained as an original response. History borrows
-/// only current text; the caller owns the joined presentation.
 pub fn stopTerminalText(
     alloc: std.mem.Allocator,
     candidate: ?[]const u8,
@@ -425,9 +354,6 @@ pub fn finishExecutionOnlyFailureIfNeeded(
     return true;
 }
 
-/// A turn that a hook stopped before its first request is saved as a failed
-/// turn with its prompt even when it did nothing else, so each stopped turn
-/// keeps its prompt, not only one that happened to hold a turn note.
 pub fn finishFailureKeepingPrompt(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
@@ -518,22 +444,17 @@ test "a save that fails keeps the turn's call records, and the next save places 
         .turn_id = 1,
         .lifecycle = undefined,
         .lease_allocator = alloc,
-        // The turn compacted after its first step, so a save rebases its
-        // records into the arena.
         .compacted_execution = .{ .tool_steps = 1 },
     };
     defer guard.deinit();
     var steps: [3]types.ToolExecutionStep = undefined;
     guard.recordModelCall(.{ .at_ms = 1_000, .provider = "gateway", .model = "m", .generation_id = "gen-1" });
 
-    // The save after the second step fails before anything reaches the log.
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     var failed_arena = std.heap.ArenaAllocator.init(failing.allocator());
     defer failed_arena.deinit();
     try std.testing.expectError(error.OutOfMemory, guard.persistedExecution(failed_arena.allocator(), .{ .tool_steps = steps[0..2] }));
 
-    // The next save, a step later, still writes the call after the second
-    // step: the first step after the cut.
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const saved = try guard.persistedExecution(arena.allocator(), .{ .tool_steps = steps[0..3] });

@@ -385,9 +385,6 @@ const ProjectionWindowStart = struct {
     checkpoint: ProjectionCheckpoint,
 };
 
-/// A width-rendered Ctrl-O document. Static transcript bytes and retained
-/// command fallbacks are owned by the projection; stored-result handles remain
-/// borrowed and are read through the session capability only on demand.
 pub const Projection = struct {
     segments: std.ArrayList(Segment) = .empty,
     anchor_segment_index: ?usize = null,
@@ -489,8 +486,6 @@ pub const ProjectionMeasurement = struct {
     item_rows: []const transcript_presentation.ItemRow = &.{},
 };
 
-/// Owns the in-progress static writer while composing a Projection, so every
-/// build-time segment boundary transfers through one place.
 const ProjectionBuilder = struct {
     alloc: Allocator,
     projection: Projection,
@@ -970,9 +965,6 @@ test "full projection retains consecutive in-memory tool details" {
     try std.testing.expect(std.mem.find(u8, source, "READ_FULL_DETAIL_MARKER") != null);
 }
 
-/// Paints the whole measured projection through the terminal engine, as the
-/// Ctrl-O screen shows it, and returns each row's visible text on its own
-/// line. The caller owns the result.
 fn paintProjectionRowsForTest(alloc: Allocator, projection: *Projection, cols: u16) ![]u8 {
     const measurement = try measureProjection(alloc, projection, null, cols);
     const rows: u16 = @intCast(measurement.total_rows);
@@ -980,7 +972,6 @@ fn paintProjectionRowsForTest(alloc: Allocator, projection: *Projection, cols: u
     defer alloc.free(source);
     var grid = try vt_emulator.Grid.init(alloc, cols, rows);
     defer grid.deinit();
-    // The last row's newline would scroll the first one out of the grid.
     try grid.feed(std.mem.trimEnd(u8, source, "\n"));
 
     var out: std.ArrayList(u8) = .empty;
@@ -993,8 +984,6 @@ fn paintProjectionRowsForTest(alloc: Allocator, projection: *Projection, cols: u
     return out.toOwnedSlice(alloc);
 }
 
-/// Painted text with tree rails, line breaks, and spaces removed, so a wrapped
-/// heading compares equal to its source wherever the wrap fell.
 fn compactPaintedTextForTest(alloc: Allocator, text: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -1043,9 +1032,6 @@ test "full projection wraps a long tool status instead of clipping it" {
 
 test "full projection shows a terminal session launch command in full" {
     const alloc = std.testing.allocator;
-    // `interact` carries no command argument, so the launch command reaches
-    // the full transcript only through the stored command display. The status
-    // phrase itself was frozen at the compact activity bound.
     const launch = "cd . && python3 - <<'PYEOF' import pathlib led = pathlib.Path(\"docs/workflows/ledger.md\"); " ++
         "s = led.read_text() old = \"Fixed in draft (b226cd28e,\" assert old in s LAUNCH_COMMAND_TAIL";
     var entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
@@ -1123,8 +1109,6 @@ test "full projection shows a command once even when its line wraps" {
     const painted = try paintProjectionRowsForTest(alloc, &projection, 24);
     defer alloc.free(painted);
 
-    // The line wraps instead of clipping and shows the whole command, so its
-    // argument row would only repeat it; other arguments stay.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, painted, "FULL_ARGUMENT_TAIL"));
     try std.testing.expect(std.mem.find(u8, painted, "…") == null);
     try std.testing.expect(std.mem.find(u8, painted, "command: printf") == null);
@@ -1167,8 +1151,6 @@ test "full projection keeps short session input that a long heading contains by 
     const painted = try paintProjectionRowsForTest(alloc, &projection, 80);
     defer alloc.free(painted);
 
-    // "y" occurs inside "python3" in the heading, which does not make the
-    // typed input visible.
     try std.testing.expect(std.mem.find(u8, painted, "Sent input to cd . && python3") != null);
     try std.testing.expect(std.mem.find(u8, painted, "chars: y") != null);
     try std.testing.expect(std.mem.find(u8, painted, "session_id: shell-922") != null);
@@ -1202,8 +1184,6 @@ test "full projection keeps arguments that appear only past the first status lin
     const painted = try paintProjectionRowsForTest(alloc, &projection, 80);
     defer alloc.free(painted);
 
-    // The heading shows only the first status line, so the argument keeps
-    // its own row even though the raw status mentions it later.
     try std.testing.expect(std.mem.find(u8, painted, "path: SECOND_LINE_ARGUMENT") != null);
 }
 
@@ -1240,7 +1220,6 @@ test "full projection shows a call's arguments once it starts, not while it stre
 test "full projection names a web search by its words and shows its whole query in its query row, though core's status cuts it" {
     const alloc = std.testing.allocator;
     const query = "github free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents (crawl4ai, firecrawl, camoufox)";
-    // Core cuts a query at 120 characters (`tool_presentation.formatWebSearchActionDetail`).
     const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
         .id = 1,
         .bytes = @constCast("● Searched " ++ query[0..117] ++ "...\n"),
@@ -1261,21 +1240,16 @@ test "full projection names a web search by its words and shows its whole query 
     defer alloc.free(painted);
     errdefer std.debug.print("painted:\n{s}\n", .{painted});
 
-    // The heading names the site and the words, uncut; the query row keeps
-    // the query as the model sent it, so Ctrl+O shows it whole.
     try std.testing.expect(std.mem.find(u8, painted, "Searched GitHub for free open source tool fetch") != null);
     try std.testing.expect(std.mem.find(u8, painted, "query: github free open source tool fetch") != null);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, painted, "camoufox)"));
     try std.testing.expect(std.mem.find(u8, painted, "...") == null);
-    // The other arguments keep their rows.
     try std.testing.expect(std.mem.find(u8, painted, "num_results: 8") != null);
     try std.testing.expect(std.mem.find(u8, painted, "include_domains: [\"github.com\"]") != null);
 }
 
 test "full projection shows a short web search's query in its query row, since its heading names only the search's words" {
     const alloc = std.testing.allocator;
-    // Core's status holds the whole query, but Ctrl+O's heading drops the
-    // site's word from it, so only the query row shows the query.
     const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
         .id = 1,
         .bytes = @constCast("● Searched github zig tls client\n"),
@@ -1375,9 +1349,6 @@ test "stored result projection streams terminal-safe head middle and tail pages"
     try std.testing.expect(std.mem.find(u8, tail, "TAIL-SENTINEL") != null);
     try std.testing.expect(std.mem.find(u8, tail, "after") != null);
 
-    // Every physical row reserves the two-cell result prefix. Escaping ESC
-    // adds three cells while the four-byte emoji occupies two, so the marker
-    // begins one content cell past its raw byte offset.
     const middle_marker_row = @as(u32, 1) +
         @as(u32, @intCast((half_result_bytes + 1) / (24 - 2)));
     const middle = try renderProjectionViewportSource(
@@ -1564,7 +1535,6 @@ test "stored tool result repeats its indent on every physical wrap row" {
     );
     defer alloc.free(source);
 
-    // Each physical row, wrapped by the walker, starts under the indent.
     try std.testing.expectEqual(@as(usize, measurement.total_rows), std.mem.count(u8, source, detail_indent));
     try std.testing.expect(std.mem.find(u8, source, "│") == null);
 }
@@ -1728,8 +1698,6 @@ test "viewport selector sees the degraded measurement when a stored segment is u
     });
     defer alloc.free(selected);
 
-    // The unreadable segment degrades during the measure walk, so the selector
-    // must be handed the post-degrade totals, not the pre-degrade document.
     const post_degrade = try measureProjection(alloc, &projection, null, 80);
     try std.testing.expectEqual(@as(u32, 1), recorder.calls);
     try std.testing.expectEqual(post_degrade.total_rows, recorder.measurement.?.total_rows);
@@ -1804,9 +1772,6 @@ test "a window walk degrade re-selects the offset in the same frame" {
     });
     defer alloc.free(selected);
 
-    // Deleting the stored result between the measure and window walks forces
-    // the window walk to degrade; the pipeline must re-measure and re-select
-    // rather than emit a window at the stale offset.
     try std.testing.expectEqual(@as(u32, 2), saboteur.calls);
     try std.testing.expectEqual(@as(?u16, 8), saboteur.visible_rows);
     const post_degrade = try measureProjection(alloc, &projection, &capability, 80);
@@ -3491,8 +3456,6 @@ test "paged command result removes an envelope split across source pages" {
     defer alloc.free(tail);
     try std.testing.expect(std.mem.find(u8, head, "exit_code=0") == null);
     try std.testing.expect(std.mem.find(u8, head, "<stdout>") == null);
-    // Literal rows break at the screen's width, so the marker can straddle
-    // a wrap; joined back, the tail still ends with it.
     const joined = try std.mem.replaceOwned(u8, alloc, tail, "\n" ++ detail_indent, "");
     defer alloc.free(joined);
     try std.testing.expect(std.mem.find(u8, joined, tail_marker) != null);
@@ -3594,7 +3557,6 @@ test "projection measurement continues across a stored segment boundary" {
     );
     defer capability.deinit();
 
-    // Envelope trimming leaves the stored segment ending mid-row.
     const handle = try result_store.storeLargeResultManaged(
         alloc,
         &capability,
@@ -3620,8 +3582,6 @@ test "projection measurement continues across a stored segment boundary" {
     } });
     try projection.segments.append(alloc, .{ .static = try alloc.dupe(u8, "\nafter\n") });
 
-    // before / ALPHA / BRAVO / after: the newline opening the final static
-    // segment terminates BRAVO's row rather than counting as a row of its own.
     const measurement = try measureProjection(alloc, &projection, &capability, 80);
     try std.testing.expectEqual(@as(u32, 4), measurement.total_rows);
 
@@ -3674,7 +3634,6 @@ test "projection window applies the carriage return column reset measurement use
     const measurement = try measureProjection(alloc, &projection, null, 10);
     try std.testing.expectEqual(@as(u32, 1), measurement.total_rows);
 
-    // The overwritten tail must not wrap onto a row past the measured document.
     const row = try renderProjectionViewportSource(alloc, &projection, null, 10, 1, 0);
     defer alloc.free(row);
     try std.testing.expect(std.mem.find(u8, row, "BB") != null);
@@ -3875,8 +3834,6 @@ pub fn buildProjectionWithEntryActionsInterruptible(
     return builder.finish();
 }
 
-/// Counts the visual document without materializing stored sidecars. A valid
-/// handle is scanned in fixed-size raw pages through the terminal-safe encoder.
 fn measureProjection(
     alloc: Allocator,
     projection: *Projection,
@@ -4072,7 +4029,6 @@ fn walkProjectionSegments(
             else
                 appendStoredResultContent(alloc, walker, capability, projection.styles, stored.*) catch |err| {
                     if (err == error.InputPending) return err;
-                    // Rows walked so far are stale once the segment degrades.
                     _ = degradeStoredResult(stored, err);
                     projection.invalidateMeasurement();
                     return error.StoredSegmentDegraded;
@@ -4094,9 +4050,6 @@ fn walkProjectionSegments(
     return anchor_row;
 }
 
-/// Single row-geometry walk (wrap rules of `visualRowsForLine`) behind both
-/// measurement and window extraction, so scroll bounds cannot disagree with
-/// the rows the window yields. A window captures rows [start_row, end_row).
 const ProjectionRowWalker = struct {
     const max_measured_command_line_rows: usize = 65_536;
     const max_measured_command_line_rows_per_owner: usize = 16_384;
@@ -4179,7 +4132,6 @@ const ProjectionRowWalker = struct {
         self.* = undefined;
     }
 
-    /// Rows the walked content occupies so far; a final partial row counts.
     fn totalRows(self: *const ProjectionRowWalker) u32 {
         return self.row +| @intFromBool(self.row_has_bytes);
     }
@@ -4282,7 +4234,6 @@ const ProjectionRowWalker = struct {
         }
     }
 
-    /// Returns false once the armed window is fully captured.
     fn append(self: *ProjectionRowWalker, bytes: []const u8) !bool {
         return self.appendWithSoftWrapPrefix(bytes, "");
     }
@@ -4564,9 +4515,6 @@ const CommandFrameReader = union(enum) {
         return source;
     }
 
-    // noinline keeps the comptime-known error returns behind a call
-    // boundary; inlined into a `!CommandFrameReader` result location they
-    // each materialize a union-sized (~8KB) error-union constant.
     noinline fn initInto(
         out: *CommandFrameReader,
         alloc: Allocator,
@@ -4638,7 +4586,6 @@ fn appendCommandStoredResultContent(
     return appendMergedCommandSource(alloc, walker, capability, styles, stored);
 }
 
-/// Returns null when canonical content exceeds the bounded scratch budget.
 fn appendBoundedCommandSource(
     alloc: Allocator,
     walker: *ProjectionRowWalker,
@@ -5456,8 +5403,6 @@ fn contentEnvelopeStart(body: []const u8) ?usize {
     return start;
 }
 
-/// Writes terminal-safe tool detail while retaining LF as the line boundary.
-/// Other controls still go through the shared terminal-safe encoder.
 const TerminalSafeIndentedWriter = struct {
     encoder: text_utils.IncrementalTerminalSafeEncoder = .{},
     line_start: bool = true,
@@ -5558,8 +5503,6 @@ fn styledSecondaryLinePrefix(
     return out.toOwnedSlice();
 }
 
-/// The blank indent before every row of a tool's detail: its arguments, its
-/// time and result. Ctrl+O draws no rails (`assistant_wrap.full_detail_indent`).
 const detail_indent_bytes: [assistant_wrap.full_detail_indent]u8 = @splat(' ');
 const detail_indent: []const u8 = &detail_indent_bytes;
 
@@ -5658,9 +5601,6 @@ fn openStoredResultReader(
     return reader;
 }
 
-// noinline keeps the comptime-known error returns behind a call boundary;
-// inlined into a `!StoredResultReader` result location they each materialize
-// a union-sized (~8KB) error-union constant.
 noinline fn openStoredResultReaderInto(
     out: *StoredResultReader,
     alloc: Allocator,
@@ -5728,8 +5668,6 @@ fn activateStoredResultFallback(stored: *StoredResult, err: anyerror) bool {
 
 const StoredResultDegradation = enum { retry, unavailable };
 
-/// One-way (command artifact, then retained tool result, then unavailable),
-/// which bounds the measurement retry and the render restart.
 fn degradeStoredResult(stored: *StoredResult, err: anyerror) StoredResultDegradation {
     if (activateStoredResultFallback(stored, err)) return .retry;
     stored.unavailable = true;
@@ -5776,11 +5714,6 @@ fn logStoredResultUnavailable(handle: []const u8, err: anyerror) void {
     );
 }
 
-/// Reads the selected Ctrl-O visual window as normal terminal source bytes.
-/// The caller sends these bytes through the same prepared-transcript painter
-/// that renders compact inline output; this helper never constructs a grid.
-/// The window emits only rows the document reaches, so an offset at or past
-/// the document end yields an empty window.
 fn renderProjectionViewportSource(
     alloc: Allocator,
     projection: *Projection,
@@ -5846,10 +5779,6 @@ pub fn renderProjectionViewportSourceBoundedInterruptible(
     );
 }
 
-/// Measures the projection, lets the selector pick the scroll offset against
-/// that same-walk measurement, and reads the selected window. A stored segment
-/// degrading during the window walk restarts the whole pipeline, so the
-/// emitted window always matches the document the offset was selected for.
 fn renderProjectionViewportSourceWithSelector(
     alloc: Allocator,
     projection: *Projection,
@@ -6234,8 +6163,6 @@ const ProjectionComposeContext = struct {
         return false;
     }
 
-    /// A model call's line sits on the row under the text the call wrote;
-    /// a failed call's line, and one after tools, stands apart.
     fn attachesBelow(_: *anyopaque, entry: transcript_blocks.TranscriptEntry, previous: transcript_blocks.TranscriptBlockKind) bool {
         const notice = switch (entry) {
             .semantic_notice => |value| value,
@@ -6255,8 +6182,6 @@ const ProjectionComposeContext = struct {
         return switch (self.entryAction(entry)) {
             .override => |value| value.kind,
             .hide => null,
-            // Notices and turn totals draw as gray lines that lead with
-            // their time (`appendOverride`).
             .keep => switch (entry) {
                 .semantic_notice => |notice| transcript_blocks.blockKindForNoticeTone(notice.tone),
                 .raw_bytes => |raw| if (raw.class == .turn_summary) .turn_summary else null,
@@ -6294,11 +6219,6 @@ const ProjectionComposeContext = struct {
         };
     }
 
-    /// A notice as one gray line led by its time, `Error` first for an
-    /// error: `11:20:32 · update ready: ctrl+g to reload`. A model call's
-    /// record is its own text, already formatted
-    /// (`full_transcript_metadata.writeModelCallText`). Later lines of the
-    /// text go under the detail indent.
     fn appendNoticeLines(
         self: *ProjectionComposeContext,
         out: *std.Io.Writer.Allocating,
@@ -6342,15 +6262,12 @@ const ProjectionComposeContext = struct {
         return false;
     }
 
-    /// A turn's totals: `Turn · 10:44:51 · 2m 44s (↑33.5k ↓1.2k)`, with the
-    /// time the turn ended.
     fn appendTurnTotals(
         self: *ProjectionComposeContext,
         out: *std.Io.Writer.Allocating,
         raw: transcript_blocks.TranscriptEntry.RawBytesEntry,
     ) !bool {
         if (raw.class != .turn_summary) return false;
-        // The summary's own padding sits inside its styling.
         var summary: std.Io.Writer.Allocating = .init(self.alloc);
         defer summary.deinit();
         try writeWithoutSgr(&summary.writer, raw.bytes);
@@ -6366,8 +6283,6 @@ const ProjectionComposeContext = struct {
         return false;
     }
 
-    /// The time of the nearest entry before this one that has one, looking
-    /// back a bounded way, for a line's date (`formatLineTime`).
     fn previousTimeMs(self: *const ProjectionComposeContext) ?i64 {
         var index = self.entry_index;
         var looked: usize = 0;
@@ -6379,8 +6294,6 @@ const ProjectionComposeContext = struct {
         return null;
     }
 
-    /// Word-wraps `text` to the screen, later rows under the detail indent,
-    /// each row gray on its own.
     fn appendGrayRows(self: *ProjectionComposeContext, out: *std.Io.Writer.Allocating, text: []const u8) !void {
         const wrapped = try transcript_blocks.wrapFullToolStatus(self.alloc, text, self.cols, detail_indent);
         defer self.alloc.free(wrapped);
@@ -6456,7 +6369,6 @@ const ProjectionComposeContext = struct {
         );
     }
 
-    /// The date and time a message was sent, gray, on the line under it.
     fn appendPromptTime(
         self: *ProjectionComposeContext,
         out: *std.Io.Writer.Allocating,
@@ -6502,7 +6414,6 @@ const ProjectionComposeContext = struct {
     }
 };
 
-/// `bytes` with its SGR escapes left out.
 fn writeWithoutSgr(writer: *std.Io.Writer, bytes: []const u8) !void {
     var index: usize = 0;
     while (index < bytes.len) {
@@ -6547,8 +6458,6 @@ fn commandBlockHasRenderableOutput(block: command_output_runtime.CommandOutputBl
     return block.retention_overflow or block.pruned_ranges.items.len > 0 or commandBlockHasVisibleLines(block);
 }
 
-/// True only when the block retains at least one visible line and every
-/// recorded line in memory, excluding 0-output placeholder blocks.
 fn commandBlockHasFullOutputInMemory(block: command_output_runtime.CommandOutputBlock) bool {
     return !block.retention_overflow and
         !block.tail_trimmed and
@@ -6584,8 +6493,6 @@ fn commandLineRecordOrdinal(
     line_index: usize,
 ) usize {
     const ordinal = block.lines.items[line_index].record_ordinal;
-    // Hand-built legacy/test blocks predate explicit ordinals and leave every
-    // line at the default zero. Runtime-ingested records are strictly ordered.
     if (line_index > 0 and ordinal == 0) return line_index;
     return ordinal;
 }
@@ -7092,11 +6999,6 @@ fn appendTerminalSafeToolOutputInterruptible(
     if (wrapped.len > 0 or ends_with_newline) try writer.writeByte('\n');
 }
 
-/// Whether `needle` occurs in the plain text of a styled heading as a whole
-/// token: with no letter or digit right before or after it, so a short value
-/// such as `chars: "y"` doesn't match inside `python3`. Truncation past the
-/// buffer reports not-visible, which keeps the argument row (the safe
-/// direction).
 fn containsIgnoringSgr(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return false;
     var plain_buf: [4096]u8 = undefined;
@@ -7123,11 +7025,6 @@ fn containsIgnoringSgr(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// The heading Ctrl+O draws for `detail`'s call: the first line of its
-/// expanded line (`tool_group_projection.formatExpandedChild`), which wraps
-/// rather than clips, names a web search by its words, and shows a command
-/// the status cut short in full from its record. In `alloc`; null for a
-/// call with no status line.
 fn expandedToolHeading(
     alloc: Allocator,
     entries: []const transcript_blocks.TranscriptEntry,
@@ -7144,10 +7041,6 @@ fn expandedToolHeading(
     return null;
 }
 
-/// Whether the call's Ctrl+O `heading` (`expandedToolHeading`) already shows
-/// `value` whole, so an argument row would only repeat it. Only the
-/// heading's first line counts, and a value counts only as a whole token
-/// (`containsIgnoringSgr`).
 fn argumentVisibleInToolHeading(
     heading: ?[]const u8,
     detail: *const ToolDetailRecord,
@@ -7169,8 +7062,6 @@ fn appendFullSemanticArguments(
     cols: u16,
     checkpoint: ?*BuildCheckpoint,
 ) !bool {
-    // A call that streams in already has its whole arguments for the compact
-    // row, but Ctrl+O shows them only once the call starts.
     if (detail.streaming) return false;
     const arguments_json = detail.arguments_json orelse return false;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch {
@@ -7262,8 +7153,6 @@ fn detailHasAdjacentFullDiff(
     return false;
 }
 
-/// A tool's detail under its line: the arguments the line doesn't show, the
-/// time it happened (`clock`), then its whole result.
 fn appendDetailContent(
     out: *std.Io.Writer.Allocating,
     builder: *ProjectionBuilder,
@@ -7472,10 +7361,6 @@ fn appendDetailContent(
     return .{ .attached = true, .ends_with_newline = ends_with_newline };
 }
 
-/// The output a stored result shows from the command block it owns: the
-/// block's retained output, or the degraded inline fallback when the block
-/// has none and the required replay is unavailable. Null when neither
-/// applies. The caller owns the bytes.
 fn retainedCommandFallback(
     alloc: Allocator,
     entries: []const transcript_blocks.TranscriptEntry,
@@ -7492,8 +7377,6 @@ fn retainedCommandFallback(
     return try degradedInlineCommandFallback(alloc, entries, detail, command_blocks, block_index, styles, cols);
 }
 
-/// The block's retained output, or null when it has none. The caller owns
-/// the bytes.
 fn retainedCommandBlockOutput(
     alloc: Allocator,
     entries: []const transcript_blocks.TranscriptEntry,
@@ -7689,7 +7572,6 @@ test "containsIgnoringSgr matches arguments inside styled tool headings" {
     try std.testing.expect(!containsIgnoringSgr(styled, "missing"));
     try std.testing.expect(containsIgnoringSgr("plain row", "plain"));
     try std.testing.expect(containsIgnoringSgr("\x1b[38;5;245m", "x") == false);
-    // A value inside a longer word is a coincidence, not the value shown.
     try std.testing.expect(!containsIgnoringSgr("Sent input to python3", "y"));
     try std.testing.expect(containsIgnoringSgr("Read src/foo.zig:1-10", "src/foo.zig"));
     try std.testing.expect(containsIgnoringSgr("Sent y then python3", "y"));
@@ -7754,7 +7636,6 @@ test "zero-line command output block preserves detail.result and unavailable rep
         .red_style = "",
     };
 
-    // Case A: split/non-deferred 0-line block still renders detail.result.
     {
         const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
             .id = 1,
@@ -7785,7 +7666,6 @@ test "zero-line command output block preserves detail.result and unavailable rep
         try std.testing.expect(std.mem.find(u8, source, "ZERO_LINE_IMPORTANT_ERROR") != null);
     }
 
-    // Case B: deferred 0-line block with unavailable replay keeps the unavailable notice.
     {
         const entries = [_]transcript_blocks.TranscriptEntry{
             .{ .raw_bytes = .{
@@ -7837,7 +7717,6 @@ test "real TranscriptRuntime zero-output placeholder command preserves result an
         .red_style = "",
     };
 
-    // Non-deferred (split page: .tool_status only, .command_output entry omitted from page).
     {
         var runtime = transcript_rt.TranscriptRuntime{ .layout = .{
             .rows = 24,
@@ -7898,7 +7777,6 @@ test "real TranscriptRuntime zero-output placeholder command preserves result an
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "… full output unavailable"));
     }
 
-    // Deferred (both .tool_status and .command_output placeholder in page) with unavailable handle (store-blocked).
     {
         var runtime = transcript_rt.TranscriptRuntime{ .layout = .{
             .rows = 24,
@@ -7949,7 +7827,6 @@ test "real TranscriptRuntime zero-output placeholder command preserves result an
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
     }
 
-    // Saved TranscriptRuntime with unavailable replay and inline result (no result_handle).
     {
         var runtime = transcript_rt.TranscriptRuntime{ .layout = .{
             .rows = 24,
@@ -7999,7 +7876,6 @@ test "real TranscriptRuntime zero-output placeholder command preserves result an
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
     }
 
-    // Sibling stored_result check with .available replay missing at read time (activity_kind = .command).
     {
         const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
             .id = 1,
@@ -8055,7 +7931,6 @@ test "deferred zero-output command block without result_handle preserves detail.
         .red_style = "",
     };
 
-    // Empty deferred block with canonical detail.result and no handle: no spurious unavailable notice.
     {
         const entries = [_]transcript_blocks.TranscriptEntry{
             .{ .raw_bytes = .{
@@ -8099,7 +7974,6 @@ test "deferred zero-output command block without result_handle preserves detail.
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "… full output unavailable"));
     }
 
-    // Real invisible-placeholder deferred block with non-canonical detail.result and unavailable replay.
     {
         const entries = [_]transcript_blocks.TranscriptEntry{
             .{ .raw_bytes = .{
@@ -8151,7 +8025,6 @@ test "deferred zero-output command block without result_handle preserves detail.
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
     }
 
-    // Truly silent successful command produces no spurious unavailable notice.
     {
         const entries = [_]transcript_blocks.TranscriptEntry{
             .{ .raw_bytes = .{
@@ -8196,15 +8069,11 @@ test "deferred zero-output command block without result_handle preserves detail.
 
 const EmptyRetainedBlockReplay = enum { unavailable, available_but_missing };
 
-/// The Ctrl+O page, with no session store, and whether its stored result
-/// kept a fallback. The caller owns `source`.
 const EmptyRetainedBlockPage = struct {
     source: []u8,
     has_retained_fallback: bool,
 };
 
-/// Renders a `shell` detail that is not a captured run and owns an empty
-/// retained command block.
 fn renderEmptyRetainedBlockDetail(
     alloc: Allocator,
     result: []const u8,
@@ -8318,8 +8187,6 @@ test "an empty retained command block with unavailable replay frees its fallback
     );
 }
 
-/// An allocating writer reports a failed allocation as `error.WriteFailed`;
-/// the sweep accepts only `error.OutOfMemory`.
 fn projectEmptyRetainedBlockReportingOutOfMemory(alloc: Allocator) !void {
     projectEmptyRetainedBlockWithUnavailableReplay(alloc) catch |err| return switch (err) {
         error.WriteFailed => error.OutOfMemory,
@@ -8399,8 +8266,6 @@ test "counted invisible-only and uncounted visible command blocks preserve detai
         .red_style = "",
     };
 
-    // 1. Counted lines that are all invisible (total_lines = 1, visible = false):
-    // both deferred and non-deferred keep detail.result and unavailable notice.
     inline for (.{ true, false }) |deferred| {
         const entries_both = [_]transcript_blocks.TranscriptEntry{
             .{ .raw_bytes = .{
@@ -8457,8 +8322,6 @@ test "counted invisible-only and uncounted visible command blocks preserve detai
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
     }
 
-    // 2. Uncounted visible line (total_lines = 0) with missing .available replay:
-    // deferred keeps unavailable notice (appendCommandBlockAtEntry); non-deferred prefers canonical detail.result (degradedInlineCommandFallback).
     {
         const entries = [_]transcript_blocks.TranscriptEntry{
             .{ .raw_bytes = .{
@@ -8555,8 +8418,6 @@ test "counted invisible-only and uncounted visible command blocks preserve detai
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
     }
 
-    // 3. Trimmed partial block with command_output_replay = .unavailable + missing result_handle
-    // uses degradedInlineCommandFallback (canonical detail.result) instead of truncated head only.
     {
         const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
             .id = 1,
@@ -8600,8 +8461,6 @@ test "counted invisible-only and uncounted visible command blocks preserve detai
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
     }
 
-    // 4. Captured command with non-canonical detail.result and 0-line invisible placeholder
-    // (no replay or handle) still renders detail.result instead of calling empty appendCommandBlock.
     {
         const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
             .id = 1,
@@ -8691,7 +8550,6 @@ test "full projection keeps reading line across command completion when header s
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
-    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
 
     const command_suffix = "zsh -lc 'echo 1234567890123456789012345678901234567890123456789012345678'";
@@ -8896,7 +8754,6 @@ test "earlier 66k-line command does not starve later pinned command bookmark row
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
-    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
     defer capability.delete(.command_artifacts, desc1.handle) catch {};
 
     const cap2 = try command_replay_store.Capture.create(capture_alloc, 7, &capability);
@@ -8909,7 +8766,6 @@ test "earlier 66k-line command does not starve later pinned command bookmark row
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
-    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
     defer capability.delete(.command_artifacts, desc2.handle) catch {};
 
     const cmd2_suffix = "sh -c 'echo 1234567890123456789012345678901234567890123456789012345678'";
@@ -9159,7 +9015,6 @@ test "full projection keeps reading line across command completion with inline d
         .{ .raw_bytes = .{ .id = 7, .created_at_ms = 0, .bytes = ran_header, .class = .tool_status } },
     };
 
-    // Case 1: canonical detail.result rendered via appendInlineCommandResult.
     {
         var rebuilt_details = [_]ToolDetailRecord{.{
             .entry_id = 7,
@@ -9180,7 +9035,6 @@ test "full projection keeps reading line across command completion with inline d
         try std.testing.expect(std.mem.find(u8, lines.first(), "INLINE_LINE 021") != null);
     }
 
-    // Case 2: non-canonical detail.result falling back to visible retained block lines.
     {
         var trimmed_block = command_output_runtime.CommandOutputBlock{
             .entry_id = 8,
@@ -9261,7 +9115,6 @@ test "full projection marks command line after deferred command gap" {
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
-    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
 
     const entries = [_]transcript_blocks.TranscriptEntry{
@@ -9431,7 +9284,6 @@ test "full projection keeps reading line across command completion with >192 KiB
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
-    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
     try std.testing.expect(descriptor.framed_bytes > command_projection_scratch_bytes);
 
@@ -9578,7 +9430,6 @@ test "full projection keeps wrapped command line intra-row across consolidation"
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
-    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
 
     const cmd_suffix = "sh -c 'wrap_test 1234567890123456789012345678901234567890'";
@@ -9640,7 +9491,7 @@ test "full projection keeps wrapped command line intra-row across consolidation"
     var target_row: ?u32 = null;
     for (outgoing_measurement.item_rows) |item| {
         if (item.entry_id == 18) {
-            target_row = item.row + 1; // second wrapped visual row of record 10 (WRAP_TAIL_011)
+            target_row = item.row + 1;
             break;
         }
     }
@@ -9717,7 +9568,6 @@ test "full projection caps command line bookmarks and prioritizes pinned owner" 
     defer capture_arena.deinit();
     const capture_alloc = capture_arena.allocator();
 
-    // Case 1: four earlier 17k-line commands (> 65,536 combined) cannot starve a later pinned command.
     var earlier_replays: [4]types.CommandOutputReplay = undefined;
     for (0..4) |cmd_idx| {
         const cap = try command_replay_store.Capture.create(capture_alloc, @intCast(cmd_idx + 1), &capability);
@@ -9728,7 +9578,6 @@ test "full projection caps command line bookmarks and prioritizes pinned owner" 
         earlier_replays[cmd_idx] = cap.retain(capture_alloc) orelse return error.TestExpectedReplay;
     }
     defer for (earlier_replays) |r| switch (r) {
-        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
         .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
         .unavailable => {},
     };
@@ -9740,7 +9589,6 @@ test "full projection caps command line bookmarks and prioritizes pinned owner" 
     }
     const tail_replay = tail_cap.retain(capture_alloc) orelse return error.TestExpectedReplay;
     defer switch (tail_replay) {
-        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
         .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
         .unavailable => {},
     };
@@ -9782,7 +9630,6 @@ test "full projection caps command line bookmarks and prioritizes pinned owner" 
     var lines = std.mem.splitScalar(u8, viewport, '\n');
     try std.testing.expect(std.mem.find(u8, lines.first(), "PINNED_CMD5 021") != null);
 
-    // Case 2: a single >65,536-line pinned command still respects the cap and preserves its target ordinal past the cap.
     const big_cap = try command_replay_store.Capture.create(capture_alloc, 60, &capability);
     for (1..66_001) |line_idx| {
         const line = try capture_alloc.print("SINGLE_BIG {d:0>5}\n", .{line_idx});
@@ -9790,7 +9637,6 @@ test "full projection caps command line bookmarks and prioritizes pinned owner" 
     }
     const big_replay = big_cap.retain(capture_alloc) orelse return error.TestExpectedReplay;
     defer switch (big_replay) {
-        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
         .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
         .unavailable => {},
     };
@@ -9881,19 +9727,16 @@ test "viewport selector keeps pinned command line past row cap and refreshes pla
 
     const r1 = try makeReplay(capture_alloc, &capability, 301, 20_000, "C1");
     defer switch (r1) {
-        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
         .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
         .unavailable => {},
     };
     const r2 = try makeReplay(capture_alloc, &capability, 302, 20_000, "C2");
     defer switch (r2) {
-        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
         .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
         .unavailable => {},
     };
     const r3 = try makeReplay(capture_alloc, &capability, 303, 20_000, "C3");
     defer switch (r3) {
-        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
         .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
         .unavailable => {},
     };
@@ -9934,7 +9777,6 @@ test "viewport selector keeps pinned command line past row cap and refreshes pla
     var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 80, null);
     defer projection.deinit(alloc);
 
-    // Pre-measuring without command-line bookmarks at the same width must not starve the selector path.
     _ = try measureProjection(alloc, &projection, &capability, 80);
 
     const Selector = struct {

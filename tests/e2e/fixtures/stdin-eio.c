@@ -1,20 +1,3 @@
-// Answers polls and reads on stdin the way a system answers in a case this
-// machine never produces, so the driver can run the built fx against it.
-// Loaded with DYLD_INSERT_LIBRARIES on macOS.
-//
-//   FX_STDIN_EIO_MODE=revoked  once stdin's terminal is gone (tcgetattr on it
-//                              fails), a poll that reports POLLHUP or
-//                              POLLNVAL on stdin reports POLLIN alone, and a
-//                              read on stdin fails with EIO: what
-//                              macos-15-arm64 answered for a revoked
-//                              controlling terminal, where this machine
-//                              answers POLLNVAL and a read of 0. A read that
-//                              was already waiting when the terminal went, and
-//                              returns 0, fails with EIO too.
-//
-// Each rewritten answer appends a line to FX_STDIN_EIO_RECORD, the evidence
-// that the boundary was reached. Every other call passes through untouched,
-// and tcgetattr is never rewritten.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>

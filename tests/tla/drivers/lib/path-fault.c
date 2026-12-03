@@ -1,16 +1,3 @@
-// Faults on exact paths, while the file FX_PATH_FAULT_ARM exists.
-// FX_PATH_FAULT_TARGETS holds absolute paths, separated by ':'.
-//
-//   FX_PATH_FAULT_MODE=refuse  every rename, unlink and rmdir that would move
-//                              or remove a target, or anything inside one,
-//                              fails with EACCES.
-//   FX_PATH_FAULT_MODE=pause   a rename of exactly a target blocks until the
-//                              arm file is gone, so a driver can kill the
-//                              process at that point, or for
-//                              FX_PATH_FAULT_PAUSE_MS milliseconds when set.
-//
-// Each hit appends a line to FX_PATH_FAULT_RECORD, the evidence that the
-// boundary was reached. Every other call passes through untouched.
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -23,7 +10,6 @@
 
 enum hit { MISS, REFUSE, PAUSE };
 
-// The absolute path `path` names relative to `dirfd`, lexically.
 static int absolute(int dirfd, const char *path, char out[PATH_MAX]) {
     if (path[0] == '/') {
         if (strlen(path) >= PATH_MAX) return -1;
@@ -49,9 +35,6 @@ static void record(const char *what, const char *path) {
     close(log);
 }
 
-// What to do with a call on `path`. Targets are realpaths, so `path` is
-// compared after resolving its parent folder. A rename may pause; any call
-// may be refused.
 static enum hit check(int dirfd, const char *path, int is_rename) {
     const char *targets = getenv("FX_PATH_FAULT_TARGETS");
     const char *arm = getenv("FX_PATH_FAULT_ARM");
@@ -90,8 +73,6 @@ static long long now_ms(void) {
     return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
 }
 
-// Blocks a paused rename until the driver disarms or kills the process, or
-// until FX_PATH_FAULT_PAUSE_MS has passed.
 static void hold(void) {
     const char *arm = getenv("FX_PATH_FAULT_ARM");
     const char *limit = getenv("FX_PATH_FAULT_PAUSE_MS");

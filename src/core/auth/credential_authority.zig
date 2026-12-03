@@ -11,8 +11,6 @@ pub const Identity = struct {
     }
 };
 
-/// Derives a persistable, non-secret identity. Gateway sources use the selected
-/// credential slot; provider subscriptions require a stable account ID.
 pub fn derive(
     source: types.CredentialSource,
     account_id: ?[]const u8,

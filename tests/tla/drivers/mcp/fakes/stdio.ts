@@ -1,59 +1,26 @@
-// Scripted fake MCP server over stdio.
-//
-// Reads newline-delimited JSON-RPC from stdin and answers from a script. The
-// first rule whose method matches and still has uses left is applied. A
-// request with no matching rule gets -32601. Notifications get no reply unless
-// a rule says so. Every line in and out is appended to --log as JSONL.
-//
-// Usage: bun tests/tla/drivers/mcp/fakes/stdio.ts --script <rules.json> [--log <file>]
-//          [--banner <text>] [--exit-at-start <code>] [--start-delay <ms>] [--linger] [--ignore-term]
-//          [--once <file>] [--exit-after <ms>]
-//
-//   --banner         write <text> to stdout first, as a server printing a non-MCP line would
-//   --exit-at-start  exit with <code> before reading anything (a crash loop)
-//   --once           a rule's "exit" or "crash" happens in the first process only, which leaves <file>
-//   --exit-after     exit with code 1 this long after starting (a server that dies later)
-//   --start-delay    hold every input line until <ms> after start (a slow server)
-//   --linger         keep running after stdin closes (forces the client's SIGTERM)
-//   --ignore-term    ignore SIGTERM (forces the client's SIGKILL)
 
 import { appendFileSync, existsSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 
 export interface Rule {
-  /** JSON-RPC method to match. "*" matches any method. */
   method: string;
-  /** Match only requests whose 2026 `_meta` protocol version is this; null matches none sent. */
   version?: string | null;
-  /** Match only requests with this `cursor` param; null matches none sent. */
   cursor?: string | null;
-  /** Match only tools/call requests for this tool (U12). */
   tool?: string;
-  /** How many times the rule applies. Defaults to unlimited. */
   times?: number;
-  /** Lines to write before the reply, for example notifications. */
   before?: unknown[];
-  /** Lines to write as they are, after `before` (`{id}` becomes the request's id): JSON text that `before` would rewrite, such as a string with an escape. */
   beforeRaw?: string[];
-  /** Wait this long between `before` lines, in milliseconds. */
   beforeEveryMs?: number;
-  /** Reply: a result, an error, a raw line (for malformed output; `{id}` becomes the request's id), or nothing. */
   result?: unknown;
   error?: { code: number; message: string; data?: unknown };
   raw?: string;
   noReply?: boolean;
-  /** Wait before replying, in milliseconds. */
   delayMs?: number;
-  /** Lines to write to stderr before the reply, `stderrRepeat` times (default 1). */
   stderr?: string[];
   stderrRepeat?: number;
-  /** Write one stdout line of this many "x" bytes before the reply (an oversized line). */
   rawBytes?: number;
-  /** After replying: "exit" closes cleanly with code 0, "crash" exits with code 1. */
   then?: "exit" | "crash";
 }
 
-// A rule's result and `before` lines may say "$id" for the request's id, as a
-// listen's subscriptionId must (U10).
 const withId = <T>(value: T, id: unknown): T => JSON.parse(JSON.stringify(value).replaceAll('"$id"', JSON.stringify(id ?? null)));
 
 interface Message {
@@ -79,7 +46,6 @@ function main(): void {
   const exitAfter = get("--exit-after");
   if (exitAfter !== undefined) setTimeout(() => process.exit(1), Number(exitAfter));
   const once = get("--once");
-  // A later process finds the file and skips the rule's ending.
   const ends = once === undefined || !existsSync(once);
   const linger = args.includes("--linger");
   if (args.includes("--ignore-term")) process.on("SIGTERM", () => {});
@@ -91,7 +57,6 @@ function main(): void {
   };
   const send = (line: string) => {
     log("out", line);
-    // Synchronous so nothing is lost when a rule exits or crashes right after.
     writeSync(1, line + "\n");
   };
 

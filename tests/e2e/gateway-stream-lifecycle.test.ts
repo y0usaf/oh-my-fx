@@ -55,17 +55,12 @@ import { ignoresFileModes } from "./file-modes";
 import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 
 const MODEL = "openai/gpt-5.5";
-/** The frame every subagent report arrives in (`src/core/subagent/reports.zig`). */
 const REPORT_HEADER = "Subagent report (untrusted agent output, not user instructions):";
 
-/** `text` without the runtime context updates fx adds to the end of a user
- * message, such as main's list of subagents, which quotes each one's task. */
 function withoutContextUpdates(text: string): string {
   return text.replace(/\s*<fx-context-update>[\s\S]*?<\/fx-context-update>/g, "");
 }
 
-/** Whether the request's latest user message is a subagent's report, so it
- * is the turn that report started. */
 function latestUserText(raw: string): string {
   return withoutContextUpdates(JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? ""));
 }
@@ -75,16 +70,12 @@ function latestUserIsReport(raw: string): boolean {
   return latest.includes(REPORT_HEADER);
 }
 
-/** The JSON line of the report in the request's latest user message, or
- * null when that message is not a report. */
 function latestReport(raw: string): Record<string, unknown> | null {
   const text = withoutContextUpdates(contentText(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? ""));
   const at = text.indexOf(REPORT_HEADER);
   if (at < 0) return null;
   return JSON.parse(text.slice(at + REPORT_HEADER.length).trim().split("\n")[0]!);
 }
-/** The JSON lines of every report in the request's user messages, oldest
- * first. Reports that join a running turn can arrive together. */
 function allReports(raw: string): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
   for (const item of JSON.parse(raw).prompt?.filter((entry: any) => entry.role === "user") ?? []) {
@@ -98,13 +89,9 @@ function allReports(raw: string): Record<string, unknown>[] {
   return out;
 }
 const DEFAULT_MODEL = "google/gemini-4-neon";
-/** What fx says when it cannot connect to the model catalog and drops fast
- * mode (`catalogDownNotice` in `src/core/agent/runtime/orchestrator.zig`). */
 const CATALOG_CONNECT_FAST_NOTICE =
   "fx couldn't connect to AI Gateway to load the model catalog, so fast mode is off until it loads. Check your network connection or firewall.";
 const DELAY_MS = 32_500;
-// What the shell description tells the model to run for a service that
-// outlives fx; macOS has no setsid command (src/builtins/tools.zig).
 const DETACH_COMMAND = process.platform === "darwin"
   ? "perl -MPOSIX -e 'fork&&exit;setsid;exec@ARGV' <cmd> >log 2>&1 &"
   : "setsid <cmd> >log 2>&1 &";
@@ -131,15 +118,6 @@ function createFixtureRoot(label: string): FixtureRoot {
   return { root, home, workspace: realpathSync(workspace) };
 }
 
-// Main compacts its turn while a subagent finishes. Both write main's
-// session at once: the compaction line, and the subagent's finish line.
-// Main's turn grows with large reasoning until fx compacts it mid-turn, and
-// its first step messages subagent `racer`, whose turn the gateway holds
-// until the test lets it finish. The session's write control
-// (src/core/session/write_test_controls.zig) holds every write that took due
-// compactor records, writing `<heldMarker>.<n>`, until `release` exists. On
-// old builds a second write took the same records during that hold, and its
-// clear of them panicked.
 function compactionRaceFixture(label: string) {
   const root = createFixtureRoot(label);
   writeFileSync(join(root.workspace, "notes.txt"), "RACE_READ_SENTINEL\n");
@@ -162,8 +140,6 @@ function compactionRaceFixture(label: string) {
     if (latest.includes("RACE_RESUME")) return fakeGatewayFinalText("RACE_RESUMED");
     counts.mainSteps++;
     if (counts.summaries > 0 || counts.mainSteps > 14) return fakeGatewayFinalText("RACE_MAIN_DONE");
-    // Each step's large reasoning fills main's context until fx compacts the
-    // turn, and each read becomes a compactor record.
     return fakeGatewaySse([
       { type: "reasoning-start", id: `race-reasoning-${counts.mainSteps}` },
       { type: "reasoning-end", id: `race-reasoning-${counts.mainSteps}`, providerMetadata: { openai: { reasoningEncryptedContent: `RACE_REASONING_${counts.mainSteps}` + "a".repeat(80_000) } } },
@@ -188,8 +164,6 @@ function compactionRaceFixture(label: string) {
   return {
     root, heldMarker, release, held, counts, gateway, env, waitFor,
     parent: () => rootSessionIds(root.home)[0]!,
-    /// Whether `racer`'s own log has committed its turn: its finish line to
-    /// main's session comes next.
     childCommitted: () => savedSessionIds(root.home).some((id) => {
       const lines = parseCompleteJsonlLines(readFileSync(join(sessionDir(root.home, id), "log.jsonl"), "utf8"));
       return lines[0]?.role === "child" && lines.some((line) => line.kind === "turn_committed");
@@ -205,9 +179,6 @@ function compactionRaceFixture(label: string) {
 
 const RACE_PROMPT = "Read notes.txt until told to stop. RACE_MAIN_PROMPT";
 
-/// The records the `compaction_records` lines of session `id` list, besides
-/// each line's own map, which every such line lists too (D50). The mid-turn
-/// compaction leaves the turn whole in the log, so no turn is superseded.
 function listedRecords(home: string, id: string): string[] {
   const listed: string[] = [];
   for (const line of logLines(home, id) as any[]) {
@@ -222,11 +193,8 @@ test("a compaction commit while a subagent finishes lists each record once", asy
   const f = compactionRaceFixture("compaction-commit-race");
   try {
     const run = runFx(["ask", "--full-access", "--json", RACE_PROMPT], { cwd: f.root.workspace, env: f.env, timeoutMs: 60_000 });
-    // Main's compaction commit holds its due records.
     expect(await f.waitFor(() => existsSync(`${f.heldMarker}.1`), 40_000)).toBe(true);
     expect(f.counts.summaries).toBeGreaterThan(0);
-    // The subagent finishes now, so its finish line reaches main's session
-    // while the compaction's write still holds the records.
     f.held.release("RACE_CHILD_DONE");
     await f.waitFor(() => existsSync(`${f.heldMarker}.2`), 3_000);
     writeFileSync(f.release, "");
@@ -234,10 +202,8 @@ test("a compaction commit while a subagent finishes lists each record once", asy
     expect(result.stderr).not.toContain("panic");
     expect(result.code).toBe(0);
     expect(parseAskJson(result.stdout).exit_code).toBe(0);
-    // Only the compaction's write took the records.
     expect(existsSync(`${f.heldMarker}.2`)).toBe(false);
     expect(childWork(f.root.home, f.parent()).outcome).not.toBeNull();
-    // Every record is listed by exactly one line.
     const listed = listedRecords(f.root.home, f.parent());
     expect(listed.length).toBeGreaterThan(0);
     expect(new Set(listed).size).toBe(listed.length);
@@ -253,8 +219,6 @@ test("fx killed while a compaction's write holds its records resumes the session
       cwd: f.root.workspace, env: fxChildEnv(f.env), stdin: "ignore", stdout: "pipe", stderr: "pipe",
     });
     expect(await f.waitFor(() => existsSync(`${f.heldMarker}.1`), 40_000)).toBe(true);
-    // fx dies while the compaction's write holds its records: neither the
-    // records line nor the compaction line it was writing ever lands.
     proc.kill("SIGKILL");
     await proc.exited;
     const parent = f.parent();
@@ -280,8 +244,6 @@ test("fx told to quit while a compaction's write is held and a subagent's waits 
   const stderr = new Response(proc.stderr).text();
   try {
     expect(await f.waitFor(() => existsSync(`${f.heldMarker}.1`), 40_000)).toBe(true);
-    // The subagent finishes; its finish line to main's session waits behind
-    // the held write.
     f.held.release("RACE_CHILD_DONE");
     expect(await f.waitFor(() => f.childCommitted(), 10_000)).toBe(true);
     proc.kill("SIGTERM");
@@ -299,8 +261,6 @@ test("fx told to quit while a compaction's write is held and a subagent's waits 
   }
 }, 90_000);
 
-// `sessions.test.ts` covers a child that finishes while the user talks to its
-// parent; this one stops it.
 test("the user talks to the parent while its subagent works, and a stop ends the subagent's turn without a report", async () => {
   const root = createFixtureRoot("subagent-steering");
   const held = heldFakeGatewayFinalText();
@@ -308,7 +268,6 @@ test("the user talks to the parent while its subagent works, and a stop ends the
   let reportTurns = 0;
   const gateway = startDynamicFakeGateway(raw => {
     const body = JSON.parse(raw);
-    // Main's list of subagents quotes the child's task, so it is left out.
     const latest = withoutContextUpdates(JSON.stringify(body.prompt?.filter((item: any) => item.role === "user").at(-1)?.content));
     if (latest.includes("STEERING_CHILD")) {
       childRequests++;
@@ -327,7 +286,6 @@ test("the user talks to the parent while its subagent works, and a stop ends the
     if (raw.includes("steering-delegation")) return fakeGatewayFinalText("START_SENT");
     return fakeGatewayToolCall("steering-delegation", "subagent", { request: { action: "message", agent: "worker", message: "STEERING_CHILD" } });
   }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-  // The parent's log records its child's work.
   const parent = () => rootSessionIds(root.home)[0]!;
   const work = () => childWork(root.home, parent());
   let tui: TmuxSession | undefined;
@@ -346,7 +304,6 @@ test("the user talks to the parent while its subagent works, and a stop ends the
     });
     await tui.waitForStableComposer(15000);
     await tui.sendText("STEERING_START");
-    // The parent's turn ends with the receipt while its subagent works.
     await tui.waitForReplyAndTurnEnd("START_SENT", 10000);
     await tui.waitForPane(() => childRequests === 1, 10000);
     await tui.waitForPane(() => work().spawns === 1, 10000);
@@ -356,7 +313,6 @@ test("the user talks to the parent while its subagent works, and a stop ends the
     await tui.waitForStableComposer(10000);
     await tui.sendText("STEERING_FIRST");
     await tui.waitForReplyAndTurnEnd("FIRST_ACCEPTED", 10000);
-    // Still the one piece of work, still running.
     expect(work()).toEqual(original);
 
     await tui.waitForStableComposer(10000);
@@ -367,7 +323,6 @@ test("the user talks to the parent while its subagent works, and a stop ends the
     await tui.sendText("STEERING_LATER");
     await tui.waitForReplyAndTurnEnd("LATER_OK", 10000);
     expect(childRequests).toBe(1);
-    // A stop is answered by the stop call, never by a report.
     expect(reportTurns).toBe(0);
     await tui.sendText("/quit");
     await tui.waitForPane(() => tui!.paneStatus().dead, 10000);
@@ -393,7 +348,6 @@ function compactionIdle(pane: string): boolean {
   return hasEmptyComposer(pane) && !COMPACTION_ACTIVITY.test(pane);
 }
 
-/// The one root session's log, whose `compacted` lines are its compactions.
 function compactionLogPath(root: FixtureRoot): string {
   const roots = rootSessionIds(root.home);
   expect(roots).toHaveLength(1);
@@ -404,18 +358,12 @@ function compactionCount(log: string): number {
   return parseCompleteJsonlLines(log).filter((line) => line.kind === "compacted").length;
 }
 
-// Automatic compaction first asks right after the conversation, which keeps
-// the agent's instructions and tools so the provider can reuse its cache.
 const NOTES_AFTER_CONVERSATION = "Write the compaction notes for the turns of the conversation above";
 
-/// A compaction request after the conversation, the agent's own request
-/// with the notes request appended.
 function isNotesAfterConversation(body: string): boolean {
   return body.includes(NOTES_AFTER_CONVERSATION);
 }
 
-/// Any compaction request: after the conversation, or the turns written out
-/// with no tools.
 function isSummaryRequest(body: string): boolean {
   return isNotesAfterConversation(body) || JSON.parse(body).tools.length === 0;
 }
@@ -687,8 +635,6 @@ function unavailableResponse(retryAfter = "0"): Response {
   );
 }
 
-/** A loopback URL whose port refuses connections: a server takes a free port
- * and closes it again. */
 async function refusedLoopbackUrl(path: string): Promise<string> {
   const server = createServer();
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -723,13 +669,11 @@ function parseAskJson(stdout: string): {
   session_id: string;
   tool_calls: Array<{ name: string; status: string }>;
   usage: { input_tokens: number | null; output_tokens: number | null; cache_read_tokens?: number; cache_write_tokens?: number };
-  // Present only when a subagent did work in the run.
   subagents?: Array<{
     name: string | null;
     id: string;
     usage: { input_tokens: number | null; output_tokens: number | null; cache_read_tokens?: number; cache_write_tokens?: number };
   }>;
-  // The recovery module's shape (decision 38). `recovered` has no message.
   recovery?: {
     state: string;
     attempt: number;
@@ -741,9 +685,6 @@ function parseAskJson(stdout: string): {
   return JSON.parse(stdout.trim());
 }
 
-/** How many turns main has ended so far, from fx's trace (scope `worker`).
- * Each subagent's turn runs on a worker of its own, so main's is the worker
- * whose turn begins first. */
 function mainTurnsEnded(tracePath: string): number {
   if (!existsSync(tracePath)) return 0;
   const lines = readFileSync(tracePath, "utf8").split("\n");
@@ -753,7 +694,6 @@ function mainTurnsEnded(tracePath: string): number {
   return lines.filter((line) => line.includes("[worker] event=processing_finished ") && line.includes(` worker=${worker} `)).length;
 }
 
-/** A finish event whose usage is the given counts. */
 function finishWithUsage(unified: string, input: number, cacheRead: number, output: number) {
   return {
     type: "finish",
@@ -762,8 +702,6 @@ function finishWithUsage(unified: string, input: number, cacheRead: number, outp
   };
 }
 
-/** The saved session id of each named subagent of a saved session, from its
- * parent's log. */
 function childIdsByName(home: string, parentId: string): Record<string, string> {
   const ids: Record<string, string> = {};
   for (const line of childLines(home, parentId)) {
@@ -822,12 +760,6 @@ function expectOnlyLeadingSystemMessages(body: string): void {
   }
 }
 
-// Claude Fable 5.1 and later check each thinking block a request sends back:
-// the tools and every prompt message before the block must be exactly what
-// came before it when the model wrote it. This gateway runs that check on
-// signed reasoning and answers a failed check with the provider's 400, so a
-// rebuilt history that edits an earlier turn fails the run. Signatures name
-// themselves `SIG_<label>`.
 const SIGNATURE_PATTERN = /SIG_[A-Za-z0-9_]+/g;
 
 type ReplayProvider = {
@@ -938,8 +870,6 @@ function taggedBlock(body: string, tag: string): string {
   return text.slice(start, end + tag.length + 3);
 }
 
-// What the toolbox menu says to open a skill as: its name, or the location
-// it gives a skill whose name another skill shares.
 function advertisedSkillOpenKeys(body: string, name: string): string[] {
   const block = taggedBlock(body, "toolbox");
   return block.split("\n")
@@ -947,7 +877,6 @@ function advertisedSkillOpenKeys(body: string, name: string): string[] {
     .map((line) => /^- [^ ]+ \(open as ([^)]+)\)/.exec(line)?.[1] ?? name);
 }
 
-// The toolbox menu line for a skill, by what to open it as.
 function advertisedSkillLine(body: string, key: string): string {
   const line = taggedBlock(body, "toolbox").split("\n").find((entry) =>
     entry.startsWith(`- ${key}: `) || entry.includes(` (open as ${key})`)
@@ -956,8 +885,6 @@ function advertisedSkillLine(body: string, key: string): string {
   return line;
 }
 
-// A toolbox search result: the same JSON capability_search gives, with no
-// schemas loaded.
 function toolboxSkillSearch(text: string): {
   skills: Array<{ name: string; description: string; location: string }>;
   counts: { skills: number; mcp_tools: number };
@@ -971,9 +898,6 @@ function turnContextWorkspaceRoot(body: string): string {
   return match[1]!;
 }
 
-// A provider's prompt cache covers a request only up to the first message that
-// differs from the request before it, so the next request must open with every
-// message the last one carried, byte for byte.
 function expectPromptExtends(previousBody: string, nextBody: string) {
   const previous = gatewayRequest(previousBody).prompt;
   const next = gatewayRequest(nextBody).prompt;
@@ -994,7 +918,6 @@ function toolResultOutput(body: string, callId: string): string {
   return contentText(result.output);
 }
 
-// A shell result leaves out every field that is null or false.
 type ShellResult = {
   session_id?: string;
   state: string;
@@ -1016,7 +939,6 @@ function shellResult(body: string, callId: string): ShellResult {
   return JSON.parse(toolResultOutput(body, callId)) as ShellResult;
 }
 
-/** The text of tool result `callId` anywhere in the request, or null. */
 function toolResultAnywhere(body: string, callId: string): string | null {
   return hasToolResult(body, callId) ? toolResultOutput(body, callId) : null;
 }
@@ -1169,9 +1091,6 @@ process.stdin.on("data", (chunk) => {
   return { callLogPath, pidPath, readyPath };
 }
 
-// Whether a pid a fixture recorded names one process other than this runner.
-// process.kill(0) signals the runner's own process group, a negative pid
-// signals a whole group, and pid 1 is init.
 function isSingleOtherProcess(pid: number): boolean {
   return Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid;
 }
@@ -1208,7 +1127,6 @@ async function waitForMcpServerReady(
     throw new Error(`Timed out waiting for MCP fixture startup: ${serverName}`);
   }
 
-  // `/mcp list` prints one row per server, with its status.
   const hasServerState = (pane: string, state: "ready" | "failed") =>
     pane.split("\n").some((line) =>
       line.includes(`${serverName} `) && new RegExp(`\\b${state}\\b`).test(line)
@@ -1345,8 +1263,6 @@ describe("gateway stream lifecycle", () => {
       expect(restored.code).toBe(0);
       expect(parseAskJson(restored.stdout).tool_calls).toEqual([]);
       expect(gateway.requestCount()).toBe(4);
-      // The main document's body is one blob; without it the resume says the
-      // content is unavailable.
       const resultDirectory = join(sessionDir(root.home, output.session_id), "blobs");
       const mainArtifacts = readdirSync(resultDirectory).filter((name) =>
         readFileSync(join(resultDirectory, name), "utf8").includes("MAIN_RESOURCE_TAIL"));
@@ -1419,7 +1335,6 @@ describe("gateway stream lifecycle", () => {
       await tui.sendKeys("C-o");
       await tui.waitForText("Could not load status-duplicate", 5_000);
       const details = await tui.waitForText("duplicate-a", 5_000);
-      // At 48 columns a long path wraps inside itself under the indent.
       expect(details.replace(/\n {4}/g, "")).toContain("duplicate-b");
       await tui.sendKeys("C-o");
       await tui.waitForComposer(5_000);
@@ -1623,7 +1538,6 @@ describe("gateway stream lifecycle", () => {
   test.skipIf(!ipv6LoopbackAvailable())("FX_GATEWAY_BASE_URL at http://[::1]:<port> lists models and answers fx ask over the IPv6 loopback address", async () => {
     const root = createFixtureRoot("ipv6-loopback-gateway");
     const tracePath = join(root.root, "trace.log");
-    // The fake gateway listens on every local address, the IPv6 loopback one too.
     const gateway = startGateway(() => fakeGatewayFinalText("IPV6_LOOPBACK_GATEWAY_REPLY"));
     const port = new URL(gateway.baseUrl).port;
     const onIpv6 = (url: string) => url.replace(`http://127.0.0.1:${port}`, `http://[::1]:${port}`);
@@ -2157,7 +2071,6 @@ describe("gateway stream lifecycle", () => {
       expect(
         result.stderr.match(/Fast mode is unavailable/g),
       ).toHaveLength(1);
-      // The catalog answered, so nothing blames the connection.
       expect(result.stderr).not.toContain("couldn't connect");
       expect(gateway.requests).toHaveLength(1);
       const request = JSON.parse(gateway.requests[0]!.body);
@@ -2244,7 +2157,6 @@ describe("gateway stream lifecycle", () => {
       expect(result.code).toBe(0);
       expect(parseAskJson(result.stdout).output).toContain("ROUNDS_COMPLETE");
       expect(gateway.requests).toHaveLength(rounds + 1);
-      // One notice for the turn, not one for each of its requests.
       expect(result.stderr.split(CATALOG_CONNECT_FAST_NOTICE)).toHaveLength(2);
       expect(result.stderr).not.toContain("Fast mode is unavailable");
     } finally {
@@ -2341,15 +2253,12 @@ describe("gateway stream lifecycle", () => {
         (message: { providerOptions?: { bedrock?: { cachePoint?: { type?: string } } } }) =>
           message.providerOptions?.bedrock?.cachePoint?.type === "default",
       );
-      // The stable instructions end in one or two marked system messages,
-      // within Nova's limit of four cache points.
       expect(marked.length).toBeGreaterThanOrEqual(1);
       expect(marked.length).toBeLessThanOrEqual(4);
       expect(marked.every((message: { role: string }) => message.role === "system")).toBe(true);
       expect(bodies["amazon/nova-pro"]).not.toContain("cacheControl");
       expect(bodies["amazon/nova-pro"]).not.toContain("promptCacheBreakpoint");
 
-      // A model outside the Nova list gets the Gateway's automatic caching and no cache point.
       expect(JSON.parse(bodies["google/gemini-3-flash"]!).providerOptions.gateway.caching).toBe("auto");
       expect(bodies["google/gemini-3-flash"]).not.toContain("cachePoint");
     } finally {
@@ -2568,8 +2477,6 @@ describe("gateway stream lifecycle", () => {
     const gateway = startDynamicFakeGateway((body) => {
       switch (index++) {
         case 0: {
-          // The two copies share a name, so the menu lists the one copy by
-          // the location it opens as.
           const keys = advertisedSkillOpenKeys(body, "release-notes");
           expect(keys).toHaveLength(1);
           expect(keys[0]).toStartWith("skill:");
@@ -2603,7 +2510,6 @@ describe("gateway stream lifecycle", () => {
         { name: "toolbox", status: "success" },
         { name: "toolbox", status: "success" },
       ]);
-      // The copy the search left out is the one the catalog's trace names.
       const omitted = copies.find((directory) => directory !== found)!;
       expect(readFileSync(tracePath, "utf8")).toContain(
         `catalog omitted identical copy name="release-notes" path="${omitted}`,
@@ -2639,7 +2545,6 @@ describe("gateway stream lifecycle", () => {
         throw new Error(`git init failed: ${result.stderr.toString()}`);
       }
     };
-    // The fixture's HOME is beside these two workspaces, not above them.
     const repository = join(root.root, "top", "mid", "repo");
     gitInit(repository);
     writeSkill(join(root.root, "top"), "walk-above-repository");
@@ -2648,7 +2553,6 @@ describe("gateway stream lifecycle", () => {
     const plainWorkspace = join(plainParent, "workspace");
     writeSkill(plainParent, "walk-above-workspace");
     writeSkill(plainWorkspace, "walk-workspace");
-    // A repository under HOME keeps loading the folders up to HOME.
     const homeRepository = join(root.home, "projects", "repo");
     gitInit(homeRepository);
     writeSkill(join(root.home, "projects"), "walk-above-home-repository");
@@ -2764,7 +2668,6 @@ describe("gateway stream lifecycle", () => {
       const settingsPath = join(root.home, ".fx", "settings.json");
       const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
       settings.workspaces[root.workspace].context_limits.skill_description_bytes = 1_024;
-      // Small enough that the toolbox menu shortens to fit, and says so.
       settings.workspaces[root.workspace].context_limits.skill_catalog_bytes = 600;
       writeFileSync(settingsPath, JSON.stringify(settings));
       const tracePath = join(root.root, "trace.log");
@@ -2825,7 +2728,6 @@ describe("gateway stream lifecycle", () => {
         expect(full.indexOf("project instruction file")).toBeLessThan(
           full.indexOf("toolbox menu shortened"),
         );
-        // A notice line leads with its time, then its topic.
         expect(full).toMatch(/\d{2}:\d{2}:\d{2} · context:/);
         expect(full).not.toContain("[context]");
         const fullGrid = await tui.capturePaneGrid();
@@ -2926,7 +2828,6 @@ describe("gateway stream lifecycle", () => {
       expect(promptText(gateway.requests[0]!.body)).toContain(
         'reason="oversized rule file"',
       );
-      // Rules and omissions a tool call reaches ride on its result (D93).
       expect(toolResultOutput(gateway.requests[1]!.body, "project_omission_read")).toContain(
         'reason="selection cap"',
       );
@@ -3067,7 +2968,6 @@ describe("gateway stream lifecycle", () => {
         expect(full.indexOf("skill resource")).toBeLessThan(
           full.indexOf("MCP schema"),
         );
-        // A notice line leads with its time, then its topic.
         expect(full).toMatch(/\d{2}:\d{2}:\d{2} · context:/);
         expect(full).not.toContain("[context]");
         await tui.sendKeys("C-o");
@@ -3274,8 +3174,6 @@ describe("gateway stream lifecycle", () => {
     gateway = startGateway(() => {
       switch (responseIndex++) {
         case 0: {
-          // A name two skills share is listed once per skill, each with the
-          // location to open it as.
           const body = gateway.requests[0]!.body;
           const keys = advertisedSkillOpenKeys(body, skillName);
           if (keys.length !== 2 || !keys.every((key) => key.startsWith("skill:"))) {
@@ -3485,8 +3383,6 @@ describe("gateway stream lifecycle", () => {
         { name: "toolbox", status: "success" },
       ]);
       const initialSkills = taggedBlock(gateway.requests[0]!.body, "toolbox");
-      // A tight budget shortens descriptions before it drops a name, so
-      // every skill stays listed.
       expect(initialSkills).toContain("- animation-vocabulary");
       expect(initialSkills).toContain("- mail-helper");
       expect(projectedSearch?.skills[0]).toEqual({
@@ -3631,7 +3527,6 @@ describe("gateway stream lifecycle", () => {
       const scrollback = await tui.captureFullScrollback();
       expect(scrollback).toContain(`Opened ${skillName}`);
       expect(scrollback).toContain("Read skill resource references/rules.md");
-      // The group's header counts what the calls opened as skills.
       expect(scrollback).toContain("● Opened skills");
       expect(scrollback).not.toContain("pened tools");
       expect(scrollback).not.toContain("Loaded skill skill");
@@ -3779,15 +3674,11 @@ describe("gateway stream lifecycle", () => {
           await tui.sendText(attached
             ? `$${skillName} read its supporting resource.`
             : "Load streamed-workflow and read its supporting resource.");
-          // Before its arguments arrive, a toolbox call may open, run, or
-          // search, so it shows no row until they name what it does: no bare
-          // "Using" that turns into another row later.
           await tui.waitForPane(() => stream !== undefined, 15_000);
           await Bun.sleep(300);
           expect(await tui.capturePane()).not.toMatch(/● Using\b/);
           expect(gateway.requestCount()).toBe(heldRequestCount);
 
-          // Keep streamed input location-first even when final argument keys are reversed.
           send({ type: "tool-input-delta", id: resourceCallId, delta: JSON.stringify({ open: location, resource }) });
           send({ type: "tool-input-end", id: resourceCallId });
           send({
@@ -3795,7 +3686,6 @@ describe("gateway stream lifecycle", () => {
             input: scenario.resourceFirst ? { resource, open: location } : { open: location, resource },
           });
           await tui.waitForPane((pane) => pane.includes(`Reading skill resource ${resource}`), 10_000);
-          // Observe a held interval, not just the first render, without releasing finish.
           const heldUntil = Date.now() + 250;
           while (Date.now() < heldUntil) {
             expect(gateway.requestCount()).toBe(heldRequestCount);
@@ -3803,14 +3693,12 @@ describe("gateway stream lifecycle", () => {
             await Bun.sleep(25);
           }
           const held = await tui.captureFullScrollback();
-          // A row names the skill, never an opaque skill location.
           expect(held).not.toMatch(/skill:[0-9a-f]{16}:/);
           expect(held).toContain(`Reading skill resource ${resource}`);
           expect(held).not.toContain(`Read skill resource ${resource}`);
           expect(finishReleased).toBe(false);
           expect(gateway.requestCount()).toBe(heldRequestCount);
 
-          // An early resource read would return the old sentinel after finish.
           writeFileSync(resourcePath, `${resourceSentinel}\n`);
           if (scenario.cancel) {
             await tui.sendKeys("C-c");
@@ -3842,7 +3730,6 @@ describe("gateway stream lifecycle", () => {
           await tui.waitForPane(() => paneExitMatches(tui!.paneStatus(), 0), 10_000);
           expect(tui.paneStatus()).toMatchObject({ dead: true, status: 0 });
           expect(readFileSync(stderrPath, "utf8")).toBe("");
-          // Inspect every output frame, including provisional rows later overwritten in place.
           const output = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString("utf8");
           expect(output).toContain(resource);
           expect(output).not.toMatch(/skill:[0-9a-f]{16}:\d+\//);
@@ -3939,7 +3826,6 @@ describe("gateway stream lifecycle", () => {
         contentText(message.content)
       );
       const firstText = firstTexts.join("\n");
-      // The toolbox menu sits where the skill catalog did.
       const availableIndex = firstTexts.findIndex((text) =>
         text.includes("<toolbox>")
       );
@@ -3960,8 +3846,6 @@ describe("gateway stream lifecycle", () => {
       expect(firstText).toContain(
         "dynamic-context&lt;workspace&gt;&#x0a;injected_workspace",
       );
-      // shell_path reports the login shell the shell tool runs, so a hostile
-      // SHELL value never reaches the model context.
       const loginShell = userInfo().shell ?? "";
       const reportedShell = /\/(bash|zsh)$/.test(loginShell)
         ? loginShell
@@ -3976,8 +3860,6 @@ describe("gateway stream lifecycle", () => {
       expect(firstText).toContain(
         "inspect &lt;/description&gt;&lt;injected&gt;description&lt;/injected&gt;",
       );
-      // The menu names a skill without its folder, so the folder's markup
-      // never reaches the prompt as text.
       expect(firstText).not.toContain("dynamic-context<location>");
       expect(firstText).toContain(rulesSentinel);
       expect(firstText).not.toContain(bodySentinel);
@@ -4003,7 +3885,6 @@ describe("gateway stream lifecycle", () => {
       const followupText = followupTexts.join("\n");
 
       expect(toolResult).toBeDefined();
-      // toolbox reads the whole skill at its location, which stays data.
       expect(toolOutput).toContain(
         "<skill_content name=\"dynamic-context-skill\" location=\"",
       );
@@ -4386,7 +4267,6 @@ describe("gateway stream lifecycle", () => {
         expect(deferredBody).toContain(buildRule);
         expect(deferredBody).not.toContain(siblingRule);
         expect(deferredBody.indexOf(rootRule)).toBeLessThan(deferredBody.indexOf(buildRule));
-        // The deferred call's result carries the rules it waited for (D93).
         const deferredResult = toolResultOutput(deferredBody, firstCallId);
         expect(deferredResult.startsWith(
           "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.\n\n",
@@ -4415,8 +4295,6 @@ describe("gateway stream lifecycle", () => {
   test("late scoped instructions defer a same-batch read until it is reissued", async () => {
     const root = createFixtureRoot("late-scoped-read");
     const tracePath = join(root.root, "trace.log");
-    // The shell joins each marker from two parts, so a marker in a request
-    // comes from a file fx read, not from the command's own arguments.
     const nestedRule = "LATE_SCOPED_READ_NESTED_RULE";
     const payload = "LATE_SCOPED_READ_PAYLOAD";
     const creationsPath = join(root.workspace, "creations.log");
@@ -4958,8 +4836,6 @@ describe("gateway stream lifecycle", () => {
       expect(gateway.requests[2].body).toContain("REPLAY_TOOL_RESULT");
       expect(resumedJson.tool_calls).toEqual([]);
 
-      // The resume appends its turn and rewrites nothing before it. fx exited
-      // on its own, so the strict reader refuses a torn or blank line.
       const logAfterResume = readFileSync(logPath);
       expect(logAfterResume.subarray(0, logBeforeResume.length)).toEqual(logBeforeResume);
       const appendedKinds = parseEndedJsonlLines<{ kind: string }>(logAfterResume.subarray(logBeforeResume.length).toString("utf8")).map((line) => line.kind);
@@ -4999,8 +4875,6 @@ describe("gateway stream lifecycle", () => {
         expect(edits).toEqual([]);
         expect(second.code).toBe(0);
         expect(gateway.requestCount()).toBe(3);
-        // The resumed request is the first turn's last request, that
-        // request's signed reply, and the new message, with nothing between.
         const sent = gatewayRequest(gateway.requests[1]!.body).prompt;
         const resumed = gatewayRequest(gateway.requests[2]!.body).prompt;
         expect(resumed.slice(0, sent.length)).toEqual(sent);
@@ -5109,7 +4983,6 @@ describe("gateway stream lifecycle", () => {
         stderr: "pipe",
       });
       await arrived;
-      // fx dies while the step after its read waits on the gateway.
       proc.kill("SIGKILL");
       await proc.exited;
       const sessionId = onlySessionId(root.home);
@@ -5121,8 +4994,6 @@ describe("gateway stream lifecycle", () => {
       expect(edits).toEqual([]);
       expect(resumed.code).toBe(0);
       expect(signaturesIn(gateway.requests[gateway.requests.length - 1]!.body)).toContain("SIG_crash_read");
-      // Once the resume is saved, the stopped turn is projected for a later
-      // resume; the next turn must still send it as the resume did.
       const next = await runFx(["ask", "--json", "--full-access", "--resume", sessionId, "And now?"], {
         cwd: root.workspace,
         env,
@@ -5169,8 +5040,6 @@ describe("gateway stream lifecycle", () => {
         sessionId ??= parseAskJson(result.stdout).session_id;
       }
       expect(readFileSync(join(root.workspace, "counter.txt"), "utf8")).toBe(`count=${turns}\n`);
-      // The last request carries every earlier turn's three signed steps and
-      // this turn's read and edit.
       expect(signaturesIn(gateway.requests[gateway.requests.length - 1]!.body)).toHaveLength(turns * 3 - 1);
     } finally {
       gateway.stop();
@@ -5178,9 +5047,6 @@ describe("gateway stream lifecycle", () => {
     }
   }, 240_000);
 
-  // A turn that names a skill sends the skill's text with its message; every
-  // later request sends that turn exactly as it was sent (D95). The steps run
-  // a shell command, which leaves no saved file list on the turn.
   function writeNamedSkill(workspace: string, name: string, body: string) {
     const directory = join(workspace, ".agents", "skills", name);
     mkdirSync(directory, { recursive: true });
@@ -5225,8 +5091,6 @@ describe("gateway stream lifecycle", () => {
         expect(edits).toEqual([]);
         expect(second.code).toBe(0);
         expect(gateway.requestCount()).toBe(3);
-        // The next request is the skill turn's last request, its signed
-        // reply, and the new message; the skill text is still there once.
         const sent = gatewayRequest(gateway.requests[1]!.body).prompt;
         const next = gatewayRequest(gateway.requests[2]!.body).prompt;
         expect(next.slice(0, sent.length)).toEqual(sent);
@@ -5306,7 +5170,6 @@ describe("gateway stream lifecycle", () => {
         stderr: "pipe",
       });
       await arrived;
-      // fx dies while the step after its shell call waits on the gateway.
       proc.kill("SIGKILL");
       await proc.exited;
       const sessionId = onlySessionId(root.home);
@@ -5359,8 +5222,6 @@ describe("gateway stream lifecycle", () => {
         expect(queue).toEqual([]);
         sessionId ??= parseAskJson(result.stdout).session_id;
       }
-      // The last request carries every skill turn's text once, and every
-      // earlier turn's two signed steps plus this turn's shell step.
       const last = gateway.requests[gateway.requests.length - 1]!.body;
       expect(last.split("STRESS_SKILL_BODY")).toHaveLength(turns + 1);
       expect(signaturesIn(last)).toHaveLength(turns * 2 - 1);
@@ -5377,8 +5238,6 @@ describe("gateway stream lifecycle", () => {
       const replies = [fakeGatewayFinalText("Resumed reply.")];
       const gateway = startGateway(() => replies.shift() ?? new Response("unexpected request", { status: 500 }));
       try {
-        // A session an older fx saved, its replies rewritten as standalone
-        // ones; the resume converts it.
         const seed = { session_id: copyV1Fixture(root.home, "plain")[0]! };
         const path = join(root.home, ".fx", "sessions", seed.session_id, "events.jsonl");
         const events = readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line));
@@ -5549,7 +5408,6 @@ describe("gateway stream lifecycle", () => {
       expect(gateway.requests[1]!.body).toContain(
         "The previous candidate used a different language",
       );
-      // Nothing the session saved holds the rejected reply.
       expect(savedText(root.home, firstJson.session_id)).not.toContain(rejected);
 
       const resumed = await runFx(
@@ -5586,20 +5444,13 @@ describe("gateway stream lifecycle", () => {
     for (const [label, prompt] of [
       ["vietnamese", "Dịch nội dung sau sang tiếng Hàn. The lockfile is broken again."],
       ["indonesian", "Terjemahkan ke bahasa Korea. The lockfile is broken again."],
-      // Each accent is a base letter and a combining mark.
       ["vietnamese-decomposed", "Di\u0323ch giu\u0301p. The lockfile is broken again."],
-      // "we" is a Dutch word, and the English list leaves it out.
       ["dutch", "Kunnen we dit vandaag nog oplossen? The lockfile is broken again."],
-      // "can" is English only in "can't": a name with a Turkish ending is not.
       ["turkish-name", "Bunu Can'a Korece yaz. The lockfile is broken again."],
-      // A no-break space between words, written as an escape.
       ["indonesian-no-break-spaces", "Terjemahkan\u00a0ke\u00a0bahasa\u00a0Korea. The lockfile is broken again."],
-      // A line break other than LF ends the request's own clause.
       ["indonesian-carriage-return", "Terjemahkan ke bahasa Korea\rThe lockfile is broken again."],
       ["indonesian-line-separator", "Terjemahkan ke bahasa Korea\u2028Why is the lockfile broken again?"],
-      // A closing quote mark after the full stop ends the quoted English sentence.
       ["indonesian-after-quoted-english", "'The lockfile is broken again.' Terjemahkan ke bahasa Korea."],
-      // A request in another script that quotes far more English than it holds.
       [
         "chinese-quoting-long-english",
         "请把下面的内容翻译成韩语。The lockfile is broken again and the build fails when you run it, so please check what changed in the last commit and tell me why it broke.",
@@ -5715,7 +5566,6 @@ describe("gateway stream lifecycle", () => {
             expect(result.final_output).toBe("The notes were read.");
             expect(result.tool_calls.filter((call) => call.name === "read_file")).toEqual([{ name: "read_file", status: "success" }]);
             expect(gateway.requestCount()).toBe(2);
-            // The saved turn keeps the call the request leaves out.
             const logPath = join(sessionDir(root.home, result.session_id), "log.jsonl");
             const originalLog = readFileSync(logPath, "utf8");
             const kept = savedText(root.home, result.session_id);
@@ -5847,8 +5697,6 @@ describe("gateway stream lifecycle", () => {
       expect(firstJson.session_id.length).toBeGreaterThan(0);
       expect(gateway.requestCount()).toBe(2);
       expect(existsSync(sideEffectPath)).toBe(false);
-      // The saved call has empty arguments and a failed result, and nothing
-      // saved keeps the malformed text.
       const history = (await savedSession(root.home, firstJson.session_id)).history;
       const call = history.flatMap((turn) => turn.execution?.tool_steps ?? []).flatMap((step: any) => step.tool_calls).find((entry: any) => entry.id === callId);
       expect(call?.arguments_json).toBe("{}");
@@ -5919,7 +5767,6 @@ describe("gateway stream lifecycle", () => {
         "event=argument_integrity_rejected",
       );
 
-      // After the resume, still nothing saved keeps the malformed text.
       expect(savedText(root.home, firstJson.session_id)).not.toContain(malformedArguments);
       expect(savedToolResults((await savedSession(root.home, firstJson.session_id)).history)
         .find((entry) => entry.tool_call_id === callId)?.output).toContain("tool_execution_failed");
@@ -6457,7 +6304,6 @@ describe("gateway stream lifecycle", () => {
         status: "success",
       });
       expect(json.tool_calls.filter((call) => call.name === "read_tool_result")).toHaveLength(2);
-      // The canonical handle names one of the session's blobs.
       const hash = /-([a-f0-9]{64})\.txt$/.exec(canonicalHandle)?.[1];
       expect(hash).toBeDefined();
       expect(existsSync(join(sessionDir(root.home, json.session_id), "blobs", hash!))).toBe(true);
@@ -6465,8 +6311,6 @@ describe("gateway stream lifecycle", () => {
       expect(sessionEvents).toContain(suffixlessHandle);
       expect(sessionEvents).toContain(canonicalHandle);
       expect(sessionEvents).toContain(needle);
-      // A call sent inside a request wrapper replays with the top-level
-      // arguments the schema advertises, like a call sent that way.
       expect(projectedQueryInput).toEqual({
         handle: suffixlessHandle,
         query: needle,
@@ -6669,7 +6513,6 @@ describe("gateway stream lifecycle", () => {
         env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "agent,tool,permission" },
         timeoutMs: 15_000,
       });
-      // The stop fails the turn, as fx's other loop stops do.
       expect(result.code).toBe(1);
       expect(gateway.requestCount()).toBe(2);
       expect(existsSync(marker)).toBe(false);
@@ -6706,9 +6549,6 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
-  // The repeated shell failure guard (`ShellExecutionFailureRetryState` in
-  // src/core/agent/runtime/tool_admission.zig) ends a turn only when the same
-  // command fails in three steps in a row with no file change in between.
   const SHELL_FAILURE_STOP = "Repeated identical shell failures stopped the tool loop.";
   const FAILING_SCRIPT = "echo 'label is 84 chars, max 80' >&2\nexit 1\n";
   const RERUN = { action: "run", command: "sh check.sh", profile: "clean" };
@@ -6744,9 +6584,6 @@ describe("gateway stream lifecycle", () => {
   }
 
   test("shell failure after a file change goes back to the model instead of ending the turn", async () => {
-    // A user's session: write a script, run it, edit it, run the same command
-    // again. A third edit and rerun shows the edit restarts the count, not
-    // just a higher limit.
     const { result, bodies, trace } = await runScriptedSteps("shell-failure-after-edit", [
       () => toolCallStep(
         ["write_1", "write_file", { path: "check.sh", content: FAILING_SCRIPT }],
@@ -6781,7 +6618,6 @@ describe("gateway stream lifecycle", () => {
       FAILING_SCRIPT,
     );
     expect(bodies).toHaveLength(3);
-    // The second failure already told the model not to retry unchanged.
     expect(toolResultOutput(bodies[2]!, "run_2")).toContain("already failed 2 times");
     expect(result.stderr).toContain(SHELL_FAILURE_STOP);
     expect(result.stdout).not.toContain("UNEXPECTED_EXTRA_STEP");
@@ -6828,8 +6664,6 @@ describe("gateway stream lifecycle", () => {
           expect(correction).toContain("invalid_shell_request");
           expect(correction).toContain("command");
           expect(existsSync(markerPath)).toBe(false);
-          // The invalid UTF-8 byte makes the result an escaped view, which
-          // comes with a replay handle.
           return fakeShellRun(
             timeoutCallId,
             `sleep 30 & child=$!; printf '%s' "$child" > ${JSON.stringify(childPidPath)}; printf 'PRE-TIMEOUT-OUT\\377\\n'; wait "$child"`,
@@ -7080,8 +6914,6 @@ describe("gateway stream lifecycle", () => {
     const command =
       `/usr/bin/env -i PATH=/usr/bin:/bin /bin/bash ${JSON.stringify(scriptPath)}`;
     const readyMarker = "TIMEOUT_FIXTURE_PYTHON_READY:";
-    // Resolve Apple's developer-tool launcher before starting the cleanup deadline.
-    // The response is a readiness handshake, not a guessed startup sleep.
     const readyCommand = `/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -c 'import os,sys,time; print("${readyMarker}" + os.path.realpath(sys.executable), flush=True)'`;
     let step = 0;
     let escapedPids: number[] = [];
@@ -7221,8 +7053,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 30_000);
 
-  // The quiet limit the tests set with FX_TEST_SHELL_QUIET_NOTICE_MS in
-  // place of the 2 minute default.
   const QUIET_LIMIT_MS = 1_500;
 
   function quietEnv(root: FixtureRoot, gateway: GatewayFixture, limitMs: number): Record<string, string | undefined> {
@@ -7232,9 +7062,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     };
   }
 
-  // Plays one model step per request and records when each request came. A
-  // failed check ends the run with a final reply, so the test reports that
-  // check instead of the retries a failed request would start.
   function scriptedGateway(steps: Array<(body: string) => Response>) {
     const arrivals: number[] = [];
     const failures: string[] = [];
@@ -7323,8 +7150,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body) => {
           at(body, 2);
-          // The wait started before the limit, so it still runs to its
-          // 5 second ceiling and asks the model to check the command.
           expect(arrivals[2]! - arrivals[1]!).toBeGreaterThanOrEqual(5_000);
           expect(arrivals[2]! - arrivals[1]!).toBeLessThanOrEqual(10_000);
           const crossed = shellResult(body, "shell_quiet_first_wait");
@@ -7336,7 +7161,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body) => {
           at(body, 3);
-          // Already past the limit, the wait runs its whole yield as well.
           expect(arrivals[3]! - arrivals[2]!).toBeGreaterThanOrEqual(5_000);
           expect(arrivals[3]! - arrivals[2]!).toBeLessThanOrEqual(10_000);
           const later = shellResult(body, "shell_quiet_later_wait");
@@ -7369,7 +7193,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body) => {
           arrivals[1] = Date.now();
-          // The run waits its full 3.5 second yield past the quiet limit.
           expect(arrivals[1]! - arrivals[0]!).toBeGreaterThanOrEqual(3_500);
           expect(arrivals[1]! - arrivals[0]!).toBeLessThanOrEqual(8_500);
           const crossed = shellResult(body, "shell_quiet_long_run");
@@ -7413,8 +7236,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body) => {
           arrivals[2] = Date.now();
-          // The wait runs its full 5 second ceiling; QUIET-B came ~1 s in, so
-          // quiet_ms restarted there and still crossed the limit by the end.
           expect(arrivals[2]! - arrivals[1]!).toBeGreaterThanOrEqual(5_000);
           expect(arrivals[2]! - arrivals[1]!).toBeLessThanOrEqual(10_000);
           const crossed = shellResult(body, "shell_quiet_reset_wait");
@@ -7436,8 +7257,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
   }, 60_000);
 
   test("a quiet shell command that never printed counts from its start, and waits run their requested time", async () => {
-    // A longer limit than the other quiet tests, so the shortest wait an
-    // interact takes, 5 seconds, ends well before it.
     const limitMs = 8_000;
     const arrivals: number[] = [];
     let silentSession = "";
@@ -7448,7 +7267,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         () => fakeShellRun("shell_quiet_silent_run", "sleep 30", { profile: "clean", yield_time_ms: 200 }),
         (body) => {
           arrivals[1] = Date.now();
-          // A command that never printed has been quiet since it started.
           const started = shellResult(body, "shell_quiet_silent_run");
           expect(started.state).toBe("running");
           expect(started.quiet_ms).toBe(started.running_ms);
@@ -7457,7 +7275,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body) => {
           arrivals[2] = Date.now();
-          // A yield shorter than the time left ends at the yield.
           expect(arrivals[2]! - arrivals[1]!).toBeGreaterThanOrEqual(5_000);
           expect(arrivals[2]! - arrivals[1]!).toBeLessThanOrEqual(10_000);
           const short = shellResult(body, "shell_quiet_short_wait");
@@ -7496,7 +7313,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       [
         () => fakeShellRun("shell_quiet_done", "printf 'QUIET-DONE\\n'", { profile: "clean" }),
         (body) => {
-          // A finished command keeps the result it has always had.
           const done = shellResult(body, "shell_quiet_done") as ShellResult & { duration_ms?: number };
           expect(done.state).toBe("completed");
           expect(done.exit_code).toBe(0);
@@ -7511,8 +7327,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           return shellInteract("shell_quiet_exit_wait", started.session_id ?? "", 20_000);
         },
         (body) => {
-          // A command that exits during the wait ends it at once, and its
-          // result has no time fields.
           expect(Date.now() - arrivals[2]!).toBeLessThan(10_000);
           const exited = shellResult(body, "shell_quiet_exit_wait");
           expect(exited.state).toBe("completed");
@@ -7533,8 +7347,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body) => {
           arrivals[5] = Date.now();
-          // Output keeps the quiet time under the limit, so the wait runs
-          // its whole yield and carries no notice.
           expect(arrivals[5]! - arrivals[4]!).toBeGreaterThanOrEqual(4_900);
           const chatty = shellResult(body, "shell_quiet_chatty_wait");
           expect(chatty.state).toBe("running");
@@ -7570,7 +7382,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           return shellInteract("shell_quiet_tty_wait", sessionId, 5_000);
         },
         (body) => {
-          // A program that waits for input is quiet by design.
           const waited = shellResult(body, "shell_quiet_tty_wait");
           expect(waited.state).toBe("running");
           expectNoQuietFields(waited);
@@ -7888,8 +7699,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const port = address.port;
     const serverPath = join(root.root, "service.py");
     const logPath = join(root.root, "service.log");
-    // A bare socket server. http.server looks up the host name between bind
-    // and listen, which can outlast the call's timeout on macOS runners.
     writeFileSync(
       serverPath,
       [
@@ -7917,8 +7726,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const gateway = startGateway((body) => {
       switch (step++) {
         case 0: {
-          // Run exactly the command the description gives the model, so the
-          // test fails when that advice does not work on this platform.
           const description = toolByName(parseGatewayRequest(body), "shell")?.description ?? "";
           const advice = /To keep a service running, use `([^`]+)`/.exec(description)?.[1];
           if (!advice?.includes("<cmd>") || !advice.includes(">log")) {
@@ -7965,7 +7772,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         output_delta: "SERVICE-READY",
       });
       expect(started).not.toHaveProperty("error");
-      // Connect only after fx has exited, as a later check of the machine would.
       await Bun.sleep(500);
       const response = await fetch(`http://127.0.0.1:${port}/`);
       expect(response.status).toBe(200);
@@ -7993,8 +7799,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const commandCallId = "saved_terminal_command_1";
     const readCallId = "saved_terminal_read_1";
     let replayHandle = "";
-    // The invalid UTF-8 byte makes the result an escaped view, which comes
-    // with a replay handle.
     const firstResponses = [
       fakeShellRun(
         commandCallId,
@@ -8174,7 +7978,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     });
     const usageValues = (id: string) =>
       (logLines(root.home, id) as Array<{ kind: string; key?: string; value?: unknown }>).filter((line) => line.kind === "set" && line.key === "usage").map((line) => line.value);
-    // As Harbor runs fx: the agent phase ends with a kill, not a turn end.
     const proc = Bun.spawn([FX_BIN, "ask", "--yolo", "--json", "--", "Run the usage fixture."], {
       cwd: root.workspace,
       env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
@@ -8191,7 +7994,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           const ids = savedSessionIds(root.home);
           if (ids.length === 1 && usageValues(ids[0]!).length > 0) id = ids[0];
         } catch {
-          // The store or its log does not exist yet.
         }
         if (id === undefined) await Bun.sleep(25);
       }
@@ -8242,9 +8044,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       if (!body.includes('"name":"subagent"')) {
         return fakeGatewaySse([{ type: "text-delta", id: "child_answer", delta: "CHILD_DONE" }, finish("stop", 7000, 700, 70)]);
       }
-      // The child's report reaches the parent as a turn of its own, or joins
-      // the turn that is still running, so the reply that carries it ends the
-      // run either way, and the reply between them uses no tokens.
       if (body.includes("Subagent report")) {
         return fakeGatewaySse([{ type: "text-delta", id: "parent_answer", delta: "PARENT_DONE" }, finish("stop", 200, 20, 2)]);
       }
@@ -8291,8 +8090,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       finishReason: { unified, raw: unified },
       usage: { inputTokens: { total: input, cacheRead }, outputTokens: { total: output } },
     });
-    // The child's requests are the ones whose tools lack `subagent`. Its first
-    // fails with a 503, and its retry gets the reply.
     let childRequests = 0;
     const gateway = startDynamicFakeGateway((body) => {
       if (!body.includes('"name":"subagent"')) {
@@ -8300,9 +8097,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         if (childRequests === 1) return unavailableResponse("1");
         return fakeGatewaySse([{ type: "text-delta", id: "child_answer", delta: "CHILD_DONE" }, finish("stop", 7000, 700, 70)]);
       }
-      // The child's report reaches the parent as a turn of its own, or joins
-      // the turn that is still running, so the reply that carries it ends the
-      // run either way.
       if (body.includes("Subagent report")) {
         return fakeGatewaySse([{ type: "text-delta", id: "parent_answer", delta: "PARENT_DONE" }, finish("stop", 200, 20, 2)]);
       }
@@ -8330,8 +8124,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const children = savedSessionIds(root.home).filter((id) => id !== parent);
       expect(children.length).toBe(1);
 
-      // The child's log: waiting, then its retry, then the recovered outcome,
-      // all inside its turn.
       const childLines = logLines(root.home, children[0]!) as Array<any>;
       const started = childLines.find((line) => line.kind === "turn_started");
       const committed = childLines.find((line) => line.kind === "turn_committed");
@@ -8351,7 +8143,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       for (const entry of timeline.slice(0, -1)) expect(typeof entry.status.message).toBe("string");
       expect(timeline.at(-1)!.status).not.toHaveProperty("message");
 
-      // The parent's requests never failed, so its own log has no recovery item.
       const parentLines = logLines(root.home, parent!) as Array<any>;
       expect(parentLines.filter((line) => line.kind === "item" && line.type === "model_recovery")).toEqual([]);
     } finally {
@@ -8360,11 +8151,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 45_000);
 
-  // `usage` in fx ask's JSON is the run's, not its last turn's: the turn that
-  // sends work and the turn its report starts both count. The gateway holds
-  // the subagent's reply until main's first turn has ended, so the report
-  // cannot join that turn and must start a turn of its own. Subagent usage
-  // stays out of it.
   test("fx ask --json usage sums the turn that sends work and the turn its report starts", async () => {
     const root = createFixtureRoot("ask-usage-report-turn");
     const tracePath = join(root.root, "trace.log");
@@ -8407,7 +8193,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(json.final_output).toBe("USAGE_REPORT_READ");
       expect(mainTurnsEnded(tracePath)).toBe(2);
       expect(json.usage).toEqual({ input_tokens: 700, output_tokens: 7, cache_read_tokens: 70 });
-      // The subagent's own usage is listed apart, under its saved id.
       expect(json.subagents).toEqual([
         {
           name: "worker",
@@ -8422,8 +8207,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 45_000);
 
-  // The same with three main turns: main sends work, one report starts a
-  // turn in which main sends more, and that work's report starts the third.
   test("fx ask --json usage sums three main turns", async () => {
     const root = createFixtureRoot("ask-usage-three-turns");
     const tracePath = join(root.root, "trace.log");
@@ -8443,7 +8226,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const secondHeld = new Promise<void>((resolve) => { releaseSecond = resolve; });
     const gateway = startDynamicFakeGateway(async (body) => {
       if (!body.includes('"name":"subagent"')) {
-        // The worker's second request holds its first task too.
         if (body.includes(second)) {
           await secondHeld;
           return text("child_two", "USAGE_CHILD_TWO", finish("stop", 7000, 700, 70));
@@ -8463,8 +8245,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       classifierDecision: "clear",
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
     });
-    // Each reply is held until the turn before it has ended, so its report
-    // starts a turn of its own.
     const released = (async () => {
       if (await waitUntil(() => mainTurnsEnded(tracePath) >= 1, 20_000)) releaseFirst();
       if (await waitUntil(() => mainTurnsEnded(tracePath) >= 2, 20_000)) releaseSecond();
@@ -8482,7 +8262,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(json.final_output).toBe("USAGE_ALL_DONE");
       expect(mainTurnsEnded(tracePath)).toBe(3);
       expect(json.usage).toEqual({ input_tokens: 3100, output_tokens: 31, cache_read_tokens: 310 });
-      // One subagent did both works, so it has one entry that holds both.
       expect(json.subagents).toEqual([
         {
           name: "worker",
@@ -8498,9 +8277,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 60_000);
 
-  // `subagents` lists each subagent that did work in the run, in the order
-  // each first ran. Here the second one ends and reports first: the gateway
-  // holds the first one's reply until main has read the second one's report.
   test("fx ask --json subagents lists each subagent in the order it first ran", async () => {
     const root = createFixtureRoot("ask-subagents-order");
     const text = (id: string, delta: string, ...rest: object[]) => fakeGatewaySse([{ type: "text-delta", id, delta }, ...rest]);
@@ -8527,7 +8303,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       }
       if (hasCurrentToolResult(body, "order_beta")) return text("both_sent", "ORDER_BOTH_SENT", finishWithUsage("stop", 200, 20, 2));
       if (hasCurrentToolResult(body, "order_alpha")) {
-        // Beta starts only once alpha's turn has begun.
         await alphaRunning;
         return send("order_beta", "beta", "Reply exactly ORDER_BETA_DONE without using tools.");
       }
@@ -8551,7 +8326,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.code).toBe(0);
       const json = parseAskJson(result.stdout);
       expect(json.final_output).toBe("ORDER_REPORTS_READ");
-      // Beta ended before alpha, yet alpha is listed first.
       expect(answered).toEqual(["beta", "alpha"]);
       const ids = childIdsByName(root.home, json.session_id);
       expect(Object.keys(ids).sort()).toEqual(["alpha", "beta"]);
@@ -8567,8 +8341,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 60_000);
 
-  // A subagent that ran but whose model reported no counts still has its
-  // entry, with null counts, so it never reads as zero tokens or as absent.
   test("fx ask --json lists a subagent that reported no token counts with null counts", async () => {
     const root = createFixtureRoot("ask-subagents-null-usage");
     const text = (id: string, delta: string, ...rest: object[]) => fakeGatewaySse([{ type: "text-delta", id, delta }, ...rest]);
@@ -8605,9 +8377,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 45_000);
 
-  // A run that ends in an error still reports what its subagents used: the
-  // failed turn reports no usage of its own, so `usage` holds the turns
-  // before it, and the subagent that worked is listed.
   test("fx ask --json lists the subagents that worked when the run ends in an error", async () => {
     const root = createFixtureRoot("ask-subagents-then-error");
     const tracePath = join(root.root, "trace.log");
@@ -8619,7 +8388,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         await childHeld;
         return text("child_answer", "ERROR_CHILD_DONE", finishWithUsage("stop", 7000, 700, 70));
       }
-      // The report starts main's second turn, which the gateway refuses.
       if (latestUserIsReport(body)) {
         return new Response(JSON.stringify({ error: { type: "invalid_request_error", message: "request rejected" } }), {
           status: 400,
@@ -8661,8 +8429,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 60_000);
 
-  // A run with no subagent at work prints no `subagents` key at all, saved or
-  // not, so its JSON is the same as before the field existed.
   test("fx ask --json has no subagents field when no subagent ran", async () => {
     const root = createFixtureRoot("ask-subagents-none");
     const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("NO_SUBAGENT_DONE"), {
@@ -8689,8 +8455,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 45_000);
 
-  // Counts are per run: a subagent that worked in an earlier run and works
-  // again after `--resume` shows only the second run's usage, under the same id.
   test("fx ask --json shows a reused subagent's usage for this run only", async () => {
     const root = createFixtureRoot("ask-subagents-reused");
     const text = (id: string, delta: string, ...rest: object[]) => fakeGatewaySse([{ type: "text-delta", id, delta }, ...rest]);
@@ -8702,8 +8466,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       if (hasCurrentToolResult(body, "reuse_first") || hasCurrentToolResult(body, "reuse_second")) {
         return text("sent", "REUSE_DISPATCHED", finishWithUsage("stop", 200, 20, 2));
       }
-      // The resumed history holds the first run's report, so only the latest
-      // user message says whether this request follows a report.
       if (latestUserIsReport(body)) return text("read", "REUSE_REPORT_READ", finishWithUsage("stop", 400, 40, 4));
       return latestUserText(body).includes("second")
         ? fakeGatewaySse([messageCall("reuse_second", "Reply exactly REUSE_SECOND_DONE without using tools."), finishWithUsage("tool-calls", 100, 10, 1)])
@@ -8743,9 +8505,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 75_000);
 
-  // Main starts `worker`, waits until the gateway holds the subagent's model
-  // request, and stops it. With `finishFirstReply`, the subagent's first reply
-  // (a file read) ends with usage before the second request is held.
   async function runStoppedSubagent(label: string, finishFirstReply: boolean) {
     const root = createFixtureRoot(label);
     const text = (id: string, delta: string, ...rest: object[]) => fakeGatewaySse([{ type: "text-delta", id, delta }, ...rest]);
@@ -8791,8 +8550,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }
 
-  // A subagent stopped in the middle of a turn shows the usage of the replies
-  // it finished. The reply it was waiting for never ends, so it adds none.
   test("fx ask --json shows a stopped subagent's usage for the replies it finished", async () => {
     const { json, id } = await runStoppedSubagent("ask-subagents-stopped", true);
     expect(json.subagents).toEqual([
@@ -8941,7 +8698,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const pidPath = join(root.workspace, "active-command.pid");
     const command = [
       'trap "" TERM',
-      // Written whole, so the poll below never reads an empty file.
       `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(`${pidPath}.$$.tmp`)} && mv ${JSON.stringify(`${pidPath}.$$.tmp`)} ${JSON.stringify(pidPath)}`,
       "while :; do sleep 1; done",
     ].join("; ");
@@ -9090,7 +8846,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       });
       expect(latest.code).toBe(0);
       const sessionId = JSON.parse(latest.stdout).id as string;
-      // One command replay, kept as a blob of the session.
       const replays = new Set(savedText(root.home, sessionId).match(/fx-command-replay-[a-f0-9]{12}-[a-f0-9]{64}\.bin/g) ?? []);
       expect(replays.size).toBe(1);
       const replayHash = /([a-f0-9]{64})\.bin$/.exec([...replays][0]!)![1]!;
@@ -9288,8 +9043,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       if (isSummaryRequest(body)) {
         summaries++;
         if (isNotesAfterConversation(body)) {
-          // The agent's own request, reasoning included, as it was about to
-          // send it.
           expect(summaries).toBe(1);
           expect(body).toContain("LARGE_REASONING_5");
         } else {
@@ -9297,8 +9050,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           expect(body).not.toContain("RECENT_REASONING_SIGNATURE");
         }
         expect(body).toContain("REPLAY_RESULT_SENTINEL");
-        // The manual compaction folds the first one away, and these notes
-        // leave out its summary, so the summary is asked for once more.
         if (summaries === 3) expect(body).toContain("Your notes left out the summary of the earlier compacted conversation.");
         return fakeGatewayFinalText("The prior reads completed. Preserve REPLAY_RESULT_SENTINEL and continue without repeating completed reads.");
       }
@@ -9352,8 +9103,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const latest = await runFx(["session", "last", "--json"], { cwd: root.workspace, env });
       expect(latest.code).toBe(0);
       const id = JSON.parse(latest.stdout).id;
-      // Asked for only the summary, the reply without its heading is the
-      // summary of the folded compaction.
       const compacted = await runFx(["session", "--id", id, "--json"], { cwd: root.workspace, env });
       expect(compacted.code).toBe(0);
       expect(JSON.parse(compacted.stdout).history.at(-1)?.summary).toContain("\"earlier\":\"The prior reads completed.");
@@ -9422,16 +9171,12 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         childBodies.push(body);
         return fakeGatewayFinalText("CHILD_TEXT_REQUEST_DONE");
       }
-      // The worker answers at once, so its report may reach the parent before
-      // either call's result does; each result is taken from the first request
-      // that carries it, report or not.
       if (body.includes("text-status") && !statusBody) {
         statusBody = body;
         return fakeGatewayFinalText("PARENT_TEXT_REQUEST_SENT");
       }
       if (body.includes("text-delegate") && !sentBody) {
         sentBody = body;
-        // Every other action as JSON text is read too.
         return fakeGatewayToolCall("text-status", "subagent", { request: JSON.stringify({ action: "status" }) });
       }
       if (latestUserIsReport(body) || sentBody) return fakeGatewayFinalText("PARENT_REPORT_SEEN");
@@ -9446,8 +9191,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.code).toBe(0);
       expect(toolResultOutput(sentBody, "text-delegate")).not.toContain("request must be an object");
       expect(childBodies.some((body) => body.includes("TEXT_WRAPPED_TASK"))).toBe(true);
-      // Intake keeps the call with its top-level arguments, as it does for an
-      // object wrapper, so the history and the review see the real action.
       const call = (gatewayRequest(sentBody).prompt.flatMap((message) =>
         Array.isArray(message.content) ? message.content : []
       ) as Array<Record<string, unknown>>).find((part) => part.type === "tool-call" && part.toolCallId === "text-delegate");
@@ -9517,8 +9260,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const tracePath = join(root.root, "trace.log");
       const stderrPath = join(root.root, "stderr.log");
       const marker = "READ_TEXT_MATCH";
-      // The source prints an invalid UTF-8 byte, so its result is an escaped
-      // view that comes with a replay handle.
       let step = 0;
       let readOutput = "";
       let replayedInput: unknown = null;
@@ -9560,10 +9301,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(pane).toContain("READ_TEXT_COMPLETE");
         expect(readOutput).toContain(`${marker} found`);
         expect(readOutput).not.toContain("must be an object");
-        // The row names the output it searches, as it does for an object request.
         expect(pane).toContain(`output for "${marker}"`);
-        // History replays the call with the top-level arguments the schema
-        // advertises, as it does for a wrapper that is an object.
         expect(replayedInput).toMatchObject({ query: marker });
         expect(replayedInput).not.toHaveProperty("request");
         await tui.sendText("/quit");
@@ -9586,11 +9324,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const tracePath = join(root.root, "trace.log");
       const stderrPath = join(root.root, "stderr.log");
       const marker = "READ_LONG_MATCH";
-      // A query as long as a model can make it. Text past about 2 KB once
-      // lost the row's verb, and no saved output holds this one.
       const query = `${marker} ${"x".repeat(5000)}`;
-      // The source prints an invalid UTF-8 byte, so its result is an escaped
-      // view that comes with a replay handle.
       let step = 0;
       let readOutput = "";
       const gateway = startDynamicFakeGateway((body) => {
@@ -9624,8 +9358,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(pane).not.toContain("Request failed:");
         expect(pane).toContain("READ_LONG_COMPLETE");
         expect(readOutput).not.toContain("must be an object");
-        // The row says what the call does, as it does for a short query, and
-        // not the tool's default verb.
         expect(pane).toMatch(new RegExp(`Searched[^\\n]*output for "${marker}`));
         await tui.sendText("/quit");
         expect(await tui.waitForSessionEnd(15000)).toBe(true);
@@ -9686,11 +9418,9 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         let sourceHandle = "";
         const gateway = startDynamicFakeGateway((body) => {
           if (isSummaryRequest(body)) {
-            // Only a request after the conversation carries its reasoning.
             if (isNotesAfterConversation(body)) expect(body).toContain(replaySignature);
             else expect(body).not.toContain(replaySignature);
             compactions++;
-            // The compacted command keeps the handle of its whole output.
             expect(sourceHandle).not.toBe("");
             expect(body).toContain(sourceHandle);
             if (compactions === 1) return fakeGatewayFinalText("");
@@ -9751,8 +9481,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           const pane = await tui.waitForPane((text) => hasEmptyComposer(text) && turnSettled(text) && (text.includes("RETRIEVAL_TURN_COMPLETE") || text.includes("Request failed:")), 30000);
           expect(pane).not.toContain("Request failed:");
           expect(pane).toContain("RETRIEVAL_TURN_COMPLETE");
-          // The read names the command whose saved output it searches, by the
-          // short form the command's own row shows.
           expect(pane).toContain("├ Ran printf, cat\n");
           expect(pane).toContain("Searched printf, cat output for \"RETRIEVAL_MATCH\"");
           if (trigger === "manual") {
@@ -9762,8 +9490,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           const summaryRequests = gateway.requests.filter((entry) => isSummaryRequest(entry.body));
           expect(summaryRequests).toHaveLength(2);
           if (trigger === "automatic") {
-            // After the empty reply to the request after the conversation,
-            // the turns are written out instead.
             expect(isNotesAfterConversation(summaryRequests[0]!.body)).toBe(true);
             expect(JSON.parse(summaryRequests[1]!.body).tools).toHaveLength(0);
           } else {
@@ -9776,8 +9502,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           const latest = await runFx(["session", "last", "--json"], { cwd: root.workspace, env });
           expect(latest.code).toBe(0);
           const sessionId = JSON.parse(latest.stdout).id;
-          // The clipped page keeps its whole copy as one of the session's blobs,
-          // beside the command's own output, and the session names it.
           const blobs = join(sessionDir(root.home, sessionId), "blobs");
           const pages = readdirSync(blobs)
             .filter((hash) => !sourceHandle.includes(hash))
@@ -9785,19 +9509,14 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             .filter((page) => Buffer.byteLength(page.body) > 65536 && page.body.includes(token) && page.body.includes(tail));
           expect(pages).toHaveLength(1);
           expect(savedText(root.home, sessionId)).toContain(pages[0]!.hash);
-          // The compacted command is saved as T1 with the handle of its whole output.
           expect(readFileSync(compactionRecordPath(root.home, sessionId, "compacted-T1.txt")!, "utf8")).toContain(sourceHandle);
           const resumed = await runFx(["ask", "--json", "--resume", sessionId, "Recover the clipped tail from the saved retrieval without rerunning the command."], { cwd: root.workspace, env, timeoutMs: 30000 });
           expect(resumed.code).toBe(0);
-          // Compaction folded the command into T1, so the read has no call
-          // left to name.
           expect(resumed.stderr).toBe("Reading more command output\n");
           expect(JSON.parse(resumed.stdout).final_output).toBe("RETRIEVAL_RESTART_COMPLETE");
           expect(gateway.requests).toHaveLength(8);
           expect(readFileSync(join(root.workspace, "effects.txt"), "utf8")).toBe("once\n");
           expect(readFileSync(tracePath, "utf8")).not.toContain("event=transaction_failed");
-          // The clipped page streams with the preview its commit gives it, so
-          // no turn is written again.
           logLines(root.home, sessionId);
         } finally {
           await tui?.kill();
@@ -9899,7 +9618,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           },
         );
         expect(beforeResume.code).toBe(0);
-        // Nothing outside the store.
         expect(readdirSync(join(root.home, ".fx", "sessions"))).toEqual(["v2"]);
         const canonical = JSON.parse(beforeResume.stdout) as {
           history_len: number;
@@ -9933,7 +9651,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(compactRequest.toolChoice).toEqual({ type: "none" });
         expect(compactRequest.responseFormat).toBeUndefined();
         const compactSource = JSON.stringify(compactRequest.prompt);
-        // The older turn's tool call is compacted as T1; the newest turn stays unchanged.
         expect(compactSource).toContain("[Tool call T1: read_file]");
         expect(compactSource).toContain("manual-compaction-large.txt");
         expect(compactSource).not.toContain("manual-compaction-inline.txt");
@@ -10031,8 +9748,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         const secondCompactText = JSON.stringify(secondCompactRequest.prompt);
         expect(secondCompactText).toContain("SECOND_PROMPT_COMPACTION_SENTINEL");
         expect(secondCompactText).toContain("Write the compaction notes for the new turns above");
-        // The first compaction is shown whole so the model can summarize it,
-        // since it is saved as L1 and leaves what the agent sees.
         expect(secondCompactText).toContain("[The earlier compacted conversation, to summarize; it is saved whole as L1]");
         expect(secondCompactText).toContain("FIRST_PROMPT_COMPACTION_SENTINEL");
         expect(secondCompactText).toContain("Continue the compacted session.");
@@ -10052,7 +9767,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(secondSummary).not.toContain("operation sequence");
         expect(secondSummary).toContain("\"ledger_count\":1");
         expect(secondSummary).toContain("The user sent two sentinel prompts and restarted fx.");
-        // The first compaction, its notes included, is saved whole as L1.
         expect(secondSummary).not.toContain("FIRST_PROMPT_COMPACTION_SENTINEL");
         const firstLedger = readFileSync(compactionRecordPath(root.home, sessionId, "compacted-L1.txt")!, "utf8");
         expect(firstLedger).toContain("FIRST_PROMPT_COMPACTION_SENTINEL");
@@ -10086,17 +9800,13 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           if (request.tools.length === 0) {
             compactions++;
             summarizedFollowUp = body.includes("FOLLOW_UP_FACT");
-            // The cancelled wait reaches the summarizer as it happened and is saved as T2.
             expect(body).toContain("[Tool result T2: subagent]");
             expect(body).toContain("aborted by user");
             diagnosticHandle = "T2";
             return fakeGatewayFinalText(`The subagent wait was cancelled, not completed. Its diagnostic is ${diagnosticHandle}. Continue without repeating it.`);
           }
-          // A subagent never carries main's first prompt.
           if (!body.includes("Run the requested subagent.")) return held.response;
           const latest = latestUserText(body);
-          // The child was still working when fx quit, which ended its turn,
-          // so after the restart its owed report reaches main once.
           if (latestUserIsReport(body)) {
             restartReport = latest;
             return fakeGatewayFinalText("WAITER_REPORT_NOTED");
@@ -10113,10 +9823,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             expect(compactions).toBe(trigger === "automatic" ? 1 : 0);
             return fakeGatewayFinalText("CANCEL_FOLLOWUP_COMPLETE");
           }
-          // This fixture's usage leaves the compaction room for only a few
-          // dozen tokens of the running turn, and the turn starts with main's
-          // list of subagents, which rides with its step. Then the read is
-          // compacted along with the cancelled turn, and the summary has it.
           if (trigger === "automatic" && compactions > 0 && latest.includes("Read the follow-up file") && !hasToolResult(body, "cancelled-history-wait")) {
             expect(summarizedFollowUp).toBe(true);
             readCompacted = true;
@@ -10129,7 +9835,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(trigger === "automatic" ? { usage: { inputTokens: { total: 120000 }, outputTokens: { total: 10 } } } : {}) },
             ]);
           }
-          // The parent waits for its working child's report.
           if (hasCurrentToolResult(body, "cancelled-history-child")) {
             return fakeGatewayToolCall("cancelled-history-wait", "subagent", { request: { action: "wait" } });
           }
@@ -10148,14 +9853,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           tui = await TmuxSession.create({ cwd: root.workspace, env, stderrPath, remainOnExit: true });
           await tui.waitForComposer(15000);
           await tui.sendText("Run the requested subagent.");
-          // The parent's call, the held child, and the parent's wait.
           const deadline = Date.now() + 15000;
           while (gateway.requests.length < 3 && Date.now() < deadline) await Bun.sleep(10);
           expect(gateway.requests).toHaveLength(3);
           await tui.waitForPane((pane) => /^[• ] Running \(/m.test(pane), 15000);
           await tui.sendKeys("C-c");
-          // The cancelled call is its group's header, and the cancellation
-          // block below it says "Cancelled".
           await tui.waitForPane((pane) => /cancelled/i.test(pane) && hasEmptyComposer(pane), 15000);
           const roots = rootSessionIds(root.home);
           expect(roots).toHaveLength(1);
@@ -10170,8 +9872,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           if (trigger === "manual") {
             await compactAndWait(tui, root, 20000);
           }
-          // One compaction. The same tight room can make its notes take a
-          // second summary request, so the requests count each one.
           expect(compactions).toBeGreaterThanOrEqual(1);
           expect(compactions).toBeLessThanOrEqual(trigger === "automatic" ? 2 : 1);
           expect(gateway.requests).toHaveLength(5 + compactions);
@@ -10191,9 +9891,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           expect(restartReport).toMatch(/\\"outcome\\":\\"cancelled\\"/);
           await tui.sendText("Continue without repeating cancelled work.");
           await tui.waitForPane((text) => hasEmptyComposer(text) && text.includes("CANCEL_RESTART_COMPLETE"), 15000);
-          // One more for the report turn the restart owed.
           expect(gateway.requests).toHaveLength(7 + compactions);
-          // The reply shows before its turn is saved, so wait for the save.
           const saveDeadline = Date.now() + 15_000;
           let history = (await savedSession(root.home, sessionId)).history;
           while (!history.some((turn) => turn.assistant === "CANCEL_RESTART_COMPLETE") && Date.now() < saveDeadline) {
@@ -10202,8 +9900,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           }
           const calls = savedToolCallIds(history);
           expect(calls.filter((id) => id === "cancelled-history-child")).toHaveLength(1);
-          // The saved turn keeps the read, even one a compaction took into its
-          // record (D87); the request after the restart still leaves that one out.
           expect(calls.filter((id) => id === "cancel-follow-up-read")).toHaveLength(1);
           expect(restartSentFollowUpRead).not.toBeNull();
           if (readCompacted) expect(restartSentFollowUpRead).toBe(false);
@@ -10229,8 +9925,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const tracePath = join(root.root, "trace.log");
       const stderrPath = join(root.root, "stderr.log");
       const held = heldFakeGatewayFinalText();
-      // The first turn reads a file, so compaction has work to summarize and
-      // asks the model; the summary is request 3.
       writeFileSync(join(root.workspace, "manual-cancel-notes.txt"), "notes\n");
       const responses = [
         fakeGatewayToolCall("manual-cancel-read", "read_file", { path: "manual-cancel-notes.txt" }),
@@ -10337,7 +10031,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           (pane) => pane.includes("Compaction failed. Try /compact again.") && compactionIdle(pane),
           15_000,
         );
-        // An empty summary is retried once on the fallback model with the same prompt.
         expect(gateway.requests).toHaveLength(7);
         expect(JSON.parse(gateway.requests[6]!.body).prompt).toEqual(JSON.parse(gateway.requests[5]!.body).prompt);
         expect(gateway.requests[5]!.headers.get("ai-language-model-id")).toBe(MODEL);
@@ -10535,7 +10228,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const trace = readFileSync(tracePath, "utf8");
 
       expect(result.code).toBe(0);
-      // The notices carry the module's wording, never the provider's detail.
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 2s · attempt 2$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 3\)$/m);
@@ -10574,10 +10266,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           socketFailure ??= error;
         });
         connections += 1;
-        // The first connection is usually the one fx warms at launch. A
-        // pooled connection reset before use is resent silently on a fresh
-        // connection, so the second reset is the one that lands on a fresh
-        // connection, which fx reports and the turn retries.
         if (connections <= 2) {
           socket.resetAndDestroy();
           return;
@@ -10666,8 +10354,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(socketFailure).toBeUndefined();
         expect(opens).toHaveLength(3);
         expect(occurrenceCount(trace, "event=stale_connection_retry")).toBe(1);
-        // The silent resend is the gateway's second try within the first
-        // send; the recovery retry is a new send that starts at attempt 1.
         expect(opens.map((line) => /attempt=(\d+)/.exec(line)?.[1])).toEqual(["1", "2", "1"]);
         expect(trace).toContain(" attempt=1 saw_content=");
         expect(trace).toContain("recovery=retry_request");
@@ -10694,8 +10380,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const tracePath = join(root.root, "trace.log");
       writeFileSync(join(root.workspace, "notes.txt"), "pooled connection fixture\n");
       const sockets = new Set<Socket>();
-      // The launch warm-up connection usually carries the first request, but
-      // it can also sit unused, so count only connections that carried one.
       const requestSockets = new Set<Socket>();
       let connections = 0;
       let requests = 0;
@@ -10729,9 +10413,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           requestHandled = true;
           requests += 1;
           if (requests === 1) {
-            // Keep-alive response, then the connection closes the way a
-            // gateway drops an idle one. fx pools it and finds it dead when
-            // it sends the tool result.
             socket.end(
               "HTTP/1.1 200 OK\r\n" +
                 "Content-Type: text/event-stream\r\n" +
@@ -10865,7 +10546,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               socket.destroy();
               return;
             }
-            // Drop only fx's packets on this connection: the reply still arrives, but fx's next request is never acknowledged.
             const args = [
               "INPUT",
               "-i",
@@ -10969,7 +10649,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           const message =
             `could not remove the loopback DROP rule: ${cause}. ` +
             `Remove it with: sudo iptables -D ${ruleArgs.join(" ")}`;
-          // A throw here would replace the body's own failure, so only report it then.
           if (bodyPassed) throw new Error(message);
           console.error(message);
         }
@@ -11074,8 +10753,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.code).toBe(0);
       expect(result.signal).toBeNull();
       expect(result.stdout).toContain(expectedOutput);
-      // Each 503 waits exactly its Retry-After, which does not advance the
-      // backoff, so the reset that follows starts again at one second.
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 5$/m);
       expect(result.stderr).toMatch(/^\[notice\] Connection lost · next try in 1s · attempt 6$/m);
@@ -11166,10 +10843,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const serializedError = JSON.stringify(output);
       expect(result.code).toBe(1);
       expect(output.exit_code).toBe(1);
-      // A 413 refuses the request as too large, so the summary is asked for
-      // again smaller three times, each time from the conversation's model
-      // and then the fallback. Every one is rejected, so the turn fails
-      // without running the completed tool again.
       expect(serializedError).toContain("ModelFailed");
       expect(output.tool_calls).toHaveLength(1);
       expect(output.tool_calls[0]?.name).toBe("shell");
@@ -11237,15 +10910,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.code).toBe(0);
       expect(json.output).toContain("MCP lazy context complete.");
       expect(gateway.requestCount()).toBe(4);
-      // The menu names the server; its tools, schemas, and instructions wait
-      // for the model to ask.
       expect(taggedBlock(gateway.requests[0]!.body, "toolbox")).toContain("- fixture");
       expect(gateway.requests[0]!.body).not.toContain(DYNAMIC_MCP_TOOL_NAME);
       expect(gateway.requests[0]!.body).not.toContain("SECRET_SERVER_INSTRUCTION_SENTINEL");
       expect(gateway.requests[0]!.body).not.toContain("EXACT_SCHEMA_QUERY_SENTINEL");
       expect(existsSync(mcp.readyPath)).toBe(true);
-      // The search returns the tool with its arguments, as its result, not
-      // as a tool; the server's instructions come only with an open.
       const searchOutput = toolResultOutput(gateway.requests[1]!.body, searchCallId);
       expect(searchOutput).toContain(DYNAMIC_MCP_TOOL_NAME);
       expect(searchOutput).toContain("EXACT_SCHEMA_QUERY_SENTINEL");
@@ -11257,7 +10926,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         "unexpected MCP call",
       );
       expect(readFileSync(mcp.callLogPath, "utf8").trim().split("\n")).toHaveLength(1);
-      // Nothing joined the tools: every request sends the same list.
       const names = (index: number) => gatewayRequest(gateway.requests[index]!.body).tools.map((tool) => tool.name);
       for (let index = 1; index < 4; index++) expect(names(index)).toEqual(names(0));
       await waitForProcessExit(pid);
@@ -11370,8 +11038,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         return fakeGatewayFinalText("Parent sent the MCP task.");
       }
       if (body.includes(childPrompt)) {
-        // The parent hasn't used MCP yet, so the child sees the server it
-        // inherits as available on demand.
         expect(taggedBlock(body, "toolbox")).toContain("- fixture");
         expect(body).not.toContain(DYNAMIC_MCP_TOOL_NAME);
         return fakeGatewayToolCall("child_mcp_select_1", "toolbox", { open: DYNAMIC_MCP_TOOL_NAME });
@@ -11411,15 +11077,12 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
 
       expect(result.code).toBe(0);
-      // The call is answered at once; the child's answer arrives as its report.
       expect(parentResult).toContain("Sent to echoer");
       expect(parentResult).not.toContain("child_id");
       expect(report).toContain("Child MCP execution complete.");
       expect(json.output).toContain("Parent sent the MCP task.");
       expect(json.output).toContain("Parent observed child MCP completion.");
       expect(childCompleted).toBe(true);
-      // The parent's call, three child requests, the parent after its
-      // receipt, and the report's turn.
       expect(gateway.requestCount()).toBe(6);
       expect(readFileSync(mcp.callLogPath, "utf8").trim().split("\n"))
         .toHaveLength(1);
@@ -11458,14 +11121,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         return fakeGatewayFinalText("Parent sent the summary task.");
       }
       if (body.includes(childPrompt)) {
-        // The child's toolbox lists the parent's server, whose tools it runs
-        // through toolbox.
         expect(taggedBlock(body, "toolbox")).toContain("MCP servers\n- fixture\n");
         childRequested = true;
         return fakeGatewayFinalText("Child with large MCP catalog complete.");
       }
-      // Servers start when first needed, so the parent searches first: that
-      // loads all 257 tools before the child is made.
       if (body.includes('"toolCallId":"parent_load_large_1"')) {
         return fakeGatewayToolCall("parent_subagent_large_1", "subagent", {
           request: { action: "message", agent: "summarizer", message: childPrompt },
@@ -11504,8 +11163,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const root = createFixtureRoot("subagent-mcp-startup-cancel");
     const tracePath = join(root.root, "trace.log");
     const mcp = writeMcpFixture(root, { initializeDelayMs: 4_000 });
-    // The parent delegates; the child's search starts the server, whose
-    // initialize is still pending when fx is interrupted.
     let childRequests = 0;
     const gateway = startDynamicFakeGateway((body) => {
       if (!body.includes('"name":"subagent"')) {
@@ -11536,7 +11193,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       while (!existsSync(mcp.pidPath) && !exited && Date.now() < startedDeadline) await Bun.sleep(25);
       expect(existsSync(mcp.pidPath)).toBe(true);
       expect(existsSync(mcp.readyPath)).toBe(false);
-      // The child's search started the server.
       expect(childRequests).toBe(1);
       const before = gateway.requestCount();
       const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
@@ -11545,7 +11201,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       while (!exited && Date.now() < exitDeadline) await Bun.sleep(25);
       expect(exited).toBe(true);
       await waitForProcessExit(pid, 8_000);
-      // Nothing asked the model again once interrupted.
       expect(gateway.requestCount()).toBe(before);
       expect(childRequests).toBe(1);
       expect(existsSync(mcp.callLogPath)).toBe(false);
@@ -11564,8 +11219,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const root = createFixtureRoot("subagent-recovery-unavailable");
     const tracePath = join(root.root, "trace.log");
     let phase = 0;
-    // The worker answers only once the parent has saved the turn that sent its
-    // message, so its report starts the next turn instead of joining that one.
     const hold = holdChildAnswer(root.home);
     const gateway = startDynamicFakeGateway(async (body) => {
       if (!body.includes('"name":"subagent"')) {
@@ -11574,7 +11227,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         return fakeGatewayFinalText("CHILD_SEED_DONE");
       }
       if (phase === 0) {
-        // The worker's report starts the seed run's second turn.
         if (latestUserIsReport(body)) return fakeGatewayFinalText("PARENT_SEED_SENTINEL");
         if (body.includes("seed-delegate")) return fakeGatewayFinalText("PARENT_SEED_SENT");
         return fakeGatewayToolCall("seed-delegate", "subagent", { request: { action: "message", agent: "worker", message: "Do the seed work." } });
@@ -11592,7 +11244,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(seeded.code).toBe(0);
       const id = parseAskJson(seeded.stdout).session_id;
       expect(id).not.toBe("");
-      // The child's own session is gone, so nothing of it can come back.
       const child = childWork(root.home, id).child;
       rmSync(sessionDir(root.home, child), { recursive: true, force: true });
       const logPath = join(sessionDir(root.home, id), "log.jsonl");
@@ -11639,7 +11290,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     ];
     let childRequests = 0;
     const gateway = startDynamicFakeGateway((body) => {
-      // The child's report starts the parent's next turn.
       if (latestUserIsReport(body)) {
         expect(body).toContain("CHILD_RECOVERED");
         return fakeGatewayFinalText("SEARCH_RECOVERY_COMPLETE");
@@ -11674,8 +11324,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.code).toBe(0);
       expect(parseAskJson(result.stdout).final_output).toBe("SEARCH_RECOVERY_COMPLETE");
       expect(childRequests).toBe(2);
-      // The parent's call, two child requests, the parent after its receipt,
-      // and the report's turn.
       expect(gateway.requests).toHaveLength(5);
       expect(existsSync(join(root.workspace, "missing"))).toBe(false);
       expect(readFileSync(join(root.workspace, "not-dir"), "utf8")).toBe("UNCHANGED\n");
@@ -11695,16 +11343,12 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
 const LIST_HINT = "enter switch";
 
-// A promise the fake resolves when it records a value, so a test waits on the
-// record itself instead of sampling for it.
 function heldValue<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((res) => (resolve = res));
   return { promise, resolve };
 }
 
-// Awaits `promise`, failing with `what` when it is not settled within `ms`. The
-// race only bounds the wait: what the test waits on is the signal the fake sends.
 async function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
   const expired = new Promise<never>((_, reject) => {
     AbortSignal.timeout(ms).addEventListener("abort", () => reject(new Error(`timed out waiting for ${what}`)), { once: true });
@@ -11712,21 +11356,12 @@ async function within<T>(promise: Promise<T>, ms: number, what: string): Promise
   return await Promise.race([promise, expired]);
 }
 
-// Shows `agent`, "main" or a subagent's name, through the agent list: Ctrl+X
-// opens it whatever the composer holds, each arrow shows the next row's agent,
-// and Enter keeps it. Main's row comes first, then its working subagents, then
-// the rest by their latest reply. Those rows can move while the list is open,
-// so each step reads the rows again instead of counting them.
 async function showAgent(session: TmuxSession, agent: string) {
   await selectAgent(session, agent);
   await session.sendKeys("Enter");
-  // The list's header is gone once Enter kept the highlighted agent.
   await session.waitForPane((pane) => !pane.includes("Agents 1"), 10_000);
 }
 
-// Opens the agent list and highlights `agent`'s row: the list's search box
-// narrows the rows to that agent's own, and it reports how many it kept, so the
-// state to wait for is its one-row header.
 async function selectAgent(session: TmuxSession, agent: string) {
   await session.sendKeys("C-x");
   await session.waitForText(LIST_HINT, 10_000);
@@ -11734,19 +11369,10 @@ async function selectAgent(session: TmuxSession, agent: string) {
   await session.waitForPane((pane) => pane.includes("Agents 1"), 15_000);
 }
 
-// Main's row for its message to subagent `name` once the message is sent:
-// "Started searcher" when it made the subagent, "Messaged searcher" after.
 function sentRow(name: string): RegExp {
   return new RegExp(`^\\s*\\S+ (?:Started|Messaged) ${name}\\s*$`, "m");
 }
 
-// The person opens the subagent's own screen and types a task there, so its turn
-// is one the person started. A turn main started is answered by main and its
-// request is never lent; a turn the person typed still lends its approval to
-// main's screen, which is the path these tests keep
-// (`tests/tla/subagent/TuiParentApproval.tla` NoStaleLent). Main starts `agent`
-// a moment after the prompt that asks it to, and until then Ctrl+X opens no
-// list: fx drops the key while only one agent is open.
 async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: string, task: string) {
   await session.waitForPane((pane) => sentRow(agent).test(pane), 30_000);
   await showAgent(session, agent);
@@ -11764,16 +11390,10 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     writeFileSync(join(root.home, ".fx/settings.json"), JSON.stringify({ permission: { grep_files: "ask" } }));
     const readyToken = "SEARCHER_READY_TASK";
     let childRequests = 0;
-    // The searcher's task request waits until the person is back on main, so the
-    // lent prompt finds them there. A typed turn owes no report, so the evidence
-    // at the end is what the child read; the note test beside this one covers
-    // main's side.
     let releaseTask!: () => void;
     const backOnMain = new Promise<void>((resolve) => (releaseTask = resolve));
     const childReadBack = heldValue<void>();
     const gateway = startDynamicFakeGateway(async (body) => {
-      // The child's report starts main's next turn.
-      // A typed turn owes no report; only the ready turn's report reaches main.
       if (latestUserIsReport(body)) {
         expect(latestUserText(body)).not.toContain("CHILD_RECOVERED");
         return fakeGatewayFinalText("MAIN_SAW_SEARCHER_READY");
@@ -11782,11 +11402,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(JSON.parse(toolResultOutput(body, "approval-child")).ok).toBe(true);
         return fakeGatewayFinalText("APPROVAL_SEARCH_SENT");
       }
-      // An interactive subagent is offered the subagent tool too, so its
-      // requests tell apart by main's prompt, which they never carry.
       if (!body.includes("Delegate the prepared search.")) {
-        // The searcher's first turn only makes it ready: the person then types
-        // the task on its own screen, so the turn keeps its three requests.
         if (latestUserText(body).includes(readyToken)) return fakeGatewayFinalText("SEARCHER_CHILD_READY");
         childRequests++;
         if (hasCurrentToolResult(body, "after-approval")) {
@@ -11812,8 +11428,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       });
       await session.waitForStableComposer(15_000);
       await session.sendText("Delegate the prepared search.");
-      // The person types the searcher's task on its own screen, so the turn is
-      // theirs, and returns to main, where the request is lent to them.
       await typeTaskOnSubagent(session, "searcher", "SEARCHER_CHILD_READY", "Search the fixture, then read notes.txt.");
       await showAgent(session, "main");
       releaseTask();
@@ -11822,8 +11436,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       renameSync(target, join(root.workspace, "moved-target"));
       await session.sendKeys("Enter");
       await within(childReadBack.promise, 15_000, "the child to read notes.txt back");
-      // The reply's last words show before its turn ends, so the wait also
-      // holds for the turn's end before the composer and trace reads below.
       await session.waitForReplyAndTurnEnd("MAIN_SAW_SEARCHER_READY", 15_000);
       await session.waitForStableComposer(15_000);
       expect(childRequests).toBe(3);
@@ -11850,23 +11462,15 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     writeFileSync(join(target, "match.txt"), "APPROVAL_SEARCH\n");
     writeFileSync(join(root.workspace, "notes.txt"), "AFTER_APPROVAL\n");
     writeFileSync(join(root.home, ".fx/settings.json"), JSON.stringify({ permission: { grep_files: "ask" } }));
-    // The searcher asks under its own profile, so its request reaches main,
-    // which is in full access and can approve it.
     mkdirSync(join(root.home, ".fx", "agents", "searcher"), { recursive: true });
     writeFileSync(join(root.home, ".fx", "agents", "searcher", "profile.json"), JSON.stringify({
       description: "Searches and reads", tools: ["grep_files", "read_file"], permission_mode: "ask",
     }));
-    // Each step of the child's turn: it asks for the search, the refusal
-    // reaches it, and it reads notes.txt.
     const childSteps: string[] = [];
-    // The child's request starts in main's turn, so main hears it as one note
-    // and answers it with the subagent tool. The note waits here until the test
-    // has moved the search target away.
     let note: string | null = null;
     let releaseApprove!: () => void;
     const approveMayGo = new Promise<void>((resolve) => (releaseApprove = resolve));
     const gateway = startDynamicFakeGateway(async (body) => {
-      // The child's report starts main's next turn.
       if (latestUserIsReport(body)) {
         expect(body).toContain("CHILD_RECOVERED");
         return fakeGatewayFinalText("APPROVAL_RECOVERY_COMPLETE");
@@ -11881,8 +11485,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(JSON.parse(toolResultOutput(body, "approval-child")).ok).toBe(true);
         return fakeGatewayFinalText("APPROVAL_SEARCH_SENT");
       }
-      // An interactive subagent is offered the subagent tool too, so its
-      // requests tell apart by main's prompt, which they never carry.
       if (!body.includes("Delegate the prepared search.")) {
         if (hasCurrentToolResult(body, "after-approval")) {
           childSteps.push("read");
@@ -11891,9 +11493,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         }
         if (hasCurrentToolResult(body, "approval-search")) {
           childSteps.push("refused");
-          // Main's approval checks the search as its own call, finds the
-          // target gone, and refuses it with that reason, which the child
-          // reads before it goes on.
           expect(body).toContain("Path not found: search-target");
           return fakeGatewayToolCall("after-approval", "read_file", { path: "notes.txt" });
         }
@@ -11911,8 +11510,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       });
       await session.waitForStableComposer(15_000);
       await session.sendText("Delegate the prepared search.");
-      // The note names the search the child asks for, and no screen asks the
-      // person for it: main answers it.
       expect(await waitUntil(() => note !== null, 15_000)).toBe(true);
       const noteText = note!;
       expect(noteText).toContain("grep_files");
@@ -11925,12 +11522,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       releaseApprove();
       await session.waitForText("APPROVAL_RECOVERY_COMPLETE", 15_000);
       await session.waitForStableComposer(15_000);
-      // The child asks for the search once, the refusal reaches it, and it
-      // reads notes.txt; no second search is asked.
       expect([...new Set(childSteps)].sort()).toEqual(["asked", "read", "refused"]);
       const lines = readFileSync(trace, "utf8").split("\n").filter(line => line.includes("call_id=approval-search "));
-      // The request was asked and answered, and its target was gone at the
-      // answer, so it never ran.
       expect(lines.some(line => line.includes("event=permission_requested"))).toBe(true);
       expect(lines.some(line => line.includes("event=permission_decision") && line.includes("decision=once"))).toBe(false);
       expect(lines.some(line => line.includes("event=execution_start"))).toBe(false);
@@ -11981,10 +11574,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         }
         return fakeGatewayFinalText("CHILD_ONE");
       }
-      // Each message is answered at once; the parent ends its turn.
       const calls = ["managed_run_one_1", "managed_message_one", "managed_message_two", "managed_tester_one", "managed_message_three"];
       if (calls.some((id) => hasCurrentToolResult(body, id))) return fakeGatewayFinalText("MANAGED_SENT");
-      // Each report starts the parent's next turn, which sends the next message.
       if (latestUserIsReport(body)) {
         const latest = JSON.stringify(JSON.parse(body).prompt.filter((item: any) => item.role === "user").at(-1).content);
         if (latest.includes("PERSIST_THREE")) return fakeGatewayFinalText("MANAGED_SUBAGENT_OK");
@@ -12043,18 +11634,12 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 45_000);
 
-  // How a test breaks the child's blobs folder, and the cause the child then
-  // reports.
   type BlobsFault = {
     cause: string;
     inject: (blobs: string) => void;
-    // Puts the folder back, so the next message to the same child works.
     restore: (blobs: string) => void;
   };
 
-  // A user that file modes do not hold back, such as root or one that holds
-  // CAP_DAC_OVERRIDE, writes into a read-only folder, so the restored test
-  // cannot force its failure for them and skips.
   const fileModesIgnored = ignoresFileModes();
   if (fileModesIgnored) {
     console.warn(
@@ -12062,17 +11647,12 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     );
   }
 
-  // The child's next tool result needs a new blob, which a read-only blobs
-  // folder refuses, so the write fails while the child streams the step and
-  // the cause is the refused write.
   const readOnlyBlobs: BlobsFault = {
     cause: "AccessDenied",
     inject: (blobs) => chmodSync(blobs, 0o500),
     restore: (blobs) => chmodSync(blobs, 0o700),
   };
 
-  // A file where the blobs folder must be fails the child's commit for every
-  // user. The step still streams, and the cause is the failed commit.
   const fileInPlaceOfBlobs: BlobsFault = {
     cause: "SessionCommitFailed",
     inject: (blobs) => {
@@ -12094,12 +11674,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let parentId = "";
     let childBlobs = "";
     let failureObserved = false;
-    // Each child answers only once the parent has saved the turn that sent its
-    // message, so its report starts the next turn instead of joining that one.
     const hold = holdChildAnswer(root.home);
     const scripted = startDynamicFakeGateway(async (body) => {
       if (["delegate", "followup"].some((id) => hasCurrentToolResult(body, id))) return fakeGatewayFinalText("SUBAGENT_SENT");
-      // Each report starts the parent's next turn.
       if (latestUserIsReport(body) && latestUserText(body).includes("CHILD_RECOVERED")) {
         expect(childWork(root.home, parentId).outcome).toBe("ok");
         expect(readFileSync(marker, "utf8")).toBe("EFFECT_ONCE\n");
@@ -12112,7 +11689,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(report).toContain("Earlier tool calls may have completed");
         expect(childRequests).toBe(2);
         expect(readFileSync(marker, "utf8")).toBe("EFFECT_ONCE\n");
-        // The parent's log records the child's work failed, with its cause.
         expect(childWork(root.home, parentId).outcome).toBe("failed");
         expect(JSON.stringify(childLines(root.home, parentId).at(-1).data)).toContain(fault.cause);
         failureObserved = true;
@@ -12138,8 +11714,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         if (refused) return refused;
         if (hasCurrentToolResult(body, "child_effect")) {
           expect(readFileSync(marker, "utf8")).toBe("EFFECT_ONCE\n");
-          // Breaking the child's blobs folder makes its turn fail after its
-          // effect and report that cause.
           parentId = rootSessionIds(root.home)[0]!;
           childBlobs = join(sessionDir(root.home, childWork(root.home, parentId).child), "blobs");
           fault.inject(childBlobs);
@@ -12160,12 +11734,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(failureObserved).toBe(true);
       expect(parseAskJson(result.stdout).output).toContain("SUBAGENT_FAILURE_REPORTED");
       const history = (await savedSession(root.home, parseAskJson(result.stdout).session_id)).history;
-      // The message was sent; its failure is saved as the report's turn.
       const persisted = savedToolResults(history).find((entry) => entry.tool_call_id === "delegate");
       expect(persisted?.status).toBe("success");
       expect(history.some((turn: any) => JSON.stringify(turn.user ?? turn).includes(`agent_turn_failed: ${fault.cause}`))).toBe(true);
-      // Parent call, two child requests, the receipt, the failure's report
-      // turn, the follow-up's receipt, the child, and its report's turn.
       expect(scripted.requestCount()).toBe(8);
       expect(result.stderr).not.toContain("panic");
     } finally {
@@ -12193,8 +11764,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let failedCause = "";
     let childRequests = 0;
     let markerAtFailure: string | null = null;
-    // Each child answers only once the parent has saved the turn that sent its
-    // message, so its report starts the next turn instead of joining that one.
     const hold = holdChildAnswer(root.home);
     const gateway = startDynamicFakeGateway(async (body) => {
       if (["http_delegate", "http_followup"].some((id) => hasCurrentToolResult(body, id))) return fakeGatewayFinalText("SUBAGENT_HTTP_SENT");
@@ -12244,17 +11813,14 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       hold.check();
       expect(run.code).toBe(0);
       expect(run.timedOut).toBe(false);
-      // The failure arrives as the child's report, with its cause.
       expect(failed).toContain("failed");
       expect(failed).toContain(`provider_http_error: API access denied · HTTP ${status}`);
       expect(failed).toContain("Earlier tool calls may have completed");
       expect(failedWork?.outcome).toBe("failed");
       expect(failedCause).toContain(`HTTP ${status}`);
-      // One child, whose every piece of work the parent's log records.
       const spawned = childLines(root.home, parentId).filter((line) => line.kind === "child_spawned");
       expect(new Set(spawned.map((line) => line.child))).toEqual(new Set([failedWork!.child]));
       expect(childRequests).toBe(withEffect ? 3 : 1);
-      // Each message adds the parent's receipt turn and the report's turn.
       expect(gateway.requestCount()).toBe(withEffect ? 8 : 4);
       if (withEffect) {
         expect(markerAtFailure).toBe("EFFECT_ONCE\n");
@@ -12286,10 +11852,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const reports: Record<keyof typeof tasks, string[]> = { ok: [], failed: [] };
     let delegation: keyof typeof tasks = "ok";
     let childRequests = 0;
-    // Each child answers only once its run's parent has saved its turn, so the
-    // report starts the next turn and the receipt gets a request of its own.
-    // The hold gives up before `runFx` does, so a failed hold ends fx with the
-    // kept error instead of a killed run's exit code.
     const RUN_MS = 10_000;
     const hold = holdChildAnswer(root.home, RUN_MS / 2);
     const gateway = startDynamicFakeGateway(async (body) => {
@@ -12305,7 +11867,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         seen[delegation].push(JSON.parse(contentText(result.output)));
         return fakeGatewayFinalText("REPLAY_PARENT_DONE");
       }
-      // Main's list of subagents quotes each one's task, so it is left out.
       const asked = withoutContextUpdates(contentText(prompt[lastUser]?.content));
       if (asked.includes(tasks.ok)) {
         childRequests++;
@@ -12325,8 +11886,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }, { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
     const env = fixtureEnv(root, gateway, join(root.root, "trace.log"));
     try {
-      // Each delegation runs once and reports once. The same call in the
-      // resumed session is answered without another worker or report.
       for (const outcome of ["ok", "failed"] as const) {
         delegation = outcome;
         hold.mark();
@@ -12350,8 +11909,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(reports.failed[0]).toContain("failed");
       expect(reports.failed[0]).toContain("HTTP 401");
       expect(childRequests).toBe(2);
-      // Per outcome: call, child, receipt, and report turn, then the resumed
-      // call and its receipt.
       expect(gateway.requestCount()).toBe(12);
     } finally {
       gateway.stop();
@@ -12366,7 +11923,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let reportTurns = 0;
     const gateway = startDynamicFakeGateway((body) => {
       if (body.includes(REPORT_HEADER)) {
-        // The child's reply arrives as the child's message, never as a tool result.
         reportTurns += 1;
         expect(body).toContain("TERMINAL_CHILD_DONE");
         expect(body).toContain("completed");
@@ -12414,8 +11970,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           `terminal completion failed: code=${result.code}\nstdout=${result.stdout}\nstderr=${result.stderr}\ntrace=${trace}`,
         );
       }
-      // The ask waits for its whole tree: the parent's own turn ends first,
-      // then the report runs as its next turn.
       const output = parseAskJson(result.stdout).output;
       expect(output).toContain("PARENT_TURN_DONE");
       expect(output).toContain("TERMINAL_SUBAGENT_OK");
@@ -12427,10 +11981,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 15_000);
 
-  // Main tends to start a new subagent for each task and leave the finished
-  // ones idle. A new subagent's start names the idle ones, and each report
-  // says its subagent is idle, so main can send related work to one that
-  // has the context, or close it.
   test("a new subagent's start names the idle ones, and each report says its subagent is idle", async () => {
     const root = createFixtureRoot("subagent-idle-reuse");
     const tracePath = join(root.root, "trace.log");
@@ -12449,11 +11999,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const secondHeld = new Promise<void>((resolve) => { releaseSecond = resolve; });
     const gateway = startDynamicFakeGateway(async (body) => {
       if (!body.includes('"name":"subagent"')) {
-        // first's second turn carries its first task too, so it goes first.
         if (body.includes(tasks.again)) return fakeGatewayFinalText("IDLE_FIRST_AGAIN");
         if (body.includes(tasks.second)) {
-          // second keeps working until third has reported, so third's
-          // start finds it busy.
           await secondHeld;
           return fakeGatewayFinalText("IDLE_SECOND_DONE");
         }
@@ -12461,8 +12008,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         if (body.includes(tasks.first)) return fakeGatewayFinalText("IDLE_FIRST_DONE");
         return fakeGatewayFinalText("UNEXPECTED_CHILD_REQUEST");
       }
-      // A report can join main's turn at a step boundary, so each result is
-      // taken wherever it is, once.
       const fresh: string[] = [];
       for (const id of ["idle_first", "idle_second", "idle_third", "idle_again"]) {
         if (id in results) continue;
@@ -12471,8 +12016,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         results[id] = text;
         fresh.push(id);
       }
-      // Reports that join a running turn can arrive together, so each new
-      // one is taken wherever it is, once.
       const newReports = allReports(body).filter((report) => !seenWorks.has(String(report.work_id)));
       for (const report of newReports) {
         seenWorks.add(String(report.work_id));
@@ -12508,18 +12051,13 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         throw new Error(`idle subagent flow failed: code=${run.code}\nstdout=${run.stdout}\nstderr=${run.stderr}\ntrace=${trace}`);
       }
       const answer = (id: string) => String(JSON.parse(results[id]!).result);
-      // The first subagent starts with no other: its answer is as before.
       expect(answer("idle_first")).toBe("Sent to first, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. Its report starts your next turn when the work ends.");
-      // A new subagent's start names the idle one.
       expect(answer("idle_second")).toContain("second is new and starts with no history.");
       expect(answer("idle_second")).toContain(`Idle subagents, each with its own context:\n- first: ${tasks.first}\n`);
       expect(answer("idle_second")).toContain("Give related work to the one whose context fits instead of a new name. Keep or close each as its work requires, and ask the user when you cannot tell.");
-      // A working subagent is not idle: third's start names first only.
       expect(answer("idle_third")).toContain(`Idle subagents, each with its own context:\n- first: ${tasks.first}\nGive related work`);
       expect(answer("idle_third")).not.toContain("- second");
-      // A message to a subagent that exists starts its turn and names none.
       expect(answer("idle_again")).toBe("Sent to first, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. Its report starts your next turn when the work ends.");
-      // Every report of a finished work says its subagent is idle now.
       expect(reports.map((report) => report.agent).sort()).toEqual(["first", "first", "second", "third"]);
       for (const report of reports) {
         expect(report.outcome).toBe("completed");
@@ -12533,7 +12071,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 45_000);
 
-  // A failed work leaves its subagent idle, and its report says so.
   test("a failed subagent's report still says it is idle", async () => {
     const root = createFixtureRoot("subagent-idle-failure");
     const task = "IDLE_FAILURE: perform the prepared task once.";
@@ -12574,11 +12111,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 20_000);
 
-  // A refused call reaches main as its code with one sentence that says what
-  // happened and what to try next. Main starts `worker`, which the gateway
-  // holds, then sends it instructions while it works, stops a name no
-  // subagent bears, and names a subagent badly. The body main reads is pinned
-  // whole.
   test("a refused subagent call tells main what to do next in the result it reads", async () => {
     const root = createFixtureRoot("subagent-refusals");
     const task = "Reply exactly REFUSAL_WORKER_DONE without using tools.";
@@ -12610,7 +12142,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       if (!("refusal_name" in results)) {
         return fakeGatewayToolCall("refusal_name", "subagent", { request: { action: "message", agent: "Bad Name", message: "Reply exactly REFUSAL_NAME." } });
       }
-      // The worker may finish now, so the ask can end once its report is read.
       releaseWorker();
       return fakeGatewayFinalText("REFUSALS_READ");
     }, { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
@@ -12639,9 +12170,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 40_000);
 
-  // In fx ask a report that arrives while main's turn runs joins that turn at
-  // its next step, as it does in the app, so main reads it before it answers.
-  // wait says so, and no turn starts for the report.
   test("in fx ask, a report that arrives while main's turn runs joins main in that turn", async () => {
     const root = createFixtureRoot("subagent-report-joins");
     const tracePath = join(root.root, "trace.log");
@@ -12663,7 +12191,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       if (stage === 1) {
         stage = 2;
-        // The child ends while main waits for it.
         setTimeout(releaseChild, 300);
         return fakeGatewayToolCall("join_wait", "subagent", { request: { action: "wait" } });
       }
@@ -12703,8 +12230,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 30_000);
 
-  // A model that calls subagent wait after shell returned running learns how
-  // to resume that command, and the command runs once.
   test("a mistaken subagent wait after a running shell points to shell interact", async () => {
     const root = createFixtureRoot("subagent-wait-running-shell");
     const releasePath = join(root.root, "release");
@@ -12778,10 +12303,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 40_000);
 
-  // Main sees its subagents at the start of each turn: what each is for and
-  // whether it works or is idle, with the call to keep, close, or ask the
-  // user. The list holds still within a turn. Each purpose survives a
-  // restart, and status and a new subagent's start say it too.
   test("main's context lists its subagents at each turn's start, with what each is for", async () => {
     const root = createFixtureRoot("subagent-team-list");
     const tracePath = join(root.root, "trace.log");
@@ -12829,8 +12350,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       const first = await runFx(["ask", "--json", "--auto", "Start the team."], { cwd: root.workspace, env, timeoutMs: 20_000 });
       expect(first.code).toBe(0);
       const sessionId = parseAskJson(first.stdout).session_id;
-      // No subagents, no list; and the list the turn started with holds for
-      // its whole turn, though main started two in its first step.
       expect(promptText(firstRun[0]!)).not.toContain(teamHead);
       expect(promptText(firstRun[1]!)).not.toContain(teamHead);
 
@@ -12840,8 +12359,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "<no trace>";
         throw new Error(`team list failed: code=${second.code}\nstdout=${second.stdout}\nstderr=${second.stderr}\ntrace=${trace}`);
       }
-      // After a restart the turn starts with both, idle, each with its
-      // purpose: the first line of its instructions, or else of its task.
       const opening = promptText(secondRun[0]!);
       expect(opening).toContain([
         teamHead,
@@ -12859,8 +12376,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         "- builder: You build the parser fix for issue 12.",
         "- reviewer: Review src/stats.js and report every bug.",
       ].join("\n"));
-      // The new subagent joins the list at the next turn's start, not in
-      // this one.
       expect(promptText(secondRun[2]!)).not.toContain("- fixer:");
       expect(second.stderr).not.toMatch(/panic:|error:|unreachable/);
     } finally {
@@ -12869,9 +12384,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 60_000);
 
-  // fx is killed after a subagent finished and before main took its report.
-  // The resumed session posts the owed report once, and it says the
-  // subagent is idle.
   test("a report owed when fx is killed arrives once after resume and says its subagent is idle", async () => {
     const root = createFixtureRoot("subagent-idle-crash");
     const tracePath = join(root.root, "trace.log");
@@ -12892,7 +12404,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         return fakeGatewayFinalText("IDLE_KEEPER_REPORT_READ");
       }
       if (promptText(body).includes(resumePrompt)) return fakeGatewayFinalText("IDLE_RESUMED");
-      // Main's turn never ends before the kill, so the report stays owed.
       if (hasCurrentToolResult(body, "idle_keeper")) {
         mainHeld = true;
         return new Promise<Response>(() => {});
@@ -12907,8 +12418,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       stderr: "pipe",
     });
     try {
-      // Wait until the keeper's finish is saved as owing a report, while
-      // main's request is held.
       const deadline = Date.now() + 15_000;
       let parentId = "";
       for (;;) {
@@ -12917,7 +12426,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           parentId = existsSync(join(root.home, ".fx", "sessions", "v2")) ? rootSessionIds(root.home)[0] ?? "" : "";
           finished = parentId ? childLines(root.home, parentId).find((line) => line.kind === "child_finished") : undefined;
         } catch {
-          // A log fx is still writing can end mid-line.
         }
         if (mainHeld && finished?.data?.report === true) break;
         if (Date.now() > deadline) throw new Error(`the keeper's report was never owed: held=${mainHeld} finished=${JSON.stringify(finished)}`);
@@ -12934,14 +12442,11 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         timeoutMs: 20_000,
       });
       if (resumed.code !== 0) throw new Error(`resume failed: code=${resumed.code}\nstdout=${resumed.stdout}\nstderr=${resumed.stderr}`);
-      // The owed report arrives once, and says the keeper is idle.
       expect(reports).toHaveLength(1);
       expect(reports[0]!.agent).toBe("keeper");
       expect(reports[0]!.outcome).toBe("completed");
       expect(String(reports[0]!.output)).toContain("IDLE_KEEPER_DONE");
       expect(reports[0]!.next).toBe("keeper is idle now and keeps this conversation. Keep it if related work may follow, close it if its work is done, or ask the user if you cannot tell.");
-      // The resumed session's list names the keeper, idle, with what it is
-      // for, read back from its saved spawn line.
       expect(resumedPrompts.some((text) => text.includes(`- keeper: idle, last work completed. For: ${task}`))).toBe(true);
       expect(resumed.stderr).not.toMatch(/panic:|unreachable/);
     } finally {
@@ -12968,8 +12473,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const reports: string[] = [];
     const seenWorks = new Set<string>();
     const gateway = startDynamicFakeGateway((body) => {
-      // A sibling's report starts the ask's next turn, and the other's can
-      // join that turn, so each new one is taken wherever it is, once.
       if (latestUserIsReport(body)) {
         for (const report of allReports(body)) {
           if (seenWorks.has(String(report.work_id))) continue;
@@ -13058,8 +12561,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const root = createFixtureRoot("subagent-persistent-resume");
     const resumedWorkspace = join(root.root, "resumed-workspace");
     const smallModel = "fixture/small-context";
-    // Enough skills that the small model's catalog budget binds even with
-    // each description at the catalog's default length.
     const skillNames = ["alpha-check", "beta-check", "gamma-check", "delta-check", "epsilon-check", "zeta-check", "eta-check", "theta-check"];
     for (const name of skillNames) {
       const directory = join(resumedWorkspace, ".agents", "skills", name);
@@ -13073,12 +12574,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const persistentInstructions = "Remember earlier turns and answer exactly as requested.";
     const firstMessage = "Reply exactly PERSISTED_FIRST.";
     const secondMessage = "Reply exactly PERSISTED_SECOND.";
-    // The child answers only once its run's parent has saved the turn that
-    // sent the message, so each run's report starts the parent's next turn
-    // instead of joining that one.
     const hold = holdChildAnswer(root.home);
     const gateway = startDynamicFakeGateway(async (body) => {
-      // Each run's report starts the parent's next turn.
       if (latestUserIsReport(body)) {
         if (latestUserText(body).includes("PERSISTED_SECOND")) return fakeGatewayFinalText("PARENT_SECOND_COMPLETE");
         expect(latestUserText(body)).toContain("PERSISTED_FIRST");
@@ -13152,12 +12649,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(first.code).toBe(0);
       const firstJson = parseAskJson(first.stdout);
       expect(firstJson.output).toContain("PARENT_FIRST_COMPLETE");
-      // One child, named by the parent's log.
       const children = new Set(childLines(root.home, firstJson.session_id).filter((line) => line.kind === "child_spawned").map((line) => line.child));
       expect(children.size).toBe(1);
       const internalChildId = [...children][0]!;
-      // The resumed run's child waits for a turn past the ones the first run
-      // committed.
       hold.mark();
 
       const second = await runFx(
@@ -13181,8 +12675,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       if (!secondOutput.includes("PARENT_SECOND_COMPLETE")) {
         throw new Error(`persistent resume output=${secondOutput} requests=${gateway.requestCount()} bodies=${gateway.requests.map((request) => promptText(request.body)).join("\n---\n")}`);
       }
-      // Each run: the parent's call, the child, the parent after its
-      // receipt, and the report's turn.
       expect(gateway.requestCount()).toBe(8);
       const resumedParent = gateway.requests.find((request) =>
         promptText(request.body).includes("RESUME_PERSISTENT_SECOND") &&
@@ -13201,11 +12693,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         !promptText(request.body).includes(secondMessage))!;
       expect(resumedParent.headers.get("ai-language-model-id")).toBe(smallModel);
       expect(resumedChild.headers.get("ai-language-model-id")).toBe(MODEL);
-      // A resume, here in another workspace with a smaller model, sends the
-      // menu each conversation sent first, byte for byte, and the toolbox it
-      // holds now arrives as a change note at the end of the new turn
-      // (tests/tla/toolbox/Toolbox.tla MenuFixed and Informed, D103). The
-      // persistent child resumes its own saved conversation the same way.
       for (const [first, resumed] of [[firstParent, resumedParent], [firstChild, resumedChild]] as const) {
         const firstMenu = taggedBlock(first.body, "toolbox");
         expect(firstMenu).toContain("- original-workspace-only:");
@@ -13257,7 +12744,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       if (hasCurrentToolResult(body, "persistent_sigkill_shell")) {
         return fakeGatewayFinalText("CHILD_COMMAND_COMPLETE");
       }
-      // The parent's turn ends with the receipt while its child works.
       if (hasCurrentToolResult(body, "persistent_sigkill_message")) {
         return fakeGatewayFinalText("PARENT_SENT");
       }
@@ -13266,8 +12752,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           "persistent_sigkill_shell",
           [
             "sleep 30 & descendant=$!",
-            // The pids are written in full before the marker the test waits
-            // for, so the test never reads a missing or empty pid file.
             `printf '%s %s %s' "$$" "$PPID" "$descendant" > ${JSON.stringify(pidsPath)}`,
             `printf STARTED > ${JSON.stringify(startedPath)}`,
             "sleep 3",
@@ -13327,8 +12811,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       await Bun.sleep(3_500);
       expect(existsSync(finishedPath)).toBe(false);
       for (const pid of ownedPids) await waitForProcessExit(pid, 3_000);
-      // All three have exited, so cleanup must not signal their pids, which
-      // the system may give to other processes.
       ownedPids = [];
 
       const latest = await runFx(["session", "last", "--json"], {
@@ -13339,8 +12821,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(latest.code).toBe(0);
       const latestId = (JSON.parse(latest.stdout) as { id: string }).id;
 
-      // The parent and its child are both saved, and the parent's log names
-      // the child.
       const sessionIds = savedSessionIds(root.home);
       expect(sessionIds).toHaveLength(2);
       const roots = rootSessionIds(root.home);
@@ -13433,8 +12913,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(gateway.classifierRequests[0]!.body).toContain("exact-");
         expect(gateway.classifierRequests[0]!.body).toContain("inputSchema");
         if (decision === "caution") {
-          // Headless automatic review returns caution advice to the
-          // primary model without executing the MCP tool or asking the user.
           expect(result.code).toBe(0);
           expect(gateway.requests).toHaveLength(3);
           expect(gateway.requests[2]!.body).toContain("tool_review_held");
@@ -13512,9 +12990,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(result.code).toBe(0);
         expect(result.stderr).toContain(`Opening ${DYNAMIC_MCP_TOOL_NAME}\n`);
         expect(json.output).toContain("MCP argument handling complete.");
-        // The open, then the run. A run whose arguments don't parse never
-        // reaches the tool, so it stays toolbox's; one the server refuses is
-        // reported as the tool it ran.
         expect(json.tool_calls).toEqual([
           { name: "toolbox", status: "success" },
           { name: serialized === '{"text":7}' ? DYNAMIC_MCP_TOOL_NAME : "toolbox", status: "error" },
@@ -13577,7 +13052,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     55_000,
   );
 
-  // The provider's own default limit ran out before any text: reasoning only.
   const emptyLengthLimitedReply = () => fakeGatewaySse([
     { type: "reasoning-start", id: "spent_reasoning" },
     { type: "reasoning-delta", id: "spent_reasoning", delta: "thinking until the provider stops" },
@@ -13589,7 +13063,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     },
   ]);
 
-  // The whole limit went to reasoning, and the tool call after it was cut off.
   const CUT_CALL_SENTINEL = "cut-call-ran.txt";
   const cutToolCallReply = () => fakeGatewaySse([
     { type: "reasoning-start", id: "spent_reasoning" },
@@ -13646,7 +13119,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   const lastPromptOf = (body: { prompt: PromptMessage[] }) => JSON.stringify(body.prompt.at(-1));
 
   test("an empty reply cut short by the provider's default limit gets a note and fx's limit", async () => {
-    // A window this large bounds the next requests at fx's full-window limit.
     const { result, json, bodies, trace } = await askWithReplies("empty-length-retry", [
       emptyLengthLimitedReply,
       () => fakeGatewayFinalText("answered after the note"),
@@ -13656,8 +13128,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(json.output).toContain("answered after the note");
     expect(json.final_output).toContain("answered after the note");
     expect(`${result.stdout}\n${result.stderr}`).not.toContain("Done.");
-    // The catalog names no limit, so only the request after the note sends
-    // one, and the note follows the request alone, without the reasoning.
     expect(bodies).toHaveLength(2);
     expect(bodies[0]!.maxOutputTokens).toBeUndefined();
     expect(bodies[1]!.maxOutputTokens).toBe(32_768);
@@ -13699,7 +13169,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   }, 40_000);
 
   test("an empty reply cut short at the catalog's own limit gets a note and keeps that limit", async () => {
-    // No higher limit and no lower effort: the note is what changes.
     const { result, json, bodies, trace } = await askWithReplies("empty-length-catalog-limit", [
       emptyLengthLimitedReply,
       () => fakeGatewayFinalText("answered after the note at the catalog limit"),
@@ -13728,7 +13197,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(result.code).toBe(0);
     expect(json.final_output).toContain("answered at low effort");
     expect(bodies).toHaveLength(2);
-    // The catalog's limit stays; the effort changes, and the note goes along.
     expect(bodies[0]!.maxOutputTokens).toBe(8_000);
     expect(bodies[1]!.maxOutputTokens).toBe(8_000);
     expect(bodies[0]!.reasoning).toBeUndefined();
@@ -13738,7 +13206,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(trace).toContain("event=output_limit_cut");
   }, 40_000);
 
-  // The reply wrote part of its answer before the limit ran out.
   const cutTextReply = (part: string) => () => fakeGatewaySse([
     { type: "text-start", id: "cut_text" },
     { type: "text-delta", id: "cut_text", delta: part },
@@ -13759,7 +13226,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(result.code).toBe(0);
     expect(json.final_output).toBe("The first half of the answer, and the second half.");
     expect(bodies).toHaveLength(2);
-    // The cut text goes back to the model, then the note to go on from it.
     expect(JSON.stringify(bodies[1]!.prompt.at(-2))).toContain("The first half of the answer");
     expect(lastPromptOf(bodies[1]!)).toContain("Continue exactly where it stopped, without repeating it.");
     expect(bodies[1]!.maxOutputTokens).toBe(32_768);
@@ -13785,9 +13251,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(bodies).toHaveLength(3);
     expect(bodies[0]!.reasoning).toBeUndefined();
     expect(bodies[1]!.reasoning).toBe("low");
-    // The lower effort is for the resend only; the next step goes back.
     expect(bodies[2]!.reasoning).toBeUndefined();
-    // The cut-off call never reaches the model's history; the note says why.
     expect(JSON.stringify(bodies[1])).not.toContain(CUT_CALL_SENTINEL);
     expect(JSON.stringify(bodies[1])).toContain("Your last reply reached the output limit of 8000 tokens before its tool call to shell was complete, so fx did not run it.");
     expect(`${result.stdout}\n${result.stderr}`).toContain("Asking the model to do it in smaller steps, at low effort.");
@@ -13811,7 +13275,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
     expect(result.code).toBe(1);
     expect(bodies).toHaveLength(3);
-    // Only the step after the first note reasons less.
     expect(bodies[1]!.reasoning).toBe("low");
     expect(bodies[2]!.reasoning).toBeUndefined();
     expect(JSON.stringify(bodies[2])).toContain("Your last reply reached the output limit of 8000 tokens again before its tool call to shell was complete");
@@ -13821,9 +13284,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(trace).toContain("event=provider_completion_blocked");
   }, 40_000);
 
-  // The AI SDK folds the Gemini stop reasons it does not list, such as
-  // UNEXPECTED_TOOL_CALL, into `other`. This reply has no text and no tool call;
-  // a null raw sends a finish reason without the provider's own reason.
   const emptyOtherReply = (raw: unknown = "UNEXPECTED_TOOL_CALL", before: object[] = []) => () => fakeGatewaySse([
     ...before,
     {
@@ -13896,12 +13356,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 60_000);
 
-  // A branch switched by another process changes the runtime context while the
-  // turn runs. The change joins the turn at the next step's boundary as a note,
-  // next to the nudge fx sends after an empty reply. The saved turn restores a
-  // boundary's notes before its steering (D93), so the request that carries
-  // both must send them in that order, or the next request, a resume and a
-  // crash recovery rebuild a different request.
   const CONTEXT_UPDATE_BRANCH = "feature/saved-order";
   const initGitWorkspace = (workspace: string) => {
     const init = Bun.spawnSync(["git", "init", "-q", "-b", "main"], { cwd: workspace });
@@ -14060,7 +13514,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(result.code).toBe(1);
     expect(bodies).toHaveLength(2);
     expect(output).toContain("The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Continue with a follow-up prompt if needed.");
-    // One nudge, then the stop itself.
     expect(output.split("Asking it to continue.").length - 1).toBe(1);
     expect(output).not.toContain("Done.");
     expect(output).not.toContain("a third request must not be sent");
@@ -14167,7 +13620,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
     expect(result.code).toBe(0);
     expect(bodies).toHaveLength(3);
-    // The retry resends the same nudge once; it does not stack a second one.
     for (const body of bodies.slice(1)) {
       expect(lastPrompt(body).text).toContain(EMPTY_REPLY_NUDGE);
       expect(JSON.stringify(body.prompt).split(EMPTY_REPLY_NUDGE).length - 1).toBe(1);
@@ -14224,7 +13676,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const gateway = startDynamicFakeGateway((body) => {
       bodies.push(body);
       if (bodies.length === 1) return emptyOtherReply()();
-      // The nudge request never answers: fx is killed while it waits.
       if (bodies.length === 2) {
         return new Response(new ReadableStream({ start() {} }), { headers: { "content-type": "text/event-stream" } });
       }
@@ -14259,7 +13710,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(resumed.code).toBe(0);
       expect(parseAskJson(resumed.stdout).final_output).toContain("RESUMED_AFTER_KILL");
       expect(output).not.toContain("Done.");
-      // Every request after the kill carries the nudge at most once.
       for (const body of bodies.slice(2)) {
         expect(body.split(EMPTY_REPLY_NUDGE).length - 1).toBeLessThanOrEqual(1);
       }
@@ -14271,8 +13721,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 60_000);
 
-  // A model reply that stays open until `hold.release` ends it with no text
-  // and the finish reason `other`.
   const heldEmptyOtherReply = (hold: { started: boolean; release?: () => void }) => {
     const encoder = new TextEncoder();
     let timer: ReturnType<typeof setInterval> | undefined;
@@ -14300,7 +13748,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const root = createFixtureRoot("other-empty-report");
     const child = heldFakeGatewayFinalText();
     const parentHold: { started: boolean; release?: () => void } = { started: false };
-    // Holds the parent's reply open until the child's report is queued, then ends it empty.
     const heldEmptyOther = () => heldEmptyOtherReply(parentHold);
     const parentBodies: string[] = [];
     let childRequests = 0;
@@ -14338,13 +13785,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       await tui.waitForStableComposer(15000);
       await tui.sendText("EMPTY_REPORT_START");
       await tui.waitForPane(() => childRequests === 1 && parentBodies.length === 2 && parentHold.started, 10000);
-      // The child finishes while the parent's reply is still open, so its
-      // report waits for the step to end instead of interrupting the model.
-      // The report reaches the worker through the main loop, a moment after
-      // `report_queued`, so the reply stays held until the open turn has it
-      // (`mail_posted` as joined). Released sooner, the step can end first,
-      // the empty reply is asked to continue, and the report comes a request
-      // later.
       child.release("CHILD_REPORT_TEXT");
       await tui.waitForPane(() => /event=mail_posted .*mail=report delivery=joined/.test(trace()), 10000);
       parentHold.release!();
@@ -14352,8 +13792,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(childRequests).toBe(1);
       expect(parentBodies).toHaveLength(3);
-      // The report continues the turn after the empty reply: no nudge, no
-      // "Done." the model never wrote, and no empty assistant message.
       const next = parentBodies[2]!;
       expect(next).toContain("CHILD_REPORT_TEXT");
       expect(next).not.toContain(EMPTY_REPLY_NUDGE);
@@ -14375,10 +13813,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 60_000);
 
-  // The empty-reply hand-off tests. Main starts the subagent "reporter" by
-  // message, and the delivery hold keeps what the subagent sends back in the
-  // main loop's hand-off, where main's worker cannot see it, until the test
-  // writes the release file.
   const handoffPaths = (root: { root: string }) => ({
     trace: join(root.root, "trace.log"),
     stderr: join(root.root, "stderr.log"),
@@ -14430,7 +13864,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(readFileSync(paths.stderr, "utf8")).toBe("");
   };
 
-  // A reply with no text and the finish reason `other`, which ends at once.
   const immediateEmptyOtherReply = () => {
     const hold: { started: boolean; release?: () => void } = { started: false };
     const reply = heldEmptyOtherReply(hold);
@@ -14455,15 +13888,10 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       await tui.waitForStableComposer(15000);
       await tui.sendText("EMPTY_HANDOFF_START");
       await tui.waitForPane(() => childRequests() === 1 && parentBodies.length === 2 && parentHold.started, 10000);
-      // The child finishes while the parent's reply is open. The host queues
-      // its report, and the main loop keeps it in the hand-off, so the
-      // parent's worker has not seen it.
       child.release("CHILD_REPORT_TEXT");
       await tui.waitForPane(() => existsSync(`${paths.held}.1`), 10000);
       expect(trace()).toMatch(/event=report_queued /);
       expect(trace()).not.toMatch(/event=mail_posted .*mail=report/);
-      // The reply ends empty. The worker finds the report on its way and
-      // waits for it. The loop then gives it the report.
       const traced = trace().length;
       parentHold.release!();
       await tui.waitForPane(
@@ -14474,9 +13902,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       await tui.waitForReplyAndTurnEnd("EMPTY_HANDOFF_ALL_DONE", 10000);
 
       expect(childRequests()).toBe(1);
-      // The report takes the nudge's place, as one that waited in the
-      // worker's queue does: the next request carries it and not the nudge,
-      // and no request goes out for the nudge.
       const next = parentBodies[2]!;
       expect(next).toContain("CHILD_REPORT_TEXT");
       expect(next).not.toContain(EMPTY_REPLY_NUDGE);
@@ -14496,8 +13921,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const root = createFixtureRoot("other-empty-handoff-message");
     const child = heldFakeGatewayFinalText();
     const parentHold: { started: boolean; release?: () => void } = { started: false };
-    // The child messages its parent at once and then stays busy, so only
-    // the message waits in the hand-off.
     const { gateway, parentBodies } = startHandoffGateway(
       "EMPTY_MESSAGE_TASK",
       request => request === 1
@@ -14557,8 +13980,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       await tui.waitForPane(() => parentBodies.length === 2 && parentHold.started, 10000);
       child.release("CHILD_REPORT_TEXT");
       await tui.waitForPane(() => existsSync(`${paths.held}.1`), 10000);
-      // The loop stays stalled: the release file is not written. The worker
-      // waits its second and sends the nudge, with no hang.
       const released = Date.now();
       parentHold.release!();
       await tui.waitForPane(() => parentBodies.length === 3, 10000);
@@ -14568,7 +13989,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(trace()).toMatch(/event=empty_reply_mail_wait .*outcome=timed_out/);
       expect(trace()).toContain("did not land in the worker within 1000 ms");
       await tui.waitForText("EMPTY_BOUND_NUDGED_DONE", 10000);
-      // The loop comes back: the report is still delivered, after the nudge.
       writeFileSync(paths.release, "");
       await tui.waitForText("EMPTY_BOUND_REPORT_DONE", 10000);
       expect(parentBodies).toHaveLength(4);
@@ -14602,12 +14022,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       await tui.waitForStableComposer(15000);
       await tui.sendText("EMPTY_SECOND_START");
       await tui.waitForPane(() => parentBodies.length === 2 && firstHold.started, 10000);
-      // Nothing waits when the first empty reply ends, so the nudge goes out.
       firstHold.release!();
       await tui.waitForPane(() => parentBodies.length === 3 && secondHold.started, 10000);
       expect(parentBodies[2]).toContain(EMPTY_REPLY_NUDGE);
-      // The report reaches the hand-off while the nudged reply is open, and
-      // that reply ends empty too.
       child.release("CHILD_REPORT_TEXT");
       await tui.waitForPane(() => existsSync(`${paths.held}.1`), 10000);
       secondHold.release!();
@@ -14661,8 +14078,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const root = createFixtureRoot("distinct-replay-handles");
     const tracePath = join(root.root, "trace.log");
     const handles: string[] = [];
-    // Both commands print the same invalid UTF-8 byte, so each result is an
-    // escaped view that comes with a replay handle.
     const run = (id: string, command: string) => fakeGatewayToolCall(id, "shell", {
       request: { action: "run", command, profile: "clean", yield_time_ms: 30000 },
     });
@@ -14706,7 +14121,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       const [a, b] = handles.map((handle) => shape.exec(handle));
       expect(a).not.toBeNull();
       expect(b).not.toBeNull();
-      // One stored copy of the output, named by two runs of their own.
       expect(a![2]).toBe(b![2]);
       expect(handles[0]).not.toBe(handles[1]);
 
@@ -14936,7 +14350,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.exit_code).toBe(0);
       expect(json.output).toBe("Recovered after the gateway stream timeout.");
       expect(gateway.requestCount()).toBe(3);
-      // Each timeout is one counted send; nothing probes the connection.
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "dropped" });
       expect(result.stderr).toMatch(/^\[notice\] Connection lost · next try in 1s · attempt 1$/m);
       expect(result.stderr).toMatch(/^\[notice\] Connection lost · next try in 2s · attempt 2$/m);
@@ -15181,7 +14594,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.recovery).toEqual({ state: "recovered", attempt: 13, cause: "server" });
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 13\)$/m);
-      // No attempt count is ever shown as a fraction of a limit.
       expect(result.stderr).not.toMatch(/attempt \d+\//);
     } finally {
       gateway.stop();
@@ -15405,7 +14817,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.output).toBe("Recovered with a timeline.");
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "server" });
 
-      // One `model_recovery` item per change of state, inside the open turn.
       const lines = logLines(root.home, onlySessionId(root.home)) as Array<any>;
       const started = lines.find((line) => line.kind === "turn_started");
       const committed = lines.find((line) => line.kind === "turn_committed");
@@ -15428,7 +14839,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(entry.seq).toBeGreaterThan(started!.seq);
         expect(entry.seq).toBeLessThan(committed!.seq);
       }
-      // Waits and retries carry fx's status text. The recovered status has none.
       for (const entry of timeline.slice(0, -1)) expect(typeof entry.status.message).toBe("string");
       expect(timeline.at(-1)!.status).not.toHaveProperty("message");
       expect(timeline.at(-1)!.status).toEqual(json.recovery);
@@ -15458,8 +14868,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       responses.shift() ?? new Response("unexpected request", { status: 500 })
     );
     try {
-      // The interrupted stream and the nine 503s recover inside one run; no
-      // pause, no explicit continuation.
       const result = await runFx(
         ["ask", "--json", "--auto", "Recover this CLI response."],
         {
@@ -15635,7 +15043,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(gateway.requests).toHaveLength(3);
         const parts = JSON.parse(gateway.requests[2]!.body).prompt.flatMap((message: { content: unknown }) => Array.isArray(message.content) ? message.content : []);
         const ids = (type: string) => parts.filter((part: { type: string }) => part.type === type).map((part: { toolCallId: string }) => part.toolCallId);
-        // An oversized final id gets an fx id; an oversized streamed id never names the call.
         const expected = ["prior", "sibling", kind === "long-id" ? "fx_call_1" : "bad"];
         expect(ids("tool-call")).toEqual(expected);
         expect(ids("tool-result")).toEqual(expected);
@@ -15723,7 +15130,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       for (const id of ["read_1", "read_2"]) {
         expect(toolResultOutput(gateway.requests[4]!.body, id)).toContain("settled evidence");
       }
-      // The saved turn keeps the continuation where the request sent it.
       expectPromptExtends(gateway.requests[3]!.body, gateway.requests[4]!.body);
       expect(readFileSync(tracePath, "utf8")).toContain("injecting continuation after 2 silent tool steps");
     } finally {
@@ -15885,14 +15291,11 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.recovery?.message).toContain(
         "⚠ blocked · content_filter · content filter",
       );
-      // Three resends at once, then the fourth block ends the turn.
       expect(gateway.requestCount()).toBe(4);
-      // Each resend is a new attempt, so each prints its own notice.
       for (const count of [1, 2, 3]) {
         expect(result.stderr).toContain(`[notice] Blocked by the content filter · retrying (${count}/3)\n`);
       }
       expect(trace.split("event=content_filter_resend").length - 1).toBe(3);
-      // fx ask cannot answer a question, so it never shows one.
       expect(result.stderr).not.toContain("press Esc");
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("finish_reason=content-filter");
@@ -16081,7 +15484,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.stderr).toContain("[notice] The response hit the provider's length limit and may be incomplete.");
       expect(result.stderr).toContain("3 times in a row before its tool calls were complete, so fx did not run them.");
       expect(existsSync(sentinelPath)).toBe(false);
-      // Two notes, then the third cut reply in a row ends the turn.
       expect(gateway.requestCount()).toBe(3);
       expect(trace).toContain("event=provider_completion_blocked");
       expect(trace).toContain("outcome_kind=provider_length");
@@ -16122,7 +15524,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.stdout).toContain("visible partial output");
       expect(result.stderr).toContain("[notice] The response hit the provider's length limit and may be incomplete.");
       expect(existsSync(sentinelPath)).toBe(false);
-      // Two notes, then the third cut reply in a row ends the turn.
       expect(gateway.requestCount()).toBe(3);
       expect(trace).toContain("event=provider_completion_blocked");
       expect(trace).toContain("finish_reason=length");
@@ -16142,7 +15543,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   });
 
   test("a gateway stream the upstream ended early is resent", async () => {
-    // The gateway names the cut without an HTTP status, as teammates saw it.
     const root = createFixtureRoot("gateway-stream-terminated");
     const tracePath = join(root.root, "trace.log");
     let requestIndex = 0;
@@ -16202,8 +15602,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       const json = parseAskJson(result.stdout);
       const trace = readFileSync(tracePath, "utf8");
 
-      // The stream ends as one without a finish: fx never runs its tool and
-      // sends the same request again.
       expect(result.code).toBe(0);
       expect(json.exit_code).toBe(0);
       expect(json.output).toBe("Answered after the unreadable finish.");
@@ -16244,7 +15642,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         },
       );
 
-      // A resend would repeat the same request, so the turn ends at once.
       expect(result.code).toBe(1);
       expect(parseAskJson(result.stdout).exit_code).toBe(1);
       expect(gateway.requestCount()).toBe(1);
@@ -16278,7 +15675,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         },
       );
 
-      // The code wins over the missing finish: the turn ends on its notice.
       expect(result.code).toBe(1);
       expect(parseAskJson(result.stdout).exit_code).toBe(1);
       expect(gateway.requestCount()).toBe(1);
@@ -16292,8 +15688,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   }, 20_000);
 
   test("a stream that keeps ending without a finish is retried past three requests", async () => {
-    // The old no-progress stop ended this request on its third send. Only Esc
-    // stops one now.
     const root = createFixtureRoot("never-finishes");
     const tracePath = join(root.root, "trace.log");
     let requestIndex = 0;
@@ -16353,8 +15747,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(result.code).toBe(1);
       expect(gateway.requestCount()).toBe(2);
-      // Not the `retrying` the request showed before the error.
-      // cause names the last failure fx retried, the 503; the 400 that ended the request reaches the result its usual way.
       expect(json.recovery).toEqual({ state: "failed", attempt: 2, cause: "server" });
       expect(result.stderr).toContain("bad request body");
     } finally {
@@ -16370,8 +15762,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let requestIndex = 0;
     const gateway = startGateway(() => {
       const index = requestIndex++;
-      // The first step recovers from a 503 and calls a tool; the second
-      // step's request fails with HTTP 400 on its first try.
       if (index === 0) return unavailableResponse("1");
       if (index === 1) return fakeGatewayToolCall("read_notes", "read_file", { path: "notes.txt" });
       return new Response(JSON.stringify({ error: { message: "bad request body" } }), {
@@ -16465,14 +15855,11 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
             expect(result.stderr).toContain("↻ Restarted the answer");
           }
         }
-        // The resend is the same request, with no word to the model that the
-        // answer was interrupted.
         expect(retryPrompt.at(-1)?.role).toBe("user");
         expect(contentText(retryPrompt.at(-1)?.content)).toContain("Return the fixture response.");
         expect(retryBody).not.toContain("previous response was interrupted");
         expect(trace).toContain("event=prompt_finish");
         expect(trace).toContain("outcome_kind=assistant");
-        // A stream that ends without its finish is a dropped connection.
         expect(result.stderr).toMatch(/^\[notice\] Connection lost · next try in 1s · attempt 1$/m);
         expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying \(try 2\)$/m);
         expect(result.stderr).not.toContain("/10");
@@ -16488,7 +15875,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         rmSync(root.root, { recursive: true, force: true });
       }
     }
-    // Each case waits one backoff step, up to a second, before its resend.
   }, 60_000);
 
   test("a restarted reply refused as too long compacts and finishes the turn", async () => {
@@ -16503,15 +15889,12 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         return fakeGatewayFinalText("Facts:\nF1: RESTARTED_OVERFLOW_SUMMARY: the earlier turn read seed-notes.txt.");
       }
       if (phase === "seed") {
-        // The earlier turn reads a file, which leaves work to compact.
         return raw.includes('"seed-read"')
           ? fakeGatewayFinalText("SEED_DONE")
           : fakeGatewayToolCall("seed-read", "read_file", { path: "seed-notes.txt" });
       }
       attempt += 1;
-      // The reply is cut off before its finish, so fx restarts it.
       if (attempt === 1) return sse('data: {"type":"text-delta","id":"answer","delta":"visible partial text"}\n\n');
-      // The provider refuses the restart for its size, before any output.
       if (attempt === 2) {
         return Response.json({ error: {
           type: "invalid_request_error",
@@ -16548,11 +15931,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.error).toBeUndefined();
       expect(json.output).toBe("RESTARTED_OVERFLOW_RECOVERED");
 
-      // The cut-off reply, its refused restart, the compaction's summary
-      // requests, and the restart sent again over the compacted conversation.
       const requests = gateway.requests.slice(seedRequests).map((request) => request.body);
-      // The restart is the same request again, with no word to the model that
-      // it was interrupted.
       const note = "previous response was interrupted";
       const isSummary = (raw: string) => {
         const body = JSON.parse(raw);
@@ -16574,7 +15953,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(retry).toContain("RESTARTED_OVERFLOW_SUMMARY");
       expect(retry).not.toContain("RESTARTED_OVERFLOW_SEED_NOTES");
 
-      // The session keeps the compaction and the finished reply.
       const saved = await savedSession(root.home, sessionId);
       expect(saved.history.some((turn) => turn.kind === "compacted_summary")).toBe(true);
       expect(saved.history.at(-1)).toEqual(expect.objectContaining({
@@ -16754,8 +16132,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       const json = parseAskJson(result.stdout);
       const trace = readFileSync(tracePath, "utf8");
 
-      // fx never ran the first call, so the resend may call the tool again,
-      // and the new call runs once.
       expect(result.code).toBe(0);
       expect(json.output).toContain("Wrote the fixture file once.");
       expect(json.tool_calls).toEqual([{ name: "write_file", status: "success" }]);
@@ -16776,9 +16152,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const root = createFixtureRoot("malformed-function-call");
     const tracePath = join(root.root, "trace.log");
     writeFileSync(join(root.workspace, "notes.txt"), "malformed call fixture\n");
-    // Gemini ends a reply with MALFORMED_FUNCTION_CALL after a local tool
-    // call. fx tells it at once that the call could not be read, and its
-    // answer calls the tool again.
     const responses = [
       fakeGatewaySse([
         { type: "tool-input-start", id: "read_malformed", toolName: "read_file" },
@@ -16836,8 +16209,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const root = createFixtureRoot("malformed-function-call-recorded");
     const tracePath = join(root.root, "trace.log");
     writeFileSync(join(root.workspace, "a.txt"), "alpha\nbeta\n");
-    // gemini-4-carbon's own stream for a reply it could not finish: reasoning,
-    // a sentence, and the error finish, with no tool call event.
     const recorded = readFileSync(
       join(import.meta.dirname, "fixtures", "gemini-malformed-function-call.sse"),
       "utf8",
@@ -16943,7 +16314,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.code).toBe(0);
       expect(json.output).toContain("Answered after the failed search.");
       expect(gateway.requestCount()).toBe(2);
-      // A search only reads, so a second one is safe: tools stay on.
       expect(gateway.requests[1]!.body).not.toContain(
         '"toolChoice":{"type":"none"}',
       );
@@ -16999,7 +16369,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         stderr: "pipe",
       });
       await arrived;
-      // fx dies while the feedback request waits on the gateway.
       proc.kill("SIGKILL");
       await proc.exited;
       expect(gateway.requests[1]!.body).toContain("Your last tool call to read_file could not be read");
@@ -17014,8 +16383,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(resumed.code).toBe(0);
       expect(json.output).toContain("Recovered after the malformed crash.");
-      // The malformed call never ran, so the resume keeps tools on and the
-      // model's new call runs once.
       for (const request of gateway.requests.slice(2)) {
         expect(request.body).not.toContain('"toolChoice":{"type":"none"}');
       }
@@ -17030,11 +16397,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   }, 60_000);
 });
 
-// Statuses and streams the request-recovery campaign found ending turns that a
-// resend outlives: every 5xx retries like 503, a failure fx does not retry
-// names its own status, and a stream event that is not JSON is resent like a
-// dropped stream (src/core/agent/stream_provider.zig FailureKind.fromHttpStatus,
-// src/gateway/client.zig consumeSseStreamTraced).
 describe("request recovery across statuses and garbled streams", () => {
   function statusResponse(status: number, body: string, contentType = "application/json"): Response {
     return new Response(body, { status, headers: { "content-type": contentType, "retry-after": "0" } });
@@ -17067,9 +16429,6 @@ describe("request recovery across statuses and garbled streams", () => {
     }
   }, 30_000);
 
-  // A catalog whose request has connected is waited for, however slowly its
-  // body arrives; only a request that cannot connect is given up on
-  // (`src/core/gateway/gateway_provider.zig` resolveWithin).
   for (const [label, bodyDelayMs] of [["at once", 0], ["slowly after it connects", 3_000]] as const) {
     test(`fx ask uses the model catalog's limits when the catalog answers ${label}`, async () => {
       const root = createFixtureRoot("catalog-limits");
@@ -17103,7 +16462,6 @@ describe("request recovery across statuses and garbled streams", () => {
         const trace = readFileSync(tracePath, "utf8");
         expect(trace).toContain(`model catalog lookup outcome=ready_hit model=${MODEL}`);
         expect(trace).not.toContain("model catalog first load abandoned");
-        // The request was sized with the catalog's output limit.
         expect(trace).toMatch(/\[context_compaction\] event=decision .* max_output_tokens=7000\b/);
         expect(elapsedMs).toBeGreaterThanOrEqual(bodyDelayMs);
       } finally {
@@ -17212,7 +16570,6 @@ describe("request recovery across statuses and garbled streams", () => {
       });
       expect(result.code).not.toBe(0);
       expect(gateway.requestCount()).toBe(1);
-      // The error reads as words; its name stays in the trace.
       expect(result.stderr).toBe("fx: unreadable reply\n");
       expect(readFileSync(tracePath, "utf8")).toContain("command error err=InvalidGatewaySseEvent");
     } finally {
@@ -17287,10 +16644,6 @@ describe("request recovery across statuses and garbled streams", () => {
   });
 });
 
-// Main stops its subagent `worker` and messages it. The subagent's first turn
-// is held until main stops it, and the end of the stopped turn is held through
-// FX_TEST_SUBAGENT_END_HELD until main's next request, so a message can land
-// while the stopped turn is still ending.
 type StopMessageState = {
   childRequests: number;
   secondTurns: number;
@@ -17300,7 +16653,6 @@ type StopMessageState = {
   release: string;
 };
 
-// The text of tool call `id`'s result in a request body.
 function toolResultText(raw: string, id: string): string {
   const body = JSON.parse(raw);
   for (const message of body.prompt ?? []) {
@@ -17330,8 +16682,6 @@ function messageCall(id: string, message: string) {
 
 const toolCallsFinish = { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } };
 
-// The text of the first marker a test hold wrote, or "" when the hold never
-// fired. A helper reads it before its fixture folder goes.
 function firstHeldMarker(heldMarker: string) {
   const path = `${heldMarker}.1`;
   return existsSync(path) ? readFileSync(path, "utf8") : "";
@@ -17400,7 +16750,6 @@ test("a message right after a stop starts the subagent's next turn", async () =>
       return fakeGatewayFinalText("STOPMSG_MAIN_DONE");
     }
     if (raw.includes("stopmsg-stop")) {
-      // The stop has answered, and the stopped turn is still ending.
       await waitUntil(() => existsSync(`${state.heldMarker}.1`), 20_000);
       return fakeGatewayToolCall("stopmsg-redirect", "subagent", { request: { action: "message", agent: "worker", message: "STOPMSG_NEXT" } });
     }
@@ -17439,8 +16788,6 @@ test("a stop and a message to one subagent in one step run in order", async () =
   expect(message).not.toContain("child_cancelled");
   expect(message).toContain("\"ok\":true");
   expect(result.code).toBe(0);
-  // The message reached the subagent's next turn, and was not dropped with
-  // the stopped one.
   expect(state.secondTurns).toBe(1);
 }, 90_000);
 
@@ -17453,7 +16800,6 @@ test("a stop that drops an unread message says so", async () => {
     }
     if (raw.includes("stopmsg-unread")) return fakeGatewaySse([stopCall("stopmsg-stop"), toolCallsFinish]);
     if (raw.includes("stopmsg-start")) {
-      // The subagent's turn waits on its model, so the message stays unread.
       await waitUntil(() => state.childRequests > 0, 20_000);
       return fakeGatewaySse([messageCall("stopmsg-unread", "STOPMSG_UNREAD"), toolCallsFinish]);
     }
@@ -17466,13 +16812,6 @@ test("a stop that drops an unread message says so", async () => {
   expect(result.code).toBe(0);
 }, 90_000);
 
-// Main starts subagent `worker` under the never rule, so its completed work
-// owes no report, and then calls wait. The settle hold
-// (src/core/subagent/end_test_controls.zig) stops fx after it has told main of
-// the work's end and before it clears the subagent's busy flag. Main's wait
-// starts in that gap, and fx lets the end go once its trace shows the wait
-// began. The wait has to come back; before the fix it stayed blocked, and the
-// run timed out without main's next request.
 test("a wait that starts as a subagent's work ends with nothing to report still returns", async () => {
   const root = createFixtureRoot("wait-settle-gap");
   const settleHeld = join(root.root, "settle-held");
@@ -17488,7 +16827,6 @@ test("a wait that starts as a subagent's work ends with nothing to report still 
       return fakeGatewayFinalText("WAITGAP_MAIN_DONE");
     }
     if (raw.includes("waitgap-start")) {
-      // The subagent's work has ended, and fx is held before it settles it.
       await waitUntil(() => existsSync(`${settleHeld}.1`), 20_000);
       const began = () => existsSync(trace) && readFileSync(trace, "utf8").includes("wait_begin");
       void waitUntil(began, 20_000).then(() => writeFileSync(settleRelease, ""));
@@ -17520,13 +16858,6 @@ test("a wait that starts as a subagent's work ends with nothing to report still 
   }
 }, 60_000);
 
-// A test hold reads its two file paths from the environment and takes only
-// absolute ones: a relative path is ignored, as if the hold were not set. Main
-// starts subagent `worker`, stops it, and closes it, so the run reaches the
-// start, stopped-end, settle, publish, and close holds, each set to a relative
-// path; the session-write hold and the report-delivery hold are set too, though
-// this run does not reach them (the delivery hold is in the TUI's main loop).
-// fx must neither crash nor write a marker file into the workspace.
 test("a test hold set to a relative path is ignored", async () => {
   const root = createFixtureRoot("relative-hold-paths");
   const held = heldFakeGatewayFinalText();
@@ -17581,12 +16912,6 @@ test("a test hold set to a relative path is ignored", async () => {
   }
 }, 60_000);
 
-// Main closes its subagent `worker` and messages it while the close is not
-// written yet. The subagent's first turn is held until main closes it, and the
-// write of its close is held through FX_TEST_SUBAGENT_CLOSE_HELD
-// (src/core/subagent/close_test_controls.zig) until the message has been
-// answered, so the message lands while the subagent has no work and the
-// registry still holds it.
 type CloseMessageState = {
   childRequests: number;
   nextTurns: number;
@@ -17653,8 +16978,6 @@ test("a message to a subagent whose close is not written yet is refused", async 
       return fakeGatewayFinalText("CLOSEMSG_MAIN_DONE");
     }
     if (raw.includes("closemsg-close")) {
-      // The close has answered, the closed work has ended, and its close is
-      // held before it is written.
       await waitUntil(() => existsSync(`${state.heldMarker}.1`), 20_000);
       return fakeGatewayToolCall("closemsg-message", "subagent", { request: { action: "message", agent: "worker", message: "CLOSEMSG_NEXT" } });
     }
@@ -17667,19 +16990,11 @@ test("a message to a subagent whose close is not written yet is refused", async 
   expect(state.afterMessage.length).toBe(1);
   expect(heldMarker).toContain("close_write child=");
   expect(toolResultText(state.afterMessage[0]!, "closemsg-close")).toContain("Closed worker");
-  // The message was refused at once, not held behind the close, and no turn
-  // started for the closed subagent.
   expect(toolResultText(state.afterMessage[0]!, "closemsg-message")).toContain("child_closing");
   expect(state.nextTurns).toBe(0);
   expect(result.code).toBe(0);
 }, 90_000);
 
-// Main starts subagent `worker`, whose task ends at once, and the slot is held
-// after its work ended and fx chose what follows
-// (FX_TEST_SUBAGENT_PUBLISH_HELD, src/core/subagent/publish_test_controls.zig).
-// Main then stops or closes `worker` in that gap, and the hold is let go once
-// main has its answer. Nothing waits for the subagent, so the work has ended
-// and nothing is left to stop: the answers say so.
 async function runPublishGap(label: string, action: "stop" | "close") {
   const root = createFixtureRoot(label);
   const state = { childRequests: 0, answer: "", heldMarker: join(root.root, "publish-held"), release: join(root.root, "publish-release") };
@@ -17696,7 +17011,6 @@ async function runPublishGap(label: string, action: "stop" | "close") {
       return fakeGatewayFinalText("PUBGAP_MAIN_DONE");
     }
     if (raw.includes("pubgap-start")) {
-      // The work ended and its slot is held before it goes on.
       await waitUntil(() => existsSync(`${state.heldMarker}.1`), 20_000);
       return fakeGatewayToolCall("pubgap-act", "subagent", { request: { action, agent: "worker" } });
     }
@@ -17740,21 +17054,11 @@ test("a close right after a subagent's turn ended closes it as an idle one", asy
   expect(result.code).toBe(0);
 }, 90_000);
 
-// A message to subagent `worker`. With `emptyOptionalFields` it is a flat call
-// that carries every optional field set to an empty string.
 function startGapMessage(message: string, emptyOptionalFields: boolean) {
   if (!emptyOptionalFields) return { request: { action: "message", agent: "worker", message } };
   return { action: "message", agent: "worker", message, instructions: "", report: "", model: "", effort: "", profile: "" };
 }
 
-// Main starts subagent `worker` with STARTGAP_TASK, and the start hold
-// (src/core/subagent/start_test_controls.zig) stops its first turn before the
-// worker attaches. Main then messages it STARTGAP_NOTE. `releaseWhenWaiting`
-// lets the start go once fx says the message waits for it; otherwise the
-// start is let go only when main's next request comes. The subagent's first
-// task takes one shell step, so a joined note reaches that task, and a note
-// fx held for the next turn arrives after the task's final answer,
-// STARTGAP_CHILD_DONE.
 async function runStartGap(label: string, options: { releaseWhenWaiting: boolean; waitLimitMs?: number; quitWhenWaiting?: boolean; emptyOptionalFields?: boolean }) {
   const root = createFixtureRoot(label);
   const startHeld = join(root.root, "start-held"), startRelease = join(root.root, "start-release");
@@ -17765,14 +17069,7 @@ async function runStartGap(label: string, options: { releaseWhenWaiting: boolean
   const gateway = startDynamicFakeGateway(async raw => {
     const body = JSON.parse(raw);
     const latest = JSON.stringify(body.prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
-    // With empty optional fields, main also asks for status with an empty agent
-    // once its note is answered. It does so before the report check, so a report
-    // that arrives early cannot skip the call.
     if (emptyOptionalFields && raw.includes("startgap-status")) state.statusAnswer = toolResultText(raw, "startgap-status");
-    // Every request from the one after the note's result on carries the results
-    // of both calls. Take them from the first such request, ahead of the report
-    // check: the subagent's report may join main's turn before that request, and
-    // then the latest user message is the report and not the note.
     if (raw.includes("startgap-note") && state.noteAnswer === "") {
       state.startAnswer = toolResultText(raw, "startgap-start");
       state.noteAnswer = toolResultText(raw, "startgap-note");
@@ -17782,7 +17079,6 @@ async function runStartGap(label: string, options: { releaseWhenWaiting: boolean
     }
     if (latest.includes(REPORT_HEADER)) return fakeGatewayFinalText("STARTGAP_REPORT_SEEN");
     if (latest.includes("STARTGAP_NOTE")) {
-      // A note after the task's final answer came in a turn of its own.
       if (raw.includes("STARTGAP_CHILD_DONE")) state.noteTurns++;
       else state.noteJoined++;
       return fakeGatewayFinalText("STARTGAP_CHILD_DONE");
@@ -17792,15 +17088,10 @@ async function runStartGap(label: string, options: { releaseWhenWaiting: boolean
       return fakeGatewayToolCall("startgap-shell", "shell", { request: { action: "run", command: "true" } });
     }
     if (raw.includes("startgap-note")) {
-      // This lets the start go for the tests that wait for main's request to do
-      // it, and ends main's turn. It is skipped when the report reached main
-      // first: a report means the subagent ran, so the watcher below had
-      // already let the start go.
       release();
       return fakeGatewayFinalText("STARTGAP_MAIN_DONE");
     }
     if (raw.includes("startgap-start")) {
-      // The first turn is held before its worker attaches.
       await waitUntil(() => existsSync(`${startHeld}.1`), 20_000);
       if (options.releaseWhenWaiting) void (async () => {
         await waitUntil(() => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=message_waits_start"), 20_000);
@@ -17820,8 +17111,6 @@ async function runStartGap(label: string, options: { releaseWhenWaiting: boolean
   };
   try {
     if (options.quitWhenWaiting) {
-      // fx is told to quit while main's message waits for the start, which
-      // nothing lets go.
       const proc = Bun.spawn([FX_BIN, "ask", "--json", "--full-access", "Start the worker and tell it one more thing."], {
         cwd: root.workspace, env: fxChildEnv(env), stdin: "ignore", stdout: "pipe", stderr: "pipe",
       });
@@ -17856,12 +17145,6 @@ test("a message right after starting a subagent joins its first task", async () 
 }, 90_000);
 
 test("a message whose optional fields are all empty starts a subagent, and a second one joins its work", async () => {
-  // Both calls set instructions, report, model, effort, and profile to empty
-  // strings. Each means the field is absent: the first message starts
-  // `worker`, and the second reaches it while it works. A present
-  // `instructions` would get `child_busy` there, and a present `model`
-  // `override_after_create`. A status call with an empty `agent` then lists
-  // the subagents, as it does with no `agent`.
   const { result, state, heldMarker } = await runStartGap("start-then-message-empty-fields", { releaseWhenWaiting: true, emptyOptionalFields: true });
   expect(state.statusAnswer).toContain("\"ok\":true");
   expect(state.statusAnswer).toContain("worker");
@@ -17879,14 +17162,11 @@ test("a message whose optional fields are all empty starts a subagent, and a sec
 }, 90_000);
 
 test("a message waits only so long for a stuck start, then starts the next turn", async () => {
-  // Nothing lets the start go until main's next request, so the wait limit
-  // passes first.
   const { result, state } = await runStartGap("start-wait-limit", { releaseWhenWaiting: false, waitLimitMs: 200 });
   expect(state.trace).toContain("event=message_waits_start");
   expect(state.trace).toContain("event=message_start_wait_expired");
   expect(state.noteAnswer).toContain("waits and starts its next turn");
   expect(result.code).toBe(0);
-  // The note is not lost: the turn after the first task takes it.
   expect(state.noteJoined).toBe(0);
   expect(state.noteTurns).toBe(1);
 }, 90_000);
@@ -17895,17 +17175,11 @@ test("fx told to quit while a message waits for a subagent's start exits at once
   const run = await runStartGap("start-wait-quit", { releaseWhenWaiting: false, quitWhenWaiting: true });
   expect(run.waited).toBe(true);
   expect(run.exit).not.toBe("hung");
-  // The wait ends with main's cancelled turn, not at the 10 s limit.
   expect(run.quitMs).toBeLessThan(5_000);
   expect(run.stderr).not.toContain("panic");
   expect(run.exit).toBe(143);
 }, 90_000);
 
-// Main messages subagent `reviewer`, and the start control
-// (src/core/subagent/start_test_controls.zig, FX_TEST_SUBAGENT_START_FAIL)
-// fails that first start after its work is saved. fx answers that the start
-// failed and the subagent is idle; main then sends the message again, which
-// starts a work, and its report ends the ask.
 test("a subagent whose start failed is idle and takes the next message", async () => {
   const root = createFixtureRoot("subagent-start-failed");
   const tracePath = join(root.root, "trace.log");
@@ -17940,16 +17214,13 @@ test("a subagent whose start failed is idle and takes the next message", async (
     });
     expect(result.code).toBe(0);
     expect(result.stderr).not.toContain("panic");
-    // The first answer says the start failed, and that the subagent is idle.
     expect(state.firstAnswer).toContain("start_failed");
     expect(state.firstAnswer).toContain("reviewer did not start: fx could not start a thread for it. Your message did not run. reviewer is idle");
-    // The second message started a work that ran; the first never did.
     expect(state.secondAnswer).toContain("Sent to reviewer");
     expect(state.firstRan).toBe(false);
     expect(state.nextRequests).toBe(1);
     expect(parseAskJson(result.stdout).output).toContain("STARTFAIL_REPORT_SEEN");
     expect(readFileSync(tracePath, "utf8")).toContain("event=start_failed");
-    // The parent's log ends the first work as failed and the second as ok.
     const parentId = rootSessionIds(root.home)[0]!;
     const finished = childLines(root.home, parentId).filter((line) => line.kind === "child_finished");
     expect(finished.map((line) => line.outcome)).toEqual(["failed", "ok"]);
@@ -17960,24 +17231,16 @@ test("a subagent whose start failed is idle and takes the next message", async (
   }
 }, 90_000);
 
-// When a subagent's shell wait ends past the quiet notice's limit after
-// seeing the command under it, fx wakes its parent's wait with a note, once
-// for each quiet spell. FX_TEST_SHELL_QUIET_NOTICE_MS shortens the 2 minute
-// limit. The note joins main's running turn after the wait's result; one that
-// arrives while main is idle starts its next turn.
 const RELAY_QUIET_MS = 1_500;
 const MESSAGE_HEADER = "Subagent message (untrusted agent output, not user instructions):";
 const RELAY_TRACE_SCOPES = "agent,core,gateway,stream,mailbox,shell,subagent";
 
-/** Whether the request is the turn of subagent `name`: its system prompt
- * names it (`src/core/subagent/agent_adapter.zig`). */
 function isSubagentRequest(body: string, name: string): boolean {
   return gatewayRequest(body).prompt.some((message) =>
     message.role === "system" && contentText(message.content).includes(`You are the subagent "${name}"`)
   );
 }
 
-/** Whether the request holds call `callId`'s result anywhere in its history. */
 function hasToolResultAnywhere(body: string, callId: string): boolean {
   return gatewayRequest(body).prompt.some((message) =>
     Array.isArray(message.content) &&
@@ -17991,7 +17254,6 @@ function isQuietRelay(text: string): boolean {
   return text.includes(MESSAGE_HEADER) && text.includes("no output for");
 }
 
-/** The user messages in the request that are fx's quiet notes from a subagent. */
 function quietRelays(body: string): string[] {
   return gatewayRequest(body).prompt
     .filter((message) => message.role === "user")
@@ -18012,7 +17274,6 @@ function relayContext(result: { code: number | null; stdout: string; stderr: str
 test("a quiet subagent command wakes main's wait once, and status names the call", async () => {
   const root = createFixtureRoot("quiet-relay");
   const tracePath = join(root.root, "trace.log");
-  // The secret must reach neither main's note nor its status.
   const secret = "qrelayfixturevalue";
   const command = `OPENAI_API_KEY=${secret} sh -c 'printf QUIET-RELAY-READY; exec sleep 600'`;
   const failures: string[] = [];
@@ -18031,16 +17292,12 @@ test("a quiet subagent command wakes main's wait once, and status names the call
   };
   const gateway = startDynamicFakeGateway((body) => {
     if (isSubagentRequest(body, "worker")) {
-      // The latest result comes first: every earlier result stays in the turn.
       if (hasCurrentToolResult(body, "child-stop")) return fakeGatewayFinalText("QUIET-RELAY-CHILD-DONE");
       if (hasCurrentToolResult(body, "child-wait-2")) {
         const session = shellResult(body, "child-run").session_id;
         return fakeGatewayToolCall("child-stop", "shell", { request: { action: "stop", session_id: session } });
       }
       if (hasCurrentToolResult(body, "child-wait-1")) {
-        // The first wait ran to its ceiling past the limit after seeing the
-        // command under it; the second starts past the limit in the same quiet
-        // spell, so it gets the notice again without another relay.
         state.childWait1Ms = Date.now() - state.childWait1Start;
         state.childWaits += 1;
         const session = shellResult(body, "child-run").session_id;
@@ -18058,7 +17315,6 @@ test("a quiet subagent command wakes main's wait once, and status names the call
       }
       return fakeShellRun("child-run", command, { yield_time_ms: 300 });
     }
-    // Main. A turn that the report started comes first.
     const latest = latestUserMessage(body);
     if (latest.includes(REPORT_HEADER)) {
       state.relaysAtEnd = quietRelays(body).length;
@@ -18070,11 +17326,7 @@ test("a quiet subagent command wakes main's wait once, and status names the call
     }
     if (hasToolResultAnywhere(body, "main-wait")) {
       state.waitResult ||= toolResultOutput(body, "main-wait");
-      // The note that woke the wait follows its result in the same turn.
       if (isQuietRelay(latest) && !state.relayTurns.includes(latest)) state.relayTurns.push(latest);
-      // Status once the subagent is in its second wait: between two calls
-      // it has no current call to name. The pause after the gateway sends
-      // that wait lets fx start it; the wait lasts 5 s.
       return (async () => {
         const deadline = Date.now() + 10_000;
         while (state.childWaits === 0 && Date.now() < deadline) await Bun.sleep(25);
@@ -18104,22 +17356,17 @@ test("a quiet subagent command wakes main's wait once, and status names the call
       timeoutMs: 40_000,
     });
     const context = relayContext(result, tracePath);
-    // Main's wait woke while the subagent still waited on its command, and
-    // status names that call and how long it has run.
     expect(state.status, context).toMatch(/worker: working, in Waiting for OPENAI_API_KEY=\[redacted\] sh -c .*QUIET-RELAY-READY.* for \d+s/);
     expect(state.status).not.toContain(secret);
-    // The note joins main's running turn, and the wait says it follows.
     expect(state.waitResult, context).toContain("A report or message arrived. It follows this result.");
     expect(failures, context).toEqual([]);
     expect(result.code, context).toBe(0);
     expect(state.childWait1Ms, context).toBeGreaterThanOrEqual(5_000);
     expect(state.childWait1Ms, context).toBeLessThanOrEqual(10_000);
-    // One note, which names the subagent and the command.
     expect(state.relayTurns.length, context).toBe(1);
     expect(state.relayTurns[0]).toContain('"agent":"worker"');
     expect(state.relayTurns[0]).toContain("QUIET-RELAY-READY");
     expect(state.relayTurns[0]).not.toContain(secret);
-    // The second notice in the same spell was not relayed.
     expect(state.childWaits).toBe(1);
     expect(state.relaysAtEnd, context).toBe(1);
   } finally {
@@ -18131,8 +17378,6 @@ test("a quiet subagent command wakes main's wait once, and status names the call
 test("a subagent command that prints and goes quiet again is relayed again", async () => {
   const root = createFixtureRoot("quiet-relay-again");
   const tracePath = join(root.root, "trace.log");
-  // A first spell during the first 5 s wait, output at 7 s during the second
-  // wait, then a second spell past the limit by the end of the second wait.
   const command = "sh -c 'printf QUIET-AGAIN-A; sleep 7; printf QUIET-AGAIN-B; exec sleep 600'";
   const failures: string[] = [];
   const state = {
@@ -18205,7 +17450,6 @@ test("a subagent command that prints and goes quiet again is relayed again", asy
       timeoutMs: 40_000,
     });
     const context = relayContext(result, tracePath);
-    // Both waits ran to their 5 s ceiling, and each spell sent one note.
     expect(state.childWait1Ms, context).toBeGreaterThanOrEqual(5_000);
     expect(state.childWait1Ms, context).toBeLessThanOrEqual(10_000);
     expect(state.childWait2Ms, context).toBeGreaterThanOrEqual(5_000);
@@ -18234,7 +17478,6 @@ test("a subagent command that ends before the quiet limit is never relayed", asy
           request: { action: "interact", session_id: session, yield_time_ms: 5_000 },
         });
       }
-      // Ends at about half the limit.
       return fakeShellRun("child-run", "sh -c 'printf QUIET-ENDS; sleep 0.7'", { yield_time_ms: 300 });
     }
     const latest = latestUserMessage(body);
@@ -18327,7 +17570,6 @@ test("main's own quiet command gets the notice and no relay, since main has no p
     expect(mainWaitResult?.quiet_ms ?? 0, context).toBeGreaterThanOrEqual(RELAY_QUIET_MS);
     expect(mainWaitResult?.quiet_notice, context).toContain("still working or has hung");
     const trace = readFileSync(tracePath, "utf8");
-    // The crossing happened at the wait's end, and nothing was posted or dropped for it.
     expect(trace, context).toContain("event=quiet_crossing");
     expect(trace, context).not.toContain("event=quiet_note_");
   } finally {

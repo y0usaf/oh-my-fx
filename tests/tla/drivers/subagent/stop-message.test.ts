@@ -1,29 +1,3 @@
-// Runs the built fx along tests/tla/subagent/StopMessage.tla. The driver
-// plays main and every subagent: it writes main's steps from a walk, holds
-// every subagent turn until the walk finishes it, holds the start of every
-// turn through FX_TEST_SUBAGENT_START_HELD and the end of every stopped or
-// closed work through FX_TEST_SUBAGENT_END_HELD until the walk lets it go,
-// holds the slot of a work whose end the host has handled through
-// FX_TEST_SUBAGENT_PUBLISH_HELD, where an `install` action keeps it for a stop
-// or close of the walk to land before the next work's turn begins,
-// and has TLC check that what fx answered is a behavior of the model
-// (StopMessageTrace.tla). The driver acts for a subagent only after main's
-// step has run and every answer is in, so each walk is one ordered sequence
-// of observations. The one exception is a message to a turn that is still
-// starting: fx holds main's call until the turn begins, so the driver lets
-// the start go once fx says the message waits for it.
-//
-// Each finish and end also carries what fx told main about it: no report,
-// a report that says the subagent is idle, or a plain one (the idle= of
-// fx's report_queued trace line); and each message carries the idle
-// subagents its answer named when it started a new one.
-//
-//   bun test ./tests/tla/drivers/subagent/stop-message.test.ts
-//   FX_TLA_STOP_RANDOM=20 FX_TLA_STOP_SEED=7   adds 20 random walks
-//   FX_TLA_STOP_STRESS=40                       adds walks that stop and message 40 subagents in one step, that message 40 starting ones,
-//                                               and that start one more beside 40 idle ones
-//   FX_TLA_REPEAT=3                             runs each walk 3 times
-//   FX_BIN=<binary>                             drives another build
 import { expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -40,9 +14,6 @@ type Msg = [string, number];
 type Call = { op: Op; sub: string; msg: Msg | null; id: string };
 type Planned = { op: Op; sub: string };
 type Action = { main: Planned[] } | { finish: string } | { end: string } | { begin: string } | { install: string };
-// holdStarts keeps a new turn's start held until a message reaches it, a
-// begin action, or the end of the walk; otherwise each start is let go as
-// soon as main's step has answered.
 type Walk = { name: string; subs: string[]; actions: Action[]; holdStarts?: boolean };
 type Obs = {
   op: string;
@@ -52,10 +23,7 @@ type Obs = {
   count: number;
   calls: Array<{ op: Op; sub: string; msg: Msg | null }>;
   msgs: Msg[];
-  // A finish's or end's report: "none", "idle", or "plain".
   note: string;
-  // The idle subagents a message's answer named, and how many more it
-  // counted past them.
   named: string[];
   more: number;
 };
@@ -79,12 +47,8 @@ const main = (...calls: Planned[]): Action => ({ main: calls });
 const finish = (sub: string): Action => ({ finish: sub });
 const end = (sub: string): Action => ({ end: sub });
 const begin = (sub: string): Action => ({ begin: sub });
-// The stopped work ends and the host chooses the waiting messages as its next
-// work, which the slot is held at, so the next call lands before its turn
-// begins.
 const install = (sub: string): Action => ({ install: sub });
 
-// The named edge cases.
 const WALKS: Walk[] = [
   { name: "stop-then-message", subs: ["s1"], actions: [main(send("s1")), main(stop("s1")), main(send("s1")), end("s1"), finish("s1")] },
   { name: "stop-and-message-one-step", subs: ["s1"], actions: [main(send("s1")), main(stop("s1"), send("s1")), end("s1"), finish("s1")] },
@@ -100,7 +64,6 @@ const WALKS: Walk[] = [
   { name: "read-then-stop", subs: ["s1"], actions: [main(send("s1")), main(send("s1")), finish("s1"), main(stop("s1")), end("s1")] },
   { name: "second-stop-drops-waiting", subs: ["s1"], actions: [main(send("s1")), main(stop("s1")), main(send("s1")), main(stop("s1")), end("s1")] },
   { name: "close-working-then-message", subs: ["s1"], actions: [main(send("s1")), main(close("s1")), main(send("s1")), end("s1"), main(send("s1")), finish("s1")] },
-  // The start gap: main's message reaches a turn before it begins.
   { name: "message-while-starting", subs: ["s1"], holdStarts: true, actions: [main(send("s1")), main(send("s1")), finish("s1")] },
   { name: "two-messages-while-starting", subs: ["s1"], holdStarts: true, actions: [main(send("s1")), main(send("s1"), send("s1")), finish("s1")] },
   { name: "two-subagents-starting", subs: ["s1", "s2"], holdStarts: true, actions: [main(send("s1"), send("s2")), main(send("s1"), send("s2")), finish("s1"), finish("s2")] },
@@ -109,12 +72,9 @@ const WALKS: Walk[] = [
   { name: "close-while-starting", subs: ["s1"], holdStarts: true, actions: [main(send("s1")), main(close("s1")), end("s1")] },
   { name: "stop-and-message-while-starting", subs: ["s1"], holdStarts: true, actions: [main(send("s1")), main(stop("s1"), send("s1")), end("s1"), finish("s1")] },
   { name: "message-then-stop-while-starting", subs: ["s1"], holdStarts: true, actions: [main(send("s1")), main(send("s1"), stop("s1")), end("s1")] },
-  // The host chooses the waiting messages as the next work; a stop or close that
-  // lands before its turn begins drops that work with its messages, and says so.
   { name: "stop-between-works", subs: ["s1"], actions: [main(send("s1")), main(stop("s1")), main(send("s1")), install("s1"), main(stop("s1")), end("s1")] },
   { name: "stop-between-works-two-messages", subs: ["s1"], actions: [main(send("s1")), main(stop("s1")), main(send("s1"), send("s1")), install("s1"), main(stop("s1")), end("s1")] },
   { name: "close-between-works", subs: ["s1"], actions: [main(send("s1")), main(stop("s1")), main(send("s1")), install("s1"), main(close("s1")), end("s1")] },
-  // A new subagent's start names the idle ones, and only those.
   { name: "start-beside-idle", subs: ["s1", "s2"], actions: [main(send("s1")), finish("s1"), main(send("s2")), finish("s2")] },
   { name: "start-beside-working", subs: ["s1", "s2"], actions: [main(send("s1")), main(send("s2")), finish("s1"), finish("s2")] },
   {
@@ -124,7 +84,6 @@ const WALKS: Walk[] = [
   },
   { name: "start-beside-stopped", subs: ["s1", "s2"], actions: [main(send("s1")), main(stop("s1")), main(send("s2")), end("s1"), finish("s2")] },
   { name: "start-beside-closed", subs: ["s1", "s2"], actions: [main(send("s1")), finish("s1"), main(close("s1")), main(send("s2")), finish("s2")] },
-  // A message to a subagent that exists names none.
   { name: "message-idle-names-none", subs: ["s1", "s2"], actions: [main(send("s1")), main(send("s2")), finish("s1"), finish("s2"), main(send("s1")), finish("s1")] },
 ];
 
@@ -136,8 +95,6 @@ function rng(seed: number): () => number {
   };
 }
 
-// A random walk over two subagents. The driver skips an action fx gives it
-// no way to take (a finish without a held turn, an end without a held end).
 function randomWalk(seed: number): Walk {
   const next = rng(seed);
   const subs = ["s1", "s2"];
@@ -153,8 +110,6 @@ function randomWalk(seed: number): Walk {
     if (roll < 0.55) {
       const first: Planned = { op: next() < 0.6 ? "send" : next() < 0.9 ? "stop" : "close", sub: pick(subs) };
       const second: Planned = { op: next() < 0.6 ? "send" : "stop", sub: next() < 0.6 ? first.sub : pick(subs) };
-      // Two messages to one subagent in a step can both reach its first
-      // request when it was idle, which the model doesn't describe.
       if (next() < 0.5 || (first.op === "send" && second.op === "send" && first.sub === second.sub)) actions.push(main(first));
       else actions.push(main(first, second));
     } else if (roll < 0.8) actions.push(end(pick(subs)));
@@ -172,15 +127,12 @@ function stressWalk(count: number): Walk {
   };
 }
 
-// `count` subagents start and finish, then one more starts beside them all
-// idle: its answer names the first 8 and counts the rest.
 function stressNamesWalk(count: number): Walk {
   const idle = Array.from({ length: count }, (_, i) => `s${i + 1}`);
   const last = `s${count + 1}`;
   return { name: `stress-names-${count}`, subs: [...idle, last], actions: [main(...idle.map(send)), ...idle.map(finish), main(send(last)), finish(last)] };
 }
 
-// Every subagent is started and held, then messaged while it starts.
 function stressStartWalk(count: number): Walk {
   const subs = Array.from({ length: count }, (_, i) => `s${i + 1}`);
   return { name: `stress-start-${count}`, subs, holdStarts: true, actions: [main(...subs.map(send)), main(...subs.map(send)), ...subs.map(finish)] };
@@ -199,7 +151,6 @@ function allStrings(value: unknown, out: string[] = []): string[] {
   return out;
 }
 
-// The text of tool result `id` in a request body, or "" when it has none.
 function toolResultText(body: string, id: string): string {
   let found = "";
   const walk = (value: any) => {
@@ -222,13 +173,7 @@ function sendAnswer(text: string): string {
   return `other: ${text.slice(0, 160)}`;
 }
 
-// The idle subagents a message's answer named when it started a new one,
-// and how many more it counted past them.
-// The answer lists them one to a line, "- <name>" or "- <name>: <purpose>",
-// and "- and N more" last; a name never holds a colon.
 function idleNames(raw: string): { named: string[]; more: number } {
-  // The answer is read from the tool result's JSON text, where each line
-  // break is still escaped.
   const text = raw.replace(/\\n/g, "\n");
   const at = text.indexOf("Idle subagents, each with its own context:");
   if (at < 0) return { named: [], more: 0 };
@@ -283,14 +228,9 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
   const ending = new Set<string>();
   const closing = new Set<string>();
   const running = new Set<string>();
-  // Subagents whose current turn is held at its start, and those whose turn
-  // began but whose first model request the driver has not looked at.
   const starting = new Set<string>();
   const firstPending = new Set<string>();
-  // The messages that joined each subagent's turns, in the order fx took them.
   const joinedOrder = new Map<string, string[]>();
-  // Messages that started a turn: the turn has them from its start, and a
-  // stop can end it before it ever asks the model.
   const startTokens = new Set<string>();
   const nextMsg = new Map<string, number>();
   const readTokens = new Set<string>();
@@ -322,11 +262,8 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
   const publishMarker = join(root, "publish-held");
   const publishRelease = join(root, "publish-release");
   const publishReleased = new Set<number>();
-  // Subagents whose slot is held with its next work chosen, by the hold.
   const installed = new Map<string, number>();
-  // A walk without an install lets every end go through the publish hold at once.
   if (!walk.actions.some((a) => "install" in a)) writeFileSync(publishRelease, "");
-  // Set while main's step runs; a background release stops once it is false.
   let stepRunning = false;
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
@@ -337,8 +274,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     if (queue && queue.length > 0) queue.shift()!(tokens);
     else arrivals.set(sub, [...(arrivals.get(sub) ?? []), tokens]);
   };
-  // The next request of `sub` within `ms`, or null: a turn a stop ended
-  // may never have asked the model.
   const arrivalWithin = (sub: string, ms: number) => new Promise<string[] | null>((resolve) => {
     const queued = arrivals.get(sub);
     if (queued && queued.length > 0) {
@@ -367,10 +302,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
       resolve(tokens);
     }]);
   });
-  // The next request of `sub` that brings messages it has not read. A
-  // turn has its start message from the start, so a start message in a
-  // later request, such as the task of a turn stopped before it asked the
-  // model, is not a read.
   const nextRead = async (sub: string): Promise<string[]> => {
     for (;;) {
       const tokens = (await nextArrival(sub)).filter((t) => !startTokens.has(t));
@@ -391,17 +322,12 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     const ids = childIds(sub);
     return records().filter((r) => r.kind === "child_finished" && ids.has(r.child)).length;
   };
-  // How many reports of `sub`'s works fx has queued for main. The end of a
-  // finished work queues it before the work is idle, so a stop sent before
-  // that still finds the work running and says it stopped it.
   const reportsQueued = (sub: string) => {
     const log = join(root, "trace.log");
     if (!existsSync(log)) return 0;
     const ids = childIds(sub);
     return [...readFileSync(log, "utf8").matchAll(/event=report_queued to=main from=(\S+)/g)].filter((m) => ids.has(m[1]!)).length;
   };
-  // What the newest report of `sub`'s works told main: whether it said the
-  // subagent is idle (the idle= of fx's report_queued trace line).
   const reportNote = (sub: string): string => {
     const log = join(root, "trace.log");
     if (!existsSync(log)) return "plain";
@@ -410,15 +336,12 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
       .filter((m) => ids.has(m[1]!)).at(-1);
     return last?.[2] === "true" ? "idle" : "plain";
   };
-  // Whether fx's trace says the close of `sub` was written: it says "closed"
-  // once the registry has dropped the child.
   const closeWritten = (sub: string) => {
     const log = join(root, "trace.log");
     if (!existsSync(log)) return false;
     const ids = childIds(sub);
     return [...readFileSync(log, "utf8").matchAll(/event=closed child=(\S+)/g)].some((m) => ids.has(m[1]!));
   };
-  // The first held end of `sub` the walk has not released.
   const heldEnd = (sub: string): number | undefined => {
     const ids = childIds(sub);
     const held: number[] = [];
@@ -430,7 +353,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     }
     return held.sort((a, b) => a - b)[0];
   };
-  // The first held start of `sub` the walk has not released.
   const heldStart = (sub: string): number | undefined => {
     const ids = childIds(sub);
     const held: number[] = [];
@@ -442,15 +364,12 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     }
     return held.sort((a, b) => a - b)[0];
   };
-  // How many times fx said a message to `sub` waits for its turn to begin.
   const waitsStart = (sub: string) => {
     const log = join(root, "trace.log");
     if (!existsSync(log)) return 0;
     const ids = childIds(sub);
     return [...readFileSync(log, "utf8").matchAll(/event=message_waits_start child=(\S+)/g)].filter((m) => ids.has(m[1]!)).length;
   };
-  // The first held publish of `sub`'s end the walk has not released: its end hook
-  // has chosen what follows.
   const heldPublish = (sub: string): number | undefined => {
     const ids = childIds(sub);
     const held: number[] = [];
@@ -462,7 +381,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     }
     return held.sort((a, b) => a - b)[0];
   };
-  // The held slot goes on, and so does every later end.
   const releasePublish = (sub: string) => {
     const n = installed.get(sub);
     if (n === undefined) return;
@@ -482,9 +400,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     sub: "none", msg: null, answer: "none", count: 0, calls: [], msgs: [], note: "none", named: [], more: 0, ...o,
   });
   const push = (o: Partial<Obs> & { op: string }) => observations.push(row(o));
-  // A first request takes every message that joined its turn before it was
-  // sent, which can be in the middle of main's step: its read goes right
-  // after the last message it took, before a later stop of the same step.
   const pushRead = (sub: string, tokens: string[]) => {
     const taken = new Set(tokens.map((t) => JSON.stringify(parseToken(t))));
     let at = -1;
@@ -496,7 +411,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     else observations.splice(at + 1, 0, read);
   };
 
-  // The starting turn of `sub` begins: the driver lets its start go.
   const beginAction = async (sub: string) => {
     if (!starting.has(sub)) return;
     await releaseStart(sub);
@@ -504,9 +418,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     firstPending.add(sub);
     push({ op: "begin", sub });
   };
-  // The joined messages of `sub` that a turn took into a step
-  // (`feedback_applied` in fx's trace), matched to the joins in order: calls
-  // to one subagent run in order.
   const appliedTokens = (sub: string): string[] => {
     const log = join(root, "trace.log");
     if (!existsSync(log)) return [];
@@ -517,17 +428,11 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     const applied = new Set([...text.matchAll(/event=feedback_applied operation=(\S+)/g)].map((m) => m[1]!));
     return (joinedOrder.get(sub) ?? []).filter((_, i) => ops[i] !== undefined && applied.has(ops[i]!));
   };
-  // A turn that began asks the model first; a message that joined it before
-  // that request is read by it. A turn a stop of the same step ended may
-  // have asked before the stop, or never; its step can also have taken a
-  // message just before the stop ended it, with no request sent.
   const readFirst = async (sub: string) => {
     if (!firstPending.delete(sub)) return;
     const arrival = running.has(sub) ? await nextArrival(sub) : await arrivalWithin(sub, 1_000);
     const fresh = (arrival ?? []).filter((t) => !startTokens.has(t));
     if (!running.has(sub)) {
-      // Such a message is in the subagent's history from now on, so a later
-      // request that carries it brings nothing new.
       for (const t of appliedTokens(sub)) {
         if (readTokens.has(t) || fresh.includes(t)) continue;
         fresh.push(t);
@@ -541,10 +446,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     }
     pushRead(sub, fresh);
   };
-  // The stopped or closed work of `sub` ends; the messages waiting for it
-  // start its next turn, which starts held like any other.
-  // `keep` leaves the slot held where its end hook has chosen the next work, for a
-  // stop or close of the walk to land before the turn begins.
   const endAction = async (sub: string, keep = false) => {
     if (!ending.has(sub)) return;
     const before = finishedCount(sub);
@@ -554,7 +455,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     released.add(n);
     writeFileSync(`${release}.${n}`, "");
     if ((await poll(() => finishedCount(sub) > before, 15_000)) === undefined) throw new Error(`${walk.name}: ${sub}'s stopped work never finished`);
-    // A report, if the end owes one, is queued as the work finishes.
     await Bun.sleep(200);
     const note = reportsQueued(sub) > reportsBefore ? reportNote(sub) : "none";
     const wasClosing = closing.has(sub);
@@ -564,8 +464,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     waiting.get(sub)!.clear();
     push({ op: keep ? "end_gap" : "end", sub, note });
     if (wasClosing) {
-      // The close is written once nothing of the work runs, and the child is
-      // closing until then; the walk goes on only after fx says it is gone.
       if ((await poll(() => closeWritten(sub) || undefined, 15_000)) === undefined) throw new Error(`${walk.name}: ${sub}'s close was never written`);
       push({ op: "write_close", sub });
     }
@@ -587,7 +485,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
       readTokens.add(t);
     }
   };
-  // The running turn of `sub` answers: it reads what joined it, or ends.
   const finishAction = async (sub: string) => {
     if (starting.has(sub)) {
       await beginAction(sub);
@@ -608,7 +505,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     }
     if ((await poll(() => finishedCount(sub) > before, 15_000)) === undefined) throw new Error(`${walk.name}: ${sub}'s turn never ended`);
     if ((await poll(() => reportsQueued(sub) > reportsBefore, 15_000)) === undefined) throw new Error(`${walk.name}: ${sub}'s finished work queued no report`);
-    // The work publishes its end just after queuing the report.
     await Bun.sleep(200);
     running.delete(sub);
     push({ op: "finish", sub, note: reportNote(sub) });
@@ -648,19 +544,13 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
           if (call.op === "close") closing.add(s);
           held.delete(s);
           running.delete(s);
-          // A stopped turn that never began: its start goes, with no begin.
           if (starting.has(s)) await releaseStart(s);
         }
         unread.get(s)!.clear();
         waiting.get(s)!.clear();
-        // The slot held with its next work chosen goes on and finds the work
-        // stopped: no turn begins.
         releasePublish(s);
       }
     }
-    // A turn the step started begins now unless the walk holds starts. A
-    // turn that began during the step, or begins now, then reads what joined
-    // it before its first request.
     for (const s of startedNow) if (!walk.holdStarts) await beginAction(s);
     for (const s of walk.subs) if (!walk.holdStarts && starting.has(s)) await beginAction(s);
     for (const s of walk.subs) await readFirst(s);
@@ -709,8 +599,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
           push({ op: "step", calls: calls.map(({ op, sub, msg }) => ({ op, sub, msg })) });
           pending = calls;
           stepRunning = true;
-          // fx holds a message to a starting turn until the turn begins:
-          // once it says so, the driver lets the start go.
           for (const s of new Set(calls.filter((c) => c.op === "send" && starting.has(c.sub)).map((c) => c.sub))) {
             const before = waitsStart(s);
             void (async () => {
@@ -782,7 +670,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
   clearTimeout(timer);
   releaseAll();
   gateway.stop();
-  // Every message main sent was read, refused, or counted in a drop.
   const readCount = new Set([...readTokens, ...startTokens]).size;
   const accounted = sentCount === readCount + refusedCount + droppedCount
     ? null
@@ -883,8 +770,6 @@ for (const walk of walks) {
   }
 }
 
-// The trace check rejects a walk that fx would show if one of the fixes were
-// missing, so an accepted walk means something.
 test("the trace check rejects planted changes to a walk", async () => {
   const dir = join(artifacts, "stop-message", "planted");
   const base = (name: string) => {
@@ -895,26 +780,17 @@ test("the trace check rejects planted changes to a walk", async () => {
   const subs = ["s1"];
   expect(await checkTrace(base("stop-then-message"), subs, join(dir, "kept"))).toBe("ACCEPTED");
   const planted: Record<string, Obs[]> = {};
-  // A message after the stop refused, as fx did before.
   planted.refused = base("stop-then-message").map((o) => o.op === "send" && o.answer === "waits" ? { ...o, answer: "refused" } : o);
-  // In one step, the message joined the turn before the stop ended it.
   planted["joined-before-stop"] = base("stop-and-message-one-step").map((o) =>
     o.op === "send" && o.answer === "waits" ? { ...o, answer: "joined" } : o.op === "stop" ? { ...o, count: 1 } : o);
-  // The stop left the unread message out of its count.
   planted.uncounted = base("message-then-stop-one-step").map((o) => o.op === "stop" ? { ...o, count: 0 } : o);
-  // The stopped turn's end dropped the waiting message.
   planted["lost-at-end"] = base("stop-then-message").map((o) => o.op === "begin" ? { ...o, msgs: [] } : o);
-  // A message to a starting turn waited for the next one, as fx did before.
   planted["start-next-turn"] = base("message-while-starting").map((o) =>
     o.op === "send" && o.answer === "joined" ? { ...o, answer: "waits" } : o);
-  // The message joined the turn before the turn began.
   const early = base("message-while-starting");
   const at = early.findIndex((o) => o.op === "begin");
   planted["joined-before-begin"] = [...early.slice(0, at), early[at + 1]!, early[at]!, ...early.slice(at + 2)];
-  // A message started a new subagent before the close was written, which
-  // fx's mark forbids: the close's write is missing from the walk.
   planted["started-before-close-written"] = base("close-working-then-message").filter((o) => o.op !== "write_close");
-  // The stop of the next work the host chose left its messages out of the count.
   expect(await checkTrace(base("stop-between-works"), subs, join(dir, "kept-between"))).toBe("ACCEPTED");
   planted["between-uncounted"] = base("stop-between-works").map((o) => o.op === "stop" && o.count > 0 ? { ...o, count: 0 } : o);
   planted["between-close-uncounted"] = base("close-between-works").map((o) => o.op === "close" && o.count > 0 ? { ...o, count: 0 } : o);
@@ -924,13 +800,9 @@ test("the trace check rejects planted changes to a walk", async () => {
   const pair = ["s1", "s2"];
   expect(await checkTrace(base("start-beside-idle"), pair, join(dir, "kept-idle"))).toBe("ACCEPTED");
   const idle: Record<string, Obs[]> = {};
-  // A finished turn's report did not say its subagent is idle, as fx did before.
   idle["plain-when-idle"] = base("start-beside-idle").map((o) => o.op === "finish" ? { ...o, note: "plain" } : o);
-  // A new subagent's start named no idle subagent, as fx did before.
   idle["names-missing"] = base("start-beside-idle").map((o) => o.op === "send" && o.named.length > 0 ? { ...o, named: [] } : o);
-  // A new subagent's start named one that was still working.
   idle["names-working"] = base("start-beside-working").map((o) => o.op === "send" && o.sub === "s2" ? { ...o, named: ["s1"] } : o);
-  // A main stop's end sent a report.
   idle["report-after-stop"] = base("start-beside-stopped").map((o) => o.op === "end" ? { ...o, note: "idle" } : o);
   for (const [name, observations] of Object.entries(idle)) {
     expect(`${name}: ${await checkTrace(observations, pair, join(dir, name))}`).toBe(`${name}: REJECTED`);

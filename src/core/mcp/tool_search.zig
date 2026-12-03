@@ -18,13 +18,10 @@ const McpTool = catalog_state.McpTool;
 
 const server_not_found_output = "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null,\"state\":\"server_not_found\"}";
 
-/// The page a search names no configured server for.
 pub fn renderServerNotFound(alloc: Allocator) ![]u8 {
     return alloc.dupe(u8, server_not_found_output);
 }
 
-/// `page`, a search's JSON object, with why each server it couldn't look in
-/// was skipped, so a model that found nothing hears why. Takes `page`.
 pub fn withUnavailable(alloc: Allocator, page: []u8, reasons: []const []const u8) ![]u8 {
     if (page.len == 0 or page[page.len - 1] != '}') return page;
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -44,7 +41,6 @@ pub fn withUnavailable(alloc: Allocator, page: []u8, reasons: []const []const u8
 test "a page that matched nothing names the servers the search couldn't look in" {
     const alloc = std.testing.allocator;
     const page = try alloc.dupe(u8, "{\"tools\":[],\"count\":0}");
-    // Text for the model is encoded as everywhere else on the page.
     const out = try withUnavailable(alloc, page, &.{ "MCP server 'linear' needs a login.", "MCP server 'say \"hi\"' is unavailable: it did not start" });
     defer alloc.free(out);
     try std.testing.expectEqualStrings(
@@ -53,8 +49,6 @@ test "a page that matched nothing names the servers the search couldn't look in"
     );
 }
 
-/// One tool a search may return. The strings and the tool are borrowed for
-/// the search.
 pub const Candidate = struct {
     server_name: []const u8,
     instructions: ?[]const u8,
@@ -62,19 +56,12 @@ pub const Candidate = struct {
     binding: tool_mcp_runtime.Binding,
 };
 
-/// Whether a tool may appear in a search at all: no rule denies it, and the
-/// model's text projection keeps its names intact.
 pub fn searchable(scratch: Allocator, permission_rules: types.PermissionRuleSet, server_name: []const u8, tool: *const McpTool) !bool {
     if (permissions.rulesDenyAllTargetsForPermission(permission_rules, tool.prefixed_name)) return false;
     return try tool_result_limits.modelProjectionPreservesText(scratch, server_name) and
         try tool_result_limits.modelProjectionPreservesText(scratch, tool.prefixed_name);
 }
 
-/// Ranks `candidates` for `request` and renders the page the model sees,
-/// within the search and schema budgets. A tool whose schema the search loads
-/// is marked `schema_loaded`; its schema carries the whole description, so a
-/// shortened one on the page is not reported as truncated. `matched`, when
-/// given, receives the index of every ranked candidate.
 pub fn rank(
     alloc: Allocator,
     candidates: []const Candidate,
@@ -130,9 +117,6 @@ pub fn rank(
         if (matched) |out| out.appendAssumeCapacity(match.document_index);
     }
 
-    // Schemas are chosen before the page is rendered, so the page can say
-    // which tools this search loads in full. A search that puts the schemas
-    // in its result loads none.
     var loads = if (request.load_schemas and !request.schemas_in_result)
         try SchemaLoads.init(alloc, matches, limits)
     else
@@ -161,8 +145,6 @@ pub fn rank(
         0,
         false,
     );
-    // Arguments go from the last row first, so every row found stays on the
-    // page before any of them is left out.
     if (arguments) |rows| while (full.len > effective_bytes and rows.dropLast(matches.len)) {
         alloc.free(full);
         full = try renderSearchResult(alloc, matches, matches.len, page.total_matches, full_cursor, limits.mcp_description_bytes, limits.mcp_search_result_bytes, &loads, arguments, 0, false);
@@ -196,8 +178,6 @@ pub fn rank(
             alloc.free(candidate);
             shown -= 1;
         }
-        // With fewer rows, the first ones may have room for their arguments
-        // again.
         if (arguments) |rows| {
             const cursor = try page.cursorAfter(alloc, shown);
             defer if (cursor) |value| alloc.free(value);
@@ -212,10 +192,6 @@ pub fn rank(
     return tool_mcp_runtime.SearchResult{ .model_output = output, .notice = notice, .selected_tools = selected };
 }
 
-/// Gives the first `shown` rows of a page their arguments back, in order,
-/// while the page stays within `effective_bytes`, up to the first row that
-/// doesn't fit. Takes `output`, the page without them, and returns the page
-/// with the most rows' arguments; the caller owns it.
 fn restoreArguments(
     alloc: Allocator,
     rows: *ArgumentRows,
@@ -251,14 +227,8 @@ fn appendSearchNotice(alloc: Allocator, notice: *?[]u8, message: []const u8) !vo
     notice.* = combined;
 }
 
-/// Which rows of a search page carry their tool's input schema as
-/// `arguments`. A row can when its schema is valid JSON within the one-tool
-/// `mcp_selected_schema_bytes` budget; a page over its byte budget gives the
-/// arguments up from the last row first.
 const ArgumentRows = struct {
-    /// Whether the row's schema can be shown at all.
     eligible: []bool,
-    /// Whether the row shows it now.
     shown: []bool,
 
     fn init(alloc: Allocator, matches: []const Candidate, limits: context_limits.Values) !ArgumentRows {
@@ -278,8 +248,6 @@ const ArgumentRows = struct {
         rows.* = undefined;
     }
 
-    /// Takes the arguments off the last of the first `count` rows that shows
-    /// them. False when none does.
     fn dropLast(rows: *ArgumentRows, count: usize) bool {
         var index = count;
         while (index > 0) {
@@ -292,8 +260,6 @@ const ArgumentRows = struct {
         return false;
     }
 
-    /// Shows row `index`'s arguments again. False when it can't have them or
-    /// already shows them.
     fn restore(rows: *ArgumentRows, index: usize) bool {
         if (!rows.eligible[index] or rows.shown[index]) return false;
         rows.shown[index] = true;
@@ -306,29 +272,18 @@ const ArgumentRows = struct {
     }
 };
 
-/// What a search row says about its tool's arguments.
 const ArgumentsField = enum {
-    /// Nothing: the search doesn't put arguments in its result.
     none,
-    /// `arguments`, the tool's input schema.
     shown,
-    /// `open_for_arguments`: the row has no room for them.
     omitted,
 };
 
-/// The schemas a search loads, one entry per match. The budget is spent in
-/// match order and stops at the first schema that doesn't fit, so the loads
-/// among the first `n` matches are the ones a page showing only those makes.
 const SchemaLoads = struct {
     entries: []Entry,
-    /// The match the budget ran out on.
     exhausted_at: ?usize = null,
 
     const Entry = struct {
-        /// The schema the search loads, or null when it was rejected or the
-        /// budget ran out first.
         tool: ?tool_mcp_runtime.SelectedTool = null,
-        /// The notice the schema's projection raised.
         notice: ?[]u8 = null,
     };
 
@@ -361,7 +316,6 @@ const SchemaLoads = struct {
         return loads;
     }
 
-    /// Loads nothing: every match keeps its whole description on the page.
     fn none(alloc: Allocator, count: usize) !SchemaLoads {
         const entries = try alloc.alloc(Entry, count);
         @memset(entries, .{});
@@ -381,7 +335,6 @@ const SchemaLoads = struct {
         return loads.entries[index].tool != null;
     }
 
-    /// Appends the notices of the first `shown` matches, in match order.
     fn appendNotices(loads: *const SchemaLoads, alloc: Allocator, shown: usize, notice: *?[]u8) !void {
         for (loads.entries[0..shown], 0..) |entry, index| {
             if (entry.notice) |message| try appendSearchNotice(alloc, notice, message);
@@ -391,8 +344,6 @@ const SchemaLoads = struct {
         }
     }
 
-    /// Hands over the schemas loaded among the first `shown` matches. Caller
-    /// owns the slice and its tools.
     fn take(loads: *SchemaLoads, alloc: Allocator, shown: usize) ![]const tool_mcp_runtime.SelectedTool {
         var count: usize = 0;
         for (loads.entries[0..shown]) |entry| count += @intFromBool(entry.tool != null);
@@ -458,7 +409,6 @@ fn renderSearchNotice(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     for (matches[0..selected_count], 0..) |match, index| {
-        // A loaded tool's schema carries its whole description.
         if (loads.loaded(index)) continue;
         const tool = match.tool;
         const encoded_description = try encodeScalarAlloc(alloc, tool.description);
@@ -490,8 +440,6 @@ fn writeToolMetadataJson(
     writer: *std.Io.Writer,
     match: Candidate,
     description_limit: context_limits.Resolved,
-    /// The search loads this tool's schema, which carries its whole
-    /// description, so a shortened one here is only a preview.
     schema_loaded: bool,
     arguments: ArgumentsField,
 ) !void {
@@ -526,7 +474,6 @@ fn writeToolMetadataJson(
     }
     switch (arguments) {
         .none => {},
-        // Valid JSON, checked when the rows were chosen.
         .shown => {
             try writer.writeAll(",\"arguments\":");
             try writer.writeAll(tool.input_schema_json);
@@ -557,7 +504,6 @@ fn boundedEncodedScalar(alloc: Allocator, value: []const u8, max_bytes: usize) !
 const encodeScalarAlloc = model_context_encoding.scalarAlloc;
 const writeEncodedJsonScalar = model_context_encoding.writeJsonScalar;
 
-/// Whether `query` names `identity` as a whole word, ignoring case.
 pub fn queryContainsCompleteIdentity(query: []const u8, identity: []const u8) bool {
     if (identity.len == 0 or identity.len > query.len) return false;
 
@@ -573,13 +519,10 @@ pub fn queryContainsCompleteIdentity(query: []const u8, identity: []const u8) bo
 }
 
 pub const AuthenticationRequired = union(enum) {
-    /// What the user runs to sign in.
     oauth: []const u8,
-    /// The variable to set before starting fx.
     bearer_environment: []const u8,
 };
 
-/// The page a search returns when the server it names needs a sign-in.
 pub fn writeAuthenticationRequired(alloc: Allocator, server_name: []const u8, required: AuthenticationRequired) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -602,13 +545,10 @@ pub fn writeAuthenticationRequired(alloc: Allocator, server_name: []const u8, re
     return try out.toOwnedSlice();
 }
 
-/// What a server held back for an unset variable says, in the words `toolbox open` and a command's
-/// `list` and `search` share. The server needs no login, so none is mentioned.
 pub fn missingEnvironmentText(alloc: Allocator, server_name: []const u8, variable: []const u8) Allocator.Error![]u8 {
     return alloc.print("MCP server '{s}' needs {s} set before fx starts.", .{ server_name, variable });
 }
 
-/// The page a search returns when the server it names is down.
 pub fn writeServerFailure(alloc: Allocator, server_name: []const u8, failure: []const u8) ![]u8 {
     const message = try alloc.print("MCP server '{s}' is unavailable: {s}", .{ server_name, failure });
     defer alloc.free(message);
@@ -622,9 +562,6 @@ pub fn writeServerFailure(alloc: Allocator, server_name: []const u8, failure: []
     return try out.toOwnedSlice();
 }
 
-/// A search by a subagent whose view of the session's servers has changed
-/// under it: nothing, and why. Its `state` and `error` go to the model as the
-/// search of a server that is down gives them.
 pub fn writeServersChanged(alloc: Allocator, reason: []const u8) ![]u8 {
     const message = try alloc.print("MCP search is not available to this work: {s}", .{reason});
     defer alloc.free(message);
@@ -663,7 +600,6 @@ test "MCP search names why the server it names is down" {
 const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 
-/// Three tools on one server, searched by its inventory.
 const SearchFixture = struct {
     names: [3][9]u8 = .{ "mcp_srv_a".*, "mcp_srv_b".*, "mcp_srv_c".* },
     descriptions: [3][3000]u8 = undefined,
@@ -671,8 +607,6 @@ const SearchFixture = struct {
     tools: [3]McpTool = undefined,
     candidates: [3]Candidate = undefined,
 
-    /// Points the tools at the fixture's own storage, so it stays in place
-    /// after.
     fn init(f: *SearchFixture, description_bytes: [3]usize) void {
         for (&f.tools, &f.candidates, &f.names, &f.descriptions, description_bytes) |*tool, *candidate, *name, *description, len| {
             @memset(description, 'd');
@@ -720,7 +654,6 @@ test "MCP search marks the tools it loads and doesn't call their descriptions tr
         try std.testing.expect(tool.object.get("schema_loaded").?.bool);
         try std.testing.expect(tool.object.get("context_limit") == null);
         try std.testing.expect(tool.object.get("purpose") == null);
-        // The page shows a preview; the loaded schema carries all of it.
         const full = f.fullDescription(name);
         try std.testing.expect(tool.object.get("description").?.string.len <= context_limits.Name.mcp_description_bytes.defaultBytes());
         try std.testing.expect(std.mem.find(u8, selectedNamed(result, name).?.schema_json, full) != null);
@@ -732,7 +665,6 @@ test "MCP search still reports a description truncated when the schema budget le
     var f: SearchFixture = .{};
     f.init(.{ 3000, 3000, 3000 });
     var limits: context_limits.Values = .{};
-    // Room for one of the schemas, not two.
     limits.mcp_selected_schema_bytes = .{ .value = .{ .bytes = 4096 }, .source = .command_line };
     var result = try f.search(alloc, limits);
     defer result.deinit(alloc);
@@ -793,7 +725,6 @@ fn searchUnderPressure(alloc: Allocator) !void {
     var limits: context_limits.Values = .{};
     limits.mcp_selected_schema_bytes = .{ .value = .{ .bytes = 4096 }, .source = .command_line };
     limits.mcp_search_result_bytes = .{ .value = .{ .bytes = 1800 }, .source = .command_line };
-    // The page's writer reports a failed allocation as WriteFailed.
     var result = f.search(alloc, limits) catch |err| return switch (err) {
         error.WriteFailed => error.OutOfMemory,
         else => err,
@@ -806,9 +737,6 @@ test "MCP search frees every loaded schema and notice when memory runs out partw
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, searchUnderPressure, .{});
 }
 
-/// Text a server may send in a description: plain words, the characters the
-/// model encoding escapes, and multibyte UTF-8, so a cut can land inside a
-/// sequence or an entity.
 const fuzz_text_pieces = [_][]const u8{ "a", "word ", "&", "<", ">", "\"", "\\", "\n", "\x01", "\u{e9}", "\u{20ac}", "\u{6f22}", "\u{1f600}", "&amp;", "</tool>" };
 
 fn fuzzText(smith: *std.testing.Smith, buffer: []u8) []u8 {
@@ -888,11 +816,6 @@ fn fuzzSearchPage(_: void, smith: *std.testing.Smith) !void {
     try expectConsistentSearchPage(alloc, result, tools[0..count], instructions, limits);
 }
 
-/// The page, its notice, and its loaded schemas agree: each tool the page
-/// marks loaded is the next loaded schema, which carries the tool's whole
-/// description, and only a tool left unloaded is called truncated. With the
-/// server's instructions after it, the schema's description drops its
-/// trailing whitespace, as `selected_schema.project` writes it.
 fn expectConsistentSearchPage(
     alloc: Allocator,
     result: tool_mcp_runtime.SearchResult,
@@ -966,7 +889,6 @@ test "a search with arguments in its result gives each row its tool's input sche
     f.init(.{ 100, 100, 100 });
     var result = try searchWithArguments(&f, alloc, .{});
     defer result.deinit(alloc);
-    // Nothing is loaded for the next step: the tools fx sends never change.
     try std.testing.expectEqual(@as(usize, 0), result.selected_tools.len);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
     defer parsed.deinit();
@@ -983,12 +905,10 @@ test "a page with room for one row's arguments keeps every row and gives them to
     const alloc = std.testing.allocator;
     var f: SearchFixture = .{};
     f.init(.{ 100, 100, 100 });
-    // The page with no arguments at all: no schema fits the one-tool budget.
     var none_limits: context_limits.Values = .{};
     none_limits.mcp_selected_schema_bytes = .{ .value = .{ .bytes = 1 }, .source = .command_line };
     var none = try searchWithArguments(&f, alloc, none_limits);
     defer none.deinit(alloc);
-    // A row's arguments take this much more room than its open_for_arguments.
     const extra = ",\"arguments\":{\"type\":\"object\"}".len - ",\"open_for_arguments\":true".len;
     var limits: context_limits.Values = .{};
     limits.mcp_search_result_bytes = .{ .value = .{ .bytes = none.model_output.len + extra }, .source = .command_line };
@@ -1043,12 +963,9 @@ test "at every page budget, the rows that show arguments come first, have no roo
         var without = false;
         for (tools) |tool| {
             const has = tool.object.get("arguments") != null;
-            // Exactly one of the two, and no row with arguments after one without.
             try std.testing.expect(has != (tool.object.get("open_for_arguments") != null));
             if (has) try std.testing.expect(!without) else without = true;
         }
-        // The first row without arguments had no room for them: every schema
-        // here is valid, so its arguments would have put the page over.
         if (without) try std.testing.expect(result.model_output.len + extra > budget);
         try std.testing.expectEqual(@as(usize, 0), result.selected_tools.len);
     }

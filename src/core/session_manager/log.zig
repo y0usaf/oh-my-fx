@@ -1,13 +1,3 @@
-//! L1: one append-only log file.
-//!
-//! Owns the line format's frame (the CRC32C field), the seq check, the batch
-//! append, the torn-tail cut on open, and bounded forward and backward reads.
-//! It knows nothing of event meanings beyond `v`, `seq`, `kind` and `crc`.
-//!
-//! The pure core is `appendLine`, `checkLine` and `Scanner`: bytes in, values
-//! out, no I/O. `Log`, `ForwardReader` and `BackwardReader` are the thin
-//! effectful shell over L0.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const schema = @import("schema.zig");
@@ -17,22 +7,13 @@ const trace = if (storage.hooks) @import("trace.zig") else struct {};
 
 const hooks = storage.hooks;
 
-/// The hard cap on one line, newline included. The adapter moves large
-/// bodies into blobs well below it.
 pub const max_line_bytes: usize = 4 << 20;
 
-/// Reads move through a file in blocks of this size.
 const block_bytes: usize = 64 << 10;
 
 const crc_field = ",\"crc\":\"";
-/// `,"crc":"` plus 8 hex digits plus `"}` plus the newline.
 const crc_suffix_len = crc_field.len + 8 + "\"}\n".len;
 
-/// CRC32C (Castagnoli, reflected, polynomial 0x82F63B78), matching
-/// `std.hash.crc.@"CRC-32/ISCSI"`. Uses ARMv8 `crc32cx`/`crc32cb` instructions on
-/// aarch64 targets with the `crc` feature and an eight-table path ("slicing by
-/// 8") on other targets. Every line of a resume and every page read is
-/// checked, so this is on the hot path.
 fn crc32c(bytes: []const u8) u32 {
     if (comptime builtin.target.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.target.cpu.features, .crc)) {
         var c: u32 = 0xFFFF_FFFF;
@@ -67,8 +48,6 @@ fn crc32c(bytes: []const u8) u32 {
     return ~c;
 }
 
-/// `crc_tables[0]` is the byte-at-a-time table; table k advances a byte
-/// through k more zero bytes.
 const crc_tables: [8][256]u32 = blk: {
     @setEvalBranchQuota(20_000);
     var tables: [8][256]u32 = undefined;
@@ -85,14 +64,8 @@ const crc_tables: [8][256]u32 = blk: {
     break :blk tables;
 };
 
-// ---------------------------------------------------------------------------
-// Pure core: framing
-
 pub const FrameError = error{ OutOfMemory, TooLarge };
 
-/// Appends one complete line to `out`: the header, `body`, the checksum and
-/// the newline. `body` is empty or JSON fields that each start with `,`.
-/// On error, `out` is left as it was.
 pub fn appendLine(
     gpa: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -109,8 +82,6 @@ pub fn appendLine(
     try sealFrame(gpa, out, start);
 }
 
-/// Appends any checksummed line: `payload` is a JSON object without its
-/// closing brace. The index uses this frame for its own records.
 pub fn appendFramed(gpa: std.mem.Allocator, out: *std.ArrayList(u8), payload: []const u8) FrameError!void {
     std.debug.assert(payload.len > 0 and payload[0] == '{');
     const start = out.items.len;
@@ -125,8 +96,6 @@ fn sealFrame(gpa: std.mem.Allocator, out: *std.ArrayList(u8), start: usize) Fram
     if (out.items.len - start > max_line_bytes) return error.TooLarge;
 }
 
-/// Checks one line, newline included: size, frame, checksum and header.
-/// A line passes only if every check passes.
 pub fn checkLine(line: []const u8) error{BadLine}!schema.Header {
     const payload = try checkFrame(line);
     const header = schema.parseHeader(payload) catch return error.BadLine;
@@ -135,8 +104,6 @@ pub fn checkLine(line: []const u8) error{BadLine}!schema.Header {
     return header;
 }
 
-/// Checks the frame of any line, newline included: size, the checksum field
-/// and the checksum. Returns the payload, the bytes before `,"crc":"`.
 pub fn checkFrame(line: []const u8) error{BadLine}![]const u8 {
     if (line.len < crc_suffix_len or line.len > max_line_bytes) return error.BadLine;
     const payload_len = line.len - crc_suffix_len;
@@ -148,7 +115,6 @@ pub fn checkFrame(line: []const u8) error{BadLine}![]const u8 {
     return line[0..payload_len];
 }
 
-/// The kind fields of a checked line: between the header and the checksum.
 pub fn lineBody(line: []const u8, header: schema.Header) []const u8 {
     return line[header.len .. line.len - crc_suffix_len];
 }
@@ -166,35 +132,18 @@ fn parseHex32(digits: *const [8]u8) ?u32 {
     return value;
 }
 
-// ---------------------------------------------------------------------------
-// Pure core: scanning
-
 const Verdict = union(enum) {
-    /// Every line is good and the file ends with a newline.
     clean,
-    /// The final line is incomplete or fails a check. It never counted:
-    /// a writable open cuts the file at `cut_at`.
     torn: struct { cut_at: u64 },
-    /// A bad line, or a seq gap, before the final line. The session is
-    /// readable only up to the last good line, and nothing is skipped.
     corrupt: struct { at: u64 },
-    /// A line from a newer format version. The session opens read-only.
     newer_version: struct { at: u64, v: u32 },
 };
 
-/// Feed complete lines in file order, then `finish` with the length of any
-/// bytes after the last newline. This is the one place that decides torn
-/// versus corrupt.
 const Scanner = struct {
-    /// Expected seq of the next line; null until the first good line when
-    /// the scan starts in the middle of a file.
     next_seq: ?u64,
-    /// Offset just past the last good line.
     good_end: u64,
-    /// Seq of the last good line; 0 before the first.
     last_seq: u64 = 0,
     good_lines: u64 = 0,
-    /// A complete line that failed its checks: torn if nothing follows it.
     suspect: ?u64 = null,
     stopped: ?Verdict = null,
 
@@ -202,7 +151,6 @@ const Scanner = struct {
         return .{ .next_seq = next_seq, .good_end = offset };
     }
 
-    /// Returns false once a verdict is reached; later lines are ignored.
     fn line(sc: *Scanner, bytes: []const u8, offset: u64) bool {
         if (sc.stopped != null) return false;
         if (sc.suspect) |at| {
@@ -238,7 +186,6 @@ const Scanner = struct {
     }
 };
 
-/// Pure: scans a whole byte range that starts at a line boundary.
 fn scanBytes(bytes: []const u8, base_offset: u64, next_seq: ?u64) struct { scanner: Scanner, verdict: Verdict } {
     var sc: Scanner = .init(base_offset, next_seq);
     var at: usize = 0;
@@ -250,12 +197,8 @@ fn scanBytes(bytes: []const u8, base_offset: u64, next_seq: ?u64) struct { scann
     return .{ .scanner = sc, .verdict = sc.finish(bytes.len - last_nl) };
 }
 
-// ---------------------------------------------------------------------------
-// Effectful shell: the log
-
 const Status = enum { open, writing, down };
 
-/// Test hooks, compiled only with `-Dhooks=true`.
 const Hook = if (hooks) struct {
     tracer: ?*trace.SessionLogTracer = null,
     planted: trace.Planted = .none,
@@ -267,7 +210,6 @@ pub const AppendError = storage.Error || error{NotWritable};
 const Opened = struct {
     log: Log,
     verdict: Verdict,
-    /// Bytes cut from a torn tail, when a writable open cut one.
     cut_bytes: u64,
 };
 
@@ -275,17 +217,12 @@ pub const Log = struct {
     s: storage.Storage,
     file: storage.File,
     access: storage.Access,
-    /// Offset just past the last good line; the next append goes here.
     end: u64,
-    /// Seq of the next line. Seq equals the line's position, so this is
-    /// also the line count plus one.
     next_seq: u64,
-    /// Lines covered by the last completed sync.
     synced_lines: u64,
     status: Status,
     hook: Hook = .{},
 
-    /// Creates an empty log. Nothing is synced until the caller syncs.
     pub fn create(s: storage.Storage, dir: storage.Dir, name: []const u8, hook: Hook) storage.Error!Log {
         const file = try s.createFile(dir, name);
         return .{
@@ -300,10 +237,6 @@ pub const Log = struct {
         };
     }
 
-    /// Opens an existing log. It checks only the last lines, so its cost
-    /// does not grow with the log. A writable open cuts a torn tail and
-    /// syncs, which makes everything kept durable (`SessionLog.tla`
-    /// `Recover`). A corrupt tail or a newer version opens read-only.
     pub fn open(
         gpa: std.mem.Allocator,
         s: storage.Storage,
@@ -342,9 +275,6 @@ pub const Log = struct {
         return .{ .log = log, .verdict = tail.verdict, .cut_bytes = cut_bytes };
     }
 
-    /// Appends a batch of complete lines framed by `appendLine`, with seqs
-    /// starting at `next_seq`. Release builds write the batch with one call.
-    /// A failed write leaves the log down: the next open repairs the tail.
     pub fn append(log: *Log, batch: []const u8, line_count: u64) AppendError!void {
         if (log.status != .open or log.access != .read_write) return error.NotWritable;
         std.debug.assert(batch.len > 0 and batch[batch.len - 1] == '\n');
@@ -362,7 +292,6 @@ pub const Log = struct {
         log.next_seq += line_count;
     }
 
-    /// A durability point: every line appended so far survives a crash.
     fn sync(log: *Log) AppendError!void {
         if (log.status != .open or log.access != .read_write) return error.NotWritable;
         log.s.sync(log.file) catch |err| {
@@ -373,7 +302,6 @@ pub const Log = struct {
         log.emit("Fsync");
     }
 
-    /// Lines in the log (seq equals position).
     pub fn lineCount(log: *const Log) u64 {
         return log.next_seq - 1;
     }
@@ -383,8 +311,6 @@ pub const Log = struct {
         log.status = .down;
     }
 
-    /// Hooks only: writes line by line and each line in two halves, so the
-    /// trace can observe `BeginWrite` and `FinishWrite` on disk.
     fn appendTraced(log: *Log, batch: []const u8) AppendError!void {
         var at: usize = 0;
         while (at < batch.len) {
@@ -418,8 +344,6 @@ pub const Log = struct {
         }
     }
 
-    /// Whether `batch` is `line_count` well-formed lines whose seqs run on
-    /// from `next_seq`.
     fn seqsMatch(log: *const Log, batch: []const u8, line_count: u64) bool {
         var expected = log.next_seq;
         var at: usize = 0;
@@ -434,8 +358,6 @@ pub const Log = struct {
 
 const Tail = struct { scanner: Scanner, verdict: Verdict };
 
-/// Reads backward from the end until the window holds the last two complete
-/// lines (or the whole file), then lets the `Scanner` judge them.
 fn inspectTail(gpa: std.mem.Allocator, s: storage.Storage, file: storage.File, len: u64) OpenError!Tail {
     const bound = 3 * max_line_bytes + block_bytes;
     var window: std.ArrayList(u8) = .empty;
@@ -444,7 +366,6 @@ fn inspectTail(gpa: std.mem.Allocator, s: storage.Storage, file: storage.File, l
     var newlines: usize = 0;
     while (start > 0 and newlines < 3) {
         if (window.items.len >= bound) {
-            // Lines longer than the cap: nothing here can be trusted.
             return .{ .scanner = .init(start, null), .verdict = .{ .corrupt = .{ .at = start } } };
         }
         const step: usize = @intCast(@min(start, block_bytes));
@@ -453,10 +374,9 @@ fn inspectTail(gpa: std.mem.Allocator, s: storage.Storage, file: storage.File, l
         try window.resize(gpa, old_len + step);
         @memmove(window.items[step..], window.items[0..old_len]);
         const n = try s.readAt(file, window.items[0..step], start);
-        if (n != step) return error.Io; // the file shrank under us
+        if (n != step) return error.Io;
         newlines += std.mem.count(u8, window.items[0..step], "\n");
     }
-    // Begin just after the third newline from the end: a line boundary.
     var skip: usize = 0;
     if (newlines >= 3) {
         var seen: usize = 0;
@@ -476,8 +396,6 @@ fn inspectTail(gpa: std.mem.Allocator, s: storage.Storage, file: storage.File, l
     return .{ .scanner = scan.scanner, .verdict = scan.verdict };
 }
 
-/// The offset just past the last newline at or before `len`: where the
-/// complete lines end, even while a writer is in the middle of a line.
 pub fn lastLineEnd(s: storage.Storage, file: storage.File, len: u64) ReadError!u64 {
     var buffer: [4096]u8 = undefined;
     var end = len;
@@ -494,15 +412,11 @@ pub fn lastLineEnd(s: storage.Storage, file: storage.File, len: u64) ReadError!u
     return 0;
 }
 
-// ---------------------------------------------------------------------------
-// Effectful shell: readers (lock-free; they never change the file)
-
 pub const ReadError = storage.Error || error{ OutOfMemory, Corrupt };
 
 pub const Line = struct {
     offset: u64,
     header: schema.Header,
-    /// The whole line, newline included. Borrowed until the next `next`.
     bytes: []const u8,
 
     pub fn body(l: Line) []const u8 {
@@ -510,13 +424,6 @@ pub const Line = struct {
     }
 };
 
-/// Reads lines in file order from a line boundary up to `limit`. It stops
-/// quietly at an incomplete or bad final line (a torn tail), and returns
-/// Corrupt for a bad line or seq gap with lines after it.
-/// The block buffer of a reader. Its memory is allocated raw: a checked
-/// build fills every new allocation with 0xaa one byte at a time, and here
-/// each block is overwritten by the read at once, so the fill only cost
-/// time (a third of a full read). Every byte in `items` was read.
 const ReadBuffer = struct {
     items: []u8 = &.{},
     capacity: usize = 0,
@@ -554,11 +461,9 @@ pub const ForwardReader = struct {
     file: storage.File,
     limit: u64,
     buf: ReadBuffer = .{},
-    /// File offset of `buf.items[0]`.
     buf_offset: u64,
     pos: usize = 0,
     expected_seq: ?u64,
-    /// Offset of the damaged line when `next` returned Corrupt.
     damaged_at: ?u64 = null,
 
     pub fn init(gpa: std.mem.Allocator, s: storage.Storage, file: storage.File, offset: u64, limit: u64, expected_seq: ?u64) ForwardReader {
@@ -593,7 +498,6 @@ pub const ForwardReader = struct {
                 r.damaged_at = r.buf_offset + r.pos;
                 return error.Corrupt;
             }
-            // Drop consumed bytes, then read the next block.
             const unread = r.buf.items.len - r.pos;
             @memmove(r.buf.items[0..unread], r.buf.items[r.pos..]);
             r.buf.shrinkRetainingCapacity(unread);
@@ -609,19 +513,14 @@ pub const ForwardReader = struct {
     }
 };
 
-/// Reads lines newest first, from `end` (a line boundary) toward line 1.
-/// Every line is checked, and seqs must count down by one.
 pub const BackwardReader = struct {
     gpa: std.mem.Allocator,
     s: storage.Storage,
     file: storage.File,
-    /// Offset just past the next line to return.
     pos: u64,
-    /// Holds the file bytes [buf_offset, pos).
     buf: ReadBuffer = .{},
     buf_offset: u64,
     expected_seq: ?u64 = null,
-    /// Offset just past the damaged line when `next` returned Corrupt.
     damaged_at: ?u64 = null,
 
     pub fn init(gpa: std.mem.Allocator, s: storage.Storage, file: storage.File, end: u64) BackwardReader {
@@ -634,7 +533,6 @@ pub const BackwardReader = struct {
 
     pub fn next(r: *BackwardReader) ReadError!?Line {
         if (r.pos == 0) return null;
-        // Forget the line returned last time: memory stays one line plus a block.
         r.buf.shrinkRetainingCapacity(@intCast(r.pos - r.buf_offset));
         while (true) {
             const have = r.buf.items[0..@intCast(r.pos - r.buf_offset)];
@@ -667,7 +565,6 @@ pub const BackwardReader = struct {
                 r.damaged_at = r.pos;
                 return error.Corrupt;
             }
-            // Prepend the previous block.
             const want: usize = @intCast(@min(block_bytes, r.buf_offset));
             try r.buf.resize(r.gpa, have.len + want);
             @memmove(r.buf.items[want..], r.buf.items[0..have.len]);
@@ -677,9 +574,6 @@ pub const BackwardReader = struct {
         }
     }
 };
-
-// ---------------------------------------------------------------------------
-// Tests
 
 const testing = std.testing;
 const Fault = storage.Fault;
@@ -705,7 +599,6 @@ test "a framed line checks, and its body comes back" {
     try testing.expectEqual(@as(u64, 3), h.seq);
     try testing.expectEqualStrings(",\"turn\":2", lineBody(out.items, h));
     try testing.expect(std.mem.endsWith(u8, out.items, "\"}\n"));
-    // The line is still valid JSON.
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.items, .{});
     parsed.deinit();
 }
@@ -744,31 +637,26 @@ test "scanner verdicts" {
     const l1_end = std.mem.findScalar(u8, good.items, '\n').? + 1;
     const l2_end = std.mem.findScalarPos(u8, good.items, l1_end, '\n').? + 1;
 
-    // Clean.
     const clean = scanBytes(good.items, 0, 1);
     try testing.expectEqual(Verdict.clean, clean.verdict);
     try testing.expectEqual(@as(u64, 3), clean.scanner.last_seq);
 
-    // Incomplete final line: torn, cut at the last boundary.
     const partial = scanBytes(good.items[0 .. good.items.len - 5], 0, 1);
     try testing.expectEqual(@as(u64, l2_end), partial.verdict.torn.cut_at);
 
     var damaged = try testing.allocator.dupe(u8, good.items);
     defer testing.allocator.free(damaged);
 
-    // Bad final complete line with nothing after it: torn.
     damaged[good.items.len - 20] ^= 1;
     try testing.expectEqual(@as(u64, l2_end), scanBytes(damaged, 0, 1).verdict.torn.cut_at);
     damaged[good.items.len - 20] ^= 1;
 
-    // Bad line before the final one: corrupt, good up to line 1.
     damaged[l1_end + 3] ^= 1;
     const mid = scanBytes(damaged, 0, 1);
     try testing.expectEqual(@as(u64, l1_end), mid.verdict.corrupt.at);
     try testing.expectEqual(@as(u64, l1_end), mid.scanner.good_end);
     damaged[l1_end + 3] ^= 1;
 
-    // Seq gap: corrupt.
     var gap: std.ArrayList(u8) = .empty;
     defer gap.deinit(testing.allocator);
     try frameOne(&gap, 1, .item, "");
@@ -809,8 +697,6 @@ fn fuzzScan(_: void, smith: *testing.Smith) anyerror!void {
     try testing.expect(result.scanner.good_end <= len);
 }
 
-/// A log folder for tests. With hooks, the storage goes through the fault
-/// layer (idle unless a test arms it); without hooks, straight to L0.
 const TestLog = struct {
     tmp: testing.TmpDir,
     fault: if (hooks) Fault else void,
@@ -822,7 +708,6 @@ const TestLog = struct {
         };
     }
 
-    /// Borrows `t.fault`; `t` must not move while the Storage is in use.
     fn storageFor(t: *TestLog) storage.Storage {
         return if (hooks) .{ .io = testing.io, .fault = &t.fault } else .{ .io = testing.io };
     }
@@ -890,7 +775,6 @@ test "a bad middle line opens read-only and keeps every byte" {
     try log.sync();
     const len = log.end;
     log.close();
-    // Damage line 3 of 4.
     const bytes = try t.tmp.dir.readFileAlloc(testing.io, "log.jsonl", testing.allocator, .limited(1 << 16));
     defer testing.allocator.free(bytes);
     const line2_end = std.mem.findScalarPos(u8, bytes, std.mem.findScalar(u8, bytes, '\n').? + 1, '\n').? + 1;
@@ -964,32 +848,21 @@ test "crc32c equals std's byte-at-a-time CRC32C at every length and alignment" {
 }
 
 const log_model_tests = struct {
-    //! L1 against `tests/tla/session_manager/SessionLog.tla`: random schedules of appends, syncs,
-    //! process crashes (including in the middle of a write), machine crashes and
-    //! recoveries. After every step the four spec invariants are checked on the
-    //! real file, and selected runs write a trace for TLC (`zig build traces`).
-
     const log_mod = @import("log.zig");
 
     const gpa = testing.allocator;
     const io = testing.io;
 
     const name = "log.jsonl";
-    /// `SessionLogTrace.cfg` sets MaxLines to 64; stay under it.
     const max_lines = 48;
 
     const Harness = struct {
         tmp: testing.TmpDir,
         fault: Fault,
         log: ?Log = null,
-        /// Every byte this harness wrote, in file order. After recovery the file
-        /// must equal a prefix of it.
         history: std.ArrayList(u8) = .empty,
-        /// Byte length and line count acknowledged durable (ghost state).
         acked_bytes: usize = 0,
         acked_lines: u64 = 0,
-        /// Durable lines of the last open log: survives a crash, like the spec's
-        /// `durable`, until the next recovery sets it.
         durable: u64 = 0,
         tracer: ?*trace.SessionLogTracer = null,
         planted: trace.Planted = .none,
@@ -1019,7 +892,6 @@ const log_model_tests = struct {
 
         fn create(h: *Harness) !void {
             h.log = try Log.create(h.storageFor(), h.dir(), name, h.hook());
-            // The name is made durable, as the first-turn publish does.
             try h.storageFor().syncDir(h.dir());
         }
 
@@ -1035,11 +907,8 @@ const log_model_tests = struct {
             while (i < count) : (i += 1) {
                 try log_mod.appendLine(gpa, &batch, log.next_seq + i, 1, .item, ",\"turn\":1,\"data\":{}");
             }
-            // Recorded first: after a death part of the batch may be on disk,
-            // and recovery checks the file against a prefix of the history.
             try h.history.appendSlice(gpa, batch.items);
             log.append(batch.items, count) catch |err| switch (err) {
-                // An injected death: the harness records the crash.
                 error.Io => return h.crashed(),
                 else => return err,
             };
@@ -1056,7 +925,6 @@ const log_model_tests = struct {
             h.acked_bytes = h.history.items.len;
         }
 
-        /// The process died (a kill, or an injected failure that stops the writer).
         fn crashed(h: *Harness) !void {
             if (h.log) |*log| {
                 h.durable = log.synced_lines;
@@ -1073,8 +941,6 @@ const log_model_tests = struct {
             h.fault.restart();
         }
 
-        /// Dies between the two halves of the next line (trace mode), or after
-        /// part of the next batch (plain mode).
         fn planMidWriteDeath(h: *Harness, random: std.Random) void {
             h.fault.next_write = if (h.tracer != null)
                 .{ .after_calls = 1, .keep = 0, .then = .die }
@@ -1100,7 +966,6 @@ const log_model_tests = struct {
             const opened = try Log.open(gpa, h.storageFor(), h.dir(), name, .read_write, h.hook());
             h.log = opened.log;
             h.durable = opened.log.synced_lines;
-            // The file must now be exactly a prefix of what was written.
             const bytes = try h.readFile();
             defer gpa.free(bytes);
             try testing.expect(std.mem.startsWith(u8, h.history.items, bytes));
@@ -1112,7 +977,6 @@ const log_model_tests = struct {
             return h.tmp.dir.readFileAlloc(io, name, gpa, .limited(1 << 20));
         }
 
-        /// `SeqContiguous`, `OnlyTailTorn` and `AckedSurvive` hold at every step.
         fn checkDown(h: *Harness) !void {
             const bytes = try h.readFile();
             defer gpa.free(bytes);
@@ -1121,14 +985,12 @@ const log_model_tests = struct {
                 .clean, .torn => {},
                 .corrupt, .newer_version => return error.InvariantViolated,
             }
-            // Every acknowledged line is present and unchanged.
             try testing.expect(bytes.len >= h.acked_bytes);
             try testing.expectEqualSlices(u8, h.history.items[0..h.acked_bytes], bytes[0..h.acked_bytes]);
             try testing.expect(scan.scanner.last_seq >= h.acked_lines);
             try testing.expect(h.acked_lines <= h.durable);
         }
 
-        /// Plus `OpenIsClean` while the log is open.
         fn checkOpen(h: *Harness) !void {
             try h.checkDown();
             const bytes = try h.readFile();
@@ -1138,7 +1000,6 @@ const log_model_tests = struct {
         }
     };
 
-    /// One random schedule. Returns the number of recoveries it exercised.
     fn runSchedule(seed: u64, tracer: ?*trace.SessionLogTracer) !usize {
         var h = Harness.init(seed);
         defer h.deinit();
@@ -1178,7 +1039,6 @@ const log_model_tests = struct {
         var recoveries: usize = 0;
         var seed: u64 = 0;
         while (seed < 300) : (seed += 1) recoveries += try runSchedule(seed, null);
-        // The schedules really exercised recovery.
         try testing.expect(recoveries > 300);
     }
 
@@ -1202,14 +1062,11 @@ const log_model_tests = struct {
         const random = prng.random();
         try h.create();
         if (planted == .keep_torn_tail) {
-            // A torn tail must exist at the next recovery.
             try h.append(2);
             try h.sync();
             h.planMidWriteDeath(random);
             try h.append(1);
             try h.recover();
-            // The in-process check sees the bug too: the open log ends torn,
-            // which `OpenIsClean` forbids.
             const bytes = try h.readFile();
             defer gpa.free(bytes);
             try testing.expect(log_mod.scanBytes(bytes, 0, 1).verdict == .torn);

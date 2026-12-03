@@ -128,7 +128,6 @@ function startFakeCreditsGateway(options: { delayMs?: number } = {}) {
   };
 }
 
-/// Waits until the fake has seen `count` requests.
 async function waitForRequestCount(requests: unknown[], count: number) {
   const deadline = Date.now() + 10_000;
   while (requests.length < count && Date.now() < deadline) await Bun.sleep(25);
@@ -148,16 +147,12 @@ describe.skipIf(!tmuxAvailable())("tui: credits slash command", () => {
             AI_GATEWAY_API_KEY: "credits-fake-key",
             VERCEL_OIDC_TOKEN: undefined,
             FX_TEST_GATEWAY_CREDITS_URL: gateway.url,
-            // A chosen model skips the startup Token Pass check, so the only
-            // credits requests are the ones /credits sends.
             FX_MODEL: FAKE_GATEWAY_MODEL,
           },
           width: 120,
           height: 40,
         });
         await session.waitForComposer(10_000);
-        // fx asks once at launch whether the team has Token Pass; that
-        // denial says nothing about Token Pass, so the screen shows nothing.
         await waitForRequestCount(gateway.requests, 1);
 
         await session.sendText("/credits");
@@ -189,7 +184,6 @@ describe.skipIf(!tmuxAvailable())("tui: credits slash command", () => {
   test(
     "/credits keeps the composer responsive while the Gateway answers slowly",
     async () => {
-      // Before the lookup moved off the input loop, fx froze for this long.
       const gateway = startFakeCreditsGateway({ delayMs: 3_000 });
       const home = createIsolatedTestHome();
       const stderrPath = join(home, "stderr.log");
@@ -200,8 +194,6 @@ describe.skipIf(!tmuxAvailable())("tui: credits slash command", () => {
             AI_GATEWAY_API_KEY: "credits-fake-key",
             VERCEL_OIDC_TOKEN: undefined,
             FX_TEST_GATEWAY_CREDITS_URL: gateway.url,
-            // A chosen model skips the startup Token Pass check, so the only
-            // credits requests are the ones /credits sends.
             FX_MODEL: FAKE_GATEWAY_MODEL,
           },
           stderrPath,
@@ -209,8 +201,6 @@ describe.skipIf(!tmuxAvailable())("tui: credits slash command", () => {
           height: 40,
         });
         await session.waitForComposer(10_000);
-        // The launch check for Token Pass is in flight too, and does not
-        // hold /credits.
         await waitForRequestCount(gateway.requests, 1);
 
         await session.sendText("/credits");
@@ -334,7 +324,6 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         await session.waitForText("Copied to clipboard.", 5_000);
         expect(readFileSync(capturePath, "utf8")).toBe("newer code\n");
 
-        // Up wraps to the final target, past all 40 code blocks in the newest reply.
         rmSync(capturePath);
         await session.sendLiteral("/copy ");
         await session.sendKeys("Up");
@@ -434,7 +423,6 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === replies[1], 5_000);
         expect(readFileSync(capturePath, "utf8")).toBe(replies[1]);
 
-        // Spaces after /copy name no target, as the router reads them.
         await session.sendText("third question");
         await session.waitForPane(() => request >= 3, 10_000);
         await session.sendLiteral("/copy  ");
@@ -586,7 +574,6 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         for (const [target, text] of [
           ["cmd_cat_eof_docs_md", "cat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n"],
           ["cmd_echo_foo", "echo foo\\\\\ndocker run \\\n  $ HOME\n"],
-          // Quotes and comments nest in $(...), ${...}, and backquotes as in a shell.
           ["cmd_echo_msg_echo_don", "echo \"msg: $(echo \"don't # x\")\" `echo hi # note` \\\n  more\necho \"${msg:-\"it's\"}\" # tail \\\necho \"first\nsecond\"\nv=$(echo a\n# 1) don't stop\necho b)\n"],
           ["code_indented_one", "indented one\n\nindented two\n"],
         ]) {
@@ -654,7 +641,6 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         for (const [target, text] of [
           ["code_def_extra_sp", "def extra_sp():\n    return 2\n"],
           ["code_deep", "deep\n  nested\n"],
-          // Without a task box the fence strips its own indent, as CommonMark reads it.
           ["code_def_g", "def g():\n  return 3\n"],
         ]) {
           rmSync(capturePath, { force: true });
@@ -740,8 +726,6 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
   );
 });
 
-/// The copy deadline in src/core/hosts/native.zig is 2 s. The bound leaves room
-/// for the trace poll, and fails the old behavior, where each resize restarted it.
 const COPY_FAILURE_BOUND_MS = 5_000;
 const COPY_STALL_REPLY_BYTES = 80 * 1024;
 const COPY_STALL_END = "COPY_STALL_END";
@@ -766,7 +750,6 @@ function stopStuckHelper(pidPath: string): void {
   try {
     process.kill(pid, "SIGKILL");
   } catch {
-    // The helper exited between the check and the kill, so there is nothing left to stop.
   }
 }
 
@@ -785,7 +768,6 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
       mkdirSync(homeDir);
       mkdirSync(binDir);
       const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
-      // Records its pid, then sleeps without reading stdin, so the pipe fills.
       writeFileSync(
         clipboardPath,
         "#!/bin/sh\necho $$ > \"$FX_TEST_CLIPBOARD_PID\"\nexec sleep 600\n",
@@ -823,7 +805,6 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
 
         const copyStartedMs = Date.now();
         await session.sendText("/copy");
-        // Each resize sends SIGWINCH while the copy waits for room in the helper's pipe.
         let failedAtMs: number | null = null;
         let cols = 100;
         let resizes = 0;
@@ -849,7 +830,6 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         expect(Number(failure[2])).toBe(replyBytes);
         expect(Number(failure[1])).toBeLessThan(replyBytes);
 
-        // The notice follows the failure by about 2 s (FXC-2215), so it waits on its own timeout.
         await session.waitForText("Failed to copy to clipboard.", 15_000);
         const helperPid = Number(readFileSync(helperPidPath, "utf8").trim());
         expect(processIsGone(helperPid)).toBe(true);
@@ -874,9 +854,6 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
 
 const CLIPBOARD_PNG = join(REPO_ROOT, "tests/e2e/fixtures/placeholder-logo.png");
 
-/// Stands in for macOS osascript. Each run logs its pid, waits for a
-/// `release` file (at most 30 s), then writes the PNG the script names when
-/// `result` says `image`, or exits 1 as osascript does for an empty clipboard.
 function writeClipboardStub(binDir: string, stubDir: string): void {
   const stub = join(binDir, "osascript");
   writeFileSync(
@@ -903,8 +880,6 @@ function writeClipboardStub(binDir: string, stubDir: string): void {
     ].join("\n"),
   );
   chmodSync(stub, 0o755);
-  // Ctrl+V pastes the clipboard text when the read finds no image; this keeps
-  // that read off the developer's clipboard too.
   const pbpaste = join(binDir, "pbpaste");
   writeFileSync(pbpaste, "#!/bin/sh\nexit 0\n");
   chmodSync(pbpaste, 0o755);
@@ -971,8 +946,6 @@ async function launchClipboardSession(workDir: string, gateway: ReturnType<typeo
   return { tui, stubDir, stderrPath };
 }
 
-// macOS reads clipboard images through osascript; elsewhere /paste and
-// Ctrl+V stay silent, so these run only on macOS.
 describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboard image", () => {
   test(
     "Ctrl+V reads the clipboard image while typing stays live, refuses a second read, and attaches the image",
@@ -989,8 +962,6 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
 
         await session.sendKeys("C-v");
         await waitForStubLog(launched.stubDir, (lines) => lines.some((line) => line.startsWith("start ")), 5_000);
-        // The stub is still waiting: the composer must draw now. Ctrl+V starts
-        // its read without a notice.
         await session.sendLiteral("typed while reading");
         const typed = await session.waitForPane((pane) => pane.includes("typed while reading"), 3_000);
         expect(typed).not.toContain("reading clipboard");
@@ -1047,7 +1018,6 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
         const deadline = Date.now() + 3_000;
         while (processAlive(pid) && Date.now() < deadline) await Bun.sleep(25);
         expect(processAlive(pid)).toBe(false);
-        // Killed, not finished: the stub never logged its exit.
         expect(clipboardStubLog(launched.stubDir).some((line) => line.startsWith("exit "))).toBe(false);
         expect(gateway.requests).toHaveLength(0);
         expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
@@ -1257,7 +1227,6 @@ describe.skipIf(!tmuxAvailable())("tui: MCP commands", () => {
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
-      // Nothing listens on port 9, so the background start fails at once.
       writeFileSync(
         join(home, ".fx", "mcp.json"),
         JSON.stringify({ mcpServers: { docs: { type: "http", url: "http://127.0.0.1:9/mcp" } } }),
@@ -1368,7 +1337,6 @@ describe.skipIf(!tmuxAvailable())("tui: model command case", () => {
         fakeGatewayFinalText(body.includes(after) ? "switched reply" : "plain reply"),
       );
       const upper = "/MODEL anthropic/claude-opus-4.7 auto";
-      // fx names the model in the ai-language-model-id header, not in the body.
       const modelsFor = (text: string) =>
         gateway.requests
           .filter((request) => request.body.includes(text))
@@ -1389,7 +1357,6 @@ describe.skipIf(!tmuxAvailable())("tui: model command case", () => {
           height: 32,
         });
         await session.waitForComposer(10_000);
-        // The router runs only the lowercase command, so this goes out as a prompt.
         await session.pasteText(upper);
         await session.sendKeys("Enter");
         await session.waitForReplyAndTurnEnd("plain reply", 10_000);

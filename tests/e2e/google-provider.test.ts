@@ -17,7 +17,6 @@ import { waitForNewTraceReport } from "./trace-report";
 
 const TIMEOUT = 30_000;
 const MODEL = "gemini-4-hydrogen";
-/** The model fx picks on the Google route when none is saved or named. */
 const DEFAULT_MODEL = "gemini-4-neon";
 const TITLE_MODEL = "gemini-3.5-flash-lite";
 const TEST_API_KEY = "AIza-fake-gemini-key-for-e2e-tests";
@@ -228,7 +227,6 @@ function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: 
   return { root, home, fxHome, workspace, baseUrl, env, requests, titleRequests, allRequests, modelListRequests };
 }
 
-/** The live model list fx reads before it chats; kept out of `requests`. */
 const FAKE_MODEL_LIST = {
   models: [
     { name: "models/gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen", supportedGenerationMethods: ["generateContent"], thinking: true },
@@ -251,9 +249,6 @@ function collectFilesRecursively(dir: string): string[] {
   return out;
 }
 
-/** A CONNECT proxy in front of a local TLS server, which can refuse the next
- * tunnel with 407: the proxy a company network answers with when its
- * credentials are wrong. */
 async function startRefusingConnectProxy(targetPort: number) {
   const seen = { targets: [] as string[], refusals: 0 };
   let refuseNext = false;
@@ -308,7 +303,6 @@ describe("Google provider (Gemini API key)", () => {
       { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT },
     );
     expect(models.code).toBe(0);
-    // Google lists Hydrogen first; fx shows Neon, Carbon, Hydrogen, then the rest in Google's order.
     expect(JSON.parse(models.stdout).ids).toEqual(["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.8-flash"]);
 
     const ask = await runFx(
@@ -621,9 +615,6 @@ describe("Google provider (Gemini API key)", () => {
     let turns = 0;
     let proxy: Awaited<ReturnType<typeof startRefusingConnectProxy>> | undefined;
 
-    // The real Gemini host name, answered by a local TLS server the proxy
-    // tunnels to: only this run's proxy reaches it, because it answers for the
-    // name, and nothing here touches the internet.
     const gemini = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -644,7 +635,6 @@ describe("Google provider (Gemini API key)", () => {
         }
         turns += 1;
         if (turns === 1) {
-          // Refuse the tunnel the safety review opens next.
           proxy!.refuseNextTunnel();
           return functionCallReply({
             model: MODEL,
@@ -668,11 +658,7 @@ describe("Google provider (Gemini API key)", () => {
           cwd: f.workspace,
           env: {
             ...f.env,
-            // No test base URL: fx targets the real Gemini host name, which
-            // only this run's proxy reaches, because it answers for it.
             FX_TEST_GEMINI_BASE_URL: undefined,
-            // This run's proxy is the only one: another proxy name would win
-            // over `HTTPS_PROXY`, and a bypass would reach the real host.
             https_proxy: undefined,
             HTTP_PROXY: undefined,
             http_proxy: undefined,
@@ -691,7 +677,6 @@ describe("Google provider (Gemini API key)", () => {
         },
       );
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
-      // Exactly one review attempt, and the proxy refused it once.
       const records = readdirSync(join(f.fxHome, "review-records"))
         .flatMap((name) => readFileSync(join(f.fxHome, "review-records", name), "utf8").split("\n"))
         .filter((line) => line.trim().length > 0)
@@ -703,7 +688,6 @@ describe("Google provider (Gemini API key)", () => {
       const trace = readFileSync(tracePath, "utf8");
       expect(trace).toContain("event=auto_review_transport result=failed kind=rejected reason=transport_error error=ProxyAuthenticationRequired");
       expect(trace).not.toContain("auto_review_transport_retry");
-      // Held, never run, and the proxy's password is nowhere.
       expect(existsSync(marker)).toBe(false);
       const shown = [result.stdout, result.stderr, trace, JSON.stringify(records)].join("\n");
       expect(shown).not.toContain(proxyPassword);

@@ -146,8 +146,6 @@ function fakeGatewayEnv(
 }
 
 describe.skipIf(process.env.FX_WEB_FETCH_LIVE !== "1")("live web_fetch public URL", () => {
-  // These mutable endpoints are operational probes, not deterministic HTTP
-  // framing proof. The transport/framing contract is covered by Zig fixtures.
   for (const probe of [
     { url: LIVE_ROBOTS_URL, domain: "vercel.com", label: "robots" },
     { url: LIVE_MODELS_URL, domain: "ai-gateway.vercel.sh", label: "models" },
@@ -340,8 +338,6 @@ describe.skipIf(process.env.FX_WEB_FETCH_LIVE !== "1")("live web_fetch public UR
         expect(fetch?.web_fetch?.cache_hit).toBe(false);
         expect(fetch?.web_fetch?.artifact).toBe("stored");
 
-        // The download is a session blob, named in the log by its handle,
-        // artifact-<hash>.<ext> (D44, D49).
         const sessionLog = readFileSync(join(sessionDir(root.home, json.session_id), "log.jsonl"), "utf8");
         const files = [...new Set(sessionLog.match(/artifact-[0-9a-f]{64}\.[a-z0-9]+/g) ?? [])];
         expect(files).toHaveLength(1);

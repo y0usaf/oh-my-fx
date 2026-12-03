@@ -8,13 +8,9 @@ pub const Status = enum {
     failure,
 };
 
-/// Owned provider output. The caller frees `body` with the allocator passed to
-/// `Provider.execute`.
 pub const Result = struct {
     status: Status,
     body: []u8,
-    /// The message made a new subagent, for its row (D101). The model's
-    /// `body` does not change with it.
     started: bool = false,
 };
 
@@ -27,9 +23,6 @@ pub const ExecuteFn = *const fn (
     []const u8,
 ) ExecuteError!Result;
 
-/// Host-facing executor for one validated registered subagent request. The
-/// caller retains request ownership; the provider may inspect it during the
-/// synchronous call but must not retain the pointer.
 pub const Provider = struct {
     context: ?*anyopaque = null,
     execute_fn: ExecuteFn,

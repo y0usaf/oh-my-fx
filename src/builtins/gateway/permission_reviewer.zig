@@ -48,13 +48,6 @@ fn reviewGateway(
     input: permission_auto_classifier.ProviderInput,
     request: permission_auto_classifier.ReviewRequest,
 ) anyerror!permission_auto_classifier.ParseOutcome {
-    // The review_model setting (or FX_REVIEW_MODEL) overrides the reviewer
-    // model. typesafeai/jev selects the TypeSafe System One reviewer; any
-    // other value stays on this gateway chat path with that model id. Every
-    // composition site selects this provider, so the override covers
-    // interactive, ask, and subagent reviews uniformly. Without one, a
-    // session on a Token Pass model of a team with Token Pass is reviewed by
-    // a Token Pass model, so its reviews stay on Token Pass credit too.
     const team = token_pass_team.snapshot();
     const selected = selectedReviewerModel(input.reviewer_model, request.review_turn.model, &team);
     if (typesafe_permission_reviewer.isJevModelId(selected)) {
@@ -81,7 +74,6 @@ test "the reviewer follows the override, then Token Pass, then the default" {
     try std.testing.expectEqualStrings("openai/gpt-5.6-luna", selectedReviewerModel("", "anthropic/claude-opus-4.8", &team));
     try std.testing.expectEqualStrings("deepseek/deepseek-v4.1-flash", selectedReviewerModel("", "zai/glm-5.3", &team));
     try std.testing.expectEqualStrings("openai/gpt-6-sol", selectedReviewerModel("openai/gpt-6-sol", "zai/glm-5.3", &team));
-    // A team without Token Pass keeps the default reviewer.
     team.has_pass = false;
     try std.testing.expectEqualStrings("openai/gpt-5.6-luna", selectedReviewerModel("", "zai/glm-5.3", &team));
 }
@@ -103,7 +95,6 @@ fn reviewGatewayConfig(
         permission_auto_classifier.Reviewer.default_timeout_ms,
         model,
     );
-    // Only the gateway chat reviewer reads the user's stored answers by handle.
     reviewer.reads_stored_results = true;
     return reviewer.review(alloc, request);
 }
@@ -120,8 +111,6 @@ fn buildGatewayReview(
     deadline: std.Io.Clock.Timestamp,
     cancel_flag: *std.atomic.Value(bool),
 ) ![]u8 {
-    // No later request shares a review's prefix: the review data sits inside
-    // the policy instructions. A cache write would only add its premium.
     return vercel_protocol.buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
         alloc,
         tools_json,
@@ -281,11 +270,9 @@ const FakeOutcome = enum {
     ambiguous_error,
     timeout,
     cancelled,
-    /// A cancel that the proxy tunnel hands on, spelled `Canceled`.
     proxy_canceled,
     transient_http,
     permanent_http,
-    /// No connection opened in time: the path to the gateway is down.
     offline_error,
     unauthorized_http,
 };
@@ -497,7 +484,6 @@ test "gateway review asks GPT-5.6 and later to skip cache writes" {
         const body = try buildGatewayReview(@ptrCast(&unused), std.testing.allocator, case.model, "[]", &instructions, &messages, &.{}, "call", deadline, &cancel);
         defer std.testing.allocator.free(body);
         try std.testing.expectEqual(case.skip, std.mem.find(u8, body, "\"promptCacheOptions\":{\"mode\":\"explicit\"}") != null);
-        // A review never asks the Gateway to cache.
         try std.testing.expect(std.mem.find(u8, body, "\"caching\"") == null);
     }
 }
@@ -567,7 +553,6 @@ test "permission reviewer sends again after a lost connection with a fresh deadl
         std.meta.Tag(permission_auto_classifier.ParseOutcome).invalid,
         std.meta.activeTag(outcome),
     );
-    // One send after the lost connection, then one malformed-completion retry.
     try std.testing.expectEqual(@as(usize, 3), fake.calls);
     try std.testing.expect(fake.saw_single_attempt_only);
     try std.testing.expect(fake.deadlines[0] != null);
@@ -580,7 +565,6 @@ test "gateway automatic reviewer distinguishes transient and permanent HTTP fail
     const transient_config = testConfig(&transient_fake, null);
     var transient = try reviewGatewayConfig(transient_config, std.testing.allocator, testRequest(), reviewer_model);
     defer transient.deinit(std.testing.allocator);
-    // Transient failures retry once and can recover.
     try std.testing.expectEqual(
         std.meta.Tag(permission_auto_classifier.ParseOutcome).valid,
         std.meta.activeTag(transient),
@@ -655,8 +639,6 @@ test "gateway automatic reviewer distinguishes timeout permanent failure and can
         permission_auto_classifier.InvalidReason.transport_timed_out,
         timed_out.invalid,
     );
-    // Timeouts are sent again on the jittered backoff until two minutes
-    // pass: 8 or 9 sends.
     try std.testing.expect(timeout_fake.calls == 8 or timeout_fake.calls == 9);
 
     var permanent_fake = FakeStream{ .outcomes = &.{ .permanent_error, .valid } };

@@ -1,24 +1,15 @@
-//! Merges the results of every hook that ran for one event into one outcome.
-
 const std = @import("std");
 const event = @import("event.zig");
 const answer = @import("answer.zig");
 const limits = @import("limits.zig");
 
-/// How much of a failure detail goes into a notice.
 const notice_detail_chars: usize = 1_000;
 
-/// One notice before its slices are copied into the outcome. All slices are borrowed.
 const PendingNotice = struct { kind: answer.NoticeKind, hook_id: []const u8, text: []const u8 };
 
-/// Collects notices and owns every string it allocates while the merge runs.
 const Builder = struct {
     alloc: std.mem.Allocator,
-    /// Every string allocated so far, freed when the merge ends.
     scratch: std.ArrayList([]u8) = .empty,
-    /// Notices in the order they were added. Their text points into `scratch`,
-    /// static strings, or the caller's `results` (all outlive `buildNotices`,
-    /// which copies every text before `merge` returns).
     pending: std.ArrayList(PendingNotice) = .empty,
 
     fn deinit(self: *Builder) void {
@@ -27,7 +18,6 @@ const Builder = struct {
         self.pending.deinit(self.alloc);
     }
 
-    /// Takes ownership of `text` and returns it as a borrowed slice.
     fn keep(self: *Builder, text: []u8) std.mem.Allocator.Error![]const u8 {
         self.scratch.append(self.alloc, text) catch |err| {
             self.alloc.free(text);
@@ -53,7 +43,6 @@ const Builder = struct {
         try self.addOwned(.cut, hook_id, try self.alloc.print("{s}: the {s} was cut to {d} characters", .{ hook_id, what, limits.text_chars }));
     }
 
-    /// Describes what went wrong, for a failure notice and a blocking reason.
     noinline fn failureWhat(self: *Builder, failure: answer.Failure) std.mem.Allocator.Error![]const u8 {
         const detail = limits.cutChars(failure.detail, notice_detail_chars).text;
         return switch (failure.kind) {
@@ -73,7 +62,6 @@ const Builder = struct {
     }
 };
 
-/// Whether this event accepts the decision.
 fn accepts(caps: event.Capabilities, decision: answer.Decision) bool {
     return switch (decision) {
         .proceed => true,
@@ -83,7 +71,6 @@ fn accepts(caps: event.Capabilities, decision: answer.Decision) bool {
     };
 }
 
-/// The word a dropped decision is named by in a notice.
 fn decisionWord(decision: answer.Decision) []const u8 {
     return switch (decision) {
         .proceed => "proceed",
@@ -93,7 +80,6 @@ fn decisionWord(decision: answer.Decision) []const u8 {
     };
 }
 
-/// Copies the pending notices into an owned slice. On error nothing is left allocated.
 fn buildNotices(alloc: std.mem.Allocator, pending: []const PendingNotice) std.mem.Allocator.Error![]answer.Notice {
     const notices = try alloc.alloc(answer.Notice, pending.len);
     var filled: usize = 0;
@@ -117,9 +103,6 @@ fn buildNotices(alloc: std.mem.Allocator, pending: []const PendingNotice) std.me
     return notices;
 }
 
-/// Merges `results`, which must be in config order, into one outcome for `name`.
-/// The outcome owns its memory; the caller frees it with `Outcome.deinit(alloc)`.
-/// When both `stop_reason` and `continue_reason` are set, the caller stops.
 pub fn merge(
     alloc: std.mem.Allocator,
     name: event.EventName,
@@ -131,7 +114,6 @@ pub fn merge(
     var builder: Builder = .{ .alloc = alloc };
     defer builder.deinit();
 
-    // Pass 1: normalize each answer against what the event accepts.
     const effective = try alloc.alloc(answer.Answer, results.len);
     defer alloc.free(effective);
 
@@ -139,10 +121,8 @@ pub fn merge(
         effective[index] = .{};
         switch (result.result) {
             .failure => |failure| {
-                // fx cancelled the hook, so it did not fail: the cancel already shows where it happened.
                 const notes_failure = failure.kind != .cancelled;
                 const blocks = result.on_failure == .block and caps.deny;
-                // Neither a notice nor a block reads the failure text, so it is not built.
                 if (!notes_failure and !blocks) continue;
                 const what = try builder.failureWhat(failure);
                 if (notes_failure) {
@@ -196,8 +176,6 @@ pub fn merge(
                     result.hook_id,
                     result.hook_id,
                 }));
-                // On an event that can deny, a hook that changed since it was trusted stops the action, since the
-                // trust that let its command run is gone. Other events only warn.
                 if (caps.deny) {
                     const reason = try builder.keep(try alloc.print("hook {s} changed since you trusted it. Run fx hook trust {s} to trust it again.", .{
                         result.hook_id,
@@ -211,8 +189,6 @@ pub fn merge(
 
     var outcome = answer.Outcome{};
     errdefer outcome.deinit(alloc);
-
-    // Pass 2: merge the effective answers in order.
 
     var strongest: answer.Decision = .proceed;
     for (effective) |eff| {
@@ -285,7 +261,6 @@ pub fn merge(
         }
     }
 
-    // A hook that did not start is not a hook that ran.
     var ran: usize = 0;
     var changed: usize = 0;
     for (results) |result| {
@@ -538,9 +513,6 @@ test "merge keeps the deny of a blocking hook that fx cancelled, with no failure
     try std.testing.expectEqual(@as(usize, 0), outcome.notices.len);
 }
 
-/// Counts the new allocations made through it. It never grows a block in place, so a growth is always a new
-/// allocation and the count does not depend on where the backing allocator put the last block, as
-/// `testing_allocator.no_resize` does for code that may import it.
 const CountingAllocator = struct {
     backing: std.mem.Allocator,
     allocations: usize = 0,
@@ -561,7 +533,6 @@ const CountingAllocator = struct {
     }
 };
 
-/// How many new allocations `merge` makes for `results` on `name`.
 fn mergeAllocations(name: event.EventName, results: []const answer.HandlerResult) !usize {
     var counting: CountingAllocator = .{ .backing = std.testing.allocator };
     var outcome = try merge(counting.allocator(), name, results);
@@ -570,13 +541,10 @@ fn mergeAllocations(name: event.EventName, results: []const answer.HandlerResult
 }
 
 test "merge builds no failure text for a cancelled hook that neither notes nor blocks" {
-    // A hook that answered nothing is the floor: merge allocates only its own work list for it.
     const floor = try mergeAllocations(.pre_tool_use, &.{answered("A", .{})});
 
     try std.testing.expectEqual(floor, try mergeAllocations(.pre_tool_use, &.{failed("A", .proceed, .{ .kind = .cancelled })}));
-    // PostCompact cannot deny, so a blocking hook that fx cancelled there does not block either.
     try std.testing.expectEqual(floor, try mergeAllocations(.post_compact, &.{failed("A", .block, .{ .kind = .cancelled })}));
-    // A hook that blocks still builds its reason, and a real failure still builds its notice.
     try std.testing.expect(try mergeAllocations(.pre_tool_use, &.{failed("A", .block, .{ .kind = .cancelled })}) > floor);
     try std.testing.expect(try mergeAllocations(.pre_tool_use, &.{failed("A", .proceed, .{ .kind = .timed_out })}) > floor);
 }

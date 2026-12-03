@@ -1,23 +1,8 @@
-//! The key that says two fx sessions launch the same stdio MCP server the
-//! same way, so one owner process can run a single copy for both
-//! (`tests/tla/mcp_host/SharedServers.tla`). It hashes the display name and
-//! exactly the fields `mcp.engine.same()` compares: sessions that resolve the
-//! same entry share it, and an entry whose name, transport, environment,
-//! directory, auth, or timeouts differ in any way gets another copy.
-//!
-//! The name is part of the key so one entry is one key. Two entries with
-//! different names are two servers even when they launch the same command,
-//! which `fx doctor` relies on when it checks each entry on its own.
-//!
-//! Pure: no I/O, no clock, no allocation. Every field is length-prefixed, so
-//! no two different configs hash the same bytes by concatenation.
 const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-/// 32 lowercase hex digits: half of a SHA-256 digest. Long enough that two
-/// different launch configs colliding is not a risk anyone can work toward.
 pub const Key = [32]u8;
 
 pub fn of(config: mcp.engine.Config) Key {
@@ -49,21 +34,14 @@ pub fn ofMod(config: mcp.engine.Config, mod_name: ?[]const u8) Key {
         feedOptionalText(&hasher, @field(config.auth, field));
     }
     feedText(&hasher, config.auth.client_name);
-    // The sign-in flow is configuration here: `same()` compares it whole.
     feedValue(&hasher, config.auth.flow);
     feedByte(&hasher, @intFromBool(config.timeouts != null));
     if (config.timeouts) |timeouts| feedValue(&hasher, timeouts);
-    // Last and only for a mod's server, so every other key stays what an
-    // older fx computes, and fx versions that run side by side keep sharing.
     if (mod_name) |name| feedText(&hasher, name);
     const digest = hasher.finalResult();
     return std.fmt.bytesToHex(digest[0..16].*, .lower);
 }
 
-/// The environment sorted by key, so the map's order never changes the key.
-/// Environments are small, so finding the next key each time costs nothing.
-/// Whether the map exists is hashed first: `same()` treats no environment
-/// and an empty one as different, so two such configs are two keys.
 fn feedEnv(hasher: *Sha256, map: ?*const std.process.Environ.Map) void {
     feedByte(hasher, @intFromBool(map != null));
     const m = map orelse return;
@@ -94,7 +72,6 @@ fn feedInt(hasher: *Sha256, value: anytype) void {
     hasher.update(&bytes);
 }
 
-/// A 4-byte length, then the bytes.
 fn feedText(hasher: *Sha256, text: []const u8) void {
     feedInt(hasher, @as(u32, @intCast(text.len)));
     hasher.update(text);
@@ -105,8 +82,6 @@ fn feedOptionalText(hasher: *Sha256, text: ?[]const u8) void {
     if (text) |value| feedText(hasher, value);
 }
 
-/// Every field of an integer, enum, bool, or nested struct, field by field,
-/// so padding never enters the hash.
 fn feedValue(hasher: *Sha256, value: anytype) void {
     switch (@typeInfo(@TypeOf(value))) {
         .int => feedInt(hasher, value),
@@ -172,47 +147,28 @@ test "every compared field changes the key" {
     };
     const base_key = of(base);
     const mutations = [_]engine.Config{
-        // argv
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &other_argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1" }, .timeouts = .{ .start_ms = 1_000 } },
-        // environment
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = other_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1" }, .timeouts = .{ .start_ms = 1_000 } },
-        // another directory
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/other" } }, .auth = .{ .client_id = "c1" }, .timeouts = .{ .start_ms = 1_000 } },
-        // no directory, where the base names one
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map } }, .auth = .{ .client_id = "c1" }, .timeouts = .{ .start_ms = 1_000 } },
-        // another transport
         .{ .name = "x", .transport = .{ .http = .{ .url = "https://w.example/mcp" } }, .auth = .{ .client_id = "c1" }, .timeouts = .{ .start_ms = 1_000 } },
-        // client id
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c2" }, .timeouts = .{ .start_ms = 1_000 } },
-        // client secret
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1", .client_secret = "s" }, .timeouts = .{ .start_ms = 1_000 } },
-        // client metadata url
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1", .client_metadata_url = "https://m.example/c" }, .timeouts = .{ .start_ms = 1_000 } },
-        // resource
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1", .resource = "https://r.example/" }, .timeouts = .{ .start_ms = 1_000 } },
-        // scopes
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1", .scopes = "a.read" }, .timeouts = .{ .start_ms = 1_000 } },
-        // client name
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1", .client_name = "another" }, .timeouts = .{ .start_ms = 1_000 } },
-        // sign-in flow
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1", .flow = .{ .max_authorizations = 4 } }, .timeouts = .{ .start_ms = 1_000 } },
-        // start limit
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1" }, .timeouts = .{ .start_ms = 2_000 } },
-        // idle limit
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1" }, .timeouts = .{ .start_ms = 1_000, .idle_ms = 90_000 } },
-        // hard limit
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1" }, .timeouts = .{ .start_ms = 1_000, .hard_ms = 900_000 } },
-        // refresh limit
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1" }, .timeouts = .{ .start_ms = 1_000, .refresh_ms = 60_000 } },
-        // refused-line grace
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1" }, .timeouts = .{ .start_ms = 1_000, .refused_ms = 60_000 } },
-        // no limits, where the base has them
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1" } },
     };
     for (mutations) |mutation| {
         try testing.expect(!std.mem.eql(u8, &base_key, &of(mutation)));
     }
-    // The base hashes to itself, so a change is what moved it.
     try testing.expectEqual(base_key, of(base));
 }
 
@@ -255,17 +211,12 @@ test "no environment and an empty environment are different configs and keys" {
     const argv = [_][]const u8{"node"};
     const none: engine.Config = .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv } } };
     const empty: engine.Config = .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = try envMap(a_, &.{}) } } };
-    // `same()` calls them different, so the key must too: two sessions that
-    // resolved one entry with an environment and one without run two servers.
     try testing.expect(!engine.same(none, empty));
     try testing.expect(!std.mem.eql(u8, &of(none), &of(empty)));
-    // And two configs with no environment stay one key.
     try testing.expectEqual(of(none), of(none));
 }
 
 test "a server that is not a mod's keeps the key that earlier fx versions compute" {
-    // Computed by share_key.zig before mods; fx versions that run side by side
-    // share an owner only while this stays the same.
     const argv = [_][]const u8{ "node", "s.js" };
     const cfg: engine.Config = .{
         .name = "x",

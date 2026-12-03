@@ -49,8 +49,6 @@ pub fn persistInterruptedTurnOnce(
     );
 }
 
-/// Persists a turn the person cancelled while `origin` ran, such as its
-/// compaction, with the reply text it showed.
 pub fn persistCancelledTurnOnce(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
@@ -114,9 +112,6 @@ pub fn persistInterruptedCommandTurnOnce(
     );
 }
 
-/// Persists a turn cancelled while its `subagent` wait `active_tool_call`
-/// waited, with the subagents its row named, so a resume shows the row
-/// (D102).
 pub fn persistInterruptedWaitTurnOnce(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
@@ -284,11 +279,6 @@ pub fn persistFailedPartialTurnOnce(
     try persistFailedTurnOnce(hooks, finalization, job, partial_assistant, persisted, trace_ctx, current_turn_messages, terminal_materializing);
 }
 
-/// Saves the turn as interrupted with a failed terminal reason, with or
-/// without partial text, and with the user's message and the turn's steps so
-/// far, so no launch finds it open. A turn that failed before the model wrote
-/// anything and the crash-loop guard save with none, as the cancel path does
-/// for a resumed request that sends nothing.
 pub fn persistFailedTurnOnce(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
@@ -319,7 +309,6 @@ pub fn persistFailedTurnOnce(
     );
 }
 
-/// Borrows `full_execution`; the caller keeps ownership.
 fn persistFailedTurn(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
@@ -469,7 +458,6 @@ test "eb03: persistInterruptedTurnOnce and persistFailedPartialTurnOnce carry jo
     };
     const lc = support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp");
 
-    // 1. retained_candidate branch
     {
         var guard = TurnFinalizationGuard.init(&deps, 1, lc);
         defer guard.deinit();
@@ -477,7 +465,6 @@ test "eb03: persistInterruptedTurnOnce and persistFailedPartialTurnOnce carry jo
         var materializing = false;
         try persistInterruptedTurnOnce(&deps, &guard, job, "partial", null, &.{}, &persisted, .{}, &.{}, "candidate", &materializing);
     }
-    // 2. fallback branch (no retained_candidate)
     {
         var guard = TurnFinalizationGuard.init(&deps, 2, lc);
         defer guard.deinit();
@@ -485,7 +472,6 @@ test "eb03: persistInterruptedTurnOnce and persistFailedPartialTurnOnce carry jo
         var materializing = false;
         try persistInterruptedTurnOnce(&deps, &guard, job, "partial", null, &.{}, &persisted, .{}, &.{}, null, &materializing);
     }
-    // 3. persistFailedPartialTurnOnce
     {
         var guard = TurnFinalizationGuard.init(&deps, 3, lc);
         defer guard.deinit();

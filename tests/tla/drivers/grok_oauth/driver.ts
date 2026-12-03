@@ -1,59 +1,3 @@
-// Runs the built fx binary along tests/tla/grok_oauth/GrokIdentity.tla and has
-// TLC check every run it observes (GrokIdentityTrace.tla).
-//
-// Each run is `fx login grok`, `fx login grok` then `fx ask`, or `fx ask` on a
-// saved login, on a fresh profile, against a local fake xAI issuer. The issuer
-// follows what the reporters of #461 describe, which cannot be checked here
-// without a Team account: a Team access token names the Team in its
-// principal_type and principal_id claims, /oauth2/userinfo answers 403 for a
-// Team token, and a refresh with no principal fields returns a token for the
-// person's own account. A personal token's principal_id claim differs from
-// its userinfo sub, so a fx that names a personal account from the claim is
-// caught.
-//
-// The principals: a User JWT, an opaque token, a JWT with no principal
-// claims, a Team with snake_case or camelCase claims, a Team id of 1024 bytes
-// (the largest allowed), a Team token with an 8 KB payload, and three Teams
-// whose id is missing, holds a space, or is 1025 bytes. The saved logins are
-// placed against the one-minute refresh margin instead of waiting: an hour
-// past, 45 s ahead (inside), 90 s and an hour ahead (outside). One run kills
-// fx while the issuer holds its refresh reply, checks the saved login is as it
-// was, and runs fx again, and one saved login's token names a Team with an
-// unsafe id. --stress N adds N back-to-back refreshes of one Team
-// login, each fx refreshing the login the one before it saved.
-//
-// For each run the driver records how fx login ended and what it saved, the
-// token types fx sent to userinfo, the principal fields of its refresh, how
-// fx ask ended, and what grok-auth.json held at the end. TLC replays the runs
-// through the model's own actions. --self-check also replays them through
-// the model of fx before the fix (no Team claim, no refresh fields), which
-// must reject them.
-//
-// fx runs only through `env -i` with every variable written out: a temporary
-// HOME, TMPDIR, and FX_HOME, FX_DISABLE_KEYCHAIN=1, FX_SOUND=0,
-// FX_NO_OPEN_BROWSER=1, the fake issuer and provider URLs, and a fake gateway
-// key and URL. Every Grok URL must be a loopback fake before fx starts. The
-// fakes count every request; a run that reaches the fake gateway, asks the
-// fakes for anything the run does not expect, or makes a different number of
-// token or model requests than it should fails the driver.
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/grok_oauth/driver.ts
-//   bun tests/tla/drivers/grok_oauth/driver.ts --self-check --jobs 4 --stress 50
-//   bun tests/tla/drivers/grok_oauth/driver.ts --model today   # fx before the fix must fit the model of today
-//   bun tests/tla/drivers/grok_oauth/driver.ts --direct --cases refresh-killed   # chosen runs, no TLC
-//   bun tests/tla/drivers/grok_oauth/driver.ts --direct --cases none --faults --race 20 --seed 7
-//
-// --direct checks each run against the outcome the design gives it instead
-// of TLC, for the runs --cases names by id prefix. It also takes --faults,
-// runs whose issuer fails on purpose (a refresh that answers 500, one that
-// comes back as another Team, a userinfo that answers 500), and --race N,
-// rounds of two fx started together on one expired Team login with the
-// refresh held a random time from --seed: one refresh, both answered as the Team.
-//
-// Exit codes: 0 every run accepted (and the self-check rejected), 1 a run the
-// model cannot produce or the fakes did not expect, 2 a toolchain or harness
-// failure.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { binary as binaryPath, targetHelpers } from "../lib/context";
@@ -70,7 +14,6 @@ type Login = "not_run" | "signed_in" | "failed";
 type Ask = "not_run" | "answered" | "account_changed" | "signed_out" | "failed" | "unknown";
 type Form = "no_refresh" | "none" | "team" | "user";
 type Account = "u1" | "t1" | "u_claim" | "bad" | "none";
-/** A fault the issuer injects, in --direct runs only: the model has no event for them. */
 type Fault = "refresh_500" | "refresh_other_team" | "userinfo_500";
 type Case = { id: string; cmd: Cmd; kind: Kind; expiry: Expiry; fault?: Fault };
 type Observation = Case & {
@@ -93,19 +36,14 @@ const TEAM_ID = "team_tla_e2e";
 const ANSWER = "GROK_IDENTITY_DRIVER_ANSWER";
 const MODEL = "grok-4.20";
 const tlaDir = join(TLA_ROOT, "grok_oauth");
-// Absolute, because every fx starts in a scratch folder of its own.
 const binary = resolve(binaryPath);
 
 type Principal = { type: "User" | "Team" | "none"; id: string };
 type KindSpec = {
   model: ModelKind;
-  /** The principal the browser authorization picks; none for a token without claims. */
   principal: Principal;
-  /** How the token carries it: as a JWT with snake or camel claims, or not a JWT at all. */
   style: "snake" | "camel" | "opaque" | "noclaims";
-  /** Extra payload bytes, for the large token. */
   pad?: number;
-  /** For Team kinds whose id is missing from the claims. */
   omitId?: boolean;
 };
 
@@ -132,14 +70,11 @@ function option(name: string, fallback: number): number {
 const modelAt = process.argv.indexOf("--model");
 const casesAt = process.argv.indexOf("--cases");
 const options = {
-  /** Which model the runs must fit: the design, or fx before the fix (to show the model of today is fx on main). */
   model: (modelAt < 0 ? "design" : process.argv[modelAt + 1]) as "design" | "today",
   selfCheck: process.argv.includes("--self-check"),
   jobs: Math.max(1, option("--jobs", 4)),
   stress: option("--stress", 0),
-  /** Check each run against the outcome the design gives it, without TLC. */
   direct: process.argv.includes("--direct"),
-  /** Only the scripted runs whose id starts with one of these, or none for "none". */
   cases: casesAt < 0 ? null : (process.argv[casesAt + 1] ?? "").split(",").filter(Boolean),
   faults: process.argv.includes("--faults"),
   race: option("--race", 0),
@@ -163,24 +98,18 @@ function cases(): Case[] {
   }
   out.push({ id: "fresh-team-hour", cmd: "fresh", kind: "team", expiry: "hour" });
   out.push({ id: "refresh-killed-team", cmd: "refresh_killed", kind: "team", expiry: "past" });
-  // A saved login whose token names a Team with an unsafe id, beside a usable account id.
   out.push({ id: "refresh-team_unsafe_id-past", cmd: "refresh", kind: "team_unsafe_id", expiry: "past" });
   return out;
 }
 
-/** Runs whose issuer fails on purpose. */
 function faultCases(): Case[] {
   return [
-    // A transient failure keeps the Team login for the next fx.
     { id: "fault-refresh-500-team", cmd: "refresh", kind: "team", expiry: "past", fault: "refresh_500" },
-    // A refresh that comes back as another Team is another account, and the login is retired.
     { id: "fault-refresh-other-team", cmd: "refresh", kind: "team", expiry: "past", fault: "refresh_other_team" },
-    // A personal sign-in still depends on userinfo.
     { id: "fault-userinfo-500-user", cmd: "login", kind: "user", expiry: "none", fault: "userinfo_500" },
   ];
 }
 
-/** What the design gives each run, for --direct. */
 function expected(c: Case): Pick<Observation, "login" | "signedAs" | "asked" | "form" | "ask" | "saved" | "afterKill"> {
   const spec = KINDS[c.kind];
   const personal = spec.model === "user" || spec.model === "opaque";
@@ -209,7 +138,6 @@ function expected(c: Case): Pick<Observation, "login" | "signedAs" | "asked" | "
   }
 }
 
-/** A small seeded generator, so a race round can be replayed from its seed. */
 function random(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -225,7 +153,6 @@ function b64url(value: unknown): string {
   return Buffer.from(typeof value === "string" ? value : JSON.stringify(value)).toString("base64url");
 }
 
-/** The fake issuer for one run: it mints every token, so it knows each one's principal. */
 function startIssuer(c: Case, helpers: any) {
   const spec = KINDS[c.kind];
   const tokens = new Map<string, Principal>();
@@ -270,7 +197,6 @@ function startIssuer(c: Case, helpers: any) {
     refreshTokens.add(token);
     return token;
   }
-  /** The token a refresh with no principal fields gets: the person's own account. */
   function personal(): Principal {
     return spec.principal.type === "none" ? spec.principal : { type: "User", id: USER_CLAIM };
   }
@@ -334,7 +260,6 @@ function startIssuer(c: Case, helpers: any) {
         const reply = Response.json({ access_token: mint(next), refresh_token: refreshToken(), expires_in: 3600 });
         if (holdNext) {
           holdNext = false;
-          // Answered only after the driver has killed the fx that asked.
           return await new Promise<Response>((resolve) => {
             holdRefresh = resolve;
             onRefreshHeld();
@@ -437,7 +362,6 @@ function expiresAt(expiry: Expiry): number {
   }
 }
 
-/** The account a seeded login is saved under: a Team with no usable id keeps a usable one. */
 function accountFor(kind: Kind): string {
   const spec = KINDS[kind];
   if (spec.model === "team_bad_id") return TEAM_ID;
@@ -477,7 +401,6 @@ function readAccount(path: string, kind: Kind): Account {
 
 type Spawned = { exit: number | null; signal: string | null; stdout: string; stderr: string };
 
-/** One fx process through env -i, with every variable on the command line. */
 async function runFx(
   vars: Record<string, string>,
   args: string[],
@@ -525,7 +448,6 @@ function classifyAsk(run: Spawned): Ask {
   if (run.exit === 0 && typeof json?.output === "string" && json.output.includes(ANSWER)) return "answered";
   if (run.exit === 1) {
     switch (json?.error) {
-      // The failed refresh deleted the login, so fx asks to sign in again.
       case "MissingCredentials":
       case "CredentialRefreshRejected":
         return "signed_out";
@@ -578,7 +500,6 @@ async function runCase(c: Case, helpers: any, scratch: string): Promise<Observat
     let afterKill: Observation["afterKill"] = "none";
     let askRan = false;
     let refreshesExpected = 0;
-    // A run whose saved Team token names no usable id may send one refresh or none; the model says which is right.
     let refreshesAllowed = 0;
     let responsesExpected = 0;
 
@@ -592,7 +513,6 @@ async function runCase(c: Case, helpers: any, scratch: string): Promise<Observat
         }
         if (!url) throw new Error(`fx login grok printed no authorization URL: ${output()}`);
         if (!url.startsWith(issuer.base)) throw new Error(`fx login grok sent the browser to ${url}, not the fake issuer`);
-        // The browser step: the fake issuer redirects to fx's loopback callback.
         evidence.callbackStatus = (await fetch(url, { redirect: "follow" })).status;
       });
       evidence.login = { exit: run.exit, signal: run.signal, stdout: run.stdout.slice(-400), stderr: run.stderr.slice(-400) };
@@ -684,7 +604,6 @@ async function runCase(c: Case, helpers: any, scratch: string): Promise<Observat
   }
 }
 
-/** N back-to-back fx ask runs on one Team login, each refreshing again. */
 async function runStress(n: number, helpers: any, scratch: string): Promise<Observation[]> {
   const c: Case = { id: "stress-team", cmd: "refresh", kind: "team", expiry: "past" };
   const root = mkdtempSync(join(scratch, `${c.id}-`));
@@ -709,7 +628,6 @@ async function runStress(n: number, helpers: any, scratch: string): Promise<Obse
   try {
     seedLogin(fxHome, c, issuer);
     for (let i = 0; i < n; i += 1) {
-      // Move the clock past the login fx saved last, so this fx refreshes it again.
       const saved = JSON.parse(readFileSync(authPath, "utf8"));
       saved.expires_at_ms = expiresAt("past");
       writeFileSync(authPath, `${JSON.stringify(saved)}\n`, { mode: 0o600 });
@@ -749,12 +667,6 @@ async function runStress(n: number, helpers: any, scratch: string): Promise<Obse
   }
 }
 
-/**
- * Rounds of two fx ask runs started together on one expired Team login. The
- * issuer holds each refresh a random time and the second fx starts a random
- * time after the first, from --seed. Only one may refresh: the other waits
- * for the login lock and finds the login fresh. Both must answer as the Team.
- */
 async function runRace(rounds: number, seed: number, helpers: any, scratch: string): Promise<string[]> {
   const next = random(seed);
   const failures: string[] = [];
@@ -851,7 +763,6 @@ async function runTrace(observations: Observation[], model: "design" | "today", 
   return { verdict: "TOOL_ERROR", dir };
 }
 
-// The first run the model cannot produce: the shortest rejected prefix.
 async function firstMismatch(observations: Observation[], model: "design" | "today", parent: string): Promise<Observation | null> {
   let low = 1;
   let high = observations.length;

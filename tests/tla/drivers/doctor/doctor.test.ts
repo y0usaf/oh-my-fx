@@ -1,15 +1,3 @@
-// Drives the built fx doctor along tests/tla/doctor/Doctor.tla: each run
-// makes the provider catalog, one MCP server, and gh answer or hang, maps the
-// report to the spec's `report` variable, and has TLC confirm the spec can
-// reach that report. A report the spec cannot produce must be rejected,
-// doctor's own time, from its first trace line to its exit, must end by the
-// deadline plus a grace, which it can only do once it has cancelled and
-// joined every check (NoTaskAfterReport), and
-// neither a child nor a process a child started in its group may outlive
-// doctor (NoChildAfterExit): the hanging gh runs a sleep of its own. One more
-// run sends SIGTERM while doctor starts its checks: doctor must end by the
-// signal, as the spec's `exited` state, with no check child and no server it
-// started left behind.
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -19,16 +7,11 @@ import { fxBin, outDir, REPO_ROOT, runTlc, TLA_ROOT } from "../lib/tlc";
 
 const FIXTURE = join(REPO_ROOT, "tests", "e2e", "fixtures", "mcp-modern-stdio.mjs");
 const DEADLINE_MS = 1500;
-// Doctor's own time, from its first trace line to its exit, may pass its
-// deadline by this much: the stop, the reap grace, the join, and the report.
 const GRACE_MS = 2500;
-// The whole process, fx's start and local checks included, which a loaded
-// machine slows; only a hang should cross it.
 const PROCESS_LIMIT_MS = 10_000;
 type Outcome = "result" | "timed_out" | "none";
 type Observation = { catalog: Outcome; mcp1: Outcome; gh: Outcome };
 const GH_GRANDCHILD = "sleep 59.8765";
-// TLC searches the whole model to reject a report, which takes about a minute.
 const TLC_TIMEOUT_MS = 180_000;
 
 const servers: Array<{ stop: (force?: boolean) => void }> = [];
@@ -47,11 +30,6 @@ const hanging = serve(never);
 
 const running = (marker: string) => spawnSync("/usr/bin/pgrep", ["-f", marker]).stdout.toString().trim();
 
-/**
- * One doctor run where the catalog and the MCP server each answer or hang.
- * gh hangs with the server, running a sleep of its own, and otherwise says
- * it is signed out.
- */
 async function run(catalogHangs: boolean, mcpHangs: boolean): Promise<{ observed: Observation; ms: number; span: number; left: string }> {
   const root = mkdtempSync(join(tmpdir(), "fx-tla-doctor-"));
   try {
@@ -61,7 +39,6 @@ async function run(catalogHangs: boolean, mcpHangs: boolean): Promise<{ observed
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(ws);
     mkdirSync(bin);
-    // gh runs only inside a repository.
     if (spawnSync("/usr/bin/git", ["init", "-q", ws]).status !== 0) throw new Error("git init failed");
     writeFileSync(join(bin, "gh"), mcpHangs ? `#!/bin/sh\n/bin/${GH_GRANDCHILD}\nexit 0\n` : "#!/bin/sh\nexit 1\n");
     chmodSync(join(bin, "gh"), 0o755);
@@ -81,8 +58,6 @@ async function run(catalogHangs: boolean, mcpHangs: boolean): Promise<{ observed
     const [out] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
     const ms = performance.now() - started;
     const exited = Date.now();
-    // Each trace line starts with its wall-clock time in milliseconds; the
-    // first one comes once doctor starts its checks, after its deadline is set.
     const first = Number(readFileSync(join(root, "trace.log"), "utf8").split(" ", 1)[0]);
     if (!Number.isFinite(first) || first <= 0) throw new Error("doctor wrote no trace line");
     const span = exited - first;
@@ -101,13 +76,11 @@ async function run(catalogHangs: boolean, mcpHangs: boolean): Promise<{ observed
   }
 }
 
-/** Whether the spec can reach `main = "reported"` with this report. */
 async function reachable(observed: Observation, label: string): Promise<boolean> {
   const value = (o: Outcome) => `"${o}"`;
   return reaches(`main = "reported" /\\ report = [x \\in Checks |-> IF x = "catalog" THEN ${value(observed.catalog)} ELSE IF x = "mcp1" THEN ${value(observed.mcp1)} ELSE ${value(observed.gh)}]`, label);
 }
 
-/** Whether the spec can reach a state where `state`, a TLA+ predicate, holds. */
 async function reaches(state: string, label: string): Promise<boolean> {
   const dir = outDir(`doctor-driver-${label}`);
   writeFileSync(join(dir, "DoctorObserved.tla"), [
@@ -165,8 +138,6 @@ describe("fx doctor along Doctor.tla", () => {
 
   test("SIGTERM while doctor starts its checks ends it by the signal with nothing left", async () => {
     const root = mkdtempSync(join(tmpdir(), "fx-tla-doctor-signal-"));
-    // Names and a server line unique to this run, so no other fx on the
-    // machine matches them.
     const run = `${process.pid}${Date.now() % 100_000}`;
     const check = `mcp show s${run}_`;
     const server = `sleep 58.${run}`;
@@ -174,8 +145,6 @@ describe("fx doctor along Doctor.tla", () => {
       const home = join(root, "h");
       mkdirSync(join(home, ".fx"), { recursive: true });
       const mcp: Record<string, unknown> = {};
-      // Servers that ignore SIGTERM, so only doctor's kill of each check's
-      // tree ends them at once.
       for (let i = 0; i < 12; i++) mcp[`s${run}_${i}`] = { command: ["/bin/sh", "-c", `trap '' TERM; exec /bin/${server}`] };
       writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
       const env = { HOME: home, PATH: "/usr/bin:/bin", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", FX_TEST_DOCTOR_DEADLINE_MS: "30000" };

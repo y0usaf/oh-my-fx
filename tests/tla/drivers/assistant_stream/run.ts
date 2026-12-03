@@ -1,24 +1,15 @@
-// One reply on a terminal: `fx ask` runs against a held fake gateway. Each piece
-// is sent, then the screen is read once it has stopped changing. The history is
-// captured after every piece and after the end of the stream.
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { binary, targetHelpers } from "../lib/context";
 import { styleOfWord, type Calibration } from "./screen";
 
-// A prompt without letters: fx infers no expected response language from it
-// (response_language.infer_expectation), so the reply is not held until five
-// Latin letters arrive. That hold is a product rule outside StreamTail.tla.
 const PROMPT = "1234";
 const TIMEOUT_MS = 30_000;
 const POLL_MS = 50;
-// A piece is settled when the pane has not changed for QUIET_MS, and no later
-// than SETTLE_CAP_MS after it was sent.
 const QUIET_MS = 200;
 const SETTLE_CAP_MS = 3_000;
 export const PANE_HEIGHT = 40;
-// Lines that change while fx works: the spinner and the token counters.
 const FOOTER = /Generating|↑/;
 const CALIBRATION_REPLY = "Plain words here.\n\n**Calibration** bold line.\n\nTitle\n===\n\nDone.\n";
 
@@ -42,8 +33,6 @@ function askCommand(): string {
 
 const stableText = (capture: string) => capture.split("\n").filter((line) => !FOOTER.test(line)).join("\n");
 
-// Polls the pane until it has been unchanged for QUIET_MS (the same condition as
-// waitForStableGrid, which needs an expected grid this driver does not have).
 async function settle(session: TmuxLike): Promise<string> {
   const start = Date.now();
   let capture = await session.captureFullScrollbackEscapes();
@@ -63,7 +52,6 @@ async function settle(session: TmuxLike): Promise<string> {
   throw new Error(`the pane kept changing for ${SETTLE_CAP_MS} ms`);
 }
 
-/** Streams `pieces` as one reply and returns the history after each piece and after the end. */
 export async function streamReply(pieces: string[]): Promise<Streamed> {
   const { startFakeGateway, heldFakeGatewayFinalText, FAKE_GATEWAY_MODEL, TmuxSession } = await targetHelpers();
   const root = mkdtempSync(join(tmpdir(), "fx-assistant-stream-"));
@@ -119,7 +107,6 @@ export async function streamReply(pieces: string[]): Promise<Streamed> {
   }
 }
 
-/** Reads the style of the plain, bold and heading words of a reply that shows all three. */
 export async function calibrate(): Promise<Calibration> {
   const { captures } = await streamReply([CALIBRATION_REPLY]);
   const capture = captures.at(-1)!;

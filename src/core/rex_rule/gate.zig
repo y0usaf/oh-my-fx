@@ -1,19 +1,15 @@
-//! Decides whether fx may run Rex's command at all. `envAllows` checks the
-//! values the caller passes in and touches no disk. `rexPath` checks the rex
-//! file on disk, so the caller can run it off the main loop.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 
 pub const Env = struct {
-    rex_bin_dir: ?[]const u8, // REX_BIN_DIR
-    rex_block: ?[]const u8, // REX_BLOCK
-    rex_server: ?[]const u8, // REX_SERVER
-    xdg_config_home: ?[]const u8, // XDG_CONFIG_HOME
-    home: ?[]const u8, // HOME
-    token_ok: bool, // fx kept a valid OSC7577_TOKEN
+    rex_bin_dir: ?[]const u8,
+    rex_block: ?[]const u8,
+    rex_server: ?[]const u8,
+    xdg_config_home: ?[]const u8,
+    home: ?[]const u8,
+    token_ok: bool,
 };
 
 pub const EnvPass = struct {
@@ -33,8 +29,6 @@ const any_exec_bits = 0o111;
 const group_or_other_write_bits = 0o022;
 const root_uid: std.c.uid_t = 0;
 
-/// The checks on the values only, with no disk access. Caller owns the copies
-/// in the result, allocated with `alloc`. Null when any check fails.
 pub fn envAllows(alloc: std.mem.Allocator, env: Env) ?EnvPass {
     return envAllowsChecked(alloc, env) catch |err| {
         refuse(@errorName(err));
@@ -78,10 +72,6 @@ fn envAllowsChecked(alloc: std.mem.Allocator, env: Env) !?EnvPass {
     return .{ .rex_bin_dir = bin_owned, .block = block_owned, .config_dir = config_dir };
 }
 
-/// The file checks on `<rex_bin_dir>/rex`: a regular file with an execute bit,
-/// no group or other write bit, owned by fx's user or root, and outside
-/// `workspace_root`. Returns its real path, owned by the caller (allocated with
-/// `alloc`). Null when any check fails.
 pub fn rexPath(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root: []const u8) ?[]const u8 {
     return rexPathChecked(alloc, rex_bin_dir, workspace_root) catch |err| {
         refuse(@errorName(err));
@@ -122,8 +112,6 @@ fn validServer(server: ?[]const u8) bool {
     return std.mem.startsWith(u8, text, server_prefix);
 }
 
-/// Returns the config folder that Rex reads, owned by `alloc`. Null when neither
-/// XDG_CONFIG_HOME nor HOME is an absolute path.
 fn configDirAlloc(alloc: std.mem.Allocator, env: Env) !?[]const u8 {
     if (io_mod.absolutePath(env.xdg_config_home)) |xdg| {
         return try std.Io.Dir.path.join(alloc, &.{ xdg, rex_config_name });
@@ -134,7 +122,6 @@ fn configDirAlloc(alloc: std.mem.Allocator, env: Env) !?[]const u8 {
     return null;
 }
 
-/// Checks the rex file and returns its real path, which lives in `a`.
 fn checkedRexPath(a: std.mem.Allocator, bin_dir: []const u8, workspace_root: []const u8, uid: std.c.uid_t) !?[]const u8 {
     const rex = try std.Io.Dir.path.join(a, &.{ bin_dir, rex_name });
     const stat = (try statNoFollow(a, rex)) orelse {
@@ -184,7 +171,6 @@ const PathStat = struct {
     uid: u32,
 };
 
-/// Stats `path` itself: a symlink in the last part is not followed. Null when the stat fails.
 fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
     const path_z = try a.dupeSentinel(u8, path, 0);
     if (comptime builtin.target.os.tag == .linux) {
@@ -199,7 +185,6 @@ fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
     }
 }
 
-/// True when `path` is `root` or lies below it. `/a/bc` is not inside `/a/b`.
 fn isInside(path: []const u8, root: []const u8) bool {
     const base = std.mem.trimEnd(u8, root, "/");
     if (!std.mem.startsWith(u8, path, base)) return false;
@@ -231,7 +216,6 @@ const Layout = struct {
         return std.Io.Dir.path.join(self.arena.allocator(), &.{ self.root, name });
     }
 
-    /// Creates `bin/rex` with exactly `mode`, whatever the umask says.
     fn writeRex(self: *Layout, mode: std.posix.mode_t) !void {
         try self.tmp.dir.createDirPath(io_mod.getIo(), "bin");
         try self.writeFileMode("bin/rex", mode);

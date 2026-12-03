@@ -1,24 +1,14 @@
-//! The URL and header rules for a configured HTTP MCP server, checked when
-//! fx reads the config.
-
 const std = @import("std");
 const mcp_contract = @import("mcp_contract.zig");
 const url_authority = @import("../shared/url_authority.zig");
 
-/// Why `validateEndpoint` refuses a URL. Every caller refuses on any of them;
-/// the config reader names the reason in its skip note (`project_config.zig`).
 pub const EndpointError = error{
-    /// It can't be parsed, or its host can't be read.
     InvalidEndpoint,
-    /// Plain http to a host other than localhost, 127.0.0.1 and [::1].
     InsecureEndpoint,
-    /// A user name or password in the URL.
     EndpointHasCredentials,
     EndpointHasFragment,
-    /// A space or an ASCII control character, a byte up to 0x20 or 0x7f.
     EndpointHasSpaceOrControl,
     EndpointNoHost,
-    /// Neither https nor http.
     EndpointScheme,
 };
 
@@ -31,15 +21,11 @@ pub const HeaderError = error{
 
 pub fn validateEndpoint(url: []const u8) EndpointError!void {
     try validateEndpointParts(url);
-    // `std.Uri.parse` takes some bracketed hosts that are no IPv6 literal; they come last, so a URL that was refused
-    // for another reason keeps that reason.
     if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return error.InvalidEndpoint;
 }
 
 fn validateEndpointParts(url: []const u8) EndpointError!void {
     const uri = std.Uri.parse(url) catch return error.InvalidEndpoint;
-    // This reason comes before the others: a URL with a space or control character may read as a host or a path it does
-    // not name.
     if (url_authority.hasSpaceOrControl(url)) return error.EndpointHasSpaceOrControl;
     if (uri.user != null or uri.password != null) return error.EndpointHasCredentials;
     if (uri.fragment != null) return error.EndpointHasFragment;
@@ -58,8 +44,6 @@ fn validateEndpointParts(url: []const u8) EndpointError!void {
     }
 }
 
-/// An `oauth.resource`: an endpoint `validateEndpoint` takes, whose host and
-/// path fit fx's buffers.
 pub fn validateOAuthResource(url: []const u8) error{InvalidOAuthResource}!void {
     validateEndpoint(url) catch return error.InvalidOAuthResource;
     const uri = std.Uri.parse(url) catch return error.InvalidOAuthResource;
@@ -70,9 +54,6 @@ pub fn validateOAuthResource(url: []const u8) error{InvalidOAuthResource}!void {
     _ = uri.path.toRaw(&path_buf) catch return error.InvalidOAuthResource;
 }
 
-/// An `oauth.client_metadata_url`: an HTTPS document with a path, and no
-/// credentials, fragment, space or control character. fx sends it as its
-/// `client_id`, and the authorization server fetches it.
 pub fn validateClientMetadataUrl(url: []const u8) error{InvalidClientMetadataUrl}!void {
     if (url_authority.hasSpaceOrControl(url)) return error.InvalidClientMetadataUrl;
     if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return error.InvalidClientMetadataUrl;
@@ -180,7 +161,6 @@ test "MCP endpoint policy names why it refuses a URL, and accepts what it did" {
         .{ .url = "https://x y/mcp", .why = error.EndpointHasSpaceOrControl },
     };
     for (refused) |c| try std.testing.expectError(c.why, validateEndpoint(c.url));
-    // The scheme is not case-sensitive here (add's own prefix check is).
     for ([_][]const u8{ "HTTPS://x.example/mcp", "HTTP://LOCALHOST:8080/mcp", "http://127.0.0.1:80/" }) |url| try validateEndpoint(url);
 }
 
@@ -189,7 +169,6 @@ test "an endpoint with a space or control character is refused for that, before 
     for (bytes[0..0x21], 0..) |*byte, b| byte.* = @intCast(b);
     bytes[0x21] = 0x7f;
     for (bytes) |byte| {
-        // In the path, in the host, at the end, and in a URL with another fault.
         const forms = [_][2][]const u8{
             .{ "http://[::1]:4321/mcp", "X-Injected:1" },
             .{ "https://x", "y.example/mcp" },
@@ -204,9 +183,7 @@ test "an endpoint with a space or control character is refused for that, before 
         }
     }
     try std.testing.expectError(error.EndpointHasSpaceOrControl, validateEndpoint("http://[::1]:4321/mcp\r\nX-Injected:1"));
-    // A string that is no URL at all keeps the words for that.
     try std.testing.expectError(error.InvalidEndpoint, validateEndpoint("not a url"));
-    // Every other byte is left to the other rules.
     try validateEndpoint("https://x.example/mcp~!$&'()*+,;=:@");
     try validateEndpoint("https://x.example/\xc3\xa9");
 }
@@ -246,7 +223,6 @@ test "a client metadata URL with any byte up to 0x20 or 0x7f is refused wherever
     for (bytes[0..0x21], 0..) |*byte, b| byte.* = @intCast(b);
     bytes[0x21] = 0x7f;
     for (bytes) |byte| {
-        // In the host, in the path, at the end, and before a header of the URL's own.
         const forms = [_][2][]const u8{
             .{ "https://fx", ".example.com/client.json" },
             .{ "https://fx.example.com/client", ".json" },
@@ -263,15 +239,12 @@ test "a client metadata URL with any byte up to 0x20 or 0x7f is refused wherever
         }
     }
     try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl("https://fx.example.com/client.json\r\nX-Injected:1"));
-    // Percent escapes and bytes past 0x7f are left to the other rules.
     for ([_][]const u8{ "https://fx.example.com/client.json", "https://fx.example.com/my%20client.json", "https://fx.example.com/client%0A.json", "https://fx.example.com/\xc3\xa9.json" }) |url| {
         try validateClientMetadataUrl(url);
     }
 }
 
 test "an endpoint, an OAuth resource and a client metadata URL refuse a bracketed host that is no IPv6 literal and a port" {
-    // `std.Uri.parse` takes each of these but the last two: it finds the last `]` and the last `:`, and reads `http://[::1]evil.test:8080/mcp`
-    // as host `[::1]` and port 8080. It refuses the last two itself, an empty port and one past 65535.
     const refused = [_][]const u8{
         "https://[]/mcp",                 "https://[]:443/mcp",    "https://[::1]:foo]/mcp",
         "https://[::1]::1]/mcp",          "https://[::1]]/mcp",    "https://[::1]:80]/mcp",
@@ -290,7 +263,6 @@ test "an endpoint, an OAuth resource and a client metadata URL refuse a brackete
     for ([_][]const u8{ "https://[]/client.json", "https://[::1]:foo]/client.json", "https://[::1]evil.test/client.json", "https://[::1]::1]/client.json" }) |url| {
         try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl(url));
     }
-    // A bracketed host with a port of digits that fit stays as it was; a sign or a separator is no port.
     for ([_][]const u8{ "https://[::1]/mcp", "https://[fe80::1]:443/mcp", "http://[::1]:8080/mcp", "http://[::1]/mcp" }) |url| {
         try validateEndpoint(url);
         try validateOAuthResource(url);

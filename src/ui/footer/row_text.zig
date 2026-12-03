@@ -15,7 +15,7 @@ pub fn composeDividerRow(alloc: Allocator, width: u16) !std.ArrayList(u8) {
     try row.appendSlice(alloc, ui_render.divider_style);
     var col: u16 = 0;
     while (col < width) : (col += 1) {
-        try row.appendSlice(alloc, "\xe2\x94\x80"); // ─ (U+2500)
+        try row.appendSlice(alloc, "\xe2\x94\x80");
     }
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
@@ -124,17 +124,12 @@ pub fn appendAbsoluteColumn(alloc: Allocator, out: *std.ArrayList(u8), col: u16)
     try out.appendSlice(alloc, seq);
 }
 
-/// Pads `out` with spaces until its visible width reaches `target_col`.
-/// No-op when the row is already at or past the column.
-/// Appends untrusted text as one line: control bytes escaped, whitespace
-/// flattened, and the end ellipsized to `width` columns.
 pub fn appendTerminalSafeSingleLine(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: usize) !void {
     var encoded = try text_utils.encodeTerminalSafeInline(alloc, text, 4096);
     defer encoded.deinit(alloc);
     try appendSingleLineEllipsized(alloc, row, encoded.bytes, width);
 }
 
-/// A dim label, then its value from `value_col`; both untrusted text.
 pub fn composeFactRow(alloc: Allocator, label: []const u8, value: []const u8, width: u16, value_col: usize, value_style: []const u8) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
@@ -150,7 +145,6 @@ pub fn composeFactRow(alloc: Allocator, label: []const u8, value: []const u8, wi
     return row;
 }
 
-/// One styled line of untrusted text, indented.
 pub fn composeTextRow(alloc: Allocator, text: []const u8, width: u16, style: []const u8, indent: usize) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
@@ -161,15 +155,8 @@ pub fn composeTextRow(alloc: Allocator, text: []const u8, width: u16, style: []c
     return row;
 }
 
-/// The marker and the space after it.
 pub const loading_marker_width: usize = 2;
 
-/// Puts fx's working marker in a row that shows something loading, such as a
-/// server that connects: the `•` of `• Thinking`, blinking with it at
-/// animation phase `phase`. Its off half is blank, so the text after it stays
-/// still. Returns the columns it took, 0 when `room` is too narrow for it.
-/// A frame that shows it must keep animation frames coming, through
-/// `ComposedFooterFrame.loading_marker_visible`.
 pub fn appendLoadingMarker(alloc: Allocator, row: *std.ArrayList(u8), phase: i16, room: usize) !usize {
     if (room < loading_marker_width) return 0;
     if (render_request.markerBlinkVisible(phase)) {
@@ -203,7 +190,6 @@ test "the loading marker blinks with the working marker and keeps its two column
     try std.testing.expectEqual(@as(usize, 2), try appendLoadingMarker(alloc, &off, render_request.blink_half_period_frames - render_request.animation_padding, 10));
     try std.testing.expectEqualStrings("  ", off.items);
 
-    // Without room for both columns, it takes none.
     var tight: std.ArrayList(u8) = .empty;
     defer tight.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), try appendLoadingMarker(alloc, &tight, 0, 1));

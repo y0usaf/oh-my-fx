@@ -1,7 +1,3 @@
-//! One decision for one shell command: the target, and why it differs from the
-//! model's request. Pure: no I/O and no clock. `decide` does not allocate;
-//! `reasonLine` formats into the caller's arena.
-
 const std = @import("std");
 const config = @import("config.zig");
 const command_environment = @import("../execution/command_environment.zig");
@@ -11,12 +7,8 @@ const parse = config.parse;
 const Diagnostic = config.Diagnostic;
 const home_folder = "/Users/example";
 
-/// Where the model asked the command to run. `decide` takes null for no request.
 pub const Request = enum { local, remote };
 
-/// Why the target is not the one the request named. `floor` is the `workspaces`
-/// folder that forces isolation. `rule` is the pattern of the rule that chose
-/// the target. Both borrow from the config.
 pub const Reason = union(enum) {
     floor: []const u8,
     rule: []const u8,
@@ -27,9 +19,6 @@ pub const Decision = struct {
     reason: ?Reason = null,
 };
 
-/// The line that says why a run went where it went, or null when the model's
-/// request did not decide it. `placement` is the target's name (`local`,
-/// `remote` or `isolated`) and fills the rule line. The text lives in `arena`.
 pub fn reasonLine(arena: std.mem.Allocator, reason: ?Reason, placement: []const u8) std.mem.Allocator.Error!?[]u8 {
     const value = reason orelse return null;
     return switch (value) {
@@ -38,15 +27,10 @@ pub fn reasonLine(arena: std.mem.Allocator, reason: ?Reason, placement: []const 
     };
 }
 
-/// The host's line for a placed run that its own timeout stopped (spec N7). The
-/// runner's N5 line, when it prints one, says whether the remote command was
-/// killed. The text lives in `arena`.
 pub fn timeoutLine(arena: std.mem.Allocator, timeout_ms: usize) std.mem.Allocator.Error![]u8 {
     return arena.print("fx: timed out after {d} ms", .{timeout_ms});
 }
 
-/// The host's line for a placed command that a force stop ended (spec N6). The remote
-/// command was not killed, so it may still run in the sandbox. The text lives in `arena`.
 pub fn forceStopLine(arena: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
     return arena.dupe(u8, "fx: force stop: the remote command may still run in the sandbox");
 }
@@ -80,13 +64,6 @@ test "reasonLine gives the floor and rule lines, and nothing without a reason" {
     try std.testing.expect((try reasonLine(arena, null, "local")) == null);
 }
 
-/// The target for `command` run in `workspace_root`, given the model's request.
-/// D1: the folder default is the target of the longest `workspaces` folder that
-/// contains the root. D2: an isolated folder default is a floor. Only rules that
-/// choose an isolated target apply, and the target stays isolated whatever the
-/// request. D3: otherwise the first matching rule sets the target. D4: otherwise
-/// the request sets it. D5: otherwise the folder default, else local. Leading and
-/// trailing whitespace in the command does not count.
 pub fn decide(cfg: *const config.Config, workspace_root: []const u8, command: []const u8, request: ?Request) Decision {
     const trimmed = std.mem.trim(u8, command, &std.ascii.whitespace);
     const folder = config.longestCovering(cfg.workspaces, workspace_root);
@@ -105,8 +82,6 @@ pub fn decide(cfg: *const config.Config, workspace_root: []const u8, command: []
     return .{ .target = .{ .placement = .local } };
 }
 
-/// D2: the folder default is isolated. Only isolated rules apply, so a rule may
-/// choose the profile, but the placement stays isolated.
 fn floorDecision(
     cfg: *const config.Config,
     folder: []const u8,
@@ -121,8 +96,6 @@ fn floorDecision(
     return .{ .target = folder_target, .reason = reason };
 }
 
-/// The index of the first rule whose pattern matches the trimmed command. With
-/// `isolated_only`, rules that choose a shared target are skipped.
 fn firstMatch(cfg: *const config.Config, trimmed: []const u8, isolated_only: bool) ?usize {
     for (cfg.rules, 0..) |rule, index| {
         if (isolated_only and rule.target.placement != .isolated) continue;
@@ -131,14 +104,12 @@ fn firstMatch(cfg: *const config.Config, trimmed: []const u8, isolated_only: boo
     return null;
 }
 
-/// D3: the rule's reason, given only when the model asked for another place.
 fn ruleReason(request: ?Request, pattern: []const u8, target: config.Target) ?Reason {
     const asked = request orelse return null;
     if (!differs(asked, target)) return null;
     return Reason{ .rule = pattern };
 }
 
-/// D4: the request as a target. A request never names isolated.
 fn requested(asked: Request) config.Target {
     return switch (asked) {
         .local => .{ .placement = .local },
@@ -146,7 +117,6 @@ fn requested(asked: Request) config.Target {
     };
 }
 
-/// True when `target` is not the place the request names.
 fn differs(asked: Request, target: config.Target) bool {
     return switch (asked) {
         .local => target.placement != .local,
@@ -250,8 +220,6 @@ test "decide with no request gives the target the old decide gave for each confi
     }
 }
 
-/// The target as the tests compare it: `local`, `remote`, `isolated`, or
-/// `isolated:<profile>`.
 fn describe(arena: std.mem.Allocator, target: config.Target) std.mem.Allocator.Error![]const u8 {
     switch (target.placement) {
         .local => return "local",
@@ -262,7 +230,6 @@ fn describe(arena: std.mem.Allocator, target: config.Target) std.mem.Allocator.E
     return "isolated";
 }
 
-/// The reason as the tests compare it: `none`, `floor <folder>`, or `rule <pattern>`.
 fn describeReason(arena: std.mem.Allocator, reason: ?Reason) std.mem.Allocator.Error![]const u8 {
     const value = reason orelse return "none";
     return switch (value) {
@@ -335,7 +302,6 @@ test "the longest workspaces folder that contains the root is the default" {
         command_environment.Placement.remote,
         decide(&cfg, "/Users/example/repo", "ls", null).target.placement,
     );
-    // `repository` shares a prefix with `repo` but is not inside it.
     try std.testing.expectEqual(
         command_environment.Placement.local,
         decide(&cfg, "/Users/example/repository", "ls", null).target.placement,
@@ -396,7 +362,6 @@ test "an isolated default ignores local and remote rules but takes an isolated r
     try std.testing.expectEqual(command_environment.Placement.isolated, other.placement);
     try std.testing.expectEqual(@as(?[]const u8, null), other.profile);
 
-    // A trusted root has no isolated default, so the first matching rule applies.
     const trusted = decide(&cfg, "/w/trusted", "ls -la", null).target;
     try std.testing.expectEqual(command_environment.Placement.local, trusted.placement);
 }

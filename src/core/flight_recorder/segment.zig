@@ -1,7 +1,3 @@
-//! OS-backed segment file: O_EXCL creation with mode 0600, real block
-//! preallocation before mapping, MAP_SHARED mmap, msync + fsync, seal
-//! (.open -> .seg rename + unmap), and unlink.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
@@ -14,14 +10,9 @@ comptime {
 
 pub const name_buf_bytes: usize = 64;
 
-/// Racing producers can each add one reservation past the last one that fit, so the count keeps this headroom.
 const max_racing_reservations: u32 = 1 << 16;
-/// The largest segment file a writer creates. A frame takes at least `frameBytes(0)` bytes, so the reservations of
-/// a full segment, plus the racing ones, stay below the 24-bit count. The offset stays far below its 40 bits too.
 pub const max_file_bytes: usize = @as(usize, format.max_cursor_count - max_racing_reservations) * format.frameBytes(0);
 
-// macOS <sys/fcntl.h>: F_PREALLOCATE = 42 (`std.c.F.PREALLOCATE`),
-// F_ALLOCATEALL = 4, F_PEOFPOSMODE = 3, struct fstore.
 const f_allocateall: u32 = 4;
 const f_peofposmode: c_int = 3;
 const fstore_t = extern struct {
@@ -51,7 +42,6 @@ pub const SegmentName = struct {
     sealed: bool,
 };
 
-/// Parses `<instance hex>-<index dec>.open` and `.seg`. Any other name is null.
 pub fn parseSegmentName(name: []const u8) ?SegmentName {
     const sealed = std.mem.endsWith(u8, name, ".seg");
     if (!sealed and !std.mem.endsWith(u8, name, ".open")) return null;
@@ -72,13 +62,10 @@ pub fn parseSealedName(name: []const u8) ?ParsedName {
     return .{ .instance = parsed.instance, .index = parsed.index };
 }
 
-/// A directory entry can be a regular file even when the filesystem does not report its kind (`.unknown`).
 fn mayBeRegularFile(kind: std.Io.File.Kind) bool {
     return kind == .file or kind == .unknown;
 }
 
-/// The stat of `name` when it is a regular file, and null otherwise. A link is not followed, so a symlink named like
-/// a segment is never counted, read, or removed. Callers pass the kind the directory entry reports.
 pub fn regularFileStat(dir: std.Io.Dir, io: std.Io, name: []const u8, kind: std.Io.File.Kind) ?std.Io.File.Stat {
     if (!mayBeRegularFile(kind)) return null;
     const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch return null;
@@ -91,8 +78,6 @@ const Opened = struct {
     size: u64,
 };
 
-/// Opens `name` in `dir` with `flags`, and never follows a link. A link, a socket, or a device is not a regular file,
-/// so its open fails with `error.NotRegularFile`. std.Io has no open that refuses a link, so this uses posix.
 fn openNoFollow(dir: std.Io.Dir, name: []const u8, flags: std.posix.O, mode: std.posix.mode_t) !std.Io.File {
     var no_follow = flags;
     no_follow.NOFOLLOW = true;
@@ -103,8 +88,6 @@ fn openNoFollow(dir: std.Io.Dir, name: []const u8, flags: std.posix.O, mode: std
 
 const OpenError = std.Io.File.OpenError || error{NotRegularFile};
 
-/// The open system call. EINTR is retried here, as std.posix.openatZ retries it. No test can make a system call return
-/// EINTR on demand, so this retry has no test of its own.
 fn openat(dirfd: std.posix.fd_t, path: [*:0]const u8, flags: std.posix.O, mode: std.posix.mode_t) OpenError!std.posix.fd_t {
     while (true) {
         switch (builtin.target.os.tag) {
@@ -127,10 +110,6 @@ fn openat(dirfd: std.posix.fd_t, path: [*:0]const u8, flags: std.posix.O, mode: 
     }
 }
 
-/// Maps the errno of a failed open to the error a caller sees. The names follow std.posix.openatZ, and the errnos it
-/// leaves to `unexpectedErrno` are mapped too. macOS reports a socket as EOPNOTSUPP, errno 102, which Zig's enum does
-/// not name, so that number is compared directly. EFAULT cannot happen with the path buffer passed here, so it is a
-/// typed error rather than a trap.
 fn openError(err: anytype) OpenError {
     if (comptime builtin.target.os.tag == .macos) {
         if (@backingInt(err) == 102) return error.NotRegularFile;
@@ -159,9 +138,6 @@ fn openError(err: anytype) OpenError {
     };
 }
 
-/// Opens `name` for reading and refuses anything that is not a regular file, without waiting for a writer. O_NONBLOCK
-/// makes the open of a FIFO return at once, and a regular file ignores that flag, so the reads that follow are
-/// ordinary ones. The kind is checked on the open file, so what is read is what was opened.
 fn openRegular(dir: std.Io.Dir, io: std.Io, name: []const u8) !Opened {
     var file = try openNoFollow(dir, name, .{ .NONBLOCK = true, .CLOEXEC = true }, 0);
     errdefer file.close(io);
@@ -170,13 +146,10 @@ fn openRegular(dir: std.Io.Dir, io: std.Io, name: []const u8) !Opened {
     return .{ .file = file, .size = stat.size };
 }
 
-/// Creates the regular file `name` in `dir`, which must not exist yet. O_EXCL refuses any entry already there, a link
-/// included, and O_NOFOLLOW never follows one, so the file written is always the new one.
 pub fn createNewFile(dir: std.Io.Dir, name: []const u8, mode: std.posix.mode_t) !std.Io.File {
     return openNoFollow(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, mode);
 }
 
-/// Reads a whole regular file. The size is checked before any allocation, so a file over `max_bytes` is refused.
 pub fn readFileBounded(gpa: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, name: []const u8, max_bytes: usize) ![]u8 {
     const opened = try openRegular(dir, io, name);
     var file = opened.file;
@@ -203,8 +176,6 @@ pub const CreateError = std.Io.File.OpenError || std.Io.File.SetLengthError || s
 };
 
 pub const SyncError = std.posix.MSyncError || std.Io.File.SyncError;
-/// The rename that seals a segment. `SealTargetExists` means an entry, a FIFO or a link included, is already at the
-/// sealed name. `NoReplaceUnsupported` means the kernel or the filesystem cannot rename without replacing.
 pub const NoReplaceError = error{
     SealTargetExists,
     NoReplaceUnsupported,
@@ -222,12 +193,8 @@ pub const NoReplaceError = error{
     Unexpected,
 };
 
-/// `seal` returns `SealFolderSyncFailed` after its rename, when the folder sync fails. The segment is freed by then.
 pub const SealError = SyncError || NoReplaceError || error{SealFolderSyncFailed};
 
-/// Renames `old` to `new` in `dir` without replacing an entry at `new`. A FIFO, a link, or a directory already there
-/// stays as it is, and the rename fails with `error.SealTargetExists`. There is no fallback to a replacing rename: a
-/// platform without the no-replace flag fails with `error.NoReplaceUnsupported`, so the seal stays open and counted.
 fn renameNoReplace(dir: std.Io.Dir, old: []const u8, new: []const u8) NoReplaceError!void {
     const old_path = try std.posix.toPosixPath(old);
     const new_path = try std.posix.toPosixPath(new);
@@ -248,8 +215,6 @@ fn renameNoReplace(dir: std.Io.Dir, old: []const u8, new: []const u8) NoReplaceE
     }
 }
 
-/// Maps the errno of a failed no-replace rename. Neither rename(2) nor renameat2(2) lists EINTR, so the rename is not
-/// retried. Zig names macOS errno 45 `OPNOTSUPP`, which is ENOTSUP: a filesystem without the flag fails closed here.
 fn renameError(err: anytype) NoReplaceError {
     return switch (err) {
         .EXIST => error.SealTargetExists,
@@ -269,7 +234,6 @@ fn renameError(err: anytype) NoReplaceError {
     };
 }
 
-/// Syncs the folder, so that a rename in it is on disk.
 pub fn syncDir(dir: std.Io.Dir, io: std.Io) !void {
     var handle = try dir.openFile(io, ".", .{});
     defer handle.close(io);
@@ -286,8 +250,6 @@ pub const Segment = struct {
     capacity: usize,
     in_flight: std.atomic.Value(u32),
 
-    /// Creates, preallocates, maps, and writes the 64-byte header of a new
-    /// `.open` segment file. On any error, no mapping and no file remain.
     pub fn create(
         gpa: std.mem.Allocator,
         dir: std.Io.Dir,
@@ -309,7 +271,6 @@ pub const Segment = struct {
             .exclusive = true,
             .permissions = .fromMode(0o600),
         });
-        // A leftover .open file is harmless: readers treat it as unfinished, and no instance reuses its name.
         errdefer dir.deleteFile(io, open_name) catch {};
         errdefer file.close(io);
 
@@ -375,9 +336,6 @@ pub const Segment = struct {
         try self.file.sync(self.io);
     }
 
-    /// Syncs the mapped file, renames `.open` to `.seg` without replacing an entry there, and syncs the folder.
-    /// A failure before the rename leaves the segment as it was. After the rename the segment is unmapped and freed
-    /// whatever the folder sync does, so a failed sync returns `SealFolderSyncFailed`, and the caller must not use it.
     pub fn seal(self: *Segment, gpa: std.mem.Allocator) SealError!void {
         const cursor = format.unpackCursor(self.cursorPtr().load(.acquire));
         const written = @min(cursor.offset, self.capacity);
@@ -395,14 +353,12 @@ pub const Segment = struct {
         syncDir(dir, io) catch return error.SealFolderSyncFailed;
     }
 
-    /// Unmaps, closes, removes the `.open` file, and frees `self`.
     pub fn discardUnsealed(self: *Segment, gpa: std.mem.Allocator) void {
         var open_buf: [name_buf_bytes]u8 = undefined;
         const open_name = openFileName(&open_buf, self.instance, self.index);
         const dir = self.dir;
         const io = self.io;
         self.closeAndUnmap(gpa);
-        // A leftover .open file is harmless: readers treat it as unfinished, and no instance reuses its name.
         dir.deleteFile(io, open_name) catch {};
     }
 
@@ -694,12 +650,10 @@ test "a name longer than the filesystem allows is refused as NameTooLong, not as
 }
 
 test "a seal the folder refuses for a permission reason fails with that error, and the open file stays" {
-    // The folder is opened for iteration, so that setPermissions can change its mode on Linux, where a path-only handle cannot.
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const seg = try Segment.create(testing.allocator, tmp.dir, testing.io, 0x7204, 0, 4096, 0, false);
     try tmp.dir.setPermissions(testing.io, .fromMode(0o500));
-    // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
     const refused = try test_support.dirModeRefuses(tmp.dir, testing.io);
     if (!refused) {
         try tmp.dir.setPermissions(testing.io, .fromMode(0o700));
@@ -707,7 +661,6 @@ test "a seal the folder refuses for a permission reason fails with that error, a
         return error.SkipZigTest;
     }
     const sealed = seg.seal(testing.allocator);
-    // The folder is writable again before the cleanup above removes it, and before the open file is discarded below.
     try tmp.dir.setPermissions(testing.io, .fromMode(0o700));
     if (sealed) |_| {
         return error.TestUnexpectedResult;

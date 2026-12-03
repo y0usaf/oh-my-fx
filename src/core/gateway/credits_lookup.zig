@@ -1,7 +1,3 @@
-//! Runs the `/credits` lookup off the input loop as a `std.Io` task. One
-//! lookup runs at a time. The event loop takes its result when it finishes,
-//! and shutdown cancels it and awaits its bounded requests.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -18,8 +14,6 @@ pub const Start = enum { started, busy };
 const renewal_failed_message = "Could not renew the sign-in to check credits. Try again.";
 const renewal_sign_in_message = "Your sign-in has expired. Run /login, then check credits again.";
 
-/// Renews a refreshable credential that is past its refresh deadline before
-/// the lookup asks for credits.
 pub const Renewal = struct {
     transport: oauth_transport.Provider,
     source: credentials.Source,
@@ -28,12 +22,9 @@ pub const Renewal = struct {
 
 pub const Result = struct {
     snapshot: output_contracts.CreditsSnapshot,
-    /// The credential the lookup renewed, for the caller to adopt.
     renewed: ?credentials.Credential = null,
-    /// The caller's epoch when this lookup's request started.
     epoch: u32 = 0,
 
-    /// Releases everything with `std.heap.c_allocator`, which allocated it.
     pub fn deinit(self: *Result) void {
         self.snapshot.deinit(std.heap.c_allocator);
         if (self.renewed) |*credential| credential.deinit(std.heap.c_allocator);
@@ -43,14 +34,8 @@ pub const Result = struct {
 
 pub const Lookup = struct {
     task: ?*Task = null,
-    /// The epoch the caller passed when the running lookup's task started.
     epoch: u32 = 0,
 
-    /// Copies `input` and `renewal`, then fetches in a `std.Io` task. Returns
-    /// `.busy` while an earlier lookup runs. The result carries `epoch`, so
-    /// the caller can tell a reply for an earlier credential.
-    /// `provider.context` and the renewal transport's context must outlive
-    /// the lookup.
     pub fn start(
         self: *Lookup,
         provider: gateway_provider.CreditsProvider,
@@ -64,8 +49,6 @@ pub const Lookup = struct {
         return .started;
     }
 
-    /// Returns the finished result once, and null while the lookup runs or
-    /// when none started. The caller owns the result.
     pub fn take(self: *Lookup) ?Result {
         const task = self.task orelse return null;
         if (!task.done.isSet()) return null;
@@ -75,19 +58,11 @@ pub const Lookup = struct {
         return result;
     }
 
-    /// The running lookup's wake count, or 0 when none runs. A waiter reads
-    /// it before it looks at what it waits for and passes it to
-    /// `awaitFinish`, so a finish or a `wake` after that look still ends
-    /// the wait.
     pub fn wakeCount(self: *const Lookup) u32 {
         const task = self.task orelse return 0;
         return task.wake_count.load(.acquire);
     }
 
-    /// Waits at most `wait_ms` for the running lookup to finish or for a
-    /// `wake`, and returns at once when either came since `seen` was read
-    /// or when none runs. A wait can end early, so the caller checks the
-    /// lookup and the time again.
     pub fn awaitFinish(self: *Lookup, seen: u32, wait_ms: i64) std.Io.Cancelable!void {
         const task = self.task orelse return;
         _ = task.sleepers.fetchAdd(1, .monotonic);
@@ -98,17 +73,11 @@ pub const Lookup = struct {
         } });
     }
 
-    /// Ends every `awaitFinish` on the running lookup at once, so its caller
-    /// looks again, such as at a cancel flag it set before this call.
     pub fn wake(self: *Lookup) void {
         const task = self.task orelse return;
         task.wakeWaiters();
     }
 
-    /// `deinit` for process exit, which never waits. A lookup still running,
-    /// such as one renewing the sign-in, which is never cut off
-    /// (`oauth_transport.Request` `outlives_cancel`), is cancelled and left to
-    /// end with the process. It holds only its own copies and static providers.
     pub fn leaveForExit(self: *Lookup) void {
         const task = self.task orelse return;
         if (task.done.isSet()) return self.deinit();
@@ -117,7 +86,6 @@ pub const Lookup = struct {
         debug_trace.logf("credits", "lookup left running reason=process_exit", .{});
     }
 
-    /// Cancels a running lookup and waits for its bounded requests to stop.
     pub fn deinit(self: *Lookup) void {
         const task = self.task orelse return;
         self.task = null;
@@ -138,13 +106,8 @@ const Task = struct {
     renewal: ?Renewal,
     renewal_account_id: ?[]u8,
     cancel: std.atomic.Value(bool) = .init(false),
-    /// Set once `result` is final.
     done: std.Io.Event = .unset,
-    /// Changes when the task finishes and on each `Lookup.wake`; a waiter
-    /// sleeps on it (`Lookup.awaitFinish`).
     wake_count: std.atomic.Value(u32) = .init(0),
-    /// How many threads sleep in `Lookup.awaitFinish`; a test acts once one
-    /// does.
     sleepers: std.atomic.Value(u32) = .init(0),
     result: Result = .{ .snapshot = .{} },
     future: std.Io.Future(void) = undefined,
@@ -189,7 +152,6 @@ const Task = struct {
                 self.renewal_account_id,
                 null,
             ) catch |err| {
-                // A cancel is no renewal failure: the lookup ends with no message.
                 if (err == error.Cancelled) {
                     self.finished();
                     return;
@@ -220,10 +182,6 @@ const Task = struct {
 
     fn finished(self: *Task) void {
         self.done.set(io_mod.getIo());
-        // After `done`, so a reader that sees the line can take the result
-        // (`tests/e2e/cli.test.ts` "fx ask --no-save starts on the saved Token
-        // Pass answer and leaves it as it was when the check answers otherwise
-        // or late").
         debug_trace.logf("credits", "lookup finished", .{});
         self.wakeWaiters();
     }
@@ -233,7 +191,6 @@ const Task = struct {
         io_mod.getIo().futexWake(u32, &self.wake_count.raw, std.math.maxInt(u32));
     }
 
-    /// Awaits the task, frees it, and returns its result.
     fn finish(self: *Task) Result {
         self.future.await(io_mod.getIo());
         const result = self.result;
@@ -266,7 +223,6 @@ test "credits lookup hands over its finished snapshot once" {
         .credential = &credential,
         .tenant = "tenant",
     }, null, 0));
-    // The lookup owns copies, so the caller's buffers may change at once.
     @memset(&credential, 'x');
     try std.testing.expect(lookup.take() == null);
 
@@ -332,7 +288,6 @@ test "credits lookup at exit is cancelled and left running instead of waited for
     try std.testing.expect(task.cancel.load(.seq_cst));
     try std.testing.expect(!task.done.isSet());
 
-    // The process would end here; the test lets the task finish and frees it.
     fake.release();
     var result = task.finish();
     result.deinit();
@@ -351,7 +306,6 @@ test "credits lookup shutdown cancels a stalled fetch and waits for it" {
     try std.testing.expect(!fake.released.load(.seq_cst));
 }
 
-/// Every request ends as a cancel, as after a Ctrl-C during a renewal.
 const CancelledRenewal = struct {
     fn execute(_: ?*anyopaque, _: std.mem.Allocator, _: oauth_transport.Request) !oauth_transport.Response {
         return error.Cancelled;

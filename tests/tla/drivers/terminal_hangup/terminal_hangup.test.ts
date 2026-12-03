@@ -1,14 +1,3 @@
-// Spec-to-code driver for tests/tla/terminal_hangup/TerminalHangup.tla.
-//
-// Runs TLC on design-a.cfg with `-dump dot,actionlabels`, walks the reachable
-// state graph, maps every reachable exit path (phase x terminal close kind x
-// SIGHUP x open-terminal EIO) to either a real PTY/fake-gateway run of the
-// built fx or an explicit OUT_OF_REACH entry with its reason, and checks that
-// fx's observable end state (exit status, empty stderr, no crash report, and
-// open turn saved for resume) matches the model.
-//
-//   bun test ./tests/tla/drivers/terminal_hangup/
-//   FX_BIN=/path/to/fx bun test ./tests/tla/drivers/terminal_hangup/
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -142,8 +131,6 @@ function hasOpenTurnRecovery(home: string): boolean {
   const logPath = join(store, ids[0]!, "log.jsonl");
   if (!existsSync(logPath)) return false;
   const text = readFileSync(logPath, "utf8");
-  // Read only after fx exited on its own (the driver throws first when it had
-  // to kill fx), so a torn last line is a bug.
   const lines = parseEndedJsonlLines(text);
   let start = -1;
   for (const [at, line] of lines.entries()) {
@@ -383,15 +370,8 @@ print(json.dumps({"exitCode": rc, "signal": sig}))
   };
 }
 
-// macOS 15 revokes a terminal so that it polls readable and every read fails
-// with EIO. Linux cannot revoke a PTY, so this state runs only on macOS: the
-// paste-wait case is in tests/e2e/mcp-auth.test.ts, and the rule is pinned by
-// the goneFromEvidence tests in src/core/shared/terminal_hangup.zig.
 const READABLE_REVOKED_REASON = "macOS 15 readable-only revoke cannot be forced on a Linux PTY; covered by the macOS e2e test and goneFromEvidence unit tests";
 
-// Explicit reason for model states that require an unimplemented FX_TEST_*
-// fault hook or a kernel-internal scheduling race that cannot be forced from
-// outside the process on a standard PTY.
 const OUT_OF_REACH: Record<string, string> = {
   "StartupLifecycleWrite|startup|open|turn=false|hup=false|openEio=true": "open-terminal EIO fault requires an injection hook; covered by terminalGone unit test",
   "StartupLifecycleWrite|startup|open|turn=false|hup=true|openEio=true": "open-terminal EIO fault requires an injection hook; covered by terminalGone unit test",
@@ -498,13 +478,10 @@ describe("TerminalHangup TLA+ spec-to-code driver", () => {
       const exitCases = collectExitCases(graph);
       expect(exitCases.size).toBeGreaterThan(0);
 
-      // Every reachable exit class in design-a must be either executable or
-      // explicitly justified as out of reach. Also forbid stale map keys.
       const unmapped: string[] = [];
       for (const [key, item] of exitCases) {
         if (SCENARIO_FOR_KEY[key]) continue;
         if (OUT_OF_REACH[key]) continue;
-        // HandleSighup can also fire after termState transitioned before exit
         if (item.triggerAction === "HandleSighup" && item.termState !== "open") continue;
         unmapped.push(key);
       }
@@ -564,9 +541,6 @@ describe("TerminalHangup TLA+ spec-to-code driver", () => {
     TIMEOUT_MS * 3,
   );
 
-  // Not a state of its own in design-a: the terminal is already gone when
-  // startup checks it, so the launch must end as quietly as a startup hang-up.
-  // Linux reports such a pty as not a terminal, which must not read as a pipe.
   test.skipIf(!PYTHON)(
     "a terminal that hung up before launch ends the launch quietly",
     async () => {
@@ -579,8 +553,6 @@ describe("TerminalHangup TLA+ spec-to-code driver", () => {
     TIMEOUT_MS,
   );
 
-  // The pty has a 0x0 size and hangs up before launch. Plain fx must exit 0
-  // with nothing on stderr, not start a layout on a size it cannot read.
   test.skipIf(!PYTHON)(
     "plain fx on a terminal that hung up with a 0x0 size exits 0 with empty stderr",
     async () => {

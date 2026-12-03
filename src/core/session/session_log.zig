@@ -22,16 +22,12 @@ const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
 const Allocator = std.mem.Allocator;
 const Identifier = session_event.Identifier;
 const private_dir_permissions = std.Io.File.Permissions.fromMode(0o700);
-/// Real first events stay under 2 KiB; this leaves room for two maximum-length
-/// workspace paths while keeping listing reads independent of log size.
 const listed_first_event_max_bytes: usize = 16 * 1024;
 const events_file = "events.jsonl";
 const manifest_file = "session.json";
 const permission_state_file = "permissions.json";
 const recovery_checkpoint_file = "recovery.json";
 
-/// Counts a turn's steps and steering as its frames arrive, as a context cut
-/// counts them.
 pub const ConversationProgress = struct {
     point: types.ContextHistoryCut = .{},
     pending: usize = 0,
@@ -43,7 +39,6 @@ pub const ConversationProgress = struct {
         if (self.pending_assistant) |assistant| {
             const standalone = switch (event) {
                 .assistant, .context_checkpoint, .interrupted => true,
-                // A note counts no step, as steering does (D93, D94).
                 .steering, .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => assistant.has_replay,
                 else => false,
             };
@@ -109,7 +104,6 @@ test "conversation cut counts standalone text without changing steering prefixes
     try std.testing.expectEqual(@as(usize, 1), steering.point.steering);
 }
 
-/// What a replay of a v1 conversation log has seen so far.
 const ReplayState = struct {
     alloc: Allocator,
     last_seq: u64 = 0,
@@ -162,7 +156,6 @@ const ReplayState = struct {
             },
             .interrupted => self.clearPendingToolCalls(),
             .user, .assistant, .steering, .turn_completed => {},
-            // Only a v2 session saves a context note or runtime context (D93, D94).
             .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
         }
         self.last_seq = seq;
@@ -176,8 +169,6 @@ fn nextConversationTurnOpen(open: bool, event: session_event.ConversationEvent) 
         .turn_completed, .interrupted => if (open) false else error.InvalidConversationFrame,
         .assistant, .tool_call, .tool_result, .steering => if (open) true else error.InvalidConversationFrame,
         .context_checkpoint => open,
-        // v1 logs never hold a context note or runtime context; only a v2
-        // session saves them (D93, D94). Every v1 reader below refuses both.
         .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => error.InvalidConversationFrame,
     };
 }
@@ -199,8 +190,6 @@ pub fn loadConversationPermissionState(
     return session_codec.decodePermissionState(alloc, bytes);
 }
 
-/// The checkpoint `recovery.json` holds for the log's last seq, or null when
-/// it names an earlier one (v1 drops it). Caller owns the result.
 pub fn loadConversationRecoveryCheckpoint(
     alloc: Allocator,
     dir: *io_mod.VerifiedDir,
@@ -285,8 +274,6 @@ fn load_conversation_state_at_boundary(
         var event_file = try openManagedFile(dir, events_file, .read_only);
         defer event_file.close(io_mod.getIo());
         const length = if (recovery) |boundary| boundary.bytes else try event_file.length(io_mod.getIo());
-        // Recovery boundaries keep the raw-log path; the snapshot cache covers
-        // only full loads, where a prefix replay splices into the live log.
         if (recovery != null) {
             var pure_log = HistoryFrameSource{ .log_file = event_file, .log_length = length, .limit = length };
             break :blk try replayConversationHistory(alloc, &pure_log, &conversation_seq, &open_work_id);
@@ -295,9 +282,6 @@ fn load_conversation_state_at_boundary(
         defer frames.deinit(alloc);
         const result = replayConversationHistory(alloc, &frames, &conversation_seq, &open_work_id) catch |err| retry: {
             if (err == error.OutOfMemory or frames.verified == null) return err;
-            // A cache-sourced replay failure is a cache problem, not a log
-            // problem: retry once from the raw log so the cache can never fail
-            // a load.
             debug_trace.logf("session", "history cache replay rejected id={s} err={s}; reading log", .{ expected_session_id, @errorName(err) });
             conversation_seq = 0;
             open_work_id = null;
@@ -413,7 +397,6 @@ pub fn classify_conversation_recovery(alloc: Allocator, dir: *io_mod.VerifiedDir
     return .{ .boundary = scan.boundary };
 }
 
-/// Reads only. The existing transition validator remains the record authority.
 fn scan_conversation_recovery(
     alloc: Allocator,
     dir: *io_mod.VerifiedDir,
@@ -455,7 +438,6 @@ fn scan_conversation_recovery(
         }, decoded.value) catch break;
         if (decoded.value.event == .context_checkpoint) {
             const coverage = decoded.value.event.context_checkpoint.covers_through_seq;
-            // Coverage is monotone, so historical cuts need only one extra scan.
             while (coverage_seq < coverage) {
                 const covered = (try session_replay.readBufferedLine(alloc, &coverage_lines, offset, null)) orelse
                     return error.SessionRecoveryBoundaryInvalid;
@@ -471,7 +453,6 @@ fn scan_conversation_recovery(
             error.InvalidConversationFrame => break :scan,
             else => return err,
         };
-        // A valid frame must also be replayable before it can extend the copy.
         reader.length = line.next_offset;
         if (reader.next() catch |err| switch (err) {
             error.InvalidConversationFrame, error.ConversationSizeOverflow => break :scan,
@@ -495,8 +476,6 @@ fn scan_conversation_recovery(
     return .{ .boundary = boundary, .complete = complete };
 }
 
-/// Caller owns the returned complete archive, with a checkpointed open turn
-/// explicitly interrupted rather than scheduling its abandoned continuation.
 pub fn load_conversation_recovery_state(
     alloc: Allocator,
     dir: *io_mod.VerifiedDir,
@@ -627,7 +606,6 @@ test "conversation recovery state preserves allocation errors and contains inval
     }.check, .{ &dir, boundary });
 }
 
-/// Reads and validates current metadata once. The caller owns the decoded value.
 pub fn readConversationMetadata(
     alloc: Allocator,
     dir: *io_mod.VerifiedDir,
@@ -637,8 +615,6 @@ pub fn readConversationMetadata(
     return decodeConversationMetadata(alloc, bytes);
 }
 
-/// The conversation metadata in `session.json` bytes, or null when they hold
-/// another format. The caller owns the decoded value.
 pub fn decodeConversationMetadata(
     alloc: Allocator,
     bytes: []const u8,
@@ -650,8 +626,6 @@ pub fn decodeConversationMetadata(
     };
 }
 
-/// `session.json` as the conversation check reads it, or null when it is
-/// missing or too large. The caller owns the bytes.
 pub fn readConversationMetadataBytes(alloc: Allocator, dir: *io_mod.VerifiedDir) !?[]u8 {
     const bytes = readManagedFileAlloc(
         alloc,
@@ -678,8 +652,6 @@ fn isConversationMetadata(alloc: Allocator, bytes: []const u8) !bool {
     return version == .number_string and std.mem.eql(u8, version.number_string, "4");
 }
 
-/// One replay frame regardless of origin. Snapshot frames carry their verified
-/// decoded envelope; log frames decode the JSON line as before.
 const HistoryFrame = struct {
     log_offset: u64,
     log_bytes: u32,
@@ -691,27 +663,17 @@ const HistoryFrame = struct {
     }
 };
 
-/// Serves replay frames from the verified snapshot prefix, then the log
-/// suffix. When no usable snapshot exists, serves the whole log. Never writes;
-/// callers on writable paths decide whether to rebuild or extend the cache.
 const HistoryFrameSource = struct {
     log_file: std.Io.File,
     log_length: u64,
-    /// Fixed read boundary for recovery loads; null follows the physical
-    /// length so later passes see frames appended after the source opened.
     limit: ?u64 = null,
     verified: ?history_snapshot.Verified = null,
     cursor: history_snapshot.Cursor = undefined,
     buffer: [8192]u8 = undefined,
     reader: ?std.Io.File.Reader = null,
     log_next: u64 = 0,
-    /// Cache-file offset of the last frame served from the snapshot, null when
-    /// the last frame came from the log. The writable scan uses this to mirror
-    /// log truncations into the cache.
     last_frame_snapshot_file_offset: ?u64 = null,
 
-    /// Verifies the snapshot against the already-open log file and prepares a
-    /// merged source. Pure log when the cache is absent or invalid.
     fn open(
         alloc: Allocator,
         dir: *io_mod.VerifiedDir,
@@ -736,8 +698,6 @@ const HistoryFrameSource = struct {
         self.* = undefined;
     }
 
-    /// Drops the cache portion after a cache-sourced failure; the source
-    /// becomes pure log. Callers then reset() and replay from the log.
     fn verified_cleanup(self: *HistoryFrameSource, alloc: Allocator) void {
         if (self.verified) |*verified| verified.deinit(alloc);
         self.verified = null;
@@ -751,14 +711,11 @@ const HistoryFrameSource = struct {
         return if (self.verified) |*verified| verified.covered_log_bytes else 0;
     }
 
-    /// Re-stats the log so a pass that follows an open-time truncation or a
-    /// recovery append reads the current file, not the length captured at open.
     fn refresh(self: *HistoryFrameSource) !void {
         const physical = try self.log_file.length(io_mod.getIo());
         self.log_length = if (self.limit) |limit| @min(physical, limit) else physical;
     }
 
-    /// Repositions the source at the frame starting at `log_offset`.
     fn seekLogOffset(self: *HistoryFrameSource, log_offset: u64) !void {
         try self.refresh();
         if (self.verified) |*verified| {
@@ -785,8 +742,6 @@ const HistoryFrameSource = struct {
         self.log_next = self.coveredLogBytes();
     }
 
-    /// Returns the next frame in log order, or null at the end. Decoded memory
-    /// is owned by `arena`.
     fn next(self: *HistoryFrameSource, arena: Allocator) !?HistoryFrame {
         if (self.verified) |*verified| {
             if (self.cursor.index < verified.frames.len) {
@@ -823,7 +778,6 @@ const HistoryFrameSource = struct {
         };
     }
 
-    /// Reads exactly the frame starting at `log_offset`.
     fn readAtLogOffset(self: *HistoryFrameSource, arena: Allocator, log_offset: u64) !?HistoryFrame {
         try self.refresh();
         if (self.verified) |*verified| {
@@ -919,9 +873,6 @@ fn replayConversationHistory(
         }
         _ = frame_arena.reset(.retain_capacity);
     }
-    // A concurrent writer may have exposed a complete-record prefix of its
-    // final batched turn before sync. The next writable open truncates that
-    // incomplete turn; read-only replay returns the preceding complete turns.
     const completed = try history.toOwnedSlice(alloc);
     if (checkpoint_turn_open) {
         if (turn.user) |*user| {
@@ -932,8 +883,6 @@ fn replayConversationHistory(
     return completed;
 }
 
-/// Reads complete canonical turns while retaining only the turn being built.
-/// Each returned turn is owned by the caller.
 const ConversationHistoryReader = struct {
     alloc: Allocator,
     file: std.Io.File,
@@ -942,7 +891,6 @@ const ConversationHistoryReader = struct {
     offset: u64 = 0,
     builder: ConversationTurnBuilder,
 
-    /// Borrows buffer until deinit; owns the opened file and current turn.
     pub fn init(alloc: Allocator, dir: *io_mod.VerifiedDir, buffer: []u8) !ConversationHistoryReader {
         var file = try openManagedFile(dir, events_file, .read_only);
         errdefer file.close(io_mod.getIo());
@@ -1025,7 +973,6 @@ pub fn loadConversationArchive(
         };
         if (opened) |with_cache| {
             if (with_cache.verified != null) {
-                // Keep the load bounded at open time, matching the raw-log path.
                 var bounded = with_cache;
                 bounded.limit = length;
                 source = bounded;
@@ -1178,8 +1125,6 @@ const ConversationReplayScan = struct {
 
     fn finish(self: *const ConversationReplayScan, alloc: Allocator, source: *HistoryFrameSource) !ConversationReplayWindow {
         var window = self.window;
-        // Coverage can precede the checkpoint: retain the recent exchanges
-        // between those boundaries rather than replaying only after the record.
         if (window.checkpoint_offset != null) {
             window.offset = 0;
             window.active_user_offset = null;
@@ -1242,16 +1187,11 @@ pub const ConversationTurnBuilder = struct {
     effort_update: ?types.ReasoningEffort = null,
     model_calls: std.ArrayList(types.ModelCallRecord) = .empty,
     bridge_calls: std.ArrayList(types.BridgeCallRecord) = .empty,
-    /// The call a `cancelled_command` item names: the turn's command that
-    /// was cancelled with no saved output (D100). Owned.
     cancelled_command_call_id: ?[]u8 = null,
-    /// The wait a `cancelled_wait` item names (D102).
     cancelled_wait: ?CancelledWaitNote = null,
 
     const CancelledWaitNote = struct {
-        /// Owned.
         call_id: []u8,
-        /// Owned.
         waited_for: ?[]u8,
 
         fn deinit(self: CancelledWaitNote, alloc: Allocator) void {
@@ -1297,9 +1237,6 @@ pub const ConversationTurnBuilder = struct {
         self.* = undefined;
     }
 
-    /// Notes that the turn's command `call_id` was cancelled with no saved
-    /// output, so its interruption keeps the command's row (D100). Like a
-    /// model call record, one before the turn's user message is left out.
     pub fn noteCancelledCommand(self: *ConversationTurnBuilder, call_id: []const u8) !void {
         if (self.user == null) return;
         const owned = try self.alloc.dupe(u8, call_id);
@@ -1307,16 +1244,12 @@ pub const ConversationTurnBuilder = struct {
         self.cancelled_command_call_id = owned;
     }
 
-    /// Takes the noted cancelled command's call id; the caller owns it.
     fn takeCancelledCommandNote(self: *ConversationTurnBuilder) ?[]u8 {
         const noted = self.cancelled_command_call_id;
         self.cancelled_command_call_id = null;
         return noted;
     }
 
-    /// Notes that the turn's `subagent` wait `call_id` was cancelled while
-    /// it waited for `waited_for`, so its interruption keeps the wait's row
-    /// (D102). One before the turn's user message is left out.
     pub fn noteCancelledWait(self: *ConversationTurnBuilder, call_id: []const u8, waited_for: ?[]const u8) !void {
         if (self.user == null) return;
         const owned_id = try self.alloc.dupe(u8, call_id);
@@ -1326,15 +1259,12 @@ pub const ConversationTurnBuilder = struct {
         self.cancelled_wait = .{ .call_id = owned_id, .waited_for = owned_names };
     }
 
-    /// Takes the noted cancelled wait; the caller owns it.
     fn takeCancelledWaitNote(self: *ConversationTurnBuilder) ?CancelledWaitNote {
         const noted = self.cancelled_wait;
         self.cancelled_wait = null;
         return noted;
     }
 
-    /// Keeps a settled call's record with the turn. A record before the
-    /// turn's user message has no turn to show with and is left out.
     pub fn appendModelCall(self: *ConversationTurnBuilder, record: types.ModelCallRecord) !void {
         if (self.user == null) return;
         const owned = try types.dupeModelCallRecord(self.alloc, record);
@@ -1342,11 +1272,6 @@ pub const ConversationTurnBuilder = struct {
         try self.model_calls.append(self.alloc, owned);
     }
 
-    /// The turn's request went out again as try `try_number`, a send the
-    /// recovery module made on its own: the turn's newest turn call, when it
-    /// failed, shows `retrying (try N)` in Ctrl+O. The send's own record may
-    /// never have settled, as when fx died with it on the wire, so its
-    /// `resent_as_try` cannot say so.
     pub fn noteOwnResend(self: *ConversationTurnBuilder, try_number: u32) void {
         var index = self.model_calls.items.len;
         while (index > 0) {
@@ -1358,9 +1283,6 @@ pub const ConversationTurnBuilder = struct {
         }
     }
 
-    /// Keeps the record of a call a command made through `fx mcp call` with
-    /// the turn, for the row a resume shows in its shell call's group. Like
-    /// a model call's, one before the turn's user message is left out.
     pub fn appendBridgeCall(self: *ConversationTurnBuilder, record: types.BridgeCallRecord) !void {
         if (self.user == null) return;
         const owned = try types.dupeBridgeCallRecord(self.alloc, record);
@@ -1394,7 +1316,6 @@ pub const ConversationTurnBuilder = struct {
         });
     }
 
-    /// Marks who wrote the message that opened the turn being built.
     pub fn setUserAuthor(self: *ConversationTurnBuilder, author: types.MessageAuthor) !void {
         if (self.user) |*user| {
             user.author = author;
@@ -1469,10 +1390,6 @@ pub const ConversationTurnBuilder = struct {
         if (self.results.items.len == self.calls.items.len) try self.finishStep();
     }
 
-    /// Gives the result of `call_id`, already appended in this turn, the
-    /// full-diff rows its edit saved apart from it. Copies `rows`. Returns
-    /// false, keeping nothing, when no such result has a presentation
-    /// without a full-diff source of its own.
     pub fn attachReviewLines(
         self: *ConversationTurnBuilder,
         call_id: []const u8,
@@ -1492,9 +1409,6 @@ pub const ConversationTurnBuilder = struct {
         return true;
     }
 
-    /// Marks the result of `call_id`, already appended in this turn, as a
-    /// message that made a new subagent (D101). False when the turn has no
-    /// such result of a `subagent` call.
     pub fn markSubagentStarted(self: *ConversationTurnBuilder, call_id: []const u8) bool {
         const result = self.findResult(call_id) orelse return false;
         if (!std.mem.eql(u8, result.tool_name, "subagent")) return false;
@@ -1502,10 +1416,6 @@ pub const ConversationTurnBuilder = struct {
         return true;
     }
 
-    /// Gives the `read_tool_result` result of `call_id`, already appended in
-    /// this turn, what the saved call it reopened did (D105). Copies
-    /// `record`. False, keeping nothing, when the turn has no such result or
-    /// it already has one.
     pub fn attachOpenedRecord(self: *ConversationTurnBuilder, call_id: []const u8, record: types.OpenedRecord) !bool {
         const result = self.findResult(call_id) orelse return false;
         if (!std.mem.eql(u8, result.tool_name, "read_tool_result") or result.opened_record != null) return false;
@@ -1521,8 +1431,6 @@ pub const ConversationTurnBuilder = struct {
         return true;
     }
 
-    /// The result of `call_id` in the open step or in a step this turn
-    /// already finished.
     fn findResult(self: *ConversationTurnBuilder, call_id: []const u8) ?*types.PersistedToolResult {
         for (self.results.items) |*result| {
             if (std.mem.eql(u8, result.tool_call_id, call_id)) return result;
@@ -1579,8 +1487,6 @@ pub const ConversationTurnBuilder = struct {
         self.pending_assistant = null;
     }
 
-    /// The effort a turn asked for comes right after its user message, once,
-    /// ahead of its toolbox records and its runtime context (D106).
     pub fn setTurnEffort(self: *ConversationTurnBuilder, effort: types.ReasoningEffort, update: ?types.ReasoningEffort) !void {
         if (!self.holdsOnlyTurnStart() or self.turn_effort != null or self.runtime_context != null or
             self.toolbox_menu != null or self.toolbox_noted != null)
@@ -1591,38 +1497,28 @@ pub const ConversationTurnBuilder = struct {
         self.effort_update = update;
     }
 
-    /// The runtime context a turn captured comes right after its user message,
-    /// once (D94).
     pub fn setRuntimeContext(self: *ConversationTurnBuilder, messages: []const []const u8) !void {
         if (!self.holdsOnlyTurnStart() or self.runtime_context != null) return error.InvalidConversationFrame;
         if (messages.len == 0) return error.InvalidConversationFrame;
         self.runtime_context = try types.dupeRuntimeContext(self.alloc, messages);
     }
 
-    /// The toolbox menu a turn kept comes right after its user message, once
-    /// (D103).
     pub fn setToolboxMenu(self: *ConversationTurnBuilder, text: []const u8, entries_hash: u64) !void {
         if (!self.holdsOnlyTurnStart() or self.toolbox_menu != null) return error.InvalidConversationFrame;
         self.toolbox_menu = .{ .text = try self.alloc.dupe(u8, text), .entries_hash = entries_hash };
     }
 
-    /// What the turn's toolbox change note told comes right after its user
-    /// message, once (D103).
     pub fn setToolboxNoted(self: *ConversationTurnBuilder, noted: types.ToolboxNoted) !void {
         if (!self.holdsOnlyTurnStart() or self.toolbox_noted != null) return error.InvalidConversationFrame;
         self.toolbox_noted = noted;
     }
 
-    /// The turn holds its user message, and at most the records saved right
-    /// after it.
     fn holdsOnlyTurnStart(self: *const ConversationTurnBuilder) bool {
         return self.user != null and self.steps.items.len == 0 and self.calls.items.len == 0 and
             self.results.items.len == 0 and self.pending_assistant == null and self.pending_replay == null and
             self.steering.items.len == 0 and self.context_notes.items.len == 0;
     }
 
-    /// A note sits at a step boundary: after the user's message or a step's
-    /// last result, and before any steering or assistant text there (D93).
     pub fn appendContextNote(self: *ConversationTurnBuilder, text: []const u8, sources: []const types.ContextNoteSource) !void {
         if (self.user == null or self.calls.items.len != 0 or self.results.items.len != 0) {
             return error.InvalidConversationFrame;
@@ -1651,7 +1547,6 @@ pub const ConversationTurnBuilder = struct {
             text
         else
             try self.alloc.dupe(u8, "");
-        // Only an interrupted turn keeps a cancelled command's or wait's row.
         if (self.takeCancelledCommandNote()) |id| self.alloc.free(id);
         if (self.takeCancelledWaitNote()) |note| note.deinit(self.alloc);
         const execution = try self.takeExecution(
@@ -1725,7 +1620,6 @@ pub const ConversationTurnBuilder = struct {
                 .command_artifact_handle = command_artifact,
             }
         else if (noted) |id| blk: {
-            // The command saved no output, so only its note says it ran.
             if (tool_call) |call| if (std.mem.eql(u8, call.id, id)) break :blk .{};
             debug_trace.logf("session", "cancelled command note unmatched call_id={s} dropped=cancelled_command_row", .{id});
             break :blk null;
@@ -1825,11 +1719,9 @@ test "a cancelled wait note keeps the row only for the interrupted turn's own su
         .tool_name = "subagent",
         .arguments_json = "{\"action\":\"wait\"}",
     };
-    // A note before the turn's user message is left out.
     try builder.noteCancelledWait("call-wait", "lander");
     try std.testing.expect(builder.cancelled_wait == null);
 
-    // The note of the turn's own wait keeps the names its row showed.
     try builder.begin(.{ .text = "wait" });
     try builder.appendToolCall(wait);
     try builder.noteCancelledWait("call-wait", "lander, scout");
@@ -1837,7 +1729,6 @@ test "a cancelled wait note keeps the row only for the interrupted turn's own su
     defer types.freeHistoryTurn(alloc, kept);
     try std.testing.expectEqualStrings("lander, scout", kept.interrupted.cancelled_wait.?.waited_for.?);
 
-    // A wait whose host named no subagents keeps its row with no names.
     try builder.begin(.{ .text = "wait unnamed" });
     try builder.appendToolCall(wait);
     try builder.noteCancelledWait("call-wait", null);
@@ -1845,7 +1736,6 @@ test "a cancelled wait note keeps the row only for the interrupted turn's own su
     defer types.freeHistoryTurn(alloc, unnamed);
     try std.testing.expect(unnamed.interrupted.cancelled_wait.?.waited_for == null);
 
-    // A note of another call, or of a call that is no subagent call, is dropped.
     try builder.begin(.{ .text = "wait again" });
     try builder.appendToolCall(wait);
     try builder.noteCancelledWait("call-other", "lander");
@@ -1859,7 +1749,6 @@ test "a cancelled wait note keeps the row only for the interrupted turn's own su
     defer types.freeHistoryTurn(alloc, not_wait);
     try std.testing.expect(not_wait.interrupted.cancelled_wait == null);
 
-    // A turn that finished keeps no note for the next one.
     try builder.begin(.{ .text = "finish" });
     try builder.noteCancelledWait("call-wait", "lander");
     try builder.appendAssistant(.{ .text = "done" });
@@ -1882,11 +1771,9 @@ test "a cancelled command note keeps the row only for the interrupted turn's own
         .tool_name = "shell",
         .arguments_json = "{\"command\":\"sleep 30\"}",
     };
-    // A note before the turn's user message is left out.
     try builder.noteCancelledCommand("call-silent");
     try std.testing.expect(builder.cancelled_command_call_id == null);
 
-    // The note of the turn's own call gives a presentation with no output.
     try builder.begin(.{ .text = "run it" });
     try builder.appendToolCall(call);
     try builder.noteCancelledCommand("call-silent");
@@ -1896,7 +1783,6 @@ test "a cancelled command note keeps the row only for the interrupted turn's own
     try std.testing.expect(presentation.output_replay == null);
     try std.testing.expect(presentation.command_artifact_handle == null);
 
-    // A note of another call is dropped.
     try builder.begin(.{ .text = "run it again" });
     try builder.appendToolCall(call);
     try builder.noteCancelledCommand("call-other");
@@ -1904,7 +1790,6 @@ test "a cancelled command note keeps the row only for the interrupted turn's own
     defer types.freeHistoryTurn(alloc, unmatched);
     try std.testing.expect(unmatched.interrupted.cancelled_command == null);
 
-    // A turn that finished keeps no note for the next one.
     try builder.begin(.{ .text = "finish" });
     try builder.noteCancelledCommand("call-silent");
     try builder.appendAssistant(.{ .text = "done" });
@@ -1917,7 +1802,6 @@ test "a cancelled command note keeps the row only for the interrupted turn's own
     defer types.freeHistoryTurn(alloc, plain);
     try std.testing.expect(plain.interrupted.cancelled_command == null);
 
-    // The saved output's own refs still rebuild it, with no note.
     try builder.begin(.{ .text = "with output" });
     try builder.appendToolCall(call);
     const with_output = try builder.finishInterrupted(.{ .reason = .cancelled, .command_artifact_ref = "fx-command-out.log" });
@@ -1946,7 +1830,6 @@ test "review rows attach once, only to a turn's edit with no full-diff source" {
         .completeness = .complete,
         .committed_file_presentation = .{ .path = "a.txt", .kind = .edited, .lines = &preview, .additions = 1, .deletions = 0, .truncated = false },
     });
-    // The second result finishes the step; attaching still finds both.
     try builder.appendToolResult(.{
         .call_id = "write-1",
         .tool_name = "write_file",
@@ -2314,8 +2197,6 @@ test {
     _ = session_permission_state;
 }
 
-/// Drops file evidence an older format kept with an empty path, as v1's
-/// migration does; returns how many. Also used by the v1 converter.
 pub fn discardEmptyLegacyFileEvidence(alloc: Allocator, history: []session.HistoryTurn) !usize {
     var discarded: usize = 0;
     for (history) |*turn| {
@@ -2484,11 +2365,6 @@ pub const Root = struct {
         )) orelse error.SessionMigrationRequired;
     }
 
-    /// Reads the child identity a legacy session records in its first event,
-    /// for a session discovery classified as legacy, whose metadata carries no
-    /// child bit. The event is read only within `listed_first_event_max_bytes`,
-    /// so listing never scans a log; a longer first line fails with
-    /// `error.TruncatedEventFrame`.
     pub fn loadListedLegacyChildIdentity(
         self: *const Root,
         alloc: Allocator,
@@ -2558,8 +2434,6 @@ fn openSessionDir(
     return .{ .dir = dir };
 }
 
-/// Opens an existing session file without waiting on a special file such as
-/// a FIFO; non-regular, hard-linked, or linked targets are unsafe.
 fn openManagedFile(
     dir: *io_mod.VerifiedDir,
     name: []const u8,

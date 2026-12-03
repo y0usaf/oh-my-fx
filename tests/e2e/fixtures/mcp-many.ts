@@ -1,7 +1,3 @@
-// Many MCP servers from one process, for stress runs: each path
-// /s/<index>/mcp is its own server with its own generated tools, over the
-// 2025-06-18 Streamable HTTP protocol answered with plain JSON. One process
-// keeps a run with 1000 servers about fx, not about starting 1000 programs.
 
 import { writeFileSync } from "node:fs";
 
@@ -10,7 +6,6 @@ export const MANY_MCP_VERSION = "2025-06-18";
 export type ManyMcpOptions = {
   servers: number;
   toolsPerServer: number;
-  // The text every tools/call answers with.
   resultText?: string;
 };
 
@@ -57,14 +52,12 @@ export function startManyMcpHttpServers(options: ManyMcpOptions) {
       const index = match ? Number(match[1]) : -1;
       if (index < 0 || index >= options.servers) return new Response("not found", { status: 404 });
       if (request.method === "DELETE") return new Response(null, { status: 204 });
-      // No server-to-client stream: the protocol's way to decline it.
       if (request.method === "GET") return new Response(null, { status: 405 });
       if (request.method !== "POST") return new Response(null, { status: 405 });
 
       const message = await request.json() as { id?: unknown; method?: string; params?: any };
       switch (message.method) {
         case "server/discover":
-          // Not a 2026-07-28 server: fx falls back to initialize.
           return new Response(null, { status: 404 });
         case "notifications/initialized":
         case "notifications/cancelled":
@@ -114,7 +107,6 @@ export function startManyMcpHttpServers(options: ManyMcpOptions) {
   };
 }
 
-// Writes an mcp.json that lists every server of `fixture`.
 export function writeManyMcpConfig(
   path: string,
   fixture: ReturnType<typeof startManyMcpHttpServers>,

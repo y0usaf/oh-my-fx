@@ -1,21 +1,3 @@
-//! The `fx mcp call` wire format between the client a shell command runs
-//! and the session's bridge (`mcp_call_bridge.zig`), over one Unix socket
-//! connection per call.
-//!
-//! The client sends one request line, a call or a lookup:
-//!
-//!   {"v":1,"token":"<64 hex digits>","op":"call","tool":"mcp_linear_list_issues","arguments":{...}}
-//!   {"v":1,"token":"<64 hex digits>","op":"list","server":"linear"}
-//!   {"v":1,"token":"<64 hex digits>","op":"search","query":"open issues"}
-//!   {"v":1,"token":"<64 hex digits>","op":"help","tool":"mcp_linear_list_issues"}
-//!
-//! and the bridge answers with one header line and the bytes it announces:
-//!
-//!   {"v":1,"status":"ok","bytes":1234}\n<1234 bytes>
-//!
-//! `status` is `ok` (the bytes are the tool's data), `tool_error` (the
-//! tool's error), `failed` or `denied` (what went wrong), or `refused`, with
-//! `reason` naming the refusal. Pure: no I/O, so it is tested on bytes.
 const std = @import("std");
 const capability_mod = @import("../tooling/mcp_call_capability.zig");
 const mcp_call = @import("mcp_call.zig");
@@ -25,20 +7,12 @@ const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The bridge's socket, for commands the session's shell tool runs.
 pub const socket_env = "FX_MCP_CALL_SOCKET";
-/// The token of the command that runs `fx mcp call`, valid until that command ends.
 pub const token_env = "FX_MCP_CALL_TOKEN";
 
-/// The longest request line the bridge reads.
 pub const max_request_bytes: usize = 1024 * 1024;
-/// The longest reply header line the client reads.
 pub const max_header_bytes: usize = 4 * 1024;
-/// The deepest arguments object a call may carry: the same limit fx puts on any JSON from an MCP server,
-/// so every writer on the way to the server can write it.
 pub const max_arguments_depth: usize = server_json_depth.max_server_json_depth;
-/// The deepest request line: the outer request object plus its arguments. The check runs before the parse
-/// because std.json.Stringify aborts past 256 levels, and the arguments are written back out with it.
 pub const max_request_depth: usize = max_arguments_depth + 1;
 
 pub const token_hex_len = 2 * @sizeOf(mcp_call.Token);
@@ -47,7 +21,6 @@ pub fn tokenHex(token: mcp_call.Token) [token_hex_len]u8 {
     return std.fmt.bytesToHex(token, .lower);
 }
 
-/// The token a hex string names, or null when it names none.
 pub fn parseToken(hex: []const u8) ?mcp_call.Token {
     if (hex.len != token_hex_len) return null;
     var token: mcp_call.Token = undefined;
@@ -55,15 +28,12 @@ pub fn parseToken(hex: []const u8) ?mcp_call.Token {
     return token;
 }
 
-/// What a request asks for.
 pub const Operation = union(enum) {
-    /// Run `tool` with the arguments object, as JSON text.
     call: struct { tool: []const u8, arguments_json: []const u8 },
     list: []const u8,
     search: []const u8,
     help: []const u8,
 
-    /// The lookup this operation is, or null for a call.
     pub fn lookup(self: Operation) ?capability_mod.Lookup {
         return switch (self) {
             .call => null,
@@ -73,7 +43,6 @@ pub const Operation = union(enum) {
         };
     }
 
-    /// What the request names, for logs and messages.
     pub fn subject(self: Operation) []const u8 {
         return switch (self) {
             .call => |value| value.tool,
@@ -84,14 +53,12 @@ pub const Operation = union(enum) {
 
 pub const Request = struct {
     version: u32,
-    /// Null when the client sent no well-formed token.
     token: ?mcp_call.Token,
     operation: Operation,
 };
 
 pub const RequestError = error{ MalformedRequest, OutOfMemory };
 
-/// Parses one request line. The result borrows from `arena`.
 pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
     if (json_depth.exceedsDepth(line, max_request_depth)) return error.MalformedRequest;
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
@@ -132,7 +99,6 @@ fn nonEmptyString(object: std.json.ObjectMap, key: []const u8) RequestError![]co
     return value.string;
 }
 
-/// Writes one request line. A call's `arguments_json` must be a JSON object.
 pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Operation) std.Io.Writer.Error!void {
     const hex = tokenHex(token);
     try writer.print("{{\"v\":{d},\"token\":\"{s}\",\"op\":\"{s}\"", .{ mcp_call.protocol_version, &hex, @tagName(operation) });
@@ -157,18 +123,12 @@ fn writeField(writer: *std.Io.Writer, comptime key: []const u8, text: []const u8
 
 pub const Status = enum { ok, tool_error, failed, denied, refused };
 
-/// Why the bridge refused a request: the core's refusals, and the two the
-/// shell decides before the core sees a request. The core's `not_followed`
-/// goes out as `unauthorized` with its own words, because fx v0.0.18's client
-/// knows only these reasons and reads any other as a lost connection.
 pub const Reason = enum {
     closed,
     unauthorized,
     unsupported_version,
     busy,
-    /// The request line was not a request.
     malformed,
-    /// The request line was longer than `max_request_bytes`.
     too_large,
 
     pub fn fromRefusal(refusal: mcp_call.Refusal) Reason {
@@ -196,7 +156,6 @@ pub fn writeHeader(writer: *std.Io.Writer, header: Header) std.Io.Writer.Error!v
 
 pub const HeaderError = error{ MalformedReply, UnsupportedReply, OutOfMemory };
 
-/// Parses a reply header line, without its newline.
 pub fn parseHeader(arena: Allocator, line: []const u8) HeaderError!Header {
     if (json_depth.exceeds(line)) return error.MalformedReply;
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
@@ -298,17 +257,14 @@ test "a reply header round-trips and rejects another version" {
     try std.testing.expectError(error.MalformedReply, parseHeader(arena, "{\"v\":1,\"status\":\"maybe\",\"bytes\":0}"));
 }
 
-/// An arguments object nested `levels` deep: `{}` at the core, one `{"a":` around it per level.
 fn nestedArguments(comptime levels: usize) []const u8 {
     return text_utils.repeat("{\"a\":", levels - 1) ++ "{}" ++ text_utils.repeat("}", levels - 1);
 }
 
-/// A call's request line whose arguments are `arguments`.
 fn callLine(comptime arguments: []const u8) []const u8 {
     return "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"call\",\"tool\":\"mcp_s_t\",\"arguments\":" ++ arguments ++ "}";
 }
 
-/// A reply header whose extra field nests `levels` deep, counting the header's own object.
 fn headerNested(comptime levels: usize) []const u8 {
     return "{\"v\":1,\"status\":\"ok\",\"bytes\":0,\"x\":" ++ text_utils.repeat("[", levels - 1) ++ text_utils.repeat("]", levels - 1) ++ "}";
 }
@@ -363,9 +319,6 @@ test "fx mcp call's request and reply lines parse or are refused on fuzzed bytes
     });
 }
 
-/// Whatever the bytes, `parseRequest` and `parseHeader` each return a value or refuse, and never panic.
-/// A call that parses keeps arguments that are a JSON object within the limit. A header that parses
-/// writes back to the same status, reason, and byte count.
 fn fuzzWireLines(_: void, smith: *std.testing.Smith) !void {
     var buffer: [4096]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));

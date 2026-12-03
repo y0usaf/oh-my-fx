@@ -9,8 +9,6 @@ const json_depth = @import("../core/shared/json_depth.zig");
 
 const max_id_bytes = 64;
 
-/// Request-local wire IDs. Source IDs remain borrowed and unchanged; generated
-/// IDs are owned until deinit. Portable requests allocate nothing.
 pub const Projection = struct {
     const Entry = struct { wire: []const u8, protected: bool };
 
@@ -67,7 +65,6 @@ pub const Projection = struct {
                     var buffer: [max_id_bytes]u8 = undefined;
                     const candidate = try std.mem.print(&buffer, "fx_{s}_{d}", .{ &hex, attempt });
                     if (self.ids.contains(candidate)) {
-                        // Opaque state may refer to an alias from an earlier request.
                         if (opaque_history) return error.ProtectedToolCallId;
                         continue;
                     }
@@ -97,7 +94,6 @@ pub const Projection = struct {
         self.owned.deinit(alloc);
     }
 
-    /// The result borrows either source or this projection's storage.
     pub fn resolve(self: *const Projection, source: []const u8) []const u8 {
         return if (self.ids.get(source)) |entry| entry.wire else source;
     }
@@ -111,9 +107,6 @@ fn portable(id: []const u8) bool {
     return true;
 }
 
-/// What a reply's calls answer: the messages its request sent, and this
-/// turn's messages so far, which compaction may have taken out of them.
-/// Both are borrowed.
 pub const Conversation = struct {
     messages: []const types.ChatMessage = &.{},
     current_turn_messages: []const types.ChatMessage = &.{},
@@ -121,30 +114,19 @@ pub const Conversation = struct {
 
 const fx_id_prefix = "fx_call_";
 
-/// Gives each call of one reply the id it keeps in fx. A call keeps the
-/// provider's id when fx can store it and no call in the conversation, or
-/// earlier in this reply, has it, or when it is a call from an earlier reply
-/// sent again (`sameCallAgain`); any other call gets a new `fx_call_<n>`.
-/// It borrows the conversation's messages until deinit, and owns every id it
-/// returns until then.
 pub const ReplyIds = struct {
     arena: std.heap.ArenaAllocator,
     taken: collections.StringArrayMap(void) = .empty,
-    /// The conversation's calls, borrowed, for telling a call sent again.
     earlier_calls: std.ArrayList(types.ToolCall) = .empty,
-    /// The ids this reply's calls kept as calls sent again.
     sent_again: collections.StringArrayMap(void) = .empty,
     next_number: usize = 1,
 
-    /// Fails with `InvalidToolCallId` where the request builders' projection
-    /// does, which no request that was sent can do.
     pub fn init(gpa: std.mem.Allocator, conversation: Conversation) error{ OutOfMemory, InvalidToolCallId }!ReplyIds {
         var self: ReplyIds = .{ .arena = .init(gpa) };
         errdefer self.deinit();
         const alloc = self.arena.allocator();
         for (conversation.messages) |message| try self.takeIdsOf(message);
         for (conversation.current_turn_messages) |message| try self.takeIdsOf(message);
-        // The request sends these aliases in place of non-portable ids.
         const projection = Projection.init(alloc, conversation.messages) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidToolCallId,
@@ -157,8 +139,6 @@ pub const ReplyIds = struct {
         self.arena.deinit();
     }
 
-    /// The id of a call that fx runs. `source` is the id the provider sent,
-    /// or null when it sent none.
     pub fn assign(self: *ReplyIds, source: ?[]const u8) std.mem.Allocator.Error![]const u8 {
         if (source) |id| {
             if (usable(id) and !self.taken.contains(id)) return self.take(id);
@@ -166,11 +146,6 @@ pub const ReplyIds = struct {
         return self.newId();
     }
 
-    /// Whether a call the provider sent with id `source` is a call from an
-    /// earlier reply sent again: the same id, the same tool, and the same
-    /// arguments (`sameArguments`). Such a call keeps its id, so work keyed
-    /// by it, such as a subagent message, is not done twice; only one call
-    /// per reply may.
     pub fn sameCallAgain(self: *ReplyIds, source: ?[]const u8, name: []const u8, arguments_json: []const u8) std.mem.Allocator.Error!bool {
         const id = source orelse return false;
         if (!usable(id) or self.sent_again.contains(id)) return false;
@@ -184,8 +159,6 @@ pub const ReplyIds = struct {
         return false;
     }
 
-    /// Takes the id of a call the provider ran: its result comes back under
-    /// that id, so it keeps it, and no later call may take it.
     pub fn keep(self: *ReplyIds, id: []const u8) std.mem.Allocator.Error!void {
         if (!usable(id) or self.taken.contains(id)) return;
         _ = try self.take(id);
@@ -213,7 +186,6 @@ pub const ReplyIds = struct {
     fn newId(self: *ReplyIds) std.mem.Allocator.Error![]const u8 {
         var buffer: [max_id_bytes]u8 = undefined;
         while (true) {
-            // The buffer holds the prefix and the digits of any usize.
             const candidate = std.mem.print(&buffer, fx_id_prefix ++ "{d}", .{self.next_number}) catch unreachable;
             self.next_number += 1;
             if (!self.taken.contains(candidate)) return self.take(candidate);
@@ -221,11 +193,6 @@ pub const ReplyIds = struct {
     }
 };
 
-/// Whether a stored call's arguments and a sent call's are the same: they
-/// parse to the same JSON value (`json_comparison.serializedEqual`: any key
-/// order and whitespace, equal escapes; text that is not JSON matches only
-/// byte for byte), as sent or with an exact `{"request": ...}` wrapper taken
-/// off, as fx takes it off before it stores some calls (`tool_args.unwrapRequest`).
 fn sameArguments(arena: std.mem.Allocator, stored: []const u8, sent: []const u8) std.mem.Allocator.Error!bool {
     if (try json_comparison.serializedEqual(arena, stored, sent)) return true;
     const stored_request = try requestArguments(arena, stored);
@@ -234,9 +201,6 @@ fn sameArguments(arena: std.mem.Allocator, stored: []const u8, sent: []const u8)
     return json_comparison.serializedEqual(arena, stored_request orelse stored, sent_request orelse sent);
 }
 
-/// The arguments inside an exact `{"request": ...}` wrapper, as JSON, or
-/// null when there is none or when the text nests past `json_depth.max_depth`,
-/// which std.json.Stringify must never see. Allocated in `arena`.
 fn requestArguments(arena: std.mem.Allocator, arguments_json: []const u8) std.mem.Allocator.Error!?[]const u8 {
     if (json_depth.exceeds(arguments_json)) return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch |err| switch (err) {
@@ -248,8 +212,6 @@ fn requestArguments(arena: std.mem.Allocator, arguments_json: []const u8) std.me
     return try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = request }, .{});
 }
 
-/// An id fx can store and admit as a call's own: the same rules
-/// `types.authoritativeToolAdmission` checks.
 fn usable(id: []const u8) bool {
     return types.ConversationIdentity.invalidReason(id) == null and
         !types.ConversationIdentity.isBlank(id);
@@ -336,9 +298,7 @@ test "a call from an earlier reply sent again keeps its id, once per reply" {
     };
     var ids = try ReplyIds.init(alloc, .{ .messages = &messages, .current_turn_messages = &.{.{ .role = .assistant, .tool_calls = &compacted }} });
     defer ids.deinit();
-    // Key order, whitespace, and escapes do not make arguments differ.
     try std.testing.expect(try ids.sameCallAgain("dup", "subagent", " { \"n\" : 1, \"message\":\"g\\u006f\", \"agent\":\"a\" } "));
-    // Only one call of a reply keeps the id.
     try std.testing.expect(!try ids.sameCallAgain("dup", "subagent", "{\"agent\":\"a\",\"message\":\"go\",\"n\":1}"));
     try std.testing.expect(try ids.sameCallAgain("raw", "shell", "not json"));
     try std.testing.expect(try ids.sameCallAgain("gone", "read", "{}"));
@@ -405,9 +365,6 @@ fn fuzzId(arena: std.mem.Allocator, smith: *std.testing.Smith) ![]const u8 {
     return arena.dupe(u8, buffer[0..smith.slice(&buffer)]);
 }
 
-/// A history and a reply of ids from the input, any bytes: every id fx
-/// keeps is usable and new to the history, its aliases, and the reply, and
-/// a usable id no other call has stays the call's id byte for byte.
 fn fuzzReplyIds(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -415,7 +372,6 @@ fn fuzzReplyIds(_: void, smith: *std.testing.Smith) anyerror!void {
     const history = try arena.alloc(types.ToolCall, smith.valueRangeAtMost(u8, 0, 6));
     for (history) |*call| {
         const id = try fuzzId(arena, smith);
-        // A saved call always has an id.
         call.* = .{ .id = if (id.len == 0) "saved" else id, .name = "read", .arguments_json = "{}" };
     }
     const messages = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = history }};

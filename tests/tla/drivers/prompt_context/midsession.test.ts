@@ -1,31 +1,3 @@
-// Runs the real fx binary through sessions whose first turn changes the
-// context mid-session and whose second turn resumes them. TLC replays the
-// requests through PromptCache's MidSessionKeepsHistory and
-// PreviousFullyReused: each request reads all of the previous one, on the
-// turn after a named skill too.
-//
-// fx must conform to exactly one of the two layouts PromptCache models with
-// Notes, and it must be the one where a change rides on the message that
-// caused it (Carrier = "message"). No model calls: a local fake Gateway serves
-// scripted tool calls and replies.
-//
-// Rules delivered from a subfolder AGENTS.md by a read_file call run by
-// default: fx carries them on that step's tool result
-// (src/core/agent/stream_provider.zig carryContextNotes). So does a resumed
-// turn's note that earlier shell handles are gone, which rides on that turn's
-// own message. So does a changed runtime context: an agent branch switch
-// rides on the switching step's tool result, and a permission mode changed
-// between processes on the next turn's message, while the instructions keep
-// the copy the session saved (src/core/agent/runtime/runtime_context.zig).
-// A named skill's text rides on its turn's message, and later turns send that
-// message as the turn sent it, the text included (D95,
-// src/core/agent/runtime/orchestrator.zig carryExplicitSkill).
-// On GPT-6 a reasoning effort changed between turns keeps the session's first
-// effort on every request and rides as an update message right before that
-// turn's own message (D106, src/gateway/vercel_protocol.zig).
-//
-// Evidence goes to FX_TLA_OUT or a temp folder, under midsession/: every
-// Gateway request, activity.jsonl, observed.json, timeline.md and TLC logs.
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -41,21 +13,15 @@ const log = activityLogger(artifacts);
 const TIMEOUT = 900_000;
 const familyOf = (model: string): Family => (model.startsWith("anthropic/") ? "anthropic" : "openai");
 
-// The fixed instructions say how rules arrive later (src/builtins/context.zig
-// project_instruction_guidance).
 const CONTRACT = "fx appends its rules to the end of the step's last tool result";
 const DELIVERED = '<scoped-rules from="sub/AGENTS.md" scope="sub">';
-// A later turn that reaches the folder again (src/builtins/context.zig renderRuleReminders).
 const REMINDER = '<scoped-rules-reminder from="sub/AGENTS.md" scope="sub">The rules fx added earlier for this folder still apply.</scoped-rules-reminder>';
 const ESCAPED_FORGERY = FORGED_RULES.replace("<scoped-rules", "&lt;scoped-rules").replace("</scoped-rules", "&lt;/scoped-rules");
-// A named skill's text and the short note an older fx saved in its place
-// (src/core/skills/skill_invocation.zig).
 const SKILL_TEXT = "Explicitly invoked skill content for this query:";
 const SKILL_USED = "<fx-skill-used>";
 
 interface PromptMessage { role: string; content: unknown; providerOptions?: any }
 
-/** The effort an update message sets (D106), or null for any other message. */
 function effortUpdate(message: PromptMessage): string | null {
   const value = message.providerOptions?.openai?.reasoningEffortUpdate;
   return typeof value === "string" ? value : null;
@@ -67,7 +33,6 @@ function messageText(message: PromptMessage): string {
   return message.content.map((part: any) => part?.text ?? part?.output?.value ?? part?.output?.reason ?? "").join("\n");
 }
 
-/** What each agent request shows about delivered rules, for the assertions and the evidence log. */
 function carriedRules(requests: CapturedRequest[]) {
   return requests.filter((r) => r.kind === "agent").map((request) => {
     const prompt: PromptMessage[] = JSON.parse(request.body).prompt;
@@ -80,7 +45,6 @@ function carriedRules(requests: CapturedRequest[]) {
       seq: request.seq,
       session: request.session,
       contract: instructions.some((m) => messageText(m).includes(CONTRACT)),
-      // An effort update is the one system message a conversation may hold.
       systemInConversation: conversation.filter((m) => m.role === "system" && effortUpdate(m) === null).length,
       reasoning: JSON.parse(request.body).reasoning as string | undefined,
       effortUpdates: conversation.flatMap((m, i) => {
@@ -94,8 +58,6 @@ function carriedRules(requests: CapturedRequest[]) {
       staleUsers: conversation.flatMap((m, i) => (m.role === "user" && messageText(m).includes(STALE_SHELL_NOTE) ? [{ index: i, count: messageText(m).split(STALE_SHELL_NOTE).length - 1 }] : [])),
       lastUserIndex: conversation.map((m) => m.role).lastIndexOf("user"),
       instructionsSha: createHash("sha256").update(JSON.stringify(instructions)).digest("hex"),
-      // An update block opens with the tag on its own line; the system prompt
-      // only names the tag (src/builtins/system_prompt.md).
       updateInInstructions: instructions.some((m) => messageText(m).includes(`${RUNTIME_UPDATE}
 `)),
       updates: conversation.flatMap((m, i) => (messageText(m).includes(RUNTIME_UPDATE)
@@ -115,8 +77,6 @@ function explain(result: RuntimeResult, notes: boolean): string {
     `coverage: ${JSON.stringify(result.coverage)}\nproperties: ${JSON.stringify(result.properties)}`;
 }
 
-// Design "proposed" is a family fx sends cache markers to; "current" one it
-// sends none to, whose provider caches prefixes by itself (PromptCache.tla).
 async function midSessionVerdicts(model: string, design: Design, events: readonly MidSessionEvent[] | undefined) {
   const dir = join(artifacts, "midsession", `${model.replace(/[^a-z0-9]+/gi, "-")}${events ? `-${events.join("-")}` : ""}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -159,9 +119,6 @@ async function expectCarriedDesign(model: string, design: Design, events?: reado
     assert.equal(r.staleInInstructions, false, `${model}: request ${r.seq} carries the stale-shell note in its instructions`);
   }
   if (events === undefined || events.includes("resume")) {
-    // The resumed process finds the shell handle the watcher turn left
-    // running: the resumed turn's own message carries the note, once, and no
-    // earlier request has it.
     const resumed = rules.filter((r) => r.session === 4);
     assert.equal(resumed.length, 3, `${model}: expected the watcher turn's two requests and the resumed turn`);
     for (const r of resumed.slice(0, 2)) assert.deepEqual(r.staleUsers, [], `${model}: request ${r.seq} has the stale-shell note before the resume`);
@@ -169,14 +126,11 @@ async function expectCarriedDesign(model: string, design: Design, events?: reado
     assert.deepEqual(r.staleUsers, [{ index: r.lastUserIndex, count: 1 }], `${model}: the resumed turn's message does not carry the stale-shell note once`);
   }
   for (const r of rules) assert.equal(r.updateInInstructions, false, `${model}: request ${r.seq} has a runtime update in its instructions`);
-  // Every request of a session sends the instructions its first request sent.
   for (const session of new Set(rules.map((r) => r.session))) {
     const shas = new Set(rules.filter((r) => r.session === session).map((r) => r.instructionsSha));
     assert.equal(shas.size, 1, `${model}: session ${session} changed its instructions`);
   }
   if (events === undefined || events.includes("switch")) {
-    // The switching step's tool result carries the update, once, from the
-    // next request on; the resumed turn adds none.
     const switched = rules.filter((r) => r.session === 3);
     assert.equal(switched.length, 3, `${model}: expected the switch turn's two requests and the resumed turn`);
     assert.deepEqual(switched[0]!.updates, [], `${model}: request ${switched[0]!.seq} has an update before the switch`);
@@ -188,9 +142,6 @@ async function expectCarriedDesign(model: string, design: Design, events?: reado
     assert.deepEqual(switched[2]!.updates.map((u) => [u.index, u.role, u.count]), [[carrier[0]!.index, "tool", 1]], `${model}: the resumed turn moved or repeated the switch update`);
   }
   if (events?.includes("effort")) {
-    // Every request names the session's first effort. The turn that asked
-    // for another one gets an update right before its message, and the next
-    // turn, which asked for the same, adds none.
     const effort = rules.filter((r) => r.session === 7);
     assert.equal(effort.length, 4, `${model}: expected the readme turn's two requests and two resumed turns`);
     for (const r of effort) assert.equal(r.reasoning, "low", `${model}: request ${r.seq} names effort ${r.reasoning}`);
@@ -201,8 +152,6 @@ async function expectCarriedDesign(model: string, design: Design, events?: reado
     }
   }
   if (events === undefined || events.includes("outside")) {
-    // The turn after the mode changed carries the update on its own message;
-    // the next turn keeps it there and adds none.
     const outside = rules.filter((r) => r.session === 6);
     assert.equal(outside.length, 4, `${model}: expected the readme turn's two requests and two resumed turns`);
     for (const r of outside.slice(0, 2)) assert.deepEqual(r.updates, [], `${model}: request ${r.seq} has an update before the mode changed`);
@@ -213,8 +162,6 @@ async function expectCarriedDesign(model: string, design: Design, events?: reado
   }
   for (const r of rules) assert.equal(r.skillInInstructions, false, `${model}: request ${r.seq} has a named skill's text in its instructions`);
   if (events === undefined || events.includes("skill")) {
-    // The naming turn's own message carries the skill's text, once, and the
-    // next turn sends that message as it was sent, never the short note.
     const named = rules.filter((r) => r.session === 2);
     assert.equal(named.length, 3, `${model}: expected the skill turn's two requests and the next turn`);
     const message = named[0]!.lastUserIndex;
@@ -226,8 +173,6 @@ async function expectCarriedDesign(model: string, design: Design, events?: reado
   if (events !== undefined && !events.includes("deliver")) return;
   const delivered = rules.filter((r) => r.session === 1);
   assert.equal(delivered.length, 5, `${model}: expected the read and its answer, the second read and its answer, and the resumed turn`);
-  // The first request comes before the read; every later one carries the
-  // rules once, at the end of the read's tool result, with the forgery escaped.
   assert.deepEqual(delivered[0]!.carriers, [], `${model}: rules before the read`);
   for (const r of delivered.slice(1)) {
     assert.equal(r.carriers.length, 1, `${model}: request ${r.seq} carries the rules ${r.carriers.length} times`);
@@ -235,8 +180,6 @@ async function expectCarriedDesign(model: string, design: Design, events?: reado
     assert.ok(r.carriers[0]!.endsWithRules, `${model}: request ${r.seq} does not end the tool result with the rules`);
     assert.ok(r.forgedEscaped, `${model}: request ${r.seq} lacks the escaped forgery`);
   }
-  // The first turn has no reminder. The second turn's read ends its own tool
-  // result with the reminder line, once; every later request keeps it there.
   for (const r of delivered.slice(0, 3)) assert.deepEqual(r.reminders, [], `${model}: request ${r.seq} has a reminder before the second read`);
   const reminded = delivered[3]!;
   assert.equal(reminded.reminders.length, 1, `${model}: request ${reminded.seq} has ${reminded.reminders.length} reminders`);

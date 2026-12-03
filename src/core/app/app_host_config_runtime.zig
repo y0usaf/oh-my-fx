@@ -81,7 +81,6 @@ fn persist(id: []const u8, value: []const u8) void {
     };
 }
 
-/// The host persists product mode IDs, which are the CLI's permission modes.
 fn configIdForPermissionMode(mode: PermissionMode) []const u8 {
     return switch (mode) {
         .auto => "auto",

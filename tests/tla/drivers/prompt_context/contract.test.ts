@@ -1,26 +1,3 @@
-// Runs the real fx binary through the sessions the prompt-cache model covers,
-// records every request, and has TLC replay them through the model
-// (tests/tla/prompt_context/PromptCache.tla). No model calls: a local fake
-// Gateway serves scripted tool calls and replies.
-//
-// 1. With an Anthropic model the binary must conform to exactly one modeled
-//    design, the proposed one, and every design property must hold on the
-//    observed requests, as check.sh's exhaustive check of that design says.
-//    Each design is checked with mid-session changes riding on the message
-//    that caused them (PromptCache Notes, Carrier "message"), as fx sends an
-//    agent branch switch on the switching step's tool result.
-// 2. With OpenAI GPT-5.6 or later the same holds under the model's OpenAI
-//    rules, with the markers in OpenAI's syntax.
-// 3. With an older OpenAI model fx sends no markers of its own: the binary
-//    must conform to the current design. It is replayed under the OpenAI
-//    rules, so a stray OpenAI marker fails as a match to the proposed design;
-//    that model's own caching rules are not modeled.
-// 4. Controls: a planted marker, a marker in the other family's syntax,
-//    missing coverage and empty evidence must not be accepted.
-//
-// Evidence goes to FX_TLA_OUT or a temp folder: activity.jsonl (every driver
-// action), requests.jsonl and requests/ (every Gateway request in full),
-// observed.json, timeline.md, and one TLC log per check under tlc/.
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -46,9 +23,6 @@ const folder = (model: string) => {
   return dir;
 };
 
-// Property verdicts from check.sh's exhaustive check of each design. A
-// branch switch rides on a message, so even without fx markers the stable
-// instructions are read after it (p6-implicit-context.cfg).
 const EXPECTED: Record<Design, Record<string, string>> = {
   current: {
     Budget: "HOLDS", SessionReuse: "HOLDS", CrossRepoReuse: "VIOLATED",
@@ -138,15 +112,12 @@ test("bridge rejects a planted marker, missing coverage and empty evidence", asy
   const design: Design = "proposed";
   const reports = join(folder(ANTHROPIC), "tlc");
 
-  // A marker on the toolbox menu block, which no design places.
   const planted: ObservedRequest[] = structuredClone(observed);
   planted[0]!.manual = [...new Set([...planted[0]!.manual, 3])].sort((a, b) => a - b);
   const rejected = await checkRuntime(planted, design, "anthropic", join(reports, "control-planted"), { notes: true });
   log("control", { control: "planted_marker", verdict: rejected.verdict });
   assert.equal(rejected.verdict, "REJECTED", explain(rejected));
 
-  // Without the sessions after the branch switches, nothing exercises
-  // SameWorktreeReuse or ContextChangeKeepsStable.
   const partial = observed.filter((o) => o.s < 4);
   const missing = await checkRuntime(partial, design, "anthropic", join(reports, "control-partial"), { notes: true });
   log("control", { control: "missing_coverage", verdict: missing.verdict, detail: missing.detail });
@@ -156,8 +127,6 @@ test("bridge rejects a planted marker, missing coverage and empty evidence", asy
   log("control", { control: "empty", verdict: empty.verdict });
   assert.equal(empty.verdict, "INCONCLUSIVE", explain(empty));
 
-  // GPT requests read as Anthropic ones: each OpenAI marker is an error, not a
-  // block the abstraction quietly drops.
   await observations(GPT);
   const foreign = observe(capturedByModel.get(GPT)!, "anthropic").errors;
   log("control", { control: "foreign_marker", errors: foreign.length });
@@ -176,22 +145,17 @@ test("bridge names the toolbox menu, a warning line before it included, and reje
     return abstractRequest(JSON.stringify(copy), "anthropic");
   };
 
-  // The line that tells the model skill discovery skipped something leads the
-  // menu (src/core/skills/skill_runtime.zig discoveryWarningMarker).
   const warning = '<skill_discovery_warning skipped_candidate_count="1" incomplete_root_count="0" missing_from_incomplete_roots="0" />\n';
   const led = abstractWith(warning + menu);
   log("control", { control: "menu_with_warning", errors: led.errors });
   assert.deepEqual(led.errors, [], "a menu led by the warning is still the menu block");
 
-  // A repository's own rules may name the menu's tag; they stay the project block.
   const projectAt = body.prompt.findIndex((m: any) => m.role === "system" && String(m.content).startsWith("<project-instructions-guidance>"));
   assert.ok(projectAt > at, "the project rules follow the menu");
   const named = abstractWith(`${body.prompt[projectAt].content}\nThe menu opens with <toolbox>\n and closes with </toolbox>.\n`, projectAt);
   log("control", { control: "project_rules_name_the_menu_tag", errors: named.errors });
   assert.deepEqual(named.errors, [], "project rules that name the menu's tag are still the project block");
 
-  // The skill catalog and the MCP catalog are what the menu replaced. A request
-  // that still sends one is named, not read as a marker inside the base group.
   for (const old of ["Skills provide task instructions. Use named skills.\n", "Configured MCP servers visible to this model turn are listed below.\n"]) {
     const { errors } = abstractWith(old);
     log("control", { control: "old_catalog", errors });

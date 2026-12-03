@@ -7,12 +7,10 @@ import unittest
 
 from scripts.tests.workflow_text import WORKFLOWS, workflow_files
 
-# /tmp on its own or at the start of a path, not inside another word or path.
 FIXED_TMP = re.compile(r"(?<![\w.$}/-])/tmp(?![\w-])")
 
 
 def fixed_tmp_lines(text: str) -> list[str]:
-    """Lines that name a fixed /tmp path, leaving out YAML and shell comments."""
     return [
         line.strip()
         for line in text.splitlines()
@@ -21,7 +19,6 @@ def fixed_tmp_lines(text: str) -> list[str]:
 
 
 def fixed_tmp_workflows(folder: pathlib.Path = WORKFLOWS) -> dict[str, list[str]]:
-    """Each workflow in `folder` that names a fixed /tmp path, with those lines."""
     return {
         path.name: lines
         for path in workflow_files(folder)

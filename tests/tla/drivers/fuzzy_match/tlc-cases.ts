@@ -1,14 +1,9 @@
-// Has TLC judge answers: each case's expected match against
-// FuzzyMatch!Match, and each observed menu listing against
-// FuzzyMatch!Listing. The data goes into a generated module next to a copy
-// of the spec, so every run keeps the exact files it checked.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { SPEC_DIR, atomFields, atoms, checkTlc, toTla, type Field, type Match, type Tier } from "./lib.ts";
 
 export type Judged = { index: number; tier: Tier; field: number };
 
-/// `field` here counts from 1, as the model's does.
 export type ModelCase = { query: Uint8Array; fields: Field[]; expect: Match };
 
 function caseModule(cases: ModelCase[]): string {
@@ -29,8 +24,6 @@ CasesAgree == Bad = {} \\/ ((\\A i \\in Bad : PrintT(<<"FM_BAD", i, Got(i).tier,
 `;
 }
 
-/// TLC's verdict on `cases`: the indexes (from 1) whose expectation it
-/// rejects, with what it computes instead.
 export async function judgeCases(dir: string, cases: ModelCase[], fuzzyMatch?: string) {
   const files: Record<string, string> = {
     "FuzzyMatch.tla": fuzzyMatch ?? readFileSync(join(SPEC_DIR, "FuzzyMatch.tla"), "utf8"),
@@ -55,9 +48,7 @@ export type Observation = {
   items: Field[][];
   query: Uint8Array;
   mode: "ranked" | "filtered";
-  /// The 1-based indexes the surface showed, in order: its first rows.
   shown: number[];
-  /// How many matches the surface says it has.
   count: number;
 };
 
@@ -83,7 +74,6 @@ ListingsAgree == Printed /\\ (Bad = {} \\/ ((\\A i \\in Bad : PrintT(<<"FM_LIST_
 `;
 }
 
-/// TLC's verdict on observed listings, and the model's listing for each.
 export async function judgeListings(dir: string, observations: Observation[]) {
   const files: Record<string, string> = {
     "FuzzyMatch.tla": readFileSync(join(SPEC_DIR, "FuzzyMatch.tla"), "utf8"),
@@ -102,7 +92,6 @@ export async function judgeListings(dir: string, observations: Observation[]) {
   return { ok: run.verdict === "pass", expected, bad: [...bad].sort((a, b) => a - b), run };
 }
 
-/// The engine's answer (field from 0, null for none) as the model states it.
 export function modelMatch(answer: { tier: Tier; field: number | null }): Match {
   return answer.tier === "none" ? { tier: "none", field: 0 } : { tier: answer.tier, field: (answer.field ?? 0) + 1 };
 }

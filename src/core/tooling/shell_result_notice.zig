@@ -6,11 +6,6 @@ const tool_dispatch = @import("tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The notice of a shell run's result JSON, such as the reason line and the
-/// host's timeout line, joined by newlines. The shell snapshot warning is left
-/// out, since the TUI and `fx ask` already show it through their own notice.
-/// The caller owns the text. Null when the result has no such line, or is not
-/// a JSON object with a string `notice`.
 pub fn visibleNotice(alloc: Allocator, result_json: []const u8) Allocator.Error!?[]u8 {
     var parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, result_json, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,

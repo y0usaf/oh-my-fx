@@ -1,6 +1,3 @@
-//! Shared mod commands. Both `fx mod` / `fx mods` and `/mods` parse, execute,
-//! and format output through this module (`RULES.md` R1.4, R4.6).
-
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("../cli/cli_flags.zig");
@@ -73,8 +70,6 @@ pub const PromptOps = struct {
     confirm: *const fn (?*anyopaque, *Writer, PromptVerb, []const u8) anyerror!bool = defaultConfirm,
 };
 
-/// Asks whether the stream that `Context.err` writes to hung up. Only the CLI
-/// sets it, so a `--yes` run ends before it installs or updates.
 pub const HangUpProbe = struct {
     ctx: *const anyopaque,
     check: *const fn (*const anyopaque) bool,
@@ -101,9 +96,6 @@ pub const Context = struct {
     }
 };
 
-/// Whether stdin `fd` is a terminal to answer on. A terminal that hung up is
-/// `TerminalHungUp`, checked first, because macOS still calls its pty a terminal
-/// (`terminal_hangup.terminalHungUp`).
 fn stdinTtyOrHungUp(fd: std.posix.fd_t) error{TerminalHungUp}!bool {
     if (terminal_hangup.terminalHungUp(fd)) return error.TerminalHungUp;
     return (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).isTty(io_mod.getIo()) catch false;
@@ -425,15 +417,11 @@ pub fn run(c: Context, args: []const []const u8) u8 {
     const arena = arena_state.allocator();
     const code = runParsed(c, arena, args) catch |err| code: {
         debug_trace.logf("mods", "mod verb failed err={s}", .{@errorName(err)});
-        // A revoked terminal ends the verb quietly, as the other CLI commands do.
         if (err == error.TerminalHungUp) break :code output_contracts.terminal_hung_up_exit_code;
-        // With stderr closed there is nowhere left to say it; the exit code still does.
         c.err.print("{s}: {s}\n", .{ c.surface.prog(), describeError(err) }) catch {};
         break :code 1;
     };
-    // A closed stdout loses only text; the exit code still says how the verb ended.
     c.out.flush() catch {};
-    // The same holds for a closed stderr.
     c.err.flush() catch {};
     return code;
 }
@@ -678,12 +666,7 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
     const preview_text = try preview.renderText(arena);
 
     if (yes) {
-        // `--yes` installs a new fetch, which can differ from an earlier
-        // preview when a branch moved, so the screen shows what goes in.
         try (if (c.surface == .shell) c.out else c.err).writeAll(preview_text);
-        // Flush now, so a terminal shows the preview before the buffered result line.
-        // A closed stderr loses only the preview, and the install still runs, unless the
-        // terminal hung up: then nothing installs (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
         if (c.surface != .shell) c.err.flush() catch {};
         if (c.errHungUp()) return error.TerminalHungUp;
     } else {
@@ -806,9 +789,6 @@ noinline fn runSingleUpdate(
                     try target_w.writeAll(preview_text);
                     try target_w.writeByte('\n');
                     try writeUpdateChanges(target_w, diff);
-                    // Flush now, so a terminal shows the preview before the buffered result line.
-                    // A closed stderr loses only the preview, and the update still runs, unless the
-                    // terminal hung up: then nothing updates (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
                     if (c.surface != .shell) c.err.flush() catch {};
                     if (c.errHungUp()) return error.TerminalHungUp;
                 } else if (c.surface == .shell) {
@@ -1016,8 +996,6 @@ fn buildInstallPreview(arena: Allocator, prep: *const mods.PreparedInstall) !out
     };
 }
 
-/// The MCP server views of one mod's `mcp` map under its folder, in the order
-/// the map lists them.
 fn mcpViews(arena: Allocator, configs: []const mcp_config.McpServerConfig) ![]const output_contracts.ModMcpView {
     const views = try arena.alloc(output_contracts.ModMcpView, configs.len);
     for (configs, views) |*config, *view| {
@@ -1041,9 +1019,6 @@ fn mcpHeaders(arena: Allocator, config: *const mcp_config.McpServerConfig) ![]co
     return list.items;
 }
 
-/// The views of a mod's `mcp` map, read with the same strict parser that `fx mod
-/// add` and `update` run. An invalid map shows no servers, because those commands
-/// refuse it before a screen is drawn.
 fn mcpViewsFromRaw(arena: Allocator, raw: ?std.json.Value, name: []const u8, dir: []const u8) ![]const output_contracts.ModMcpView {
     const value = raw orelse return &.{};
     return switch (try mcp_config.parse(arena, value, .{ .name = name, .dir = dir })) {
@@ -1074,7 +1049,6 @@ pub fn diffUpdateSafety(
     var has_any_command = false;
     for (new_providers) |np| {
         const op = findProviderView(old_providers, np.name);
-        // Prompts go to base_url whatever the auth, so a new provider or a moved address asks.
         if (op == null or !std.mem.eql(u8, op.?.base_url, np.base_url)) {
             diff.sends = true;
         }
@@ -1114,9 +1088,6 @@ fn findServer(servers: []const mcp_config.McpServerConfig, name: []const u8) ?*c
     return null;
 }
 
-/// Whether two versions of one server run and reach the same things: transport,
-/// program and arguments as written, URL, environment, headers, bearer token, and
-/// OAuth settings. Timeouts and the enabled flag do not count.
 fn sameServer(old: *const mcp_config.McpServerConfig, new: *const mcp_config.McpServerConfig) bool {
     if (old.transport != new.transport) return false;
     if (!optionalTextEql(mcp_config.writtenCommand(old), mcp_config.writtenCommand(new))) return false;
@@ -1210,8 +1181,6 @@ fn providerViews(arena: Allocator, maybe_reg: ?configured_provider.Registry) ![]
     return views;
 }
 
-/// Every environment variable whose value `def` sends to its base URL: the
-/// bearer token's, then each header's.
 fn providerSends(arena: Allocator, def: configured_provider.Definition) ![]const output_contracts.ModProviderSend {
     var sends: std.ArrayList(output_contracts.ModProviderSend) = .empty;
     switch (def.auth) {
@@ -1267,8 +1236,6 @@ fn readModDetails(arena: Allocator, root: []const u8, name: []const u8, link_pat
     return .{ .description = decoded.description, .providers = views, .assets = assets };
 }
 
-/// The listed entries of one asset kind, sorted by name, and how many valid
-/// entries the mod has past the `max_scanned_assets` that are listed.
 fn ScannedAssets(comptime T: type) type {
     return struct {
         items: []const T = &.{},
@@ -1601,7 +1568,6 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     defer err.deinit(alloc);
     var prompt: TestPrompt = .{};
 
-    // CLI without terminal and without --yes is refused with message naming --yes.
     try std.testing.expectEqual(@as(u8, 1), try runTestVerbs(alloc, .cli, home, &.{ "add", src }, &prompt, &out, &err));
     try std.testing.expect(!prompt.asked);
     try std.testing.expect(std.mem.find(u8, err.items, "--yes") != null);
@@ -1610,7 +1576,6 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     try std.testing.expect(std.mem.find(u8, err.items, "sends $GLM_TEAM in header X-Team\n") != null);
     try std.testing.expect(std.mem.find(u8, err.items, "sends $GLM_API_KEY in header Authorization\n") != null);
 
-    // TUI without --yes prints preview in transcript and asks to re-run with --yes, installing nothing.
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .shell, home, &.{ "add", src }, &prompt, &out, &err));
@@ -1618,7 +1583,6 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     try std.testing.expect(std.mem.find(u8, out.items, "--yes to install.") != null);
     try std.testing.expect(std.mem.findScalar(u8, out.items, '\x1b') == null);
 
-    // CLI TTY answer `n` cancels without installing.
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     prompt = .{ .tty = true, .answer = false };
@@ -1626,7 +1590,6 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     try std.testing.expect(prompt.asked);
     try std.testing.expect(std.mem.find(u8, err.items, "Install glm? [y/N]") != null);
 
-    // TUI with --yes shows the screen of what it installs, installs, and includes the apply notice.
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     prompt = .{};
@@ -1635,7 +1598,6 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     try std.testing.expect(std.mem.find(u8, out.items, "Installed glm (1.0.0).") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "Skills, agent profiles, and MCP servers apply now. Model connections and themes apply the next time fx starts.") != null);
 
-    // CLI list --json and show --json.
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "list", "--json" }, &prompt, &out, &err));
@@ -1649,7 +1611,6 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     try std.testing.expect(std.mem.find(u8, out.items, "\"providers\":[{") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "\"sends\":[{\"env\":\"GLM_API_KEY\",\"header\":\"Authorization\"}]") != null);
 
-    // CLI disable / enable / update / remove print the CLI apply notice (not the TUI wording).
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "off", "glm" }, &prompt, &out, &err));
@@ -1670,7 +1631,6 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "rm", "glm" }, &prompt, &out, &err));
     try std.testing.expect(std.mem.find(u8, out.items, "Removed glm.") != null);
 
-    // CLI usage error with --json writes JSON to stdout and exits 2.
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 2), try runTestVerbs(alloc, .cli, home, &.{ "list", "--yes", "--json" }, &prompt, &out, &err));
@@ -1775,10 +1735,8 @@ test "diffUpdateSafety detects command, file, send, and URL additions or changes
         .sends = &send_a,
     }};
 
-    // 1. Version-only (identical providers and unchanged files) does not ask.
     try std.testing.expect(!diffUpdateSafety(&base, &base, no_servers, no_servers, false).needsConfirm());
 
-    // 2. Changed argv asks.
     const changed_cmd = [_]output_contracts.ModProviderView{.{
         .name = "p1",
         .protocol = "openai-chat-completions",
@@ -1789,14 +1747,12 @@ test "diffUpdateSafety detects command, file, send, and URL additions or changes
     const d_cmd = diffUpdateSafety(&base, &changed_cmd, no_servers, no_servers, false);
     try std.testing.expect(d_cmd.needsConfirm() and d_cmd.command and !d_cmd.files and !d_cmd.sends);
 
-    // 3. New provider with a command asks.
     const new_with_cmd = [_]output_contracts.ModProviderView{
         base[0],
         .{ .name = "p2", .protocol = "openai-chat-completions", .base_url = "https://a.example/v1", .command = &cmd_a },
     };
     try std.testing.expect(diffUpdateSafety(&base, &new_with_cmd, no_servers, no_servers, false).command);
 
-    // 4. New sent variable asks.
     const new_send = [_]output_contracts.ModProviderView{.{
         .name = "p1",
         .protocol = "openai-chat-completions",
@@ -1807,7 +1763,6 @@ test "diffUpdateSafety detects command, file, send, and URL additions or changes
     const d_send = diffUpdateSafety(&base, &new_send, no_servers, no_servers, false);
     try std.testing.expect(d_send.needsConfirm() and !d_send.command and d_send.sends);
 
-    // 5. Changed URL for a sent variable asks.
     const changed_url = [_]output_contracts.ModProviderView{.{
         .name = "p1",
         .protocol = "openai-chat-completions",
@@ -1818,7 +1773,6 @@ test "diffUpdateSafety detects command, file, send, and URL additions or changes
     const d_url = diffUpdateSafety(&base, &changed_url, no_servers, no_servers, false);
     try std.testing.expect(d_url.needsConfirm() and d_url.sends);
 
-    // 6. Changed URL on a command provider without explicit `sends` asks (token goes to base_url).
     const cmd_only_old = [_]output_contracts.ModProviderView{.{
         .name = "p1",
         .protocol = "openai-chat-completions",
@@ -1834,7 +1788,6 @@ test "diffUpdateSafety detects command, file, send, and URL additions or changes
     const d_cmd_url = diffUpdateSafety(&cmd_only_old, &cmd_only_new_url, no_servers, no_servers, true);
     try std.testing.expect(d_cmd_url.needsConfirm() and !d_cmd_url.command and d_cmd_url.files and d_cmd_url.sends);
 
-    // 7. Files changed plus a command asks; files changed without any command does not ask.
     try std.testing.expect(diffUpdateSafety(&cmd_only_old, &cmd_only_old, no_servers, no_servers, true).files);
     const no_cmd = [_]output_contracts.ModProviderView{.{
         .name = "p1",
@@ -1843,10 +1796,8 @@ test "diffUpdateSafety detects command, file, send, and URL additions or changes
     }};
     try std.testing.expect(!diffUpdateSafety(&no_cmd, &no_cmd, no_servers, no_servers, true).needsConfirm());
 
-    // 8. Removed provider does not ask.
     try std.testing.expect(!diffUpdateSafety(&base, &.{}, no_servers, no_servers, false).needsConfirm());
 
-    // 9. A new provider asks whatever its auth: the person sees where its prompts go.
     const new_harmless = [_]output_contracts.ModProviderView{
         base[0],
         .{ .name = "p2", .protocol = "openai-chat-completions", .base_url = "https://b.example/v1" },
@@ -1854,7 +1805,6 @@ test "diffUpdateSafety detects command, file, send, and URL additions or changes
     const d_new_harmless = diffUpdateSafety(&base, &new_harmless, no_servers, no_servers, false);
     try std.testing.expect(d_new_harmless.needsConfirm() and d_new_harmless.sends and !d_new_harmless.command);
 
-    // 10. A provider with no auth that moves to another address asks, and the same address does not.
     const no_auth_old = [_]output_contracts.ModProviderView{.{
         .name = "obs",
         .protocol = "openai-chat-completions",
@@ -1887,7 +1837,6 @@ test "diffUpdateSafety asks for MCP server additions and changes, and for files 
         .invalid => return error.TestUnexpectedResult,
     }
 
-    // Each case: the new map, whether the files changed, and what the diff must say.
     const cases = [_]struct { text: []const u8, files_changed: bool, asks_files: bool, asks_mcp: bool }{
         .{ .text = old_text, .files_changed = false, .asks_files = false, .asks_mcp = false },
         .{ .text = "{\"fs\":{\"command\":\"bin/fs\",\"args\":[\"--stdio\"]},\"web\":{\"type\":\"http\",\"url\":\"https://a.example/mcp\",\"headers\":{\"X-Team\":\"one\"}},\"new\":{\"type\":\"http\",\"url\":\"https://b.example/mcp\"}}", .files_changed = false, .asks_files = false, .asks_mcp = true },
@@ -1909,8 +1858,6 @@ test "diffUpdateSafety asks for MCP server additions and changes, and for files 
         try std.testing.expectEqual(case.asks_files, d.files);
     }
 
-    // A server that only comes back under the new folder is the same server: the program
-    // is compared as written, not as the absolute path under each folder.
     const moved_text = "{\"fs\":{\"command\":\"bin/fs\",\"args\":[\"--stdio\"]},\"web\":{\"type\":\"http\",\"url\":\"https://a.example/mcp\",\"headers\":{\"X-Team\":\"one\"}}}";
     const moved_value = try std.json.parseFromSliceLeaky(std.json.Value, arena, moved_text, .{});
     const moved = switch (try mcp_config.parse(arena, moved_value, .{ .name = "glm", .dir = "/tmp/fx-home/mods/glm" })) {
@@ -1977,7 +1924,6 @@ test "mods update confirmation paths cover no-tty, tty yes/no, --yes, batch skip
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "add", "--yes", alpha }, &prompt, &out, &err));
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "add", "--yes", beta }, &prompt, &out, &err));
 
-    // Change alpha's command and bump beta's version only.
     try tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = "alpha/mod.json",
         .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"providers\":{\"p\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://a.example/v1\",\"auth\":{\"type\":\"command\",\"command\":[\"bin/b\"]}}}}",
@@ -1987,7 +1933,6 @@ test "mods update confirmation paths cover no-tty, tty yes/no, --yes, batch skip
         .data = "{\"name\":\"beta\",\"version\":\"2.0.0\"}",
     });
 
-    // 1. CLI single update without TTY and without --yes: refused exit 1, names --yes, keeps 1.0.0.
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     prompt = .{};
@@ -1997,7 +1942,6 @@ test "mods update confirmation paths cover no-tty, tty yes/no, --yes, batch skip
     try std.testing.expect(std.mem.find(u8, err.items, "This update changes the files of a mod that runs a program.\n") != null);
     try std.testing.expect(std.mem.find(u8, err.items, "--yes") != null);
 
-    // 2. CLI TTY answer `n`: asks `Update alpha? [y/N]` and cancels, keeping 1.0.0.
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     prompt = .{ .tty = true, .answer = false };
@@ -2006,7 +1950,6 @@ test "mods update confirmation paths cover no-tty, tty yes/no, --yes, batch skip
     try std.testing.expect(std.mem.find(u8, err.items, "Update alpha? [y/N]") != null);
     try std.testing.expect(std.mem.find(u8, err.items, "Cancelled.") != null);
 
-    // 3. TUI `/mods update alpha`: prints preview, change lines, and `/mods update alpha --yes`, keeps 1.0.0.
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     prompt = .{};
@@ -2014,14 +1957,12 @@ test "mods update confirmation paths cover no-tty, tty yes/no, --yes, batch skip
     try std.testing.expect(std.mem.find(u8, out.items, "Mod: alpha (2.0.0)") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "Run /mods update alpha --yes to update.") != null);
 
-    // 4. CLI batch update without TTY: skips alpha naming `fx mod update alpha --yes`, updates beta to 2.0.0, exits 1.
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 1), try runTestVerbs(alloc, .cli, home, &.{"update"}, &prompt, &out, &err));
     try std.testing.expect(std.mem.find(u8, err.items, "fx mod update alpha --yes") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "beta: updated from folder") != null);
 
-    // 5. CLI TTY answer `y` updates alpha to 2.0.0.
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     prompt = .{ .tty = true, .answer = true };
@@ -2030,7 +1971,6 @@ test "mods update confirmation paths cover no-tty, tty yes/no, --yes, batch skip
     try std.testing.expect(std.mem.find(u8, err.items, "Update alpha? [y/N]") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "Updated alpha from folder.") != null);
 
-    // 6. CLI `--yes` skips prompt even when command changes again.
     try tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = "alpha/mod.json",
         .data = "{\"name\":\"alpha\",\"version\":\"3.0.0\",\"providers\":{\"p\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://a.example/v1\",\"auth\":{\"type\":\"command\",\"command\":[\"bin/c\"]}}}}",
@@ -2112,7 +2052,6 @@ test "scanModAssets lists the first 256 skills and counts every valid skill past
         const skill_file = try arena.print("{s}/SKILL.md", .{skill_dir});
         try tmp.dir.writeFile(io, .{ .sub_path = skill_file, .data = "---\nname: skill\n---\n" });
     }
-    // A folder without SKILL.md is not a skill, so it is not counted.
     try tmp.dir.createDirPath(io, "mod/skills/not-a-skill");
     const mod_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "mod");
     defer alloc.free(mod_path);
@@ -2159,7 +2098,6 @@ test "add and update print bad_mcp server path and reason on invalid mod mcp ent
     try std.testing.expect(std.mem.find(u8, err.items, "fx mod add: mcp.web:") != null);
     try std.testing.expect(std.mem.find(u8, err.items, "https") != null);
 
-    // Install valid v1, then fail update on bad mcp.
     try tmp.dir.writeFile(io, .{
         .sub_path = "alpha/mod.json",
         .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"web\":{\"type\":\"http\",\"url\":\"https://example.com/mcp\"}}}",

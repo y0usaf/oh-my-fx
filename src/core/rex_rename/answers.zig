@@ -1,17 +1,9 @@
-//! Reads the JSON that `rex` prints. Each input is outside bytes: a reader
-//! returns null or false for anything it does not expect, and never fails.
-
 const std = @import("std");
 const plan = @import("plan.zig");
 
-/// `rex skill status --json` lists a few agents, so its answer is small.
 pub const max_status_bytes = 64 * 1024;
-/// `rex session inspect --json` describes every window and pane of a session.
 pub const max_inspect_bytes = 1024 * 1024;
 
-/// True when `rex skill status --json` says that at least one agent names its
-/// session. Rex stores that choice in the files `rex skill setup` installs.
-/// `scratch` holds the parse and can be freed after the call.
 pub fn sessionNamingOn(scratch: std.mem.Allocator, status_json: []const u8) bool {
     const root = parseObject(scratch, status_json) orelse return false;
     const harnesses = root.get("harnesses") orelse return false;
@@ -24,9 +16,6 @@ pub fn sessionNamingOn(scratch: std.mem.Allocator, status_json: []const u8) bool
     return false;
 }
 
-/// The session's label in `rex session inspect --json`, copied into `out`.
-/// Null when the label is missing, not a string, or longer than Rex allows.
-/// `scratch` holds the parse and can be freed after the call.
 pub fn sessionLabel(scratch: std.mem.Allocator, inspect_json: []const u8, out: *[plan.max_label_bytes]u8) ?[]const u8 {
     const root = parseObject(scratch, inspect_json) orelse return null;
     const label = root.get("label") orelse return null;
@@ -38,8 +27,6 @@ pub fn sessionLabel(scratch: std.mem.Allocator, inspect_json: []const u8, out: *
     return out[0..text.len];
 }
 
-/// The top-level object of `bytes`, or null for anything else. `std.json`
-/// keeps its own stack, so deep nesting cannot overflow fx's.
 fn parseObject(scratch: std.mem.Allocator, bytes: []const u8) ?std.json.ObjectMap {
     const value = std.json.parseFromSliceLeaky(std.json.Value, scratch, bytes, .{}) catch return null;
     return if (value == .object) value.object else null;
@@ -81,7 +68,6 @@ test "the session label comes from the top of Rex's session view" {
     ;
     try std.testing.expectEqualStrings("morning-atoll", sessionLabel(a, view, &out).?);
     try std.testing.expectEqualStrings("caf\u{e9} \"x\"", sessionLabel(a, "{\"label\":\"caf\\u00e9 \\\"x\\\"\"}", &out).?);
-    // Only the session's own label counts, not a window's or a pane's.
     try std.testing.expect(sessionLabel(a, "{\"windows\":[{\"label\":\"Window 1\"}]}", &out) == null);
     try std.testing.expect(sessionLabel(a, "{\"label\":7}", &out) == null);
     try std.testing.expect(sessionLabel(a, "[\"label\"]", &out) == null);
@@ -109,7 +95,6 @@ fn fuzzAnswers(_: void, smith: *std.testing.Smith) anyerror!void {
     _ = sessionNamingOn(arena.allocator(), bytes);
     var out: [plan.max_label_bytes]u8 = undefined;
     if (sessionLabel(arena.allocator(), bytes, &out)) |label| {
-        // A label fx reads came from the bytes, so it is valid text and fits.
         try std.testing.expect(label.len <= plan.max_label_bytes);
         try std.testing.expect(std.unicode.utf8ValidateSlice(label));
     }

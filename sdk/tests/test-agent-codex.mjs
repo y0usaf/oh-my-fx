@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// A Codex (ChatGPT plan) agent: the engine's requests reach Codex through the
-// host fetch with the host's ChatGPT credentials, refreshed when needed, and
-// never touch AI Gateway. No network: every request is answered here.
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -46,7 +43,6 @@ const replySse =
   'data: {"type":"response.output_text.delta","output_index":0,"delta":"libfx ok"}\n\n' +
   'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":23,"output_tokens":7}}}\n\n';
 
-/** A host fetch that plays Codex and OpenAI's token endpoint. */
 function codexWorld({ rejectFirstReply = false, refreshedToken, reply = replySse }) {
   const log = [];
   let replies = 0;
@@ -89,7 +85,6 @@ const assertNoSecrets = (value, secrets) => {
   for (const secret of secrets) assert.equal(text.includes(secret), false, "libfx diagnostics must not expose ChatGPT credentials");
 };
 
-// 1. A Codex turn on the host's credentials, with no Gateway request.
 {
   const access = jwt("first", tenDays);
   const world = codexWorld({ refreshedToken: jwt("unused", tenDays) });
@@ -127,7 +122,6 @@ const assertNoSecrets = (value, secrets) => {
   assertNoSecrets(events, [access, "rt-1"]);
 }
 
-// 2. A rejected token is refreshed once and the request sent again.
 {
   const first = jwt("rejected", tenDays);
   const second = jwt("refreshed", tenDays);
@@ -157,7 +151,6 @@ const assertNoSecrets = (value, secrets) => {
   assertNoSecrets(events, [first, second, "rt-1", "rt-2"]);
 }
 
-// 3. Credentials about to expire are refreshed before the request.
 {
   const expiring = jwt("expiring", 60);
   const fresh = jwt("fresh", tenDays);
@@ -170,7 +163,6 @@ const assertNoSecrets = (value, secrets) => {
   }
 }
 
-// 5. A durable session asks for its own session's credentials.
 {
   const access = jwt("durable", tenDays);
   const world = codexWorld({ refreshedToken: jwt("unused", tenDays) });
@@ -198,15 +190,12 @@ const assertNoSecrets = (value, secrets) => {
   }
 }
 
-// 4. Options are checked before anything starts.
 await assert.rejects(createFxEngine({ ...backendOptions, provider: "codex", model: "gpt-6.1-sol" }), /needs a credentials\(\) function/);
 await assert.rejects(createFxEngine({ ...backendOptions, provider: "custom", apiKey: "key" }), /provider must be "gateway", "google", "codex", "grok" or a custom provider/);
 await assert.rejects(createFxEngine({ ...backendOptions, apiKey: "key", credentials: () => ({}) }), /credentials needs provider "google", "codex", "grok" or a custom provider/);
 await assert.rejects(createFxEngine({ ...backendOptions, apiKey: "key", onCredentials: () => {} }), /onCredentials needs provider "codex"/);
 await assert.rejects(createFxEngine({ ...backendOptions }), /apiKey is required/);
 
-// fx's default model is an AI Gateway id, which Codex doesn't serve, so a
-// Codex agent must name its model, and nothing is requested without one.
 {
   const world = codexWorld({});
   await assert.rejects(
@@ -216,11 +205,6 @@ await assert.rejects(createFxEngine({ ...backendOptions }), /apiKey is required/
   assert.deepEqual(world.log, []);
 }
 
-// 6. A reply that spends its whole output limit with nothing to show is asked
-// again only when the request can change. Codex picks its own output limit and
-// the request never carries one, so a larger limit is no change: at low
-// effort the turn ends after one request, and with no effort set the one
-// resend asks for low effort.
 {
   const cutOff =
     'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning"}}\n\n' +
@@ -247,8 +231,6 @@ await assert.rejects(createFxEngine({ ...backendOptions }), /apiKey is required/
     return { requests: replyRequests(world.log).map((entry) => JSON.parse(entry.body)), shown: JSON.stringify(seen) };
   };
 
-  // Each reply cut before any text gets a note to take a smaller step, and
-  // the third in a row ends the turn.
   const atLow = await cutOffTurn({ id: "gpt-5.6-luna", effort: "low" });
   assert.equal(atLow.requests.length, 3, "two notes, then the third cut reply ends the turn");
   assert.ok(JSON.stringify(atLow.requests[1]).includes("before any text or tool call"), "the request after a cut carries the note");

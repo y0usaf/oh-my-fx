@@ -1,23 +1,3 @@
-// Spec to code: walks the built fx along the state graph TLC writes for
-// tests/tla/agents_menu/spec/agents-menu-drive.cfg (two instances, and the
-// first's subagents alpha and beta, with only the person's steps and no
-// search: open, Up, Down, Enter, Esc, a paste, Delete twice, and /close), and
-// after every step requires the binary to show a state the model reaches by
-// that step.
-//
-// Each walk starts a fresh fx (lib.ts World) and takes up to `--steps` steps.
-// Each step is one the model allows from where the walk stands, chosen at
-// random among the steps that cross an edge no walk has crossed yet and lead
-// somewhere a walk can go on from, then among any that go on, and only then
-// among new ones that end it: /close of the first instance leaves one agent,
-// which ends the walk, so a walk takes such a step first only at its last
-// step. The binary's state comes from lib.ts `observe`: the list's
-// rows and highlight from the pane, an armed close from the hint row, and the
-// agent on screen from the trace log. A step the binary takes to a state the
-// model does not reach prints the walk and fails.
-//
-// Usage:
-//   bun tests/tla/drivers/agents_menu/spec-to-binary.ts [--seed 1] [--walks 3] [--steps 40]
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { artifacts } from "../lib/context";

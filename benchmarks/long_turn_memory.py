@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Bounded Linux RSS measurement of a saved fx turn against a local Gateway fixture.
-
-Only fx is measured. The fixture never retains requests; changing file contents
-make each read useful.
-Artifacts include RSS samples, stdout/stderr and the private session directory.
-"""
 import argparse
 import hashlib
 import http.server
@@ -37,8 +31,6 @@ def main():
     home, workspace = root / "home", root / "workspace"
     (home / ".fx").mkdir(parents=True, mode=0o700)
     workspace.mkdir()
-    # Background title generation would consume one fixture response and shift
-    # the step accounting, so the fixture profile keeps titles off.
     (home / ".fx/settings.json").write_text(json.dumps({"provider": "gateway", "model": "openai/gpt-5.5", "max_agent_steps": 0, "session_titles": False}))
     count = 0
     request_bytes = 0
@@ -104,7 +96,6 @@ def main():
             time.sleep(0.1)
         code = proc.wait()
     server.shutdown()
-    # What the session kept: its log and blobs, and each step's tool result.
     retained = {"session_bytes": 0, "tool_output_bytes": 0, "tool_steps": 0}
     for log in (home / ".fx/sessions/v2").glob("*/log.jsonl"):
         retained["session_bytes"] += sum(path.stat().st_size for path in log.parent.rglob("*") if path.is_file())

@@ -1,18 +1,3 @@
-// Runs the built fx along tests/tla/subagent/QuietRelay.tla. The driver
-// plays main and every subagent through fx ask against a local gateway, with
-// FX_TEST_SHELL_QUIET_NOTICE_MS at 1.5 s. Each subagent runs a command that
-// goes quiet once or twice and waits on it; main messages each subagent,
-// waits, and reads fx's notes, which start main's next turns. The driver
-// writes what it saw, each crossing, later notice, new output, close, and
-// note, and has TLC check the walk against the model (QuietRelayTrace.tla).
-// It also checks fx's own trace: every crossing the shell logged was posted
-// or dropped with a reason, and no subagent got more notes than it had
-// quiet spells. Planted changes to an accepted walk must be rejected.
-//
-//   bun test ./tests/tla/drivers/subagent/quiet-relay.test.ts
-//   FX_TLA_QUIET_RACE=8     adds 8 walks where main closes a subagent at a random moment around its crossing
-//   FX_TLA_QUIET_STRESS=20  adds a walk where 20 subagents cross at once
-//   FX_BIN=<binary>         drives another build
 import { expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -73,8 +58,6 @@ function latestUser(body: string): string {
 
 const isNote = (text: string) => text.includes(MESSAGE_HEADER) && text.includes("no output for");
 
-/** How many of fx's quiet notes from each subagent main's prompt holds. Notes
- * can join main's running turn, so one request can carry several. */
 function notesIn(body: string): Map<string, number> {
   const counts = new Map<string, number>();
   for (const message of prompt(body)) {
@@ -87,7 +70,6 @@ function notesIn(body: string): Map<string, number> {
   return counts;
 }
 
-/** The output of call `id`'s result after the latest user message, if any. */
 function currentResult(body: string, id: string): string | null {
   const messages = prompt(body);
   const last = messages.findLastIndex((message) => message.role === "user");
@@ -126,8 +108,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
   const observations: Obs[] = [];
   const errors: string[] = [];
   const plans = new Map(walk.subs.map((plan) => [plan.name, plan]));
-  // What the driver saw of each subagent: the spells that crossed, the
-  // current spell, and notes read before their crossing was seen.
   const crossed = new Map<string, number[]>(walk.subs.map((plan) => [plan.name, []]));
   const spellOf = new Map<string, number>(walk.subs.map((plan) => [plan.name, 1]));
   const notesPer = new Map<string, number>();
@@ -140,8 +120,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     const n = (notesPer.get(sub) ?? 0) + 1;
     notesPer.set(sub, n);
     const spells = crossed.get(sub) ?? [];
-    // A note always follows its crossing; the subagent's request that
-    // shows the crossing may reach the gateway after main's note turn.
     if (n > spells.length) {
       earlyNotes.set(sub, (earlyNotes.get(sub) ?? 0) + 1);
       return;
@@ -197,7 +175,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
       }
       return after !== null;
     };
-    // The latest call comes first: every earlier result stays in the turn.
     if (shell("late")) {
       waited("late", LATE_WAIT_MS, "stop");
       return send("stop", "shell", { action: "stop", session_id: session });
@@ -221,7 +198,6 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
   };
 
   const mainStep = async (body: string): Promise<Response> => {
-    // Main's prompt keeps every note it was given; record each new one once.
     for (const [sub, count] of notesIn(body)) {
       while ((notesPer.get(sub) ?? 0) < count) note(sub);
     }
@@ -343,8 +319,6 @@ async function checkTrace(observations: Obs[], subs: string[], dir: string): Pro
   return "TOOL_ERROR";
 }
 
-/** The rules fx's own trace shows: every crossing posted or dropped, and
- * no subagent with more notes than quiet spells. */
 function expectAccounted(walk: Walk, result: Result) {
   const context = `${walk.name}: ${JSON.stringify({ ...result, notesPer: [...result.notesPer] })}`;
   expect(result.exit, context).toBe(0);
@@ -370,7 +344,6 @@ for (const walk of walks) {
   test(`walk ${walk.name} is a behavior of QuietRelay`, async () => {
     const result = await runWalk(walk, dir);
     expectAccounted(walk, result);
-    // Every crossing was relayed when no subagent closes in the walk.
     if (!walk.closeAfterNote) expect(result.dropped, walk.name).toBe(0);
     const subs = walk.subs.map((plan) => plan.name);
     const verdict = await checkTrace(result.observations, subs, join(dir, `${walk.name}-tlc`));
@@ -387,13 +360,9 @@ test("planted changes to an accepted walk are rejected", async () => {
   const firstNote = observations.findIndex((o) => o.op === "note");
   const firstCross = observations.findIndex((o) => o.op === "cross");
   const tampered: Array<[string, Obs[]]> = [
-    // A second note for the same spell.
     ["note twice", [...observations, observations[firstNote]!]],
-    // A note with no crossing before it.
     ["note without crossing", observations.filter((_, index) => index !== firstCross)],
-    // A crossing whose note never came.
     ["note lost", observations.filter((_, index) => index !== firstNote)],
-    // A later notice before any crossing.
     ["late before crossing", [{ op: "late", sub: subs[0]!, spell: 1 }, ...observations]],
   ];
   for (const [name, walk] of tampered) {
@@ -405,8 +374,6 @@ test("planted changes to an accepted walk are rejected", async () => {
 const races = Number(process.env.FX_TLA_QUIET_RACE ?? "0");
 test.skipIf(races === 0)(`${races} walks close a subagent around its crossing`, async () => {
   for (let round = 0; round < races; round += 1) {
-    // The first message goes out at about 0 ms and the first 5 s wait ends
-    // about 5.3 s later; the close lands between 4.5 s and 6.1 s.
     const ms = 4_500 + Math.floor(Math.random() * 1_600);
     const walk: Walk = {
       name: `race-${round}`,

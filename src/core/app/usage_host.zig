@@ -1,7 +1,3 @@
-//! fx's side of the usage module: HTTP through the gateway client, or the
-//! JS host's `fetch` in WebAssembly, the clock, and which sign-in `/usage`
-//! reads with.
-
 const std = @import("std");
 const usage = @import("../../usage/usage.zig");
 const client = @import("../../gateway/client.zig");
@@ -22,15 +18,10 @@ const types = @import("../shared/types.zig");
 const Allocator = std.mem.Allocator;
 
 const vercel_api_origin = "https://api.vercel.com";
-/// Test-only: a file holding the current time in milliseconds, so the E2E
-/// driver can move `/usage`'s clock. Unset in normal use.
 const clock_file_env = "FX_TEST_USAGE_CLOCK_FILE";
 
-/// A host with no home directory, for a dashboard that `host` replaces once
-/// the home is known.
 pub const unset: usage.Host = .{ .fetch_fn = fetch, .now_fn = now, .io_fn = io, .home = "", .renew_fn = renewFromStore };
 
-/// `home` is the user's home directory; the cache follows `$FX_HOME`.
 pub fn host(home: []const u8) usage.Host {
     return .{
         .fetch_fn = fetch,
@@ -42,9 +33,6 @@ pub fn host(home: []const u8) usage.Host {
     };
 }
 
-/// `host` for the WebAssembly terminal, which runs each fetch inside its event
-/// loop: while a request waits on the JS host, it pulses `app` so the
-/// terminal keeps drawing and reading input. Quitting cancels the request.
 pub fn cooperativeHost(comptime App: type, app: *App, home: []const u8) usage.Host {
     const Cooperative = struct {
         fn fetch(ctx: ?*anyopaque, alloc: Allocator, request: usage.Request, cancel: *std.atomic.Value(bool)) usage.FetchError!usage.Response {
@@ -64,10 +52,6 @@ fn io(_: ?*anyopaque) std.Io {
     return io_mod.getIo();
 }
 
-/// A newer token for a sign-in the provider refused, which another fx process
-/// saved since this one read it: the stored fx login for the same team, or
-/// the stored Codex or Grok sign-in for the same account. Never refreshes the
-/// sign-in; an API key has nothing to renew.
 fn renewFromStore(_: ?*anyopaque, alloc: Allocator, renewal: usage.Renewal) ?[]u8 {
     const sign_in: auth_runtime.SharedSignIn = switch (renewal.scope) {
         .member => .{ .source = .fx_login, .team = renewal.team },
@@ -84,11 +68,8 @@ fn renewFromStore(_: ?*anyopaque, alloc: Allocator, renewal: usage.Renewal) ?[]u
     return alloc.dupe(u8, stored.token) catch null;
 }
 
-/// Room for a credential's display label.
 pub const LabelBuffer = [160]u8;
 
-/// The sign-in `/usage` reads with, or null when fx is not signed in to AI
-/// Gateway. Borrows from `auth` and `label_buf`.
 pub fn credential(auth: *const auth_runtime.Runtime, label_buf: *LabelBuffer) ?usage.Credential {
     const current = auth.gatewayCredential() orelse {
         const selected = auth.selected_credential;
@@ -104,20 +85,15 @@ pub fn credential(auth: *const auth_runtime.Runtime, label_buf: *LabelBuffer) ?u
     return mapped;
 }
 
-/// Why `credential` found nothing: a provider token that needs renewing,
-/// another provider, or no sign-in at all.
 pub fn missingReason(auth: *const auth_runtime.Runtime) usage.Unavailable {
     const source = auth.credentialSource() orelse return .no_gateway_sign_in;
     return switch (source) {
         .fx_login, .stored_key, .ai_gateway_api_key => .no_gateway_sign_in,
-        // Codex and Grok: the token expired; the next message renews it.
         .chatgpt_subscription, .grok_subscription => .refresh_needed,
         else => .unsupported_provider,
     };
 }
 
-/// The same mapping for a credential loaded without the auth runtime, as
-/// `fx usage` does. Borrows from `c` and `label_buf`.
 pub fn fromCredential(c: credentials.Credential, label_buf: *LabelBuffer) ?usage.Credential {
     return fromParts(c.source, c.token, c.gatewayTeam(), c.team_slug, c.account_id, label_buf);
 }
@@ -168,7 +144,6 @@ fn fromParts(
 
 const chatgpt_origin = "https://chatgpt.com";
 
-/// `https://chatgpt.com`, or a loopback origin set by E2E tests.
 fn chatgptOrigin() []const u8 {
     const override = io_mod.getenv("FX_TEST_CHATGPT_ORIGIN") orelse return chatgpt_origin;
     return if (client.isLoopbackHttpUrl(override)) override else chatgpt_origin;
@@ -176,7 +151,6 @@ fn chatgptOrigin() []const u8 {
 
 const grok_origin = "https://cli-chat-proxy.grok.com/v1";
 
-/// The Grok CLI proxy, or a loopback origin set by E2E tests.
 fn grokOrigin() []const u8 {
     const override = io_mod.getenv("FX_TEST_GROK_ORIGIN") orelse return grok_origin;
     return if (client.isLoopbackHttpUrl(override)) override else grok_origin;
@@ -196,8 +170,6 @@ fn fetch(
     return send(alloc, request, cancel, null);
 }
 
-/// One usage GET: through fx's HTTP client natively, and through the JS
-/// host's `fetch` in WebAssembly, pulsing `pulse` while it waits.
 fn send(
     alloc: Allocator,
     request: usage.Request,
@@ -229,7 +201,6 @@ fn send(
                 @tagName(request.service),
                 @errorName(err),
             });
-            // The size cap is fx's own limit, so classify does not sort it.
             const malformed = err == error.UsageResponseTooLarge or catalog_fetch_failure.classify(err).category == .malformed_response;
             return if (malformed) error.BadResponse else error.Unavailable;
         },
@@ -262,17 +233,13 @@ test "a refused /usage sign-in renews only to a newer stored token for the same 
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    // Another fx process renewed the login after this one read it.
     try home.store("rotated-token", "team-id", stored_login_testing.far_future_ms);
 
     const renewed = renewFromStore(null, alloc, .{ .scope = .member, .rejected = "launch-token", .team = "team-id", .account_id = null }).?;
     defer alloc.free(renewed);
     try std.testing.expectEqualStrings("rotated-token", renewed);
-    // The store still holds the refused token: nothing newer to send.
     try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .member, .rejected = "rotated-token", .team = "team-id", .account_id = null }) == null);
-    // Another team's login is never sent.
     try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .member, .rejected = "launch-token", .team = "team-other", .account_id = null }) == null);
-    // An API key has nothing to renew.
     try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .api_key, .rejected = "vck_key", .team = null, .account_id = null }) == null);
 }
 
@@ -295,7 +262,6 @@ test "a clock file given as a relative path is not read" {
     try std.testing.expect(now(null) >= before);
 }
 
-/// One usage GET to a loopback gateway that sends `answer` once.
 fn sendUsageAnswer(answer: []const u8) !usage.Response {
     const alloc = std.testing.allocator;
     var server = try raw_answer_testing.AnswerServer.start(alloc, answer);

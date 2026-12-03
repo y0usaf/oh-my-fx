@@ -29,7 +29,6 @@ import {
 } from "./tmux-helpers";
 
 const SKIP = !tmuxAvailable();
-// The persistence fault comes from a library the loader preloads into fx.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
 const TIMEOUT = 30_000;
 const TRACE_SCOPES = "agent,worker,gateway,history,interrupt,prompt";
@@ -204,8 +203,6 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       expect(replay.exitCode).toBe(0);
       expect(replay.stdout.toString()).toContain("COMPOSER_INTERRUPT_RECOVERED");
       if (mode !== "unbound") {
-        // Idle again: fx's own Ctrl+C arms its exit warning, and the profile's
-        // reserved binding never runs /version.
         await pressCtrlC();
         await session.waitForText("press ctrl+c again to exit", TIMEOUT);
         expect((await session.capturePaneGrid()).join("\n")).not.toContain("* version:");
@@ -440,7 +437,6 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
           HOME: home,
           AI_GATEWAY_API_KEY: "fake-steer-retract-key",
           VERCEL_OIDC_TOKEN: undefined,
-          // Holds the steer behind the running command so it can be taken back.
           FX_TEST_STEER_YIELD_GRACE_MS: "600000",
           FX_AUTO_UPGRADE: "0",
           FX_SOUND: "0",
@@ -459,7 +455,6 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await waitForCondition(() => existsSync(startPath), "held tool start");
 
       await session.sendText(steerText);
-      // The queued steer is only visible as the waiting banner above the composer.
       await session.waitForText(steerText, TIMEOUT);
 
       await session.sendKeys("Up");
@@ -764,8 +759,6 @@ while :; do sleep 1; done
       ]);
 
       await waitForTrace(tracePath, "finish processing queued=0", TIMEOUT);
-      // The command's row names it once its cancellation lands; the notice
-      // under the row names no command.
       await session.waitForText("● Cancelled ./hold-workspace-cancel.sh", TIMEOUT);
       await session.sendText("/workspace list");
       await session.waitForText("available=false active=false", TIMEOUT);
@@ -801,8 +794,6 @@ while :; do sleep 1; done
       const workspaceRoot = realpathSync(workspace);
       const pidPath = join(workspaceRoot, "held-command.pid");
       const scriptPath = join(workspaceRoot, "hold-exit.sh");
-      // Ignoring TERM keeps a cooperative stop inside its grace window, so
-      // exit has to force-kill the command rather than wait it out.
       writeFileSync(
         scriptPath,
         `#!/bin/sh
@@ -846,8 +837,6 @@ while :; do sleep 1; done
       );
       const commandPid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10);
 
-      // One burst, so exit lands while the first press is still cancelling
-      // the command and both paths join the same command thread.
       session.sendKeysImmediate(["C-c", "C-c"]);
       await session.waitForPane(() => session!.paneStatus().dead, TIMEOUT);
 
@@ -901,8 +890,6 @@ while :; do sleep 1; done
           FX_MODEL: FAKE_GATEWAY_MODEL,
           FX_TRACE_SCOPES: `${TRACE_SCOPES},tool,ui_activity`,
           FX_TRACE_LOG: tracePath,
-          // The search holds its result until this file exists, so it is
-          // still running when the turn is cancelled.
           FX_TEST_GREP_RELEASE: releasePath,
         },
       });
@@ -999,8 +986,6 @@ while :; do sleep 1; done
       await waitForCondition(() => held.started, "first response start");
       await session.sendKeys("C-c");
       await waitForCondition(() => held.cancelled, "first response cancellation");
-      // Race the finalization window on purpose: the follow-up must be
-      // accepted even if the interrupted turn has not finished closing.
       await session.sendText("Send this right after the cancel.");
       await session.waitForReplyAndTurnEnd("SEND_AFTER_CANCEL_ACCEPTED", TIMEOUT);
 

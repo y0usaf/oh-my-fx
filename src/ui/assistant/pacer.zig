@@ -45,10 +45,7 @@ pub const TickCallbacks = struct {
     emit_fn: EmitFn,
     finish_ctx: *anyopaque,
     finish_fn: FinishFn,
-    /// Writes the Ctrl+O line of a call held until its text was shown
-    /// (`holdModelCall`), with `emit_ctx`.
     model_call_fn: ?*const fn (*anyopaque, types.ModelCallRecord) anyerror!void = null,
-    /// Reports that the tail with this id is due. The caller applies it, with `emit_ctx`.
     tail_due_fn: ?*const fn (*anyopaque, u64) anyerror!void = null,
 };
 
@@ -140,9 +137,6 @@ fn revealSteps(
 }
 
 pub const SgrState = struct {
-    /// The tracked foreground open. Theme-owned slots re-resolve at restore
-    /// time so live theme flips retint mid-stream; anything else restores
-    /// with its original bytes.
     const Foreground = enum { none, inline_code, link, other };
 
     bold: bool = false,
@@ -158,9 +152,6 @@ pub const SgrState = struct {
         return self.bold or self.dim or self.italic or self.underline or self.strike or self.fg != .none;
     }
 
-    /// Update based on a complete ANSI sequence (including `\x1b[` prefix and
-    /// terminator). Unrecognized sequences are ignored, so non-SGR escapes
-    /// (cursor moves, erasures, etc.) do not confuse the tracker.
     pub fn apply(self: *SgrState, seq: []const u8) void {
         if (seq.len < 3) return;
         if (seq[0] != 0x1b or seq[1] != '[') return;
@@ -172,23 +163,16 @@ pub const SgrState = struct {
             return;
         }
 
-        // Exact full-body match against the known single-parameter codes the
-        // markdown renderer emits; multi-parameter SGRs (e.g. "1;38;5;245")
-        // count for every attribute and the color they carry.
         if (std.mem.eql(u8, body, "1")) self.bold = true else if (std.mem.eql(u8, body, "2")) self.dim = true else if (std.mem.eql(u8, body, "3")) self.italic = true else if (std.mem.eql(u8, body, "4")) self.underline = true else if (std.mem.eql(u8, body, "9")) self.strike = true else if (std.mem.eql(u8, body, "22")) {
             self.bold = false;
             self.dim = false;
         } else if (std.mem.eql(u8, body, "23")) self.italic = false else if (std.mem.eql(u8, body, "24")) self.underline = false else if (std.mem.eql(u8, body, "29")) self.strike = false else if (std.mem.eql(u8, body, "39")) {
             self.fg = .none;
         } else {
-            // Multi-parameter SGRs (e.g. "1;38;5;245") apply each attribute
-            // they carry; color-spec parameters are not attributes.
             if (std.mem.findScalar(u8, body, ';') != null) {
                 var params = std.mem.splitScalar(u8, body, ';');
                 while (params.next()) |param| {
                     if (std.mem.eql(u8, param, "38") or std.mem.eql(u8, param, "48")) {
-                        // Skip the color space and value parameters so their
-                        // digits are not mistaken for attributes.
                         if (params.next()) |space| {
                             const skip: usize = if (std.mem.eql(u8, space, "2")) 3 else 1;
                             for (0..skip) |_| _ = params.next();
@@ -212,8 +196,6 @@ pub const SgrState = struct {
         }
     }
 
-    /// True when the SGR body sets a foreground color (a 38-prefixed extended
-    /// color or a basic 30-37/90-97), including combined forms like 1;38;5;245.
     fn hasForegroundColor(body: []const u8) bool {
         var it = std.mem.splitScalar(u8, body, ';');
         while (it.next()) |param| {
@@ -224,11 +206,6 @@ pub const SgrState = struct {
         return false;
     }
 
-    /// Serialize open codes for the currently-active attributes into `buf`.
-    /// Returns the number of bytes written. The caller sizes `buf` for five
-    /// 4-byte attribute opens plus the active foreground open (bounded at 24
-    /// bytes); an oversized open is truncated by the bounds check, degrading
-    /// restore to pre-fix behavior rather than corrupting the frame.
     pub fn writeOpens(self: SgrState, buf: []u8) usize {
         var n: usize = 0;
         const append = struct {
@@ -258,17 +235,8 @@ pub const AssistantPacer = struct {
     pending: std.ArrayList(u8) = .empty,
     deferred_presentation: ?DeferredPresentation = null,
     deferred_started_ns: ?i128 = null,
-    /// Calls whose Ctrl+O lines wait for the text before them, which is still
-    /// pending. Owned; written once that text is shown, before a deferred
-    /// finish.
     held_calls: std.ArrayList(types.ModelCallRecord) = .empty,
-    /// Tracks which SGR attributes the terminal should have active at the
-    /// start of the next emit. Other frame-work (footer, body renders)
-    /// between ticks can emit their own `\x1b[0m`, so state is restored
-    /// by prefixing each emit with `\x1b[0m` + the active opens.
     sgr: SgrState = .{},
-    /// Bytes ever enqueued into `pending`, and bytes that have left it. Always
-    /// `pending.len == enqueued_bytes - released_bytes`.
     enqueued_bytes: u64 = 0,
     released_bytes: u64 = 0,
     tail_slots: std.ArrayList(TailSlot) = .empty,
@@ -303,7 +271,6 @@ pub const AssistantPacer = struct {
         self.deferred_started_ns = null;
     }
 
-    /// A tail waits for its bytes to leave `pending`; a hidden agent with one must still be visited.
     pub fn hasTail(self: *const AssistantPacer) bool {
         return self.tail_slots.items.len > 0;
     }
@@ -316,9 +283,6 @@ pub const AssistantPacer = struct {
         return self.pending.items.len > 0 or self.tail_slots.items.len > 0 or self.deferred_presentation != null or self.held_calls.items.len > 0;
     }
 
-    /// Holds a call's Ctrl+O line while the text before it is still pending,
-    /// so writing the line never shows that text early. Returns false when
-    /// nothing is pending and the caller writes the line now.
     pub fn holdModelCall(self: *AssistantPacer, alloc: Allocator, record: types.ModelCallRecord) !bool {
         if (self.pending.items.len == 0 and self.tail_slots.items.len == 0) return false;
         const owned = try types.dupeModelCallRecord(alloc, record);
@@ -368,8 +332,6 @@ pub const AssistantPacer = struct {
         self.enqueued_bytes += text.len;
     }
 
-    /// The tail is due once every byte enqueued before this call has left
-    /// `pending`. Appends to the bounded tail FIFO, dropping the oldest on overflow.
     fn setTail(self: *AssistantPacer, alloc: Allocator, tail_id: u64) !void {
         try self.appendTailSlot(alloc, tail_id, self.last_tick_ns);
     }
@@ -441,8 +403,6 @@ pub const AssistantPacer = struct {
 
     pub fn pause(_: *AssistantPacer, _: i128) void {}
 
-    /// Rewrites the theme colors of the text not shown yet from `from` to
-    /// `to`, as the transcript's retint does for the text already shown.
     pub fn retintForTheme(self: *AssistantPacer, alloc: Allocator, from: shared_theme.Theme, to: shared_theme.Theme) !void {
         var token_buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
         const tokens = theme_retint.tokens(from, to, &token_buf);
@@ -454,8 +414,6 @@ pub const AssistantPacer = struct {
             if (replacement.len != old_len) self.retargetTailToPending();
         }
 
-        // Inline code and link opens re-emit from the active theme at restore
-        // time; another theme color restores with its saved bytes.
         if (self.sgr.fg == .other) {
             if (theme_retint.mapped(self.sgr.fg_buf[0..self.sgr.fg_len], tokens)) |next| {
                 if (next.len <= self.sgr.fg_buf.len) {
@@ -527,8 +485,6 @@ pub const AssistantPacer = struct {
         return windowRate(self.rate_samples.items, now_ns);
     }
 
-    /// Drops text not yet shown, as when the answer it belongs to restarts.
-    /// A deferred finish stays.
     pub fn discardPendingText(self: *AssistantPacer) void {
         self.clearPending();
         self.dropTailWithText("discard_pending_text");
@@ -644,8 +600,6 @@ pub const AssistantPacer = struct {
                 0;
             var emit_len = emittablePrefixLenInSlice(self.pending.items[0..wanted]);
             if (emit_len == 0 and wanted > 0) {
-                // A multi-byte UTF-8 or ANSI sequence can straddle `released_target` when
-                // bytes arrive across `setTail`; emit that single unit once complete so tick does not stall.
                 emit_len = firstCompleteUnitLen(self.pending.items);
             }
             if (emit_len > 0) {
@@ -744,8 +698,6 @@ pub const AssistantPacer = struct {
         try report(cb.emit_ctx, tail.id);
     }
 
-    /// A rewrite that changes the pending length moves the tail's boundary by
-    /// an amount the counts cannot give, so the tail waits for all pending text.
     fn retargetTailToPending(self: *AssistantPacer) void {
         self.enqueued_bytes = self.released_bytes + self.pending.items.len;
         for (self.tail_slots.items) |*slot| {
@@ -753,8 +705,6 @@ pub const AssistantPacer = struct {
         }
     }
 
-    /// Writes the held call lines, whose text is now shown. A line that
-    /// can't be written is traced and dropped; the turn saved it already.
     fn writeHeldModelCalls(self: *AssistantPacer, alloc: Allocator, cb: TickCallbacks) void {
         if (self.held_calls.items.len == 0) return;
         std.debug.assert(self.pending.items.len == 0 and self.tail_slots.items.len == 0);
@@ -862,7 +812,6 @@ pub const AssistantPacer = struct {
     fn emitLen(self: *AssistantPacer, cb: TickCallbacks, len: usize) !void {
         if (len == 0) return;
 
-        // Restore tracked SGR state because other renderers may reset it between ticks.
         if (self.sgr.isActive()) {
             var prefix_buf: [96]u8 = undefined;
             const reset = "\x1b[0m";
@@ -885,7 +834,6 @@ pub const AssistantPacer = struct {
         while (i < bytes.len) {
             const first = bytes[i];
             if (first == 0x1b) {
-                // Keep ANSI sequences atomic and hold incomplete tails for a later tick.
                 const end = display_width.ansiSequenceEnd(bytes, i);
                 if (end > i) {
                     if (!ansiSequenceComplete(bytes, i, end)) break;
@@ -959,8 +907,6 @@ pub const AssistantPacer = struct {
             if (end >= start + 4 and bytes[end - 2] == 0x1b and last == '\\') return true;
             return false;
         }
-        // ESC ( B is whole at its final byte. One that a byte cut short,
-        // with more bytes after it, cannot grow.
         if (display_width.isEscapeIntermediate(kind)) {
             return end < bytes.len or display_width.isEscapeFinal(bytes[end - 1]);
         }
@@ -972,7 +918,6 @@ pub const AssistantPacer = struct {
         self.pending.clearRetainingCapacity();
     }
 
-    /// A tail shows the text before it, so it goes with that text.
     fn dropTailWithText(self: *AssistantPacer, reason: []const u8) void {
         if (self.tail_slots.items.len == 0) return;
         const last = self.tail_slots.items[self.tail_slots.items.len - 1];
@@ -1000,7 +945,6 @@ const TestCapture = struct {
     finish_count: usize = 0,
     finish_summary: ?types.TurnSummary = null,
     finish_save_failure: ?anyerror = null,
-    /// How much text was out when each held call line was written.
     call_emitted_lens: [4]usize = undefined,
     call_count: usize = 0,
     calls_at_finish: usize = 0,
@@ -1149,7 +1093,6 @@ test "partial UTF-8 at buffer tail is held until rest arrives" {
     var cap = TestCapture{};
     defer cap.deinit();
 
-    // 0xc3 begins a two-byte sequence.
     try pacer.enqueue(alloc, &[_]u8{0xc3});
 
     try pacer.tick(alloc, 0, cap.callbacks());
@@ -1523,14 +1466,12 @@ test "a held call line waits for the text before it and lands before a deferred 
     var cap = TestCapture{};
     defer cap.deinit();
 
-    // With nothing pending the caller writes the line itself.
     try std.testing.expect(!try pacer.holdModelCall(alloc, held_call));
     try std.testing.expect(!pacer.hasPending());
 
     try pacer.enqueue(alloc, "reply\x1b[1");
     try std.testing.expect(try pacer.holdModelCall(alloc, held_call));
     try pacer.tick(alloc, 0, cap.callbacks());
-    // The incomplete tail is still pending, so the line still waits.
     try std.testing.expectEqualStrings("reply", cap.emitted.items);
     try std.testing.expectEqual(@as(usize, 0), cap.call_count);
     try std.testing.expect(pacer.hasPending());
@@ -1679,7 +1620,6 @@ test "an escape with an intermediate byte emits whole, at once or when its final
     try pacer.tick(alloc, 2 * reveal_frame_ns, cap.callbacks());
     try std.testing.expectEqualStrings("a\x1b(Bbc\x1b(Bd", cap.emitted.items);
 
-    // A byte that ends no escape cuts it short, and nothing waits on it.
     try pacer.enqueue(alloc, "\x1b((\ne");
     _ = try drainPacerWithFrameTicks(&pacer, alloc, 3 * reveal_frame_ns, cap.callbacks());
     try std.testing.expectEqualStrings("a\x1b(Bbc\x1b(Bd\x1b((\ne", cap.emitted.items);
@@ -1765,8 +1705,6 @@ test "theme change retints active code before the next block" {
     try pacer.tick(alloc, 0, cap.callbacks());
     const emitted_before_theme_change = cap.emitted.items.len;
 
-    // Production flips the active theme first; the pacer's restore re-resolves
-    // theme-owned opens against it.
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
     shared_theme.activate(shared_theme.fx_light);
@@ -1920,7 +1858,6 @@ test "any foreground color restores after a row reset, not just known opens" {
     const opens_len = sgr.writeOpens(&opens);
     try std.testing.expectEqualStrings("\x1b[38;5;204m", opens[0..opens_len]);
 
-    // Combined forms carry the color with the attribute.
     sgr.apply("\x1b[1;38;2;255;0;0m");
     try std.testing.expect(sgr.fg == .other);
     try std.testing.expect(sgr.bold);
@@ -1939,8 +1876,6 @@ test "a tail is due only once the bytes enqueued before it have left" {
     var cap = TestCapture{};
     defer cap.deinit();
 
-    // Ten bytes enqueued; the last two are an incomplete UTF-8 sequence, so
-    // only eight leave on the first tick.
     try pacer.enqueue(alloc, "abcdefgh\xe2\x82");
     try pacer.setTail(alloc, 1);
 
@@ -1993,7 +1928,6 @@ test "tail FIFO reveal reaching a newer slot reports only the newest id and neve
     var cap = TestCapture{};
     defer cap.deinit();
 
-    // Warm up arrival rate (>= 80/s) inside the 100ms window so a 2-slot burst reveals both in one tick.
     for (101..109) |warmup_id| {
         try pacer.enqueue(alloc, "w ");
         try pacer.setTail(alloc, warmup_id);
@@ -2079,7 +2013,6 @@ test "a theme retint that changes the pending length makes the tail wait for all
     dark.name = "tail-dark";
     dark.inline_code_open = "\x1b[38;2;136;192;208m";
 
-    // The last two bytes are an incomplete UTF-8 sequence that stays pending.
     try pacer.enqueue(alloc, "x\x1b[38;5;1mcode\xe2\x82");
     try pacer.setTail(alloc, 1);
     try pacer.retintForTheme(alloc, light, dark);
@@ -2103,11 +2036,8 @@ test "windowRate computes sliding-window arrival rate over reveal_rate_window_ns
         .{ .at_ns = 150 * std.time.ns_per_ms, .arrived = 3 },
     };
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), windowRate(&.{}, 100 * std.time.ns_per_ms), 0.001);
-    // At 100ms, cutoff is 0ms so t=0 is excluded; t=50ms and t=100ms (9 steps) are inside.
     try std.testing.expectApproxEqAbs(@as(f64, 90.0), windowRate(&samples, 100 * std.time.ns_per_ms), 0.001);
-    // At 150ms, t=50ms is excluded; t=100ms and t=150ms (8 steps) are inside.
     try std.testing.expectApproxEqAbs(@as(f64, 80.0), windowRate(&samples, 150 * std.time.ns_per_ms), 0.001);
-    // After 300ms idle gap, all samples are outside the window.
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), windowRate(&samples, 450 * std.time.ns_per_ms), 0.001);
 }
 
@@ -2123,14 +2053,12 @@ test "revealSteps computes backlog-proportional steps, rate-elapsed steps, and d
     try std.testing.expectEqual(@as(usize, 15), revealSteps(44, 0.0, 32 * std.time.ns_per_ms, null));
     try std.testing.expectEqual(@as(usize, 39), revealSteps(100, 1200.0, 32 * std.time.ns_per_ms, null));
     try std.testing.expectEqual(@as(usize, 100), revealSteps(100, 700.0, 100 * std.time.ns_per_ms, null));
-    // Deadline finish: rem=68ms -> frames_left=4 -> ceil(100/4)=25; rem<=0 releases all.
     try std.testing.expectEqual(@as(usize, 25), revealSteps(100, 0.0, reveal_frame_ns, 68 * std.time.ns_per_ms));
     try std.testing.expectEqual(@as(usize, 100), revealSteps(100, 0.0, 32 * std.time.ns_per_ms, 0));
     try std.testing.expectEqual(@as(usize, 100), revealSteps(100, 0.0, 32 * std.time.ns_per_ms, -5 * std.time.ns_per_ms));
 }
 
 test "rate matching drains 24-step burst at 218/s and backlog 134 at rate 0" {
-    // Burst of 24 steps with rate ~218/s drains in <= 7 ticks.
     {
         var backlog: usize = 24;
         var ticks: usize = 0;
@@ -2142,7 +2070,6 @@ test "rate matching drains 24-step burst at 218/s and backlog 134 at rate 0" {
         try std.testing.expect(ticks <= 7);
     }
 
-    // Backlog 134 at rate 0: window step starts at ceil(134 * 16 / 100) = 22 and drains monotonically.
     {
         try std.testing.expectEqual(@as(usize, 22), revealSteps(134, 0.0, reveal_frame_ns, null));
         var backlog: usize = 134;
@@ -2239,12 +2166,10 @@ test "tail FIFO paces multiple slots and reports only the k-th slot due" {
     try std.testing.expectEqual(@as(u64, k1), cap.tail_ids[0]);
     try std.testing.expectEqual(7 - k1, pacer.tail_slots.items.len);
 
-    // Below frame threshold: releases nothing.
     try pacer.tick(alloc, reveal_frame_ns - 1, cap.callbacks());
     try std.testing.expectEqual(@as(usize, k1 * 2), cap.emitted.items.len);
     try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
 
-    // At frame threshold: releases k2 steps according to revealSteps(remaining, windowRate, frame).
     const k2 = revealSteps(pacer.tail_slots.items.len, pacer.currentWindowRate(reveal_frame_ns), reveal_frame_ns, null);
     try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
     try std.testing.expectEqual(@as(usize, (k1 + k2) * 2), cap.emitted.items.len);
@@ -2330,7 +2255,6 @@ test "after 300ms idle gap, burst of 44 steps caps first reveal at 8 when rate h
     try pacer.tick(alloc, 0, cap.callbacks());
     try std.testing.expectEqual(@as(u64, 1), cap.last_tail_id);
 
-    // Seed an active rate (> 30/s) so the 300ms idle gap exercises window expiry.
     var t_ms: i128 = 16;
     while (t_ms <= 64) : (t_ms += 16) {
         for (0..2) |_| {
@@ -2341,7 +2265,6 @@ test "after 300ms idle gap, burst of 44 steps caps first reveal at 8 when rate h
     }
     try std.testing.expect(pacer.currentWindowRate(t_ms * std.time.ns_per_ms) > 30.0);
 
-    // 300ms of idle 8ms ticks expire all samples from the 100ms window.
     const idle_end_ms = t_ms + 300;
     while (t_ms <= idle_end_ms) : (t_ms += 8) {
         try pacer.tick(alloc, t_ms * std.time.ns_per_ms, cap.callbacks());
@@ -2537,7 +2460,6 @@ test "1s ticks with a 65-step backlog drain within 2 ticks" {
         try pacer.setTail(alloc, id);
     }
 
-    // Tick 1 uses default 1-frame elapsed (last_tick_ns is null); tick 2 sees 1s elapsed and drains the rest.
     try pacer.tick(alloc, 0, cap.callbacks());
     try std.testing.expect(pacer.hasPending());
 
@@ -2562,7 +2484,6 @@ test "a 24-step burst with 16ms frame gate reveals every slot within reveal_drai
         try pacer.tick(alloc, t_ms * std.time.ns_per_ms, cap.callbacks());
     }
     try std.testing.expectEqual(@as(u64, 24), cap.last_tail_id);
-    // Final reveal time `t_ms - 10` must be within reveal_drain_window_ns + 16ms.
     try std.testing.expect((t_ms - 10) * std.time.ns_per_ms <= reveal_drain_window_ns + reveal_frame_ns);
 }
 
@@ -2573,7 +2494,6 @@ test "multi-byte UTF-8 sequence straddling a tail slot released_target drains cl
     var cap = TestCapture{};
     defer cap.deinit();
 
-    // First two bytes of "中" (\xe4\xb8\xad) sit before the tail; final byte arrives after.
     try pacer.enqueue(alloc, "ab\xe4\xb8");
     try pacer.setTail(alloc, 1);
     try pacer.tick(alloc, 0, cap.callbacks());
@@ -2599,7 +2519,6 @@ test "ANSI SGR sequence straddling a tail slot released_target drains cleanly wi
     var cap = TestCapture{};
     defer cap.deinit();
 
-    // Prefix of "\x1b[0m" sits before the tail; terminator arrives after.
     try pacer.enqueue(alloc, "ab\x1b[0");
     try pacer.setTail(alloc, 1);
     try pacer.tick(alloc, 0, cap.callbacks());

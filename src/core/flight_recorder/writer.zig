@@ -1,7 +1,3 @@
-//! Lock-free producer reservation/commit and single recorder thread for
-//! preallocation, periodic sync, segment sealing, startup buffering, and
-//! size-cap eviction (`tests/tla/flight_recorder/FlightRecorder.tla`).
-
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
@@ -21,16 +17,12 @@ pub const startup_buffer_bytes: usize = 256 * 1024;
 
 pub const GapHook = *const fn (ctx: ?*anyopaque, gap_name: []const u8, seg_name: []const u8) void;
 
-/// Called by a switch winner after it sets `current` and before it clears `next`.
 pub const SwitchGapHook = *const fn (ctx: ?*anyopaque) void;
 
-/// Called by the recorder thread in `sealReadySegments` between its two loads of `current` and `next`.
 pub const SealScanHook = *const fn (ctx: ?*anyopaque) void;
 
-/// Called by the recorder thread after each successful sync of the current segment.
 pub const SyncHook = *const fn (ctx: ?*anyopaque) void;
 
-/// Recorder-thread steps that a test can make fail once.
 pub const FaultSite = enum { sync, evict, seal, unlink };
 
 pub const Options = struct {
@@ -56,7 +48,6 @@ const WakeState = enum(u32) {
     waiting = 2,
 };
 
-/// The value of `WakeState.waiting`, for readers of the wake word outside this file.
 pub const wake_state_waiting: u32 = @backingInt(WakeState.waiting);
 
 const SealedEntry = struct {
@@ -65,20 +56,14 @@ const SealedEntry = struct {
     index: u64,
     bytes: u64,
     mtime_ns: i96,
-    /// False for an `.open` file of another instance: no live writer seals it, so it is a dead run's leftover.
     sealed: bool = true,
-    /// The mtime of the oldest sealed segment of the same instance, set by `orderOldestFirst`.
     instance_mtime_ns: i96 = 0,
 };
 
-/// What the folder holds when an eviction pass starts.
 const Listing = struct {
-    /// Files an eviction pass may remove: sealed segments of any instance, and `.open` files of other instances.
     candidates: std.ArrayList(SealedEntry) = .empty,
-    /// Every counted file: segments, `.open` files, and the summary.
     total_bytes: u64 = 0,
     summary_bytes: u64 = 0,
-    /// The lowest index of an `.open` file of this writer's instance, which may still be sealed.
     own_open_floor: ?u64 = null,
 
     fn deinit(self: *Listing, gpa: std.mem.Allocator) void {
@@ -87,17 +72,12 @@ const Listing = struct {
     }
 };
 
-/// One eviction pass. It plans the segments to remove in batches: each batch is counted in the summary, then
-/// removed, then its watermarks are cleared.
 const EvictionPass = struct {
     writer: *Writer,
     summary: *gaps.Summary,
     listing: *const Listing,
-    /// Bytes of the folder now, with the summary as it was last written.
     total: u64,
-    /// Bytes of the summary as it was last written.
     summary_disk_len: u64,
-    /// Indexes into `listing.candidates` that the current batch removes.
     planned: std.ArrayList(usize) = .empty,
     planned_bytes: u64 = 0,
 
@@ -105,7 +85,6 @@ const EvictionPass = struct {
         self.planned.deinit(gpa);
     }
 
-    /// The folder size once the planned segments are gone, with the summary as it would be written now.
     fn projected(self: *const EvictionPass) !u64 {
         const summary_len = try Writer.summaryLen(self.writer.gpa, self.summary);
         return (self.total -| self.planned_bytes) -| self.summary_disk_len +| summary_len;
@@ -118,8 +97,6 @@ const EvictionPass = struct {
         self.summary_disk_len = len;
     }
 
-    /// Removes the planned segments. The summary counts them before any is removed, so a crash in between
-    /// counts nothing twice: the next pass finishes the removal without counting again.
     fn flush(self: *EvictionPass) !void {
         if (self.planned.items.len == 0) return;
         const writer = self.writer;
@@ -136,13 +113,11 @@ const EvictionPass = struct {
         }
         self.planned.clearRetainingCapacity();
         self.planned_bytes = 0;
-        // Every segment this batch counted is gone, so the watermarks that named them go too.
         self.summary.instances.clearRetainingCapacity();
         try self.writeSummary();
     }
 };
 
-/// Set once the folder cannot be cut below the cap any more, so producers drop instead of preparing a segment.
 const no_prealloc_failure: u64 = std.math.maxInt(u64);
 
 pub const Writer = struct {
@@ -153,7 +128,6 @@ pub const Writer = struct {
     segment_bytes: usize,
     max_session_bytes: u64,
     sync_interval_ms: u32,
-    /// Read by the recorder thread on every preparation, and set by test scripts while it runs.
     fail_prealloc_from: std.atomic.Value(u64),
     fail_seal_for_test: bool,
     fault_once_for_test: ?FaultSite,
@@ -168,12 +142,10 @@ pub const Writer = struct {
     next_seq: std.atomic.Value(u64),
     next_index: u64,
 
-    // Two-epoch quiescent counter protecting `current` loads until `in_flight` is incremented.
     pin_epoch: std.atomic.Value(u8),
     pin_counts: [2]std.atomic.Value(u32),
 
     stopping: std.atomic.Value(bool),
-    /// Set while the folder is still over `max_session_bytes` after eviction, so no new segment is prepared.
     over_cap: std.atomic.Value(bool),
     wake_state: std.atomic.Value(u32),
     tick_count: std.atomic.Value(u64),
@@ -187,7 +159,6 @@ pub const Writer = struct {
     startup_count: u32,
     startup_dropped: std.atomic.Value(u64),
 
-    // Failures the recorder thread counts and recovers from, so recording goes on. Read through `Recorder.stats`.
     sync_failures: std.atomic.Value(u64),
     evict_failures: std.atomic.Value(u64),
     seal_failures: std.atomic.Value(u64),
@@ -195,15 +166,10 @@ pub const Writer = struct {
 
     pub fn start(self: *Writer, gpa: std.mem.Allocator, options: Options) !void {
         if (options.segment_bytes <= format.segment_header_bytes) return error.CapacityTooSmall;
-        // The summary must fit beside the current and the next segment (see `gaps.reserve_bytes`).
         if (options.segment_bytes < gaps.reserve_bytes) return error.CapacityTooSmall;
         if (options.segment_bytes > segment.max_file_bytes) return error.CapacityTooLarge;
-        // The current and the next segment are always on disk, so eviction needs room for one more
-        // sealed segment, or the folder stays over the cap and recording stops after the first segment.
         const min_session = std.math.mul(u64, min_session_segments, options.segment_bytes) catch return error.CapacityTooLarge;
         if (options.max_session_bytes < min_session) return error.SessionCapTooSmall;
-        // A summary from a newer format is refused before anything changes on disk. An unreadable one is replaced
-        // by the first tick's eviction pass, even when the folder is under the cap.
         if (gaps.Summary.load(gpa, options.folder, options.io)) |loaded| {
             var found = loaded;
             found.deinit(gpa);
@@ -258,7 +224,6 @@ pub const Writer = struct {
         self.recorder = try self.io.concurrent(recorderMain, .{self});
     }
 
-    /// Sets the first segment index whose preallocation fails, or null for none. Safe while the recorder runs.
     pub fn setFailPreallocFromIndex(self: *Writer, index: ?u64) void {
         self.fail_prealloc_from.store(index orelse no_prealloc_failure, .release);
     }
@@ -309,10 +274,8 @@ pub const Writer = struct {
             };
 
             const prev = reserve(seg, needed) orelse {
-                // Model: ReserveOffset overflow -> SwitchSegment -> retry or drop.
                 const maybe_next = self.next.load(.acquire);
                 if (maybe_next == null or maybe_next.? == seg) {
-                    // SwitchSegment in tests/tla/flight_recorder/FlightRecorder.tla: a loser of the switch retries in the new segment.
                     if (self.current.load(.seq_cst) != seg) {
                         _ = seg.in_flight.fetchSub(1, .release);
                         continue;
@@ -331,7 +294,6 @@ pub const Writer = struct {
                 continue;
             };
 
-            // Model: WriteHeader -> Copy -> Commit.
             const offset: usize = @intCast(prev.offset);
             const seq = self.next_seq.fetchAdd(1, .monotonic);
             const header = format.encodeFrameHeader(.{
@@ -361,11 +323,6 @@ pub const Writer = struct {
         }
     }
 
-    /// Reserves `needed` bytes in `seg`, and returns the cursor from before the reservation, or null when the frame
-    /// does not fit. A full segment is not touched: once its offset passed capacity, a producer loads it and stops,
-    /// so drops add neither offset nor count. An overflow that did reserve is counted in `overflowed`.
-    /// The 24-bit count wraps only if more than `max_racing_reservations` (65,536) producers reserve in one window at
-    /// once. `segment.max_file_bytes` leaves that headroom below the limit, and fx runs a few threads.
     fn reserve(seg: *segment.Segment, needed: usize) ?format.Cursor {
         if (format.unpackCursor(seg.cursorPtr().load(.acquire)).offset >= seg.capacity) return null;
         const prev = format.unpackCursor(seg.cursorPtr().fetchAdd(@as(u64, needed) + format.cursor_count_one, .acq_rel));
@@ -376,9 +333,6 @@ pub const Writer = struct {
         return prev;
     }
 
-    // Store-buffering pattern with `cmpxchgStrong` + `drainPinEpoch`: `pin_counts` fetchAdd
-    // and `current` load use `.seq_cst` so a reclaimed segment is never unmapped while still
-    // reachable (`flight_recorder.zig` "four producers stress tiny segments and fast sealing").
     fn acquireSegment(self: *Writer) ?*segment.Segment {
         const epoch: u1 = @truncate(self.pin_epoch.load(.acquire) & 1);
         _ = self.pin_counts[epoch].fetchAdd(1, .seq_cst);
@@ -512,7 +466,6 @@ pub const Writer = struct {
             self.prepareNextSegment();
         }
         self.sealReadySegments();
-        // A failed sync or eviction is counted and retried on a later tick, so recording goes on.
         if (self.current.load(.acquire)) |cur| {
             self.syncCurrent(cur) catch {
                 _ = self.sync_failures.fetchAdd(1, .monotonic);
@@ -524,8 +477,6 @@ pub const Writer = struct {
         _ = self.tick_count.fetchAdd(1, .release);
     }
 
-    /// Syncs at most once per `sync_interval_ms`: a switch wakes the recorder, and a burst of wakes must not
-    /// queue behind fsync while producers fill the next segment. Stop still syncs, because sealing syncs.
     fn syncCurrent(self: *Writer, cur: *segment.Segment) !void {
         if (!self.syncDue()) return;
         const cursor = format.unpackCursor(cur.cursorPtr().load(.acquire));
@@ -536,7 +487,6 @@ pub const Writer = struct {
         if (self.on_sync_for_test) |hook| hook(self.test_ctx);
     }
 
-    /// True before the first sync and once `sync_interval_ms` has passed since the last one.
     fn syncDue(self: *const Writer) bool {
         const last = self.last_sync_at orelse return true;
         const elapsed_ns = last.untilNow(self.io).raw.toNanoseconds();
@@ -549,7 +499,6 @@ pub const Writer = struct {
         try seg.seal(self.gpa);
     }
 
-    /// Only the recorder thread calls this after `start`, so the fault needs no atomics.
     fn takeTestFault(self: *Writer, site: FaultSite) bool {
         if (self.fault_once_for_test != site) return false;
         self.fault_once_for_test = null;
@@ -561,7 +510,6 @@ pub const Writer = struct {
         return threshold != no_prealloc_failure and index >= threshold;
     }
 
-    /// Every null return counts as a prealloc failure, so the cause of later drops is visible.
     fn createNextSegment(self: *Writer) ?*segment.Segment {
         const index = self.next_index;
         const seg = segment.Segment.create(
@@ -612,8 +560,6 @@ pub const Writer = struct {
         if (stale_buf) |buf| self.gpa.free(buf);
     }
 
-    /// `next` is ready when it is set and is not `current`. A switch winner sets `current` first and
-    /// clears `next` later, so `next == current` means that switch has not finished yet.
     fn prepareNextSegment(self: *Writer) void {
         while (true) {
             const observed = self.next.load(.acquire);
@@ -622,12 +568,10 @@ pub const Writer = struct {
             }
             const seg = self.createNextSegment() orelse return;
             if (self.next.cmpxchgStrong(observed, seg, .release, .acquire) == null) return;
-            // The winner cleared `next` between the load and the install, so install again.
             self.discardCreatedSegment(seg);
         }
     }
 
-    /// Removes a segment that `createNextSegment` just made but could not install. Its index is free again.
     fn discardCreatedSegment(self: *Writer, seg: *segment.Segment) void {
         const last = self.open_segments.items.len - 1;
         std.debug.assert(self.open_segments.items[last] == seg);
@@ -644,10 +588,6 @@ pub const Writer = struct {
     }
 
     fn sealReadySegments(self: *Writer) void {
-        // `next` is loaded before `current`. Only this thread installs `next`, and it did so earlier in this tick,
-        // so a segment that becomes `current` after the `current` load was already `next` at the `next` load and is
-        // skipped as `nxt`. A segment that is neither can never be acquired again; the drain covers producers that
-        // acquired it earlier.
         const nxt = self.next.load(.seq_cst);
         if (self.on_seal_scan_for_test) |hook| hook(self.test_ctx);
         const cur = self.current.load(.seq_cst);
@@ -662,7 +602,6 @@ pub const Writer = struct {
             }
             self.sealOne(seg) catch |err| {
                 _ = self.seal_failures.fetchAdd(1, .monotonic);
-                // A seal that failed after its rename has freed the segment, so it leaves the list and is not retried.
                 if (err == error.SealFolderSyncFailed) {
                     _ = self.open_segments.orderedRemove(idx);
                 } else {
@@ -691,23 +630,18 @@ pub const Writer = struct {
             while (!seg.canSeal()) {
                 std.atomic.spinLoopHint();
             }
-            // A switch that stopped between its two stores leaves the current segment as `next`, so only an empty one is discarded.
             if (next_seg != null and seg == next_seg.? and reservedCount(seg) == 0) {
                 seg.discardUnsealed(self.gpa);
                 continue;
             }
-            // A failed seal keeps the .open file, which readers treat as unfinished, and its frames stay readable.
             self.sealOne(seg) catch |err| {
                 _ = self.seal_failures.fetchAdd(1, .monotonic);
-                // A seal that failed after its rename has already freed the segment.
                 if (err != error.SealFolderSyncFailed) seg.closeAndUnmap(self.gpa);
             };
         }
         self.open_segments.deinit(self.gpa);
     }
 
-    /// Frees the startup buffer. A producer may still hold the mutex while it writes into the buffer, so the buffer
-    /// is detached under the mutex and freed after it. Events still in it never reached a segment: they are dropped.
     fn discardStartupBuf(self: *Writer) void {
         self.startup_mutex.lockUncancelable(self.io);
         const buf = self.startup_buf;
@@ -721,15 +655,12 @@ pub const Writer = struct {
     }
 
     fn evictIfNeeded(self: *Writer) !void {
-        // Fails closed: unless a pass finishes and finds the folder under the cap, no segment is prepared, so later
-        // events are dropped and counted. The flag is set before the first fallible step, so every return path sets it.
         var over_cap = true;
         defer self.over_cap.store(over_cap, .release);
 
         if (self.takeTestFault(.evict)) return error.InjectedFault;
         var summary = try self.loadSummary();
         defer summary.deinit(self.gpa);
-        // An earlier pass counted some segments and did not finish removing them. The first tick after start does this.
         try self.finishPendingDeletes(&summary);
 
         var listing = try self.listFolder();
@@ -750,7 +681,6 @@ pub const Writer = struct {
         orderOldestFirst(listing.candidates.items);
         for (listing.candidates.items, 0..) |entry, i| {
             if ((try pass.projected()) <= self.max_session_bytes) break;
-            // A sealed segment waits while a lower `.open` of this writer's instance may still be sealed.
             if (self.waitsForOlderOpen(&listing, entry)) continue;
             if (!summary.hasInstance(entry.instance) and summary.instances.items.len >= gaps.max_instances) {
                 try pass.flush();
@@ -764,7 +694,6 @@ pub const Writer = struct {
         over_cap = pass.total > self.max_session_bytes;
     }
 
-    /// The summary this writer counts into. An unreadable one is replaced at once by an empty summary that counts it.
     fn loadSummary(self: *Writer) !gaps.Summary {
         return gaps.Summary.load(self.gpa, self.folder, self.io) catch |err| {
             if (err != error.UnreadableSummary) return err;
@@ -774,8 +703,6 @@ pub const Writer = struct {
         };
     }
 
-    /// Finishes the removals that an earlier pass counted and did not finish. Every file at or below its instance's
-    /// watermark is already in the summary, so it goes; then the watermarks go. A file that is already gone is done.
     fn finishPendingDeletes(self: *Writer, summary: *gaps.Summary) !void {
         if (summary.instances.items.len == 0) return;
 
@@ -790,7 +717,6 @@ pub const Writer = struct {
         while (try it.next(self.io)) |entry| {
             const parsed = segment.parseSegmentName(entry.name) orelse continue;
             if (!summary.skips(parsed.instance, parsed.index)) continue;
-            // A directory or a link with a watermarked name is never removed: its kind is checked, not trusted.
             if (segment.regularFileStat(self.folder, self.io, entry.name, entry.kind) == null) continue;
             const name = try self.gpa.dupe(u8, entry.name);
             errdefer self.gpa.free(name);
@@ -806,8 +732,6 @@ pub const Writer = struct {
         try summary.write(self.gpa, self.folder, self.io);
     }
 
-    /// A sealed segment waits while an `.open` file of this writer's instance has a lower index. That file can
-    /// still be sealed, and the summary skips every index at or below the evicted one.
     fn waitsForOlderOpen(self: *const Writer, listing: *const Listing, entry: SealedEntry) bool {
         if (entry.instance != self.instance) return false;
         const floor = listing.own_open_floor orelse return false;
@@ -832,13 +756,10 @@ pub const Writer = struct {
                 continue;
             }
             const seg_name = parsed.?;
-            // This writer's own `.open` file is live, so it is never a candidate.
             if (!seg_name.sealed and seg_name.instance == self.instance) {
                 listing.own_open_floor = @min(listing.own_open_floor orelse seg_name.index, seg_name.index);
                 continue;
             }
-            // An `.open` file of another instance is a dead run's leftover. A session has one live writer (RULES.md
-            // R3.6), so no live writer still writes or seals it, and eviction may count and remove it like a sealed one.
             const name = try self.gpa.dupe(u8, entry.name);
             errdefer self.gpa.free(name);
             try listing.candidates.append(self.gpa, .{
@@ -853,7 +774,6 @@ pub const Writer = struct {
         return listing;
     }
 
-    /// Evicts the instance whose oldest segment is oldest first, and keeps index order inside one instance.
     fn orderOldestFirst(items: []SealedEntry) void {
         for (items) |*item| {
             item.instance_mtime_ns = item.mtime_ns;
@@ -879,7 +799,6 @@ pub const Writer = struct {
     }
 };
 
-/// Frames reserved in a segment, overflowed reservations included. Zero means nothing was written to it.
 fn reservedCount(seg: *segment.Segment) u32 {
     return format.unpackCursor(seg.cursorPtr().load(.acquire)).count;
 }
@@ -904,12 +823,8 @@ test "a switched-away segment stays unsealed while in_flight is nonzero" {
         .segment_bytes = 4096,
         .sync_interval_ms = 5000,
     });
-    // The writer stops once, after the held in-flight count is let go, on
-    // every way out of this block: its stop seals seg0 only once that count
-    // is 0.
     {
         defer w.stop();
-        // Wait until segment 0 is ready so we can hold an in-flight count on it.
         while (w.current.load(.acquire) == null) {
             try std.Thread.yield();
         }
@@ -919,12 +834,10 @@ test "a switched-away segment stays unsealed while in_flight is nonzero" {
             _ = seg0.in_flight.fetchSub(1, .release);
         }
 
-        // Ensure `next` is preallocated before filling seg0 so the switch succeeds.
         while (w.next.load(.acquire) == null) {
             try std.Thread.yield();
         }
 
-        // Fill seg0 past capacity via normal emits until it switches to seg1.
         while (w.current.load(.acquire) == seg0) {
             w.emit(1, 1, "fill-to-switch-segment");
         }
@@ -945,8 +858,6 @@ test "the reservation that takes the last count a segment can hold leaves its of
     const seg = try segment.Segment.create(testing.allocator, tmp.dir, testing.io, 0x7001, 0, 4096, 0, false);
     defer seg.discardUnsealed(testing.allocator);
 
-    // The count is hooked to one below its limit. A reservation takes the last count and moves the offset by its own
-    // bytes only, since the count sits in the high bits of the same word.
     seg.cursorPtr().store(format.packCursor(.{ .offset = format.segment_header_bytes, .count = format.max_cursor_count - 1 }), .release);
     const prev = Writer.reserve(seg, format.frameBytes(0)) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(format.max_cursor_count - 1, prev.count);

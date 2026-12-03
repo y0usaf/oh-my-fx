@@ -26,8 +26,6 @@ export async function startContentLengthMcpHttpFixture(
       failure ??= error;
     });
 
-    // A keep-alive connection: every request on it is answered, in order,
-    // each response written in two parts before the next starts.
     let requestBytes = Buffer.alloc(0);
     let writing = Promise.resolve();
     socket.on("data", (chunk) => {
@@ -60,7 +58,6 @@ export async function startContentLengthMcpHttpFixture(
           const message = JSON.parse(requestBody) as ContentLengthHttpRequest["message"];
           requests.push({ message, headers });
           if (message.id === undefined) {
-            // A notification: accepted, nothing to answer.
             status = "202 Accepted";
             body = Buffer.alloc(0);
           } else {
@@ -166,8 +163,6 @@ function responseFor(message: ContentLengthHttpRequest["message"]) {
       },
     };
   }
-  // Anything else, the listen for list changes included, is answered as a
-  // server without it would.
   return {
     jsonrpc: "2.0",
     id: message.id,

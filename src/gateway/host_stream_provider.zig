@@ -18,11 +18,7 @@ pub const Transport = struct {
     status_fn: *const fn (?*anyopaque, i32, *u16) i32,
     next_fn: *const fn (?*anyopaque, i32, []u8) i32,
     close_fn: *const fn (?*anyopaque, i32) void,
-    // Optional logical-completion signal, independent of HTTP EOF or close.
     consumed_fn: ?*const fn (?*anyopaque, i32) void = null,
-    // Optional: an opened response's Retry-After in whole seconds, or -1 when
-    // it has none. Read once its status is ready; a host without it leaves
-    // waits on fx's own backoff.
     retry_after_fn: ?*const fn (?*anyopaque, i32) i32 = null,
 
     fn open(self: Transport, method: []const u8, url: []const u8, headers: []const u8, body: []const u8) !i32 {
@@ -46,8 +42,6 @@ pub const Transport = struct {
     }
 };
 
-/// The HTTP status a host reported, or null when `code` is outside 100 to 599.
-/// A host can report any `u16`, and `std.http.Status` cannot hold most of them.
 pub fn httpStatus(code: u16) ?std.http.Status {
     if (code < 100 or code > 599) return null;
     return @fromBackingInt(@intCast(code));
@@ -77,12 +71,8 @@ pub fn provider(context: *ProviderContext) stream_provider.Provider {
         .stream_fn = stream,
         .build_request_fn = buildRequest,
         .project_replay_fn = vercel_protocol.selectReplayParts,
-        // The host writes no compaction block, but its replies bind their
-        // reasoning as the native Gateway's do.
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
         .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
-        // The host sends the native Gateway's request body, so a GPT-6 turn
-        // keeps the session's first effort and names a change as an update.
         .effort_updates_fn = vercel_model_policy.effortUpdates,
     };
 }
@@ -103,7 +93,6 @@ test "host provider says which replies bind their reasoning and writes no compac
     try std.testing.expect(binds("openai/gpt-6.1-sol"));
     try std.testing.expect(!binds("google/gemini-3-flash"));
     try std.testing.expect(!binds("anthropic/claude-sonnet-4.5"));
-    // A reply another route wrote names its model its own way.
     try std.testing.expect(binds("claude-opus-4-6"));
     try std.testing.expect(binds("gpt-6.1-sol"));
     try std.testing.expect(!binds("gemini-4-hydrogen"));
@@ -203,9 +192,6 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     defer transport.close(opened.handle);
     if (opened.status != .ok) {
         const body = try readErrorBody(alloc, transport, opened.handle, request);
-        // Gateway reports the last provider it tried, so a provider's size
-        // rejection can arrive as a 400 from a later fallback. A 429 whose
-        // body names a used-up quota is not a rate limit a wait outlives.
         const kind = gateway_client.httpFailureKind(alloc, stream_provider.FailureKind.fromHttpStatus(opened.status), body);
         const size_rejected = kind == .invalid_request and vercel_failure_diagnostics.providerRejectedRequestSize(alloc, body);
         return .{ .failed = .{
@@ -253,10 +239,6 @@ pub const OpenedPost = struct {
     retry_after_seconds: ?u64 = null,
 };
 
-/// Admits the request, sends one POST through the host and waits for its HTTP
-/// status. On success the caller owns `handle` and must close it with
-/// `transport.close`; on error the handle is already closed. Headers reach the
-/// host as a JSON list of `{name, value}` objects.
 pub fn openPost(
     alloc: Allocator,
     transport: Transport,
@@ -295,17 +277,9 @@ pub fn openPost(
 
 pub const GetResponse = struct {
     status: std.http.Status,
-    /// Owned by the caller.
     body: []u8,
 };
 
-/// Sends one GET through the host and reads its whole body, up to
-/// `max_body_bytes`. A body over the limit fails with `error.ResponseTooLarge`,
-/// so a caller can tell a size cap from a failed stream. Checks `cancel_flag`
-/// and `deadline` before every host call, and pulses while the host has nothing
-/// ready, so a single-threaded runtime keeps serving input meanwhile. Headers
-/// reach the host as a JSON list of `{name, value}` objects. The handle is
-/// closed before returning.
 pub fn getBounded(
     alloc: Allocator,
     transport: Transport,
@@ -340,7 +314,6 @@ pub fn getBounded(
     return .{ .status = http_status, .body = body };
 }
 
-/// Reads a non-success response body, bounded. The caller owns the bytes.
 pub fn readErrorBody(
     alloc: Allocator,
     transport: Transport,
@@ -352,15 +325,12 @@ pub fn readErrorBody(
 
 pub const ReadFailure = error{ Timeout, Cancelled, HostStreamFailed };
 
-/// Names why a `HostStreamReader` stopped with `error.ReadFailed`.
 pub fn readFailure(reader: *const HostStreamReader, cancel_flag: *std.atomic.Value(bool)) ReadFailure {
     if (reader.timed_out) return error.Timeout;
     if (cancel_flag.load(.seq_cst) or reader.aborted) return error.Cancelled;
     return error.HostStreamFailed;
 }
 
-/// Tells the host a response was consumed in full, once the completion is valid
-/// and uncancelled, so it may release the response before the stream closes.
 pub fn signalConsumed(
     transport: Transport,
     handle: i32,
@@ -469,7 +439,6 @@ test "host provider signals logical consumption only after valid uncancelled com
         .{ .body = text ++ "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"length\"}}\n\n" },
         .{ .body = "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n" },
         .{ .body = text ++ "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"},\"code\":\"gateway_stream_timeout\"}\n\n" },
-        // A call with an empty id gets an fx id, so the reply is valid.
         .{ .body = "data: {\"type\":\"tool-call\",\"toolCallId\":\"\",\"toolName\":\"test_tool\",\"input\":{}}\n\n" ++
             "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n", .expected_consumed = true },
         .{ .body = text ++ stop, .cancel_on_content = true },
@@ -550,8 +519,6 @@ pub fn deadlineExpired(deadline: ?std.Io.Clock.Timestamp) bool {
     return !std.Io.Clock.Timestamp.compare(now, .lt, value);
 }
 
-/// Reads a response body whole, failing once it exceeds `max_bytes`. The
-/// caller owns the bytes.
 fn readBody(
     alloc: Allocator,
     transport: Transport,
@@ -567,7 +534,6 @@ fn readBody(
     };
 }
 
-/// `readBody`, but a body over `max_bytes` fails with `error.ResponseTooLarge`.
 fn readBoundedBody(
     alloc: Allocator,
     transport: Transport,
@@ -598,8 +564,6 @@ fn readBoundedBody(
     return out.toOwnedSlice(alloc);
 }
 
-/// Adapts one open host response into a `std.Io.Reader` that honors the
-/// request's cancellation, deadline and cooperative pulses.
 pub const HostStreamReader = struct {
     transport: Transport = undefined,
     handle: i32 = -1,
@@ -745,7 +709,6 @@ test "error response bodies are bounded" {
     );
 }
 
-/// A host that answers one GET as a test scripts it.
 const ScriptedGet = struct {
     pending_statuses: usize = 0,
     status_result: i32 = 1,
@@ -802,7 +765,6 @@ const ScriptedGet = struct {
     }
 };
 
-/// Counts pulses, and sets `cancel_flag` on the first when one is given.
 const CountingPulse = struct {
     count: usize = 0,
     cancel_flag: ?*std.atomic.Value(bool) = null,
@@ -839,7 +801,6 @@ test "a host GET waits for its status and body while pulsing, then closes" {
     try std.testing.expectEqualStrings("GET", host.method);
     try std.testing.expectEqualStrings("[{\"name\":\"authorization\",\"value\":\"Bearer test-key\"}]", host.headers);
     try std.testing.expectEqual(@as(usize, 0), host.body_len);
-    // Two pending statuses and one read with nothing ready.
     try std.testing.expectEqual(@as(usize, 3), pulses.count);
     try std.testing.expectEqual(@as(usize, 1), host.closes);
 }
@@ -875,7 +836,6 @@ test "a host GET stops on cancellation, on a failed status and at its deadline" 
             deadline,
             pulses.callback(),
         ));
-        // A request that was sent is always closed, once.
         try std.testing.expectEqual(host.opens, host.closes);
         try std.testing.expectEqual(@as(usize, if (case.cancelled_before) 0 else 1), host.opens);
     }
@@ -927,7 +887,6 @@ test "a key quoted in a gateway error never reaches the failure detail" {
             .credential = .{ .direct = .{ .secret_bytes = key } },
             .expected = "{\"detail\":\"bad credential Bearer *****************\"}",
         },
-        // An escaped copy decodes to the key, so it is masked once decoded.
         .{
             .body = "{\"detail\":\"\\u0067w-key-0123456789\"}",
             .credential = .{ .direct = .{ .secret_bytes = key } },
@@ -938,7 +897,6 @@ test "a key quoted in a gateway error never reaches the failure detail" {
             .credential = .{ .direct = .{ .secret_bytes = key } },
             .expected = "rejected *****************",
         },
-        // A host-managed request carries no key here; the host masks its own.
         .{
             .body = "{\"detail\":\"bad credential Bearer " ++ key ++ "\"}",
             .credential = .host_managed,

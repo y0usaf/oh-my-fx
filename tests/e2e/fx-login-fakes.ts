@@ -1,8 +1,3 @@
-// A refreshable fx login for tests: writeFxLogin seeds ~/.fx/auth.json the
-// way `fx login` saves it when FX_DISABLE_KEYCHAIN=1 is set, rotateFxLogin
-// stands in for another fx process that refreshed the same login, and
-// startFakeIssuer answers discovery, token refreshes, and team lookups. Pass
-// the issuer's URL to fx as FX_TEST_OAUTH_ISSUER_URL.
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -35,8 +30,6 @@ export function writeFxLogin(
   });
 }
 
-/// Saves a new access token into the login another fx process shares, as its
-/// own refresh would. The file is replaced in one rename.
 export function rotateFxLogin(home: string, accessToken: string, refreshToken = `${accessToken}-refresh`): void {
   const login = JSON.parse(readFileSync(fxLoginPath(home), "utf8"));
   login.access_token = accessToken;
@@ -45,7 +38,6 @@ export function rotateFxLogin(home: string, accessToken: string, refreshToken = 
   writeLoginFile(home, login);
 }
 
-/// Saves a login for another team, as `fx login` in another fx process would.
 export function signInFxLoginToTeam(home: string, accessToken: string, teamId: string): void {
   const login = JSON.parse(readFileSync(fxLoginPath(home), "utf8"));
   login.access_token = accessToken;
@@ -56,7 +48,6 @@ export function signInFxLoginToTeam(home: string, accessToken: string, teamId: s
   writeLoginFile(home, login);
 }
 
-/// The access token the login file holds now.
 export function storedFxLoginToken(home: string): string {
   return JSON.parse(readFileSync(fxLoginPath(home), "utf8")).access_token;
 }
@@ -70,11 +61,7 @@ function writeLoginFile(home: string, login: Record<string, unknown>): void {
 }
 
 export type FakeIssuerOptions = {
-  /// The access token each refresh issues, or a Response to send instead,
-  /// such as a 500 or an invalid_grant error. Called once per refresh.
   refresh?: (count: number) => string | Response | Promise<string | Response>;
-  /// A `/login` sign-in gets a device code that nobody approves, so its
-  /// screen stays open with the code until the test ends.
   pendingDeviceSignIn?: boolean;
 };
 
@@ -138,7 +125,6 @@ export function startFakeIssuer(options: FakeIssuerOptions = {}) {
   };
 }
 
-/// A gateway answer for a request whose bearer token it no longer accepts.
 export function unauthorized(): Response {
   return Response.json({ error: { message: "Invalid token", type: "authentication_error" } }, { status: 401 });
 }

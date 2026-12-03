@@ -1,25 +1,4 @@
 #!/usr/bin/env bun
-// Drives the real SDK and world-local through restarts of an app that keeps
-// libfx sessions and its own Workflow SDK runs in one World, and has TLC
-// check each scenario's trace against tests/tla/sdk/QueueRecovery.tla
-// through QueueRecoveryTrace.tla, with the fix's constants.
-//
-//   bun tests/tla/drivers/sdk/queue-recovery.ts                     # every named edge case
-//   bun tests/tla/drivers/sdk/queue-recovery.ts --scenario crash    # one of them
-//   bun tests/tla/drivers/sdk/queue-recovery.ts --fuzz 20 --seed 7  # seeded random scenarios, races included
-//   bun tests/tla/drivers/sdk/queue-recovery.ts --sessions 300      # one restart over 300 sessions
-//
-// Each process of a scenario is a Node child, recovery-process.mjs, on one
-// data folder: the app's first process creates sessions and app runs, and
-// each later one starts the World again, as a restarted app does, with a
-// stand-in for the Workflow SDK on the World's default queue
-// (sdk/tests/restarted-world.mjs). A crash child is killed with SIGKILL
-// mid-turn. A fake clock in each restarted child lets world-local make every
-// redelivery it would make, so the trace holds them all. Nothing here starts
-// fx or reaches the network.
-//
-// Each scenario's events, observed module, and TLC log go to a folder under
-// FX_TLA_OUT or the system temp folder. Exits 1 when TLC rejects a trace.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,8 +13,6 @@ type Plan = {
   sessions?: number;
   appRuns?: number;
   crash?: boolean;
-  // How many earlier sessions get a turn once the World started, from the
-  // first, or all of them; a session a crash left open is resumed instead.
   turns?: number | "all";
 };
 type Scenario = { name: string; agent: string; processes: Plan[] };
@@ -77,7 +54,6 @@ const named: Scenario[] = [
   { name: "race", agent: "default", processes: [{ first: true, sessions: 2 }, { race: true, sessions: 2, turns: "all" }] },
 ];
 
-// mulberry32: the same scenarios for the same seed.
 function random(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -116,8 +92,6 @@ function stressScenario(sessions: number): Scenario {
   };
 }
 
-// Runs one process of a scenario to its end, or until it is ready to be
-// killed, and returns its events.
 async function runProcess(plan: Plan & Record<string, unknown>, log: string): Promise<Event[]> {
   const planFile = log.replace(/\.log$/, ".plan.json");
   writeJson(planFile, plan);
@@ -200,8 +174,6 @@ async function runScenario(scenario: Scenario, root: string) {
   }
   writeJson(join(root, "events.json"), events);
 
-  // Each run by a name the model uses: s<n> for a libfx session, w<n> for
-  // an app run, in the order the World created them.
   const alias = new Map<string, string>();
   const libfx: string[] = [];
   const app: string[] = [];
@@ -248,7 +220,6 @@ async function runScenario(scenario: Scenario, root: string) {
   ].join("\n"));
   const run = await runTlc(root, "QueueRecoveryTrace.tla", "trace.cfg", ["QueueRecovery.tla", "QueueRecoveryTrace.tla"], specDir);
   const accepted = run.violated === "NotAllMatched";
-  // Where a rejected trace stopped: the last k TLC reached.
   const reached = [...run.output.matchAll(/\bk = (\d+)/g)].map((match) => Number(match[1])).reduce((a, b) => Math.max(a, b), 1);
   const stuck = accepted ? null : observed[reached - 1] ?? null;
   return { accepted, events: observed.length, restarts, sessions: libfx.length, appRuns: app.length, stuck };

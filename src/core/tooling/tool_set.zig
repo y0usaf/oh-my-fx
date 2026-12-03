@@ -1,7 +1,6 @@
 const std = @import("std");
 const tool_dispatch = @import("tool_dispatch.zig");
 
-/// Effective tool registry and the named subsets used by agent roles.
 pub const ToolSet = struct {
     registry: tool_dispatch.Registry,
     order: []const []const u8,
@@ -14,9 +13,6 @@ pub const empty = ToolSet{
     .read_only_tool_names = &.{},
 };
 
-/// `base` keeping only the tools `keep.allows(name)` accepts, or null when it
-/// keeps every one. A tool left out is unknown to the agent using the set, so
-/// a call to it is refused as unsupported. The result belongs to `arena`.
 pub fn narrow(arena: std.mem.Allocator, base: ToolSet, keep: anytype) !?ToolSet {
     var kept: std.ArrayList(tool_dispatch.Tool) = .empty;
     for (base.registry.tools) |tool| {

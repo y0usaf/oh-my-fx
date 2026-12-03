@@ -1,27 +1,3 @@
-//! Drop-in replacements for `std.json.parseFromSlice`, `parseFromSliceLeaky`,
-//! and `innerParse` with a `*std.json.Scanner` source.
-//!
-//! `std.json` generates a whole parser for every type it parses into, so each
-//! struct, slice, and optional carries its own copy of the parsing logic.
-//! Here each type is described once at compile time, as a table of fields,
-//! offsets, defaults, and child types, and one shared function walks that
-//! table at run time. Scalars, optionals, slices, and unions keep a small
-//! per-type helper, so number parsing, enum names, and memory layout follow
-//! `std.json` exactly.
-//!
-//! For the same input and options, every document `std.json` accepts parses
-//! to the same value, and every document it rejects fails with the same
-//! error. The tests below check that against `std.json` itself. Types with a
-//! `jsonParse` method still parse through that method, and the few shapes
-//! without byte-addressable fields (tuples, packed structs, sentinel arrays
-//! and slices) parse through `std.json`.
-//!
-//! `text_only` holds the same three functions with one difference: a byte
-//! slice or array reads only from a JSON string, never from an array of
-//! numbers, at any depth this parser reaches. A type with its own
-//! `jsonParse`, and a shape that parses through `std.json`, reads its own
-//! text, so use `Text` in it.
-
 const std = @import("std");
 
 const Allocator = std.mem.Allocator;
@@ -32,7 +8,6 @@ const Token = json.Token;
 
 const Error = json.ParseError(Scanner);
 
-/// Same contract as `std.json.parseFromSlice`.
 pub fn parseFromSlice(
     comptime T: type,
     allocator: Allocator,
@@ -42,7 +17,6 @@ pub fn parseFromSlice(
     return parseSliceWith(T, allocator, s, .{ .std_options = options });
 }
 
-/// Same contract as `std.json.parseFromSliceLeaky`.
 pub fn parseFromSliceLeaky(
     comptime T: type,
     allocator: Allocator,
@@ -52,8 +26,6 @@ pub fn parseFromSliceLeaky(
     return parseSliceLeakyWith(T, allocator, s, .{ .std_options = options });
 }
 
-/// Same contract as `std.json.innerParse` with a `*std.json.Scanner` source:
-/// `options` must have no null fields, as in a `jsonParse` method.
 pub fn innerParse(
     comptime T: type,
     allocator: Allocator,
@@ -63,12 +35,6 @@ pub fn innerParse(
     return innerParseWith(T, allocator, source, &.{ .std_options = options });
 }
 
-/// The functions above for text that fx wrote as JSON strings and reads
-/// back from a file or a host another writer can reach: a byte slice or
-/// array reads only from a JSON string, and an array of numbers there fails
-/// with `error.UnexpectedToken`. A typed parse of text otherwise takes such
-/// an array as its bytes, which can be invalid UTF-8 or a terminal's escape
-/// sequence. Everything else parses as the functions above parse it.
 pub const text_only = struct {
     pub fn parseFromSlice(
         comptime T: type,
@@ -98,8 +64,6 @@ pub const text_only = struct {
     }
 };
 
-/// What one parse follows: `std.json`'s options, and whether a byte slice
-/// or array reads only from a JSON string (`text_only`).
 const Options = struct {
     std_options: json.ParseOptions,
     text_only: bool = false,
@@ -155,7 +119,6 @@ fn parseFromScannerLeaky(
     return value;
 }
 
-/// `options.std_options` must have no null fields.
 fn innerParseWith(
     comptime T: type,
     allocator: Allocator,
@@ -167,21 +130,10 @@ fn innerParseWith(
     return value;
 }
 
-/// Field-presence bits for one object; structs with more fields are rejected
-/// at compile time.
 const max_fields = 256;
 
-/// A duplicate field under `.use_first` parses into this much stack before
-/// falling back to the allocator, as `std.json` parses it into a temporary.
 const scratch_bytes = 256;
 
-/// Text that parses only from a JSON string, and writes as one. A typed
-/// parse of `[]const u8` also takes an array of numbers as its bytes, which
-/// can be invalid UTF-8 or a terminal's escape sequence; a JSON string's text
-/// is valid UTF-8. `text_only` reads every byte slice this way; use `Text`
-/// where it does not reach, such as a value in a type with its own
-/// `jsonParse` (`std.json.ArrayHashMap`), or for a field that must be text
-/// whichever parse reads it.
 pub const Text = struct {
     text: []const u8,
 
@@ -203,7 +155,6 @@ const SetSlice = *const fn (out: *anyopaque, ptr: [*]u8, len: usize) void;
 
 const Desc = union(enum) {
     boolean,
-    /// Integers, floats, and enums: a number or string token.
     scalar: ParseScalar,
     optional: Optional,
     object: Object,
@@ -211,7 +162,6 @@ const Desc = union(enum) {
     array: Sequence,
     one: Sequence,
     tagged: Tagged,
-    /// A type with its own `jsonParse` method.
     custom: ParseCustom,
 };
 
@@ -220,15 +170,9 @@ const ParseChild = *const fn (Allocator, *Scanner, *const Options, *const Desc, 
 const Optional = struct {
     child: *const Desc,
     set_null: *const fn (out: *anyopaque) void,
-    /// Parses the payload into a temporary and stores it as present.
-    /// Marking a pointer-like optional present before its payload exists
-    /// would leave its null state undefined.
     parse_some: ParseChild,
 };
 
-/// The tables are read-only data that holds pointers, so they cost binary
-/// size next to the code they replace: a field takes 24 bytes, and a struct's
-/// field names share one string.
 const Object = struct {
     fields: []const Field,
     names: [*]const u8,
@@ -256,8 +200,6 @@ const FieldLayout = packed struct(u64) {
     align_log2: u4,
 };
 
-/// Whether a struct fits `FieldLayout`; one that does not parses through
-/// `std.json`.
 fn fitsFieldLayout(comptime T: type) bool {
     const info = @typeInfo(T).@"struct";
     var names_len: usize = 0;
@@ -272,42 +214,33 @@ fn fitsFieldLayout(comptime T: type) bool {
 
 const Sequence = struct {
     child: *const Desc,
-    /// Stores the slice or pointer; unused for arrays.
     set: SetSlice = undefined,
     elem_size: u32,
     shape: SequenceShape,
 
     fn alignment(seq: Sequence) Alignment {
-        // `Alignment` is narrower than the field on 32-bit targets.
         return @fromBackingInt(@intCast(seq.shape.align_log2));
     }
 };
 
 const SequenceShape = packed struct(u32) {
-    /// Element count, for arrays.
     len: u24 = 0,
     align_log2: u6,
-    /// The child is `u8`, so a JSON string is also accepted.
     bytes: bool = false,
-    /// A `[]u8` slice, whose string form is always copied.
     mutable: bool = false,
 };
 
-/// Whether a child type fits `Sequence`; one that does not parses through
-/// `std.json`.
 fn fitsSequence(comptime Child: type, comptime len: usize) bool {
     return @sizeOf(Child) < 1 << 32 and len < 1 << 24;
 }
 
 const Tagged = struct {
     variants: []const Variant,
-    /// Sets the active field and returns its payload.
     init: *const fn (out: *anyopaque, index: usize) *anyopaque,
 };
 
 const Variant = struct {
     name: []const u8,
-    /// Null for a `void` payload, which parses from `{}`.
     desc: ?*const Desc,
 };
 
@@ -349,8 +282,6 @@ fn build(comptime T: type) Desc {
             return .{ .tagged = .{ .variants = variants, .init = Helpers(T).initVariant } };
         },
         .@"struct" => |info| {
-            // Tuples and packed structs, whose fields have no byte offsets,
-            // parse through `std.json` itself.
             if (info.is_tuple) return .{ .custom = Helpers(T).parseWithStd };
             if (std.meta.hasFn(T, "jsonParse")) return .{ .custom = Helpers(T).parseCustom };
             if (info.layout == .@"packed" or !fitsFieldLayout(T)) return .{ .custom = Helpers(T).parseWithStd };
@@ -420,8 +351,6 @@ fn build(comptime T: type) Desc {
     }
 }
 
-/// The only code generated per type: each helper converts between the
-/// type-erased pointer and `T`.
 fn Helpers(comptime T: type) type {
     return struct {
         fn parseInt(slice: []const u8, out: *anyopaque) Error!void {
@@ -463,7 +392,6 @@ fn Helpers(comptime T: type) type {
         ) Error!void {
             const Child = @typeInfo(T).optional.child;
             var payload: Child = undefined;
-            // A number, enum, or string payload skips the dispatch in `parseInto`.
             if (comptime isLeaf(Child)) {
                 try parseLeaf(allocator, source, options, child, @ptrCast(&payload));
             } else {
@@ -561,8 +489,6 @@ fn parseObject(
     if (.object_begin != try source.next()) return error.UnexpectedToken;
 
     var seen: std.bit_set.Static(max_fields) = .empty;
-    // fx writes fields in declaration order, so the next key is usually the
-    // field after the last one matched; try it before scanning.
     var expected: usize = 0;
     while (true) {
         var name_token: ?Token = try source.nextAllocMax(allocator, .alloc_if_needed, options.std_options.max_value_len.?);
@@ -577,12 +503,10 @@ fn parseObject(
         for (fields[start..], start..) |*field, i| {
             if (!(hit and i == start) and !nameEql(field.name(object.names), field_name)) continue;
             expected = i + 1;
-            // Free the name before parsing the value, as `std.json` does.
             freeAllocated(allocator, name_token.?);
             name_token = null;
             if (seen.isSet(i)) switch (options.std_options.duplicate_field_behavior) {
                 .use_first => {
-                    // Parse and ignore the redundant value, keeping type checks.
                     var scratch: [scratch_bytes]u8 align(16) = undefined;
                     const size = field.layout.size;
                     const into: *anyopaque = if (size <= scratch.len and field.alignment().toByteUnits() <= 16)
@@ -617,8 +541,6 @@ fn parseObject(
     }
 }
 
-/// Parses one value, handling strings and scalars, most of what fx parses,
-/// without a call; anything else goes through `parseInto`.
 inline fn parseLeaf(
     allocator: Allocator,
     source: *Scanner,
@@ -638,13 +560,11 @@ inline fn parseLeaf(
         },
         .slice => |seq| {
             if (seq.shape.bytes and try source.peekNextTokenType() == .string) {
-                // A mutable slice always gets its own copy.
                 const when: json.AllocWhen = if (seq.shape.mutable) .alloc_always else options.std_options.allocate.?;
                 const slice = switch (try source.nextAllocMax(allocator, when, options.std_options.max_value_len.?)) {
                     inline .string, .allocated_string => |slice| slice,
                     else => unreachable,
                 };
-                // `[]u8` and `[]const u8` share one layout.
                 const value: *[]const u8 = @ptrCast(@alignCast(out));
                 value.* = slice;
                 return;
@@ -671,8 +591,6 @@ fn isLeaf(comptime T: type) bool {
     };
 }
 
-/// `std.mem.eql` for field names, which are short: up to 16 bytes compare as
-/// two overlapping words instead of a byte loop.
 inline fn nameEql(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
     const len = a.len;
@@ -696,7 +614,6 @@ fn parseSlice(
 ) Error!void {
     switch (try source.peekNextTokenType()) {
         .array_begin => {
-            // Text reads only from a JSON string (`text_only`).
             if (seq.shape.bytes and options.text_only) return error.UnexpectedToken;
             _ = try source.next();
             var list: RawList = .{ .elem_size = seq.elem_size, .alignment = seq.alignment() };
@@ -716,7 +633,6 @@ fn parseSlice(
         },
         .string => {
             if (!seq.shape.bytes) return error.UnexpectedToken;
-            // A mutable slice always gets its own copy.
             const when: json.AllocWhen = if (seq.shape.mutable) .alloc_always else options.std_options.allocate.?;
             const slice = switch (try source.nextAllocMax(allocator, when, options.std_options.max_value_len.?)) {
                 inline .string, .allocated_string => |slice| slice,
@@ -746,7 +662,6 @@ fn parseArray(
         },
         .string => {
             if (!seq.shape.bytes) return error.UnexpectedToken;
-            // Fixed-length string.
             const len = seq.shape.len;
             var i: usize = 0;
             while (true) {
@@ -801,7 +716,6 @@ fn parseTagged(
         if (variant.desc) |desc| {
             try parseInto(allocator, source, options, desc, payload);
         } else {
-            // A `void` payload parses from `{}`.
             if (.object_begin != try source.next()) return error.UnexpectedToken;
             if (.object_end != try source.next()) return error.UnexpectedToken;
         }
@@ -813,7 +727,6 @@ fn parseTagged(
     if (.object_end != try source.next()) return error.UnexpectedToken;
 }
 
-/// A growable list of `elem_size`-byte items with a run-time alignment.
 const RawList = struct {
     elem_size: usize,
     alignment: Alignment,
@@ -838,7 +751,6 @@ const RawList = struct {
         return item;
     }
 
-    /// Returns exactly `len` items; an empty list returns an empty slice.
     fn toOwnedSlice(list: *RawList, allocator: Allocator) Allocator.Error![]u8 {
         const len = list.len * list.elem_size;
         if (list.capacity == 0) {
@@ -863,13 +775,9 @@ fn freeAllocated(allocator: Allocator, token: Token) void {
     }
 }
 
-// The two converters below repeat `std.json`'s private helpers so numbers and
-// enum tags parse exactly as they do there.
-
 fn sliceToInt(comptime T: type, slice: []const u8) !T {
     if (json.isNumberFormattedLikeAnInteger(slice))
         return std.fmt.parseInt(T, slice, 10);
-    // Try to coerce a float to an integer.
     const float = try std.fmt.parseFloat(f128, slice);
     if (@round(float) != float) return error.InvalidNumber;
     if (float > @as(f128, @floatFromInt(std.math.maxInt(T))) or float < @as(f128, @floatFromInt(std.math.minInt(T)))) return error.Overflow;
@@ -877,16 +785,11 @@ fn sliceToInt(comptime T: type, slice: []const u8) !T {
 }
 
 fn sliceToEnum(comptime T: type, slice: []const u8) !T {
-    // Check for a named value.
     if (std.meta.stringToEnum(T, slice)) |value| return value;
-    // Check for a numeric value.
     if (!json.isNumberFormattedLikeAnInteger(slice)) return error.InvalidEnumTag;
     const n = std.fmt.parseInt(@typeInfo(T).@"enum".tag_type, slice, 10) catch return error.InvalidEnumTag;
     return std.enums.fromInt(T, n) orelse return error.InvalidEnumTag;
 }
-
-// Tests: every case runs through both `std.json` and this module, which must
-// agree on the value or on the error.
 
 const testing = std.testing;
 
@@ -905,7 +808,6 @@ const TestChoice = union(enum) {
     inner: TestInner,
 };
 
-/// Parses through its own method, which calls back into `std.json`.
 const TestCustom = struct {
     doubled: i64,
 
@@ -946,8 +848,6 @@ const TestFlags = packed struct(u8) {
     rest: u6 = 0,
 };
 
-/// An optional slice, whose null state lives in its pointer, at a nonzero
-/// offset inside an optional struct.
 const TestNoted = struct {
     first: bool = false,
     second: bool = false,
@@ -955,7 +855,6 @@ const TestNoted = struct {
 };
 
 const test_documents = [_][]const u8{
-    // Valid documents.
     \\{"id":1,"name":"a"}
     ,
     \\{"id":18446744073709551615,"name":"max","flag":true,"ratio":0.25,"small":-128,"wide":-170141183460469231731687303715884105728}
@@ -992,7 +891,6 @@ const test_documents = [_][]const u8{
     ,
     \\{"id":17,"name":"std shapes","flags":{"write":true,"rest":3},"point":[-4,true],"zstr":"z"}
     ,
-    // Invalid documents.
     "",
     "null",
     "[]",
@@ -1118,7 +1016,6 @@ fn expectSameParse(comptime T: type, input: []const u8, options: json.ParseOptio
 
     const expected = json.parseFromSliceLeaky(T, arena, input, options);
     const actual = parseFromSliceLeaky(T, arena, input, options);
-    // On a mismatch, `std.testing` reports both outcomes.
     if (expected) |expected_value| {
         const actual_value = actual catch |err| {
             return testing.expectEqual(@as(anyerror!void, {}), @as(anyerror!void, err));
@@ -1139,15 +1036,12 @@ test "text_only reads text only from a JSON string, at any depth, and parses the
     const a = arena.allocator();
     const Inner = struct { name: []const u8, code: [2]u8 = "ab".*, counts: []const u16 = &.{} };
     const Wire = struct { id: []const u8, note: ?[]const u8 = null, tags: []const []const u8 = &.{}, inner: ?Inner = null, mutable: []u8 = &.{} };
-    // Text as JSON strings, and numbers where the type holds numbers.
     const good = "{\"id\":\"x\",\"note\":\"n\",\"tags\":[\"t\"],\"inner\":{\"name\":\"y\",\"code\":\"cd\",\"counts\":[1,2]},\"mutable\":\"m\"}";
     const read = try text_only.parseFromSliceLeaky(Wire, a, good, .{});
     const plain = try parseFromSliceLeaky(Wire, a, good, .{});
     try std.testing.expectEqualStrings(plain.inner.?.name, read.inner.?.name);
     try std.testing.expectEqualSlices(u16, &.{ 1, 2 }, read.inner.?.counts);
     try std.testing.expectEqualStrings("cd", &read.inner.?.code);
-    // An array of numbers in each byte slice or array, even of bytes that
-    // are UTF-8: the drop-ins take it as bytes, and `text_only` refuses it.
     for ([_][]const u8{
         "{\"id\":[27,91,50,74]}",
         "{\"id\":\"x\",\"note\":[110]}",
@@ -1168,19 +1062,15 @@ test "text_only reaches an inner parse, a duplicate field it skips, and a union'
     defer arena.deinit();
     const a = arena.allocator();
     const resolved: json.ParseOptions = .{ .allocate = .alloc_always, .max_value_len = 1024 };
-    // `innerParse`, as a type's own `jsonParse` calls it.
     const Inner = struct { name: []const u8 };
     var good = Scanner.initCompleteInput(a, "{\"name\":\"x\"}");
     try std.testing.expectEqualStrings("x", (try text_only.innerParse(Inner, a, &good, resolved)).name);
     var bytes = Scanner.initCompleteInput(a, "{\"name\":[120]}");
     try std.testing.expectError(error.UnexpectedToken, text_only.innerParse(Inner, a, &bytes, resolved));
-    // A repeated field under `.use_first` is still parsed and type checked,
-    // so its text reads only from a JSON string too.
     const first: json.ParseOptions = .{ .duplicate_field_behavior = .use_first };
     try std.testing.expectEqualStrings("x", (try parseFromSliceLeaky(Inner, a, "{\"name\":\"x\",\"name\":[121]}", first)).name);
     try std.testing.expectError(error.UnexpectedToken, text_only.parseFromSliceLeaky(Inner, a, "{\"name\":\"x\",\"name\":[121]}", first));
     try std.testing.expectEqualStrings("x", (try text_only.parseFromSliceLeaky(Inner, a, "{\"name\":\"x\",\"name\":\"y\"}", first)).name);
-    // A tagged union's payload.
     const Choice = union(enum) { name: []const u8, count: u32 };
     try std.testing.expectEqualStrings("x", (try text_only.parseFromSliceLeaky(Choice, a, "{\"name\":\"x\"}", .{})).name);
     try std.testing.expectEqual(@as(u32, 3), (try text_only.parseFromSliceLeaky(Choice, a, "{\"count\":3}", .{})).count);
@@ -1193,13 +1083,10 @@ test "Text reads only a JSON string, at any depth, and writes one" {
     defer arena.deinit();
     const a = arena.allocator();
     try std.testing.expectEqualStrings("a\"b", (try parseFromSliceLeaky(Text, a, " \"a\\\"b\" ", .{})).text);
-    // Bytes that are not UTF-8, a terminal's escape sequence, and values
-    // that are no text at all.
     for ([_][]const u8{ "[255]", "[27,91,50,74]", "7", "null", "{}" }) |raw| {
         try std.testing.expectError(error.UnexpectedToken, parseFromSliceLeaky(Text, a, raw, .{}));
         try std.testing.expectError(error.UnexpectedToken, json.parseFromSliceLeaky(Text, a, raw, .{}));
     }
-    // In a list, an object's field, and a map's value.
     const Wire = struct { names: []const Text, map: json.ArrayHashMap(Text) };
     try std.testing.expectError(error.UnexpectedToken, parseFromSliceLeaky(Wire, a, "{\"names\":[[72,105]],\"map\":{}}", .{}));
     try std.testing.expectError(error.UnexpectedToken, parseFromSliceLeaky(Wire, a, "{\"names\":[],\"map\":{\"k\":[72,105]}}", .{}));
@@ -1232,8 +1119,6 @@ const TestNames = struct {
 };
 
 test "keys in any order, repeated, or unknown match std.json" {
-    // Names of every length class, pairs that differ in one middle byte, and
-    // keys out of declaration order, which the parser tries first.
     const inputs = [_][]const u8{
         \\{"a":1,"ab":2,"abc":3,"abcd":4,"abcde":5,"abcdXfg":6,"abcdYfg":7,"abcdefgh":8,"abcdefghXjklmno":9,"abcdefghYjklmno":10,"abcdefghijklmnopq":11,"abcdefghijklmnopr":12}
         ,
@@ -1360,7 +1245,6 @@ test "parseFromSlice frees everything on success and on failure" {
 }
 
 test "table entries stay small" {
-    // Each field and type costs read-only data in the binary.
     try testing.expectEqual(@as(usize, 24), @sizeOf(Field));
     try testing.expect(@sizeOf(Desc) <= 32);
 }

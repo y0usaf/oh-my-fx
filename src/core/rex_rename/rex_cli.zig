@@ -1,13 +1,8 @@
-//! Runs the `rex` command for the session rename. Every call has a deadline
-//! and a cancel flag. Each child leads its own process group, and every exit
-//! path kills that group and reaps the child before the call returns.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_tree = @import("../execution/process_tree.zig");
 
-/// A `rex` call talks to a local socket; a slower one is treated as failed.
 pub const default_deadline_ms: u64 = 5000;
 
 const trace_scope = "rex_rename";
@@ -20,8 +15,6 @@ pub const Cli = struct {
     deadline_ms: u64 = default_deadline_ms,
     cancel: *const std.atomic.Value(bool),
 
-    /// Runs `rex <args>` and returns its stdout when it exits 0 and the
-    /// output fits in `out`. Null otherwise. The result points into `out`.
     pub fn capture(self: *const Cli, args: []const []const u8, out: []u8) ?[]const u8 {
         var argv_buf: [max_argv][]const u8 = undefined;
         if (args.len + 1 > argv_buf.len) return null;
@@ -58,16 +51,11 @@ pub const Cli = struct {
             return null;
         };
         const bytes = readBounded(io, stdout, out);
-        // Output over the cap or a failed read ends the call now.
         if (bytes == null) killGroup(pid);
-        // The watcher still enforces the deadline and the cancel flag while
-        // the child finishes after closing its output. The child stays
-        // uncollected, so its group id stays reserved for the kill below.
         waitForExit(pid);
         watch.done.store(true, .release);
         watcher.await(io);
 
-        // Anything the child left running in its group goes with it.
         killGroup(pid);
         const captured = bytes orelse return null;
         const term = child.wait(io) catch |err| {
@@ -87,9 +75,6 @@ pub const Cli = struct {
     }
 };
 
-/// Kills the child's process group when the deadline passes or the cancel
-/// flag turns true. It runs as its own task, and the caller awaits it before
-/// the group is killed again, so no pid is signalled after it was reaped.
 const Watch = struct {
     pid: std.process.Child.Id,
     deadline_at_ms: i64,
@@ -102,15 +87,11 @@ const Watch = struct {
                 killGroup(self.pid);
                 return;
             }
-            // A blocked read has no deadline of its own, so the watcher checks
-            // the clock and the cancel flag in short steps.
             io_mod.sleep(poll_step_ms * std.time.ns_per_ms);
         }
     }
 };
 
-/// Waits until `pid` has exited, and leaves it for `child.wait` to collect.
-/// When the wait cannot run, the group is killed so `child.wait` returns.
 fn waitForExit(pid: std.process.Child.Id) void {
     _ = process_tree.waitUntilExitedUncollected(pid) catch |err| {
         traceFailure("wait for exit", err);
@@ -118,25 +99,18 @@ fn waitForExit(pid: std.process.Child.Id) void {
     };
 }
 
-/// Kills every process in the group that the child leads. The child was
-/// spawned with `pgid = 0`, so the group id is the child's pid.
 fn killGroup(pid: std.process.Child.Id) void {
     std.posix.kill(-pid, std.posix.SIG.KILL) catch |err| switch (err) {
-        // The group is gone. macOS returns EPERM for a group whose only
-        // member has exited but is not reaped yet.
         error.ProcessNotFound, error.PermissionDenied => {},
         else => traceFailure("kill group", err),
     };
 }
 
-/// Ends the call's process group, then reaps the child. A child that was
-/// already waited for has no id, so its pid is not signalled once it is free.
 fn reap(io: std.Io, child: *std.process.Child) void {
     if (child.id) |pid| killGroup(pid);
     child.kill(io);
 }
 
-/// Reads at most `out.len` bytes. Null when the output is longer, or on a read error.
 fn readBounded(io: std.Io, file: std.Io.File, out: []u8) ?[]const u8 {
     var read_buf: [read_buf_bytes]u8 = undefined;
     var reader = file.readerStreaming(io, &read_buf);
@@ -162,7 +136,6 @@ fn traceFailure(step: []const u8, err: anyerror) void {
 
 const testing = std.testing;
 
-/// A fake `rex` script in its own tmp folder.
 const Fake = struct {
     tmp: testing.TmpDir,
     arena: std.heap.ArenaAllocator,
@@ -215,7 +188,6 @@ test "a rex call that prints more than the cap is refused" {
 
 test "a rex call that hangs past its deadline is killed with its group" {
     var cancel: std.atomic.Value(bool) = .init(false);
-    // The child keeps stdout open in a grandchild, so only a group kill ends the read.
     var fake = try Fake.create("#!/bin/sh\nsleep 30 &\nsleep 30\n");
     defer fake.deinit();
     var out: [64]u8 = undefined;

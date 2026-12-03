@@ -1,7 +1,3 @@
-// Screen to cells. The escaped history of one run is read line by line. A line
-// that carries a token (a word, "**", "===" or a backtick) is a row, and so is
-// a thematic break. A word's kind comes from its SGR style, calibrated once per
-// binary.
 
 export type ObsKind = "plain" | "bold" | "heading" | "mark" | "raw" | "other";
 export type ObsCell = { k: ObsKind; n: number; text: string };
@@ -83,7 +79,6 @@ function glyphsOf(line: string): Glyph[] {
 }
 
 const TOKEN = /w\d+|\*\*|===|`/;
-// A thematic break that fx draws for a line made of marks only.
 const RULE = /^\s*[─━═]{3,}\s*$/;
 
 function kindOf(style: Style, calibration: Calibration): ObsKind {
@@ -117,10 +112,6 @@ function cellsOf(glyphs: Glyph[], text: string, calibration: Calibration): ObsCe
   return cells;
 }
 
-/**
- * The assistant rows of one capture, in screen order. `history` counts the rows
- * that sit above a pane of `paneHeight` rows, in scrollback.
- */
 export function observedScreen(capture: string, calibration: Calibration, paneHeight: number): ObsScreen {
   const lines = capture.replace(/\n$/, "").split("\n");
   const historyLines = Math.max(0, lines.length - paneHeight);
@@ -142,7 +133,6 @@ export function observedScreen(capture: string, calibration: Calibration, paneHe
   return { rows, history };
 }
 
-/** The style of the first glyph of `word` on the screen, or undefined when it is not there. */
 export function styleOfWord(capture: string, word: string): Style | undefined {
   for (const line of capture.split("\n")) {
     const glyphs = glyphsOf(line);

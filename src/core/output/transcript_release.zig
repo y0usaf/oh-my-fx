@@ -10,14 +10,9 @@ pub const ToolTurnFloor = struct {
     start_byte: usize,
 };
 
-/// Activity-independent finality boundaries for one prepared transcript flow.
-/// `tool_turn_floors` is owned when populated and must be released with the
-/// allocator that created or cloned it.
 pub const Candidates = struct {
     mutation_pin_start: ?usize = null,
     assistant_tail_start: ?usize = null,
-    /// The first byte of the provisional tail. It is never final, whatever the
-    /// assistant tail's writability, because the tail is still changing.
     tail_start: ?usize = null,
     tool_turn_floors: []const ToolTurnFloor = &.{},
 
@@ -49,8 +44,6 @@ pub const State = struct {
         return next;
     }
 
-    /// Returns the earliest byte that is not final, or null when the entire
-    /// prepared flow may enter native terminal history.
     pub fn finality_floor(
         self: State,
         candidates: Candidates,
@@ -65,10 +58,6 @@ pub const State = struct {
         );
     }
 
-    /// Like `finality_floor`, ignoring non-tail floors strictly before
-    /// `min_non_tail_byte` that native terminal history has already crossed;
-    /// `tail_start` always applies because provisional tail rows never enter
-    /// native history.
     pub fn finality_floor_at_or_after(
         self: State,
         candidates: Candidates,
@@ -76,7 +65,6 @@ pub const State = struct {
         replaceable_start: ?usize,
         min_non_tail_byte: usize,
     ) ?usize {
-        // Append-only output is final except for the provisional tail, which is never final.
         if (self.policy == .append_only) return candidates.tail_start;
 
         var floor: ?usize = null;

@@ -12,9 +12,6 @@ function sse(events: Event[]) {
   return new Response(body, { headers: { "content-type": "text/event-stream" } });
 }
 
-// `input_tokens` leaves out the cached tokens, as the recorded server reports
-// them. This protocol counts thinking inside `output_tokens`, so `reasoning`
-// has no field of its own.
 function stream(model: string, blocks: Block[], stopReason: string, { input, output, cached = 0 }: Usage = defaultUsage) {
   const inputTokens = input - cached;
   return sse([
@@ -42,26 +39,19 @@ export function toolCompletion(model: string, name: string, args: unknown, callI
   return stream(model, [block], "tool_use");
 }
 
-// Not backed by a capture: the recorded server's models do not think. The
-// `thinking` block and its two delta types follow the public API reference.
 export function reasoningCompletion(model: string, reasoning: string, text: string, signature = "signature-local", usage?: Usage) {
   const thinking = { start: { type: "thinking", thinking: "" }, deltas: [{ type: "thinking_delta", thinking: reasoning }, { type: "signature_delta", signature }] };
   return stream(model, [thinking, textBlock(text)], "end_turn", usage);
 }
 
-// Not backed by a capture: no reply was recorded with the limit reached. The
-// `max_tokens` stop reason follows the public API reference.
 export function lengthCut(model: string) {
   return stream(model, [], "max_tokens");
 }
 
-// Not backed by a capture. The `refusal` stop reason follows the public API
-// reference: the model declines and sends no content.
 export function refusal(model: string) {
   return stream(model, [], "refusal");
 }
 
-// Only 404 was recorded. The other names follow the public API reference.
 const errorTypes: Record<number, string> = { 400: "invalid_request_error", 401: "authentication_error", 403: "permission_error", 404: "not_found_error", 413: "request_too_large", 429: "rate_limit_error", 529: "overloaded_error" };
 
 export function errorResponse(status: number, message: string) {
@@ -74,7 +64,6 @@ function textOf(content: unknown): string {
   return content.filter(block => block?.type === "text").map(block => block.text).join("\n\n");
 }
 
-// A tool result travels in a user message, but it is the tool's turn, not the user's.
 function isToolResult(message: any) {
   return Array.isArray(message.content) && message.content.length > 0 && message.content.every((block: any) => block?.type === "tool_result");
 }

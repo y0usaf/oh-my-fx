@@ -1,8 +1,3 @@
-//! The state a run starts from: its workspace, model, provider,
-//! credentials, permission mode, and settings, and the loaders that read
-//! them. The terminal app, `fx ask`, `fx acp`, and libfx all start from it,
-//! so it imports nothing from the screen.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -33,8 +28,6 @@ pub const StartupState = struct {
     workspace_root: []u8 = &.{},
     workspace_access: workspace_access.WorkspaceAccess = .{},
     credential: ?credentials.Credential = null,
-    /// Set instead of `credential` when the interactive launch leaves a
-    /// Keychain-backed credential to be resolved after the first frame.
     deferred_credential: ?auth_runtime.StartupCredentialRequest = null,
     credential_load_failure: ?credentials.LoadFailure = null,
     auth_mode: credentials.AuthMode = .local,
@@ -55,8 +48,6 @@ pub const StartupState = struct {
     max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
     auto_compact_percent: u8 = compactor.default_percent,
     context_limits: config_runtime.context_limits.Values = .{},
-    /// Where built-in tools are offered, from the settings files; a host
-    /// applies `--tool-placement` over it.
     tool_placement: config_runtime.tool_placement.Overrides = .{},
     context_enabled: bool = true,
     fast_mode: bool = false,
@@ -75,46 +66,28 @@ pub const StartupState = struct {
     prompt_history_store_allowed: bool = true,
     config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
     effort: types.ReasoningEffort = .auto,
-    /// Owned gateway provider slugs in preference order; empty leaves routing
-    /// to the gateway.
     provider_order: [][]const u8 = &.{},
     provider_strict: bool = false,
-    /// Resolved review-model override for automatic permission review. Owned;
-    /// empty keeps the reviewer's compiled default.
     review_model: []u8 = &.{},
     first_call_tool_choice: types.ToolChoice = .auto,
     statusline_context: bool = false,
     statusline_session: bool = false,
     statusline_workspace: bool = false,
     session_title_generation: bool = true,
-    /// Resolved `cache_warming` preference.
     cache_warming: bool = true,
-    /// Resolved `rex_session_rename` preference.
     rex_session_rename: bool = true,
-    /// Resolved `message_background` preference.
     message_background: bool = false,
     notification_turn_end: bool = false,
-    /// `experimental.workspace_capture`: capture the repository at each
-    /// turn's start and end.
     workspace_capture: bool = false,
-    /// `experimental.sandbox_execution`: run the shell commands that the
-    /// sandbox config places in a sandbox.
     sandbox_execution: bool = false,
-    /// `experimental.monitor`: offer the monitor tool.
     monitor: bool = false,
-    /// Resolved `sandbox_team` slug from the profile; empty when unset or rejected.
     sandbox_team: []u8 = &.{},
-    /// Resolved `sandbox_project` name from the profile; empty when unset or rejected.
     sandbox_project: []u8 = &.{},
     notification_attention_required: bool = false,
     notification_max: bool = false,
     experimental_hooks: bool = false,
     theme_monitor_enabled: bool = false,
     theme: ?[]const u8 = null,
-    /// `shortcuts` from the profile, read by the same settings load as the rest.
-    /// Heap-allocated only when the profile defines shortcuts so `StartupState`
-    /// stays ~1 KiB instead of embedding a 38 KiB map. Owned by `StartupState`
-    /// and freed in `deinit`.
     personal_shortcuts: ?*shortcut_rules.Map = null,
     theme_source: shared_theme.PinnedSource = .{},
 
@@ -188,9 +161,6 @@ pub const StartupState = struct {
         return value;
     }
 
-    /// Applies an interactive launch `--model` override. Like FX_MODEL, it
-    /// marks a process override and drops compiled-default fast mode; an
-    /// explicit --fast restores fast separately in applyLaunchTurnOverrides.
     pub fn applyLaunchModelOverride(self: *StartupState, alloc: Allocator, model: []const u8) !void {
         const owned = try alloc.dupe(u8, model);
         if (self.selected_model.len > 0) alloc.free(self.selected_model);
@@ -202,14 +172,10 @@ pub const StartupState = struct {
         }
     }
 
-    /// Applies per-launch turn overrides after session preferences are
-    /// configured, so they shape runtime state without rewriting persistence.
     pub fn applyLaunchTurnOverrides(self: *StartupState, effort: ?types.ReasoningEffort, fast: ?bool, ultrafast: ?bool) void {
         if (effort) |value| self.effort = value;
         if (fast) |value| {
             self.fast_mode = value;
-            // An explicit --fast is bound to the launch model selection so the
-            // footer indicator reflects it; --no-fast clears the binding.
             self.fast_mode_model_bound = value;
         }
         if (ultrafast) |value| {
@@ -219,9 +185,6 @@ pub const StartupState = struct {
         if (self.ultrafast_mode) self.fast_mode = false;
     }
 
-    /// Applies per-launch `--provider-order`/`--provider-strict` flags. Like
-    /// the turn overrides, flags shape this launch only and never rewrite
-    /// stored settings.
     pub fn applyLaunchProviderRouting(self: *StartupState, alloc: Allocator, order: ?[]const []const u8, strict: ?bool) !void {
         if (order) |slugs| {
             const owned = try alloc.alloc([]const u8, slugs.len);
@@ -249,14 +212,12 @@ pub const StartupState = struct {
         return value;
     }
 
-    /// Moves the owned review-model override out; caller owns the bytes.
     pub fn takeReviewModel(self: *StartupState) []u8 {
         const value = self.review_model;
         self.review_model = &.{};
         return value;
     }
 
-    /// Moves the held custom-theme source (and any mod pin) out.
     pub fn takeThemeSource(self: *StartupState) shared_theme.PinnedSource {
         const value = self.theme_source;
         self.theme_source = .{};
@@ -264,7 +225,6 @@ pub const StartupState = struct {
     }
 };
 
-/// Where `fx status` found the selected model.
 pub const ModelOrigin = enum {
     env,
     settings,
@@ -291,7 +251,6 @@ pub const StartupStatus = struct {
     selected_model: []const u8,
     owned_selected_model: ?[]u8 = null,
     model_origin: ModelOrigin = .default,
-    /// The reasoning effort a new session starts with, as `StartupState` resolves it.
     effort: types.ReasoningEffort = .auto,
     ultrafast_mode: bool = false,
     auth: auth_runtime.StatusSnapshot = .{},
@@ -299,7 +258,6 @@ pub const StartupStatus = struct {
     agent_step_limit: usize,
     update_channel: update_target.Channel = .stable,
     config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
-    /// Resolved `experimental.hooks`; `fx status` and `fx doctor` report the hooks state with it.
     experimental_hooks: bool = false,
 
     pub fn deinit(self: *StartupStatus, alloc: Allocator) void {
@@ -348,10 +306,6 @@ pub fn loadStartupStateWithAuthMode(
     return loadStartupStateForRun(alloc, transport, secret_store, default_model, default_agent_step_limit, auth_mode, null, null);
 }
 
-/// `provider_override` is the run's `--provider`; it wins over FX_PROVIDER and
-/// settings and binds configured provider names like the launch flag does.
-/// `model_override` is the run's `--model`. It stands in for a provider without
-/// a saved model; callers still apply it over the selected or resumed model.
 pub fn loadStartupStateForRun(
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -365,8 +319,6 @@ pub fn loadStartupStateForRun(
     return loadStartupStateForRunWithOverrides(alloc, transport, secret_store, default_model, default_agent_step_limit, auth_mode, provider_override, model_override, &.{});
 }
 
-/// `loadStartupStateForRun` with one run's `--config` values applied as the top
-/// settings layer (`fx ask --config key=value`).
 pub fn loadStartupStateForRunWithOverrides(
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -449,9 +401,6 @@ pub fn loadCatalogStartupStateWithAuthMode(
     return loadStartupStateFromOwnedWorkspace(alloc, oauth_transport.unavailable_provider, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .stored, provider_override, model_override);
 }
 
-/// The interactive launch counterpart of `loadCatalogStartupStateWithAuthMode`:
-/// a credential that would be read from the macOS Keychain is left in
-/// `deferred_credential` so the caller can resolve it after the first frame.
 pub fn loadInteractiveStartupState(
     alloc: Allocator,
     secret_store: host.SecretStore,
@@ -560,14 +509,8 @@ fn loadStartupStateForWorkspace(alloc: Allocator, workspace_root: []const u8, de
 
 const CredentialLoadMode = credentials.LoadMode;
 
-/// Whether a launch credential stored in the macOS Keychain is read during
-/// startup or left in `StartupState.deferred_credential` for the caller.
 const KeychainRead = enum { blocking, deferred };
 
-/// Reading the Keychain spawns a helper process that dominates launch time,
-/// so only lookups that can reach it are worth resolving after the first
-/// frame. An environment credential wins precedence without touching the
-/// Keychain, and other providers read profile files.
 fn keychainReadDeferrable(
     is_macos: bool,
     keychain_disabled: bool,
@@ -634,14 +577,11 @@ fn loadStartupStateWithKeychainRead(
     defer detailed.deinit(alloc);
     try config_runtime.applySettingOverrides(alloc, &detailed.settings, settings_overrides);
     const settings = &detailed.settings;
-    // A malformed process override must never silently fall through to a
-    // potentially paid profile preference, regardless of credential mode.
     for (detailed.diagnostics) |diagnostic| {
         if (diagnostic.cause == .invalid_ultrafast_mode_override) {
             return error.InvalidUltrafastOverride;
         }
     }
-    // A rejected local profile cannot safely identify the destination of model data.
     if (auth_mode == .local) for (detailed.diagnostics) |diagnostic| {
         if (diagnostic.layer != .user) continue;
         switch (diagnostic.cause) {
@@ -664,12 +604,8 @@ fn loadStartupStateWithKeychainRead(
         &.{},
         false,
     );
-    // Skill authority checks run across discovery, refresh, and the skill tool,
-    // so the profile setting is installed process-wide like the env var.
     try skill_runtime.setConfiguredSymlinkAuthorities(settings.skill_symlink_authorities orelse &.{});
 
-    // A launch --provider override must bind configured provider names against
-    // the registry just like the settings and FX_PROVIDER paths do.
     const bound_override = if (provider_override) |override|
         try override.bind(settings.providers orelse .{})
     else
@@ -724,10 +660,6 @@ fn loadStartupStateWithKeychainRead(
     return state;
 }
 
-/// Turns merged settings into the values a run uses, defaults and `FX_*`
-/// overrides included. The session and `fx config get` both read settings
-/// through it, so the two can't disagree. Call it with `state.agent_step_limit`
-/// holding the default and `state.model_source` already set.
 pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const config_runtime.DetailedSettings) !void {
     const settings = &detailed.settings;
     state.prompt_history_enabled = settings.prompt_history_enabled orelse true;
@@ -807,7 +739,6 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.experimental_hooks = settings.experimental_hooks orelse false;
 }
 
-/// `FX_THEME`, which beats the `theme` setting. An empty value counts as unset.
 pub fn themeEnvOverride() ?[]const u8 {
     const value = io_mod.getenv("FX_THEME") orelse return null;
     return if (value.len > 0) value else null;
@@ -843,9 +774,6 @@ fn loadPermissionMode(configured: ?PermissionMode) PermissionMode {
     return config_runtime.parsePermissionMode(mode) orelse fallback;
 }
 
-/// The permission mode startup would load now, including `FX_PERMISSION_MODE`.
-/// Long-running hosts read it when a session starts, so a mode saved by
-/// another fx process since startup applies. `home_dir` defaults to `HOME`.
 pub fn loadSavedPermissionMode(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8) !PermissionMode {
     var paths = if (home_dir) |home|
         try config_runtime.discoverPathsFromHome(alloc, home, workspace_root)
@@ -932,7 +860,6 @@ test "loadStartupState starts Codex from FX_PROVIDER and FX_MODEL without a save
     try std.testing.expectEqualStrings("gpt-env", state.configured_model);
     try std.testing.expectEqual(config_runtime.ModelSource.process_override, state.model_source);
 
-    // A blank FX_MODEL is no model at all, so the setup error still surfaces.
     var blank_env = try TestEnv.install(std.testing.allocator, &.{
         .{ .key = "HOME", .value = home_root },
         .{ .key = "FX_PROVIDER", .value = "codex" },
@@ -962,8 +889,6 @@ test "loadStartupState seeds a provider without a saved model from the launch --
     });
     defer env.deinit();
 
-    // fx --provider codex --model gpt-flag from a Gateway-only profile: the
-    // flag outranks FX_MODEL as the seeded preference; callers apply it last.
     var state = try loadStartupStateFromOwnedWorkspace(
         alloc,
         oauth_transport.unavailable_provider,
@@ -1439,7 +1364,6 @@ test "only a Keychain-backed Gateway credential is deferred past the first frame
     try std.testing.expect(keychainReadDeferrable(true, false, .gateway, .fx_login, false));
     try std.testing.expect(keychainReadDeferrable(true, false, .gateway, .stored_key, true));
     try std.testing.expect(keychainReadDeferrable(true, false, .gateway, null, false));
-    // An environment credential wins automatic precedence without the Keychain.
     try std.testing.expect(!keychainReadDeferrable(true, false, .gateway, null, true));
     try std.testing.expect(!keychainReadDeferrable(true, false, .gateway, .ai_gateway_api_key, false));
     try std.testing.expect(!keychainReadDeferrable(true, false, .gateway, .vercel_oidc_token, false));
@@ -1463,7 +1387,6 @@ test "interactive launch leaves a Keychain credential unresolved for the caller"
     defer alloc.free(home_root);
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace_root);
-    // The real Keychain stays off; the fake store below reports it enabled.
     var env = try TestEnv.install(alloc, &.{
         .{ .key = "HOME", .value = home_root },
         .{ .key = "FX_PROVIDER", .value = "" },
@@ -1483,7 +1406,6 @@ test "interactive launch leaves a Keychain credential unresolved for the caller"
             try std.testing.expectEqual(@as(?credentials.Source, .fx_login), request.preferred);
             try std.testing.expectEqual(credentials.FxLoginReadStatus.not_attempted, state.fx_login_status);
         } else {
-            // Test builds keep the fx login in the profile, where it is absent.
             try std.testing.expect(state.deferred_credential == null);
             try std.testing.expectEqual(credentials.FxLoginReadStatus.absent, state.fx_login_status);
         }

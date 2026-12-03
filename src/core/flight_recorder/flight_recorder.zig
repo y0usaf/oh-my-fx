@@ -1,23 +1,17 @@
-//! Front door for the flight recorder. Outside code imports only this file.
-
 const std = @import("std");
 const testing = std.testing;
 
 pub const format = @import("format.zig");
 pub const reader = @import("reader.zig");
-/// The eviction summary (`gaps.json`). Readers of a folder load it and skip the segments it counts.
 pub const gaps = @import("gaps.zig");
-/// File names, parsing, and bounded reads of segment files, shared by the writer and every reader.
 pub const segment = @import("segment.zig");
 const test_support = @import("test_support.zig");
 const writer = @import("writer.zig");
 
 pub const Result = reader.Result;
 pub const read = reader.read;
-/// Defaults shared with the lab, so the test program cannot drift from the writer.
 pub const default_max_session_bytes = writer.max_session_bytes;
 pub const default_sync_interval_ms = writer.sync_interval_ms;
-/// The wake word a recorder thread parks on. Test scripts read it to know that the thread is parked.
 pub const wake_state_waiting = writer.wake_state_waiting;
 
 pub const Options = struct {
@@ -37,9 +31,6 @@ pub const Options = struct {
     test_ctx: ?*anyopaque = null,
 };
 
-/// Failures the recorder thread counted and recovered from. Each counts one failed step.
-/// `prealloc_failures` counts each segment the recorder could not create or track.
-/// `startup_dropped` counts events emitted before segment 0 existed that did not fit the startup buffer.
 pub const Stats = struct {
     sync_failures: u64,
     evict_failures: u64,
@@ -98,23 +89,17 @@ fn readFileBytes(gpa: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, name: []co
     return segment.readFileBounded(gpa, dir, io, name, segment.max_file_bytes);
 }
 
-/// Owns a test's recorder: stops it once and frees it once, at the test's
-/// own stop or, when a step fails first, at the end of the test, so its
-/// thread never outlives the test (RULES R3.9).
 const RecorderOwner = struct {
     rec: *Recorder,
     writer_stopped: bool = false,
     freed: bool = false,
 
-    /// Stops the writer and keeps the recorder, so its stats can still be read.
     fn stopWriter(self: *RecorderOwner) void {
         if (self.writer_stopped) return;
         self.writer_stopped = true;
         self.rec.inner.stop();
     }
 
-    /// Stops the writer if it still runs, then frees the recorder, as
-    /// `Recorder.stop` does.
     fn stop(self: *RecorderOwner) void {
         if (self.freed) return;
         self.stopWriter();
@@ -184,8 +169,6 @@ fn expectContiguousSegmentIndices(indices: []u64) !void {
     }
 }
 
-/// Half of the fewest segments that `events` frames of `payload_len` bytes can fill. The half
-/// leaves slack for the segments the recorder does not fill to the brim.
 fn minSealedSegments(events: usize, payload_len: usize, segment_bytes: usize) usize {
     const frame_bytes = format.frameBytes(payload_len);
     const usable_bytes = segment_bytes - format.segment_header_bytes;
@@ -194,19 +177,14 @@ fn minSealedSegments(events: usize, payload_len: usize, segment_bytes: usize) us
 
 const max_next_segment_yields: usize = 10_000_000;
 
-/// `next` is ready when it is set and is not `current`: during a switch, `next == current` until the winner clears it.
 fn nextSegmentReady(rec: *Recorder) bool {
     const next = rec.inner.next.load(.acquire) orelse return false;
     return next != rec.inner.current.load(.acquire);
 }
 
-/// Called by a producer before each emit. It yields while the recorder has no next segment ready,
-/// so no producer fills a segment before the recorder can switch to the next one. The yield count
-/// is bounded: a recorder that never prepares one lets the test return and fail on its drop count.
 fn yieldUntilNextSegmentReady(rec: *Recorder) void {
     var yields: usize = 0;
     while (!nextSegmentReady(rec) and yields < max_next_segment_yields) : (yields += 1) {
-        // A failed yield only skips a scheduling hint, so the producer does not depend on it.
         std.Thread.yield() catch {};
     }
 }
@@ -237,24 +215,17 @@ test "two threads emit 10000 events each across small segments without loss" {
                 yieldUntilNextSegmentReady(r);
                 r.emit(7, tid, &buf);
                 if (i % 500 == 0) {
-                    // A failed yield only skips a scheduling hint, so the producers do not depend on it.
                     std.Thread.yield() catch {};
                 }
             }
         }
     };
 
-    // The recorder's writer runs until this block ends: the workers join first,
-    // then it stops once, on every path, before the folder is removed or an
-    // assertion fails. Nothing below uses `rec`.
     {
         defer rec.stop();
-        // Wait until seg0 is active so startup buffer does not drop small-segment overflows.
         while (rec.inner.current.load(.acquire) == null) {
             try std.Thread.yield();
         }
-        // Both workers join once when this block ends, so a failing step below
-        // cannot join one twice.
         {
             const t1 = try std.Thread.spawn(.{}, Worker.run, .{ rec, 1 });
             defer t1.join();
@@ -380,7 +351,6 @@ test "cap writes the summary before unlinking oldest sealed segment and never re
             _ = self.dir.statFile(self.io, gap_name, .{}) catch return;
             _ = self.dir.statFile(self.io, seg_name, .{}) catch return;
             self.saw_seg_while_gap_present = true;
-            // The summary already counts segment 0 when the hook runs, before its file is unlinked.
             var summary = gaps.Summary.load(testing.allocator, self.dir, self.io) catch return;
             defer summary.deinit(testing.allocator);
             self.names_segment_zero = summary.skips(0xDEF0, 0);
@@ -441,7 +411,6 @@ test "cap writes the summary before unlinking oldest sealed segment and never re
     }
     try testing.expect(seg_indices.items.len >= 1);
 
-    // The summary counts segment 0 as evicted, and once segment 0 is unlinked its watermark is cleared.
     var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
     defer summary.deinit(testing.allocator);
     try testing.expect(summary.segments >= 1);
@@ -492,16 +461,11 @@ test "four producers stress tiny segments and fast sealing" {
     };
 
     var threads: [thread_count]std.Thread = undefined;
-    // The recorder's writer runs until this block ends: the workers join first,
-    // then it stops once, on every path, before the folder is removed or an
-    // assertion fails. Nothing below uses `rec`.
     {
         defer rec.stop();
         while (rec.inner.current.load(.acquire) == null) {
             try std.Thread.yield();
         }
-        // Every worker joins once when this block ends, so a failing step below
-        // cannot join one twice.
         {
             var started: usize = 0;
             defer for (threads[0..started]) |t| t.join();
@@ -753,9 +717,6 @@ test "failed seals do not grow the folder past max_session_bytes" {
     try testing.expectEqual(@as(u64, cap_test_events), totals.frames + totals.dropped);
 }
 
-/// The events a folder accounts for, counted as a reader counts them: each live file the summary has not counted,
-/// plus the summary's own totals. A segment the summary counts is never counted again, even while its file remains.
-/// A torn frame is an event too: it was reserved and then broken, and the reader reports it apart from the holes.
 fn accountedEvents(dir: std.Io.Dir) !u64 {
     var summary = try gaps.Summary.loadOrFresh(testing.allocator, dir, testing.io);
     defer summary.deinit(testing.allocator);
@@ -779,7 +740,6 @@ test "eviction after drops keeps the dropped count in the summary" {
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
 
-    // Instance A: segment 0 holds 45 frames and drops the other 15, because no next segment is ever prepared.
     const first = try Recorder.start(testing.allocator, .{
         .folder = tmp.dir,
         .io = testing.io,
@@ -793,7 +753,6 @@ test "eviction after drops keeps the dropped count in the summary" {
     for (0..60) |_| first.emit(1, 1, payload);
     first_owner.stop();
 
-    // Instance B: the cap of three segments makes eviction remove A's segment 0, which holds the drops.
     const second = try Recorder.start(testing.allocator, .{
         .folder = tmp.dir,
         .io = testing.io,
@@ -822,7 +781,6 @@ test "a crash between the eviction summary and the unlink does not count a segme
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
 
-    // The first unlink fails, which leaves an evicted segment on disk exactly as a crash after the summary would.
     const rec = try Recorder.start(testing.allocator, .{
         .folder = tmp.dir,
         .io = testing.io,
@@ -888,7 +846,6 @@ test "a sealed segment the reader cannot parse is evicted and counted as unreada
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
 
-    // A sealed segment whose bytes are not a segment. It is created first, so eviction reaches it first.
     const corrupt_instance: u64 = 0x5301;
     var corrupt_name_buf: [segment.name_buf_bytes]u8 = undefined;
     const corrupt_name = segment.sealedFileName(&corrupt_name_buf, corrupt_instance, 0);
@@ -922,8 +879,6 @@ test "a sealed segment the reader cannot parse is evicted and counted as unreada
 
     try testing.expect(!fileExists(tmp.dir, corrupt_name));
 
-    // The summary counts the evicted file as unreadable: its counts are unknown, so it adds none. The readable
-    // segments evicted with it are still counted.
     var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
     defer summary.deinit(testing.allocator);
     try testing.expectEqual(@as(u64, 1), summary.unreadable);
@@ -956,12 +911,10 @@ test "a session cap below three segments is refused at start" {
 }
 
 const switch_pause_segment_bytes: usize = 4096;
-/// Frames of a 32-byte payload that fit in a 4096-byte segment: (4096 - 64) / 88 rounded down.
 const switch_pause_frames_per_segment: usize = 45;
 const switch_pause_events: usize = 60;
 const switch_pause_main_events: usize = 5;
 
-/// Holds the first switch winner between its two stores until the test releases it.
 const SwitchPause = struct {
     consumed: std.atomic.Value(bool) = .init(false),
     paused: std.atomic.Value(bool) = .init(false),
@@ -972,7 +925,6 @@ const SwitchPause = struct {
         if (self.consumed.swap(true, .acq_rel)) return;
         self.paused.store(true, .release);
         while (!self.released.load(.acquire)) {
-            // A failed yield only skips a scheduling hint, so the pause does not depend on it.
             std.Thread.yield() catch {};
         }
     }
@@ -1006,12 +958,9 @@ test "a switch paused before its next store still lets the recorder prepare the 
         .on_switch_gap_for_test = SwitchPause.holdFirstSwitch,
         .test_ctx = &pause,
     });
-    // The recorder stops once, and the worker is let go and joined once,
-    // on every way out of these blocks.
     const stats = blk: {
         defer rec.stop();
         while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
-        // The first tick may still be finishing its seal and sync steps, so wait for it to end before the paused tick.
         try waitForTicks(rec, 1);
         {
             const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
@@ -1046,8 +995,6 @@ test "stopping while a switch is paused before its next store keeps the current 
         .test_ctx = &pause,
     });
     defer testing.allocator.destroy(rec);
-    // The recorder is stopped once, by the stopper thread or here, and each
-    // thread is let go and joined once, on every way out of these blocks.
     {
         var stopper: ?std.Thread = null;
         defer if (stopper) |thread| thread.join() else rec.inner.stop();
@@ -1061,7 +1008,6 @@ test "stopping while a switch is paused before its next store keeps the current 
                 rec.emit(1, 2, "0123456789abcdef0123456789abcdef");
             }
 
-            // The stop takes `next` out, then waits for the paused switch to finish with its segment.
             stopper = try std.Thread.spawn(.{}, stopWriter, .{&rec.inner});
             while (rec.inner.next.load(.acquire) != null) try std.Thread.yield();
         }
@@ -1075,7 +1021,6 @@ test "stopping while a switch is paused before its next store keeps the current 
     );
 }
 
-/// Holds the recorder inside `sealReadySegments`, between its two loads, once the test arms it.
 const ScanPause = struct {
     armed: std.atomic.Value(bool) = .init(false),
     paused: std.atomic.Value(bool) = .init(false),
@@ -1086,7 +1031,6 @@ const ScanPause = struct {
         if (!self.armed.load(.acquire)) return;
         if (self.paused.swap(true, .acq_rel)) return;
         while (!self.released.load(.acquire)) {
-            // A failed yield only skips a scheduling hint, so the pause does not depend on it.
             std.Thread.yield() catch {};
         }
     }
@@ -1114,8 +1058,6 @@ test "a seal scan never seals the segment a switch made current between its two 
     });
     var rec_owner: RecorderOwner = .{ .rec = rec };
     defer rec_owner.stop();
-    // Runs before the stop: a scan the test still holds goes on, so the stop
-    // does not wait for it for ever.
     defer pause.released.store(true, .release);
     while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
     try waitForTicks(rec, 1);
@@ -1125,7 +1067,6 @@ test "a seal scan never seals the segment a switch made current between its two 
     rec.inner.wake();
     try waitForFlag(&pause.paused);
 
-    // This thread's emits fill segment 0 and switch to the prepared segment 1 while the recorder is held.
     for (0..switch_pause_frames_per_segment + 1) |_| {
         rec.emit(1, 1, "0123456789abcdef0123456789abcdef");
     }
@@ -1135,7 +1076,6 @@ test "a seal scan never seals the segment a switch made current between its two 
     var open_name_buf: [segment.name_buf_bytes]u8 = undefined;
     const current_open_name = segment.openFileName(&open_name_buf, instance, 1);
     if (!fileExists(tmp.dir, current_open_name)) {
-        // Stop before any emit: the segment is already sealed and unmapped, so writing to it would crash.
         rec_owner.stop();
         return error.CurrentSegmentSealed;
     }
@@ -1183,7 +1123,6 @@ test "events emitted before segment 0 exists are counted in stats once the start
     }
     rec.inner.stop();
 
-    // Segment 0 never existed, so no event reached a segment: the buffered ones are counted as dropped at stop.
     const stats = rec.stats();
     try testing.expect(stats.startup_dropped > 0);
     try testing.expectEqual(emitted, stats.startup_dropped);
@@ -1197,7 +1136,6 @@ test "a full segment keeps its offset within one frame of capacity and its commi
     const frames_that_fit = (switch_pause_segment_bytes - format.segment_header_bytes) / frame_bytes;
     const drops: u64 = 5000;
 
-    // No next segment is ever prepared, so once segment 0 is full every later emit is a drop.
     const rec = try Recorder.start(testing.allocator, .{
         .folder = tmp.dir,
         .io = testing.io,
@@ -1226,7 +1164,6 @@ test "a full segment keeps its offset within one frame of capacity and its commi
 test "a segment size whose frame count could wrap the 24-bit count is refused at start" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    // One more frame of the smallest size than the 24-bit count holds. Segment 0 is never created here.
     const too_big: usize = (@as(usize, format.max_cursor_count) + 1) * format.frameBytes(0);
 
     var rec: Recorder = undefined;
@@ -1297,9 +1234,6 @@ test "stop while producers still emit before segment 0 keeps every event counted
     };
     var threads: [2]std.Thread = undefined;
     {
-        // The recorder stops once while the producers still emit, and each
-        // started producer is joined once after it, on every way out of this
-        // block.
         var started: usize = 0;
         defer for (threads[0..started]) |t| t.join();
         defer rec.inner.stop();
@@ -1329,7 +1263,6 @@ test "a failed seal at stop is counted, and its events stay readable in the open
     rec.emit(1, 1, "stop-time-seal");
     rec.emit(1, 1, "stop-time-seal");
 
-    // Stop the writer directly so the stats are read after the stop-time seal and before the recorder is freed.
     rec_owner.stopWriter();
     const stats = rec.stats();
     rec_owner.stop();
@@ -1346,7 +1279,6 @@ test "a failed seal at stop is counted, and its events stay readable in the open
     try testing.expectEqual(@as(usize, 2), res.frames.items.len);
 }
 
-/// Writes one sealed segment holding one committed frame, the way a finished run leaves its last segment.
 fn writeSealedSegment(dir: std.Io.Dir, instance: u64, index: u64, payload: []const u8) !void {
     const seg = try segment.Segment.create(testing.allocator, dir, testing.io, instance, index, 4096, 0, false);
     const offset = format.segment_header_bytes;
@@ -1486,8 +1418,6 @@ test "a summary that cannot be read fails the pass closed, and a later pass clea
     var rec_owner: RecorderOwner = .{ .rec = rec };
     defer rec_owner.stop();
     try waitForTicks(rec, 1);
-    // A directory with a file in it where the summary goes: the next pass cannot read it, and cannot replace it, since
-    // an empty directory is removed and replaced. The file is removed later, so the directory can be removed too.
     try tmp.dir.createDir(testing.io, gaps.file_name, .default_dir);
     try test_support.writeFile(tmp.dir, testing.io, gaps.file_name ++ "/inside.txt", "keep");
     try tickAndWait(rec);
@@ -1520,7 +1450,6 @@ test "an empty directory at gaps.json stays while a directory blocks its tempora
     var rec_owner: RecorderOwner = .{ .rec = rec };
     defer rec_owner.stop();
     try waitForTicks(rec, 1);
-    // An empty directory where the summary goes, and a directory at its temporary name, so every write fails.
     try tmp.dir.createDir(testing.io, gaps.file_name, .default_dir);
     try tmp.dir.createDir(testing.io, gaps.file_name ++ ".tmp", .default_dir);
     try tickAndWait(rec);
@@ -1560,7 +1489,6 @@ test "a summary the pass cannot open for a permission reason fails the pass clos
     const size_before = (try file.stat(testing.io)).size;
     try file.setPermissions(testing.io, .fromMode(0));
     file.close(testing.io);
-    // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
     const refused = try test_support.fileModeRefuses(tmp.dir, testing.io, gaps.file_name);
     if (!refused) {
         rec_owner.stop();
@@ -1578,7 +1506,6 @@ test "a summary the pass cannot open for a permission reason fails the pass clos
     try testing.expectEqual(size_before, stat.size);
 }
 
-/// How a worker in these tests ended: its recorder ran under the cap or over it, or one of its steps failed.
 const WorkerOutcome = enum { ok, over_cap, start_failed, wait_failed, tick_failed };
 
 var fifo_start_state: test_support.Outcome(WorkerOutcome) = .{};
@@ -1605,7 +1532,6 @@ test "a FIFO named gaps.json does not stop the recorder from starting, and the f
     defer tmp.cleanup();
     try test_support.makeFifo(tmp.dir, gaps.file_name);
 
-    // Start runs on a worker so that a start which waits for a writer fails the test instead of hanging it.
     const worker = try std.Thread.spawn(.{}, startIntoState, .{ tmp.dir, testing.io });
     worker.detach();
     try testing.expectEqual(WorkerOutcome.ok, try fifo_start_state.wait(testing.io, 5000));
@@ -1662,7 +1588,6 @@ test "links, sockets, and directories named like segments stay untouched through
     defer folder.close(testing.io);
     try test_support.writeFile(tmp.dir, testing.io, "victim.txt", "SECRET_VICTIM_DATA");
 
-    // A watermark for instance 0x5f01 through segment 2 makes eviction look at each name below.
     var summary: gaps.Summary = .{};
     defer summary.deinit(testing.allocator);
     try summary.addEvicted(testing.allocator, 0x5f01, 0, .{ .events = 1, .frames = 1 });
@@ -1691,8 +1616,6 @@ const HostileSummary = enum { link_outside, link_loop, link_dangling, socket, fi
 const hostile_victim_bytes = "{\"version\":1,\"segments\":9,\"events\":777}";
 var hostile_outcomes = [_]test_support.Outcome(WorkerOutcome){ .{}, .{}, .{}, .{}, .{}, .{}, .{} };
 
-/// Starts a recorder on `folder` and waits for its first tick. The outcome is `ok` when the tick ran under the cap,
-/// `over_cap` when the pass ended over it, `start_failed` when the start failed, and `wait_failed` when waiting failed.
 fn startAndTickInto(folder: std.Io.Dir, io: std.Io, outcome: *test_support.Outcome(WorkerOutcome)) void {
     const rec = Recorder.start(testing.allocator, .{
         .folder = folder,
@@ -1732,8 +1655,6 @@ fn placeHostileSummary(kind: HostileSummary, folder: std.Io.Dir, io: std.Io) !vo
     }
 }
 
-/// Places a hostile `gaps.json` in a folder beside a file outside it, starts a recorder, and expects the first tick
-/// to replace the hostile entry with a summary that counts it as unreadable.
 fn expectHostileSummaryReplaced(kind: HostileSummary) !void {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1801,9 +1722,6 @@ test "a FIFO named like a sealed or an open segment is skipped by eviction, and 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    // A watermark for instance 0x5d01 through segment 0 makes eviction name the FIFO that holds that segment's name,
-    // and the open-file name of instance 0x5d02 is a dead run's leftover. A regular file of another instance is over
-    // the cap, so the pass runs and lists every entry of the folder, FIFOs included.
     var summary: gaps.Summary = .{};
     defer summary.deinit(testing.allocator);
     try summary.addEvicted(testing.allocator, 0x5d01, 0, .{ .events = 1, .frames = 1 });
@@ -1833,8 +1751,6 @@ test "a directory or symlink named like a watermarked segment is never removed, 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    // A watermark for instance 0x5c01 through segment 1. A directory holds the name of segment 0, and a symlink the
-    // name of segment 1, so each one is a watermarked name that is not a regular file.
     var summary: gaps.Summary = .{};
     defer summary.deinit(testing.allocator);
     try summary.addEvicted(testing.allocator, 0x5c01, 0, .{ .events = 1, .frames = 1 });
@@ -2027,7 +1943,6 @@ test "stale .open files of dead instances do not wedge the cap" {
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
 
-    // Three runs that stopped with their seal failing. Each leaves its current segment as an `.open` file with two events.
     for (0..3) |k| {
         const dead = try Recorder.start(testing.allocator, .{
             .folder = tmp.dir,

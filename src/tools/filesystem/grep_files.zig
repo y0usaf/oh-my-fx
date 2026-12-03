@@ -26,7 +26,6 @@ const OutputMode = enum {
     count,
 };
 
-/// Typed input for the built-in grep_files tool.
 pub const Input = struct {
     pattern: []u8,
     path: []u8,
@@ -54,7 +53,6 @@ pub const Input = struct {
     }
 };
 
-/// Decodes grep_files JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "grep_files" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
@@ -146,17 +144,12 @@ pub fn validate(_: tool_dispatch.DispatchContext, _: tool_dispatch.ToolInput) to
     return null;
 }
 
-/// Searches the resolved root and returns an owned tool result body.
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const result = try callWithOps(ctx, erased, .{});
     holdForTest();
     return result;
 }
 
-// Only tests set `FX_TEST_GREP_RELEASE`, such as
-// `tests/e2e/tui-interrupt-recovery.test.ts`: a finished search then waits
-// until the file it names exists, so the test can cancel the turn while the
-// tool is still running. The libfx artifacts leave it out.
 fn holdForTest() void {
     if (comptime build_options.libfx) return;
     const release_path = io_mod.getenvAbsolutePath("FX_TEST_GREP_RELEASE") orelse return;
@@ -221,9 +214,6 @@ const SearchOutcome = union(enum) {
 fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput, ops: CallOps) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
 
-    // The scan and the per-call work use the scratch allocator, so each search
-    // returns its memory when it ends; only the result body comes from
-    // `ctx.allocator`.
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
@@ -377,8 +367,6 @@ fn writeMatchWithContext(
 }
 
 fn readContextContent(arena: Allocator, absolute_path: []const u8) !?[]const u8 {
-    // Follow a final symlink as the match read does, but refuse a FIFO or other
-    // non-regular file swapped in after the match without a blocking open.
     var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), absolute_path, .follow) catch return null;
     defer file.close(io_mod.getIo());
     const content = io_mod.readFileToEnd(arena, &file, context_file_byte_cap + 1) catch return null;
@@ -431,7 +419,6 @@ fn writeMatchLine(
     try writeClippedLine(arena, writer, match.line, max_read_file_line_len);
 }
 
-// File text can hold escape sequences that the terminal would act on (RULES.md R4.6).
 fn writeClippedLine(arena: Allocator, writer: *std.Io.Writer, line: []const u8, max_read_file_line_len: usize) !void {
     const clipped_len = text_utils.utf8BackwardBoundary(line, max_read_file_line_len);
     var safe_line: std.ArrayList(u8) = .empty;
@@ -510,7 +497,6 @@ fn writeGrepResultNotes(
     try candidateCompleteness(result).writeNotes(writer);
 }
 
-/// The candidate fields of a `grep_search.Result` or `CountResult`.
 fn candidateCompleteness(result: anytype) tool_files.Completeness {
     return .{
         .incomplete = result.candidate_incomplete,
@@ -539,12 +525,10 @@ fn displayPath(arena: Allocator, workspace_root: []const u8, absolute_path: []co
     return pathing.workspaceRelativePath(arena, workspace_root, absolute_path);
 }
 
-/// Reports that grep_files only observes filesystem content.
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
 }
 
-/// Reports that grep_files has no irreversible side effects.
 pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
     return false;
 }
@@ -699,8 +683,6 @@ test "grep_files decode parses its arguments in the scratch allocator and leaves
 }
 
 test "grep_files keeps only its result in the turn's allocator" {
-    // fx passes the turn's arena as `allocator`, so a scan left there stays
-    // until the turn ends and every search adds another.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -728,7 +710,6 @@ test "grep_files keeps only its result in the turn's allocator" {
         }, registry, .{ .id = "call_1", .name = "grep_files", .arguments_json = args });
         try std.testing.expectEqual(.success, result.status);
         try std.testing.expect(std.mem.find(u8, result.body, "many/file-0001.txt") != null);
-        // Searching 2,050 files takes far more than this; the result does not.
         try std.testing.expect(turn_state.queryCapacity() - before < 64 * 1024);
     }
 }
@@ -848,7 +829,6 @@ test "grep_files clips a long match line at a whole UTF-8 character" {
     defer alloc.free(args);
 
     const registry = tool_dispatch.Registry{ .tools = &.{grep_files_dispatch_tool} };
-    // "needle " is 7 bytes and each "é" is 2, so byte 12 splits the third "é".
     var result = try tool_dispatch.dispatchToolCall(.{
         .allocator = alloc,
         .scratch_allocator = alloc,
@@ -1441,8 +1421,6 @@ test "grep_files single-file include matches the base name or the workspace path
     try std.testing.expectEqual(.success, basename_match.status);
     try std.testing.expectEqualStrings("[grep] 1 matches for needle\n - src/single.zig:1: needle\n", basename_match.body);
 
-    // A pattern with a slash matches the path relative to the workspace, as in
-    // a search of the whole workspace.
     var path_pattern_match = try dispatchGrepFiles(alloc, workspace, "needle", file_path, "src/*.zig", null, null, null);
     defer path_pattern_match.deinit(alloc);
     try std.testing.expectEqual(.success, path_pattern_match.status);
@@ -1483,8 +1461,6 @@ test "grep_files outside a repository names the entries it skipped by name" {
     defer tmp.cleanup();
     const workspace = try workspaceRoot(alloc, tmp);
     defer alloc.free(workspace);
-    // The temporary folder sits below an ignored path, so the skipped names
-    // apply as they do outside a repository.
     for ([_][]const u8{ "src/app.py", "build/config.py", "dist/old.py", "coverage/c.py", "app/build/gen.py" }) |sub_path| {
         alloc.free(try writeTempFile(alloc, &tmp, sub_path, "MAX_RETRIES = 3\n"));
     }
@@ -1847,8 +1823,6 @@ test "grep_files formatter reports candidate cap without output truncation wordi
 
     try std.testing.expectEqualStrings("[grep] no matches for needle\n... candidate list may be incomplete; candidate cap 2 reached before all files were discovered\n", body);
 
-    // A listing left incomplete by unreadable folders or git files says so,
-    // not that the cap was reached.
     const unreadable = try formatMatches(alloc, alloc, "", "needle", .{
         .matches = &.{},
         .candidate_incomplete = true,

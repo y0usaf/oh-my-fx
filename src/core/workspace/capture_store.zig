@@ -1,68 +1,3 @@
-//! One workspace capture of a git repository into fx's own store.
-//!
-//! Each repository gets a bare store under the profile, keyed by its common
-//! git directory, with alternates into the user's objects, so hashing a file
-//! the user's git already holds writes nothing. The store still holds its
-//! own compressed copy of every object its captures reach (see below), so it
-//! grows to about the size of the worktree's tree, packed, plus what changed
-//! since. Each worktree, named by its git directory and its work tree
-//! (`worktreeIdentity`), gets its own capture index, lock and scratch
-//! directory. A capture lists the worktree, applies `workspace_capture`'s
-//! policy, writes a tree, and appends a commit to the ref for the session and
-//! worktree, `refs/fx/sessions/<session key>/<worktree key>`, with
-//! compare-and-swap, and `encodeRecord` turns the outcome into the session's
-//! `workspace_capture` item (D98). git reads the user's repository through
-//! `safe_git`'s read-only route, and the store reads the user's objects
-//! through its alternates. fx itself reads the index file to copy it and
-//! checks a few files in the git directory, and opens only regular files of
-//! bounded size, so a pipe or device there cannot stall it. The one write
-//! that reaches the user's repository is git's own freshening: when the store
-//! hashes a file whose object the user's objects folder already holds, git
-//! updates the modification time of that loose object or of the pack holding
-//! it instead of writing a copy. It never changes their content, and git
-//! offers no setting to turn it off.
-//!
-//! A capture never depends on the user's objects. Its tree can name objects
-//! only the user's repository holds, such as a staged blob or a file of a
-//! branch the user may delete and prune. Before the ref moves, the capture
-//! copies into the store every object its tree reaches that the parent
-//! capture's tree does not (`copyObjects`), so every commit a capture ref
-//! names is readable with the alternates gone. A capture with no parent
-//! leaves out what the store's newest captures hold instead, so until the
-//! store holds a capture, a copy takes the whole tree. The copy writes packs
-//! of at most `copy_batch_objects` objects and skips what the store already
-//! holds itself, loose or in its own packs, so the packs an interrupted copy
-//! finished are kept and the next capture goes on from there. A copy that
-//! cannot finish leaves the ref where it was and the capture reports no
-//! tree: `timeout` at the deadline, `io_error` for another failure.
-//! Objects the store wrote itself stay loose and are not copied again.
-//! Retention keeps both: its `gc` and `repack` store commands repack
-//! everything with `repack -a -d` and without `-l`, which `git gc` always
-//! passes and which would drop every object the alternates also hold, and
-//! only then delete loose objects. Capture commits link only to earlier
-//! captures, never to the user's, so the store takes in no user history.
-//!
-//! The caller passes one deadline and, optionally, a cancel flag. Every git
-//! run, lock wait and the untracked listing stop at them. A capture runs on
-//! a longer one-time budget instead (`first_capture_budget_ms`) while the
-//! store, the worktree's capture index or any capture ref is missing: it
-//! creates them, writes the objects the store lacks and copies every object
-//! of its tree, which in a large repository takes longer than a turn's
-//! budget allows. That lasts until a capture lands, however many runs out
-//! of time first.
-//!
-//! A path whose presence decides whether the store or capture index is
-//! created counts as missing only when the system says it does not exist.
-//! Any other answer, such as a permission error or a cancel, fails the
-//! capture, so a store is never replaced because a check could not see it.
-//!
-//! A folder that git hands to another checkout's git directory is
-//! `foreign_git_dir`: a `.git` symlink, a `gitdir:` file into another
-//! checkout's `.git` folder, or one into a linked worktree's git directory
-//! that names another `.git` file. A separate git directory, such as one
-//! `git init --separate-git-dir` makes, records no work tree, so git's view is
-//! taken as it is; its worktree key includes the work tree, so two folders
-//! that point at it never share a capture index or a ref.
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -78,126 +13,65 @@ const session_adapter = @import("../session/session_adapter.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The repository a capture read, as absolute paths with every symlink
-/// resolved, so two spellings of one repository name the same one.
 pub const Repository = struct {
-    /// Root of the worktree being captured.
     work_tree: []const u8,
-    /// This worktree's git directory (`.git`, or `.git/worktrees/<name>`).
     git_dir: []const u8,
-    /// The common git directory that holds the objects.
     common_dir: []const u8,
 };
 
 pub const Phase = enum { start, end };
 
 pub const Request = struct {
-    /// The fx profile root, such as `~/.fx`.
     profile_root: []const u8,
-    /// An absolute folder inside the worktree to capture, such as the
-    /// session's working directory. The whole worktree that holds it is
-    /// captured, and `Outcome.repository` names it.
     path: []const u8,
-    /// fx's session id, `[A-Za-z0-9._-]{1,255}` not starting with `.`.
-    /// The ref names it by a hash, so every valid id fits git's ref rules.
     session_id: []const u8,
     phase: Phase,
     unix_seconds: i64,
-    /// One budget for the whole capture, shared by every git command, lock
-    /// wait and the untracked listing; a worktree's first capture may extend
-    /// it (`first_capture_budget_ms`).
     deadline: std.Io.Clock.Timestamp,
     limits: policy.Limits = .{},
-    /// Thread-safe allocator for the native indexer, which lists folders on
-    /// several threads, and for the copy's pack indexes. Its memory is freed
-    /// before `capture` returns.
     scan_allocator: Allocator,
-    /// The host's cancel flag for the turn. Once set, the running git ends
-    /// within `safe_git`'s poll, no further git starts, and lock waits stop;
-    /// the capture is `cancelled`. It reaches git even when a `std.Io` cancel
-    /// was already spent.
     cancel: ?*const std.atomic.Value(bool) = null,
-    /// The user's home folder as the host knows it. A repository whose
-    /// worktree root is the filesystem root, this folder or `HOME`, or
-    /// a folder above either, is never captured (`private_root`).
     home: ?[]const u8 = null,
 };
 
 pub const Status = enum { complete, partial, failed, unavailable };
 
-/// HEAD as the capture saw it: not read, a repository with no commit yet,
-/// or a commit.
 pub const Head = union(enum) { unknown, unborn, commit: []const u8 };
 
-/// Where the untracked listing came from.
 pub const Listing = enum { indexer, git };
 
-/// How the capture index started: a copy of the user's index, a rebuild
-/// from HEAD (split index), or this worktree's index from a previous capture.
 pub const IndexStart = enum { copied, rebuilt, persisted };
 
-/// What one capture did. A field stays at its default when the capture
-/// stopped before measuring it, so a failure never claims a fact it did not
-/// see.
 pub const Outcome = struct {
     status: Status,
-    /// Set for every status but `complete`.
     reason: ?policy.Reason = null,
-    /// Set once git has resolved the repository.
     repository: ?Repository = null,
-    /// The ref the capture extends, set with `repository`.
     ref: ?[]const u8 = null,
     head: Head = .unknown,
     object_format: ?safe_git.ObjectFormat = null,
     listing: ?Listing = null,
     index: ?IndexStart = null,
-    /// Set for `complete` and `partial`.
     tree: ?[]const u8 = null,
     commit: ?[]const u8 = null,
-    /// Whether the tree can be compared with the user's commits.
     comparable: bool = false,
-    /// Paths the policy left out, borrowed from the arena.
     excluded: []const policy.Exclusion = &.{},
-    /// The tool whose action reached this repository first in the turn, for
-    /// a start capture it triggered; null for the turn's own captures (D98).
-    /// Set by the caller, not by `capture`.
     trigger_tool: ?[]const u8 = null,
 };
 
-/// The budget of a first capture, counted from its setup: one that creates
-/// the repository's store or the worktree's capture index, or that finds no
-/// capture ref in the store, so its copy has nothing to leave out. It writes
-/// every object the new store lacks and copies its whole tree into the
-/// store, and in a large repository that alone takes longer than a turn's
-/// capture budget, so the whole capture runs until this much after setup
-/// begins, or until the caller's deadline when that is later. A first
-/// capture that runs out of time keeps the packs it finished, so the next
-/// one, on this budget again, goes on from there; once a capture lands,
-/// later ones keep the caller's deadline.
 const first_capture_budget_ms: i64 = 10_000;
 
 fn effectiveFirstCaptureBudgetMs() i64 {
     return if (builtin.is_test) test_hooks.first_capture_budget_ms_override orelse first_capture_budget_ms else first_capture_budget_ms;
 }
 
-/// The deadline a capture runs on from its setup on: for a first capture
-/// (`first`), `first_capture_budget_ms` after `started` unless the caller's
-/// `deadline` is later; otherwise `deadline`.
 fn setupDeadline(started: std.Io.Clock.Timestamp, deadline: std.Io.Clock.Timestamp, first: bool) std.Io.Clock.Timestamp {
     if (!first) return deadline;
     const budget_end = started.addDuration(.{ .raw = .fromMilliseconds(effectiveFirstCaptureBudgetMs()), .clock = deadline.clock });
     return if (budget_end.compare(.gt, deadline)) budget_end else deadline;
 }
 
-/// A capture index or session ref lock older than this was left by a git
-/// that died: fx's own git runs on them only under the worktree lock, or for
-/// one short ref command, and stops at the capture's deadline plus the setup
-/// budget, both far shorter.
 const stale_lock_ms: i64 = 2 * std.time.ms_per_min;
 
-/// Captures `request.repository` into its store. Every failure is an
-/// `Outcome`; only allocation failure is returned as an error. Memory belongs
-/// to `arena`.
 pub fn capture(arena: Allocator, request: Request) Allocator.Error!Outcome {
     if (!session_adapter.validSessionId(request.session_id)) return .{ .status = .failed, .reason = .invalid_request };
     for ([_][]const u8{ request.profile_root, request.path }) |path| {
@@ -216,43 +90,28 @@ pub fn capture(arena: Allocator, request: Request) Allocator.Error!Outcome {
     return run.commit();
 }
 
-/// One capture's state, filled in step by step. Each step returns the
-/// final outcome when the capture stops there, or null to go on.
 const Run = struct {
     arena: Allocator,
     io: std.Io,
     request: Request,
-    /// The capture's deadline, moved later by the time setup took.
     deadline: std.Io.Clock.Timestamp,
     outcome: Outcome = .{ .status = .complete },
     ready: safe_git.Ready = undefined,
     store_ready: safe_git.StoreReady = undefined,
     facts: safe_git.RepositoryFacts = undefined,
     canonical: Repository = undefined,
-    /// `worktreeIdentity` of `canonical`.
     worktree: []const u8 = undefined,
     ref: []const u8 = undefined,
-    /// The repository's folder under the profile (`storeDir`).
     store_dir: []const u8 = undefined,
     store: safe_git.Store = undefined,
-    /// Beside the capture index while it catches up (`addPaths`): how many
-    /// of the paths, in order, later captures may skip in their batches.
     progress_file: []const u8 = undefined,
-    /// The worktree's lock, held from `lockWorktree` to the end.
     lock: ?Lock = null,
-    /// What the user's git tracks, and what the capture index held before.
     tracked: []const Staged = &.{},
     captured: []const Staged = &.{},
     tracked_paths: std.StringHashMapUnmanaged(Staged) = .empty,
     selection: policy.Selection = undefined,
-    /// fx's profile folder relative to the work tree when the work tree
-    /// holds it (`findProfile`), which the capture never lists.
     profile: ?[]const u8 = null,
-    /// The one exclusion recorded for the profile folder: set only when the
-    /// user's git tracks files in it, which the tree then lacks.
     profile_exclusion: ?policy.Exclusion = null,
-    /// The store's newest captures, which a capture with no parent leaves
-    /// out of its copy (`newestCaptures`); read in `setUp`.
     copy_base: []const []const u8 = &.{},
 
     fn limits(self: *const Run) safe_git.Limits {
@@ -263,8 +122,6 @@ const Run = struct {
         return withFailure(self.outcome, status, reason);
     }
 
-    /// `outcome`, unless the cancel flag or the deadline explains it: a git
-    /// run they stopped can surface as a refusal.
     fn stoppedOr(self: *const Run, outcome: Outcome) Outcome {
         if (self.request.cancel) |flag| if (flag.load(.acquire)) return withFailure(outcome, .unavailable, .cancelled);
         return deadlineOr(self.io, self.deadline, outcome);
@@ -274,9 +131,6 @@ const Run = struct {
         return withGitFailure(self.outcome, failure);
     }
 
-    /// `io_error` for a failure outside git, logged with what failed, since
-    /// the record names no path; `cancelled` for a cancel request, which is
-    /// re-armed for the caller's next step.
     fn ioFail(self: *const Run, step: []const u8, path: []const u8, err: anyerror) Outcome {
         if (err == error.Canceled) {
             self.io.recancel();
@@ -286,20 +140,13 @@ const Run = struct {
         return self.fail(.failed, .io_error);
     }
 
-    /// The user's repository: read only, through the agent's read-only
-    /// prelude. A refusal after the deadline is the deadline's: prepare's own
-    /// git runs stop there too.
     fn resolve(self: *Run) Allocator.Error!?Outcome {
         const arena = self.arena;
         self.ready = switch (try safe_git.prepareWithin(arena, self.request.path, self.limits())) {
             .ready => |value| value,
             .refused => return self.stoppedOr(.{ .status = .unavailable, .reason = .git_refused }),
         };
-        // No repository holds the folder.
         if (self.ready.git_dir == null) return .{ .status = .unavailable, .reason = .not_git };
-        // The store route needs git 2.29; check it before `repositoryFacts`,
-        // which already uses a 2.29 option, so old git is unavailable, not
-        // failed.
         self.store_ready = switch (try safe_git.prepareStore(arena, self.limits())) {
             .ready => |value| value,
             .refused => return self.stoppedOr(.{ .status = .unavailable, .reason = .git_refused }),
@@ -311,9 +158,6 @@ const Run = struct {
                 return self.stoppedOr(.{ .status = .failed, .reason = .io_error });
             },
         };
-        // The repository as git resolves it, with symlinks resolved: every
-        // key below uses these spellings, so `/tmp/x`, `/private/tmp/x` and
-        // any folder inside the worktree reach the same store, index and ref.
         self.outcome = .{
             .status = .complete,
             .head = if (self.facts.head) |oid| .{ .commit = oid } else .unborn,
@@ -324,42 +168,27 @@ const Run = struct {
             .git_dir = try resolvedPath(arena, self.facts.git_dir) orelse return self.ioFail("resolve", self.facts.git_dir, error.Unresolvable),
             .common_dir = try resolvedPath(arena, self.facts.common_dir) orelse return self.ioFail("resolve", self.facts.common_dir, error.Unresolvable),
         };
-        // The outcome claims nothing here: HEAD, the repository and the ref
-        // would all be the other checkout's.
         if (!try ownsGitDir(arena, self.io, self.canonical, self.request.path)) {
             return .{ .status = .unavailable, .reason = .foreign_git_dir };
         }
         self.outcome.repository = self.canonical;
-        // One chain per session and worktree: two worktrees of one
-        // repository in the same session never race for one ref or mix their
-        // trees.
         self.worktree = try worktreeIdentity(arena, self.canonical);
         self.ref = try sessionRefName(arena, self.request.session_id, self.worktree);
         self.outcome.ref = self.ref;
-        // A sparse index holds folder entries the store cannot expand without
-        // the user's sparse-checkout patterns.
         if (self.facts.sparse_index) return self.fail(.unavailable, .index_sparse);
         return null;
     }
 
-    /// Layout and the worktree lock, held for the whole capture. flock is
-    /// released by the kernel if fx dies, so a crash never leaves it held.
     fn lockWorktree(self: *Run) Allocator.Error!?Outcome {
         const arena = self.arena;
         const store_dir = try storeDir(arena, self.request.profile_root, self.canonical.common_dir);
         self.store_dir = store_dir;
         const worktree_dir = try worktreeDir(arena, store_dir, self.worktree);
         const scratch_dir = try std.Io.Dir.path.join(arena, &.{ worktree_dir, "scratch" });
-        // Captures hold the user's uncommitted work: every folder fx creates
-        // for them is private, whatever the umask.
         for ([_][]const u8{ try std.Io.Dir.path.join(arena, &.{ self.request.profile_root, "captures" }), store_dir, try std.Io.Dir.path.join(arena, &.{ store_dir, "worktrees" }), worktree_dir, scratch_dir }) |dir| {
             ensurePrivateDir(self.io, dir) catch |err| return self.ioFail("private_dir", dir, err);
         }
-        // `lockUntil` logs why a lock could not be taken.
         const lock_path = try std.Io.Dir.path.join(arena, &.{ worktree_dir, "lock" });
-        // Maintenance holds an existing store's `init.lock` and every
-        // worktree lock for a whole pack or prune; the turn waits for that
-        // only briefly. A missing store has no maintenance yet.
         const store_head = try std.Io.Dir.path.join(arena, &.{ try storeGitDir(arena, store_dir), "HEAD" });
         const store_exists = isPresent(self.io, store_head) catch |err| blk: {
             keepCancel(self.io, err);
@@ -382,12 +211,6 @@ const Run = struct {
         return null;
     }
 
-    /// A git that outlived its capture, such as one a killed fx left, can
-    /// leave the capture index or this session's ref locked. Only captures
-    /// holding the worktree lock run git on the index and move the ref, and
-    /// this one holds it; the fork copy and retention touch the ref for one
-    /// short command at most. So a lock older than any of them can run is
-    /// removed; a newer one is reported.
     fn clearStaleLocks(self: *Run) Allocator.Error!?Outcome {
         const locks = [_][]const u8{
             try self.arena.print("{s}.lock", .{self.store.index_file}),
@@ -414,17 +237,6 @@ const Run = struct {
         return null;
     }
 
-    /// Makes sure the store exists and the worktree has a capture index. The
-    /// first capture starts the index from a copy of the user's with its
-    /// timestamp, so git's racy-entry check still sees files changed in the
-    /// index's second. A split index keeps entries in a shared file the copy
-    /// would miss, so it is rebuilt from HEAD instead. When either is new,
-    /// or the store holds no capture ref, the rest of the capture runs on
-    /// `first_capture_budget_ms` (`setupDeadline`). An index that is not a
-    /// regular file of bounded size, such as a pipe whose open would block
-    /// past any deadline, is rebuilt from HEAD too. Only a store or index
-    /// the system reports missing is created; a check that fails otherwise
-    /// fails the capture.
     fn setUp(self: *Run) Allocator.Error!?Outcome {
         const arena = self.arena;
         const io = self.io;
@@ -437,19 +249,12 @@ const Run = struct {
             self.deadline = started;
         }
         const setup_deadline = setupDeadline(started, self.deadline, store_missing or index_missing);
-        // An existing store is only checked. Its lock, which a prune or a
-        // pack also holds, is waited for only briefly, so a turn never waits
-        // for a maintenance repack.
         const store_wait: std.Io.Clock.Timestamp = .fromNow(io, .{ .clock = clock, .raw = .fromMilliseconds(existing_store_wait_ms) });
         const store_deadline = if (store_missing) setup_deadline else if (self.deadline.compare(.lte, store_wait)) self.deadline else store_wait;
         if (try ensureStore(arena, io, self.store_ready, self.store_dir, self.store.git_dir, self.canonical.common_dir, self.facts.object_format, .{ .deadline = store_deadline, .cancel = self.request.cancel }, store_deadline)) |failure| {
-            // Maintenance holds an existing store's lock for a whole repack;
-            // the capture is skipped rather than waiting for it.
             if (!store_missing and failure == .timeout) return self.fail(.unavailable, .capture_locked);
             return self.gitFail(failure);
         }
-        // The store exists now: list its hooks once for the rest of this
-        // capture's commands, all against this one store.
         self.store_ready = switch (safe_git.scopeStore(arena, self.store_ready, self.store, .{ .deadline = setup_deadline, .cancel = self.request.cancel }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidArgument => return self.gitFail(.path_rejected),
@@ -457,9 +262,6 @@ const Run = struct {
             .ready => |scoped| scoped,
             .failed => |failure| return self.gitFail(failure),
         };
-        // Until the store holds a capture, a copy has nothing to leave out
-        // and takes the whole tree, so the capture keeps the first budget;
-        // a new store holds none.
         if (!store_missing) {
             const refs = switch (try storeOutput(arena, self.store_ready, self.store, .list_refs, .{ .deadline = setup_deadline, .cancel = self.request.cancel })) {
                 .ok => |stdout| stdout,
@@ -472,8 +274,6 @@ const Run = struct {
         const first_deadline = setupDeadline(started, self.deadline, first);
         self.outcome.index = .persisted;
         if (index_missing) {
-            // Progress describes the index that is gone, such as one
-            // retention dropped, so the new index starts without it.
             self.endCatchUp();
             const user_index = try std.Io.Dir.path.join(arena, &.{ self.canonical.git_dir, "index" });
             if (self.facts.split_index or try hasSharedIndex(io, self.canonical.git_dir) or !copyableIndex(io, user_index)) {
@@ -485,9 +285,6 @@ const Run = struct {
             }
         }
         if (first) {
-            // The first capture keeps the longer budget for its whole run:
-            // the objects the new store lacks are written, and its whole
-            // tree copied, after setup.
             self.deadline = first_deadline;
             const took = started.durationTo(.now(io, clock));
             debug_trace.logf("workspace", "event=workspace_capture_setup store_created={} index={s} captures={d} ms={d} budget_ms={d}", .{ store_missing, @tagName(self.outcome.index.?), self.copy_base.len, took.raw.toMilliseconds(), effectiveFirstCaptureBudgetMs() });
@@ -495,9 +292,6 @@ const Run = struct {
         return null;
     }
 
-    /// Lists what the user's git tracks, what the capture index holds and
-    /// the untracked files, checks each on disk, and applies
-    /// `workspace_capture`'s policy.
     fn select(self: *Run) Allocator.Error!?Outcome {
         const arena = self.arena;
         const io = self.io;
@@ -512,8 +306,6 @@ const Run = struct {
         };
         self.captured = safe_git.parseStageListing(arena, index_listing) catch return self.fail(.failed, .inconsistent);
 
-        // Untracked files: the native indexer, or git when it cannot read the
-        // index format completely.
         for (self.tracked) |entry| try self.tracked_paths.put(arena, entry.path, entry);
         const untracked = switch (try listUntracked(arena, self.request.scan_allocator, self.ready, self.facts, self.profile, self.limits(), &self.tracked_paths, &self.outcome)) {
             .listed => |value| value,
@@ -523,11 +315,8 @@ const Run = struct {
         };
         if (pastDeadline(io, self.deadline)) return self.fail(.unavailable, .timeout);
 
-        // Candidates with what the disk holds now.
         var candidates: std.ArrayList(policy.Candidate) = .empty;
         var disk: Disk = .{ .arena = arena, .io = io, .work_tree = self.canonical.work_tree };
-        // Sensitive names the user's index holds: one git run tells which of
-        // them HEAD's tree lacks, such as a staged new `.env`.
         var sensitive: std.ArrayList([]const u8) = .empty;
         for (self.tracked) |entry| if (policy.isSensitive(entry.path)) try sensitive.append(arena, entry.path);
         const in_head = try self.headPaths(sensitive.items);
@@ -538,8 +327,6 @@ const Run = struct {
                 error.Unreadable => return self.fail(.failed, .io_error),
                 error.Canceled => return self.fail(.unavailable, .cancelled),
             };
-            // A tracked file replaced by a folder is gone, unless it is a
-            // gitlink.
             const present = found.present and ((entry.mode == .gitlink) or found.kind != .gitlink);
             const new_in_index = policy.isSensitive(entry.path) and !in_head.contains(entry.path);
             try candidates.append(arena, .{
@@ -565,8 +352,6 @@ const Run = struct {
             });
             try candidates.append(arena, .{ .path = path, .tracked = false, .present = found.present, .bytes = found.bytes, .kind = found.kind, .holds_private_key = holds_key });
         }
-        // A repository nested inside the worktree is recorded as left out,
-        // never silently dropped.
         for (untracked.nested) |path| {
             try candidates.append(arena, .{ .path = path, .tracked = false, .present = true, .kind = .gitlink });
         }
@@ -582,20 +367,12 @@ const Run = struct {
         return null;
     }
 
-    /// Finds fx's own profile folder, `~/.fx` or `$FX_HOME`, in the work
-    /// tree. It holds sessions, credentials and this very store, so a capture
-    /// never lists it: otherwise every capture would list the objects the
-    /// earlier ones wrote. A work tree that is the profile folder itself
-    /// holds only fx's data and is `private_root`.
     fn findProfile(self: *Run) Allocator.Error!?Outcome {
         self.profile = try profileWithin(self.arena, self.canonical.work_tree, self.request.profile_root);
         if (self.profile) |profile| if (profile.len == 0) return self.fail(.unavailable, .private_root);
         return null;
     }
 
-    /// The `paths` that HEAD's tree holds. With no HEAD, or when git cannot
-    /// answer, none: every sensitive tracked file then counts as new, so the
-    /// capture leaves it out.
     fn headPaths(self: *Run, paths: []const []const u8) Allocator.Error!std.StringHashMapUnmanaged(void) {
         var set: std.StringHashMapUnmanaged(void) = .empty;
         const head = self.facts.head orelse return set;
@@ -607,19 +384,11 @@ const Run = struct {
         return set;
     }
 
-    /// A worktree root that is private (`isPrivateRoot`) is never captured.
     fn checkPrivateRoot(self: *Run) Allocator.Error!?Outcome {
         if (try isPrivateRoot(self.arena, self.canonical.work_tree, &.{ io_mod.getenv("HOME"), self.request.home })) return self.fail(.unavailable, .private_root);
         return null;
     }
 
-    /// `tracked` without the files under the profile folder. The untracked
-    /// listing skips the folder without a trace, since what fx wrote there
-    /// is not the user's work and a tree never held it, so a capture stays
-    /// complete and comparable. A file the user's git tracks there is
-    /// different: the tree lacks what the user's commits hold, so the folder
-    /// is recorded once as a `sensitive` exclusion, which makes the capture
-    /// partial.
     fn leaveOutProfile(self: *Run, tracked: []const Staged) Allocator.Error![]const Staged {
         const profile = self.profile orelse return tracked;
         var kept: std.ArrayList(Staged) = .empty;
@@ -628,9 +397,6 @@ const Run = struct {
         return kept.items;
     }
 
-    /// Applies the selection to the capture index only. Paths read from disk
-    /// lose the flags the index copy inherited, or git would keep their old
-    /// content.
     fn apply(self: *Run) Allocator.Error!?Outcome {
         const arena = self.arena;
         const selection = self.selection;
@@ -658,26 +424,12 @@ const Run = struct {
             }
             if (try runStore(arena, self.store_ready, self.store, .{ .index_info = entries.items }, self.limits())) |failure| return self.gitFail(failure);
         }
-        // Removed paths may still be on disk (an untracked file that became
-        // ignored, or went over a limit), so they are forced out.
         if (selection.remove.len > 0) {
             if (try runStore(arena, self.store_ready, self.store, .{ .force_remove = selection.remove }, self.limits())) |failure| return self.gitFail(failure);
         }
         return self.addPaths(selection.read);
     }
 
-    /// Adds `paths`, sorted, to the capture index in one `update-index`
-    /// run. git hashes again every file whose stat data differs from the
-    /// index's and keeps none of that work when the deadline stops it, so
-    /// after a branch switch or a formatter touched many files, that run
-    /// could time out on every later capture and none would land. When it
-    /// times out, the capture index starts catching up: `progress_file`
-    /// counts the paths it already holds, and each later capture first adds
-    /// the rest in batches, counting each batch that finishes, then makes
-    /// the one run over every path. That run always comes last, so a count
-    /// that is wrong costs time, never a wrong tree. A run that started with
-    /// less than `min_judged_run_ms` left, or not at all, proves nothing
-    /// about the index and changes no progress.
     fn addPaths(self: *Run, paths: []const []const u8) Allocator.Error!?Outcome {
         if (builtin.is_test) test_hooks.index_batched_paths = 0;
         var batches: usize = 0;
@@ -692,9 +444,6 @@ const Run = struct {
                 const forced = builtin.is_test and test_hooks.index_batches_before_timeout != null and batches == test_hooks.index_batches_before_timeout.?;
                 const failure: ?safe_git.Failure = if (forced) .timeout else try runStore(self.arena, self.store_ready, self.store, .{ .add_remove = paths[start..end] }, self.limits());
                 if (failure) |value| {
-                    // A batch that had a fair share of the budget and ran
-                    // out of time with none before it in this capture would
-                    // do so again: later captures try half as many paths.
                     if (value == .timeout and batches == 0 and left_ms >= min_judged_run_ms and progress.batch > 1) {
                         self.recordCatchUp(.{ .done = start, .batch = progress.batch / 2 });
                         debug_trace.logf("workspace", "event=workspace_capture_index_batch_halved batch={d}", .{progress.batch / 2});
@@ -713,12 +462,6 @@ const Run = struct {
             if (forced) test_hooks.index_pass_timeouts -= 1;
             const failure: ?safe_git.Failure = if (forced) .timeout else try runStore(self.arena, self.store_ready, self.store, .{ .add_remove = paths }, self.limits());
             if (failure) |value| {
-                // After batches, or with little of the budget left, the run
-                // may only have lacked time: the next capture makes it with
-                // more. A run that had a fair share and followed no batches
-                // found stale files, which may be among the paths counted
-                // earlier, so the batches start over; files still fresh cost
-                // git no hashing.
                 if (value == .timeout and batches == 0 and left_ms >= min_judged_run_ms) {
                     const batch = if (catching_up) |progress| progress.batch else CatchUp.firstBatch();
                     self.recordCatchUp(.{ .done = 0, .batch = batch });
@@ -731,16 +474,11 @@ const Run = struct {
         return null;
     }
 
-    /// Milliseconds until the capture's deadline; zero or less once it passed.
     fn timeLeftMs(self: *const Run) i64 {
         if (builtin.is_test) if (test_hooks.index_time_left_ms) |left| return left;
         return std.Io.Clock.Timestamp.now(self.io, self.deadline.clock).durationTo(self.deadline).raw.toMilliseconds();
     }
 
-    /// How far a catching-up capture index got, or null when it is not
-    /// catching up. A progress file that cannot be opened or read is logged
-    /// and ignored, so the capture makes the single run as usual; one whose
-    /// text cannot be parsed counts no paths, in batches of the usual size.
     fn catchUpProgress(self: *Run) ?CatchUp {
         var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), self.progress_file, .no_follow) catch |err| switch (err) {
             error.FileNotFound => return null,
@@ -760,11 +498,6 @@ const Run = struct {
         return CatchUp.parse(buf[0..n]);
     }
 
-    /// Records how far the capture index got. The text goes to a new file
-    /// that is renamed over the progress file, so a symlink or FIFO at that
-    /// path is replaced, never written through or waited on. A progress file
-    /// that cannot be written only makes a later capture add more paths in
-    /// batches.
     fn recordCatchUp(self: *Run, progress: CatchUp) void {
         var buf: [64]u8 = undefined;
         const text = std.mem.print(&buf, "{d} {d}\n", .{ progress.done, progress.batch }) catch return;
@@ -782,16 +515,12 @@ const Run = struct {
         };
     }
 
-    /// Deletes a progress temporary that a failed write left. The delete runs
-    /// even once the capture is cancelled; the cancel stays for the next step.
     fn removeTemporaryProgress(io: std.Io, path: []const u8) void {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
-        // Nothing to report: the progress file still holds the old count.
         std.Io.Dir.deleteFileAbsolute(io, path) catch {};
     }
 
-    /// Ends catching up: the capture index holds every path.
     fn endCatchUp(self: *Run) void {
         std.Io.Dir.deleteFileAbsolute(self.io, self.progress_file) catch |err| switch (err) {
             error.FileNotFound => {},
@@ -802,7 +531,6 @@ const Run = struct {
         };
     }
 
-    /// Writes the tree and the commit, and moves the session ref to it.
     fn commit(self: *Run) Allocator.Error!Outcome {
         const arena = self.arena;
         const format = self.facts.object_format;
@@ -822,10 +550,6 @@ const Run = struct {
             .failed => |failure| return self.gitFail(failure),
         };
         if (!safe_git.isOid(commit_oid, format)) return self.fail(.failed, .inconsistent);
-        // The ref moves only once the store holds every object of the tree
-        // itself, so every commit a capture ref names is self-sufficient.
-        // Every capture ref passed this copy, so what the parent, or with no
-        // parent the store's newest captures, reach is left out.
         const except: []const []const u8 = if (parent) |oid| try arena.dupe([]const u8, &.{oid}) else self.copy_base;
         if (try copyObjects(arena, self.request.scan_allocator, self.store_ready, self.store, format, tree, except, self.limits())) |failure| return self.gitFail(failure);
         if (try runStore(arena, self.store_ready, self.store, .{ .update_ref = .{ .ref = self.ref, .new = commit_oid, .old = parent } }, self.limits())) |failure| return self.gitFail(failure);
@@ -834,9 +558,6 @@ const Run = struct {
         outcome.tree = tree;
         outcome.commit = commit_oid;
         outcome.excluded = self.selection.excluded;
-        // Filters or attributes from the repository's own config never reach
-        // the store, so its tree may differ from the user's. A file that
-        // cannot be checked counts as there, so the capture claims less.
         const repository_conversions = self.ready.filter_names.len > 0 or
             presentOr(self.io, try std.Io.Dir.path.join(arena, &.{ self.canonical.git_dir, "info", "attributes" }), true) or
             presentOr(self.io, try std.Io.Dir.path.join(arena, &.{ self.canonical.common_dir, "info", "attributes" }), true);
@@ -849,12 +570,6 @@ const Run = struct {
     }
 };
 
-/// Whether the worktree git reports is the captured folder's own: the folder
-/// lies inside it, and the git directory's own record of its work tree, where
-/// it keeps one, names this worktree's `.git`. A `.git` symlink, or a
-/// `gitdir:` file into another checkout's `.git` folder or linked worktree,
-/// makes git treat the folder as that checkout's worktree and report its
-/// HEAD.
 fn ownsGitDir(arena: Allocator, io: std.Io, repo: Repository, path: []const u8) Allocator.Error!bool {
     const folder = try resolvedPath(arena, path) orelse return false;
     if (!isWithin(repo.work_tree, folder)) return false;
@@ -870,8 +585,6 @@ fn ownsGitDir(arena: Allocator, io: std.Io, repo: Repository, path: []const u8) 
         },
         .file => {
             if (!std.mem.eql(u8, repo.git_dir, repo.common_dir)) {
-                // A linked worktree: its git directory records which `.git`
-                // file is the worktree's, absolute or relative to itself.
                 const gitdir_file = try std.Io.Dir.path.join(arena, &.{ repo.git_dir, "gitdir" });
                 const recorded = try readSmallRegularFile(arena, io, gitdir_file, std.Io.Dir.max_path_bytes) orelse return false;
                 const trimmed = std.mem.trimEnd(u8, recorded, "\r\n");
@@ -880,30 +593,14 @@ fn ownsGitDir(arena: Allocator, io: std.Io, repo: Repository, path: []const u8) 
                 const real_dot_git = try resolvedPath(arena, dot_git) orelse return false;
                 return std.mem.eql(u8, real_target, real_dot_git);
             }
-            // Never another checkout's own `.git` folder.
             const parent = std.Io.Dir.path.dirname(repo.git_dir) orelse return false;
             if (std.mem.eql(u8, std.Io.Dir.path.basename(repo.git_dir), ".git")) return std.mem.eql(u8, parent, repo.work_tree);
-            // A submodule's git directory names its work tree in
-            // `core.worktree`, which git applied: a `.git` file elsewhere
-            // gets that work tree, and `isWithin` above refuses it. A
-            // separate git directory names none, so git's work tree, the
-            // folder holding this `.git` file, is the only record there is.
-            // Its worktree key includes that work tree (`worktreeIdentity`),
-            // so another folder pointing at the same git directory never
-            // shares this one's capture index or ref.
             return true;
         },
         else => return false,
     }
 }
 
-/// What names one worktree inside its repository's store, for its folder
-/// (`worktreeDir`) and its session refs (`sessionRefName`). A work tree's own
-/// `.git` folder belongs to that work tree alone, so it is named by its git
-/// directory. Any other git directory, a separate one or a linked
-/// worktree's, can be handed to a second folder by a `gitdir:` file, so it is
-/// named by the git directory and the work tree together, joined by a NUL
-/// that no path holds, so the two forms never collide. Owned by `arena`.
 fn worktreeIdentity(arena: Allocator, repo: Repository) Allocator.Error![]const u8 {
     const own_dot_git = std.mem.eql(u8, std.Io.Dir.path.basename(repo.git_dir), ".git") and
         std.mem.eql(u8, std.Io.Dir.path.dirname(repo.git_dir) orelse "", repo.work_tree);
@@ -911,10 +608,6 @@ fn worktreeIdentity(arena: Allocator, repo: Repository) Allocator.Error![]const 
     return arena.print("{s}\x00{s}", .{ repo.git_dir, repo.work_tree });
 }
 
-/// The contents of `path` when it is a regular file of at most `max_bytes`,
-/// checked before it is opened; null otherwise. A pipe, socket or device is
-/// never opened, since opening one can block with no deadline. A cancel
-/// request is re-armed for the capture's next step.
 fn readSmallRegularFile(arena: Allocator, io: std.Io, path: []const u8, max_bytes: usize) Allocator.Error!?[]const u8 {
     const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| {
         keepCancel(io, err);
@@ -933,9 +626,6 @@ fn readSmallRegularFile(arena: Allocator, io: std.Io, path: []const u8, max_byte
     };
 }
 
-/// Whether the user's index at `path` can be copied: a regular file no larger
-/// than `max_index_bytes`. Anything else is rebuilt from HEAD, which is
-/// always correct.
 fn copyableIndex(io: std.Io, path: []const u8) bool {
     const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| {
         keepCancel(io, err);
@@ -947,21 +637,15 @@ fn copyableIndex(io: std.Io, path: []const u8) bool {
     return false;
 }
 
-/// Logs a failure outside git that a capture reports as `io_error`.
 fn logIoError(step: []const u8, path: []const u8, err: anyerror) void {
     debug_trace.logf("workspace", "event=workspace_capture_failed step={s} path={s} err={s}", .{ step, path, @errorName(err) });
 }
 
-/// Whether `path` is `root` or inside it; both absolute and resolved.
 pub fn isWithin(root: []const u8, path: []const u8) bool {
     if (!std.mem.startsWith(u8, path, root)) return false;
     return path.len == root.len or root[root.len - 1] == '/' or path[root.len] == '/';
 }
 
-/// Whether a repository at `root` is never captured: the filesystem
-/// root, or a root that is one of `homes` or holds one, such as a home
-/// kept as a dotfiles repository. Each home is compared by its real
-/// path; an unset or unresolvable one is skipped.
 pub fn isPrivateRoot(arena: Allocator, root: []const u8, homes: []const ?[]const u8) Allocator.Error!bool {
     if (std.mem.trimEnd(u8, root, "/").len == 0) return true;
     for (homes) |maybe| {
@@ -973,24 +657,18 @@ pub fn isPrivateRoot(arena: Allocator, root: []const u8, homes: []const ?[]const
     return false;
 }
 
-/// Where the profile folder `profile_root` lies in `work_tree`, relative to
-/// it and empty when it is the work tree itself; null when it lies outside
-/// or cannot be resolved.
 fn profileWithin(arena: Allocator, work_tree: []const u8, profile_root: []const u8) Allocator.Error!?[]const u8 {
     const resolved = try resolvedPath(arena, profile_root) orelse return null;
     if (!isWithin(work_tree, resolved)) return null;
     return std.mem.trimStart(u8, resolved[@min(work_tree.len, resolved.len)..], "/");
 }
 
-/// Whether the repository-relative `path` is `folder` or inside it; an empty
-/// `folder` holds every path.
 fn isUnder(folder: []const u8, path: []const u8) bool {
     if (folder.len == 0) return true;
     if (!std.mem.startsWith(u8, path, folder)) return false;
     return path.len == folder.len or path[folder.len] == '/';
 }
 
-/// `path` with every symlink resolved, or null when it cannot be resolved.
 fn resolvedPath(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
     return io_mod.realpathAlloc(arena, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -998,15 +676,10 @@ fn resolvedPath(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 
     };
 }
 
-/// The ref for `session_id` and the worktree whose `worktreeIdentity` is
-/// `worktree`. Both parts are hashes, so any id fx accepts fits git's ref
-/// rules and `safe_git`'s two-segment ref check.
 fn sessionRefName(arena: Allocator, session_id: []const u8, worktree: []const u8) Allocator.Error![]const u8 {
     return arena.print("refs/fx/sessions/{s}/{s}", .{ try sessionKey(arena, session_id), try pathKey(arena, worktree) });
 }
 
-/// The ref segment that names `session_id`: the first 16 bytes of its
-/// SHA-256, in hex. Retention matches sessions to refs with it.
 pub fn sessionKey(arena: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
     return pathKey(arena, session_id);
 }
@@ -1017,8 +690,6 @@ pub fn pastDeadline(io: std.Io, deadline: std.Io.Clock.Timestamp) bool {
 
 fn ensurePrivateDir(io: std.Io, path: []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(io, path);
-    // `iterate` opens a real descriptor: on Linux a plain open is O_PATH,
-    // which fchmod rejects with EBADF (as `settings_store` opens its home).
     var dir = try std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     try dir.setPermissions(io, .fromMode(0o700));
@@ -1038,21 +709,16 @@ fn withGitFailure(base: Outcome, failure: safe_git.Failure) Outcome {
         .timeout => withFailure(base, .unavailable, .timeout),
         .cancelled => withFailure(base, .unavailable, .cancelled),
         .path_rejected => withFailure(base, .failed, .inconsistent),
-        // Config defines a hook for the store that fx cannot turn off.
         .hooks_refused => withFailure(base, .unavailable, .git_refused),
         .spawn_failed, .input_failed, .read_failed, .output_too_large, .exited_nonzero, .terminated => withFailure(base, .failed, .io_error),
     };
 }
 
-/// A failure observed after the shared deadline passed is a timeout.
 fn deadlineOr(io: std.Io, deadline: std.Io.Clock.Timestamp, outcome: Outcome) Outcome {
     if (pastDeadline(io, deadline)) return withFailure(outcome, .unavailable, .timeout);
     return outcome;
 }
 
-/// Runs a store command and returns its output. Every argument comes from
-/// git's own listings or validated input, so a rejected argument means the
-/// listing and the store disagree.
 pub fn storeOutput(arena: Allocator, ready: safe_git.StoreReady, store: safe_git.Store, command: safe_git.StoreCommand, limits: safe_git.Limits) Allocator.Error!safe_git.Outcome {
     return safe_git.runStore(arena, ready, store, command, limits) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1060,7 +726,6 @@ pub fn storeOutput(arena: Allocator, ready: safe_git.StoreReady, store: safe_git
     };
 }
 
-/// Runs a store command whose output is not needed; null on success.
 fn runStore(arena: Allocator, ready: safe_git.StoreReady, store: safe_git.Store, command: safe_git.StoreCommand, limits: safe_git.Limits) Allocator.Error!?safe_git.Failure {
     return switch (try storeOutput(arena, ready, store, command, limits)) {
         .ok => null,
@@ -1068,29 +733,14 @@ fn runStore(arena: Allocator, ready: safe_git.StoreReady, store: safe_git.Store,
     };
 }
 
-/// Captures whose trees a parentless capture's copy leaves out, newest first.
-/// Each costs one tree walk, so a store with many refs stays bounded.
 const max_copy_exclusions = 16;
 
-/// Objects in one pack the copy writes. Each finished pack stays when a later
-/// one runs out of time, so an interrupted copy loses at most one pack's work,
-/// and the copy of a large tree leaves a few dozen packs until retention
-/// repacks them into one.
 const copy_batch_objects: usize = 20_000;
 
-/// Paths in one `update-index` run while a capture index catches up
-/// (`Run.addPaths`). git keeps each run's work once it exits, so a capture
-/// that runs out of time loses at most one batch, and the next capture goes
-/// on from there.
 const index_batch_paths: usize = 4096;
 
-/// The time an index run needs left when it starts for its timeout to say
-/// the index is stale or a batch too large, rather than that earlier steps
-/// spent the budget (`Run.addPaths`).
 const min_judged_run_ms: i64 = 500;
 
-/// How far a catching-up capture index got: it holds the first `done` paths,
-/// and later captures add the rest `batch` at a time.
 const CatchUp = struct {
     done: usize,
     batch: usize,
@@ -1099,9 +749,6 @@ const CatchUp = struct {
         return @max(1, if (builtin.is_test) test_hooks.index_batch_paths orelse index_batch_paths else index_batch_paths);
     }
 
-    /// The text `Run.recordCatchUp` writes. Text that cannot be parsed
-    /// counts no paths; a batch that is missing, zero, or larger than the
-    /// usual size is the usual size.
     fn parse(text: []const u8) CatchUp {
         var fields = std.mem.tokenizeAny(u8, text, " \n");
         const done = std.fmt.parseInt(usize, fields.next() orelse "", 10) catch return .{ .done = 0, .batch = firstBatch() };
@@ -1110,51 +757,21 @@ const CatchUp = struct {
     }
 };
 
-/// Seams for tests. Production code reads and writes them only under
-/// `builtin.is_test`, so a release build has none.
 const test_hooks = struct {
-    /// Replaces `first_capture_budget_ms`.
     var first_capture_budget_ms_override: ?i64 = null;
-    /// Expires the per-run deadline right as `Run.setUp` starts, to prove the
-    /// one-time setup budget outlives an exhausted per-run deadline without sleeping.
     var expire_run_deadline_at_setup: bool = false;
-    /// Replaces `copy_batch_objects`.
     var copy_batch_objects: ?usize = null;
-    /// The packs a copy writes before it stops as if its deadline passed.
     var copy_packs_before_timeout: ?usize = null;
-    /// Replaces `index_batch_paths`.
     var index_batch_paths: ?usize = null;
-    /// The batches a catching-up capture finishes before its next batch runs
-    /// out of time, without running git.
     var index_batches_before_timeout: ?usize = null;
-    /// The next passes over every path that stop as if their deadline
-    /// passed, without running git.
     var index_pass_timeouts: usize = 0;
-    /// The paths the last capture added in batches.
     var index_batched_paths: usize = 0;
-    /// Replaces the time an index run has left when it starts.
     var index_time_left_ms: ?i64 = null;
-    /// A path suffix whose presence check fails as if access were denied.
     var access_denied_suffix: ?[]const u8 = null;
-    /// Whether the last capture's setup chose the first-capture budget.
     var first_budget: ?bool = null;
-    /// The objects the last copy packed.
     var copied_objects: usize = 0;
 };
 
-/// Copies into the store every object `tree` reaches that it might hold only
-/// through its alternates: a staged blob, or one from a branch the user may
-/// delete. Objects the trees of the `except` commits reach are left out:
-/// every commit a capture ref names already passed this copy. Objects the
-/// store holds itself are skipped: loose ones, which it wrote, and those in
-/// its own packs, such as the packs an earlier copy finished before it ran
-/// out of time. They stay safe because no store command deletes a loose
-/// object before packing it into the store's own pack, and none drops an
-/// object a ref reaches from a pack: retention's `gc` and `repack` both
-/// repack everything without `-l`. The rest goes into packs of at most
-/// `copy_batch_objects` objects, each kept once written. `scratch` holds the
-/// pack indexes while the copy runs. Null on success; `.path_rejected` when
-/// git lists something that is not an object ID.
 fn copyObjects(
     arena: Allocator,
     scratch: Allocator,
@@ -1191,8 +808,6 @@ fn copyObjects(
             held += 1;
             continue;
         }
-        // A loose object in the store is one it wrote itself. One that
-        // cannot be checked is copied.
         const loose_path = try arena.print("{s}/objects/{s}/{s}", .{ store.git_dir, line[0..2], line[2..] });
         if (isPresent(io, loose_path) catch |err| switch (err) {
             error.Canceled => {
@@ -1227,12 +842,6 @@ fn copyObjects(
     return null;
 }
 
-/// The store's own packs, read from their version 2 `.idx` files, apart from
-/// the packs its alternates hold: which objects the store already holds
-/// itself in a pack. Loading also deletes the temporary files of a pack that
-/// a killed git left, once older than any git of a capture or retention
-/// runs (`stale_lock_ms`). A pack that cannot be read is left out, which only
-/// copies more.
 const OwnPacks = struct {
     scratch: Allocator,
     indexes: []PackIndex,
@@ -1287,9 +896,6 @@ const OwnPacks = struct {
         for (self.indexes) |*index| index.close(io, self.scratch);
     }
 
-    /// Whether one of the packs holds `oid`, given in hex. Reads each pack's
-    /// object table once lookups are many enough that reading it whole
-    /// costs less than searching it on disk.
     fn contains(self: *OwnPacks, io: std.Io, oid: []const u8) Error!bool {
         var raw_buffer: [32]u8 = undefined;
         const raw = std.fmt.hexToBytes(raw_buffer[0 .. oid.len / 2], oid) catch return false;
@@ -1301,7 +907,6 @@ const OwnPacks = struct {
                     return error.Canceled;
                 },
                 else => {
-                    // A pack that fails to read is left out from here on.
                     index.count = 0;
                     continue;
                 },
@@ -1311,9 +916,6 @@ const OwnPacks = struct {
     }
 };
 
-/// Deletes `name`, a temporary file of a pack in `dir`, when it was last
-/// written longer ago than any capture's or retention's git runs, so it is
-/// left by a git that died, never one still writing. Logged either way.
 fn removeStaleTemporaryPack(io: std.Io, dir: std.Io.Dir, pack_dir: []const u8, name: []const u8, now_ms: i64) void {
     const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| {
         keepCancel(io, err);
@@ -1330,25 +932,18 @@ fn removeStaleTemporaryPack(io: std.Io, dir: std.Io.Dir, pack_dir: []const u8, n
     }
 }
 
-/// One version 2 pack index: a header, a fan-out table of 256 counts, then
-/// the sorted object IDs (git's `gitformat-pack`).
 const PackIndex = struct {
     file: std.Io.File,
     fanout: [256]u32,
-    /// Objects in the pack; 0 once the pack is left out.
     count: u32,
     hash_len: usize,
-    /// The object table, read once lookups are many.
     table: ?[]u8 = null,
     lookups: usize = 0,
 
     const header_len = 8;
     const table_offset = header_len + 256 * 4;
-    /// Lookups that are searched on disk before the table is read whole.
     const lookups_before_read = 64;
 
-    /// Opens `name` in `dir` when its pack, `pack_name`, is there too and
-    /// the index is a version 2 one of the store's object format.
     fn open(io: std.Io, dir: std.Io.Dir, name: []const u8, pack_name: []const u8, format: safe_git.ObjectFormat) !PackIndex {
         _ = try dir.statFile(io, pack_name, .{ .follow_symlinks = false });
         const file = try dir.openFile(io, name, .{});
@@ -1367,8 +962,6 @@ const PackIndex = struct {
             previous = slot.*;
         }
         index.count = index.fanout[255];
-        // The object IDs, a CRC and an offset for each, then the pack's and
-        // the index's own checksums.
         const minimum = table_offset + @as(u64, index.count) * (index.hash_len + 8) + 2 * index.hash_len;
         if (try file.length(io) < minimum) return error.Truncated;
         return index;
@@ -1408,28 +1001,16 @@ const PackIndex = struct {
     }
 };
 
-/// One `list_refs` line.
 pub const RefLine = struct {
-    /// `refs/fx/sessions/<key>/<worktree>`.
     name: []const u8,
-    /// The session's `sessionKey`.
     key: []const u8,
-    /// The worktree's key (`sessionRefName`).
     worktree: []const u8,
-    /// The commit the ref names, SHA-1 or SHA-256.
     oid: []const u8,
-    /// The newest capture's commit time.
     seconds: i64,
 };
 
-/// The length of each key in a capture ref: 16 bytes in hex (`pathKey`).
 const ref_key_len = 32;
 
-/// Parses one line of `list_refs` output,
-/// `refs/fx/sessions/<key>/<worktree> <object> <unix seconds>`, where both
-/// keys are `ref_key_len` lowercase hex characters and the object a SHA-1 or
-/// SHA-256 ID. Null for anything else, such as an extra field or segment.
-/// Slices borrow `line`.
 pub fn parseRefLine(line: []const u8) ?RefLine {
     var fields = std.mem.splitScalar(u8, line, ' ');
     const name = fields.next() orelse return null;
@@ -1455,9 +1036,6 @@ fn isRefKey(text: []const u8) bool {
     return true;
 }
 
-/// The commits of the newest `max_copy_exclusions` captures of `format` in
-/// `list_refs` output (`parseRefLine`). A line that does not parse is
-/// skipped: leaving a capture out only copies more.
 fn newestCaptures(arena: Allocator, refs: []const u8, format: safe_git.ObjectFormat) Allocator.Error![]const []const u8 {
     const Entry = struct { commit: []const u8, seconds: i64 };
     var entries: std.ArrayList(Entry) = .empty;
@@ -1478,10 +1056,6 @@ fn newestCaptures(arena: Allocator, refs: []const u8, format: safe_git.ObjectFor
     return commits;
 }
 
-/// The reason for a partial capture: the most telling exclusion that loses
-/// content, whatever the paths' order. A file that vanished mid-capture
-/// shows concurrent change, so it outranks limits, which outrank secrets,
-/// which outrank submodules.
 fn lossReason(excluded: []const policy.Exclusion) ?policy.Reason {
     const ranked = [_]struct { policy.Reason, @FieldType(policy.Exclusion, "reason") }{
         .{ .inconsistent, .missing },
@@ -1501,18 +1075,11 @@ fn lossReason(excluded: []const policy.Exclusion) ?policy.Reason {
 
 pub const EncodeError = Allocator.Error || error{InvalidOutcome};
 
-/// Excluded paths the record names one by one; the rest are only counted.
 const max_sample_paths = 32;
 const max_sample_bytes = 32 * 1024;
 
 const ExclusionReason = @FieldType(policy.Exclusion, "reason");
 
-/// The session's `workspace_capture` item for `outcome` at `phase`, as one
-/// line of JSON (D98). Exclusions are counted by reason with a bounded
-/// sample, so the item stays far below the 256 KiB a session item allows
-/// however many paths a capture leaves out; a path that is not UTF-8 is
-/// written as hex. Fails with `InvalidOutcome` when the outcome contradicts
-/// itself. Returns owned bytes; the caller frees them.
 pub fn encodeRecord(alloc: Allocator, phase: Phase, outcome: Outcome) EncodeError![]u8 {
     try checkOutcome(outcome);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -1607,8 +1174,6 @@ const Sample = struct {
     reason: ExclusionReason,
 };
 
-/// Rejects an outcome whose status, reason and object IDs disagree, so a
-/// record never claims a tree for a failure or a reason the status rules out.
 fn checkOutcome(outcome: Outcome) error{InvalidOutcome}!void {
     switch (outcome.status) {
         .complete => if (outcome.reason != null or outcome.tree == null or outcome.commit == null) return error.InvalidOutcome,
@@ -1642,10 +1207,6 @@ const Lock = struct {
     }
 };
 
-/// Takes the worktree's lock, waiting for another capture of the same
-/// worktree, such as a parallel subagent's, until `deadline`. A cancel
-/// request or a set `cancel` flag that ends the wait is `Unavailable`, and
-/// a cancel request stays armed for the caller's next step.
 pub fn acquireLock(io: std.Io, path: []const u8, deadline: std.Io.Clock.Timestamp, cancel: ?*const std.atomic.Value(bool)) error{ Busy, Unavailable }!Lock {
     return .{ .file = lockUntil(io, path, deadline, cancel) catch |err| return switch (err) {
         error.Canceled => error.Unavailable,
@@ -1653,20 +1214,10 @@ pub fn acquireLock(io: std.Io, path: []const u8, deadline: std.Io.Clock.Timestam
     } };
 }
 
-/// How long a lock wait sleeps between tries.
 const lock_poll_ns: u64 = 10 * std.time.ns_per_ms;
 
-/// How long a capture waits for an existing store's `init.lock`.
-/// Another capture holds it for milliseconds; maintenance holds it
-/// for a whole repack, which the turn must not wait for.
 const existing_store_wait_ms: i64 = 250;
 
-/// Opens `path`, creating it, and takes an exclusive flock on it, trying
-/// again until `deadline`. The kernel releases flock when its holder dies,
-/// so a crash never leaves one held. `Busy` when the deadline passed first;
-/// `Unavailable`, logged, when the file cannot be opened or locked;
-/// `Canceled` once `cancel` is set or on a `std.Io` cancel request, which is
-/// re-armed for the caller's next step.
 fn lockUntil(io: std.Io, path: []const u8, deadline: std.Io.Clock.Timestamp, cancel: ?*const std.atomic.Value(bool)) error{ Busy, Unavailable, Canceled }!std.Io.File {
     const file = std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = false, .read = true }) catch |err| return lockFailed(io, path, err);
     errdefer file.close(io);
@@ -1687,12 +1238,6 @@ fn lockFailed(io: std.Io, path: []const u8, err: anyerror) error{ Unavailable, C
     return error.Unavailable;
 }
 
-/// `lockUntil` for a worktree's lock. While `store_lock`, the existing
-/// store's `init.lock`, is held too, maintenance is packing or pruning the
-/// store with every worktree lock held, so the wait ends as `Busy` after
-/// `existing_store_wait_ms` instead of at `deadline`. Another capture of the
-/// worktree, such as a parallel subagent's, holds only the worktree lock and
-/// is waited for until `deadline`.
 fn lockWorktreeUntil(io: std.Io, path: []const u8, store_lock: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: ?*const std.atomic.Value(bool)) error{ Busy, Unavailable, Canceled }!std.Io.File {
     const file = std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = false, .read = true }) catch |err| return lockFailed(io, path, err);
     errdefer file.close(io);
@@ -1712,18 +1257,12 @@ fn lockWorktreeUntil(io: std.Io, path: []const u8, store_lock: ?[]const u8, dead
     return file;
 }
 
-/// Whether another holder has the flock on `path`. The lock this takes to
-/// look is released by the close.
 fn lockHeld(io: std.Io, path: []const u8) error{ Unavailable, Canceled }!bool {
     const file = std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = false, .read = true }) catch |err| return lockFailed(io, path, err);
     defer file.close(io);
     return !(file.tryLock(io, .exclusive) catch |err| return lockFailed(io, path, err));
 }
 
-/// Whether `path` exists. Only a path the system reports missing is false;
-/// any other failure, a cancel request included, is returned as it is and
-/// not re-armed, so the caller decides. A check whose wrong "missing" would
-/// create, replace or delete something must use this, never `exists`.
 fn isPresent(io: std.Io, path: []const u8) std.Io.Dir.AccessError!bool {
     const denied = builtin.is_test and test_hooks.access_denied_suffix != null and std.mem.endsWith(u8, path, test_hooks.access_denied_suffix.?);
     const access: std.Io.Dir.AccessError!void = if (denied) error.AccessDenied else std.Io.Dir.accessAbsolute(io, path, .{});
@@ -1734,8 +1273,6 @@ fn isPresent(io: std.Io, path: []const u8) std.Io.Dir.AccessError!bool {
     return true;
 }
 
-/// `isPresent`, or `fallback` when the check fails, with a cancel request
-/// re-armed for the caller's next step.
 fn presentOr(io: std.Io, path: []const u8, fallback: bool) bool {
     return isPresent(io, path) catch |err| {
         keepCancel(io, err);
@@ -1743,24 +1280,15 @@ fn presentOr(io: std.Io, path: []const u8, fallback: bool) bool {
     };
 }
 
-/// Whether `path` exists, false when that cannot be checked. Only for a
-/// check whose wrong answer deletes and creates nothing, such as which
-/// stores to list; see `isPresent`.
 pub fn exists(io: std.Io, path: []const u8) bool {
     return presentOr(io, path, false);
 }
 
-/// Re-arms a `std.Io` cancel request that `err` consumed, so the next
-/// cancelation point, such as the next git run, still sees it. Call once for
-/// each `error.Canceled` a helper swallows instead of returning, in the
-/// capture path and in maintenance alike.
 pub fn keepCancel(io: std.Io, err: anyerror) void {
     if (err == error.Canceled) io.recancel();
 }
 
 fn hasSharedIndex(io: std.Io, git_dir: []const u8) Allocator.Error!bool {
-    // When the folder cannot be read, assume a split index: rebuilding from
-    // HEAD is always correct, a copy of a split index is not.
     var dir = std.Io.Dir.openDirAbsolute(io, git_dir, .{ .iterate = true }) catch |err| {
         keepCancel(io, err);
         return true;
@@ -1776,11 +1304,6 @@ fn hasSharedIndex(io: std.Io, git_dir: []const u8) Allocator.Error!bool {
     return false;
 }
 
-/// Makes sure the store exists with alternates into the user's objects. It is
-/// built under a temporary name and renamed into place, so a store is either
-/// absent or complete: a crash between `git init` and the alternates can never
-/// leave a store that cannot read the user's objects. Everything happens under
-/// a store-wide lock shared by the repository's worktrees. Null on success.
 fn ensureStore(
     arena: Allocator,
     io: std.Io,
@@ -1800,21 +1323,14 @@ fn ensureStore(
     };
     defer init_lock.close(io);
     const alternates_line = try arena.print("{s}\n", .{try std.Io.Dir.path.join(arena, &.{ common_dir, "objects" })});
-    // Only a HEAD the system reports missing means no store: a check that
-    // fails otherwise, such as on a permission error or a cancel, must never
-    // set a complete store aside to be deleted.
     const head = try std.Io.Dir.path.join(arena, &.{ git_dir, "HEAD" });
     if (isPresent(io, head) catch |err| return storeFailed(io, "store_check", head, err)) {
-        // A store from before atomic creation may lack its alternates.
         const alternates = try std.Io.Dir.path.join(arena, &.{ git_dir, "objects", "info", "alternates" });
         if (!(isPresent(io, alternates) catch |err| return storeFailed(io, "store_check", alternates, err))) {
             writeAlternates(io, alternates, alternates_line) catch |err| return storeFailed(io, "store_alternates", alternates, err);
         }
         return null;
     }
-    // A store folder without HEAD is a removal that stopped halfway; move it
-    // aside so the rename below finds the name free. Its refs and objects
-    // are what that removal meant to delete.
     if (isPresent(io, git_dir) catch |err| return storeFailed(io, "store_check", git_dir, err)) {
         const aside = try arena.print("{s}.tmp-aside-{d}", .{ git_dir, io_mod.nanoTimestamp() });
         std.Io.Dir.renameAbsolute(git_dir, aside, io) catch |err| return storeFailed(io, "store_set_aside", git_dir, err);
@@ -1838,8 +1354,6 @@ fn ensureStore(
     return null;
 }
 
-/// Logs a store check or write that failed outside git; the capture reports
-/// it as `io_error`, or `cancelled` for a cancel request, which is re-armed.
 fn storeFailed(io: std.Io, step: []const u8, path: []const u8, err: anyerror) safe_git.Failure {
     if (err == error.Canceled) {
         io.recancel();
@@ -1853,8 +1367,6 @@ fn writeAlternates(io: std.Io, path: []const u8, line: []const u8) !void {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = line, .flags = .{ .permissions = .fromMode(0o600) } });
 }
 
-/// Deletes stores a crash left half built and stores set aside without HEAD.
-/// Called under the store lock. Each removal, and each failed one, is logged.
 fn removeTemporaryStores(io: std.Io, store_dir: []const u8) void {
     var dir = std.Io.Dir.openDirAbsolute(io, store_dir, .{ .iterate = true }) catch |err| {
         keepCancel(io, err);
@@ -1879,8 +1391,6 @@ fn removeTemporaryStores(io: std.Io, store_dir: []const u8) void {
     }
 }
 
-/// Copies `from` to `to` through a temporary file and gives the copy the
-/// original's modification time.
 fn copyPreservingTime(arena: Allocator, io: std.Io, from: []const u8, to: []const u8) !void {
     var source = try io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), from, .follow);
     defer source.close(io);
@@ -1902,24 +1412,16 @@ const Staged = safe_git.StagedEntry;
 
 const Untracked = struct {
     files: []const []const u8,
-    /// Folders holding their own repository, which git never enters.
     nested: []const []const u8,
 };
 
 const UntrackedListing = union(enum) {
     listed: Untracked,
-    /// The deadline passed before a listing finished.
     stopped,
-    /// No listing could be made.
     failed,
-    /// The cancel flag ended git's listing.
     cancelled,
 };
 
-/// Untracked paths relative to the worktree root, outside `skip_folder`: the
-/// native indexer's listing, or git's when the indexer cannot list exactly
-/// what git would. Both stop at `limits`' deadline and at its cancel flag.
-/// Records the source in `outcome.listing`.
 fn listUntracked(
     arena: Allocator,
     scan_allocator: Allocator,
@@ -1933,22 +1435,16 @@ fn listUntracked(
     const io = io_mod.getIo();
     const deadline = limits.deadline.?;
     if (pastDeadline(io, deadline)) return .stopped;
-    // The indexer skips folders only outside a repository, so git lists
-    // when a folder must be skipped; it never enters that folder.
     if (skip_folder == null) if (try listWithIndexer(arena, scan_allocator, facts, deadline, limits.cancel, tracked)) |listing| {
         if (listing == .listed) outcome.listing = .indexer;
         return listing;
     };
-    // git starts only while time remains.
     if (pastDeadline(io, deadline)) return .stopped;
     const listing = try listWithGit(arena, ready, facts.work_tree, skip_folder, limits);
     if (listing == .listed) outcome.listing = .git;
     return listing;
 }
 
-/// The indexer's untracked listing, or null when git must list instead:
-/// no task can stop the scan, or the indexer left something out or would
-/// spell a name differently from git.
 fn listWithIndexer(
     arena: Allocator,
     scan_allocator: Allocator,
@@ -1958,16 +1454,11 @@ fn listWithIndexer(
     tracked: *const std.StringHashMapUnmanaged(Staged),
 ) Allocator.Error!?UntrackedListing {
     const io = io_mod.getIo();
-    // Where git compares paths without case, a case-only rename shows up as
-    // a new untracked spelling of a tracked file; git does not list it.
     var folded: std.StringHashMapUnmanaged(void) = .empty;
     if (facts.ignore_case) {
         var it = tracked.keyIterator();
         while (it.next()) |path| try folded.put(arena, try std.ascii.allocLowerString(arena, path.*), {});
     }
-    // The indexer's workers check the stop time themselves; a task that
-    // raised a flag at the deadline could wake late while the scan holds
-    // every core, as it did on Linux.
     const remaining_ns = std.Io.Clock.Timestamp.now(io, deadline.clock).durationTo(deadline).raw.toNanoseconds();
     const stop_at_ns: i64 = @intCast(std.math.clamp(@as(i128, io_mod.nanoTimestamp()) + remaining_ns, std.math.minInt(i64), std.math.maxInt(i64)));
     var result = indexer.scan(scan_allocator, facts.work_tree, .{ .candidate_cap = max_listed_paths, .stop_at_ns = stop_at_ns }, cancel) catch |err| switch (err) {
@@ -1981,20 +1472,15 @@ fn listWithIndexer(
     defer result.deinit();
     if (pastDeadline(io, deadline)) return .stopped;
     const listing = result.tree;
-    // Anything the indexer left out sends the listing to git.
     if (listing.incomplete or listing.cap_reached or listing.skipped_overlong > 0 or !listing.repository) return null;
     var files: std.ArrayList([]const u8) = .empty;
     var nested: std.ArrayList([]const u8) = .empty;
-    // A folder the indexer listed but did not enter holds its own
-    // repository, exactly where git stops too.
     for (listing.folders) |folder| {
         if (folder.boundary and !tracked.contains(folder.rel)) try nested.append(arena, try arena.dupe(u8, folder.rel));
     }
     for (listing.entries, 0..) |entry, i| {
         if (i % 4096 == 4095 and pastDeadline(io, deadline)) return .stopped;
         if (tracked.contains(entry.path)) continue;
-        // The indexer lists file names as the folder stores them; with
-        // precomposed Unicode git compares another form of those names.
         if (facts.precompose_unicode and !isAscii(entry.path)) return null;
         switch (entry.kind) {
             .file => {
@@ -2007,7 +1493,6 @@ fn listWithIndexer(
     return .{ .listed = .{ .files = files.items, .nested = nested.items } };
 }
 
-/// git's untracked listing outside `skip_folder`, which stops at `limits`.
 fn listWithGit(arena: Allocator, ready: safe_git.Ready, work_tree: []const u8, skip_folder: ?[]const u8, limits: safe_git.Limits) Allocator.Error!UntrackedListing {
     const listing = switch (try safe_git.listRepository(arena, ready, work_tree, .untracked, skip_folder, limits)) {
         .ok => |stdout| stdout,
@@ -2022,7 +1507,6 @@ fn listWithGit(arena: Allocator, ready: safe_git.Ready, work_tree: []const u8, s
     var records = std.mem.splitScalar(u8, listing, 0);
     while (records.next()) |record| {
         if (record.len == 0) continue;
-        // git lists a nested repository once, as a folder with a slash.
         if (record[record.len - 1] == '/') {
             try nested.append(arena, record[0 .. record.len - 1]);
         } else {
@@ -2047,18 +1531,12 @@ const Found = struct {
 
 const not_on_disk: Found = .{ .present = false };
 
-/// What the disk holds at worktree paths, without following symlinks at any
-/// level: a path under a symlinked folder is absent, as git sees it.
 const Disk = struct {
     arena: Allocator,
     io: std.Io,
     work_tree: []const u8,
-    /// Parent folders already checked: true when a real folder.
     parents: std.StringHashMapUnmanaged(bool) = .empty,
 
-    /// Fails only when the disk cannot answer, such as a folder without read
-    /// permission, or on a cancel request, which is re-armed; a missing path
-    /// is `absent`.
     fn lstat(self: *Disk, path: []const u8) (Allocator.Error || error{ Unreadable, Canceled })!Found {
         var end: usize = 0;
         while (std.mem.findScalarPos(u8, path, end, '/')) |slash| : (end = slash + 1) {
@@ -2090,16 +1568,11 @@ const Disk = struct {
         return switch (stat.kind) {
             .sym_link => .{ .present = true, .bytes = stat.size, .kind = .symlink },
             .file => .{ .present = true, .bytes = stat.size, .kind = .file },
-            // Callers decide what a folder means: a gitlink, or a gone file.
             .directory => .{ .present = true, .kind = .gitlink },
-            // git records neither pipes, sockets nor devices.
             else => not_on_disk,
         };
     }
 
-    /// Whether the regular file at `path` starts with a PEM private key:
-    /// "PRIVATE KEY-----" within its first 4096 bytes. A file that cannot
-    /// be opened or is no longer a regular file counts as not a key.
     fn holdsPrivateKey(self: *Disk, path: []const u8) (Allocator.Error || error{Canceled})!bool {
         const absolute = try std.Io.Dir.path.join(self.arena, &.{ self.work_tree, path });
         var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), absolute, .no_follow) catch |err| switch (err) {
@@ -2122,23 +1595,14 @@ const Disk = struct {
     }
 };
 
-/// The directory for the repository whose common git directory is
-/// `common_dir`: it holds the bare store (`storeGitDir`) and, beside it, one
-/// directory per worktree. The worktree directories stay outside the bare
-/// repository because git reserves its `worktrees/` folder and `git gc` prunes
-/// it. Owned by `arena`.
 fn storeDir(arena: Allocator, profile_root: []const u8, common_dir: []const u8) Allocator.Error![]const u8 {
     return std.Io.Dir.path.join(arena, &.{ profile_root, "captures", try pathKey(arena, common_dir) });
 }
 
-/// The bare store inside a repository's `storeDir`. Owned by `arena`.
 pub fn storeGitDir(arena: Allocator, store_dir: []const u8) Allocator.Error![]const u8 {
     return std.Io.Dir.path.join(arena, &.{ store_dir, "store.git" });
 }
 
-/// The directory that holds one worktree's capture index, lock and scratch
-/// files inside its repository's store directory, for the worktree whose
-/// `worktreeIdentity` is `worktree`. Owned by `arena`.
 fn worktreeDir(arena: Allocator, store_dir: []const u8, worktree: []const u8) Allocator.Error![]const u8 {
     return std.Io.Dir.path.join(arena, &.{ store_dir, "worktrees", try pathKey(arena, worktree) });
 }
@@ -2150,44 +1614,22 @@ fn pathKey(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
 }
 
 pub const CopyRequest = struct {
-    /// The fx profile root, such as `~/.fx`.
     profile_root: []const u8,
-    /// The session whose captures are copied. Its refs are only read.
     from_session_id: []const u8,
-    /// The session that receives them, such as a fork of `from_session_id`.
     to_session_id: []const u8,
-    /// One budget for every store.
     deadline: std.Io.Clock.Timestamp,
 };
 
-/// What `copySessionRefs` did, counted in refs and stores.
 pub const CopyResult = struct {
-    /// Refs created for the receiving session.
     copied: usize = 0,
-    /// Refs the receiving session already had at the same commit, such as
-    /// from an earlier copy.
     existing: usize = 0,
-    /// Refs the receiving session already had at another commit, which stay
-    /// as they are.
     conflicting: usize = 0,
-    /// Refs that could not be created, such as one a stale lock blocks; the
-    /// store's other refs are still copied.
     failed_refs: usize = 0,
-    /// Stores that could not be locked or listed, or stayed locked past the
-    /// deadline; refs not copied from them are not counted.
     failed_stores: usize = 0,
 };
 
 pub const CopyError = Allocator.Error || error{InvalidRequest};
 
-/// Gives `to_session_id` every capture `from_session_id` has, for a fork:
-/// each of the first session's refs, in every repository's store, gets a
-/// twin under the second session's key that names the same commit, so the
-/// fork's captures stay when the original's are evicted. It only creates
-/// refs, never moves or deletes one, so the first session's refs are never
-/// touched and a second run changes nothing. Each store is handled under its
-/// `init.lock`, which pruning holds, so no commit is pruned between listing
-/// it and naming it. Memory belongs to `arena`.
 pub fn copySessionRefs(arena: Allocator, request: CopyRequest) CopyError!CopyResult {
     if (!session_adapter.validSessionId(request.from_session_id) or !session_adapter.validSessionId(request.to_session_id) or
         std.mem.eql(u8, request.from_session_id, request.to_session_id) or
@@ -2212,9 +1654,6 @@ pub fn copySessionRefs(arena: Allocator, request: CopyRequest) CopyError!CopyRes
     return result;
 }
 
-/// Copies the refs under `from_prefix` in one store to `to_key`. A ref that
-/// cannot be created is counted in `failed_refs` and the rest are still
-/// tried. False when the store could not be locked or listed.
 fn copyStoreRefs(
     arena: Allocator,
     io: std.Io,
@@ -2251,7 +1690,6 @@ fn copyStoreRefs(
             if (std.mem.eql(u8, oid, source.oid)) result.existing += 1 else result.conflicting += 1;
             continue;
         }
-        // A null `old` creates the ref only if it does not exist yet.
         switch (try storeOutput(arena, ready, store, .{ .update_ref = .{ .ref = target, .new = source.oid, .old = null } }, limits)) {
             .ok => result.copied += 1,
             .failed => |failure| {
@@ -2263,9 +1701,6 @@ fn copyStoreRefs(
     return true;
 }
 
-/// A store's git directory for ref commands, which touch neither an index
-/// nor a worktree; git still needs both names, so they point inside the
-/// store's folder.
 pub fn refStore(arena: Allocator, store_dir: []const u8) Allocator.Error!safe_git.Store {
     return .{
         .git_dir = try storeGitDir(arena, store_dir),
@@ -2275,8 +1710,6 @@ pub fn refStore(arena: Allocator, store_dir: []const u8) Allocator.Error!safe_gi
     };
 }
 
-/// The repository folders under `captures` whose store is complete, in name
-/// order.
 pub fn listStoreDirs(arena: Allocator, io: std.Io, captures: []const u8) Allocator.Error![]const []const u8 {
     var stores: std.ArrayList([]const u8) = .empty;
     var dir = std.Io.Dir.openDirAbsolute(io, captures, .{ .iterate = true }) catch |err| {
@@ -2301,43 +1734,28 @@ pub fn listStoreDirs(arena: Allocator, io: std.Io, captures: []const u8) Allocat
     return stores.items;
 }
 
-/// The store-wide lock a capture holds from before it writes the store's
-/// first object (`ensureStore`). Owned by `arena`.
 pub fn initLockPath(arena: Allocator, store_dir: []const u8) Allocator.Error![]const u8 {
     return std.Io.Dir.path.join(arena, &.{ store_dir, "init.lock" });
 }
 
-/// The folder that holds every `worktreeDir` of a store. Owned by `arena`.
 pub fn worktreesDir(arena: Allocator, store_dir: []const u8) Allocator.Error![]const u8 {
     return std.Io.Dir.path.join(arena, &.{ store_dir, "worktrees" });
 }
 
-/// The file names of a worktree directory's capture lock and capture index.
 pub const worktree_lock_name = "lock";
 pub const worktree_index_name = "index";
-/// The progress file of a capture index that is catching up (`Run.addPaths`).
 const worktree_progress_name = "index.progress";
-
-// ---- Tests below this line ----
 
 const testing = std.testing;
 
-/// Plain git for fixtures and oracles. The capture itself finds its own git.
 const test_git = "/usr/bin/git";
 const test_unix_seconds: i64 = 1_700_000_000;
 const test_deadline_ms: i64 = 20_000;
 const fixture_identity = [_][]const u8{ "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid" };
-/// Programs a repository could name stay off in oracles and probes.
 const oracle_overrides = [_][]const u8{ "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null" };
 
 const EnvPair = struct { []const u8, []const u8 };
 
-/// Real repositories under one temporary folder. fx's environment, which
-/// `safe_git.environment()` reads through `io_mod.getenv`, and the fixtures'
-/// git both point HOME and the global config at files inside it and turn the
-/// system config off, so neither the developer's nor the machine's git config
-/// reaches a test. The global config has no identity: capture commits must
-/// not depend on one.
 const TestRepos = struct {
     arena: Allocator,
     root: []const u8,
@@ -2386,7 +1804,6 @@ const TestRepos = struct {
         io_mod.resetEnvironForTest();
     }
 
-    /// The fixtures use `--path-format`, `init -b` and `--sparse-index`.
     fn fixtureGitSupported(self: TestRepos) !bool {
         const result = try self.run(self.root, &.{ test_git, "--version" }, &.{});
         switch (result.term) {
@@ -2407,8 +1824,6 @@ const TestRepos = struct {
     fn path(self: TestRepos, sub_path: []const u8) ![]const u8 {
         return std.Io.Dir.path.join(self.arena, &.{ self.root, sub_path });
     }
-
-    // Files, by path relative to the temporary folder.
 
     fn writeAbsolute(absolute: []const u8, data: []const u8) !void {
         if (std.Io.Dir.path.dirname(absolute)) |parent| try std.Io.Dir.cwd().createDirPath(testing.io, parent);
@@ -2475,8 +1890,6 @@ const TestRepos = struct {
         try std.Io.Dir.cwd().setTimestamps(testing.io, try self.path(sub_path), .{ .access_timestamp = .{ .new = at }, .modify_timestamp = .{ .new = at } });
     }
 
-    /// Like `cp -p`: the copy keeps the source's modification time, so git's
-    /// racy-timestamp check behaves as it does on the original index.
     fn copyKeepingTime(self: TestRepos, source: []const u8, dest: []const u8) !void {
         try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = dest, .data = try readAbsolute(self.arena, source) });
         const stat = try std.Io.Dir.cwd().statFile(testing.io, source, .{});
@@ -2490,15 +1903,11 @@ const TestRepos = struct {
         return bytes;
     }
 
-    // Processes.
-
     fn run(self: TestRepos, cwd: []const u8, argv: []const []const u8, extra: []const EnvPair) !std.process.RunResult {
         var env = std.process.Environ.Map.init(self.arena);
         try env.put("PATH", "/usr/bin:/bin");
         try env.put("LC_ALL", "C");
         try env.put("GIT_TERMINAL_PROMPT", "0");
-        // A fixture command never climbs out of the temporary folder into the
-        // checkout that holds it.
         try env.put("GIT_CEILING_DIRECTORIES", self.root);
         var keys = self.env.iterator();
         while (keys.next()) |entry| try env.put(entry.key_ptr.*, entry.value_ptr.*);
@@ -2519,8 +1928,6 @@ const TestRepos = struct {
         return argv.items;
     }
 
-    /// Runs plain git and returns its trimmed stdout. Any failure fails the
-    /// fixture, never the capture under test, and prints git's stderr.
     fn gitEnv(self: TestRepos, cwd: []const u8, args: []const []const u8, extra: []const EnvPair) ![]const u8 {
         const result = try self.run(cwd, try self.gitArgv(args), extra);
         switch (result.term) {
@@ -2554,7 +1961,6 @@ const TestRepos = struct {
         _ = try self.gitIn(sub_path, &.{ "init", "-q", "-b", "main" });
     }
 
-    /// The paths a capture reads, as git itself resolves them.
     fn repository(self: TestRepos, sub_path: []const u8) !Repository {
         const out = try self.gitIn(sub_path, &.{ "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir" });
         var lines = std.mem.splitScalar(u8, out, '\n');
@@ -2564,8 +1970,6 @@ const TestRepos = struct {
             .common_dir = lines.next() orelse return error.FixtureGitFailed,
         };
     }
-
-    // Capture and store.
 
     fn request(self: TestRepos, repo: Repository, session_id: []const u8, limits: policy.Limits) Request {
         return .{
@@ -2584,7 +1988,6 @@ const TestRepos = struct {
         return capture(self.arena, self.request(repo, session_id, .{}));
     }
 
-    /// The ref a capture of `repo` for `session_id` extends.
     fn sessionRef(self: TestRepos, repo: Repository, session_id: []const u8) ![]const u8 {
         return sessionRefName(self.arena, session_id, try worktreeIdentity(self.arena, repo));
     }
@@ -2600,7 +2003,6 @@ const TestRepos = struct {
         return self.git(self.root, argv.items);
     }
 
-    /// One file of a stored tree, read from the store.
     fn storedFile(self: TestRepos, repo: Repository, tree: []const u8, file: []const u8) ![]const u8 {
         return self.storeGit(repo, &.{ "cat-file", "blob", try self.arena.print("{s}:{s}", .{ tree, file }) });
     }
@@ -2609,7 +2011,6 @@ const TestRepos = struct {
         return (try self.storeGit(repo, &.{ "ls-tree", "--name-only", tree, "--", file })).len != 0;
     }
 
-    /// The object a store ref names, or null when the store or ref is missing.
     fn storeRef(self: TestRepos, repo: Repository, ref: []const u8) !?[]const u8 {
         const store_dir = try self.store(repo);
         if (!try existsAbsolute(store_dir)) return null;
@@ -2625,8 +2026,6 @@ const TestRepos = struct {
         return self.storeGit(repo, &.{ "for-each-ref", "--format=%(refname) %(objectname)" });
     }
 
-    /// Runs git on the store with its alternates moved aside, so only the
-    /// objects the store holds itself count. They come back afterwards.
     fn storeAlone(self: TestRepos, repo: Repository, args: []const []const u8) ![]const u8 {
         const alternates = try std.Io.Dir.path.join(self.arena, &.{ try self.store(repo), "objects", "info", "alternates" });
         const aside = try self.path("alternates.aside");
@@ -2635,12 +2034,10 @@ const TestRepos = struct {
         return self.storeGit(repo, args);
     }
 
-    /// Whether `oid` can still be read from the user's repository.
     fn userHas(self: TestRepos, repo: Repository, oid: []const u8) !bool {
         return self.succeeds(repo.work_tree, &.{ "cat-file", "-e", oid });
     }
 
-    /// Whether the store holds `oid` itself, without its alternates.
     fn storeAloneHas(self: TestRepos, repo: Repository, oid: []const u8) !bool {
         const alternates = try std.Io.Dir.path.join(self.arena, &.{ try self.store(repo), "objects", "info", "alternates" });
         const aside = try self.path("alternates.aside");
@@ -2657,29 +2054,17 @@ const TestRepos = struct {
         };
     }
 
-    /// Proves the store alone, without its alternates, reaches every object
-    /// of every capture ref and holds `file` of `tree` as `content`.
     fn expectSelfSufficient(self: TestRepos, repo: Repository, tree: []const u8, file: []const u8, content: []const u8) !void {
         _ = try self.storeAlone(repo, &.{ "fsck", "--connectivity-only", "--no-dangling", "--no-progress" });
-        // `git` trims the output's final newline.
         try testing.expectEqualStrings(std.mem.trimEnd(u8, content, "\n"), try self.storeAlone(repo, &.{ "cat-file", "blob", try self.arena.print("{s}:{s}", .{ tree, file }) }));
     }
 
-    /// Deletes every object the user's repository no longer reaches, as
-    /// `git gc --prune=now` after dropping a branch or a staged change does.
     fn pruneUser(self: TestRepos, sub_path: []const u8) !void {
         _ = try self.gitIn(sub_path, &.{ "reflog", "expire", "--expire=now", "--all" });
         _ = try self.gitIn(sub_path, &.{ "gc", "-q", "--prune=now" });
         _ = try self.gitIn(sub_path, &.{ "prune", "--expire=now" });
     }
 
-    // Oracles.
-
-    /// The tree the user's own git records for the worktree as it is now:
-    /// `git add -A` and `write-tree` on a copy of the worktree's index that
-    /// keeps its time, minus the paths the capture leaves out on purpose.
-    /// New objects go to a scratch object directory, so the oracle writes
-    /// nothing into the user's repository or the store.
     fn expectedTree(self: TestRepos, repo: Repository, excluded: []const []const u8) ![]const u8 {
         const index_file = try self.path("oracle.index");
         try deleteIfPresent(index_file);
@@ -2700,8 +2085,6 @@ const TestRepos = struct {
         return self.gitEnv(repo.work_tree, &(oracle_overrides ++ [_][]const u8{"write-tree"}), &env);
     }
 
-    /// Everything a capture must leave as it found it in the user's
-    /// repository, read without refreshing the index.
     fn userState(self: TestRepos, repo: Repository) ![]const u8 {
         const no_locks = [_]EnvPair{.{ "GIT_OPTIONAL_LOCKS", "0" }};
         var out: std.Io.Writer.Allocating = .init(self.arena);
@@ -2725,9 +2108,6 @@ const TestRepos = struct {
         return out.written();
     }
 
-    /// Checks `tree` out of the store into an empty folder and compares each
-    /// of `paths` with the worktree: bytes, executable bit and symlink target.
-    /// Proves the store, alone or through its alternates, holds every object.
     fn expectRestores(self: TestRepos, repo: Repository, tree: []const u8, paths: []const []const u8) !void {
         const out = try self.path("restore");
         try std.Io.Dir.cwd().deleteTree(testing.io, out);
@@ -2760,7 +2140,6 @@ const TestRepos = struct {
         }
     }
 
-    /// How many times the sentinel program ran since the last call.
     fn sentinelRuns(self: TestRepos) !usize {
         const data = readAbsolute(self.arena, self.sentinel_log) catch |err| switch (err) {
             error.FileNotFound => return 0,
@@ -2770,14 +2149,10 @@ const TestRepos = struct {
         return std.mem.count(u8, data, "ran\n");
     }
 
-    // Repository shapes a capture must store as the user's git would.
-
     fn in(self: TestRepos, repo_name: []const u8, rel: []const u8) ![]const u8 {
         return std.Io.Dir.path.join(self.arena, &.{ repo_name, rel });
     }
 
-    /// `make_repo`: a committed repository with every shape the capture must
-    /// handle.
     fn makeShapes(self: TestRepos, name: []const u8) !void {
         try self.initRepo(name);
         const files = [_]EnvPair{
@@ -2802,8 +2177,6 @@ const TestRepos = struct {
         try self.commit(name, "base");
     }
 
-    /// `dirty_repo`. `big.bin` is larger than `shapes_limits` allows for an
-    /// untracked file.
     fn dirtyShapes(self: TestRepos, name: []const u8) !void {
         try self.append(try self.in(name, "a.txt"), "two\n");
         try self.append(try self.in(name, "dir/b.txt"), "staged\n");
@@ -2826,9 +2199,6 @@ const TestRepos = struct {
         try self.append(try self.in(name, "keep.log"), "more tracked-ignored\n");
     }
 
-    /// A main worktree and a linked `side` worktree, each on its own branch
-    /// with a different `out/b`, both in a sparse cone that leaves `out/` off
-    /// disk.
     fn makeTwoWorktrees(self: TestRepos) !void {
         try self.initRepo("wt-main");
         try self.write("wt-main/in/a", "i\n");
@@ -2858,7 +2228,6 @@ fn printOutcome(outcome: Outcome) void {
     });
 }
 
-/// A capture that wrote a tree and a commit; returns the tree.
 fn expectStored(outcome: Outcome) ![]const u8 {
     switch (outcome.status) {
         .complete, .partial => {},
@@ -2881,7 +2250,6 @@ fn expectComplete(outcome: Outcome) ![]const u8 {
     return tree;
 }
 
-/// A capture that wrote nothing and says why.
 fn expectNotStored(outcome: Outcome) !void {
     if (outcome.status == .complete or outcome.status == .partial) {
         printOutcome(outcome);
@@ -2917,7 +2285,6 @@ const CaptureJob = struct {
     }
 };
 
-/// Starts every job on its own thread at once and waits for all of them.
 fn captureConcurrently(jobs: []CaptureJob) !void {
     var threads: [2]std.Thread = undefined;
     std.debug.assert(jobs.len <= threads.len);
@@ -2929,14 +2296,12 @@ fn captureConcurrently(jobs: []CaptureJob) !void {
     }
 }
 
-/// Sets a file's times to longer ago than any capture can run.
 fn makeStale(absolute: []const u8) !void {
     const now = std.Io.Timestamp.now(testing.io, .real);
     const old: std.Io.Timestamp = .{ .nanoseconds = now.nanoseconds - (stale_lock_ms + 60_000) * std.time.ns_per_ms };
     try std.Io.Dir.cwd().setTimestamps(testing.io, absolute, .{ .access_timestamp = .{ .new = old }, .modify_timestamp = .{ .new = old } });
 }
 
-/// Replaces `absolute` with a named pipe.
 fn replaceWithFifo(repos: TestRepos, absolute: []const u8) !void {
     const mkfifo = "/usr/bin/mkfifo";
     std.Io.Dir.accessAbsolute(testing.io, mkfifo, .{}) catch return error.SkipZigTest;
@@ -2949,9 +2314,6 @@ fn replaceWithFifo(repos: TestRepos, absolute: []const u8) !void {
     return error.FixtureMkfifoFailed;
 }
 
-/// Opens a named pipe for writing, without blocking, from `after_ms` on
-/// until `done`, so a reader a regression left blocked on it wakes at end of
-/// file: its test then fails on the time taken instead of hanging the suite.
 const FifoGuard = struct {
     path: [:0]const u8,
     after_ms: i64,
@@ -2969,13 +2331,8 @@ const FifoGuard = struct {
     }
 };
 
-/// How long the pipe tests let a capture run before their guard wakes a
-/// blocked reader; a capture that took this long was blocked. Past the
-/// first capture's budget, which a capture beside a pipe index runs on.
 const fifo_guard_ms: i64 = first_capture_budget_ms + 4_000;
 
-/// Captures `repo` with `budget_ms` deadline while a `FifoGuard` watches `fifo`.
-/// Returns the outcome and the time it took.
 fn captureBesideFifo(repos: TestRepos, repo: Repository, fifo: []const u8, budget_ms: i64, guard_ms: i64) !struct { Outcome, i64 } {
     var guard: FifoGuard = .{ .path = try repos.arena.dupeSentinel(u8, fifo, 0), .after_ms = guard_ms };
     const thread = try std.Thread.spawn(.{}, FifoGuard.run, .{&guard});
@@ -3062,7 +2419,6 @@ test "capture store: an untracked package folder past the file limit leaves the 
     defer tmp.cleanup();
     const repos = try TestRepos.init(arena_state.allocator(), tmp.dir);
     defer repos.deinit();
-    // A new project that installed packages before it had a `.gitignore`.
     try repos.initRepo("repo");
     try repos.write("repo/README.md", "readme\n");
     _ = try repos.gitIn("repo", &.{ "add", "-A" });
@@ -3082,7 +2438,6 @@ test "capture store: an untracked package folder past the file limit leaves the 
     try testing.expectEqualStrings("{}", try repos.storedFile(repo, tree, "package.json"));
     try testing.expectEqualStrings("export {};", try repos.storedFile(repo, tree, "src/index.ts"));
     try testing.expect(try repos.treeHas(repo, tree, "README.md"));
-    // The two places left go to the package folder, in path order.
     try testing.expect(try repos.treeHas(repo, tree, "node_modules/pkg/f0.js"));
     try testing.expect(try repos.treeHas(repo, tree, "node_modules/pkg/f1.js"));
     for ([_][]const u8{ "node_modules/pkg/f2.js", "node_modules/pkg/f3.js", "node_modules/pkg/f4.js" }) |path| {
@@ -3107,7 +2462,6 @@ test "capture store: successive captures chain on the session ref and follow the
     const first = try capture(repos.arena, repos.request(repo, "one", shapes_limits));
     _ = try expectStored(first);
 
-    // A previous untracked file goes away and another becomes ignored.
     try repos.remove("repo/new.txt");
     try repos.append("repo/.gitignore", "newdir/\n");
     try repos.write("repo/later.txt", "later\n");
@@ -3123,7 +2477,6 @@ test "capture store: successive captures chain on the session ref and follow the
     try testing.expectEqualStrings(second.commit.?, (try repos.storeRef(repo, ref)).?);
     try testing.expectEqualStrings(first.commit.?, try repos.storeGit(repo, &.{ "rev-parse", ref_parent }));
 
-    // The user commits the same state: the capture equals the new commit's tree.
     try repos.remove("repo/.env");
     try repos.remove("repo/big.bin");
     _ = try repos.gitIn("repo", &.{ "add", "-A" });
@@ -3134,7 +2487,6 @@ test "capture store: successive captures chain on the session ref and follow the
     try testing.expectEqualStrings(try repos.gitIn("repo", &.{ "rev-parse", "HEAD" }), third.head.commit);
     try testing.expectEqualStrings("3", try repos.storeGit(repo, &.{ "rev-list", "--count", ref }));
     try testing.expectEqualStrings(second.commit.?, try repos.storeGit(repo, &.{ "rev-parse", ref_parent }));
-    // Capture ref updates keep no reflog that would hold old captures.
     try testing.expect(!try TestRepos.existsAbsolute(try std.Io.Dir.path.join(repos.arena, &.{ try repos.store(repo), "logs", "refs", "fx" })));
 }
 
@@ -3170,15 +2522,12 @@ test "capture store: a staged blob the user drops and prunes stays readable from
     defer repos.deinit();
     try repos.makeShapes("repo");
     const repo = try repos.repository("repo");
-    // The second capture extends the first, so its copy leaves out what the
-    // first holds.
     _ = try expectComplete(try repos.captureRepo(repo, "s"));
     try repos.write("repo/staged.txt", "staged once\n");
     _ = try repos.gitIn("repo", &.{ "add", "staged.txt" });
     const tree = try expectComplete(try repos.captureRepo(repo, "s"));
     const blob = try repos.storeGit(repo, &.{ "rev-parse", try repos.arena.print("{s}:staged.txt", .{tree}) });
 
-    // The user stages other content, drops it, and prunes.
     try repos.write("repo/staged.txt", "staged twice\n");
     _ = try repos.gitIn("repo", &.{ "add", "staged.txt" });
     _ = try repos.gitIn("repo", &.{ "rm", "-q", "--cached", "staged.txt" });
@@ -3204,8 +2553,6 @@ test "capture store: a file of a branch the user deletes and prunes stays readab
     try repos.write("repo/feature.txt", "only on the branch\n");
     _ = try repos.gitIn("repo", &.{ "add", "feature.txt" });
     try repos.commit("repo", "feature");
-    // A new session's first capture has no parent: its copy leaves out what
-    // the store's newest captures hold.
     const tree = try expectComplete(try repos.captureRepo(repo, "b"));
     const blob = try repos.storeGit(repo, &.{ "rev-parse", try repos.arena.print("{s}:feature.txt", .{tree}) });
 
@@ -3229,7 +2576,6 @@ test "capture store: the object copy stops at the deadline, and a failed copy le
     const first = try repos.captureRepo(repo, "s");
     _ = try expectComplete(first);
 
-    // A tree only the user's repository holds.
     try repos.write("repo/late.txt", "late\n");
     _ = try repos.gitIn("repo", &.{ "add", "late.txt" });
     const tree = try repos.gitIn("repo", &.{"write-tree"});
@@ -3252,13 +2598,10 @@ test "capture store: the object copy stops at the deadline, and a failed copy le
     try testing.expect(try repos.storeAloneHas(repo, tree));
     try testing.expect(try repos.storeAloneHas(repo, try repos.arena.print("{s}:late.txt", .{tree})));
 
-    // A copy that fails moves no ref, and the capture claims no tree.
     if (std.c.getuid() == 0) return;
     const pack_dir = try std.Io.Dir.path.join(repos.arena, &.{ store.git_dir, "objects", "pack" });
     try std.Io.Dir.cwd().setFilePermissions(testing.io, pack_dir, .fromMode(0o500), .{});
     defer std.Io.Dir.cwd().setFilePermissions(testing.io, pack_dir, .fromMode(0o700), .{}) catch {};
-    // Staged, so only the user's objects hold it and the copy must write a
-    // pack; what the store already holds in its packs is not copied again.
     try repos.write("repo/later.txt", "later\n");
     _ = try repos.gitIn("repo", &.{ "add", "later.txt" });
     const failed = try repos.captureRepo(repo, "s");
@@ -3353,8 +2696,6 @@ test "capture store: submodule is recorded as a gitlink at its new HEAD and repo
     const tree = try expectStored(outcome);
     try testing.expectEqualStrings(expected, tree);
     try testing.expectEqualStrings(try repos.arena.print("160000 commit {s}\tsub", .{sub_head}), try repos.storeGit(repo, &.{ "ls-tree", tree, "sub" }));
-    // The submodule's own dirty content is not captured, so the capture is
-    // partial: workspace_capture excludes a present gitlink as `submodule`.
     try testing.expectEqual(Status.partial, outcome.status);
     try testing.expectEqual(policy.Reason.submodule, outcome.reason.?);
     try expectExcluded(outcome, "sub", .submodule);
@@ -3393,7 +2734,6 @@ test "capture store: concurrent captures of one worktree both finish in turn and
                 const ref = try repos.sessionRef(repo, job.request.session_id);
                 try testing.expectEqualStrings(outcome.commit.?, (try repos.storeRef(repo, ref)).?);
             },
-            // The second capture waits for the first one's lock.
             .unavailable, .failed => {
                 printOutcome(outcome);
                 return error.TestUnexpectedFailedCapture;
@@ -3407,7 +2747,6 @@ test "capture store: concurrent captures of one worktree both finish in turn and
         try testing.expect(std.mem.find(u8, fsck.stdout, word) == null);
         try testing.expect(std.mem.find(u8, fsck.stderr, word) == null);
     }
-    // The lock leaves with the captures that held it.
     try testing.expectEqualStrings(expected, try expectStored(try capture(repos.arena, repos.request(repo, "c1", shapes_limits))));
 }
 
@@ -3461,7 +2800,6 @@ test "capture store: repository filters, fsmonitor and hooks never run during a 
     _ = try expectStored(try capture(repos.arena, repos.request(repo, "x", shapes_limits)));
     try testing.expectEqual(@as(usize, 0), try repos.sentinelRuns());
 
-    // Control: the user's plain git in the same repository runs them.
     _ = try repos.run(repo.work_tree, try repos.gitArgv(&.{ "add", "-A" }), &.{});
     _ = try repos.run(repo.work_tree, try repos.gitArgv(&.{ "reset", "-q" }), &.{});
     try testing.expect(try repos.sentinelRuns() > 0);
@@ -3510,7 +2848,6 @@ test "capture store: split index rebuilds the capture index from HEAD and lists 
     try repos.commit("split", "base");
     try repos.append("split/x", "more\n");
     try repos.write("split/n.txt", "new\n");
-    // Fixture check: the index really is split.
     var git_dir = try std.Io.Dir.cwd().openDir(testing.io, try repos.path("split/.git"), .{ .iterate = true });
     defer git_dir.close(testing.io);
     var entries = git_dir.iterate();
@@ -3646,7 +2983,6 @@ test "capture store: with core.checkStat=minimal two worktrees with equal size a
     _ = try repos.gitIn("cs-main", &.{ "worktree", "add", "-q", "-b", "side", try repos.path("cs-side") });
     try repos.write("cs-side/f", "side\n");
     try repos.commitAll("cs-side", "side");
-    // Same size, same time, different content.
     try repos.setModified("cs-main/f", 1_577_836_800);
     try repos.setModified("cs-side/f", 1_577_836_800);
     const main = try repos.repository("cs-main");
@@ -3699,8 +3035,6 @@ test "capture store: same-size change in the index's own second is captured beca
     const repos = try TestRepos.init(arena_state.allocator(), tmp.dir);
     defer repos.deinit();
     try repos.initRepo("racy");
-    // Start right after a second boundary, so the index write and the edit
-    // share one second, then capture in a later second.
     const now_ns = std.Io.Timestamp.now(testing.io, .real).nanoseconds;
     const into_second: u64 = @intCast(@mod(now_ns, std.time.ns_per_s));
     io_mod.sleep(std.time.ns_per_s - into_second + 20 * std.time.ns_per_ms);
@@ -3710,7 +3044,6 @@ test "capture store: same-size change in the index's own second is captured beca
     try repos.write("racy/f", "two\n");
     io_mod.sleep(1200 * std.time.ns_per_ms);
     const repo = try repos.repository("racy");
-    // Fixture check: the user's own git sees the change without refreshing.
     try testing.expectEqualStrings(" M f", try repos.gitEnv(repo.work_tree, &.{ "status", "--porcelain" }, &.{.{ "GIT_OPTIONAL_LOCKS", "0" }}));
 
     const tree = try expectComplete(try repos.captureRepo(repo, "rc"));
@@ -3729,10 +3062,6 @@ test "capture store: captures of two worktrees running at the same time each rec
     try repos.makeTwoWorktrees();
     const main = try repos.repository("wt-main");
     const side = try repos.repository("wt-side");
-    // The store and both capture indexes exist before the race: this test is
-    // about per-worktree intermediates, not store creation. The API has no
-    // hook to pause a capture, so unlike run.sh's barrier the interleaving is
-    // left to the scheduler over several rounds.
     _ = try expectComplete(try repos.captureRepo(main, "wm"));
     _ = try expectComplete(try repos.captureRepo(side, "ws"));
 
@@ -3786,7 +3115,6 @@ test "capture store: untracked limits and sensitive names make a partial capture
     try expectExcluded(outcome, ".env", .sensitive);
     try expectExcluded(outcome, "big.dat", .too_large);
     try expectExcluded(outcome, "keep2.txt", .file_limit);
-    // Tracked files never get untracked limits.
     try testing.expect(exclusionReason(outcome, "tracked-big.bin") == null);
     try testing.expect(try repos.treeHas(repo, tree, "tracked-big.bin"));
     try testing.expect(try repos.treeHas(repo, tree, "keep1.txt"));
@@ -3801,7 +3129,6 @@ test "capture store: a staged new .env and an untracked private key stay out of 
     defer repos.deinit();
     try repos.initRepo("repo");
     try repos.write("repo/readme.txt", "this file mentions PRIVATE KEY but holds none\n");
-    // Staged but never committed, which still puts its content in the index.
     try repos.write("repo/.env", "SECRET=1\n");
     _ = try repos.gitIn("repo", &.{ "add", ".env" });
     try repos.write("repo/deploy.txt", "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n");
@@ -3828,7 +3155,6 @@ test "capture store: a committed file with a sensitive name is still captured" {
     try repos.write("repo/.env.example", "KEY=\n");
     _ = try repos.gitIn("repo", &.{ "add", ".env.example" });
     try repos.commitAll("repo", "base");
-    // Changed, but not staged, so only its content in the new commit differs.
     try repos.write("repo/.env.example", "KEY=x\n");
     const repo = try repos.repository("repo");
 
@@ -3858,12 +3184,9 @@ test "capture store: invalid session id writes nothing and is reported as an out
         try testing.expectEqual(Status.failed, outcome.status);
         try testing.expectEqual(policy.Reason.invalid_request, outcome.reason.?);
     }
-    // Rejected before touching the profile: no store, no worktree directory.
     try testing.expect(!try TestRepos.existsAbsolute(try std.Io.Dir.path.join(repos.arena, &.{ repos.profile, "captures" })));
     try testing.expectEqualStrings("", try repos.storeRefs(repo));
     try testing.expectEqualStrings(before, try repos.userState(repo));
-    // Control: the same repository with a valid id captures, and that ref is
-    // the only one in the store.
     const valid = try repos.captureRepo(repo, "Valid_id-1");
     _ = try expectComplete(valid);
     try testing.expectEqualStrings(try repos.arena.print("{s} {s}", .{ try repos.sessionRef(repo, "Valid_id-1"), valid.commit.? }), try repos.storeRefs(repo));
@@ -3924,11 +3247,9 @@ test "capture store: the first capture of a medium repository finishes on a turn
         try repos.append(try repos.arena.print("repo/d{d}/f{d}.txt", .{ index % 40, index }), "changed\n");
     }
     const repo = try repos.repository("repo");
-    // The deadline a turn gives every capture (`turn_capture.deadline_ms`).
     var first = repos.request(repo, "d", .{});
     first.deadline = .fromNow(testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(2000) });
     _ = try expectComplete(try capture(repos.arena, first));
-    // The store and index exist now: an expired deadline stops the next.
     var next = repos.request(repo, "d", .{});
     next.deadline = .fromNow(testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(-1) });
     const outcome = try capture(repos.arena, next);
@@ -3944,15 +3265,11 @@ test "capture store: fx's profile folder inside the work tree is never listed an
     const repos = try TestRepos.init(arena_state.allocator(), tmp.dir);
     defer repos.deinit();
     try repos.makeShapes("repo");
-    // A profile kept in the repository, which then holds the capture store.
     try repos.write("repo/.fx/sessions/s1/log.jsonl", "prompt\n");
     const repo = try repos.repository("repo");
     var request = repos.request(repo, "d", .{});
     request.profile_root = try std.Io.Dir.path.join(repos.arena, &.{ repo.work_tree, ".fx" });
     const store = try storeGitDir(repos.arena, try storeDir(repos.arena, request.profile_root, repo.common_dir));
-    // Each capture writes objects into the store under the profile; none of
-    // them, nor fx's sessions, is listed or recorded, so every capture stays
-    // complete and comparable.
     for (0..2) |_| {
         const outcome = try capture(repos.arena, request);
         const tree = try expectStored(outcome);
@@ -3964,8 +3281,6 @@ test "capture store: fx's profile folder inside the work tree is never listed an
         try testing.expect(std.mem.find(u8, listed, ".fx/") == null);
         try testing.expect(std.mem.find(u8, listed, "a.txt") != null);
     }
-    // A file the user's git tracks in the profile is left out too, and the
-    // folder is recorded once, however many files it holds.
     try repos.write("repo/.fx/settings.json", "{\"secret\":true}\n");
     _ = try repos.gitIn("repo", &.{ "add", "-f", ".fx/settings.json" });
     try repos.commit("repo", "profile");
@@ -3980,7 +3295,6 @@ test "capture store: fx's profile folder inside the work tree is never listed an
         try testing.expect(std.mem.find(u8, listed, ".fx/") == null);
     }
     try testing.expect((try profileWithin(repos.arena, repo.work_tree, repos.profile)) == null);
-    // A work tree that is the profile folder itself is never captured.
     request.profile_root = repo.work_tree;
     const own = try capture(repos.arena, request);
     try testing.expectEqual(Status.unavailable, own.status);
@@ -3998,21 +3312,17 @@ test "capture store: a worktree at the host's home or above it is private_root" 
     const repo = try repos.repository("repo");
     var request = repos.request(repo, "home", .{});
 
-    // The worktree root is the host's home, as for a home kept as a
-    // dotfiles repository.
     request.home = repo.work_tree;
     const at_home = try capture(repos.arena, request);
     try testing.expectEqual(Status.unavailable, at_home.status);
     try testing.expectEqual(policy.Reason.private_root, at_home.reason.?);
 
-    // The home lies above the worktree.
     try repos.write("repo/inner/notes.txt", "notes\n");
     request.home = try repos.path("repo/inner");
     const above = try capture(repos.arena, request);
     try testing.expectEqual(Status.unavailable, above.status);
     try testing.expectEqual(policy.Reason.private_root, above.reason.?);
 
-    // A home elsewhere leaves the worktree capturable.
     try repos.write("elsewhere/notes.txt", "notes\n");
     request.home = try repos.path("elsewhere");
     const elsewhere = try capture(repos.arena, request);
@@ -4059,8 +3369,6 @@ test "capture store: a nested repository found by git's listing is left out, not
     const repos = try TestRepos.init(arena_state.allocator(), tmp.dir);
     defer repos.deinit();
     try repos.makeShapes("repo");
-    // A split index sends the untracked listing to git, which names a nested
-    // repository as `vendor/lib/`.
     _ = try repos.gitIn("repo", &.{ "config", "core.splitIndex", "true" });
     _ = try repos.gitIn("repo", &.{ "update-index", "--split-index" });
     try repos.initRepo("repo/vendor/lib");
@@ -4090,7 +3398,6 @@ test "capture store: one session capturing two worktrees of a repository keeps o
     _ = try expectStored(side_outcome);
     try testing.expectEqualStrings(main_outcome.commit.?, (try repos.storeRef(main_repo, try repos.sessionRef(main_repo, "same"))).?);
     try testing.expectEqualStrings(side_outcome.commit.?, (try repos.storeRef(side_repo, try repos.sessionRef(side_repo, "same"))).?);
-    // Each chain starts on its own: neither capture is the other's parent.
     try testing.expectEqualStrings("1", try repos.storeGit(main_repo, &.{ "rev-list", "--count", try repos.sessionRef(main_repo, "same") }));
     try testing.expectEqualStrings("1", try repos.storeGit(side_repo, &.{ "rev-list", "--count", try repos.sessionRef(side_repo, "same") }));
 }
@@ -4117,8 +3424,6 @@ test "capture store: a fresh capture index lock is reported, and one older than 
     try testing.expect(try TestRepos.existsAbsolute(stale_lock));
     try testing.expectEqualStrings(first.commit.?, (try repos.storeRef(repo, try repos.sessionRef(repo, "l"))).?);
 
-    // The same lock, last written longer ago than any capture can run, is
-    // a git that died: it is removed under the worktree lock.
     const now = std.Io.Timestamp.now(testing.io, .real);
     const old: std.Io.Timestamp = .{ .nanoseconds = now.nanoseconds - (stale_lock_ms + 60_000) * std.time.ns_per_ms };
     try std.Io.Dir.cwd().setTimestamps(testing.io, stale_lock, .{ .access_timestamp = .{ .new = old }, .modify_timestamp = .{ .new = old } });
@@ -4140,7 +3445,6 @@ test "capture store: a fresh session ref lock is reported, and one older than an
     const repo = try repos.repository("repo");
     const first = try repos.captureRepo(repo, "s");
     _ = try expectStored(first);
-    // A git killed inside update-ref leaves `<ref>.lock` in the store.
     const ref = try repos.sessionRef(repo, "s");
     const ref_lock = try repos.arena.print("{s}/{s}.lock", .{ try repos.store(repo), ref });
     try TestRepos.writeAbsolute(ref_lock, "");
@@ -4152,8 +3456,6 @@ test "capture store: a fresh session ref lock is reported, and one older than an
     try testing.expect(try TestRepos.existsAbsolute(ref_lock));
     try testing.expectEqualStrings(first.commit.?, (try repos.storeRef(repo, ref)).?);
 
-    // Older than any capture can run: removed under the worktree lock, and
-    // the chain goes on from the last capture.
     try makeStale(ref_lock);
     const third = try repos.captureRepo(repo, "s");
     _ = try expectComplete(third);
@@ -4178,15 +3480,9 @@ test "capture store: a worktree lock held past the deadline reports capture_lock
     defer held.close(testing.io);
     try testing.expect(try held.tryLock(testing.io, .exclusive));
     const lock_path = try std.Io.Dir.path.join(repos.arena, &.{ worktree_dir, "lock" });
-    // The wait tries the lock before it looks at the clock, so a held lock
-    // is `Busy` however late the wait starts, even past its deadline.
     for ([_]i64{ -1, 0, 50 }) |ms| {
         try testing.expectError(error.Busy, acquireLock(testing.io, lock_path, .fromNow(testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(ms) }), null));
     }
-    // A whole capture: the deadline leaves `resolve`'s git runs ample time
-    // to reach the wait, which then lasts until the deadline. A deadline
-    // that passes before the wait starts is a `timeout`, so a short one
-    // would test the machine's load, not the lock.
     try repos.append("repo/a.txt", "more\n");
     const deadline_ms: i64 = 2_000;
     var request = repos.request(repo, "h", .{});
@@ -4211,14 +3507,11 @@ test "capture store: a store missing its alternates is repaired and half-built s
     try repos.makeShapes("repo");
     const repo = try repos.repository("repo");
     const store_dir = try storeDir(repos.arena, repos.profile, repo.common_dir);
-    // A crash during an earlier creation left a half-built store behind.
     const leftover = try std.Io.Dir.path.join(repos.arena, &.{ store_dir, "store.git.tmp-1" });
     try TestRepos.writeAbsolute(try std.Io.Dir.path.join(repos.arena, &.{ leftover, "HEAD" }), "ref: refs/heads/main\n");
     _ = try expectStored(try repos.captureRepo(repo, "r"));
     try testing.expect(!try TestRepos.existsAbsolute(leftover));
 
-    // A store without alternates cannot read the user's objects; the next
-    // capture restores them instead of failing forever.
     const alternates = try std.Io.Dir.path.join(repos.arena, &.{ try repos.store(repo), "objects", "info", "alternates" });
     try std.Io.Dir.deleteFileAbsolute(testing.io, alternates);
     try repos.append("repo/a.txt", "more\n");
@@ -4264,8 +3557,6 @@ test "capture store: a folder that cannot be read fails the capture instead of d
     const repo = try repos.repository("repo");
     try repos.chmod("repo/dir", 0o000);
     defer repos.chmod("repo/dir", 0o755) catch {};
-    // A process that ignores permissions, root or one holding
-    // CAP_DAC_READ_SEARCH as in some containers, can still read the folder.
     if (std.Io.Dir.openDirAbsolute(testing.io, try repos.path("repo/dir"), .{ .iterate = true })) |opened| {
         var readable = opened;
         readable.close(testing.io);
@@ -4322,7 +3613,6 @@ test "capture store: a folder no repository holds is unavailable, not a failed c
     defer tmp.cleanup();
     const repos = try TestRepos.init(arena_state.allocator(), tmp.dir);
     defer repos.deinit();
-    // Outside fx's own checkout, which holds the test's temporary folder.
     const plain = try repos.arena.print("/tmp/fx-capture-not-git-{d}", .{io_mod.nanoTimestamp()});
     try std.Io.Dir.cwd().createDirPath(testing.io, plain);
     defer std.Io.Dir.cwd().deleteTree(testing.io, plain) catch {};
@@ -4388,7 +3678,6 @@ test "capture store: a case-only rename on a case-insensitive disk matches the u
     const repos = try TestRepos.init(arena_state.allocator(), tmp.dir);
     defer repos.deinit();
     try repos.makeShapes("repo");
-    // Only a case-insensitive disk can hold the renamed file under both names.
     if (!try repos.exists("repo/A.TXT")) return error.SkipZigTest;
     const repo = try repos.repository("repo");
     try repos.rename("repo/a.txt", "repo/A.txt");
@@ -4429,8 +3718,6 @@ test "capture store: only what git treats as a nested repository is left out" {
     const repos = try TestRepos.init(arena_state.allocator(), tmp.dir);
     defer repos.deinit();
     try repos.makeShapes("repo");
-    // An empty `.git` folder is not a repository, and a repository started
-    // inside a tracked folder does not hide its tracked files.
     try std.Io.Dir.cwd().createDirPath(testing.io, try repos.path("repo/plain/.git"));
     try repos.write("repo/plain/file.txt", "plain\n");
     _ = try repos.gitIn("repo/dir", &.{ "init", "-q", "-b", "main" });
@@ -4537,7 +3824,6 @@ test "capture store: the record of a capture names its repository, ref, head and
 }
 
 test "capture store: a record never claims what the capture did not see" {
-    // A failure before git ran: no repository, head, format or listing.
     const early = try encodeRecord(testing.allocator, .start, .{ .status = .unavailable, .reason = .not_git });
     defer testing.allocator.free(early);
     const parsed = try parseRecord(early);
@@ -4547,7 +3833,6 @@ test "capture store: a record never claims what the capture did not see" {
     for ([_][]const u8{ "head", "tree", "commit", "object_format", "listing", "index", "work_tree", "ref" }) |field| {
         try testing.expectEqual(std.json.Value.null, o.get(field).?);
     }
-    // A repository with no commit yet says so, apart from an unread HEAD.
     const unborn = try encodeRecord(testing.allocator, .start, .{ .status = .complete, .head = .unborn, .object_format = .sha1, .tree = record_oid, .commit = record_oid });
     defer testing.allocator.free(unborn);
     const born = try parseRecord(unborn);
@@ -4569,7 +3854,6 @@ test "capture store: a record refuses an outcome that contradicts itself" {
         .{ .status = .complete, .object_format = .sha256, .tree = record_oid, .commit = record_oid },
         .{ .status = .complete, .tree = record_oid, .commit = record_oid },
         .{ .status = .failed, .reason = .io_error, .head = .{ .commit = "zz" }, .object_format = .sha1 },
-        // A budget refusal and a cut-off listing write nothing.
         .{ .status = .partial, .reason = .budget, .object_format = .sha1, .tree = record_oid, .commit = record_oid },
         .{ .status = .partial, .reason = .untracked_timeout, .object_format = .sha1, .tree = record_oid, .commit = record_oid },
     };
@@ -4712,7 +3996,6 @@ test "capture store: the untracked listing reports untracked_timeout at once whe
     var tracked: std.StringHashMapUnmanaged(Staged) = .empty;
     var outcome: Outcome = .{ .status = .complete };
 
-    // Control: with time left, the indexer lists the new file.
     const later: std.Io.Clock.Timestamp = .fromNow(testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(test_deadline_ms) });
     const listed = try listUntracked(repos.arena, testing.allocator, ready, facts, null, .{ .deadline = later }, &tracked, &outcome);
     try testing.expect(listed == .listed);
@@ -4726,7 +4009,6 @@ test "capture store: the untracked listing reports untracked_timeout at once whe
     try testing.expect(stopped == .stopped);
     try testing.expect(outcome.listing == null);
     try testing.expect(took_ms < 200);
-    // The record of such a capture is accepted as unavailable.
     const record = try encodeRecord(testing.allocator, .start, withFailure(outcome, .unavailable, .untracked_timeout));
     testing.allocator.free(record);
 }
@@ -4752,8 +4034,6 @@ test "capture store: a cancel during the untracked listing reports cancelled, no
     var tracked: std.StringHashMapUnmanaged(Staged) = .empty;
     var outcome: Outcome = .{ .status = .complete };
 
-    // Time remains, but the cancel flag is already set, so the listing stops
-    // as cancelled rather than as a timeout.
     var cancel: std.atomic.Value(bool) = .init(true);
     const later: std.Io.Clock.Timestamp = .fromNow(testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(test_deadline_ms) });
     const listed = try listUntracked(repos.arena, testing.allocator, ready, facts, null, .{ .deadline = later, .cancel = &cancel }, &tracked, &outcome);
@@ -4787,8 +4067,6 @@ test "capture store: a running untracked scan is ended at the deadline by its st
     };
     var tracked: std.StringHashMapUnmanaged(Staged) = .empty;
 
-    // With time left the indexer lists every file; the fastest of a few
-    // runs is how long an unstopped listing takes.
     var full_ms: i64 = std.math.maxInt(i64);
     for (0..3) |_| {
         var outcome: Outcome = .{ .status = .complete };
@@ -4800,8 +4078,6 @@ test "capture store: a running untracked scan is ended at the deadline by its st
         try testing.expectEqual(@as(?Listing, .indexer), outcome.listing);
     }
 
-    // A deadline that passes while the scan runs. Without the stop time the
-    // scan would run to its end and only then see the deadline.
     const budget_ms = @max(10, @divTrunc(full_ms, 10));
     var outcome: Outcome = .{ .status = .complete };
     const deadline: std.Io.Clock.Timestamp = .fromNow(testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(budget_ms) });
@@ -4809,17 +4085,12 @@ test "capture store: a running untracked scan is ended at the deadline by its st
     const stopped = try listUntracked(repos.arena, testing.allocator, ready, facts, null, .{ .deadline = deadline }, &tracked, &outcome);
     const took_ms = started.durationTo(.now(testing.io, .awake)).raw.toMilliseconds();
     if (took_ms >= @divTrunc(full_ms, 2)) std.debug.print("running scan: full_ms={d} budget_ms={d} took_ms={d}\n", .{ full_ms, budget_ms, took_ms });
-    // `select` reports this as `untracked_timeout`.
     try testing.expect(stopped == .stopped);
     try testing.expect(outcome.listing == null);
-    // It ran until the deadline, so the scan had started; it ended well
-    // before an unstopped scan would have.
     try testing.expect(took_ms >= budget_ms);
     try testing.expect(took_ms < @divTrunc(full_ms, 2));
 }
 
-/// Enough untracked files that an unstopped scan takes far longer than the
-/// deadline the running-scan test gives it.
 const running_scan_files: usize = 100_000;
 
 test "capture store: a .git that is a symlink or a gitdir file into another repository is unavailable as foreign_git_dir" {
@@ -4843,7 +4114,6 @@ test "capture store: a .git that is a symlink or a gitdir file into another repo
         try expectNotStored(outcome);
         try testing.expectEqual(Status.unavailable, outcome.status);
         try testing.expectEqual(policy.Reason.foreign_git_dir, outcome.reason.?);
-        // Nothing of the other repository is claimed.
         try testing.expect(outcome.head == .unknown);
         try testing.expect(outcome.ref == null);
         try testing.expect(outcome.repository == null);
@@ -4853,7 +4123,6 @@ test "capture store: a .git that is a symlink or a gitdir file into another repo
     try testing.expectEqualStrings("", try repos.storeRefs(other));
     try testing.expectEqualStrings(before, try repos.userState(other));
 
-    // A separate git directory is the folder's own and still captures.
     try std.Io.Dir.cwd().createDirPath(testing.io, try repos.path("separate"));
     _ = try repos.gitIn("separate", &.{ "init", "-q", "-b", "main", "--separate-git-dir", try repos.path("separate-git") });
     try repos.write("separate/a.txt", "a\n");
@@ -4877,15 +4146,12 @@ test "capture store: a gitdir file into another checkout's separate git director
     const own = try repos.captureRepo(other, "s");
     _ = try expectComplete(own);
 
-    // `pointer` hands itself to the same git directory.
     try repos.write("pointer/mine.txt", "mine\n");
     try repos.write("pointer/.git", try repos.arena.print("gitdir: {s}\n", .{try repos.path("other-git")}));
     const folder = try io_mod.realpathAlloc(repos.arena, try repos.path("pointer"));
     const pointed = try capture(repos.arena, repos.request(.{ .work_tree = folder, .git_dir = "", .common_dir = "" }, "s", .{}));
     const pointed_tree = try expectStored(pointed);
     try testing.expectEqualStrings(folder, pointed.repository.?.work_tree);
-    // Its own ref, index and chain: it neither moves `other`'s ref nor
-    // builds on it.
     try testing.expect(!std.mem.eql(u8, own.ref.?, pointed.ref.?));
     try testing.expectEqualStrings(own.commit.?, (try repos.storeRef(other, own.ref.?)).?);
     try testing.expectEqualStrings("1", try repos.storeGit(other, &.{ "rev-list", "--count", pointed.commit.? }));
@@ -4893,7 +4159,6 @@ test "capture store: a gitdir file into another checkout's separate git director
     try testing.expect(!std.mem.eql(u8, try worktreeDir(repos.arena, store_dir, try worktreeIdentity(repos.arena, other)), try worktreeDir(repos.arena, store_dir, try worktreeIdentity(repos.arena, pointed.repository.?))));
     try testing.expect(try repos.treeHas(other, pointed_tree, "mine.txt"));
 
-    // `other`'s next capture builds on its own and holds only its files.
     try repos.append("other/a.txt", "more\n");
     const next = try repos.captureRepo(other, "s");
     _ = try expectComplete(next);
@@ -4924,8 +4189,6 @@ test "capture store: a user's index that is a pipe is rebuilt from HEAD, never o
     const index = try std.Io.Dir.path.join(repos.arena, &.{ repo.git_dir, "index" });
     try replaceWithFifo(repos, index);
     const outcome, const took_ms = try captureBesideFifo(repos, repo, index, resolve_budget_ms, pipe_guard_ms);
-    // The user's git blocks on the pipe until the deadline stops it; fx
-    // itself never opened it.
     try testing.expect(took_ms < pipe_guard_ms);
     try testing.expectEqual(@as(?IndexStart, .rebuilt), outcome.index);
 }
@@ -4959,8 +4222,6 @@ test "capture store: creating the store runs on its own budget, so a slow first 
     try repos.makeShapes("repo");
     try repos.write("repo/new.txt", "new\n");
     const repo = try repos.repository("repo");
-    // Another process holds the store's `init.lock` past the capture's own
-    // deadline, as a slow store creation would take that time.
     const store_dir = try storeDir(repos.arena, repos.profile, repo.common_dir);
     try std.Io.Dir.cwd().createDirPath(testing.io, store_dir);
     const held = try std.Io.Dir.createFileAbsolute(testing.io, try std.Io.Dir.path.join(repos.arena, &.{ store_dir, "init.lock" }), .{ .truncate = false, .read = true });
@@ -4999,9 +4260,6 @@ test "capture store: a store or capture index whose check fails fails the captur
     const index_before = try TestRepos.readAbsolute(repos.arena, index);
     try repos.append("repo/a.txt", "more\n");
 
-    // HEAD that cannot be checked, as on EACCES, EIO or a spent cancel, is
-    // not a missing HEAD: the store is never set aside and deleted. An index
-    // that cannot be checked is never replaced by a fresh copy.
     for ([_][]const u8{ "store.git/HEAD", index }) |suffix| {
         test_hooks.access_denied_suffix = suffix;
         const failed = try repos.captureRepo(repo, "s");
@@ -5016,7 +4274,6 @@ test "capture store: a store or capture index whose check fails fails the captur
     defer dir.close(testing.io);
     var entries = dir.iterate();
     while (try entries.next(testing.io)) |entry| try testing.expect(!std.mem.startsWith(u8, entry.name, "store.git.tmp-"));
-    // Once the check answers again, the capture extends the same chain.
     const next = try repos.captureRepo(repo, "s");
     _ = try expectComplete(next);
     try testing.expectEqualStrings(first.commit.?, try repos.storeGit(repo, &.{ "rev-parse", try repos.arena.print("{s}^", .{next.commit.?}) }));
@@ -5034,8 +4291,6 @@ test "capture store: a copy that runs out of time keeps its packs, so the next c
         test_hooks.copy_packs_before_timeout = null;
         test_hooks.first_budget = null;
     }
-    // 40 blobs in 4 folders: with the root, 45 objects only the user's
-    // repository holds.
     try repos.initRepo("repo");
     var file: usize = 0;
     while (file < 40) : (file += 1) {
@@ -5045,7 +4300,6 @@ test "capture store: a copy that runs out of time keeps its packs, so the next c
     try repos.commit("repo", "base");
     const repo = try repos.repository("repo");
     const ref = try repos.sessionRef(repo, "s");
-    // Each capture's budget lets its copy write 4 packs of 4 objects.
     test_hooks.copy_batch_objects = 4;
     test_hooks.copy_packs_before_timeout = 4;
 
@@ -5054,9 +4308,6 @@ test "capture store: a copy that runs out of time keeps its packs, so the next c
     try testing.expectEqual(policy.Reason.timeout, one.reason.?);
     try testing.expectEqual(@as(usize, 16), test_hooks.copied_objects);
     try testing.expect((try repos.storeRef(repo, ref)) == null);
-    // The store and index exist now, but no capture ref: the next capture
-    // still runs on the first-capture budget, and copies only what the
-    // first left.
     const two = try repos.captureRepo(repo, "s");
     try expectNotStored(two);
     try testing.expectEqual(policy.Reason.timeout, two.reason.?);
@@ -5067,13 +4318,11 @@ test "capture store: a copy that runs out of time keeps its packs, so the next c
     try testing.expectEqual(@as(?bool, true), test_hooks.first_budget);
     try testing.expectEqual(@as(usize, 13), test_hooks.copied_objects);
     try testing.expectEqualStrings(three.commit.?, (try repos.storeRef(repo, ref)).?);
-    // The landed capture is readable with the alternates gone.
     try testing.expect(try repos.storeAloneHas(repo, tree));
     file = 0;
     while (file < 40) : (file += 1) {
         try testing.expect(try repos.storeAloneHas(repo, try repos.arena.print("{s}:d{d}/f{d}.txt", .{ tree, file % 4, file })));
     }
-    // With a capture in the store, later ones keep the caller's deadline.
     try repos.append("repo/d0/f0.txt", "more\n");
     _ = try expectComplete(try repos.captureRepo(repo, "s"));
     try testing.expectEqual(@as(?bool, false), test_hooks.first_budget);
@@ -5084,16 +4333,12 @@ fn progressPath(repos: TestRepos, repo: Repository) ![]const u8 {
     return std.Io.Dir.path.join(repos.arena, &.{ dir, worktree_progress_name });
 }
 
-/// How far a catching-up capture index of `repo` got, or null when it is not
-/// catching up.
 fn catchUpOf(repos: TestRepos, repo: Repository) !?CatchUp {
     const path = try progressPath(repos, repo);
     if (!try TestRepos.existsAbsolute(path)) return null;
     return CatchUp.parse(try std.Io.Dir.cwd().readFileAlloc(testing.io, path, repos.arena, .limited(64)));
 }
 
-/// The paths a catching-up capture index of `repo` holds, or null when it is
-/// not catching up.
 fn catchUpCount(repos: TestRepos, repo: Repository) !?usize {
     return if (try catchUpOf(repos, repo)) |progress| progress.done else null;
 }
@@ -5126,9 +4371,6 @@ test "capture store: an index pass that runs out of time catches up in batches t
     _ = try expectComplete(first);
     try testing.expect((try catchUpCount(repos, repo)) == null);
 
-    // Every file changes, as after a branch switch. The pass over every
-    // path runs out of time once; each later capture's budget then fits 3
-    // batches of 4 paths.
     file = 0;
     while (file < 40) : (file += 1) try repos.append(try repos.arena.print("repo/f{d:0>2}.txt", .{file}), "changed\n");
     test_hooks.index_pass_timeouts = 1;
@@ -5141,7 +4383,6 @@ test "capture store: an index pass that runs out of time catches up in batches t
     try testing.expectEqual(@as(?usize, 0), try catchUpCount(repos, repo));
     try testing.expectEqualStrings(first.commit.?, (try repos.storeRef(repo, ref)).?);
 
-    // Each capture goes on where the last stopped.
     for ([_]usize{ 12, 24, 36 }) |expected| {
         const outcome = try repos.captureRepo(repo, "s");
         try expectNotStored(outcome);
@@ -5150,8 +4391,6 @@ test "capture store: an index pass that runs out of time catches up in batches t
         try testing.expectEqual(@as(?usize, expected), try catchUpCount(repos, repo));
     }
 
-    // The last batch and the pass over every path fit: the capture lands
-    // the tree the user's git records, and catching up ends.
     const landed = try repos.captureRepo(repo, "s");
     const tree = try expectComplete(landed);
     try testing.expectEqual(@as(usize, 4), test_hooks.index_batched_paths);
@@ -5159,7 +4398,6 @@ test "capture store: an index pass that runs out of time catches up in batches t
     try testing.expectEqualStrings(landed.commit.?, (try repos.storeRef(repo, ref)).?);
     try testing.expect((try catchUpCount(repos, repo)) == null);
 
-    // Later captures make one pass again.
     try repos.append("repo/f00.txt", "more\n");
     _ = try expectComplete(try repos.captureRepo(repo, "s"));
     try testing.expectEqual(@as(usize, 0), test_hooks.index_batched_paths);
@@ -5185,19 +4423,13 @@ test "capture store: a catching-up index keeps its progress when only the pass a
     try repos.append("repo/f0.txt", "changed\n");
     test_hooks.index_batch_paths = 4;
 
-    // The pass times out with no batches before it: catching up starts.
     test_hooks.index_pass_timeouts = 1;
     try expectNotStored(try repos.captureRepo(repo, "s"));
     try testing.expectEqual(@as(?usize, 0), try catchUpCount(repos, repo));
-    // The batches all finish but the pass after them runs out of time: the
-    // count stays at the end, so the next capture runs no batches and gives
-    // the pass its whole budget.
     test_hooks.index_pass_timeouts = 1;
     try expectNotStored(try repos.captureRepo(repo, "s"));
     try testing.expectEqual(@as(usize, 8), test_hooks.index_batched_paths);
     try testing.expectEqual(@as(?usize, 8), try catchUpCount(repos, repo));
-    // That pass, with no batches before it, runs out of time too: files went
-    // stale again, so the batches start over.
     test_hooks.index_pass_timeouts = 1;
     try expectNotStored(try repos.captureRepo(repo, "s"));
     try testing.expectEqual(@as(usize, 0), test_hooks.index_batched_paths);
@@ -5230,8 +4462,6 @@ test "capture store: a batch that runs out of time before any other in its captu
     try expectNotStored(try repos.captureRepo(repo, "s"));
     try testing.expectEqual(@as(usize, 4), (try catchUpOf(repos, repo)).?.batch);
 
-    // The first batch of each capture runs out of time, as when its files
-    // are too large to hash within what the capture has left.
     test_hooks.index_batches_before_timeout = 0;
     for ([_]usize{ 2, 1, 1 }) |expected| {
         try expectNotStored(try repos.captureRepo(repo, "s"));
@@ -5239,7 +4469,6 @@ test "capture store: a batch that runs out of time before any other in its captu
         try testing.expectEqual(@as(usize, 0), progress.done);
         try testing.expectEqual(expected, progress.batch);
     }
-    // One path per batch fits: the capture index catches up and lands.
     test_hooks.index_batches_before_timeout = null;
     const tree = try expectComplete(try repos.captureRepo(repo, "s"));
     try testing.expectEqual(@as(usize, 8), test_hooks.index_batched_paths);
@@ -5267,23 +4496,18 @@ test "capture store: an index run that starts with little or none of the budget 
     try repos.append("repo/f0.txt", "changed\n");
     test_hooks.index_batch_paths = 4;
 
-    // A pass that runs out of time with earlier steps having spent most of
-    // the budget does not start catching up.
     test_hooks.index_time_left_ms = min_judged_run_ms - 1;
     test_hooks.index_pass_timeouts = 1;
     try expectNotStored(try repos.captureRepo(repo, "s"));
     try testing.expect((try catchUpOf(repos, repo)) == null);
-    // With a fair share it does.
     test_hooks.index_time_left_ms = min_judged_run_ms;
     test_hooks.index_pass_timeouts = 1;
     try expectNotStored(try repos.captureRepo(repo, "s"));
     try testing.expectEqual(CatchUp{ .done = 0, .batch = 4 }, (try catchUpOf(repos, repo)).?);
-    // A first batch that runs out of time with little left keeps its size.
     test_hooks.index_time_left_ms = min_judged_run_ms - 1;
     test_hooks.index_batches_before_timeout = 0;
     try expectNotStored(try repos.captureRepo(repo, "s"));
     try testing.expectEqual(CatchUp{ .done = 0, .batch = 4 }, (try catchUpOf(repos, repo)).?);
-    // Past the deadline, no run starts and nothing changes.
     test_hooks.index_time_left_ms = 0;
     test_hooks.index_batches_before_timeout = null;
     const late = try repos.captureRepo(repo, "s");
@@ -5291,7 +4515,6 @@ test "capture store: an index run that starts with little or none of the budget 
     try testing.expectEqual(policy.Reason.timeout, late.reason.?);
     try testing.expectEqual(@as(usize, 0), test_hooks.index_batched_paths);
     try testing.expectEqual(CatchUp{ .done = 0, .batch = 4 }, (try catchUpOf(repos, repo)).?);
-    // With time again, the capture catches up and lands.
     test_hooks.index_time_left_ms = null;
     const tree = try expectComplete(try repos.captureRepo(repo, "s"));
     try testing.expectEqualStrings(try repos.expectedTree(repo, &.{}), tree);
@@ -5336,7 +4559,6 @@ test "capture store: a capture index that is gone drops the progress of the one 
     test_hooks.index_pass_timeouts = 1;
     try expectNotStored(try repos.captureRepo(repo, "s"));
     try testing.expectEqual(@as(?usize, 0), try catchUpCount(repos, repo));
-    // Retention drops capture indexes before it prunes a store.
     const index = try std.Io.Dir.path.join(repos.arena, &.{ try worktreeDir(repos.arena, try storeDir(repos.arena, repos.profile, repo.common_dir), try worktreeIdentity(repos.arena, repo)), worktree_index_name });
     try std.Io.Dir.deleteFileAbsolute(testing.io, index);
     _ = try expectComplete(try repos.captureRepo(repo, "s"));
@@ -5367,7 +4589,6 @@ test "capture store: a progress file that is a symlink is replaced, and the file
     try testing.expectEqual(std.Io.File.Kind.file, stat.kind);
     try testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
     try testing.expectEqual(CatchUp{ .done = 0, .batch = index_batch_paths }, (try catchUpOf(repos, repo)).?);
-    // The temporary file is renamed away, so none is left in the worktree folder.
     var worktree = try std.Io.Dir.openDirAbsolute(testing.io, std.Io.Dir.path.dirname(progress).?, .{ .iterate = true });
     defer worktree.close(testing.io);
     var entries = worktree.iterate();
@@ -5394,7 +4615,6 @@ test "capture store: the temporary files of a pack a killed git left are removed
     try repos.write("repo/new.txt", "new\n");
     _ = try expectComplete(try repos.captureRepo(repo, "s"));
     try testing.expect(!try TestRepos.existsAbsolute(stale));
-    // One another capture's git may still be writing stays.
     try testing.expect(try TestRepos.existsAbsolute(fresh));
 }
 
@@ -5422,13 +4642,11 @@ test "capture store: a pack index is searched on disk and in memory alike, and a
     var packs = try OwnPacks.load(repos.arena, testing.allocator, testing.io, try repos.path("repo/.git"), .sha1);
     defer packs.deinit(testing.io);
     try testing.expectEqual(@as(usize, 1), packs.indexes.len);
-    // The first lookups read the disk; the rest search the table in memory.
     for (objects.items) |oid| try testing.expect(try packs.contains(testing.io, oid));
     try testing.expect(packs.indexes[0].table != null);
     try testing.expect(!try packs.contains(testing.io, "0000000000000000000000000000000000000000"));
     try testing.expect(!try packs.contains(testing.io, "ffffffffffffffffffffffffffffffffffffffff"));
 
-    // A truncated index, or one without its pack, is not counted.
     var dir = try std.Io.Dir.openDirAbsolute(testing.io, pack_dir, .{ .iterate = true });
     defer dir.close(testing.io);
     var idx_name: ?[]const u8 = null;
@@ -5528,7 +4746,6 @@ test "capture store: copying a session's refs keeps its captures for the copy af
         .{ solo, try repos.captureRepo(solo, "A") },
     };
     for (captured) |entry| _ = try expectStored(entry[1]);
-    // A session with captures of its own is never touched.
     _ = try expectStored(try repos.captureRepo(solo, "other"));
     const other_before = (try repos.storeRef(solo, try repos.sessionRef(solo, "other"))).?;
 
@@ -5544,13 +4761,10 @@ test "capture store: copying a session's refs keeps its captures for the copy af
         try testing.expectEqualStrings(entry[1].commit.?, (try repos.storeRef(entry[0], try repos.sessionRef(entry[0], "A"))).?);
         try testing.expectEqualStrings(entry[1].commit.?, (try repos.storeRef(entry[0], try repos.sessionRef(entry[0], "B"))).?);
     }
-    // A second run changes nothing.
     try testing.expectEqual(CopyResult{ .existing = 3 }, try copySessionRefs(repos.arena, copy_request));
     try testing.expectError(error.InvalidRequest, copySessionRefs(repos.arena, .{ .profile_root = repos.profile, .from_session_id = "A", .to_session_id = "A", .deadline = copy_request.deadline }));
     try testing.expectError(error.InvalidRequest, copySessionRefs(repos.arena, .{ .profile_root = repos.profile, .from_session_id = "../A", .to_session_id = "B", .deadline = copy_request.deadline }));
 
-    // The original's refs go and the stores are pruned: the copy still
-    // names commits whose trees restore.
     for (captured) |entry| {
         _ = try repos.storeGit(entry[0], &.{ "update-ref", "-d", try repos.sessionRef(entry[0], "A") });
     }
@@ -5579,8 +4793,6 @@ test "capture store: a ref the copy cannot create is counted and the store's oth
     const side_a = try repos.captureRepo(side_repo, "A");
     _ = try expectStored(main_a);
     _ = try expectStored(side_a);
-    // A lock left on the fork's ref for each worktree in turn, so the
-    // blocked one is listed first once and last once.
     const pairs = [_]struct { Repository, Repository, Outcome }{ .{ main_repo, side_repo, side_a }, .{ side_repo, main_repo, main_a } };
     for (pairs, [_][]const u8{ "B", "C" }) |pair, fork| {
         const blocked_ref = try repos.sessionRef(pair[0], fork);
@@ -5597,8 +4809,6 @@ test "capture store: a ref the copy cannot create is counted and the store's oth
         try testing.expectEqualStrings(pair[2].commit.?, (try repos.storeRef(main_repo, try repos.sessionRef(pair[1], fork))).?);
     }
 }
-
-// ---- Retention (`capture_retention.zig`) against real stores ----
 
 test "capture store: retention's gc and repack keep every copied object and take in no user history" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -5635,7 +4845,6 @@ test "capture store: retention's gc and repack keep every copied object and take
         try repos.expectSelfSufficient(repo, tree, "staged.txt", "staged\n");
         try repos.expectSelfSufficient(repo, tree, "new.txt", "new\n");
     }
-    // The pack holds the captures and their trees, never the user's commits.
     for ([_][]const u8{ "HEAD", "HEAD~1" }) |rev| {
         try testing.expect(!try repos.storeAloneHas(repo, try repos.gitIn("repo", &.{ "rev-parse", rev })));
     }
@@ -5650,14 +4859,10 @@ test "capture store: retention's gc and repack keep every copied object and take
 
 const retention = @import("capture_retention.zig");
 
-/// The profile's sessions as maintenance sees them: every id exists and is
-/// idle unless listed.
 const TestSessions = struct {
     arena: Allocator,
     missing: []const []const u8 = &.{},
     busy_ids: []const []const u8 = &.{},
-    /// Moved when maintenance asks whether its session is open, as a capture
-    /// that starts between the inventory and the deletes would.
     moved: ?RefMove = null,
 
     const RefMove = struct { repos: TestRepos, repo: Repository, id: []const u8, to: []const u8 };
@@ -5698,7 +4903,6 @@ fn retentionConfig(repos: TestRepos, current_id: []const u8, sessions: *TestSess
     };
 }
 
-/// A capture of `repo` for `session_id` dated `unix_seconds`.
 fn captureAt(repos: TestRepos, repo: Repository, session_id: []const u8, unix_seconds: i64) ![]const u8 {
     var request = repos.request(repo, session_id, .{});
     request.unix_seconds = unix_seconds;
@@ -5706,9 +4910,6 @@ fn captureAt(repos: TestRepos, repo: Repository, session_id: []const u8, unix_se
     return (try repos.storeRef(repo, try repos.sessionRef(repo, session_id))).?;
 }
 
-/// Sets every loose object of `repo`'s store an hour back, as an evicted
-/// session's objects are: retention's prune keeps loose objects written since
-/// it took the store's locks, so one written in that same second would stay.
 fn ageLooseObjects(repos: TestRepos, repo: Repository) !void {
     const objects = try std.Io.Dir.path.join(repos.arena, &.{ try repos.store(repo), "objects" });
     var dir = try std.Io.Dir.openDirAbsolute(testing.io, objects, .{ .iterate = true });
@@ -5750,13 +4951,10 @@ fn usagePath(repos: TestRepos) ![]const u8 {
     return std.Io.Dir.path.join(repos.arena, &.{ repos.profile, "captures", "usage" });
 }
 
-/// The folder name a store has in `usage`.
 fn storeName(repos: TestRepos, repo: Repository) ![]const u8 {
     return std.Io.Dir.path.basename(try storeDir(repos.arena, repos.profile, repo.common_dir));
 }
 
-/// Field `field` of the `usage` line that starts with `first`: `v2` for the
-/// header, a store name for its line. Null when no line does.
 fn usageField(repos: TestRepos, first: []const u8, field: usize) !?[]const u8 {
     var lines = std.mem.splitScalar(u8, try TestRepos.readAbsolute(repos.arena, try usagePath(repos)), '\n');
     while (lines.next()) |line| {
@@ -5768,7 +4966,6 @@ fn usageField(repos: TestRepos, first: []const u8, field: usize) !?[]const u8 {
     return null;
 }
 
-/// Rewrites one field of a `usage` line, as `usageField` names it.
 fn setUsageField(repos: TestRepos, first: []const u8, field: usize, value: []const u8) !void {
     var out: std.ArrayList(u8) = .empty;
     var found = false;
@@ -5789,10 +4986,6 @@ fn setUsageField(repos: TestRepos, first: []const u8, field: usize, value: []con
     try TestRepos.writeAbsolute(try usagePath(repos), out.items);
 }
 
-/// Moves every store's object folder times that are too recent to
-/// fingerprint back past that window, as waiting would, so the next admit
-/// can keep its measure. Older times stay, so a store settled before keeps
-/// its fingerprint.
 fn settle(repos: TestRepos) !void {
     const past: i96 = @intCast(io_mod.nanoTimestamp() - 3 * std.time.ns_per_s);
     const captures = try std.Io.Dir.path.join(repos.arena, &.{ repos.profile, "captures" });
@@ -5801,8 +4994,6 @@ fn settle(repos: TestRepos) !void {
     }
 }
 
-/// Sets the modification time of the `objects` folder and each folder in it
-/// to `ns`; with `only_later`, only of those whose time is later.
 fn setObjectTimes(objects: []const u8, ns: i96, only_later: bool) !void {
     var dir = try std.Io.Dir.openDirAbsolute(testing.io, objects, .{ .iterate = true });
     defer dir.close(testing.io);
@@ -5813,15 +5004,10 @@ fn setObjectTimes(objects: []const u8, ns: i96, only_later: bool) !void {
         if (only_later and (try dir.statFile(testing.io, entry.name, .{})).mtime.nanoseconds <= ns) continue;
         try dir.setTimestamps(testing.io, entry.name, .{ .modify_timestamp = time });
     }
-    // Last: changing a folder in it leaves the folder's own time alone, but
-    // only the folder's own update is certain not to move it again.
     if (only_later and (try dir.stat(testing.io)).mtime.nanoseconds <= ns) return;
     try dir.setTimestamps(testing.io, ".", .{ .modify_timestamp = time });
 }
 
-/// A folder in `store_dir` that no walk can open, so measuring the store
-/// fails; null when this user opens it anyway, such as root. The caller
-/// gives it back its permissions with `unblock`.
 fn blockedFolder(repos: TestRepos, store_dir: []const u8) !?[]const u8 {
     const path = try std.Io.Dir.path.join(repos.arena, &.{ store_dir, "blocked" });
     try std.Io.Dir.cwd().createDirPath(testing.io, path);
@@ -5858,7 +5044,6 @@ test "capture retention: under the budget a capture is admitted and the measure 
     defer repos.deinit();
     var sessions: TestSessions = .{ .arena = repos.arena };
 
-    // No captures folder yet: nothing to measure.
     const empty = try retention.admit(repos.arena, try retentionConfig(repos, "one", &sessions, 1, 1));
     try testing.expect(empty.admit);
     try testing.expectEqual(@as(?u64, 0), empty.used);
@@ -5890,26 +5075,21 @@ test "capture retention: a store's kept measure decides, and maintenance waits i
     const name = try storeName(repos, repo);
     try settle(repos);
     _ = try retention.admit(repos.arena, try retentionConfig(repos, "one", &sessions, retention.budget_bytes, retention.target_bytes));
-    // Once more, with the usage file itself counted beside the store.
     const real = (try retention.admit(repos.arena, try retentionConfig(repos, "one", &sessions, retention.budget_bytes, retention.target_bytes))).used.?;
     const store_bytes = try std.fmt.parseInt(u64, (try usageField(repos, name, 1)).?, 10);
 
-    // The store did not change, so its kept bytes count, not a walk.
     try setUsageField(repos, name, 1, "100");
     const kept = try retention.admit(repos.arena, try retentionConfig(repos, "one", &sessions, retention.budget_bytes, retention.target_bytes));
     try testing.expectEqual(real - store_bytes + 100, kept.used.?);
 
-    // Over the budget with maintenance run recently: refused, nothing evicted.
     try setUsageField(repos, "v2", 2, try repos.arena.print("{d}", .{io_mod.milliTimestamp()}));
     const over = try retention.admit(repos.arena, try retentionConfig(repos, "one", &sessions, 1, 1));
     try testing.expect(!over.admit);
     try testing.expect(!over.maintained);
     try testing.expect((try repos.storeRef(repo, try repos.sessionRef(repo, "old"))) != null);
 
-    // A store measured an interval ago is walked again.
     try setUsageField(repos, name, 2, try repos.arena.print("{d}", .{io_mod.milliTimestamp() - retention.measure_interval_ms - 1}));
     try testing.expectEqual(real, (try retention.admit(repos.arena, try retentionConfig(repos, "one", &sessions, retention.budget_bytes, retention.target_bytes))).used.?);
-    // So is every store when the file is not one.
     try TestRepos.writeAbsolute(try usagePath(repos), "garbage\n");
     try testing.expectEqual(real, (try retention.admit(repos.arena, try retentionConfig(repos, "one", &sessions, retention.budget_bytes, retention.target_bytes))).used.?);
 }
@@ -5930,8 +5110,6 @@ test "capture retention: over the budget evicts orphans, then the longest unused
     try repos.write("other/b.txt", "b\n");
     const other = try repos.repository("other");
 
-    // Oldest first: the open session, then "old" in two repositories, the
-    // orphan last, and the current session in between.
     _ = try captureAt(repos, repo, "open", test_unix_seconds);
     _ = try captureAt(repos, repo, "old", test_unix_seconds + 10);
     _ = try captureAt(repos, other, "old", test_unix_seconds + 20);
@@ -5940,7 +5118,6 @@ test "capture retention: over the budget evicts orphans, then the longest unused
     _ = try captureAt(repos, repo, "gone", test_unix_seconds + 50);
 
     var sessions: TestSessions = .{ .arena = repos.arena, .missing = &.{"gone"}, .busy_ids = &.{"open"} };
-    // A one-byte budget: everything that may go, goes.
     const admission = try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, 1, 1));
     try testing.expect(admission.maintained);
     try testing.expect(!admission.admit);
@@ -5962,8 +5139,6 @@ test "capture retention: over the budget evicts orphans, then the longest unused
     for ([_][]const u8{ "current", "open" }) |id| {
         try testing.expect((try repos.storeRef(repo, try repos.sessionRef(repo, id))) != null);
     }
-    // Every eviction is in the journal, in order: its intent before its refs
-    // went, then what the deletes did.
     const lines = try journalLines(repos);
     try testing.expectEqual(expected.len * 2, lines.len);
     for (expected, 0..) |want, i| {
@@ -5975,8 +5150,6 @@ test "capture retention: over the budget evicts orphans, then the longest unused
             try testing.expectEqual(@as(i64, @intCast(want[2])), parsed.object.get("refs").?.integer);
         }
     }
-    // The capture index went with the prune; the next capture starts again
-    // from the user's index and still extends the current chain.
     const parent = (try repos.storeRef(repo, try repos.sessionRef(repo, "current"))).?;
     try repos.write("repo/a.txt", "changed\n");
     var request = repos.request(repo, "current", .{});
@@ -6002,7 +5175,6 @@ test "capture retention: an evicted session's own objects leave the store and th
     const repo = try repos.repository("repo");
 
     _ = try captureAt(repos, repo, "kept", test_unix_seconds);
-    // Only the old session saw this file: its blob is the old session's own.
     try repos.write("repo/big.bin", try repos.randomBytes(1024 * 1024, 7));
     _ = try captureAt(repos, repo, "old", test_unix_seconds - 100);
     const blob = std.mem.trimEnd(u8, try repos.storeGit(repo, &.{ "rev-parse", try repos.arena.print("{s}:big.bin", .{(try repos.storeRef(repo, try repos.sessionRef(repo, "old"))).?}) }), "\n");
@@ -6011,8 +5183,6 @@ test "capture retention: an evicted session's own objects leave the store and th
 
     const before = (try retention.admit(repos.arena, try retentionConfig(repos, "kept", &sessions, retention.budget_bytes, retention.target_bytes))).used.?;
     try testing.expect(before > 1024 * 1024);
-    // Over a budget just under the space now, with the target half a MiB
-    // below: one eviction is enough, and the kept session is untouched.
     std.Io.Dir.deleteFileAbsolute(testing.io, try std.Io.Dir.path.join(repos.arena, &.{ repos.profile, "captures", "usage" })) catch {};
     try ageLooseObjects(repos, repo);
     const admission = try retention.admit(repos.arena, try retentionConfig(repos, "kept", &sessions, before - 1, before - 512 * 1024));
@@ -6041,13 +5211,10 @@ test "capture retention: a prune a crash stopped is finished, and a held worktre
     try repos.write("repo/big.bin", try repos.randomBytes(256 * 1024, 9));
     const old_commit = try captureAt(repos, repo, "old", test_unix_seconds);
     const blob = std.mem.trimEnd(u8, try repos.storeGit(repo, &.{ "rev-parse", try repos.arena.print("{s}:big.bin", .{old_commit}) }), "\n");
-    // The marker, the journal line and the ref deletion happened; the prune
-    // did not.
     try TestRepos.writeAbsolute(try markerPath(repos, repo), "");
     _ = try repos.storeGit(repo, &.{ "update-ref", "-d", try repos.sessionRef(repo, "old") });
     var sessions: TestSessions = .{ .arena = repos.arena };
 
-    // A capture holds the worktree past the deadline: the store stays.
     const worktree_lock = try std.Io.Dir.path.join(repos.arena, &.{ try worktreeDir(repos.arena, try storeDir(repos.arena, repos.profile, repo.common_dir), repo.git_dir), "lock" });
     {
         const held = try std.Io.Dir.createFileAbsolute(testing.io, worktree_lock, .{ .truncate = false, .read = true });
@@ -6059,8 +5226,6 @@ test "capture retention: a prune a crash stopped is finished, and a held worktre
         try testing.expect(blocked.maintained);
         try testing.expect(try storeHasObject(repos, repo, blob));
     }
-    // A capture between its worktree lock and its first object holds the
-    // store's init lock: the store stays too.
     {
         const init_lock = try std.Io.Dir.path.join(repos.arena, &.{ try storeDir(repos.arena, repos.profile, repo.common_dir), "init.lock" });
         const held = try std.Io.Dir.createFileAbsolute(testing.io, init_lock, .{ .truncate = false, .read = true });
@@ -6072,7 +5237,6 @@ test "capture retention: a prune a crash stopped is finished, and a held worktre
         _ = try retention.admit(repos.arena, config);
         try testing.expect(try storeHasObject(repos, repo, blob));
     }
-    // Released: the next maintenance prunes what the stopped one left.
     std.Io.Dir.deleteFileAbsolute(testing.io, try std.Io.Dir.path.join(repos.arena, &.{ repos.profile, "captures", "usage" })) catch {};
     try ageLooseObjects(repos, repo);
     const admission = try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, 1, 1));
@@ -6098,7 +5262,6 @@ test "capture retention: a store that cannot be pruned stops eviction after the 
     _ = try captureAt(repos, repo, "older", test_unix_seconds - 100);
     _ = try captureAt(repos, repo, "current", test_unix_seconds);
 
-    // git cannot write a pack, so every prune of the store fails.
     const pack = try std.Io.Dir.path.join(repos.arena, &.{ try repos.store(repo), "objects", "pack" });
     var pack_dir = try std.Io.Dir.openDirAbsolute(testing.io, pack, .{ .iterate = true });
     defer pack_dir.close(testing.io);
@@ -6106,7 +5269,6 @@ test "capture retention: a store that cannot be pruned stops eviction after the 
     defer pack_dir.setPermissions(testing.io, .fromMode(0o700)) catch {};
     const probe = try std.Io.Dir.path.join(repos.arena, &.{ pack, "probe" });
     if (std.Io.Dir.createFileAbsolute(testing.io, probe, .{})) |file| {
-        // A user that ignores permissions, such as root, can still write.
         file.close(testing.io);
         return error.SkipZigTest;
     } else |_| {}
@@ -6115,16 +5277,13 @@ test "capture retention: a store that cannot be pruned stops eviction after the 
     const admission = try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, 1, 1));
     try testing.expect(admission.maintained);
     try testing.expect(!admission.admit);
-    // The first eviction's space never drops, so the next session stays.
     try testing.expectEqual(@as(usize, 1), admission.evicted.len);
     try testing.expectEqualStrings(try sessionKey(repos.arena, "oldest"), admission.evicted[0].key);
     try testing.expect((try repos.storeRef(repo, try repos.sessionRef(repo, "oldest"))) == null);
     try testing.expect((try repos.storeRef(repo, try repos.sessionRef(repo, "older"))) != null);
     try testing.expectEqual(@as(usize, 2), (try journalLines(repos)).len);
     try testing.expectEqual(@as(?retention.Refusal, .maintenance_failed), admission.refusal);
-    // The store stays marked, so the next maintenance prunes it first.
     try testing.expect(try TestRepos.existsAbsolute(try markerPath(repos, repo)));
-    // The usage kept is the last measure taken.
     const usage = try TestRepos.readAbsolute(repos.arena, try std.Io.Dir.path.join(repos.arena, &.{ repos.profile, "captures", "usage" }));
     try testing.expect(std.mem.startsWith(u8, usage, try repos.arena.print("v2 {d} ", .{admission.used.?})));
 }
@@ -6146,7 +5305,6 @@ test "capture retention: a session a capture reopens keeps its refs, and the jou
     const newer = try captureAt(repos, repo, "newer", test_unix_seconds - 100);
     _ = try captureAt(repos, repo, "current", test_unix_seconds);
 
-    // The oldest session moves its ref after the inventory listed it.
     var sessions: TestSessions = .{ .arena = repos.arena, .moved = .{ .repos = repos, .repo = repo, .id = "reopened", .to = newer } };
     const admission = try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, 1, 1));
     try testing.expect(admission.maintained);
@@ -6194,12 +5352,10 @@ test "capture retention: only a store that wrote objects since its measure is wa
     const written = try storeName(repos, repo);
     const untouched = try storeName(repos, other);
     const written_before = try std.fmt.parseInt(u64, (try usageField(repos, written, 1)).?, 10);
-    // A walk of the other store would replace this.
     try setUsageField(repos, untouched, 1, "4096");
 
     try repos.write("repo/big.bin", try repos.randomBytes(256 * 1024, 11));
     _ = try captureAt(repos, repo, "one", test_unix_seconds + 1);
-    // Settled, so the fingerprint, not a recent folder time, sends the walk.
     try settle(repos);
     const admission = try retention.admit(repos.arena, try retentionConfig(repos, "one", &sessions, retention.budget_bytes, retention.target_bytes));
     try testing.expect(admission.admit);
@@ -6278,8 +5434,6 @@ test "capture retention: eviction does not wait on stores that lost no refs" {
     try repos.remove("repo/big.bin");
     _ = try captureAt(repos, repo, "current", test_unix_seconds);
 
-    // Stores of other repositories, each held by a capture past the
-    // deadline: pruning every store first would spend it all on them.
     var held: std.ArrayList(std.Io.File) = .empty;
     defer for (held.items) |file| file.close(testing.io);
     for ([_][]const u8{ "one", "two", "three" }) |name| {
@@ -6300,7 +5454,6 @@ test "capture retention: eviction does not wait on stores that lost no refs" {
     try testing.expect(admission.maintained);
     try testing.expectEqual(@as(usize, 1), admission.evicted.len);
     try testing.expectEqualStrings(try sessionKey(repos.arena, "old"), admission.evicted[0].key);
-    // Only the store the refs left was pruned, and its space dropped.
     try testing.expect(!try storeHasObject(repos, repo, blob));
     try testing.expect(!try TestRepos.existsAbsolute(try markerPath(repos, repo)));
     try testing.expect((try repos.storeRef(repo, try repos.sessionRef(repo, "current"))) != null);
@@ -6321,13 +5474,9 @@ test "capture retention: a measure that fails after finishing a stopped prune ev
     _ = try captureAt(repos, repo, "old", test_unix_seconds - 100);
     _ = try captureAt(repos, repo, "current", test_unix_seconds);
     var sessions: TestSessions = .{ .arena = repos.arena };
-    // The store's measure is kept, so the admit before maintenance does not
-    // walk it.
     try settle(repos);
     _ = try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, retention.budget_bytes, retention.target_bytes));
 
-    // A stopped maintenance left the store marked, and the walk after its
-    // prune fails.
     try TestRepos.writeAbsolute(try markerPath(repos, repo), "");
     const blocked = (try blockedFolder(repos, try storeDir(repos.arena, repos.profile, repo.common_dir))) orelse return error.SkipZigTest;
     defer unblock(blocked);
@@ -6338,7 +5487,6 @@ test "capture retention: a measure that fails after finishing a stopped prune ev
     try testing.expectEqual(@as(usize, 0), admission.evicted.len);
     try testing.expect((try repos.storeRef(repo, try repos.sessionRef(repo, "old"))) != null);
     try testing.expectEqual(@as(usize, 0), (try journalLines(repos)).len);
-    // The prune itself went through.
     try testing.expect(!try TestRepos.existsAbsolute(try markerPath(repos, repo)));
 }
 
@@ -6361,8 +5509,6 @@ test "capture retention: a measure that fails after an eviction stops the next o
     try settle(repos);
     _ = try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, retention.budget_bytes, retention.target_bytes));
 
-    // The kept measure lets maintenance start; the walk after the first
-    // eviction's prune fails.
     const blocked = (try blockedFolder(repos, try storeDir(repos.arena, repos.profile, repo.common_dir))) orelse return error.SkipZigTest;
     defer unblock(blocked);
     const admission = try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, 1, 1));
@@ -6389,7 +5535,6 @@ test "capture retention: a held maintenance lock refuses as busy, and a journal 
     var sessions: TestSessions = .{ .arena = repos.arena };
     const captures = try std.Io.Dir.path.join(repos.arena, &.{ repos.profile, "captures" });
 
-    // Another process runs maintenance.
     {
         const held = try std.Io.Dir.createFileAbsolute(testing.io, try std.Io.Dir.path.join(repos.arena, &.{ captures, "maintenance.lock" }), .{ .truncate = false, .read = true });
         defer held.close(testing.io);
@@ -6400,7 +5545,6 @@ test "capture retention: a held maintenance lock refuses as busy, and a journal 
         try testing.expectEqual(@as(?retention.Refusal, .busy), busy.refusal);
     }
 
-    // The journal's place is taken by a folder.
     try std.Io.Dir.cwd().createDirPath(testing.io, try std.Io.Dir.path.join(repos.arena, &.{ captures, "evictions.jsonl" }));
     const admission = try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, 1, 1));
     try testing.expect(admission.maintained);
@@ -6425,16 +5569,12 @@ test "capture retention: a write in the same tick of a coarse file clock is not 
     const name = try storeName(repos, repo);
     const objects = try std.Io.Dir.path.join(repos.arena, &.{ try repos.store(repo), "objects" });
 
-    // A 2 s file clock shows this tick's writes at the tick's start, up to
-    // 2 s before now.
     const tick: i96 = @intCast(io_mod.nanoTimestamp() - std.time.ns_per_s);
     try setObjectTimes(objects, tick, false);
     _ = try retention.admit(repos.arena, try retentionConfig(repos, "one", &sessions, retention.budget_bytes, retention.target_bytes));
     try testing.expectEqualStrings("0000000000000000", (try usageField(repos, name, 3)).?);
     const before = try std.fmt.parseInt(u64, (try usageField(repos, name, 1)).?, 10);
 
-    // A pack written later in the same tick leaves every folder time as it
-    // was.
     try TestRepos.writeAbsolute(try std.Io.Dir.path.join(repos.arena, &.{ objects, "pack", "late.pack" }), try repos.randomBytes(256 * 1024, 19));
     try setObjectTimes(objects, tick, false);
     _ = try retention.admit(repos.arena, try retentionConfig(repos, "one", &sessions, retention.budget_bytes, retention.target_bytes));
@@ -6458,14 +5598,9 @@ test "capture retention: a kept ref leaves a prune a stopped maintenance owes, a
     try repos.write("repo/big.bin", try repos.randomBytes(256 * 1024, 23));
     const old_commit = try captureAt(repos, repo, "old", test_unix_seconds);
     const blob = std.mem.trimEnd(u8, try repos.storeGit(repo, &.{ "rev-parse", try repos.arena.print("{s}:big.bin", .{old_commit}) }), "\n");
-    // A stopped maintenance marked the store and deleted "old"'s ref, then
-    // stopped before its prune.
     try TestRepos.writeAbsolute(try markerPath(repos, repo), "");
     _ = try repos.storeGit(repo, &.{ "update-ref", "-d", try repos.sessionRef(repo, "old") });
 
-    // A capture holds the worktree past the share of the deadline finishing
-    // that prune may take, so it fails again; the candidate "y" keeps its
-    // only ref there because a capture moves it meanwhile.
     var sessions: TestSessions = .{ .arena = repos.arena, .moved = .{ .repos = repos, .repo = repo, .id = "y", .to = current_commit } };
     const worktree_lock = try std.Io.Dir.path.join(repos.arena, &.{ try worktreeDir(repos.arena, try storeDir(repos.arena, repos.profile, repo.common_dir), repo.git_dir), "lock" });
     {
@@ -6479,11 +5614,9 @@ test "capture retention: a kept ref leaves a prune a stopped maintenance owes, a
         try testing.expectEqual(@as(usize, 0), blocked.evicted.len);
         try testing.expect((try repos.storeRef(repo, try repos.sessionRef(repo, "y"))) != null);
     }
-    // The store still owes "old"'s prune, so it stays marked.
     try testing.expect(try storeHasObject(repos, repo, blob));
     try testing.expect(try TestRepos.existsAbsolute(try markerPath(repos, repo)));
 
-    // Released: the next maintenance prunes what the stopped one left.
     sessions.moved = null;
     std.Io.Dir.deleteFileAbsolute(testing.io, try usagePath(repos)) catch {};
     try ageLooseObjects(repos, repo);
@@ -6494,9 +5627,6 @@ test "capture retention: a kept ref leaves a prune a stopped maintenance owes, a
     try testing.expect((try repos.storeRef(repo, try repos.sessionRef(repo, "current"))) != null);
 }
 
-/// `count` captures of `repo` for `session_id`, one second apart from
-/// `first_seconds`, each a small edit of one 64 KiB file of random bytes:
-/// loose, each version takes the whole file; packed, a version is a delta.
 fn editingCaptures(repos: TestRepos, repo: Repository, session_id: []const u8, count: usize, first_seconds: i64, seed: u64) ![]const u8 {
     const path = try repos.arena.print("{s}/edited.bin", .{std.Io.Dir.path.basename(repo.work_tree)});
     const bytes = try repos.arena.dupe(u8, try repos.randomBytes(64 * 1024, seed));
@@ -6509,8 +5639,6 @@ fn editingCaptures(repos: TestRepos, repo: Repository, session_id: []const u8, c
     return last;
 }
 
-/// Whether the store still holds loose objects. A capture packs only the
-/// objects it copies from the user's repository; those it writes stay loose.
 fn storeUnpacked(repos: TestRepos, repo: Repository) !bool {
     return !std.mem.startsWith(u8, try repos.storeGit(repo, &.{ "count-objects", "-v" }), "count: 0\n");
 }
@@ -6534,8 +5662,6 @@ test "capture retention: a store of loose objects is packed before eviction, and
     const before = (try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, retention.budget_bytes, retention.target_bytes))).used.?;
     try testing.expect(before > 24 * 64 * 1024);
 
-    // Over the budget with the target at half the space: evicting "old"
-    // would get there, but packing its loose versions does too.
     std.Io.Dir.deleteFileAbsolute(testing.io, try usagePath(repos)) catch {};
     var config = try retentionConfig(repos, "current", &sessions, before - 1, before / 2);
     config.repack_loose = 16;
@@ -6546,7 +5672,6 @@ test "capture retention: a store of loose objects is packed before eviction, and
     try testing.expect(admission.used.? < before / 2);
     try testing.expectEqual(@as(usize, 0), (try journalLines(repos)).len);
     try testing.expect(!try storeUnpacked(repos, repo));
-    // Every capture of "old" is still there, the first version included.
     try testing.expectEqualStrings(old_last, (try repos.storeRef(repo, try repos.sessionRef(repo, "old"))).?);
     _ = try repos.storeGit(repo, &.{ "cat-file", "-e", try repos.arena.print("{s}~23:edited.bin", .{old_last}) });
     try testing.expect(!try TestRepos.existsAbsolute(try markerPath(repos, repo)));
@@ -6559,12 +5684,10 @@ test "capture retention: a loose store that cannot be packed evicts only what th
     defer tmp.cleanup();
     const repos = try TestRepos.init(arena_state.allocator(), tmp.dir);
     defer repos.deinit();
-    // A store of loose objects that only the current session has captured.
     try repos.initRepo("loose");
     try repos.write("loose/a.txt", "a\n");
     const loose = try repos.repository("loose");
     _ = try editingCaptures(repos, loose, "current", 12, test_unix_seconds, 31);
-    // A store with two old sessions, each with half a MiB of its own.
     try repos.initRepo("repo");
     try repos.write("repo/a.txt", "a\n");
     _ = try repos.gitIn("repo", &.{ "add", "-A" });
@@ -6580,8 +5703,6 @@ test "capture retention: a loose store that cannot be packed evicts only what th
     var sessions: TestSessions = .{ .arena = repos.arena };
     const before = (try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, retention.budget_bytes, retention.target_bytes))).used.?;
 
-    // A capture holds the loose store past the share of the deadline
-    // packing may take; one eviction gets under the target.
     const held = try std.Io.Dir.createFileAbsolute(testing.io, try initLockPath(repos.arena, try storeDir(repos.arena, repos.profile, loose.common_dir)), .{ .truncate = false, .read = true });
     defer held.close(testing.io);
     try testing.expect(try held.tryLock(testing.io, .exclusive));
@@ -6615,7 +5736,6 @@ test "capture retention: a store whose prune keeps failing loses no more session
     _ = try captureAt(repos, repo, "older", test_unix_seconds - 100);
     _ = try captureAt(repos, repo, "current", test_unix_seconds);
     var sessions: TestSessions = .{ .arena = repos.arena };
-    // A worktree lock stays held (any lasting prune failure acts the same).
     const worktree_lock = try std.Io.Dir.path.join(repos.arena, &.{ try worktreeDir(repos.arena, try storeDir(repos.arena, repos.profile, repo.common_dir), repo.git_dir), "lock" });
     const held = try std.Io.Dir.createFileAbsolute(testing.io, worktree_lock, .{ .truncate = false, .read = true });
     defer held.close(testing.io);
@@ -6627,13 +5747,11 @@ test "capture retention: a store whose prune keeps failing loses no more session
     try testing.expect((try repos.storeRef(repo, try repos.sessionRef(repo, "oldest"))) == null);
     try testing.expect((try repos.storeRef(repo, try repos.sessionRef(repo, "older"))) != null);
 
-    // The next maintenance, one interval later.
     try setUsageField(repos, "v2", 2, "0");
     var second_config = try retentionConfig(repos, "current", &sessions, 1, 1);
     second_config.deadline = .fromNow(testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(1000) });
     _ = try retention.admit(repos.arena, second_config);
     const older_left = (try repos.storeRef(repo, try repos.sessionRef(repo, "older"))) != null;
-    // The space never dropped, so "older" must stay.
     try testing.expect(older_left);
 }
 
@@ -6651,7 +5769,6 @@ test "capture retention: a session open in another process is never evicted, eve
     const repo = try repos.repository("repo");
     _ = try captureAt(repos, repo, "fresh-elsewhere", test_unix_seconds - 100);
     _ = try captureAt(repos, repo, "current", test_unix_seconds);
-    // Another process has it open, and it is not (yet) in this process's catalog listing.
     var sessions: TestSessions = .{ .arena = repos.arena, .missing = &.{"fresh-elsewhere"}, .busy_ids = &.{"fresh-elsewhere"} };
     _ = try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, 1, 1));
     const kept = (try repos.storeRef(repo, try repos.sessionRef(repo, "fresh-elsewhere"))) != null;
@@ -6672,7 +5789,6 @@ test "capture retention: a cancel ends a maintenance that waits on a store lock"
     const repo = try repos.repository("repo");
     _ = try captureAt(repos, repo, "old", test_unix_seconds - 100);
     _ = try captureAt(repos, repo, "current", test_unix_seconds);
-    // A stopped maintenance left a marker, and a capture holds the worktree.
     try TestRepos.writeAbsolute(try markerPath(repos, repo), "");
     const worktree_lock = try std.Io.Dir.path.join(repos.arena, &.{ try worktreeDir(repos.arena, try storeDir(repos.arena, repos.profile, repo.common_dir), repo.git_dir), "lock" });
     const held = try std.Io.Dir.createFileAbsolute(testing.io, worktree_lock, .{ .truncate = false, .read = true });
@@ -6713,18 +5829,15 @@ test "capture retention: symlinks and a planted usage never change the measure o
     var sessions: TestSessions = .{ .arena = repos.arena };
     const big = retention.budget_bytes;
     const before = (try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, big, big))).used.?;
-    // Outside data: an 8 MiB file in a folder outside the profile.
     try repos.write("outside/huge.bin", try repos.randomBytes(8 * 1024 * 1024, 3));
     const outside = try repos.path("outside");
     const captures = try std.Io.Dir.path.join(repos.arena, &.{ repos.profile, "captures" });
-    // A symlinked store-like folder, a symlink inside the store, and usage as a symlink to a planted v2 file claiming 0.
     try std.Io.Dir.cwd().symLink(testing.io, outside, try std.Io.Dir.path.join(repos.arena, &.{ captures, "0123456789abcdef0123456789abcdef" }), .{});
     try std.Io.Dir.cwd().symLink(testing.io, outside, try std.Io.Dir.path.join(repos.arena, &.{ try storeDir(repos.arena, repos.profile, repo.common_dir), "planted" }), .{});
     try repos.write("outside/usage", "v2 0 0\n");
     std.Io.Dir.deleteFileAbsolute(testing.io, try usagePath(repos)) catch {};
     try std.Io.Dir.cwd().symLink(testing.io, try repos.path("outside/usage"), try usagePath(repos), .{});
     const after = (try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, big, big))).used.?;
-    // A huge usage file (2 MiB of valid-looking lines) is no cache.
     std.Io.Dir.deleteFileAbsolute(testing.io, try usagePath(repos)) catch {};
     const line = "v2 0 0\n";
     var huge: std.ArrayList(u8) = .empty;
@@ -6732,7 +5845,6 @@ test "capture retention: symlinks and a planted usage never change the measure o
     while (huge.items.len < 2 * 1024 * 1024) try huge.appendSlice(repos.arena, "#");
     try TestRepos.writeAbsolute(try usagePath(repos), huge.items);
     const huge_used = (try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, big, big))).used.?;
-    // evictions.jsonl planted as a symlink to a file outside the profile.
     try repos.write("outside/victim.txt", "victim\n");
     try std.Io.Dir.cwd().symLink(testing.io, try repos.path("outside/victim.txt"), try std.Io.Dir.path.join(repos.arena, &.{ captures, "evictions.jsonl" }), .{});
     std.Io.Dir.deleteFileAbsolute(testing.io, try usagePath(repos)) catch {};
@@ -6754,7 +5866,6 @@ test "capture retention: a store with many loose objects is packed even under th
     try repos.write("repo/a.txt", "a\n");
     _ = try repos.gitIn("repo", &.{ "add", "-A" });
     try repos.commitAll("repo", "first");
-    // Untracked, so the capture writes objects into the store as loose ones.
     try repos.write("repo/new.txt", "new\n");
     const repo = try repos.repository("repo");
     _ = try captureAt(repos, repo, "current", test_unix_seconds);
@@ -6762,7 +5873,6 @@ test "capture retention: a store with many loose objects is packed even under th
     var config = try retentionConfig(repos, "current", &sessions, retention.budget_bytes, retention.target_bytes);
     config.repack_loose = 1;
 
-    // Under the budget, but the store's loose objects make it due.
     const checked = try retention.check(repos.arena, config);
     try testing.expect(checked.admit);
     try testing.expect(checked.due);
@@ -6781,7 +5891,6 @@ test "capture store: a capture of an existing store skips at once when maintenan
     defer repos.deinit();
     try repos.makeShapes("repo");
     const repo = try repos.repository("repo");
-    // One capture leaves a store that later captures only check.
     _ = try expectStored(try repos.captureRepo(repo, "first"));
     const store_dir = try storeDir(repos.arena, repos.profile, repo.common_dir);
     const held = try std.Io.Dir.createFileAbsolute(testing.io, try std.Io.Dir.path.join(repos.arena, &.{ store_dir, "init.lock" }), .{ .truncate = false, .read = true });
@@ -6807,14 +5916,12 @@ test "capture store: a capture skips soon when maintenance holds the store lock 
     defer repos.deinit();
     try repos.makeShapes("repo");
     const repo = try repos.repository("repo");
-    // One capture leaves a store that later captures only check.
     _ = try expectStored(try repos.captureRepo(repo, "first"));
     const store_dir = try storeDir(repos.arena, repos.profile, repo.common_dir);
     const held = try std.Io.Dir.createFileAbsolute(testing.io, try std.Io.Dir.path.join(repos.arena, &.{ store_dir, "init.lock" }), .{ .truncate = false, .read = true });
     defer held.close(testing.io);
     try testing.expect(try held.tryLock(testing.io, .exclusive));
 
-    // Maintenance holds every worktree lock along with the store lock.
     var worktree_locks: std.ArrayList(std.Io.File) = .empty;
     defer for (worktree_locks.items) |file| file.close(testing.io);
     const worktrees = try worktreesDir(repos.arena, store_dir);
@@ -6853,7 +5960,6 @@ test "capture store: a capture waits its whole deadline for another capture of i
     _ = try expectStored(try repos.captureRepo(repo, "first"));
     const store_dir = try storeDir(repos.arena, repos.profile, repo.common_dir);
 
-    // Only the worktree lock is held, as another capture of the same worktree holds it.
     var worktree_locks: std.ArrayList(std.Io.File) = .empty;
     defer for (worktree_locks.items) |file| file.close(testing.io);
     const worktrees = try worktreesDir(repos.arena, store_dir);
@@ -6895,9 +6001,7 @@ test "capture retention: a marker left before the intent costs only a prune, and
     _ = try captureAt(repos, repo, "old", test_unix_seconds - 100);
     _ = try captureAt(repos, repo, "current", test_unix_seconds);
     var sessions: TestSessions = .{ .arena = repos.arena };
-    // Killed after the marker, before the intent: nothing deleted, marker left.
     try TestRepos.writeAbsolute(try markerPath(repos, repo), "");
-    // Killed writeUsage calls leave temp files that no process is writing now.
     const captures = try std.Io.Dir.path.join(repos.arena, &.{ repos.profile, "captures" });
     const past: std.Io.Timestamp = .{ .nanoseconds = @as(i96, test_unix_seconds) * std.time.ns_per_s };
     for (0..3) |i| {
@@ -6908,7 +6012,6 @@ test "capture retention: a marker left before the intent costs only a prune, and
     const big = retention.budget_bytes;
     _ = try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, big, big));
     const old_kept = (try repos.storeRef(repo, try repos.sessionRef(repo, "old"))) != null;
-    // Over the budget: the next maintenance prunes the marked store first and evicts once.
     std.Io.Dir.deleteFileAbsolute(testing.io, try usagePath(repos)) catch {};
     _ = try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, 1, 1));
     const tmp_left = try TestRepos.existsAbsolute(try repos.arena.print("{s}/usage.tmp-0", .{captures}));

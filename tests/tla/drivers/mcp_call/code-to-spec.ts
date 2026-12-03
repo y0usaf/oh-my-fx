@@ -1,15 +1,3 @@
-// Code to spec: runs event sequences through the real core, with faults,
-// records each run as a JSON trace, and has TLC check that every trace is a
-// behavior of McpCall and keeps its laws (TraceMcpCall.tla).
-//
-// Each trace starts in a new harness process. The scripted traces are the
-// adversarial cases the design names. The random ones choose each event from
-// what the core shows, mixed with every fault the model allows: a crash at
-// any step (the process is killed), forged and revoked tokens, other
-// versions, an answer delivered twice, late, or for a request that is gone or
-// was never admitted, a disconnect at any stage, a lost reply, a call that
-// found no room on its server, a queue deadline at any step, and the session
-// stopping or a subagent ending mid-call.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Harness, actFor, checkTlc, limitsOf, seededRandom, specFiles, toTla, type CheckedTlc, type Event, type Shown } from "./lib.ts";
@@ -29,7 +17,6 @@ const gone = (id: number): Event => ({ event: "client_gone", id });
 const timeout = (id: number): Event => ({ event: "queue_timeout", id });
 const crash: Event = { event: "crash" };
 
-/// The adversarial cases, by name.
 export const scripted: Record<string, Event[]> = {
   "a call from start to reply": [start(), request(), allow(0), finish(0), replied(0), gone(0)],
   "a denied call is answered once": [start(), request(), deny(0), replied(0), deny(0), finish(0)],
@@ -84,7 +71,6 @@ function pick<T>(random: () => number, items: T[]): T {
   return items[Math.floor(random() * items.length)]!;
 }
 
-/// One random event, chosen from what the core shows now.
 function randomEvent(random: () => number, shown: Shown, previous: Event | undefined): Event {
   const ids = shown.entries.map((e) => e.id);
   const anyId = () => (ids.length > 0 && random() < 0.75 ? pick(random, ids) : Math.floor(random() * (shown.next + 2)));
@@ -123,8 +109,6 @@ export type CodeToSpecResult = {
   tlc: CheckedTlc;
 };
 
-/// Runs the traces through `bin` and checks them with `cfgName` from
-/// `cfgText` (TraceMcpCall.cfg by default).
 export async function codeToSpec(options: {
   bin: string;
   dir: string;

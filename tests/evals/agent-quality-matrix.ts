@@ -100,7 +100,6 @@ const LOCAL_INSPECTION_TOOLS = [
 const WEB_FETCH_TOOL = "web_fetch" as const;
 const WEB_SEARCH_TOOL = "web_search" as const;
 
-// MCP tools are found, opened, and run through toolbox.
 const MCP_DISCOVERY_TOOLS = [
   "toolbox",
 ] as const;

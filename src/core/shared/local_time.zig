@@ -1,36 +1,22 @@
-//! Local wall-clock readings of timestamps, for text a person reads. fx
-//! stores and serializes times in UTC; display reads them in the user's time
-//! zone, from the C library's rules for `TZ` or the system default.
-
 const builtin = @import("builtin");
 const std = @import("std");
 
-/// 9999-12-31 23:59:59.999 UTC, the last time a four-digit year can show.
 pub const max_timestamp_ms: i64 = 253_402_300_799_999;
 
-/// Longest zone abbreviation shown, such as `PDT` or `+0545`.
 const max_zone_name_len = 10;
 
-/// A fixed offset from UTC and its abbreviation.
 pub const Zone = struct {
-    /// Seconds east of UTC.
     offset_s: i32,
-    /// The abbreviation, such as `PDT`.
     name: []const u8,
 
     pub const utc: Zone = .{ .offset_s = 0, .name = "UTC" };
 };
 
-/// The zone test builds read local time in, in place of the machine's, so
-/// rendered text is the same wherever tests run. A test that changes it
-/// restores `Zone.utc` before it returns.
 pub var test_zone: if (builtin.is_test) Zone else void = if (builtin.is_test) Zone.utc else {};
 
-/// A timestamp's calendar date and clock time in one zone.
 pub const Reading = struct {
     year: std.time.epoch.Year,
     month: std.time.epoch.Month,
-    /// Day of the month, from 1.
     day: u5,
     hour: u5,
     minute: u6,
@@ -39,12 +25,10 @@ pub const Reading = struct {
     zone_name_buf: [max_zone_name_len]u8,
     zone_name_len: u8,
 
-    /// The zone's abbreviation, borrowed from this reading.
     pub fn zoneName(self: *const Reading) []const u8 {
         return self.zone_name_buf[0..self.zone_name_len];
     }
 
-    /// `2026-10-16 13:31:49.123 PDT`.
     pub fn format(self: Reading, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3} {s}", .{
             self.year,
@@ -59,17 +43,11 @@ pub const Reading = struct {
     }
 };
 
-/// Reads `timestamp_ms` in the local time zone in effect at that moment, so
-/// daylight saving time follows each timestamp's own date. Returns null
-/// outside 1970 through 9999.
 pub fn local(timestamp_ms: i64) ?Reading {
     if (timestamp_ms < 0 or timestamp_ms > max_timestamp_ms) return null;
     return inZone(timestamp_ms, localZoneAt(@divFloor(timestamp_ms, std.time.ms_per_s)));
 }
 
-/// Reads `timestamp_ms` in `requested`, or in UTC when that zone's offset is
-/// a day or more or the shifted time would leave the supported range.
-/// Returns null outside 1970 through 9999.
 fn inZone(timestamp_ms: i64, requested: Zone) ?Reading {
     if (timestamp_ms < 0 or timestamp_ms > max_timestamp_ms) return null;
     var zone = requested;
@@ -99,10 +77,6 @@ fn inZone(timestamp_ms: i64, requested: Zone) ?Reading {
     return reading;
 }
 
-/// Writes `zone`'s abbreviation into `buf` when it is a short plain token,
-/// and otherwise its offset in the `+HHMM` form tzdata uses for zones
-/// without a name. `TZ` comes from the environment, so its abbreviation never
-/// reaches the terminal unchecked. `zone.offset_s` is under a day.
 fn writeZoneName(zone: Zone, buf: *[max_zone_name_len]u8) []const u8 {
     if (isPlainZoneName(zone.name)) {
         @memcpy(buf[0..zone.name.len], zone.name);
@@ -123,8 +97,6 @@ fn isPlainZoneName(name: []const u8) bool {
     return true;
 }
 
-/// C `struct tm` as macOS, glibc, and musl lay it out. wasi-libc adds a
-/// trailing field, so WASI builds never pass this to the C library.
 const Tm = extern struct {
     sec: c_int,
     min: c_int,
@@ -141,10 +113,6 @@ const Tm = extern struct {
 
 extern "c" fn localtime_r(timer: *const std.c.time_t, result: *Tm) ?*Tm;
 
-/// The local zone in effect at `epoch_s`, or UTC when the C library cannot
-/// convert the time. WASI has no time zone data, so it reads UTC. The name
-/// borrows C library storage, so `local` copies it into its reading straight
-/// away.
 fn localZoneAt(epoch_s: i64) Zone {
     if (builtin.is_test) return test_zone;
     if (!builtin.link_libc or builtin.target.os.tag == .wasi) return .utc;
@@ -167,9 +135,7 @@ fn expectReading(expected: []const u8, reading: ?Reading) !void {
 
 test "local time reads a timestamp in the given zone" {
     try expectReading("2024-01-02 03:04:05.006 UTC", inZone(1_704_164_645_006, .utc));
-    // East of UTC rolls the clock forward.
     try expectReading("2024-01-02 08:34:05.006 IST", inZone(1_704_164_645_006, ist));
-    // West of UTC crosses back into the previous day and year.
     try expectReading(
         "2023-12-31 22:04:05.006 EST",
         inZone(1_704_078_245_006, .{ .offset_s = -5 * 3600, .name = "EST" }),
@@ -177,7 +143,6 @@ test "local time reads a timestamp in the given zone" {
 }
 
 test "local time falls back to UTC when the zone cannot apply" {
-    // Shifting back from the epoch would leave the calendar range.
     try expectReading("1970-01-01 00:00:00.002 UTC", inZone(2, .{ .offset_s = -7 * 3600, .name = "PDT" }));
     try expectReading(
         "2024-01-02 03:04:05.006 UTC",

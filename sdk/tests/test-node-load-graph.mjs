@@ -1,13 +1,4 @@
 #!/usr/bin/env node
-// What Node.js loads from an installed libfx, recorded by a module hook. With
-// this machine's platform package, import and require load the engine and
-// the native loader and no WebAssembly host code. Without the native addon,
-// the fallback loads the WebAssembly host and an agent completes a turn. With
-// only another platform's package, as when node_modules comes from another
-// machine, libfx names the package this machine needs, and uses the fallback
-// only when the runtime supports JSPI.
-//
-//   node sdk/tests/test-node-load-graph.mjs <libfx.tgz> --native-dir <dir>
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -24,8 +15,6 @@ assert.ok(foreignPackage, `${nativeDir} needs a platform package for another mac
 const recordLoads = fileURLToPath(new URL("./record-loads.mjs", import.meta.url));
 const wasmHost = ["node-wasm.js", "wasm-runtime.js", "wasm-module.js", "wasm-terminal.js", "fx-sdk.js"];
 
-// Runs in each consumer: one backend probe, then one engine turn against a
-// local model server, or the error the engine rejects with.
 const probe = `
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -93,8 +82,6 @@ try {
     run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", tarball, ...(name === "native" ? [localNativeTarball(nativeDir)] : [])], { cwd: dir });
     consumers[name] = dir;
   }
-  // npm installs no platform package that does not match the machine, so the
-  // other machine's package is unpacked as a copied node_modules would carry it.
   const foreignDir = resolve(consumers.foreign, "node_modules", foreignPackage);
   await mkdir(foreignDir, { recursive: true });
   run("tar", ["-xzf", nativeTarballs(nativeDir)[foreignPackage], "-C", foreignDir, "--strip-components=1"]);
@@ -133,8 +120,6 @@ try {
       assert.deepEqual(host, ["node-wasm.js", "wasm-runtime.js", "wasm-module.js"], `${where}; an agent loads only the core's WebAssembly host`);
       assert.deepEqual(platform, [], `${scenario.name}: nativeAddon: false loaded a platform package`);
     } else {
-      // The other machine's package is never loaded, and every error names
-      // the one this machine needs.
       assert.deepEqual(platform, [], `${scenario.name}: loaded ${platform.join(", ")}`);
       const native = report.info.attempts.find((attempt) => attempt.backend === "native");
       assert.equal(native.reason.code, "LIBFX_NATIVE_ARTIFACT_MISSING", JSON.stringify(report.info));
@@ -142,8 +127,6 @@ try {
       if (scenario.jspi) {
         assert.equal(report.info.backend, "wasm-jspi", JSON.stringify(report.info));
       } else {
-        // Without JSPI the fallback is never tried, and the error says both
-        // ways out.
         if (scenario.options.backend === "native") assert.equal(report.error?.code, "LIBFX_NATIVE_UNAVAILABLE", JSON.stringify(report));
         assert.ok(report.error, JSON.stringify(report));
         assert.match(report.error.message, new RegExp(`Install ${localNativePackage}`));

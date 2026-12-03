@@ -1,11 +1,3 @@
-//! The shared usage cache: one file per identity under `~/.fx/usage-cache/`.
-//! Every fx process reads it without a lock (writes land by rename) and
-//! writes it under an exclusive lock as read, merge, write, rename, so a
-//! newer answer is never replaced by an older one (`CacheNeverRegresses`).
-//!
-//! TLA+ model of the cache shared by several processes:
-//! `tests/tla/usage/UsageModel.tla`.
-
 const std = @import("std");
 const report = @import("report.zig");
 const codex = @import("codex.zig");
@@ -20,9 +12,6 @@ pub const dir_name = "usage-cache";
 pub const schema_version: u32 = 2;
 const max_file_bytes: usize = 4 * 1024 * 1024;
 
-/// Whose numbers an entry holds: SHA-256, in hex, of the sign-in kind, a
-/// stable subject (the API key, or the fx login account) and the team. The
-/// subject never reaches the file.
 pub const Identity = [64]u8;
 
 pub fn identityOf(scope: report.Scope, subject: []const u8, team: []const u8) Identity {
@@ -36,15 +25,12 @@ pub fn identityOf(scope: report.Scope, subject: []const u8, team: []const u8) Id
     return std.fmt.bytesToHex(hash.finalResult(), .lower);
 }
 
-/// Today's per-model numbers, from a fetch that started at `at_ms`.
 pub const Today = struct {
     day: i64,
     at_ms: i64,
     models: []const report.ModelRow,
 };
 
-/// The finished days before `day`: the 7d window's and this calendar
-/// month's (empty on the 1st).
 pub const Finished = struct {
     day: i64,
     at_ms: i64,
@@ -57,13 +43,11 @@ pub const Budget = struct {
     value: report.Budget,
 };
 
-/// A ChatGPT plan's limits through Codex, from a fetch that started at `at_ms`.
 pub const Codex = struct {
     at_ms: i64,
     value: codex.Usage,
 };
 
-/// A Grok plan's allowance and credits, from a fetch that started at `at_ms`.
 pub const Grok = struct {
     at_ms: i64,
     value: grok.Usage,
@@ -77,7 +61,6 @@ pub const Entry = struct {
     grok: ?Grok = null,
 };
 
-/// An entry and the arena that owns its slices.
 pub const Owned = struct {
     arena: std.heap.ArenaAllocator,
     entry: Entry,
@@ -87,16 +70,6 @@ pub const Owned = struct {
     }
 };
 
-/// Combines what was stored with what a fetch returned, at wall time
-/// `now_ms`. Each part keeps the newer of the two: today by fetch start,
-/// finished days by day, the budget by fetch start. A stored part stamped
-/// after `now_ms` was written while the clock ran ahead, so it yields to the
-/// fetch; otherwise a backward clock correction would keep every later fetch
-/// out until the clock caught up. Finished days do not change during a day,
-/// so they count as ahead only when they are for a later day, and that holds
-/// for the fetch too: one that started before the clock was corrected back
-/// across midnight read them for a day that has not begun. The result
-/// borrows from both inputs.
 pub fn merge(stored: Entry, fetched: Entry, now_ms: i64) Entry {
     const s: Entry = .{
         .today = notAfter(Today, stored.today, now_ms),
@@ -124,8 +97,6 @@ fn notAfter(comptime T: type, part: ?T, now_ms: i64) ?T {
     return if (p.at_ms > now_ms) null else p;
 }
 
-/// The newer billing; a fetch whose settings request failed keeps the
-/// stored plan name.
 fn mergeGrok(stored: ?Grok, fetched: ?Grok) ?Grok {
     var result = newer(Grok, stored, fetched, grokKey) orelse return null;
     if (stored) |s| if (result.value.settings == null) {
@@ -138,8 +109,6 @@ fn grokKey(g: Grok) i64 {
     return g.at_ms;
 }
 
-/// The newer limits; a fetch whose activity or breakdown request failed
-/// keeps what is already stored.
 fn mergeCodex(stored: ?Codex, fetched: ?Codex) ?Codex {
     var result = newer(Codex, stored, fetched, codexKey) orelse return null;
     if (stored) |s| {
@@ -196,9 +165,6 @@ pub fn encode(alloc: Allocator, identity: Identity, entry: Entry) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// Parses a cache file for `identity`. Anything malformed, from another
-/// schema, or for another identity reads as absent. The result copies every
-/// string, so `bytes` may be freed right after.
 pub fn decode(gpa: Allocator, identity: Identity, bytes: []const u8) ?Owned {
     var arena = std.heap.ArenaAllocator.init(gpa);
     const wire = json_decode.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .allocate = .alloc_always }) catch {
@@ -241,7 +207,6 @@ fn fileName(buf: *[80]u8, identity: Identity, suffix: []const u8) []const u8 {
     return std.mem.print(buf, "{s}{s}", .{ &identity, suffix }) catch unreachable;
 }
 
-/// Reads the stored entry for `identity` from `fx_dir` (`~/.fx`), or null.
 pub fn read(gpa: Allocator, io: Io, fx_dir: Io.Dir, identity: Identity) ?Owned {
     var dir = fx_dir.openDir(io, dir_name, .{}) catch return null;
     defer dir.close(io);
@@ -251,8 +216,6 @@ pub fn read(gpa: Allocator, io: Io, fx_dir: Io.Dir, identity: Identity) ?Owned {
     return decode(gpa, identity, bytes);
 }
 
-/// `entry` copied into memory of its own, as `read` would return it. Fails
-/// when the reader would reject it. Caller owns the result.
 pub fn own(gpa: Allocator, identity: Identity, entry: Entry) !Owned {
     if (!validEntry(entry)) return error.InvalidCache;
     const bytes = try encode(gpa, identity, entry);
@@ -260,12 +223,6 @@ pub fn own(gpa: Allocator, identity: Identity, entry: Entry) !Owned {
     return decode(gpa, identity, bytes) orelse error.InvalidCache;
 }
 
-/// Merges `fetched` into the stored entry under the identity's lock, at
-/// wall time `now_ms`, and writes the result by rename. `held` is the
-/// caller's own copy of the entry: it counts as well, so a process never
-/// stores less than it holds, even after the file was unreadable and a store
-/// started over from less. Never writes what `read` would reject, so a bad
-/// fetch leaves the file as it was. Returns the merged entry. Caller owns it.
 pub fn store(gpa: Allocator, io: Io, fx_dir: Io.Dir, identity: Identity, fetched: Entry, now_ms: i64, held: ?Entry) !Owned {
     fx_dir.createDir(io, dir_name, .fromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
@@ -298,11 +255,7 @@ pub fn store(gpa: Allocator, io: Io, fx_dir: Io.Dir, identity: Identity, fetched
     return decode(gpa, identity, bytes) orelse error.InvalidCache;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-
 const testing = std.testing;
-/// A wall clock on the day after the fixtures' day 5.
 const test_now: i64 = 6 * std.time.ms_per_day;
 
 fn oneRow(comptime cost: f64) []const report.ModelRow {
@@ -315,11 +268,9 @@ test "merge keeps the newer part of each half" {
         .finished = .{ .day = 10, .at_ms = 100, .days_7 = oneRow(7), .month = oneRow(30) },
         .budget = .{ .at_ms = 200, .value = .{ .limit = 100, .spent = 5, .period = .monthly } },
     };
-    // An older fetch arrives late: nothing of it may replace newer data.
     const late = merge(old, .{ .today = .{ .day = 10, .at_ms = 150, .models = oneRow(1) } }, 11 * std.time.ms_per_day);
     try testing.expectEqual(@as(i64, 200), late.today.?.at_ms);
     try testing.expectEqual(@as(f64, 7), late.finished.?.days_7[0].totals.total_cost);
-    // A newer fetch with only today keeps the stored finished days and budget.
     const fresh = merge(old, .{ .today = .{ .day = 10, .at_ms = 300, .models = oneRow(3) } }, 11 * std.time.ms_per_day);
     try testing.expectEqual(@as(f64, 3), fresh.today.?.models[0].totals.total_cost);
     try testing.expectEqual(@as(i64, 10), fresh.finished.?.day);
@@ -448,18 +399,14 @@ test "a part stored while the clock ran ahead yields to the next fetch" {
         .today = .{ .day = day, .at_ms = at, .models = oneRow(3) },
         .finished = .{ .day = day, .at_ms = at, .days_7 = oneRow(70), .month = oneRow(300) },
     };
-    // Corrected back a day: what was stored for tomorrow yields.
     const corrected = merge(ahead, fetched, at + std.time.ms_per_min);
     try testing.expectEqual(at, corrected.today.?.at_ms);
     try testing.expectEqual(day, corrected.finished.?.day);
     try testing.expect(corrected.budget == null);
-    // Once the clock passes it, the stored parts are simply newer.
     const later = merge(ahead, fetched, tomorrow + std.time.ms_per_min);
     try testing.expectEqual(tomorrow, later.today.?.at_ms);
     try testing.expectEqual(day + 1, later.finished.?.day);
     try testing.expectEqual(@as(f64, 60), later.budget.?.value.spent);
-    // A small correction within a day drops today but keeps the finished
-    // days, which do not change during the day.
     const same_day: Entry = .{
         .today = .{ .day = day, .at_ms = at + 10 * std.time.ms_per_min, .models = oneRow(4) },
         .finished = .{ .day = day, .at_ms = at + 10 * std.time.ms_per_min, .days_7 = oneRow(7), .month = oneRow(30) },
@@ -468,8 +415,6 @@ test "a part stored while the clock ran ahead yields to the next fetch" {
     try testing.expectEqual(at, small.today.?.at_ms);
     try testing.expect(small.finished != null);
     try testing.expectEqual(@as(f64, 7), small.finished.?.days_7[0].totals.total_cost);
-    // A fetch that started tomorrow by the old clock keeps its finished days
-    // out; its today is stored and yields to the next fetch.
     const straddling = merge(fetched, ahead, at + std.time.ms_per_min);
     try testing.expectEqual(day, straddling.finished.?.day);
     try testing.expectEqual(tomorrow, straddling.today.?.at_ms);
@@ -488,7 +433,6 @@ test "a store never keeps less than the caller holds" {
     var path_buf: [128]u8 = undefined;
     const path = try std.mem.print(&path_buf, "{s}/{s}", .{ dir_name, fileName(&name_buf, id, ".json") });
     try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "garbage" });
-    // The fetch skipped the finished days because the caller already had them.
     var second = try store(testing.allocator, io, tmp.dir, id, .{
         .today = .{ .day = 5, .at_ms = 600, .models = oneRow(4) },
     }, test_now, first.entry);
@@ -502,9 +446,6 @@ test "a store never keeps less than the caller holds" {
     try testing.expectEqual(@as(i64, 5), kept.entry.finished.?.day);
     try testing.expectEqual(@as(i64, 600), kept.entry.today.?.at_ms);
 
-    // A readable file with less than the caller holds (a store that started
-    // over from an unreadable file, with yesterday's finished days) does not
-    // take the caller's finished days either.
     const older = try encode(testing.allocator, id, .{
         .finished = .{ .day = 4, .at_ms = 400, .days_7 = oneRow(1), .month = oneRow(1) },
     });
@@ -540,7 +481,6 @@ test "store never writes an entry its reader would reject" {
     try testing.expect(kept.entry.today == null);
 }
 
-/// Parses with `std.json` and with `json_decode`, which must agree.
 fn expectSameWire(input: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -587,7 +527,6 @@ test "decode reads every cache file exactly as std.json does" {
     defer testing.allocator.free(bytes);
     try expectSameWire(bytes);
 
-    // Damaged copies must fail, or parse, the same way.
     var prng: std.Random.DefaultPrng = .init(0x75736167);
     const random = prng.random();
     const alphabet = "{}[]\",:-.0123456789eanrtlu ";

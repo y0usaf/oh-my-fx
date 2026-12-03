@@ -1,19 +1,3 @@
-// Stresses the quiet notice on the built fx, far past normal use, through
-// fx ask against a local gateway:
-//
-//   sessions   60 quiet sessions alive at once, near the runtime's 64, each
-//              result with its time fields, then each stopped
-//   flood      200 MB of output while 5 s waits run, then quiet: the wait after
-//              the flood reports the notice at its ceiling
-//   rearm      a command that prints a line when signaled at each wait's start;
-//              100 5 s waits in a row, each begun past the limit, re-armed by
-//              the new line, and crossing again at its ceiling
-//
-// Usage (from the repository root, after zig build):
-//   bun tests/tla/drivers/managed_execution/stress.ts
-//   bun tests/tla/drivers/managed_execution/stress.ts --rounds 300
-//
-// Exit codes: 0 every check held, 1 a check failed, 2 a harness failure.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,8 +39,6 @@ function shellResult(body: string, callId: string): Record<string, any> {
 
 type Step = (body: string, now: number, workspace: string) => Response | null;
 
-// Runs one fx ask that plays `next` as the model until it returns null, then
-// ends the turn. Returns the failed checks.
 async function play(
   name: string,
   limitMs: number,

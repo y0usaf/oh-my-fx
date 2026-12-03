@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Reject Linux addons that require glibc newer than the release baseline."""
 
 import re
 import subprocess

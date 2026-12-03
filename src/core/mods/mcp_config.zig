@@ -63,9 +63,6 @@ pub fn deinitConfigs(alloc: Allocator, configs: *std.ArrayList(McpServerConfig))
     project_config.deinitConfigs(alloc, configs);
 }
 
-/// The stdio command as the mod wrote it. `parse` resolves a command under the
-/// mod folder and records that folder as `cwd`, so a command inside it comes back
-/// relative to the folder. Any other command is returned unchanged.
 pub fn writtenCommand(config: *const McpServerConfig) ?[]const u8 {
     const command = config.command orelse return null;
     const dir = std.mem.trimEnd(u8, config.cwd orelse return command, "/");
@@ -74,12 +71,6 @@ pub fn writtenCommand(config: *const McpServerConfig) ?[]const u8 {
     return command[dir.len + 1 ..];
 }
 
-/// The names of the person's environment variables that fx reads for a mod
-/// server, each once and in order: `${NAME}` and `${NAME:-default}` in its
-/// command, arguments, env values, and header values, then each header
-/// environment name, the bearer token name, and the OAuth client secret name.
-/// An env key is not one of them: it names a variable the mod sets for its
-/// server. Every name borrows from `config`.
 pub fn variableNames(alloc: Allocator, config: *const McpServerConfig) Allocator.Error![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     if (writtenCommand(config)) |command| try templateNames(alloc, &names, command);
@@ -92,8 +83,6 @@ pub fn variableNames(alloc: Allocator, config: *const McpServerConfig) Allocator
     return names.items;
 }
 
-/// Reads the names of `${...}` expressions the way `project_config`'s template
-/// check does: a `$${` is an escape, and `:-` ends the name.
 fn templateNames(alloc: Allocator, names: *std.ArrayList([]const u8), input: []const u8) Allocator.Error!void {
     var cursor: usize = 0;
     while (cursor < input.len) {
@@ -119,11 +108,6 @@ fn addName(alloc: Allocator, names: *std.ArrayList([]const u8), name: []const u8
     try names.append(alloc, name);
 }
 
-/// Strictly parses a mod's `"mcp"` map using `project_config.parseProfileServerMap`
-/// (`source = .mod`, `allow_stored_credentials = true`, `allow_authorization_header = false`,
-/// `force_optional = false`), resolving relative stdio programs and `cwd` under
-/// `mod_source.dir`. Any skipped or invalid entry fails the whole parse with the
-/// offending server name and reason owned by `alloc`.
 pub fn parse(alloc: Allocator, mcp_val: std.json.Value, mod_source: ModSource) !ParseResult {
     if (mcp_val != .object) {
         return .{ .invalid = .{
@@ -219,11 +203,6 @@ pub fn parse(alloc: Allocator, mcp_val: std.json.Value, mod_source: ModSource) !
     return .{ .ok = configs };
 }
 
-/// Loads enabled mods' `"mcp"` servers in `pinned` mod-name order, resolving
-/// stdio commands and `cwd` against each mod's pinned version path. Servers
-/// shadowed by `profile_configs` are skipped without a clash, and any name
-/// defined by two or more enabled mods loads from neither and is returned in
-/// `clashes`. Broken mods trace to `debug_trace` only.
 pub fn loadFromPinned(
     alloc: Allocator,
     io: std.Io,
@@ -289,9 +268,6 @@ pub fn loadFromPinned(
         clashes.deinit(alloc);
     }
 
-    // Pass 1 only decides keep/drop and records clashes without freeing or
-    // moving any candidate, so earlier entries stay valid for later compares
-    // and any OOM leaves `candidates` intact for `errdefer`.
     var kept_count: usize = 0;
     for (items, 0..) |cand, idx| {
         const name = cand.name;
@@ -349,7 +325,6 @@ pub fn loadFromPinned(
     try kept.ensureTotalCapacity(alloc, kept_count);
     const clashes_slice = try clashes.toOwnedSlice(alloc);
 
-    // Pass 2 cannot fail: move kept entries and free dropped ones.
     ownership_transferred = true;
     for (items, 0..) |*cand, idx| {
         if (keep[idx]) {
@@ -399,7 +374,6 @@ test "variableNames lists each name a mod server reads once, and writtenCommand 
     try std.testing.expectEqualStrings("bin/glm", writtenCommand(glm).?);
     try std.testing.expect(writtenCommand(remote) == null);
 
-    // `TEAM` is the env key the mod sets, so only the variable its value reads counts.
     const glm_names = try variableNames(arena, glm);
     try std.testing.expectEqual(@as(usize, 2), glm_names.len);
     try std.testing.expectEqualStrings("GLM_TOKEN", glm_names[0]);
@@ -411,7 +385,6 @@ test "variableNames lists each name a mod server reads once, and writtenCommand 
     try std.testing.expectEqualStrings("GLM_TEAM", remote_names[1]);
     try std.testing.expectEqualStrings("MCP_TOKEN", remote_names[2]);
 
-    // fx reads the OAuth client secret from the person's environment and sends it.
     const signin_names = try variableNames(arena, signin);
     try std.testing.expectEqual(@as(usize, 1), signin_names.len);
     try std.testing.expectEqualStrings("MCP_CLIENT_SECRET", signin_names[0]);

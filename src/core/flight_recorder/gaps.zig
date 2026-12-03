@@ -1,8 +1,3 @@
-//! The session's eviction summary, `gaps.json`. Before the recorder removes evicted segments, it writes this one file
-//! with those segments counted in it. Each entry of `instances` is a watermark: every file of that instance at or
-//! below it is already counted, so readers skip it, and the next eviction pass removes it. The entry goes once its
-//! files are gone, so the map holds only the watermarks of a batch in progress, plus any left by a failed removal.
-
 const std = @import("std");
 const testing = std.testing;
 const format = @import("format.zig");
@@ -13,12 +8,7 @@ const test_support = @import("test_support.zig");
 pub const file_name = "gaps.json";
 const tmp_file_name = "gaps.json.tmp";
 pub const version: u16 = 1;
-/// The summary must fit beside the current and the next segment inside the 3-segment minimum, so a segment
-/// size below this is refused.
 pub const reserve_bytes: usize = 4096;
-/// One batch of an eviction pass names at most this many instances, and `parse` refuses a summary that names more.
-/// Each entry is about 80 bytes of JSON, so the summary of a batch, plus its fixed fields, stays under
-/// `reserve_bytes`.
 pub const max_instances: usize = 32;
 const max_read_bytes: usize = 64 * 1024;
 
@@ -37,9 +27,7 @@ const InstanceEntry = struct {
 
 pub const Summary = struct {
     segments: u64 = 0,
-    /// Evicted segments whose counts could not be read, so they add nothing to `totals`.
     unreadable: u64 = 0,
-    /// Summary files that could not be read and were replaced. Their counts are lost, so this only says that some were.
     unreadable_summaries: u64 = 0,
     totals: Counts = .{},
     instances: std.ArrayList(InstanceEntry) = .empty,
@@ -48,7 +36,6 @@ pub const Summary = struct {
         self.instances.deinit(gpa);
     }
 
-    /// True when a file of this instance at or below `index` is already counted, so a reader must not count it.
     pub fn skips(self: *const Summary, instance: u64, index: u64) bool {
         for (self.instances.items) |entry| {
             if (entry.id == instance) return index <= entry.evicted_through;
@@ -63,9 +50,6 @@ pub const Summary = struct {
         return false;
     }
 
-    /// Counts one evicted segment. `counts` is null when the segment cannot be read: its counts are then unknown,
-    /// and the summary says so instead of claiming zero loss. The counts saturate: a summary loaded from disk may
-    /// hold values near the maximum, and a count that wraps would claim less loss than there was.
     pub fn addEvicted(self: *Summary, gpa: std.mem.Allocator, instance: u64, index: u64, counts: ?Counts) !void {
         try self.raiseWatermark(gpa, instance, index);
 
@@ -81,8 +65,6 @@ pub const Summary = struct {
         }
     }
 
-    /// Raises the watermark of `instance` to `index`, and adds the instance when it has none. A watermark never
-    /// moves down, so two entries for one instance merge into the larger one.
     fn raiseWatermark(self: *Summary, gpa: std.mem.Allocator, instance: u64, index: u64) !void {
         for (self.instances.items) |*entry| {
             if (entry.id != instance) continue;
@@ -92,9 +74,6 @@ pub const Summary = struct {
         try self.instances.append(gpa, .{ .id = instance, .evicted_through = index });
     }
 
-    /// Loads the summary, or an empty one when the folder has none. A file that cannot be read or parsed fails
-    /// with `error.UnreadableSummary`: its counts are unknown, so they must not be guessed. A file from a newer
-    /// format fails with `error.SummaryFormatNewer`, and no caller rewrites it (RULES.md R3.5).
     pub fn load(gpa: std.mem.Allocator, dir: std.Io.Dir, io: std.Io) !Summary {
         const bytes = segment.readFileBounded(gpa, dir, io, file_name, max_read_bytes) catch |err| switch (err) {
             error.FileNotFound => return .{},
@@ -105,11 +84,9 @@ pub const Summary = struct {
         return parse(gpa, bytes);
     }
 
-    /// Parses the bytes of a summary file. It refuses them as `load` does, and never reads past them.
     pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Summary {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        // The version is read first, so a newer layout is refused even when its other fields do not parse as ours.
         const probe = std.json.parseFromSliceLeaky(Probe, arena.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.UnreadableSummary,
@@ -121,7 +98,6 @@ pub const Summary = struct {
             else => return error.UnreadableSummary,
         };
         if (json.version != version) return error.UnreadableSummary;
-        // The writer never lists more instances than one batch names, so a longer list is not one it wrote.
         if (json.instances.len > max_instances) return error.UnreadableSummary;
 
         var summary: Summary = .{
@@ -143,7 +119,6 @@ pub const Summary = struct {
         return summary;
     }
 
-    /// For readers: an unreadable summary counts as one unreadable summary and claims nothing else.
     pub fn loadOrFresh(gpa: std.mem.Allocator, dir: std.Io.Dir, io: std.Io) !Summary {
         return load(gpa, dir, io) catch |err| switch (err) {
             error.UnreadableSummary => Summary{ .unreadable_summaries = 1 },
@@ -151,7 +126,6 @@ pub const Summary = struct {
         };
     }
 
-    /// The JSON bytes of the summary. The caller frees them.
     pub fn render(self: *const Summary, gpa: std.mem.Allocator) ![]u8 {
         const instances = try gpa.alloc(InstanceJson, self.instances.items.len);
         defer gpa.free(instances);
@@ -176,22 +150,17 @@ pub const Summary = struct {
         return gpa.dupe(u8, out.written());
     }
 
-    /// Replaces the summary file atomically: the new bytes go to a temporary file, which is synced and renamed over
-    /// the old file, then the folder is synced. A failure leaves the old summary in place and no temporary file.
     pub fn write(self: *const Summary, gpa: std.mem.Allocator, dir: std.Io.Dir, io: std.Io) !void {
         const bytes = try self.render(gpa);
         defer gpa.free(bytes);
         if (bytes.len > reserve_bytes) return error.SummaryTooLarge;
 
-        // Unlink removes whatever sits at the temporary name, a link or a FIFO included, without following it or waiting
-        // for a reader. A directory is refused, so the write fails here and nothing outside the entry is touched.
         dir.deleteFile(io, tmp_file_name) catch |err| switch (err) {
             error.FileNotFound => {},
             else => |e| return e,
         };
         var file = try segment.createNewFile(dir, tmp_file_name, 0o600);
         var renamed = false;
-        // A temporary file left behind is never read as the summary, and the next write replaces it, so a failed delete is harmless.
         defer if (!renamed) dir.deleteFile(io, tmp_file_name) catch {};
         defer file.close(io);
 
@@ -199,8 +168,6 @@ pub const Summary = struct {
         try file.sync(io);
         const removed_dir = try removeEmptyDir(dir, io);
         dir.rename(tmp_file_name, dir, file_name, io) catch |err| {
-            // The rename failed after an empty directory was removed. Recreating it keeps the unreadable entry, so the next
-            // pass still counts it. If this recreate fails too, the entry is gone and the next pass counts none.
             if (removed_dir) dir.createDir(io, file_name, .default_dir) catch {};
             return err;
         };
@@ -209,10 +176,6 @@ pub const Summary = struct {
     }
 };
 
-/// A rename cannot replace a directory, so an empty directory named like the summary is removed just before the rename,
-/// once the new bytes are synced. rmdir removes only an empty directory: a file, a link, or a FIFO there is refused with
-/// NotDir, and the rename replaces it. A directory with entries is refused too, so the write fails and the entries stay.
-/// Returns true when a directory was removed.
 fn removeEmptyDir(dir: std.Io.Dir, io: std.Io) !bool {
     dir.deleteDir(io, file_name) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return false,
@@ -221,17 +184,10 @@ fn removeEmptyDir(dir: std.Io.Dir, io: std.Io) !bool {
     return true;
 }
 
-/// A summary without a version has no format to read it by, so a missing version is unreadable. The version is read as
-/// a JSON value, so a whole positive number of any width is seen as a number: one above this build's version is newer,
-/// however large, and `Summary.load` refuses it without a rewrite (RULES.md R3.5). A negative number, a fraction, or a
-/// string is unreadable.
 const Probe = struct {
     version: ?std.json.Value = null,
 };
 
-/// True when `named` is a whole number above this build's version. A positive integer too wide for i64 is a
-/// `number_string` of digits only, and it is above the version too. Anything else that is not a whole positive number
-/// is unreadable.
 fn isNewer(named: std.json.Value) !bool {
     switch (named) {
         .integer => |n| {
@@ -272,8 +228,6 @@ const InstanceJson = struct {
     evicted_through: u64,
 };
 
-/// Counts a segment file the way a reader would. Null means the counts are unknown. An `.open` file whose header
-/// was never written holds no events, so it counts as zero rather than unknown.
 pub fn countSegment(
     gpa: std.mem.Allocator,
     dir: std.Io.Dir,
@@ -419,7 +373,6 @@ test "a summary the folder cannot open for a permission reason fails with that e
     var file = try tmp.dir.openFile(testing.io, file_name, .{});
     defer file.close(testing.io);
     try file.setPermissions(testing.io, .fromMode(0));
-    // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
     const refused = try test_support.fileModeRefuses(tmp.dir, testing.io, file_name);
     if (!refused) return error.SkipZigTest;
     try testing.expectError(error.AccessDenied, Summary.load(testing.allocator, tmp.dir, testing.io));
@@ -556,8 +509,6 @@ test "a directory named gaps.json.tmp fails the write, and the directory and the
 test "a write that cannot replace the summary leaves no temporary file behind and reports the error" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    // A directory with an entry in it where the summary goes: it is not removed, so the write fails after the temporary
-    // file is written.
     try tmp.dir.createDir(testing.io, file_name, .default_dir);
     try test_support.writeFile(tmp.dir, testing.io, file_name ++ "/inside.txt", "keep");
 
@@ -592,7 +543,6 @@ test "a torn frame is counted as torn, not as a missing reservation" {
         .mono_ns = 0,
         .wall_ms = 0,
     }, payload);
-    // Break the commit trailer, which sits after the padded payload.
     bytes[bytes.len - 1] ^= 0xFF;
 
     const counts = countBytes(testing.allocator, &bytes) orelse return error.TestUnexpectedResult;

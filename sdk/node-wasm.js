@@ -1,6 +1,3 @@
-// The WebAssembly backend in Node. node.js imports this module only when the
-// native addon is unavailable and the runtime supports JSPI, so a process
-// that runs natively never loads the WebAssembly host.
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,15 +8,10 @@ import { wasmRuntimeFactory } from "./wasm-runtime.js";
 
 const wasmFilePromises = new Map();
 
-// Each URL is a literal, so a bundler copies the module it names.
 function packagedWasm(surface) {
   return surface === "agent" ? new URL("./fx-core.wasm", import.meta.url) : new URL("./fx-term.wasm", import.meta.url);
 }
 
-// Reads a file URL or path once per absolute path; any other input passes
-// through. readFile takes the input itself, which fs resolves as
-// path.resolve() would: Turbopack traces this whole package for a read of a
-// path computed from an unknown value.
 function wasmInput(input) {
   if (input instanceof URL && input.protocol === "") input = bundledAssetUrl(input);
   const path = wasmFilePath(input);
@@ -41,14 +33,12 @@ function wasmInput(input) {
   return pending;
 }
 
-// The absolute path a file input names, or null for anything else.
 function wasmFilePath(input) {
   if (input instanceof URL) return input.protocol === "file:" ? fileURLToPath(input) : null;
   if (typeof input === "string" && !URL.canParse(input)) return resolve(input);
   return null;
 }
 
-// Compiles the module for `surface` without starting it.
 export async function probeWasm(surface, wasm) {
   await loadModule(await wasmInput(wasm ?? packagedWasm(surface)));
 }

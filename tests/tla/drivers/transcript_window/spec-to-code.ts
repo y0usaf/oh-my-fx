@@ -1,14 +1,3 @@
-// Spec to code: replays every transition of a TranscriptWindow TLC state
-// graph against the real core through the harness, and checks that what the
-// core shows after the step (its abstract state and the step's effects)
-// equals the model's target state.
-//
-// For each edge, the core is reset to its zero state, driven along a shortest
-// path from the initial state to the edge's source, and then across the edge.
-// The path's steps are earlier edges of the same sweep, so only the last step
-// of each route is compared. Every edge is taken, so coverage is complete or
-// the run fails. A Crash edge resets the core's state, which is all the state
-// the harness has (lib.ts, Harness); code-to-spec.ts kills real processes.
 import { loadGraph } from "../graph.mjs";
 import { Harness, codeView, eventFor, modelView, type Act, type Config, type Event } from "./lib.ts";
 
@@ -22,7 +11,6 @@ export type SpecToCodeResult = {
   failure: null | { route: string[]; expected: string; shown: string; rejected?: string };
 };
 
-/// Shortest paths from the initial state, as state ids from init to each state.
 function shortestPaths(graph: Graph): Map<string, string[]> {
   const paths = new Map<string, string[]>([[graph.init, [graph.init]]]);
   const queue = [graph.init];
@@ -64,8 +52,6 @@ export async function specToCode(options: { graphPath: string; bin: string; conf
       const target = graph.states.get(to)!;
       const act = target.act as Act;
       byAction[act.name] = (byAction[act.name] ?? 0) + 1;
-      // After a crash the model keeps the dead process's variables; the core
-      // has none to show until Resumed.
       if (act.name === "Crash") continue;
       const expected = modelView(target, options.none);
       const last = shown[shown.length - 1]!;

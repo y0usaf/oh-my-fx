@@ -1,10 +1,3 @@
-//! Budget gate for the `grep_files` content scan.
-//!
-//! Measures `grep_search.collectDirectoryMatches` against the floor: the native
-//! listing of the same tree plus one read of every file, with the same threads.
-//! The scan must stay within 1.6 times that floor.
-//!
-//!     zig build run-bench-grep -Doptimize=ReleaseSafe -- 20000 5
 
 const std = @import("std");
 const benchmark_exports = @import("benchmark_exports");
@@ -125,7 +118,6 @@ fn timeListing(io: std.Io, root: []const u8) !ListingSample {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const started = nowNs(io);
-    // The options grep_files uses (grep_search.listCandidates).
     const listing = try benchmark_exports.tool_files.list(std.heap.c_allocator, arena.allocator(), root, root, .{ .include_hidden_in_repository = true });
     const elapsed_ns: u64 = @intCast(nowNs(io) - started);
     return .{ .elapsed_ns = elapsed_ns, .files = listing.files.len };
@@ -140,7 +132,6 @@ fn timeScan(io: std.Io, root: []const u8) !ScanSample {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const started = nowNs(io);
-    // The tool runtime's scratch allocator (tool_dispatch.zig DispatchContext).
     const result = try benchmark_exports.grep_search.collectDirectoryMatches(std.heap.c_allocator, arena.allocator(), root, root, needle, false, null);
     const elapsed_ns: u64 = @intCast(nowNs(io) - started);
     return .{ .elapsed_ns = elapsed_ns, .matches = result.matches.len };
@@ -167,7 +158,6 @@ fn removeTree(io: std.Io, root: []const u8) void {
     };
 }
 
-/// Writes the tree and returns the absolute path of every file, the needle file last.
 fn writeTree(io: std.Io, arena: Allocator, root: []const u8, file_count: usize) ![]const []const u8 {
     const cwd = std.Io.Dir.cwd();
     const files_per_package = files_per_folder * folders_per_package;

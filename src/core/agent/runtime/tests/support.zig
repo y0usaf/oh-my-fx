@@ -197,8 +197,6 @@ pub const FakeCompletion = struct {
     pre_admission_error: ?anyerror = null,
     pre_send_error: ?anyerror = null,
     stream_error: ?anyerror = null,
-    /// Recorded with `stream_error`, as a custom connection records the
-    /// wait its own bound ended.
     expired_wait: ?agent_stream_provider.ExpiredWait = null,
     stream_error_after_chunks: ?anyerror = null,
     stream_error_after_tool_starts: ?anyerror = null,
@@ -212,24 +210,18 @@ pub const FakeCompletion = struct {
     provider_failure_cause: ?types.ProviderFailureCause = null,
     provider_failure_detail: ?[]const u8 = null,
     finish_reason: ?types.ProviderFinishReason = null,
-    /// The provider's own stop reason, such as Gemini's MALFORMED_FUNCTION_CALL.
     finish_reason_raw: []const u8 = "",
     omit_finish: bool = false,
     usage: types.Usage = .{},
     generation_id: ?[]const u8 = null,
-    /// The model the reply names, when it names one (`config/served_model.zig`).
     served_model: ?[]const u8 = null,
     delivery_ambiguous: bool = false,
     cancel_before_output: bool = false,
     cancel_after_chunks: bool = false,
     cancel_during_tool_stream: bool = false,
-    /// Set while this request is on the wire, before its answer, as when
-    /// the user signs in during a resend.
     set_before_answer: ?*std.atomic.Value(bool) = null,
 };
 
-/// Fails a model request whose prompt ends on an assistant message, and one the
-/// runtime had to continue unless the test expects that repair.
 pub fn expectReplyablePromptTail(alloc: Allocator, payload: []const u8, allow_continuation: bool) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{}) catch return;
     defer parsed.deinit();
@@ -257,29 +249,14 @@ pub const FakeGateway = struct {
     request_bodies: std.ArrayList([]u8) = .empty,
     request_models: std.ArrayList([]u8) = .empty,
     request_api_keys: std.ArrayList([]u8) = .empty,
-    /// The Vercel team each request sent, null for none.
     request_teams: std.ArrayList(?[]u8) = .empty,
     request_session_ids: std.ArrayList(?[]u8) = .empty,
     admitted_requests: usize = 0,
     observe_request: ?*const fn (agent_stream_provider.ModelRequest) anyerror!void = null,
-    /// A continued tail means history projection ended on an assistant
-    /// message. Only tests of that repair may accept it.
     allow_assistant_tail_continuation: bool = false,
-    /// A provider compaction request sends the start of the conversation,
-    /// which ends on a reply; the compaction option is what it asks for.
-    /// Only tests that answer one with a block may accept it.
     allow_compaction_reply_tail: bool = false,
-    /// False builds each request as the custom connections and the direct
-    /// routes do, without looking at the cancel; the Gateway's own build
-    /// returns `error.Cancelled` once the cancel is set.
     build_sees_cancel: bool = true,
-    /// The person cancels once, while the first request after this many
-    /// requests is built; the Gateway's build then sees the cancel, unless
-    /// `build_sees_cancel` is false.
     cancel_build_after_requests: ?usize = null,
-    /// The person cancels once, during the first build whose body holds this
-    /// text, such as the rebuild that leaves an image out; that build sees
-    /// the cancel.
     cancel_at_build_with: ?[]const u8 = null,
 
     pub fn init(alloc: Allocator, completions: []const FakeCompletion) FakeGateway {
@@ -350,8 +327,6 @@ pub const FakeGateway = struct {
         try self.request_bodies.append(self.alloc, try self.alloc.dupe(u8, payload));
         try self.request_models.append(self.alloc, try self.alloc.dupe(u8, request.model));
         try self.request_api_keys.append(self.alloc, try self.alloc.dupe(u8, request.credential.secret() orelse ""));
-        // Each copy is the list's once it is in it, so a request that then
-        // fails frees it only at `deinit`.
         {
             const team = if (request.credential.tenant()) |value| try self.alloc.dupe(u8, value) else null;
             errdefer if (team) |value| self.alloc.free(value);
@@ -450,8 +425,6 @@ pub const FakeGateway = struct {
         } };
     }
 
-    /// The production classification, recorded as `src/builtins/gateway.zig`
-    /// records it for the real gateway.
     fn recordNetworkFailureEvidence(
         request: agent_stream_provider.ModelRequest,
         err: anyerror,
@@ -537,7 +510,6 @@ pub const FakeAgentRuntimeDeps = struct {
     image_folder_rules: bool = false,
     root_permission_mode: ?PermissionMode = null,
     cache_warmer: ?*cache_warmer.Warmer = null,
-    /// Records each usage the agent loop saves, as a saved session would.
     record_usages: bool = false,
     recorded_usages: std.ArrayList(types.Usage) = .empty,
     validation_mcp_runtime_generation: ?u64 = null,
@@ -547,10 +519,7 @@ pub const FakeAgentRuntimeDeps = struct {
     texts: std.ArrayList([]u8) = .empty,
     assistant_sources: std.ArrayList([]u8) = .empty,
     system_notices: std.ArrayList([]u8) = .empty,
-    /// Notices the core pushes as session notices, such as an effort the
-    /// model does not offer. The CLI shows each one as a system notice.
     session_notices: std.ArrayList([]u8) = .empty,
-    /// The topic of each session notice, in the same order.
     session_notice_topics: std.ArrayList([]u8) = .empty,
     interactive_notices: std.ArrayList(types.SemanticNotice) = .empty,
     context_notices: std.ArrayList([]u8) = .empty,
@@ -569,8 +538,6 @@ pub const FakeAgentRuntimeDeps = struct {
     executed_call_ids: std.ArrayList([]u8) = .empty,
     rejected_names: std.ArrayList([]u8) = .empty,
     failed_names: std.ArrayList([]u8) = .empty,
-    /// The text each rejected or failed record shows, as ACP's
-    /// `tool_call_update` does: the display text, else the model's.
     rejected_shown: std.ArrayList([]u8) = .empty,
     failed_shown: std.ArrayList([]u8) = .empty,
     inner_usage_names: std.ArrayList([]u8) = .empty,
@@ -590,8 +557,6 @@ pub const FakeAgentRuntimeDeps = struct {
     last_execute_permission_mode: ?PermissionMode = null,
     propagated_grants: std.ArrayList(PermissionGrant) = .empty,
     event_grants: std.ArrayList(PermissionGrant) = .empty,
-    /// Makes the shell approval epoch advance once, after the first answer and
-    /// before the grant that answer keeps is recorded.
     refresh_before_record: bool = false,
     refresh_count: usize = 0,
     last_execute_grants: std.ArrayList(PermissionGrant) = .empty,
@@ -619,7 +584,6 @@ pub const FakeAgentRuntimeDeps = struct {
     exec_plans: []const FakeExecPlan = &.{},
     execute_delegate: ?ExecuteDelegate = null,
     exec_index: usize = 0,
-    /// Set to true when a tool runs, as Ctrl+G during a step does.
     set_on_exec: ?*std.atomic.Value(bool) = null,
     successful_effect_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     execute_timeout_started_ms: std.ArrayList(?i64) = .empty,
@@ -653,9 +617,6 @@ pub const FakeAgentRuntimeDeps = struct {
     finalized_outcome: ?types.TurnPresentationOutcome = null,
     finalized_disposition: ?types.ProviderCompletionDisposition = null,
     finalization_error: ?anyerror = null,
-    /// When set, the host stops steering-detached commands, and this is
-    /// its answer to whether an interrupted turn was cancelled by the user.
-    /// Both hooks write to `log`.
     steering_detached_explicit_cancel: ?bool = null,
     terminal_lease_cleanup_ids: std.ArrayList([]u8) = .empty,
     terminal_lease_cleanup_errors: []const ?anyerror = &.{},
@@ -687,20 +648,12 @@ pub const FakeAgentRuntimeDeps = struct {
     cancel_on_text_match: ?[]const u8 = null,
     cancel_on_auto_retry_status: ?*std.atomic.Value(bool) = null,
     cancel_on_auto_retry_attempt: ?usize = null,
-    /// Presses Enter (sets the flag) when a request waits for the user.
     continue_on_need_user: ?*std.atomic.Value(bool) = null,
-    /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
-    /// The host's instrumentation, which sees each step start.
     observer: ?*runtime_observation.Observer = null,
-    /// Asks for a compaction when a request is sent again, as a `/compact`
-    /// the person sends while it retries does: `runFakePrompt` points
-    /// `pending_compaction` at the running agent's `compaction_requested`.
     compact_on_retrying: bool = false,
     pending_compaction: ?*bool = null,
-    /// Closes the sign-in (sets the flag) when a request waits for one.
     sign_in_closed_on_sign_in_wait: ?*std.atomic.Value(bool) = null,
-    /// Records prompts handed back to the composer.
     record_restored_prompt: bool = false,
     cancel_on_permission: ?*std.atomic.Value(bool) = null,
     cancel_on_permission_name: ?[]const u8 = null,
@@ -726,17 +679,11 @@ pub const FakeAgentRuntimeDeps = struct {
     command_replay_output: ?[]const u8 = null,
     command_replay_capability: ?*session_child_store.SessionChildCapability = null,
     last_file_request_allocators_distinct: bool = false,
-    /// Answers to the out-of-credits picker, in order; past the end it cancels.
     out_of_credits_choices: []const runtime_deps.OutOfCreditsChoice = &.{},
     out_of_credits_index: usize = 0,
     out_of_credits_count: usize = 0,
-    /// The window closes while the out-of-credits picker is up: every
-    /// request in flight is closed, as SIGHUP does, before the answer.
     close_window_at_out_of_credits: bool = false,
-    /// The Gateway model a subagent's waiting request continues on, as the
-    /// view's picker chose it; taken once. Null: the request keeps its model.
     continue_model: ?[]const u8 = null,
-    /// Answers to the daily-limit picker, in order; past the end it cancels.
     daily_limit_choices: []const runtime_deps.DailyLimitChoice = &.{},
     daily_limit_index: usize = 0,
     daily_limit_count: usize = 0,
@@ -749,91 +696,50 @@ pub const FakeAgentRuntimeDeps = struct {
     available_capability_overrides: []const ModelCapabilityOverride = &.{},
     capability_queries: std.ArrayList([]u8) = .empty,
     cancel_on_capability_resolution: ?*std.atomic.Value(bool) = null,
-    /// Set, and the question cancelled, at the first capability question only.
     cancel_first_capability_resolution: ?*std.atomic.Value(bool) = null,
     cancel_after_capability_resolution: ?*std.atomic.Value(bool) = null,
     credential_refresh_tokens: []const []const u8 = &.{},
-    /// The team each refreshed token comes with, by index; past its end, or
-    /// null, the refresh keeps the request's team.
     credential_refresh_teams: []const ?[]const u8 = &.{},
     credential_refresh_index: usize = 0,
     credential_refresh_sources: std.ArrayList(types.CredentialSource) = .empty,
     credential_refresh_modes: std.ArrayList(runtime_deps.CredentialRefreshMode) = .empty,
-    /// The rejected token each refresh carried, in the order of the modes.
     credential_refresh_rejected: std.ArrayList(?[]u8) = .empty,
     credential_refresh_error: ?anyerror = null,
-    /// A forced refresh finds nothing, as when the refresh token is rejected.
     credential_refresh_fail_force: bool = false,
-    /// The login a `.stored` read finds, as another fx process saves one;
-    /// those reads are counted here and nowhere else.
     credential_stored_token: ?[]const u8 = null,
     credential_stored_reads: usize = 0,
-    /// Only this many forced refreshes work; later ones find nothing, as
-    /// when the refresh token is revoked during the turn.
     credential_refresh_force_successes: ?usize = null,
     credential_refresh_force_count: usize = 0,
     last_credential_refresh_expected_account: ?[]u8 = null,
     enable_interactive_notices: bool = false,
     enable_recovery_checkpoint: bool = false,
-    /// Wire `start_workspace_capture` and log each of its steps, and each
-    /// tool the turn executes, in order in `capture_log`.
     record_workspace_capture: bool = false,
     capture_log: std.ArrayList([]u8) = .empty,
-    /// How many `capture:settle` lines `capture_log` held when the turn was marked.
     settles_when_marked: ?usize = null,
-    /// Keeps the recovery module's record, as a host that resumes requests
-    /// does.
     enable_recovery_record: bool = false,
-    /// The newest record the hook saved; null once cleared.
     recovery_record: ?[32]u8 = null,
-    /// The own resend's try the newest saved record went with.
     recovery_own_resend_try: ?u16 = null,
     recovery_record_writes: usize = 0,
     recovery_record_clears: usize = 0,
-    /// The next record saves through `save_recovery_record` fail, as a
-    /// write that does not land.
     recovery_record_save_failures: usize = 0,
-    /// The turn has pieces on disk, so a save between sends lands.
     recovery_turn_written: bool = true,
-    /// Wires `append_turn_piece` as a session log that keeps the turn open
-    /// until its end (`session_log_turns`), counting the pieces it takes.
     enable_session_log: bool = false,
     session_log_pieces: usize = 0,
-    /// Records the session log took with its pieces: a send's record goes in
-    /// the write before that send.
     session_log_record_saves: usize = 0,
-    /// Wires `save_prompt_images`, counting the saves: a session writes each
-    /// prompt image before the request, which opens an image turn on disk.
     enable_prompt_image_save: bool = false,
     prompt_image_saves: usize = 0,
-    /// Returned by `save_prompt_images` after it counts the save, as a host
-    /// whose save fails returns it; null saves.
     prompt_image_save_error: ?anyerror = null,
-    /// How many times the turn was marked as yielded (`mark_turn_yielded`).
     turn_yielded_marks: usize = 0,
-    /// The host marks a yielded turn; false is a host that saves no session.
     enable_turn_yield_marks: bool = true,
-    /// Returned by `mark_turn_yielded` instead of marking.
     turn_yield_mark_error: ?anyerror = null,
-    /// What `hold_for_restart` returns; null is a host with no hold.
     restart_hold_end: ?AgentRuntimeDeps.RestartHoldEnd = null,
-    /// How many times a turn held for a restart.
     restart_holds: usize = 0,
-    /// The stop request a `go_on` or `cancelled` hold clears, as a cancelled
-    /// restart does (`WorkerRuntime.cancelYield`). A prompt sent while the
-    /// restart waits cancels it and then the turn, so a turn can see either.
     restart_yield_flag: ?*std.atomic.Value(bool) = null,
-    /// `recovery_record_writes` when the turn held, so a test can see the
-    /// writes after it.
     recovery_record_writes_at_hold: usize = 0,
-    /// Each record save in order: `S` for one the module made, `P` for one a
-    /// turn piece carried (`appendSessionLogPiece`). `record_saves_at_hold`
-    /// and `checkpoints_at_hold` count them when the turn held.
     record_saves: [64]u8 = @splat(0),
     record_save_count: usize = 0,
     record_saves_at_hold: usize = 0,
     checkpoints_at_hold: usize = 0,
-    /// Returned by every session writer check; null confirms the writer.
     session_writer_error: ?anyerror = null,
     session_writer_checks: usize = 0,
     recovery_checkpoints: std.ArrayList(session_codec.RecoveryCheckpoint) = .empty,
@@ -841,42 +747,27 @@ pub const FakeAgentRuntimeDeps = struct {
     recovery_checkpoint_error_at: ?usize = null,
     recovery_checkpoint_calls: usize = 0,
     recovery_checkpoint_clears: usize = 0,
-    /// Records each prompt the runtime hands back to the composer.
     capture_restored_prompts: bool = false,
     restored_prompts: std.ArrayList([]u8) = .empty,
     cancel_on_recovery_reservation: ?*std.atomic.Value(bool) = null,
     cancel_on_settled_checkpoint: ?*std.atomic.Value(bool) = null,
     route_recovery_status_error_attempt: ?usize = null,
     steering_messages: []const []const u8 = &.{},
-    /// Who wrote the fake's steering messages.
     steering_author: worker_runtime.MessageAuthor = .user,
     steering_take_at: usize = 1,
     steering_take_count: usize = 0,
-    /// The steering at `steering_take_at` cannot join the turn, as a
-    /// `$skill` or image steer cannot, so the turn hands off to it.
     steering_handoff: bool = false,
-    /// How many texts the turn had shown when it last took steering.
     texts_at_steering_take: ?usize = null,
-    /// Set as the turn next reads its runtime context, as a cancel that
-    /// comes while fx inspects the workspace does.
     cancel_on_runtime_context: ?*std.atomic.Value(bool) = null,
     immediate_steering_messages: []const []const u8 = &.{},
     immediate_steering_cancel_flag: ?*std.atomic.Value(bool) = null,
     immediate_steering_take_count: usize = 0,
-    /// A real worker wired as the app wires it: the turn takes its steering
-    /// from it and publishes its events and tool lifecycle to it. Its queue,
-    /// events, and taken steering use `alloc`.
     steering_worker: ?*worker_runtime.WorkerRuntime = null,
-    /// A host whose main loop holds mail for the turn in a hand-off until it
-    /// posts it: what the fake does when an empty reply asks it to wait. Null
-    /// leaves the hook unset, as in a host with no hand-off.
     handoff_wait: ?HandoffWait = null,
     handoff_wait_calls: usize = 0,
     handoff_wait_bound_ms: i64 = 0,
 
     pub const HandoffWait = struct {
-        /// Mail the main loop posts to `steering_worker` while the turn waits.
-        /// The worker owns it from then on.
         mail: ?worker_runtime.QueuedPrompt = null,
         answer: AgentRuntimeDeps.HandoffMailWait,
     };
@@ -1217,8 +1108,6 @@ pub const FakeAgentRuntimeDeps = struct {
         return .{ .continue_turn = messages };
     }
 
-    /// Takes steering from `steering_worker` and copies it into the turn's
-    /// arena, as the app's callback does.
     fn takeWorkerSteeringBoundary(
         raw: *anyopaque,
         arena: Allocator,
@@ -1392,7 +1281,6 @@ pub const FakeAgentRuntimeDeps = struct {
     fn recordCaptureLog(self: *FakeAgentRuntimeDeps, comptime fmt: []const u8, args: anytype) void {
         self.execute_mutex.lockUncancelable(io_mod.getIo());
         defer self.execute_mutex.unlock(io_mod.getIo());
-        // A line lost to a failed allocation fails the test's length check.
         const line = self.alloc.print(fmt, args) catch return;
         self.capture_log.append(self.alloc, line) catch return self.alloc.free(line);
     }
@@ -1504,8 +1392,6 @@ pub const FakeAgentRuntimeDeps = struct {
                 advertised_dynamic_tool_names,
             );
         }
-        // The name the rules decide: a toolbox open or search is decided as
-        // the tool it replaced.
         const permission_name = if (call.toolbox_lookup) |lookup| lookup.permission else call.name;
         try self.permission_names.append(self.alloc, try self.alloc.dupe(u8, permission_name));
         try self.permission_call_ids.append(self.alloc, try self.alloc.dupe(u8, call.id));
@@ -2220,7 +2106,6 @@ pub const FakeAgentRuntimeDeps = struct {
 
     fn routeRecoveryStatus(raw: *anyopaque, status: types.RouteRecoveryStatus) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        // Fails publishing the retrying status of one resend.
         if (status.kind == .retrying and
             self.route_recovery_status_error_attempt == status.attempt)
         {
@@ -2237,7 +2122,6 @@ pub const FakeAgentRuntimeDeps = struct {
                 if (self.sign_in_closed_on_sign_in_wait) |flag| flag.store(true, .seq_cst);
             };
         }
-        // Presses Esc while the request waits after the matching attempt.
         if (status.kind == .waiting) {
             if (self.cancel_on_auto_retry_status) |flag| {
                 if (self.cancel_on_auto_retry_attempt == null or
@@ -2583,8 +2467,6 @@ pub fn expectSingleTerminalOutcome(
     try std.testing.expectEqual(@as(usize, 1), matches);
 }
 
-/// The text shown just before the first text that holds `needle` is a
-/// newline, which ends the text shown before it.
 pub fn expectNewlineBeforeText(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) !void {
     for (hooks.texts.items, 0..) |text, index| {
         if (std.mem.find(u8, text, needle) == null) continue;
@@ -2646,9 +2528,6 @@ pub fn expectGatewayPromptFinalUserText(gateway: *const FakeGateway, index: usiz
     return error.TestExpectedPromptMessageMissing;
 }
 
-/// Fails unless every message of `previous_body`'s prompt opens `next_body`'s
-/// prompt, byte for byte and in order: the next request extends the previous
-/// one, so the provider's prompt cache still covers all of it.
 pub fn expectPromptExtends(previous_body: []const u8, next_body: []const u8) !void {
     const alloc = std.testing.allocator;
     var previous = try std.json.parseFromSlice(std.json.Value, alloc, previous_body, .{});

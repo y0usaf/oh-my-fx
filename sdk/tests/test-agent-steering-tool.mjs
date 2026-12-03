@@ -1,8 +1,4 @@
 #!/usr/bin/env node
-// A steer sent while a tool runs joins that turn on local() durability, as on
-// memory(), even when the tool returns right after steer() resolves.
-//
-//   node --experimental-wasm-jspi sdk/tests/test-agent-steering-tool.mjs [native|wasm]
 import { strict as assert } from "node:assert";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -44,11 +40,8 @@ const replyWith = (text) => sse([
   { type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage },
 ]);
 
-// Fake gateway: the first model request calls the tool; the next one answers,
-// and says whether the steer was in its request.
 const requests = [];
 const fetchModel = async (input, init) => {
-  // The WebAssembly host passes a Request, the native one a URL and init.
   const request = input instanceof Request ? input : new Request(input, init);
   if (!request.url.endsWith("/ai/language-model")) return new Response(JSON.stringify({ data: [] }));
   const body = JSON.parse(await request.text());
@@ -58,8 +51,6 @@ const fetchModel = async (input, init) => {
   return replyWith(steered ? "saw the steer" : "no steer");
 };
 
-// The tool returns the moment the test releases it, which the test does right
-// after steer() resolves.
 let toolStarted;
 const started = new Promise((resolveStarted) => { toolStarted = resolveStarted; });
 let releaseTool;

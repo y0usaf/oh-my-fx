@@ -1,21 +1,15 @@
-//! Decides whether fx may run Rex's command at all. `envTarget` checks the
-//! values the caller passes in and touches no disk. `rexPath` checks the rex
-//! file on disk, so the caller runs it off the main loop.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const pathing = @import("../workspace/pathing.zig");
 
-/// The Rex values of fx's environment. Rex sets all three in its terminals.
 pub const Env = struct {
-    rex_bin_dir: ?[]const u8, // REX_BIN_DIR
-    rex_block: ?[]const u8, // REX_BLOCK
-    rex_server: ?[]const u8, // REX_SERVER
+    rex_bin_dir: ?[]const u8,
+    rex_block: ?[]const u8,
+    rex_server: ?[]const u8,
 };
 
-/// Where fx runs `rex`, and the pane it runs in. Borrows from `Env`.
 pub const Target = struct {
     rex_bin_dir: []const u8,
     block: []const u8,
@@ -29,8 +23,6 @@ const any_exec_bits = 0o111;
 const group_or_other_write_bits = 0o022;
 const root_uid: std.c.uid_t = 0;
 
-/// The checks on the values only, with no disk access. Null when fx does not
-/// run in a Rex terminal on this machine.
 pub fn envTarget(env: Env) ?Target {
     if (comptime !supportedOs()) return refuse("os");
     if (!validBlock(env.rex_block)) return refuse("block");
@@ -40,10 +32,6 @@ pub fn envTarget(env: Env) ?Target {
     return .{ .rex_bin_dir = bin_dir, .block = env.rex_block.? };
 }
 
-/// The file checks on `<rex_bin_dir>/rex`: a regular file with an execute
-/// bit, no group or other write bit, owned by fx's user or root, and outside
-/// `workspace_root`, so a repository cannot make fx run its own `rex`.
-/// Returns its real path, owned by the caller. Null when a check fails.
 pub fn rexPath(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root: []const u8) ?[]const u8 {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
@@ -71,8 +59,6 @@ fn refusePath(check: []const u8) ?[]const u8 {
     return null;
 }
 
-/// A Rex block ID such as `block:01a2...`. It never starts with `-`, so `rex`
-/// cannot read it as a flag.
 fn validBlock(block: ?[]const u8) bool {
     const text = block orelse return false;
     if (text.len == 0 or text.len > block_max_len) return false;
@@ -84,7 +70,6 @@ fn validBlock(block: ?[]const u8) bool {
     return true;
 }
 
-/// Checks the rex file and returns its real path, which lives in `a`.
 fn checkedRexPath(a: std.mem.Allocator, bin_dir: []const u8, workspace_root: []const u8, uid: std.c.uid_t) !?[]const u8 {
     const rex = try std.Io.Dir.path.join(a, &.{ bin_dir, rex_name });
     const stat = (try statNoFollow(a, rex)) orelse return refusePath("rex missing");
@@ -110,7 +95,6 @@ const PathStat = struct {
     uid: u32,
 };
 
-/// Stats `path` itself: a symlink in the last part is not followed. Null when the stat fails.
 fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
     const path_z = try a.dupeSentinel(u8, path, 0);
     if (comptime builtin.target.os.tag == .linux) {
@@ -183,6 +167,5 @@ test "rex must be a private executable file outside the workspace" {
     defer testing.allocator.free(real);
     try testing.expect(std.mem.endsWith(u8, real, "/bin/rex"));
 
-    // The same file seen from a workspace that holds it is refused.
     try testing.expect(rexPath(testing.allocator, bin, root) == null);
 }

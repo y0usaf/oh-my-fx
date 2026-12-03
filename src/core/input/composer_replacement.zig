@@ -27,7 +27,6 @@ const Plan = struct {
     cursor_after: usize,
 };
 
-/// Describes a raw composer range replacement without changing editor state.
 fn plan(
     input_len: usize,
     range: Range,
@@ -43,8 +42,6 @@ fn plan(
     };
 }
 
-/// Borrows the state changed by one bounded composer range replacement.
-/// The containing runtime retains ownership of every pointer and allocation.
 pub const State = struct {
     insertion: composer_insertion.State,
     images: ?*ImageBlocks = null,

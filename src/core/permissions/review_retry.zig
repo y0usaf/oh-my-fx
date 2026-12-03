@@ -1,31 +1,11 @@
-//! When a failed safety review send goes again, and after how long.
-//!
-//! A review that cannot reach its reviewer tries again for a while before fx
-//! holds the action or asks the person. The waits are the main chat's:
-//! `src/core/recovery/` decides them, with a budget of two minutes from the
-//! review's first failure (`tests/tla/recovery/Recovery.tla` BudgetEnds,
-//! `tests/tla/auto_classifier/ReviewWait.tla` RetriesBounded). Only a
-//! temporary failure goes again: no path to the server, a lost or cut
-//! connection, a send past its deadline, a 5xx, or a 429. A sign-in failure,
-//! a refused request, and a content filter end the review at once, since the
-//! same send cannot pass (NoRetryAfterPermanent).
-//!
-//! Like the recovery module, this file performs no I/O, reads no clock, and
-//! never allocates. `Reviewer.decide` in `auto_classifier.zig` waits and
-//! sends.
-
 const std = @import("std");
 const recovery = @import("../recovery/recovery.zig");
 const stream_provider = @import("../agent/stream_provider.zig");
 const types = @import("../shared/types.zig");
 
-/// How long one review tries again after its first failure.
 pub const default_budget_ms: u64 = 2 * 60 * 1_000;
-/// The shortest budget `FX_TEST_REVIEW_RETRY_BUDGET_MS` may set.
 pub const min_test_budget_ms: u64 = 100;
 
-/// Returns `default_budget_ms`, or `value` when it is a whole number of
-/// milliseconds from `min_test_budget_ms` to the default.
 pub fn budgetFromValue(value: ?[]const u8) u64 {
     const text = value orelse return default_budget_ms;
     const parsed = std.fmt.parseInt(u64, text, 10) catch return default_budget_ms;
@@ -33,43 +13,27 @@ pub fn budgetFromValue(value: ?[]const u8) u64 {
     return parsed;
 }
 
-/// Why one review send failed. `kind` decides whether the review tries
-/// again; the names tell `/trace` and the person what failed.
 pub const Failure = struct {
     kind: Kind,
-    /// The error or condition, such as `ConnectionRefused` or
-    /// `content_filter`. Static text, so a record can keep it. Empty when
-    /// the server answered with `http_status`.
     error_name: []const u8 = "",
-    /// The server's HTTP status, or 0 when no status came.
     http_status: u16 = 0,
-    /// The server's Retry-After, for `rate_limited` and `server`.
     retry_after_ms: ?u32 = null,
 
     pub const Kind = enum {
-        /// No path to the server; nothing was sent.
         offline,
-        /// The connection was lost, or the answer was cut short or garbled.
         dropped,
-        /// The send passed its deadline.
         timed_out,
-        /// A 5xx, or a provider error the server reported.
         server,
         rate_limited,
-        /// 401 or 403, or no credentials to send.
         sign_in,
-        /// The server refused the request, as with 400 or 404, or fx could
-        /// not send it. The same send cannot pass.
         rejected,
         content_filter,
     };
 
-    /// Whether the review sends again after this failure.
     pub fn temporary(self: Failure) bool {
         return recoveryKind(self.kind) != null;
     }
 
-    /// The failure for an answer with HTTP status `code`.
     pub fn ofHttpStatus(code: u16, retry_after_seconds: ?u64) Failure {
         const kind: Kind = if (code == 401 or code == 403)
             .sign_in
@@ -84,9 +48,6 @@ pub const Failure = struct {
         return .{ .kind = kind, .http_status = code, .retry_after_ms = retryAfterMs(kind, retry_after_seconds) };
     }
 
-    /// The failure for a provider's failed answer. Its HTTP status decides
-    /// when it has one, and a used-up quota or a needed account change
-    /// cannot pass by waiting.
     pub fn ofProvider(failed: stream_provider.Failure) Failure {
         var failure: Failure = if (failed.http_status) |status|
             .ofHttpStatus(@backingInt(status), failed.retry_after_seconds)
@@ -104,9 +65,6 @@ pub const Failure = struct {
         return failure;
     }
 
-    /// The failure for a completion that finished with `reason`, or null
-    /// when its tool calls decide. A content filter refuses the same review
-    /// again; a provider error is the server's own failure.
     pub fn ofFinishReason(reason: ?types.ProviderFinishReason) ?Failure {
         return switch (reason orelse return null) {
             .content_filter => .{ .kind = .content_filter, .error_name = "content_filter" },
@@ -115,9 +73,6 @@ pub const Failure = struct {
         };
     }
 
-    /// The failure for a send that ended on `err`. `network` is how fx's
-    /// network code classes it (`gateway_client.networkFailureCause`), or
-    /// null when it is no network failure, such as a refused certificate.
     pub fn ofError(err: anyerror, network: ?stream_provider.NetworkFailureCause) Failure {
         const kind: Kind = if (err == error.Timeout)
             .timed_out
@@ -136,8 +91,6 @@ fn retryAfterMs(kind: Failure.Kind, seconds: ?u64) ?u32 {
     return @intCast(@min(value *| 1_000, std.math.maxInt(u32)));
 }
 
-/// The recovery module's kind for a temporary failure, and null for one the
-/// review never sends again.
 fn recoveryKind(kind: Failure.Kind) ?recovery.Failure.Kind {
     return switch (kind) {
         .offline => .offline,
@@ -148,22 +101,16 @@ fn recoveryKind(kind: Failure.Kind) ?recovery.Failure.Kind {
     };
 }
 
-/// One review's retries, shared by its first and confirming sends, so the
-/// budget covers the whole review. `Reviewer.decide` reports each failed
-/// send to `failed`, and while it waits asks `due` whether to send again.
 pub const Retry = struct {
     budget_ms: u64 = default_budget_ms,
     state: recovery.State = .{},
     started: bool = false,
 
     pub const Next = enum {
-        /// Wait, asking `due`, then send again.
         wait,
-        /// The review ends without a decision.
         stop,
     };
 
-    /// Reports a send that failed at `now_ms`.
     pub fn failed(self: *Retry, failure: Failure, now_ms: u64) Next {
         const kind = recoveryKind(failure.kind) orelse return .stop;
         if (!self.started) {
@@ -171,31 +118,23 @@ pub const Retry = struct {
             self.started = true;
         }
         const plan = recovery.step(&self.state, .{ .failed = .{ .kind = kind, .retry_after_ms = failure.retry_after_ms } }, now_ms);
-        // A temporary failure either waits or, past the budget, finishes.
         if (plan.finish != null or plan.send != null) return .stop;
         return .wait;
     }
 
-    /// Whether the wait after the last failure is over at `now_ms`, so the
-    /// next send goes now. Call it at least once a second while waiting.
     pub fn due(self: *Retry, now_ms: u64) bool {
         return recovery.step(&self.state, .tick, now_ms).send != null;
     }
 };
 
-/// The longest wait line `statusText` writes.
 pub const max_status_bytes: usize = 72;
 
-/// What fx shows while a review waits to send try `try_number`.
 pub fn statusText(buf: *[max_status_bytes]u8, try_number: usize) []const u8 {
-    // The text and the largest number fit `max_status_bytes`.
     return std.mem.print(buf, "Waiting for safety review · retrying (try {d})", .{try_number}) catch unreachable;
 }
 
 const testing = std.testing;
 
-/// Ticks from `from_ms` in 100 ms steps until the wait ends, and returns the
-/// time it ended.
 fn waitEnds(retry: *Retry, from_ms: u64) u64 {
     var now = from_ms;
     while (!retry.due(now)) now += 100;
@@ -218,7 +157,6 @@ test "offline sends wait 1, 2, then 5 seconds, and the review stops past two min
         now = waitEnds(&retry, now);
         sends += 1;
     }
-    // 1 + 2 + 5 * 23 = 118 seconds of waits; the next 5 would pass 120.
     try testing.expectEqual(@as(usize, 25), sends);
     try testing.expect(now - 1_000_000 <= default_budget_ms);
     try testing.expect(now - 1_000_000 + 5_000 > default_budget_ms);
@@ -237,8 +175,6 @@ test "server failures back off from 1 to 30 seconds and keep at least 80 percent
         try testing.expect(waited >= base * 80 / 100);
         now += waited;
     }
-    // Later waits stay at 30 seconds or less, and the review stops inside
-    // its budget.
     while (retry.failed(failure, now) == .wait) {
         const ended = waitEnds(&retry, now);
         try testing.expect(ended - now <= 30_000);
@@ -256,7 +192,6 @@ test "a rate limit waits for its Retry-After" {
     try testing.expectEqual(Retry.Next.wait, retry.failed(failure, 0));
     try testing.expect(!retry.due(6_900));
     try testing.expect(retry.due(7_000));
-    // A Retry-After past the budget ends the review at once.
     var long: Retry = .{};
     try testing.expectEqual(Retry.Next.stop, long.failed(Failure.ofHttpStatus(429, 600), 0));
 }

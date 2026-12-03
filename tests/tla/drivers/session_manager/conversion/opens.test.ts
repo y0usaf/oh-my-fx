@@ -1,7 +1,3 @@
-// Converting v1 sessions to v2 on open and deleting each converted v1
-// folder (D59, D60), through the real binary, judged
-// by TLC against tests/tla/session_manager/V1Conversion.tla. driver.ts runs
-// the processes and observes each step; see it for what is observed.
 import { expect } from "bun:test";
 import assert from "node:assert/strict";
 import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -11,8 +7,6 @@ import {
   rememberInV1, requireAccepted, scenario, VIAS, waitUntil, type Fixture,
 } from "./driver";
 
-// --- scenarios --------------------------------------------------------------
-
 scenario("control: an id neither store holds is reported missing", async f => {
   plainReplies(f);
   const o = observer(f, "neverCreated1");
@@ -20,7 +14,6 @@ scenario("control: an id neither store holds is reported missing", async f => {
   await o.observe("open", await openVia(f, "neverCreated1", "ask"));
   const result = await requireAccepted(o, "control");
   expect(result.matched).toBe(2);
-  // The same run with the answer planted as "opened" must be refused.
   o.observations[1].ans = "opened";
   expect((await o.check("control-planted")).verdict).toBe("REJECTED");
 });
@@ -41,7 +34,6 @@ for (const via of VIAS) {
     const o = observer(f, id);
     await o.observe("create");
     if (via === "continue") {
-      // -c opens the session v1 remembers, which only the v1 app records.
       await rememberInV1(f, id);
       await o.observe("write");
     }
@@ -54,8 +46,6 @@ for (const via of VIAS) {
     Object.assign(o.content, await compareContinuations(f, snapshot, id, false, false, true));
     await requireAccepted(o, `open-${via}`);
     if (via === "ask") {
-      // Planted against the real evidence: the copy matching no v1 version,
-      // from the conversation or from state a read-back found lost.
       const before = JSON.stringify(o.observations);
       o.content.root = false;
       expect((await o.check("open-planted")).verdict).toBe("REJECTED");
@@ -119,7 +109,6 @@ scenario("an unreadable v1 session is refused, converted nowhere and left as it 
   await requireAccepted(o, "unreadable");
 });
 
-// Opens `id` with the file system refusing to delete the given v1 folders.
 async function openRefusingDeletes(f: Fixture, o: ReturnType<typeof observer>, id: string, members: string[]) {
   const fault = f.faultPaths("refuse", members.map(f.v1Path));
   let answer;
@@ -181,7 +170,6 @@ scenario("a crash mid-conversion leaves only leftovers, swept by the next open",
   const id = (await f.v1Ask(["CONV_FIRST"])).session_id;
   const o = observer(f, id);
   await o.observe("create");
-  // Killed at the rename that publishes the staged copy: staged, unpublished.
   await crashAtRename(f, o, id, f.stagingPath(id));
   await o.observe("open", await openVia(f, id, "ask"));
   await requireAccepted(o, "crash");

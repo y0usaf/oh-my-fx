@@ -1,7 +1,4 @@
 #!/bin/sh
-# Model-check TerminalHangup for today's interactive TUI code, Design A
-# (classify at each site), Design B (classify at exit), planted mutants, and
-# random simulation under ideal and nonideal conditions.
 set -eu
 
 cd "$(dirname "$0")"

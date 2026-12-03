@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// SIGTERM to a process running a durable turn: `createFxAgent()` hands the
-// turn off at its next safe point, or cuts it off after its bound, then the
-// process exits as Node.js would have; the next process continues the turn.
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -18,11 +15,9 @@ const usage = { inputTokens: { total: 1 }, outputTokens: { total: 1 } };
 const toolResults = (prompt) => prompt
   .flatMap((message) => Array.isArray(message.content) ? message.content : [])
   .filter((part) => part.type === "tool-result");
-// Every wait fails its test with a message after this long.
 const guardMs = 20_000;
 const sessionPrefix = "session ";
 
-// The model asks for the wait tool once, then answers with its result.
 const requests = [];
 const server = createServer((request, response) => {
   let body = "";
@@ -61,8 +56,6 @@ const loopbackFetch = (input, init) => {
   return fetch(input, init);
 };
 
-// The wait tool as this process sees it: the test only reads its journal, so
-// the tool returns at once.
 const instantWait = {
   name: "wait",
   description: "Waits for the test",
@@ -71,7 +64,6 @@ const instantWait = {
   execute: async () => "waited",
 };
 
-// Fails with `what` unless the promise settles within guardMs.
 function guarded(promise, what) {
   let timer;
   const expired = new Promise((_, reject) => {
@@ -80,8 +72,6 @@ function guarded(promise, what) {
   return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
-// Starts a child for `mode` on the journal in `dir`. `line(prefix)` resolves
-// with the first line the child prints that starts with `prefix`.
 function startChild(mode, dir) {
   const child = spawn(process.execPath, [resolve(scriptDir, "sigterm-agent.mjs"), mode, dir, String(port), addon], {
     stdio: ["pipe", "pipe", "inherit"],
@@ -114,21 +104,16 @@ function startChild(mode, dir) {
   return { child, line, exited };
 }
 
-// Waits until the child's turn is inside the wait tool, and returns its
-// session id.
 async function waitInTool(line) {
   const sessionId = (await line(sessionPrefix)).slice(sessionPrefix.length);
   await line("tool-started");
   return sessionId;
 }
 
-// Stops a child the test left running, so a failed test leaks no process.
 function killIfRunning(child) {
   if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 }
 
-// Reads a session's journal through a new agent that does not listen for
-// SIGTERM. The caller closes the agent.
 async function logOf(dir, sessionId) {
   const agent = createFxAgent({
     durability: local({ dir }),
@@ -156,7 +141,6 @@ test("a SIGTERM during a tool call yields the turn after the call, and the next 
     const sessionId = await waitInTool(line);
     const requestsBefore = requests.length;
     child.kill("SIGTERM");
-    // `go` goes in only after libfx has asked the turn to yield.
     await line("sigterm-seen");
     child.stdin.write("go\n");
     const status = await guarded(exited, "the child's exit");
@@ -187,8 +171,6 @@ test("a SIGTERM during a tool call that does not return cuts the turn off after 
   try {
     const sessionId = await waitInTool(line);
     child.kill("SIGTERM");
-    // The tool never returns, so the child exits only once the bound cuts the
-    // turn off: the release below names that cut-off.
     const status = await guarded(exited, "the child's exit");
     assert.equal(status.signal, "SIGTERM");
     const { agent, entries } = await logOf(dir, sessionId);

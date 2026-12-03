@@ -1,44 +1,22 @@
-//! Test-only trace hook, compiled only with `-Dhooks=true`.
-//!
-//! Each traced run writes `zig-out/traces/SPEC--CASE.ndjson`: one JSON line
-//! per spec action, named like the action, with one field per spec variable
-//! (`tests/tla/session_manager/trace/README.md`). Fields that model the disk
-//! are read back from the real files after the step; fields that model
-//! memory come from the code's own state.
-//!
-//! A trace write failure never changes the traced code's behavior; it is
-//! kept and returned by `finish`, which fails the test.
-
 const std = @import("std");
 const build_options = @import("build_options");
 const schema = @import("schema.zig");
 const Io = std.Io;
 
-/// The folder unit tests write traces to.
 pub const default_dir = build_options.trace_dir;
 
-/// Deliberate bugs that trace tests plant to prove a wrapper rejects them.
 pub const Planted = enum {
     none,
-    /// Recovery leaves a torn final line in place (SessionLog).
     keep_torn_tail,
-    /// The first-turn publish renames before syncing line 1 (Lifecycle).
     rename_before_fsync,
-    /// The manager accepts an item with no open turn (TurnLifecycle).
     accept_item_outside_turn,
-    /// open(.resume) skips the flock (WriterLock).
     skip_flock,
-    /// Snapshots leave out the prefs setting (ResumeSnapshot).
     snapshot_drops_field,
-    /// A fork leaves one source blob unlinked (Fork).
     fork_skips_blob_link,
-    /// Parent reopen repair finishes the first child twice (Subagents).
     repair_marks_child_twice,
-    /// Rebuild lists sessions sitting in `.trash` as live (Catalog).
     rebuild_resurrects,
 };
 
-/// One ndjson trace file.
 pub const Trace = struct {
     gpa: std.mem.Allocator,
     io: Io,
@@ -46,8 +24,6 @@ pub const Trace = struct {
     offset: u64 = 0,
     failure: ?anyerror = null,
 
-    /// Creates `SPEC--CASE.ndjson` in the build's trace folder, replacing an
-    /// older run's file.
     pub fn create(gpa: std.mem.Allocator, io: Io, spec: []const u8, case: []const u8) !Trace {
         const cwd = Io.Dir.cwd();
         try cwd.createDirPath(io, build_options.trace_dir);
@@ -59,20 +35,16 @@ pub const Trace = struct {
         return .{ .gpa = gpa, .io = io, .file = file };
     }
 
-    /// Opens an existing trace to continue it, as the driver does after a
-    /// worker process was killed.
     pub fn append(gpa: std.mem.Allocator, io: Io, path: []const u8) !Trace {
         const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
         return .{ .gpa = gpa, .io = io, .file = file, .offset = try file.length(io) };
     }
 
-    /// Creates or replaces a trace at an explicit path.
     pub fn createAt(gpa: std.mem.Allocator, io: Io, path: []const u8) !Trace {
         const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
         return .{ .gpa = gpa, .io = io, .file = file };
     }
 
-    /// Appends one JSON line.
     pub fn write(t: *Trace, value: anytype) void {
         if (t.failure != null) return;
         t.writeFallible(value) catch |err| {
@@ -89,22 +61,16 @@ pub const Trace = struct {
         t.offset += 1;
     }
 
-    /// Closes the file and returns the first write failure, if any.
     pub fn finish(t: *Trace) !void {
         t.file.close(t.io);
         if (t.failure) |err| return err;
     }
 };
 
-/// Traces `SessionLog.tla` for one log file.
 pub const SessionLogTracer = struct {
     trace: Trace,
-    /// The traced log's folder and name. Read directly, never through the
-    /// fault layer, so a dead process's disk can still be observed.
     dir: Io.Dir,
     name: []const u8,
-    /// Caller-side ghost state: lines acknowledged durable. It survives
-    /// crashes, like the callers who were told.
     acked: u64 = 0,
 
     pub const Status = enum { open, writing, down };
@@ -135,13 +101,9 @@ pub const SessionLogTracer = struct {
 const Disk = struct {
     log_len: u64,
     tail_done: bool,
-    /// Owned by the caller.
     seqs: []i64,
 };
 
-/// The abstraction function from file bytes to `SessionLog` state: every
-/// complete line, a torn final line if the file does not end in a newline,
-/// and the seq parsed from each complete line (-1 when it does not parse).
 fn readDisk(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8) !Disk {
     const data = try dir.readFileAlloc(io, name, gpa, .limited(64 << 20));
     defer gpa.free(data);
@@ -150,7 +112,7 @@ fn readDisk(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8) !Disk
     var lines = std.mem.splitScalar(u8, data, '\n');
     var complete: u64 = 0;
     while (lines.next()) |line| {
-        if (lines.index == null) break; // the part after the last newline
+        if (lines.index == null) break;
         complete += 1;
         const seq: i64 = if (schema.parseHeader(line)) |h|
             std.math.cast(i64, h.seq) orelse -1
@@ -181,28 +143,17 @@ test "the disk abstraction counts a torn tail and parses seqs" {
     try std.testing.expectEqualSlices(i64, &.{ 1, -1 }, disk.seqs);
 }
 
-// ---------------------------------------------------------------------------
-// TurnLifecycle, for any number of sessions and across processes
-
 const session_mod = @import("session.zig");
 const log_mod = @import("log.zig");
 
-/// Traces `TurnLifecycle.tla` for every session of one manager, one file
-/// per session: `{dir}/TurnLifecycle--{case}-{id}.ndjson`. A session is
-/// traced from its creation; forks and sessions created elsewhere are not
-/// (`Fork.tla` covers forks). Each line also records the tracer's own state
-/// (`status`, `fresh`), so a later process can continue a trace after the
-/// one that wrote it was killed.
 pub const TurnTraces = struct {
     gpa: std.mem.Allocator,
     io: Io,
-    /// The sessions root, read directly.
     root: Io.Dir,
     dir: []const u8,
     case: []const u8,
     mutex: Io.Mutex = .init,
     sessions: std.ArrayList(Per) = .empty,
-    /// The first failure to start a trace file; `finish` returns it.
     failure: ?anyerror = null,
 
     const Per = struct {
@@ -225,7 +176,6 @@ pub const TurnTraces = struct {
         t.sessions.deinit(t.gpa);
     }
 
-    /// Closes every trace file; returns the first failure.
     pub fn finish(t: *TurnTraces) !void {
         var first: ?anyerror = t.failure;
         for (t.sessions.items) |*per| per.trace.finish() catch |err| {
@@ -234,20 +184,17 @@ pub const TurnTraces = struct {
         if (first) |err| return err;
     }
 
-    /// The trace path for a session (caller frees).
     pub fn pathFor(gpa: std.mem.Allocator, dir: []const u8, case: []const u8, id: []const u8) ![]u8 {
         return gpa.print("{s}/TurnLifecycle--{s}-{s}.ndjson", .{ dir, case, id });
     }
 
-    /// Continues a trace written by a process that was killed: restores
-    /// the tracer's state from its last line, then records the crash.
     pub fn adoptAfterKill(t: *TurnTraces, id: []const u8) !void {
         const path = try pathFor(t.gpa, t.dir, t.case, id);
         errdefer t.gpa.free(path);
         const bytes = Io.Dir.cwd().readFileAlloc(t.io, path, t.gpa, .limited(16 << 20)) catch |err| switch (err) {
             error.FileNotFound => {
                 t.gpa.free(path);
-                return; // the worker died before this session's first event
+                return;
             },
             else => return err,
         };
@@ -270,16 +217,13 @@ pub const TurnTraces = struct {
             .status = status,
             .fresh = fresh,
         });
-        // Crash applies only to an open session (the spec's guard).
         if (std.mem.eql(u8, status, "open")) t.crash(id);
     }
 
-    /// Every session traced so far.
     pub fn traced(t: *TurnTraces) []const Per {
         return t.sessions.items;
     }
 
-    /// fx died with this session open.
     pub fn crash(t: *TurnTraces, id: []const u8) void {
         const per = t.find(id) orelse return;
         if (!std.mem.eql(u8, per.status, "open")) return;
@@ -367,8 +311,6 @@ pub const TurnTraces = struct {
         };
     }
 
-    /// Writes one line. The disk view holds the lines up to `upto_seq`: a
-    /// batch is one write, and its lines are observed one by one after it.
     fn emit(t: *TurnTraces, per: *Per, event: []const u8, kind: ?[]const u8, upto_seq: ?u64) void {
         var arena_state = std.heap.ArenaAllocator.init(t.gpa);
         defer arena_state.deinit();
@@ -392,8 +334,6 @@ pub const TurnTraces = struct {
     }
 };
 
-/// A session's log bytes from `{id}/` or, while it is being published,
-/// from `.tmp/{id}/`. Caller frees.
 fn readSessionLog(gpa: std.mem.Allocator, io: Io, root: Io.Dir, id: []const u8) ?[]u8 {
     var buf: [300]u8 = undefined;
     const direct = std.mem.print(&buf, "{s}/log.jsonl", .{id}) catch return null;

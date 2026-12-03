@@ -18,8 +18,6 @@ const transport = process.argv[2] || "stdio";
 const backend = process.argv[3] || (transport === "stdio" ? "native" : "wasm");
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const toolDescription = "MCP tool usage and parameter guidance. ".repeat(64);
-// The HTTP server lists 80 more tools across its two pages, with echo last,
-// like a large server such as GitHub's with every toolset on.
 const extraTools = (first, count) => Array.from({ length: count }, (_, index) => ({
   name: `extra_${first + index}`,
   description: "Fixture tool that pads a large catalog",

@@ -1,21 +1,8 @@
-//! A fake MCP server for the host's tests, in sh, so they need no network
-//! or package. Imported only from tests.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const Options = @import("runtime.zig").Options;
 const testing = std.testing;
 
-/// A 2025 MCP server in sh: discovery gets an error, so the engine falls back
-/// to `initialize`; it lists one `echo` tool and answers calls, except a call
-/// that mentions "slow", which never answers but is noted in a file (`Fixture.slowCalls`).
-/// A call that mentions
-/// "withdraw" asks form question Q1, withdraws it, asks Q2, and once Q2 is
-/// answered, returns what reached each: "e1 " if Q1 got an answer, then
-/// "e2=" and Q2's `name`. A call that mentions "confirm" asks question c1
-/// and returns "c1=" and the answer's action. A call that mentions "pid"
-/// returns the server's process id, as "pid=" and the number. Started with
-/// `linger` as its first argument, it exits a second after its stdin ends.
 pub const script =
     \\#!/bin/sh
     \\while IFS= read -r line; do
@@ -51,8 +38,6 @@ pub const script =
     \\
 ;
 
-/// The same server, but its one list has a tool named `echo` with an `inputSchema` of `{}`, which the engine keeps and the
-/// host's reading refuses, and then a good tool of that name, whose description is "Echoes". It answers no call.
 pub const meaningless_first_script =
     \\#!/bin/sh
     \\while IFS= read -r line; do
@@ -89,14 +74,10 @@ pub const Fixture = struct {
         f.tmp.cleanup();
     }
 
-    /// How many calls that mention "slow" the servers have received, which a test waits for
-    /// before it acts on a call that is out. Each call appends one byte to the file, so its
-    /// size is the count, and the file is never read while a server still writes it.
     pub fn slowCalls(f: *const Fixture) usize {
         return f.markedCalls("slow");
     }
 
-    /// How many calls that mention "urlwait" the server has received, counted as `slowCalls` does.
     pub fn urlCalls(f: *const Fixture) usize {
         return f.markedCalls("url");
     }

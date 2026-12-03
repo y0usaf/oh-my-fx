@@ -1,9 +1,3 @@
-//! The built-in remote runner's process, `fx __fx_runner__ run …` (spec 3.5,
-//! L1 to L7). Block 5e2 has the command line, the contract (N12), the login
-//! check (V1, N10), the push (V2 to V5), the extend before exec (V12), and the
-//! exec with its reattach and stop (V6 to V10). Outside this folder, code imports
-//! only `runner.zig`.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config.zig");
@@ -16,26 +10,16 @@ const flags = @import("flags.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const OptionDoc = @import("../slash_commands/command_specs.zig").OptionDoc;
 
-/// The word after the binary name that selects this process (L4).
 pub const subcommand = "__fx_runner__";
-/// The only contract this runner speaks (L1). Any other value gives N12.
 pub const contract_version = "1";
-/// Every refusal exits with this code: the command did not run (L6).
 pub const exit_did_not_run: u8 = 125;
-/// The command may have run, and its result is unknown (L6, V7).
 pub const exit_unknown: u8 = 255;
-/// A stop, by SIGTERM (V10).
 pub const exit_stopped: u8 = 143;
-/// The longest team or project id the command line may carry.
 const max_id_bytes: usize = 256;
-/// The length of a repo key: the sixteen lowercase hex digits that name the state folder (L5).
 const repo_key_bytes: usize = 16;
 
 const Allocator = std.mem.Allocator;
 
-/// The options of L1, read through `cli_flags`: one list, one parser (fx-cli-shape). Each
-/// flag maps to a `Flag` field, and `flag_ids` fails to compile when the two differ. The
-/// runner's grammar is internal: the host writes it, and only the runner reads it.
 const runner_options = [_]OptionDoc{
     .{ .flag = "--contract <version>", .description = "the contract version the host speaks" },
     .{ .flag = "--mode <mode>", .description = "remote or isolated" },
@@ -81,12 +65,10 @@ const Flag = enum {
 const flag_ids = cli_flags.idTable(Flag, &runner_options);
 const flag_count = @typeInfo(Flag).@"enum".field_names.len;
 
-/// The flags that must be given once. `timeout_ms` and `vcpus` may be absent.
 const required_flags = [_]Flag{
     .contract, .mode, .root, .cwd, .state, .team, .project, .token_sha256, .team_slug, .project_name, .user_id, .grace_ms,
 };
 
-/// The name a flag is written with on the line, such as `--env`.
 fn nameOf(flag: Flag) []const u8 {
     for (flag_ids, 0..) |id, index| {
         if (id == flag) return cli_flags.flagName(runner_options[index]);
@@ -104,7 +86,6 @@ pub const Profile = struct {
     args: []const []const u8,
 };
 
-/// One parsed command line. Its slices point into the argument list or the arena.
 pub const Command = struct {
     mode: Mode,
     root: []const u8,
@@ -115,31 +96,20 @@ pub const Command = struct {
     token_sha256: []const u8,
     team_slug: []const u8,
     project_name: []const u8,
-    /// `--user-id`: the Vercel user the host logged in as (I1 host key).
     user_id: []const u8,
-    /// `--grace-ms`: the stop budget is this less 200 ms (V10).
     grace_ms: i64,
-    /// `--timeout-ms`: the call's timeout, or null for the 5-hour default (V6).
     timeout_ms: ?i64,
-    /// `--include` paths, sent even when git ignores them (V5).
     include: []const []const u8,
-    /// `--bring-back` paths, only counted on the way back (V9). Used by block 5f.
     bring_back: []const []const u8,
-    /// `--vcpus`. Used by block 5g.
     vcpus: ?u8,
     profile: ?Profile,
     env: []const []const u8,
     command: []const u8,
 };
 
-/// Why the runner did not run. Each is one line on stderr, and the exit code is 125.
 pub const Refusal = union(enum) {
-    /// No `--contract 1` (L4, AC-26): this is not the runner the host expects. N12.
     contract,
-    /// A flag, value or command is wrong. The detail is a fixed phrase or names a
-    /// flag from the option list; argument text is never echoed.
     bad_arguments: []const u8,
-    /// The login is missing, expired, or not the one the host approved (V1). N10.
     login_changed,
 };
 
@@ -148,16 +118,12 @@ pub const Parsed = union(enum) {
     refused: Refusal,
 };
 
-/// The environment and disk values the login check reads. Tests pass fakes.
 pub const Inputs = struct {
     env: vercel.Env,
     files: vercel.Files,
     now_unix_s: i64,
 };
 
-/// Parses the words after the subcommand (L1). `args[0]` must be `run`. The
-/// contract is checked first, so an older host's line gets N12 whatever its other
-/// flags are (AC-26).
 pub fn parse(arena: Allocator, args: []const []const u8) Allocator.Error!Parsed {
     const words = try flags.sentinelWords(arena, args);
     if (!contractIsSupported(words)) return .{ .refused = .contract };
@@ -171,7 +137,6 @@ pub fn parse(arena: Allocator, args: []const []const u8) Allocator.Error!Parsed 
     var bring_back: std.ArrayList([]const u8) = .empty;
     var profile: ?Profile = null;
     var command: ?[]const u8 = null;
-    // `words[i]` is `args[i + 1]`: the parser reads the words after `run`.
     var parser = cli_flags.Parser.init(&runner_options, words[1..]);
     while (true) {
         const before = parser.index;
@@ -186,7 +151,6 @@ pub fn parse(arena: Allocator, args: []const []const u8) Allocator.Error!Parsed 
             .option => |match| {
                 const flag = flag_ids[match.index].?;
                 const name = cli_flags.flagName(runner_options[match.index]);
-                // `--flag=value` is not the L1 form, so it is an unknown flag.
                 if (parser.index - before == 1) return badArguments("an unknown flag is given");
                 const text = match.value.?;
                 switch (flag) {
@@ -202,7 +166,6 @@ pub fn parse(arena: Allocator, args: []const []const u8) Allocator.Error!Parsed 
                     },
                     .profile => {
                         if (profile != null) return badArguments("--profile is given twice");
-                        // The profile's arguments are opaque words: they run to the next --env or --.
                         const start = parser.index;
                         var end = start;
                         while (end < parser.args.len and !std.mem.eql(u8, parser.args[end], env_flag) and !std.mem.eql(u8, parser.args[end], "--")) : (end += 1) {}
@@ -289,8 +252,6 @@ pub fn parse(arena: Allocator, args: []const []const u8) Allocator.Error!Parsed 
     } };
 }
 
-/// The refusal for a word `cli_flags` could not read, with the text the runner has
-/// always given for it.
 fn parseFailure(arena: Allocator, failure: cli_flags.Failure) Allocator.Error!Parsed {
     switch (failure) {
         .missing_value => |flag| {
@@ -302,9 +263,6 @@ fn parseFailure(arena: Allocator, failure: cli_flags.Failure) Allocator.Error!Pa
     }
 }
 
-/// V1: the login token must hash to the digest the host sent. It reads the login
-/// (R2) and the disk. It makes no network call. A missing or expired login is
-/// N10 too, because the host checked it before the launch.
 const LoginCheck = union(enum) {
     refused: Refusal,
     token: vercel.Token,
@@ -324,7 +282,6 @@ fn ignoreTrace(context: ?*anyopaque, text: []const u8) void {
     _ = text;
 }
 
-/// What the words after the subcommand ask for: a refusal, or a command whose login passed V1.
 pub const Decision = union(enum) {
     refused: Refusal,
     run: Run,
@@ -335,8 +292,6 @@ pub const Run = struct {
     token: vercel.Token,
 };
 
-/// Parses `args`, the words after the subcommand, and checks the login (V1). It makes no
-/// network call.
 pub fn decide(arena: Allocator, args: []const []const u8, inputs: Inputs) !Decision {
     return switch (try parse(arena, args)) {
         .refused => |refused| .{ .refused = refused },
@@ -355,9 +310,6 @@ fn refusalLine(arena: Allocator, refusal: Refusal) Allocator.Error![]const u8 {
     };
 }
 
-/// The process entry. `words` is the whole argv, so `words[1]` is the subcommand. It reads
-/// fx's login environment and the disk, writes its output (command output to stdout, notes
-/// to stderr), and returns the exit code.
 pub fn runBuiltin(arena: Allocator, words: []const []const u8) u8 {
     if (words.len < 2) return exit_did_not_run;
     installStopHandler();
@@ -391,17 +343,11 @@ fn refuse(arena: Allocator, stderr: *std.Io.Writer, refusal: Refusal) u8 {
     return exit_did_not_run;
 }
 
-/// A note is one `fx: ` line on stderr. A failed write has no reader left to tell, and the
-/// exit code still reports the result.
 fn writeNote(stderr: *std.Io.Writer, line: []const u8) void {
-    // No reader is left to tell when stderr fails, and the exit code still reports the result.
     stderr.writeAll(line) catch {};
-    // The same as the write above: a failed flush leaves no reader to tell.
     stderr.flush() catch {};
 }
 
-/// V9 after an exit: the bring-back, then its notes. The command's exit code is kept, so a
-/// failed bring-back never changes it. Returns true when the bring-back did not finish.
 fn bringBack(arena: Allocator, context: *vercel.SandboxContext, session_id: []const u8, run_id: []const u8, baseline: []const vercel.BringBackFile, command: Command, stderr: *std.Io.Writer) bool {
     const input: vercel.BringBackInput = .{ .run_id = run_id, .roots = command.bring_back, .own_baseline = baseline };
     switch (vercel.bringBack(arena, context, session_id, input)) {
@@ -417,8 +363,6 @@ fn bringBack(arena: Allocator, context: *vercel.SandboxContext, session_id: []co
     }
 }
 
-/// N18: a size change that applies from the next session, or that could not be made (V3). It is
-/// printed once per run, after the push that asked for it.
 fn noteSize(arena: Allocator, stderr: *std.Io.Writer, note: vercel.SizeNote) void {
     const line = sizeNoteLine(arena, note) catch return;
     if (line) |text| writeNote(stderr, text);
@@ -443,21 +387,18 @@ test "N18 has its two forms, and nothing when the size did not change (V3)" {
     try std.testing.expectEqualStrings("fx: could not change the sandbox size to 8: the plan's limit\n", failed);
 }
 
-/// N25: a pending record that could not be written (V9). The run's exit code does not change.
 fn notePendingFailure(arena: Allocator, stderr: *std.Io.Writer, context: *const vercel.SandboxContext, err: anyerror) void {
     const detail = if (err == error.Refused) context.failure.detail else @errorName(err);
     const line = arena.print("fx: could not record the files this run left in the sandbox: {f}; the next run may not bring them back\n", .{text_utils.terminalSafe(detail)}) catch return;
     writeNote(stderr, line);
 }
 
-/// The N26 note text: the sync record could not be read, so it was reset (V5).
 const manifest_reset_note = "fx: the sync record for this repository could not be read and was reset; all files are sent again\n";
 
 fn noteManifestReset(stderr: *std.Io.Writer, reset: bool) void {
     if (reset) writeNote(stderr, manifest_reset_note);
 }
 
-/// "file" for one, "files" for any other count (N8, N9, N14).
 fn noun(count: usize) []const u8 {
     return if (count == 1) "file" else "files";
 }
@@ -468,7 +409,6 @@ const untracked_text = "too many files left in the sandbox to track; copy them a
 
 const BackReason = struct { count: usize, text: []const u8 };
 
-/// The N8 reasons of one bring-back, in the order they print (V9). Pure, so each text is tested.
 fn bringBackReasons(counts: vercel.BringBackCounts, isolated: bool) [8]BackReason {
     return .{
         .{ .count = counts.skipped_kind, .text = "not regular files" },
@@ -493,8 +433,6 @@ test "N8 gives each kind of file its own text: a remote over-cap file is kept, a
     try std.testing.expectEqualStrings("past this run's limit of 2,000 files or 64 MiB; the isolated sandbox was deleted", isolated[6].text);
 }
 
-/// Where a finished run's files are, for the success line (N14). An isolated run's files
-/// are not in the repository, so its line names the runs folder instead.
 const RunPlace = union(enum) {
     remote,
     isolated: []const u8,
@@ -537,7 +475,6 @@ fn failedRun(arena: Allocator, stderr: *std.Io.Writer, err: anyerror) u8 {
     return exit_did_not_run;
 }
 
-/// Set by SIGTERM (V10). The handler does only this atomic store, and the run reads it.
 var stop_requested: std.atomic.Value(bool) = .init(false);
 
 fn onStop(sig: std.posix.SIG) callconv(.c) void {
@@ -545,7 +482,6 @@ fn onStop(sig: std.posix.SIG) callconv(.c) void {
     stop_requested.store(true, .seq_cst);
 }
 
-/// Installs the SIGTERM handler that starts the stop (V10), before any work begins.
 fn installStopHandler() void {
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = onStop },
@@ -555,10 +491,6 @@ fn installStopHandler() void {
     std.posix.sigaction(std.posix.SIG.TERM, &act, null);
 }
 
-/// Isolated mode (I1 to I4): the profile's network arguments (N27), the sweep of this host's
-/// leftovers and the `runs/` retention, one new sandbox with its network policy, the push of every
-/// listed file, the exec with no `--env` values, the bring-back into `runs/{run_id}/`, and the delete
-/// of the sandbox on every path after it was created.
 fn runIsolated(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
     const command = run.command;
     const io = io_mod.getIo();
@@ -630,8 +562,6 @@ fn runIsolated(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.
     return exitFor(arena, stderr, outcome);
 }
 
-/// I3: the bring-back of an isolated run into `{S}/runs/{run_id}/`. It runs after any exit code of the
-/// command, and never after a stop or an unknown result (`.exited` only).
 fn bringBackIsolated(arena: Allocator, context: *vercel.SandboxContext, state_dir: *io_mod.VerifiedDir, session_id: []const u8, run_id: []const u8, command: Command, stderr: *std.Io.Writer) void {
     var destination = vercel.isolated.openRunFolder(arena, state_dir, run_id) catch |err| return writeBringBackFailed(arena, stderr, @errorName(err));
     defer destination.close(io_mod.getIo());
@@ -650,20 +580,16 @@ fn writeBringBackFailed(arena: Allocator, stderr: *std.Io.Writer, detail: []cons
     writeNote(stderr, line);
 }
 
-/// A sandbox step before the command that failed. A stop that came meanwhile is the stop's result:
-/// the command was not sent, so it did not run (V10, N24).
 fn sandboxFailedUnlessStopped(arena: Allocator, stderr: *std.Io.Writer, context: *const vercel.SandboxContext, err: anyerror) u8 {
     if (stop_requested.load(.seq_cst)) return stoppedBeforeSend(stderr);
     return sandboxFailed(arena, stderr, context, err);
 }
 
-/// A sandbox step that failed: N1 for a refusal, or the error's name for anything else.
 fn sandboxFailed(arena: Allocator, stderr: *std.Io.Writer, context: *const vercel.SandboxContext, err: anyerror) u8 {
     if (err == error.Refused) return pushRefusal(arena, stderr, context.failure) catch exit_did_not_run;
     return failedRun(arena, stderr, err);
 }
 
-/// N27: a profile argument fx does not understand. Nothing is created (I2).
 fn refuseProfileArgument(arena: Allocator, stderr: *std.Io.Writer, profile: []const u8, argument: []const u8) u8 {
     const line = arena.print("fx: did not run: profile {f} has an unknown argument {f}\n", .{
         text_utils.terminalSafe(profile),
@@ -673,13 +599,10 @@ fn refuseProfileArgument(arena: Allocator, stderr: *std.Io.Writer, profile: []co
     return exit_did_not_run;
 }
 
-/// N30: the noun for the stopped runs N28 counts.
 fn stoppedRunNoun(count: usize) []const u8 {
     return if (count == 1) "run" else "runs";
 }
 
-/// N28: pending records were cleared without a bring-back, because the sandbox was replaced or its
-/// record was reset (V4). It is printed once per run, after the push.
 fn noteCleared(arena: Allocator, stderr: *std.Io.Writer, count: usize) void {
     if (count == 0) return;
     const line = arena.print("fx: files from {d} earlier stopped {s} were not brought back, because the sandbox was replaced or its record was reset\n", .{ count, stoppedRunNoun(count) }) catch return;
@@ -720,14 +643,10 @@ test "N28 keeps the plural for any count but one (N30)" {
     try std.testing.expectEqualStrings("fx: files from 2 earlier stopped runs were not brought back, because the sandbox was replaced or its record was reset\n", out.written());
 }
 
-/// The steps of V3 and V4, which set up the sandbox before the push.
 const sandbox_steps = [_][]const u8{ "create", "resume", "size", "user", "setup", "generation", "state", "extend" };
 
-/// The note for a cut file list (V5): the push ran, but its scan stopped short. N20.
 const cut_short_note = "fx: the file list was cut short, so nothing was deleted in the sandbox\n";
 
-/// Remote mode, V2 to V6: the push (which holds the lock only while it runs), the extend
-/// before exec (V12), then the exec (V6 to V10). The lock is released before the exec runs.
 fn runRemote(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
     const command = run.command;
     const io = io_mod.getIo();
@@ -791,9 +710,6 @@ fn runRemote(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.Io
     return exitFor(arena, stderr, outcome);
 }
 
-/// V12: a session with less than 30 minutes left is extended before the exec. A failed extend adds
-/// the one `fx:` line, and the run goes on. A 404 or 410 that the run's one resume cannot cover
-/// refuses the run before the start request: N1, exit 125, and the command is not sent (V3).
 fn extendBeforeExec(context: *vercel.SandboxContext, session: *vercel.SandboxSession, stderr: *std.Io.Writer) ?u8 {
     if (session.state.expires_at_ms - io_mod.milliTimestamp() >= vercel.extend_below_ms) return null;
     const status = vercel.extendBeforeExec(context, session) catch |err| {
@@ -811,7 +727,6 @@ fn extendBeforeExec(context: *vercel.SandboxContext, session: *vercel.SandboxSes
     return null;
 }
 
-/// N24: a stop before the exec request was sent. The command did not run (V10).
 const stopped_before_send_note = "fx: stopped before the command was sent; it did not run\n";
 
 fn stoppedBeforeSend(stderr: *std.Io.Writer) u8 {
@@ -821,7 +736,6 @@ fn stoppedBeforeSend(stderr: *std.Io.Writer) u8 {
 
 const journal_set_aside_note = "fx: the sync journal was damaged, so fx set it aside; files from the last bring-back count as changed on this machine\n";
 
-/// N31: push found a damaged sync journal and set it aside (V9). Printed once per run.
 fn noteJournalSetAside(stderr: *std.Io.Writer, set_aside: bool) void {
     if (set_aside) writeNote(stderr, journal_set_aside_note);
 }
@@ -835,13 +749,10 @@ test "N31 is printed when push set a damaged journal aside, and never otherwise 
     try std.testing.expectEqualStrings(journal_set_aside_note, out.written());
 }
 
-/// N20: the one note for a cut file list (V5). The push still ran, and nothing was deleted.
 fn noteCutShort(stderr: *std.Io.Writer, scan_complete: bool) void {
     if (!scan_complete) writeNote(stderr, cut_short_note);
 }
 
-/// N17: one line for each `include` path that was missing or unsafe, in the order the config lists
-/// them. The push reports each path once, so each line is printed once per run (V5).
 fn noteMissingIncludes(arena: Allocator, stderr: *std.Io.Writer, paths: []const []const u8) void {
     for (paths) |path| {
         const line = arena.print("fx: include path {s} was not found\n", .{path}) catch return;
@@ -856,7 +767,6 @@ fn newRunId(arena: Allocator) Allocator.Error![]const u8 {
     return arena.dupe(u8, &hex);
 }
 
-/// The `--env` names that are set in fx's environment, with their values (V6).
 fn environmentPairs(arena: Allocator, names: []const []const u8) Allocator.Error![]const vercel.ExecPair {
     var pairs: std.ArrayList(vercel.ExecPair) = .empty;
     for (names) |name| {
@@ -866,16 +776,12 @@ fn environmentPairs(arena: Allocator, names: []const []const u8) Allocator.Error
     return pairs.items;
 }
 
-/// N22: the runner state folder could not be opened.
 fn stateRefusal(arena: Allocator, stderr: *std.Io.Writer, err: anyerror) u8 {
     const line = arena.print("fx: did not run: the runner state folder could not be opened: {s}\n", .{@errorName(err)}) catch return exit_did_not_run;
     writeNote(stderr, line);
     return exit_did_not_run;
 }
 
-/// The notes for a failed push: N16 for the lock, N1 for the sandbox, N2 for the files.
-/// The detail carries API text, so it is made terminal-safe first (R4.6).
-/// N11 (V13): Vercel rejected the login before the command started. It is the one line for every such refusal.
 fn loginRejectedLine(arena: Allocator, status: u16) ![]u8 {
     return arena.print("fx: did not run: Vercel rejected the login ({d}). Run `vercel whoami` or `vercel login`.\n", .{status});
 }
@@ -894,8 +800,6 @@ fn pushRefusal(arena: Allocator, stderr: *std.Io.Writer, failure: vercel.Sandbox
     return exit_did_not_run;
 }
 
-/// The N1 line for a sandbox that did not start. A failure with no HTTP status (status 0)
-/// leaves the status out, so no `0` reaches the person (spec N1).
 fn sandboxStartLine(arena: Allocator, status: u16, detail: anytype) ![]u8 {
     if (status == 0) return arena.print("fx: did not run: the Vercel sandbox could not start: {f}\n", .{detail});
     return arena.print("fx: did not run: the Vercel sandbox could not start: {d} {f}\n", .{ status, detail });
@@ -956,8 +860,6 @@ fn isSandboxStep(step: []const u8) bool {
     return false;
 }
 
-/// The exit code and note for the exec's result (V6 to V10, V12, L6). The command's own exit
-/// code is the result when it ran.
 fn exitFor(arena: Allocator, stderr: *std.Io.Writer, outcome: vercel.ExecOutcome) !u8 {
     switch (outcome) {
         .exited => |code| return code,
@@ -995,9 +897,6 @@ fn exitFor(arena: Allocator, stderr: *std.Io.Writer, outcome: vercel.ExecOutcome
     }
 }
 
-/// L4 and AC-26: the contract is checked before anything else. The first `--contract`
-/// on the line decides, and only in the `--contract 1` form. Other flags do not matter,
-/// so a word the parser cannot read is skipped here, not refused.
 fn contractIsSupported(words: []const [:0]const u8) bool {
     var parser = cli_flags.Parser.init(&runner_options, words);
     while (true) {
@@ -1019,19 +918,16 @@ fn value(values: [flag_count]?[]const u8, flag: Flag) []const u8 {
     return values[@backingInt(flag)].?;
 }
 
-/// A whole number of at least `min`, or null.
 fn wholeNumber(text: []const u8, min: i64) ?i64 {
     const number = std.fmt.parseInt(i64, text, 10) catch return null;
     return if (number < min) null else number;
 }
 
-/// A vCPU count from 1 to 255, or null. The size list is checked in block 5g.
 fn parseVcpus(text: []const u8) ?u8 {
     const number = std.fmt.parseInt(u8, text, 10) catch return null;
     return if (number == 0) null else number;
 }
 
-/// A repo key (L5): exactly sixteen lowercase hex digits.
 fn isRepoKey(text: []const u8) bool {
     if (text.len != repo_key_bytes) return false;
     for (text) |byte| switch (byte) {
@@ -1050,7 +946,6 @@ fn badNamed(arena: Allocator, comptime format: []const u8, name: []const u8) All
 }
 
 const digest = "0123456789abcdef" ++ "0123456789abcdef" ++ "0123456789abcdef" ++ "0123456789abcdef";
-/// Every L1 flag except the token and the grace, for a command line the tests build.
 const fixed_no_grace = [_][]const u8{
     "run",     "--contract",                "1",      "--mode", "remote",    "--root", "/w/repo",     "--cwd", "/w/repo",
     "--state", "/w/state/0123456789abcdef", "--team", "team_1", "--project", "prj_1",  "--team-slug", "ts",    "--project-name",
@@ -1282,7 +1177,6 @@ test "V1: a login changed after the user check gives N10, and nothing runs" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // The user check passed for "fx-test-login". The login has since changed to another token.
     const checked = sha256.hexDigest("fx-test-login");
     const line = try lineWithToken(arena, &checked);
     const inputs: Inputs = .{

@@ -1,6 +1,3 @@
-//! The function tools a custom model connection's request offers, and the
-//! checks on them that its codecs share (`chat_completions_protocol.zig`,
-//! `anthropic_messages_protocol.zig`).
 const std = @import("std");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
@@ -39,8 +36,6 @@ pub fn contains_name(names: []const []const u8, name: []const u8) bool {
 
 pub fn validate_name(name: []const u8) error{InvalidToolName}!void {
     if (name.len == 0 or name.len > max_name_bytes) return error.InvalidToolName;
-    // fx advertises dotted built-in names as well as MCP names. Keep those
-    // literal identities; do not invent aliases that core cannot resolve.
     for (name) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-' and byte != '.') return error.InvalidToolName;
 }
 
@@ -51,10 +46,6 @@ fn append_function(alloc: Allocator, functions: *std.ArrayList(Function), functi
     try functions.append(alloc, function);
 }
 
-// Provider-native advertisements are not Chat Completions function tools.
-// Omit only registered provider-executed tools; missing ordinary schemas fail.
-// The image fallback's `vision` tool joins the list when the request may use
-// it, and is the only tool when the request must, as the gateway sends it.
 pub fn select_functions(alloc: Allocator, tools: stream_provider.ToolSelection, choice: types.ToolChoice, vision_mode: stream_provider.VisionMode) Error!std.ArrayList(Function) {
     var functions: std.ArrayList(Function) = .empty;
     errdefer functions.deinit(alloc);
@@ -70,7 +61,6 @@ pub fn select_functions(alloc: Allocator, tools: stream_provider.ToolSelection, 
             if (registered.provider_executed) continue;
             return error.InvalidToolSelection;
         };
-        // A repeated definition must not be selected by accidental first match.
         var matches: usize = 0;
         for (tools.advertised_functions) |candidate| if (std.mem.eql(u8, candidate.name, name)) {
             matches += 1;

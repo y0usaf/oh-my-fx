@@ -1,10 +1,3 @@
-//! The locked write of `remote` into `~/.fx/sandbox/config.json` (spec U9).
-//! Setup hands over the destination it confirmed. The write takes
-//! `config.lock`, reads the file again, and writes only the `remote` key. It
-//! refuses to write when a key other than `remote` changed since this process
-//! loaded the file, and it never reads or writes through a symlink. The folder
-//! comes from `fx_home`, which the host sets, never from model or tool input.
-
 const std = @import("std");
 const config = @import("config.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -13,11 +6,8 @@ const local_time = @import("../shared/local_time.zig");
 const remote_slot = @import("remote_slot.zig");
 const setup = @import("setup.zig");
 
-/// How long the write waits for `config.lock`, the same limit as V2 (spec U9).
 pub const lock_wait_ms: u64 = 60 * 1000;
 
-/// A `.config.json.tmp.*` file this old, or older, is left by a write that did
-/// not finish. The next write deletes it (spec U9).
 pub const stale_temp_age_s: i64 = 60 * 60;
 
 const sandbox_name = "sandbox";
@@ -26,19 +16,11 @@ const lock_name = "config.lock";
 const temp_prefix = ".config.json.tmp.";
 const symlink_text = "{s} is a symbolic link; fx does not write through links. Replace it with a regular file, or add the remote section by hand.";
 
-/// The fx home that holds `sandbox/`, and the user's home for `~/` in the config.
 pub const Paths = struct {
     fx_home: []const u8,
     home: []const u8,
 };
 
-/// Writes `destination` as the config's `remote`. `loaded` is the fingerprint
-/// of the keys other than `remote` that this process loaded. `loaded_remote` is
-/// the `remote` this process has: the one it loaded, or the one its own write
-/// set (null when it has none). `now_s` is the Unix time in seconds: it sets
-/// `confirmed_at` and ages the stale temp files. The result is setup's
-/// `WriteResult`, so the host passes it to `setup.step`. An `invalid` result's
-/// text is allocated with `alloc`, which the caller frees.
 pub fn writeRemote(
     alloc: std.mem.Allocator,
     paths: Paths,
@@ -51,7 +33,6 @@ pub fn writeRemote(
     return writeWithLockLimit(alloc, paths, loaded, loaded_remote, destination, cancel_flag, now_s, lock_wait_ms);
 }
 
-/// `writeRemote` with the lock wait as a parameter, so a test can make it short.
 fn writeWithLockLimit(
     alloc: std.mem.Allocator,
     paths: Paths,
@@ -84,8 +65,6 @@ fn writeLocked(
     const confirmed_at = isoTime(arena, now_s) catch return failed(.write_failed);
 
     const zio = io_mod.getIo();
-    // The parent of a folder that may be created is opened with iteration: Linux returns an O_PATH handle
-    // otherwise, and the sync that follows a create fails on it with EBADF.
     var home_dir = io_mod.openDirAbsoluteNoFollow(paths.fx_home, .{ .iterate = true }) catch return failed(.write_failed);
     defer home_dir.close(zio);
     var sandbox = io_mod.openOrCreateVerifiedPrivateDirFromDir(home_dir, sandbox_name) catch return failed(.write_failed);
@@ -135,9 +114,6 @@ fn writeUnderLock(
     };
     if (!std.mem.eql(u8, &fingerprint, &loaded)) return .config_changed;
 
-    // The file's remote is the one this process has, so the destination the user
-    // consented to replaces it. Otherwise another process changed it: the same
-    // destination is kept, and any other is a conflict (spec U9).
     if (current.remote) |remote| {
         const has_loaded_remote = if (loaded_remote) |known|
             sameIds(remote.team_id, remote.project_id, remote.user_id, known.team_id, known.project_id, known.user_id)
@@ -161,15 +137,12 @@ fn writeUnderLock(
     return .written;
 }
 
-/// Whether two remotes name the same team, project and user.
 fn sameIds(team_a: []const u8, project_a: []const u8, user_a: []const u8, team_b: []const u8, project_b: []const u8, user_b: []const u8) bool {
     return std.mem.eql(u8, team_a, team_b) and
         std.mem.eql(u8, project_a, project_b) and
         std.mem.eql(u8, user_a, user_b);
 }
 
-/// Whether `config.json` is a symlink. A lookup that fails is not a link here:
-/// the read reports that failure with its own text.
 fn isSymbolicLink(sandbox: *io_mod.VerifiedDir) bool {
     const stat = sandbox.dir.statFile(io_mod.getIo(), config_name, .{ .follow_symlinks = false }) catch return false;
     return stat.kind == .sym_link;
@@ -182,9 +155,6 @@ fn invalid(alloc: std.mem.Allocator, comptime format: []const u8, args: anytype)
 
 const WithRemoteError = error{ OutOfMemory, InvalidSandboxConfig };
 
-/// The config text with `remote` set to `destination`. Every other key keeps its
-/// value and its place in the file. The file is written with two-space
-/// indentation, so its formatting changes; the canonical fingerprint does not.
 fn configWithRemote(
     arena: std.mem.Allocator,
     text: ?[]const u8,
@@ -223,8 +193,6 @@ fn remoteValue(
     return .{ .object = remote };
 }
 
-/// The config text, or null when there is no file. Any other file that is not
-/// a regular file is an error, so the write never reads through a link.
 fn readConfigText(arena: std.mem.Allocator, sandbox: *io_mod.VerifiedDir) !?[]const u8 {
     var file = io_mod.openExistingReadOnlyRegularFile(sandbox.dir, config_name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -234,9 +202,6 @@ fn readConfigText(arena: std.mem.Allocator, sandbox: *io_mod.VerifiedDir) !?[]co
     return try io_mod.readFileToEnd(arena, &file, config.max_bytes);
 }
 
-/// Deletes the leftover temp files named `prefix` that are older than the stale age
-/// (U9, V5). Only regular files with one link are deleted. Every durable write that
-/// leaves temp files calls this, so the age rule is written once.
 pub fn removeStaleTemps(dir: *io_mod.VerifiedDir, prefix: []const u8, now_s: i64) void {
     const zio = io_mod.getIo();
     const cutoff_s = now_s - stale_temp_age_s;
@@ -250,8 +215,6 @@ pub fn removeStaleTemps(dir: *io_mod.VerifiedDir, prefix: []const u8, now_s: i64
     }
 }
 
-// The other copy is `formatIso8601` in src/acp/sessions.zig; core cannot import acp.
-/// `now_s` as an ISO 8601 UTC time in whole seconds, as the driver writes it.
 pub fn isoTime(arena: std.mem.Allocator, now_s: i64) ![]const u8 {
     if (now_s > @divFloor(local_time.max_timestamp_ms, 1000)) return error.InvalidClock;
     const secs = std.math.cast(u64, now_s) orelse return error.InvalidClock;
@@ -315,7 +278,6 @@ fn otherProject() setup.Destination {
     return destination;
 }
 
-/// Creates `fxhome/sandbox` under `dir` and returns the absolute `fxhome`.
 fn makeHome(alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
     try dir.createDirPath(testing.io, "fxhome/sandbox");
     return io_mod.dirRealpathAlloc(alloc, dir, "fxhome");
@@ -355,8 +317,6 @@ fn writeOnceWithRemote(
     return writeRemote(alloc, .{ .fx_home = fx_home, .home = test_home }, loaded, loaded_remote, destination, &cancel, test_now_s);
 }
 
-/// Runs one write in its own thread. `entered` is set before the write starts
-/// waiting for the lock, so the test can cancel it without a sleep.
 const CancelWait = struct {
     alloc: std.mem.Allocator,
     paths: Paths,
@@ -516,12 +476,10 @@ test "the same remote set meanwhile by another process is kept, and the file is 
     try testing.expectEqualStrings(same_remote_text, try readConfig(arena_state.allocator(), tmp.dir));
 }
 
-/// The remote this process loaded: the one `same_remote_text` holds.
 fn loadedSameRemote() remote_slot.Destination {
     return .{ .team_id = "team_1", .team_slug = "acme", .project_id = "prj_1", .project_name = "repo", .user_id = "usr_1" };
 }
 
-/// A remote this process did not load: the file's remote changed after load.
 fn loadedOtherRemote() remote_slot.Destination {
     return .{ .team_id = "team_1", .team_slug = "acme", .project_id = "prj_0", .project_name = "old", .user_id = "usr_1" };
 }
@@ -650,8 +608,6 @@ test "two writes at once: one is written and the other kept" {
 
     var first: Racer = .{ .alloc = alloc, .paths = paths, .loaded = config.absent_fingerprint, .destination = testDestination() };
     var second: Racer = .{ .alloc = alloc, .paths = paths, .loaded = config.absent_fingerprint, .destination = testDestination() };
-    // Both racers join once when this block ends, so a failing assertion below
-    // cannot join one twice.
     {
         const a = try std.Thread.spawn(.{}, Racer.run, .{&first});
         defer a.join();
@@ -672,8 +628,6 @@ test "two writes at once for different projects: one is written and the other is
 
     var first: Racer = .{ .alloc = alloc, .paths = paths, .loaded = config.absent_fingerprint, .destination = testDestination() };
     var second: Racer = .{ .alloc = alloc, .paths = paths, .loaded = config.absent_fingerprint, .destination = otherProject() };
-    // Both racers join once when this block ends, so a failing assertion below
-    // cannot join one twice.
     {
         const a = try std.Thread.spawn(.{}, Racer.run, .{&first});
         defer a.join();

@@ -1,15 +1,3 @@
-//! Behavior for the columnar `/provider` picker.
-//!
-//! The picker walks left to right: provider, then the sign-in method for the
-//! gateway (`oauth`/`api-key`), then either the Vercel team (oauth with a live
-//! session), the which-key column (`env`/`saved`/`new`), or the masked key
-//! entry field. Each list column writes its choice into the composer, so the
-//! next column anchors under its own argument the way `/model` does.
-//!
-//! Terminal actions are not reimplemented here. Every commit is expressed as an
-//! `auth_runtime.Choice` and handed to the auth runtime, which already owns
-//! provider switching, OAuth, API key entry, and team selection.
-
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -27,23 +15,13 @@ const provider_runtime = @import("provider_runtime.zig");
 const ProviderPickerStage = picker_state.ProviderPickerStage;
 const max_options = provider_picker_catalog.max_column_options;
 
-/// Scratch for one column: stack-local in key handlers, container-retained in
-/// the render path. Team labels borrow from the auth runtime's team list, so
-/// no slice may be kept past the frame or key press that filled the buffer.
 pub const ColumnBuffer = struct {
     labels: [max_options][]const u8 = undefined,
     annotations: [max_options][]const u8 = undefined,
     count: usize = 0,
-    /// Backing bytes for the API key column, whose single row is composed per
-    /// frame rather than picked from a list.
     field: [provider_picker_catalog.max_key_field_bytes]u8 = undefined,
 };
 
-/// Hosts without a composer, an auth runtime, a provider selection, or native
-/// auth have no `/provider` picker; every entry point below is inert for them.
-/// The native-auth gate matters because the picker triggers on typed text: the
-/// command handlers refuse politely on WASM, but the composer would otherwise
-/// still open columns whose leaves (key entry, OAuth) cannot run there.
 pub fn supported(comptime App: type) bool {
     return runtime_profile.allows(App, .native_auth) and
         @hasField(App, "input_runtime") and
@@ -54,15 +32,11 @@ pub fn supported(comptime App: type) bool {
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
-        /// Fills one column with its options and their `current` annotations,
-        /// then narrows both to what the typed query matches.
         pub fn columnOptions(
             app: *App,
             query: picker_state.ProviderPickerQuery,
             column: *ColumnBuffer,
         ) usize {
-            // Emptied up front so early returns leave no stale slice count in
-            // a caller-retained buffer.
             column.count = 0;
             if (comptime !supported(App)) return 0;
             if (app.auth.sourceInventoryRefreshActive()) {
@@ -109,8 +83,6 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .key_source => {
                     const view = app.auth.pickerView();
-                    // `current` always means "used for inference right now",
-                    // so a key is only current while the gateway is active.
                     const active = if (active_provider == .gateway) app.auth.credentialSource() else null;
                     inline for (@typeInfo(provider_picker_catalog.KeySource).@"enum".field_names) |field_name| {
                         const key_source = @field(provider_picker_catalog.KeySource, field_name);
@@ -127,9 +99,6 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 .api_key => {
-                    // The column outlives the entry while the save thread
-                    // works; an empty ready-looking field there would invite
-                    // pasting the key again, into the composer this time.
                     column.labels[0] = if (app.auth.apiKeySaveInFlight())
                         "saving the key..."
                     else
@@ -140,10 +109,6 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .team => {
                     const selection = app.auth.loadedTeamSelection() orelse return 0;
-                    // `current` always means "used for inference right now".
-                    // The login session remembers a team even while a
-                    // subscription provider or an API key is doing the actual
-                    // inference; that remembered team earns no marker then.
                     const oauth_inference_active = active_provider == .gateway and
                         app.auth.credentialSource() == .fx_login;
                     const current = if (oauth_inference_active) selection.currentTeam() else null;
@@ -204,9 +169,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Tab: write the highlighted option into the composer without moving
-        /// to the next column. The rewrite clears the picker flow (every full
-        /// composer replacement does), so the stage is re-established after.
         pub fn autocomplete(app: *App) !void {
             if (comptime !supported(App)) return;
             if (app.auth.sourceInventoryRefreshActive()) return;
@@ -241,11 +203,6 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// Space advances only when the exact typed token opens another column
-        /// with no side effects: a provider that has a method column, or the
-        /// `api-key` method (its next column is local). Everything that acts
-        /// (switching, OAuth, saving) stays on Enter, so a reflexive space
-        /// never commits and never touches the network.
         pub fn advanceOnSpace(app: *App) !bool {
             if (comptime !supported(App)) return false;
             if (app.auth.sourceInventoryRefreshActive()) return false;
@@ -270,8 +227,6 @@ pub fn Runtime(comptime App: type) type {
             return try submit(app);
         }
 
-        /// Enter: open the next column, or hand the completed choice to the
-        /// auth runtime.
         pub fn submit(app: *App) !bool {
             if (comptime !supported(App)) return false;
             if (!hasQuery(app)) return false;
@@ -285,8 +240,6 @@ pub fn Runtime(comptime App: type) type {
             const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return false;
             var column: ColumnBuffer = .{};
             _ = columnOptions(app, query, &column);
-            // No matching option: let Enter fall through so the router reports
-            // the unknown text instead of silently eating the key.
             const selected = selectedLabel(app, query, &column) orelse return false;
 
             switch (query.stage) {
@@ -296,8 +249,6 @@ pub fn Runtime(comptime App: type) type {
                         try commit(app, .{ .provider = provider });
                         return true;
                     }
-                    // Nothing is applied yet: the provider is only a heading
-                    // until the method, and then the team, are chosen too.
                     const slug = provider_catalog.find(provider).slug;
                     try setComposerText(app, "{s}{s} ", .{ query.prefix, slug });
                     try app.input_runtime.picker.beginProviderPickerFlow(app.alloc, slug, "", .method);
@@ -306,9 +257,6 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .method => {
                     const method = provider_picker_catalog.parseMethod(selected) orelse return false;
-                    // The inventory is what says whether this method already
-                    // has a credential to switch to; it goes stale the moment
-                    // a key lands in the environment or the keychain.
                     try app.auth.refreshSourceInventory(app.alloc);
                     const provider = provider_catalog.parse(
                         app.input_runtime.picker.provider_picker_pending_provider.items,
@@ -329,9 +277,6 @@ pub fn Runtime(comptime App: type) type {
                             try openKeyStageForProvider(app, query.prefix, .api_key, .google);
                             return true;
                         }
-                        // With detected keys the next column asks which to use
-                        // (or `new` to paste one); with none there is nothing
-                        // to ask, so the paste field opens directly.
                         const view = app.auth.pickerView();
                         if (view.available_sources.contains(.ai_gateway_api_key) or
                             view.available_sources.contains(.stored_key))
@@ -342,10 +287,6 @@ pub fn Runtime(comptime App: type) type {
                         try openKeyStage(app, query.prefix, .api_key);
                         return true;
                     }
-                    // A first sign-in picks the team as part of the OAuth flow,
-                    // so the team column only earns a place once a session
-                    // exists to list teams for. Listing talks to the network,
-                    // so it may finish in `collectProviderPickerTeams`.
                     const teams = (try app_auth_runtime.Runtime(App).beginTeamsForProviderPicker(app)) orelse {
                         app.shell.render_requests.request(.footer);
                         return true;
@@ -365,8 +306,6 @@ pub fn Runtime(comptime App: type) type {
                     }
                     return true;
                 },
-                // Enter is consumed by the key field itself, which the auth
-                // runtime routes before the composer ever sees the byte.
                 .api_key => return false,
                 .team => {
                     const index = teamIndex(app, selected) orelse return false;
@@ -379,7 +318,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Opens `/provider google api-key` directly on the masked key field.
         pub fn openGoogleApiKeyPrompt(app: *App) !void {
             if (comptime !supported(App)) return;
             const provider_slug = provider_catalog.find(.google).slug;
@@ -390,9 +328,6 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// Opens one of the api-key stages under the `api-key` argument: the
-        /// which-key list, or the masked entry field (whose bytes the auth
-        /// runtime owns; the composer only carries the breadcrumb).
         fn openKeyStage(app: *App, prefix: []const u8, stage: ProviderPickerStage) !void {
             try openKeyStageForProvider(app, prefix, stage, .gateway);
         }
@@ -420,7 +355,6 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// Left arrow at the start of a column: reopen the column to its left.
         pub fn stepBack(app: *App) !bool {
             if (comptime !supported(App)) return false;
             if (!hasQuery(app)) return false;
@@ -435,13 +369,8 @@ pub fn Runtime(comptime App: type) type {
 
             switch (query.stage) {
                 .provider => return false,
-                // Arrow keys never reach here while the key field is active;
-                // its entry routing consumes them. Esc is the way out.
                 .api_key => return false,
                 .method => {
-                    // Back to the full provider column, not to the committed
-                    // token as a filter: the point of stepping back is seeing
-                    // the alternatives again, with the old choice preselected.
                     try setComposerText(app, "{s}", .{prefix});
                     picker.clearProviderPickerFlow();
                     syncProviderSelection(app, provider_slug);
@@ -466,15 +395,10 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.picker.clearProviderPickerFlow();
         }
 
-        /// Retires the key column once the entry it was showing has ended, so a
-        /// saved or cancelled key does not leave the breadcrumb behind.
         pub fn closeKeyColumn(app: *App) void {
             if (comptime !supported(App)) return;
             if (app.input_runtime.picker.provider_picker_stage != .api_key) return;
             if (app.auth.apiKeyInlineActive()) return;
-            // Enter pops the entry stage before the save thread finishes; the
-            // column must outlive the save so the switch-to-gateway gate can
-            // still see where the key came from when the result lands.
             if (app.auth.apiKeySaveInFlight()) return;
             app.input_runtime.picker.clearProviderPickerFlow();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
@@ -482,21 +406,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn commit(app: *App, choice: auth_runtime.Choice) !void {
-            // Clear first: the choice may open the device-code or API key
-            // screen, and a leftover `/provider ...` line under it reads as if the
-            // picker were still waiting for input.
             app.input_runtime.picker.clearProviderPickerFlow();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             try app_auth_runtime.Runtime(App).applyPickerChoice(app, agents.screenAgentOf(app), choice);
             app.shell.render_requests.request(.footer);
         }
 
-        /// An ambient OIDC token satisfies the oauth method without a browser
-        /// round trip. It is the only source worth switching to here: a stored
-        /// fx login session that reached this point was already judged dead by
-        /// the team load, so offering it back would switch to a corpse.
-        /// Resumes the Vercel account choice once its team list loads, if the
-        /// picker still shows that provider's methods.
         pub fn collectProviderPickerTeams(app: *App) !void {
             if (comptime !supported(App)) return;
             if (comptime !@hasDecl(@TypeOf(app.auth), "takeTeamList")) return;
@@ -516,14 +431,12 @@ pub fn Runtime(comptime App: type) type {
             try continueOauthChoice(app, query.?.prefix, provider, teams);
         }
 
-        /// Finishes choosing a Vercel account once the team column is known.
         fn continueOauthChoice(
             app: *App,
             query_prefix: []const u8,
             provider: model_provider.ProviderId,
             teams: app_auth_runtime.Runtime(App).TeamColumn,
         ) !void {
-            // Rewriting the composer replaces the text these borrow.
             const prefix = try app.alloc.dupe(u8, query_prefix);
             defer app.alloc.free(prefix);
             const provider_slug = try app.alloc.dupe(u8, app.input_runtime.picker.provider_picker_pending_provider.items);
@@ -532,9 +445,6 @@ pub fn Runtime(comptime App: type) type {
             switch (teams) {
                 .ready => {},
                 .needs_sign_in, .blocked => {
-                    // An ambient OIDC token satisfies oauth without a browser
-                    // round trip; switch to it instead of forcing a sign-in it
-                    // does not need.
                     if (ambientOauthSource(app)) |source| {
                         try commitSource(app, agents.screenAgentOf(app), source, provider);
                         return;
@@ -546,9 +456,6 @@ pub fn Runtime(comptime App: type) type {
                     app.shell.render_requests.request(.footer);
                     return;
                 },
-                // Teams refine the account rather than gate it, so this is the
-                // last column the choice has: the login is still the
-                // credential the user asked for, teams or not.
                 .unavailable => {
                     try commitSource(app, agents.screenAgentOf(app), .fx_login, provider);
                     return;
@@ -584,15 +491,10 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Switching to a detected credential is a complete leaf: apply the
-        /// source, then the provider it authenticates.
         fn commitSource(app: *App, agent: *AppAgent, source: credentials.Source, provider: model_provider.ProviderId) !void {
             app.input_runtime.picker.clearProviderPickerFlow();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             const auth_rt = app_auth_runtime.Runtime(App);
-            // The provider only follows a credential that actually applied;
-            // switching after a failed selection would strand the provider
-            // without the credential the user just asked it to use.
             if (try auth_rt.applySourceChoice(app, agent, source)) {
                 if (!provider_runtime.providerOf(app, agent).eql(provider)) {
                     try auth_rt.applyPickerChoice(app, agent, .{ .provider = provider });
@@ -601,8 +503,6 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// The team is the last column, so this is where the whole path
-        /// (provider, method, team) finally takes effect.
         fn commitTeam(app: *App, agent: *AppAgent, index: usize, provider: model_provider.ProviderId) !void {
             app.input_runtime.picker.clearProviderPickerFlow();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
@@ -836,10 +736,6 @@ fn fillColumn(app: *ColumnTestApp, stage: ProviderPickerStage, query: []const u8
     }, column);
 }
 
-/// Returns a copy of the column, so it serves only stages whose labels do not
-/// point into the buffer's own `field`. The key stage writes its row there, and
-/// a copy's label would still point at this function's dead stack frame; use
-/// `fillColumn` with a caller-owned buffer for it.
 fn columnFor(app: *ColumnTestApp, stage: ProviderPickerStage, query: []const u8) ColumnBuffer {
     std.debug.assert(stage != .api_key);
     var column: ColumnBuffer = .{};
@@ -1003,8 +899,6 @@ test "key column is a masked field, not a list of options" {
     try std.testing.expectEqual(@as(usize, 1), typed.count);
     try std.testing.expect(std.mem.find(u8, typed.labels[0], provider_picker_catalog.key_field_placeholder) == null);
 
-    // While the save thread works the row says so instead of rendering an
-    // empty ready-looking field.
     app.auth.save_in_flight = true;
     var saving: ColumnBuffer = undefined;
     fillColumn(&app, .api_key, "", &saving);
@@ -1018,7 +912,6 @@ test "key source column offers only detected keys plus new" {
     defer app.deinit();
     try app.input_runtime.picker.beginProviderPickerFlow(alloc, "vercel", "api-key", .key_source);
 
-    // Nothing detected: only `new` remains.
     const bare = columnFor(&app, .key_source, "");
     try std.testing.expectEqual(@as(usize, 1), bare.count);
     try std.testing.expectEqualStrings("new", bare.labels[0]);

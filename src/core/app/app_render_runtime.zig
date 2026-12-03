@@ -93,8 +93,6 @@ const InlineRenderReconciliation = struct {
     terminal_transition: render_engine.terminal_diff.FrameTerminalTransition = .none,
 };
 
-/// Couples the physical terminal buffer with the logical presentation that
-/// owns retry invalidations.
 const SurfaceFrameShell = struct {
     output: *transcript_runtime.TranscriptRuntime,
     invalidation_owner: *transcript_runtime.TranscriptRuntime,
@@ -185,10 +183,6 @@ const PendingCardPaintContext = struct {
             @max(base +| card.leading_advance_rows, band.top)
         else
             band.top;
-        // The card keeps its blank row above the activity row. A band with no
-        // row left for the card below that gap paints none, and the card shows
-        // once the transcript writes it, as adoption does for a deferred
-        // prompt ("a pending card keeps the blank row above the thinking row").
         const gap_rows: u16 = @intFromBool(activity_visible);
         if (row +| gap_rows > band.bottom) return null;
         const bottom = band.bottom - gap_rows;
@@ -214,9 +208,6 @@ const PendingCardPaintContext = struct {
     }
 };
 
-// A mid-line flow endpoint always takes the canonical user-turn separator,
-// even at the content bottom: the frame scrolls to reserve the card rows, so
-// the preview starts on a fresh row instead of overwriting the endpoint.
 fn pendingCardLeadingAdvanceRows(cursor_col: u16) u16 {
     if (cursor_col == 1) return 0;
     return render_engine.transcript_blocks.blockSeparatorNewlineCount(
@@ -256,8 +247,6 @@ fn buildPendingCardProjection(
     }
 
     const leading_advance_rows = pendingCardLeadingAdvanceRows(presentation_shell.cursor_col);
-    // The frame scrolls the transcript up to make room, so the card keeps as
-    // many rows as the transcript will write for it, up to the content area.
     const available_rows = presentation_shell.layout.content_bottom -| leading_advance_rows;
     const card = try user_message_card.buildUserPromptCardTailForTerminalPresentationInterruptible(
         app.alloc,
@@ -292,7 +281,6 @@ fn buildPendingCardProjection(
 fn pendingPromptActivityVisible(app: anytype) bool {
     if (comptime !agents.hasAgentField(@TypeOf(app.*), "submission")) return false;
     const pending = agents.screenAgentOf(app).submission.pending orelse return false;
-    // A held prompt shows its own state: the credential or the hook check's working line.
     return pending.phase != .awaiting_auth and pending.phase != .awaiting_hook_check;
 }
 
@@ -383,10 +371,6 @@ fn pendingTailReservedRows(
     pending_submission_card: bool,
     activity_visible: bool,
 ) u16 {
-    // A queued card on a fresh row still paints after the user-turn separator
-    // when a transcript ends above it, since the frame prepares that transcript
-    // to end mid-row (`pendingCardLeadingAdvanceRows`). Reserve that separator
-    // whatever block ends the transcript, not only one with a footer gap.
     const separator_rows: u16 = if (preview.tail_kind != null)
         render_engine.transcript_blocks.blockGapRowsBetween(.unknown_raw, .user_turn)
     else
@@ -395,9 +379,6 @@ fn pendingTailReservedRows(
         @max(@max(preview.trailing_boundary_blank_rows, preview.footer_boundary_gap_rows), separator_rows)
     else
         0;
-    // The card keeps a blank row above the activity row. A card that starts
-    // with the user-turn separator already counts that row as its last
-    // advance row; one that starts on a fresh row adds it here.
     const activity_gap: u16 = @intFromBool(activity_visible and card.leading_advance_rows == 0);
     return card.row_count +| trailing_gap +| activity_gap;
 }
@@ -420,7 +401,6 @@ fn previewWithPendingCard(
     return next;
 }
 
-// Every steering slice in the result is owned for one render frame.
 fn buildSteeringProjection(comptime App: type, app: *App) !SteeringProjection {
     var projection: SteeringProjection = .{};
     errdefer projection.deinit(app.alloc);
@@ -449,14 +429,8 @@ noinline fn approvalScreenNeedsClear(
         prior.cols != layout.cols;
 }
 
-/// What the person reads when the approval screen fails and fx denies the
-/// request instead.
 const approval_screen_failure_notice = "The approval screen could not open, so fx denied this request.";
 
-/// `FX_TEST_APPROVAL_SCREEN_FAIL` makes the next approval screen fail, so a
-/// test can prove the deny reaches the request's owner
-/// (`tests/e2e/tui-host-switch.test.ts`). Like every test switch, only an on
-/// value such as `1` turns it on, so `0` opens the screen as usual.
 const approval_screen_fail_env = "FX_TEST_APPROVAL_SCREEN_FAIL";
 var approval_screen_fail_used = false;
 
@@ -485,8 +459,6 @@ pub fn Runtime(comptime App: type) type {
                     .{@errorName(failure)},
                 );
             };
-            // The reset hides every inline entry, an unpainted notice too, so
-            // it is written again after the reset.
             const unpainted_save_failure = app_session_runtime.Runtime(App).takeUnpaintedSaveFailure(app);
             errdefer if (unpainted_save_failure) |failure| {
                 debug_trace.logf(
@@ -523,14 +495,9 @@ pub fn Runtime(comptime App: type) type {
         pub fn applyThemeUpdate(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !void {
             if (!ui_render.themeNeedsUpdate(light, rgb)) return;
 
-            // Resolve the target first so the retint rewrites the old theme's
-            // escapes into the new theme's, custom pairs included.
             const prior_theme = shared_theme.current();
             var resolved_target: ?shared_theme.Theme = null;
             if (shared_theme.sourceName() orelse ui_render.explicitThemeName()) |name| {
-                // Custom themes re-resolve on live flips: sibling swap or
-                // builtin fallback, same rule as startup, keeping the mod pin
-                // taken at startup so mid-session updates never mix versions.
                 resolved_target = (if (comptime @hasField(App, "theme_source"))
                     app.theme_source.resolveNamed(app.alloc, name, light, .{ .truecolor = ui_render.truecolorIsEnabled() })
                 else
@@ -542,8 +509,6 @@ pub fn Runtime(comptime App: type) type {
             const target = resolved_target orelse shared_theme.builtin(light);
             const prior_rgb = ui_render.activeTerminalBackground();
 
-            // Sent messages draw from the active styles, so the new theme goes
-            // in before the retint rebuilds the transcript from its entries.
             ui_render.applyTheme(target, rgb);
             app.shell.setCommandOutputRenderPolicy(shellStyles());
             app.shell.retintEntriesForTheme(app.alloc, prior_theme, target) catch |err| {
@@ -555,19 +520,12 @@ pub fn Runtime(comptime App: type) type {
             app.pacer.retintForTheme(app.alloc, prior_theme, target) catch |err| {
                 debug_trace.logf("theme", "theme_pending_retint_failed err={s} kept=old_colors", .{@errorName(err)});
             };
-            // Each hidden agent keeps its own transcript and paced text.
             if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
                 @import("app_agents_runtime.zig").Runtime(App).retintHiddenScreens(app, prior_theme, target);
             }
             try redrawTranscriptsInNewStyles(app, "transcript_redrawn_in_new_theme");
         }
 
-        /// Draws every transcript again after a change to how its entries
-        /// draw, such as a new theme, a new terminal background, or the
-        /// `message_background` setting. A change that keeps the transcript's
-        /// content leaves its drawn rows and cached renders current, so each
-        /// transcript is drawn again from its entries, hidden agents' too,
-        /// and the terminal is redrawn with its scrollback.
         pub fn redrawTranscriptsInNewStyles(app: *App, reason: []const u8) !void {
             app.shell.redrawEntriesInActiveStyles(app.alloc) catch |err| {
                 debug_trace.logf("theme", "styles_redraw_failed err={s} kept=old_rows reason={s}", .{ @errorName(err), reason });
@@ -612,19 +570,11 @@ pub fn Runtime(comptime App: type) type {
         ) render_input.RenderContext {
             const copy_query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state);
             const model_query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state);
-            // `/effort ` lists the current model's levels, whatever a `/model`
-            // flow left pending.
             const effort_command = if (model_query) |query| query.command == .effort else false;
             const pending_model = if (!effort_command and app.input_runtime.picker.hasPendingModelPickerSelection()) app.input_runtime.picker.model_picker_pending_model.items else null;
-            // Read once for the whole frame: the model the footer shows, which is the pending pick's when one is open.
             const visible_model = pending_model orelse provider_runtime.modelOf(app, agent);
             const visible_capabilities = model_capabilities.resolveForApp(App, app, visible_model);
-            // The level the `/effort ` column highlights, which the status line
-            // shows until the column applies or closes.
             var effort_command_preview: ?types.ReasoningEffort = null;
-            // A model with no levels, or none loaded yet, shows no `/effort `
-            // column, as `/model` skips its effort column; Enter runs the
-            // command, which says why.
             var effort_command_without_levels = false;
             var model_picker_stage: picker_state.ModelPickerStage = .model;
             var picker_items: []const []const u8 = &.{};
@@ -778,7 +728,6 @@ pub fn Runtime(comptime App: type) type {
                     app_permission_runtime.Runtime(App).yoloWarningActive(app)
                 else
                     false;
-            // The settings menu reads the screen model's capabilities, which are the visible ones unless a picker shows another model.
             const settings_capabilities = if (std.mem.eql(u8, visible_model, provider_runtime.model(app))) visible_capabilities else null;
             const settings_snapshot = app_commands.settingsCatalogSnapshotFrom(app, settings_capabilities);
             const now_ms = io_mod.milliTimestamp();
@@ -827,7 +776,6 @@ pub fn Runtime(comptime App: type) type {
                 app.subagentWaitStatus()
             else
                 @import("app_agents_runtime.zig").SubagentWait{};
-            // Shares the buffer: the footer shows it only without a waiting note.
             const working_note: []const u8 = if (comptime @hasDecl(App, "hiddenAgentWorkingNote"))
                 (if (waiting_note.len == 0) app.hiddenAgentWorkingNote(waiting_note_buf) else "")
             else
@@ -839,12 +787,10 @@ pub fn Runtime(comptime App: type) type {
                 .pending_prompt_activity = pendingPromptActivityVisible(app),
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
-                // A launch credential still loading must not flash "run /login".
                 .has_api_key = app.auth.credentialSource() != null or
                     (if (comptime @hasDecl(@TypeOf(app.auth), "startupCredentialPending")) app.auth.startupCredentialPending() else false),
                 .model = visible_model,
                 .pending_images = agent.pending_images.items,
-                // The agent on screen's own mode.
                 .permission_mode = app_permission_runtime.Runtime(App).currentMode(app),
                 .steering_messages = steering.messages,
                 .steering_waits_for_boundary = steering.waits_for_boundary,
@@ -1170,7 +1116,6 @@ pub fn Runtime(comptime App: type) type {
                     App.startPromptCredentialPrewarm(app);
                 }
             }
-            // MCP servers start once the first frame is on screen, never before.
             if (comptime @hasDecl(App, "startMcpHostServers")) {
                 if (snapshot.reasons.contains(.first_frame)) App.startMcpHostServers(app);
             }
@@ -1366,17 +1311,10 @@ pub fn Runtime(comptime App: type) type {
         fn renderFrameAttempt(app: *App, agent: *AppAgent, snapshot: render_request.AttemptSnapshot) !FrameAttemptResult {
             var checkpoint_storage = transcriptBuildCheckpoint(app);
             const checkpoint = if (checkpoint_storage) |*value| value else null;
-            // Frame-fresh producer fact for the finality floor: the trailing
-            // assistant entry stays non-final while the stream is open or
-            // the pacer still holds undelivered output.
             set_transcript_assistant_tail_writable(
                 &app.shell,
                 agent.stream.active or app.pacer.hasPending(),
             );
-            // A terminal reset clears the screen and replays the transcript,
-            // so the entries the transcript window kept only because a row of
-            // theirs was on screen go before the replay, unless the replay is
-            // a resumed transcript's first paint (`transcriptWindowScreenCleared`).
             if (comptime @hasDecl(@TypeOf(app.shell), "transcriptWindowScreenCleared")) {
                 if (app.shell.terminal_reset_pending) try app.shell.transcriptWindowScreenCleared(app.alloc);
             }
@@ -1545,7 +1483,6 @@ pub fn Runtime(comptime App: type) type {
                 else
                     activityStateFromPlacement(footer_frame.paint.activity);
                 if (pending_card != null and frame_activity == .thinking) {
-                    // The pending tail already includes the transcript cursor's blank row.
                     frame_activity.thinking.gap_above_activity = render_engine.transcript_blocks.blockGapRowsBetween(
                         .user_turn,
                         .assistant_turn,
@@ -1849,11 +1786,6 @@ pub fn Runtime(comptime App: type) type {
                 pending_card.?.overlaps_flow_endpoint(prepared.cursor.cursor_col)
             else
                 false;
-            // A queued-message card took its separator from the shell's
-            // cursor, which a terminal reset puts back at 1,1 while this frame
-            // reprints a transcript that can end mid-row, as when a switch
-            // shows another agent. It starts below this frame's endpoint
-            // instead, so it never paints over the endpoint's row.
             if (!pending_submission_card) if (pending_card) |*card| if (prepared_transcript) |*prepared| {
                 card.leading_advance_rows = pendingCardLeadingAdvanceRows(prepared.cursor.cursor_col);
             };
@@ -1866,8 +1798,6 @@ pub fn Runtime(comptime App: type) type {
                 )
             else
                 null;
-            // A band too short for the preview below the flow endpoint defers it
-            // the same way: adoption writes the real card.
             const pending_preview_deferred = pending_submission_card and
                 prepared_transcript != null and pending_paint_ctx == null;
             if (pending_paint_ctx) |paint_ctx| switch (transcript_body) {
@@ -2032,8 +1962,6 @@ pub fn Runtime(comptime App: type) type {
                 .animation_visible = frame_ctx.activity_result.painted or footer_frame.composed.loading_marker_visible,
                 .yolo_warning_visible = !render_reconciliation.alternate_screen_owns_rendering and
                     footer_frame.composed.danger_status_visible,
-                // The committed pending UI permits adoption even when its preview
-                // would overwrite the flow endpoint. Adoption writes the real card.
                 .pending_prompt_presented = pending_submission_card and (pending_paint_ctx != null or pending_preview_deferred),
                 .file_picker_receipt = if (result.is_committed() and presentation_commits_transcript and
                     footer_measurement != null and footer_measurement.?.show_picker and
@@ -2162,17 +2090,11 @@ pub fn Runtime(comptime App: type) type {
                     .{@errorName(leave_err)},
                 );
             };
-            // The screen can show a request a subagent lent it, and that
-            // request waits on the subagent's worker, so the deny goes to the
-            // worker that owns it (R1.8, `tests/tla/subagent/TuiParentApproval.tla`
-            // NoAnswerToNonOwner).
             const worker = if (comptime @hasDecl(App, "approvalWorker"))
                 app.approvalWorker(agent)
             else
                 &agent.worker;
             const reason: ?[]u8 = app.alloc.dupe(u8, subagent_execution.unshown_approval_feedback) catch blk: {
-                // The deny still lands without its reason, so a copy that
-                // fails here is traced instead of ending the frame.
                 debug_trace.logf(
                     "permission",
                     "approval_screen_deny_reason_lost request_id={d}",
@@ -2193,16 +2115,9 @@ pub fn Runtime(comptime App: type) type {
                 .accepted => {
                     agent.approval_prompt.clearWithReason(app.alloc, "screen_failure");
                     app.approval_screen.clear();
-                    // The answered request's registry binding goes with it, as
-                    // the key path's does (R1.8), so main's later answer reads
-                    // that it no longer waits instead of answering a binding
-                    // whose worker is gone (`tests/tla/subagent/TuiParentApproval.tla`
-                    // AnswerOnce).
                     if (comptime @hasDecl(App, "withdrawAnsweredApproval")) {
                         app.withdrawAnsweredApproval(agent);
                     }
-                    // An accepted answer clears the prompt, so no frame retries
-                    // this screen and the notice shows once.
                     if (comptime @hasDecl(App, "writeDomainNotice")) {
                         app.writeDomainNotice(.{
                             .topic = "permissions",
@@ -2238,8 +2153,6 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        /// `/skills` and `/skills <name>` open the skills menu when the catalog
-        /// refresh they queued lands, so the frame before that shows the plain composer.
         fn skillsMenuRefreshPending(app: *const App) bool {
             if (comptime !@hasField(App, "skills")) return false;
             const pending = app.skills.pending_refresh_action orelse return false;
@@ -2264,10 +2177,6 @@ pub fn Runtime(comptime App: type) type {
             return app.instances.agents_menu.open;
         }
 
-        // The open agent list takes the footer from the shown agent's
-        // approval or question, so the list stays visible while it previews
-        // an agent that is waiting. The prompt itself is untouched and returns
-        // when the list closes.
         fn shownApproval(app: *const App, agent: *AppAgent) ?approval_prompt.Projection {
             if (agentsMenuActive(app)) return null;
             return agent.approval_prompt.projection();
@@ -2278,9 +2187,6 @@ pub fn Runtime(comptime App: type) type {
             return agent.question_prompt.projection();
         }
 
-        /// The wait card the agent on screen holds. The open agent list takes
-        /// the footer, and `waitCardFor` holds it under the alternate screen,
-        /// so the card returns when either closes.
         fn shownWaitCard(app: *const App, agent: *const AppAgent) ?*const wait_card.WaitCardPrompt {
             if (agentsMenuActive(app)) return null;
             return @import("app_agents_runtime.zig").Runtime(App).waitCardFor(app, agent);
@@ -2569,8 +2475,6 @@ fn occupiedTranscriptRowsWithPendingTail(
     else
         pendingCardLeadingAdvanceRows(cursor_col);
     const start_row = @max(cursor_row +| leading, area_top);
-    // The row under the card stays blank above the activity row, so the
-    // card's own rows end one row higher than the band (`PendingCardPaintContext`).
     const tail_end_row = start_row +| pending_tail_paint_rows -| 1 +| @intFromBool(activity_visible);
     const total_end_row = @max(last_visible_row, tail_end_row);
     const tail_occupied_rows = if (total_end_row >= area_top) total_end_row - area_top + 1 else 0;
@@ -2582,9 +2486,6 @@ fn transcriptAreaBeforePendingTail(
     tail_rows: u16,
 ) render_engine.frame_layout.FrameRect {
     if (area.isEmpty() or tail_rows == 0) return area;
-    // A tail taller than the band still leaves the flow endpoint row. Without
-    // it the frame seals no transcript transition, and adoption would rebase
-    // onto rows that never reached scrollback.
     const canonical_rows = @max(area.height() -| tail_rows, 1);
     return .{ .top = area.top, .bottom = area.top + canonical_rows - 1 };
 }
@@ -2702,8 +2603,6 @@ fn promptTurnReservation(
     return .{};
 }
 
-/// Records how many file rows the frame painted, so keyboard navigation
-/// scrolls the same window the user sees.
 fn paintedFilePickerReceipt(receipt: ?input_completion_runtime.FilePickerReceipt, picker_rows: u16, has_status: bool) ?input_completion_runtime.FilePickerReceipt {
     var painted = receipt orelse return null;
     painted.visible_rows = picker_presentation.filePickerItemRows(picker_rows, has_status);
@@ -2977,11 +2876,8 @@ test "occupiedTranscriptRowsWithPendingTail preserves pending card rows past tra
     try std.testing.expectEqual(@as(u16, 10), single_rows);
     const stacked_rows = occupiedTranscriptRowsWithPendingTail(1, 19, 21, 1, 4, 3, false, 0, false);
     try std.testing.expectEqual(@as(u16, 23), stacked_rows);
-    // With the activity row below, the band also holds the blank row above it.
     const active_rows = occupiedTranscriptRowsWithPendingTail(1, 19, 21, 1, 4, 3, false, 0, true);
     try std.testing.expectEqual(@as(u16, 24), active_rows);
-    // Mid-line full-screen endpoint keeps canonical + reserved height (`17 + 3 = 20`),
-    // whose last advance row is already the blank row above the activity row.
     for ([_]bool{ false, true }) |activity_visible| {
         const full_rows = occupiedTranscriptRowsWithPendingTail(1, 17, 17, 20, 3, 1, true, 2, activity_visible);
         try std.testing.expectEqual(@as(u16, 20), full_rows);
@@ -2996,7 +2892,6 @@ test "occupiedTranscriptRowsWithPendingTail preserves pending card rows past tra
     const paint = PendingCardPaintContext.init(stacked_card, .{ .top = 1, .bottom = stacked_rows, .owner = .transcript }, 21, false).?;
     try std.testing.expectEqual(@as(u16, 21), paint.row);
     try std.testing.expectEqual(@as(u16, 3), paint.max_rows);
-    // The band with the activity row's blank row still paints every row.
     const active_paint = PendingCardPaintContext.init(stacked_card, .{ .top = 1, .bottom = active_rows, .owner = .transcript }, 21, true).?;
     try std.testing.expectEqual(@as(u16, 21), active_paint.row);
     try std.testing.expectEqual(@as(u16, 3), active_paint.max_rows);
@@ -3007,13 +2902,10 @@ test "occupiedTranscriptRowsWithPendingTail preserves pending card rows past tra
         .cursor_row = 21,
         .cursor_col = 1,
     };
-    // The card's rows and its trailing gap, as the transcript writes them.
     const reserved = pendingTailReservedRows(base_preview, stacked_card, false, false);
     try std.testing.expectEqual(@as(u16, 4), reserved);
     const preview = previewWithPendingCard(base_preview, stacked_card, reserved);
     try std.testing.expectEqual(@as(u16, 23), preview.natural_visual_rows);
-    // A card that starts on a fresh row adds the blank row above the activity
-    // row; one that starts with the user-turn separator already holds it.
     try std.testing.expectEqual(@as(u16, 5), pendingTailReservedRows(base_preview, stacked_card, false, true));
     var separated = stacked_card;
     separated.leading_advance_rows = 2;
@@ -3177,8 +3069,6 @@ test "pending prompt on a full screen is visible before adoption and keeps its r
     defer alloc.free(first);
     try feedRewritePublicationFrame(alloc, &physical, &history, first);
     for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
-    // The flow endpoint sits mid-line at the content bottom, as after any
-    // finished turn in a long session.
     try std.testing.expect(app.shell.cursor_col > 1);
     try std.testing.expect(app.shell.cursor_row >= app.shell.layout.content_bottom);
 
@@ -3204,8 +3094,6 @@ test "pending prompt on a full screen is visible before adoption and keeps its r
     _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = app.agent().submission.pending.?.draft.prompt }, true, &.{});
     const seeded = currentCompactSource(&app.shell) orelse return error.CommittedSourceNotCached;
     const slots_before = compactSourceCacheSlots(&app.shell);
-    // A cache hit refreshes the cursor from the shell, so clearing this
-    // column proves the frame read the commit's source instead of rebuilding.
     const poisoned_col = std.math.maxInt(@TypeOf(seeded.preview.cursor_col));
     seeded.preview.cursor_col = poisoned_col;
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
@@ -3224,9 +3112,6 @@ test "pending prompt on a full screen is visible before adoption and keeps its r
 
 const PendingCardKind = enum { submitted_prompt, steering };
 
-/// Paints `message` as a pending card above the thinking row in a pane `rows`
-/// tall, then writes the real card the way adoption or the worker does, and
-/// checks the grid of both frames row by row.
 fn expectPendingCardFrames(
     kind: PendingCardKind,
     rows: u16,
@@ -3237,7 +3122,6 @@ fn expectPendingCardFrames(
     return expectPendingCardFramesAfter(.turn_summary, kind, rows, message, expected_pending, expected_written);
 }
 
-/// What the transcript holds before the pending card shows.
 const PendingCardHistory = enum { turn_summary, empty };
 
 fn expectPendingCardFramesAfter(
@@ -3312,8 +3196,6 @@ fn expectPendingCardFramesAfter(
     if (history_kind == .turn_summary) {
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "6m 25s"));
     }
-    // A wrapped card breaks its text across rows, so count its first row's
-    // start, cut on a UTF-8 boundary.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, message[0..text_utils.utf8BackwardBoundary(message, 40)]));
 }
 
@@ -3323,9 +3205,6 @@ test "a pending card keeps the blank row above the thinking row" {
     const card = "┃ it's really nice now . were u able to animate favicon?\n";
     const activity_and_footer = "• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
     for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
-        // Eight rows leave the card no row between the summary's separator and
-        // the gap, so the card waits for the transcript instead of touching
-        // the thinking row.
         try expectPendingCardFrames(
             kind,
             8,
@@ -3345,8 +3224,6 @@ test "a pending card keeps the blank row above the thinking row" {
 
 test "a pending card on an empty transcript keeps the blank row above the thinking row" {
     const message = "the first prompt of the session";
-    // The card starts at the top row, with no separator above it, and the
-    // transcript writes it at the same rows.
     const frame = "┃ the first prompt of the session\n" ++
         "\n" ++
         "• Thinking\n" ++
@@ -3373,18 +3250,12 @@ test "a wrapped pending card keeps its rows when the transcript writes it" {
         "┃\n" ++
         "\n" ++
         "run /login · ask · test-model\n";
-    // A full pane: the frame scrolls the transcript up to fit both card rows.
     const full = "previous answer\n" ++ "\n" ++ card_to_footer;
-    // A pane with room below the summary: nothing scrolls.
     const roomy = text_utils.repeat("previous answer\n", 10) ++ "\n" ++ card_to_footer ++ "\n\n\n";
     for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
-        // The frame before the transcript writes the card and the frame after
-        // it hold the same rows, so nothing above the composer moves.
         try expectPendingCardFrames(kind, 12, message, full, full);
         try expectPendingCardFrames(kind, 24, message, roomy, roomy);
     }
-    // Wide characters and an emoji: the card wraps by display width, and the
-    // transcript check cuts the message on a character boundary.
     const wide = "日本語のとても長いプロンプトで、行を折り返す必要があります。絵文字🎉も含みますので、ちゃんと二行になります。";
     const wide_frame = "previous answer\n" ++ "\n" ++
         "  6m 25s (↑14 ↓30k)\n" ++
@@ -3402,10 +3273,6 @@ test "a wrapped pending card keeps its rows when the transcript writes it" {
     }
 }
 
-/// Shows `messages` as pending steering above the thinking row in the frame
-/// that resets the terminal. The reset puts the shell's cursor back at 1,1,
-/// as a resize or Ctrl+L does, while the transcript it reprints ends mid-row.
-/// Returns that frame's rows.
 const TranscriptTail = enum { turn_summary, user_prompt };
 
 fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, tail: TranscriptTail, messages: []const []const u8) ![]u8 {
@@ -3424,7 +3291,6 @@ fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, tail: Tran
     _ = try app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("previous answer\n", 10), .unknown_raw);
     switch (tail) {
         .turn_summary => _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  6m 25s (↑14 ↓30k)", .turn_summary),
-        // The prompt that started the turn the steering joins.
         .user_prompt => {
             const prompt = try alloc.dupe(u8, "run the tests");
             defer alloc.free(prompt);
@@ -3448,8 +3314,6 @@ fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, tail: Tran
     return rewritePublicationText(alloc, app.shell.shadow_vt.?, "");
 }
 
-/// Sends "run the tests", paints it, runs `change`, and paints again.
-/// Returns the screen a terminal shows after both frames.
 fn sentMessageScreenAfter(alloc: std.mem.Allocator, comptime change: fn (*CoordinatorTestApp) anyerror!void) !vt_emulator.Grid {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3470,8 +3334,6 @@ fn sentMessageScreenAfter(alloc: std.mem.Allocator, comptime change: fn (*Coordi
     app.shell.render_requests.request(.first_frame);
     app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
-    // The turn goes on as a live one does: an answer, its summary, and a
-    // notice, each painted, so the prompt's rows are committed history.
     _ = try app.shell.streamAssistantChunk(alloc, &app.metrics, "  the tests pass\n");
     try flushTestTranscriptFrame(&app);
     _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  0s (↑4 ↓5)\n", .turn_summary);
@@ -3498,7 +3360,6 @@ fn flushTestTranscriptFrame(app: *CoordinatorTestApp) !void {
     try Runtime(CoordinatorTestApp).flushRequestedFrame(app, app.agent());
 }
 
-/// The row whose first cell is the sent message's rail.
 fn sentMessageRow(screen: *const vt_emulator.Grid) !u16 {
     var row: u16 = 1;
     while (row <= screen.rows) : (row += 1) {
@@ -3508,9 +3369,6 @@ fn sentMessageRow(screen: *const vt_emulator.Grid) !u16 {
     return error.TestExpectedSentMessage;
 }
 
-/// Every cell from the column after the rail to the column before the right
-/// edge has `fill`, and the rail's column and the last one keep the
-/// terminal's background.
 fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Color) !void {
     const row = try sentMessageRow(screen);
     try std.testing.expect(screen.cellAt(row, 1).?.style.bg.eql(.default));
@@ -3537,7 +3395,6 @@ test "a new terminal background on the same side repaints sent messages in its f
     };
     var screen = try sentMessageScreenAfter(alloc, Change.run);
     defer screen.deinit();
-    // The new background tinted 8% toward white, not the old one's 38;94;149.
     try expectSentMessageFill(&screen, .{ .rgb = .{ .r = 75, .g = 38, .b = 38 } });
 }
 
@@ -3595,7 +3452,6 @@ test "turning the message background on repaints the sent messages on screen at 
 test "pending steering keeps every row above the thinking row after a terminal reset" {
     const alloc = std.testing.allocator;
     const activity_and_footer = "\n• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
-    // Two queued messages, stacked.
     const stacked = try pendingSteeringRowsAfterReset(alloc, 12, .turn_summary, &.{ "SKILL_3_OLDER", "SKILL_4_NEWER" });
     defer alloc.free(stacked);
     try std.testing.expectEqualStrings(
@@ -3608,7 +3464,6 @@ test "pending steering keeps every row above the thinking row after a terminal r
             activity_and_footer,
         stacked,
     );
-    // One message that wraps to two rows.
     const wrapped = try pendingSteeringRowsAfterReset(alloc, 12, .turn_summary, &.{"let's take it further though, and have astra implement it. have it be super careful, with lots of tests"});
     defer alloc.free(wrapped);
     try std.testing.expectEqualStrings(
@@ -3633,10 +3488,8 @@ test "pending steering after a reset keeps every row when the turn's prompt ends
         "┃ let's take it further though, and have astra implement it. have it be super\n" ++
         "┃ careful, with lots of tests\n";
     const cases = [_]struct { rows: u16, messages: []const []const u8, expected: []const u8 }{
-        // A full pane scrolls the transcript up to fit every card row.
         .{ .rows = 12, .messages = &.{ "SKILL_3_OLDER", "SKILL_4_NEWER" }, .expected = prompt_to_footer ++ stacked_cards ++ activity_and_footer },
         .{ .rows = 12, .messages = &.{wrapped_message}, .expected = "previous answer\n" ++ prompt_to_footer ++ wrapped_card ++ activity_and_footer },
-        // A pane with room below the prompt: nothing scrolls.
         .{ .rows = 24, .messages = &.{ "SKILL_3_OLDER", "SKILL_4_NEWER" }, .expected = text_utils.repeat("previous answer\n", 10) ++ prompt_to_footer ++ stacked_cards ++ activity_and_footer ++ "\n\n" },
         .{ .rows = 24, .messages = &.{wrapped_message}, .expected = text_utils.repeat("previous answer\n", 10) ++ prompt_to_footer ++ wrapped_card ++ activity_and_footer ++ "\n\n\n" },
     };
@@ -3701,7 +3554,6 @@ test "pending steering on a full screen paints below the summary and leaves no f
 }
 
 test "pending prompt taller than a near-empty transcript reaches scrollback through adoption" {
-    // The short terminal leaves the preview no row below the flow endpoint.
     for ([_]struct { rows: u16, preview_tail: usize }{
         .{ .rows = 24, .preview_tail = 1 },
         .{ .rows = 7, .preview_tail = 0 },
@@ -3790,8 +3642,6 @@ test "pending prompt preview preserves blank bottom rows and canonical leading s
         } } } },
     };
     defer app.agent().submission.pending.?.deinit(alloc);
-    // Rows at or near the content bottom keep the canonical separator; the
-    // frame scrolls to reserve it, so only unscrolled rows check the paint row.
     const cases = [_]struct { row: u16, col: u16, advance: u16, unscrolled: bool }{
         .{ .row = 20, .col = 1, .advance = 0, .unscrolled = true },
         .{ .row = 8, .col = 47, .advance = 2, .unscrolled = true },
@@ -3861,7 +3711,6 @@ test "pending prompt painting fits the solved transcript band" {
     try std.testing.expectEqual(@as(u16, 3), following.max_rows);
     try std.testing.expectEqualStrings(card.bytes, following.bytes);
 
-    // On the band's last row the card would sit right on the activity row.
     try std.testing.expect(PendingCardPaintContext.init(card, .{
         .top = 1,
         .bottom = 8,
@@ -4822,7 +4671,6 @@ const CoordinatorTestApp = struct {
         return false;
     }
 
-    /// The screen's agent keeps `fast_mode`; any other agent keeps `hidden_fast_mode`, as the app's slots do.
     pub fn fastModeOf(self: *const CoordinatorTestApp, who: *const @FieldType(CoordinatorTestApp, "main_agent")) bool {
         return if (who == &self.main_agent) self.fast_mode else self.hidden_fast_mode;
     }
@@ -4862,10 +4710,6 @@ const CoordinatorTestApp = struct {
     }
 };
 
-// A worker that takes only the request it waits on, as `WorkerRuntime` does:
-// an answer for any other id is `.stale`, and one with nothing waiting is
-// `.no_pending` (`permissionSubmissionBlockedLocked` in
-// `src/core/agent/worker_runtime.zig`).
 const approval_screen_failure_feedback_capacity_bytes: usize = 128;
 
 const ApprovalScreenFailureWorker = struct {
@@ -4905,8 +4749,6 @@ const ApprovalScreenFailureAgent = struct {
     worker: ApprovalScreenFailureWorker = .{},
 };
 
-// An app whose screen shows the approval `lender` holds a copy of, as
-// `lentApproval` reports for main's screen.
 const ApprovalScreenFailureTestApp = struct {
     alloc: std.mem.Allocator,
     metrics: types.Metrics = .{},
@@ -4915,9 +4757,6 @@ const ApprovalScreenFailureTestApp = struct {
     approval_screen: interaction_state.ApprovalScreenState = .{},
     main_agent: ApprovalScreenFailureAgent = .{},
     lender: ?*ApprovalScreenFailureAgent = null,
-    /// The hosted child this app answers for, as `child_agents` holds it:
-    /// production withdraws a binding only for an agent that is one, and main
-    /// is not.
     hosted_child: ?*ApprovalScreenFailureAgent = null,
     notice_count: usize = 0,
     notice_buf: [128]u8 = undefined,
@@ -4964,7 +4803,6 @@ test "only an on value fails the next approval screen" {
     try std.testing.expect(!approvalScreenFailureForced(""));
     try std.testing.expect(!approvalScreenFailureForced("false"));
     try std.testing.expect(approvalScreenFailureForced("1"));
-    // One shot: an on value fails one screen, not every later one.
     try std.testing.expect(!approvalScreenFailureForced("1"));
 }
 
@@ -4976,8 +4814,6 @@ test "a failed approval screen denies the request on the worker that owns it" {
     defer child.approval_prompt.deinit(alloc);
     child.worker.waiting_id = 7;
     app.lender = &child;
-    // Main's screen holds the copy of the subagent's request, as
-    // `lendApproval` leaves it.
     _ = try app.main_agent.approval_prompt.syncRequest(alloc, .{
         .id = 7,
         .label = "write_file note.txt",
@@ -5002,9 +4838,6 @@ test "a failed approval screen denies the request on the worker that owns it" {
     try std.testing.expect(!app.main_agent.approval_prompt.isActive());
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expectEqualStrings(approval_screen_failure_notice, app.noticeBody());
-    // The screen agent is main, which is not a hosted child, so production
-    // withdraws nothing: the key path passes main here too and the binding, if
-    // the request has one, is the subagent's own.
     try std.testing.expectEqual(@as(usize, 0), app.withdrawn);
 }
 
@@ -5014,9 +4847,6 @@ test "a failed approval screen never answers the screen's own request with the s
     defer app.main_agent.approval_prompt.deinit(alloc);
     var child: ApprovalScreenFailureAgent = .{};
     defer child.approval_prompt.deinit(alloc);
-    // Every worker numbers its requests from 1, so main's own request can have
-    // the lent request's id (`allocatePermissionRequestIdLocked` in
-    // `src/core/agent/worker_runtime.zig`).
     app.main_agent.worker.waiting_id = 7;
     child.worker.waiting_id = 7;
     app.lender = &child;
@@ -5035,8 +4865,6 @@ test "a failed approval screen never answers the screen's own request with the s
 
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.accepted);
     try std.testing.expectEqual(@as(usize, 1), child.worker.accepted);
-    // Main's own screen answers through the subagent's worker and withdraws
-    // nothing for main.
     try std.testing.expectEqual(@as(usize, 0), app.withdrawn);
 }
 
@@ -5047,9 +4875,6 @@ test "a failed screen on the subagent's own screen withdraws its answered reques
     defer child.approval_prompt.deinit(alloc);
     child.worker.waiting_id = 7;
     app.hosted_child = &child;
-    // The subagent's own screen shows its request, so the answer goes to its
-    // worker, and its binding goes with the answer
-    // (`withdrawAnsweredApproval` for a hosted child).
     _ = try child.approval_prompt.syncRequest(alloc, .{
         .id = 7,
         .label = "write_file note.txt",
@@ -5074,8 +4899,6 @@ test "a failed approval screen that no worker takes withdraws nothing" {
     var app: ApprovalScreenFailureTestApp = .{ .alloc = alloc };
     var child: ApprovalScreenFailureAgent = .{};
     defer child.approval_prompt.deinit(alloc);
-    // The request ended before the deny arrived: its own worker waits on
-    // nothing.
     child.worker.waiting_id = null;
     app.hosted_child = &child;
     _ = try child.approval_prompt.syncRequest(alloc, .{
@@ -5093,8 +4916,6 @@ test "a failed approval screen that no worker takes withdraws nothing" {
 
     try std.testing.expectEqual(@as(usize, 0), child.worker.accepted);
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.accepted);
-    // A deny nobody took answers nothing, so no binding goes with it and no
-    // notice claims a request was denied.
     try std.testing.expectEqual(@as(usize, 0), app.withdrawn);
     try std.testing.expectEqual(@as(usize, 0), app.notice_count);
 }
@@ -5160,7 +4981,6 @@ test "file picker real frame receipt promotes only visible rows and preserves pr
     picker.file_completion.retry();
     completion.prepareFilePicker(&app, (&app).agent());
     try std.testing.expectEqualStrings("c.txt", picker.file_completion.selected(picker.file_completion_index).?.path);
-    // A catalog owns the frame while the completion stays staged.
     app.input_runtime.help_menu.active = true;
     completion.reconcileFilePicker(&app, (&app).agent());
     const prepared_revision = completion.filePickerView(&app).receipt.?.revision;
@@ -5309,7 +5129,6 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
     var waiting_note_buf: [128]u8 = undefined;
     const steering: SteeringProjection = .{};
 
-    // Tick 1 releases "hello " and keeps "world" + deferred presentation -> Generating.
     try pacer.tick(alloc, 0, pacer_cb);
     try std.testing.expect(pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 0), Callbacks.countSummaries(&app));
@@ -5328,7 +5147,6 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
         }
     }
 
-    // Tick 2 releases "world", writes the summary row, and clears deferred presentation in the same tick -> done.
     try pacer.tick(alloc, assistant_pacer.reveal_frame_ns, pacer_cb);
     try std.testing.expect(!pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 1), Callbacks.countSummaries(&app));
@@ -5476,7 +5294,6 @@ test "core.app_render_runtime hides an effort a listed model does not offer whil
         &steering,
     );
 
-    // The listed model offers no levels, so the catalog's reload is not a reason to show the chosen one.
     try std.testing.expect(!ctx.model_supports_effort);
     try std.testing.expectEqual(types.ReasoningEffort.auto, ctx.effort);
 }
@@ -5492,8 +5309,6 @@ test "core.app_render_runtime footer fast indicator follows the agent in context
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     app.fast_mode = false;
     app.hidden_fast_mode = true;
-    // A second agent of the screen's type that is not on screen. It shares the
-    // screen agent's buffers, so it is never deinitialised.
     var hidden = app.main_agent;
 
     var upgrade_status_buf: [64]u8 = undefined;
@@ -5614,7 +5429,6 @@ test "core.app_render_runtime keeps the screen model's fast support in the setti
     );
 
     try std.testing.expect(ctx.settings_menu.snapshot.supports_fast_mode);
-    // Two distinct models are read: the picked one for the footer and the screen's for the settings menu.
     try std.testing.expectEqual(@as(usize, 2), app.capability_reads);
 }
 
@@ -6283,7 +6097,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
     const status_id = if (retry.cancel) blk: {
         const id: types.ToolLifecycleId = .{ .turn_id = 41, .call_id = "publication-cancel" };
         _ = try app.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{ .id = id, .reconciles_provisional_call_id = null, .tool_name = "run_command", .activity_kind = .command } });
-        // Core names the call right after it starts; until then it has no row.
         _ = try app.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Running publication check" } });
         break :blk app.shell.toolActivityRecord(id).?.entry_id;
     } else try store.appendPinnedToolStatusAtomic(&app.shell, alloc, "phase one\nphase two\nphase three\n");
@@ -6350,9 +6163,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
             _ = try store.writeRecordedTranscriptClassifiedAtomic(&app.shell, alloc, &app.metrics, "NEW_NOTICE\n", .unknown_raw);
         },
     }
-    // The transcript window drops the closed cycle after the rewrite: the
-    // prefix, and for a removed conversation the answer too. The pinned
-    // status always stays.
     switch (case) {
         .status_shrink => {},
         .command_retention, .status_retention => try std.testing.expect(try store.dropEntriesAtomic(&app.shell, alloc, &.{prefix_id})),
@@ -6494,9 +6304,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
                     seen[prior] = true;
                 }
             }
-            // Below a status that stays pinned, rows past the screen wait for
-            // the pin to end (the in-place region, as on main), so stop once
-            // the dropped rows are out and released. A finished turn drains on.
             if (!retry.cancel and std.mem.findScalar(u32, app.shell.committedRetentionIdentity().?.publication_entries, assistant_id) == null) break;
         }
         try std.testing.expect(std.mem.findScalar(bool, seen, true) != null);
@@ -6628,7 +6435,6 @@ test "core.app_render_runtime resume publication preserves the pre-scroll origin
         try std.testing.expectEqual(.invalid, app.shell.transcriptCommitDiagnostic().state);
         var read_offset = try file.length(std.testing.io);
 
-        // Interrupt actual preparation, not the coordinator's synthetic receipt stub.
         app.terminal_input_runtime.terminal_action_decoder.stage = 2;
         app.shell.render_requests.request(.first_frame);
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
@@ -6639,7 +6445,6 @@ test "core.app_render_runtime resume publication preserves the pre-scroll origin
         try std.testing.expect(app.shell.render_requests.hasPending());
         app.terminal_input_runtime.resetEscapeDecoder();
 
-        // A unit-test stdin can be closed; suppress that unrelated poll on retries.
         app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const first = try readCoordinatorFrameBytes(alloc, file, &read_offset);
@@ -6680,7 +6485,6 @@ test "core.app_render_runtime resume publication preserves the pre-scroll origin
             try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
             const next = try readCoordinatorFrameBytes(alloc, file, &read_offset);
             defer alloc.free(next);
-            // Recovery continues the materialized suffix instead of replaying row zero.
             try std.testing.expect(std.mem.find(u8, next, "ORIGIN_ROW_000") == null);
             const suffix_start = std.mem.find(u8, next, "ORIGIN_ROW_") orelse return error.MissingResumeSuffix;
             var receipt_cursor_buf: [32]u8 = undefined;
@@ -6733,24 +6537,13 @@ const resumed_history_notice: types.SemanticNotice = .{
         "in the frame right after the resumed history is handed off.",
 };
 
-/// What grows during a resume, or right after it.
 const ResumeGrowth = enum {
     none,
-    /// A prompt sent as Enter sends it, after the first frame: its card
-    /// shows above the composer.
     prompt_card,
-    /// A composer of several lines after the first frame, with nothing sent.
     taller_composer,
-    /// A notice in the transcript right after the frame that hands the
-    /// resumed history off, as a restored prompt's notice lands.
     notice_after_handoff,
 };
 
-/// Resumes `resumed_history_rows` numbered rows into the 12-row coordinator
-/// terminal and paints frames until the resumed flow is released, with
-/// `growth` applied. Appends the history rows each frame wrote into
-/// scrollback to `frame_rows`, and checks that every row reached the
-/// terminal once, in order, above what grew.
 fn publishResumedHistory(
     alloc: std.mem.Allocator,
     growth: ResumeGrowth,
@@ -6831,7 +6624,6 @@ fn publishResumedHistory(
     while (lines.next()) |line| {
         const label = "HISTORY_ROW_";
         if (!std.mem.startsWith(u8, line, label)) continue;
-        // A gap or a repeat shows as the expected and the found row number.
         try std.testing.expectEqual(next_row, try std.fmt.parseInt(usize, line[label.len..], 10));
         next_row += 1;
         last_row_end = lines.index orelse text.len;
@@ -6847,8 +6639,6 @@ fn publishResumedHistory(
     try std.testing.expect(std.mem.find(u8, text, grown).? > last_row_end);
 }
 
-/// The first frame writes one batch, the frame after the footer grew writes
-/// the rest, and later frames write nothing more.
 fn expectRestAfterGrowth(frame_rows: []const u32) !void {
     try std.testing.expectEqual(@as(u32, 64), frame_rows[0]);
     try std.testing.expect(frame_rows[1] > 64);
@@ -6862,8 +6652,6 @@ test "core.app_render_runtime a prompt sent while resumed history publishes writ
     errdefer std.debug.print("rows per frame: {any}\n", .{frame_rows.items});
     try publishResumedHistory(alloc, .prompt_card, &frame_rows);
 
-    // Without this, the taller footer leaves the rest of the history waiting
-    // until the turn ends, and the prompt's card waits with it.
     try expectRestAfterGrowth(frame_rows.items);
 }
 
@@ -6874,7 +6662,6 @@ test "core.app_render_runtime a composer of several lines while resumed history 
     errdefer std.debug.print("rows per frame: {any}\n", .{frame_rows.items});
     try publishResumedHistory(alloc, .taller_composer, &frame_rows);
 
-    // No prompt was sent; the footer grew all the same.
     try expectRestAfterGrowth(frame_rows.items);
 }
 
@@ -6883,9 +6670,6 @@ test "core.app_render_runtime a notice right after resumed history is handed off
     var frame_rows: std.ArrayList(u32) = .empty;
     defer frame_rows.deinit(alloc);
     errdefer std.debug.print("rows per frame: {any}\n", .{frame_rows.items});
-    // Without this, the frame after the handoff moves the screen top down by
-    // the notice's rows without scrolling, and paints over the last history
-    // rows before they reach scrollback.
     try publishResumedHistory(alloc, .notice_after_handoff, &frame_rows);
 }
 
@@ -7247,8 +7031,6 @@ test "core.app_render_runtime compaction row shows its count and its own clock i
         try app.shell.enableShadowVt(alloc);
         try app.shell.writeTranscript(alloc, &app.metrics, "earlier turn output\n", true);
 
-        // 10m15s into the turn a compaction began 12 s ago. Each mark sits
-        // 50 ms past a whole second, so the shown second holds for 950 ms.
         var now = io_mod.milliTimestamp();
         const began = now - 12_050;
         app.agent().stream = .{ .active = true, .phase = .thinking, .turn_started_ms = began - 615_000 };
@@ -7259,19 +7041,15 @@ test "core.app_render_runtime compaction row shows its count and its own clock i
         app.shell.render_requests.request(.footer);
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const grid = app.shell.shadow_vt.?;
-        // The compaction's count and its own clock replace the turn row,
-        // whole even on a narrow row.
         try std.testing.expect(try coordinatorGridContains(grid.*, "• Compacting 66% (12s)"));
         try std.testing.expect(!(try coordinatorGridContains(grid.*, "Thinking")));
         try std.testing.expect(try coordinatorGridContains(grid.*, "earlier turn output"));
 
-        // The compaction ends; syncState resumes the turn clock.
         now = io_mod.milliTimestamp();
         app.agent().worker.compaction.settle(id, .{ .outcome = .succeeded, .stage = .publication, .publication = .committed }, now);
         activity_status.syncWaitingClock(&app.agent().stream, turn_clock.waits(false, app.agent().worker.compactionActivitySnapshot()), now);
         app.shell.render_requests.request(.footer);
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
-        // The turn goes on from the 10m15s it showed when compaction began.
         try std.testing.expect(try coordinatorGridContains(grid.*, "• Thinking (10m15s)"));
         try std.testing.expect(!(try coordinatorGridContains(grid.*, "Compacting")));
     }
@@ -8243,8 +8021,6 @@ test "core.app_render_runtime full transcript defers repaint until its page is r
         "Preparing full detail",
     ));
 
-    // A time limit, not a count of polls: on a busy machine the page-load
-    // thread can stay unscheduled for a long time.
     const prepared_deadline_ms = io_mod.milliTimestamp() + 10_000;
     while (io_mod.milliTimestamp() < prepared_deadline_ms) {
         _ = try app.shell.pollFullTranscriptPageLoad();
@@ -8321,8 +8097,6 @@ test "core.app_render_runtime full transcript resize defers history reset until 
         "new output while review is open\n",
         true,
     );
-    // A time limit, not a count of polls: on a busy machine the page-load
-    // thread can stay unscheduled for a long time.
     const prepared_deadline_ms = io_mod.milliTimestamp() + 10_000;
     while (io_mod.milliTimestamp() < prepared_deadline_ms) {
         try app.shell.prewarmFullTranscriptPage(null, null);

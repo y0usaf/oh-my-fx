@@ -45,21 +45,11 @@ from scripts.zig_imports import WHITESPACE, display, string_value
 
 ROOT_DIR = "src"
 
-# A string, char literal, or quoted name that is not closed on its line runs
-# to the line's end, where Zig reports it, so the next line is read as code. A
-# closed-only pattern would retry from each quote in the line, which is
-# quadratic. The closing quote is its own group: an escaped quote at the line's
-# end, as in `"abc\\"`, does not close the string.
-
 
 def _string_pattern(close: str) -> str:
     return rf'"(?:[^"\\\n]|\\.?)*(?:(?P<{close}>")|$)'
 
 
-# One step of reading Zig source, tried in this order at each position. No
-# token runs past its line, except a run of space, which is the white space
-# Zig's tokenizer reads, as the import reader's is: any other character, such
-# as a form feed, is a token of its own, which Zig rejects.
 TOKEN = re.compile(
     rf"""
     (?P<comment>//[^\n]*)
@@ -84,15 +74,10 @@ class Token:
     line: int
 
 
-# A name is a plain identifier or a quoted name. A quoted name's text is its
-# decoded name, so it is compared only as a name, never as a keyword or a
-# punctuation mark: @"break" and @"." are names.
 NAME_KINDS = ("ident", "quoted")
 
 
 def syntax(toks: list[Token], j: int) -> str | None:
-    """The text of the token at `j` as a keyword or a punctuation mark, or
-    None past the end or for a quoted name."""
     if j < 0 or j >= len(toks) or toks[j].kind == "quoted":
         return None
     return toks[j].text
@@ -106,19 +91,14 @@ class UnusedImport:
 
 
 def tokens(source: str) -> list[Token]:
-    """The code tokens of `source`, with no space or comments. A string is one
-    token, so no name inside it is read."""
     out: list[Token] = []
     line = 1
     for match in TOKEN.finditer(source):
         kind = match.lastgroup or "punct"
         text = match.group()
         if kind in ("quoted", "string") and match.group(f"{kind}_close") is None:
-            # An unclosed quoted name or string names nothing; Zig rejects it.
             kind = "unclosed"
         if kind == "quoted":
-            # Zig compares a quoted name after decoding its escapes, so
-            # @"a\x62" and ab are one name.
             out.append(Token("quoted", string_value(text[2:-1]), line))
         elif kind in ("ident", "builtin", "punct", "string"):
             out.append(Token(kind, text, line))
@@ -140,7 +120,6 @@ def import_end(toks: list[Token], const_index: int) -> int | None:
     if text(j + 1) != "=" or text(j + 3) != "(":
         return None
     # Only the builtin starts an import: a quoted name such as @"@import" or
-    # @"\x40import" has the same text but names a declaration.
     if j + 2 >= len(toks) or toks[j + 2].kind != "builtin" or toks[j + 2].text != "@import":
         return None
     j += 4
@@ -185,28 +164,18 @@ BEFORE_FIELD = ("{", ",", ";", "}")
 
 
 def is_use(toks: list[Token], i: int) -> bool:
-    """Whether the name at `i` refers to a top-level declaration. Every token
-    counts unless it surely declares or names something else."""
     before = syntax(toks, i - 1)
     if before == ".":
-        # `a..name` is a range, so the name is used. `.name` is a member or an
-        # enum literal.
         return syntax(toks, i - 2) == "."
     if before == ":" and syntax(toks, i - 2) in ("break", "continue"):
-        # `break :name` names a label.
         return False
     if syntax(toks, i + 1) == ":":
         after = syntax(toks, i + 2)
         if after in LABELED:
-            # `name: while` or `name: {` declares a label.
             return False
         if before == "comptime":
-            # `comptime` comes before a field and before a value alike, as in
-            # `{ comptime name: u8 = 1` and `arr[0..comptime name :0]`, so the
-            # token before it decides.
             before = syntax(toks, i - 2)
         if before in BEFORE_FIELD:
-            # `{ name: u8` declares a container field.
             return False
     return True
 
@@ -216,8 +185,6 @@ def unused_in(path: str, source: str) -> list[UnusedImport]:
     decls = top_level_imports(toks)
     names = {toks[decl].text for decl in decls}
     declared = set(decls)
-    # One pass counts the uses of every imported name, so a file with many
-    # imports is still read once.
     uses = Counter(
         tok.text
         for j, tok in enumerate(toks)
@@ -233,8 +200,6 @@ def tracked_zig_files(root: Path) -> list[str]:
         check=True,
         capture_output=True,
     ).stdout.decode("utf-8", errors="surrogateescape")
-    # A path that is not UTF-8 keeps its bytes, so the file is still read, and
-    # `display` prints those bytes as \\xNN.
     return sorted(path for path in listed.split("\0") if path)
 
 
@@ -245,7 +210,6 @@ class Unreadable:
 
 
 def unused_imports(root: Path, files: list[str]) -> tuple[list[UnusedImport], list[Unreadable]]:
-    """The unused imports in `files`, and each file it could not read."""
     found: list[UnusedImport] = []
     unreadable: list[Unreadable] = []
     for path in files:

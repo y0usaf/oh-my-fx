@@ -174,7 +174,6 @@ describe("prompt cache A/B helpers", () => {
       expect(proxy.requests[0].usage).toEqual({ noCache: 4, cacheRead: 8, cacheWrite: 2 });
     } finally {
       await reader?.cancel().catch(() => {
-        // Client reader may already be closed when the test cleans up.
       });
       proxy.stop();
       upstream.stop(true);
@@ -227,13 +226,10 @@ describe("prompt cache A/B helpers", () => {
       expect(abortedWithinBound).toBe(true);
     } finally {
       try {
-        // The stream may already be closed when stop() aborts the upstream request.
         streamController?.close();
       } catch {
-        // Already errored or closed after abort; safe to ignore during cleanup.
       }
       await reader?.cancel().catch(() => {
-        // Client reader may already be closed after upstream abort.
       });
       proxy.stop();
       upstream.stop(true);
@@ -279,10 +275,8 @@ describe("prompt cache A/B helpers", () => {
       try {
         streamController?.close();
       } catch {
-        // Stream may already be closed when upstream stops.
       }
       await reader?.cancel().catch(() => {
-        // Client reader may already be closed when the test cleans up.
       });
       await proxy.flush(500);
       proxy.stop();
@@ -317,8 +311,6 @@ describe("prompt cache A/B helpers", () => {
   });
 });
 
-// Live: FX_CACHE_AB_BASELINE_BIN and FX_CACHE_AB_CANDIDATE_BIN name two fx
-// builds, FX_CACHE_AB_MODELS a comma-separated list of models. Billed calls.
 const live =
   !!process.env.FX_CACHE_AB_BASELINE_BIN && !!process.env.FX_CACHE_AB_CANDIDATE_BIN && !!process.env.FX_CACHE_AB_MODELS;
 

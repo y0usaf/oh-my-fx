@@ -1,5 +1,3 @@
-// The WebAssembly host: WASI, fx's host imports, and starting an fx
-// WebAssembly module. Only the WebAssembly backends load it.
 import { CoreOutput, maxCoreMessageBytes } from "./core-output.js";
 import { retryAfterSeconds } from "./fetch-cleanup.js";
 import {
@@ -19,7 +17,6 @@ import { loadModule } from "./wasm-module.js";
 const workspaceInfoLimit = 4 * 1024;
 const workspaceCommandLimit = 64 * 1024;
 const workspaceOutputLimit = 64 * 1024;
-// Matches max_instruction_file_bytes and max_instruction_path_bytes in js_host_workspace.zig.
 const workspaceInstructionFileLimit = 1024 * 1024;
 const workspaceInstructionPathLimit = 4 * 1024;
 const workspaceReadTimeoutMs = 10_000;
@@ -38,7 +35,6 @@ function workspacePathInside(root, path) {
   return root === "/" ? path.startsWith("/") : path === root || path.startsWith(`${root}/`);
 }
 
-// fx only reads AGENTS.md files below the workspace root or the host home.
 function workspaceInstructionPathAllowed(info, path) {
   return validWorkspacePath(path) && path.endsWith("/AGENTS.md") &&
     (workspacePathInside(info.root, path) || workspacePathInside(info.home, path));
@@ -150,7 +146,6 @@ function yieldToHostTask() {
 }
 
 function createRuntime(options) {
-  // Creating this inside a Wasm call would retain that instance through the error stack.
   const abortReason = new DOMException("This operation was aborted", "AbortError");
   const stdin = new ByteQueue();
   const streams = new Map();
@@ -158,11 +153,8 @@ function createRuntime(options) {
   const steering = [];
   let steeringBytes = 0;
   let steeringOpen = false;
-  // A steer that cannot join the running turn waits to run next.
   let steeringHandoff = false;
   let yieldRequested = false;
-  // Raw payloads beside ACP frames: the core copies inbound bytes into its
-  // own memory and publishes outbound bytes for the agent to take.
   const inboundAttachments = new Map();
   const outboundAttachments = new Map();
   let nextOutboundAttachment = 1;
@@ -178,13 +170,11 @@ function createRuntime(options) {
   let coreOutput;
   let outputError;
   const exited = new Promise((resolve) => { exitedResolve = resolve; });
-  // A character cut between two stderr chunks waits for the next chunk; the end of the stream flushes the rest.
   const stderrDecoder = new TextDecoder();
   const warnStderr = (text) => { if (text) console.warn(text); };
   const markExited = (code) => {
     if (exitCode !== null) return;
     exitCode = code;
-    // A host's console.warn may throw here; that must not keep `exited` from settling with `code`.
     try { warnStderr(stderrDecoder.decode()); } catch {}
     exitedResolve(code);
   };
@@ -464,7 +454,6 @@ function createRuntime(options) {
     steeringBytes += value.length;
   }
 
-  // The core takes queued steering at a boundary; until then it can be withdrawn.
   function withdrawSteering(id) {
     const index = steering.findIndex((entry) => entry.id === id);
     if (index < 0) return false;
@@ -473,7 +462,6 @@ function createRuntime(options) {
     return true;
   }
 
-  // Each message is its input id, a newline, then the text.
   function steeringTake(outputPtr, outputCap) {
     const entry = steering[0];
     if (!entry) return 0;
@@ -502,7 +490,6 @@ function createRuntime(options) {
     const key = id >>> 0;
     const value = inboundAttachments.get(key);
     if (!value) return -1;
-    // An empty payload needs no output buffer, whose pointer may be arbitrary.
     if (value.length > 0) {
       const output = checkedBytes(outputPtr, outputCap);
       if (!output || value.length > output.length) return -1;
@@ -521,7 +508,6 @@ function createRuntime(options) {
     return id;
   }
 
-  // Resolves once the agent's journal holds every event the core sent.
   function journalFlush() {
     if (typeof options.journalFlush !== "function") return -1;
     return Promise.resolve().then(() => options.journalFlush()).then(() => 0, () => -1);
@@ -836,7 +822,6 @@ function createRuntime(options) {
       }
       if (content.length > 0xffffffff) return -1;
       const copied = Math.min(content.length, outCap);
-      // Reacquire views: memory may have grown while the host read was pending.
       bytes(outPtr, copied).set(content.subarray(0, copied));
       const view = new DataView(memory().buffer, resultPtr, 8);
       view.setUint32(0, content.length, true);
@@ -845,8 +830,6 @@ function createRuntime(options) {
     });
   }
 
-  // Runs one host workspace effect under a deadline and the shared Ctrl+C
-  // abort path. `finish` maps the host value to an ABI status.
   function runWorkspaceOperation(timeoutMs, label, start, finish) {
     const controller = new AbortController();
     let resolveAbort;
@@ -957,10 +940,7 @@ function createRuntime(options) {
     fx_host_tool_result_release() { pendingHostToolResult = null; },
     fx_steering_take: steeringTake,
     fx_steering_close() { steeringOpen = false; clearSteering(); },
-    // -1 once the turn takes no more steering, else twice how many steers
-    // wait, plus one when a handoff does.
     fx_steering_state() { return steeringOpen ? steering.length * 2 + (steeringHandoff ? 1 : 0) : -1; },
-    // 1 once the host asked the running turn to stop at its next safe point.
     fx_steering_yield() { return steeringOpen && yieldRequested ? 1 : 0; },
     fx_attachment_size: attachmentSize,
     fx_attachment_take: attachmentTake,
@@ -1003,13 +983,11 @@ function createRuntime(options) {
     openSteering() { clearSteering(); steeringOpen = true; },
     steer: queueSteering,
     withdrawSteering,
-    // Ends the running turn at its next safe point; false when none runs.
     handOffSteering() {
       if (!steeringOpen) return false;
       steeringHandoff = true;
       return true;
     },
-    // Stops the running turn at its next safe point; false when none runs.
     requestYield() {
       if (!steeringOpen) return false;
       yieldRequested = true;
@@ -1065,8 +1043,6 @@ export async function instantiate(options) {
   return runtime;
 }
 
-// The runtime factory for an engine on WebAssembly. `wasm` is the fx-core
-// module; without it, each engine's own `wasm` option names it.
 export function wasmRuntimeFactory(wasm) {
   return (runtimeOptions) => instantiate(wasm === undefined ? runtimeOptions : { ...runtimeOptions, wasm });
 }

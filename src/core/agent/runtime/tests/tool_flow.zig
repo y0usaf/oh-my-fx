@@ -411,8 +411,6 @@ const FreshnessApplicableContext = struct {
             if (std.mem.eql(u8, target.path, new_target)) saw_new_target = true;
         }
         if (saw_new_target) new_target_selects += 1;
-        // Answer by target, as the real registry does: the rules apply to the
-        // new target until a note delivers them.
         const delivered = for (input.delivered_sources) |delivered_source| {
             if (std.mem.eql(u8, delivered_source, source)) break true;
         } else false;
@@ -448,8 +446,6 @@ const FreshnessApplicableContext = struct {
     } };
 };
 
-/// Scoped rules that apply to one target path until a note delivers them, as
-/// a project instruction file behaves for the folder that holds the target.
 const CreatedFileScopedContext = struct {
     const content = "CREATED_FILE_SCOPED_CONTEXT";
     const source = "/test/created/AGENTS.md";
@@ -515,8 +511,6 @@ fn expectPermissionDeniedToolResult(gateway: *const FakeGateway, index: usize, t
     return expectPermissionDeniedToolResultAs(gateway, index, tool_name, tool_name, reason);
 }
 
-/// `history_tool_name` is the result's tool in the replayed request, which can
-/// differ from the denied tool when legacy history is projected onto shell.
 fn expectPermissionDeniedToolResultAs(gateway: *const FakeGateway, index: usize, history_tool_name: []const u8, tool_name: []const u8, reason: types.ToolPermissionDenialReason) !void {
     const alloc = std.testing.allocator;
     try std.testing.expect(index < gateway.request_bodies.items.len);
@@ -778,17 +772,14 @@ test "a turn asked to yield stops at its next step boundary after the first requ
     defer hooks.deinit();
     hooks.enable_recovery_record = true;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
 
     try std.testing.expectError(error.TurnYielded, runFakePrompt(&gateway, &hooks, config, fixture.job()));
 
-    // One request went out; the tool ran; the second request never did.
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.turn_yielded_marks);
-    // The record the yield left resumes and sends.
     var probe: recovery.State = .{};
     const plan = recovery.step(&probe, .{ .start = .{ .resume_from = hooks.recovery_record.? } }, 0);
     try std.testing.expect(plan.send != null);
@@ -808,7 +799,6 @@ test "a turn held for a cancelled restart sends its request in the same turn" {
     defer hooks.deinit();
     hooks.enable_recovery_record = true;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
@@ -821,7 +811,6 @@ test "a turn held for a cancelled restart sends its request in the same turn" {
     try std.testing.expectEqual(@as(usize, 1), hooks.turn_yielded_marks);
     try std.testing.expectEqual(@as(usize, 1), hooks.restart_holds);
     try std.testing.expect(!yield_flag.load(.seq_cst));
-    // The reopen saved the send's record again, after the clean one.
     try std.testing.expect(hooks.recovery_record_writes > hooks.recovery_record_writes_at_hold);
 }
 
@@ -839,7 +828,6 @@ test "a held turn whose restart goes ahead returns TurnYielded" {
     defer hooks.deinit();
     hooks.enable_recovery_record = true;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
@@ -866,7 +854,6 @@ test "a held turn that is cancelled ends cancelled without its next request" {
     defer hooks.deinit();
     hooks.enable_recovery_record = true;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
@@ -879,11 +866,6 @@ test "a held turn that is cancelled ends cancelled without its next request" {
     try std.testing.expectEqual(@as(usize, 1), hooks.restart_holds);
 }
 
-// A prompt sent while an upgrade's restart waits takes the restart back and
-// then joins the turn as steering. When the held turn sees the steering's
-// cancel before the restart's cancel, it continues with the steering, and its
-// next request must open a new token count, not find the old one still open
-// (`TurnSummaryAccumulator.prepareTokenRequest`).
 test "a held turn cancelled by steering sends the steering in the same turn" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
@@ -901,7 +883,6 @@ test "a held turn cancelled by steering sends the steering in the same turn" {
     const steering = [_][]const u8{"STEER_WHILE_HELD"};
     hooks.immediate_steering_messages = &steering;
     hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
@@ -922,9 +903,6 @@ test "a held turn that is cancelled keeps the reply text an attempt wrote before
     const partial = [_][]const u8{"PARTIAL_BEFORE_HOLD"};
     const steering = [_][]const u8{"STEER_WHILE_HELD"};
     for ([_]bool{ false, true }) |steered| {
-        // The restart is asked for while the first attempt writes part of
-        // its reply and loses its connection, so the resend stops for it,
-        // and the person cancels the hold, or steering does.
         var yield_flag = std.atomic.Value(bool).init(false);
         const completions = [_]FakeCompletion{
             .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed, .set_before_answer = &yield_flag },
@@ -966,8 +944,6 @@ test "a held turn that is cancelled keeps the reply text an attempt wrote before
 test "a held turn that is cancelled ends its request as cancelled before the turn is saved" {
     const alloc = std.testing.allocator;
     const partial = [_][]const u8{"PARTIAL_BEFORE_HOLD"};
-    // The first attempt loses its connection, so its resend shows a retry
-    // status, and stops for the restart asked for meanwhile.
     var yield_flag = std.atomic.Value(bool).init(false);
     const completions = [_]FakeCompletion{
         .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed, .set_before_answer = &yield_flag },
@@ -985,9 +961,6 @@ test "a held turn that is cancelled ends its request as cancelled before the tur
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
-    // The restart did not go ahead, so the close for it was not fx's exit:
-    // the cancel ends the request, and its status goes before the turn is
-    // saved as interrupted, not after.
     const saved = test_support.logIndex(&hooks, "history:interrupted") orelse return error.TestExpectedInterruptedTurn;
     const cleared = test_support.logIndex(&hooks, "event:clear_route_recovery_status") orelse return error.TestExpectedStatusClear;
     try std.testing.expect(cleared < saved);
@@ -1012,12 +985,9 @@ test "a held turn cancelled by steering sends its request in the last step" {
     const steering = [_][]const u8{"STEER_WHILE_HELD"};
     hooks.immediate_steering_messages = &steering;
     hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
-    // The yield happens at the second step's request, which is the last step:
-    // the held request that the steer joins must not spend a step.
     config.agent_step_limit = 2;
     hooks.restart_hold_end = .cancelled;
     hooks.restart_yield_flag = &yield_flag;
@@ -1031,10 +1001,6 @@ test "a held turn cancelled by steering sends its request in the last step" {
     try std.testing.expectEqualStrings("final", hooks.finish_assistant_text.?);
 }
 
-// A steer that joins a held restart rebuilds the request. The rebuilt
-// request's checkpoint must save the send's record, so no record of a send
-// that is not saved yet lands before it (`tests/tla/recovery/Resume.tla`
-// CancelRestart).
 test "a steer that joins a held turn saves the send's record with the rebuilt checkpoint" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
@@ -1068,12 +1034,6 @@ test "a steer that joins a held turn saves the send's record with the rebuilt ch
     try std.testing.expectEqualStrings("final", hooks.finish_assistant_text.?);
 }
 
-// A restart asked while a request is on the wire holds the retry that follows
-// its failure. A steer that cancels that hold must not carry the retry's state
-// into the steered request: the steered request opens a first attempt, so its
-// checkpoint counts no provider attempt before it. The model had not replied,
-// so the steer joins the step and does not spend it: the turn's second and
-// last step still sends the steered request.
 test "a steer that cancels a held retry joins its step with a first attempt" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
@@ -1135,7 +1095,6 @@ test "a yielded turn is traced as yielded, not as an HTTP error" {
     defer hooks.deinit();
     hooks.enable_recovery_record = true;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
@@ -1193,7 +1152,6 @@ test "a yielded turn stays open: no host hears it finished and no post-turn hook
     ));
 
     try std.testing.expectEqual(@as(usize, 1), hooks.turn_yielded_marks);
-    // The host resumes the same turn, and that run reports how it ends.
     try std.testing.expectEqual(@as(?types.TurnPresentationOutcome, null), hooks.finalized_outcome);
     try std.testing.expectEqual(@as(usize, 0), hooks.finalization_count);
     try std.testing.expectEqual(@as(usize, 0), post_turn_end.calls);
@@ -1214,7 +1172,6 @@ test "a turn on a session fx does not save goes on to its end when asked to yiel
     hooks.enable_recovery_record = false;
     hooks.enable_turn_yield_marks = false;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
@@ -1239,7 +1196,6 @@ test "a turn whose request has no saved record goes on when asked to yield" {
     defer hooks.deinit();
     hooks.enable_recovery_record = false;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
@@ -1265,7 +1221,6 @@ test "a failed marker write still leaves the yielded turn resumable" {
     hooks.enable_recovery_record = true;
     hooks.turn_yield_mark_error = error.WriteFailed;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
@@ -1274,7 +1229,6 @@ test "a failed marker write still leaves the yielded turn resumable" {
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.turn_yielded_marks);
-    // The record the yield left resumes and sends.
     var probe: recovery.State = .{};
     const plan = recovery.step(&probe, .{ .start = .{ .resume_from = hooks.recovery_record.? } }, 0);
     try std.testing.expect(plan.send != null);
@@ -1294,7 +1248,6 @@ test "a turn on a provider other than the gateway goes on to its end when asked 
     defer hooks.deinit();
     hooks.enable_recovery_record = true;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var job = fixture.job();
     job.provider = .codex;
@@ -1329,7 +1282,6 @@ test "a stop asked during the first step yields at the next request, not one lat
         .{ .result = .{ .model_output = "search output" } },
         .{ .result = .{ .model_output = "search output" } },
     };
-    // Clear at the start; the stop is asked while the first tool runs.
     var yield_flag = std.atomic.Value(bool).init(false);
     hooks.set_on_exec = &yield_flag;
     var config = fixture.config();
@@ -1337,7 +1289,6 @@ test "a stop asked during the first step yields at the next request, not one lat
 
     try std.testing.expectError(error.TurnYielded, runFakePrompt(&gateway, &hooks, config, fixture.job()));
 
-    // The first request and the first tool went out; the second request never did.
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.turn_yielded_marks);
 }
@@ -1357,23 +1308,19 @@ test "a turn whose closing save fails goes on and stops at the next boundary" {
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     hooks.enable_recovery_record = true;
-    // The clean record of the first stop does not land.
     hooks.recovery_record_save_failures = 1;
     hooks.exec_plans = &.{
         .{ .result = .{ .model_output = "search output" } },
         .{ .result = .{ .model_output = "search output" } },
     };
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
 
     try std.testing.expectError(error.TurnYielded, runFakePrompt(&gateway, &hooks, config, fixture.job()));
 
-    // The refused stop let the second request go out; the next boundary stopped the turn.
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.turn_yielded_marks);
-    // The record the yield left resumes and sends.
     var probe: recovery.State = .{};
     const plan = recovery.step(&probe, .{ .start = .{ .resume_from = hooks.recovery_record.? } }, 0);
     try std.testing.expect(plan.send != null);
@@ -1394,21 +1341,18 @@ test "a turn whose closing saves all fail runs to its end and is never marked" {
     hooks.enable_recovery_record = true;
     hooks.recovery_record_save_failures = 1000;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
-    // Every stop was refused, so the turn ran to its final answer and was never marked.
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.turn_yielded_marks);
 }
 
 test "a turn that yields before any tool settles its start capture before it is marked" {
     const alloc = std.testing.allocator;
-    // An empty reply gets the nudge and a second request, with no tool between them.
     const completions = [_]FakeCompletion{
         .{ .finish_reason = .other },
         .{ .content = "Answer" },
@@ -1420,7 +1364,6 @@ test "a turn that yields before any tool settles its start capture before it is 
     defer hooks.deinit();
     hooks.enable_recovery_record = true;
     hooks.record_workspace_capture = true;
-    // Set before the turn starts: the first request still goes out.
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
@@ -1429,7 +1372,6 @@ test "a turn that yields before any tool settles its start capture before it is 
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.turn_yielded_marks);
-    // No tool ran, so only the settle in `yieldTurn` can save the start capture before the mark.
     try std.testing.expect((hooks.settles_when_marked orelse 0) >= 1);
 }
 
@@ -2530,7 +2472,6 @@ test "a resumed persistent child's review trusts only the user's words its paren
     } }};
     var job = fixture.job();
     job.history = &history;
-    // The child's opening message is its parent's, never the user's.
     job.author = .parent;
     job.prompt = @constCast("Inspect the repository only.");
     job.permission_mode = .auto;
@@ -2783,8 +2724,6 @@ test "processQueuedPrompt runs no call of a cut reply whose calls fail identity 
         toolCall("call_read", "read_file", "{\"path\":\"README.md\"}"),
         toolCall("", "write_file", "{\"path\":\"a.txt\",\"content\":\"x\"}"),
     };
-    // A later call started after both, so both are whole, and only the
-    // identity checks keep them from running.
     const starts = calls ++ [_]ToolCall{toolCall("call_cut", "edit_file", "{}")};
     const completions = [_]FakeCompletion{
         .{ .content = "Partial answer", .tool_calls = &calls, .streamed_tool_starts = &starts, .finish_reason = .length },
@@ -2798,8 +2737,6 @@ test "processQueuedPrompt runs no call of a cut reply whose calls fail identity 
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
-    // A call with no id fails the checks a finished reply's calls pass, so
-    // its sibling does not run either.
     try std.testing.expectEqual(@as(usize, 0), hooks.permission_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
@@ -3384,7 +3321,6 @@ test "modern directory glob executes while nested project instructions load" {
     );
 }
 
-/// The leading system messages of a Gateway request body: the instructions.
 fn leadingSystemContents(alloc: std.mem.Allocator, body: []const u8) !std.ArrayList([]const u8) {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{});
     var contents: std.ArrayList([]const u8) = .empty;
@@ -3404,8 +3340,6 @@ fn expectSameInstructions(alloc: std.mem.Allocator, a: []const u8, b: []const u8
     for (first.items, second.items) |x, y| try std.testing.expectEqualStrings(x, y);
 }
 
-/// The request ends with a tool result whose text ends with a rules block
-/// holding `rule`, and no system message follows the instructions (D93).
 fn expectRulesOnLastToolResult(alloc: std.mem.Allocator, body: []const u8, rule: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -3425,9 +3359,6 @@ fn expectRulesOnLastToolResult(alloc: std.mem.Allocator, body: []const u8, rule:
     try std.testing.expect(std.mem.endsWith(u8, output, "</scoped-rules>"));
 }
 
-/// The request ends with a tool result whose text ends with the reminder
-/// line for `rules` in `scope`, and no system message follows the
-/// instructions.
 fn expectReminderOnLastToolResult(alloc: std.mem.Allocator, body: []const u8, rules: []const u8, scope: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -3468,11 +3399,9 @@ test "a tool's notice raised by the first of two results keeps the second result
     var fixture = PromptFixture{};
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
-    // The request carries both results and the feedback before the notice.
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     try expectBodyContainsInOrder(&gateway, 1, &.{ "first output", "second output", "typed feedback", notice });
 
-    // The save keeps both results and the feedback, and the notice after them.
     try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
     const saved = hooks.history_turns.items[0].assistant.execution;
     try std.testing.expectEqual(@as(usize, 1), saved.tool_steps.len);
@@ -3480,7 +3409,6 @@ test "a tool's notice raised by the first of two results keeps the second result
     try std.testing.expectEqual(@as(usize, 1), saved.steering.len);
     try std.testing.expectEqual(@as(usize, 1), saved.steering[0].after_tool_step_count);
 
-    // The next turn's request opens with that whole request.
     var next_gateway = FakeGateway.init(alloc, &.{.{ .content = "Second answer" }});
     defer next_gateway.deinit();
     var next_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -3505,8 +3433,6 @@ test "a tool's notice follows the rules its step delivered, and the next turn ex
     defer alloc.free(workspace);
     const registry = context_contract.Registry{ .default_provider = builtin_context.provider };
 
-    // A step's notes come before its steering at the boundary, so the notice
-    // comes after the rules whichever call raises which.
     const Case = struct {
         name: []const u8,
         first_path: []const u8,
@@ -3550,15 +3476,12 @@ test "a tool's notice follows the rules its step delivered, and the next turn ex
         hooks.permission_feedback = case.feedback;
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
-        // The request sends the results, the rules the step delivered, then
-        // the notice.
         try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
         try expectBodyContainsInOrder(&gateway, 1, &.{ "first output", "second output", "NOTE_SCOPE_RULE", notice });
         const saved = hooks.history_turns.items[0].assistant.execution;
         try std.testing.expectEqual(@as(usize, 1), saved.context_notes.len);
         try std.testing.expectEqual(@as(usize, 1), saved.steering.len);
 
-        // The next turn's request opens with that whole request.
         var next_gateway = FakeGateway.init(alloc, &.{.{ .content = "Second answer" }});
         defer next_gateway.deinit();
         var next_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -3587,12 +3510,6 @@ test "a step that ends on a repeated failure joins its notes and notice before t
     const registry = context_contract.Registry{ .default_provider = builtin_context.provider };
     const notice = "notice from a tool";
 
-    // The last step of each case reads a file in a folder with its own rules,
-    // which raises a notice, and ends the turn on a repeated failure unless
-    // the user steers it on. The steering is taken at the step's end, after
-    // the boundaries at the top of each step. Repeated malformed arguments
-    // is the third such end, but a step of only malformed calls reaches no
-    // folder and runs no tool, so it holds neither a note nor a notice.
     const failing = [_]ToolCall{toolCall("shell_failing", "shell", "{\"command\":\"false\"}")};
     const failing_and_read = [_]ToolCall{
         toolCall("shell_failing_last", "shell", "{\"command\":\"false\"}"),
@@ -3613,8 +3530,6 @@ test "a step that ends on a repeated failure joins its notes and notice before t
     const invalid_output = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"missing field\"]}}";
     const invalid = [_]ToolCall{toolCall("shell_invalid", "shell", "{\"command\":\"\"}")};
     const invalid_and_read = [_]ToolCall{
-        // Other arguments, so the result does not carry the note for a call
-        // that failed before, and the two results are the same text.
         toolCall("shell_invalid_last", "shell", "{\"command\":\" \"}"),
         toolCall("read_nested", "read_file", "{\"path\":\"nested/a.txt\"}"),
     };
@@ -3623,8 +3538,6 @@ test "a step that ends on a repeated failure joins its notes and notice before t
         .{ .tool_calls = &invalid_and_read },
         .{ .content = "Done" },
     };
-    // The shell calls fail the registered tool's own validation and never
-    // run, so only the read has a plan.
     const validation_plans = [_]test_support.FakeExecPlan{
         .{ .result = .{ .model_output = "read output", .system_notice = notice } },
     };
@@ -3659,13 +3572,10 @@ test "a step that ends on a repeated failure joins its notes and notice before t
         hooks.steering_take_at = case.steering_take_at;
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
-        // The request after the last step sends its results, the rules its
-        // read reached, the notice, then the steering.
         try std.testing.expectEqual(case.completions.len, gateway.request_bodies.items.len);
         const last = gateway.request_bodies.items.len - 1;
         try expectBodyContainsInOrder(&gateway, last, &.{ "read output", "NOTE_SCOPE_RULE", notice, "typed steering text" });
 
-        // The next turn's request opens with that whole request.
         var next_gateway = FakeGateway.init(alloc, &.{.{ .content = "Second answer" }});
         defer next_gateway.deinit();
         var next_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -3694,8 +3604,6 @@ test "a tool's notice stays in a turn cancelled once the step's last result is i
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    // The last call answers normally and raises the cancel as it runs, so the
-    // cancel is seen with the step's notice still waiting for the next boundary.
     hooks.exec_plans = &.{
         .{ .result = .{ .model_output = "first output" } },
         .{ .result = .{ .model_output = "second output", .system_notice = "notice from the last call" } },
@@ -3741,8 +3649,6 @@ test "rules a tool call reaches ride on the step's tool result and stay out of t
     const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "Final" } };
     var fixture = PromptFixture{ .workspace_root = workspace };
 
-    // Turn 1: the rules end the step's tool result; the instructions stay as
-    // the first request sent them.
     var first_gateway = FakeGateway.init(alloc, &completions);
     defer first_gateway.deinit();
     var first_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -3757,7 +3663,6 @@ test "rules a tool call reaches ride on the step's tool result and stay out of t
     try expectBodyNotContains(&first_gateway, 0, "NOTE_SCOPE_RULE");
     try expectRulesOnLastToolResult(alloc, first_gateway.request_bodies.items[1], "NOTE_SCOPE_RULE");
     try expectSameInstructions(alloc, first_gateway.request_bodies.items[0], first_gateway.request_bodies.items[1]);
-    // The saved turn keeps the note at its boundary, with the file it delivered.
     try std.testing.expectEqual(@as(usize, 1), first_hooks.history_turns.items.len);
     const saved = first_hooks.history_turns.items[0].assistant.execution;
     try std.testing.expectEqual(@as(usize, 1), saved.context_notes.len);
@@ -3765,13 +3670,8 @@ test "rules a tool call reaches ride on the step's tool result and stay out of t
     try std.testing.expectEqual(@as(usize, 1), saved.context_notes[0].sources.len);
     try std.testing.expectEqualStrings(rules_path, saved.context_notes[0].sources[0].path);
     try std.testing.expect(saved.context_notes[0].sources[0].stamp != 0);
-    // The note is only the rules; the instructions say how such a block works.
     try std.testing.expect(std.mem.startsWith(u8, saved.context_notes[0].text, "<scoped-rules from=\""));
 
-    // Turn 2: the instructions do not rebuild the rules from the saved call,
-    // and a call that reaches the folder again does not deliver them again:
-    // its tool result ends with a reminder line instead. A later step that
-    // reaches the folder from another directory gets no second line.
     try tmp.dir.createDirPath(std.testing.io, "workspace/nested/deeper");
     const again = [_]ToolCall{toolCall("note_glob_again", "glob_files", "{\"pattern\":\"*\",\"path\":\"nested\"}")};
     const deeper = [_]ToolCall{toolCall("note_glob_deeper", "glob_files", "{\"pattern\":\"*\",\"path\":\"nested/deeper\"}")};
@@ -3793,23 +3693,17 @@ test "rules a tool call reaches ride on the step's tool result and stay out of t
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, second_gateway.request_bodies.items[2], "<scoped-rules-reminder"));
     try expectSameInstructions(alloc, first_gateway.request_bodies.items[0], second_gateway.request_bodies.items[0]);
     try expectSameInstructions(alloc, first_gateway.request_bodies.items[0], second_gateway.request_bodies.items[2]);
-    // The reminder is saved at its boundary without sources, so it never
-    // counts as delivering the file.
     const second_saved = second_hooks.history_turns.items[0].assistant.execution;
     try std.testing.expectEqual(@as(usize, 1), second_saved.context_notes.len);
     try std.testing.expectEqual(@as(usize, 1), second_saved.context_notes[0].after_tool_step_count);
     try std.testing.expectEqual(@as(usize, 0), second_saved.context_notes[0].sources.len);
     try std.testing.expect(std.mem.startsWith(u8, second_saved.context_notes[0].text, "<scoped-rules-reminder from=\"nested/AGENTS.md\" scope=\"nested\">"));
 
-    // Turn 3: after the file changes, the next call that reaches it delivers
-    // the current rules in a new note that replaces the earlier copy.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/nested/AGENTS.md", .data = "NOTE_SCOPE_RULE_EDITED" });
     var both_turns: std.ArrayList(types.HistoryTurn) = .empty;
     defer both_turns.deinit(alloc);
     try both_turns.appendSlice(alloc, first_hooks.history_turns.items);
     try both_turns.appendSlice(alloc, second_hooks.history_turns.items);
-    // Its second step reaches the folder again: rules this turn delivered
-    // get no reminder.
     const deeper_again = [_]ToolCall{toolCall("note_glob_deeper_again", "glob_files", "{\"pattern\":\"*\",\"path\":\"nested/deeper\"}")};
     const third_completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .tool_calls = &deeper_again }, .{ .content = "Final" } };
     var third_gateway = FakeGateway.init(alloc, &third_completions);
@@ -3822,8 +3716,6 @@ test "rules a tool call reaches ride on the step's tool result and stay out of t
     try runFakePrompt(&third_gateway, &third_hooks, fixture.config(), job);
     try std.testing.expectEqual(@as(usize, 3), third_gateway.request_bodies.items.len);
     try expectBodyNotContains(&third_gateway, 0, "NOTE_SCOPE_RULE_EDITED");
-    // The saved reminder rides on the same tool result again; the changed
-    // file is delivered in full, with no reminder for its old copy.
     for (third_gateway.request_bodies.items) |body| {
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "<scoped-rules-reminder"));
     }
@@ -3831,7 +3723,6 @@ test "rules a tool call reaches ride on the step's tool result and stay out of t
     try expectRulesOnLastToolResult(alloc, third_gateway.request_bodies.items[1], "The rules below replace the earlier copy from the same file.");
     try expectSameInstructions(alloc, first_gateway.request_bodies.items[0], third_gateway.request_bodies.items[1]);
 
-    // A model no live probe covered gets the rules the same way.
     var plain_gateway = FakeGateway.init(alloc, &completions);
     defer plain_gateway.deinit();
     var plain_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -3878,7 +3769,6 @@ test "an edit to the file a symlinked AGENTS.md names is delivered on a later tu
     try runFakePrompt(&first_gateway, &first_hooks, fixture.config(), job);
     try expectRulesOnLastToolResult(alloc, first_gateway.request_bodies.items[1], "LINKED_RULE_V1");
 
-    // The link stays as it was; only the file it names changes.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/nested/CLAUDE.md", .data = "LINKED_RULE_V2" });
     var second_gateway = FakeGateway.init(alloc, &completions);
     defer second_gateway.deinit();
@@ -3894,7 +3784,6 @@ test "an edit to the file a symlinked AGENTS.md names is delivered on a later tu
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, second_gateway.request_bodies.items[1], "<scoped-rules-reminder"));
 }
 
-/// The text of each user message in a Gateway request body, in order.
 fn userMessageTexts(alloc: std.mem.Allocator, body: []const u8) !std.ArrayList([]const u8) {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{});
     var texts: std.ArrayList([]const u8) = .empty;
@@ -3930,8 +3819,6 @@ test "a resumed turn carries the stale shell handles note on its own message, no
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // The first turn after the resume: every request's turn message ends with
-    // the note, and the instructions never carry it.
     var first_gateway = FakeGateway.init(alloc, &completions);
     defer first_gateway.deinit();
     var first_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -3953,15 +3840,12 @@ test "a resumed turn carries the stale shell handles note on its own message, no
         }
     }
     try expectSameInstructions(alloc, first_gateway.request_bodies.items[0], first_gateway.request_bodies.items[1]);
-    // It is saved at the start of the turn, without sources.
     const saved = first_hooks.history_turns.items[0].assistant.execution;
     try std.testing.expectEqual(@as(usize, 1), saved.context_notes.len);
     try std.testing.expectEqual(@as(usize, 0), saved.context_notes[0].after_tool_step_count);
     try std.testing.expectEqual(@as(usize, 0), saved.context_notes[0].sources.len);
     try std.testing.expectEqualStrings(note, saved.context_notes[0].text);
 
-    // The next turn rebuilds it from the saved turn on the same message, once,
-    // and adds no other copy.
     var second_gateway = FakeGateway.init(alloc, &completions);
     defer second_gateway.deinit();
     var second_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -3996,7 +3880,6 @@ test "a session keeps its first runtime context ahead of the history and notes a
     var history: std.ArrayList(types.HistoryTurn) = .empty;
     defer history.deinit(alloc);
 
-    // The first turn captures the runtime context and saves it.
     var first_gateway = FakeGateway.init(alloc, &completions);
     defer first_gateway.deinit();
     var first_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -4010,8 +3893,6 @@ test "a session keeps its first runtime context ahead of the history and notes a
     try std.testing.expectEqual(@as(usize, 0), first_saved.context_notes.len);
     try history.append(alloc, first_hooks.history_turns.items[0]);
 
-    // The mode and branch change before the next turn: the instructions stay
-    // as the first turn sent them, and the update joins this turn's message.
     var second_gateway = FakeGateway.init(alloc, &completions);
     defer second_gateway.deinit();
     var second_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -4038,8 +3919,6 @@ test "a session keeps its first runtime context ahead of the history and notes a
     try std.testing.expectEqual(@as(usize, 0), second_saved.context_notes[0].sources.len);
     try history.append(alloc, second_hooks.history_turns.items[0]);
 
-    // Nothing changes again: the next turn sends the same instructions,
-    // replays the update on the second turn's message, and adds none.
     var third_gateway = FakeGateway.init(alloc, &completions);
     defer third_gateway.deinit();
     var third_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -4084,7 +3963,6 @@ test "fx's own summary in a turn that sent an earlier turn's runtime context cap
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // The first turn captures the runtime context with model A and saves it.
     var first_gateway = FakeGateway.init(alloc, &answer);
     defer first_gateway.deinit();
     var first_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -4095,8 +3973,6 @@ test "fx's own summary in a turn that sent an earlier turn's runtime context cap
     try runFakePrompt(&first_gateway, &first_hooks, fixture.config(), first);
     try std.testing.expectEqualStrings(before, first_hooks.history_turns.items[0].assistant.execution.runtime_context.?[0]);
 
-    // The second turn runs on model B. It sends the first turn's copy, then a
-    // large tool result makes fx write its own summary in the turn.
     var second_gateway = FakeGateway.init(alloc, &.{
         .{ .tool_calls = &.{toolCall("large-read", "read_file", "{\"path\":\"large.txt\"}")} },
         .{ .content = "Turn in progress\nIn between: The read completed." },
@@ -4122,8 +3998,6 @@ test "fx's own summary in a turn that sent an earlier turn's runtime context cap
     const before_summary = try leadingSystemContents(arena, second_gateway.request_bodies.items[0]);
     try std.testing.expect(countInstruction(before_summary.items, before) == 1);
 
-    // The summary starts a new prefix: the rest of the turn sends model B,
-    // with no update note for a change it already shows.
     const after_summary_body = second_gateway.request_bodies.items[2];
     const after_summary = try leadingSystemContents(arena, after_summary_body);
     try std.testing.expectEqual(@as(usize, 1), countInstruction(after_summary.items, after));
@@ -4131,8 +4005,6 @@ test "fx's own summary in a turn that sent an earlier turn's runtime context cap
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, after_summary_body, "fx-context-update>"));
     for ((try userMessageTexts(arena, after_summary_body)).items) |text| try std.testing.expect(!std.mem.eql(u8, text, "First."));
 
-    // The summary saves the copy sent after it, and the turn adds none, so
-    // nothing the turn saved before the summary is written again (D87).
     const turns = second_hooks.history_turns.items;
     try std.testing.expectEqual(@as(usize, 2), turns.len);
     const kept = try compactor.savedRuntimeContext(arena, turns[0].compacted_summary.summary);
@@ -4140,8 +4012,6 @@ test "fx's own summary in a turn that sent an earlier turn's runtime context cap
     try std.testing.expectEqualStrings(after, kept[0]);
     try std.testing.expect(turns[1].assistant.execution.runtime_context == null);
 
-    // The next turn restores the saved history, as a resume does, and sends
-    // that copy unchanged with no update.
     var third_gateway = FakeGateway.init(alloc, &answer);
     defer third_gateway.deinit();
     var third_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -4174,7 +4044,6 @@ test "a GPT-6 turn that fx's own summary cuts decides its effort again and captu
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // The first turn saves its turn context; the session started at high.
     var first_gateway = FakeGateway.init(alloc, &answer);
     defer first_gateway.deinit();
     var first_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -4185,10 +4054,6 @@ test "a GPT-6 turn that fx's own summary cuts decides its effort again and captu
     try runFakePrompt(&first_gateway, &first_hooks, fixture.config(), first);
     first_hooks.history_turns.items[0].assistant.execution.turn_effort = effort("high");
 
-    // The second turn asks for low on another GPT-6 model. It sends the first
-    // turn's copy, then a large tool result fills the window. The provider
-    // answers the compaction request without a block, so fx writes its own
-    // summary, which takes the first turn and the turn's own step.
     var second_gateway = FakeGateway.init(alloc, &.{
         .{ .tool_calls = &.{toolCall("large-read", "read_file", "{\"path\":\"large.txt\"}")} },
         .{ .content = "Turn in progress\nIn between: The read completed." },
@@ -4214,8 +4079,6 @@ test "a GPT-6 turn that fx's own summary cuts decides its effort again and captu
     try runFakePrompt(&second_gateway, &second_hooks, config, second);
     try std.testing.expectEqual(@as(usize, 4), second_gateway.request_bodies.items.len);
 
-    // Before the summary: the session's first effort with an update to low,
-    // and the first turn's copy of the turn context.
     for (0..2) |index| {
         try expectBodyContains(&second_gateway, index, "\"reasoning\":\"high\"");
         try expectBodyContains(&second_gateway, index, "\"reasoningEffortUpdate\":\"low\"");
@@ -4225,8 +4088,6 @@ test "a GPT-6 turn that fx's own summary cuts decides its effort again and captu
     try expectBodyContains(&second_gateway, 1, "\"compactionTrigger\":true");
     try expectBodyContains(&second_gateway, 2, "\"toolChoice\":{\"type\":\"none\"}");
 
-    // After the summary: the turn's own effort with no update, and the
-    // current turn context with no update note.
     const after_summary_body = second_gateway.request_bodies.items[3];
     try expectBodyContains(&second_gateway, 3, "compacted_conversation");
     try expectBodyContains(&second_gateway, 3, "\"reasoning\":\"low\"");
@@ -4236,8 +4097,6 @@ test "a GPT-6 turn that fx's own summary cuts decides its effort again and captu
     try std.testing.expectEqual(@as(usize, 0), countInstruction(after_summary.items, before));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, after_summary_body, "fx-context-update>"));
 
-    // The turn saves the effort it sent after the summary, and the summary
-    // saves the turn context.
     const turns = second_hooks.history_turns.items;
     try std.testing.expectEqual(@as(usize, 2), turns.len);
     const kept = try compactor.savedRuntimeContext(arena, turns[0].compacted_summary.summary);
@@ -4276,8 +4135,6 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // The naming turn: each request's turn message ends with the skill's
-    // text, and the instructions never carry it.
     var first_gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "Done" } });
     defer first_gateway.deinit();
     var first_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -4298,14 +4155,11 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
     }
     try expectSameInstructions(alloc, first_gateway.request_bodies.items[0], first_gateway.request_bodies.items[1]);
     const sent_users = try userMessageTexts(arena, first_gateway.request_bodies.items[1]);
-    // The turn saves the text it sent, at its start.
     const saved = first_hooks.history_turns.items[0].assistant.execution;
     try std.testing.expectEqual(@as(usize, 1), saved.context_notes.len);
     try std.testing.expectEqual(@as(usize, 0), saved.context_notes[0].after_tool_step_count);
     try std.testing.expectEqualStrings(sent_users.items[0], try std.mem.concat(arena, u8, &.{ "Use $requested-workflow.\n\n", saved.context_notes[0].text }));
 
-    // The next turn sends the same instructions and the naming turn's
-    // message as it was sent, the skill's text included once.
     var second_gateway = FakeGateway.init(alloc, &.{.{ .content = "Ok" }});
     defer second_gateway.deinit();
     var second_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -4317,15 +4171,12 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
     const body = second_gateway.request_bodies.items[0];
     try expectSameInstructions(alloc, first_gateway.request_bodies.items[0], body);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "REQUESTED_SKILL_CONTENT"));
-    // The first turn's message as it was sent, then this turn's.
     const users = try userMessageTexts(arena, body);
     try std.testing.expectEqual(@as(usize, 2), users.items.len);
     try std.testing.expectEqualStrings(sent_users.items[0], users.items[0]);
     try std.testing.expectEqualStrings("Thanks.", users.items[1]);
     try std.testing.expectEqual(@as(usize, 0), second_hooks.history_turns.items[0].assistant.execution.context_notes.len);
 
-    // A turn recovered from the checkpoint set right after its tool step
-    // sends the text the checkpoint saved, once, in the same place.
     const checkpoint = checkpoint: {
         for (first_hooks.recovery_checkpoints.items) |*item| {
             if (item.execution.tool_steps.len == 1) break :checkpoint item;
@@ -4358,9 +4209,6 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
     try std.testing.expectEqual(@as(usize, 1), recovered_saved.context_notes.len);
     try std.testing.expectEqualStrings(saved.context_notes[0].text, recovered_saved.context_notes[0].text);
 
-    // A checkpoint an older fx saved holds a short note in the text's
-    // place; the recovered turn sends the full text there again and saves
-    // it as sent.
     var older = try checkpoint.dupe(alloc);
     defer older.deinit(alloc);
     alloc.free(older.execution.context_notes[0].text);
@@ -4830,7 +4678,6 @@ test "same-batch missing target defers newly resolvable scope until reissue" {
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
-    // The late-resolution probe asks the registry once more before the read is deferred.
     try std.testing.expectEqual(@as(usize, 3), FreshnessApplicableContext.select_calls);
     try std.testing.expect(!FreshnessApplicableContext.first_saw_new_target);
     try std.testing.expectEqual(@as(usize, 2), FreshnessApplicableContext.new_target_selects);
@@ -4907,8 +4754,6 @@ test "same-batch read of a file an earlier call created runs when no scoped inst
     hooks.create_file_on_execute_name = "terminal";
     hooks.create_file_on_execute_path = made_path;
     hooks.create_file_on_execute_content = "made-content";
-    // The fake runtime does not run the tools: each result comes from
-    // `exec_plans`, so the read's output is the plan text, not the file.
     hooks.exec_plans = &.{
         .{ .result = .{ .model_output = "made" } },
         .{ .result = .{ .model_output = "made-content" } },
@@ -4925,15 +4770,11 @@ test "same-batch read of a file an earlier call created runs when no scoped inst
     for (expected_ids, hooks.executed_call_ids.items) |expected, execution_id| {
         try std.testing.expectEqualStrings(expected, execution_id);
     }
-    // The read keeps its legacy preparation, so execution still runs the
-    // availability check for it. The index matches `executed_call_ids`.
     try std.testing.expectEqual(
         expected_ids.len,
         hooks.execution_classification_complete.items.len,
     );
     try std.testing.expect(!hooks.execution_classification_complete.items[1]);
-    // The terminal call has no applicable target, so the only registry query is the
-    // late check of the created file.
     try std.testing.expectEqual(@as(usize, 1), EmptyApplicableContext.select_calls);
     try std.testing.expectEqual(@as(usize, 1), EmptyApplicableContext.last_target_count);
     try expectBodyNotContains(&gateway, 1, "Not executed");
@@ -4991,9 +4832,6 @@ test "same-batch read of a file an earlier call created stays deferred when scop
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
-    // The late check of the created file, then the reissue gate, which
-    // delivers the rules. The terminal call has no applicable target, so the first
-    // step has no gate query.
     try std.testing.expectEqual(@as(usize, 2), CreatedFileScopedContext.select_calls);
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
     const expected_ids = [_][]const u8{ "make", "reissue" };
@@ -5083,8 +4921,6 @@ test "modern mixed batch materializes unsupported terminal before admission" {
     try std.testing.expectEqualStrings("read_file", hooks.permission_names.items[0]);
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
     try std.testing.expectEqualStrings("read_file", hooks.executed_names.items[0]);
-    // Hosts finish their own record of a refused call (ACP's final update,
-    // the `fx ask --json` tool_calls entry) through the rejection hook.
     try std.testing.expectEqual(@as(usize, 1), hooks.rejected_names.items.len);
     try std.testing.expectEqualStrings("missing_tool", hooks.rejected_names.items[0]);
     try expectLifecycleCallIds(
@@ -6313,9 +6149,6 @@ test "committed file result is appended before degraded secondary publication" {
     try std.testing.expect(persisted.output_handle != null);
 }
 
-// A result without a stamp is stamped again on every rebuild, so each step
-// would parse every earlier result again before streaming the turn
-// (tests/tla/session/TurnStream.tla `NoReparseOfStamped`).
 test "tool results are stamped as they enter the turn, and later requests and the saved turn keep each time" {
     const Seen = struct {
         const ModelRequest = @import("../../stream_provider.zig").ModelRequest;
@@ -6361,8 +6194,6 @@ test "tool results are stamped as they enter the turn, and later requests and th
     gateway.observe_request = Seen.observe;
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
-    // The read result enters through appendToolResultContent, the committed
-    // write through processCommittedFileResult.
     hooks.exec_plans = &.{
         .{ .result = .{ .model_output = "a" } },
         .{ .result = .{
@@ -6581,7 +6412,6 @@ test "processQueuedPrompt denied registered run command compatibility never reac
     try std.testing.expectEqual(@as(usize, 1), hooks.permission_names.items.len);
     try std.testing.expectEqualStrings("terminal", hooks.permission_names.items[0]);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
-    // History replays the legacy exec as the shell run it maps to.
     try expectPermissionDeniedToolResultAs(&gateway, 1, "shell", "terminal", .user_denied);
 }
 
@@ -6701,8 +6531,6 @@ test "a caution reused in the same turn is recorded for the trace each time" {
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
-    // The first caution came from the scripted permission hook; the two
-    // retries reused it without a review.
     var held: [diagnostics.auto_review_held_capacity]diagnostics.AutoReview = undefined;
     const n = diagnostics.snapshotHeldAutoReviews(&held);
     try std.testing.expectEqual(@as(usize, 2), n);
@@ -7356,10 +7184,7 @@ test "processQueuedPrompt stops repeated distinct terminal corrections after the
         try std.testing.expectEqual(@as(usize, 2), step.tool_calls.len);
         try std.testing.expectEqual(@as(usize, 2), step.tool_results.len);
     }
-    // The turn fails with the notice as its text, as the other loop stops
-    // do, so a parent agent's report says why it ended.
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, deps.finalized_outcome.?);
-    // fx saved the failed turn, so the host hears that it kept it.
     try std.testing.expectEqual(@as(?types.ProviderCompletionDisposition, .kept_failure), deps.finalized_disposition);
     try std.testing.expectEqual(@as(usize, 1), deps.finish_event_count);
     try std.testing.expect(textContains(&deps, "no shell effect"));
@@ -7605,7 +7430,6 @@ test "processQueuedPrompt records permission preflight failures as failed tool c
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
-    // A preflight content failure is a tool failure, not a rejection.
     try std.testing.expectEqual(@as(usize, 0), hooks.rejected_names.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.failed_names.items.len);
     try std.testing.expectEqualStrings("read_file", hooks.failed_names.items[0]);
@@ -7634,8 +7458,6 @@ test "parallel permission preflight failure terminalizes its started lifecycle" 
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
-    // The denied web_search stays rejected; the read_file preflight failure
-    // is a tool failure.
     try std.testing.expectEqual(@as(usize, 1), hooks.rejected_names.items.len);
     try std.testing.expectEqualStrings("web_search", hooks.rejected_names.items[0]);
     try std.testing.expectEqual(@as(usize, 1), hooks.failed_names.items.len);
@@ -8381,7 +8203,6 @@ test "processQueuedPrompt preserves execution when Esc ends a retry or a failure
         var fixture = PromptFixture{};
 
         const config = fixture.config();
-        // Esc while the request waits to retry ends the turn.
         deps.cancel_on_auto_retry_status = config.cancel_flag;
         switch (case.expected) {
             .interrupted => try runFakePrompt(
@@ -8398,7 +8219,6 @@ test "processQueuedPrompt preserves execution when Esc ends a retry or a failure
 
         try std.testing.expectEqual(@as(usize, 1), deps.executed_names.items.len);
         if (case.expected == .interrupted) {
-            // The interrupted turn keeps the tool step that already ran.
             try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items.len);
             const interrupted = deps.history_turns.items[0].interrupted;
             try std.testing.expectEqual(@as(usize, 1), interrupted.execution.tool_steps.len);
@@ -8496,11 +8316,8 @@ test "a toolbox run cut off while it runs is saved as the toolbox call the model
 
     try runFakePrompt(&gateway, &deps, config, fixture.job());
 
-    // It ran as the tool it carries,
     try std.testing.expectEqual(@as(usize, 1), deps.executed_names.items.len);
     try std.testing.expectEqualStrings("read_file", deps.executed_names.items[0]);
-    // and is saved as the call the model made, so a resumed conversation
-    // replays the toolbox call its tools still have.
     const persisted = deps.history_turns.items[0].interrupted.tool_call.?;
     try std.testing.expectEqualStrings("toolbox", persisted.name);
     try std.testing.expect(std.mem.find(u8, persisted.arguments_json, "\"run\":\"read_file\"") != null);
@@ -8677,8 +8494,6 @@ test "a question's result is the user's answer, also when toolbox ran it" {
     var batch = runtime_tool_batch.StepBatchState{};
     var suffix: std.ArrayList(ChatMessage) = .empty;
     var completed_tool_names: std.ArrayList([]u8) = .empty;
-    // The question tool's own results: the user's answer, or fx's note when
-    // the user cancelled, when no one can answer, or when the call is invalid.
     const User = struct {
         answer: ?[]const u8,
         fn request(raw: ?*anyopaque, alloc: std.mem.Allocator, _: []const types.QuestionBatchEntry) anyerror!?[][]u8 {
@@ -8700,7 +8515,6 @@ test "a question's result is the user's answer, also when toolbox ran it" {
     try std.testing.expect(std.mem.startsWith(u8, invalid, "(ask_user_question: invalid arguments"));
 
     const direct: ToolCall = .{ .id = "direct", .name = "ask_user_question", .arguments_json = "{}" };
-    // The call fx runs for a toolbox run, whose result goes back as toolbox's.
     const carried: ToolCall = .{ .id = "carried", .name = "ask_user_question", .arguments_json = "{}", .carried_by = "toolbox" };
     const cases = [_]struct { call: ToolCall, output: ?[]const u8 = null, failed: bool = false, user_answer: bool }{
         .{ .call = direct, .user_answer = true },
@@ -8708,7 +8522,6 @@ test "a question's result is the user's answer, also when toolbox ran it" {
         .{ .call = direct, .failed = true, .user_answer = false },
         .{ .call = .{ .id = "search", .name = "toolbox", .arguments_json = "{\"search\":\"files\"}" }, .user_answer = false },
         .{ .call = .{ .id = "read", .name = "read_file", .arguments_json = "{}" }, .user_answer = false },
-        // A note is never the user's answer, though the tool returns it as a success.
         .{ .call = direct, .output = cancelled, .user_answer = false },
         .{ .call = carried, .output = cancelled, .user_answer = false },
         .{ .call = direct, .output = ask_user_question.not_available_sentinel, .user_answer = false },
@@ -8743,7 +8556,6 @@ test "a question's answers stored behind a preview are marked for the review onl
         .stored_output_bytes = result_store.large_result_threshold_bytes + 128,
         .truncated = true,
     };
-    // Fx keeps a short result whole but still saves it with a handle.
     const kept_whole: types.ToolResultMemory = .{
         .output_handle = "answers-2",
         .output_bytes = answered.len,
@@ -8952,8 +8764,6 @@ test "child target failures settle the batch before and after permission without
         try std.testing.expectEqualStrings("good-neighbor", probe.hooks.executed_call_ids.items[0]);
         try std.testing.expectEqual(@as(usize, if (case.after_permission) 2 else 1), probe.hooks.permission_names.items.len);
         try std.testing.expectEqual(types.TurnPresentationOutcome.completed, probe.hooks.finalized_outcome.?);
-        // Target-resolution failures arrive through the permission tool_failure
-        // channel and record as tool failures, not rejections.
         try std.testing.expectEqual(@as(usize, 1), probe.hooks.failed_names.items.len);
         try std.testing.expectEqual(@as(usize, 0), probe.hooks.rejected_names.items.len);
     }
@@ -9133,8 +8943,6 @@ test "child live authority allow to ask requires current approval before effect"
     );
 }
 
-/// A subagent's live authority over one tool. The tool is allowed and asks,
-/// as it does for a subagent in `ask` mode, so every call reaches approval.
 const AskingChildAuthority = struct {
     tool: []const u8,
 
@@ -9164,7 +8972,6 @@ const AskingChildAuthority = struct {
 
 const ChildApprovalKind = enum { ordinary, file_change, command };
 
-/// What a subagent's approval of one call stored, as the turn reported it.
 const ChildApprovalGrants = struct {
     executed: usize,
     propagated: usize,
@@ -9223,7 +9030,6 @@ fn expectChildAlwaysStoresGrant(kind: ChildApprovalKind) !void {
     try std.testing.expectEqual(child.propagated, child.events);
     try std.testing.expect(child.frozen_match);
 
-    // The same call from a turn with no live authority, which main's is.
     const main = try childApproval(kind, .always, false);
     try std.testing.expectEqual(main.propagated, child.propagated);
     try std.testing.expectEqual(main.events, child.events);
@@ -9269,9 +9075,6 @@ test "an always answer to a shell command stores the epoch it was answered in wh
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.propagated_grants.items, "run_command", stored.target_path));
 }
 
-/// What a subagent's approval of a call that reads an image kept, as the turn
-/// reported it. The call's authority is the one for image paths, which stores
-/// its grants in a branch of its own.
 const VisionApprovalGrants = struct {
     executed: usize,
     propagated: usize,
@@ -9331,7 +9134,6 @@ test "a subagent's always approval of an image path stores the session grant" {
     try std.testing.expectEqual(child.propagated, child.events);
     try std.testing.expect(child.covers_image);
 
-    // The same call from a turn with no live authority, which main's is.
     const main = try visionApproval(.always, false);
     try std.testing.expectEqual(main.propagated, child.propagated);
     try std.testing.expectEqual(main.events, child.events);
@@ -9420,8 +9222,6 @@ test "processQueuedPrompt settles the start capture of a turn that fails before 
 
     runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()) catch {};
 
-    // No end capture runs for a failed turn, so the turn itself must not
-    // return while its start capture still uses the session.
     const expected = [_][]const u8{ "capture:begin", "capture:capture", "capture:settle" };
     try std.testing.expectEqual(expected.len, hooks.capture_log.items.len);
     for (expected, hooks.capture_log.items) |want, got| try std.testing.expectEqualStrings(want, got);
@@ -9462,8 +9262,6 @@ test "child live authority keeps exact write_file approval across two generation
         ) anyerror!permission_request.OwnedPermissionResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.prompts += 1;
-            // First prompt approves once; any second prompt denies so a lost
-            // exact approval blocks execution instead of silently running.
             const decision: types.ToolPermissionDecision = if (self.prompts == 1) .once else .deny;
             return permission_request.OwnedPermissionResponse.init(resp_alloc, decision, null);
         }
@@ -9724,7 +9522,6 @@ test "child live authority reprompts and refuses write_file when symlink target 
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             if (self.calls == 2) {
-                // Retarget the symlink to an unapproved directory when generation bumps.
                 try self.dir.deleteFile(io_mod.getIo(), "link");
                 try self.dir.symLink(io_mod.getIo(), "dir-b", "link", .{ .is_directory = true });
             }
@@ -10528,8 +10325,6 @@ test "O3: one call answered once on a, reprompted always on b, survives another 
                 try self.tmp_dir.dir.deleteFile(std.testing.io, "workspace/link");
                 try self.tmp_dir.dir.symLink(std.testing.io, "b", "workspace/link", .{ .is_directory = true });
             }
-            // Gen 1 -> Gen 2 (retarget to b/, reprompt -> .always) -> Gen 3 (another
-            // authority change on the same target b/ before execution).
             const gen: u64 = switch (self.calls) {
                 1 => 1,
                 2 => 2,
@@ -10969,7 +10764,6 @@ test "1795_O1: orchestrator external no-op write under read ask answered once su
 test "1998_O1: orchestrator always on external no-op write survives recheck with edit grant and prompts on symlink retarget" {
     const alloc = std.testing.allocator;
 
-    // Part A: external no-op write answered .always keeps 1 prompt, executes, and stores edit-only session grant.
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -11066,7 +10860,6 @@ test "1998_O1: orchestrator always on external no-op write survives recheck with
         try std.testing.expect(!permissions.sessionGrantAllowed(hooks.propagated_grants.items, "read_file", secret_path));
     }
 
-    // Part B: retargeting symlink to another external file before recheck must prompt again.
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -11495,7 +11288,6 @@ test "FXC-2158_O1: live-authority revalidated reveal-once passes exact target re
     job.permission_mode = .ask;
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
-    // Call 1 prompted once and executed after revalidation; Call 2 (real mutation on the same path) prompted again and was denied.
     try std.testing.expectEqual(@as(usize, 2), prompter.prompts);
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.propagated_grants.items.len);
@@ -11589,8 +11381,6 @@ test "FXC-2158_O2: orchestrator second recheck after unchanged recheck and disk 
         ) !runtime_deps.ResolvedLiveToolAuthority {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
-            // Call 2 (gen 2): disk is still unchanged -> 1st recheck passes as .once.
-            // Call 3 (gen 3): disk changes before 2nd recheck -> must hit auto-review.
             if (self.calls == 3) {
                 var f = try self.tmp_dir.dir.createFile(std.testing.io, "workspace/secret.txt", .{ .truncate = true });
                 defer f.close(std.testing.io);
@@ -11752,7 +11542,6 @@ test "FXC-2158_O3: reveal-once on ext_a retargeted to ext_b in auto never passes
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", ext_b_other));
 }
 
-/// Answers every PermissionRequest prompt with `allow` and counts the asks.
 const AllowingPermissionRequestHook = struct {
     calls: usize = 0,
 
@@ -11810,7 +11599,6 @@ test "FXC-2336_O1: a PermissionRequest hook allow passes the exact target grant,
     defer hooks.deinit();
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "matches" } }};
 
-    // The person would deny, so an executed call proves the hook answered in their place.
     var prompter = FileRevalidationPrompter{ .decisions = &.{.deny} };
     var worker: worker_runtime.WorkerRuntime = .{};
     defer worker.deinit(alloc);
@@ -11911,7 +11699,6 @@ test "FXC-2441: an automatic reversible write passes only the exact target grant
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
     try std.testing.expect(hooks.last_execute_grants.items.len > 0);
     for (hooks.last_execute_grants.items) |grant| {
-        // The file itself, and its existing folder as an exact entry, never the folder glob.
         const exact = std.mem.eql(u8, grant.target_path, note_path) or
             std.mem.eql(u8, grant.target_path, workspace);
         try std.testing.expect(exact);
@@ -12086,15 +11873,12 @@ test "FXC-2245: read_file failure with quote shows plain text in TUI row and det
     job.permission_mode = .auto;
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
-    // Model text stays byte-for-byte scalar-encoded.
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     const second_req = gateway.request_bodies.items[1];
     try std.testing.expect(std.mem.find(u8, second_req, "Path not found: nowhere&quot;dir") != null);
     try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, second_req, "Path not found: nowhere\"dir"));
     try std.testing.expect(std.mem.find(u8, second_req, "web_fetch field \\\"bad&quot;field\\\" is not allowed") != null);
 
-    // Live TUI row and Ctrl+O detail show plain quote for read_file & web_fetch,
-    // while grep_files keeps its literal &quot; untouched.
     var saw_read_terminal = false;
     var saw_fetch_terminal = false;
     var saw_grep_terminal = false;
@@ -12123,7 +11907,6 @@ test "FXC-2245: read_file failure with quote shows plain text in TUI row and det
     try std.testing.expect(saw_grep_terminal);
 }
 
-/// What Ctrl+O shows for `call_id`: its terminal event's result.
 fn terminalResultFor(events: []const types.ToolLifecycleEvent, call_id: []const u8) ?[]const u8 {
     for (events) |event| {
         if (event != .terminal) continue;
@@ -12132,7 +11915,6 @@ fn terminalResultFor(events: []const types.ToolLifecycleEvent, call_id: []const 
     return null;
 }
 
-/// The saved result of `call_id` in the turns the run committed.
 fn savedResultFor(hooks: *const FakeAgentRuntimeDeps, call_id: []const u8) ?types.PersistedToolResult {
     for (hooks.history_turns.items) |turn| {
         const execution = switch (turn) {
@@ -12155,9 +11937,6 @@ fn containsShown(shown: []const []u8, text: []const u8) bool {
 const fxc2576_fetch_model = "web_fetch field \"bad&quot;field\" is not allowed";
 const fxc2576_fetch_plain = "web_fetch field \"bad\"field\" is not allowed";
 
-/// Validates as the built-in tools do, with the plain display text a failure
-/// gives people; the validation of call `call_cancel` sets
-/// `cancel_on_permission` when the test points it at a flag.
 fn fxc2576Validate(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
     const hooks: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
     if (std.mem.eql(u8, call.id, "call_cancel")) {
@@ -12193,7 +11972,6 @@ test "FXC-2576: a parallel batch's prepared validation failure shows plain text 
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     try std.testing.expectEqual(@as(usize, 2), runtime_parallel_execution.parallelReadOnlyPrefixLen(hooks.tool_registry, &calls));
-    // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
     hooks.validate_tool_call_texts_override = fxc2576Validate;
@@ -12206,9 +11984,7 @@ test "FXC-2576: a parallel batch's prepared validation failure shows plain text 
 
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
     try std.testing.expectEqualStrings("read_file", hooks.executed_names.items[0]);
-    // The model keeps the scalar-encoded text.
     try expectBodyContains(&gateway, 1, "web_fetch field \\\"bad&quot;field\\\" is not allowed");
-    // Ctrl+O, the live ACP update, and the saved session show it plain.
     try std.testing.expectEqualStrings(fxc2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
     try std.testing.expect(containsShown(hooks.rejected_shown.items, fxc2576_fetch_plain));
     const saved = savedResultFor(&hooks, "call_fetch").?;
@@ -12218,8 +11994,6 @@ test "FXC-2576: a parallel batch's prepared validation failure shows plain text 
 
 test "FXC-2576: a batch cancelled after preparation shows a prepared failure plain in Ctrl+O" {
     const alloc = std.testing.allocator;
-    // The second call's preparation sees the cancel, after the first one's
-    // preparation finished it as a validation failure.
     const calls = [_]ToolCall{
         toolCall("call_fetch", "web_fetch", "{\"url\":\"https://example.com\",\"bad\\\"field\":1}"),
         toolCall("call_cancel", "web_fetch", "{\"url\":\"https://example.com\",\"other\":1}"),
@@ -12229,7 +12003,6 @@ test "FXC-2576: a batch cancelled after preparation shows a prepared failure pla
     defer gateway.deinit();
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
-    // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
     hooks.validate_tool_call_texts_override = fxc2576Validate;
@@ -12319,7 +12092,6 @@ test "FXC-2576: a prepared sequential validation failure sends plain text to the
     defer gateway.deinit();
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
-    // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
     hooks.validate_tool_call_texts_override = fxc2576Validate;
@@ -12360,8 +12132,6 @@ test "FXC-2576: a failure cut to max_tool_result_bytes stays bounded in Ctrl+O" 
             return .{ .tool_failure = self.model, .display_output = self.plain };
         }
     };
-    // A long path with a quote, failing before the tool runs, as a path
-    // the model got wrong does.
     var long_path: std.ArrayList(u8) = .empty;
     defer long_path.deinit(alloc);
     try long_path.appendSlice(alloc, "nowhere\"");
@@ -12391,8 +12161,6 @@ test "FXC-2576: a failure cut to max_tool_result_bytes stays bounded in Ctrl+O" 
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
-    // Ctrl+O shows the model's bounded preview, with the handle to the full
-    // result, and never the whole plain text that the limit cut.
     const shown = terminalResultFor(hooks.lifecycle_events.items, "call_long").?;
     try std.testing.expect(std.mem.find(u8, shown, plain_text) == null);
     try std.testing.expect(std.mem.find(u8, shown, "<tool_result_preview") != null);
@@ -12408,14 +12176,11 @@ fn fxc2598LongValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) 
     if (!std.mem.eql(u8, call.name, "web_fetch")) return .{ .result = .{ .valid = .{} } };
     const tail = try arena.alloc(u8, 600);
     @memset(tail, 'd');
-    // The model text is scalar-encoded, as the validator gives it; the plain
-    // text keeps the quote and the escape bytes.
     const model = try arena.print("web_fetch field &quot;bad&quot;field&#x1b;]0;x&#x07;{s} is not allowed", .{tail});
     const plain = try arena.print("web_fetch field \"bad\"field\x1b]0;x\x07{s}\" is not allowed", .{tail});
     return .{ .result = .{ .failure = model }, .display_output = plain };
 }
 
-/// The plain text holds a NUL byte, which the sanitizer replaces with a notice.
 fn fxc2598NulValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
     if (!std.mem.eql(u8, call.name, "web_fetch")) return .{ .result = .{ .valid = .{} } };
     return .{
@@ -12439,7 +12204,6 @@ test "FXC-2598: a parallel batch's live failure update is cut to max_tool_result
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     try std.testing.expectEqual(@as(usize, 2), runtime_parallel_execution.parallelReadOnlyPrefixLen(hooks.tool_registry, &calls));
-    // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
     hooks.validate_tool_call_texts_override = fxc2598LongValidate;
@@ -12452,8 +12216,6 @@ test "FXC-2598: a parallel batch's live failure update is cut to max_tool_result
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
-    // The live update is the prepared preview: no run of the 600 long bytes
-    // and no raw escape byte, as the sequential path already gives.
     try std.testing.expectEqual(@as(usize, 1), hooks.rejected_shown.items.len);
     const shown = hooks.rejected_shown.items[0];
     const run = try alloc.alloc(u8, 200);
@@ -12479,7 +12241,6 @@ test "FXC-2598: a parallel batch's live failure update replaces a NUL byte with 
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     try std.testing.expectEqual(@as(usize, 2), runtime_parallel_execution.parallelReadOnlyPrefixLen(hooks.tool_registry, &calls));
-    // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
     hooks.validate_tool_call_texts_override = fxc2598NulValidate;
@@ -12490,8 +12251,6 @@ test "FXC-2598: a parallel batch's live failure update replaces a NUL byte with 
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
-    // A NUL byte makes the plain text unsafe, so the live update shows the
-    // sanitizer's notice instead of the raw bytes.
     try std.testing.expectEqual(@as(usize, 1), hooks.rejected_shown.items.len);
     const shown = hooks.rejected_shown.items[0];
     try std.testing.expect(std.mem.findScalar(u8, shown, 0) == null);
@@ -12503,7 +12262,6 @@ test "FXC-2613: a sequential review hold longer than max_tool_result_bytes is cu
     const rationale = try alloc.alloc(u8, 4000);
     defer alloc.free(rationale);
     @memset(rationale, 'r');
-    // The held JSON escapes this ESC byte, so the shown text must hold no raw ESC.
     rationale[0] = 0x1b;
     const reviews = [_]?permission_auto_classifier.Result{.{
         .risk = .high,
@@ -12534,7 +12292,6 @@ test "FXC-2613: a sequential review hold longer than max_tool_result_bytes is cu
     try std.testing.expectEqual(@as(usize, 1), hooks.rejected_shown.items.len);
     const shown = hooks.rejected_shown.items[0];
     try std.testing.expect(shown.len <= config.max_tool_result_bytes);
-    // A run longer than the budget can only appear if the text was not cut.
     const run = try alloc.alloc(u8, 1100);
     defer alloc.free(run);
     @memset(run, 'r');
@@ -12553,9 +12310,6 @@ test "FXC-2629: a sequential review hold stored behind a handle is a bounded pre
     defer tmp.cleanup();
     const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(result_dir);
-    // The reviewer keeps at most 240 bytes of a rationale. Each ESC byte is
-    // six characters once the held JSON escapes it, so the held text passes
-    // 1024 bytes.
     const rationale = try alloc.alloc(u8, 240);
     defer alloc.free(rationale);
     @memset(rationale, 0x1b);

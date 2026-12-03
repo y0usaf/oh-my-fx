@@ -44,8 +44,6 @@ const skill_runtime = @import("../skills/skill_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
-// The on/off helpers the settings menu, the statusline, and the typed commands share
-// (setting_change.zig, and app_agent_runtime.zig for holding a setting).
 const onOffText = setting_change.onOffText;
 const previousOnOff = setting_change.previousOnOff;
 const holdOnOffSetting = app_agent_runtime.holdOnOffSetting;
@@ -100,8 +98,6 @@ const TraceReportDisposition = union(enum) {
     unavailable,
 };
 
-/// Returns an owned trace notice whose bytes belong to the caller. When the
-/// trace includes a saved crash report, the notice says so, with its time.
 fn format_trace_notice(
     alloc: std.mem.Allocator,
     disposition: TraceReportDisposition,
@@ -116,7 +112,6 @@ fn format_trace_notice(
         .saved => |path| try out.writer.print("Trace saved at {s}. Review and redact it before sharing.", .{path}),
         .unavailable => try out.writer.writeAll("Could not create trace."),
     }
-    // A trace that was not written contains no crash report to name.
     if (crash) |included| if (disposition != .unavailable) try writeIncludedCrash(&out.writer, included);
     return out.toOwnedSlice();
 }
@@ -209,13 +204,11 @@ fn handleSandboxCommand(app: anytype, rest: []const u8) !void {
         try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = "usage: /sandbox setup" }, true);
         return;
     }
-    // fx in WebAssembly has no remote runner, so it carries none of the setup code.
     if (comptime host_target.is_wasm) {
         try app.writeDomainNotice(.{ .topic = "sandbox", .tone = .neutral, .body = "Remote commands are not available in this build of fx." }, true);
         return;
     }
     const App = @TypeOf(app.*);
-    // The profile is read now, not at startup, so `fx config set` takes effect without a restart.
     var settings = (if (comptime @hasField(App, "home_dir"))
         config_runtime.loadProfileSettingsFromHome(app.alloc, app.home_dir, app.workspace_root)
     else
@@ -426,8 +419,6 @@ pub fn Handlers(comptime App: type) type {
             };
         }
 
-        /// Applies or shows a finished hook check (R2.1). Each kind finishes where its change is applied. The tick calls it,
-        /// after the `/hook` job.
         pub fn collectHookGateFacts(app: *App) !void {
             if (comptime !@hasField(App, "hook_gate")) return;
             var taken = app.hook_gate.take() orelse return;
@@ -441,12 +432,10 @@ pub fn Handlers(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// Shows what a finished `/hook` job printed, as the verbs always printed it in the transcript. The tick calls it.
         pub fn collectHookVerbFacts(app: *App) !void {
             if (comptime !@hasField(App, "hook_job")) return;
             const output = app.hook_job.finished() orelse return;
             defer app.hook_job.finish();
-            // A cancelled run has no result, so its output is not shown. Its errors and the cancel notice still are.
             if (!output.cancelled) try writeHookNotices(app, output.out, .neutral);
             try writeHookNotices(app, output.err, .warning);
             if (output.cancelled) {
@@ -457,7 +446,6 @@ pub fn Handlers(comptime App: type) type {
 
         pub fn collectMcpHostFacts(app: *App, agent: *AppAgent) !void {
             if (comptime !@hasDecl(App, "takeMcpHostNotices")) return;
-            // A reload that fails leaves its warning among the notices.
             app.applyMcpHostReload(agent);
             if (comptime runtime_profile.allows(App, .mcp) and @hasDecl(App, "takeStartupTrustNotice")) {
                 if (try app.takeStartupTrustNotice()) |notice| {
@@ -582,8 +570,6 @@ pub fn Handlers(comptime App: type) type {
             try app.newSession(agents.screenAgentOf(app));
         }
 
-        /// `/launch [profile]` starts another instance on the host with a
-        /// fresh session, in `profile` or the launch profile, and shows it.
         fn commandLaunchInstance(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !@hasDecl(App, "launchInstance")) return;
@@ -591,16 +577,12 @@ pub fn Handlers(comptime App: type) type {
             try app.launchInstance(if (name.len == 0) null else name);
         }
 
-        /// `/close` closes the instance on screen; closing the last one ends
-        /// fx.
         fn commandCloseInstance(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !@hasDecl(App, "closeInstanceOnScreen")) return;
             try app.closeInstanceOnScreen();
         }
 
-        /// `/agents` lists the open instances to switch to one; with one
-        /// open it says how to start another.
         fn commandShowAgents(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !@hasDecl(App, "openAgentsMenu")) return;
@@ -643,8 +625,6 @@ pub fn Handlers(comptime App: type) type {
         fn commandShowHelp(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             closeFooterMenus(app);
-            // A shortcut bound to `/help` runs it over the draft; the menu
-            // sets that draft aside and gives it back when it closes.
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "openHelpMenu")) {
                 app.input_runtime.openHelpMenu();
             } else {
@@ -692,28 +672,21 @@ pub fn Handlers(comptime App: type) type {
             }
         }
 
-        /// `/status` opens its panel in the footer, like `/usage`, and
-        /// writes nothing to the transcript.
         fn commandShowStatus(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             openInfoPanel(app, try session_commands.Commands(App).openStatusSnapshot(app, agents.screenAgentOf(app)));
         }
 
-        /// Shows `snapshot` in place of any other footer menu. Takes ownership.
         fn openInfoPanel(app: *App, snapshot: info_panel.Snapshot) void {
             closeFooterMenus(app);
             app.input_runtime.info_panel.open(snapshot);
             app.shell.render_requests.request(.footer);
         }
 
-        /// Rebuilds the open `/status` or `/permissions` panel when a running
-        /// turn changed what it shows. Returns whether it did, so the footer
-        /// repaints.
         pub fn collectInfoPanelFacts(app: *App) !bool {
             const panel = &app.input_runtime.info_panel;
             if (!panel.active) return false;
             const shown = if (panel.snapshot) |*snapshot| snapshot else return false;
-            // The panel shows the agent on screen, so it refreshes from it.
             const agent = agents.screenAgentOf(app);
             const next = (switch (shown.kind()) {
                 .status => try session_commands.Commands(App).refreshedStatusSnapshot(app, agent, shown),
@@ -738,11 +711,8 @@ pub fn Handlers(comptime App: type) type {
             try session_commands.Commands(App).handleModel(app, agents.screenAgentOf(app), query);
         }
 
-        /// Bare `/effort` opens the menu of the current model's reasoning
-        /// effort levels; `/effort <level>` applies one.
         fn commandHandleEffort(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            // `/effort` sets the agent on screen's effort, as `/model` sets its model.
             const agent = agents.screenAgentOf(app);
             switch (try session_commands.Commands(App).handleEffort(app, agent, rest)) {
                 .done => {},
@@ -754,8 +724,6 @@ pub fn Handlers(comptime App: type) type {
             }
         }
 
-        /// Bare `/permissions` opens its panel and writes nothing to the
-        /// transcript; a subcommand changes the mode or a saved-session rule.
         fn commandHandlePermissions(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             const agent = agents.screenAgentOf(app);
@@ -938,7 +906,6 @@ pub fn Handlers(comptime App: type) type {
         }
 
         fn writePermissionManagementUsage(app: *App) !void {
-            // Usage lines name the command; a topic tag would repeat it.
             try app.writeDomainNotice(.{
                 .topic = "",
                 .tone = .@"error",
@@ -1009,13 +976,11 @@ pub fn Handlers(comptime App: type) type {
             try installUsageSnapshot(app);
         }
 
-        /// Tab and ←→: lists `period` in the model table; never fetches.
         pub fn refreshUsageMenu(app: *App, period: usage.Period) !void {
             if (comptime !@hasField(App, "usage_dashboard")) return;
             if (app.input_runtime.usage_menu.setPeriod(period)) app.shell.render_requests.request(.footer);
         }
 
-        /// `ctrl+r`: fetches unless a fetch is already running, then redraws.
         pub fn reloadUsageMenu(app: *App, period: usage.Period) !void {
             if (comptime !@hasField(App, "usage_dashboard")) return;
             _ = period;
@@ -1023,9 +988,6 @@ pub fn Handlers(comptime App: type) type {
             try installUsageSnapshot(app);
         }
 
-        /// Runs on every event-loop pass while `/usage` is open: starts the
-        /// periodic refresh when due, and redraws when the dashboard changed
-        /// or the minute turned ("updated 2m ago", and today at midnight).
         pub fn collectUsageDashboardFacts(app: *App) !bool {
             if (comptime !@hasField(App, "usage_dashboard")) return false;
             const menu = &app.input_runtime.usage_menu;
@@ -1053,8 +1015,6 @@ pub fn Handlers(comptime App: type) type {
         }
 
         fn installUsageSnapshot(app: *App) !void {
-            // Read the generation first, so a fetch finishing in between
-            // still triggers a redraw.
             const generation = app.usage_dashboard.generationCount();
             const snapshot = try app.usage_dashboard.snapshot(app.alloc);
             const menu = &app.input_runtime.usage_menu;
@@ -1130,8 +1090,6 @@ pub fn Handlers(comptime App: type) type {
             try runHookVerbs(app, rest);
         }
 
-        /// Runs the `fx hook` verbs, the same code the CLI runs, and shows what they print in the transcript:
-        /// each stdout line as a neutral notice, each stderr line as a warning. `/hook` alone lists the hooks.
         fn runHookVerbs(app: *App, rest: []const u8) !void {
             const alloc = app.alloc;
             var argv = command_lex.tokenize_argv(alloc, std.mem.trim(u8, rest, " \t")) catch |err| switch (err) {
@@ -1159,7 +1117,6 @@ pub fn Handlers(comptime App: type) type {
             const list_words = [_][:0]const u8{"list"};
             const run_words: []const [:0]const u8 = if (words.len == 0) &list_words else words;
 
-            // The verbs run on their own thread, and the tick shows what they print (collectHookVerbFacts).
             if (app.hook_job.running()) {
                 const body = if (app.hook_job.cancelable())
                     "/hook test is still running. Press Esc twice to stop it."
@@ -1172,13 +1129,11 @@ pub fn Handlers(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// Whether this app runs hooks: the `experimental.hooks` setting that `fx hook list` reads.
         fn hooksEnabled(app: *App) bool {
             if (app.user_hooks) |*hooks_runtime| return hooks_runtime.enabled;
             return false;
         }
 
-        /// Shows each non-empty line of a `/hook` result as one notice in the transcript.
         fn writeHookNotices(app: *App, text: []const u8, tone: types.NoticeTone) !void {
             var lines = std.mem.splitScalar(u8, text, '\n');
             while (lines.next()) |line| {
@@ -1199,8 +1154,6 @@ pub fn Handlers(comptime App: type) type {
                 return;
             }
             const command = std.mem.trim(u8, rest, " \t");
-            // `/mcp` alone opens the menu, and `/mcp VERB` runs the verbs
-            // `fx mcp` has.
             if (command.len > 0) return app.runMcpVerbs(command);
             closeFooterMenus(app);
             app.openMcpHostMenu();
@@ -1348,7 +1301,6 @@ pub fn Handlers(comptime App: type) type {
             try applySkillsCommandResult(app, &result);
         }
 
-        /// Usage lines name the command; a topic tag would repeat it.
         fn noticeTopicForBody(comptime default: []const u8, body: []const u8) []const u8 {
             return if (std.mem.startsWith(u8, body, "usage:")) "" else default;
         }
@@ -1461,25 +1413,14 @@ pub fn Handlers(comptime App: type) type {
             }
         }
 
-        /// Closes every footer menu and panel so another one can take the
-        /// footer: the menus that search with the composer (`closeQueryMenus`),
-        /// a `$` skill list, help, and the panels a typed command opens.
         pub fn closeFooterMenus(app: *App) void {
             const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
             _ = closeQueryMenus(app, agent, "menu_replaced");
-            // A `$` skill list reads its query from the draft, so the text stays.
             if (comptime @hasField(App, "skills")) app.skills.closeMenu();
             closeHelpMenuIfPresent(app);
             closeInlineCommandMenusIfPresent(app);
         }
 
-        /// Closes the model picker that set the person's draft aside, because
-        /// another surface takes the composer (`closeQueryMenus`), and gives
-        /// the draft back. What the composer still holds is the picker's
-        /// query, or a Ctrl+P stage once its catalog closed, so it is dropped,
-        /// with a trace when there is any. A picker opened for an agent's
-        /// model lets go of that agent, so its card comes back. False when no
-        /// picker holds a draft.
         fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
             if (comptime !@hasField(App, "input_runtime") or
                 !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
@@ -1488,34 +1429,15 @@ pub fn Handlers(comptime App: type) type {
             if (query_bytes > 0) {
                 debug_trace.logf("input", "model picker closed and its query cleared reason={s} picker={t} query_bytes={d}", .{ reason, picker, query_bytes });
             }
-            // Cleared before the draft comes back: a draft that itself reads
-            // `/model ...` would keep the picker's target, so the card would
-            // never return.
             if (comptime @hasField(App, "model_choice_target")) {
                 if (picker == .agent_choice) app.model_choice_target = null;
             }
             return app.input_runtime.giveBackModelPickerDraft(app.alloc);
         }
 
-        /// The menus `closeQueryMenus` closes, in its order; a trace names
-        /// each by its tag.
         const QueryMenu = enum { settings, model, mcp, skills, sessions };
 
-        /// Closes the menu that searches with the composer, if one is open,
-        /// and clears its query once (`clearClosedMenuQuery`), so the surface
-        /// that replaces it never keeps the query as the draft: `/settings`,
-        /// `/model` and the Ctrl+P catalog, `/mcp`, a typed `/skills`, and
-        /// `agent`'s session picker, whose row's open is dropped too
-        /// (`tests/tla/session_picker/SessionOpen.tla` SwitchAway). A `$`
-        /// skill list is not one: its query is part of the draft. A model
-        /// picker that set the person's draft aside, Ctrl+P or the picker
-        /// opened for an agent's model, gives it back, so no menu closed here
-        /// leaves state behind. Every path
-        /// that replaces such a menu closes it here. True when one closed.
-        /// `agent` is the agent whose session picker counts, of any runtime's
-        /// agent type; an app without session pickers passes `{}`.
         pub fn closeQueryMenus(app: *App, agent: anytype, reason: []const u8) bool {
-            // `/settings` can hold an open `/model` list, so more than one can close.
             var closed: [std.enums.values(QueryMenu).len]QueryMenu = undefined;
             var closed_count: usize = 0;
             if (comptime @hasField(App, "input_runtime") and @hasField(@TypeOf(app.input_runtime), "settings_menu")) {
@@ -1557,7 +1479,6 @@ pub fn Handlers(comptime App: type) type {
                 }
             }
             if (closed_count > 0) {
-                // Sized for all five names and their commas, so it always fits.
                 var names: [query_menu_names_max_len]u8 = undefined;
                 var len: usize = 0;
                 for (closed[0..closed_count], 0..) |menu, index| {
@@ -1571,12 +1492,6 @@ pub fn Handlers(comptime App: type) type {
                 }
                 clearClosedMenuQuery(app, reason, names[0..len]);
             }
-            // A model picker that set the person's draft aside (Ctrl+P, in its
-            // catalog or its inline stages, or the picker opened for an
-            // agent's model) closes here too, and the draft comes back once.
-            // Left set aside, the next key or paste would be dropped to bring
-            // it back (`settleModelPickerDraft`), and Ctrl+C would back out of
-            // a picker that is no longer open.
             const gave_back = giveBackModelPickerDraft(app, reason);
             return closed_count > 0 or gave_back;
         }
@@ -1588,10 +1503,6 @@ pub fn Handlers(comptime App: type) type {
             break :blk total;
         };
 
-        /// Clears the composer that a closed menu searched with, so its query
-        /// is never kept as the draft. Only for menus that a typed command
-        /// opens over an empty composer and that set no draft aside: no
-        /// shortcut opens them over a draft (`command_router.chordCommandRoute`).
         fn clearClosedMenuQuery(app: *App, reason: []const u8, menu: []const u8) void {
             debug_trace.logf("input", "menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{ reason, menu, app.input_runtime.edit_state.input.items.len });
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
@@ -1678,7 +1589,6 @@ pub fn Handlers(comptime App: type) type {
         fn commandHandleSettings(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (std.mem.trim(u8, rest, " \t").len == 0) {
-                // A settings file that does not load gets the text status, which names the error.
                 var settings = config_runtime.loadMergedSettings(app.alloc, app.workspace_root) catch {
                     try session_commands.Commands(App).handleSettings(app, rest);
                     return;
@@ -1694,8 +1604,6 @@ pub fn Handlers(comptime App: type) type {
 
         fn commandShowCredits(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            // The lookup runs in a `std.Io` task so a slow Gateway or issuer
-            // never holds the input loop; `collectCreditsFacts` writes its result.
             if (comptime @hasField(App, "credits_lookup") and !@import("builtin").single_threaded) {
                 return startCreditsLookup(app);
             }
@@ -1718,8 +1626,6 @@ pub fn Handlers(comptime App: type) type {
         };
 
         fn creditsLookupArgs(app: *App) CreditsLookupArgs {
-            // A due token still names the session; the task renews it before
-            // asking for credits.
             const queued = app.auth.queuedPromptCredential();
             const source = app.auth.credentialSource();
             const renewal: ?credits_lookup.Renewal = if (source) |active|
@@ -1760,15 +1666,11 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
-        /// Writes the `/credits` result once its background lookup finishes,
-        /// after adopting a credential the lookup renewed.
         pub fn collectCreditsFacts(app: *App) !void {
             if (comptime !@hasField(App, "credits_lookup")) return;
             var result = app.credits_lookup.take() orelse return;
             defer result.deinit();
             if (result.renewed) |*renewed| try app.adoptRenewedCredential(renewed);
-            // A reply that started before the credential changed says
-            // nothing about the current team's Token Pass.
             const current = result.epoch == tokenPassEpoch(app);
             if (!current) debug_trace.logf("credits", "token pass reply ignored reason=credential_changed", .{});
             try writeCreditsNotice(app, result.snapshot, if (current) .current_credential else .earlier_credential);
@@ -1779,17 +1681,11 @@ pub fn Handlers(comptime App: type) type {
             return app.model_cache.token_pass_epoch;
         }
 
-        /// Which credential a credits reply belongs to.
         const ReplyFor = enum {
-            /// The credential fx uses now: the reply may update Token Pass state.
             current_credential,
-            /// An earlier credential: show the reply, but it says nothing
-            /// about the current team.
             earlier_credential,
         };
 
-        /// Writes the credits notice, and records what it says about Token
-        /// Pass when it belongs to the current credential.
         fn writeCreditsNotice(app: *App, snapshot: output_contracts.CreditsSnapshot, reply_for: ReplyFor) !void {
             const text = snapshot.renderInteractiveBody(app.alloc) catch {
                 try app.writeDomainNotice(.{
@@ -1811,8 +1707,6 @@ pub fn Handlers(comptime App: type) type {
                     if (token_pass_check.answerOf(snapshot)) |answer| {
                         token_pass_runtime.Runtime(App).record(app, answer, "credits");
                     } else if (app.model_cache.tokenPassStatus() == .active) {
-                        // The team uses Token Pass, but this reply does not
-                        // mention Token Pass: point at the tab that has it.
                         try app.writeDomainNotice(.{
                             .topic = "credits",
                             .tone = .neutral,
@@ -2086,8 +1980,6 @@ fn handleRenameCommand(app: anytype, rest: []const u8) !void {
     const App = @TypeOf(app.*);
     const SessionRuntime = app_session_runtime.Runtime(App);
     const agent = agents.screenAgentOf(app);
-    // A rename to the current title is still saved, so it pins the title;
-    // only the notice changes.
     const previous_title: ?[]u8 = if (SessionRuntime.cachedSessionTitle(agent)) |title|
         try app.alloc.dupe(u8, title)
     else
@@ -2095,7 +1987,6 @@ fn handleRenameCommand(app: anytype, rest: []const u8) !void {
     defer if (previous_title) |title| app.alloc.free(title);
     SessionRuntime.renameActiveSession(app, agent, rest) catch |err| {
         if (err == error.EmptyTitle) {
-            // Usage lines name the command; a topic tag would repeat it.
             try app.writeDomainNotice(
                 .{ .topic = "", .tone = .@"error", .body = "usage: /rename <title>" },
                 true,
@@ -2163,7 +2054,6 @@ fn statuslineItemForSetting(setting: settings_catalog.SettingId) ?config_runtime
     };
 }
 
-/// The setting a statusline item is.
 fn statuslineSetting(item: config_runtime.StatuslineItem) settings_catalog.SettingId {
     return switch (item) {
         .context => .statusline_context,
@@ -2203,7 +2093,6 @@ fn applyStatuslineItem(
     enabled: bool,
     feedback: StatuslineFeedback,
 ) !void {
-    // Every statusline write passes here, so one check covers the settings menu and the command.
     if (enabled != statuslineItemEnabled(app, item)) {
         const text = onOffText(enabled);
         if (try app_agent_runtime.holdScreenConfigChange(app, .{
@@ -2218,7 +2107,6 @@ fn applyStatuslineItem(
     try applyStatuslineItemNow(app, item, enabled, feedback);
 }
 
-/// The statusline write itself, once no hook holds it: sets the item, saves it, and reports it as `feedback` says.
 fn applyStatuslineItemNow(app: anytype, item: config_runtime.StatuslineItem, enabled: bool, feedback: StatuslineFeedback) !void {
     const runtime_changed = assignStatuslineItem(app, item, enabled);
     const patch: config_runtime.UserSettingsPatch = .{
@@ -2285,7 +2173,6 @@ fn parseSoundLevel(value: []const u8) ?SoundLevel {
 fn handleNotificationsCommand(app: anytype, rest: []const u8) !void {
     const current = app.notificationPreferences();
     const level: SoundLevel = switch (parseSoundCommand(rest)) {
-        // Bare /sound toggles sound on/off; max is only ever explicit.
         .toggle => if (current.turn_end) .off else .on,
         .set => |value| value,
         .invalid => {
@@ -2303,7 +2190,6 @@ fn handleNotificationsCommand(app: anytype, rest: []const u8) !void {
     const runtime_changed = sound_on != current.turn_end or
         sound_on != current.attention_required or
         max != current.max;
-    // Only a change to the sound levels asks the hooks. The old level is the one the preferences show.
     const previous: SoundLevel = if (!current.turn_end) .off else if (current.max) .max else .on;
     if (runtime_changed and try app_agent_runtime.holdScreenConfigChange(app, .{
         .setting = .sound_level,
@@ -2315,7 +2201,6 @@ fn handleNotificationsCommand(app: anytype, rest: []const u8) !void {
     try applySoundLevelNow(app, level);
 }
 
-/// The sound level itself, once no hook holds it: sets the notification preferences, saves them, and names the level.
 fn applySoundLevelNow(app: anytype, level: SoundLevel) !void {
     const sound_on = level != .off;
     const max = level == .max;
@@ -2338,8 +2223,6 @@ fn applySoundLevelNow(app: anytype, level: SoundLevel) !void {
             failure.cleanup,
             runtime_changed,
         ),
-        // announce_commit=false drops the routine "saved" line (the state
-        // notice below covers it, matching /fast) but keeps warnings.
         .outcome => |outcome| _ = try session_commands.reportUserSettingsCommit(
             app,
             "sound",
@@ -2361,8 +2244,6 @@ pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
     return settingsCatalogSnapshotFrom(app, null);
 }
 
-/// The settings snapshot. `screen_capabilities` is the screen model's capabilities when the caller already read them, or
-/// null to read them here.
 pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_capabilities.Capabilities) settings_catalog.Snapshot {
     const App = @TypeOf(app.*);
     var snapshot: settings_catalog.Snapshot = .{};
@@ -2524,8 +2405,6 @@ fn onOffValue(value: []const u8) !bool {
     return parseOnOff(value) orelse error.InvalidSettingsCatalogValue;
 }
 
-// The apply step of each on/off setting, once no hook holds it. The synchronous path and the gate's finish both call these.
-
 fn applyCollapseToolCallsNow(app: anytype, enabled: bool) !void {
     const runtime_changed = enabled != app.shell.collapse_tool_calls;
     if (runtime_changed) {
@@ -2554,7 +2433,6 @@ fn applySlashMenuCategoriesNow(app: anytype, enabled: bool) !void {
     try persistUserPreferences(app, "slash menu categories", .{ .slash_menu_categories = enabled }, runtime_changed);
 }
 
-/// Whether session titles are on. An App without that setting always titles its sessions.
 fn sessionTitlesEnabled(app: anytype) bool {
     if (comptime @hasField(@TypeOf(app.*), "session_title_generation")) return app.session_title_generation;
     return true;
@@ -2578,9 +2456,6 @@ fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
     }
 }
 
-/// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the change still
-/// reaches the agent it was made for (`gatedTarget`) and no hook refused it; a drop names its cause. A model pick's
-/// effort, once allowed, changes its model too.
 pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
     const Notices = app_permission_runtime.Runtime(@TypeOf(app.*));
     const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
@@ -2597,13 +2472,10 @@ pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !vo
         .cancelled => Notices.writeChangeNotice(app, "The setting change was cancelled. Its hooks were stopped."),
     }
     app_agent_runtime.showHookNotices(app, taken.result.notices, "ConfigChange");
-    // A refused or stopped pick changes nothing: its picker ended when it was submitted.
     if (taken.result.outcome != .allowed) return;
     const change = taken.change.setting;
     if (change.picked) |pick| {
-        // An effort check continues the pick to its speed check and then the model. A speed check goes straight to the model.
         const effort = change.effort orelse return error.MissingPickedEffort;
-        // The pick carries its own target, the agent its check started for.
         if (change.setting == .effort) {
             return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort, null);
         }
@@ -2612,7 +2484,6 @@ pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !vo
     try applySettingFromGate(app, change);
 }
 
-/// The apply step of a setting after its hooks allowed it: the same steps the synchronous path takes.
 fn applySettingFromGate(app: anytype, change: setting_change.SettingChange) !void {
     switch (change.setting) {
         .statusline_context, .statusline_session, .statusline_workspace => try applyStatuslineItemNow(
@@ -2757,7 +2628,6 @@ test "quit command requests resume handoff before exit" {
     );
 }
 
-/// The parts of the App that `collectHookVerbFacts` reads and writes. `shown` joins every notice body with a newline.
 const HookJobFakeApp = struct {
     alloc: std.mem.Allocator,
     hook_job: app_hook_job_runtime.State = .{},
@@ -2793,7 +2663,6 @@ test "a /hook test whose cancel flag lands after its last check shows the cancel
     try app.hook_job.start(home, home, true, &test_words);
     const job = app.hook_job.job.?;
     if (!waitFor(&job.done, 5000)) return error.JobDidNotFinish;
-    // The run printed its result, and Esc's flag arrives before the tick takes the job: the window the fix closes.
     job.cancel.store(true, .seq_cst);
     try std.testing.expect(std.mem.find(u8, app.hook_job.finished().?.out, "No hook matched") != null);
 
@@ -3032,8 +2901,6 @@ test "credits command renders through the composed provider" {
     try std.testing.expectEqualStrings("balance=10", app.notice_body.items);
 }
 
-/// An app whose `/credits` lookup answers that the team has Token Pass, for
-/// the credential epoch in `collectCreditsFacts`.
 const TokenPassReplyFakeApp = struct {
     const FakeModelCache = struct {
         token_pass_epoch: u32 = 0,
@@ -3081,7 +2948,6 @@ const TokenPassReplyFakeApp = struct {
         self.notices += 1;
     }
 
-    /// Starts a `/credits` lookup for the current credential.
     fn startLookup(self: *TokenPassReplyFakeApp) !void {
         try std.testing.expectEqual(credits_lookup.Start.started, try self.credits_lookup.start(
             self.creditsProvider(),
@@ -3091,7 +2957,6 @@ const TokenPassReplyFakeApp = struct {
         ));
     }
 
-    /// Runs the event loop's credits step until the lookup's reply is taken.
     fn collectReply(self: *TokenPassReplyFakeApp) !void {
         while (self.credits_lookup.task != null) {
             try Handlers(TokenPassReplyFakeApp).collectCreditsFacts(self);
@@ -3106,11 +2971,9 @@ test "a Token Pass reply for an earlier credential does not speak for the curren
     defer app.deinit();
 
     try app.startLookup();
-    // A login or team change while the lookup runs moves to a new epoch.
     app.model_cache.token_pass_epoch += 1;
     try app.collectReply();
 
-    // The reply still shows, but it records nothing for the new team.
     try std.testing.expectEqual(token_pass.Status.unknown, app.model_cache.tokenPassStatus());
     try std.testing.expect(app.notices >= 1);
     try std.testing.expectEqual(@as(usize, 1), app.fetches.load(.seq_cst));

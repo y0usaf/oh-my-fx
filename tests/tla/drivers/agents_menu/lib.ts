@@ -1,30 +1,3 @@
-// The built fx, driven through the agent list in tmux, as the model in
-// tests/tla/agents_menu/spec/AgentsMenu.tla sees it.
-//
-// A world is one fx process with `instances` instances started together
-// (FX_TEST_INSTANCES) and, under the first, the subagents `subs`, which the
-// first instance's opening turn starts through the subagent tool. A local
-// fake gateway holds each subagent's turn until the driver releases it, so
-// the driver decides when one finishes work and the list reorders.
-//
-// `observe` reads the model's variables from what the person sees and what fx
-// logs: the list is open while its hint row shows, its rows and highlight come
-// from the pane (the highlighted row is drawn bold), an armed close shows its
-// warning in the hint row, the composer holds a search while the hint row
-// offers `esc clear`, and the agent on screen is the last one the trace log's
-// `agent_switched` names.
-// With a search, the rows are the matches, and the ones the search hides are
-// the open agents the last full list showed and the pane does not. With no
-// match there is no row, so the highlight is the agent on screen, as the model
-// keeps it. The agent the list opened on, which Esc goes back to, is what was
-// on screen when it opened, until it closes. `run` and `pressed` are the one
-// part no pane shows: which close key, Backspace ("bs") or forward Delete
-// ("del"), the driver pressed last, and whose run of presses has edited the
-// search since another key. They come from the keys the driver sends, so TLC
-// checks what the binary did against what was pressed.
-// The model names instances i1, i2, ... in launch order and subagents by their
-// own names. An instance's row is named `fx N` by its place among the open
-// instances, or `main` when it is the only one.
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,7 +6,6 @@ import { binary, targetHelpers, worktree } from "../lib/context";
 export const NONE = "none";
 export const LIST_HINT = "enter switch";
 export const ARMED_HINT = "press delete again to close this";
-/// The hint row while the composer, the list's search box, holds a search.
 export const SEARCH_HINT = "esc clear";
 
 export type State = {
@@ -45,25 +17,19 @@ export type State = {
   origin: string;
   searching: boolean;
   hidden: string[];
-  /// The close key whose run has edited the search, or NONE.
   run: string;
-  /// The close key the step pressed, or NONE.
   pressed: string;
   act: string;
 };
 
-/// The close keys: Backspace and forward Delete.
 export type CloseKey = "bs" | "del";
 export const CLOSE_KEYS: CloseKey[] = ["bs", "del"];
 const KEY_NAMES: Record<CloseKey, string> = { bs: "BSpace", del: "DC" };
 
-/// Letters a search types: each is in some agent's name, title, or purpose
-/// (a subagent's purpose is its task, `AM_TASK_<name> wait`) and not in others'.
 export const SEARCH_LETTERS = ["a", "b", "e", "f", "g", "l", "m", "p", "t", "x", "z"];
 
 export type WorldOptions = { instances: number; subs: string[]; width?: number; height?: number; label: string };
 
-/// A seeded, replayable random source (mulberry32).
 export function seeded(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -90,8 +56,6 @@ function userTexts(body: string): string[] {
   });
 }
 
-/// The list's rows from a capture with escapes: each row's name and whether
-/// it is drawn selected, as tests/e2e/tui-host-instances.test.ts reads them.
 export function listRows(paneEscapes: string): Array<{ name: string; instance: boolean; selected: boolean }> {
   const rows: Array<{ name: string; instance: boolean; selected: boolean }> = [];
   for (const line of paneEscapes.split("\n")) {
@@ -102,12 +66,6 @@ export function listRows(paneEscapes: string): Array<{ name: string; instance: b
   return rows;
 }
 
-/// Each row's state as the open list draws it, "working" or "idle": a
-/// subagent that finished counts as idle whether or not the person has seen it
-/// (the list calls that "finished"). Any other state, such as one that waits
-/// for an approval, or one whose last turn failed or was stopped, is an error
-/// here, since the drivers that read it start no such agent.
-/// A working row's time, such as "working 3s", is part of its state.
 export function listStates(paneEscapes: string): Array<{ name: string; instance: boolean; state: "working" | "idle" }> {
   const rows: Array<{ name: string; instance: boolean; state: "working" | "idle" }> = [];
   for (const line of paneEscapes.split("\n")) {
@@ -126,11 +84,8 @@ export function listStates(paneEscapes: string): Array<{ name: string; instance:
 export class World {
   readonly instances: string[];
   readonly subs: string[];
-  /// The instances still open, in launch order.
   alive: string[];
-  /// Subagents whose turn the gateway still holds.
   working: Set<string>;
-  /// fx's agent id for each model name, learned in `calibrate`.
   ids = new Map<string, string>();
   names = new Map<string, string>();
   state!: State;
@@ -141,11 +96,8 @@ export class World {
   private workspace = "";
   private holds = new Map<string, ReturnType<typeof held>>();
   private traceMark = 0;
-  /// The length of the draft each agent's composer holds from pastes.
   private drafts = new Map<string, number>();
   steps: State[] = [];
-  /// How many letters the search box holds, as the driver typed and erased
-  /// them, so a held key can clear it and go on.
   searchLength = 0;
 
   constructor(readonly options: WorldOptions, readonly out: string) {
@@ -243,7 +195,6 @@ export class World {
     return existsSync(this.tracePath) ? readFileSync(this.tracePath, "utf8").split("\n") : [];
   }
 
-  /// fx's id for the agent each `agent_switched` names, last first.
   private switchedIds(lines = this.trace()): string[] {
     const ids: string[] = [];
     for (const line of lines) {
@@ -265,8 +216,6 @@ export class World {
     for (const key of keys) await this.session.sendKeys(key);
   }
 
-  /// Waits until a trace event in `events` lands after the last mark, or
-  /// `ms` passes, then until the pane holds still.
   async settle(events: string[], ms = 3_000) {
     const deadline = Date.now() + ms;
     while (events.length > 0 && Date.now() < deadline) {
@@ -287,8 +236,6 @@ export class World {
     this.traceMark = this.trace().length;
   }
 
-  /// The model name of an instance row named `name`: `fx N` is the N-th
-  /// open instance, and `main` the only one.
   private instanceOf(name: string): string {
     const number = name === "main" ? 1 : Number(name.slice(3));
     const id = this.alive[number - 1];
@@ -296,7 +243,6 @@ export class World {
     return id;
   }
 
-  /// The model's variables as the binary shows them now.
   async observe(act: string): Promise<State> {
     const escapes: string = await this.session.capturePaneEscapes();
     const plain = escapes.replace(/\x1b\[[0-9;]*m/g, "");
@@ -310,7 +256,6 @@ export class World {
       const rows = listRows(escapes);
       const shown = rows.map((row) => (row.instance ? this.instanceOf(row.name) : row.name));
       if (searching) {
-        // The search hides rows only; the full order is the last one shown.
         if (shown.some((name) => !order.includes(name)) || shown.join() !== order.filter((name) => shown.includes(name)).join()) {
           throw new Error(`the search shows ${JSON.stringify(shown)}, not a part of ${JSON.stringify(order)}:\n${plain}`);
         }
@@ -329,15 +274,10 @@ export class World {
     const armed = open && plain.includes(ARMED_HINT) ? sel : NONE;
     const before = this.state?.origin ?? NONE;
     const origin = !open ? NONE : act === "open" ? onScreen : order.includes(before) ? before : NONE;
-    // A step that presses a close key says so after this; any other step
-    // leaves the run as it was, and a closed list has none.
     const run = open ? (this.state?.run ?? NONE) : NONE;
     return { order, onScreen, open, sel, armed, origin, searching, hidden, run, pressed: NONE, act };
   }
 
-  /// Learns fx's id for every agent by switching to each row with Enter,
-  /// then comes back to the first instance with the list closed. Runs
-  /// before a trace starts, so the walk itself never relies on it.
   async calibrate(): Promise<string[]> {
     this.names.set("main", "i1");
     this.ids.set("i1", "main");
@@ -368,7 +308,6 @@ export class World {
       }
       await this.session.waitForPane((pane: string) => !pane.includes(LIST_HINT), 10_000);
     }
-    // Back to the first instance.
     await this.keys("C-x");
     await this.session.waitForText(LIST_HINT, 10_000);
     await this.moveTo(0);
@@ -382,7 +321,6 @@ export class World {
     return order;
   }
 
-  /// Moves the open list's highlight to row `index`, from wherever it opened.
   private async moveTo(index: number) {
     const from = listRows(await this.session.capturePaneEscapes()).findIndex((row) => row.selected);
     if (from < 0) throw new Error("the open list highlights no row");
@@ -404,13 +342,11 @@ export class World {
     }
   }
 
-  /// Lets subagent `sub`'s held turn finish.
   release(sub: string) {
     this.holds.get(sub)?.release();
     this.working.delete(sub);
   }
 
-  /// Waits until the open list shows subagent `sub` no longer working.
   async waitIdle(sub: string, ms = 15_000) {
     const deadline = Date.now() + ms;
     for (;;) {
@@ -423,7 +359,6 @@ export class World {
     }
   }
 
-  /// Records `next` as the world's new state, and a step when it changed.
   record(next: State) {
     const same = JSON.stringify({ ...next, act: "" }) === JSON.stringify({ ...this.state, act: "" });
     this.state = next;
@@ -435,13 +370,10 @@ export class World {
     return (await this.session.capturePane()) as string;
   }
 
-  /// The pane with its escapes, as `listRows` and `listStates` read it.
   async captureEscapes(): Promise<string> {
     return (await this.session.capturePaneEscapes()) as string;
   }
 
-  /// Pastes `text`, which closes the list and lands in the composer of the
-  /// agent on screen.
   async paste(text: string) {
     await this.session.pasteText(text);
     this.drafts.set(this.state.onScreen, (this.drafts.get(this.state.onScreen) ?? 0) + text.length);
@@ -451,8 +383,6 @@ export class World {
     await this.session.sendLiteral(text);
   }
 
-  /// Runs slash command `text` on the agent on screen, after erasing the
-  /// draft a paste left there.
   async command(text: string) {
     for (let left = this.drafts.get(this.state.onScreen) ?? 0; left > 0; left -= 1) await this.session.sendKeys("BSpace");
     this.drafts.delete(this.state.onScreen);
@@ -460,15 +390,11 @@ export class World {
     await this.session.sendText(text);
   }
 
-  /// Whether the composer of the agent on screen holds a draft, so Down no
-  /// longer opens the list.
   hasDraft(): boolean {
     return (this.drafts.get(this.state.onScreen) ?? 0) > 0;
   }
 }
 
-/// One step of the person or the environment, and the trace events that
-/// mark it done.
 export const STEP_EVENTS: Record<string, string[]> = {
   open: ["agents_menu_opened"],
   down: ["agents_menu_previewed"],
@@ -479,54 +405,35 @@ export const STEP_EVENTS: Record<string, string[]> = {
   search: ["agents_menu_search"],
   arm: ["agents_menu_close_armed"],
   delete: ["subagent_closed", "instance_closed"],
-  // A press that goes on past an emptied search is left alone; before fx did
-  // that, it armed the close instead.
   ignored: ["agents_menu_close_ignored", "agents_menu_close_armed"],
   run: ["agents_menu_search"],
   slash_close: ["instance_closed"],
 };
 
-/// Drops instance `target` and, with the first, its subagents, from what the
-/// world knows is open.
 function closeInstance(world: World, target: string) {
   world.alive = world.alive.filter((id) => id !== target);
-  // Its subagents close with it; every subagent here is the first's.
   if (target === "i1") world.working.clear();
 }
 
-/// `key` sent `count` times in one write, as a held key repeats it: fx reads
-/// them one after the other with nothing between.
 function burst(key: string, count: number): string {
   return Array.from({ length: count }, () => key).join(" ");
 }
 
-/// The close key a press arms or closes with: not the one whose run has
-/// edited the search, which that run would leave unpressed.
 function freshCloseKey(world: World, random: () => number): CloseKey {
   const keys = CLOSE_KEYS.filter((key) => key !== world.state.run);
   return keys[Math.floor(random() * keys.length)]!;
 }
 
-/// Performs one model action on the binary and returns what it shows after.
-///
-/// Besides the model's steps there are two the person takes with a close key:
-/// `run` holds Backspace, or Delete with the cursor at the start, down through
-/// the whole search and past it, in one write; and `ignored` presses the key
-/// of a run that emptied the search once more.
 export async function perform(world: World, act: string, random: () => number): Promise<State> {
   world.mark();
   const before = world.state;
-  // The close key the step pressed, and the run it leaves, when the step is
-  // one of the close key's; any other step ends a run.
   let pressed: CloseKey | null = null;
   let run: string | null = null;
   switch (act) {
-    // Down opens the list only from an empty composer.
     case "open": await world.keys(random() < 0.5 || world.hasDraft() ? "C-x" : "Down"); break;
     case "down": await world.keys("Down"); break;
     case "up": await world.keys("Up"); break;
     case "enter": await world.keys("Enter"); break;
-    // Esc with a search clears it instead.
     case "back": await world.keys(random() < 0.5 && !world.state.searching ? "Escape" : "C-x"); break;
     case "close": await world.paste("am-paste "); break;
     case "search": {
@@ -548,7 +455,6 @@ export async function perform(world: World, act: string, random: () => number): 
     case "run": {
       const key: CloseKey = random() < 0.5 ? "bs" : "del";
       const extra = 1 + Math.floor(random() * 4);
-      // Delete takes text from the cursor on, so the cursor goes to the start.
       if (key === "del") await world.keys(burst("Left", world.searchLength));
       await world.keys(burst(KEY_NAMES[key], world.searchLength + extra));
       pressed = key;
@@ -580,8 +486,6 @@ export async function perform(world: World, act: string, random: () => number): 
       const target = world.state.onScreen;
       await world.command("/close");
       closeInstance(world, target);
-      // The list is closed, so the pane shows no rows: the order is the last
-      // full one without what closed.
       const gone = target === "i1" ? [target, ...world.subs] : [target];
       world.state = { ...world.state, order: world.state.order.filter((name) => !gone.includes(name)) };
       break;
@@ -589,18 +493,13 @@ export async function perform(world: World, act: string, random: () => number): 
     default: throw new Error(`no binary step for ${act}`);
   }
   await world.settle(STEP_EVENTS[act] ?? []);
-  // A run is a search edit to the model, whatever its length.
   const shown = await world.observe(act === "run" ? "search" : act);
   if (!shown.searching) world.searchLength = 0;
-  // Every other key a step presses ends the run.
   if (pressed === null) return { ...shown, run: NONE, pressed: NONE };
-  // A press that arms or closes ends the run of the other key and goes on
-  // with its own; an edit or a press left alone sets it.
   const left = run ?? (before.run === pressed ? pressed : NONE);
   return { ...shown, run: shown.open ? left : NONE, pressed };
 }
 
-/// TraceData.tla for TLC: the world's constants and every recorded trace.
 export function traceModule(world: World, traces: State[][]): string {
   const str = (value: string) => JSON.stringify(value);
   const seq = (items: string[]) => `<<${items.map(str).join(", ")}>>`;

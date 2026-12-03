@@ -44,13 +44,6 @@ pub fn Accepted(comptime Callback: type) type {
     };
 }
 
-/// Drains the listener's queued connections and returns the first callback the
-/// provider accepts, or null when no callback is ready during this poll.
-///
-/// Browsers may open an idle speculative connection or request unrelated paths
-/// before sending the redirect. Those connections must not close the listener
-/// or hold the real callback in the accept queue. Provider-specific parsing and
-/// error classification stay in the adapter passed by the caller.
 pub fn await(
     comptime Callback: type,
     comptime parse: fn (?*anyopaque, Allocator, []const u8) ParseResult(Callback),
@@ -63,7 +56,6 @@ pub fn await(
     return await_request(Callback, parse, alloc, listener, parser_context, .{ .caller = cancel_flag }, allowed_cors_origin, null);
 }
 
-/// Accept a browser form POST from one exact HTTPS bridge origin.
 pub fn await_form(
     comptime Callback: type,
     comptime parse: fn (?*anyopaque, Allocator, []const u8) ParseResult(Callback),
@@ -165,7 +157,6 @@ const Request = struct {
     cors_origin: ?[]const u8 = null,
 
     fn deinit(self: *Request, alloc: Allocator) void {
-        // The target can hold the authorization code.
         secret.zeroAndFree(alloc, self.target);
         self.* = undefined;
     }
@@ -217,8 +208,6 @@ fn requestReadable(
     }
 }
 
-/// Reads one bounded HTTP request, or returns null when the connection remains
-/// silent for the speculative-preconnect budget.
 fn readRequest(
     alloc: Allocator,
     stream: std.Io.net.Stream,
@@ -282,7 +271,6 @@ fn readRequest(
         const length = std.fmt.parseInt(usize, length_header, 10) catch return error.InvalidOAuthCallbackRequest;
         if (length == 0 or length > 8192) return error.OAuthCallbackRequestTooLarge;
         const body = try alloc.alloc(u8, length);
-        // The body holds the authorization code.
         defer secret.zeroAndFree(alloc, body);
         for (body) |*byte| {
             if (reader.interface.bufferedLen() == 0 and !try requestReadable(stream.socket.handle, cancel_flag, deadline_ms)) return null;
@@ -346,7 +334,6 @@ fn requestHeaderValue(headers: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// The fx logo's shapes on a 180 by 180 canvas.
 const logo_shapes = "<rect width=\"180\" height=\"180\" rx=\"37\" fill=\"#000\"/>" ++
     "<g transform=\"translate(34 33.95) scale(0.7186) translate(-166.241 0)\"><path fill=\"#fff\" d=\"" ++
     "M237.892 0C243.178 0 249.383 1.419 253.025 3.074L255.093 4.014L250.076 18.63L247.677 17.746" ++
@@ -730,9 +717,6 @@ test "browser callback survives unrelated requests before the redirect" {
     };
     const probe = CallbackProbe{ .port = port, .requests = &requests };
     const thread = try std.Thread.spawn(.{}, CallbackProbe.run, .{probe});
-    // A probe that connects after `await` gave up waits for an answer
-    // forever. Closing the listener first refuses or resets that connection,
-    // so the join ends.
     defer {
         listener.deinit(io_mod.getIo());
         listener_open = false;
@@ -826,7 +810,6 @@ const CorsCallbackProbe = struct {
 
         var read_buffer: [1024]u8 = undefined;
         var reader = stream.reader(io, &read_buffer);
-        // `readSliceShort` reads until `response` is full or the stream ends.
         return reader.interface.readSliceShort(response) catch return null;
     }
 
@@ -841,14 +824,8 @@ test "browser callback permits the xAI CORS private-network preflight" {
     defer if (listener_open) listener.deinit(io_mod.getIo());
 
     var probe = CorsCallbackProbe{ .port = listener.socket.address.getPort() };
-    // The probe's thread ends with this block, so the checks below read
-    // what it wrote only after it is gone, and an early return never leaves
-    // it running with a pointer to `probe`.
     {
         const thread = try std.Thread.spawn(.{}, CorsCallbackProbe.run, .{&probe});
-        // A probe that connects after `await` gave up waits for an answer
-        // forever. Closing the listener first refuses or resets that
-        // connection, so the join ends.
         defer {
             listener.deinit(io_mod.getIo());
             listener_open = false;
@@ -889,8 +866,6 @@ test "browser callback permits the xAI CORS private-network preflight" {
 }
 
 test "a callback request gives its target back without the authorization code" {
-    // Safe build modes overwrite every freed block, so this test tells a wipe
-    // from that overwrite only in ReleaseFast and ReleaseSmall builds.
     var scan: testing_allocator.ReleaseScan = .{ .needle = "AUTH_CODE_MARK" };
     const alloc = scan.allocator();
     var request: Request = .{
@@ -902,9 +877,6 @@ test "a callback request gives its target back without the authorization code" {
 }
 
 test "a form callback gives back no block that still holds the authorization code" {
-    // Safe build modes overwrite every block `free` gives back, so the request
-    // body's wipe shows only in ReleaseFast and ReleaseSmall builds. The
-    // decoded code shrinks by realloc, which shows in every mode.
     const oauth = @import("oauth.zig");
     var listener = try bindTestListener();
     var listener_open = true;
@@ -918,9 +890,6 @@ test "a form callback gives back no block that still holds the authorization cod
     const requests = [_][]const u8{request};
     const probe = CallbackProbe{ .port = port, .requests = &requests };
     const thread = try std.Thread.spawn(.{}, CallbackProbe.run, .{probe});
-    // A probe that connects after `await_form` gave up waits for an answer
-    // forever. Closing the listener first refuses or resets that connection,
-    // so the join ends.
     defer {
         listener.deinit(io_mod.getIo());
         listener_open = false;

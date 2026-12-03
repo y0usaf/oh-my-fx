@@ -1,12 +1,3 @@
-//! Binds an ACP session to the workspace its client names in `cwd`.
-//!
-//! The server's workspace starts as the directory `fx acp` was launched in.
-//! `session/new`, `session/load`, and `session/resume` may name a different
-//! absolute directory; that session then uses it for file access, shell
-//! commands, project instructions, project skills, project MCP servers, and
-//! its session record. Connection settings such as model, provider,
-//! credentials, and permission policy stay as resolved at `initialize`.
-
 const std = @import("std");
 const server = @import("server.zig");
 const host_target = @import("../core/hosts/target.zig");
@@ -28,8 +19,6 @@ pub const PrepareError = Allocator.Error || error{
     WorkspaceSettingsUnavailable,
 };
 
-/// A staged workspace for one session. Nothing on the server changes until
-/// `commit`, so a rejected request leaves the active session untouched.
 pub const Binding = struct {
     root: []u8,
     access: workspace_access.WorkspaceAccess,
@@ -54,8 +43,6 @@ pub fn prepareErrorMessage(err: PrepareError) []const u8 {
     };
 }
 
-/// Stages the workspace named by `cwd`. Returns null when `cwd` is absent,
-/// names the current workspace, or the host pins the workspace root.
 pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?[]const u8) PrepareError!?Binding {
     if (state.cfg.minimalKernel() or state.cfg.workspace_root_override != null) return null;
     const raw = params_raw orelse return null;
@@ -90,8 +77,6 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
     return .{ .root = root, .access = access, .skills = skills };
 }
 
-/// Saved directories come from the profile entry for the new root; command
-/// line directories and suppression apply to every session.
 fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const u8) PrepareError!workspace_access.WorkspaceAccess {
     var detailed = (if (state.cfg.home_override) |home|
         config_runtime.loadMergedSettingsDetailedFromHome(alloc, home, root)
@@ -120,9 +105,6 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
     };
 }
 
-/// Installs a staged workspace and leaves `binding` empty, so its owner may
-/// still call `deinit`. The previous session must already be released
-/// because it borrows the server's workspace root.
 pub fn commit(state: *server.ServerState, binding: *Binding) Allocator.Error!void {
     std.debug.assert(state.active_session == null);
     try state.skills.replaceLoadedWithMods(state.alloc, binding.skills.dir, binding.skills.skills, binding.skills.diagnostics, binding.skills.mod_pins);

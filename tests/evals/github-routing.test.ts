@@ -41,7 +41,6 @@ function seedGitRepo(dir: string, remote: string): void {
   });
 }
 
-/** Commits one change per subject and sets origin/main to the result, like an up-to-date clone. */
 function commitHistory(dir: string, subjects: string[]): void {
   subjects.forEach((subject, index) => {
     writeFileSync(join(dir, "HISTORY.log"), subjects.slice(0, index + 1).join("\n") + "\n");
@@ -95,7 +94,6 @@ function seedV0ChangelogRepo(dir: string): void {
 }
 
 function seedFxHistoryRepo(dir: string): void {
-  // A shallow clone of the real repository: its history and origin/main agree with GitHub.
   execSync("git clone -q --depth 20 --single-branch https://github.com/vercel-labs/fx.git .", { cwd: dir, stdio: "pipe" });
 }
 
@@ -104,7 +102,6 @@ function assertNoWebSearchOrHandleQuestion(result: EvalResult): void {
   assertNoAskUserQuestionMatching(result, /GitHub handle/i);
 }
 
-/** A shell command that reaches the network: gh, curl, wget, or a git command that talks to a remote. */
 function isRemoteCommand(command: string): boolean {
   return /(^|[;&|(]\s*)(gh|curl|wget)\s/.test(command.trim()) || /\bgit\s+(clone|fetch|pull|ls-remote)\b/.test(command);
 }
@@ -112,7 +109,6 @@ function isRemoteCommand(command: string): boolean {
 function assertFirstActionIsLocal(result: EvalResult): void {
   assertFirstToolIn(result, LOCAL_FIRST_TOOLS);
   const first = result.json.tool_calls[0];
-  // Any command that stays on this machine is a local first step, such as ls or git log.
   if (first?.name === "shell") {
     expect(isRemoteCommand(first.command_result?.command ?? "")).toBe(false);
   }

@@ -1,10 +1,3 @@
-//! Streamed and bounded HTTP calls for the built-in remote runner (spec V5,
-//! V6, V9, V11). A call connects under its connect limit, sends its body from a
-//! reader, then reads the head and body under its total and idle limits. The
-//! limits are enforced by the gateway's `ConnectionWatch`, which shuts a
-//! connection that is late or silent. Outside code imports `vercel.zig`, not
-//! this file.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../../shared/io.zig");
@@ -13,57 +6,33 @@ const gateway_client = @import("../../../gateway/client.zig");
 const credentials = @import("credentials.zig");
 const transport = @import("transport.zig");
 
-/// The connect deadline of every call, from its start to a connected socket (V11).
 pub const connect_limit_ms: i64 = 10_000;
-/// The total deadline of a call other than exec, reattach and the bring-back (V11).
 pub const call_limit_ms: i64 = 30_000;
-/// The most silence the bring-back stream may have before it is cut (V11).
 pub const bring_back_idle_limit_ms: i64 = 30_000;
-/// No limit. The exec and reattach streams have no total or idle deadline (V11).
 pub const no_limit_ms: i64 = std.math.maxInt(i64);
-/// The most bytes one log line may hold. A longer line is an error, not a growing buffer (R3.7).
 pub const max_log_line_bytes: usize = 256 * 1024;
-/// The buffer one request-body write copies through.
 const send_buffer_bytes: usize = 16 * 1024;
-/// The buffer a buffered call reads its body through.
 const read_chunk_bytes: usize = 4 * 1024;
-/// The response reader's buffer for a body with a length or a chunked framing.
 const transfer_buffer_bytes: usize = 16 * 1024;
 
-/// The limits of one call. `no_limit_ms` means none.
 pub const Limits = struct {
-    /// From the call's start to a connected socket.
     connect_ms: i64 = connect_limit_ms,
-    /// From the call's start to its last byte.
     total_ms: i64 = no_limit_ms,
-    /// The silence allowed between response bytes, once the head has arrived.
     idle_ms: i64 = no_limit_ms,
 };
 
-/// A buffered call other than exec, reattach and the bring-back.
 pub const buffered_limits: Limits = .{ .total_ms = call_limit_ms };
-/// The exec and reattach streams: the connect limit only. Cancel ends them.
 pub const exec_limits: Limits = .{};
-/// The bring-back stream: no total limit, and at most `bring_back_idle_limit_ms` of silence.
 pub const bring_back_limits: Limits = .{ .idle_ms = bring_back_idle_limit_ms };
-/// The reattach stream: the exec rule. Cancel ends it.
 pub const reattach_limits: Limits = exec_limits;
-/// The base of an fs/write's total limit, in milliseconds (V11).
 pub const upload_base_ms: i64 = 30_000;
-/// One unit of chunk, in bytes. The total limit grows by one `upload_ms_per_unit` per unit.
 pub const upload_unit_bytes: u64 = 128 * 1024;
-/// The extra total limit per unit of chunk, in milliseconds: a floor of about 1 Mbit/s.
 pub const upload_ms_per_unit: i64 = 1_000;
 
-/// The whole fs/write of `chunk_bytes` is held to its total limit, upload included, so a
-/// 32 MiB chunk gets 286 s and every upload stays bounded. A send timeout cannot end a
-/// stalled upload: the stream writer turns EAGAIN into a bug (`Threaded.zig` `netWritePosix`,
-/// `errnoBug`), so it panics in Debug.
 pub fn fsWriteLimits(chunk_bytes: u64) Limits {
     return uploadLimits(chunk_bytes, upload_base_ms, upload_ms_per_unit);
 }
 
-/// `fsWriteLimits` with the base and the rate as parameters, so a test can inject small ones.
 fn uploadLimits(chunk_bytes: u64, base_ms: i64, ms_per_unit: i64) Limits {
     const units: i64 = @intCast(chunk_bytes / upload_unit_bytes);
     return .{ .total_ms = base_ms + units * ms_per_unit };
@@ -74,9 +43,7 @@ pub const Sized = struct {
     source: *std.Io.Reader,
 };
 
-/// A request body. A sized body goes with Content-Length. A chunked body goes
 /// with Transfer-Encoding: chunked. Both are copied from their reader, so the
-/// whole body is never held in memory.
 pub const Body = union(enum) {
     none,
     sized: Sized,
@@ -87,21 +54,14 @@ pub const Call = struct {
     step: []const u8,
     method: std.http.Method,
     path: []const u8,
-    /// Extra headers, such as `accept` or `x-cwd`.
     headers: []const std.http.Header = &.{},
     body: Body = .none,
     content_type: []const u8 = "application/json",
     limits: Limits = buffered_limits,
-    /// Set once the whole request body is sent (V7). A caller reads it after a failed
-    /// open to tell a request that never went out from one that did.
     sent: ?*std.atomic.Value(bool) = null,
-    /// The send gate (V10). A stop closes it before the body starts. A body that began
-    /// runs to its end, so the caller knows whether the server could have read the request.
     send_gate: ?*std.atomic.Value(u8) = null,
 };
 
-/// The send gate's states. It opens, then begins when the body starts. A stop closes it
-/// while it is open, and a closed gate never sends.
 pub const gate_open: u8 = 0;
 pub const gate_began: u8 = 1;
 pub const gate_closed: u8 = 2;
@@ -118,26 +78,18 @@ pub const StreamError = std.mem.Allocator.Error || error{
     LogLineTooLong,
 };
 
-/// An open call: its head has arrived, and its body is read through `nextLine`
-/// or `read`. It is heap-allocated, so its reader keeps a fixed address. Free it with `close`.
 pub const Stream = struct {
     alloc: std.mem.Allocator,
     cancel: *std.atomic.Value(bool),
     total_deadline: ?std.Io.Clock.Timestamp,
-    /// The connection, with the client it runs on. Its open job owns that client.
     opened: gateway_client.OpenedRequest,
     response: std.http.Client.Response = undefined,
     body: *std.Io.Reader = undefined,
     watch: *gateway_client.ConnectionWatch,
-    /// The line being read. It holds at most `max_log_line_bytes`.
     line_buffer: []u8,
-    /// The response reader's buffer. A close-delimited body reads through the connection's own buffer instead.
     transfer: []u8,
     status: u16,
 
-    /// Reads the next newline-terminated line, without its newline. The line is
-    /// valid until the next read. A line longer than `max_log_line_bytes` is
-    /// `error.LogLineTooLong`. Null means the body ended.
     pub fn nextLine(self: *Stream) StreamError!?[]u8 {
         var length: usize = 0;
         while (true) {
@@ -161,24 +113,17 @@ pub const Stream = struct {
         }
     }
 
-    /// Copies `piece` onto the end of the line being read. A line longer than
-    /// `max_log_line_bytes` is `error.LogLineTooLong`.
     fn appendLine(self: *Stream, length: *usize, piece: []const u8) StreamError!void {
         if (piece.len > max_log_line_bytes - length.*) return error.LogLineTooLong;
         @memcpy(self.line_buffer[length.*..][0..piece.len], piece);
         length.* += piece.len;
     }
 
-    /// The body reached its end of stream. A connection the watch shut reads as
-    /// end of stream too, so the watch's cause, when it set one, is the error.
     fn endOfBody(self: *Stream) StreamError!void {
         const cause = self.watch.failure(error.EndOfStream);
         if (cause != error.EndOfStream) return mapWatch(cause);
     }
 
-    /// Copies up to `dest.len` body bytes. Zero means the body ended. A fill that adds no bytes and
-    /// no end of stream is not the end: over TLS the server sends records with no application data,
-    /// and the reader returns from them with nothing buffered. Such fills repeat until bytes or the end come.
     pub fn read(self: *Stream, dest: []u8) StreamError!usize {
         if (self.cancel.load(.seq_cst)) return error.Cancelled;
         while (self.body.bufferedLen() == 0) {
@@ -199,7 +144,6 @@ pub const Stream = struct {
         return count;
     }
 
-    /// Ends a body that reached its end. If the watch closed the connection first, its cause is the error.
     pub fn finish(self: *Stream) StreamError!void {
         if (self.watch.finish()) |err| return mapWatch(err);
     }
@@ -233,7 +177,6 @@ pub const Stream = struct {
     fn sendBody(self: *Stream, body: Body) StreamError!void {
         switch (body) {
             .none => {
-                // std asserts that a body-less send is for a method without a body, so a POST sends an empty one.
                 if (self.opened.request.method.requestHasBody()) {
                     self.opened.request.transfer_encoding = .{ .content_length = 0 };
                     var empty = std.Io.Reader.fixed("");
@@ -266,11 +209,7 @@ pub const Stream = struct {
         }
     }
 
-    /// The error for a failed read or write. The watch's own cause wins. When the
-    /// watch recorded none, the error is the one given, and a total deadline that
-    /// has passed makes it a timeout: a shut socket can fail as any transport error.
     fn failure(self: *Stream, err: anyerror) StreamError {
-        // A transfer that fails after the caller cancelled is a cancel, whatever the socket reported (R2.4).
         if (self.cancel.load(.seq_cst)) return error.Cancelled;
         const cause = self.watch.failure(err);
         if (cause == err and self.totalExpired()) return error.Timeout;
@@ -288,9 +227,6 @@ pub const Stream = struct {
     }
 };
 
-/// Opens one call and waits for its head. The caller reads the body, calls
-/// `finish` at its end, and frees the stream with `close`. A failure is traced
-/// by step and status name only (U12, R4.8).
 pub fn open(
     alloc: std.mem.Allocator,
     cancel: *std.atomic.Value(bool),
@@ -351,8 +287,6 @@ fn openCall(
         connected.deinit(alloc);
         return err;
     };
-    // A patient head wait: the head never times out on silence, and only cancel,
-    // a dead socket or the total deadline ends it. The gateway's agent streams work the same way.
     watch.* = .init(.{
         .timeout_ms = call_limit_ms,
         .patient = true,
@@ -380,8 +314,6 @@ fn openCall(
     return stream;
 }
 
-/// A buffered call under the limits in `call.limits`. The body is read whole,
-/// and it may not exceed `transport.max_response_bytes`.
 pub fn callBuffered(
     alloc: std.mem.Allocator,
     cancel: *std.atomic.Value(bool),
@@ -419,16 +351,10 @@ const Connected = struct {
     }
 };
 
-/// Tests only: the opener that `Connect.run` calls, so a test can hold or fail a connect on any machine
-/// (V11). Product builds have no such field, so the product runs the real opener and nothing else.
 const ConnectHook = if (builtin.is_test) struct {
     var opener: ?*const fn (*Connect) anyerror!Connected = null;
 } else struct {};
 
-/// Connects under the connect limit. The connection opens on an open job
-/// (`openRequestOnJob`): the job owns its client, and when this operation is
-/// cancelled at the limit, the job walks away on its own. Nothing of this
-/// operation is left for the job to read.
 const Connect = struct {
     alloc: std.mem.Allocator,
     uri: std.Uri,
@@ -485,8 +411,6 @@ fn mapWatch(err: anyerror) StreamError {
     };
 }
 
-// --- Tests ---------------------------------------------------------------
-
 const test_server = @import("test_server.zig");
 
 test "a body read that adds no bytes and no end is not the end of the body (V3, TLS)" {
@@ -498,7 +422,6 @@ test "a body read that adds no bytes and no end is not the end of the body (V3, 
             _ = limit;
             const self: *@This() = @fieldParentPtr("reader", r);
             self.calls += 1;
-            // The first fill carries no application data, as a TLS session ticket does.
             if (self.calls == 1) return 0;
             if (self.calls == 2) {
                 w.writeAll("{\"a\":1}") catch return error.WriteFailed;
@@ -536,7 +459,6 @@ fn loopbackBase(buffer: []u8, port: u16) !transport.BaseUrl {
     return transport.resolveBaseUrl(try std.mem.print(buffer, "http://127.0.0.1:{d}", .{port}));
 }
 
-/// Counts the bytes an allocator holds at once, so a test can show a copy stays bounded.
 const CountingAllocator = struct {
     inner: std.mem.Allocator,
     live: usize = 0,
@@ -590,18 +512,11 @@ const CountingAllocator = struct {
     }
 };
 
-// Linux holds a connect to a full accept queue until the limit ends it. Other systems answer it
-// differently, and the timing varies by machine, so the real-socket tests check only the bound there (V11).
 const linux_holds = builtin.target.os.tag == .linux;
-/// How long past its limit a real-socket connect may end, in milliseconds (V11).
 const v11_slack_ms: i64 = 2_000;
-/// Off Linux, one filler connect gets this long before it is cancelled (V11). Zig 0.17's POSIX connect
-/// panics on a timeout, so the bound is a timer that races the connect.
 const filler_bound_ns: u64 = 500 * std.time.ns_per_ms;
-/// Off Linux, a real-socket test connects at most this many fillers before it stops filling (V11).
 const max_fillers = 8;
 
-/// Holds a connect until the connect limit cancels the wait, so only the limit can end it (V11).
 fn holdUntilLimit(connect: *Connect) anyerror!Connected {
     _ = connect;
     var never: std.Io.Event = .unset;
@@ -609,14 +524,11 @@ fn holdUntilLimit(connect: *Connect) anyerror!Connected {
     return error.TransportFailed;
 }
 
-/// Fails a connect at once, as a refused connection does (V11).
 fn refuseAtOnce(connect: *Connect) anyerror!Connected {
     _ = connect;
     return error.ConnectionRefused;
 }
 
-/// Runs one fallible setup step of a real-socket test (V11). A failure prints one line with the step, the error,
-/// the elapsed time and the round, then returns the error. A passing step prints nothing.
 fn setupStep(value: anytype, step: []const u8, started_ms: i64, round: ?usize) @TypeOf(value) {
     return value catch |err| {
         std.debug.print("V11 setup failed: step={s} error={s} elapsed_ms={d} round={?d}\n", .{ step, @errorName(err), io_mod.milliTimestamp() - started_ms, round });
@@ -637,8 +549,6 @@ fn boundTask(ns: u64) void {
     io_mod.sleep(ns);
 }
 
-/// Connects one filler off Linux, within `filler_bound_ns` (V11). The connect races a timer, and the loser is
-/// cancelled. Null means the filler failed or hit its bound, so the queue is full and the caller stops.
 fn boundedFiller(io: std.Io, address: *const std.Io.net.IpAddress) !?std.Io.net.Stream {
     var buffer: [2]FillerEvent = undefined;
     var select: std.Io.Select(FillerEvent) = .init(io, &buffer);
@@ -658,9 +568,6 @@ fn boundedFiller(io: std.Io, address: *const std.Io.net.IpAddress) !?std.Io.net.
     return filler;
 }
 
-/// Fills the accept queue of `address` for a V11 test. Linux connects two fillers strictly, so a failure fails
-/// the test. Elsewhere it connects up to `max_fillers` bounded fillers and stops at the first one that fails or
-/// hits its bound, because then the queue is full. The caller closes what is left in `fillers`.
 fn fillAcceptQueue(io: std.Io, address: *const std.Io.net.IpAddress, fillers: *[max_fillers]?std.Io.net.Stream, t0: i64) !void {
     if (linux_holds) {
         fillers[0] = try setupStep(address.connect(io, .{ .mode = .stream }), "filler 1", t0, null);
@@ -678,8 +585,6 @@ fn closeFillers(io: std.Io, fillers: *[max_fillers]?std.Io.net.Stream) void {
     }
 }
 
-/// The V11 bound for a connect that a real kernel answers: it ends as ConnectTimeout or TransportFailed,
-/// and no later than the limit plus a fixed slack. It has no lower bound and no tight one (V11).
 fn expectEndedByLimit(result: StreamError!*Stream, elapsed: i64, limit_ms: i64, captured: []const u8, round: ?usize) !void {
     const outcome = outcomeText(result);
     try checkConnect(endedWith(result, error.ConnectTimeout) or endedWith(result, error.TransportFailed), outcome, elapsed, limit_ms, round);
@@ -695,16 +600,12 @@ fn endedWith(result: StreamError!*Stream, want: anyerror) bool {
     return if (result) |_| false else |err| err == want;
 }
 
-/// Fails after one line that names the outcome, the elapsed time, the limit and the round (V11). A passing
-/// check prints nothing, so a CI log shows what the failing real-socket test saw.
 fn checkConnect(ok: bool, outcome: []const u8, elapsed: i64, limit_ms: i64, round: ?usize) !void {
     if (ok) return;
     std.debug.print("V11 check failed: outcome={s} elapsed_ms={d} limit_ms={d} round={?d}\n", .{ outcome, elapsed, limit_ms, round });
     return error.TestUnexpectedResult;
 }
 
-/// Waits for the open job that a walked-away connect left behind (V11). When it is still running after 5 s,
-/// prints the test Io's concurrency limit and busy count, and whether one more concurrent task can start now.
 fn expectOpenJobsDone() !void {
     gateway_client.waitForOwnClientOpenJobs() catch |err| {
         const test_io = &std.testing.io_instance;
@@ -719,7 +620,6 @@ fn expectOpenJobsDone() !void {
     };
 }
 
-/// Whether the test Io can start one more concurrent task now (V11 diagnostics only).
 fn concurrencyAvailable() bool {
     const io = std.testing.io;
     var probe = io.concurrent(probeTask, .{}) catch return false;
@@ -748,7 +648,6 @@ test "a connect that never completes ends as ConnectTimeout at its limit (V11)" 
         .path = "/v2/user",
         .limits = .{ .connect_ms = 150 },
     }));
-    // Only the limit ends this wait: never before it, and within the slack after it.
     const elapsed = io_mod.milliTimestamp() - started;
     try std.testing.expect(elapsed >= 150 and elapsed < 150 + 2_000);
     try std.testing.expect(std.mem.find(u8, capture.captured(), "step connect, failed ConnectTimeout") != null);
@@ -802,7 +701,6 @@ test "a connect that never completes ends as ConnectTimeout at its limit, 50 tim
         }));
         const round_elapsed = io_mod.milliTimestamp() - round_started;
         try std.testing.expect(round_elapsed >= 50 and round_elapsed < 50 + 2_000);
-        // The hook holds only the connect under test. The call between rounds connects for real.
         ConnectHook.opener = null;
         const response = try callBuffered(std.testing.allocator, &cancel, base, .{ .value = token_text }, capture.trace(), .{
             .step = "user",
@@ -816,8 +714,6 @@ test "a connect that never completes ends as ConnectTimeout at its limit, 50 tim
 }
 
 test "real sockets: a connect to a full accept queue ends by its limit (V11)" {
-    // Linux holds the connect until its limit ends it, and the test checks that exactly. Elsewhere the
-    // kernel may answer differently, so the test checks only the bound.
     const io = std.testing.io;
     const t0 = io_mod.milliTimestamp();
     const any = try setupStep(std.Io.net.IpAddress.parse("127.0.0.1", 0), "parse address", t0, null);
@@ -842,14 +738,12 @@ test "real sockets: a connect to a full accept queue ends by its limit (V11)" {
     const elapsed = io_mod.milliTimestamp() - started;
     const outcome = outcomeText(result);
     if (linux_holds) {
-        // The hold ends at the limit: never before it, and never after the bound.
         try checkConnect(endedWith(result, error.ConnectTimeout), outcome, elapsed, 150, null);
         try checkConnect(elapsed >= 150 and elapsed < 3_000, outcome, elapsed, 150, null);
         try checkConnect(std.mem.find(u8, capture.captured(), "step connect, failed ConnectTimeout") != null, outcome, elapsed, 150, null);
     } else {
         try expectEndedByLimit(result, elapsed, 150, capture.captured(), null);
     }
-    // The connect walked away from its open job; the test ends only when that job has finished.
     try expectOpenJobsDone();
 }
 
@@ -876,7 +770,6 @@ test "an exec stream has no idle limit, so a silence past the bring-back limit d
     try exec.finish();
     exec.close();
 
-    // The same silence, with a 100 ms idle limit, is cut.
     const cut = try open(std.testing.allocator, &cancel, base, .{ .value = token_text }, capture.trace(), .{
         .step = "bring back",
         .method = .POST,
@@ -939,7 +832,6 @@ test "a cancel during an exec stream ends the read at once, as Cancelled (R2.4)"
 }
 
 test "a log line at max_log_line_bytes is read, and one longer is LogLineTooLong" {
-    // One stream: a line exactly at the limit, then a line one byte over it.
     const alloc = std.testing.allocator;
     const over_start = max_log_line_bytes + 1;
     const body = try alloc.alloc(u8, over_start + max_log_line_bytes + 2);
@@ -1007,8 +899,6 @@ test "a sized body goes with Content-Length and a chunked body goes chunked, and
 }
 
 test "a 600 MiB streamed upload is copied from its reader, and peak live memory stays under 4 MiB" {
-    // The runner's own fs/write calls carry 32 MiB each (V5). This test uses one
-    // 600 MiB body to show that the size does not set the memory.
     const io = std.testing.io;
     const upload_len: u64 = 600 * 1024 * 1024;
     var tmp = std.testing.tmpDir(.{});
@@ -1082,8 +972,6 @@ test "a second call connects and completes while an exec stream is still open (V
 }
 
 test "real sockets: a connect to a full accept queue ends by its limit, 50 times in a row, with a call between each (V11)" {
-    // Two connections fill the accept queue. Linux holds each later connect until its limit ends it, and the
-    // test checks that exactly. Elsewhere each connect only has to end by its limit.
     const io = std.testing.io;
     const t0 = io_mod.milliTimestamp();
     const any = try setupStep(std.Io.net.IpAddress.parse("127.0.0.1", 0), "parse address", t0, null);

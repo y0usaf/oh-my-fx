@@ -1,54 +1,3 @@
-//! The libfx journal: one session as the ordered events a host stores.
-//!
-//! A host passes a `persistence` store to `createFxEngine`; fx appends an
-//! event for each state change and rebuilds the session from the stored
-//! events. This file
-//! only encodes and folds events. Sending them is the ACP layer's job.
-//!
-//! Each event is one JSON object:
-//!
-//!   {"v":1,"seq":N,"turn":T,"type":"...","data":...}
-//!
-//! `seq` counts from 1 with no gaps. `turn` is the turn the event belongs to:
-//! one more than the number of turns committed before it. `data` uses the
-//! session codecs fx already persists, so its shape is fx's to change.
-//!
-//! - `turn_committed`: a finished turn, as one history entry
-//! - `turn_progress`: the open turn so far, before each model request
-//! - `tool_intent`: the tool calls about to run, before any of them starts
-//! - `turn_progress_cleared`: the open turn ended without a history entry
-//! - `history_replaced`: the whole history, after compaction
-//! - `input_accepted`: a steer or follow-up the host handed in, before the
-//!   model sees it
-//! - `input_withdrawn`: a steer the host took back before it was placed, or
-//!   a follow-up whose turn ended before its first progress
-//! - `turn_yielded`: the open turn stopped before its next model request at
-//!   the time the host gave it, to continue later without being told it was
-//!   interrupted
-//! - `tool_result`: one call of the running batch finished, with what the
-//!   model sees, so a crash before the next progress leaves it answered
-//! - `turn_resumed`: a crashed turn resumed, with the abrupt deaths libfx
-//!   counted for it, stored before the resume reruns or sends anything
-//!
-//! A `turn_progress` after the turn's first may carry only what is new since
-//! the one before it, named by its `seq` in `base`: `data` then leaves out
-//! the user's turn, and its execution lists only the items after the base's,
-//! while `steps` counts all of the turn's tool steps. The first progress of a
-//! turn carries everything, and so does one after anything earlier changed,
-//! such as a compaction during the turn. Events that use `base` or are a
-//! `tool_result` are version 2; every other event stays version 1, so an fx
-//! that reads only version 1 still loads a journal without them.
-//! An event that names an image instead of holding its bytes, one the host
-//! stored or one the session dropped, is version 3, so an fx that reads only
-//! up to version 2 refuses it as newer. A `turn_resumed` is version 5, so an
-//! fx that reads only up to version 4 reports it as newer too.
-//!
-//! A `turn_progress` event lists the inputs its model request carries for
-//! the first time in `inputs`, so placement is stored with the text it
-//! places, and names the model the request goes to in `model`. A turn's
-//! first progress carries the host's id for the turn in `turnId`. A steer
-//! belongs to the turn it arrives in; a follow-up waits for the turn that
-//! runs it.
 const std = @import("std");
 const text_utils = @import("../../shared/text_utils.zig");
 const types = @import("../../shared/types.zig");
@@ -60,32 +9,14 @@ const compactor = @import("../../compactor/compactor.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The newest event version this fx reads and writes.
 pub const version: u8 = resumed_version;
-/// The version of an event that needs none of the later additions.
 const plain_version: u8 = 1;
-/// The version of a `tool_result` and of a progress that extends another.
 const delta_version: u8 = 2;
-/// The version of an event that names an image instead of holding its
-/// bytes, one the host stored (`inline_ref`) or one the session dropped, so an
-/// fx that reads only up to version 2 reports a newer journal instead of an
-/// invalid one.
 const naming_version: u8 = 3;
-/// The version of an event that holds a turn `session_codec` writes at
-/// execution schema 11 or later (`executionUsesNotesSchema`: D93, D94, D103,
-/// D106), whatever else it holds, so an fx that reads only up to version 3
-/// reports a newer journal instead of an invalid one.
 const notes_version: u8 = 4;
-/// The version of a `turn_resumed` event, so an fx that reads only up to
-/// version 4 reports a newer journal instead of an invalid one.
 const resumed_version: u8 = 5;
-/// The most event bytes one load accepts, and the most bytes one snapshot
-/// holds: each travels as one host attachment, and an attachment holds at
-/// most one kernel checkpoint. Longer sessions need snapshots.
 pub const max_load_bytes: usize = checkpoint_codec.max_checkpoint_bytes;
 pub const max_snapshot_bytes: usize = checkpoint_codec.max_checkpoint_bytes;
-/// The largest `seq` or turn a host can carry: hosts in JavaScript hold them
-/// as numbers.
 const max_safe_position: u64 = (1 << 53) - 1;
 pub const max_history_turns = checkpoint_codec.max_history_turns;
 
@@ -104,47 +35,35 @@ const EventType = enum {
 
 const InputKind = enum { steer, follow_up };
 
-/// A steer or follow-up the host handed in.
 pub const Input = struct {
     id: []const u8,
     text: []const u8,
     kind: InputKind = .steer,
 };
 
-/// The open turn so far, before a model request, the inputs that request
-/// carries for the first time, and the model it goes to.
 pub const Progress = struct {
     checkpoint: session_codec.RecoveryCheckpoint,
     placed: []const []const u8 = &.{},
     model: ?[]const u8 = null,
-    /// The host's id for the turn, on the turn's first progress only.
     turn_id: ?[]const u8 = null,
-    /// Set to write only what is new since an earlier progress of the turn.
     delta: ?Delta = null,
 };
 
-/// What a progress that carries only what is new extends: the earlier
-/// progress, by `seq`, and how many execution items it holds.
 pub const Delta = struct {
     base_seq: u64,
     from: session_codec.ExecutionCounts,
 };
 
-/// One call of the running batch, finished: what the model sees of it.
 pub const ToolResult = struct {
     id: []const u8,
     name: []const u8,
     failed: bool,
     output: []const u8,
-    /// The images the result returned, which a reopened turn gives back to
-    /// the call with its output.
     images: []const types.ToolImage = &.{},
 };
 
-/// The longest turn id a host may give.
 pub const max_turn_id_bytes = 128;
 
-/// Borrows its payload only for `Cursor.write`.
 pub const Event = union(EventType) {
     turn_committed: types.HistoryTurn,
     turn_progress: Progress,
@@ -152,17 +71,11 @@ pub const Event = union(EventType) {
     turn_progress_cleared,
     history_replaced: []const types.HistoryTurn,
     input_accepted: Input,
-    /// The withdrawn input's id.
     input_withdrawn: []const u8,
     turn_yielded,
     tool_result: ToolResult,
-    /// The abrupt deaths counted for the open turn when libfx resumed it.
     turn_resumed: u8,
 
-    /// The version `Cursor.write` gives the event: `notes_version` when it
-    /// holds a turn at execution schema 11 or later, and
-    /// `naming_version` when it names an image, one `stored` holds or one the
-    /// session dropped.
     fn eventVersion(self: Event, stored: ?*const session_codec.StoredImages) u8 {
         if (eventUsesNotesSchema(self)) return notes_version;
         if (eventNamesImages(self, stored)) return naming_version;
@@ -175,25 +88,19 @@ pub const Event = union(EventType) {
     }
 };
 
-/// An input the open turn accepted and has not placed or withdrawn.
 pub const PendingInput = struct {
     id: []u8,
     text: []u8,
 };
 
-/// Where the next event goes. A copy advances only when its caller stores
-/// the cursor `write` returns, so an event that fails to send leaves no gap.
 pub const Cursor = struct {
     next_seq: u64 = 1,
     turn: u64 = 1,
 
-    /// Writes `event` as one JSON object and returns the cursor after it.
     pub fn write(self: Cursor, writer: *std.Io.Writer, event: Event) !Cursor {
         return self.writeWith(writer, event, null);
     }
 
-    /// Like `write`, but names the images `stored` holds instead of writing
-    /// their bytes.
     pub fn writeNamingImages(self: Cursor, writer: *std.Io.Writer, event: Event, stored: *const session_codec.StoredImages) !Cursor {
         return self.writeWith(writer, event, stored);
     }
@@ -289,8 +196,6 @@ pub const Cursor = struct {
     }
 };
 
-/// Whether `event` holds a turn that `session_codec` writes at execution
-/// schema 11 or later.
 fn eventUsesNotesSchema(event: Event) bool {
     return switch (event) {
         .turn_committed => |turn| session_codec.turnUsesNotesSchema(turn),
@@ -302,13 +207,9 @@ fn eventUsesNotesSchema(event: Event) bool {
     };
 }
 
-/// Whether writing `event` names an image: one `stored` holds, or one the
-/// session dropped.
 fn eventNamesImages(event: Event, stored: ?*const session_codec.StoredImages) bool {
     return switch (event) {
         .turn_committed => |turn| session_codec.turnNamesImages(turn, stored),
-        // A delta leaves out the user's turn: it names only what its new
-        // tool results do.
         .turn_progress => |progress| session_codec.checkpointNamesImages(progress.checkpoint, if (progress.delta) |delta| delta.from else null, stored),
         .history_replaced => |history| for (history) |turn| {
             if (session_codec.turnNamesImages(turn, stored)) break true;
@@ -318,41 +219,21 @@ fn eventNamesImages(event: Event, stored: ?*const session_codec.StoredImages) bo
     };
 }
 
-/// A snapshot of a quiet prefix: `FXSN`, a version byte, the last `seq` it
-/// covers and the turn after it (each a little-endian u64), the id of the
-/// last turn (a length byte, zero for none, then its bytes), then a
-/// checkpoint of the history. Version 2, a snapshot taken where a turn
-/// yielded, adds the open turn before the checkpoint: a little-endian u32
-/// length, then the JSON `writeOpenTurn` writes. A quiet snapshot stays
-/// version 1, so an fx that reads only version 1 still loads it. Hosts store
-/// it as opaque bytes.
 const snapshot_magic = "FXSN";
 const snapshot_version_quiet: u8 = 1;
 const snapshot_version: u8 = 2;
-/// Version 2's layout, with an open turn that names images: ones the host
-/// stored, or ones the session dropped.
 const snapshot_naming_version: u8 = 3;
-/// Version 2's layout, with an open turn at execution schema 11 or later
-/// (`session_codec.executionUsesNotesSchema`), whether or not it names images.
 const snapshot_notes_version: u8 = 4;
 const snapshot_header_bytes = snapshot_magic.len + 1 + 8 + 8 + 1;
 
 pub const Snapshot = struct {
-    /// The last event the snapshot covers; the tail starts after it.
     seq: u64,
     turn: u64,
-    /// The last turn's id. Borrowed from the snapshot bytes.
     last_turn_id: ?[]const u8,
-    /// The turn that yielded, as `writeOpenTurn` wrote it, or null for a
-    /// quiet prefix. Borrowed from the snapshot bytes.
     open_turn: ?[]const u8 = null,
-    /// Borrowed from the snapshot bytes.
     checkpoint: []const u8,
 };
 
-/// Returns caller-owned snapshot bytes for a checkpoint taken after `seq`,
-/// with `open_turn` from `writeOpenTurn` when a turn yielded there.
-/// `last_turn_id` is at most `max_turn_id_bytes` long.
 pub fn encodeSnapshot(
     alloc: Allocator,
     seq: u64,
@@ -364,8 +245,6 @@ pub fn encodeSnapshot(
     return encodeSnapshotWith(alloc, seq, turn, last_turn_id, open_turn, checkpoint, snapshot_version);
 }
 
-/// Like `encodeSnapshot`, for an `open_turn` that names at least one image
-/// (`session_codec.namesImages`).
 pub fn encodeSnapshotNamingImages(
     alloc: Allocator,
     seq: u64,
@@ -377,9 +256,6 @@ pub fn encodeSnapshotNamingImages(
     return encodeSnapshotWith(alloc, seq, turn, last_turn_id, open_turn, checkpoint, snapshot_naming_version);
 }
 
-/// Like `encodeSnapshot`, for an `open_turn` whose progress is at execution
-/// schema 11 or later (`session_codec.executionUsesNotesSchema`),
-/// whether or not it names images.
 pub fn encodeSnapshotWithNotes(
     alloc: Allocator,
     seq: u64,
@@ -391,7 +267,6 @@ pub fn encodeSnapshotWithNotes(
     return encodeSnapshotWith(alloc, seq, turn, last_turn_id, open_turn, checkpoint, snapshot_notes_version);
 }
 
-/// `open_turn_version` is the version a snapshot with an open turn gets.
 fn encodeSnapshotWith(
     alloc: Allocator,
     seq: u64,
@@ -454,16 +329,10 @@ pub fn parseSnapshot(bytes: []const u8) LoadError!Snapshot {
     };
 }
 
-/// Writes the turn that yielded, for a version 2 snapshot: its id, when the
-/// host gave one, its progress as a `turn_progress` carries it, and the
-/// deaths its `turn_resumed` counted (`crashes`), when there are any.
 pub fn writeOpenTurn(writer: *std.Io.Writer, turn_id: ?[]const u8, progress: session_codec.RecoveryCheckpoint, crashes: u8) !void {
     return writeOpenTurnWith(writer, turn_id, progress, crashes, null);
 }
 
-/// Like `writeOpenTurn`, but names the images `stored` holds instead of
-/// writing their bytes. Returns whether it named any, a dropped one too,
-/// which makes the snapshot version 3 (`encodeSnapshotNamingImages`).
 pub fn writeOpenTurnNamingImages(
     writer: *std.Io.Writer,
     turn_id: ?[]const u8,
@@ -489,8 +358,6 @@ fn writeOpenTurnWith(
         try text_utils.writeJsonCompact(id, writer);
         try writer.writeByte(',');
     }
-    // Only a turn that counted a death writes the key, so an older fx reads the
-    // same bytes it always did, and a reader that ignores it still reads the turn.
     if (crashes > 0) try writer.print("\"crashes\":{d},", .{crashes});
     try writer.writeAll("\"progress\":");
     if (stored) |names|
@@ -501,42 +368,23 @@ fn writeOpenTurnWith(
 }
 
 pub const LoadError = Allocator.Error || error{
-    /// An event is not the shape this version writes.
     InvalidJournal,
-    /// An event was written by a newer fx.
     UnsupportedJournalVersion,
-    /// A `seq` or `turn` is missing, repeated, or out of order.
     OutOfOrderJournalEvent,
-    /// The events are more than one load holds.
     JournalTooLarge,
-    /// The history is longer than a session restores.
     JournalTooManyTurns,
 };
 
-/// A session rebuilt from its events. Owns every slice.
 pub const Folded = struct {
     history: []types.HistoryTurn,
-    /// The turn a crash left open: progress with no commit or clear after it.
     open_turn: ?session_codec.RecoveryCheckpoint,
-    /// Calls the open turn announced that no progress answers. Some may have
-    /// started; the ones `finished` names ran to the end.
     running_calls: []types.ToolCall = &.{},
-    /// What each finished call of `running_calls` returned, by call id.
     finished: []Finished = &.{},
-    /// Steers the open turn accepted and has not placed or withdrawn, in the
-    /// order they arrived.
     pending_inputs: []PendingInput = &.{},
-    /// Follow-ups no turn has run yet, in the order they arrived.
     pending_follow_ups: []PendingInput = &.{},
-    /// The host's id for the open turn, when it gave one.
     open_turn_id: ?[]u8 = null,
-    /// The host's id for the last turn that ended, when it gave one.
     last_turn_id: ?[]u8 = null,
-    /// The open turn stopped at the time the host gave it, with nothing
-    /// after: it continues without being told it was interrupted.
     yielded: bool = false,
-    /// The abrupt deaths the newest `turn_resumed` counted for the open turn,
-    /// or 0. A snapshot keeps it as the open turn's `crashes` key.
     open_crashes: u8 = 0,
     cursor: Cursor,
 
@@ -553,13 +401,10 @@ pub const Folded = struct {
     }
 };
 
-/// A running call's recorded result. Owns its strings.
 pub const Finished = struct {
     id: []u8,
     failed: bool,
     output: []u8,
-    /// Owned. An image the host has yet to stage has no bytes, and the
-    /// fold's resolver records it as missing.
     images: []types.ToolImage = &.{},
 };
 
@@ -584,7 +429,6 @@ pub fn freePendingInputs(alloc: Allocator, inputs: []PendingInput) void {
     alloc.free(inputs);
 }
 
-/// The current turn's inputs as the fold sees them. Borrows from the parse.
 const InputState = struct {
     id: []const u8,
     text: []const u8,
@@ -597,7 +441,6 @@ const InputState = struct {
     }
 };
 
-/// At a turn's end its steers are gone; follow-ups still waiting stay.
 fn endTurnInputs(inputs: *std.ArrayList(InputState)) void {
     var kept: usize = 0;
     for (inputs.items) |input| {
@@ -622,8 +465,6 @@ fn announcedCall(calls: []const std.json.Value, id: []const u8) bool {
     return false;
 }
 
-/// Owned copies of the newest recorded result of each call in `calls`, with
-/// the images each names resolved through `sources`.
 fn finishedOf(alloc: Allocator, calls: []const types.ToolCall, results: []const std.json.Value, sources: session_codec.ImageSources) LoadError![]Finished {
     var finished: std.ArrayList(Finished) = .empty;
     errdefer {
@@ -665,28 +506,18 @@ fn stringField(value: std.json.Value, name: []const u8) LoadError![]const u8 {
     return field.string;
 }
 
-/// Where a fold starts: an empty session, or a snapshot and the cursor after
-/// it. A snapshot has no follow-up waiting; it is a quiet prefix, or a turn
-/// that yielded with no input waiting for it.
 pub const Base = struct {
     history: []const types.HistoryTurn = &.{},
     cursor: Cursor = .{},
-    /// The id of the prefix's last turn.
     last_turn_id: ?[]const u8 = null,
-    /// The turn that yielded, as `writeOpenTurn` wrote it.
     open_turn: ?[]const u8 = null,
-    /// Resolves the images events name. Without it an event that names one
-    /// is invalid; a name it cannot resolve is recorded there, and the fold
-    /// is then only good for learning which images the host must stage.
     images: ?*session_codec.ImageResolver = null,
 };
 
-/// Rebuilds a session from `events_json`, a JSON array of events in order.
 pub fn fold(alloc: Allocator, events_json: []const u8) LoadError!Folded {
     return foldFrom(alloc, events_json, .{});
 }
 
-/// Rebuilds a session from `base` and the events after it.
 pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError!Folded {
     if (events_json.len > max_load_bytes) return error.JournalTooLarge;
     if (base.history.len > max_history_turns) return error.JournalTooManyTurns;
@@ -706,13 +537,9 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
     try history.ensureTotalCapacity(alloc, base.history.len);
     for (base.history) |turn| history.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
     var open: ?std.json.Value = null;
-    // The `seq` of the progress `open` came from; null for a snapshot's.
     var open_seq: ?u64 = null;
-    // The open turn's announced calls; the ones its progress answers are
-    // dropped at the end.
     var running: std.ArrayList(std.json.Value) = .empty;
     defer running.deinit(alloc);
-    // The results its calls recorded as each finished.
     var results: std.ArrayList(std.json.Value) = .empty;
     defer results.deinit(alloc);
     var inputs: std.ArrayList(InputState) = .empty;
@@ -723,8 +550,6 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
     var crashes: u8 = 0;
     var cursor = base.cursor;
     if (base.open_turn) |text| {
-        // The snapshot's turn stays open and yielded until the events after
-        // it say otherwise.
         const value = std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), text, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidJournal,
@@ -739,12 +564,10 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
     }
     for (parsed.array.items) |value| {
         const event = try envelope(value, cursor);
-        // A yield stands only until the turn does anything more.
         if (event.kind != .turn_yielded) yielded = false;
         switch (event.kind) {
             .turn_committed => {
                 const turn = try parseTurn(alloc, event.data orelse return error.InvalidJournal, base.images);
-                // The same rule the session applies when it commits the turn.
                 if (replacesHistory(turn)) {
                     for (history.items) |old| types.freeHistoryTurn(alloc, old);
                     history.clearRetainingCapacity();
@@ -763,25 +586,17 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
                 endTurnInputs(&inputs);
             },
             .turn_progress => {
-                // A host may leave out a superseded progress's state as
-                // `null`: a later progress in the turn, or its end, replaces
-                // it. A progress that carries only what is new extends the
-                // turn's progress right before it, which must have its state.
                 const data = event.data orelse return error.InvalidJournal;
                 if (data != .object and data != .null) return error.InvalidJournal;
                 const seq = cursor.next_seq;
                 if (event.base) |extended| {
                     if (open == null or open_seq != extended) return error.InvalidJournal;
-                    // A superseded delta's state may be left out like any
-                    // other's; one that has it needs its base's.
                     open = if (data == .null) data else try mergeDelta(arena_state.allocator(), open.?, data);
                 } else {
-                    // A turn's first progress names it.
                     if (open == null) open_id = try turnIdOf(event.turn_id);
                     open = data;
                 }
                 open_seq = seq;
-                // Each placed input was accepted in this turn and is placed once.
                 if (event.inputs) |placed| {
                     if (placed != .array) return error.InvalidJournal;
                     for (placed.array.items) |id| {
@@ -795,7 +610,6 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
             .tool_intent => {
                 const data = event.data orelse return error.InvalidJournal;
                 if (data != .array or data.array.items.len == 0) return error.InvalidJournal;
-                // An intent belongs to an open turn.
                 if (open == null) return error.InvalidJournal;
                 try running.appendSlice(alloc, data.array.items);
             },
@@ -812,10 +626,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
             },
             .tool_result => {
                 const data = event.data orelse return error.InvalidJournal;
-                // A result belongs to a call the open turn announced.
                 if (open == null) return error.InvalidJournal;
-                // A host may leave out the state of one a later progress
-                // answers, as `null`.
                 if (data != .null) {
                     const id = try stringField(data, "id");
                     _ = try stringField(data, "name");
@@ -824,7 +635,6 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
                     const output = data.object.get("output") orelse return error.InvalidJournal;
                     if (output != .string) return error.InvalidJournal;
                     if (data.object.get("images")) |images| if (images != .array) return error.InvalidJournal;
-                    // One for a call no intent announced answers nothing.
                     if (announcedCall(running.items, id)) try results.append(alloc, data);
                 }
             },
@@ -847,13 +657,11 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
             },
             .turn_yielded => {
                 if (event.data != null) return error.InvalidJournal;
-                // Only an open turn yields.
                 if (open == null) return error.InvalidJournal;
                 yielded = true;
             },
             .turn_resumed => {
                 const data = event.data orelse return error.InvalidJournal;
-                // Only an open turn is resumed.
                 if (open == null) return error.InvalidJournal;
                 crashes = try crashesOf(data);
             },
@@ -924,7 +732,6 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
     };
 }
 
-/// Owned copies of the `kind` inputs neither placed nor withdrawn.
 fn pendingInputsOf(alloc: Allocator, inputs: []const InputState, kind: InputKind) Allocator.Error![]PendingInput {
     var count: usize = 0;
     for (inputs) |input| {
@@ -949,9 +756,6 @@ fn pendingInputsOf(alloc: Allocator, inputs: []const InputState, kind: InputKind
     return pending;
 }
 
-/// Returns the calls in `calls` with no result in `execution`, each id once,
-/// in announcement order. On success it takes `calls`, freeing the rest and
-/// the slice; on failure the caller still owns `calls`.
 fn dropAnswered(alloc: Allocator, calls: []types.ToolCall, execution: types.ExecutionMemory) Allocator.Error![]types.ToolCall {
     var count: usize = 0;
     for (calls, 0..) |_, index| {
@@ -964,8 +768,6 @@ fn dropAnswered(alloc: Allocator, calls: []types.ToolCall, execution: types.Exec
         kept[next] = call;
         next += 1;
     }
-    // Each decision reads only earlier calls, so freeing from the end keeps
-    // every call a later decision reads alive.
     var index = calls.len;
     while (index > 0) {
         index -= 1;
@@ -990,16 +792,11 @@ fn hasResult(execution: types.ExecutionMemory, call_id: []const u8) bool {
 const Envelope = struct {
     kind: EventType,
     data: ?std.json.Value,
-    /// The inputs a `turn_progress` places.
     inputs: ?std.json.Value,
-    /// The host's id for the turn a first `turn_progress` starts.
     turn_id: ?std.json.Value,
-    /// The `seq` of the progress a `turn_progress` extends, when it carries
-    /// only what is new.
     base: ?u64,
 };
 
-/// Checks one event's envelope against the cursor it must continue.
 fn envelope(value: std.json.Value, cursor: Cursor) LoadError!Envelope {
     if (value != .object) return error.InvalidJournal;
     const object = value.object;
@@ -1012,15 +809,11 @@ fn envelope(value: std.json.Value, cursor: Cursor) LoadError!Envelope {
     if (kind_value != .string) return error.InvalidJournal;
     const kind = std.meta.stringToEnum(EventType, kind_value.string) orelse return error.InvalidJournal;
     const base: ?u64 = if (object.get("base") != null) try integerField(object, "base") else null;
-    // Version 1 has neither a delta progress nor a call's result.
     if (event_version == plain_version and (base != null or kind == .tool_result)) return error.InvalidJournal;
     if (base != null and kind != .turn_progress) return error.InvalidJournal;
     return .{ .kind = kind, .data = object.get("data"), .inputs = object.get("inputs"), .turn_id = object.get("turnId"), .base = base };
 }
 
-/// `delta`'s fields over `base`'s, a progress's state that `delta` extends:
-/// `base`'s user turn, and each execution list as `base`'s items then
-/// `delta`'s. Allocates in `arena` and borrows from both.
 fn mergeDelta(arena: Allocator, base: std.json.Value, delta: std.json.Value) LoadError!std.json.Value {
     if (base != .object or delta != .object) return error.InvalidJournal;
     if (delta.object.get("user") != null) return error.InvalidJournal;
@@ -1044,7 +837,6 @@ fn mergeDelta(arena: Allocator, base: std.json.Value, delta: std.json.Value) Loa
     return .{ .object = merged };
 }
 
-/// A progress's `turnId`, if it has one. Borrows from the parse.
 fn turnIdOf(value: ?std.json.Value) LoadError!?[]const u8 {
     const id = value orelse return null;
     if (id != .string or id.string.len == 0 or id.string.len > max_turn_id_bytes) return error.InvalidJournal;
@@ -1057,23 +849,18 @@ fn integerField(object: std.json.ObjectMap, name: []const u8) LoadError!u64 {
     return @intCast(value.integer);
 }
 
-/// The abrupt deaths a `turn_resumed` event holds: one byte, so a larger
-/// count is not one fx wrote.
 fn crashesOf(data: std.json.Value) LoadError!u8 {
     if (data != .object) return error.InvalidJournal;
     const count = try integerField(data.object, "crashes");
     return std.math.cast(u8, count) orelse error.InvalidJournal;
 }
 
-/// The deaths a snapshot's open turn keeps, zero when it keeps none (a turn
-/// that never counted one, or a snapshot from before the key existed).
 fn snapshotCrashesOf(object: std.json.ObjectMap) LoadError!u8 {
     const value = object.get("crashes") orelse return 0;
     if (value != .integer or value.integer < 0) return error.InvalidJournal;
     return std.math.cast(u8, value.integer) orelse error.InvalidJournal;
 }
 
-/// A current compaction summary stands for every turn before it.
 fn replacesHistory(turn: types.HistoryTurn) bool {
     return switch (turn) {
         .compacted_summary => |entry| compactor.replacesPriorContext(entry.summary),
@@ -1110,7 +897,6 @@ fn testProgress(alloc: Allocator, prompt: []const u8) !session_codec.RecoveryChe
     };
 }
 
-/// Writes `events` as a journal array, the way a host hands them back.
 fn testJournal(alloc: Allocator, events: []const Event) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -1165,7 +951,6 @@ test "progress after the last commit is the turn a crash left open" {
     try std.testing.expectEqualStrings("send the email", open.open_turn.?.user.text);
     try std.testing.expectEqual(Cursor{ .next_seq = 3, .turn = 2 }, open.cursor);
 
-    // A clear means the turn ended on purpose, so nothing is left to resume.
     const cleared_bytes = try testJournal(alloc, &.{ .{ .turn_committed = first }, .{ .turn_progress = .{ .checkpoint = progress } }, .turn_progress_cleared });
     defer alloc.free(cleared_bytes);
     var cleared = try fold(alloc, cleared_bytes);
@@ -1207,7 +992,6 @@ test "compaction during a turn leaves the turn open" {
     defer open.deinit(alloc);
     try std.testing.expectEqualStrings("long task", open.open_turn.?.user.text);
 
-    // Only a commit or a clear ends it.
     const cleared_bytes = try testJournal(alloc, &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .{ .history_replaced = &.{kept} }, .turn_progress_cleared });
     defer alloc.free(cleared_bytes);
     var cleared = try fold(alloc, cleared_bytes);
@@ -1267,7 +1051,6 @@ test "a call the open turn already answered is no longer running" {
     defer after.deinit(alloc);
     const read_calls = [_]types.ToolCall{.{ .id = "call-read", .name = "read_file", .arguments_json = "{}" }};
     const send_calls = [_]types.ToolCall{.{ .id = "call-send", .name = "send_email", .arguments_json = "{}" }};
-    // Progress before the second request holds the read's result.
     const results = [_]types.PersistedToolResult{.{
         .tool_call_id = @constCast("call-read"),
         .tool_name = @constCast("read_file"),
@@ -1296,7 +1079,6 @@ test "a call the open turn already answered is no longer running" {
     try std.testing.expectEqualStrings("call-send", folded.running_calls[0].id);
 }
 
-/// The open turn of `bytes`, folded, as a progress writes it.
 fn foldedOpenTurn(alloc: Allocator, bytes: []const u8) ![]u8 {
     var folded = try fold(alloc, bytes);
     defer folded.deinit(alloc);
@@ -1352,8 +1134,6 @@ test "a progress that carries only what is new folds into the same turn as one t
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), folded.running_calls.len);
 
-    // A version 1 event never extends another, and a delta extends only the
-    // progress right before it, whose state it needs.
     const as_v1 = try std.mem.replaceOwned(u8, alloc, extended, "{\"v\":2", "{\"v\":1");
     defer alloc.free(as_v1);
     try std.testing.expectError(error.InvalidJournal, fold(alloc, as_v1));
@@ -1393,7 +1173,6 @@ test "a call whose result was recorded as it finished is answered by it" {
     try std.testing.expectEqualStrings("sent", folded.finished[0].output);
     try std.testing.expect(!folded.finished[0].failed);
 
-    // A host may leave out a result's state; it then answers nothing.
     const left_out = try std.mem.replaceOwned(u8, alloc, bytes, "\"data\":{\"id\":\"call-a\",\"name\":\"send_email\",\"status\":\"success\",\"output\":\"sent\"}", "\"data\":null");
     defer alloc.free(left_out);
     try std.testing.expect(!std.mem.eql(u8, left_out, bytes));
@@ -1440,7 +1219,6 @@ test "a yield stands until the open turn does anything more, and needs an open t
     try std.testing.expect(open.open_turn != null);
     try std.testing.expect(open.yielded);
 
-    // The resumed turn's next progress, or its end, supersedes the yield.
     const resumed = try testJournal(alloc, &.{
         .{ .turn_progress = .{ .checkpoint = progress } },
         .turn_yielded,
@@ -1580,13 +1358,10 @@ test "an empty journal is a new session" {
 test "a journal with a gap, a repeat, or a wrong turn is rejected" {
     const alloc = std.testing.allocator;
     const cases = [_][]const u8{
-        // seq starts at 1
         \\[{"v":1,"seq":2,"turn":1,"type":"turn_progress_cleared"}]
         ,
-        // a stored event repeated by a retried append
         \\[{"v":1,"seq":1,"turn":1,"type":"turn_progress_cleared"},{"v":1,"seq":1,"turn":1,"type":"turn_progress_cleared"}]
         ,
-        // the turn number must follow commits
         \\[{"v":1,"seq":1,"turn":2,"type":"turn_progress_cleared"}]
         ,
     };
@@ -1766,7 +1541,6 @@ test "a snapshot and the events after it fold into the same session as every eve
     var replayed = try fold(alloc, full);
     defer replayed.deinit(alloc);
 
-    // A snapshot after the first commit, then the tail from seq 2.
     const snapshot = try encodeSnapshot(alloc, 1, 2, null, null, "checkpoint-bytes");
     defer alloc.free(snapshot);
     const parsed = try parseSnapshot(snapshot);
@@ -1795,7 +1569,6 @@ test "a snapshot and the events after it fold into the same session as every eve
     try std.testing.expect(resumed.open_turn != null);
     try std.testing.expectEqualStrings("read the other", resumed.open_turn.?.user.text);
 
-    // The tail must continue the snapshot.
     try std.testing.expectError(error.OutOfOrderJournalEvent, foldFrom(alloc, full, .{
         .history = &.{first},
         .cursor = .{ .next_seq = parsed.seq + 1, .turn = parsed.turn },
@@ -1845,7 +1618,6 @@ test "a snapshot carries the last turn's id to the turns after it" {
     try std.testing.expectEqualStrings("turn-a", parsed.last_turn_id.?);
     try std.testing.expectEqualStrings("checkpoint-bytes", parsed.checkpoint);
 
-    // A turn opened after the snapshot leaves the snapshot's last turn as the last.
     var progress = try testProgress(alloc, "keep going");
     defer progress.deinit(alloc);
     var tail_out: std.Io.Writer.Allocating = .init(alloc);
@@ -1859,7 +1631,6 @@ test "a snapshot carries the last turn's id to the turns after it" {
     try std.testing.expectEqualStrings("turn-a", folded.last_turn_id.?);
     try std.testing.expectEqualStrings("turn-b", folded.open_turn_id.?);
 
-    // An id length that runs past the bytes is refused.
     const cut = try alloc.dupe(u8, snapshot[0 .. snapshot_header_bytes + 2]);
     defer alloc.free(cut);
     cut[snapshot_header_bytes - 1] = 3;
@@ -1884,7 +1655,6 @@ test "a snapshot where a turn yielded restores the turn, and the events after it
         .open_turn = parsed.open_turn,
     };
 
-    // With nothing after it, the turn is open, yielded, and keeps its name.
     var alone = try foldFrom(alloc, "[]", base);
     defer alone.deinit(alloc);
     try std.testing.expect(alone.yielded);
@@ -1892,8 +1662,6 @@ test "a snapshot where a turn yielded restores the turn, and the events after it
     try std.testing.expectEqualStrings("turn-y", alone.open_turn_id.?);
     try std.testing.expectEqualStrings("turn-a", alone.last_turn_id.?);
 
-    // A steer accepted after it is placed by the next progress, and the
-    // turn then commits under its name.
     const turn = try testTurn(alloc, "keep going", "done");
     defer types.freeHistoryTurn(alloc, turn);
     var tail_out: std.Io.Writer.Allocating = .init(alloc);
@@ -1964,22 +1732,18 @@ test "a snapshot's open turn that is cut short, empty, or not a turn is refused"
     try writeOpenTurn(&open_out.writer, null, progress, 0);
     const snapshot = try encodeSnapshot(alloc, 5, 2, null, open_out.written(), "");
     defer alloc.free(snapshot);
-    // A quiet snapshot stays version 1; one with an open turn is version 2.
     try std.testing.expectEqual(snapshot_version, snapshot[snapshot_magic.len]);
     const quiet = try encodeSnapshot(alloc, 5, 2, null, null, "");
     defer alloc.free(quiet);
     try std.testing.expectEqual(snapshot_version_quiet, quiet[snapshot_magic.len]);
     try std.testing.expect((try parseSnapshot(quiet)).open_turn == null);
 
-    // The open turn's length runs past the bytes.
     try std.testing.expectError(error.InvalidJournal, parseSnapshot(snapshot[0 .. snapshot.len - 1]));
     try std.testing.expectError(error.InvalidJournal, parseSnapshot(snapshot[0 .. snapshot_header_bytes + 2]));
-    // An empty open turn.
     const empty = try alloc.dupe(u8, snapshot);
     defer alloc.free(empty);
     std.mem.writeInt(u32, empty[snapshot_header_bytes..][0..4], 0, .little);
     try std.testing.expectError(error.InvalidJournal, parseSnapshot(empty));
-    // An open turn with no progress, or a turn id that is not one.
     try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, "[]", .{ .cursor = .{ .next_seq = 6, .turn = 2 }, .open_turn = "{}" }));
     try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, "[]", .{ .cursor = .{ .next_seq = 6, .turn = 2 }, .open_turn = "{\"turnId\":7,\"progress\":{}}" }));
     try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, "[]", .{ .cursor = .{ .next_seq = 6, .turn = 2 }, .open_turn = "not json" }));
@@ -2021,7 +1785,6 @@ test "a turn's first progress names it, and the turn keeps that name until it en
         .{ .turn_progress = .{ .checkpoint = progress, .turn_id = "t1" } },
         .{ .turn_committed = turn },
         .{ .turn_progress = .{ .checkpoint = progress, .turn_id = "t2" } },
-        // A later progress of the same turn does not rename it.
         .{ .turn_progress = .{ .checkpoint = progress, .turn_id = "other" } },
     });
     defer alloc.free(bytes);
@@ -2030,7 +1793,6 @@ test "a turn's first progress names it, and the turn keeps that name until it en
     try std.testing.expectEqualStrings("t1", folded.last_turn_id.?);
     try std.testing.expectEqualStrings("t2", folded.open_turn_id.?);
 
-    // A turn the host gave no id leaves none, and a cleared turn ends like a commit.
     const unnamed = try testJournal(alloc, &.{
         .{ .turn_progress = .{ .checkpoint = progress, .turn_id = "t1" } },
         .turn_progress_cleared,
@@ -2083,7 +1845,6 @@ test "a journal names the images the host stored and folds them back from its co
     _ = try (Cursor{}).writeNamingImages(&out.writer, .{ .turn_committed = turn }, &stored);
     try out.writer.writeByte(']');
     const events = out.written();
-    // The event names the image and holds none of its bytes.
     try std.testing.expect(std.mem.startsWith(u8, events, "[{\"v\":3,"));
     try std.testing.expect(std.mem.find(u8, events, "\"inline_ref\":\"" ++ name ++ "\"") != null);
     try std.testing.expect(std.mem.find(u8, events, "journal-named") == null);
@@ -2146,8 +1907,6 @@ test "a turn with context notes or a saved runtime context is a version 4 event 
         try out.writer.writeByte('[');
         _ = try (Cursor{}).write(&out.writer, .{ .turn_committed = turn });
         try out.writer.writeByte(']');
-        // An fx that reads up to version 3 returns UnsupportedJournalVersion
-        // for it, which libfx reports as FxJournalVersionError.
         try std.testing.expect(std.mem.startsWith(u8, out.written(), "[{\"v\":4,"));
         var folded = try fold(alloc, out.written());
         defer folded.deinit(alloc);
@@ -2158,7 +1917,6 @@ test "a turn with context notes or a saved runtime context is a version 4 event 
     _ = try (Cursor{}).write(&replaced.writer, .{ .history_replaced = &.{ plain_turn, with_note } });
     try std.testing.expect(std.mem.startsWith(u8, replaced.written(), "{\"v\":4,"));
 
-    // A checkpoint of that history, and a snapshot whose open turn has them.
     const plain_checkpoint = try checkpoint_codec.encode(alloc, &.{plain_turn}, .{}, .{});
     defer alloc.free(plain_checkpoint);
     try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, plain_checkpoint[4..6], .little));
@@ -2175,8 +1933,6 @@ test "a turn with context notes or a saved runtime context is a version 4 event 
 }
 
 test "a turn with a saved effort and a tool result folds back from a version 4 event and checkpoint (D106)" {
-    // The codec writes this turn's execution as schema 14, and the journal
-    // and checkpoint read it back through the codec.
     const alloc = std.testing.allocator;
     var turn = try testTurn(alloc, "read", "done");
     defer types.freeHistoryTurn(alloc, turn);
@@ -2285,13 +2041,10 @@ test "a recorded tool result keeps its images, naming the stored one" {
     _ = try cursor.writeNamingImages(&out.writer, .{ .tool_result = .{ .id = "call-a", .name = "screenshot", .failed = false, .output = "two shots", .images = &images } }, &stored);
     try out.writer.writeByte(']');
     const bytes = out.written();
-    // It names the stored image, which makes it a naming event, and holds the
-    // other's bytes.
     try std.testing.expect(std.mem.find(u8, bytes, "{\"v\":3,\"seq\":3,\"turn\":1,\"type\":\"tool_result\"") != null);
     try std.testing.expect(std.mem.find(u8, bytes, images[0].data) == null);
     try std.testing.expect(std.mem.find(u8, bytes, images[1].data) != null);
 
-    // An open that has yet to stage the stored image names it as missing.
     var staged: session_codec.StagedImages = .{};
     defer staged.deinit(alloc);
     var discover: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
@@ -2300,7 +2053,6 @@ test "a recorded tool result keeps its images, naming the stored one" {
     defer unstaged.deinit(alloc);
     try std.testing.expect(discover.missing.contains(name));
 
-    // Staged, the call is answered with both images.
     try staged.add(alloc, name, try alloc.dupe(u8, &stored_png));
     var resolver: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
     defer resolver.deinit();

@@ -75,8 +75,6 @@ pub fn composeSteeringMessageRows(
     return composed;
 }
 
-/// Appends row `index` of a `steering_message_layout` as terminal-safe text,
-/// tabs as spaces, ending in `…` when it is the last row of a cut message.
 pub fn appendMessageLayoutRow(
     alloc: Allocator,
     row: *std.ArrayList(u8),
@@ -180,9 +178,6 @@ test "steering rows visibly escape terminal control bytes" {
     try std.testing.expect(std.mem.find(u8, unsafe.rows.items[0].items, "\x1b[2J") == null);
 }
 
-// Ordered widest-first; every fallback keeps the enter/esc controls so narrow
-// terminals never lose the submit and cancel instructions. Tab moves between
-// the questions of a batch, so a lone question's hints leave it out.
 const freeform_batch_hints = [_][]const u8{
     "type answer    ↑↓←→ cursor    shift+↑↓ options    tab questions    enter answer    esc cancel",
     "↑↓ cursor · shift+↑↓ options · tab questions · enter answer · esc cancel",
@@ -198,7 +193,6 @@ const freeform_question_hints = [_][]const u8{
     "enter answer · esc cancel",
 };
 
-// Each list follows its widest hint, which names the option count.
 const predefined_batch_hints = [_][]const u8{
     "↑↓ options · tab questions · enter answer · esc cancel",
     "tab questions · enter answer · esc cancel",
@@ -210,8 +204,6 @@ const predefined_question_hints = [_][]const u8{
     "enter answer · esc cancel",
 };
 
-/// The widest hint that fits `width`, or null when none does. `widest` is
-/// the formatted hint that leads `variants`.
 fn widestQuestionHint(widest: []const u8, variants: []const []const u8, width: usize) ?[]const u8 {
     if (widest.len > 0 and display_width.visibleWidth(widest) <= width) return widest;
     for (variants) |variant| {
@@ -244,10 +236,6 @@ fn questionInteractionHint(
             if (batch) "tab questions    " else "",
         }) catch "";
 
-    // Batch progress rides the hint row, right-aligned like the rest of the
-    // footer chrome; a lone question needs no counter. A subagent's question
-    // on main's screen names the subagent there. The hint gives up width
-    // before the counter does, and a narrow row shortens the counter.
     var counter_bufs: [2][96]u8 = undefined;
     var counters: [2][]const u8 = .{ "", "" };
     if (projection.asker.len > 0 and batch) {
@@ -312,7 +300,6 @@ pub fn cappedInputRows(total_rows: usize, content_bottom: u16, input_visible: bo
 pub fn slashCompletionPickerPrefix(ctx: RenderContext, modal_active: bool, show_model_query: bool, show_file_query: bool) ?[]const u8 {
     if (ctx.input.picker.isInlinePickerSuppressed(.slash) or modal_active or show_model_query or show_file_query) return null;
     if (ctx.input.picker.inlinePickerTriggerKind(&ctx.input.edit_state) != .slash) return null;
-    // Mid-turn bare `/model` owns the footer slot before the staged picker opens.
     if (ctx.stream.active and ctx.input.picker.isModelShapedInput(&ctx.input.edit_state)) return null;
     const prefix = slashInputPrefix(ctx.slash_registry, ctx.input.edit_state.input.items);
     return if (prefix.len > 0) prefix else null;
@@ -572,9 +559,6 @@ pub fn composeHintRow(
 
     const width_usize: usize = width;
     const danger_text = dangerStatusText(approval_active, ctx, width);
-    // The armed interrupt hint shrinks through compact variants so narrow
-    // terminals still show the confirming-press cue; when no variant fits
-    // beside the left hint, the cue owns the whole row like ctrl+c does.
     const esc_interrupt_variants = [_][]const u8{
         "esc again to interrupt",
         "esc esc interrupt",
@@ -594,11 +578,6 @@ pub fn composeHintRow(
             hint_is_model_line = false;
         }
     }
-    // The right side reads status, then the hidden subagents' count, then the
-    // agent indicator, as in "update ready: ctrl+g to reload · 1 subagent
-    // working · fx 1/3 ↓". When the row is short the count gives way first:
-    // the status names a key to press, and the count also shows in the wait
-    // row and the agent list.
     const status_text = if (ctx.waiting_note.len > 0)
         ctx.waiting_note
     else if (ctx.upgrade_status.len > 0)
@@ -616,10 +595,6 @@ pub fn composeHintRow(
         joinStatusParts(&without_count_buf, &.{ status_text, ctx.agent_label })
     else
         null;
-    // The armed clear indicator outranks the question suppression: a
-    // freeform draft mid-question uses the same double-Esc contract as the
-    // composer and needs the same cue. The armed interrupt indicator outranks
-    // both: it guards an irreversible cancel of active work.
     var right: HintRowRight = if (ctx.esc_interrupt_armed)
         .{ .text = esc_interrupt_hint, .kind = .cue }
     else if (ctx.esc_clear_armed)
@@ -657,17 +632,13 @@ pub fn composeHintRow(
     return row;
 }
 
-/// How the left hint and the right text share the hint row.
 const HintRowLayout = struct {
     left_text: []const u8,
     left_width: u16,
     right_shown: bool,
-    /// Whether the left hint is cut to fit beside the right text.
     left_cut: bool = false,
 };
 
-/// Joins the non-empty `parts` with " · " in `buf`. A join that does not fit
-/// keeps the last part, the agent indicator, alone.
 fn joinStatusParts(buf: []u8, parts: []const []const u8) []const u8 {
     var writer: std.Io.Writer = .fixed(buf);
     for (parts) |part| {
@@ -678,12 +649,6 @@ fn joinStatusParts(buf: []u8, parts: []const []const u8) []const u8 {
     return writer.buffered();
 }
 
-/// Decides how `hint_line` and `right` share `width` columns. The right text
-/// keeps one blank column before it, and the left hint gets the rest. The model
-/// line is built again for that space in `beside_buf`, so the permission label
-/// and the workspace give way before the model name. A status gives way when it
-/// would cut a cue line, such as the ctrl+c one, or cut the model line to fewer
-/// than `min_hint_columns`.
 fn layoutHintRow(
     approval_active: bool,
     ctx: RenderContext,
@@ -713,14 +678,8 @@ fn layoutHintRow(
     return .{ .left_text = beside_text, .left_width = beside_width, .right_shown = true, .left_cut = cut };
 }
 
-/// A status on the right of the hint row gives way when it would cut the model
-/// line to fewer columns than this, so the model name never shrinks to a
-/// letter or two.
 const min_hint_columns: u16 = 8;
 
-/// The text on the right of the hint row, and how it shares the row: a status
-/// can give way to the left hint, and an esc cue or the red warning that fits
-/// the row never does.
 const HintRowRight = struct {
     text: []const u8,
     kind: enum { cue, warning, status },
@@ -741,8 +700,6 @@ fn buildModelHintLine(approval_active: bool, ctx: RenderContext, width: u16, out
     );
 }
 
-/// Appends `text` cut to `width` columns. A cut ends in "…" in `style`, so a
-/// color that the cut text leaves open does not tint it.
 fn appendHintCut(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: u16, style: []const u8) !void {
     if (display_width.visibleWidthIgnoringAnsi(text) <= width) return row_text.appendClipped(alloc, row, text, width);
     if (width == 0) return;
@@ -756,8 +713,6 @@ pub fn dangerStatusText(
     ctx: RenderContext,
     width: u16,
 ) []const u8 {
-    // Transient interaction hints own the whole row: the warning is placed at
-    // an absolute column and would overwrite them on narrow terminals.
     if (approval_active or ctx.question != null or ctx.esc_clear_armed or ctx.esc_interrupt_armed or ctx.ctrl_c_pending) return "";
     if (ctx.danger_status.len > 0 and
         display_width.visibleWidth(ctx.danger_status) <= width)
@@ -784,8 +739,6 @@ pub fn composeResumeMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bo
     return composeCatalogMenuHintRow(alloc, width, ctrl_c_pending, .scope);
 }
 
-/// fx's hint line: the widest of `variants` that fits, or the warning that
-/// a second Ctrl+C exits.
 pub fn composeVariantHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, variants: []const []const u8) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
@@ -823,7 +776,6 @@ pub fn composeEffortMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bo
     return composeVariantHintRow(alloc, width, ctrl_c_pending, &use_hint_variants);
 }
 
-/// The keys of a menu whose Enter uses the highlighted entry, strictly widest to narrowest.
 const use_hint_variants = [_][]const u8{
     "↑↓ navigate     enter use     esc close",
     "↑↓ navigate  enter use  esc close",
@@ -1433,8 +1385,6 @@ test "footer tabs are modeled spaces and anchors use modeled columns" {
     var ctx = testRenderContext(&input);
     ctx.model_query_active = true;
     ctx.model_completion_anchor = 1;
-    // The tab consumes 6 cells, leaving 4 on row 0; "/model" (6 cells) word
-    // wraps whole onto row 1, so the anchor projects to column 3.
     const geometry = measureRawInputGeometry(ctx, 10, 20, true, false, true, false);
     try std.testing.expectEqual(@as(u16, 3), geometry.picker_start_col);
 }
@@ -1714,8 +1664,6 @@ test "compose hint row prioritizes the armed interrupt hint and shrinks it on na
     try std.testing.expect(std.mem.find(u8, wide.items, "esc again to clear") == null);
     try std.testing.expect(std.mem.find(u8, wide.items, "danger") == null);
 
-    // Narrow widths fall back to compact variants instead of dropping the cue.
-    // The test context left hint is "ask · gpt-5.1" (13 columns).
     var compact = try composeHintRow(alloc, false, ctx, 32);
     defer compact.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, compact.items, "esc esc interrupt") != null);
@@ -1928,8 +1876,6 @@ test "compose hint row right-aligns upgrade status after styled auto mode" {
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 56);
 }
 
-/// Returns the text a hint row paints before it moves to its right-side
-/// text, without styles, written into `buf`.
 fn hintRowLeftText(row: []const u8, buf: []u8) []const u8 {
     var len: usize = 0;
     var i: usize = 0;
@@ -1947,8 +1893,6 @@ fn hintRowLeftText(row: []const u8, buf: []u8) []const u8 {
     return buf[0..len];
 }
 
-/// Returns the column a hint row moves to for its right-side text, or null
-/// when the row has no right-side text.
 fn hintRowRightColumn(row: []const u8) ?usize {
     var i: usize = 0;
     while (i < row.len) {
@@ -2004,7 +1948,6 @@ test "compose hint row hides a status that leaves the model fewer than eight col
     ctx.upgrade_status = "update ready: ctrl+g to reload";
     var buf: [256]u8 = undefined;
 
-    // Seven columns hold "gpt-5.1" whole, so the status stays.
     var whole = try composeHintRow(std.testing.allocator, false, ctx, 38);
     defer whole.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("gpt-5.1", hintRowLeftText(whole.items, &buf));
@@ -2041,7 +1984,6 @@ test "compose hint row keeps the red warning and the esc cue beside a cut model"
     try std.testing.expectEqual(@as(?usize, 11), hintRowRightColumn(danger.items));
     try std.testing.expect(std.mem.find(u8, danger.items, danger_ctx.danger_status) != null);
 
-    // The warning never gives way, even when it leaves one column.
     var tight = try composeHintRow(std.testing.allocator, false, danger_ctx, 52);
     defer tight.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("…", hintRowLeftText(tight.items, &buf));
@@ -2106,7 +2048,6 @@ test "compose hint row cuts a wide-character model name before a whole character
     ctx.upgrade_status = "update ready: ctrl+g to reload";
     var buf: [256]u8 = undefined;
 
-    // Ten columns hold four two-column characters and the ellipsis.
     var row = try composeHintRow(std.testing.allocator, false, ctx, 41);
     defer row.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("测试模型…", hintRowLeftText(row.items, &buf));
@@ -2136,8 +2077,6 @@ test "compose hint row never paints wider than its width" {
     }
 }
 
-/// Returns the text a hint row paints after it moves to its right-side
-/// column, without styles, written into `buf`; empty when it has none.
 fn hintRowRightText(row: []const u8, buf: []u8) []const u8 {
     var len: usize = 0;
     var i: usize = 0;
@@ -2172,14 +2111,10 @@ test "compose hint row keeps the subagent count beside the update notice when it
     const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
         .{ .width = 200, .left = "ask · gpt-5.1", .right = both },
         .{ .width = 120, .left = "ask · gpt-5.1", .right = both },
-        // The permission label gives way first, as it does for any status.
         .{ .width = 73, .left = "gpt-5.1", .right = both },
         .{ .width = 68, .left = "gpt-5.1", .right = both },
-        // The count gives way before it would cut the model name, and the
-        // update notice, which names its key, stays.
         .{ .width = 67, .left = "ask · gpt-5.1", .right = notice_only },
         .{ .width = 48, .left = "gpt-5.1", .right = notice_only },
-        // Too short for the notice too: the model line has the row, as before.
         .{ .width = 40, .left = "ask · gpt-5.1", .right = "" },
     };
     ctx.upgrade_status = "update ready: ctrl+g to reload";
@@ -2191,20 +2126,17 @@ test "compose hint row keeps the subagent count beside the update notice when it
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= case.width);
     }
 
-    // Without the notice the count shows as it always has.
     ctx.upgrade_status = "";
     var count_only = try composeHintRow(std.testing.allocator, false, ctx, 200);
     defer count_only.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("1 subagent working · main ↓", hintRowRightText(count_only.items, &right_buf));
 
-    // Without subagents the notice shows as it always has.
     ctx.upgrade_status = "update ready: ctrl+g to reload";
     ctx.working_note = "";
     var no_count = try composeHintRow(std.testing.allocator, false, ctx, 200);
     defer no_count.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings(notice_only, hintRowRightText(no_count.items, &right_buf));
 
-    // The count joins any other status the same way.
     ctx.upgrade_status = "";
     ctx.working_note = "2 subagents working";
     ctx.mcp_status = "connecting to 1 MCP server…";
@@ -2212,7 +2144,6 @@ test "compose hint row keeps the subagent count beside the update notice when it
     defer mcp.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("connecting to 1 MCP server… · 2 subagents working · main ↓", hintRowRightText(mcp.items, &right_buf));
 
-    // No width paints past the row.
     ctx.mcp_status = "";
     ctx.upgrade_status = "update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip";
     for (0..220) |width| {
@@ -2226,7 +2157,6 @@ test "compose hint row drops the subagent count before it cuts a long model name
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
-    // Eleven columns, wider than `min_hint_columns`, so a status may cut it.
     ctx.model = "openai/gpt-6-astra";
     ctx.agent_label = "main ↓";
     ctx.working_note = "1 subagent working";
@@ -2238,10 +2168,8 @@ test "compose hint row drops the subagent count before it cuts a long model name
     const notice_only = "update ready: ctrl+g to reload · main ↓";
     const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
         .{ .width = 72, .left = "gpt-6-astra", .right = both },
-        // Ten columns beside both would cut the model name, so the count goes.
         .{ .width = 71, .left = "ask · gpt-6-astra", .right = notice_only },
         .{ .width = 51, .left = "gpt-6-astra", .right = notice_only },
-        // With no count left to drop, the notice may cut the model name.
         .{ .width = 50, .left = "gpt-6-ast…", .right = notice_only },
         .{ .width = 47, .left = "ask · gpt-6-astra", .right = "" },
     };
@@ -2274,7 +2202,6 @@ test "compose hint row joins the subagent count to hook statuses and without an 
         try std.testing.expectEqualStrings(status.shown, hintRowRightText(row.items, &right_buf));
     }
 
-    // With no agent label, the count still gives way first on a short row.
     ctx.gate_status = "";
     ctx.hook_status = "";
     ctx.upgrade_status = "update ready: ctrl+g to reload";
@@ -2318,7 +2245,6 @@ test "compose hint row yields the yolo warning to a pending ctrl+c quit hint" {
     ctx.danger_status_compact = "Full access";
     ctx.ctrl_c_pending = true;
 
-    // Reported as unpainted so the warning's visible budget pauses.
     try std.testing.expectEqualStrings("", dangerStatusText(false, ctx, 60));
 
     var pending = try composeHintRow(std.testing.allocator, false, ctx, 60);

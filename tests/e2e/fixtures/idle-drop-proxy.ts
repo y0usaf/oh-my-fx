@@ -1,28 +1,16 @@
 import type { Socket } from "bun";
 
-/**
- * How the proxy drops a connection that sat idle: `reset` aborts it, so the
- * client's next send on it fails at once, and `close` closes it cleanly, so
- * the send goes out and only the answer is missing.
- */
 export type IdleDrop = "reset" | "close";
 
 type Link = {
   upstream: Socket<undefined> | null;
-  /** What the client sent before the upstream connection opened. */
   early: Uint8Array[];
-  /** What each side's socket hasn't taken yet. */
   toClient: Uint8Array[];
   toUpstream: Uint8Array[];
   timer: ReturnType<typeof setTimeout> | null;
   dropped: boolean;
 };
 
-/**
- * A TCP proxy to `target`'s host and port that drops each client connection
- * once it has carried nothing either way for `idleMs`, as a load balancer
- * drops an idle keep-alive connection. `url` is `target` through the proxy.
- */
 export async function startIdleDropProxy(target: string, drop: IdleDrop, idleMs = 150) {
   const upstreamUrl = new URL(target);
   let connections = 0;
@@ -118,11 +106,9 @@ export async function startIdleDropProxy(target: string, drop: IdleDrop, idleMs 
   return {
     origin,
     url: `${origin}${upstreamUrl.pathname}${upstreamUrl.search}`,
-    /** Client connections accepted so far. */
     get connections() {
       return connections;
     },
-    /** Client connections dropped for sitting idle. */
     get dropped() {
       return dropped;
     },

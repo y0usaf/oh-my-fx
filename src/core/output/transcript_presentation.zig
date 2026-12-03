@@ -153,16 +153,10 @@ pub const State = struct {
         return next;
     }
 
-    /// Pins the reading position to the entry it shows on the page that
-    /// `item_rows` measured, so the next selection keeps that entry in view.
-    /// `scroll_rows` counts rows of that page; a rebuilt page whose earlier
-    /// entries changed height would show other content at the same offset.
     pub fn pin_reading_position(self: State, item_rows: []const ItemRow) State {
         if (self.follow_tail or self.bookmark_pending or self.anchor_pending) return self;
         const idx = last_item_index_at_or_before(item_rows, self.scroll_rows) orelse return self;
         const item = item_rows[idx];
-        // Synthetic full-detail records share the never-issued id 0 and cannot
-        // be found again; only those records precede them, so the offset holds.
         if (item.entry_id == 0) return self;
         var next = self;
         next.bookmark_entry_id = item.entry_id;
@@ -245,8 +239,6 @@ pub const State = struct {
     fn open_full(self: State) State {
         var next = if (self.bookmark_pending) self else self.reset_viewport();
         next.depth = .full;
-        // The identity remains available for retention retargeting, but a
-        // normal open starts at the tail instead of consuming the old anchor.
         next.anchor_pending = false;
         return next;
     }
@@ -326,16 +318,11 @@ fn resolve_command_line_row(
     return if (preceding) |item| item.row else null;
 }
 
-/// Resolves the anchor only while it is pending: a settled anchor keeps its id,
-/// and scanning every row for it on each scroll frame would be wasted work.
 fn pending_anchor_row(state: State, item_rows: []const ItemRow) ?u32 {
     if (!state.anchor_pending) return null;
     return resolve_bookmark_row(item_rows, state.anchor_entry_id);
 }
 
-/// Counts row lookups in test builds only, so a test can show that a frame with
-/// a settled anchor does no lookup. It is atomic because the UI thread and the
-/// full transcript worker both select offsets.
 var resolve_bookmark_row_calls_in_test: if (builtin.is_test) std.atomic.Value(usize) else void =
     if (builtin.is_test) .init(0) else {};
 
@@ -472,13 +459,11 @@ test "transcript presentation pins the reading position to its entry for a rebui
         .{ .entry_id = 2, .row = 2 },
         .{ .entry_id = 3, .row = 5 },
     };
-    // Entry 2 grew by four rows on the rebuilt page.
     const rebuilt = [_]ItemRow{
         .{ .entry_id = 1, .row = 0 },
         .{ .entry_id = 2, .row = 2 },
         .{ .entry_id = 3, .row = 9 },
     };
-    // Row 6 is one row into entry 3 on the outgoing page.
     const reading = State{ .depth = .full, .scroll_rows = 6, .follow_tail = false };
     try std.testing.expectEqual(@as(u32, 6), reading.select_visual_offset(20, 4, &rebuilt).offset);
     try std.testing.expectEqual(
@@ -504,8 +489,6 @@ test "transcript presentation pins the reading position to its entry for a rebui
     try std.testing.expectEqualDeep(anchored, anchored.pin_reading_position(&outgoing));
     try std.testing.expectEqualDeep(reading, reading.pin_reading_position(&.{}));
 
-    // A position inside the synthetic full-detail records after the welcome
-    // banner keeps its offset instead of snapping back to the banner.
     const with_records = [_]ItemRow{
         .{ .entry_id = 1, .row = 0 },
         .{ .entry_id = 0, .row = 2 },
@@ -536,12 +519,10 @@ test "transcript presentation moves to a pending anchor once and then keeps the 
     try std.testing.expect(!first.state.anchor_pending);
     try std.testing.expectEqual(@as(?u32, 2), first.state.anchor_entry_id);
 
-    // The settled anchor keeps its id, but a later frame follows the scroll offset.
     const scrolled = first.state.scroll(.up, 3);
     const later = scrolled.select_visual_offset(40, 4, &item_rows);
     try std.testing.expectEqual(@as(u32, 3), later.offset);
 
-    // A pending anchor that is not on the page leaves the scroll offset alone.
     const missing = State{
         .depth = .full,
         .scroll_rows = 2,
@@ -553,7 +534,6 @@ test "transcript presentation moves to a pending anchor once and then keeps the 
     try std.testing.expectEqual(@as(u32, 2), still_missing.offset);
     try std.testing.expect(still_missing.state.anchor_pending);
 
-    // A pending anchor without an entry id also leaves the scroll offset alone.
     const no_id = State{
         .depth = .full,
         .scroll_rows = 2,
@@ -565,7 +545,6 @@ test "transcript presentation moves to a pending anchor once and then keeps the 
     try std.testing.expectEqual(@as(u32, 2), no_id_selected.offset);
     try std.testing.expect(no_id_selected.state.anchor_pending);
 
-    // A pending bookmark wins over a pending anchor, and the anchor stays pending.
     const both = State{
         .depth = .full,
         .scroll_rows = 0,
@@ -582,7 +561,6 @@ test "transcript presentation moves to a pending anchor once and then keeps the 
     try std.testing.expect(both_selected.state.anchor_pending);
     try std.testing.expect(!both_selected.state.bookmark_pending);
 
-    // An anchor below the last full screen clamps to it and follows the tail.
     const near_end = State{
         .depth = .full,
         .scroll_rows = 0,
@@ -621,7 +599,6 @@ test "transcript presentation looks up no anchor row on frames after the anchor 
 }
 
 test "transcript presentation selects offsets on two threads at once" {
-    // The UI thread and the full transcript worker both select offsets.
     const item_rows = [_]ItemRow{
         .{ .entry_id = 1, .row = 0 },
         .{ .entry_id = 2, .row = 10 },
@@ -674,7 +651,6 @@ test "transcript presentation pins reading position to a command output line acr
         .{ .entry_id = 28, .row = 48, .command_line = .{ .owner_entry_id = 7, .record_ordinal = 20 } },
         .{ .entry_id = 29, .row = 49, .command_line = .{ .owner_entry_id = 7, .record_ordinal = 21 } },
     };
-    // Consolidated block has a 1-row shorter header and no live entry 28.
     const rebuilt = [_]ItemRow{
         .{ .entry_id = 7, .row = 18 },
         .{ .entry_id = 7, .row = 27, .command_line = .{ .owner_entry_id = 7, .record_ordinal = 0 } },

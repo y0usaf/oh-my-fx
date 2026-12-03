@@ -91,9 +91,6 @@ const CatalogAuthority = enum {
     explicit,
 };
 
-/// A borrowed authorization decision for one model-catalog request. Public-only
-/// states cannot carry credential or team bytes; authenticated states carry the
-/// only values the request is allowed to send.
 pub const CatalogAccess = union(enum) {
     public_only: CatalogPublicOnly,
     authenticated: struct {
@@ -144,8 +141,6 @@ pub const CatalogAccess = union(enum) {
         };
     }
 
-    /// The same access with another token for the same sign-in, such as one
-    /// renewed after the first was rejected. Public access is unchanged.
     pub fn withCredential(self: CatalogAccess, credential: []const u8) CatalogAccess {
         return switch (self) {
             .authenticated => |access| blk: {
@@ -273,22 +268,13 @@ pub fn catalogAccessForCredentialAndAccount(
     };
 }
 
-/// Current native product copy. Store mechanics and availability come from the
-/// injected host port; Core retains the stable user-facing source name.
 pub const stored_key_backend_label = if (builtin.target.os.tag == .macos) "macOS Keychain" else "profile file";
 
-/// Both modes resolve the same source set; the mode selects only whether an expired
-/// fx login session is refreshed first.
 pub const LoadMode = enum { stored, refresh_if_needed };
 
-/// When `refreshFxLoginCredentialLocked` rotates the saved fx login.
 const FxLoginRefreshMode = union(enum) {
-    /// Only when the saved login is past its refresh deadline.
     if_needed,
-    /// Whatever the saved login holds.
     force,
-    /// The gateway rejected this access token: as `oauth.rejectedLoginRotates`
-    /// decides.
     replace_rejected: []const u8,
 };
 
@@ -385,10 +371,6 @@ pub const StoredKeyReadStatus = enum {
     unavailable,
 };
 
-/// Why the fx login produced no credential. Only meaningful once resolution has
-/// reached the fx-login step and it stayed silent. `unavailable` means the
-/// session could not be loaded or its refresh failed, which is different from
-/// having no session at all: the login exists and may still be repairable.
 pub const FxLoginReadStatus = enum {
     not_attempted,
     absent,
@@ -407,8 +389,6 @@ pub const Resolution = struct {
     failure: ?LoadFailure = null,
 };
 
-/// The single credential resolution method. Walks source precedence, then falls back to
-/// the stored key, reporting why that store was silent when it produced nothing.
 pub fn resolve(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
@@ -434,8 +414,6 @@ pub fn resolveForProvider(
         return switch (definition.auth) {
             .none => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
             .bearer => |env| .{ .credential = try loadEnvCredential(alloc, env, .configured) },
-            // Startup never runs the helper (RULES.md R2.2); the transport asks
-            // `command_auth` at request time.
             .command => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
         };
     }
@@ -450,8 +428,6 @@ pub fn resolveForProvider(
                 return .{ .credential = chosen };
             }
         }
-        // Prefer the Google AI Ultra plan login over a Gemini API key when both exist,
-        // and never fall back between sources once the plan login fails (SEC-31).
         const plan = loadPreferredSource(alloc, transport, secret_store, mode, .google_subscription) catch |err| {
             if (err == error.OutOfMemory or err == error.Cancelled) return err;
             debug_trace.logf("auth", "provider source load failed source=google_subscription err={s}", .{@errorName(err)});
@@ -484,10 +460,6 @@ pub fn resolveForProvider(
     );
 }
 
-/// `preferred` is the source the user last chose in the hub. It is an exact
-/// authority choice, not a precedence hint: absence or refresh failure must not
-/// silently select a different billing, account, or team boundary. Only null
-/// runs automatic precedence.
 pub fn resolvePreferring(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
@@ -514,11 +486,6 @@ pub fn resolvePreferring(
     if (try loadSource(alloc, transport, secret_store, .vercel_oidc_token)) |credential| return .{ .credential = credential };
     if (try loadSource(alloc, transport, secret_store, .ai_gateway_api_key)) |credential| return .{ .credential = credential };
 
-    // A login that cannot be loaded or refreshed is one silent source, not a
-    // reason to abandon resolution: the sources on either side of it already
-    // fall through on failure, and a rejected refresh token must not hide a
-    // stored key that works. OutOfMemory stays fatal, as it does for them,
-    // and a cancel ends resolution, so a stopped fx reads no stored key.
     var fx_login_status: FxLoginReadStatus = .absent;
     var failure: ?LoadFailure = null;
     const fx_login = loadFxLoginForPrecedence(alloc, transport, mode) catch |err| blk: {
@@ -589,9 +556,6 @@ fn loadFxLoginForPrecedence(
     };
 }
 
-/// `loadSource` always refreshes an expired fx login, which `.stored` mode
-/// forbids: a diagnostic must not rewrite the session file or make an OAuth
-/// request. Honour the mode for the preferred source too.
 fn loadPreferredSource(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
@@ -750,7 +714,6 @@ pub fn sourcePresence(
     };
 }
 
-/// Shared admission for reading a saved OAuth credential.
 pub fn requireSourceStorage(source: Source) error{CredentialStorageUnavailable}!void {
     if (!sourceRefreshable(source)) return;
     if (sourcePresence(host.unavailable_secret_store, source) == .unavailable) {
@@ -908,9 +871,6 @@ fn loadStoredFxLoginCredential(alloc: std.mem.Allocator) !?Credential {
     return takeCredentialFromSession(&session, null);
 }
 
-/// Reads the stored credential of a source fx can refresh, as saved, and
-/// never calls the issuer, even for an expired one. Null for every other
-/// source and when nothing is stored. The caller owns the result.
 pub fn loadStoredSource(alloc: std.mem.Allocator, source: Source) !?Credential {
     return switch (source) {
         .fx_login => loadStoredFxLoginCredential(alloc),
@@ -921,10 +881,6 @@ pub fn loadStoredSource(alloc: std.mem.Allocator, source: Source) !?Credential {
     };
 }
 
-/// Refreshes the saved fx login after the gateway rejected `rejected_token`.
-/// The login rotates only while it still holds that token or is past its
-/// refresh deadline; when another fx already replaced it, the saved login is
-/// returned as it is. Null rotates it whatever it holds.
 pub fn refreshFxLoginCredential(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
@@ -934,9 +890,6 @@ pub fn refreshFxLoginCredential(
     return refreshFxLoginCredentialLocked(alloc, transport, mode);
 }
 
-/// Refreshes the saved Codex login after OpenAI rejected `rejected_token`,
-/// as `refreshFxLoginCredential` does for the fx login. Null rotates it
-/// whatever it holds.
 pub fn refreshChatGptCredential(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
@@ -946,9 +899,6 @@ pub fn refreshChatGptCredential(
     return loadChatGptCredential(alloc, transport, mode);
 }
 
-/// Refreshes the saved Grok login after xAI rejected `rejected_token`, as
-/// `refreshFxLoginCredential` does for the fx login. Null rotates it
-/// whatever it holds.
 pub fn refreshGrokCredential(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
@@ -958,8 +908,6 @@ pub fn refreshGrokCredential(
     return loadGrokCredential(alloc, transport, mode);
 }
 
-/// Refreshes the saved Google plan login after Gemini rejected `rejected_token`.
-/// Null forces a refresh of the active account regardless of its current token.
 pub fn refreshGoogleCredential(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
@@ -987,8 +935,6 @@ fn refreshFxLoginCredentialLocked(
     };
 }
 
-/// `refreshFxLoginCredentialLocked`'s work, which keeps `step` at the step
-/// it reached so a failure's record names it.
 fn refreshFxLoginCredentialSteps(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
@@ -1029,11 +975,8 @@ fn refreshFxLoginCredentialSteps(
     return takeCredentialFromSession(&session, refreshed_at_ms);
 }
 
-/// How far a refresh of the saved fx login got, for its `/trace` record.
 const FxLoginRefreshStep = enum { storage, lock, load, issuer };
 
-/// Whether a refresh in `mode` rotates the saved login, which holds
-/// `saved_access_token` and is `saved_expired` when past its refresh deadline.
 fn fxLoginNeedsRotation(mode: FxLoginRefreshMode, saved_access_token: []const u8, saved_expired: bool) bool {
     return switch (mode) {
         .if_needed => saved_expired,
@@ -1063,8 +1006,6 @@ pub fn refreshFxSession(
     sign_in_trace.record(.issuer, false, "outcome=rotated ms={d}", .{io_mod.awakeMilliTimestamp() - started});
 }
 
-/// `refreshFxSession`'s work, which keeps `progress` at the step it reached
-/// and notes when it deleted the saved login.
 fn refreshFxSessionSteps(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
@@ -1073,8 +1014,6 @@ fn refreshFxSessionSteps(
     progress: *IssuerProgress,
 ) !void {
     const issuer_url = session.issuer;
-    // Each request to the issuer has its whole budget from a fresh stamp, so
-    // another fx waits for this one however slowly the issuer answers.
     mutation.restamp();
     var metadata = try oauth.discover(alloc, transport, issuer_url);
     defer metadata.deinit(alloc);
@@ -1161,7 +1100,6 @@ fn refreshFxSessionSteps(
     session.expires_at_ms = expires_at_ms;
 }
 
-/// How far a request to the issuer got, for its `/trace` record.
 const IssuerProgress = struct {
     step: enum { discover, token, save } = .discover,
     login_deleted: bool = false,
@@ -1188,10 +1126,6 @@ fn retire_fx_session(
     if (result.local_cleanup_failed) return error.OAuthSessionCleanupUncertain;
 }
 
-/// A later sign-in, in this fx process or another, starts on the retired
-/// login's team; a login without one leaves no older team behind. A failure
-/// only changes which team that sign-in starts on, so it is traced, not
-/// returned.
 fn keepRetiredTeam(
     alloc: std.mem.Allocator,
     mutation: *oauth_session.Mutation,
@@ -1454,12 +1388,6 @@ const CredentialTestEnv = struct {
     alloc: std.mem.Allocator,
     map: std.process.Environ.Map,
 
-    /// Installs exactly `entries`, so anything the resolver reads from the real
-    /// environment, `HOME` included, is absent for the duration of the test.
-    /// The Keychain is force-disabled: it is keyed by service and account, not
-    /// by `HOME`, so without this a fixture session written under a tmp HOME
-    /// migrates into the developer's real `FX_OAUTH_SESSION_V1` item and
-    /// destroys their fx login.
     fn install(alloc: std.mem.Allocator, entries: []const [2][]const u8) !*CredentialTestEnv {
         const self = try alloc.create(CredentialTestEnv);
         errdefer alloc.destroy(self);
@@ -1589,9 +1517,6 @@ test "a remembered fx login never refreshes in stored mode" {
     const env = try CredentialTestEnv.install(alloc, &.{});
     defer env.deinit();
 
-    // No session exists, so both modes resolve to nothing. What matters is the
-    // route taken: `.stored` must reach loadStoredFxLoginCredential, which never
-    // performs the network refresh that a diagnostic is forbidden from making.
     for ([_]LoadMode{ .stored, .refresh_if_needed }) |mode| {
         var resolution = try resolvePreferring(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, mode, .fx_login);
         defer if (resolution.credential) |*credential| credential.deinit(alloc);
@@ -1608,8 +1533,6 @@ test "a remembered choice that no longer resolves never crosses to precedence" {
     });
     defer env.deinit();
 
-    // fx_login is an explicit authority choice. Its absence must not authorize
-    // an environment key from a different billing or team boundary.
     var resolution = try resolvePreferring(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .fx_login);
     defer if (resolution.credential) |*credential| credential.deinit(alloc);
     try std.testing.expect(resolution.credential == null);
@@ -1753,7 +1676,6 @@ test "a failed fx-login refresh falls through to the stored key" {
     defer fixture.deinit();
     var store_fixture = SecretStoreFixture{ .value = "stored-key-that-works" };
 
-    // The refresh cannot succeed, but a working stored key is right behind it.
     var resolution = try resolve(
         alloc,
         oauth_transport.unavailable_provider,
@@ -1775,8 +1697,6 @@ test "a failed fx-login refresh is still reported when nothing else resolves" {
     defer fixture.deinit();
     var store_fixture = SecretStoreFixture{};
 
-    // Falling through must not erase why the login was silent: an unrepairable
-    // session is a different problem from never having logged in.
     var resolution = try resolve(
         alloc,
         oauth_transport.unavailable_provider,
@@ -1790,9 +1710,6 @@ test "a failed fx-login refresh is still reported when nothing else resolves" {
     try std.testing.expectEqual(StoredKeyReadStatus.not_found, resolution.stored_key_status);
 }
 
-/// A HOME holding an fx login whose session is expired and whose refresh token
-/// the issuer rejects, which is what an expired or revoked login looks like on
-/// disk. Paired with `oauth_transport.unavailable_provider`, the refresh fails.
 const ExpiredFxLoginFixture = struct {
     fn install(alloc: std.mem.Allocator) !SavedLoginFixture {
         return savedFxLogin(alloc, "access", "rejected-refresh", 1);
@@ -1803,8 +1720,6 @@ const FxLoginRefreshProbe = struct {
     token_disposition: oauth_transport.Disposition,
     token_body: []const u8,
     auth_path_to_make_read_only: ?[]const u8 = null,
-    /// Replaced by a folder during the token request, so neither saving the
-    /// rotated login nor deleting it can work.
     auth_path_to_make_folder: ?[]const u8 = null,
     calls: usize = 0,
 
@@ -1861,7 +1776,6 @@ test "the stored fx login is read as saved, without a refresh" {
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
 
-    // The session is expired, and the issuer is unreachable: a refresh would fail.
     var stored = (try loadStoredSource(alloc, .fx_login)).?;
     defer stored.deinit(alloc);
     try std.testing.expectEqualStrings("access", stored.token);
@@ -1877,8 +1791,6 @@ test "the stored fx login is read as saved, without a refresh" {
     }
 }
 
-/// A HOME holding one saved login file, as another fx would have left it:
-/// `login` written as JSON to `~/.fx/<file_name>`.
 const SavedLoginFixture = struct {
     alloc: std.mem.Allocator,
     tmp: std.testing.TmpDir,
@@ -1923,7 +1835,6 @@ const SavedLoginFixture = struct {
     }
 };
 
-/// An fx login whose saved tokens and expiry the test chooses.
 fn savedFxLogin(alloc: std.mem.Allocator, access_token: []const u8, refresh_token: []const u8, expires_at_ms: i64) !SavedLoginFixture {
     return SavedLoginFixture.install(alloc, profile_paths.auth_file_name, .{
         .version = 1,
@@ -1941,10 +1852,6 @@ fn savedFxLogin(alloc: std.mem.Allocator, access_token: []const u8, refresh_toke
 
 const rotated_fx_login_body = "{\"access_token\":\"rotated-access\",\"refresh_token\":\"rotated-refresh\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}";
 
-/// Forces a refresh of the fixture's login after the gateway rejected
-/// `rejected`, and checks that it rotated exactly when `rotates`: the issuer
-/// was asked and the new token returned and saved, or else the saved login
-/// was returned untouched.
 fn expectReplaceRejected(fixture: *const SavedLoginFixture, saved: []const u8, rejected: []const u8, rotates: bool) !void {
     const alloc = fixture.alloc;
     const before = try fixture.readSaved();
@@ -1980,23 +1887,17 @@ test "a forced fx login refresh after a 401 rotates the saved login that holds t
 }
 
 test "a forced fx login refresh after a 401 rotates a replaced login past its refresh deadline" {
-    // The refresh deadline is a minute before expiry (oauth_session expiry_skew_ms).
     var fixture = try savedFxLogin(std.testing.allocator, "saved-by-another-fx", "saved-refresh", io_mod.milliTimestamp() + 30 * 1000);
     defer fixture.deinit();
     try expectReplaceRejected(&fixture, "saved-by-another-fx", "rejected-access", true);
 }
 
-/// A token from a two-letter alphabet, so that equal tokens, prefixes, and
-/// tokens one byte longer come up often.
 fn fuzzLoginToken(smith: *std.testing.Smith, buf: []u8) []const u8 {
     const len: usize = smith.valueRangeAtMost(u8, 1, @intCast(buf.len));
     for (buf[0..len]) |*byte| byte.* = if (smith.value(bool)) 'a' else 'b';
     return buf[0..len];
 }
 
-/// A saved login and the token its provider rejected, drawn for the
-/// replace-rejected fuzz targets. Its tokens point into its own buffers, so it
-/// is drawn in place and never copied.
 const FuzzRejectedLogin = struct {
     saved_buf: [8]u8 = undefined,
     rejected_buf: [9]u8 = undefined,
@@ -2017,8 +1918,6 @@ const FuzzRejectedLogin = struct {
             },
             else => fuzzLoginToken(smith, &self.rejected_buf),
         };
-        // Clear of the refresh deadline a minute before expiry, on either
-        // side, so the milliseconds the refresh itself takes can't move it.
         self.expired = smith.value(bool);
         const offset_ms: i64 = if (self.expired)
             smith.valueRangeAtMost(i64, -hour_ms, 59 * 1000)
@@ -2027,7 +1926,6 @@ const FuzzRejectedLogin = struct {
         self.expires_at_ms = io_mod.milliTimestamp() + offset_ms;
     }
 
-    /// Whether a forced refresh after the 401 must rotate the saved login.
     fn rotates(self: *const FuzzRejectedLogin) bool {
         return self.expired or std.mem.eql(u8, self.saved, self.rejected);
     }
@@ -2054,8 +1952,6 @@ test "a forced fx login refresh rotates only a rejected or expired saved login o
 
 const Subscription = enum { codex, grok };
 
-/// A Codex or Grok subscription login whose saved access token and expiry the
-/// test chooses.
 fn savedSubscriptionLogin(alloc: std.mem.Allocator, which: Subscription, access_token: []const u8, expires_at_ms: i64) !SavedLoginFixture {
     const file_name = switch (which) {
         .codex => profile_paths.chatgpt_auth_file_name,
@@ -2070,12 +1966,9 @@ fn savedSubscriptionLogin(alloc: std.mem.Allocator, which: Subscription, access_
     });
 }
 
-/// The Codex token the probe hands out: a JWT whose claim names acct_fixture.
 const rotated_codex_access = "header.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdF9maXh0dXJlIn19.rotated";
 const rotated_grok_access = "grok-rotated";
 
-/// Answers a Codex or Grok refresh with a rotated login for acct_fixture, and
-/// Grok's userinfo with that account.
 const SubscriptionRefreshProbe = struct {
     which: Subscription,
     token_calls: usize = 0,
@@ -2107,8 +2000,6 @@ const SubscriptionRefreshProbe = struct {
     }
 };
 
-/// Forces a refresh of the fixture's subscription login after the provider
-/// rejected `rejected`, and checks that it rotated exactly when `rotates`.
 fn expectSubscriptionReplaceRejected(fixture: *const SavedLoginFixture, which: Subscription, saved: []const u8, rejected: []const u8, rotates: bool) !void {
     const alloc = fixture.alloc;
     const before = try fixture.readSaved();
@@ -2149,7 +2040,6 @@ test "a forced Codex or Grok refresh after a 401 rotates the saved login that ho
 }
 
 test "a forced Codex or Grok refresh after a 401 rotates a replaced login past its refresh deadline" {
-    // The refresh deadline is a minute before expiry (subscription_session expiry_skew_ms).
     for ([_]Subscription{ .codex, .grok }) |which| {
         var fixture = try savedSubscriptionLogin(std.testing.allocator, which, "saved-by-another-fx", io_mod.milliTimestamp() + 30 * 1000);
         defer fixture.deinit();
@@ -2286,7 +2176,6 @@ test "an fx login refresh whose save and delete both fail says the login was not
     try expectIssuerFailure("step=save err=OAuthSessionCleanupUncertain", "login_deleted=false");
 }
 
-/// The one failed `issuer` record holds both parts, and no record holds a token.
 fn expectIssuerFailure(step_and_error: []const u8, deleted: []const u8) !void {
     var events: [sign_in_trace.ring_capacity]sign_in_trace.Event = undefined;
     const count = sign_in_trace.snapshot(&events);
@@ -2308,8 +2197,6 @@ test "a disabled store still reports why the fx login was silent" {
     defer fixture.deinit();
     var store_fixture = SecretStoreFixture{ .disabled = true };
 
-    // The store is switched off, so resolution ends at the login. Its failure is
-    // still the useful diagnostic and must survive the early return.
     var resolution = try resolve(
         alloc,
         oauth_transport.unavailable_provider,
@@ -2323,9 +2210,6 @@ test "a disabled store still reports why the fx login was silent" {
     try std.testing.expectEqual(StoredKeyReadStatus.not_attempted, resolution.stored_key_status);
 }
 
-/// Answers an fx login refresh. A cancel arrives while the token request is
-/// on the wire, and a request that carries the cancelled flag is cut off, as
-/// the real transport does.
 const CancelDuringFxLoginRefresh = struct {
     cancel: *std.atomic.Value(bool),
 
@@ -2365,8 +2249,6 @@ test "a cancel while an fx login refresh is on the wire never cuts it off, and t
     try std.testing.expectEqualStrings("renewed-refresh", persisted.refresh_token);
 }
 
-/// Answers an fx login's discovery, then gets a cancel before the token
-/// request sends, as a Ctrl-C does while the connect to the issuer stalls.
 const CancelBeforeFxLoginSend = struct {
     cancel: *std.atomic.Value(bool),
 
@@ -2462,7 +2344,6 @@ test "gemini api key prefers GEMINI_API_KEY env over stored key and stays isolat
     }
 }
 
-/// A transport that a cancel already stopped: every request ends as a cancel.
 const CancelledTransport = struct {
     fn execute(_: ?*anyopaque, _: std.mem.Allocator, _: oauth_transport.Request) !oauth_transport.Response {
         return error.Cancelled;
@@ -2507,7 +2388,6 @@ test "a cancel during a Google plan login refresh ends resolveForProvider as a c
     const kp = try dpop.keyPairFromSeed(seed);
     const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
     defer secret.zeroAndFree(alloc, dpop_key);
-    // The access token has expired and the refresh token has not, so the load refreshes.
     {
         var mutation = try google_session.beginMutation(alloc);
         defer mutation.deinit(alloc);
@@ -2527,7 +2407,6 @@ test "a cancel during a Google plan login refresh ends resolveForProvider as a c
         try mutation.save(alloc, record);
     }
 
-    // Automatic precedence, then the plan login chosen in the hub.
     for ([_]?Source{ null, .google_subscription }) |preferred| {
         try std.testing.expectError(
             error.Cancelled,
@@ -2559,7 +2438,6 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
     const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
     defer secret.zeroAndFree(alloc, dpop_key);
 
-    // Seed an active plan login alongside GEMINI_API_KEY.
     {
         var mutation = try google_session.beginMutation(alloc);
         defer mutation.deinit(alloc);
@@ -2580,7 +2458,6 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
         try mutation.save(alloc, record);
     }
 
-    // 1. Automatic precedence prefers the plan login with sub as account_id.
     {
         var res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, null);
         defer if (res.credential) |*c| c.deinit(alloc);
@@ -2589,7 +2466,6 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
         try std.testing.expectEqualStrings("10769150350006150715113082367", res.credential.?.accountId().?);
     }
 
-    // 2. Explicit preference for gemini_api_key selects it without falling back.
     {
         var res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, .gemini_api_key);
         defer if (res.credential) |*c| c.deinit(alloc);
@@ -2597,7 +2473,6 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
         try std.testing.expectEqualStrings("env-gemini-key", res.credential.?.token);
     }
 
-    // 3. replace_rejected refresh loads via google_oauth.loadAccess and keeps sub as account_id.
     const RefreshProbe = struct {
         calls: usize = 0,
         fn execute(raw: ?*anyopaque, a: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
@@ -2622,7 +2497,6 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
         try std.testing.expectEqualStrings("10769150350006150715113082367", refreshed.accountId().?);
     }
 
-    // 4. When the plan login fails with GoogleSignInRequired (7-day expiry), never fall back to GEMINI_API_KEY.
     {
         var mutation = try google_session.beginMutation(alloc);
         defer mutation.deinit(alloc);
@@ -2649,7 +2523,6 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
         try std.testing.expectEqual(error.GoogleSignInRequired, res.failure.?.err);
     }
 
-    // 5. Explicit preference for google_subscription when no plan login exists never falls back to GEMINI_API_KEY.
     _ = try google_session.signOutOnDevice(alloc, "10769150350006150715113082367");
     {
         var res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, .google_subscription);

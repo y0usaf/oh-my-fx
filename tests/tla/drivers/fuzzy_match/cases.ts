@@ -1,6 +1,3 @@
-// The cases the drivers check: the hand-written edge table in
-// tests/tla/fuzzy_match/cases/edge.json, and seeded random cases in five
-// families, so a failing run can be replayed from its seed.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { MODEL_DIR, seededRandom, utf8, type Field, type Kind, type Tier } from "./lib.ts";
@@ -9,7 +6,6 @@ export type Case = {
   id: string;
   query: Uint8Array;
   fields: Field[];
-  /// The engine's answer: `field` counts from 0, and null means no match.
   expect?: { tier: Tier; field: number | null };
   rules?: string[];
 };
@@ -43,8 +39,6 @@ export function edgeCases(path = join(MODEL_DIR, "cases", "edge.json")): Case[] 
   });
 }
 
-// Realistic items: model ids, skill names and descriptions, command names,
-// session titles, MCP tools, settings labels, and team slugs.
 const NAMES = [
   "anthropic/claude-sonnet-4.5", "anthropic/claude-opus-4.8", "openai/gpt-5.4", "openai/gpt-4o-mini",
   "google/gemini-3.1-pro-preview", "zai/glm-4.7", "xai/grok-4.6", "deepseek/deepseek-v4.1-flash-1017",
@@ -77,8 +71,6 @@ function fromList(rand: () => number, list: readonly string[], maxLen: number): 
   return out;
 }
 
-/// A query a person might type for `target`: a slice, its words, a typo,
-/// swapped case or separators, or something unrelated.
 function realisticQuery(rand: () => number, target: string): string {
   const choice = int(rand, 0, 7);
   const chars = [...target];
@@ -110,8 +102,6 @@ function randomBytes(rand: () => number, maxLen: number): Uint8Array {
   const len = int(rand, 0, maxLen);
   const out = new Uint8Array(len);
   for (let i = 0; i < len; i += 1) {
-    // Mostly bytes that matter to the rules: letters, separators, and the
-    // edges of UTF-8 sequences.
     out[i] = rand() < 0.5
       ? pick(rand, [0x61, 0x41, 0x62, 0x31, 0x2d, 0x20, 0x09, 0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x80, 0xff, 0xc0])
       : int(rand, 0, 255);
@@ -122,8 +112,6 @@ function randomBytes(rand: () => number, maxLen: number): Uint8Array {
 export type Family = "tiny" | "realistic" | "unicode" | "punct" | "bytes";
 export const FAMILIES: Family[] = ["tiny", "realistic", "unicode", "punct", "bytes"];
 
-/// `count` cases from `seed`, cycling through the families. `maxBytes`
-/// bounds each field for the `bytes` family.
 export function randomCases(seed: number, count: number, maxBytes = 48): Case[] {
   const rand = seededRandom(seed);
   const out: Case[] = [];

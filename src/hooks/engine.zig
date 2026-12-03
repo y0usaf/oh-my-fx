@@ -1,5 +1,3 @@
-//! Runs the hooks that match one event and merges their answers into one outcome.
-
 const std = @import("std");
 const event = @import("event.zig");
 const answer = @import("answer.zig");
@@ -9,14 +7,10 @@ const merge = @import("merge.zig");
 const protocol = @import("protocol.zig");
 const limits = @import("limits.zig");
 
-/// One of fx's own in-process handlers, such as sound. Builtins run before user hooks.
 pub const Builtin = struct {
-    /// Shown in traces and notices, such as "fx.sound".
     name: []const u8,
-    /// The events it runs for.
     events: std.EnumSet(event.EventName),
     ctx: *anyopaque,
-    /// Must not block. Slices in the answer must stay valid until the engine's `run` returns.
     run: *const fn (ctx: *anyopaque, ev: *const event.Event) answer.Answer,
 };
 
@@ -24,8 +18,6 @@ pub const Engine = struct {
     host: host.Host,
     builtins: []const Builtin = &.{},
 
-    /// Whether any builtin or any of `hooks` would run for this event, so a caller can skip
-    /// building event data when nothing listens.
     pub fn wants(self: *const Engine, hooks: []const *const config.Hook, name: event.EventName, match_value: ?[]const u8) bool {
         for (self.builtins) |builtin| {
             if (builtin.events.contains(name)) return true;
@@ -36,8 +28,6 @@ pub const Engine = struct {
         return false;
     }
 
-    /// How many of `hooks` fit this event and match `match_value`. A caller that ran only the
-    /// trusted hooks uses it to count the waiting ones it skipped.
     pub fn countMatching(hooks: []const *const config.Hook, name: event.EventName, match_value: ?[]const u8) usize {
         var count: usize = 0;
         for (hooks) |hook| {
@@ -46,10 +36,6 @@ pub const Engine = struct {
         return count;
     }
 
-    /// Runs every builtin for `ev.name`, then every hook in `hooks` (in order) that fits the
-    /// event, and merges the results. The caller owns the outcome, allocated with `alloc`.
-    /// No new hook process starts once `cancel` is true, and a run that the cancel stopped before a
-    /// matching hook started is marked `cancelled`.
     pub fn run(
         self: *const Engine,
         alloc: std.mem.Allocator,
@@ -77,7 +63,6 @@ pub const Engine = struct {
 
         var stdin: ?[]u8 = null;
         var env: ?[]const host.EnvVar = null;
-        // A matching hook did not start because of the cancel, so the answers so far are not the run's decision.
         var stopped_by_cancel = false;
 
         for (hooks) |hook| {
@@ -88,7 +73,6 @@ pub const Engine = struct {
                     break;
                 }
             }
-            // Checked here, not once per run, so a file that an earlier hook of this run changed counts.
             if (self.host.hook_changed) |changedSince| {
                 if (try changedSince(self.host.ctx, arena, hook)) {
                     try results.append(arena, .{ .hook_id = hook.id, .result = .changed });
@@ -160,7 +144,6 @@ pub const Engine = struct {
                     @tagName(failed.kind),
                     elapsed,
                 }),
-                // A hook that changed never starts, so it continues above and never reaches this line.
                 .changed => unreachable,
             });
         }
@@ -171,7 +154,6 @@ pub const Engine = struct {
     }
 };
 
-/// Whether `hook` runs for an event with this name and match value.
 fn hookMatches(hook: *const config.Hook, name: event.EventName, match_value: ?[]const u8) bool {
     if (hook.event != name) return false;
     const value = match_value orelse "";
@@ -186,7 +168,6 @@ fn failure(kind: answer.FailureKind, exit_code: ?u8, detail: []const u8) answer.
     return .{ .failure = .{ .kind = kind, .exit_code = exit_code, .detail = detail } };
 }
 
-/// The environment fx adds for every hook process of this event.
 fn buildEnv(arena: std.mem.Allocator, ev: event.Event) std.mem.Allocator.Error![]const host.EnvVar {
     var list: std.ArrayList(host.EnvVar) = .empty;
     try list.append(arena, .{ .name = "FX_PROJECT_DIR", .value = ev.scope.project_dir });
@@ -198,8 +179,6 @@ fn buildEnv(arena: std.mem.Allocator, ev: event.Event) std.mem.Allocator.Error![
     return try list.toOwnedSlice(arena);
 }
 
-/// The program that runs a hook's shell command. A command is shell text, so it runs through the
-/// POSIX shell at this path, which macOS and Linux both have.
 const shell_program = "/bin/sh";
 
 fn shellArgv(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const []const u8 {
@@ -516,7 +495,6 @@ test "a run cancelled between two hooks is marked cancelled, and one cancelled a
     defer alloc.free(hooks);
     const ev: event.Event = .{ .name = .pre_tool_use, .scope = testScope(), .match_value = "shell" };
 
-    // The cancel lands while hook a runs, so hook b never starts.
     var between = std.atomic.Value(bool).init(false);
     var fake = Fake{ .scripts = &scripts, .cancel_after_call = &between };
     defer fake.deinit();
@@ -527,7 +505,6 @@ test "a run cancelled between two hooks is marked cancelled, and one cancelled a
     try std.testing.expectEqual(@as(usize, 1), outcome.ran);
     try std.testing.expect(outcome.cancelled);
 
-    // The cancel lands while the last hook runs, and the hook still answers, so every hook gave its answer.
     var last = std.atomic.Value(bool).init(false);
     var last_fake = Fake{ .scripts = &scripts, .cancel_after_call = &last, .cancel_after_calls = 2 };
     defer last_fake.deinit();
@@ -550,7 +527,6 @@ test "a run whose cancel lands before a hook that does not match keeps its decis
     const hooks = try loadHooks(alloc, &file);
     defer alloc.free(hooks);
 
-    // The cancel lands while hook a runs. Hook b does not match, so no matching hook was left out.
     var flag = std.atomic.Value(bool).init(false);
     var fake = Fake{ .scripts = &scripts, .cancel_after_call = &flag };
     defer fake.deinit();
@@ -629,7 +605,6 @@ test "an allocation failure leaves nothing behind" {
     try std.testing.checkAllAllocationFailures(no_resize.allocator(), runUnderFailures, .{ text, &scripts });
 }
 
-/// One planned process ending the fake host hands back.
 const Planned = union(enum) {
     exit: struct { code: u8, stdout: []const u8 = "", stderr: []const u8 = "", overflow: bool = false },
     signal: struct { number: u32, stderr: []const u8 = "" },
@@ -638,10 +613,8 @@ const Planned = union(enum) {
     cancelled,
 };
 
-/// One script the fake host answers, keyed by the last argument.
 const Script = struct { last_arg: []const u8, result: Planned };
 
-/// One process request the fake host recorded. Owned memory, freed by Fake.deinit.
 const Call = struct {
     argv: [][]u8,
     stdin: []u8,
@@ -652,13 +625,11 @@ const Call = struct {
     stderr_limit: usize,
 };
 
-/// A host that answers from a script table, counts its calls, and moves a clock.
 const Fake = struct {
     scripts: []const Script,
     calls: std.ArrayList(Call) = .empty,
     clock: u64 = 0,
     traces: std.ArrayList([]u8) = .empty,
-    /// Set to true once `cancel_after_calls` processes have run, as a cancel that lands while a hook runs.
     cancel_after_call: ?*std.atomic.Value(bool) = null,
     cancel_after_calls: usize = 1,
 
@@ -725,9 +696,7 @@ const Fake = struct {
 
     fn trace(ctx: *anyopaque, line: []const u8) void {
         const self: *Fake = @ptrCast(@alignCast(ctx));
-        // Out of memory drops this trace line. Tests that check traces run with memory available.
         const copy = std.testing.allocator.dupe(u8, line) catch return;
-        // Out of memory after the copy: free it, so the fake does not leak.
         self.traces.append(std.testing.allocator, copy) catch {
             std.testing.allocator.free(copy);
         };
@@ -781,7 +750,6 @@ const Fake = struct {
     }
 };
 
-/// The event scope every test shares.
 fn testScope() event.Scope {
     return .{
         .surface = .interactive,
@@ -803,7 +771,6 @@ fn freeStrings(alloc: std.mem.Allocator, items: [][]u8) void {
     if (items.len > 0) alloc.free(items);
 }
 
-/// Counts how often a builtin ran.
 const Counter = struct { runs: usize = 0 };
 
 fn dingRun(ctx: *anyopaque, ev: *const event.Event) answer.Answer {
@@ -819,7 +786,6 @@ fn countRun(ctx: *anyopaque, ev: *const event.Event) answer.Answer {
     return .{};
 }
 
-/// One run of the engine under an allocator that may fail, for the failure sweep.
 fn runUnderFailures(alloc: std.mem.Allocator, text: []const u8, scripts: []const Script) !void {
     var fake = Fake{ .scripts = scripts };
     defer fake.deinit();
@@ -838,8 +804,6 @@ fn runUnderFailures(alloc: std.mem.Allocator, text: []const u8, scripts: []const
     defer outcome.deinit(alloc);
 }
 
-/// An allocator that forwards to a child and never grows memory in place, so every
-/// allocation sequence is the same on every run of the failure sweep.
 const NoResize = struct {
     child: std.mem.Allocator,
 

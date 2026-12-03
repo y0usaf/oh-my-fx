@@ -1,5 +1,3 @@
-"""The merge queue waits for every required check on its merge_group run, so
-each workflow that reports one must run on that event."""
 
 from __future__ import annotations
 
@@ -9,8 +7,6 @@ import unittest
 
 WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
 
-# The checks branch protection requires on main, and the workflow that reports
-# each one.
 REQUIRED_CHECKS = {
     "Shellcheck": "ci.yml",
     "Build & Test": "ci.yml",
@@ -31,14 +27,11 @@ def job_names(workflow: str) -> set[str]:
     names = set()
     for raw in re.findall(r"^    name: (.+)$", workflow, re.MULTILINE):
         names.add(raw.strip().strip("'\""))
-        # A name chosen by an expression lists its literal choices.
         names.update(re.findall(r"'([^']+)'", raw))
     return names
 
 
 def job_condition(workflow: str, check: str) -> str:
-    """Returns the `if:` of the job that reports `check`, or "" when it has
-    none."""
     jobs = re.split(r"^  (?=[A-Za-z0-9_-]+:\n)", workflow.split("\njobs:\n", 1)[1], flags=re.MULTILINE)
     for job in jobs:
         names = job_names("\n" + job)
@@ -49,14 +42,6 @@ def job_condition(workflow: str, check: str) -> str:
 
 
 def cancels_in_progress(workflow: str, event: str, dev_gate: bool = False) -> bool:
-    """Evaluates the workflow's top-level `cancel-in-progress` for one event.
-    GitHub reads only `true`, `false`, or one `${{ }}` expression there. This
-    reads expressions over `github.event_name` and `inputs.dev_gate` built
-    from `!`, `&&`, `||`, `==`, `!=`, brackets, `true`, `false`, and quoted
-    strings, and compares strings without regard to case, as GitHub does.
-    It never coerces a type: `!`, `&&`, and `||` take booleans, `==` and
-    `!=` take two values of the same type and do not chain, and the result
-    must be a boolean. It raises AssertionError on anything else."""
     block = re.search(r"^concurrency:\n((?:[ \t].*\n|\n)*)", workflow, re.MULTILINE)
     if block is None:
         raise AssertionError("the workflow has no top-level concurrency")
@@ -95,14 +80,10 @@ def cancels_in_progress(workflow: str, event: str, dev_gate: bool = False) -> bo
         left = both()
         while peek() == "||":
             take()
-            # Both sides are read, so a wrong type is refused even where
-            # GitHub would never look at it.
             right = both()
             left = boolean(left, "||") | boolean(right, "||")
         return left
 
-    # GitHub's order, loosest first: ||, &&, == and !=, then !, which binds
-    # tighter than ==.
     def both() -> bool | str:
         left = comparison()
         while peek() == "&&":
@@ -161,9 +142,6 @@ class MergeGroupTests(unittest.TestCase):
                 self.assertIn("merge_group", triggers(workflow))
 
     def test_no_required_check_skips_by_event(self) -> None:
-        # GitHub counts a skipped required check as passed, so a required job
-        # whose `if:` depends on the event would pass a queue run unchecked.
-        # The aggregate jobs fail on their own when a job they need is skipped.
         for check, file in REQUIRED_CHECKS.items():
             with self.subTest(check):
                 workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
@@ -178,10 +156,6 @@ class MergeGroupTests(unittest.TestCase):
 
 
     def test_a_queue_run_cancels_an_older_run_on_its_ref(self) -> None:
-        # The queue builds an entry again on the same base after an entry
-        # ahead of it leaves, and the new run gets the same ref. Without a
-        # cancel, it waits in the concurrency group until the old run for the
-        # abandoned commit ends.
         for file in sorted(set(REQUIRED_CHECKS.values())):
             with self.subTest(file):
                 workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
@@ -204,7 +178,6 @@ class MergeGroupTests(unittest.TestCase):
         self.assertFalse(cancels_in_progress(only_pr, "pull_request", dev_gate=True))
         with self.assertRaises(AssertionError):
             cancels_in_progress(workflow("${{ github.ref == 'x' }}"), "push")
-        # GitHub compares strings without regard to case.
         self.assertTrue(cancels_in_progress(workflow("${{ github.event_name == 'MERGE_GROUP' }}"), "merge_group"))
         for unread in ("${{ () }}", "${{ github.event_name == 'it''s' }}", "${{ ! == 'x' }}", "${{ 'merge_group' }}", "${{ github.event_name == }}"):
             with self.subTest(unread):
@@ -215,26 +188,22 @@ class MergeGroupTests(unittest.TestCase):
         def workflow(value: str) -> str:
             return f"concurrency:\n  group: g\n  cancel-in-progress: {value}\n\njobs:\n"
         refused = {
-            # GitHub reads only true, false, or one ${{ }} expression here.
             "bare expression": "github.event_name == 'merge_group'",
             "bare compound": "!inputs.dev_gate && (github.event_name == 'pull_request' || github.event_name == 'merge_group')",
             "unterminated quote, !=": "${{ github.event_name != ' }}",
             "unterminated quote, ==": "${{ github.event_name == ' }}",
-            # It would coerce these types, so this reader does not guess.
             "! on a string": "${{ !github.event_name }}",
             "&& on a string": "${{ github.event_name && true }}",
             "a string hidden by a short circuit": "${{ false && 'not_a_bool' }}",
             "a boolean compared with a string": "${{ inputs.dev_gate == 'false' }}",
             "a chained comparison": "${{ 'a' == 'b' == false }}",
             "adjacent strings": "${{ 'a' 'b' == 'ab' }}",
-            # ! binds tighter than ==, so this is (!'push') == 'pull_request'.
             "! before a comparison of strings": "${{ !github.event_name == 'pull_request' }}",
         }
         for name, value in refused.items():
             with self.subTest(name):
                 with self.assertRaises(AssertionError):
                     cancels_in_progress(workflow(value), "merge_group")
-        # The forms ci.yml uses still read the same.
         self.assertTrue(cancels_in_progress(workflow("${{ !(inputs.dev_gate) && !(github.event_name != 'merge_group') }}"), "merge_group"))
         self.assertTrue(cancels_in_progress(workflow("${{ inputs.dev_gate == false }}"), "merge_group"))
         self.assertTrue(cancels_in_progress(workflow("${{ (github.event_name == 'push') == false }}"), "merge_group"))

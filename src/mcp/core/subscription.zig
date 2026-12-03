@@ -1,10 +1,3 @@
-//! Subscriptions (2026): one server's subscriptions, as one state machine.
-//! The caller owns the listen requests, whose ids come from the request table
-//! as kind `listen` (no timeouts), and the transport: it opens with
-//! `opened` after `canOpen`, and answers `relisten` with `resent`.
-//!
-//! TLA+ model: `tests/tla/mcp/Subscription.tla`.
-
 const std = @import("std");
 const trace = @import("../io/trace.zig");
 const request = @import("request.zig");
@@ -13,8 +6,6 @@ pub const Id = request.Id;
 
 pub const max_subs = 4;
 
-/// The notification types a filter can ask for, as bits (`bit`): the
-/// list-changed fields of `subscriptions/listen`.
 pub const Kind = enum(u2) { tools, prompts, resources };
 pub const Filter = u8;
 
@@ -24,54 +15,38 @@ pub fn bit(kind: Kind) Filter {
 
 pub const Phase = enum { off, pending, active, waiting, ended };
 
-/// Why a subscription ended for good. The host hears it once.
 pub const End = enum { result, refused, server_cancelled, nothing_acknowledged, gave_up };
 
 pub const Config = struct {
-    /// Listens in a row that end abruptly before giving up.
     max_tries: u8 = 8,
-    /// stdio: listens go out again when the process is back, not after a
-    /// timer.
     stdio: bool = false,
 };
 
 pub const Event = union(enum) {
-    /// The host opened `sub`: a listen asking for `filter` went out with `id`.
     opened: struct { sub: u8, id: Id, filter: Filter },
-    /// A `relisten` went out with `id`.
     resent: struct { sub: u8, id: Id },
     cancel: u8,
     acknowledged: struct { id: Id, filter: Filter },
     notified: struct { id: Id, kind: Kind },
-    /// A result, a JSON-RPC error, or the server's `notifications/cancelled`
-    /// for the listen `id`.
     final: struct { id: Id, end: End },
-    /// HTTP: the listen's stream closed without a result.
     lost: Id,
-    /// HTTP: the backoff timer armed by `arm_retry`.
     retry_due: struct { sub: u8, generation: u32 },
-    /// stdio: the process exited, or came back.
     transport_down,
     transport_up,
 };
 
 pub const Effect = union(enum) {
     deliver: struct { sub: u8, kind: Kind },
-    /// `filter` is what the server agreed to send.
     acknowledged: struct { sub: u8, filter: Filter },
     ended: struct { sub: u8, end: End },
-    /// Close the listen's stream (HTTP), or send `notifications/cancelled`
-    /// for it (stdio).
     cancel_listen: Id,
     arm_retry: struct { sub: u8, generation: u32, after_ms: u32 },
-    /// Send a new listen for `sub`, then step `resent`.
     relisten: u8,
 };
 
 pub const Output = struct {
     effect_buffer: [2 * max_subs]Effect = undefined,
     effect_count: usize = 0,
-    /// The model action, "" for a step that is none (a backoff timer).
     action: []const u8 = "",
     ignored: bool = false,
     sub: ?u8 = null,
@@ -92,30 +67,24 @@ pub const Sub = struct {
     asked: Filter = 0,
     acked: Filter = 0,
     tries: u8 = 0,
-    /// Names the backoff timer; a newer abrupt end makes it stale.
     generation: u32 = 0,
 };
 
 pub const Table = struct {
     config: Config,
     subs: [max_subs]Sub = @splat(.{}),
-    /// stdio: the process is running.
     up: bool = true,
 
     pub fn init(config: Config) Table {
         return .{ .config = config };
     }
 
-    /// Whether `sub` may be opened now: never while it listens, nor while
-    /// the stdio process is down.
     pub fn canOpen(t: *const Table, sub: u8) bool {
         if (sub >= max_subs) return false;
         const phase = t.subs[sub].phase;
         return (phase == .off or phase == .ended) and (!t.config.stdio or t.up);
     }
 
-    /// stdio: a subscription waits for the process to come back. Restarts
-    /// are on demand, so the host starts it.
     pub fn waiting(t: *const Table) bool {
         for (t.subs) |s| if (s.phase == .waiting) return true;
         return false;
@@ -144,7 +113,6 @@ pub const Table = struct {
                 const s = &t.subs[sub];
                 switch (s.phase) {
                     .pending, .active => out.push(.{ .cancel_listen = s.id }),
-                    // A backoff timer still armed finds it no longer waiting.
                     .waiting => {},
                     .off, .ended => return ignore(out),
                 }
@@ -155,8 +123,6 @@ pub const Table = struct {
                 const sub = t.current(a.id, .pending) orelse return ignore(out);
                 out.sub = sub;
                 const s = &t.subs[sub];
-                // What was asked and acknowledged; more is
-                // never delivered. Nothing of it ends the listen.
                 const agreed = a.filter & s.asked;
                 if (agreed == 0) {
                     out.push(.{ .cancel_listen = s.id });
@@ -169,8 +135,6 @@ pub const Table = struct {
             },
             .notified => |n| {
                 out.action = "note";
-                // Only to the subscription whose listen it
-                // names, after the acknowledgment, inside what was agreed.
                 const sub = t.current(n.id, .active) orelse return ignore(out);
                 if (t.subs[sub].acked & bit(n.kind) == 0) return ignore(out);
                 out.sub = sub;
@@ -190,7 +154,6 @@ pub const Table = struct {
                 t.abrupt(sub, out);
             },
             .retry_due => |r| {
-                // Not a model action: the timer only asks for the resend.
                 if (r.sub >= max_subs or t.config.stdio) return;
                 const s = t.subs[r.sub];
                 if (s.phase == .waiting and s.generation == r.generation) out.push(.{ .relisten = r.sub });
@@ -205,7 +168,6 @@ pub const Table = struct {
                 out.action = "restart";
                 if (!t.config.stdio or t.up) return ignore(out);
                 t.up = true;
-                // Every listen the exit ended goes out again.
                 for (t.subs, 0..) |s, i| if (s.phase == .waiting) out.push(.{ .relisten = @intCast(i) });
             },
         }
@@ -229,7 +191,6 @@ pub const Table = struct {
         out.push(.{ .ended = .{ .sub = sub, .end = why } });
     }
 
-    /// Wait to listen again (after the reconnect delay on HTTP), or give up.
     fn abrupt(t: *Table, sub: u8, out: *Output) void {
         const s = &t.subs[sub];
         if (s.tries >= t.config.max_tries) return t.end(sub, .gave_up, out);
@@ -244,9 +205,6 @@ pub const Table = struct {
     }
 };
 
-/// Writes the step as one trace line for machine "subscription". The whole
-/// table goes in packed ints, 4 bits a subscription: phases, tries, and
-/// acknowledged filters; subscriptions are numbered from 1.
 pub fn writeTrace(writer: *trace.Writer, instance: []const u8, t: *const Table, event: Event, out: *const Output) std.Io.Writer.Error!void {
     if (out.action.len == 0) return;
     var phases: i64 = 0;
@@ -277,7 +235,6 @@ pub fn writeTrace(writer: *trace.Writer, instance: []const u8, t: *const Table, 
         .data = &.{
             .{ .name = "ignored", .value = .{ .boolean = out.ignored } },
             .{ .name = "sub", .value = .{ .int = sub } },
-            // TLC's integers are 32-bit; listen ids stay far below.
             .{ .name = "id", .value = .{ .int = @intCast(@min(id, 1 << 30)) } },
             .{ .name = "filter", .value = .{ .int = switch (event) {
                 .opened => |o| o.filter,
@@ -292,11 +249,6 @@ pub fn writeTrace(writer: *trace.Writer, instance: []const u8, t: *const Table, 
         },
     });
 }
-
-// ---------------------------------------------------------------------------
-// Tests. The model's ghosts are kept beside the table, and its invariants are
-// checked after every step of every event sequence to a small depth, over
-// both transports. Subscription 0 asks for tools, 1 for tools and prompts.
 
 const testing = std.testing;
 
@@ -313,22 +265,20 @@ const World = struct {
     told: [max_ids]u8 = @splat(0),
 
     fn check(w: *World, t: *const Table, before: Table, event: Event, out: *const Output) !void {
-        // The ghosts follow what was sent and what the server sent.
         switch (event) {
             .opened => |o| if (!out.ignored) {
-                try testing.expect(!t.config.stdio or before.up); // NoSendWhileDown
+                try testing.expect(!t.config.stdio or before.up);
                 w.owner[o.id] = o.sub;
             },
             .resent => |r| if (!out.ignored) {
-                try testing.expect(!t.config.stdio or before.up); // NoSendWhileDown
-                try testing.expect(!w.final[before.subs[r.sub].id]); // NoRelistenAfterFinal
+                try testing.expect(!t.config.stdio or before.up);
+                try testing.expect(!w.final[before.subs[r.sub].id]);
                 w.owner[r.id] = r.sub;
             },
             .acknowledged => |a| if (!out.ignored) {
                 w.ack_seen[a.id] = true;
                 w.allowed[a.id] = asks[w.owner[a.id]] & a.filter;
             },
-            // The world ends these listens whatever the client does.
             .lost => |id| if (!before.config.stdio and w.owner[id] != 255) {
                 w.over[id] = true;
             },
@@ -340,32 +290,28 @@ const World = struct {
         for (out.effects()) |effect| switch (effect) {
             .deliver => |d| {
                 const id = event.notified.id;
-                try testing.expectEqual(w.owner[id], d.sub); // SubDemux
-                try testing.expect(w.ack_seen[id]); // AckFirst
-                try testing.expect(w.allowed[id] & bit(d.kind) != 0); // FilterRespected
-                try testing.expect(!w.over[id]); // NothingAfterEnd
+                try testing.expectEqual(w.owner[id], d.sub);
+                try testing.expect(w.ack_seen[id]);
+                try testing.expect(w.allowed[id] & bit(d.kind) != 0);
+                try testing.expect(!w.over[id]);
             },
             .ended => |e| {
                 const id = t.subs[e.sub].id;
                 w.told[id] += 1;
-                try testing.expect(w.told[id] <= 1); // OneEnd
+                try testing.expect(w.told[id] <= 1);
                 w.over[id] = true;
                 if (e.end != .gave_up) w.final[id] = true;
             },
             .cancel_listen => |id| w.over[id] = true,
-            // Only a subscription waiting to listen again does.
             .relisten => |sub| try testing.expectEqual(Phase.waiting, t.subs[sub].phase),
             .arm_retry, .acknowledged => {},
         };
         for (before.subs, t.subs) |b, s| {
-            // A listen that stopped listening is over.
             if ((b.phase == .pending or b.phase == .active) and s.phase != b.phase and s.phase != .active) w.over[b.id] = true;
-            // ActiveListensForSomething, EndTold, and the bound on tries.
             if (s.phase == .active) try testing.expect(s.acked != 0);
             if (s.phase == .ended) try testing.expectEqual(@as(u8, 1), w.told[s.id]);
             try testing.expect(s.tries <= t.config.max_tries);
         }
-        // Where the model has no choice, the core must act.
         switch (event) {
             .final => |f| if (before.current(f.id, .pending) orelse before.current(f.id, .active)) |sub| {
                 try testing.expectEqual(Phase.ended, t.subs[sub].phase);
@@ -463,10 +409,8 @@ test "a listen is acknowledged, delivers what was agreed, and ends once" {
     var t: Table = .init(.{});
     var out: Output = .{};
     t.step(.{ .opened = .{ .sub = 0, .id = 7, .filter = bit(.tools) } }, &out);
-    // Before the acknowledgment nothing is delivered.
     t.step(.{ .notified = .{ .id = 7, .kind = .tools } }, &out);
     try testing.expect(out.ignored);
-    // An acknowledgment naming more than was asked agrees to the overlap.
     t.step(.{ .acknowledged = .{ .id = 7, .filter = bit(.tools) | bit(.prompts) } }, &out);
     try testing.expectEqualSlices(Effect, &.{.{ .acknowledged = .{ .sub = 0, .filter = bit(.tools) } }}, out.effects());
     t.step(.{ .notified = .{ .id = 7, .kind = .prompts } }, &out);
@@ -495,7 +439,6 @@ test "an abrupt end listens again after the reconnect delay, and gives up after 
     t.step(.{ .opened = .{ .sub = 0, .id = 1, .filter = bit(.tools) } }, &out);
     t.step(.{ .lost = 1 }, &out);
     try testing.expectEqualSlices(Effect, &.{.{ .arm_retry = .{ .sub = 0, .generation = 1, .after_ms = 1000 } }}, out.effects());
-    // A stale timer asks for nothing.
     t.step(.{ .retry_due = .{ .sub = 0, .generation = 0 } }, &out);
     try testing.expectEqual(@as(usize, 0), out.effect_count);
     t.step(.{ .retry_due = .{ .sub = 0, .generation = 1 } }, &out);
@@ -506,7 +449,6 @@ test "an abrupt end listens again after the reconnect delay, and gives up after 
     t.step(.{ .resent = .{ .sub = 0, .id = 3 } }, &out);
     t.step(.{ .lost = 3 }, &out);
     try testing.expectEqualSlices(Effect, &.{.{ .ended = .{ .sub = 0, .end = .gave_up } }}, out.effects());
-    // An acknowledgment in between starts the count over.
     t.step(.{ .opened = .{ .sub = 0, .id = 4, .filter = bit(.tools) } }, &out);
     t.step(.{ .lost = 4 }, &out);
     t.step(.{ .resent = .{ .sub = 0, .id = 5 } }, &out);
@@ -527,7 +469,6 @@ test "on stdio, a process exit ends every listen, and they go out again when it 
     try testing.expect(out.ignored);
     t.step(.transport_up, &out);
     try testing.expectEqualSlices(Effect, &.{ .{ .relisten = 0 }, .{ .relisten = 1 } }, out.effects());
-    // A cancel sends the transport's cancel for a listen in flight.
     t.step(.{ .resent = .{ .sub = 0, .id = 3 } }, &out);
     t.step(.{ .cancel = 0 }, &out);
     try testing.expectEqualSlices(Effect, &.{.{ .cancel_listen = 3 }}, out.effects());

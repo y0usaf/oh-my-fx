@@ -1,8 +1,3 @@
-//! A loopback HTTP server for the runner's Vercel tests. It answers one
-//! scripted reply per connection, in order, and the last reply repeats. It
-//! keeps the head of each request it reads. Only test blocks import this file.
-//! `close` stops it whether or not a client connected, so no test can hang.
-
 const std = @import("std");
 const testing_listener = @import("../../shared/testing_listener.zig");
 const io_mod = @import("../../shared/io.zig");
@@ -10,7 +5,6 @@ const io_mod = @import("../../shared/io.zig");
 pub const max_recorded: usize = 8;
 pub const max_head: usize = 2048;
 pub const max_body: usize = 1024;
-/// The most body bytes a kept request holds, for a test that reads what was sent.
 pub const max_kept_body: usize = 1024 * 1024;
 
 const socket_buffer_bytes: usize = 4096;
@@ -18,22 +12,13 @@ const chunk_bytes: usize = 4096;
 const reply_head_bytes: usize = 256;
 
 pub const Mode = enum {
-    /// Answer with `status` and `body`.
     reply,
-    /// Answer with `status` and `body` as a chunked body, in pieces that do not line up with the
-    /// client's read buffer, as the real sandbox API sends its GET answers.
     chunked,
-    /// Answer with `status` and the request's own body.
     echo,
-    /// Answer 200 with `size` bytes of body. A client that stops reading early is fine.
     too_large,
-    /// Never answer. The connection stays open until `close`.
     hold,
-    /// Set `cancel` once the request is read, then hold as `hold` does.
     cancel_then_hold,
-    /// Send `body` as newline-terminated lines, `gap_ms` apart, then close.
     lines_then_close,
-    /// Send the lines as `lines_then_close` does, set `cancel` if given, then hold.
     lines_then_hold,
 };
 
@@ -43,7 +28,6 @@ pub const Reply = struct {
     mode: Mode = .reply,
     size: usize = 0,
     cancel: ?*std.atomic.Value(bool) = null,
-    /// The pause between two lines in the line modes, in milliseconds.
     gap_ms: u64 = 0,
 };
 
@@ -61,20 +45,14 @@ pub const Server = struct {
     thread: ?std.Thread = null,
     held: ?std.Io.net.Stream = null,
     served: usize = 0,
-    /// Wakes `waitServed` each time a request is counted. `served` moves only under `served_lock`.
     served_lock: std.Io.Mutex = .init,
     served_changed: std.Io.Condition = .init,
-    /// When set, a request's body is read and counted, not kept, of any size, and the reply follows it.
     sink_bodies: bool = false,
-    /// When set, only the head is read, the body stays unread, and the reply holds, so an upload blocks.
     stall_upload: bool = false,
-    /// When set, the body is copied into `kept` (up to its size) and the reply follows.
     keep_body: bool = false,
     kept: [max_kept_body]u8 = undefined,
     kept_len: usize = 0,
-    /// The body byte count the last sunk request carried.
     body_bytes: usize = 0,
-    /// Whether the last sunk request's body came chunked.
     body_chunked: bool = false,
     heads: [max_recorded][max_head]u8 = undefined,
     head_lens: [max_recorded]usize = @splat(0),
@@ -97,7 +75,6 @@ pub const Server = struct {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
-    /// Stops the thread and closes what it held. Safe to call twice.
     pub fn close(self: *Server) void {
         if (!self.open) return;
         self.stopping.store(true, .seq_cst);
@@ -109,20 +86,15 @@ pub const Server = struct {
         self.open = false;
     }
 
-    /// The head of request `index`, as the client sent it.
     pub fn head(self: *const Server, index: usize) []const u8 {
         return self.heads[index][0..self.head_lens[index]];
     }
 
-    /// The first line of request `index`.
     pub fn line(self: *const Server, index: usize) []const u8 {
         const whole = self.head(index);
         return whole[0..(std.mem.find(u8, whole, "\r\n") orelse whole.len)];
     }
 
-    /// Waits until `count` requests are counted. Each count wakes the waiter. A request that does
-    /// not come within `served_wait_seconds` fails the wait, so a broken run fails its test instead
-    /// of hanging it (R2.3).
     pub fn waitServed(self: *Server, count: usize) !void {
         const zio = self.io();
         self.served_lock.lockUncancelable(zio);
@@ -135,8 +107,6 @@ pub const Server = struct {
         }
     }
 
-    /// The requests counted so far. The serve thread writes the count under `served_lock`, so a test
-    /// on another thread reads it through this accessor, not the field.
     pub fn servedCount(self: *Server) usize {
         const zio = self.io();
         self.served_lock.lockUncancelable(zio);
@@ -210,7 +180,6 @@ pub const Server = struct {
         self.held = stream;
     }
 
-    /// Reads the head and discards the body, counting its bytes. A chunked body is decoded to its end.
     fn sinkRequest(self: *Server, reader: *std.Io.Reader, head_bytes: []u8) !Request {
         const head_len = try readHead(reader, head_bytes);
         const text = head_bytes[0..head_len];
@@ -235,7 +204,6 @@ pub const Server = struct {
         return .{ .head_len = head_len, .body_len = 0 };
     }
 
-    /// Reads the head and copies the body into `kept`, up to its size. The rest is counted and discarded.
     fn keepRequest(self: *Server, reader: *std.Io.Reader, head_bytes: []u8) !Request {
         const head_len = try readHead(reader, head_bytes);
         const length = contentLength(head_bytes[0..head_len]);
@@ -248,8 +216,6 @@ pub const Server = struct {
     }
 };
 
-/// Reads the head, then the declared body, so the reply goes out only after
-/// the whole request has arrived and the client never sees a reset.
 fn readRequest(reader: *std.Io.Reader, head: []u8, body: []u8) !Request {
     const head_len = try readHead(reader, head);
     const body_len = contentLength(head[0..head_len]);
@@ -258,7 +224,6 @@ fn readRequest(reader: *std.Io.Reader, head: []u8, body: []u8) !Request {
     return .{ .head_len = head_len, .body_len = body_len };
 }
 
-/// Reads the head and leaves the body unread, so a client's upload blocks once the socket buffers fill.
 fn readHeadOnly(reader: *std.Io.Reader, head: []u8) !Request {
     const head_len = try readHead(reader, head);
     return .{ .head_len = head_len, .body_len = 0 };
@@ -280,8 +245,6 @@ fn isChunked(head: []const u8) bool {
     return std.mem.find(u8, lower[0..head.len], "transfer-encoding: chunked") != null;
 }
 
-/// Sends the lines of `body` as a close-delimited NDJSON reply, one line at a time.
-/// The caller closes or holds the stream.
 fn sendLines(zio: std.Io, stream: std.Io.net.Stream, body: []const u8, gap_ms: u64) void {
     send(zio, stream, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n") catch return;
     var rest = body;
@@ -289,7 +252,6 @@ fn sendLines(zio: std.Io, stream: std.Io.net.Stream, body: []const u8, gap_ms: u
         const end = if (std.mem.findScalar(u8, rest, '\n')) |index| index + 1 else rest.len;
         send(zio, stream, rest[0..end]) catch return;
         rest = rest[end..];
-        // Paces the reply the way a slow stream arrives, which the idle and cadence tests need.
         if (gap_ms > 0 and rest.len > 0) io_mod.sleep(gap_ms * std.time.ns_per_ms);
     }
 }
@@ -318,7 +280,6 @@ fn sendHead(zio: std.Io, stream: std.Io.net.Stream, status: []const u8, length: 
 fn sendReply(zio: std.Io, stream: std.Io.net.Stream, status: []const u8, body: []const u8) void {
     defer stream.close(zio);
     if (!sendHead(zio, stream, status, body.len)) return;
-    // The client may close early; the test asserts on what it received, not on the rest of the body.
     send(zio, stream, body) catch {};
 }
 
@@ -340,7 +301,6 @@ fn sendChunked(zio: std.Io, stream: std.Io.net.Stream, status: []const u8, body:
         send(zio, stream, "\r\n") catch return;
         rest = rest[n..];
     }
-    // The same as sendReply: a client that closed early already has what it asked for.
     send(zio, stream, "0\r\n\r\n") catch {};
 }
 
